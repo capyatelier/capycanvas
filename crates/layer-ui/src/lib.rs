@@ -280,7 +280,7 @@ pub use settings::{
     ChoicePresentation, DeviceClass, FingerDrawing, HostRequest, HostRequestKind, Platform,
     PreferenceAction,
     PreferenceGroup, PreferenceId, PreferenceKind, PreferencePage, PreferenceReset, PreferenceRow,
-    PreferenceSearchResult, PreferenceValue, PreferencesState, PreferencesView, PreferencesNavigation, PreferencesRoute, PreferencesLayout, SavedAddedFolder, Settings,
+    PreferenceSearchResult, PreferenceValue, PreferencesState, PreferencesView, PreferencesNavigation, PreferencesRoute, PreferencesLayout, SavedAddedFolder, Settings, BROWSER_SETTINGS_KEY,
     SettingsPage, ShortcutEditor, Swatch, ZenIcon, MissingProfilePolicy, PhotoOpenPolicy,
     EraserEnd, ModifierKeyAction, ModifierKeyEditor, VectorEraser,
 };

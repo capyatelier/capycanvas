@@ -31,19 +31,17 @@ pub struct SettingsStore;
 
 #[cfg(target_arch = "wasm32")]
 impl SettingsStore {
-    const KEY: &str = "layer.preferences.v1";
-
     pub fn browser() -> Self {
         Self
     }
 
     pub fn read(&self) -> Option<String> {
-        local_storage().ok()?.get_item(Self::KEY).ok()?
+        local_storage().ok()?.get_item(layer_ui::BROWSER_SETTINGS_KEY).ok()?
     }
 
     pub fn write(&self, settings: &layer_ui::Settings) -> Result<(), String> {
         let text = serde_json::to_string(settings).map_err(|error| error.to_string())?;
-        local_storage()?.set_item(Self::KEY, &text).map_err(|error| format!("{error:?}"))
+        local_storage()?.set_item(layer_ui::BROWSER_SETTINGS_KEY, &text).map_err(|error| format!("{error:?}"))
     }
 }
 

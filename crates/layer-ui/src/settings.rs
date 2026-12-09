@@ -167,6 +167,7 @@ pub struct Settings {
 }
 
 pub const SAVED_ADDED_FOLDER_MAX_TOKEN_LEN: usize = 32_768;
+pub const BROWSER_SETTINGS_KEY: &str = "layer.preferences.v1";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(try_from = "RawSavedAddedFolder")]

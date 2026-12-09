@@ -17,10 +17,11 @@ pub(crate) fn build_launch_cover(inputs: &mut BuildInputs<'_, '_>, out: &mut Cap
     let Some((effect, takes_input)) = inputs.read(|ctx| ctx.frame().launch.map(|(effect, frame)| (effect, frame.takes_input))) else { return };
     let mark = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.settings.settings.zen_icon.launch_mark()));
     let progress = inputs.read(|ctx| ctx.frame().snapshot.map_or(0.0, |s| layer_ui::launch_bar_fraction(s.settings.platform, s.launch.progress)));
+    let screen = inputs.read(|ctx| ctx.frame().snapshot.map_or(layer_ui::gallery::ScreenMode::Canvas, |s| s.gallery.screen));
     let mut parts = PartTable::new();
     let part = OverlayPart::LaunchCover;
     let input = takes_input.then(|| parts.register_hit(mount, part.part_key(), part));
-    let cover = LaunchCover { mark, progress, input };
+    let cover = LaunchCover { mark, progress, input, background: theme.launch_background(screen) };
     out.with_effect(effect, |out| { cover.paint(out, &theme, viewport); });
     inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, MountedParts::Overlay(parts)));
 }

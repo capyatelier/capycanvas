@@ -180,6 +180,10 @@ pub fn color_from_hex(hex: layer_color::HexColor, alpha: f32) -> Color {
     Color::from_rgb_u8(hex.0, alpha)
 }
 
+pub fn hex_from_color(color: Color) -> layer_color::HexColor {
+    layer_color::HexColor(std::array::from_fn(|channel| (color.0[channel].clamp(0.0, 1.0) * 255.0).round() as u8))
+}
+
 pub const fn color_from_glass(glass: layer_color::GlassColor) -> Color {
     Color(glass.0)
 }
@@ -1211,6 +1215,12 @@ pub static UI_FONT: ctk::style::text_measure::BundledFontFamily = ctk::style::te
 };
 
 impl CapyTheme {
+    pub fn launch_background(&self, screen: layer_ui::gallery::ScreenMode) -> Color {
+        match screen {
+            layer_ui::gallery::ScreenMode::Gallery => self.gallery_tokens().background,
+            layer_ui::gallery::ScreenMode::Canvas => self.palette.surround,
+        }
+    }
     pub fn launch_trough(&self) -> SliderStyle {
         self.slider_style(CapySlider::BrushSettings, SurfaceTone::Opaque, Interaction::NONE)
     }

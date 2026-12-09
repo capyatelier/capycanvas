@@ -2232,6 +2232,7 @@ dependencies = [
  "layer-host",
  "layer-render-wgpu",
  "layer-ui",
+ "layer-ui-kit",
  "layer-ui-owner",
  "layer-workspace",
  "wasm-bindgen",

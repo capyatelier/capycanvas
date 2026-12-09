@@ -1,5 +1,5 @@
 use ctk::{MotionTokens, PaintCtx};
-use ctk_scene::{CursorIcon, Radii, Rect};
+use ctk_scene::{Color, CursorIcon, Radii, Rect};
 use layer_ui::{LAUNCH_BAR_HEIGHT, LAUNCH_BAR_WIDTH_RATIO, LAUNCH_CAPTION_GAP, LAUNCH_REVEAL_MS, LaunchMark, LaunchView, launch_mark_size};
 #[cfg(test)]
 use layer_ui::{LAUNCH_FILL_ALPHA, LAUNCH_TRACK_ALPHA};
@@ -10,6 +10,7 @@ pub struct LaunchCover<T> {
     pub mark: Option<LaunchMark>,
     pub progress: f32,
     pub input: Option<T>,
+    pub background: Color,
 }
 
 pub struct LaunchCoverLayout {
@@ -29,7 +30,7 @@ impl<T: Clone> LaunchCover<T> {
 
     pub fn paint<O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, viewport: [f32; 2]) -> LaunchCoverLayout {
         let layout = self.layout(viewport);
-        ctx.declare(Rect::from_size(viewport)).fill(theme.palette.surround).finish();
+        ctx.declare(Rect::from_size(viewport)).fill(self.background).finish();
         if let Some(input) = self.input.clone() {
             ctx.hit_unconditional_cursor(Rect::from_size(viewport), CursorIcon::Default, input);
         }
@@ -101,7 +102,7 @@ mod tests {
 
     const VIEWPORT: [f32; 2] = [800.0, 640.0];
 
-    struct Cover(LaunchMark, f32);
+    struct Cover(LaunchMark, f32, layer_ui::gallery::ScreenMode);
 
     impl Component for Cover {
         type Key = u8;
@@ -112,25 +113,25 @@ mod tests {
         fn key(&self) -> u8 { 0 }
 
         fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut PaintCtx<'_, (), u8>) {
-            let cover = LaunchCover::<()> { mark: Some(self.0), progress: self.1, input: None };
-            cover.paint(ctx, inputs.current_frame(), VIEWPORT);
+            let theme = inputs.current_frame();
+            let cover = LaunchCover::<()> { mark: Some(self.0), progress: self.1, input: None, background: theme.launch_background(self.2) };
+            cover.paint(ctx, theme, VIEWPORT);
         }
     }
 
-    fn render_cover(theme: &CapyTheme, mark: LaunchMark, scale: f32) -> (Vec<u8>, [u32; 2], Rect) {
-        let (pixels, extent, layout) = render_cover_at(theme, mark, scale, 0.0);
-        (pixels, extent, layout.mark)
+    fn render_cover_at(theme: &CapyTheme, mark: LaunchMark, scale: f32, progress: f32) -> (Vec<u8>, [u32; 2], LaunchCoverLayout) {
+        render_cover_revealing(theme, mark, scale, progress, layer_ui::gallery::ScreenMode::Canvas)
     }
 
-    fn render_cover_at(theme: &CapyTheme, mark: LaunchMark, scale: f32, progress: f32) -> (Vec<u8>, [u32; 2], LaunchCoverLayout) {
+    fn render_cover_revealing(theme: &CapyTheme, mark: LaunchMark, scale: f32, progress: f32, screen: layer_ui::gallery::ScreenMode) -> (Vec<u8>, [u32; 2], LaunchCoverLayout) {
         let mut components = Components::new();
-        components.push(Cover(mark, progress));
+        components.push(Cover(mark, progress, screen));
         let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, 0.0);
         components.build_scene(theme, VIEWPORT, scale, &mut assembly.splice_target());
         let extent = VIEWPORT.map(|side| (side * scale) as u32);
         let mut tx = SceneTransaction::empty(Size::new(VIEWPORT[0], VIEWPORT[1]), scale);
         *Arc::make_mut(&mut tx.display_list) = assembly.list;
-        let layout = LaunchCover::<()> { mark: Some(mark), progress, input: None }.layout(VIEWPORT);
+        let layout = LaunchCover::<()> { mark: Some(mark), progress, input: None, background: theme.palette.surround }.layout(VIEWPORT);
         (render_scene(extent, &tx, None), extent, layout)
     }
 
@@ -201,6 +202,23 @@ mod tests {
     fn layout_width() -> f32 { layer_ui::launch_mark_size(VIEWPORT) }
 
     #[test]
+    fn launch_cover_fills_with_the_background_of_the_view_it_reveals() {
+        use layer_ui::gallery::ScreenMode;
+        let settings = layer_ui::Settings::default();
+        for theme in [layer_ui::Theme::Dark, layer_ui::Theme::Light] {
+            let palette = settings.palette(theme, layer_ui::Platform::Web, None);
+            let cover = CapyTheme::for_theme(&settings, theme, layer_ui::Platform::Web);
+            assert_eq!(cover.launch_background(ScreenMode::Canvas), cover.palette.surround, "{theme:?} canvas");
+            assert_eq!(cover.launch_background(ScreenMode::Gallery), cover.gallery_tokens().background, "{theme:?} gallery");
+            for screen in [ScreenMode::Canvas, ScreenMode::Gallery] {
+                let colors = layer_ui::LaunchColors::over(&palette, crate::hex_from_color(cover.launch_background(screen)));
+                let (pixels, _, _) = render_cover_revealing(&cover, layer_ui::ZenIcon::LookingUp.launch_mark(), 1.0, 0.0, screen);
+                assert!((0..3).all(|k| pixels[k].abs_diff(colors.background.0[k]) <= 1), "{theme:?} {screen:?} first pixel {:?} is not {}", &pixels[..3], colors.background);
+            }
+        }
+    }
+
+    #[test]
     fn launch_colors_are_what_the_cover_paints() {
         let settings = layer_ui::Settings::default();
         for theme in [layer_ui::Theme::Dark, layer_ui::Theme::Light] {
@@ -213,7 +231,7 @@ mod tests {
             assert_eq!(trough.track_fill, cover.palette.text.with_alpha(LAUNCH_TRACK_ALPHA), "{theme:?} track");
             assert_eq!(trough.track_filled, cover.palette.text.with_alpha(LAUNCH_FILL_ALPHA), "{theme:?} fill");
             assert_eq!(trough.track_height, LAUNCH_BAR_HEIGHT, "{theme:?} bar height");
-            let (pixels, _, _) = render_cover(&cover, layer_ui::ZenIcon::LookingUp.launch_mark(), 1.0);
+            let (pixels, _, _) = render_cover_at(&cover, layer_ui::ZenIcon::LookingUp.launch_mark(), 1.0, 0.0);
             assert_eq!(pixels[..3], colors.background.0, "{theme:?} first pixel");
         }
     }

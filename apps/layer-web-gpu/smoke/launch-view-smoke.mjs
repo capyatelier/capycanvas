@@ -66,7 +66,7 @@ const sampler = `(() => {
       document.activeElement.blur();
       reading = true;
     }
-    frames.push({canvas: ${canvasShown}, gallery: !!${control(/^New(?:…|$)/)}});
+    frames.push({canvas: ${canvasShown}, gallery: !!${control(/^New(?:…|$)/)}, splash: document.documentElement.dataset.launchView ?? 'canvas'});
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -98,6 +98,7 @@ try {
   const recorded = await cdp.evaluate('window.__launchFrames');
   const canvasFrames = recorded.filter(frame => frame.canvas).length;
   assert.equal(canvasFrames, 0, `reloading from the gallery showed the canvas in ${canvasFrames} of ${recorded.length} frames`);
+  assert.ok(recorded.every(frame => frame.splash === 'gallery'), 'the splash takes the gallery colours from its first frame');
   assert.deepEqual(cdp.errors, []);
   console.log(`Launch view smoke: none of ${recorded.length} frames after reloading from the gallery showed the canvas`);
 } finally {
