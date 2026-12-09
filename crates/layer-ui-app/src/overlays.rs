@@ -572,7 +572,13 @@ fn menu_is_live(
         AppPopupKey::GalleryItem { index } => {
             snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery && *index < snap.gallery.items.len()
         }
-        AppPopupKey::GalleryMore | AppPopupKey::GalleryNew | AppPopupKey::GalleryBulkMore => {
+        AppPopupKey::GalleryMore
+        | AppPopupKey::GalleryNew
+        | AppPopupKey::GalleryBulkMore
+        | AppPopupKey::GalleryEmpty
+        | AppPopupKey::GallerySidebar { .. }
+        | AppPopupKey::GalleryCapy
+        | AppPopupKey::GalleryPath => {
             snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
         }
         AppPopupKey::TextEdit => true,

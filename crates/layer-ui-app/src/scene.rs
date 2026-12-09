@@ -772,8 +772,12 @@ pub(crate) fn build_scene_inner(
     let zen_target = if snapshot.as_ref().is_some_and(|s| s.layout.workspace.zen_mode) { 0.0 } else { 1.0 };
     let zen_was_animating = !state.zen_fade.is_empty();
     let reduced = state.motion.reduced_motion();
-    if reduced { state.zen_fade.clear(); }
+    if reduced {
+        state.zen_fade.clear();
+        state.gallery_sidebar_tween.clear();
+    }
     state.zen_fade.step(now_ns);
+    state.gallery_sidebar_tween.step(now_ns);
     state.popups.step_motion(now_ns);
     let zen_opacity = state.zen_fade.sample(&(), zen_target, now_ns);
     state.zen_opacity = zen_opacity;
@@ -783,6 +787,28 @@ pub(crate) fn build_scene_inner(
         state.glass.mark_settled(GlassSurfaceId::Header);
         motion_settled = true;
     }
+    let gallery_phone = state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
+    let gallery_has_sidebar = snapshot.as_deref().is_some_and(|s| !s.gallery.sidebar.is_empty());
+    let gallery_sidebar_open = if !gallery_has_sidebar {
+        false
+    } else if gallery_phone {
+        state.gallery_phone_sidebar_open
+    } else {
+        snapshot.as_deref().is_some_and(|s| !s.settings.settings.gallery_sidebar_hidden) && viewport[0] >= layer_ui_kit::metrics::gallery::SIDEBAR_MIN_VIEWPORT_WIDTH
+    };
+    let sidebar_target = if gallery_sidebar_open { 1.0 } else { 0.0 };
+    if gallery_sidebar_open != state.gallery_sidebar_open {
+        let slide = Transition::new(AnimProp::Translation, CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.slide_sheet);
+        if state.gallery_screen_last.is_none() && !gallery_phone {
+            state.gallery_sidebar_progress = sidebar_target;
+            state.gallery_sidebar_tween.clear();
+        } else {
+            state.gallery_sidebar_tween.set_target((), sidebar_target, state.gallery_sidebar_progress, slide, now_ns, reduced);
+        }
+        state.gallery_sidebar_open = gallery_sidebar_open;
+    }
+    let gallery_sidebar_progress = state.gallery_sidebar_tween.sample_at(&(), sidebar_target, now_ns);
+    state.gallery_sidebar_progress = gallery_sidebar_progress;
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
     let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
@@ -875,7 +901,7 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
-        gallery_visible, gallery_interactive, gallery_effect, canvas_chrome_visible, canvas_chrome_effect,
+        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_open, gallery_sidebar_progress, canvas_chrome_visible, canvas_chrome_effect,
         transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_paper_color,
     };
@@ -960,6 +986,7 @@ pub(crate) fn build_scene_inner(
         (
             switch_sample.primary_chrome_opacity.to_bits(),
             switch_sample.secondary_opacity.to_bits(),
+            gallery_sidebar_progress.to_bits(),
             switch_sample.hero_opacity.to_bits(),
             switch_sample.hide_live_canvas,
             transition_backdrop_fill,

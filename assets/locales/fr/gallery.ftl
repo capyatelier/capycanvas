@@ -76,3 +76,9 @@ gallery-a11y-stack = { $count ->
     [one] { $name }, { $count } dessin
    *[other] { $name }, { $count } dessins
 }
+gallery-sidebar-add-folder = Ajouter un dossier…
+gallery-sidebar-remove = Retirer de la barre latérale
+gallery-sidebar-reconnect = Reconnecter
+gallery-sidebar-not-connected = Non connecté
+gallery-action-new-folder = Nouveau dossier
+gallery-action-new-folder-prompt = Nouveau dossier…

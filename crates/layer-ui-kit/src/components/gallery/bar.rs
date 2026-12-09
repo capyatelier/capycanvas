@@ -3,7 +3,7 @@ use ctk::{
     Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WINDOW_CONTROL_SPACING,
     WindowControlMetrics, WindowControls, WindowControlsCatalog,
 };
-use ctk_scene::{Rect, ShapeKind, TextAlign, TextTruncate};
+use ctk_scene::{Rect, TextAlign, TextTruncate};
 use layer_ui::HeaderSize;
 
 use crate::components::breadcrumb::{
@@ -448,7 +448,7 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
 
     let capy_size = HeaderSize::Small.tile();
     let capy = row.take_lead(capy_size, capy_size, gm::BAR_GAP);
-    paint_capy(ctx, theme, capy, content.zen_icon);
+    paint_capy(ctx, controls, theme, capy, capy, content.zen_icon, content.sidebar_open, content.a11y_root_label, children);
     parts.push((GalleryPart::Capy, capy));
 
     for chip in bar_actions(content).iter().rev() {
@@ -484,8 +484,25 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     parts
 }
 
-fn paint_capy<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, visual: Rect, icon: &'static str) {
-    paint_zen_button(ctx, theme, visual, icon, HeaderSize::Small.capy_icon() as f32, Interaction::NONE, GlassState::STILL);
+#[allow(clippy::too_many_arguments)]
+fn paint_capy<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    hit_rect: Rect,
+    visual: Rect,
+    icon: &'static str,
+    sidebar_open: bool,
+    label: &str,
+    children: &mut Vec<NodeId>,
+) {
+    let mut state = controls.bind_button(ctx, GalleryPart::Capy, hit_rect, true, children, || {
+        button_node("gallery-capy", label, hit_rect)
+    });
+    if sidebar_open {
+        state |= Interaction::PRESSED;
+    }
+    paint_zen_button(ctx, theme, visual, icon, HeaderSize::Small.capy_icon() as f32, state, GlassState::STILL);
 }
 
 fn paint_heading<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &GalleryTokens, row: &BarRow, start: f32, width: f32, heading: &str) {
@@ -532,12 +549,13 @@ fn paint_breadcrumb<O: Copy + Eq + std::hash::Hash>(
         };
         let current = matches!(place, CrumbPlace::Segment { index, .. } if *index == last);
         parts.push((GalleryPart::Crumb(shown), rect));
-        let state = target.map(|index| {
-            let part = GalleryPart::Crumb(index);
-            let name = content.path[index].label;
-            controls.bind_button(ctx, part, rect, true, children, || button_node(format!("gallery-crumb-{index}"), name, rect))
+        let click_index = target.unwrap_or(shown);
+        let name = content.path[click_index].label;
+        let bound = controls.bind_button(ctx, GalleryPart::Crumb(click_index), rect, true, children, || {
+            button_node(format!("gallery-crumb-{click_index}"), name, rect)
         });
-        paint_crumb(ctx, theme, rect, label, current, state, row.rtl);
+        let visual_state = if target.is_some() { Some(bound) } else { None };
+        paint_crumb(ctx, theme, rect, label, current, visual_state, row.rtl);
     }
     parts
 }
@@ -571,12 +589,12 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
         let state = controls.bind_button(ctx, GalleryPart::Back, lead, true, children, || {
             button_node("gallery-back", content.back_label, lead)
         });
-        Button::new(CapyButton::Ghost, lead).icon(back).shape(ShapeKind::Circle).state(state).paint(ctx, theme);
+        Button::new(CapyButton::Ghost, lead).icon(back).circle().state(state).paint(ctx, theme);
         parts.push((GalleryPart::Back, lead));
     } else {
         let size = HeaderSize::Small.tile();
         let visual = Rect::new(lead.x + (lead.width - size) * 0.5, row.at(size), size, size);
-        paint_capy(ctx, theme, visual, content.zen_icon);
+        paint_capy(ctx, controls, theme, lead, visual, content.zen_icon, content.sidebar_open, content.a11y_root_label, children);
         parts.push((GalleryPart::Capy, lead));
     }
 
@@ -597,9 +615,9 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
             if part == GalleryPart::NewDrawing {
                 let d = gm::PHONE_NEW_DISC.min(target);
                 let disc = Rect::new(rect.x + (rect.width - d) * 0.5, row.at(d), d, d);
-                Button::new(CapyButton::Suggested, disc).icon(icon).shape(ShapeKind::Circle).radius(d * 0.5).state(state).paint(ctx, theme);
+                Button::new(CapyButton::Suggested, disc).icon(icon).circle().state(state).paint(ctx, theme);
             } else {
-                Button::new(CapyButton::Ghost, rect).icon(icon).shape(ShapeKind::Circle).state(state).paint(ctx, theme);
+                Button::new(CapyButton::Ghost, rect).icon(icon).circle().state(state).paint(ctx, theme);
             }
             parts.push((part, rect));
         }

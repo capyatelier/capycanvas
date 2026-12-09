@@ -1838,6 +1838,7 @@ impl UiState {
 pub enum UiAction {
     Phone { action: PhoneAction },
     Gallery { action: GalleryAction },
+    GallerySidebar { open: bool },
     TextEdit { action: TextEditAction },
     DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },

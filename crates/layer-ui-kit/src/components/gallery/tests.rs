@@ -35,15 +35,16 @@ struct Bar {
     order: WindowControlOrder,
     path: Vec<(&'static str, bool)>,
     select_mode: bool,
+    sidebar_open: bool,
 }
 
 impl Bar {
     fn desktop(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false }
+        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_open: false }
     }
 
     fn phone(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false }
+        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, path: path.to_vec(), select_mode: false, sidebar_open: false }
     }
 
     fn mount(&self, theme: &CapyTheme) -> GalleryMountedLayout {
@@ -125,6 +126,66 @@ impl Bar {
             empty,
             show_empty: false,
             hidden_hero_index: None,
+            sidebar_open: self.sidebar_open,
+            sidebar_progress: if self.sidebar_open { 1.0 } else { 0.0 },
+            sidebar_items: &[
+                GallerySidebarItemSpec {
+                    label: "Capy Canvas",
+                    subtitle: Some("Documents"),
+                    count: Some(24),
+                    active: true,
+                    unavailable: false,
+                    nested: false,
+                    is_add: false,
+                    is_trash: false,
+                    reconnect_label: "Reconnect",
+                },
+                GallerySidebarItemSpec {
+                    label: "Studies",
+                    subtitle: None,
+                    count: Some(4),
+                    active: false,
+                    unavailable: false,
+                    nested: true,
+                    is_add: false,
+                    is_trash: false,
+                    reconnect_label: "Reconnect",
+                },
+                GallerySidebarItemSpec {
+                    label: "Old sketches",
+                    subtitle: Some("Not connected"),
+                    count: None,
+                    active: false,
+                    unavailable: true,
+                    nested: false,
+                    is_add: false,
+                    is_trash: false,
+                    reconnect_label: "Reconnect",
+                },
+                GallerySidebarItemSpec {
+                    label: "Add folder…",
+                    subtitle: None,
+                    count: None,
+                    active: false,
+                    unavailable: false,
+                    nested: false,
+                    is_add: true,
+                    is_trash: false,
+                    reconnect_label: "Reconnect",
+                },
+                GallerySidebarItemSpec {
+                    label: "Recently deleted",
+                    subtitle: None,
+                    count: Some(3),
+                    active: false,
+                    unavailable: false,
+                    nested: false,
+                    is_add: false,
+                    is_trash: true,
+                    reconnect_label: "Reconnect",
+                },
+            ],
+            sidebar_drop_target: None,
             items: &items,
             rename: None,
             drop_target: None,
@@ -328,5 +389,57 @@ fn phone_selection_bar_fits_all_actions_at_360px_without_truncating_labels() {
             .find_map(|&(part, rect)| (part == GalleryPart::SelectToggle).then_some(rect))
             .unwrap();
         assert!(done_rect.width >= 56.0, "Done pill must keep full unclipped width: {done_rect:?}");
+    }
+}
+
+#[test]
+fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for width in [800.0_f32, 1440.0_f32] {
+            let closed = Bar { sidebar_open: false, ..Bar::desktop(width, ROOT) }.mount(&theme);
+            let open = Bar { sidebar_open: true, ..Bar::desktop(width, ROOT) }.mount(&theme);
+            assert!(closed.spec.sidebar.is_none());
+            let panel = open.spec.sidebar.expect("desktop sidebar panel");
+            assert!((panel.width - SIDEBAR_WIDTH).abs() < 0.5);
+            assert!(
+                panel.max_x() <= open.spec.scroll_viewport.x + 0.01,
+                "sidebar {panel:?} overlaps grid viewport {:?}",
+                open.spec.scroll_viewport
+            );
+            assert!(
+                open.spec.scroll_viewport.width < closed.spec.scroll_viewport.width - 200.0,
+                "opening sidebar narrows grid smoothly"
+            );
+            let rows: Vec<_> = open
+                .sidebar_parts
+                .iter()
+                .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_)))
+                .copied()
+                .collect();
+            assert_disjoint(&rows);
+            for (part, rect) in &open.sidebar_parts {
+                assert!(
+                    rect.x >= panel.x - 0.01
+                        && rect.max_x() <= panel.max_x() + 0.01
+                        && rect.y >= panel.y - 0.01
+                        && rect.max_y() <= panel.max_y() + 0.01,
+                    "{part:?} {rect:?} escapes sidebar {panel:?}"
+                );
+            }
+        }
+
+        let phone_closed = Bar { sidebar_open: false, ..Bar::phone(360.0, ROOT) }.mount(&theme);
+        assert!(phone_closed.spec.sidebar.is_none());
+        let phone_open = Bar { sidebar_open: true, ..Bar::phone(360.0, ROOT) }.mount(&theme);
+        let drawer = phone_open.spec.sidebar.expect("phone sidebar drawer");
+        assert!(phone_open.spec.sidebar_scrim.is_some());
+        assert!(drawer.x >= -0.01 && drawer.max_x() <= 360.01 && drawer.width >= SIDEBAR_WIDTH - 0.5);
+        let phone_rows: Vec<_> = phone_open
+            .sidebar_parts
+            .iter()
+            .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_)))
+            .copied()
+            .collect();
+        assert_disjoint(&phone_rows);
     }
 }

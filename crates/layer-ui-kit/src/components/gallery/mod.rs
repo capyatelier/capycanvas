@@ -1,5 +1,6 @@
 mod bar;
 mod empty;
+pub mod sidebar;
 mod stack_tile;
 #[cfg(test)]
 mod tests;
@@ -25,6 +26,7 @@ use crate::components::header::{mounted::part_node, mounted::HeaderPart};
 use crate::metrics::gallery as gm;
 use crate::{CapyClass, CapyTheme, GalleryTokens};
 
+pub use sidebar::{GallerySidebarItemSpec, SIDEBAR_WIDTH};
 pub use tile::fit_drawing_rect;
 
 const GALLERY_NODE_BASE: u64 = 92_000;
@@ -67,6 +69,12 @@ pub enum GalleryPart {
     EmptyNew,
     EmptyImport,
     EmptyReconnect,
+    SidebarScrim,
+    SidebarPanel,
+    SidebarEntry(usize),
+    SidebarReconnect(usize),
+    SidebarAddFolder,
+    SidebarTrash,
     Item(usize),
     ItemTitle(usize),
     RenameField,
@@ -189,6 +197,10 @@ pub struct GalleryScreenContent<'a> {
     pub empty: GalleryEmptySpec<'a>,
     pub show_empty: bool,
     pub hidden_hero_index: Option<usize>,
+    pub sidebar_open: bool,
+    pub sidebar_progress: f32,
+    pub sidebar_items: &'a [GallerySidebarItemSpec<'a>],
+    pub sidebar_drop_target: Option<usize>,
     pub items: &'a [GalleryItemSpec<'a>],
     pub rename: Option<GalleryRenameSpec<'a>>,
     pub drop_target: Option<usize>,
@@ -212,6 +224,8 @@ pub struct GalleryLayoutSpec {
     pub phone_portrait: bool,
     pub rtl: bool,
     pub top_bar: Rect,
+    pub sidebar: Option<Rect>,
+    pub sidebar_scrim: Option<Rect>,
     pub banner: Option<Rect>,
     pub trash_note: Option<Rect>,
     pub scroll_viewport: Rect,
@@ -226,7 +240,7 @@ pub struct GalleryLayoutSpec {
 
 impl GalleryLayoutSpec {
     pub fn compute(content: &GalleryScreenContent<'_>) -> Self {
-        Self::compute_from(
+        Self::compute_with_sidebar(
             content.viewport,
             content.safe_area,
             content.keyboard_height,
@@ -236,6 +250,7 @@ impl GalleryLayoutSpec {
             content.banner.is_some(),
             content.trash_note.is_some(),
             content.items.len(),
+            content.sidebar_progress,
         )
     }
 
@@ -251,18 +266,80 @@ impl GalleryLayoutSpec {
         has_trash_note: bool,
         item_count: usize,
     ) -> Self {
+        Self::compute_with_sidebar(
+            viewport,
+            safe_area,
+            keyboard_height,
+            phone,
+            rtl,
+            bottom_actions,
+            has_banner,
+            has_trash_note,
+            item_count,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn compute_with_sidebar(
+        viewport: [f32; 2],
+        safe_area: EdgeInsets,
+        keyboard_height: f32,
+        phone: bool,
+        rtl: bool,
+        bottom_actions: bool,
+        has_banner: bool,
+        has_trash_note: bool,
+        item_count: usize,
+        sidebar_progress: f32,
+    ) -> Self {
         let vp = Rect::from_size(viewport);
         let phone_portrait = phone && viewport[1] >= viewport[0];
         let top_h = if phone { gm::PHONE_TOP_BAR_HEIGHT } else { gm::TOP_BAR_HEIGHT };
         let top_bar = Rect::new(0.0, 0.0, viewport[0], safe_area.top + top_h);
+        let t = sidebar_progress.clamp(0.0, 1.0);
+        let (sidebar, sidebar_scrim, content_x, content_w) = if phone {
+            if t > 0.001 {
+                let drawer_w = (viewport[0] * 0.82).clamp(SIDEBAR_WIDTH.min(viewport[0]), 320.0);
+                let drawer_h = (viewport[1] - top_bar.max_y()).max(0.0);
+                let x = if rtl {
+                    viewport[0] - drawer_w * t
+                } else {
+                    -drawer_w * (1.0 - t)
+                };
+                (
+                    Some(Rect::new(x, top_bar.max_y(), drawer_w, drawer_h)),
+                    Some(Rect::new(0.0, top_bar.max_y(), viewport[0], drawer_h)),
+                    0.0,
+                    viewport[0],
+                )
+            } else {
+                (None, None, 0.0, viewport[0])
+            }
+        } else {
+            let panel_w = (SIDEBAR_WIDTH * t).round().min((viewport[0] - 280.0).max(0.0));
+            if panel_w > 0.5 {
+                let panel_h = (viewport[1] - top_bar.max_y()).max(0.0);
+                let panel_x = if rtl { viewport[0] - panel_w } else { 0.0 };
+                let cx = if rtl { 0.0 } else { panel_w };
+                (
+                    Some(Rect::new(panel_x, top_bar.max_y(), panel_w, panel_h)),
+                    None,
+                    cx,
+                    (viewport[0] - panel_w).max(1.0),
+                )
+            } else {
+                (None, None, 0.0, viewport[0])
+            }
+        };
         let mut cursor_y = top_bar.max_y();
         let banner = has_banner.then(|| {
-            let rect = Rect::new(0.0, cursor_y, viewport[0], gm::BANNER_HEIGHT);
+            let rect = Rect::new(content_x, cursor_y, content_w, gm::BANNER_HEIGHT);
             cursor_y = rect.max_y();
             rect
         });
         let trash_note = has_trash_note.then(|| {
-            let rect = Rect::new(0.0, cursor_y, viewport[0], gm::TRASH_NOTE_HEIGHT);
+            let rect = Rect::new(content_x, cursor_y, content_w, gm::TRASH_NOTE_HEIGHT);
             cursor_y = rect.max_y();
             rect
         });
@@ -274,12 +351,12 @@ impl GalleryLayoutSpec {
             Some(bar) => bar.y,
             None => (viewport[1] - safe_area.bottom.max(keyboard_height)).max(cursor_y),
         };
-        let scroll_viewport = Rect::new(0.0, cursor_y, viewport[0], (bottom_limit - cursor_y).max(0.0));
+        let scroll_viewport = Rect::new(content_x, cursor_y, content_w, (bottom_limit - cursor_y).max(0.0));
         let pad = if phone { gm::GRID_PAD_PHONE } else { gm::GRID_PAD_DESKTOP };
         let gap = if phone { gm::GRID_GAP_PHONE } else { gm::GRID_GAP_DESKTOP };
-        let left_inset = safe_area.left + pad;
-        let right_inset = safe_area.right + pad;
-        let grid_width = (viewport[0] - left_inset - right_inset).max(1.0);
+        let left_inset = content_x + if sidebar.is_some() && !phone && !rtl { pad } else { safe_area.left + pad };
+        let right_inset = if sidebar.is_some() && !phone && rtl { pad } else { safe_area.right + pad };
+        let grid_width = (content_x + content_w - left_inset - right_inset).max(1.0);
         let grid_base = if phone_portrait {
             Grid::new(gm::PHONE_PORTRAIT_COLUMNS, 1.0).gap(gap, gap)
         } else if phone {
@@ -320,6 +397,8 @@ impl GalleryLayoutSpec {
             phone_portrait,
             rtl,
             top_bar,
+            sidebar,
+            sidebar_scrim,
             banner,
             trash_note,
             scroll_viewport,
@@ -363,6 +442,7 @@ pub struct GalleryMountedLayout {
     pub item_rects: Vec<(usize, Rect, Rect)>,
     pub bar_parts: Vec<(GalleryPart, Rect)>,
     pub bottom_bar_parts: Vec<(GalleryPart, Rect)>,
+    pub sidebar_parts: Vec<(GalleryPart, Rect)>,
     pub rename_rect: Option<Rect>,
 }
 
@@ -567,6 +647,21 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         Vec::new()
     };
 
+    let sidebar_parts = if let Some(panel) = spec.sidebar {
+        sidebar::paint_sidebar(
+            ctx,
+            &mut controls,
+            theme,
+            &tokens,
+            panel,
+            spec.sidebar_scrim,
+            content,
+            &mut root_children,
+        )
+    } else {
+        Vec::new()
+    };
+
     if let Some(ghost) = content.drag_ghost
         && let Some(item) = content.items.get(ghost.index)
     {
@@ -641,6 +736,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         item_rects,
         bar_parts,
         bottom_bar_parts,
+        sidebar_parts,
         rename_rect,
     };
     (controls.parts, mounted)

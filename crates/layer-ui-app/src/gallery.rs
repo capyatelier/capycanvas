@@ -14,15 +14,15 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::gallery::{
-    GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryRef,
-    GalleryRoute, GalleryView, RenameTarget, format_dimensions,
+    GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryPathAction,
+    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, format_dimensions,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
     GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
-    GalleryItemSpec, GalleryPart, GalleryRenameSpec, GalleryScreenContent, GalleryStackSpec,
-    mount_gallery_screen, paint_transition_hero, TransitionHeroImages,
+    GalleryItemSpec, GalleryPart, GalleryRenameSpec, GalleryScreenContent, GallerySidebarItemSpec,
+    GalleryStackSpec, mount_gallery_screen, paint_transition_hero, TransitionHeroImages,
 };
 use layer_ui_kit::components::header::window_control_labels;
 use layer_ui_kit::CAPY_METRICS;
@@ -44,10 +44,12 @@ pub(crate) struct GalleryScreenComponent {
     scroll_transforms: StableTransformPool<ScrollAreaKey>,
     drag: Option<ReorderDrag<usize>>,
     drop_target: Option<usize>,
+    sidebar_drop_target: Option<usize>,
     focused_index: Option<usize>,
     item_rects: Vec<(usize, Rect, Rect)>,
     bar_parts: Vec<(GalleryPart, Rect)>,
     bottom_bar_parts: Vec<(GalleryPart, Rect)>,
+    sidebar_parts: Vec<(GalleryPart, Rect)>,
     mount: Option<ctk::MountId>,
     scrollbar_track: Option<ScrollbarTrack>,
     grid_cols: usize,
@@ -61,10 +63,12 @@ impl Default for GalleryScreenComponent {
             scroll_transforms: StableTransformPool::new(),
             drag: None,
             drop_target: None,
+            sidebar_drop_target: None,
             focused_index: None,
             item_rects: Vec::new(),
             bar_parts: Vec::new(),
             bottom_bar_parts: Vec::new(),
+            sidebar_parts: Vec::new(),
             mount: None,
             scrollbar_track: None,
             grid_cols: 2,
@@ -86,7 +90,16 @@ pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
 }
 
 pub(crate) fn holds_for_context(part: GalleryPart) -> bool {
-    matches!(part, GalleryPart::Item(_) | GalleryPart::ItemTitle(_) | GalleryPart::NewDrawing)
+    matches!(
+        part,
+        GalleryPart::Item(_)
+            | GalleryPart::ItemTitle(_)
+            | GalleryPart::NewDrawing
+            | GalleryPart::Capy
+            | GalleryPart::SidebarEntry(_)
+            | GalleryPart::SidebarTrash
+            | GalleryPart::Background
+    )
 }
 
 pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
@@ -393,6 +406,22 @@ impl GalleryScreenComponent {
             rect: drag.ghost(),
         });
 
+        let reconnect_sidebar_label = loc.text(MessageId::GALLERY_SIDEBAR_RECONNECT);
+        let sidebar_items: Vec<GallerySidebarItemSpec<'_>> = gallery
+            .sidebar
+            .iter()
+            .map(|entry| GallerySidebarItemSpec {
+                label: &entry.label,
+                subtitle: entry.subtitle.as_deref(),
+                count: entry.count,
+                active: entry.active,
+                unavailable: entry.unavailable,
+                nested: entry.nested,
+                is_add: matches!(entry.kind, GallerySidebarKind::AddFolder),
+                is_trash: matches!(entry.kind, GallerySidebarKind::Trash),
+                reconnect_label: reconnect_sidebar_label.as_ref(),
+            })
+            .collect();
         let content = GalleryScreenContent {
             viewport: f.viewport,
             safe_area: f.chrome.insets.safe_area,
@@ -434,6 +463,10 @@ impl GalleryScreenComponent {
             empty,
             show_empty: gallery.empty,
             hidden_hero_index: f.gallery_hidden_hero_index,
+            sidebar_open: f.gallery_sidebar_open,
+            sidebar_progress: f.gallery_sidebar_progress,
+            sidebar_items: &sidebar_items,
+            sidebar_drop_target: self.sidebar_drop_target,
             items: &items,
             rename,
             drop_target: self.drop_target,
@@ -461,6 +494,7 @@ impl GalleryScreenComponent {
         self.item_rects = mounted.item_rects.clone();
         self.bar_parts = mounted.bar_parts.clone();
         self.bottom_bar_parts = mounted.bottom_bar_parts.clone();
+        self.sidebar_parts = mounted.sidebar_parts.clone();
         self.mount = Some(mount);
         self.scrollbar_track = mounted.scrollbar_track;
         self.grid_cols = mounted.spec.grid.cols().max(1);
@@ -547,7 +581,7 @@ impl GalleryScreenComponent {
                 .window_chrome
                 .handle_pointer(true, None, event, interaction)
                 .unwrap_or_else(Update::ignored),
-            GalleryPart::Background | GalleryPart::Scrollbar => Update::ignored(),
+            GalleryPart::Background | GalleryPart::Scrollbar | GalleryPart::SidebarPanel => Update::ignored(),
             part => button_pointer_update(event, || self.activate_part(ctx, part)),
         }
     }
@@ -580,11 +614,21 @@ impl GalleryScreenComponent {
         let mut update = tracked.flat_map(|_| Update::consumed()).with_rebuild();
         match step {
             Some(ReorderStep::Moved(pos)) => {
-                self.drop_target = self.find_stack_drop_target(gallery, dragged_index, pos);
+                self.sidebar_drop_target = self.find_sidebar_drop_target(gallery, pos);
+                self.drop_target = if self.sidebar_drop_target.is_some() {
+                    None
+                } else {
+                    self.find_stack_drop_target(gallery, dragged_index, pos)
+                };
                 Some(update.with_consumed(true))
             }
             Some(ReorderStep::Dropped(pos)) => {
-                let target = self.find_stack_drop_target(gallery, dragged_index, pos);
+                let sidebar_target = self.find_sidebar_drop_target(gallery, pos);
+                let target = if sidebar_target.is_some() {
+                    None
+                } else {
+                    self.find_stack_drop_target(gallery, dragged_index, pos)
+                };
                 let over_back = matches!(gallery.route, GalleryRoute::Stack { .. })
                     && self.bar_parts.iter().any(|(part, rect)| {
                         let leaves = match part {
@@ -596,8 +640,36 @@ impl GalleryScreenComponent {
                     });
                 self.drag = None;
                 self.drop_target = None;
+                self.sidebar_drop_target = None;
                 if let Some(dragged_ref) = find_drawing_ref(gallery, dragged_index).cloned() {
-                    if over_back {
+                    if let Some(entry_idx) = sidebar_target
+                        && let Some(entry) = gallery.sidebar.get(entry_idx)
+                    {
+                        match &entry.kind {
+                            GallerySidebarKind::Folder { name, .. } => {
+                                update.push_intent(AppIntent::from(UiAction::Gallery {
+                                    action: GalleryAction::Stack {
+                                        targets: vec![dragged_ref],
+                                        into_stack: Some(name.clone()),
+                                    },
+                                }));
+                            }
+                            GallerySidebarKind::Location { folder: Some(folder_id), .. } => {
+                                update.push_intent(AppIntent::from(UiAction::Gallery {
+                                    action: GalleryAction::MoveToLocation {
+                                        targets: vec![dragged_ref],
+                                        folder: folder_id.clone(),
+                                    },
+                                }));
+                            }
+                            GallerySidebarKind::Location { folder: None, .. } => {
+                                update.push_intent(AppIntent::from(UiAction::Gallery {
+                                    action: GalleryAction::Unstack { targets: vec![dragged_ref] },
+                                }));
+                            }
+                            _ => {}
+                        }
+                    } else if over_back {
                         update.push_intent(AppIntent::from(UiAction::Gallery {
                             action: GalleryAction::Unstack { targets: vec![dragged_ref] },
                         }));
@@ -628,10 +700,27 @@ impl GalleryScreenComponent {
             Some(ReorderStep::Cancelled) => {
                 self.drag = None;
                 self.drop_target = None;
+                self.sidebar_drop_target = None;
                 Some(update.with_consumed(true))
             }
             None => Some(update.with_consumed(true)),
         }
+    }
+
+    fn find_sidebar_drop_target(&self, gallery: &GalleryView, pos: [f32; 2]) -> Option<usize> {
+        for &(part, rect) in &self.sidebar_parts {
+            let GalleryPart::SidebarEntry(idx) = part else { continue };
+            if !rect.contains(pos) {
+                continue;
+            }
+            let entry = gallery.sidebar.get(idx)?;
+            if !entry.unavailable
+                && matches!(entry.kind, GallerySidebarKind::Location { .. } | GallerySidebarKind::Folder { .. })
+            {
+                return Some(idx);
+            }
+        }
+        None
     }
 
     fn find_stack_drop_target(
@@ -663,13 +752,104 @@ impl GalleryScreenComponent {
         };
         let gallery = &snap.gallery;
         match part {
+            GalleryPart::Capy => {
+                let phone = ctx.state().layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
+                if phone {
+                    ctx.state_mut().gallery_phone_sidebar_open = !ctx.state().gallery_phone_sidebar_open;
+                    Update::consumed().with_rebuild()
+                } else {
+                    let next = !ctx.state().gallery_sidebar_open;
+                    Update::intent(AppIntent::from(UiAction::GallerySidebar { open: next }))
+                        .with_consumed(true)
+                        .with_rebuild()
+                }
+            }
+            GalleryPart::SidebarScrim => {
+                ctx.state_mut().gallery_phone_sidebar_open = false;
+                Update::consumed().with_rebuild()
+            }
+            GalleryPart::SidebarAddFolder => {
+                ctx.state_mut().gallery_phone_sidebar_open = false;
+                action_update(GalleryAction::AddFolder)
+            }
+            GalleryPart::SidebarTrash => {
+                ctx.state_mut().gallery_phone_sidebar_open = false;
+                action_update(GalleryAction::EnterTrash)
+            }
+            GalleryPart::SidebarReconnect(idx) => {
+                ctx.state_mut().gallery_phone_sidebar_open = false;
+                if let Some(GallerySidebarKind::Location { folder: Some(folder), .. }) =
+                    gallery.sidebar.get(idx).map(|e| &e.kind)
+                {
+                    action_update(GalleryAction::ReconnectAddedFolder { folder: folder.clone() })
+                } else {
+                    action_update(GalleryAction::ReconnectFolder)
+                }
+            }
+            GalleryPart::SidebarEntry(idx) => {
+                ctx.state_mut().gallery_phone_sidebar_open = false;
+                match gallery.sidebar.get(idx).map(|e| (&e.kind, e.unavailable)) {
+                    Some((GallerySidebarKind::Location { folder: Some(folder), .. }, true)) => {
+                        action_update(GalleryAction::ReconnectAddedFolder { folder: folder.clone() })
+                    }
+                    Some((GallerySidebarKind::Location { folder, .. }, false)) => {
+                        action_update(GalleryAction::SelectLocation { folder: folder.clone() })
+                    }
+                    Some((GallerySidebarKind::Folder { folder, name }, false)) => {
+                        let mut out = Update::consumed().with_rebuild();
+                        if *folder != gallery.active_location {
+                            out.push_intent(AppIntent::from(UiAction::Gallery {
+                                action: GalleryAction::SelectLocation { folder: folder.clone() },
+                            }));
+                        }
+                        out.push_intent(AppIntent::from(UiAction::Gallery {
+                            action: GalleryAction::EnterStack { name: name.clone() },
+                        }));
+                        out
+                    }
+                    _ => Update::consumed(),
+                }
+            }
             GalleryPart::Back => action_update(GalleryAction::LeaveStack),
-            GalleryPart::Crumb(index) => match gallery.path.get(index).and_then(|segment| segment.link.as_ref()) {
-                Some(GalleryRoute::Root) => action_update(GalleryAction::LeaveStack),
-                Some(GalleryRoute::Stack { name }) => action_update(GalleryAction::EnterStack { name: name.clone() }),
-                Some(GalleryRoute::Trash) => action_update(GalleryAction::EnterTrash),
-                None => Update::consumed(),
-            },
+            GalleryPart::Crumb(index) => {
+                let desktop = !snap.settings.platform.touch_primary()
+                    && ctx.state().layout.resolved.as_ref().is_none_or(|r| r.phone.is_none());
+                match gallery.path_action(index, desktop) {
+                    Some(GalleryPathAction::Navigate { route: GalleryRoute::Root, .. }) => {
+                        action_update(GalleryAction::LeaveStack)
+                    }
+                    Some(GalleryPathAction::Navigate { route: GalleryRoute::Stack { name }, .. }) => {
+                        action_update(GalleryAction::EnterStack { name })
+                    }
+                    Some(GalleryPathAction::Navigate { route: GalleryRoute::Trash, .. }) => {
+                        action_update(GalleryAction::EnterTrash)
+                    }
+                    Some(GalleryPathAction::RevealRoot) => action_update(GalleryAction::RevealCurrentFolder),
+                    Some(GalleryPathAction::OpenSidebar) => {
+                        let phone = ctx.state().layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
+                        if phone {
+                            ctx.state_mut().gallery_phone_sidebar_open = true;
+                            Update::consumed().with_rebuild()
+                        } else {
+                            Update::intent(AppIntent::from(UiAction::GallerySidebar { open: true }))
+                                .with_consumed(true)
+                                .with_rebuild()
+                        }
+                    }
+                    Some(GalleryPathAction::OpenFolderMenu) => {
+                        let removable = gallery.active_location.is_some();
+                        let menu = gallery.location_context_menu(
+                            gallery.title().to_owned(),
+                            gallery.active_location.clone(),
+                            removable,
+                            snap.settings.platform,
+                            &snap.settings.localization,
+                        );
+                        self.open_bar_menu(part, AppPopupKey::GalleryPath, menu)
+                    }
+                    None => Update::consumed(),
+                }
+            }
             GalleryPart::More => {
                 self.open_bar_menu(part, AppPopupKey::GalleryMore, gallery.more_menu(&snap.settings.localization))
             }
@@ -808,6 +988,46 @@ impl GalleryScreenComponent {
         let Some(hit) = hit else { return Update::ignored() };
         let Some(snap) = ctx.state().snapshot.as_deref() else { return Update::ignored() };
         match ctx.parts().gallery(hit) {
+            Some(GalleryPart::Capy) => {
+                let menu = layer_ui::capy_icon_menu(&snap.settings.localization);
+                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+                let opener = Some((hit.mount, Some(GalleryPart::Capy.node())));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GalleryCapy, Arc::new(menu)).open(anchor, opener))
+                    .with_consumed(true)
+            }
+            Some(GalleryPart::Background) => {
+                let menu = snap.gallery.empty_space_menu(snap.settings.platform, &snap.settings.localization);
+                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+                let opener = Some((hit.mount, None));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GalleryEmpty, Arc::new(menu)).open(anchor, opener))
+                    .with_consumed(true)
+            }
+            Some(GalleryPart::SidebarTrash) => {
+                let menu = snap.gallery.trash_context_menu(&snap.settings.localization);
+                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+                let opener = Some((hit.mount, Some(GalleryPart::SidebarTrash.node())));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GallerySidebar { index: usize::MAX }, Arc::new(menu)).open(anchor, opener))
+                    .with_consumed(true)
+            }
+            Some(GalleryPart::SidebarEntry(index)) => {
+                let Some(entry) = snap.gallery.sidebar.get(index) else { return Update::ignored() };
+                let (folder, removable) = match &entry.kind {
+                    GallerySidebarKind::Location { folder, removable } => (folder.clone(), *removable),
+                    GallerySidebarKind::Folder { folder, .. } => (folder.clone(), false),
+                    _ => return Update::ignored(),
+                };
+                let menu = snap.gallery.location_context_menu(
+                    entry.label.clone(),
+                    folder,
+                    removable,
+                    snap.settings.platform,
+                    &snap.settings.localization,
+                );
+                let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
+                let opener = Some((hit.mount, Some(GalleryPart::SidebarEntry(index).node())));
+                Update::intent(MenuSource::Frozen(AppPopupKey::GallerySidebar { index }, Arc::new(menu)).open(anchor, opener))
+                    .with_consumed(true)
+            }
             Some(GalleryPart::NewDrawing) => {
                 let vp = ctx.state().last_viewport;
                 let scale = ctx.state().last_scale.max(1.0);

@@ -3519,6 +3519,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.request(HostRequestKind::Gallery { action })?;
                 (HOST, false)
             }
+            UiAction::GallerySidebar { open } => {
+                if self.state.settings.gallery_sidebar_hidden != open {
+                    return Ok(UiChange::default());
+                }
+                self.state.settings.gallery_sidebar_hidden = !open;
+                save_settings = true;
+                (SETTINGS, false)
+            }
             UiAction::Phone { action } => {
                 let mut cancelled = 0;
                 match action {

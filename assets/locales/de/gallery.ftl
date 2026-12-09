@@ -73,3 +73,9 @@ gallery-a11y-stack = { $count ->
     [one] { $name }, { $count } Zeichnung
    *[other] { $name }, { $count } Zeichnungen
 }
+gallery-sidebar-add-folder = Ordner hinzufügen…
+gallery-sidebar-remove = Aus Seitenleiste entfernen
+gallery-sidebar-reconnect = Erneut verbinden
+gallery-sidebar-not-connected = Nicht verbunden
+gallery-action-new-folder = Neuer Ordner
+gallery-action-new-folder-prompt = Neuer Ordner…

@@ -151,6 +151,10 @@ pub struct Settings {
     pub vector_eraser: VectorEraser,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub keep_outline_widths: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub gallery_sidebar_hidden: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::lenient::vec")]
+    pub gallery_added_folders: Vec<SavedAddedFolder>,
     #[serde(skip_serializing_if = "WatercolorDrying::is_default")]
     pub watercolor_drying: WatercolorDrying,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -159,6 +163,45 @@ pub struct Settings {
     #[serde(deserialize_with = "crate::lenient::map")]
     pub slider_bookmarks: BTreeMap<String, SliderBookmarks>,
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "RawSavedAddedFolder")]
+pub struct SavedAddedFolder {
+    pub id: crate::gallery::FolderId,
+    pub label: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub place: Option<String>,
+    pub token: String,
+}
+
+#[derive(Deserialize)]
+struct RawSavedAddedFolder {
+    id: crate::gallery::FolderId,
+    label: String,
+    #[serde(default)]
+    place: Option<String>,
+    token: String,
+}
+
+impl TryFrom<RawSavedAddedFolder> for SavedAddedFolder {
+    type Error = String;
+    fn try_from(raw: RawSavedAddedFolder) -> Result<Self, Self::Error> {
+        raw.id.validate()?;
+        let label = raw.label.trim().to_owned();
+        if label.is_empty() || label.len() > 256 || label.chars().any(char::is_control) {
+            return Err("Invalid added folder label".into());
+        }
+        if raw.token.is_empty() || raw.token.len() > 4096 || raw.token.chars().any(char::is_control) {
+            return Err("Invalid added folder token".into());
+        }
+        let place = raw
+            .place
+            .map(|p| p.trim().to_owned())
+            .filter(|p| !p.is_empty() && p.len() <= 256 && !p.chars().any(char::is_control));
+        Ok(Self { id: raw.id, label, place, token: raw.token })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VectorEraser {
@@ -236,6 +279,8 @@ impl Default for Settings {
             eraser_end: EraserEnd::default(),
             vector_eraser: VectorEraser::default(),
             keep_outline_widths: false,
+            gallery_sidebar_hidden: false,
+            gallery_added_folders: Vec::new(),
             watercolor_drying: WatercolorDrying::default(),
             keymap: None,
             slider_bookmarks: BTreeMap::new(),

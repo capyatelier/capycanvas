@@ -108,6 +108,20 @@ impl HeaderZone {
 
 }
 
+pub fn capy_icon_menu(localization: &Localizer) -> ContextMenu {
+    ContextMenu {
+        title: HeaderItem::Capy.localized_label(localization),
+        sections: vec![vec![change_icon_item(localization)]],
+    }
+}
+
+fn change_icon_item(localization: &Localizer) -> ContextMenuItem {
+    ContextMenuItem::command(
+        localization.text(MessageId::SETTINGS_CHANGE_ICON).as_ref(),
+        UiAction::Preferences { action: PreferenceAction::Reveal { id: PreferenceId::ZenIcon } },
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum HeaderItem {
@@ -355,8 +369,7 @@ impl HeaderLayout {
         let zen = zen || !self.entries().any(|entry| entry.item == HeaderItem::Capy);
         let mut menu = if zen { ContextMenu::default() } else { self.context_menu_localized(None, false, localization)? };
         menu.title = if zen { CommandId::ZenMode.localized_label(localization).to_string() } else { HeaderItem::Capy.localized_label(localization) };
-        menu.sections.push(vec![ContextMenuItem::command(localization.text(MessageId::SETTINGS_CHANGE_ICON).as_ref(),
-            UiAction::Preferences { action: PreferenceAction::Reveal { id: PreferenceId::ZenIcon } })]);
+        menu.sections.push(vec![change_icon_item(localization)]);
         Ok(menu)
     }
     pub fn canonical_context_menu(&self, id: Option<u32>, editing: bool) -> Result<ContextMenu, String> {

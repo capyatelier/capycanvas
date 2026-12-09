@@ -943,6 +943,11 @@ impl OwnerRuntime {
         if !self.gallery.is_enabled() {
             return;
         }
+        if order.is_none()
+            && self.gallery.state.pending_drawings.iter().any(|d| d.open_tab.is_none())
+        {
+            return;
+        }
         let stack = self
             .gallery
             .pending_new_stack
@@ -1148,6 +1153,71 @@ impl OwnerRuntime {
                 self.gallery.state.select_mode = false;
                 self.gallery.state.selected.clear();
                 self.publish_gallery_snapshot();
+            }
+            GalleryAction::SelectLocation { folder } => {
+                self.gallery.state.active_location = folder;
+                self.gallery.state.route = GalleryRoute::Root;
+                self.gallery.state.rename = None;
+                self.gallery.state.select_mode = false;
+                self.gallery.state.selected.clear();
+                self.publish_gallery_snapshot();
+            }
+            GalleryAction::CreateFolder { folder, name } => {
+                if folder.is_some() {
+                    self.gallery.state.active_location = folder;
+                }
+                let existing: Vec<String> = self
+                    .gallery
+                    .state
+                    .existing_stack_names()
+                    .into_iter()
+                    .map(str::to_owned)
+                    .collect();
+                let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
+                let stack_name = name.unwrap_or_else(|| {
+                    layer_ui::gallery::default_stack_name(&refs, &self.localization)
+                });
+                self.gallery.state.route = GalleryRoute::Stack { name: stack_name };
+                self.gallery.state.rename = None;
+                self.gallery.state.select_mode = false;
+                self.gallery.state.selected.clear();
+                self.publish_gallery_snapshot();
+            }
+            GalleryAction::RemoveAddedFolder { folder } => {
+                self.gallery.state.folders.retain(|f| f.id != folder);
+                if self.gallery.state.active_location.as_ref() == Some(&folder) {
+                    self.gallery.state.active_location = None;
+                    self.gallery.state.route = GalleryRoute::Root;
+                }
+                self.gallery.state.rename = None;
+                self.gallery.state.select_mode = false;
+                self.gallery.state.selected.clear();
+                self.publish_gallery_snapshot();
+            }
+            GalleryAction::AddFolder | GalleryAction::ReconnectAddedFolder { .. } => {
+                self.handle_gallery_action(GalleryAction::ReconnectFolder);
+            }
+            GalleryAction::RevealCurrentFolder => {
+                if let Some(first) = self
+                    .gallery
+                    .state
+                    .visible_items(&self.localization)
+                    .into_iter()
+                    .find_map(|item| match item {
+                        layer_ui::gallery::GalleryItem::Drawing(d) => Some(d.id),
+                        layer_ui::gallery::GalleryItem::Stack(s) => s.cover,
+                    })
+                {
+                    self.reveal_gallery_target(first);
+                }
+            }
+            GalleryAction::RevealStack { name } => {
+                if let Some(first) = self.gallery.state.drawings_in_stack(&name).first().map(|d| d.id.clone()) {
+                    self.reveal_gallery_target(first);
+                }
+            }
+            GalleryAction::MoveToLocation { targets, .. } => {
+                self.move_gallery_targets_to_primary(targets);
             }
             GalleryAction::CreateNew => {
                 let stack = match &self.gallery.state.route {
@@ -5676,8 +5746,12 @@ mod tests {
             canvas_snap: Arc<layer_ui::UiSnapshot>,
             gallery_snap: Arc<layer_ui::UiSnapshot>,
         ) {
+            let mut canvas_snap = (*canvas_snap).clone();
+            canvas_snap.launch = layer_ui::LaunchView::SETTLED;
+            let mut gallery_snap = (*gallery_snap).clone();
+            gallery_snap.launch = layer_ui::LaunchView::SETTLED;
             let mut host = Box::new(layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk));
-            host.update_snapshot(canvas_snap, 0);
+            host.update_snapshot(Arc::new(canvas_snap), 0);
             let _ = host.build_scene([1280.0, 800.0], 1.0, Some(true), 1_000_000_000);
             host.set_transition_hero_presented(None);
             host.set_transition_hero_whole(None);
@@ -5688,7 +5762,7 @@ mod tests {
             let expected_opening = if !status.is_empty() { work.union(status) } else { work };
 
             let close_start = 2_000_000_000u64;
-            host.update_snapshot(gallery_snap, close_start);
+            host.update_snapshot(Arc::new(gallery_snap), close_start);
             let frame0 = host.build_scene([1280.0, 800.0], 1.0, Some(true), close_start);
             let hero_bg = frame0
                 .scene
@@ -5697,7 +5771,7 @@ mod tests {
                 .iter()
                 .rev()
                 .find_map(|cmd| match cmd {
-                    ctk_scene::DrawCmd::ShadowSdf { rect, .. } => Some(*rect),
+                    ctk_scene::DrawCmd::QuadSdf { rect, .. } => Some(*rect),
                     _ => None,
                 })
                 .expect("frame 0 hero card rect");

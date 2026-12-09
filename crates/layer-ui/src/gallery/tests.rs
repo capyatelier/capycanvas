@@ -760,3 +760,180 @@ fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_saved_a
         "menu must end with More sizes… opening the New drawing dialog"
     );
 }
+
+#[test]
+fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() {
+    let en = Localizer::shared(UiLanguage::English);
+    let art_id = FolderId("added-art".into());
+    let usb_id = FolderId("added-usb".into());
+    let mut trashed_home = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 10);
+    trashed_home.deleted_ms = Some(20);
+    let mut trashed_art = drawing(art_id.clone(), ".recently-deleted/Gone.capy", "Gone", None, 15);
+    trashed_art.deleted_ms = Some(30);
+
+    let state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        active_location: None,
+        folders: vec![
+            GalleryFolder {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::Documents { folder_name: None },
+                access: GalleryAccessState::Ready,
+            },
+            GalleryFolder {
+                id: art_id.clone(),
+                role: FolderRole::Custom,
+                kind: GalleryFolderKind::Added { label: "Art".into(), place: Some("Nextcloud".into()) },
+                access: GalleryAccessState::Ready,
+            },
+            GalleryFolder {
+                id: usb_id.clone(),
+                role: FolderRole::Custom,
+                kind: GalleryFolderKind::Added { label: "Old sketches".into(), place: Some("USB drive".into()) },
+                access: GalleryAccessState::Unreachable,
+            },
+        ],
+        drawings: vec![
+            drawing(FolderId::primary(), "Home.capy", "Home", None, 100),
+            drawing(FolderId::primary(), "Studies/One.capy", "One", Some("Studies"), 90),
+            drawing(art_id.clone(), "Harbor.capy", "Harbor", None, 80),
+            drawing(art_id.clone(), "Ink/Two.capy", "Two", Some("Ink"), 70),
+            trashed_home,
+            trashed_art,
+        ],
+        ..Default::default()
+    };
+
+    let desktop_caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let view = state.view(desktop_caps, false, &en);
+    let labels: Vec<_> = view
+        .sidebar
+        .iter()
+        .map(|e| (e.label.as_str(), e.subtitle.as_deref(), e.count, e.nested, e.unavailable))
+        .collect();
+    assert_eq!(
+        labels,
+        vec![
+            ("Capy Canvas", Some("Documents"), Some(2), false, false),
+            ("Studies", None, Some(1), true, false),
+            ("Art", Some("Nextcloud"), Some(2), false, false),
+            ("Ink", None, Some(1), true, false),
+            ("Old sketches", Some("USB drive").and(Some("Not connected")), None, false, true),
+            ("Add folder…", None, None, false, false),
+            ("Recently deleted", None, Some(2), false, false),
+        ]
+    );
+
+    let firefox_caps = GalleryCapabilities { show_in_files: false, share_files: false, folder_picker: false };
+    let firefox_view = state.view(firefox_caps, false, &en);
+    assert!(
+        !firefox_view.sidebar.iter().any(|e| matches!(e.kind, GallerySidebarKind::AddFolder)),
+        "Add folder… must be hidden when folder_picker is unavailable"
+    );
+
+    let mut trash_state = state.clone();
+    trash_state.route = GalleryRoute::Trash;
+    let trash_view = trash_state.view(desktop_caps, false, &en);
+    assert_eq!(trash_view.items.len(), 2, "Recently deleted aggregates across all locations");
+}
+
+#[test]
+fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let no_reveal = GalleryCapabilities { show_in_files: false, share_files: true, folder_picker: true };
+
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Stack { name: "Studies".into() },
+        folders: vec![GalleryFolder {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::Documents { folder_name: None },
+            access: GalleryAccessState::Ready,
+        }],
+        drawings: vec![
+            drawing(FolderId::primary(), "Studies/One.capy", "One", Some("Studies"), 100),
+            drawing(FolderId::primary(), "Studies/Two.capy", "Two", Some("Studies"), 90),
+        ],
+        ..Default::default()
+    };
+
+    let desktop = state.view(caps, false, &en);
+    assert_eq!(desktop.path_action(0, true), Some(GalleryPathAction::RevealRoot));
+    assert_eq!(desktop.path_action(0, false), Some(GalleryPathAction::OpenSidebar));
+    assert_eq!(
+        desktop.path_action(1, true),
+        Some(GalleryPathAction::Navigate { folder: None, route: GalleryRoute::Root })
+    );
+    assert_eq!(desktop.path_action(2, true), Some(GalleryPathAction::OpenFolderMenu));
+
+    let tablet = state.view(no_reveal, false, &en);
+    assert_eq!(tablet.path_action(0, true), Some(GalleryPathAction::OpenSidebar));
+
+    let empty_linux = desktop.empty_space_menu(Platform::Gtk, &en);
+    let empty_labels: Vec<&str> = empty_linux.sections.iter().flatten().map(|i| i.label.as_str()).collect();
+    assert_eq!(empty_labels, vec!["New drawing", "New folder", "Import…", "Show in Files"]);
+
+    let empty_mac = desktop.empty_space_menu(Platform::Mac, &en);
+    assert!(empty_mac.sections.iter().flatten().any(|i| i.label == "Show in Finder"));
+    let empty_win = desktop.empty_space_menu(Platform::Windows, &en);
+    assert!(empty_win.sections.iter().flatten().any(|i| i.label == "Show in Explorer"));
+    let empty_web = tablet.empty_space_menu(Platform::Web, &en);
+    assert!(!empty_web.sections.iter().flatten().any(|i| i.label.contains("Show in")));
+
+    let drawing_menu = desktop.item_context_menu(0, Platform::Gtk, &en).unwrap();
+    let d_labels: Vec<&str> = drawing_menu.sections.iter().flatten().map(|i| i.label.as_str()).collect();
+    assert!(d_labels.contains(&"Open"));
+    assert!(d_labels.contains(&"Rename"));
+    assert!(d_labels.contains(&"Duplicate"));
+    assert!(d_labels.contains(&"Move to folder…"));
+    assert!(d_labels.contains(&"Export…"));
+    assert!(d_labels.contains(&"Show in Files"));
+    assert!(d_labels.contains(&"Delete"));
+
+    let added_menu = desktop.location_context_menu("Art".into(), Some(FolderId("art".into())), true, Platform::Gtk, &en);
+    assert!(added_menu.sections.iter().flatten().any(|i| i.label == "Remove from sidebar"));
+    let home_menu = desktop.location_context_menu("Capy Canvas".into(), None, false, Platform::Gtk, &en);
+    assert!(!home_menu.sections.iter().flatten().any(|i| i.label == "Remove from sidebar"));
+
+    let capy_menu = crate::header::capy_icon_menu(&en);
+    assert_eq!(capy_menu.sections.iter().flatten().count(), 1);
+
+    state.select_mode = true;
+    state.selected.insert(state.drawings[0].id.clone());
+    state.selected.insert(state.drawings[1].id.clone());
+    let multi = state.view(caps, false, &en);
+    let multi_menu = multi.item_context_menu(0, Platform::Gtk, &en).unwrap();
+    let m_labels: Vec<&str> = multi_menu.sections.iter().flatten().map(|i| i.label.as_str()).collect();
+    assert_eq!(m_labels, vec!["Move to folder…", "Duplicate", "Export…", "Delete"]);
+}
+
+#[test]
+fn saved_added_folders_settings_ignore_unknown_fields_and_drop_unreadable_entries() {
+    let raw = r#"{
+        "version": 1,
+        "gallery_sidebar_hidden": true,
+        "gallery_added_folders": [
+            {"id": "art", "label": "Art", "place": "Nextcloud", "token": "/home/painter/Nextcloud/Art", "future_flag": 42},
+            {"id": "bad/slash", "label": "Bad", "token": "x"},
+            {"id": "missing_token", "label": "Broken"},
+            "not-an-object",
+            {"id": "usb", "label": "Old sketches", "token": "bookmark-data"}
+        ]
+    }"#;
+    let parsed: crate::Settings = serde_json::from_str(raw).expect("lenient settings parse");
+    assert!(parsed.gallery_sidebar_hidden);
+    assert_eq!(parsed.gallery_added_folders.len(), 2);
+    assert_eq!(parsed.gallery_added_folders[0].id, FolderId("art".into()));
+    assert_eq!(parsed.gallery_added_folders[0].label, "Art");
+    assert_eq!(parsed.gallery_added_folders[0].place.as_deref(), Some("Nextcloud"));
+    assert_eq!(parsed.gallery_added_folders[1].id, FolderId("usb".into()));
+    assert_eq!(parsed.gallery_added_folders[1].place, None);
+
+    let legacy: crate::Settings = serde_json::from_str(r#"{"version": 1}"#).expect("legacy settings");
+    assert!(!legacy.gallery_sidebar_hidden);
+    assert!(legacy.gallery_added_folders.is_empty());
+}

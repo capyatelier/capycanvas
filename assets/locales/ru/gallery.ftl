@@ -76,3 +76,9 @@ gallery-a11y-stack = { $count ->
     [few] { $name }, { $count } рисунка
    *[many] { $name }, { $count } рисунков
 }
+gallery-sidebar-add-folder = Добавить папку…
+gallery-sidebar-remove = Убрать с боковой панели
+gallery-sidebar-reconnect = Подключить снова
+gallery-sidebar-not-connected = Нет подключения
+gallery-action-new-folder = Новая папка
+gallery-action-new-folder-prompt = Новая папка…

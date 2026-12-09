@@ -181,6 +181,10 @@ pub(crate) struct HostState {
     pub(crate) requested_brush_swatches: RefCell<Vec<u32>>,
     pub(crate) screen_switch: ctk::ScreenSwitch,
     pub(crate) gallery_screen_last: Option<layer_ui::gallery::ScreenMode>,
+    pub(crate) gallery_sidebar_open: bool,
+    pub(crate) gallery_phone_sidebar_open: bool,
+    pub(crate) gallery_sidebar_progress: f32,
+    pub(crate) gallery_sidebar_tween: ctk::style::RetainedTweens<(), f32>,
     pub(crate) gallery_scroll: ScrollView,
     pub(crate) gallery_rename: TextField,
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
@@ -205,7 +209,7 @@ impl HostState {
         Some(layer_ui::LayerDropHint { target: id, position: layer_ui::image_drop_position(row.group, row.bottom_paper, fraction), effect_owner: None })
     }
     pub(crate) fn has_layout_motion(&self) -> bool {
-        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving()
+        self.bubbles.interaction.has_layout_motion() || !self.zen_fade.is_empty() || self.gallery_sidebar_tween.active().next().is_some() || self.workspace.has_size_transition() || !self.drawer_transitions.is_empty() || self.expansion.moving()
     }
     pub(crate) fn is_animating(&self, components: &Components<CapyComponent>) -> bool {
         self.has_layout_motion() || self.popups.is_animating() || self.launch.animating()
@@ -247,6 +251,10 @@ impl HostState {
             requested_brush_swatches: RefCell::new(Vec::new()),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
             gallery_screen_last: None,
+            gallery_sidebar_open: false,
+            gallery_phone_sidebar_open: false,
+            gallery_sidebar_progress: 0.0,
+            gallery_sidebar_tween: ctk::style::RetainedTweens::default(),
             gallery_scroll: ScrollView::new(layer_ui_kit::components::gallery::gallery_scroll_key()),
             gallery_rename: TextField::new(ctk::TextFieldKind::Text),
             gallery_rename_target: None,
@@ -365,6 +373,8 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) gallery_visible: bool,
     pub(crate) gallery_interactive: bool,
     pub(crate) gallery_effect: EffectId,
+    pub(crate) gallery_sidebar_open: bool,
+    pub(crate) gallery_sidebar_progress: f32,
     pub(crate) canvas_chrome_visible: bool,
     pub(crate) canvas_chrome_effect: EffectId,
     pub(crate) transition_backdrop_visible: bool,

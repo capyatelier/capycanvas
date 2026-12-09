@@ -159,6 +159,11 @@ pub enum GalleryFolderKind {
     Browser,
     OnMyIPad,
     OnMyIPhone,
+    Added {
+        label: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        place: Option<String>,
+    },
 }
 
 impl GalleryFolderKind {
@@ -171,14 +176,32 @@ impl GalleryFolderKind {
             Self::Browser => localization.text(MessageId::GALLERY_FOLDER_BROWSER).to_string(),
             Self::OnMyIPad => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPAD).to_string(),
             Self::OnMyIPhone => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPHONE).to_string(),
+            Self::Added { label, .. } => label.clone(),
+        }
+    }
+
+    pub fn place_subtitle(&self, localization: &Localizer) -> String {
+        match self {
+            Self::Added { place: Some(place), .. } if !place.trim().is_empty() => place.clone(),
+            Self::Added { .. } => localization.text(MessageId::GALLERY_FOLDER_ON_DEVICE).to_string(),
+            _ => self.label(localization),
         }
     }
 
     pub fn root_path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
-        vec![
-            GalleryPathSegment { label: self.label(localization), link: None },
-            GalleryPathSegment { label: GALLERY_FOLDER_NAME.to_owned(), link: Some(GalleryRoute::Root) },
-        ]
+        match self {
+            Self::Added { label, place: Some(place) } if !place.trim().is_empty() => vec![
+                GalleryPathSegment { label: place.clone(), link: None },
+                GalleryPathSegment { label: label.clone(), link: Some(GalleryRoute::Root) },
+            ],
+            Self::Added { label, .. } => vec![
+                GalleryPathSegment { label: label.clone(), link: Some(GalleryRoute::Root) },
+            ],
+            _ => vec![
+                GalleryPathSegment { label: self.label(localization), link: None },
+                GalleryPathSegment { label: GALLERY_FOLDER_NAME.to_owned(), link: Some(GalleryRoute::Root) },
+            ],
+        }
     }
 }
 
@@ -186,6 +209,35 @@ impl GalleryFolderKind {
 pub struct GalleryPathSegment {
     pub label: String,
     pub link: Option<GalleryRoute>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryPathAction {
+    Navigate { folder: Option<FolderId>, route: GalleryRoute },
+    OpenFolderMenu,
+    RevealRoot,
+    OpenSidebar,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GallerySidebarKind {
+    Location { folder: Option<FolderId>, removable: bool },
+    Folder { folder: Option<FolderId>, name: String },
+    AddFolder,
+    Trash,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct GallerySidebarEntry {
+    pub label: String,
+    pub subtitle: Option<String>,
+    pub count: Option<usize>,
+    pub active: bool,
+    pub unavailable: bool,
+    pub nested: bool,
+    pub kind: GallerySidebarKind,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -376,6 +428,14 @@ pub enum GalleryAction {
     EnterStack { name: String },
     EnterTrash,
     LeaveStack,
+    SelectLocation { folder: Option<FolderId> },
+    CreateFolder { folder: Option<FolderId>, name: Option<String> },
+    AddFolder,
+    ReconnectAddedFolder { folder: FolderId },
+    RemoveAddedFolder { folder: FolderId },
+    RevealCurrentFolder,
+    RevealStack { name: String },
+    MoveToLocation { targets: Vec<GalleryRef>, folder: FolderId },
     CreateNew,
     CreateQuick {
         #[serde(default)]
@@ -411,6 +471,8 @@ pub enum GalleryAction {
 pub struct GalleryState {
     pub screen: ScreenMode,
     pub route: GalleryRoute,
+    #[serde(default)]
+    pub active_location: Option<FolderId>,
     pub folders: Vec<GalleryFolder>,
     pub drawings: Vec<GalleryDrawing>,
     #[serde(default)]
@@ -432,7 +494,9 @@ pub struct GalleryState {
 pub struct GalleryView {
     pub screen: ScreenMode,
     pub route: GalleryRoute,
+    pub active_location: Option<FolderId>,
     pub path: Vec<GalleryPathSegment>,
+    pub sidebar: Vec<GallerySidebarEntry>,
     pub items: Vec<GalleryItem>,
     pub empty: bool,
     pub select_mode: bool,
@@ -499,18 +563,171 @@ impl GalleryView {
         }
     }
 
+    pub fn path_action(&self, index: usize, desktop: bool) -> Option<GalleryPathAction> {
+        let len = self.path.len();
+        if index >= len {
+            return None;
+        }
+        if index + 1 == len {
+            return Some(GalleryPathAction::OpenFolderMenu);
+        }
+        if let Some(route) = self.path[index].link.clone() {
+            return Some(GalleryPathAction::Navigate {
+                folder: self.active_location.clone(),
+                route,
+            });
+        }
+        if desktop && self.capabilities.show_in_files {
+            Some(GalleryPathAction::RevealRoot)
+        } else {
+            Some(GalleryPathAction::OpenSidebar)
+        }
+    }
+
+    pub fn empty_space_menu(&self, platform: Platform, localization: &Localizer) -> ContextMenu {
+        if matches!(self.route, GalleryRoute::Trash) {
+            return self.trash_context_menu(localization);
+        }
+        let cmd = |label: String, action: GalleryAction| {
+            ContextMenuItem::command(label, UiAction::Gallery { action })
+        };
+        let mut primary = vec![
+            cmd(
+                localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
+                GalleryAction::CreateQuick { preset: None },
+            ),
+            cmd(
+                localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
+                GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None },
+            ),
+            cmd(
+                localization.text(MessageId::GALLERY_IMPORT).to_string(),
+                GalleryAction::Import,
+            ),
+        ];
+        if self.capabilities.show_in_files {
+            primary.push(cmd(
+                show_in_files_label(platform, localization).to_string(),
+                GalleryAction::RevealCurrentFolder,
+            ));
+        }
+        ContextMenu {
+            title: self.title().to_owned(),
+            sections: vec![primary],
+        }
+    }
+
+    pub fn location_context_menu(
+        &self,
+        title: String,
+        folder: Option<FolderId>,
+        removable: bool,
+        platform: Platform,
+        localization: &Localizer,
+    ) -> ContextMenu {
+        let cmd = |label: String, action: GalleryAction| {
+            ContextMenuItem::command(label, UiAction::Gallery { action })
+        };
+        let mut primary = vec![cmd(
+            localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
+            GalleryAction::CreateFolder { folder: folder.clone(), name: None },
+        )];
+        if self.capabilities.show_in_files {
+            primary.push(cmd(
+                show_in_files_label(platform, localization).to_string(),
+                GalleryAction::RevealCurrentFolder,
+            ));
+        }
+        let mut sections = vec![primary];
+        if removable && let Some(folder_id) = folder {
+            sections.push(vec![cmd(
+                localization.text(MessageId::GALLERY_SIDEBAR_REMOVE).to_string(),
+                GalleryAction::RemoveAddedFolder { folder: folder_id },
+            )]);
+        }
+        ContextMenu { title, sections }
+    }
+
+    pub fn selection_context_menu(&self, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
+        let targets: Vec<GalleryRef> = self.selected.iter().cloned().collect();
+        if targets.is_empty() {
+            return None;
+        }
+        let cmd = |label: String, action: GalleryAction| {
+            ContextMenuItem::command(label, UiAction::Gallery { action })
+        };
+        let _ = platform;
+        let existing_folders = self.available_folder_names();
+        let move_item = move_to_folder_menu_item(&targets, &existing_folders, localization);
+        let share_label = localization.text(if self.capabilities.share_files {
+            MessageId::GALLERY_ACTION_SHARE
+        } else {
+            MessageId::GALLERY_ACTION_EXPORT
+        });
+        Some(ContextMenu {
+            title: self.title().to_owned(),
+            sections: vec![
+                vec![
+                    move_item,
+                    cmd(
+                        localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
+                        GalleryAction::Duplicate { targets: targets.clone() },
+                    ),
+                    cmd(
+                        share_label.to_string(),
+                        GalleryAction::Share { targets: targets.clone() },
+                    ),
+                ],
+                vec![cmd(
+                    localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
+                    GalleryAction::Delete { targets },
+                )],
+            ],
+        })
+    }
+
+    pub fn trash_context_menu(&self, localization: &Localizer) -> ContextMenu {
+        let has_items = self.sidebar.iter().any(|e| matches!(e.kind, GallerySidebarKind::Trash) && e.count.unwrap_or(0) > 0)
+            || !self.items.is_empty();
+        ContextMenu {
+            title: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
+            sections: vec![vec![ContextMenuItem {
+                enabled: has_items,
+                ..ContextMenuItem::command(
+                    localization.text(MessageId::GALLERY_ACTION_EMPTY_DELETED).to_string(),
+                    UiAction::Gallery { action: GalleryAction::EmptyTrash },
+                )
+            }]],
+        }
+    }
+
+    fn available_folder_names(&self) -> Vec<String> {
+        self.sidebar
+            .iter()
+            .filter_map(|entry| match &entry.kind {
+                GallerySidebarKind::Folder { folder, name } if *folder == self.active_location => Some(name.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+
     pub fn item_context_menu(
         &self,
         index: usize,
         platform: Platform,
         localization: &Localizer,
     ) -> Option<ContextMenu> {
+        if self.select_mode && self.selected.len() > 1 {
+            return self.selection_context_menu(platform, localization);
+        }
         let item = self.items.get(index)?;
+        let folders = self.available_folder_names();
         Some(build_item_context_menu(
             item,
             platform,
             self.capabilities,
             self.move_to_primary_label.as_deref(),
+            &folders,
             localization,
         ))
     }
@@ -654,8 +871,15 @@ impl GalleryState {
         self.primary_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
     }
 
+    pub fn active_folder(&self) -> Option<&GalleryFolder> {
+        self.active_location
+            .as_ref()
+            .and_then(|id| self.folders.iter().find(|folder| &folder.id == id))
+            .or_else(|| self.save_folder())
+    }
+
     pub fn save_folder_id(&self) -> FolderId {
-        self.save_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
+        self.active_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
     }
 
     fn save_folder(&self) -> Option<&GalleryFolder> {
@@ -666,7 +890,7 @@ impl GalleryState {
     }
 
     fn root_path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
-        self.save_folder().map(|folder| folder.kind.clone()).unwrap_or_default().root_path(localization)
+        self.active_folder().map(|folder| folder.kind.clone()).unwrap_or_default().root_path(localization)
     }
 
     pub fn path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
@@ -681,6 +905,129 @@ impl GalleryState {
             last.link = None;
         }
         path
+    }
+
+    fn drawing_in_location(&self, drawing: &GalleryDrawing, location: Option<&FolderId>) -> bool {
+        match location {
+            None => !self
+                .folders
+                .iter()
+                .any(|folder| folder.role == FolderRole::Custom && folder.id == drawing.id.folder),
+            Some(target) => &drawing.id.folder == target,
+        }
+    }
+
+    pub fn sidebar(&self, capabilities: GalleryCapabilities, localization: &Localizer) -> Vec<GallerySidebarEntry> {
+        let mut entries = Vec::new();
+        let home_folder = self.save_folder();
+        let home_kind = home_folder.map(|f| f.kind.clone()).unwrap_or_default();
+        let home_label = home_kind
+            .root_path(localization)
+            .pop()
+            .map_or_else(|| GALLERY_FOLDER_NAME.to_owned(), |s| s.label);
+        let home_subtitle = home_kind.place_subtitle(localization);
+        let home_count = self
+            .effective_drawings()
+            .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, None))
+            .count();
+        entries.push(GallerySidebarEntry {
+            label: home_label,
+            subtitle: Some(home_subtitle),
+            count: Some(home_count),
+            active: self.active_location.is_none() && matches!(self.route, GalleryRoute::Root),
+            unavailable: false,
+            nested: false,
+            kind: GallerySidebarKind::Location { folder: None, removable: false },
+        });
+        for (name, count) in self.stack_counts_for(None) {
+            entries.push(GallerySidebarEntry {
+                label: name.clone(),
+                subtitle: None,
+                count: Some(count),
+                active: self.active_location.is_none()
+                    && matches!(&self.route, GalleryRoute::Stack { name: cur } if cur == &name),
+                unavailable: false,
+                nested: true,
+                kind: GallerySidebarKind::Folder { folder: None, name },
+            });
+        }
+        for folder in self.folders.iter().filter(|folder| folder.role == FolderRole::Custom) {
+            let unavailable = folder.access == GalleryAccessState::Unreachable;
+            let subtitle = if unavailable {
+                localization.text(MessageId::GALLERY_SIDEBAR_NOT_CONNECTED).to_string()
+            } else {
+                folder.kind.place_subtitle(localization)
+            };
+            let count = if unavailable {
+                None
+            } else {
+                Some(
+                    self.effective_drawings()
+                        .filter(|d| d.deleted_ms.is_none() && d.id.folder == folder.id)
+                        .count(),
+                )
+            };
+            entries.push(GallerySidebarEntry {
+                label: folder.label(localization),
+                subtitle: Some(subtitle),
+                count,
+                active: self.active_location.as_ref() == Some(&folder.id) && matches!(self.route, GalleryRoute::Root),
+                unavailable,
+                nested: false,
+                kind: GallerySidebarKind::Location { folder: Some(folder.id.clone()), removable: true },
+            });
+            if !unavailable {
+                for (name, stack_count) in self.stack_counts_for(Some(&folder.id)) {
+                    entries.push(GallerySidebarEntry {
+                        label: name.clone(),
+                        subtitle: None,
+                        count: Some(stack_count),
+                        active: self.active_location.as_ref() == Some(&folder.id)
+                            && matches!(&self.route, GalleryRoute::Stack { name: cur } if cur == &name),
+                        unavailable: false,
+                        nested: true,
+                        kind: GallerySidebarKind::Folder {
+                            folder: Some(folder.id.clone()),
+                            name,
+                        },
+                    });
+                }
+            }
+        }
+        if capabilities.folder_picker {
+            entries.push(GallerySidebarEntry {
+                label: localization.text(MessageId::GALLERY_SIDEBAR_ADD_FOLDER).to_string(),
+                subtitle: None,
+                count: None,
+                active: false,
+                unavailable: false,
+                nested: false,
+                kind: GallerySidebarKind::AddFolder,
+            });
+        }
+        entries.push(GallerySidebarEntry {
+            label: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
+            subtitle: None,
+            count: Some(self.trash_count()),
+            active: matches!(self.route, GalleryRoute::Trash),
+            unavailable: false,
+            nested: false,
+            kind: GallerySidebarKind::Trash,
+        });
+        entries
+    }
+
+    fn stack_counts_for(&self, location: Option<&FolderId>) -> Vec<(String, usize)> {
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        for drawing in self
+            .effective_drawings()
+            .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, location))
+        {
+            if let Some(stack) = &drawing.stack {
+                *counts.entry(stack.clone()).or_insert(0) += 1;
+            }
+        }
+        counts.into_iter().collect()
     }
 
     fn effective_drawings(&self) -> impl Iterator<Item = &GalleryDrawing> {
@@ -705,7 +1052,11 @@ impl GalleryState {
     pub fn drawings_in_stack(&self, stack_name: &str) -> Vec<&GalleryDrawing> {
         let mut items: Vec<_> = self
             .effective_drawings()
-            .filter(|d| d.deleted_ms.is_none() && d.stack.as_deref() == Some(stack_name))
+            .filter(|d| {
+                d.deleted_ms.is_none()
+                    && self.drawing_in_location(d, self.active_location.as_ref())
+                    && d.stack.as_deref() == Some(stack_name)
+            })
             .collect();
         items.sort_by(|a, b| {
             b.modified_ms
@@ -718,14 +1069,21 @@ impl GalleryState {
 
     pub fn existing_names_in_scope(&self, stack: Option<&str>) -> Vec<&str> {
         self.effective_drawings()
-            .filter(|d| d.deleted_ms.is_none() && d.stack.as_deref() == stack)
+            .filter(|d| {
+                d.deleted_ms.is_none()
+                    && self.drawing_in_location(d, self.active_location.as_ref())
+                    && d.stack.as_deref() == stack
+            })
             .map(|d| d.name.as_str())
             .collect()
     }
 
     pub fn existing_stack_names(&self) -> Vec<&str> {
         let mut names: BTreeSet<&str> = BTreeSet::new();
-        for drawing in self.effective_drawings().filter(|d| d.deleted_ms.is_none()) {
+        for drawing in self
+            .effective_drawings()
+            .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, self.active_location.as_ref()))
+        {
             if let Some(stack) = drawing.stack.as_deref() {
                 names.insert(stack);
             }
@@ -742,6 +1100,8 @@ impl GalleryState {
                 for drawing in self.effective_drawings() {
                     if drawing.deleted_ms.is_some() {
                         trashed.push(drawing);
+                    } else if !self.drawing_in_location(drawing, self.active_location.as_ref()) {
+                        continue;
                     } else if let Some(stack) = &drawing.stack {
                         stacks.entry(stack.clone()).or_default().push(drawing);
                     } else {
@@ -1008,7 +1368,8 @@ impl GalleryState {
         localization: &Localizer,
     ) -> ContextMenu {
         let move_label = self.move_to_primary_label(localization);
-        build_item_context_menu(item, platform, capabilities, move_label.as_deref(), localization)
+        let folders: Vec<String> = self.existing_stack_names().into_iter().map(str::to_owned).collect();
+        build_item_context_menu(item, platform, capabilities, move_label.as_deref(), &folders, localization)
     }
 
     pub fn banner_view(&self, localization: &Localizer) -> Option<GalleryBannerView> {
@@ -1100,7 +1461,9 @@ impl GalleryState {
         GalleryView {
             screen: self.screen,
             route: self.route.clone(),
+            active_location: self.active_location.clone(),
             path: self.path(localization),
+            sidebar: self.sidebar(capabilities, localization),
             items,
             empty,
             select_mode: self.select_mode,
@@ -1120,11 +1483,55 @@ impl GalleryState {
     }
 }
 
+fn move_to_folder_menu_item(
+    targets: &[GalleryRef],
+    existing_folders: &[String],
+    localization: &Localizer,
+) -> ContextMenuItem {
+    let label = localization.text(MessageId::GALLERY_ACTION_STACK).to_string();
+    if existing_folders.is_empty() {
+        return ContextMenuItem::command(
+            label,
+            UiAction::Gallery {
+                action: GalleryAction::Stack {
+                    targets: targets.to_vec(),
+                    into_stack: None,
+                },
+            },
+        );
+    }
+    let existing: Vec<ContextMenuItem> = existing_folders
+        .iter()
+        .map(|name| {
+            ContextMenuItem::command(
+                name.clone(),
+                UiAction::Gallery {
+                    action: GalleryAction::Stack {
+                        targets: targets.to_vec(),
+                        into_stack: Some(name.clone()),
+                    },
+                },
+            )
+        })
+        .collect();
+    let create_new = vec![ContextMenuItem::command(
+        localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER_PROMPT).to_string(),
+        UiAction::Gallery {
+            action: GalleryAction::Stack {
+                targets: targets.to_vec(),
+                into_stack: None,
+            },
+        },
+    )];
+    ContextMenuItem::submenu(&label, vec![existing, create_new])
+}
+
 fn build_item_context_menu(
     item: &GalleryItem,
     platform: Platform,
     capabilities: GalleryCapabilities,
     move_to_primary_label: Option<&str>,
+    existing_folders: &[String],
     localization: &Localizer,
 ) -> ContextMenu {
     let cmd = |label: String, action: GalleryAction| {
@@ -1147,6 +1554,10 @@ fn build_item_context_menu(
         GalleryItem::Drawing(drawing) => {
             let mut primary = vec![
                 cmd(
+                    localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
+                    GalleryAction::OpenDrawing { target: drawing.id.clone() },
+                ),
+                cmd(
                     localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
                     GalleryAction::BeginRename { target: RenameTarget::Drawing(drawing.id.clone()) },
                 ),
@@ -1154,6 +1565,7 @@ fn build_item_context_menu(
                     localization.text(MessageId::GALLERY_ACTION_DUPLICATE).to_string(),
                     GalleryAction::Duplicate { targets: vec![drawing.id.clone()] },
                 ),
+                move_to_folder_menu_item(std::slice::from_ref(&drawing.id), existing_folders, localization),
             ];
             if drawing.stack.is_some() {
                 primary.push(cmd(
@@ -1219,6 +1631,12 @@ fn build_item_context_menu(
                     GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.name.clone() } },
                 ),
             ];
+            if capabilities.show_in_files {
+                actions.push(cmd(
+                    show_in_files_label(platform, localization).to_string(),
+                    GalleryAction::RevealStack { name: stack.name.clone() },
+                ));
+            }
             if stack.has_on_this_device && let Some(label) = move_to_primary_label {
                 actions.push(cmd(
                     label.to_owned(),
