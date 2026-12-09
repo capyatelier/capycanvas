@@ -883,6 +883,53 @@ impl HeadlessApp {
         }
     }
 
+    pub fn wait_gallery_ready(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        let mut failure = None;
+        let mut ready = None;
+        self.wait_until(timeout, || {
+            if self.presentation().mode() == PresentationMode::Manual {
+                self.tick_vblank();
+            }
+            if !self.app.layout().configured || self.app.ui_presents() == 0 {
+                return false;
+            }
+            let query = match self.app.query_owner() {
+                Ok(query) => query,
+                Err(error) => {
+                    failure = Some(error);
+                    return true;
+                }
+            };
+            if let Some(error) = &query.host_error {
+                failure = Some(error.clone());
+                return true;
+            }
+            let settled = query.startup_complete
+                && query.workspace_ready
+                && !query.workspace_busy
+                && !query.pending_document_edits
+                && self.app.target_rect(TargetQuery::GalleryNew).is_some()
+                && self.app.target_rect(TargetQuery::LaunchCover).is_none()
+                && self.app.ui_settled();
+            if settled {
+                ready = Some(query);
+            }
+            settled
+        });
+        match (failure, ready) {
+            (Some(error), _) => Err(error),
+            (None, Some(query)) => Ok(query),
+            (None, None) => Err("Timed out waiting for the gallery to settle".into()),
+        }
+    }
+
+    pub fn open_new_drawing_from_gallery(&self, timeout: Duration) -> Result<OwnerQuery, String> {
+        self.wait_gallery_ready(timeout)?;
+        let [x, y, width, height] = self.app.target_rect(TargetQuery::GalleryNew).ok_or("The gallery has no + New button")?;
+        self.pointer_click([x + width * 0.5, y + height * 0.5]);
+        self.wait_ready(timeout)
+    }
+
     pub fn wait_ui_present(&self, after_count: u64, timeout: Duration) -> Result<u64, String> {
         let deadline = Instant::now() + timeout;
         loop {

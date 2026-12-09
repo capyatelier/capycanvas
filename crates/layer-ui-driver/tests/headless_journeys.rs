@@ -1349,7 +1349,7 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     roots.remember_folder(layer_ui::ChooserFolder::Artwork, &pictures.join("earlier.png")).unwrap();
     let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_storage_roots(roots.clone())).unwrap();
     let chooser = headless.services();
-    let initial_layers = headless.wait_ready(Duration::from_secs(30)).unwrap().layer_labels.len();
+    let initial_layers = headless.open_new_drawing_from_gallery(Duration::from_secs(30)).unwrap().layer_labels.len();
     let app = headless.app();
     let settled = |asked: usize, location: Option<&str>| headless.wait_until(Duration::from_secs(10), || {
         headless.advance_frame();
@@ -1977,7 +1977,7 @@ fn a_profile_added_from_the_photo_prompt_is_saved_for_export_and_managed() {
     let storage = directory.join("storage");
     let headless = HeadlessApp::launch(HeadlessAppConfig { storage_roots: Some(layer_ui_owner::StorageRoots::within(&storage)), ..Default::default() }).unwrap();
     let chooser = headless.services();
-    headless.wait_ready(Duration::from_secs(30)).unwrap();
+    headless.open_new_drawing_from_gallery(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let snapshot = || app.shared.model.snapshot.load_full().as_ref().clone().unwrap();
     let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(Duration::from_secs(20), || {
@@ -3247,7 +3247,7 @@ fn crashed_drawings_are_offered_after_relaunch_and_discard_or_later_them() {
             storage_roots: Some(layer_ui_owner::StorageRoots::within(&storage)),
             ..Default::default()
         }).expect("launch");
-        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        headless.wait_gallery_ready(Duration::from_secs(30)).expect("ready");
         headless
     };
     let published = |headless: &HeadlessApp, node| {
@@ -4175,7 +4175,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
                 .with_storage_roots(roots.clone()),
         )
         .expect("launch headless app");
-        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        headless.open_new_drawing_from_gallery(Duration::from_secs(30)).expect("ready");
         let app = headless.app();
         assert!(headless.wait_until(Duration::from_secs(15), || {
             headless.advance_frame();
