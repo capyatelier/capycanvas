@@ -6223,7 +6223,43 @@ mod tests {
         fn write_clipboard(&self, source: ctk_runtime::services::ClipboardSource, payload: ctk_runtime::services::DataPayload, done: ctk_runtime::services::Completion<()>) {
             self.inner.write_clipboard(source, payload, done);
         }
+        fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+            ctk_runtime::services::ServiceCapabilities { folder_picker: true, ..Default::default() }
+        }
         fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { self.inner.system_settings() }
+    }
+
+    #[test]
+    fn a_folder_added_while_the_window_is_hidden_is_written_to_the_settings_file_and_listed_after_relaunch() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        use layer_ui::gallery::{FolderRole, GalleryAction};
+        let dir = std::env::temp_dir().join(format!("capy-owner-added-folder-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let chosen = dir.join("Projects").join("Comics");
+        std::fs::create_dir_all(&chosen).unwrap();
+        let chooser = Arc::new(HeldChooser { inner: Default::default(), held: Mutex::default() });
+        let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, roots.clone(), chooser.clone());
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().session.workspace_read_only() && owner.runtime().gallery.state.listed),
+            "the workspace and gallery open");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
+        assert!(settle_until(&mut owner, |_| !chooser.held.lock().unwrap().is_empty()), "the folder picker is requested");
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().workspaces.as_ref().is_some_and(WorkspaceController::suspend_settled)),
+            "the hidden window releases its workspace while the picker covers it");
+        let choose = chooser.held.lock().unwrap().remove(0);
+        choose(Ok(ctk_runtime::services::FileChoice::Selected(vec![ctk_runtime::services::FileHandle::local(chosen.clone())])));
+        let saved = || std::fs::read_to_string(roots.settings()).map(|text| layer_ui::Settings::restore(&text).gallery_added_folders).unwrap_or_default();
+        assert!(settle_until(&mut owner, |_| saved().len() == 1), "the chosen folder reaches the settings file before the window returns");
+        assert_eq!(saved()[0].label, "Comics");
+        owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Active)));
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().session.workspace_read_only()), "the window returns");
+        drop(owner);
+        let mut relaunched = super::fixture::OwnerFixture::released_with(Platform::Android, roots.clone(), chooser.clone());
+        assert!(settle_until(&mut relaunched, |owner| owner.runtime().gallery.state.folders.iter()
+            .any(|folder| folder.role == FolderRole::Custom && folder.id == saved()[0].id)),
+            "a relaunch lists the added folder");
+        drop(relaunched);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn published_enabled(owner: &super::fixture::OwnerFixture, command: layer_ui::CommandId) -> Option<bool> {

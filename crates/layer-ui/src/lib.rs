@@ -2227,6 +2227,7 @@ impl UiAction {
                 | Self::CloseSettings
                 | Self::RestoreSettings { .. }
                 | Self::RestoreSavedSettings { .. }
+                | Self::SetGalleryAddedFolders { .. }
                 | Self::MeasureColumnDrawers { .. }
                 | Self::MeasureDrawerTiles { .. }
                 | Self::MeasureColumnScroll { .. }
