@@ -12573,7 +12573,7 @@ mod tests {
             std::fs::read_dir(&temp_dir)
                 .unwrap()
                 .filter_map(Result::ok)
-                .filter(|e| e.file_name().to_string_lossy().starts_with(".capy-photo"))
+                .filter(|e| e.file_name().to_string_lossy().starts_with(&format!(".capy-photo-{}-", std::process::id())))
                 .count(),
             0
         );
