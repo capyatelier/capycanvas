@@ -17,7 +17,7 @@ The table below describes what the worktree's own VM can run without a GPU:
 
 | Runs in a VM | Needs a hardware GPU |
 | --- | --- |
-| `check`: the optimized build and the `ctk-win32`, `layer-windows-gpu` and `layer-windows-common` tests | `fixtures`: the GPU UI fixtures, `layer-render-wgpu` unit tests and `gpu-check` |
+| `check`: the optimized build and the `ctk-win32`, `layer-windows-gpu`, `layer-windows-common` and gallery (`layer-host`, `layer-ui-owner`) tests | `fixtures`: the GPU UI fixtures, `layer-render-wgpu` unit tests and `gpu-check` |
 | | `tools/performance` scripts, PresentMon, physical pens and touch screens, HDR output and multiple displays |
 
 Requirements: x86_64 Linux with KVM, Python 3, about 150 GB of free disk space for
@@ -61,7 +61,8 @@ and untracked files, to `C:\capycanvas`, and runs
 [`test-without-gpu.ps1`](../../tools/windows-vm/test-without-gpu.ps1):
 the optimized Release build (`--debug` for Debug) with
 [`build.ps1`](../../tools/windows-vm/build.ps1), then the `ctk-win32`,
-`layer-windows-gpu` and `layer-windows-common` tests.
+`layer-windows-gpu`, `layer-windows-common` and gallery (`layer-host`,
+`layer-ui-owner`) tests.
 Each check uses a fresh
 `CAPY_STORAGE_DIR` under `artifacts/windows/test-storage`; keep it isolated across runs.
 Build outputs persist between syncs;

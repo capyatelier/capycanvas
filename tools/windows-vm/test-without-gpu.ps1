@@ -12,6 +12,10 @@ Push-Location $repo
 try {
     & cargo test --locked --no-fail-fast --profile $rustProfile --target $build.target -p ctk-win32 -p layer-windows-gpu -p layer-windows-common -- --test-threads=1
     if ($LASTEXITCODE -ne 0) { throw 'Windows GPU UI tests failed.' }
+    & cargo test --locked --no-fail-fast --profile $rustProfile --target $build.target -p layer-host --lib gallery -- --test-threads=1
+    if ($LASTEXITCODE -ne 0) { throw 'Windows gallery host tests failed.' }
+    & cargo test --locked --no-fail-fast --profile $rustProfile --target $build.target -p layer-ui-owner --lib gallery -- --test-threads=1
+    if ($LASTEXITCODE -ne 0) { throw 'Windows gallery owner tests failed.' }
 } finally {
     Pop-Location
     Restore-CapyEnvironmentValue 'CAPY_STORAGE_DIR' $saved
