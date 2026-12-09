@@ -142,7 +142,7 @@ impl<S: GalleryStore> FolderGallery<S> {
 
     async fn ensure_readable(&self, folder: &FolderId) -> Result<StoreFolder, GalleryBackendError> {
         let info = self.find_folder(folder)?;
-        if self.store.probe_access(folder).await == GalleryAccessState::Unreachable {
+        if !self.store.probe_readable(folder).await {
             return Err(GalleryBackendError::Unreachable("Drawings folder is unavailable".into()));
         }
         Ok(info)
@@ -514,7 +514,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             }
             let mut stamp = 0xcbf2_9ce4_8422_2325_u64;
             for folder in self.store.folders() {
-                if self.store.probe_access(&folder.id).await == GalleryAccessState::Unreachable
+                if !self.store.probe_readable(&folder.id).await
                     || self.store.begin_list(&folder.id).await.is_err()
                 {
                     mix_u64(&mut stamp, 0);

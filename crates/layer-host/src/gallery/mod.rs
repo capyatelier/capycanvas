@@ -267,6 +267,9 @@ pub trait GalleryStore: GalleryThread {
     fn folders(&self) -> Vec<StoreFolder>;
     fn case_insensitive(&self) -> bool;
     fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState>;
+    fn probe_readable<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, bool> {
+        Box::pin(async move { self.probe_access(folder).await != GalleryAccessState::Unreachable })
+    }
     fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>>;
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>>;
     fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;

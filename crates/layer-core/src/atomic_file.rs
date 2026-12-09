@@ -3,6 +3,8 @@ use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+pub const WRITE_PROBE_PREFIX: &str = ".capy-write-probe";
+
 #[derive(Debug)]
 pub enum AtomicPublishError {
     AlreadyExists,
@@ -185,9 +187,31 @@ pub fn can_write_dir(path: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        fs::metadata(path)
-            .map(|meta| meta.is_dir() && !meta.permissions().readonly())
-            .unwrap_or(false)
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+        const FILE_ATTRIBUTE_TEMPORARY: u32 = 0x0000_0100;
+        const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+        if !fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+            return false;
+        }
+        for _ in 0..8 {
+            let probe = next_temp_path(path, WRITE_PROBE_PREFIX);
+            match OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .attributes(FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_TEMPORARY)
+                .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+                .open(&probe)
+            {
+                Ok(file) => {
+                    drop(file);
+                    return true;
+                }
+                Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+                Err(_) => return false,
+            }
+        }
+        false
     }
     #[cfg(not(any(unix, windows)))]
     {
@@ -408,6 +432,7 @@ fn publish_using(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use std::io::{Seek, SeekFrom};
 
     #[cfg(unix)]
@@ -527,6 +552,28 @@ mod tests {
                 }
             }
             fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        #[cfg(windows)]
+        {
+            use std::os::windows::ffi::OsStrExt;
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn GetFileAttributesW(path: *const u16) -> u32;
+                fn SetFileAttributesW(path: *const u16, attrs: u32) -> i32;
+            }
+            const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+            const FILE_ATTRIBUTE_READONLY: u32 = 0x0000_0001;
+            let ro_attr = dir.join("readonly-attr");
+            fs::create_dir(&ro_attr).unwrap();
+            let wide: Vec<u16> = ro_attr.as_os_str().encode_wide().chain(Some(0)).collect();
+            let before = unsafe { GetFileAttributesW(wide.as_ptr()) };
+            assert_ne!(before, INVALID_FILE_ATTRIBUTES);
+            assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), before | FILE_ATTRIBUTE_READONLY) }, 0);
+            assert!(fs::metadata(&ro_attr).unwrap().permissions().readonly());
+            assert!(can_write_dir(&ro_attr));
+            assert!(fs::read_dir(&ro_attr).unwrap().next().is_none());
+            assert_ne!(unsafe { SetFileAttributesW(wide.as_ptr(), before & !FILE_ATTRIBUTE_READONLY) }, 0);
         }
 
         fs::remove_dir_all(dir).unwrap();

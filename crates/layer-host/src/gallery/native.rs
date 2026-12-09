@@ -71,6 +71,20 @@ impl FsStore {
         self.cloud_probe.as_ref().map_or(CloudState::Local, |probe| probe(path))
     }
 
+    fn probe_readable_sync(&self, folder: &FolderId) -> bool {
+        let Ok(root) = self.root_for(folder) else { return false };
+        if matches!(root.access_override, Some(GalleryAccessState::Unreachable)) {
+            return false;
+        }
+        match fs::metadata(&root.path) {
+            Ok(meta) => meta.is_dir(),
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                nearest_existing_ancestor_dir(&root.path).is_some()
+            }
+            Err(_) => false,
+        }
+    }
+
     fn probe_access_sync(&self, folder: &FolderId) -> GalleryAccessState {
         let Ok(root) = self.root_for(folder) else { return GalleryAccessState::Unreachable };
         if matches!(root.access_override, Some(GalleryAccessState::Unreachable)) {
@@ -82,10 +96,13 @@ impl FsStore {
             Ok(_) if forced_ro || !can_write_dir(&root.path) => GalleryAccessState::ReadOnly,
             Ok(_) => GalleryAccessState::Ready,
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                if forced_ro {
+                let Some(ancestor) = nearest_existing_ancestor_dir(&root.path) else {
+                    return GalleryAccessState::Unreachable;
+                };
+                if forced_ro || !can_write_dir(ancestor) {
                     GalleryAccessState::ReadOnly
                 } else {
-                    nearest_ancestor_access(&root.path)
+                    GalleryAccessState::Ready
                 }
             }
             Err(_) => GalleryAccessState::Unreachable,
@@ -194,6 +211,7 @@ impl GalleryStore for FsStore {
 
     fn case_insensitive(&self) -> bool { cfg!(any(target_os = "windows", target_os = "macos", target_os = "ios")) }
     fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> { ready(self.probe_access_sync(folder)) }
+    fn probe_readable<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, bool> { ready(self.probe_readable_sync(folder)) }
     fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> { ready(self.list_sync(folder, rel_dir)) }
 
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
@@ -355,7 +373,8 @@ fn map_string_error(message: String, name: &str) -> GalleryBackendError {
 fn is_cross_device(error: &std::io::Error) -> bool {
     error.kind() == ErrorKind::CrossesDevices || matches!(error.raw_os_error(), Some(17 | 18))
 }
-fn nearest_ancestor_access(path: &Path) -> GalleryAccessState {
+
+fn nearest_existing_ancestor_dir(path: &Path) -> Option<&Path> {
     let mut cursor = path.parent();
     while let Some(ancestor) = cursor {
         let candidate = if ancestor.as_os_str().is_empty() {
@@ -364,25 +383,19 @@ fn nearest_ancestor_access(path: &Path) -> GalleryAccessState {
             ancestor
         };
         match fs::metadata(candidate) {
-            Ok(meta) if meta.is_dir() => {
-                return if can_write_dir(candidate) {
-                    GalleryAccessState::Ready
-                } else {
-                    GalleryAccessState::ReadOnly
-                };
-            }
-            Ok(_) => return GalleryAccessState::Unreachable,
+            Ok(meta) if meta.is_dir() => return Some(candidate),
+            Ok(_) => return None,
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 if fs::symlink_metadata(candidate).is_ok() {
-                    return GalleryAccessState::Unreachable;
+                    return None;
                 }
             }
-            Err(_) => return GalleryAccessState::Unreachable,
+            Err(_) => return None,
         }
         if ancestor.as_os_str().is_empty() {
             break;
         }
         cursor = ancestor.parent();
     }
-    GalleryAccessState::Unreachable
+    None
 }

@@ -1,6 +1,47 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+#[cfg(any(target_os = "windows", test))]
+const WRITE_PROBE_PREFIX: &str = ".capy-write-probe-";
+
+#[cfg(any(target_os = "windows", test))]
+fn notify_buffer_has_non_probe_change(buf: &[u8]) -> bool {
+    if buf.is_empty() {
+        return true;
+    }
+    let mut offset = 0usize;
+    while offset + 12 <= buf.len() {
+        let next_offset = u32::from_le_bytes(buf[offset..offset + 4].try_into().unwrap()) as usize;
+        let name_bytes = u32::from_le_bytes(buf[offset + 8..offset + 12].try_into().unwrap()) as usize;
+        let name_start = offset + 12;
+        let Some(name_end) = name_start.checked_add(name_bytes) else {
+            return true;
+        };
+        if name_end > buf.len() {
+            return true;
+        }
+        let units: Vec<u16> = buf[name_start..name_end]
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&pair| u16::from_le_bytes(pair))
+            .collect();
+        let name = String::from_utf16_lossy(&units);
+        let base = name.rsplit(['\\', '/']).next().unwrap_or(name.as_str());
+        if !base.starts_with(WRITE_PROBE_PREFIX) {
+            return true;
+        }
+        if next_offset == 0 {
+            break;
+        }
+        offset = match offset.checked_add(next_offset) {
+            Some(next) if next > offset => next,
+            _ => return true,
+        };
+    }
+    false
+}
+
 #[cfg(target_os = "windows")]
 mod imp {
     use std::path::{Path, PathBuf};
@@ -202,7 +243,10 @@ mod imp {
                                 .is_ok();
                                 watch.pending = false;
                                 if ok {
-                                    changed = true;
+                                    let len = (bytes as usize).min(watch.buffer.len());
+                                    if super::notify_buffer_has_non_probe_change(&watch.buffer[..len]) {
+                                        changed = true;
+                                    }
                                     watch.arm();
                                 }
                             }
@@ -234,4 +278,41 @@ pub fn watch(roots: &[PathBuf], wake: Arc<dyn Fn() + Send + Sync>) -> Option<Box
 #[cfg(not(target_os = "windows"))]
 pub fn watch(_roots: &[PathBuf], _wake: Arc<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send + Sync>> {
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::notify_buffer_has_non_probe_change;
+
+    fn encode_notify_records(names: &[&str]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        for (idx, name) in names.iter().enumerate() {
+            let start = buf.len();
+            let wide: Vec<u16> = name.encode_utf16().collect();
+            let name_bytes = (wide.len() * 2) as u32;
+            buf.extend_from_slice(&0u32.to_le_bytes());
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            buf.extend_from_slice(&name_bytes.to_le_bytes());
+            for unit in wide {
+                buf.extend_from_slice(&unit.to_le_bytes());
+            }
+            while buf.len() % 4 != 0 {
+                buf.push(0);
+            }
+            if idx + 1 < names.len() {
+                let next_offset = (buf.len() - start) as u32;
+                buf[start..start + 4].copy_from_slice(&next_offset.to_le_bytes());
+            }
+        }
+        buf
+    }
+
+    #[test]
+    fn write_probe_notify_records_do_not_wake_watcher() {
+        let probe_only = encode_notify_records(&[".capy-write-probe-1234-0", "Capy Canvas\\.capy-write-probe-1234-1"]);
+        assert!(!notify_buffer_has_non_probe_change(&probe_only));
+        let mixed = encode_notify_records(&[".capy-write-probe-1234-0", "Capy Canvas\\Sketch.capy"]);
+        assert!(notify_buffer_has_non_probe_change(&mixed));
+        assert!(notify_buffer_has_non_probe_change(&[]));
+    }
 }
