@@ -20,7 +20,7 @@ use layer_host::gallery::{
 use layer_render_wgpu::snapshot::SnapshotGpu;
 use layer_ui::gallery::{
     CloudState, DocumentOrigin, FolderId, GalleryAccessState, GalleryAction, GalleryCapabilities,
-    GalleryDrawing, GalleryEntryId, GalleryImportBatchResult, GalleryImportFileKind,
+    GalleryDrawing, GalleryEntryId, GalleryImportBatchResult, GalleryImportFileKind, GalleryImportable,
     GalleryImportFileOutcome, GalleryImportProgressState, GalleryImportSummaryState,
     GalleryLeaveAction, GalleryRef, GalleryRoute, GallerySaveSchedule, GallerySaveTrigger,
     GalleryState, GalleryView, GalleryWriteDisposition, MAX_SEEN_IMPORT_REPORTS_BYTES,
@@ -111,6 +111,10 @@ pub(crate) enum GalleryDone {
         clear_selection: bool,
     },
     ImportChosen(Result<FileChoice, ServiceError>),
+    ListedFileOpened {
+        file: GalleryImportable,
+        result: Result<FileHandle, String>,
+    },
     ImportStep {
         batch_id: u64,
         completed: usize,
@@ -1567,6 +1571,7 @@ impl OwnerRuntime {
                     .find_map(|item| match item {
                         layer_ui::gallery::GalleryItem::Drawing(d) => Some(d.id),
                         layer_ui::gallery::GalleryItem::Stack(s) => s.cover,
+                        layer_ui::gallery::GalleryItem::Importable(file) => Some(file.id),
                     })
                 {
                     self.reveal_gallery_target(first);
@@ -1649,6 +1654,23 @@ impl OwnerRuntime {
                         owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImportChosen(result))));
                     }),
                 );
+            }
+            GalleryAction::ImportFile { target } => {
+                if self.gallery.state.importables.iter().any(|file| file.id == target) {
+                    self.gallery.state.import_file_prompt = Some(target);
+                    self.publish_gallery_snapshot();
+                }
+            }
+            GalleryAction::ConfirmImportFile { target } => {
+                if self.gallery.state.import_file_prompt.take().is_some() {
+                    self.publish_gallery_snapshot();
+                }
+                self.import_listed_gallery_file(target);
+            }
+            GalleryAction::CancelImportFile => {
+                if self.gallery.state.import_file_prompt.take().is_some() {
+                    self.publish_gallery_snapshot();
+                }
             }
             GalleryAction::BeginRename { target } => {
                 self.gallery.state.begin_rename(target);
@@ -2814,6 +2836,20 @@ impl OwnerRuntime {
         &mut self,
         files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
     ) {
+        let stack = match &self.gallery.state.route {
+            GalleryRoute::Stack { name } => Some(name.clone()),
+            _ => None,
+        };
+        let save_folder = self.gallery.state.save_folder_id();
+        self.import_gallery_files_into(files, save_folder, stack);
+    }
+
+    fn import_gallery_files_into(
+        &mut self,
+        files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
+        save_folder: FolderId,
+        stack: Option<String>,
+    ) {
         if !self.gallery.is_enabled() {
             return;
         }
@@ -2824,17 +2860,39 @@ impl OwnerRuntime {
         if files.is_empty() {
             return;
         }
-        let stack = match &self.gallery.state.route {
-            GalleryRoute::Stack { name } => Some(name.clone()),
-            _ => None,
-        };
-        let save_folder = self.gallery.state.save_folder_id();
         let queued = QueuedGalleryImport { files, stack, save_folder };
         if self.gallery.active_import.is_some() {
             self.gallery.queued_imports.push_back(queued);
             return;
         }
         self.start_queued_gallery_import(queued);
+    }
+
+    fn import_listed_gallery_file(&mut self, target: GalleryRef) {
+        let Some(file) = self.gallery.state.importables.iter().find(|file| file.id == target).cloned() else {
+            return;
+        };
+        let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
+            return;
+        };
+        let backend = Arc::clone(backend);
+        let owner = self.gallery.owner.clone();
+        let failed = self.localization.text(MessageId::COMMON_ACTION_FAILED).to_string();
+        lane.request_async(
+            || false,
+            move || async move {
+                let opened = backend.open_file(&target).await.map_err(|error| error.to_string())?;
+                opened_gallery_handle(opened).ok_or(failed)
+            },
+            move |outcome| {
+                let result = match outcome {
+                    Outcome::Done(result) => result,
+                    Outcome::Cancelled => return,
+                    Outcome::Failed(reason) => Err(reason),
+                };
+                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ListedFileOpened { file, result })));
+            },
+        );
     }
 
     fn finish_active_gallery_import(&mut self, batch_id: u64) {
@@ -3788,6 +3846,7 @@ impl OwnerRuntime {
                     .into_iter()
                     .map(|entry| entry.drawing)
                     .collect();
+                self.gallery.state.importables = listing.importables;
                 for write in self.gallery.in_flight_writes.values() {
                     if let Some(lt) = &write.leaving_tile
                         && let Some((orig_id, _)) = &lt.original_saved
@@ -4281,6 +4340,10 @@ impl OwnerRuntime {
                 }
                 self.publish_gallery_snapshot();
             }
+            GalleryDone::ListedFileOpened { file, result } => match result {
+                Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack),
+                Err(error) => self.session.notify_window(error),
+            },
             GalleryDone::ImportChosen(choice) => match choice {
                 Ok(FileChoice::Selected(files)) => self.import_gallery_files(files),
                 Ok(FileChoice::Cancelled) => {}
@@ -9661,6 +9724,81 @@ mod tests {
         ));
         builder.composite(psd_format::PixelData::Cmyka8([0, 200, 200, 0, 255].repeat(64)));
         std::fs::write(path, builder.to_bytes().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn listed_importable_file_imports_beside_its_source_only_after_confirming_and_cancel_does_nothing() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("listed-importable");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let studies = primary.join("Studies");
+        std::fs::create_dir_all(&studies).unwrap();
+        let source = studies.join("Harbour.psb");
+        write_test_clean_psb(&source);
+        let source_bytes = std::fs::read(&source).unwrap();
+        std::fs::write(studies.join("notes.txt"), b"plain text").unwrap();
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterStack { name: "Studies".into() } });
+        let target = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Harbour.psb").unwrap() };
+        let tile = layer_ui::gallery::GalleryItem::Importable(layer_ui::gallery::GalleryImportable {
+            id: target.clone(),
+            stack: Some("Studies".into()),
+            modified_ms: 0,
+            bytes: 0,
+            cloud: CloudState::Local,
+        });
+        let visible = |owner: &OwnerFixture| -> Vec<String> {
+            owner.runtime().gallery.state.visible_items(owner.session().localization()).iter().map(|item| item.name().to_owned()).collect()
+        };
+        assert!(settle_until(&mut owner, |owner| visible(owner) == ["Harbour.psb"]));
+        let menu = owner.runtime().gallery.state.item_context_menu(&tile, layer_ui::Platform::Gtk, GalleryCapabilities::default(), owner.session().localization());
+        assert_eq!(
+            menu.sections.iter().flatten().map(|item| item.action.clone()).collect::<Vec<_>>(),
+            vec![Some(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } })]
+        );
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } });
+        owner.settle(16);
+        let prompt = owner.runtime().gallery.state.import_file_prompt_view(owner.session().localization()).expect("import sheet");
+        assert_eq!(prompt.title, "Import “Harbour.psb”?");
+        assert_eq!(prompt.message, "This makes a new Capy Canvas drawing from the file. The original file stays as it is.");
+        assert_eq!((prompt.confirm_label.as_str(), prompt.cancel_label.as_str()), ("Import", "Cancel"));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CancelImportFile });
+        owner.settle(64);
+        assert!(owner.runtime().gallery.state.import_file_prompt.is_none());
+        assert!(owner.runtime().gallery.state.import_progress.is_none());
+        assert!(capy_files_in(&studies).is_empty());
+        assert!(owner.runtime().gallery.state.importables.iter().any(|file| file.id == target));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: target.clone() } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.import_progress.is_none()
+                && owner.runtime().gallery.state.drawings.iter().any(|d| {
+                    d.id.entry.0 == "Studies/Harbour.capy" && d.stack.as_deref() == Some("Studies") && !d.importing
+                })
+        }));
+        assert!(owner.runtime().gallery.state.import_file_prompt.is_none());
+        assert_eq!(capy_files_in(&studies), vec![studies.join("Harbour.capy")]);
+        assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.importables.iter().any(|file| file.id == target)));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

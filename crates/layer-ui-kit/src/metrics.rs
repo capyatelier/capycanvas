@@ -346,4 +346,7 @@ pub mod gallery {
     pub const IMPORT_PROGRESS_BAR_HEIGHT: f32 = 5.0;
     pub const IMPORT_PROGRESS_BAR_MIN_WIDTH: f32 = 80.0;
     pub const IMPORT_NOTE_BADGE_SIZE: f32 = 18.0;
+    pub const IMPORTABLE_ASPECT: f32 = 0.78;
+    pub const IMPORTABLE_ICON_SIZE: f32 = 40.0;
+    pub const IMPORTABLE_BORDER_WIDTH: f32 = 1.0;
 }

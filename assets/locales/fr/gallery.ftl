@@ -86,6 +86,9 @@ gallery-action-new-folder = Nouveau dossier
 gallery-action-new-folder-prompt = Nouveau dossier…
 gallery-import-progress = Importation { $current } sur { $total }
 gallery-import-tile-pending = Importation…
+gallery-import-file-title = Importer « { $name } » ?
+gallery-import-file-body = Un nouveau dessin Capy Canvas est créé à partir du fichier. Le fichier d’origine reste tel quel.
+gallery-a11y-importable = { $name }, fichier à importer
 gallery-import-summary-title = { $count ->
     [one] { $count } dessin importé
    *[other] { $count } dessins importés

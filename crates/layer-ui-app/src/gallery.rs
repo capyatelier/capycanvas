@@ -21,7 +21,7 @@ use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
     GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
-    GalleryImportProgressSpec, GalleryItemSpec, GalleryPart, GalleryRenameSpec,
+    GalleryImportProgressSpec, GalleryImportableSpec, GalleryItemSpec, GalleryPart, GalleryRenameSpec,
     GalleryScreenContent, GallerySidebarItemSpec, GalleryStackSpec, TransitionHeroImages,
     mount_gallery_screen, paint_transition_hero,
 };
@@ -234,6 +234,7 @@ fn item_a11y_label(item: &GalleryItem, detail: &str, loc: &Localizer) -> String 
                 format!("{}, {detail}", stack.name)
             }
         }
+        GalleryItem::Importable(_) => layer_ui::gallery::gallery_item_a11y_label(item, loc),
     }
 }
 
@@ -249,7 +250,7 @@ fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
 fn find_drawing_ref(gallery: &GalleryView, index: usize) -> Option<&GalleryRef> {
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(&d.id),
-        GalleryItem::Stack(_) => None,
+        GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
     }
 }
 
@@ -291,6 +292,7 @@ impl GalleryScreenComponent {
                         args.set("count", s.count);
                         loc.format(MessageId::GALLERY_STACK_COUNT, &args)
                     }
+                    GalleryItem::Importable(file) => file.badge(),
                 };
                 let a11y = item_a11y_label(item, &detail, loc);
                 (detail, a11y)
@@ -328,6 +330,12 @@ impl GalleryScreenComponent {
                         selected: false,
                     })
                 }
+                GalleryItem::Importable(file) => GalleryItemSpec::Importable(GalleryImportableSpec {
+                    title: file.file_name(),
+                    badge: detail,
+                    a11y_label: a11y,
+                    icon: if file.layered() { "layer-layers-symbolic" } else { "layer-image-symbolic" },
+                }),
             })
             .collect();
 
@@ -572,7 +580,7 @@ impl GalleryScreenComponent {
                         requested.push((d.id.clone(), gallery_thumb_key(&d.id), stamp));
                     }
                 }
-                Some(GalleryItem::Drawing(_)) => {}
+                Some(GalleryItem::Drawing(_) | GalleryItem::Importable(_)) => {}
                 Some(GalleryItem::Stack(s)) => {
                     let stamp = drawing_stamp(s.modified_ms, s.count as u64);
                     if let Some(reference) = s.cover.as_ref()
@@ -792,7 +800,9 @@ impl GalleryScreenComponent {
             if index == dragged_index {
                 continue;
             }
-            if matches!(gallery.items.get(index), Some(GalleryItem::Stack(s)) if s.is_trash) {
+            if matches!(gallery.items.get(index), Some(GalleryItem::Stack(s)) if s.is_trash)
+                || matches!(gallery.items.get(index), Some(GalleryItem::Importable(_)))
+            {
                 continue;
             }
             if StackDropZone::new(preview).contains(pos) {
@@ -1040,6 +1050,8 @@ impl GalleryScreenComponent {
                     action_update(GalleryAction::EnterStack { name: s.name.clone() })
                 }
             }
+            GalleryItem::Importable(_) if gallery.select_mode => Update::consumed(),
+            GalleryItem::Importable(file) => action_update(GalleryAction::ImportFile { target: file.id.clone() }),
         }
     }
 
@@ -1526,6 +1538,90 @@ mod tests {
 
         let esc_return = host.key_event(&key(KEYSYM_ESCAPE), 1_170_000_000);
         assert_eq!(gallery_actions(&esc_return.ops), vec![GalleryAction::ReturnToCanvas]);
+    }
+
+    #[test]
+    fn importable_tile_asks_before_importing_and_never_renames_deletes_or_selects() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        ctk::with_shared_measurer(|m| {
+            m.fonts().wait_until_ready();
+            m.sync_fonts();
+        });
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let target = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Harbour.psd".into()) };
+        let mut view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![
+                sample_drawing("Alpha", false, false),
+                GalleryItem::Importable(layer_ui::gallery::GalleryImportable {
+                    id: target.clone(),
+                    stack: None,
+                    modified_ms: 1_700_000_000_000,
+                    bytes: 4096,
+                    cloud: CloudState::Local,
+                }),
+            ],
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        for dark in [false, true] {
+            let built = host.build_scene(viewport, 1.0, Some(dark), 1_000_000_000);
+            assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == "PSD")));
+        }
+        let tree = host.build_accessibility_tree();
+        let cells: Vec<_> = tree.nodes.iter().filter(|(_, node)| node.role() == Role::Cell).collect();
+        assert_eq!(cells[1].1.label(), Some("Harbour.psd, file to import"));
+
+        let _ = host.key_event(&key(KEYSYM_RIGHT), 1_010_000_000);
+        let enter = host.key_event(&key(KEYSYM_RETURN), 1_020_000_000);
+        assert_eq!(gallery_actions(&enter.ops), vec![GalleryAction::ImportFile { target: target.clone() }]);
+        assert!(gallery_actions(&host.key_event(&key(KEYSYM_F2), 1_030_000_000).ops).is_empty());
+        assert!(gallery_actions(&host.key_event(&key(KEYSYM_DELETE), 1_040_000_000).ops).is_empty());
+
+        view.select_mode = true;
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 1_050_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_060_000_000);
+        assert!(gallery_actions(&host.key_event(&key(KEYSYM_SPACE), 1_070_000_000).ops).is_empty());
+        assert!(gallery_actions(&host.key_event(&key(KEYSYM_RETURN), 1_080_000_000).ops).is_empty());
+
+        view.select_mode = false;
+        view.import_file_prompt = Some(layer_ui::gallery::GalleryImportFilePromptView {
+            dialog: layer_ui::DialogIntent::alert(),
+            target: target.clone(),
+            title: "Import “Harbour.psd”?".into(),
+            message: "This makes a new Capy Canvas drawing from the file. The original file stays as it is.".into(),
+            confirm_label: "Import".into(),
+            cancel_label: "Cancel".into(),
+        });
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 1_090_000_000);
+        let mut now = 1_100_000_000;
+        for dark in [false, true] {
+            let built = host.build_scene(viewport, 1.0, Some(dark), now);
+            now += 400_000_000;
+            for text in ["Import “Harbour.psd”?", "This makes a new Capy Canvas drawing from the file. The original file stays as it is."] {
+                assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == text)), "{text}");
+            }
+        }
+        let press = |host: &mut WorkspaceHost, label: &str, now: u64| {
+            let tree = host.build_accessibility_tree();
+            let bounds = tree.nodes.iter()
+                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+                .and_then(|(_, node)| node.bounds())
+                .unwrap_or_else(|| panic!("{label} button"));
+            let point = [(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5];
+            let _ = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, point, viewport, now));
+            gallery_actions(&host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, point, viewport, now + 50)).ops)
+        };
+        assert_eq!(press(&mut host, "Cancel", now), vec![GalleryAction::CancelImportFile]);
+        assert_eq!(press(&mut host, "Import", now + 200), vec![GalleryAction::ConfirmImportFile { target: target.clone() }]);
+        let esc = host.key_event(&key(KEYSYM_ESCAPE), now + 400);
+        assert_eq!(gallery_actions(&esc.ops), vec![GalleryAction::CancelImportFile]);
     }
 
     fn switch_sample(host: &WorkspaceHost, now_ns: u64) -> ctk::ScreenSwitchSample {

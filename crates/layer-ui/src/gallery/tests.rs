@@ -717,6 +717,89 @@ fn gallery_command_and_bar_tiles_hide_when_host_has_no_gallery_backend() {
     assert!(phone.size.width > 0.0 && phone.strength.width > 0.0);
 }
 
+fn importable(path: &str, stack: Option<&str>, modified_ms: u64) -> GalleryImportable {
+    GalleryImportable {
+        id: GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(path).unwrap() },
+        stack: stack.map(str::to_owned),
+        modified_ms,
+        bytes: 2048,
+        cloud: CloudState::Local,
+    }
+}
+
+#[test]
+fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_selection_counts_and_trash() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut deleted = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 50);
+    deleted.deleted_ms = Some(60);
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        listed: true,
+        folders: vec![GalleryFolder {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::Documents { folder_name: None },
+            access: GalleryAccessState::Ready,
+        }],
+        drawings: vec![drawing(FolderId::primary(), "A.capy", "A", None, 100), drawing(FolderId::primary(), "Work/P1.capy", "P1", Some("Work"), 90), deleted],
+        importables: vec![
+            importable("Harbour.psd", None, 900),
+            importable("Sky.JPG", None, 950),
+            importable("Work/Leaf.clip", Some("Work"), 10),
+        ],
+        ..Default::default()
+    };
+
+    let items = state.visible_items(&en);
+    assert_eq!(items.iter().map(GalleryItem::name).collect::<Vec<_>>(), ["A", "Work", "Sky.JPG", "Harbour.psd", "Recently deleted"]);
+    let GalleryItem::Importable(harbour) = &items[3] else { panic!("expected an importable tile") };
+    assert_eq!(harbour.badge(), "PSD");
+    assert!(harbour.layered());
+    let GalleryItem::Importable(sky) = &items[2] else { panic!("expected an importable tile") };
+    assert_eq!(sky.badge(), "JPG");
+    assert!(!sky.layered());
+    assert_eq!(gallery_item_a11y_label(&items[3], &en), "Harbour.psd, file to import");
+    let GalleryItem::Stack(work) = &items[1] else { panic!("expected the Work folder") };
+    assert_eq!(work.count, 1);
+
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let menu = state.item_context_menu(&items[3], Platform::Gtk, caps, &en);
+    let entries: Vec<_> = menu.sections.iter().flatten().map(|item| (item.label.as_str(), item.action.clone())).collect();
+    assert_eq!(entries, vec![("Import", Some(UiAction::Gallery { action: GalleryAction::ImportFile { target: harbour.id.clone() } }))]);
+
+    state.toggle_select_mode();
+    state.select_all_visible(&en);
+    assert!(state.selected.iter().all(|id| state.drawings.iter().any(|d| &d.id == id)));
+    assert!(!state.selected.contains(&harbour.id));
+
+    state.route = GalleryRoute::Stack { name: "Work".into() };
+    assert_eq!(state.visible_items(&en).iter().map(GalleryItem::name).collect::<Vec<_>>(), ["P1", "Leaf.clip"]);
+    state.route = GalleryRoute::Trash;
+    assert_eq!(state.visible_items(&en).iter().map(GalleryItem::name).collect::<Vec<_>>(), ["Old"]);
+
+    assert!(state.import_file_prompt_view(&en).is_none());
+    state.import_file_prompt = Some(harbour.id.clone());
+    let prompt = state.view(caps, false, &en).import_file_prompt.expect("import sheet");
+    assert_eq!(prompt.title, "Import “Harbour.psd”?");
+    assert_eq!(prompt.message, "This makes a new Capy Canvas drawing from the file. The original file stays as it is.");
+    assert_eq!((prompt.confirm_label.as_str(), prompt.cancel_label.as_str()), ("Import", "Cancel"));
+    state.importables.retain(|file| file.id != harbour.id);
+    assert!(state.view(caps, false, &en).import_file_prompt.is_none());
+}
+
+#[test]
+fn listed_import_kind_matches_the_import_picker_by_name() {
+    assert_eq!(listed_import_kind("Harbour.psd"), Some(GalleryImportFileKind::Psd));
+    assert_eq!(listed_import_kind("Poster.PSB"), Some(GalleryImportFileKind::Psd));
+    assert_eq!(listed_import_kind("Panel.clip"), Some(GalleryImportFileKind::Psd));
+    assert_eq!(listed_import_kind("Sky.jpeg"), Some(GalleryImportFileKind::Image));
+    assert_eq!(listed_import_kind("Leaf.png"), Some(GalleryImportFileKind::Image));
+    for hidden in ["Drawing.capy", "notes.txt", "Pencils.brushset", "Inks.abr", "Pack.sut", "Workspace.zip", ".Leaf.png", "._Leaf.png", "Thumbs.db", "Leaf"] {
+        assert_eq!(listed_import_kind(hidden), None, "{hidden}");
+    }
+}
+
 fn located(kinds: &[(GalleryFolderKind, GalleryAccessState)], route: GalleryRoute) -> GalleryState {
     let folders = kinds
         .iter()

@@ -1053,4 +1053,27 @@ mod tests {
         assert!(matches!(err, GalleryBackendError::Io(_)));
         assert!(!backend.store().state.lock().unwrap().files.contains_key("NeverWritten.capy"));
     }
+
+    #[test]
+    fn opfs_listing_reports_importable_files_and_hides_others() {
+        let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
+        {
+            let mut state = backend.store().state.lock().unwrap();
+            for (path, bytes) in [
+                ("Harbour.psd", b"8BPS".as_slice()),
+                ("Poster.clip", b"CSFCHUNK"),
+                ("WebStack/Leaf.png", b"\x89PNG"),
+                ("notes.txt", b"words"),
+                ("Workspace.zip", b"PK\x03\x04"),
+            ] {
+                state.files.insert(path.into(), (bytes.to_vec(), 50));
+            }
+        }
+        let listing = pollster::block_on(backend.list(1_000)).unwrap();
+        let mut names: Vec<_> = listing.importables.iter().map(|file| (file.id.entry.0.as_str(), file.stack.as_deref())).collect();
+        names.sort();
+        assert_eq!(names, vec![("Harbour.psd", None), ("Poster.clip", None), ("WebStack/Leaf.png", Some("WebStack"))]);
+        assert!(listing.entries.is_empty());
+        assert_eq!(listing.subfolders, vec![(FolderId::primary(), "WebStack".to_owned())]);
+    }
 }

@@ -17,7 +17,7 @@ pub use import_batch::{
     GalleryImportGroupKind, GalleryImportProgressState, GalleryImportProgressView,
     GalleryImportSummaryGroupView, GalleryImportSummaryItemView, GalleryImportSummaryState,
     GalleryImportSummaryView, MAX_SEEN_IMPORT_REPORTS, MAX_SEEN_IMPORT_REPORTS_BYTES,
-    SeenImportReports, classify_import_file_kind, is_system_import_file,
+    SeenImportReports, classify_import_file_kind, is_system_import_file, listed_import_kind,
 };
 pub use naming::{
     MAX_NAME_BYTES, NameError, capy_file_stem, conflict_copy_name, default_stack_name, is_forbidden_char,
@@ -386,10 +386,37 @@ pub struct GalleryStack {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryImportable {
+    pub id: GalleryRef,
+    pub stack: Option<String>,
+    pub modified_ms: u64,
+    pub bytes: u64,
+    pub cloud: CloudState,
+}
+
+impl GalleryImportable {
+    pub fn file_name(&self) -> &str {
+        self.id.entry.file_name()
+    }
+
+    pub fn badge(&self) -> String {
+        self.file_name()
+            .rsplit_once('.')
+            .map(|(_, ext)| ext.to_ascii_uppercase())
+            .unwrap_or_default()
+    }
+
+    pub fn layered(&self) -> bool {
+        listed_import_kind(self.file_name()) == Some(GalleryImportFileKind::Psd)
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryItem {
     Drawing(GalleryDrawing),
     Stack(GalleryStack),
+    Importable(GalleryImportable),
 }
 
 impl GalleryItem {
@@ -397,6 +424,7 @@ impl GalleryItem {
         match self {
             Self::Drawing(drawing) => drawing.modified_ms,
             Self::Stack(stack) => stack.modified_ms,
+            Self::Importable(file) => file.modified_ms,
         }
     }
 
@@ -404,8 +432,19 @@ impl GalleryItem {
         match self {
             Self::Drawing(drawing) => &drawing.name,
             Self::Stack(stack) => &stack.name,
+            Self::Importable(file) => file.file_name(),
         }
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GalleryImportFilePromptView {
+    pub dialog: crate::DialogIntent,
+    pub target: GalleryRef,
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub cancel_label: String,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,6 +533,9 @@ pub enum GalleryAction {
         preset: Option<crate::PresetKey>,
     },
     Import,
+    ImportFile { target: GalleryRef },
+    ConfirmImportFile { target: GalleryRef },
+    CancelImportFile,
     CancelImport,
     OpenImportReport { target: GalleryRef },
     ImportSummaryToggleGroup { group: GalleryImportGroupKind },
@@ -537,6 +579,8 @@ pub struct GalleryState {
     pub subdirectories: Vec<(FolderId, String)>,
     pub drawings: Vec<GalleryDrawing>,
     #[serde(default)]
+    pub importables: Vec<GalleryImportable>,
+    #[serde(default)]
     pub pending_drawings: Vec<GalleryDrawing>,
     #[serde(default)]
     pub listed: bool,
@@ -553,6 +597,8 @@ pub struct GalleryState {
     pub import_progress: Option<GalleryImportProgressState>,
     #[serde(skip)]
     pub import_summary: Option<GalleryImportSummaryState>,
+    #[serde(skip)]
+    pub import_file_prompt: Option<GalleryRef>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -572,6 +618,7 @@ pub struct GalleryView {
     pub banner: Option<GalleryBannerView>,
     pub import_progress: Option<GalleryImportProgressView>,
     pub import_summary: Option<GalleryImportSummaryView>,
+    pub import_file_prompt: Option<GalleryImportFilePromptView>,
     pub can_return_to_canvas: bool,
     pub trash_note: Option<String>,
     pub capabilities: GalleryCapabilities,
@@ -914,6 +961,11 @@ pub fn gallery_item_a11y_label(item: &GalleryItem, localization: &Localizer) -> 
             args.set("count", stack.count);
             localization.format(MessageId::GALLERY_A11Y_STACK, &args)
         }
+        GalleryItem::Importable(file) => {
+            let mut args = FluentArgs::new();
+            args.set("name", file.file_name());
+            localization.format(MessageId::GALLERY_A11Y_IMPORTABLE, &args)
+        }
     }
 }
 
@@ -1156,6 +1208,39 @@ impl GalleryState {
         items
     }
 
+    fn importables_in(&self, stack: Option<&str>) -> Vec<GalleryItem> {
+        let mut files: Vec<&GalleryImportable> = self
+            .importables
+            .iter()
+            .filter(|file| {
+                file.stack.as_deref() == stack
+                    && self.folder_in_location(&file.id.folder, self.active_location.as_ref())
+            })
+            .collect();
+        files.sort_by(|a, b| {
+            b.modified_ms
+                .cmp(&a.modified_ms)
+                .then_with(|| a.file_name().cmp(b.file_name()))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        files.into_iter().cloned().map(GalleryItem::Importable).collect()
+    }
+
+    pub fn import_file_prompt_view(&self, localization: &Localizer) -> Option<GalleryImportFilePromptView> {
+        let target = self.import_file_prompt.as_ref()?;
+        let file = self.importables.iter().find(|file| &file.id == target)?;
+        let mut args = FluentArgs::new();
+        args.set("name", file.file_name());
+        Some(GalleryImportFilePromptView {
+            dialog: crate::DialogIntent::alert(),
+            target: target.clone(),
+            title: localization.format(MessageId::GALLERY_IMPORT_FILE_TITLE, &args),
+            message: localization.text(MessageId::GALLERY_IMPORT_FILE_BODY).to_string(),
+            confirm_label: localization.text(MessageId::COMMON_IMPORT).to_string(),
+            cancel_label: localization.text(MessageId::COMMON_CANCEL).to_string(),
+        })
+    }
+
     pub fn existing_names_in_scope(&self, stack: Option<&str>) -> Vec<&str> {
         self.effective_drawings()
             .filter(|d| {
@@ -1241,6 +1326,7 @@ impl GalleryState {
                         .cmp(&a.modified_ms())
                         .then_with(|| a.name().cmp(b.name()))
                 });
+                items.extend(self.importables_in(None));
                 if !trashed.is_empty() {
                     trashed.sort_by(|a, b| {
                         b.deleted_ms
@@ -1269,6 +1355,7 @@ impl GalleryState {
                 .into_iter()
                 .cloned()
                 .map(GalleryItem::Drawing)
+                .chain(self.importables_in(Some(name)))
                 .collect(),
             GalleryRoute::Trash => {
                 let mut trashed: Vec<_> = self
@@ -1376,7 +1463,7 @@ impl GalleryState {
                     let ids: Vec<GalleryRef> = self.drawings_in_stack(&stack.name).into_iter().map(|d| d.id.clone()).collect();
                     self.selected.extend(ids);
                 }
-                GalleryItem::Stack(_) => {}
+                GalleryItem::Stack(_) | GalleryItem::Importable(_) => {}
             }
         }
     }
@@ -1602,6 +1689,7 @@ impl GalleryState {
             banner: self.banner_view(localization),
             import_progress,
             import_summary,
+            import_file_prompt: self.import_file_prompt_view(localization),
             can_return_to_canvas,
             trash_note,
             capabilities,
@@ -1668,6 +1756,13 @@ fn build_item_context_menu(
         ContextMenuItem::command(label, UiAction::Gallery { action })
     };
     match item {
+        GalleryItem::Importable(file) => ContextMenu {
+            title: file.file_name().to_owned(),
+            sections: vec![vec![cmd(
+                localization.text(MessageId::COMMON_IMPORT).to_string(),
+                GalleryAction::ImportFile { target: file.id.clone() },
+            )]],
+        },
         GalleryItem::Drawing(drawing) if drawing.deleted_ms.is_some() => ContextMenu {
             title: drawing.name.clone(),
             sections: vec![

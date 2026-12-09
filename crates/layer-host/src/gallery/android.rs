@@ -864,6 +864,43 @@ mod tests {
     }
 
     #[test]
+    fn saf_and_mediastore_listings_report_importable_files_and_hide_others() {
+        let root = std::env::temp_dir().join(format!("capy-android-importables-{}", PortableId::random()));
+        fs::create_dir_all(&root).unwrap();
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        for dir in [&bridge.mediastore_dir, &bridge.saf_dir] {
+            fs::create_dir_all(dir.join("Studies")).unwrap();
+            fs::write(dir.join("Harbour.psd"), b"8BPS").unwrap();
+            fs::write(dir.join("Studies/Leaf.png"), b"\x89PNG").unwrap();
+            fs::write(dir.join("notes.txt"), b"words").unwrap();
+            fs::write(dir.join(".tmp-1-2.png"), b"staged").unwrap();
+        }
+        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
+        let listed = |backend: &AndroidGalleryBackend<MockAndroidBridge>| {
+            let listing = pollster::block_on(backend.list(1_000)).unwrap();
+            let mut names: Vec<(String, Option<String>)> = listing.importables.iter()
+                .filter(|file| file.id.folder == FolderId::primary())
+                .map(|file| (file.id.entry.0.clone(), file.stack.clone()))
+                .collect();
+            names.sort();
+            names
+        };
+        let expected = vec![("Harbour.psd".to_owned(), None), ("Studies/Leaf.png".to_owned(), Some("Studies".to_owned()))];
+        assert_eq!(listed(&backend), expected);
+
+        bridge.saf_granted.store(true, Ordering::Release);
+        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy Canvas Test")).unwrap();
+        assert_eq!(listed(&backend), expected);
+        let harbour = layer_ui::gallery::GalleryRef { folder: FolderId::primary(), entry: layer_ui::gallery::GalleryEntryId::new("Harbour.psd").unwrap() };
+        let opened = pollster::block_on(backend.open_file(&harbour)).unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut (opened.open_native.expect("SAF importable opens natively"))().unwrap(), &mut bytes).unwrap();
+        assert_eq!(bytes, b"8BPS");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn saf_store_smoke_mediastore_reconnect_saf_persistence_and_fallback_move() {
         let root = std::env::temp_dir().join(format!("capy-android-smoke-{}", PortableId::random()));
         fs::create_dir_all(&root).unwrap();

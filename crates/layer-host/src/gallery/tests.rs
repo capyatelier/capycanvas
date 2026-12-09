@@ -1247,3 +1247,47 @@ fn rename_stack_scopes_to_location_and_leaves_added_folders_untouched() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+fn listed_importables(listing: &GalleryListing) -> Vec<(&str, Option<&str>)> {
+    let mut names: Vec<_> = listing.importables.iter().map(|file| (file.id.entry.0.as_str(), file.stack.as_deref())).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files() {
+    let primary = temp_dir("importables-primary");
+    let cache = temp_dir("importables-cache");
+    let backend = make_backend(&primary, None, &cache);
+    let real = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Real.capy").unwrap() };
+    write_pkg(&backend, &real, None, "Desk", sample_package_bytes([64, 48], [1, 2, 3, 255])).unwrap();
+    fs::create_dir_all(primary.join("Studies")).unwrap();
+    for (rel, bytes) in [
+        ("Harbour.psd", b"8BPS".as_slice()),
+        ("Sky.JPG", b"\xFF\xD8\xFF"),
+        ("Sketch.clip", b"CSFCHUNK"),
+        ("Studies/Leaf.png", b"\x89PNG\r\n\x1a\n"),
+        ("notes.txt", b"words"),
+        ("Pencils.brushset", b"PK\x03\x04"),
+        ("Studies/readme.md", b"words"),
+        (".hidden.png", b"\x89PNG\r\n\x1a\n"),
+        ("._Sky.JPG", b"resource fork"),
+    ] {
+        fs::write(primary.join(rel), bytes).unwrap();
+    }
+    let before = block(backend.directory_stamp());
+    let listing = block(backend.list(1_000)).unwrap();
+    assert_eq!(
+        listed_importables(&listing),
+        vec![("Harbour.psd", None), ("Sketch.clip", None), ("Sky.JPG", None), ("Studies/Leaf.png", Some("Studies"))]
+    );
+    assert_eq!(listing.entries.iter().map(|entry| entry.drawing.name.as_str()).collect::<Vec<_>>(), vec!["Real"]);
+
+    fs::write(primary.join("Dusk.webp"), b"RIFF\0\0\0\0WEBP").unwrap();
+    assert_ne!(before, block(backend.directory_stamp()));
+    let harbour = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.psd").unwrap() };
+    let opened = block(backend.open_file(&harbour)).unwrap();
+    assert_eq!(opened.local_path.as_deref(), Some(primary.join("Harbour.psd").as_path()));
+    let _ = fs::remove_dir_all(&primary);
+    let _ = fs::remove_dir_all(&cache);
+}

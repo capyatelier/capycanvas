@@ -12,10 +12,10 @@ use layer_core::package::preview::Preview;
 use layer_ui::DestinationFingerprint;
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
-    GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryRef, NameError,
+    GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryImportable, GalleryRef, NameError,
     SaveConflictAction, TrashIndex, TrashRecord, conflict_copy_name, expired_trash_files,
-    resolve_save_conflict, restore_target, sanitize_name, unique_name, validate_drawing_name,
-    validate_stack_name,
+    listed_import_kind, resolve_save_conflict, restore_target, sanitize_name, unique_name,
+    validate_drawing_name, validate_stack_name,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
@@ -391,14 +391,17 @@ impl<S: GalleryStore> FolderGallery<S> {
         }
     }
 
-    async fn scan_stack_dir(&self, folder: &StoreFolder, stack_name: &str, stamp: &mut u64, entries: &mut Vec<GalleryListingEntry>) -> usize {
+    async fn scan_stack_dir(&self, folder: &StoreFolder, stack_name: &str, stamp: &mut u64, entries: &mut Vec<GalleryListingEntry>, importables: &mut Vec<GalleryImportable>) -> usize {
         let Ok(children) = self.store.list(&folder.id, stack_name).await else { return 0 };
         let mut count = 0u64;
         let mut drawings = 0usize;
         for child in children {
             count += 1;
             if child.is_dir || child.name.starts_with('.') { continue; }
-            let Some(stem) = capy_stem(&child.name).map(str::to_owned) else { continue };
+            let Some(stem) = capy_stem(&child.name).map(str::to_owned) else {
+                importables.extend(listed_importable(folder, join_rel(stack_name, &child.name), Some(stack_name), &child, stamp));
+                continue;
+            };
             let rel = join_rel(stack_name, &child.name);
             if let Some(item) = self.build_listing_entry(folder, rel, &stem, child, EntryPlacement::Stack(stack_name.to_owned()), stamp).await {
                 entries.push(item);
@@ -526,6 +529,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             let mut folders = Vec::with_capacity(specs.len());
             let mut subfolders = Vec::new();
             let mut entries = Vec::new();
+            let mut importables = Vec::new();
             let mut stamp = 0xcbf2_9ce4_8422_2325_u64;
 
             for folder in &specs {
@@ -564,13 +568,15 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                         mix_str(&mut stamp, &item.name);
                         mix_u64(&mut stamp, item.dir_stamp_ns);
                         subfolders.push((folder.id.clone(), item.name.clone()));
-                        drawings += self.scan_stack_dir(folder, &item.name, &mut stamp, &mut entries).await;
+                        drawings += self.scan_stack_dir(folder, &item.name, &mut stamp, &mut entries, &mut importables).await;
                     } else if let Some(stem) = capy_stem(&item.name).map(str::to_owned) {
                         let rel = item.name.clone();
                         if let Some(entry) = self.build_listing_entry(folder, rel, &stem, item, EntryPlacement::Root, &mut stamp).await {
                             entries.push(entry);
                             drawings += 1;
                         }
+                    } else {
+                        importables.extend(listed_importable(folder, item.name.clone(), None, &item, &mut stamp));
                     }
                 }
                 mix_u64(&mut stamp, root_items);
@@ -580,7 +586,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             }
 
             let dir_stamp = self.store.directory_stamp_override().unwrap_or(stamp);
-            Ok(GalleryListing { folders, subfolders, entries, dir_stamp })
+            Ok(GalleryListing { folders, subfolders, entries, importables, dir_stamp })
         })
     }
 
@@ -613,7 +619,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                                 }
                                 mix_u64(&mut stamp, sub_count);
                             }
-                        } else if !item.is_dir && !item.name.starts_with('.') && capy_stem(&item.name).is_some() {
+                        } else if !item.is_dir && !item.name.starts_with('.') && (capy_stem(&item.name).is_some() || listed_import_kind(&item.name).is_some()) {
                             mix_entry_stamp(&mut stamp, &item.name, item.modified_ms, item.len);
                         }
                     }
@@ -1282,6 +1288,19 @@ fn mix_str(hash: &mut u64, text: &str) {
         *hash ^= u64::from(*byte);
         *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
+}
+
+fn listed_importable(folder: &StoreFolder, rel: String, stack: Option<&str>, child: &StoreEntry, stamp: &mut u64) -> Option<GalleryImportable> {
+    listed_import_kind(&child.name)?;
+    let entry = GalleryEntryId::new(rel).ok()?;
+    mix_entry_stamp(stamp, &entry.0, child.modified_ms, child.len);
+    Some(GalleryImportable {
+        id: GalleryRef { folder: folder.id.clone(), entry },
+        stack: stack.map(str::to_owned),
+        modified_ms: child.modified_ms,
+        bytes: child.len,
+        cloud: child.cloud,
+    })
 }
 
 fn mix_entry_stamp(hash: &mut u64, name: &str, modified_ms: u64, bytes: u64) {

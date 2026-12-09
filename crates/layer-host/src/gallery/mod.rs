@@ -31,7 +31,7 @@ pub use thumb_cache::{
 use layer_core::package::ImmutableBacking;
 use layer_core::package::codec::PackageSummary;
 use layer_ui::gallery::{
-    CloudState, FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryDrawing,
+    CloudState, FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryDrawing, GalleryImportable,
     GalleryFolder, GalleryFolderKind, GalleryRef,
 };
 use layer_ui::{DestinationFingerprint, FingerprintWriter};
@@ -136,6 +136,7 @@ pub struct GalleryListing {
     pub folders: Vec<GalleryFolder>,
     pub subfolders: Vec<(FolderId, String)>,
     pub entries: Vec<GalleryListingEntry>,
+    pub importables: Vec<GalleryImportable>,
     pub dir_stamp: u64,
 }
 

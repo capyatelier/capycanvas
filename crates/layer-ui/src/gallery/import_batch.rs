@@ -70,6 +70,16 @@ pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImpor
     GalleryImportFileKind::Unsupported
 }
 
+pub fn listed_import_kind(file_name: &str) -> Option<GalleryImportFileKind> {
+    if file_name.starts_with('.') || is_system_import_file(file_name) {
+        return None;
+    }
+    match classify_import_file_kind(file_name, &[]) {
+        kind @ (GalleryImportFileKind::Psd | GalleryImportFileKind::Image) => Some(kind),
+        GalleryImportFileKind::Capy | GalleryImportFileKind::Unsupported => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GalleryImportGroupKind {

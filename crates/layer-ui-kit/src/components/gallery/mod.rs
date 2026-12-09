@@ -159,9 +159,17 @@ pub struct GalleryStackSpec<'a> {
     pub selected: bool,
 }
 
+pub struct GalleryImportableSpec<'a> {
+    pub title: &'a str,
+    pub badge: &'a str,
+    pub a11y_label: &'a str,
+    pub icon: &'static str,
+}
+
 pub enum GalleryItemSpec<'a> {
     Drawing(GalleryDrawingSpec<'a>),
     Stack(GalleryStackSpec<'a>),
+    Importable(GalleryImportableSpec<'a>),
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -606,6 +614,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             let viewport_preview = match &content.items[index] {
                 GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
                 GalleryItemSpec::Stack(stack) => stack_tile::stack_front_rect(&spec, viewport_cell, stack.cover_aspect),
+                GalleryItemSpec::Importable(_) => tile::importable_rect(&spec, viewport_cell),
             };
             item_rects.push((index, viewport_cell, viewport_preview));
             if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index) {
@@ -652,6 +661,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                     if let Some(rect) = edited {
                         rename_rect = Some(rect.translate(0.0, -scroll_scope.offset_y));
                     }
+                }
+                GalleryItemSpec::Importable(file) => {
+                    tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, index, cell, file, content, &mut grid_children);
                 }
             }
         }
@@ -748,6 +760,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                     false,
                     &mut ignored,
                 );
+            }
+            GalleryItemSpec::Importable(file) => {
+                tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, ghost.index, ghost.rect, file, content, &mut ignored);
             }
         }
         scope.end(ctx);

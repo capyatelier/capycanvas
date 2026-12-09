@@ -8,7 +8,7 @@ use crate::metrics::gallery as gm;
 use crate::{CapyTextInput, CapyTheme, GalleryTokens};
 
 use super::{
-    GalleryDrawingSpec, GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryRenameSpec,
+    GalleryDrawingSpec, GalleryImportableSpec, GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryRenameSpec,
     GalleryScreenContent, gallery_rename_error_node_id, item_cell_node, paint_pill,
     paint_select_check, pill_width,
 };
@@ -311,4 +311,88 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     }
 
     None
+}
+
+pub(crate) fn importable_rect(spec: &GalleryLayoutSpec, cell: Rect) -> Rect {
+    spec.drawing_rect_for_cell(cell, Some(gm::IMPORTABLE_ASPECT))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    tokens: &GalleryTokens,
+    spec: &GalleryLayoutSpec,
+    index: usize,
+    cell: Rect,
+    file: &GalleryImportableSpec<'_>,
+    content: &GalleryScreenContent<'_>,
+    grid_children: &mut Vec<NodeId>,
+) {
+    let part = GalleryPart::Item(index);
+    let node_id = part.node();
+    let hit = controls.hit(part);
+    let state = ctx.interaction_for_owned(&controls.owner, &hit, Some(node_id));
+    let area = spec.preview_rect_for_cell(cell);
+    let preview = importable_rect(spec, cell);
+    let caption = Rect::new(
+        cell.x,
+        area.max_y() + gm::CAPTION_GAP,
+        cell.width,
+        (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
+    );
+
+    if !preview.is_empty() {
+        let radii = Radii::uniform(tokens.card_radius);
+        ctx.declare(preview)
+            .shape(tokens.corner_shape)
+            .radii(radii)
+            .fill(tokens.stack_mid_fill)
+            .finish();
+        ctx.declare(preview)
+            .icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE))
+            .finish();
+        ctx.declare(preview)
+            .shape(tokens.corner_shape)
+            .radii(radii)
+            .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
+            .border(ctk::Border::new(tokens.bar_border, gm::IMPORTABLE_BORDER_WIDTH))
+            .focus_ring(tokens.focus_ring(state))
+            .finish();
+    }
+
+    if !file.badge.is_empty() {
+        let w = pill_width(ctx, tokens, file.badge);
+        let x = if content.rtl { preview.max_x() - gm::PILL_INSET - w } else { preview.x + gm::PILL_INSET };
+        let rect = Rect::new(x, preview.y + gm::PILL_INSET, w, gm::PILL_HEIGHT);
+        paint_pill(ctx, tokens, rect, tokens.device_pill_fill, tokens.device_pill_text, file.badge);
+    }
+
+    let bound = MountedControl {
+        hit,
+        spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
+        shape: MountedHitShape::Rect,
+    }
+    .bind(ctx, controls.owner, cell, spec.scroll_viewport);
+
+    if bound.is_some() && ctx.declares_a11y() {
+        let a11y_label = file.a11y_label.to_owned();
+        ctx.a11y_owned_scrolled(None, node_id, controls.owner, cell, spec.scroll_viewport, move || {
+            item_cell_node(format!("gallery-item-{index}"), &a11y_label, cell, false, false)
+        });
+        grid_children.push(node_id);
+    }
+
+    let max_title_lines = if spec.phone { 2 } else { 1 };
+    let title_h = (tokens.title_style.line_height * max_title_lines as f32).min(caption.height);
+    let title_rect = Rect::new(caption.x, caption.y, caption.width, title_h);
+    let mut title_el = ctx.declare(title_rect)
+        .text(file.title, tokens.title_style, tokens.title_color, TextAlign::Center)
+        .max_lines(Some(max_title_lines))
+        .text_truncate(TextTruncate::Ellipsis);
+    if max_title_lines > 1 {
+        title_el = title_el.text_wrap(TextWrap::Word);
+    }
+    title_el.finish();
 }
