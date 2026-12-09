@@ -526,6 +526,43 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn folder_bookmark_round_trips_a_real_security_scope() {
+        struct TestFolder(std::path::PathBuf);
+
+        impl Drop for TestFolder {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("ctk-folder-bookmark-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let folder = TestFolder(dir);
+        let dir = folder.0.canonicalize().unwrap();
+        std::fs::write(dir.join("drawing"), b"bookmark round trip").unwrap();
+
+        let token = create_folder_bookmark(&dir).unwrap();
+        assert!(token.starts_with(BOOKMARK_TOKEN_PREFIX));
+        let (resolved, scope, _) = resolve_folder_bookmark(&token).unwrap();
+        assert_eq!(resolved.canonicalize().unwrap(), dir);
+        assert!(scope.is_some(), "Resolved folder bookmark did not grant a security scope");
+        assert_eq!(std::fs::read(resolved.join("drawing")).unwrap(), b"bookmark round trip");
+        drop(scope);
+
+        assert!(resolve_folder_bookmark("").is_err());
+        let (legacy, scope, refreshed) = resolve_folder_bookmark(dir.to_str().unwrap()).unwrap();
+        assert_eq!(legacy, dir);
+        assert!(scope.is_none());
+        assert!(refreshed.is_none());
+        assert!(resolve_folder_bookmark(&encode_bookmark_token(b"not a bookmark")).is_err());
+
+        drop(folder);
+        assert!(!dir.exists());
+    }
+
     #[test]
     fn bookmark_token_round_trips_bytes_and_rejects_corrupt_input() {
         let sample = [0x00, 0x1a, 0xfe, 0x7b, 0xff];
