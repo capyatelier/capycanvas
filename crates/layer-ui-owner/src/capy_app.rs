@@ -1403,6 +1403,7 @@ impl CtkApp for CapyCtkApp {
                 }
             }
             AppEvent::ScenePresented { scene_seq, retain_from, scroll_offsets, pointer, now_ns } => {
+                self.host.note_frame_presented(scene_seq);
                 let popup_changed = self.host.ack_scene_presented_retaining(scene_seq, retain_from);
                 let scroll_changed = self.host.ack_presented_scrolls(scene_seq, scroll_offsets);
                 let hover = self.host.presented_hover(
@@ -1676,6 +1677,7 @@ impl CtkApp for CapyCtkApp {
 
     fn on_scene_submitted(&mut self, scene_seq: u64) {
         self.host.record_submitted_scene(scene_seq);
+        self.host.note_frame_submitted(scene_seq);
     }
 
     fn active_popup(&self, slot: PopupSlot, scale: f32) -> Option<ctk::PopupSurfaceSpec> {

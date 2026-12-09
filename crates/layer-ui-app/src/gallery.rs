@@ -1826,6 +1826,58 @@ mod tests {
     }
 
     #[test]
+    fn cold_open_shows_the_tile_thumbnail_on_its_first_frame_however_late_it_is_built() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let alpha_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
+        let mut closed_item = sample_drawing("Alpha", false, false);
+        if let GalleryItem::Drawing(d) = &mut closed_item {
+            d.open_tab = None;
+        }
+        let mut view = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![closed_item], ..GalleryView::default() };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        host.set_gallery_thumb(crate::textures::gallery_thumb_key(&alpha), 1, alpha_thumb);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        host.note_frame_submitted(1);
+        host.note_frame_presented(1);
+        let tile = host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| {
+                matches!(host.latest_layout().parts.gallery(*hit), Some(layer_ui_kit::components::gallery::GalleryPart::Item(0))).then_some(*rect)
+            })
+            .expect("painted tile");
+
+        let open_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Canvas;
+        view.active_drawing = Some(alpha);
+        view.active_canvas_size = Some([1920, 1080]);
+        host.update_snapshot(gallery_snapshot(&base, view), open_start);
+        let first_ns = open_start + 170_000_000;
+        let built = host.build_scene(viewport, 1.0, Some(true), first_ns);
+        host.note_frame_submitted(2);
+        host.note_frame_presented(2);
+        let thumbnails: Vec<ctk_scene::Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == alpha_thumb => Some(*rect),
+            _ => None,
+        }).collect();
+        assert_eq!(thumbnails.len(), 1, "the hero shows the tile's thumbnail in place of the tile: {thumbnails:?}");
+        assert!(tile.contains([thumbnails[0].x + thumbnails[0].width * 0.5, thumbnails[0].y + thumbnails[0].height * 0.5]), "{tile:?} {thumbnails:?}");
+        let first = switch_sample(&host, first_ns);
+        assert!(first.hides_tile && !first.show_primary && first.hero_progress == 1.0, "{first:?}");
+
+        let stalled_ns = first_ns + 170_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(true), stalled_ns);
+        let next = switch_sample(&host, stalled_ns);
+        assert!(next.hero_progress > 0.85 && next.hero_progress < 1.0, "a stalled frame advances the flight one clamped step: {next:?}");
+    }
+
+    #[test]
     fn create_flies_paper_stand_in_at_document_aspect_without_stale_texture() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];

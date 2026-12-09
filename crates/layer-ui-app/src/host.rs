@@ -592,6 +592,14 @@ impl WorkspaceHost {
         self.inputs.submit(scene_seq, self.state.layout.clone());
     }
 
+    pub fn note_frame_submitted(&mut self, scene_seq: u64) {
+        self.state.screen_switch.note_scene_submitted(scene_seq);
+    }
+
+    pub fn note_frame_presented(&mut self, scene_seq: u64) {
+        self.state.screen_switch.note_scene_presented(scene_seq);
+    }
+
     pub fn ack_scene_presented(&mut self, scene_seq: u64) {
         self.ack_scene_presented_retaining(scene_seq, scene_seq);
     }
