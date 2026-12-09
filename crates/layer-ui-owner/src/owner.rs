@@ -2801,11 +2801,19 @@ impl OwnerRuntime {
         session.renderer_mut().present_frames = true;
 
         let previous_selected = self.drawing_tabs.selected();
-        let previous_doc_id = self.session.engine().document().scene().artwork().id;
-        let incoming_doc_id = session.engine().document().scene().artwork().id;
+        let previous_identity = (
+            self.session.engine().document().scene().artwork().id,
+            self.session.engine().document().owner,
+            self.session.state().document_file.epoch,
+        );
+        let incoming_identity = (
+            session.engine().document().scene().artwork().id,
+            session.engine().document().owner,
+            session.state().document_file.epoch,
+        );
         self.drawing_tabs
             .adopt_session(&mut self.session, session, startup_drawing);
-        if self.drawing_tabs.selected() == previous_selected && previous_doc_id != incoming_doc_id {
+        if self.drawing_tabs.selected() == previous_selected && previous_identity != incoming_identity {
             self.clear_gallery_tab_state(previous_selected);
         }
         self.finish_active_session_swap()?;
@@ -2847,8 +2855,17 @@ impl OwnerRuntime {
     }
 
     fn close_active_tab(&mut self) -> Result<(), String> {
+        self.close_active_tab_inner(true)
+    }
+
+    fn close_active_tab_inner(&mut self, flush_gallery: bool) -> Result<(), String> {
         let closing = self.drawing_tabs.selected();
-        self.flush_closing_gallery_tab_before_drop(closing);
+        let keep_recovery = if flush_gallery {
+            self.flush_closing_gallery_tab_before_drop(closing)
+        } else {
+            self.clear_gallery_tab_state(closing);
+            false
+        };
         let geom = self.geometry();
         let geometry = self.shared.canvas_geometry.clone();
         let env = WorkerSpawnEnv {
@@ -2875,7 +2892,11 @@ impl OwnerRuntime {
         )?;
         if closed {
             self.finish_active_session_swap()?;
-            self.take_recovered_tab(closing, false);
+            if keep_recovery {
+                self.checkpoint_recovery_soon();
+            } else {
+                self.take_recovered_tab(closing, false);
+            }
         }
         Ok(())
     }
@@ -4245,7 +4266,7 @@ impl ModelApp for OwnerLoopState {
                 next.at(now_wait.saturating_add(period_ns));
             }
         }
-        if let Some(deadline) = self.rt.poll_gallery(now_wait, wall_now_ms()) { next.at(deadline); }
+        if let Some(deadline) = self.rt.poll_gallery(now_wait) { next.at(deadline); }
         next
     }
 

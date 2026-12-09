@@ -9,7 +9,7 @@ use layer_ui::{DestinationFingerprint, UiSession};
 
 type RestoreOutcome = Result<Option<(Box<Restored>, Option<DestinationFingerprint>)>, String>;
 use layer_ui_kit::components::header::overlays::{RecoveryOffer, RecoveryPrompt};
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 use ctk_runtime::platform::JobLane;
 use std::sync::{Arc, Mutex};
@@ -49,6 +49,13 @@ pub struct RecoveryReply(pub(crate) Done);
 
 enum Prompt { Drawing(String), SetAside(PathBuf) }
 
+struct HeldRecovery {
+    id: u64,
+    key: String,
+    capture: layer_ui::SessionCapture,
+    stamp: layer_ui::SessionStamp,
+}
+
 pub(super) struct OwnerRecovery {
     lane: JobLane,
     window: Session,
@@ -61,6 +68,8 @@ pub(super) struct OwnerRecovery {
     set_aside: VecDeque<Notice>,
     installed: BTreeSet<u64>,
     closed: BTreeSet<u64>,
+    held: BTreeMap<u64, HeldRecovery>,
+    next_held_id: u64,
     next_checkpoint: web_time::Instant,
     closing: bool,
     last_error: Option<String>,
@@ -161,7 +170,7 @@ impl OwnerRecovery {
         if !started { return Err("Session recovery could not start".into()); }
         Ok(Self {
             lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
-            closed: BTreeSet::new(), next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
+            closed: BTreeSet::new(), held: BTreeMap::new(), next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
         })
     }
 
@@ -216,7 +225,17 @@ impl OwnerRuntime {
     }
 
     pub(super) fn recovery_live_keys(&self) -> Vec<String> {
-        self.drawing_tabs.order().iter().filter_map(|&id| self.recovery_key(id)).collect()
+        self.drawing_tabs
+            .order()
+            .iter()
+            .filter_map(|&id| self.recovery_key(id))
+            .chain(
+                self.recovery
+                    .as_ref()
+                    .into_iter()
+                    .flat_map(|recovery| recovery.held.values().map(|held| held.key.clone())),
+            )
+            .collect()
     }
 
     fn surface_recovery_error(&mut self, error: String) {
@@ -397,7 +416,24 @@ impl OwnerRuntime {
             }
             live.push(drawing);
         }
-        let active = if live.iter().any(|drawing| drawing.id == selected) { selected } else { 0 };
+        for held in recovery.held.values() {
+            let drawing = SessionDrawing { id: held.id, key: held.key.clone() };
+            let current = stores.is_current(held.id, &held.stamp);
+            if !current || force {
+                captures.push(Capture {
+                    drawing: drawing.clone(),
+                    capture: held.capture.clone(),
+                    stamp: held.stamp.clone(),
+                    prepare: None,
+                });
+            }
+            live.push(drawing);
+        }
+        let active = if live.iter().any(|drawing| drawing.id == selected) {
+            selected
+        } else {
+            live.first().map_or(0, |drawing| drawing.id)
+        };
         Ok((live, active, captures))
     }
 
@@ -436,6 +472,11 @@ impl OwnerRuntime {
         self.drawing_tabs.order().iter().any(|&id| self.drawing_tabs.session_for(&self.session, id).is_some_and(|session| {
             session.state().document_file.modified && stores.is_none_or(|stores| !stores.is_current(id, &session.session_stamp()))
         }))
+            || self.recovery.as_ref().is_some_and(|recovery| {
+                recovery.held.values().any(|held| {
+                    stores.is_none_or(|stores| !stores.is_current(held.id, &held.stamp))
+                })
+            })
     }
 
     pub(super) fn begin_clean_exit(&mut self) -> bool {
@@ -456,6 +497,81 @@ impl OwnerRuntime {
                 false
             }
         }
+    }
+
+    pub(super) fn hold_closing_recovery(&mut self, id: u64) -> Option<u64> {
+        let session = self.drawing_tabs.session_for(&self.session, id)?;
+        let stamp = session.session_stamp();
+        let capture = session.capture_session().ok()?;
+        let recovery = self.recovery.as_mut()?;
+        let stores = recovery.stores.clone()?;
+        if recovery.installed.insert(id) && stores.install_storage(id, session).is_err() {
+            recovery.installed.remove(&id);
+            return None;
+        }
+        let key = stores.bind(id, None).ok()?.key().to_owned();
+        let held_id = recovery.next_held_id;
+        recovery.next_held_id = recovery.next_held_id.saturating_sub(1).max(1);
+        recovery.installed.remove(&id);
+        stores.transfer_binding(id, held_id);
+        recovery.held.insert(held_id, HeldRecovery { id: held_id, key, capture, stamp });
+        Some(held_id)
+    }
+
+    pub(super) fn update_held_recovery_gallery_save(
+        &mut self,
+        held_id: u64,
+        origin: layer_ui::gallery::DocumentOrigin,
+        location: Option<layer_ui::DocumentLocation>,
+        fingerprint: DestinationFingerprint,
+        saved_cp: u64,
+    ) {
+        let Some(held) = self.recovery.as_mut().and_then(|recovery| recovery.held.get_mut(&held_id)) else {
+            return;
+        };
+        let checkpoint = held.stamp.checkpoint;
+        for state in [&mut held.capture.state, &mut held.stamp.state] {
+            state.gallery = Some(origin.clone());
+            if let Some(location) = &location {
+                state.location = Some(location.clone());
+                state.unsaved_name = None;
+            }
+            state.destination = Some(fingerprint.clone());
+            state.unpublished = false;
+            state.recovered = false;
+            if saved_cp != checkpoint {
+                state.saved_checkpoint = saved_cp;
+            } else {
+                state.saved_rasters = Some(0);
+            }
+        }
+        self.checkpoint_recovery_soon();
+    }
+
+    pub(super) fn release_held_recovery(&mut self, held_id: u64) {
+        let Some(recovery) = self.recovery.as_mut() else { return };
+        let Some(held) = recovery.held.remove(&held_id) else { return };
+        if let Some(stores) = &recovery.stores {
+            stores.release_binding(held_id);
+        }
+        recovery.send(Job::Close(held.key));
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_recovery_current(&self) -> bool {
+        let Some(recovery) = self.recovery.as_ref() else { return false };
+        let Some(stores) = recovery.stores.as_ref() else { return false };
+        !recovery.held.is_empty()
+            && recovery.is_idle()
+            && recovery
+                .held
+                .values()
+                .all(|held| stores.is_current(held.id, &held.stamp))
+    }
+
+    #[cfg(test)]
+    pub(super) fn held_recovery_count(&self) -> usize {
+        self.recovery.as_ref().map_or(0, |recovery| recovery.held.len())
     }
 
     pub(super) fn take_recovered_tab(&mut self, id: u64, keep_out: bool) {

@@ -135,9 +135,16 @@ impl GallerySaveSchedule {
             self.staged_untouched = false;
             self.last_edit_checkpoint = Some(checkpoint);
             self.last_edit_ms = Some(now_ms);
-        } else if !self.staged_untouched {
-            self.last_edit_ms = Some(now_ms);
         }
+    }
+
+    pub fn note_raster_edit(&mut self, checkpoint: u64, now_ms: u64) {
+        self.staged_untouched = false;
+        self.last_edit_checkpoint = Some(checkpoint);
+        if self.last_written_checkpoint == Some(checkpoint) {
+            self.last_written_checkpoint = None;
+        }
+        self.last_edit_ms = Some(now_ms);
     }
 
     pub fn next_due_ms(&self, current_checkpoint: u64) -> Option<u64> {
@@ -232,14 +239,15 @@ impl GallerySaveSchedule {
                 self.last_edit_ms = None;
                 return None;
             }
-            if self.last_edit_ms.is_none() {
+            if self.last_edit_checkpoint != Some(current_checkpoint) {
+                self.note_edit(current_checkpoint, now_ms);
+            } else if self.last_edit_ms.is_none() {
                 self.last_edit_ms = Some(now_ms);
             }
             pending.filter(|trigger| self.trigger_qualifies(*trigger, current_checkpoint, now_ms))
         } else {
-            if self.last_edit_ms.is_none() {
-                self.last_edit_ms = Some(now_ms);
-            }
+            self.last_edit_checkpoint = Some(current_checkpoint);
+            self.last_edit_ms = Some(now_ms);
             if current_checkpoint != checkpoint {
                 pending.filter(|trigger| trigger.waits_for_flush())
             } else {

@@ -442,6 +442,18 @@ impl GallerySaveToken {
     pub fn edit_checkpoint(&self) -> u64 {
         self.checkpoint.edit_checkpoint
     }
+
+    pub fn document_id(&self) -> PortableId {
+        self.checkpoint.document
+    }
+
+    pub fn document_owner(&self) -> u64 {
+        self.checkpoint.owner
+    }
+
+    pub fn session_generation(&self) -> u64 {
+        self.checkpoint.session_generation
+    }
 }
 
 struct FileBoundary {
@@ -1167,6 +1179,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok((capture, token))
     }
 
+    pub fn matches_gallery_save_token(&self, token: &GallerySaveToken) -> bool {
+        token.checkpoint.document == self.engine.document().artwork.id
+            && token.checkpoint.owner == self.engine.document().owner
+            && token.checkpoint.session_generation == self.state.document_file.epoch
+    }
+
     pub fn record_gallery_save(
         &mut self,
         token: GallerySaveToken,
@@ -1178,10 +1196,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(location) = &location {
             location.validate().map_err(|error| error.message(self.localization()))?;
         }
-        if token.checkpoint.document != self.engine.document().artwork.id
-            || token.checkpoint.owner != self.engine.document().owner
-            || token.checkpoint.session_generation != self.state.document_file.epoch
-        {
+        if !self.matches_gallery_save_token(&token) {
             return Ok(UiChange::default());
         }
         self.files.saved_checkpoint = token.checkpoint.edit_checkpoint;
@@ -1229,6 +1244,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn discard_closed_document(&mut self, document: Document) -> Result<UiChange, String> {
         let _ = self.park_document();
+        *self.asset_writer.lock().unwrap() = Default::default();
         self.engine.replace_document_idle(document);
         let next_epoch = self.state.document_file.epoch.wrapping_add(1);
         self.files = DocumentFiles::default();

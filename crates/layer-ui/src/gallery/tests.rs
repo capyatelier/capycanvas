@@ -93,6 +93,13 @@ fn save_schedule_coalesces_pauses_and_discards_untouched_blanks_on_leave() {
     assert!(!staged.is_staged_untouched());
     assert!(staged.is_dirty(2));
     assert_eq!(staged.next_due_ms(2), Some(10_000 + GALLERY_IDLE_SAVE_MS));
+    staged.note_edit(2, 10_000 + GALLERY_IDLE_SAVE_MS / 2);
+    staged.note_edit(2, 10_000 + GALLERY_IDLE_SAVE_MS);
+    assert_eq!(
+        staged.next_due_ms(2),
+        Some(10_000 + GALLERY_IDLE_SAVE_MS),
+        "repeated polls with unchanged checkpoint must not move the idle deadline"
+    );
     assert_eq!(
         staged.request_write(GallerySaveTrigger::IdlePause, 2, 10_000 + GALLERY_IDLE_SAVE_MS - 1),
         GalleryWriteDisposition::Skip
