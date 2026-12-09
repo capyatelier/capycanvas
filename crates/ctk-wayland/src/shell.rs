@@ -1637,6 +1637,18 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         true
     }
 
+    fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
+        let xdg_surface = self.xdg_surface.clone();
+        let conn = self.conn.clone();
+        Some(Arc::new(move |serial, logical| {
+            xdg_surface.set_window_geometry(0, 0, logical[0] as i32, logical[1] as i32);
+            if serial != 0 {
+                xdg_surface.ack_configure(serial);
+            }
+            let _ = conn.flush();
+        }))
+    }
+
     fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
         Err("The canvas composes the UI into the window surface".into())
     }
@@ -1668,13 +1680,7 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         }
     }
 
-    fn ack_main_configure(&self, serial: u32, logical: [u32; 2]) {
-        self.xdg_surface
-            .set_window_geometry(0, 0, logical[0] as i32, logical[1] as i32);
-        if serial != 0 {
-            self.xdg_surface.ack_configure(serial);
-        }
-    }
+    fn ack_main_configure(&self, _serial: u32, _logical: [u32; 2]) {}
 
     fn request_main_frame_callback(&self) {
         let _ = self.surface.frame(&self.qh, ());

@@ -1377,6 +1377,7 @@ impl OwnerRuntime {
     }
 
     fn frame_demand(&self, now_ns: u64) -> Demand {
+        self.shared.composed_chrome.set_canvas_idle(self.gallery.is_canvas_idle() || self.canvas_stopped);
         if self.waiting_for_worker || self.canvas_stopped || self.gallery.is_canvas_idle() {
             return Demand::Wait;
         }
@@ -3538,6 +3539,7 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::CanvasGeometry { layout } => {
+                self.rt.shared.composed_chrome.set_canvas_idle(self.rt.gallery.is_canvas_idle() || self.rt.canvas_stopped);
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
                 let scale = OutputScale::new(layout.scale);
                 let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;

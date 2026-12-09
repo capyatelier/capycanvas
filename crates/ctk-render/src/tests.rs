@@ -3618,9 +3618,9 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     chrome.present_with({ let presents = presents.clone(); Arc::new(move || { presents.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) });
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
-    chrome.publish(&chrome_texture, 1, &[], Vec::new());
+    chrome.publish(&chrome_texture, 1, [48, 32], 1.0, 0.0, None, &[], Vec::new());
     assert_eq!(chrome.take_damage(), vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
-    chrome.publish(&chrome_texture, 2, &[hover], Vec::new());
+    chrome.publish(&chrome_texture, 2, [48, 32], 1.0, 0.0, None, &[hover], Vec::new());
     assert_eq!(chrome.take_damage(), vec![hover], "later UI frames damage only what they redrew");
     assert!(chrome.take_damage().is_empty());
     let frame = chrome.latest().unwrap();
@@ -4008,4 +4008,35 @@ fn scaled_dialog_surface_transforms_text_glyphs_icons_and_quads_rigidly_with_fra
         (title_center - card_center).abs() <= 2.0,
         "zoomed dialog title ink center {title_center} drifted from card center {card_center} (ink {min_x}..{max_x})"
     );
+}
+
+#[test]
+fn composed_chrome_configure_commits_only_for_matching_generation_and_physical_size() {
+    let chrome = crate::ComposedChrome::default();
+    let committed = Arc::new(std::sync::Mutex::new(Vec::<(u32, [u32; 2])>::new()));
+    chrome.set_configure_committer({
+        let committed = Arc::clone(&committed);
+        Arc::new(move |serial, logical| committed.lock().unwrap().push((serial, logical)))
+    });
+
+    chrome.queue_configure(crate::ChromeConfigure {
+        generation: 2,
+        serial: 11,
+        logical: [1920, 1080],
+        physical: [1920, 1080],
+    });
+    assert!(!chrome.commit_configure(1, [1440, 900]), "earlier generation must not consume newer configure");
+    assert!(!chrome.commit_configure(2, [1440, 900]), "mismatched physical size must not consume configure");
+    assert!(committed.lock().unwrap().is_empty());
+
+    chrome.queue_configure(crate::ChromeConfigure {
+        generation: 3,
+        serial: 0,
+        logical: [1920, 1080],
+        physical: [2880, 1620],
+    });
+    assert!(!chrome.commit_configure(2, [1920, 1080]), "superseded generation must not commit");
+    assert!(chrome.commit_configure(3, [2880, 1620]), "matching generation and size commits preserving non-zero serial");
+    assert_eq!(*committed.lock().unwrap(), vec![(11, [1920, 1080])]);
+    assert!(!chrome.commit_configure(3, [2880, 1620]), "committed configure fires only once");
 }

@@ -11,10 +11,21 @@ pub const CHROME_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACH
     .union(wgpu::TextureUsages::COPY_SRC)
     .union(wgpu::TextureUsages::TEXTURE_BINDING);
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ChromeConfigure {
+    pub generation: u64,
+    pub serial: u32,
+    pub logical: [u32; 2],
+    pub physical: [u32; 2],
+}
+
 #[derive(Clone)]
 pub struct ChromeFrame {
     pub texture: wgpu::Texture,
     pub geometry: u64,
+    pub physical: [u32; 2],
+    pub scale: f64,
+    pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<PixelRect>,
 }
@@ -67,7 +78,12 @@ pub trait PresentChrome: Fn() + ctk_loop::MaybeSend + ctk_loop::MaybeSync {}
 
 impl<F: Fn() + ctk_loop::MaybeSend + ctk_loop::MaybeSync> PresentChrome for F {}
 
+pub trait CommitConfigure: Fn(u32, [u32; 2]) + ctk_loop::MaybeSend + ctk_loop::MaybeSync {}
+
+impl<F: Fn(u32, [u32; 2]) + ctk_loop::MaybeSend + ctk_loop::MaybeSync> CommitConfigure for F {}
+
 type Present = Arc<dyn PresentChrome>;
+type Committer = Arc<dyn CommitConfigure>;
 
 #[derive(Clone)]
 pub struct CanvasGpu {
@@ -91,9 +107,12 @@ impl Default for CanvasGpuOpening {
 #[derive(Default)]
 pub struct ComposedChrome {
     composing: AtomicBool,
+    canvas_idle: AtomicBool,
     frame: Mutex<Option<ChromeFrame>>,
     damage: Mutex<Vec<PixelRect>>,
     present: Mutex<Option<Present>>,
+    pending_configure: Mutex<Option<ChromeConfigure>>,
+    configure_committer: Mutex<Option<Committer>>,
     canvas_gpu: Mutex<CanvasGpuOpening>,
 }
 
@@ -106,6 +125,25 @@ impl ComposedChrome {
 
     pub fn composes(&self) -> bool {
         self.composing.load(Ordering::Acquire)
+    }
+
+    pub fn set_canvas_idle(&self, idle: bool) { self.canvas_idle.store(idle, Ordering::Release); }
+    pub fn canvas_idle(&self) -> bool { self.canvas_idle.load(Ordering::Acquire) }
+    pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
+
+    pub fn commit_configure(&self, generation: u64, physical: [u32; 2]) -> bool {
+        let ready = {
+            let mut pending = self.pending_configure.lock().unwrap();
+            match *pending {
+                Some(cfg) if cfg.generation <= generation && cfg.physical == physical => pending.take(),
+                _ => None,
+            }
+        };
+        let Some(cfg) = ready else { return false };
+        if let Some(commit) = self.configure_committer.lock().unwrap().clone() {
+            commit(cfg.serial, cfg.logical);
+        }
+        true
     }
 
     pub fn open_canvas_gpu(&self, opened: Result<CanvasGpu, String>) {
@@ -137,12 +175,38 @@ impl ComposedChrome {
         }
     }
 
-    pub fn publish(&self, texture: &wgpu::Texture, geometry: u64, damage: &[PixelRect], coverage: Vec<PixelRect>) {
+    pub fn queue_configure(&self, next: ChromeConfigure) {
+        let mut pending = self.pending_configure.lock().unwrap();
+        *pending = Some(match *pending {
+            Some(prev) if prev.generation > next.generation => prev,
+            Some(prev) => ChromeConfigure {
+                generation: next.generation,
+                serial: if next.serial != 0 { next.serial } else { prev.serial },
+                logical: next.logical,
+                physical: next.physical,
+            },
+            None => next,
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish(
+        &self,
+        texture: &wgpu::Texture,
+        geometry: u64,
+        physical: [u32; 2],
+        scale: f64,
+        corner_radius: f32,
+        configure: Option<ChromeConfigure>,
+        damage: &[PixelRect],
+        coverage: Vec<PixelRect>,
+    ) {
         {
+            if let Some(next) = configure { self.queue_configure(next); }
             let mut frame = self.frame.lock().unwrap();
-            let resized = frame.as_ref().is_none_or(|frame| frame.texture != *texture);
+            let resized = frame.as_ref().is_none_or(|frame| frame.texture != *texture || frame.physical != physical);
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
-            *frame = Some(ChromeFrame { texture: texture.clone(), geometry, revision, coverage });
+            *frame = Some(ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage });
             let mut untaken = self.damage.lock().unwrap();
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
             untaken.extend(if resized { std::slice::from_ref(&full) } else { damage });

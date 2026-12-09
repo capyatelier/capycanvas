@@ -5,7 +5,7 @@ use crate::{
     frame_clock::{FrameClock, PresentTiming},
     pacing::{FrameAim, FrameFeedback},
     platform::{CanvasPlatform, InkPresentation},
-    surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion},
+    surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale},
 };
 use layer_core::{AssetId, authored::{SceneSnapshot, OccurrenceHandle, SourceTarget, EvaluationContext, ArtworkCapture}};
 use layer_render::{
@@ -3615,7 +3615,7 @@ impl Worker {
         let Some(frame) = self.composed_chrome().and_then(|chrome| chrome.latest()) else { return false; };
         frame.revision != self.shown_chrome
             && (!self.canvas_ready_for_composed()
-                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch)))
+                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
     }
 
     fn presents_chrome_alone(&self) -> bool {
@@ -3627,9 +3627,7 @@ impl Worker {
         self.chrome_layer.clone().filter(|chrome| chrome.composes())
     }
 
-    fn chrome_overlay(&mut self) -> Option<ComposedDraw> {
-        let chrome = self.composed_chrome()?;
-        let frame = chrome.latest()?;
+    fn chrome_overlay(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) -> Option<ComposedDraw> {
         self.shown_chrome = frame.revision;
         let (format, color, turns) = (self.config.format, self.presenter.surface_color(), self.presenter.quarter_turns());
         let overlay = match self.chrome_overlay.take() {
@@ -3726,11 +3724,11 @@ impl Worker {
                 return Ok(());
             };
             match self.last_view.filter(|_| self.canvas_ready_for_composed()) {
-                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch)) => {
-                    self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), [view.width_px, view.height_px]) => {
+                    self.present_to_surface(view, None, Some((chrome, frame)), aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
                 Some(_) => self.pending_present = false,
-                None if frame.revision != self.shown_chrome => self.present_ui_alone(&frame)?,
+                None if frame.revision != self.shown_chrome => self.present_ui_alone(&chrome, &frame)?,
                 None => (),
             }
             return Ok(());
@@ -3740,7 +3738,7 @@ impl Worker {
         let Some(view) = self.last_view.filter(|_| self.renderer.has_presentable_frame()) else { return Ok(()); };
         let epoch = [self.geometry.expect("rendered geometry").epoch, self.chrome.requested];
         if epoch[0] == 0 || self.last_canvas_epoch == Some(epoch) {
-            self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+            self.present_to_surface(view, None, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         } else {
             let wake = self.wake.clone();
             let owner = self.presented_chrome.owner;
@@ -3752,12 +3750,12 @@ impl Worker {
             let mut timing = timing;
             wake.publish_canvas_epoch(owner, epoch[0], epoch[1], [view.width_px, view.height_px], &mut || {
                 admitted = true;
-                self.present_to_surface(view, held, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
+                self.present_to_surface(view, held, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)
             })?;
             if admitted && !holds {
                 self.last_canvas_epoch = Some(epoch);
             } else if !admitted && !holds {
-                self.present_to_surface(view, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+                self.present_to_surface(view, None, None, target.take().unwrap_or_default(), #[cfg(any(test, feature = "test-support"))] timing.take(), #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
             } else if !admitted {
                 self.pending_present = false;
                 self.geometry_changed = false;
@@ -3766,12 +3764,12 @@ impl Worker {
         Ok(())
     }
 
-    fn present_ui_alone(&mut self, frame: &ComposedFrame) -> Result<(), String> {
-        let view = ViewState { width_px: frame.texture.width(), height_px: frame.texture.height(), document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) -> Result<(), String> {
+        let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
         let Some(target) = self.acquire_target(view)? else { return Ok(()) };
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
-        let overlay = self.chrome_overlay();
+        let overlay = self.chrome_overlay(chrome, frame);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("UI before the first canvas frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -3788,12 +3786,19 @@ impl Worker {
         drop(pass);
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
+        let scale = OutputScale::new(frame.scale);
+        self.child.geometry(Geometry { epoch: frame.geometry, position: [0, 0], scale, corner_radius: frame.corner_radius });
+        self.child.set_viewport_crop([view.width_px, view.height_px], scale);
         let presented = match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 let (mut surface_texture, queue) = (Some(surface_texture), self.renderer.queue());
-                self.child.present_attached(&mut || if let Some(surface_texture) = surface_texture.take() { queue.present(surface_texture); })
+                self.child.present_attached(&mut || {
+                    chrome.commit_configure(frame.geometry, frame.physical);
+                    if let Some(surface_texture) = surface_texture.take() { queue.present(surface_texture); }
+                })
             }
             AcquiredCanvasTarget::Offscreen(_) => {
+                chrome.commit_configure(frame.geometry, frame.physical);
                 self.child.on_offscreen_present([view.width_px, view.height_px]);
                 true
             }
@@ -3806,7 +3811,7 @@ impl Worker {
     }
 
     fn present_to_surface(
-        &mut self, view: ViewState, epoch: Option<[u64; 2]>, aim: FrameAim,
+        &mut self, view: ViewState, epoch: Option<[u64; 2]>, composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>, aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
@@ -3825,7 +3830,7 @@ impl Worker {
             self.child.synchronize()?;
             self.geometry_hold = Some(epoch);
         }
-        self.publish_inner(surface, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
+        self.publish_inner(surface, composed, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
         if let Some(epoch) = epoch { self.last_canvas_epoch = Some(epoch); }
         Ok(true)
     }
@@ -3895,6 +3900,7 @@ impl Worker {
     fn publish_inner(
         &mut self,
         target: AcquiredCanvasTarget,
+        composed: Option<(Arc<dyn ComposedLayer>, ComposedFrame)>,
         aim: FrameAim,
         #[cfg(any(test, feature = "test-support"))] timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
@@ -3912,7 +3918,7 @@ impl Worker {
             .renderer
             .device()
             .create_command_encoder(&Default::default());
-        match self.chrome_overlay() {
+        match composed.as_ref().and_then(|(chrome, frame)| self.chrome_overlay(chrome, frame)) {
             Some((pipeline, group, coverage, damage)) => self.presenter.overlay(Some((pipeline, group, coverage)), damage),
             None => self.presenter.overlay(None, []),
         }
@@ -3996,6 +4002,9 @@ impl Worker {
                 let mut surface_texture = Some(surface_texture);
                 let queue = self.renderer.queue();
                 let presented = self.child.present_attached(&mut || {
+                    if let Some((chrome, frame)) = &composed {
+                        chrome.commit_configure(frame.geometry, [camera.width_px, camera.height_px]);
+                    }
                     if let Some(surface_texture) = surface_texture.take() {
                         queue.present(surface_texture);
                     }
@@ -4013,6 +4022,9 @@ impl Worker {
                 presented
             }
             AcquiredCanvasTarget::Offscreen(_) => {
+                if let Some((chrome, frame)) = &composed {
+                    chrome.commit_configure(frame.geometry, [camera.width_px, camera.height_px]);
+                }
                 self.child.on_offscreen_present([camera.width_px, camera.height_px]);
                 true
             }

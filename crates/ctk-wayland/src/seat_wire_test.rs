@@ -1079,3 +1079,147 @@ fn tablet_and_axis_parts_without_their_frame_reach_the_canvas_when_their_dispatc
     ready.shell.send(ShellCmd::CloseWindow);
     shell.shell.join().unwrap().unwrap();
 }
+
+#[test]
+fn maximize_and_unmaximize_keep_window_geometry_and_ack_atomic_with_commits() {
+    use ctk_runtime::platform::ChromeConfigure;
+    use wayland_client::protocol::wl_surface;
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    let (contact_tx, _) = mpsc::channel();
+    let (time_tx, _) = mpsc::channel();
+    let conn = Connection::from_socket(client).unwrap();
+    let shell = wire_shell(conn.clone(), Arc::new(Contacts(contact_tx, time_tx)));
+    let xdg = loop {
+        let (object, opcode, args) = server.request();
+        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { break args[0]; }
+    };
+    let top = server.wait_request(xdg, xdg_surface::REQ_GET_TOPLEVEL_OPCODE)[0];
+    server.wait_request(server.surface, wl_surface::REQ_COMMIT_OPCODE);
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    assert!(ready.compositor.composes_chrome());
+    let committer = ready.compositor.composed_configure_committer().expect("Wayland defers configure ack to buffer commit");
+    shell.shared.composed_chrome.set_configure_committer(committer);
+    let surface = ready.embedded.surface_lease.downcast_ref::<WlSurface>().unwrap();
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct CommitRecord {
+        geometry: Option<[i32; 4]>,
+        acked: Option<u32>,
+        attach_origin: [i32; 2],
+        buffer_logical: [i32; 2],
+    }
+
+    let mut current_geometry: Option<[i32; 4]> = None;
+    let mut commits: Vec<CommitRecord> = Vec::new();
+    let mut drain_until_pong = |server: &mut SeatServer, commits: &mut Vec<CommitRecord>, ping_serial: u32, buffer_logical: [i32; 2]| {
+        server.event(server.globals[1], xdg_wm_base::EVT_PING_OPCODE, &[ping_serial]);
+        let mut pending_geometry = current_geometry;
+        let mut pending_ack: Option<u32> = None;
+        let mut pending_origin = [0i32; 2];
+        let mut saw_xdg_before_commit = false;
+        loop {
+            let (object, opcode, args) = server.request();
+            if object == xdg && opcode == xdg_surface::REQ_SET_WINDOW_GEOMETRY_OPCODE {
+                pending_geometry = Some([args[0] as i32, args[1] as i32, args[2] as i32, args[3] as i32]);
+                saw_xdg_before_commit = true;
+            } else if object == xdg && opcode == xdg_surface::REQ_ACK_CONFIGURE_OPCODE {
+                pending_ack = Some(args[0]);
+                saw_xdg_before_commit = true;
+            } else if object == server.surface && opcode == wl_surface::REQ_ATTACH_OPCODE {
+                pending_origin = [args[1] as i32, args[2] as i32];
+            } else if object == server.surface && opcode == wl_surface::REQ_COMMIT_OPCODE {
+                current_geometry = pending_geometry;
+                saw_xdg_before_commit = false;
+                commits.push(CommitRecord {
+                    geometry: current_geometry,
+                    acked: pending_ack.take(),
+                    attach_origin: pending_origin,
+                    buffer_logical,
+                });
+            } else if object == server.globals[1] && opcode == xdg_wm_base::REQ_PONG_OPCODE {
+                assert_eq!(args, [ping_serial]);
+                break;
+            }
+        }
+        assert!(!saw_xdg_before_commit, "set_window_geometry or ack_configure emitted without a matching wl_surface.commit");
+    };
+
+    let present_surface = |generation: u64, logical: [u32; 2]| {
+        shell.shared.composed_chrome.commit_configure(generation, logical);
+        surface.attach(None, 0, 0);
+        surface.commit();
+        let _ = conn.flush();
+    };
+
+    server.event(top, xdg_toplevel::EVT_WM_CAPABILITIES_OPCODE, &[12,
+        xdg_toplevel::WmCapabilities::WindowMenu as u32,
+        xdg_toplevel::WmCapabilities::Maximize as u32,
+        xdg_toplevel::WmCapabilities::Minimize as u32,
+    ]);
+    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[10]);
+    server.roundtrip(100);
+    let cfg1 = shell.comp_rx.try_iter().find_map(|m| match m { CompMsg::Configure(c) => Some(c), _ => None }).unwrap();
+    assert_eq!((cfg1.serial, cfg1.size.logical_size(ctk::OutputScale::new(cfg1.scale))), (10, [600, 500]));
+
+    ready.compositor.ack_main_configure(10, [600, 500]);
+    ready.compositor.flush_before_main_present();
+    shell.shared.composed_chrome.queue_configure(ChromeConfigure {
+        generation: cfg1.generation, serial: cfg1.serial, logical: [600, 500], physical: [600, 500],
+    });
+    drain_until_pong(&mut server, &mut commits, 101, [600, 500]);
+    assert!(commits.is_empty(), "UI publish before surface present must not commit or emit configure requests");
+
+    present_surface(cfg1.generation, [600, 500]);
+    drain_until_pong(&mut server, &mut commits, 102, [600, 500]);
+
+    ready.shell.send(ShellCmd::Maximize);
+    server.wait_request(top, xdg_toplevel::REQ_SET_MAXIMIZED_OPCODE);
+    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[1920, 1080, 4, xdg_toplevel::State::Maximized as u32]);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[11]);
+    server.roundtrip(103);
+    let cfg2 = shell.comp_rx.try_iter().find_map(|m| match m { CompMsg::Configure(c) => Some(c), _ => None }).unwrap();
+    assert_eq!((cfg2.serial, cfg2.chrome.maximized, cfg2.size.logical_size(ctk::OutputScale::new(cfg2.scale))), (11, true, [1920, 1080]));
+
+    shell.shared.composed_chrome.queue_configure(ChromeConfigure {
+        generation: cfg2.generation, serial: cfg2.serial, logical: [1920, 1080], physical: [1920, 1080],
+    });
+    present_surface(cfg1.generation, [600, 500]);
+    drain_until_pong(&mut server, &mut commits, 104, [600, 500]);
+    present_surface(cfg2.generation, [1920, 1080]);
+    drain_until_pong(&mut server, &mut commits, 105, [1920, 1080]);
+
+    ready.shell.send(ShellCmd::Unmaximize);
+    server.wait_request(top, xdg_toplevel::REQ_UNSET_MAXIMIZED_OPCODE);
+    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[0, 0, 0]);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[12]);
+    server.roundtrip(106);
+    let cfg3 = shell.comp_rx.try_iter().find_map(|m| match m { CompMsg::Configure(c) => Some(c), _ => None }).unwrap();
+    assert_eq!((cfg3.serial, cfg3.chrome.maximized, cfg3.size.logical_size(ctk::OutputScale::new(cfg3.scale))), (12, false, [600, 500]));
+
+    shell.shared.composed_chrome.queue_configure(ChromeConfigure {
+        generation: cfg3.generation, serial: cfg3.serial, logical: [600, 500], physical: [600, 500],
+    });
+    present_surface(cfg2.generation, [1920, 1080]);
+    drain_until_pong(&mut server, &mut commits, 107, [1920, 1080]);
+    present_surface(cfg3.generation, [600, 500]);
+    drain_until_pong(&mut server, &mut commits, 108, [600, 500]);
+
+    assert_eq!(commits, vec![
+        CommitRecord { geometry: Some([0, 0, 600, 500]), acked: Some(10), attach_origin: [0, 0], buffer_logical: [600, 500] },
+        CommitRecord { geometry: Some([0, 0, 600, 500]), acked: None, attach_origin: [0, 0], buffer_logical: [600, 500] },
+        CommitRecord { geometry: Some([0, 0, 1920, 1080]), acked: Some(11), attach_origin: [0, 0], buffer_logical: [1920, 1080] },
+        CommitRecord { geometry: Some([0, 0, 1920, 1080]), acked: None, attach_origin: [0, 0], buffer_logical: [1920, 1080] },
+        CommitRecord { geometry: Some([0, 0, 600, 500]), acked: Some(12), attach_origin: [0, 0], buffer_logical: [600, 500] },
+    ]);
+    for commit in &commits {
+        let geom = commit.geometry.expect("every commit has window geometry");
+        assert_eq!([geom[0], geom[1]], [0, 0], "window geometry origin stays at (0, 0)");
+        assert_eq!([geom[2], geom[3]], commit.buffer_logical, "window geometry must match committed buffer size");
+        assert_eq!(commit.attach_origin, [0, 0], "buffer attach origin stays at (0, 0)");
+    }
+
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
+}

@@ -6,13 +6,16 @@ use std::sync::Arc;
 pub struct ComposedFrame {
     pub texture: wgpu::Texture,
     pub geometry: u64,
+    pub physical: [u32; 2],
+    pub scale: f64,
+    pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<[u32; 4]>,
 }
 
 impl ComposedFrame {
-    pub fn shows_over(&self, canvas_geometry: u64) -> bool {
-        self.geometry >= canvas_geometry
+    pub fn shows_over(&self, canvas_geometry: u64, canvas_extent: [u32; 2]) -> bool {
+        self.geometry >= canvas_geometry && self.physical == canvas_extent
     }
 }
 
@@ -22,8 +25,10 @@ impl<F: Fn() + MaybeSend + MaybeSync> PresentLayer for F {}
 
 pub trait ComposedLayer: MaybeSend + MaybeSync {
     fn composes(&self) -> bool;
+    fn canvas_idle(&self) -> bool { false }
     fn latest(&self) -> Option<ComposedFrame>;
     fn take_damage(&self) -> Vec<[u32; 4]>;
+    fn commit_configure(&self, _generation: u64, _physical: [u32; 2]) {}
     fn present_with(&self, present: Arc<dyn PresentLayer>);
     fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: SdrSurfaceColor, quarter_turns: u32) -> Box<dyn ComposedOverlay>;
     fn canvas_gpu_opened(&self, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue);

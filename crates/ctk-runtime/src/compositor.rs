@@ -205,11 +205,11 @@ impl AcquiredCompositorFrame {
         slot: Option<PopupSlot>,
         physical_extent: [u32; 2],
         damage: &[wgpu::SurfaceDamageRect],
-        (geometry, ui_damage, coverage): (u64, &[PixelRect], Vec<PixelRect>),
+        (geometry, scale, corner_radius, configure, ui_damage, coverage): (u64, f64, f32, Option<ctk_render::ChromeConfigure>, &[PixelRect], Vec<PixelRect>),
     ) -> bool {
         match self {
             Self::Composed(texture, chrome) => {
-                chrome.publish(&texture, geometry, ui_damage, coverage);
+                chrome.publish(&texture, geometry, physical_extent, scale, corner_radius, configure, ui_damage, coverage);
                 true
             }
             Self::Surface(frame) => {
@@ -689,7 +689,7 @@ impl PooledPopupState {
             Some(self.slot),
             extent.physical,
             &damage,
-            (0, &[], Vec::new()),
+            (0, 1.0, 0.0, None, &[], Vec::new()),
         );
         platform.flush();
 
@@ -1093,6 +1093,9 @@ impl<App: CtkApp> CompositorLoop<App> {
         let (gpu, main_target, format, alpha_mode, present_mode, output) =
             if platform.composes_chrome() {
                 shared.composed_chrome.compose();
+                if let Some(committer) = platform.composed_configure_committer() {
+                    shared.composed_chrome.set_configure_committer(committer);
+                }
                 (
                     canvas_gpu.ok_or("The canvas GPU is not open")?,
                     CompositorTarget::Composed { chrome: Arc::clone(&shared.composed_chrome), texture: None },
@@ -1602,7 +1605,9 @@ impl<App: CtkApp> CompositorLoop<App> {
 
         let extent = BucketedExtent::from_size(cfg.size, scale)
             .fitted(self.platform.crops_swapchain(), self.current_extent, !is_resizing && configure_serial == Some(0));
-        let quarter_turns = self.main_target.quarter_turns(self.shared.shell.layout.load().buffer_transform.quarter_turns());
+        let shell_layout = self.shared.shell.layout.load();
+        let quarter_turns = self.main_target.quarter_turns(shell_layout.buffer_transform.quarter_turns());
+        let corner_radius = shell_layout.outer_corner_radius();
         let rotated = self.driver.composition.set_rotation(quarter_turns);
         if rotated {
             self.main_target.pre_rotate(quarter_turns);
@@ -1815,11 +1820,19 @@ impl<App: CtkApp> CompositorLoop<App> {
             true => ctk_render::chrome_coverage(active_scene, extent.swapchain),
         };
         let ui_damage = if profile.full_redraw { vec![PixelRect::full(extent.swapchain)] } else { profile.present_damage.clone() };
+        let composed_configure = composed.then_some(()).and(configure_serial).map(|serial| ctk_render::ChromeConfigure {
+            generation: cfg.generation,
+            serial,
+            logical: extent.logical,
+            physical: extent.physical,
+        });
         let mut attached = true;
         commit.present(|| {
-            self.platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
-            if let Some(serial) = configure_serial {
-                self.platform.ack_main_configure(serial, extent.logical);
+            if !composed {
+                self.platform.set_main_viewport(extent.viewport_source(), extent.viewport_destination());
+                if let Some(serial) = configure_serial {
+                    self.platform.ack_main_configure(serial, extent.logical);
+                }
             }
 
             self.platform.request_main_frame_callback();
@@ -1861,7 +1874,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 None,
                 extent.physical,
                 &present_damage,
-                (cfg.generation, &ui_damage, coverage),
+                (cfg.generation, scale, corner_radius, composed_configure, &ui_damage, coverage),
             );
             self.platform.finish_main_viewport(extent.viewport_source(), extent.viewport_destination());
             self.platform.flush_main_commit();

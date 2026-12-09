@@ -164,10 +164,10 @@ impl Child {
         self.viewport.is_some()
     }
 
-    fn sync_opaque_region(&mut self, logical: [i32; 2], corner_radius: f32) {
+    fn sync_opaque_region(&mut self, logical: [i32; 2], corner_radius: f32) -> bool {
         let r = clamped_corner_radius(logical, corner_radius);
         if self.opaque_state == Some((logical, r)) {
-            return;
+            return false;
         }
         let region = self.compositor.create_region(&self.events.handle(), ());
         for [x, y, rw, rh] in opaque_region_rects(logical, corner_radius) {
@@ -176,18 +176,21 @@ impl Child {
         self.surface.set_opaque_region(Some(&region));
         region.destroy();
         self.opaque_state = Some((logical, r));
+        true
     }
 
     pub fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale) {
         let logical = scale.logical_extent(physical);
         self.logical_extent = Some(logical);
         let corner_radius = self.geometry.map_or(0.0, |g| g.corner_radius);
-        self.sync_opaque_region(logical, corner_radius);
+        let opaque_changed = self.sync_opaque_region(logical, corner_radius);
         let Some(viewport) = &self.viewport else {
+            if opaque_changed { let _ = self.connection.flush(); }
             return;
         };
         let key = (physical, logical);
         if self.viewport_crop == Some(key) {
+            if opaque_changed { let _ = self.connection.flush(); }
             return;
         }
         viewport.set_source(0.0, 0.0, physical[0].max(1) as f64, physical[1].max(1) as f64);
@@ -202,9 +205,6 @@ impl Child {
                 self.surface.set_buffer_scale(geometry.scale.factor().round().max(1.) as i32);
             }
             self.geometry = Some(geometry);
-            if let Some(logical) = self.logical_extent {
-                self.sync_opaque_region(logical, geometry.corner_radius);
-            }
             return true;
         }
         false

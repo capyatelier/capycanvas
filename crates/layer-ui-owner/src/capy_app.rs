@@ -508,17 +508,28 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
         self.0.composes()
     }
 
+    fn canvas_idle(&self) -> bool {
+        self.0.canvas_idle()
+    }
+
     fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {
         self.0.latest().map(|frame| layer_canvas_host::composed::ComposedFrame {
             coverage: pixel_rects(&frame.coverage),
             texture: frame.texture,
             geometry: frame.geometry,
+            physical: frame.physical,
+            scale: frame.scale,
+            corner_radius: frame.corner_radius,
             revision: frame.revision,
         })
     }
 
     fn take_damage(&self) -> Vec<[u32; 4]> {
         pixel_rects(&self.0.take_damage())
+    }
+
+    fn commit_configure(&self, generation: u64, physical: [u32; 2]) {
+        self.0.commit_configure(generation, physical);
     }
 
     fn present_with(&self, present: Arc<dyn layer_canvas_host::composed::PresentLayer>) {

@@ -3062,10 +3062,14 @@ struct PublishedLayer {
 
 impl PublishedLayer {
     fn publish(&self, texture: &wgpu::Texture, geometry: u64) {
+        self.publish_extent(texture, geometry, [texture.width(), texture.height()], 1.0);
+    }
+
+    fn publish_extent(&self, texture: &wgpu::Texture, geometry: u64, physical: [u32; 2], scale: f64) {
         {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
-            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, revision, coverage: Vec::new() });
+            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new() });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3108,7 +3112,8 @@ fn a_composed_canvas_starts_and_presents_each_ui_frame_over_its_own_pixels() {
         assert!(harness.presented_rx.recv_timeout(Duration::from_secs(10)).is_ok(), "UI frame {geometry} presents through the idle canvas");
     }
     let frame = chrome.latest().unwrap();
-    assert!(frame.shows_over(1) && !frame.shows_over(2), "a canvas frame waits only for UI laid out for its geometry");
+    assert!(frame.shows_over(1, [128, 128]) && !frame.shows_over(2, [128, 128]), "a canvas frame waits only for UI laid out for its geometry");
+    assert!(!frame.shows_over(1, [64, 64]), "a mismatched canvas extent must not composite a differently sized UI frame");
     harness.stop();
 }
 
@@ -3137,6 +3142,99 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
         platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
     chrome.publish(&texture, 0);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the launch cover presents before the canvas has a document");
+    drop(worker.stop());
+}
+
+#[test]
+fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized_ui() {
+    let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    struct RecordingSurface {
+        events: Arc<std::sync::Mutex<Vec<String>>>,
+        presented: mpsc::Sender<()>,
+    }
+    impl CanvasSurface for RecordingSurface {
+        fn offscreen_format(&self) -> Option<wgpu::TextureFormat> { Some(wgpu::TextureFormat::Rgba8UnormSrgb) }
+        fn on_offscreen_present(&mut self, extent: [u32; 2]) {
+            self.events.lock().unwrap().push(format!("present:{extent:?}"));
+            let _ = self.presented.send(());
+        }
+        fn compositor_gpu(&mut self) -> Result<Option<String>, String> { Ok(None) }
+        fn target(&self) -> wgpu::SurfaceTargetUnsafe { unreachable!() }
+        fn describe_hdr(&mut self) -> Result<Option<layer_render_wgpu::SdrSurfaceColor>, String> { Ok(None) }
+        fn compositor_describes_wide_color(&mut self) -> Result<bool, String> { Ok(false) }
+        fn describe_sdr(&mut self) -> Result<crate::display_color::ViewColor, String> { Ok(crate::display_color::ViewColor::Srgb) }
+        fn dispatch(&mut self) -> Result<(), String> { Ok(()) }
+        fn take_initial_commit(&mut self) -> bool { false }
+        fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
+        fn feedback_pending(&self) -> bool { false }
+        fn watching_display(&self) -> bool { false }
+        fn observe_draw_work(&self, _: u64) {}
+        fn set_clock(&mut self, _: Arc<FrameClock>) {}
+        fn has_viewport(&self) -> bool { true }
+        fn geometry(&mut self, geometry: Geometry) -> bool {
+            self.events.lock().unwrap().push(format!("geom:{}:r{}", geometry.epoch, geometry.corner_radius));
+            true
+        }
+        fn initial_commit(&self) {}
+        fn launch_frame(&self, _: Arc<LaunchCompletion>) {}
+        fn feedback(&mut self, _: u64, _: FrameFeedback) {}
+        fn set_viewport_crop(&mut self, physical: [u32; 2], scale: OutputScale) {
+            self.events.lock().unwrap().push(format!("crop:{physical:?}@{}", scale.factor()));
+        }
+    }
+    struct RecordingParent(Arc<std::sync::Mutex<Vec<String>>>, mpsc::Sender<()>);
+    impl CanvasParent for RecordingParent {
+        fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
+            Ok(Box::new(RecordingSurface { events: Arc::clone(&self.0), presented: self.1.clone() }))
+        }
+    }
+    struct RecordingLayer {
+        inner: PublishedLayer,
+        events: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+    impl ComposedLayer for RecordingLayer {
+        fn composes(&self) -> bool { true }
+        fn latest(&self) -> Option<ComposedFrame> { self.inner.latest() }
+        fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
+        fn commit_configure(&self, generation: u64, physical: [u32; 2]) {
+            self.events.lock().unwrap().push(format!("ack:{generation}:{physical:?}"));
+        }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { self.inner.present_with(present); }
+        fn overlay(&self, d: &wgpu::Device, f: wgpu::TextureFormat, c: layer_render_wgpu::SdrSurfaceColor, t: u32) -> Box<dyn ComposedOverlay> {
+            self.inner.overlay(d, f, c, t)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+    struct Idle;
+    impl WakeHost for Idle {
+        fn wake_canvas(&self) {}
+        fn chrome_ready(&self, _: u64) {}
+        fn brush_stamp(&self, _: u64) {}
+        fn request_parent_commit(&self) {}
+        fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+    }
+
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let bucketed_texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("bucketed launch cover"), size: wgpu::Extent3d { width: 256, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let (presented, presented_rx) = mpsc::channel();
+    let platform = CanvasPlatform::test();
+    let chrome = Arc::new(RecordingLayer { inner: PublishedLayer::default(), events: Arc::clone(&events) });
+    let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+        platform, RecordingParent(Arc::clone(&events), presented), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
+    chrome.inner.publish_extent(&bucketed_texture, 1, [180, 100], 1.5);
+    assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["geom:1:r15", "crop:[180, 100]@1.5", "ack:1:[180, 100]", "present:[180, 100]"],
+        "ui-alone must apply corner geometry, crop the bucketed buffer to exact physical extent, and ack atomically before present"
+    );
     drop(worker.stop());
 }
 
