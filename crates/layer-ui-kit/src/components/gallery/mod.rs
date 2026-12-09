@@ -26,7 +26,7 @@ use crate::components::header::{mounted::part_node, mounted::HeaderPart};
 use crate::metrics::gallery as gm;
 use crate::{CapyClass, CapyTheme, GalleryTokens};
 
-pub use sidebar::{GallerySidebarItemSpec, SIDEBAR_WIDTH};
+pub use sidebar::{GallerySidebarItemSpec, SIDEBAR_WIDTH, gallery_sidebar_scroll_key};
 pub use tile::fit_drawing_rect;
 
 const GALLERY_NODE_BASE: u64 = 92_000;
@@ -78,6 +78,7 @@ pub enum GalleryPart {
     SidebarPanel,
     SidebarEntry(usize),
     SidebarReconnect(usize),
+    SidebarDisclosure(usize),
     SidebarAddFolder,
     SidebarTrash,
     Item(usize),
@@ -213,6 +214,7 @@ pub struct GalleryScreenContent<'a> {
     pub hidden_hero_index: Option<usize>,
     pub sidebar_progress: f32,
     pub sidebar_items: &'a [GallerySidebarItemSpec<'a>],
+    pub sidebar_scroll_offset_y: f32,
     pub sidebar_drop_target: Option<usize>,
     pub items: &'a [GalleryItemSpec<'a>],
     pub rename: Option<GalleryRenameSpec<'a>>,

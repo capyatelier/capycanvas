@@ -14,7 +14,7 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::gallery::{
-    GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryPathAction,
+    FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryPathAction,
     GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, format_dimensions,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
@@ -84,10 +84,31 @@ pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
         GalleryPart::Item(_) => Some(Pickup::Hold.offers()),
         GalleryPart::DragRegion => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
+        GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::Scrollbar => None,
         GalleryPart::RenameField => Some(GestureOffers::TAP),
         _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
     }
+}
+
+pub(crate) fn sidebar_disclosures(
+    gallery: &GalleryView,
+    expanded: &HashMap<Option<FolderId>, bool>,
+) -> Vec<Option<bool>> {
+    gallery
+        .sidebar
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| {
+            let has_folders = gallery.sidebar.get(index + 1).is_some_and(|next| next.nested);
+            match &entry.kind {
+                GallerySidebarKind::Location { folder, .. } if has_folders => {
+                    Some(expanded.get(folder).copied().unwrap_or(*folder == gallery.active_location))
+                }
+                _ => None,
+            }
+        })
+        .collect()
 }
 
 pub(crate) fn holds_for_context(part: GalleryPart) -> bool {
@@ -414,16 +435,35 @@ impl GalleryScreenComponent {
         });
 
         let reconnect_sidebar_label = loc.text(MessageId::GALLERY_SIDEBAR_RECONNECT);
+        let disclosures = sidebar_disclosures(gallery, &state.gallery_sidebar_expanded);
+        let disclosure_labels: Vec<String> = gallery
+            .sidebar
+            .iter()
+            .zip(&disclosures)
+            .map(|(entry, expanded)| match expanded {
+                Some(open) => {
+                    let mut args = FluentArgs::new();
+                    args.set("name", entry.label.as_str());
+                    let id =
+                        if *open { MessageId::GALLERY_SIDEBAR_COLLAPSE } else { MessageId::GALLERY_SIDEBAR_EXPAND };
+                    loc.format(id, &args)
+                }
+                None => String::new(),
+            })
+            .collect();
         let sidebar_items: Vec<GallerySidebarItemSpec<'_>> = gallery
             .sidebar
             .iter()
-            .map(|entry| GallerySidebarItemSpec {
+            .zip(disclosures.iter().zip(&disclosure_labels))
+            .map(|(entry, (expanded, disclosure_label))| GallerySidebarItemSpec {
                 label: &entry.label,
                 subtitle: entry.subtitle.as_deref(),
                 count: entry.count,
                 active: entry.active,
                 unavailable: entry.unavailable,
                 nested: entry.nested,
+                expanded: *expanded,
+                disclosure_label,
                 is_add: matches!(entry.kind, GallerySidebarKind::AddFolder),
                 is_trash: matches!(entry.kind, GallerySidebarKind::Trash),
                 reconnect_label: reconnect_sidebar_label.as_ref(),
@@ -480,6 +520,7 @@ impl GalleryScreenComponent {
             hidden_hero_index: f.gallery_hidden_hero_index,
             sidebar_progress: f.gallery_sidebar_progress,
             sidebar_items: &sidebar_items,
+            sidebar_scroll_offset_y: state.gallery_sidebar_scroll.offset_y(),
             sidebar_drop_target: self.sidebar_drop_target,
             items: &items,
             rename,
@@ -781,6 +822,14 @@ impl GalleryScreenComponent {
             }
             GalleryPart::SidebarScrim => {
                 ctx.state_mut().gallery_phone_sidebar_open = false;
+                Update::consumed().with_rebuild()
+            }
+            GalleryPart::SidebarDisclosure(idx) => {
+                let disclosures = sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded);
+                let kind = gallery.sidebar.get(idx).map(|entry| &entry.kind);
+                if let (Some(GallerySidebarKind::Location { folder, .. }), Some(Some(open))) = (kind, disclosures.get(idx)) {
+                    ctx.state_mut().gallery_sidebar_expanded.insert(folder.clone(), !open);
+                }
                 Update::consumed().with_rebuild()
             }
             GalleryPart::SidebarAddFolder => {
@@ -1196,7 +1245,8 @@ impl GalleryScreenComponent {
             }
         }
         let crumbs = (0..gallery.path.len()).map(GalleryPart::Crumb);
-        for part in crumbs.chain([
+        let disclosures = (0..gallery.sidebar.len()).map(GalleryPart::SidebarDisclosure);
+        for part in crumbs.chain(disclosures).chain([
             GalleryPart::More,
             GalleryPart::Back,
             GalleryPart::NewDrawing,
@@ -2672,5 +2722,91 @@ mod tests {
         let (mut host, _) = rename_host();
         let escape = host.key_event(&key(KEYSYM_ESCAPE), 2_000_000_000);
         assert_eq!(gallery_actions(&escape.ops), vec![GalleryAction::CancelRename]);
+    }
+
+    #[test]
+    fn only_the_active_location_starts_expanded_and_its_chevrons_toggle_folders_for_the_session() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let comics = Some(FolderId("added-comics".into()));
+        let location = |label: &str, folder: Option<FolderId>, active| GallerySidebarEntry {
+            label: label.into(),
+            subtitle: Some("App storage".into()),
+            count: Some(1),
+            active,
+            unavailable: false,
+            nested: false,
+            kind: GallerySidebarKind::Location { folder, removable: false },
+        };
+        let folder = |name: &str, folder: Option<FolderId>| GallerySidebarEntry {
+            label: name.into(),
+            subtitle: None,
+            count: Some(1),
+            active: false,
+            unavailable: false,
+            nested: true,
+            kind: GallerySidebarKind::Folder { folder, name: name.into() },
+        };
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false)],
+            sidebar: vec![
+                location("Capy Canvas", None, true),
+                folder("Studies", None),
+                location("Comics", comics.clone(), false),
+                folder("Issue 1", comics.clone()),
+                GallerySidebarEntry {
+                    label: "Recently deleted".into(),
+                    subtitle: None,
+                    count: Some(0),
+                    active: false,
+                    unavailable: false,
+                    nested: false,
+                    kind: GallerySidebarKind::Trash,
+                },
+            ],
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        let mut now = 1_000_000_000;
+        let mut rebuild = |host: &mut WorkspaceHost| {
+            now += 1_000_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(false), now);
+            host.build_accessibility_tree()
+        };
+        let find = |tree: &accesskit::TreeUpdate, label: &str| {
+            tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).map(|(id, node)| (*id, node.is_expanded()))
+        };
+        let click = |host: &mut WorkspaceHost, node| {
+            host.apply_accessibility_action(
+                accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None },
+                3,
+            )
+        };
+
+        rebuild(&mut host);
+        let tree = rebuild(&mut host);
+        assert_eq!(find(&tree, "Collapse Capy Canvas").map(|(_, e)| e), Some(Some(true)));
+        assert_eq!(find(&tree, "Expand Comics").map(|(_, e)| e), Some(Some(false)));
+        assert!(find(&tree, "Studies").is_some() && find(&tree, "Issue 1").is_none());
+
+        let (expand, _) = find(&tree, "Expand Comics").unwrap();
+        let out = click(&mut host, expand);
+        assert!(!out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(_))), "expanding is view state, not a saved setting");
+        let tree = rebuild(&mut host);
+        assert_eq!(find(&tree, "Collapse Comics").map(|(_, e)| e), Some(Some(true)));
+        assert!(find(&tree, "Issue 1").is_some());
+
+        let (collapse, _) = find(&tree, "Collapse Capy Canvas").unwrap();
+        click(&mut host, collapse);
+        let tree = rebuild(&mut host);
+        assert_eq!(find(&tree, "Expand Capy Canvas").map(|(_, e)| e), Some(Some(false)));
+        assert!(find(&tree, "Studies").is_none() && find(&tree, "Issue 1").is_some());
     }
 }

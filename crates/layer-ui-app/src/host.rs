@@ -186,6 +186,8 @@ pub(crate) struct HostState {
     pub(crate) gallery_sidebar_progress: f32,
     pub(crate) gallery_sidebar_tween: ctk::style::RetainedTweens<(), f32>,
     pub(crate) gallery_scroll: ScrollView,
+    pub(crate) gallery_sidebar_scroll: ScrollView,
+    pub(crate) gallery_sidebar_expanded: HashMap<Option<layer_ui::gallery::FolderId>, bool>,
     pub(crate) gallery_rename: TextField,
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
     pub(crate) gallery_thumbs: HashMap<u64, (u64, u64)>,
@@ -256,6 +258,8 @@ impl HostState {
             gallery_sidebar_progress: 0.0,
             gallery_sidebar_tween: ctk::style::RetainedTweens::default(),
             gallery_scroll: ScrollView::new(layer_ui_kit::components::gallery::gallery_scroll_key()),
+            gallery_sidebar_scroll: ScrollView::new(layer_ui_kit::components::gallery::gallery_sidebar_scroll_key()),
+            gallery_sidebar_expanded: HashMap::new(),
             gallery_rename: TextField::new(ctk::TextFieldKind::Text),
             gallery_rename_target: None,
             gallery_thumbs: HashMap::new(),
@@ -326,14 +330,14 @@ impl HostState {
             .chain(self.brush_settings.form.scroll_views())
             .chain(self.brush_settings.library.scroll_views())
             .chain(self.calibration.form.scroll_views())
-            .chain([&self.configuration_scroll, &self.gallery_scroll])
+            .chain([&self.configuration_scroll, &self.gallery_scroll, &self.gallery_sidebar_scroll])
     }
     pub(crate) fn scroll_view_mut(&mut self, key: ScrollAreaKey) -> Option<&mut ScrollView> {
         self.panels.scroll_views_mut().chain(self.dialogs.scroll_views_mut())
             .chain(self.brush_settings.form.scroll_views_mut())
             .chain(self.brush_settings.library.scroll_views_mut())
             .chain(self.calibration.form.scroll_views_mut())
-            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll]).find(|view| view.key() == key)
+            .chain([&mut self.configuration_scroll, &mut self.gallery_scroll, &mut self.gallery_sidebar_scroll]).find(|view| view.key() == key)
     }
     pub(crate) fn live_scroll_offset(&self, key: ScrollAreaKey) -> Option<f32> { self.scroll_views().find(|view| view.key() == key).map(ScrollView::offset_y) }
     pub(crate) fn with_panel<R>(

@@ -224,6 +224,9 @@ impl ScenePartTables {
             Part::Gallery(GalleryPart::Background | GalleryPart::Item(_) | GalleryPart::ItemTitle(_) | GalleryPart::RenameField) => {
                 Some(layer_ui_kit::components::gallery::gallery_scroll_key())
             }
+            Part::Gallery(GalleryPart::SidebarPanel | GalleryPart::SidebarEntry(_) | GalleryPart::SidebarDisclosure(_) | GalleryPart::SidebarReconnect(_)) => {
+                Some(layer_ui_kit::components::gallery::gallery_sidebar_scroll_key())
+            }
             _ => None,
         }
     }

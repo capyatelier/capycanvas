@@ -37,15 +37,29 @@ struct Bar {
     path: Vec<(&'static str, bool)>,
     select_mode: bool,
     sidebar_progress: f32,
+    sidebar_expanded: bool,
+    sidebar_folders: usize,
+    sidebar_scroll_y: f32,
 }
 
 impl Bar {
     fn desktop(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 900.0], phone: false, order: WindowControlOrder::RIGHT, capabilities: WindowCapabilities::default(), path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
+        Self {
+            viewport: [width, 900.0],
+            phone: false,
+            order: WindowControlOrder::RIGHT,
+            capabilities: WindowCapabilities::default(),
+            path: path.to_vec(),
+            select_mode: false,
+            sidebar_progress: 0.0,
+            sidebar_expanded: true,
+            sidebar_folders: 1,
+            sidebar_scroll_y: 0.0,
+        }
     }
 
     fn phone(width: f32, path: &[(&'static str, bool)]) -> Self {
-        Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, capabilities: WindowCapabilities::default(), path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
+        Self { viewport: [width, 780.0], phone: true, ..Self::desktop(width, path) }
     }
 
     fn clone_shape(&self) -> Self {
@@ -79,6 +93,33 @@ impl Bar {
             can_create: true,
             can_import: true,
         };
+        let folder_labels: Vec<String> = (1..=self.sidebar_folders)
+            .map(|i| if i == 1 { "Studies".to_owned() } else { format!("Issue {i:02}") })
+            .collect();
+        let row = |label, subtitle, count, active, unavailable, nested| GallerySidebarItemSpec {
+            label,
+            subtitle,
+            count,
+            active,
+            unavailable,
+            nested,
+            expanded: None,
+            disclosure_label: "",
+            is_add: false,
+            is_trash: false,
+            reconnect_label: "Reconnect",
+        };
+        let mut sidebar_items = vec![GallerySidebarItemSpec {
+            expanded: Some(self.sidebar_expanded),
+            disclosure_label: if self.sidebar_expanded { "Collapse Capy Canvas" } else { "Expand Capy Canvas" },
+            ..row("Capy Canvas", Some("Documents"), Some(24), true, false, false)
+        }];
+        sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, true)));
+        sidebar_items.extend([
+            row("Old sketches", Some("Not connected"), None, false, true, false),
+            GallerySidebarItemSpec { is_add: true, ..row("Add folder…", None, None, false, false, false) },
+            GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, false) },
+        ]);
         let items: Vec<GalleryItemSpec<'_>> = (0..4)
             .map(|_| {
                 GalleryItemSpec::Drawing(GalleryDrawingSpec {
@@ -139,63 +180,8 @@ impl Bar {
             show_empty: false,
             hidden_hero_index: None,
             sidebar_progress: self.sidebar_progress,
-            sidebar_items: &[
-                GallerySidebarItemSpec {
-                    label: "Capy Canvas",
-                    subtitle: Some("Documents"),
-                    count: Some(24),
-                    active: true,
-                    unavailable: false,
-                    nested: false,
-                    is_add: false,
-                    is_trash: false,
-                    reconnect_label: "Reconnect",
-                },
-                GallerySidebarItemSpec {
-                    label: "Studies",
-                    subtitle: None,
-                    count: Some(4),
-                    active: false,
-                    unavailable: false,
-                    nested: true,
-                    is_add: false,
-                    is_trash: false,
-                    reconnect_label: "Reconnect",
-                },
-                GallerySidebarItemSpec {
-                    label: "Old sketches",
-                    subtitle: Some("Not connected"),
-                    count: None,
-                    active: false,
-                    unavailable: true,
-                    nested: false,
-                    is_add: false,
-                    is_trash: false,
-                    reconnect_label: "Reconnect",
-                },
-                GallerySidebarItemSpec {
-                    label: "Add folder…",
-                    subtitle: None,
-                    count: None,
-                    active: false,
-                    unavailable: false,
-                    nested: false,
-                    is_add: true,
-                    is_trash: false,
-                    reconnect_label: "Reconnect",
-                },
-                GallerySidebarItemSpec {
-                    label: "Recently deleted",
-                    subtitle: None,
-                    count: Some(3),
-                    active: false,
-                    unavailable: false,
-                    nested: false,
-                    is_add: false,
-                    is_trash: true,
-                    reconnect_label: "Reconnect",
-                },
-            ],
+            sidebar_items: &sidebar_items,
+            sidebar_scroll_offset_y: self.sidebar_scroll_y,
             sidebar_drop_target: None,
             items: &items,
             rename: None,
@@ -453,7 +439,7 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
             let rows: Vec<_> = open
                 .sidebar_parts
                 .iter()
-                .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_)))
+                .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_) | GalleryPart::SidebarDisclosure(_)))
                 .copied()
                 .collect();
             assert_disjoint(&rows);
@@ -477,7 +463,7 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
         let phone_rows: Vec<_> = phone_open
             .sidebar_parts
             .iter()
-            .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_)))
+            .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_) | GalleryPart::SidebarDisclosure(_)))
             .copied()
             .collect();
         assert_disjoint(&phone_rows);
@@ -590,6 +576,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     hidden_hero_index: None,
                     sidebar_progress: 0.0,
                     sidebar_items: &[],
+                    sidebar_scroll_offset_y: 0.0,
                     sidebar_drop_target: None,
                     items: &items,
                     rename: Some(GalleryRenameSpec { index, field: &field, error: Some(err), label: "Rename" }),
@@ -655,15 +642,23 @@ fn part_rect(parts: &[(GalleryPart, Rect)], part: GalleryPart) -> Option<Rect> {
     parts.iter().find_map(|&(p, rect)| (p == part).then_some(rect))
 }
 
-#[test]
-fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window() {
-    let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
-    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-        let mounted = Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
-        assert!(!mounted.bar_parts.iter().any(|(p, _)| matches!(p, GalleryPart::WindowControl(_))), "{:?}", mounted.bar_parts);
-        let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("New button");
-        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - gm::BAR_PAD_X);
-    }
+fn same_rect(a: Rect, b: Rect) -> bool {
+    (a.x - b.x).abs() < 0.01 && (a.y - b.y).abs() < 0.01 && (a.width - b.width).abs() < 0.01 && (a.height - b.height).abs() < 0.01
+}
+
+fn luminance(c: [f32; 4]) -> f32 {
+    let ch = |v: f32| if v <= 0.03928 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    0.2126 * ch(c[0]) + 0.7152 * ch(c[1]) + 0.0722 * ch(c[2])
+}
+
+fn contrast(fg: [f32; 4], bg: [f32; 4]) -> f32 {
+    let (a, b) = (luminance(fg), luminance(bg));
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+fn over(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
+    let mix = |i: usize| src[i] * src[3] + dst[i] * (1.0 - src[3]);
+    [mix(0), mix(1), mix(2), 1.0]
 }
 
 #[test]
@@ -685,5 +680,87 @@ fn gallery_capy_button_is_flat_at_rest_whether_the_sidebar_is_open_or_closed() {
                 }
             }
         }
+    }
+}
+
+#[test]
+fn selected_sidebar_row_uses_the_selection_tint_with_readable_text_in_both_themes() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let tokens = theme.gallery_tokens();
+        let (mounted, assembly) = Bar { sidebar_progress: 1.0, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+        let row = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarEntry(0)).expect("active location row");
+        let fill = assembly
+            .list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, .. } if same_rect(*rect, row) && fill[3] > 0.0 => Some(*fill),
+                _ => None,
+            })
+            .expect("selected row fill");
+        assert_eq!(fill, theme.palette.selection.0, "dark={}", theme.palette.dark);
+        let shown = over(tokens.bar_fill.0, fill);
+        let title = contrast(tokens.title_color.0, shown);
+        let detail = contrast(tokens.detail_color.0, shown);
+        assert!(title >= 4.5, "label contrast {title} on the selected row, dark={}", theme.palette.dark);
+        assert!(detail >= 3.0, "subtitle contrast {detail} on the selected row, dark={}", theme.palette.dark);
+    }
+}
+
+#[test]
+fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window() {
+    let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let mounted = Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
+        assert!(!mounted.bar_parts.iter().any(|(p, _)| matches!(p, GalleryPart::WindowControl(_))), "{:?}", mounted.bar_parts);
+        let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("New button");
+        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - gm::BAR_PAD_X);
+    }
+}
+
+#[test]
+fn collapsing_a_location_hides_its_folders_behind_its_own_chevron() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
+            let open = Bar { sidebar_progress: 1.0, sidebar_expanded: true, ..bar.clone_shape() }.mount(&theme);
+            let closed = Bar { sidebar_progress: 1.0, sidebar_expanded: false, ..bar.clone_shape() }.mount(&theme);
+            let location = part_rect(&open.sidebar_parts, GalleryPart::SidebarEntry(0)).unwrap();
+            for mounted in [&open, &closed] {
+                let chevron = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarDisclosure(0)).expect("chevron button");
+                assert!(chevron.x >= location.x && chevron.max_x() <= location.max_x() && chevron.y >= location.y && chevron.max_y() <= location.max_y());
+                assert!(chevron.width < location.width * 0.25, "the row itself stays the larger target: {chevron:?}");
+                assert!(!bar.phone || chevron.width >= gm::PHONE_TOUCH_TARGET, "phone chevron is a full touch target: {chevron:?}");
+            }
+            assert!(part_rect(&open.sidebar_parts, GalleryPart::SidebarEntry(1)).is_some());
+            assert!(part_rect(&closed.sidebar_parts, GalleryPart::SidebarEntry(1)).is_none(), "{:?}", closed.sidebar_parts);
+            let next_open = part_rect(&open.sidebar_parts, GalleryPart::SidebarEntry(2)).unwrap();
+            let next_closed = part_rect(&closed.sidebar_parts, GalleryPart::SidebarEntry(2)).unwrap();
+            assert!(next_closed.y < next_open.y, "the next location moves up when the folders hide");
+        }
+    }
+}
+
+#[test]
+fn sidebar_list_scrolls_while_add_folder_and_recently_deleted_stay_pinned() {
+    let theme = CapyTheme::light_default();
+    let many = Bar { sidebar_progress: 1.0, sidebar_folders: 40, ..Bar::desktop(1440.0, ROOT) };
+    let top = many.clone_shape().mount(&theme);
+    let bottom = Bar { sidebar_scroll_y: 1.0e6, ..many.clone_shape() }.mount(&theme);
+    let panel = top.spec.sidebar.unwrap();
+    let last = GalleryPart::SidebarEntry(40);
+    for mounted in [&top, &bottom] {
+        let add = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarAddFolder).expect("Add folder pinned");
+        let trash = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarTrash).expect("Recently deleted pinned");
+        assert!(add.max_y() <= trash.y && trash.max_y() <= panel.max_y());
+        assert_eq!(add, part_rect(&top.sidebar_parts, GalleryPart::SidebarAddFolder).unwrap());
+    }
+    let add = part_rect(&top.sidebar_parts, GalleryPart::SidebarAddFolder).unwrap();
+    assert!(part_rect(&top.sidebar_parts, last).is_none(), "the last folder starts below the list");
+    let last_bottom = part_rect(&bottom.sidebar_parts, last).expect("scrolling to the end shows the last folder");
+    assert!(last_bottom.max_y() < add.y && last_bottom.y > panel.y, "{last_bottom:?}");
+    assert!(part_rect(&bottom.sidebar_parts, GalleryPart::SidebarEntry(0)).is_none(), "the first row scrolls away");
+    for mounted in [&top, &bottom] {
+        let listed = mounted.sidebar_parts.iter().filter(|(p, _)| matches!(p, GalleryPart::SidebarEntry(_)));
+        assert!(listed.clone().all(|(_, r)| r.y >= panel.y && r.max_y() < add.y), "a row scrolled out of view keeps no target");
     }
 }
