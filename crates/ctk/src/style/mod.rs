@@ -540,7 +540,7 @@ pub trait TooltipCatalog {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DialogStyle {
     pub motion: MotionTokens, pub scrim: Color, pub surface_fill: Color, pub surface_border: Border, pub radius: f32,
-    pub shape: ShapeKind, pub shadows: [BoxShadow; 3], pub highlight: Color,
+    pub shape: ShapeKind, pub shadows: [BoxShadow; 3], pub page_shadow: BoxShadow, pub highlight: Color,
     pub heading_color: Color, pub heading: TypeStyle, pub body_color: Color, pub body: TypeStyle,
     pub gap: f32, pub response_height: f32, pub close_icon: &'static str, pub close_fill: Color,
     pub close_border: Border, pub close_icon_color: Color, pub row_selected_fill: Color,

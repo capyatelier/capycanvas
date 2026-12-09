@@ -209,8 +209,8 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         let area = DialogScrollArea { pool: content.pool, key: content.scroll_key.clone(), class: crate::CapyClass, viewport: list,
             content_height: menu.size.height + 2. * style.pad_y, scrollbars: content.scrollbars };
         let stack = ctk::PageStack {
-            stack: hash_key("phone-menu-pages"), page: content.page, swipe: content.page_swipe, transition: ctk::StackTransition::Slide { vertical: false },
-            look: ctk::StackLook { dim: ctk_scene::Color::TRANSPARENT, radius: 0. }, pool: content.pool, key: content.page_key,
+            stack: hash_key("phone-menu-pages"), page: content.page, swipe: content.page_swipe,
+            look: ctk::StackLook::Slide { vertical: false, radii: Radii::ZERO }, pool: content.pool, key: content.page_key,
         };
         stack.paint(out, &theme.metrics.motion, list, |out, _| PageReveal { progress: content.reveal, rtl: false }.paint(out, list,
             |out| if let Some(parent) = &parent { parent.paint(out, theme, CapyMenu::Phone, &style, [0., 0.], |_| Interaction::NONE) },

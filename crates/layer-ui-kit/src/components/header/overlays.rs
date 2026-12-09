@@ -1022,11 +1022,13 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         }
     };
     match page.stack {
-        Some((transition, swipe)) => ctk::PageStack {
-            stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, transition,
-            look: ctk::StackLook { dim: if transition == ctk::StackTransition::Over { style.scrim } else { ctk_scene::Color::TRANSPARENT }, radius: style.radius },
-            pool: page.pool, key: page.slider_key,
-        }.paint(ctx, &style.motion, pane, |ctx, _| paint_pane(ctx, true)),
+        Some((transition, swipe)) => {
+            let radii = if sidebar.is_some() { Radii::new(0.0, style.radius, style.radius, 0.0) } else { Radii::uniform(style.radius) };
+            let look = transition.with_cover(ctk::StackCover::from_dialog(style, transition, radii));
+            ctk::PageStack {
+                stack: hash_key(("page-dialog", dialog.0)), page: page.page, swipe, look, pool: page.pool, key: page.slider_key,
+            }.paint(ctx, &style.motion, pane, |ctx, _| paint_pane(ctx, true))
+        }
         None => paint_pane(ctx, false),
     }
 }
@@ -1286,20 +1288,21 @@ where
                 }
             };
             match panel.stack {
-                Some((stack_page, transition, swipe)) => ctk::PageStack {
-                    stack: hash_key(("floating-panel", dialog.0)),
-                    page: stack_page,
-                    swipe,
-                    transition,
-                    look: ctk::StackLook {
-                        dim: if transition == ctk::StackTransition::Over { style.scrim } else { ctk_scene::Color::TRANSPARENT },
-                        radius: style.radius,
-                    },
-                    pool: panel.pool,
-                    key: panel.slider_key,
-                }.paint(ctx, &style.motion, layout.body, |ctx, _| {
-                    paint_inner(ctx, &mut controls, layout.body, style, &mut body);
-                }),
+                Some((stack_page, transition, swipe)) => {
+                    let bottom = if panel.footer.buttons.is_empty() { style.radius } else { 0.0 };
+                    let radii = Radii::new(0.0, 0.0, bottom, bottom);
+                    let look = transition.with_cover(ctk::StackCover::from_dialog(style, transition, radii));
+                    ctk::PageStack {
+                        stack: hash_key(("floating-panel", dialog.0)),
+                        page: stack_page,
+                        swipe,
+                        look,
+                        pool: panel.pool,
+                        key: panel.slider_key,
+                    }.paint(ctx, &style.motion, layout.body, |ctx, _| {
+                        paint_inner(ctx, &mut controls, layout.body, style, &mut body);
+                    })
+                }
                 None => paint_inner(ctx, &mut controls, layout.body, style, &mut body),
             }
         }

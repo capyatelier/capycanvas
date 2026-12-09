@@ -12142,6 +12142,303 @@ fn new_drawing_drawers_rise_over_the_page_and_sink_back_on_250_ms_ease_out_cubic
     assert_eq!(offset(&mut host, opened + 1200 * ms, "layer"), [0.0; 2]);
 }
 
+#[test]
+fn covering_page_stack_transitions_paint_opaque_full_bounds_layer_with_shadow_from_first_frame() {
+    use crate::property_nodes::PropertyTarget;
+    use ctk_scene::{DrawCmd, Rect, TransformId, TransformTree};
+    use layer_ui::{
+        BrushLibraryAction, ColorEditorAction, ColorEditorDialogAction, ColorSlot, ExportDialogAction,
+        ExportDialogCapabilities, ExportDialogContext, ExportDialogPage, ExportFormat, ExportPresets,
+        HostRequestKind, NewDrawingAction, PreferenceAction, SettingsPage,
+    };
+    use layer_ui_kit::components::header::ids::{FloatingPanelId, PAGE_DIALOG_NODE_ID};
+
+    let ms = 1_000_000u64;
+    let descends_from = |tree: &TransformTree, mut id: TransformId, ancestor: TransformId| {
+        for _ in 0..32 {
+            if id == ancestor { return true; }
+            let Some(parent) = tree.get(id).and_then(|n| n.parent) else { return false };
+            id = parent;
+        }
+        false
+    };
+    let approx_rect = |a: Rect, b: Rect| {
+        (a.x - b.x).abs() < 1.0 && (a.y - b.y).abs() < 1.0
+            && (a.width - b.width).abs() < 1.0 && (a.height - b.height).abs() < 1.0
+    };
+    let check_frame = |label: &str, built: &crate::BuiltScene, pane: Rect, under_tx: TransformId, cover_tx: TransformId, require_moving: bool| {
+        let scene = &built.scene;
+        let offset = scene.transforms.world_offset(cover_tx);
+        let moving = offset[0].abs() > 0.5 || offset[1].abs() > 0.5;
+        if require_moving {
+            assert!(moving, "{label}: expected moving covering layer, got offset {offset:?}");
+        }
+        let expected_rect = pane.translate(offset[0], offset[1]);
+        let mut last_under_idx: Option<usize> = None;
+        let mut under_count = 0usize;
+        let mut first_cover_fg_idx: Option<usize> = None;
+        let mut cover_backdrop: Option<(usize, Rect, f32)> = None;
+        let mut cover_shadow: Option<(usize, f32, f32)> = None;
+        let mut cover_cmd_count = 0usize;
+        let mut min_cover_opacity = 1.0f32;
+        for (idx, cmd) in scene.display_list.commands.iter().enumerate() {
+            let tx = cmd.transform();
+            if descends_from(&scene.transforms, tx, under_tx) {
+                under_count += 1;
+                last_under_idx = Some(idx);
+                if let Some(clip_id) = cmd.clip()
+                    && let Some((clip_rect, _)) = scene.clips.resolved(clip_id, &scene.transforms)
+                {
+                    assert!(
+                        clip_rect.x >= pane.x - 1.0 && clip_rect.y >= pane.y - 1.0
+                            && clip_rect.max_x() <= pane.max_x() + 1.0 && clip_rect.max_y() <= pane.max_y() + 1.0,
+                        "{label}: outgoing cmd {idx} clip {clip_rect:?} escapes pane {pane:?}"
+                    );
+                }
+            }
+            if descends_from(&scene.transforms, tx, cover_tx) {
+                cover_cmd_count += 1;
+                let opacity = scene.effects.effective_opacity(cmd.effect());
+                min_cover_opacity = min_cover_opacity.min(opacity);
+                match cmd {
+                    DrawCmd::ShadowSdf { rect, color, blur_radius, .. }
+                        if cover_backdrop.is_none()
+                            && approx_rect(scene.transforms.transform_rect(tx, *rect), expected_rect)
+                            && color[3] * opacity > 0.0
+                            && *blur_radius > 0.0 =>
+                    {
+                        cover_shadow = Some((idx, color[3] * opacity, *blur_radius));
+                    }
+                    DrawCmd::QuadSdf { rect, fill, .. }
+                        if cover_backdrop.is_none()
+                            && approx_rect(scene.transforms.transform_rect(tx, *rect), expected_rect)
+                            && fill[3] * opacity >= 1.0 - 1e-4 =>
+                    {
+                        cover_backdrop = Some((idx, scene.transforms.transform_rect(tx, *rect), fill[3] * opacity));
+                    }
+                    _ => {
+                        first_cover_fg_idx.get_or_insert(idx);
+                    }
+                }
+            }
+        }
+        assert!(under_count > 0, "{label}: expected outgoing commands under covering layer");
+        assert!(cover_cmd_count > 0, "{label}: expected covering layer commands");
+        let (backdrop_idx, backdrop_rect, backdrop_alpha) = cover_backdrop.unwrap_or_else(|| {
+            panic!(
+                "{label}: covering layer at offset {offset:?} (expected rect {expected_rect:?}) has NO opaque full-bounds backdrop! \
+                 outgoing={under_count}, covering_cmds={cover_cmd_count}, shadow={cover_shadow:?}, min_opacity={min_cover_opacity:.3}"
+            )
+        });
+        assert!(
+            backdrop_alpha >= 1.0 - 1e-4,
+            "{label}: covering backdrop alpha {backdrop_alpha} < 1.0 (rect {backdrop_rect:?})"
+        );
+        assert!(
+            last_under_idx.is_none_or(|u| backdrop_idx > u),
+            "{label}: covering backdrop ({backdrop_idx}) painted before outgoing page ({last_under_idx:?})"
+        );
+        assert!(
+            first_cover_fg_idx.is_none_or(|fg| backdrop_idx < fg),
+            "{label}: covering backdrop ({backdrop_idx}) painted after covering foreground ({first_cover_fg_idx:?})"
+        );
+        let (shadow_idx, shadow_alpha, shadow_blur) = cover_shadow.unwrap_or_else(|| {
+            panic!("{label}: covering layer at offset {offset:?} has NO edge shadow before backdrop ({backdrop_idx})")
+        });
+        assert!(
+            shadow_idx < backdrop_idx && shadow_alpha > 0.0 && shadow_blur > 0.0,
+            "{label}: invalid covering shadow ({shadow_idx}, alpha={shadow_alpha}, blur={shadow_blur}) vs backdrop {backdrop_idx}"
+        );
+    };
+
+    let publish = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, prev: &mut Arc<UiSnapshot>, t: u64| {
+        *prev = snap_from(session, Some(prev), t);
+        host.update_snapshot(prev.clone(), t);
+    };
+
+    for theme in [layer_ui::Theme::Light, layer_ui::Theme::Dark] {
+        let dark = theme == layer_ui::Theme::Dark;
+        let viewport = [1200.0, 900.0];
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::NewDocument }).unwrap();
+        session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Open { screen: None, untitled: 2 } }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(viewport, 1.0, Some(dark), 0);
+        let opened = dialog_spring_ns(true);
+        host.build_scene(viewport, 1.0, Some(dark), opened);
+        let pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        let stack = ctk::hash_key(("page-dialog", PAGE_DIALOG_NODE_ID.0));
+        let role_tx = |host: &WorkspaceHost, role: &str| host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((stack, role))));
+
+        for (name, action) in [
+            ("NewDrawing->Presets", NewDrawingAction::Presets),
+            ("NewDrawing->Paper", NewDrawingAction::Paper),
+            ("NewDrawing->PaperColor", NewDrawingAction::PaperColor),
+        ] {
+            let is_presets = matches!(action, NewDrawingAction::Presets);
+            let t0 = opened + 100 * ms;
+            session.dispatch(UiAction::NewDrawing { action }).unwrap();
+            publish(&mut host, &mut session, &mut snap, t0);
+            for dt in [0u64, 16, 48, 100, 180] {
+                let built = host.build_scene(viewport, 1.0, Some(dark), t0 + dt * ms);
+                check_frame(
+                    &format!("{name} ({theme:?}) cover +{dt}ms"),
+                    &built,
+                    pane,
+                    role_tx(&host, "below"),
+                    role_tx(&host, "layer"),
+                    true,
+                );
+            }
+            host.build_scene(viewport, 1.0, Some(dark), t0 + 350 * ms);
+
+            if is_presets {
+                let t_save = t0 + 360 * ms;
+                session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::SaveAs }).unwrap();
+                publish(&mut host, &mut session, &mut snap, t_save);
+                let built = host.build_scene(viewport, 1.0, Some(dark), t_save);
+                check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +0ms"), &built, pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+                let built_mid = host.build_scene(viewport, 1.0, Some(dark), t_save + 60 * ms);
+                check_frame(&format!("NewDrawing->Presets->SavePreset ({theme:?}) +60ms"), &built_mid, pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+                host.build_scene(viewport, 1.0, Some(dark), t_save + 350 * ms);
+                session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Back }).unwrap();
+                publish(&mut host, &mut session, &mut snap, t_save + 400 * ms);
+                host.build_scene(viewport, 1.0, Some(dark), t_save + 400 * ms);
+                host.build_scene(viewport, 1.0, Some(dark), t_save + 750 * ms);
+            }
+
+            let t1 = t0 + 1200 * ms;
+            session.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Back }).unwrap();
+            publish(&mut host, &mut session, &mut snap, t1);
+            for dt in [0u64, 16, 64, 150] {
+                let built = host.build_scene(viewport, 1.0, Some(dark), t1 + dt * ms);
+                check_frame(
+                    &format!("{name} ({theme:?}) uncover +{dt}ms"),
+                    &built,
+                    pane,
+                    role_tx(&host, "layer"),
+                    role_tx(&host, "leaving"),
+                    dt > 0,
+                );
+            }
+            host.build_scene(viewport, 1.0, Some(dark), t1 + 350 * ms);
+        }
+
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::FrequencySeparation }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap, 0);
+        let sheet_frame = host.build_scene(viewport, 1.0, Some(dark), 16 * ms);
+        let sheet_card = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        assert!(
+            sheet_frame.scene.display_list.commands.iter().any(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, fill, transform, effect, .. } => {
+                    let opacity = sheet_frame.scene.effects.effective_opacity(*effect);
+                    fill[3] * opacity >= 1.0 - 1e-4
+                        && (rect.width - sheet_card.width).abs() < 1.0
+                        && (rect.height - sheet_card.height).abs() < 1.0
+                        && sheet_frame.scene.transforms.world_offset(*transform)[1].abs() > 0.5
+                }
+                _ => false,
+            }),
+            "Refine bottom sheet ({theme:?}) must paint an opaque full-card backdrop while sliding in"
+        );
+
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        session.dispatch(UiAction::ColorSlotMenu { slot: ColorSlot::Foreground, library: false }).unwrap();
+        let req = session.state().requests.iter().find(|r| matches!(r.kind, HostRequestKind::ColorSlot { .. })).unwrap().id;
+        session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Open { request: req } }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(viewport, 1.0, Some(dark), 0);
+        host.build_scene(viewport, 1.0, Some(dark), opened);
+        session.dispatch(UiAction::ColorEditor { action: ColorEditorDialogAction::Edit { action: ColorEditorAction::ToggleSwatches } }).unwrap();
+        publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), opened + 50 * ms);
+        let built = host.build_scene(viewport, 1.0, Some(dark), opened + 80 * ms);
+        let ce_pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        check_frame(&format!("ColorEditor->Swatches ({theme:?})"), &built, ce_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+        let id = session.state().requests.last().unwrap().id;
+        let source = session.capture_project_export(id).unwrap();
+        let capabilities = ExportDialogCapabilities { formats: vec![ExportFormat::Png, ExportFormat::Jpeg], profile_import: false };
+        session.begin_export_dialog(id, ExportDialogContext::new(source, capabilities, Vec::new()), ExportPresets::default()).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(viewport, 1.0, Some(dark), 0);
+        host.build_scene(viewport, 1.0, Some(dark), opened);
+        let ex_pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        session.dispatch(UiAction::ExportDialog { id, action: ExportDialogAction::Navigate { page: ExportDialogPage::Size } }).unwrap();
+        publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let _ = host.build_scene(viewport, 1.0, Some(dark), opened + 50 * ms);
+        let built = host.build_scene(viewport, 1.0, Some(dark), opened + 80 * ms);
+        check_frame(&format!("Export->Size ({theme:?})"), &built, ex_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+
+        let narrow = [420.0, 800.0];
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        session.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::PageList }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(narrow, 1.0, Some(dark), 0);
+        host.build_scene(narrow, 1.0, Some(dark), opened);
+        let pref_pane = node_bounds(&host, PAGE_DIALOG_NODE_ID);
+        session.dispatch(UiAction::Preferences { action: PreferenceAction::Page { page: SettingsPage::Appearance } }).unwrap();
+        publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let _ = host.build_scene(narrow, 1.0, Some(dark), opened + 50 * ms);
+        let built = host.build_scene(narrow, 1.0, Some(dark), opened + 80 * ms);
+        check_frame(&format!("Preferences->Appearance ({theme:?})"), &built, pref_pane, role_tx(&host, "below"), role_tx(&host, "layer"), true);
+
+        let mut session = test_session();
+        session.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), 0);
+        let init = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 0);
+        for a in init.actions.iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })).cloned() {
+            session.dispatch(a).unwrap();
+        }
+        publish(&mut host, &mut session, &mut snap, ms);
+        host.build_scene([1400.0, 900.0], 1.0, Some(dark), ms);
+        host.build_scene([1400.0, 900.0], 1.0, Some(dark), opened);
+        let first_brush = snap.brush_settings.as_deref().unwrap().library.as_ref().unwrap().brushes[0].id;
+        let bs_stack = ctk::hash_key(("floating-panel", FloatingPanelId::BrushSettings.node().0));
+        let bs_role = |host: &WorkspaceHost, role: &str| host.surface_transform(PropertyTarget::FormSlider(ctk::hash_key((bs_stack, role))));
+        session.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenBrush { id: first_brush } }).unwrap();
+        publish(&mut host, &mut session, &mut snap, opened + 50 * ms);
+        let _ = host.build_scene([1400.0, 900.0], 1.0, Some(dark), opened + 50 * ms);
+        let built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), opened + 80 * ms);
+        let bs_layer_tx = bs_role(&host, "layer");
+        let bs_clip = built.scene.display_list.commands.iter()
+            .find(|cmd| descends_from(&built.scene.transforms, cmd.transform(), bs_layer_tx))
+            .and_then(|cmd| cmd.clip())
+            .and_then(|cid| built.scene.clips.resolved(cid, &built.scene.transforms))
+            .map(|(r, _)| r)
+            .expect("brush settings covering layer clip");
+        check_frame(&format!("BrushLibrary->BrushSettings ({theme:?})"), &built, bs_clip, bs_role(&host, "below"), bs_layer_tx, true);
+    }
+}
+
 fn node_bounds(host: &WorkspaceHost, node: accesskit::NodeId) -> ctk_scene::Rect {
     let tree = host.build_accessibility_tree();
     let b = tree.nodes.iter().find(|(id, _)| *id == node).and_then(|(_, n)| n.bounds()).expect("mounted node");

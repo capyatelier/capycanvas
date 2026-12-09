@@ -2240,6 +2240,7 @@ impl DialogCatalog for CapyTheme {
             BoxShadow { color: shade(0.10), offset: [0.0; 2], blur: 5.0, spread: 2.0 },
             BoxShadow { color: Color::rgba(0.0, 0.0, 0.0, 0.05), offset: [0.0; 2], blur: 0.0, spread: 1.0 },
         ];
+        s.page_shadow = BoxShadow { color: shade(if self.palette.dark { 0.28 } else { 0.14 }), offset: [0.0; 2], blur: 16.0, spread: 0.0 };
         s.highlight = self.palette.dialog_highlight;
         if matches!(class, CapyDialog::Modal | CapyDialog::Manager) {
             s.heading = self.metrics.typography.title;

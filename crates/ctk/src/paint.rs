@@ -367,6 +367,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn in_motion(&self) -> bool { self.entering }
 
+    pub(crate) fn set_entering(&mut self, entering: bool) -> bool {
+        std::mem::replace(&mut self.entering, entering)
+    }
+
     pub fn reduced_motion(&self) -> bool { self.transitions.is_some_and(|transitions| transitions.reduced_motion()) }
 
     pub fn with_opacity<R>(&mut self, opacity: f32, f: impl FnOnce(&mut Self) -> R) -> R {

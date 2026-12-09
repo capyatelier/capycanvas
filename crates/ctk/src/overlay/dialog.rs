@@ -154,16 +154,75 @@ impl StackTransition {
             Self::Slide { .. } => crate::Transition::new(crate::AnimProp::Opacity, motion.ease_out, motion.emphasized),
         }
     }
+
+    pub fn with_cover(self, cover: StackCover) -> StackLook {
+        match self {
+            Self::Over => StackLook::Over(cover),
+            Self::Sheet => StackLook::Sheet(cover),
+            Self::Slide { vertical } => StackLook::Slide { vertical, radii: cover.radii },
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct StackLook { pub dim: ctk_scene::Color, pub radius: f32 }
+pub struct StackCover {
+    fill: ctk_scene::Color,
+    shadow: crate::style::BoxShadow,
+    pub dim: ctk_scene::Color,
+    pub radii: Radii,
+}
+
+impl StackCover {
+    pub fn new(fill: ctk_scene::Color, shadow: crate::style::BoxShadow, dim: ctk_scene::Color, radii: Radii) -> Self {
+        assert!(fill.0[3] >= 1.0, "covering page transition requires an opaque backdrop fill, got alpha {}", fill.0[3]);
+        assert!(shadow.color.0[3] > 0.0 && shadow.blur > 0.0, "covering page transition requires a visible edge shadow");
+        Self { fill, shadow, dim, radii }
+    }
+
+    pub fn from_dialog(style: &DialogStyle, transition: StackTransition, radii: Radii) -> Self {
+        let dim = if transition == StackTransition::Over { style.scrim } else { ctk_scene::Color::TRANSPARENT };
+        Self::new(style.surface_fill, style.page_shadow, dim, radii)
+    }
+
+    pub const fn fill(self) -> ctk_scene::Color { self.fill }
+    pub const fn shadow(self) -> crate::style::BoxShadow { self.shadow }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum StackLook {
+    Over(StackCover),
+    Sheet(StackCover),
+    Slide { vertical: bool, radii: Radii },
+}
+
+impl StackLook {
+    pub fn transition(self) -> StackTransition {
+        match self {
+            Self::Over(_) => StackTransition::Over,
+            Self::Sheet(_) => StackTransition::Sheet,
+            Self::Slide { vertical, .. } => StackTransition::Slide { vertical },
+        }
+    }
+
+    fn cover(self) -> Option<StackCover> {
+        match self {
+            Self::Over(cover) | Self::Sheet(cover) => Some(cover),
+            Self::Slide { .. } => None,
+        }
+    }
+
+    fn radii(self) -> Radii {
+        match self {
+            Self::Over(cover) | Self::Sheet(cover) => cover.radii,
+            Self::Slide { radii, .. } => radii,
+        }
+    }
+}
 
 pub struct PageStack<'a, K> {
     pub stack: u64,
     pub page: DialogPage,
     pub swipe: PageSwipe,
-    pub transition: StackTransition,
     pub look: StackLook,
     pub pool: &'a StableTransformPool<K>,
     pub key: fn(u64) -> K,
@@ -173,9 +232,10 @@ pub struct PageStack<'a, K> {
 enum PageMotion { Rest, Cover(f32), Uncover(f32), Slide(std::cmp::Ordering, f32) }
 
 pub struct PageScope {
-    saved: (TransformId, Option<ctk_scene::ClipId>),
+    saved: (TransformId, Option<ctk_scene::ClipId>, bool),
     start: usize,
     motion: PageMotion,
+    clip: Option<ctk_scene::ClipId>,
     leaving: Option<std::sync::Arc<crate::paint::PaintedRegion>>,
     pane: Rect,
 }
@@ -193,11 +253,11 @@ impl<K: Eq + Hash> PageStack<'_, K> {
     }
 
     fn extent(&self, pane: Rect) -> f32 {
-        (if self.transition.vertical() { pane.height } else { pane.width }).max(1.0)
+        (if self.look.transition().vertical() { pane.height } else { pane.width }).max(1.0)
     }
 
     fn along(&self, offset: f32) -> [f32; 2] {
-        if self.transition.vertical() { [0.0, offset] } else { [offset, 0.0] }
+        if self.look.transition().vertical() { [0.0, offset] } else { [offset, 0.0] }
     }
 
     fn layer<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, role: &str, offset: f32) -> TransformId {
@@ -205,26 +265,37 @@ impl<K: Eq + Hash> PageStack<'_, K> {
         ctx.alloc_transform(self.pool, key, self.along(offset), [1.0; 2])
     }
 
-    fn replay<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion, role: &'static str, offset: f32) {
+    fn replay_on<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, region: &crate::paint::PaintedRegion, role: &'static str, at: TransformId) {
         let (stack, key) = (self.stack, self.key);
-        let at = self.layer(ctx, role, offset);
         ctx.replay(region, at, self.pool, |id| key(crate::hash_key((stack, role, id))));
     }
 
     fn dim<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, pane: Rect, alpha: f32) {
-        if self.look.dim.0[3] > 0.0 { ctx.with_opacity(alpha.clamp(0.0, 1.0), |ctx| ctx.declare(pane).fill(self.look.dim).finish()); }
+        if let Some(cover) = self.look.cover() && cover.dim.0[3] > 0.0 {
+            ctx.with_opacity(alpha.clamp(0.0, 1.0), |ctx| ctx.declare(pane).fill(cover.dim).finish());
+        }
+    }
+
+    fn paint_cover<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, pane: Rect, cover: StackCover) {
+        let s = cover.shadow;
+        ctx.declare(pane)
+            .shadow(crate::Shadow { color: s.color, offset: s.offset, blur_radius: s.blur })
+            .shadow_spread(s.spread)
+            .fill(cover.fill)
+            .finish();
     }
 
     pub fn begin<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, motion: &crate::MotionTokens, pane: Rect) -> PageScope {
         let memory = ctx.page_stack(self.stack, self.page.key, self.page.direction);
+        let transition = self.look.transition();
         let extent = self.extent(pane);
-        let page_motion = match (self.transition, self.swipe) {
+        let page_motion = match (transition, self.swipe) {
             (StackTransition::Slide { .. }, PageSwipe::Carried | PageSwipe::Active { back: Some(true), .. }) => PageMotion::Rest,
             (StackTransition::Over | StackTransition::Sheet, PageSwipe::Rest | PageSwipe::Carried) | (StackTransition::Slide { .. }, _) => {
-                let curve = self.transition.progress(motion);
+                let curve = transition.progress(motion);
                 let key = (self.stack, "pages");
                 let progress = if memory.changed { ctx.restart_value(key, 0.0, 1.0, Some(curve)) } else { ctx.transition_value(key, 1.0, Some(curve)) };
-                match (self.transition, memory.direction) {
+                match (transition, memory.direction) {
                     _ if progress >= 1.0 => PageMotion::Rest,
                     (StackTransition::Over | StackTransition::Sheet, None | Some(std::cmp::Ordering::Equal)) | (_, None) => PageMotion::Rest,
                     (StackTransition::Over | StackTransition::Sheet, Some(std::cmp::Ordering::Greater)) => PageMotion::Cover(progress),
@@ -244,41 +315,64 @@ impl<K: Eq + Hash> PageStack<'_, K> {
                 }
             }
         };
-        let saved = (ctx.transform, ctx.clip);
+        let saved = (ctx.transform, ctx.clip, ctx.in_motion());
         let below = memory.below.clone();
+        let clip = (page_motion != PageMotion::Rest)
+            .then(|| ctx.push_clip(ctx.clip, pane, self.look.radii(), ctx.transform));
         let live = match page_motion {
             PageMotion::Rest => None,
             PageMotion::Cover(progress) => {
-                if let Some(region) = &below { self.replay(ctx, region, "below", 0.0); }
+                ctx.with_clip_id(clip, |ctx| {
+                    if let Some(region) = &below {
+                        let at = self.layer(ctx, "below", 0.0);
+                        self.replay_on(ctx, region, "below", at);
+                    }
+                    self.dim(ctx, pane, progress);
+                });
                 Some(extent * (1.0 - progress))
             }
             PageMotion::Uncover(_) => Some(0.0),
             PageMotion::Slide(direction, progress) => {
                 let sign = if direction == std::cmp::Ordering::Greater { 1.0 } else { -1.0 };
                 let old = if memory.direction == Some(std::cmp::Ordering::Greater) { below.as_ref() } else { memory.leaving.as_ref() };
-                if let Some(region) = old { self.replay(ctx, region, "below", -sign * extent * progress); }
+                ctx.with_clip_id(clip, |ctx| {
+                    if let Some(region) = old {
+                        let at = self.layer(ctx, "below", -sign * extent * progress);
+                        self.replay_on(ctx, region, "below", at);
+                    }
+                });
                 Some(sign * extent * (1.0 - progress))
             }
         };
         let start = ctx.command_count();
         if let Some(offset) = live {
-            let clip = ctx.push_clip(ctx.clip, pane, Radii::uniform(self.look.radius), ctx.transform);
-            if let PageMotion::Cover(progress) = page_motion { ctx.with_clip_id(Some(clip), |ctx| self.dim(ctx, pane, progress)); }
             let layer = self.layer(ctx, "layer", offset);
-            (ctx.transform, ctx.clip) = (layer, Some(clip));
+            (ctx.transform, ctx.clip) = (layer, clip);
+            ctx.set_entering(true);
+            if matches!(page_motion, PageMotion::Cover(_)) && let Some(cover) = self.look.cover() {
+                self.paint_cover(ctx, pane, cover);
+            }
         }
-        PageScope { saved, start, motion: page_motion, leaving: memory.leaving.filter(|_| matches!(page_motion, PageMotion::Uncover(_))), pane }
+        PageScope {
+            saved, start, motion: page_motion, clip,
+            leaving: memory.leaving.filter(|_| matches!(page_motion, PageMotion::Uncover(_))),
+            pane,
+        }
     }
 
     pub fn end<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, scope: PageScope) {
-        (ctx.transform, ctx.clip) = scope.saved;
+        (ctx.transform, ctx.clip) = (scope.saved.0, scope.saved.1);
+        ctx.set_entering(scope.saved.2);
         match scope.motion {
             PageMotion::Rest => if !ctx.in_motion() { ctx.record_page(self.stack, self.page.key, scope.start); },
             PageMotion::Uncover(progress) => if let Some(leaving) = &scope.leaving {
-                let clip = ctx.push_clip(ctx.clip, scope.pane, Radii::uniform(self.look.radius), ctx.transform);
-                ctx.with_clip_id(Some(clip), |ctx| {
+                ctx.with_clip_id(scope.clip, |ctx| {
                     self.dim(ctx, scope.pane, 1.0 - progress);
-                    self.replay(ctx, leaving, "leaving", self.extent(scope.pane) * progress);
+                    let at = self.layer(ctx, "leaving", self.extent(scope.pane) * progress);
+                    if let Some(cover) = self.look.cover() {
+                        ctx.with_transform(at, |ctx| self.paint_cover(ctx, scope.pane, cover));
+                    }
+                    self.replay_on(ctx, leaving, "leaving", at);
                 });
             },
             PageMotion::Cover(_) | PageMotion::Slide(..) => {}
@@ -975,13 +1069,15 @@ mod tests {
         let pool = StableTransformPool::<u64>::default();
         let pane = Rect::new(0.0, 0.0, 400.0, 300.0);
         let motion = crate::MotionTokens::DEFAULT;
-        let look = StackLook { dim: ctk_scene::Color::rgba(0.0, 0.0, 0.0, 0.3), radius: 0.0 };
+        let dim = ctk_scene::Color::rgba(0.0, 0.0, 0.0, 0.3);
+        let shadow = crate::style::BoxShadow { color: ctk_scene::Color::rgba(0.0, 0.0, 0.0, 0.14), offset: [0.0, 0.0], blur: 16.0, spread: 0.0 };
+        let cover = StackCover::new(ctk_scene::Color::WHITE, shadow, dim, Radii::ZERO);
         let frame = |transitions: &RefCell<ControlTransitions<u8>>, transition: StackTransition, key: u64, direction: std::cmp::Ordering, now: u64| {
             transitions.borrow_mut().set_current_owner(Some(7));
             let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([400.0, 300.0], 1.0, false, InteractionSnapshot::empty());
             let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(transitions, now);
-            let stack = PageStack { stack: 1, page: DialogPage { key, direction, transform: TransformId::ROOT }, swipe: PageSwipe::Rest, transition, look, pool: &pool, key: |k| k };
-            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(Rect::new(10.0 * key as f32, 10.0, 50.0, 20.0)).fill(look.dim).finish());
+            let stack = PageStack { stack: 1, page: DialogPage { key, direction, transform: TransformId::ROOT }, swipe: PageSwipe::Rest, look: transition.with_cover(cover), pool: &pool, key: |k| k };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(Rect::new(10.0 * key as f32, 10.0, 50.0, 20.0)).fill(dim).finish());
             let offset = |role: &str| out.transforms.iter().find(|t| t.id == pool.id_for(crate::hash_key((1u64, role)))).map(|t| t.translation);
             (offset("layer"), offset("below"), offset("leaving"))
         };
@@ -1082,7 +1178,8 @@ mod tests {
         let motion = MotionTokens::DEFAULT;
         let pane = Rect::new(0.0, 0.0, 400.0, 600.0);
         let pool = StableTransformPool::<u64>::new();
-        let look = StackLook { dim: Color::rgba(0.0, 0.0, 0.0, 0.25), radius: 0.0 };
+        let shadow = crate::style::BoxShadow { color: Color::rgba(0.0, 0.0, 0.0, 0.14), offset: [0.0, 0.0], blur: 16.0, spread: 0.0 };
+        let look = StackLook::Over(StackCover::new(Color::WHITE, shadow, Color::rgba(0.0, 0.0, 0.0, 0.25), Radii::ZERO));
         let transitions = RefCell::new(ControlTransitions::<u8>::new());
         let build_stack = |page: u64, dir: std::cmp::Ordering, swipe: PageSwipe, now_ns: u64| {
             transitions.borrow_mut().step(now_ns, |_| {});
@@ -1091,7 +1188,7 @@ mod tests {
             let mut ctx = PaintCtx::from_builder(&mut builder).with_transitions(&transitions, now_ns);
             let stack = PageStack {
                 stack: 7, page: DialogPage { key: page, direction: dir, transform: TransformId::ROOT },
-                swipe, transition: StackTransition::Over, look, pool: &pool, key: |k| k,
+                swipe, look, pool: &pool, key: |k| k,
             };
             stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(pane).fill(Color::WHITE).finish());
             transitions.borrow_mut().set_current_owner(None);
@@ -1224,5 +1321,121 @@ mod tests {
                 assert!(y_deltas[i] < y_deltas[i - 1] + 1e-3, "sheet step {i} did not decrease across retirement: {y_deltas:?}");
             }
         }
+    }
+
+    #[test]
+    #[should_panic(expected = "opaque backdrop fill")]
+    fn stack_cover_rejects_non_opaque_backdrop_fill() {
+        let shadow = crate::style::BoxShadow { color: ctk_scene::Color::rgba(0.0, 0.0, 0.0, 0.14), offset: [0.0, 0.0], blur: 16.0, spread: 0.0 };
+        let _ = StackCover::new(ctk_scene::Color::rgba(1.0, 1.0, 1.0, 0.8), shadow, ctk_scene::Color::TRANSPARENT, Radii::ZERO);
+    }
+
+    #[test]
+    #[should_panic(expected = "visible edge shadow")]
+    fn stack_cover_rejects_missing_shadow() {
+        let _ = StackCover::new(ctk_scene::Color::WHITE, crate::style::BoxShadow::NONE, ctk_scene::Color::TRANSPARENT, Radii::ZERO);
+    }
+
+    #[test]
+    fn covering_page_stack_emits_shadow_and_opaque_backdrop_suppresses_nested_fade_and_clips_outgoing() {
+        use std::cell::RefCell;
+        use ctk_scene::{Color, DrawCmd};
+        use crate::style::motion::ControlTransitions;
+        use crate::{DefaultDialogClass, DefaultTheme};
+        const MS: u64 = 1_000_000;
+        let pool = StableTransformPool::<u64>::default();
+        let pane = Rect::new(20.0, 30.0, 400.0, 300.0);
+        let motion = crate::MotionTokens::DEFAULT;
+        let theme = DefaultTheme::dark();
+        let style = theme.dialog_style(DefaultDialogClass::Modal, crate::SurfaceTone::Opaque, Interaction::NONE);
+        let nested_tx = pool.id_for(999);
+        for transition in [StackTransition::Over, StackTransition::Sheet] {
+            let transitions = RefCell::new(ControlTransitions::<u8>::new());
+            let look = transition.with_cover(StackCover::from_dialog(&style, transition, Radii::uniform(style.radius)));
+            let run = |key: u64, dir: std::cmp::Ordering, now: u64| {
+                transitions.borrow_mut().set_current_owner(Some(7));
+                let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([500.0, 400.0], 1.0, false, InteractionSnapshot::empty());
+                let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(&transitions, now);
+                let stack = PageStack {
+                    stack: 3, page: DialogPage { key, direction: dir, transform: TransformId::ROOT },
+                    swipe: PageSwipe::Rest, look, pool: &pool, key: |k| k,
+                };
+                stack.paint(&mut ctx, &motion, pane, |ctx, _| {
+                    DialogPage { key, direction: dir, transform: nested_tx }.paint(ctx, &style, pane, |ctx| {
+                        ctx.declare(Rect::new(pane.x + 10.0, pane.y + 10.0, 50.0, 20.0)).fill(Color::WHITE).finish();
+                    });
+                });
+                out
+            };
+            let _ = run(1, std::cmp::Ordering::Equal, 0);
+            let cover_out = run(2, std::cmp::Ordering::Greater, 1000 * MS);
+            let layer_tx = pool.id_for(crate::hash_key((3u64, "layer")));
+            let below_tx = pool.id_for(crate::hash_key((3u64, "below")));
+            let mut last_below = None;
+            let mut shadow_idx = None;
+            let mut backdrop_idx = None;
+            let mut fg_idx = None;
+            for (idx, cmd) in cover_out.list.commands.iter().enumerate() {
+                if cmd.transform() == below_tx {
+                    last_below = Some(idx);
+                    assert!(cmd.clip().is_some(), "{transition:?}: below command must be clipped to pane");
+                }
+                if cmd.transform() == layer_tx {
+                    match cmd {
+                        DrawCmd::ShadowSdf { rect, color, blur_radius, .. } if *rect == pane && color[3] > 0.0 && *blur_radius > 0.0 => {
+                            shadow_idx.get_or_insert(idx);
+                        }
+                        DrawCmd::QuadSdf { rect, fill, .. } if *rect == pane && fill[3] >= 1.0 => {
+                            backdrop_idx.get_or_insert(idx);
+                        }
+                        _ => { fg_idx.get_or_insert(idx); }
+                    }
+                    assert!(cmd.effect() == ctk_scene::EffectId::ROOT, "{transition:?}: covering layer must stay at full opacity");
+                }
+            }
+            let (sh, bg, fg) = (shadow_idx.expect("cover shadow"), backdrop_idx.expect("cover backdrop"), fg_idx.expect("cover fg"));
+            assert!(last_below.is_some_and(|b| b < sh && sh < bg && bg < fg), "{transition:?} z-order: below={last_below:?} sh={sh} bg={bg} fg={fg}");
+
+            let _ = run(2, std::cmp::Ordering::Greater, 2000 * MS);
+            let uncover_out = run(1, std::cmp::Ordering::Less, 3000 * MS);
+            let leaving_tx = pool.id_for(crate::hash_key((3u64, "leaving")));
+            let mut u_shadow = None;
+            let mut u_backdrop = None;
+            let mut u_fg = None;
+            for (idx, cmd) in uncover_out.list.commands.iter().enumerate() {
+                if cmd.transform() == leaving_tx {
+                    match cmd {
+                        DrawCmd::ShadowSdf { rect, color, blur_radius, .. } if *rect == pane && color[3] > 0.0 && *blur_radius > 0.0 => {
+                            u_shadow.get_or_insert(idx);
+                        }
+                        DrawCmd::QuadSdf { rect, fill, .. } if *rect == pane && fill[3] >= 1.0 => {
+                            u_backdrop.get_or_insert(idx);
+                        }
+                        _ => { u_fg.get_or_insert(idx); }
+                    }
+                }
+            }
+            let (ush, ubg, ufg) = (u_shadow.expect("uncover shadow"), u_backdrop.expect("uncover backdrop"), u_fg.expect("uncover fg"));
+            assert!(ush < ubg && ubg < ufg, "{transition:?} uncover z-order: sh={ush} bg={ubg} fg={ufg}");
+        }
+
+        let slide_transitions = RefCell::new(ControlTransitions::<u8>::new());
+        let slide_look = StackLook::Slide { vertical: true, radii: Radii::ZERO };
+        let run_slide = |key: u64, dir: std::cmp::Ordering, now: u64| {
+            slide_transitions.borrow_mut().set_current_owner(Some(7));
+            let mut out: SubtreeBuilder<(), u8> = SubtreeBuilder::new([500.0, 400.0], 1.0, false, InteractionSnapshot::empty());
+            let mut ctx = PaintCtx::from_builder(&mut out).with_transitions(&slide_transitions, now);
+            let stack = PageStack {
+                stack: 9, page: DialogPage { key, direction: dir, transform: TransformId::ROOT },
+                swipe: PageSwipe::Rest, look: slide_look, pool: &pool, key: |k| k,
+            };
+            stack.paint(&mut ctx, &motion, pane, |ctx, _| ctx.declare(Rect::new(pane.x + 10.0, pane.y + 10.0, 50.0, 20.0)).fill(Color::WHITE).finish());
+            out
+        };
+        let _ = run_slide(1, std::cmp::Ordering::Equal, 0);
+        let slide_out = run_slide(2, std::cmp::Ordering::Greater, 1050 * MS);
+        let below_tx = pool.id_for(crate::hash_key((9u64, "below")));
+        let below_cmds: Vec<_> = slide_out.list.commands.iter().filter(|c| c.transform() == below_tx).collect();
+        assert!(!below_cmds.is_empty() && below_cmds.iter().all(|c| c.clip().is_some()), "Slide outgoing page must be clipped to pane");
     }
 }

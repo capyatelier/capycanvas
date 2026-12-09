@@ -234,7 +234,7 @@ impl<'a> PanelContentContext<'a> {
     pub(crate) fn sliding_pages<R>(&mut self, (stack, page): (u64, u64), rect: Rect, vertical: bool, f: impl FnOnce(&mut Self) -> R) -> R {
         let pages = ctk::PageStack {
             stack, page: ctk::DialogPage { key: page, direction: std::cmp::Ordering::Equal, transform: TransformId::ROOT }, swipe: ctk::PageSwipe::Rest,
-            transition: ctk::StackTransition::Slide { vertical }, look: ctk::StackLook { dim: ctk_scene::Color::TRANSPARENT, radius: 0.0 },
+            look: ctk::StackLook::Slide { vertical, radii: ctk_scene::Radii::ZERO },
             pool: self.allocator, key: PropertyTarget::PageLayer,
         };
         let scope = pages.begin(&mut self.paint, &self.theme.metrics.motion, rect);
