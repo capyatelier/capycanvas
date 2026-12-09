@@ -8,9 +8,9 @@ use layer_core::atomic_file::{
     rename_no_replace,
 };
 use layer_core::package::ImmutableBacking;
-use layer_core::package::codec::{PackageSummary, read_summary};
+use layer_core::package::codec::{PackageSummary, copy_as_new_document, read_summary};
 use layer_core::package::session_store::{atomic_publish, atomic_replace, read_bounded};
-use layer_core::ProjectLimits;
+use layer_core::{PortableId, ProjectLimits};
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
     GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryFolderKind,
@@ -21,7 +21,7 @@ use layer_ui::gallery::{
 use layer_ui::{DestinationFingerprint, FingerprintWriter};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
-use std::io::{ErrorKind, Read, Write};
+use std::io::{BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, RwLock};
@@ -498,27 +498,18 @@ impl NativeGalleryBackend {
         Ok((fingerprint, metadata_modified_ms(&meta), meta.len()))
     }
 
-    fn copy_file_atomic(source: &Path, dest: &Path, display_name: &str) -> Result<(), GalleryBackendError> {
+    fn copy_file_atomic(
+        source: &Path,
+        dest: &Path,
+        display_name: &str,
+        copy: impl FnOnce(&mut File, &mut BufWriter<File>) -> Result<(), String>,
+    ) -> Result<(), GalleryBackendError> {
         if let Some(parent) = dest.parent() {
             fs::create_dir_all(parent).map_err(|err| map_io_error(err, display_name))?;
         }
         let mut src = File::open(source).map_err(|err| map_io_error(err, display_name))?;
-        atomic_publish_no_replace(
-            dest,
-            |buf| {
-                let mut chunk = [0u8; 64 * 1024];
-                loop {
-                    let read = src.read(&mut chunk).map_err(|e| e.to_string())?;
-                    if read == 0 {
-                        break;
-                    }
-                    buf.write_all(&chunk[..read]).map_err(|e| e.to_string())?;
-                }
-                Ok(())
-            },
-            || Ok(()),
-        )
-        .map_err(|err| map_publish_error(err, display_name))
+        atomic_publish_no_replace(dest, |buf| copy(&mut src, buf), || Ok(()))
+            .map_err(|err| map_publish_error(err, display_name))
     }
 
     fn move_file_safe(source: &Path, dest: &Path, display_name: &str) -> Result<(), GalleryBackendError> {
@@ -531,7 +522,7 @@ impl NativeGalleryBackend {
         match move_no_replace(source, dest) {
             Ok(()) => Ok(()),
             Err(error) if is_cross_device(&error) => {
-                Self::copy_file_atomic(source, dest, display_name)?;
+                Self::copy_file_atomic(source, dest, display_name, copy_bytes)?;
                 fs::remove_file(source).map_err(|err| map_io_error(err, display_name))
             }
             Err(error) => Err(map_io_error(error, display_name)),
@@ -1072,7 +1063,7 @@ impl GalleryBackend for NativeGalleryBackend {
                 &target_dir,
                 None,
                 |existing| unique_name(stem, existing),
-                |chosen, dest| Self::copy_file_atomic(&source, dest, chosen),
+                |chosen, dest| Self::copy_file_atomic(&source, dest, chosen, copy_bytes),
             )?;
             fs::remove_file(&source).map_err(|err| map_io_error(err, &chosen))?;
             let dest_file = format!("{chosen}.{CAPY_EXT}");
@@ -1133,7 +1124,11 @@ impl NativeGalleryBackend {
             &target_dir,
             seed_existing,
             |existing| unique_name(stem, existing),
-            |chosen, dest| Self::copy_file_atomic(&source, dest, chosen),
+            |chosen, dest| {
+                Self::copy_file_atomic(&source, dest, chosen, |src, buf| {
+                    copy_as_new_document(src, buf, PortableId::random())
+                })
+            },
         )?;
         let copy_file = format!("{copy_stem}.{CAPY_EXT}");
         let rel = match stack {
@@ -1301,7 +1296,7 @@ impl NativeGalleryBackend {
             &dir,
             seed_existing,
             |existing| unique_name(&clean, existing),
-            |chosen, dest| Self::copy_file_atomic(source_path, dest, chosen),
+            |chosen, dest| Self::copy_file_atomic(source_path, dest, chosen, copy_bytes),
         )?;
         let rel = match stack {
             Some(stack_name) => format!("{stack_name}/{chosen}.{CAPY_EXT}"),
@@ -1349,6 +1344,10 @@ impl NativeGalleryBackend {
             conflict_copy: Some(copy_name),
         })
     }
+}
+
+fn copy_bytes(source: &mut File, dest: &mut BufWriter<File>) -> Result<(), String> {
+    std::io::copy(source, dest).map(drop).map_err(|err| err.to_string())
 }
 
 fn read_file_summary(path: &Path) -> Result<PackageSummary, GalleryBackendError> {

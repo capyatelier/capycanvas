@@ -1,10 +1,8 @@
-#[cfg(test)]
-use super::archive::InputMember;
-use super::{archive::{self, Directory}, manifest::{Manifest, ManifestLimits, ManifestRead},
+use super::{archive::{self, Directory, InputMember}, manifest::{Manifest, ManifestLimits, ManifestRead},
     resources::{self, ResourceInventory, PreparedResources}, preview::{Preview, MAX_PREVIEW_BYTES, MAX_PREVIEW_DIMENSION}, ImmutableBacking};
 use crate::authored::{Artwork, ArtworkCapture, CaptureCheckpoint, EvaluationContext, PortableId, Support};
-use serde_json::{Value, json};
-use std::{io::{Cursor, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
+use serde_json::{Value, json, value::RawValue};
+use std::{cell::RefCell, collections::BTreeMap, io::{Cursor, Read, Seek, SeekFrom, Write}, sync::{Arc, atomic::{AtomicBool, Ordering}}};
 
 #[derive(Clone, Debug)]
 pub struct CapturedPreview { pub checkpoint: CaptureCheckpoint, pub context: EvaluationContext, pub preview: Preview }
@@ -356,6 +354,42 @@ pub fn copy_original(source:&ImmutableBacking,output:&mut impl Write,cancelled:&
         offset+=count as u64;
     }
     output.flush().map_err(|e|e.to_string())
+}
+
+struct MemberBytes<'a,R> {input:&'a RefCell<R>,offset:u64,end:u64}
+impl<R:Read+Seek> Read for MemberBytes<'_,R> {
+    fn read(&mut self,output:&mut [u8])->std::io::Result<usize> {
+        let count=output.len().min(usize::try_from(self.end-self.offset).unwrap_or(usize::MAX));
+        let mut input=self.input.borrow_mut();
+        input.seek(SeekFrom::Start(self.offset))?;
+        let read=input.read(&mut output[..count])?;
+        self.offset+=read as u64;
+        Ok(read)
+    }
+}
+
+pub fn copy_as_new_document(input:&mut (impl Read+Seek),output:&mut impl Write,document:PortableId) -> Result<(),String> {
+    let limit=usize::try_from(crate::ProjectLimits::default().metadata_bytes).map_err(|_|"Package metadata limit exceeds address space")?;
+    let directory=Directory::read(input,262_144,limit as u64).map_err(|error|error.to_string())?;
+    let source=directory.member("manifest.json").ok_or("Missing artwork manifest")?;
+    let manifest=directory.read_member(input,source,limit).map_err(|error|error.to_string())?;
+    let envelope=super::parse_json(&manifest,limit).map_err(|error|error.to_string())?;
+    if envelope.get("format").and_then(Value::as_str)!=Some("capy.canvas") || envelope.get("version").and_then(Value::as_u64)!=Some(1)
+        || envelope.get("document").and_then(Value::as_str).and_then(|id|id.parse::<PortableId>().ok()).is_none() {
+        return Err("Unsupported package envelope".into());
+    }
+    let mut fields=serde_json::from_slice::<BTreeMap<String,Box<RawValue>>>(&manifest).map_err(|error|error.to_string())?;
+    fields.insert("document".into(),serde_json::value::to_raw_value(&document).map_err(|error|error.to_string())?);
+    let manifest=serde_json::to_vec(&fields).map_err(|error|error.to_string())?;
+    let input=RefCell::new(input);
+    let kept=directory.members.iter().filter(|member|!member.name.starts_with("META-INF/")).collect::<Vec<_>>();
+    let mut inputs=kept.iter().map(|member|if member.name=="manifest.json" {Box::new(Cursor::new(&manifest[..])) as Box<dyn Read>}
+        else {Box::new(MemberBytes {input:&input,offset:member.offset,end:member.offset+member.length})}).collect::<Vec<_>>();
+    let mut members=kept.iter().zip(&mut inputs).map(|(member,input)| {
+        let (length,crc32)=if member.name=="manifest.json" {(manifest.len() as u64,crc32fast::hash(&manifest))} else {(member.length,member.crc32)};
+        InputMember {name:&member.name,length,crc32,input:input.as_mut()}
+    }).collect::<Vec<_>>();
+    archive::write_archive(output,&mut members,limit)
 }
 
 #[cfg(test)]

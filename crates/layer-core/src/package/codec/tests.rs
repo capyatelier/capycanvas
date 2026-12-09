@@ -235,6 +235,32 @@ fn full_archives_preserve_authored_graph_exact_samples_material_and_resource_byt
 }
 
 #[test]
+fn a_new_document_copy_changes_only_the_document_identity() {
+    let artwork=fixture(SampleDepth::U16); let bytes=serialize(&prepare(&artwork,true));
+    let duplicate=|bytes:&[u8]| {let mut copied=Vec::new(); copy_as_new_document(&mut Cursor::new(bytes),&mut copied,identity(90)).unwrap(); copied};
+    let mut reopened=editable(duplicate(&bytes));
+    assert_eq!(reopened.id,identity(90));
+    reopened.id=artwork.id;
+    assert_eq!(serialize(&prepare(&reopened,true)),bytes);
+    let members=|bytes:&[u8]| {
+        let directory=Directory::read(&mut Cursor::new(bytes),262144,64*1024*1024).unwrap();
+        directory.members.iter().map(|member|(member.name.clone(),directory.read_member(&mut Cursor::new(bytes),member,64*1024*1024).unwrap())).collect::<Vec<_>>()
+    };
+    let signed=rewrite_with(&bytes,vec![("META-INF/content_credential.c2pa".into(),b"signature".to_vec()),("extra/unreferenced.bin".into(),b"kept".to_vec())],|_|{});
+    let (mut original,copy)=(members(&signed),members(&duplicate(&signed)));
+    original.retain(|(name,_)|!name.starts_with("META-INF/"));
+    assert_eq!(original.len(),copy.len());
+    for ((name,original),(copy_name,copy)) in original.into_iter().zip(copy) {
+        assert_eq!(name,copy_name);
+        if name=="manifest.json" {
+            assert_eq!(String::from_utf8(copy).unwrap(),String::from_utf8(original).unwrap().replace(&artwork.id.to_string(),&identity(90).to_string()));
+        } else {assert!(copy==original,"{name} is copied byte for byte");}
+    }
+    let future=rewrite(&bytes,|manifest|manifest["version"]=json!(2));
+    assert!(copy_as_new_document(&mut Cursor::new(&future),&mut Vec::new(),identity(91)).is_err());
+}
+
+#[test]
 fn preview_is_checkpoint_bound_and_does_not_replace_editable_authorship() {
     let artwork=fixture(SampleDepth::U8); let capture=capture(&artwork);
     let mut stale=capture.checkpoint; stale.artwork_generation+=1;

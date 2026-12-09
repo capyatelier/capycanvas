@@ -178,6 +178,41 @@ fn native_backend_crud_stacks_trash_restore_and_move_to_primary() {
 }
 
 #[test]
+fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
+    let dir = temp_dir("duplicate-identity");
+    let backend = make_backend(&dir.join("primary"), None, &dir.join("cache"));
+    let bytes = sample_package_bytes([320, 200], [200, 40, 20, 255]);
+    let target = backend.create_unique_entry(&FolderId::primary(), None, "Harbour").unwrap();
+    let saved = backend
+        .write_package(&target, None, "Desktop", &mut |w| w.write_all(&bytes).map_err(|e| e.to_string()))
+        .unwrap();
+    let copy = backend.duplicate_drawing(&saved.id, &FolderId::primary()).unwrap();
+
+    let cancel = AtomicBool::new(false);
+    let open = |id: &GalleryRef| {
+        let bytes = fs::read(backend.open_path(id).unwrap()).unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        match layer_core::package::codec::open(backing, Default::default(), &cancel).unwrap() {
+            layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } => artwork,
+            outcome => panic!("expected an editable drawing: {outcome:?}"),
+        }
+    };
+    let package = |artwork: &layer_core::authored::Artwork| {
+        let capture = Editor::new(Document::from_artwork(artwork.clone()).unwrap())
+            .capture(1, Default::default())
+            .unwrap();
+        let mut out = Vec::new();
+        PreparedPackage::prepare(&capture, None, &cancel).unwrap().write(&mut out, &cancel).unwrap();
+        out
+    };
+    let (original, mut duplicate) = (open(&saved.id), open(&copy));
+    assert_ne!(duplicate.id, original.id, "a duplicate is a new drawing");
+    duplicate.id = original.id;
+    assert!(package(&duplicate) == package(&original), "a duplicate keeps every layer and pixel");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn native_backend_creates_conflict_copy_and_expires_old_trash() {
     let dir = temp_dir("conflict-trash");
     let primary = dir.join("primary");
@@ -506,7 +541,7 @@ fn concurrent_destination_never_gets_overwritten_on_move_duplicate_restore_impor
         .unwrap();
     assert_eq!(duplicated.entry.0, "Solo 3.capy");
     assert_eq!(fs::read(primary.join("Solo 2.capy")).unwrap(), keep_bytes);
-    assert_eq!(fs::read(primary.join("Solo 3.capy")).unwrap(), moving_bytes);
+    assert_eq!(backend.read_summary(&duplicated).unwrap().canvas_size, Some([512, 512]));
 
     let trashed = backend
         .move_to_trash(std::slice::from_ref(&solo_ref), 10_000)
