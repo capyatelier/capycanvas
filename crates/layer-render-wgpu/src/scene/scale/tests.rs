@@ -3348,3 +3348,29 @@ fn a_cold_photo_at_fit_settles_across_display_grants() {
         assert!(settled.is_some(),"a cold 12000x8000 photo at Fit settles with every display cell written on a {grant} MiB display grant");
     }
 }
+
+#[test]
+fn unit_plan_never_exceeds_input_plan_for_asymmetric_dependencies() {
+    let extent = [512, 257];
+    let mut artwork = Document::new(PortableId::random(), 65, 33, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() }).artwork;
+    let root = artwork.root;
+    let stack = artwork.compositions.get(root).unwrap().result;
+    let ink = artwork.stacks.get(stack).unwrap().entries[0];
+    artwork.stacks.get_mut(stack).unwrap().entries = vec![ink];
+    let OccurrenceContent::Paint(paint) = artwork.occurrences.get(ink).unwrap().content else { unreachable!() };
+    artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(rgba8_source([65, 33], |x, y| [x as u8, y as u8, 80, 255]).into()));
+    artwork.occurrences.get_mut(ink).unwrap().offset = [-20_000, 0];
+    let mut draft = layer_core::EffectInstance::new(layer_core::bundled_effect_catalog().get("gaussian_blur").unwrap().program());
+    draft.set("sigma", layer_core::EffectValue::Number(21.)).unwrap();
+    let effect = artwork.effects.insert(PortableId::random(), EffectApplication::new(draft.program, draft.values, [65, 33])).unwrap();
+    let blur = artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Effect(effect), "Gaussian")).unwrap();
+    artwork.stacks.get_mut(stack).unwrap().entries.insert(0, blur);
+    artwork.compositions.get_mut(root).unwrap().size = extent;
+    let doc = Document::from_artwork(artwork).unwrap();
+    let base = display_mips::Plan::at(extent, 0);
+    let input = input_plan(base, doc.scene(), None);
+    let unit = unit_plan(input, doc.scene(), PixelRect::new(256, 80, 288, 104), false, None);
+    assert!(unit.size[0] <= input.size[0] && unit.size[1] <= input.size[1], "unit={:?} input={:?}", unit.size, input.size);
+    assert_eq!(unit.doc_bounds, input.doc_bounds, "unit={:?} input={:?}", unit.doc_bounds, input.doc_bounds);
+    assert!(unit.size[0] <= 32768 && unit.size[1] <= 32768, "unit={:?}", unit.size);
+}

@@ -539,6 +539,7 @@ fn unit_plan(input: display_mips::Plan, scene: SceneView<'_>, region: PixelRect,
     let margin: [i64; 2] = std::array::from_fn(|axis| (cells.min[axis] - window.min[axis]).max(window.max[axis] - cells.max[axis]));
     let bounds = DocRect { min: std::array::from_fn(|axis| cells.min[axis] - margin[axis]), max: std::array::from_fn(|axis| cells.max[axis] + margin[axis]) };
     let Ok(size) = bounds.size() else { return input; };
+    if size.into_iter().zip(input.size).any(|(a, b)| a > b) { return input; }
     let mut result = display_mips::Plan::window(input.extent, input.level, PixelRect::full(size));
     result.doc_bounds = bounds;
     result
