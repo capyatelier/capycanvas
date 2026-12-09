@@ -13,7 +13,7 @@ use layer_core::{
     package::{
         ByteRange, ByteSource, ImmutableBacking, MAX_RANGE_BYTES, PackageLease, RangeState,
         codec::{
-            OpenOutcome, PreparedPackage, open as open_package, open_async as open_package_async,
+            CapturedPreview, OpenOutcome, PreparedPackage, open as open_package, open_async as open_package_async,
             read_summary_metadata,
         },
         storage_budget::{RESERVE_HEADROOM, STORAGE_UNAVAILABLE},
@@ -555,6 +555,12 @@ pub(in crate::owner) fn encode_open_request(source_name: &str) -> Result<Vec<u8>
     Ok(out)
 }
 
+fn saved_composite_preview(capture: &layer_core::ArtworkCapture, composite: &SavedComposite, cancel: &AtomicBool) -> Option<CapturedPreview> {
+    let output = capture.artwork.outputs.get(capture.artwork.default_output)?;
+    let preview = layer_host::photo_reader::preview(&composite.image, cancel).ok()?;
+    Some(CapturedPreview { checkpoint: capture.checkpoint, context: output.context.clone(), preview })
+}
+
 pub(in crate::owner) fn psd_open_file_worker_job(
     input: Vec<u8>,
     file: Box<dyn WorkerReadAt>,
@@ -572,7 +578,8 @@ pub(in crate::owner) fn psd_open_file_worker_job(
         .map_err(|err| layer_ui::encode_psd_import_error(&err, false))?;
     let editor = Editor::new(outcome.document);
     let capture = editor.capture(1, Default::default()).map_err(|e| e.to_string())?;
-    let prepared = PreparedPackage::prepare(&capture, None, &cancel)?;
+    let preview = outcome.saved_composite.as_ref().and_then(|composite| saved_composite_preview(&capture, composite, &cancel));
+    let prepared = PreparedPackage::prepare(&capture, preview, &cancel)?;
     let mut package_writer = ChunkedBufferWriter::new();
     let mut fp = FingerprintWriter::new(&mut package_writer);
     prepared.write(&mut fp, &cancel)?;
@@ -1168,6 +1175,37 @@ mod tests {
         let mut row = vec![0u8; composite.image.row_bytes()];
         composite.image.rows().read(0, &mut row).unwrap();
         assert_eq!(&row[..4], &[10, 200, 180, 255]);
+    }
+
+    #[test]
+    fn psd_open_worker_job_writes_the_saved_composite_as_a_preview_the_native_size() {
+        let package_preview = |psd: Vec<u8>| {
+            let (file, _) = BytesFile::new("Wide.psd", psd);
+            let lane = ThreadLoopHost::default().worker_lane("test-psd-preview").unwrap();
+            let Outcome::Done(out) = pollster::block_on(lane.call_file(
+                psd_open_file_worker_job,
+                encode_open_request("Wide.psd").unwrap(),
+                worker_input_file(&FileHandle::new(file)),
+            )) else { panic!("worker open failed") };
+            let chunks = u32::from_le_bytes(out.meta[..4].try_into().unwrap()) as usize;
+            let package: Vec<u8> = out.buffers[..chunks].iter().flat_map(|chunk| chunk.as_slice().unwrap().to_vec()).collect();
+            let backing = ImmutableBacking::new(Arc::new(Arc::from(package))).unwrap();
+            layer_core::package::codec::read_summary(&backing, Default::default(), &AtomicBool::new(false)).unwrap().preview
+        };
+        let (width, height) = (1024u32, 256u32);
+        let wide = |with_composite: bool| {
+            let mut builder = PsdBuilder::new(width, height);
+            builder.push_layer(LayerSpec::new("Paint", 0, 0, width, height, PixelData::Rgba8([200, 40, 40, 255].repeat((width * height) as usize))));
+            if with_composite {
+                builder.composite(PixelData::Rgba8([10, 200, 180, 255].repeat((width * height) as usize)));
+            }
+            builder.to_bytes().unwrap()
+        };
+        let preview = package_preview(wide(true)).expect("the saved composite becomes the preview");
+        let bound = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
+        assert_eq!(preview.size(), [bound, bound * height / width]);
+        assert_eq!(&preview.pixels()[..4], &[10, 200, 180, 255]);
+        assert!(package_preview(wide(false)).is_none());
     }
 
     #[test]

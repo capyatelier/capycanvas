@@ -20,13 +20,15 @@ const THUMBNAIL_MAX_SOURCE_BYTES: usize = 256 << 20;
 const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
 
 pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
-    use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceChannels, SourceInterpretation}};
     let limits = DecodeLimits {
         source_bytes: import_limits.source_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
         codec_bytes: import_limits.codec_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
         dimension: import_limits.dimension.min(THUMBNAIL_MAX_DIMENSION),
     };
-    let source = decode(input, limits, cancelled)?.source;
+    preview(&decode(input, limits, cancelled)?.source, cancelled)
+}
+pub fn preview(source: &layer_core::color::source::SourceImage, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
+    use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceChannels, SourceInterpretation}};
     let mut rows = source.rows();
     let bound = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
     let (extent, pixels) = layer_color::preview_encoded_rows(source.extent, [bound; 2], RgbSpace::Srgb, &source.interpretation, |y, row| {
