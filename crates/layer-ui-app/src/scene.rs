@@ -494,8 +494,9 @@ pub(crate) fn update_snapshot(
             && next.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
             && (prev.gallery.route != next.gallery.route || prev.gallery.path != next.gallery.path)
     };
+    let flight_carries_switch = |prev: &UiSnapshot| prev.gallery.screen != next.gallery.screen;
     if state.snapshot.as_deref().is_some_and(|prev| switched(prev.layout.workspace_id.as_deref(), next.layout.workspace_id.as_deref())
-        || switched(crate::popup::active_document_id_str(prev), crate::popup::active_document_id_str(&next))
+        || (switched(crate::popup::active_document_id_str(prev), crate::popup::active_document_id_str(&next)) && !flight_carries_switch(prev))
         || gallery_view_changed(prev))
     {
         state.motion.request_cross_fade(CAPY_METRICS.motion.cross_fade(), now_ns);

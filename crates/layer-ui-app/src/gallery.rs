@@ -2059,6 +2059,95 @@ mod tests {
     }
 
     #[test]
+    fn gallery_flights_carry_the_document_switch_without_cross_fading_the_previous_frame() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let gamma = sample_ref("Gamma");
+        let items = || {
+            vec![
+                sample_drawing("Gamma", true, false),
+                sample_drawing("Beta", false, false),
+                sample_drawing("Alpha", true, false),
+            ]
+        };
+        let sidebar = vec![layer_ui::gallery::GallerySidebarEntry {
+            label: "Capy Canvas".into(),
+            subtitle: None,
+            count: None,
+            active: true,
+            unavailable: false,
+            nested: false,
+            kind: layer_ui::gallery::GallerySidebarKind::Location { folder: Some(FolderId::primary()), removable: false },
+        }];
+        let snapshot = |screen: ScreenMode, active: &GalleryRef| {
+            let view = GalleryView {
+                screen,
+                items: items(),
+                sidebar: sidebar.clone(),
+                active_drawing: Some(active.clone()),
+                active_canvas_size: Some([1920, 1080]),
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            let active_tab = if active == &alpha { "alpha" } else { "gamma" };
+            let mut snap = (*gallery_snapshot(&base, view)).clone();
+            Arc::make_mut(&mut snap.document).tabs = ["gamma", "alpha"]
+                .map(|id| layer_ui::DocumentTab {
+                    id: id.into(),
+                    title: id.into(),
+                    location: String::new(),
+                    active: id == active_tab,
+                    modified: false,
+                    width: 1920,
+                    height: 1080,
+                })
+                .into();
+            Arc::new(snap)
+        };
+        let fast = layer_ui_kit::CAPY_METRICS.motion.fast.as_nanos() as u64;
+
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        let mut compositor = ctk::CompositorMotionState::new();
+        host.update_snapshot(snapshot(ScreenMode::Gallery, &gamma), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000_000);
+        assert!(!compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), 2_100_000_000).motion));
+
+        let open_at = 3_000_000_000u64;
+        host.update_snapshot(snapshot(ScreenMode::Canvas, &alpha), open_at);
+        let opening = host.build_scene(viewport, 1.0, Some(true), open_at + 16_000_000);
+        let flight = switch_sample(&host, open_at + 50_000_000);
+        assert!(flight.active && flight.hero_key == Some(crate::textures::gallery_thumb_key(&alpha)), "opening runs the hero flight: {flight:?}");
+        assert!(!compositor.sync_from(&opening.motion), "the open flight must not also cross-fade the gallery frame over itself");
+        compositor.begin_cross_fade(open_at + 16_000_000);
+        assert_eq!(compositor.cross_fade_opacity(open_at + 50_000_000), None);
+
+        let settled_at = open_at + 900_000_000;
+        let _ = host.build_scene(viewport, 1.0, Some(true), settled_at);
+        host.update_snapshot(snapshot(ScreenMode::Canvas, &gamma), settled_at + 100_000_000);
+        assert!(
+            compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), settled_at + 116_000_000).motion),
+            "a tab switch on the canvas still cross-fades"
+        );
+        compositor.begin_cross_fade(settled_at + 116_000_000);
+        assert!(compositor.cross_fade_opacity(settled_at + 116_000_000 + fast - 1).is_some());
+
+        let _ = host.build_scene(viewport, 1.0, Some(true), settled_at + 400_000_000);
+        host.update_snapshot(snapshot(ScreenMode::Canvas, &alpha), settled_at + 500_000_000);
+        assert!(compositor.sync_from(&host.build_scene(viewport, 1.0, Some(true), settled_at + 516_000_000).motion));
+        let _ = host.build_scene(viewport, 1.0, Some(true), settled_at + 1_000_000_000);
+        let close_at = settled_at + 1_100_000_000;
+        host.update_snapshot(snapshot(ScreenMode::Gallery, &gamma), close_at);
+        let closing = host.build_scene(viewport, 1.0, Some(true), close_at + 16_000_000);
+        let flight = switch_sample(&host, close_at + 50_000_000);
+        assert!(flight.active && flight.hero_key == Some(crate::textures::gallery_thumb_key(&gamma)), "closing runs the hero flight: {flight:?}");
+        assert!(!compositor.sync_from(&closing.motion), "the close flight must not also cross-fade the canvas frame over itself");
+    }
+
+    #[test]
     fn transition_hero_placement_draws_partly_off_screen_canvas_at_clipped_sub_rect() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
