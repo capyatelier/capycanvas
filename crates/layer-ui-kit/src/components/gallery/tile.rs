@@ -159,6 +159,9 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
                     .finish();
             }
         });
+        if drawing.preview_texture.is_none() {
+            ctx.declare(preview).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
+        }
         paint_soft_frame(ctx, theme, tokens, preview, state, drawing.selected);
     }
 

@@ -766,6 +766,22 @@ fn sidebar_list_scrolls_while_add_folder_and_recently_deleted_stay_pinned() {
 }
 
 #[test]
+fn a_drawing_without_a_preview_has_the_tile_edge_in_both_themes() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let edge = theme.gallery_tokens().tile_edge;
+        let (mounted, assembly) = Bar::desktop(1440.0, ROOT).mount_scene(&theme);
+        let &(_, _, preview) = mounted.item_rects.first().expect("a drawing tile");
+        assert!(
+            assembly.list.commands.iter().any(|cmd| matches!(cmd,
+                DrawCmd::QuadSdf { rect, border_color, border_width, .. }
+                    if same_rect(*rect, preview) && *border_color == edge.color.0 && (*border_width - edge.width).abs() < 1e-3)),
+            "dark={}: the plain tile is outlined like an empty folder",
+            theme.palette.dark
+        );
+    }
+}
+
+#[test]
 fn gallery_background_sits_just_below_the_bars_and_above_loading_previews_in_both_themes() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         let tokens = theme.gallery_tokens();
