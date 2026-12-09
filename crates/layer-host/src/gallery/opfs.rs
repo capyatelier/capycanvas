@@ -1,4 +1,67 @@
 use super::GalleryBackendError;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::cell::{Cell, RefCell};
+#[cfg(any(target_arch = "wasm32", test))]
+use std::future::Future;
+
+#[cfg(any(target_arch = "wasm32", test))]
+pub(crate) struct ScanCache<T> {
+    entries: RefCell<Option<Vec<T>>>,
+    active_scans: Cell<usize>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl<T> Default for ScanCache<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl<T> ScanCache<T> {
+    pub(crate) const fn new() -> Self {
+        Self {
+            entries: RefCell::new(None),
+            active_scans: Cell::new(0),
+        }
+    }
+
+    pub(crate) async fn begin_with<E, F, Fut>(&self, fetch: F) -> Result<(), E>
+    where
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<T>, E>>,
+    {
+        let entries = fetch().await?;
+        self.active_scans.set(self.active_scans.get() + 1);
+        *self.entries.borrow_mut() = Some(entries);
+        Ok(())
+    }
+
+    pub(crate) fn end(&self) {
+        let remaining = self.active_scans.get().saturating_sub(1);
+        self.active_scans.set(remaining);
+        if remaining == 0 {
+            *self.entries.borrow_mut() = None;
+        }
+    }
+
+    pub(crate) fn invalidate(&self) {
+        *self.entries.borrow_mut() = None;
+    }
+
+    pub(crate) async fn get_or_fetch<E, F, Fut>(&self, fetch: F) -> Result<Vec<T>, E>
+    where
+        T: Clone,
+        F: FnOnce() -> Fut,
+        Fut: Future<Output = Result<Vec<T>, E>>,
+    {
+        let cached = self.entries.borrow().clone();
+        match cached {
+            Some(entries) => Ok(entries),
+            None => fetch().await,
+        }
+    }
+}
 
 pub fn safari_eviction_risk(user_agent: &str, standalone: bool, persisted: bool) -> bool {
     if persisted || standalone { return false; }
@@ -8,18 +71,18 @@ pub fn safari_eviction_risk(user_agent: &str, standalone: bool, persisted: bool)
         && !ua.contains("fxios") && !ua.contains("firefox") && !ua.contains("edg")
 }
 
-pub fn map_opfs_error(detail: String, name: &str) -> GalleryBackendError {
-    let lower = detail.to_ascii_lowercase();
-    if lower.contains("quota") || lower.contains("no space") || lower.contains("disk full")
-        || detail == layer_core::package::storage_budget::STORAGE_UNAVAILABLE
-    {
-        GalleryBackendError::DiskFull { name: name.to_owned(), detail }
-    } else if lower.contains("already exists") || lower.contains("alreadyexists") {
-        GalleryBackendError::AlreadyExists(detail)
-    } else if lower.contains("not found") || lower.contains("notfound") {
-        GalleryBackendError::NotFound(detail)
-    } else {
-        GalleryBackendError::Io(detail)
+pub fn map_opfs_error(error_name: Option<&str>, detail: String, name: &str) -> GalleryBackendError {
+    match error_name {
+        Some("QuotaExceededError") => GalleryBackendError::DiskFull { name: name.to_owned(), detail },
+        Some("AlreadyExistsError" | "ConflictError") => GalleryBackendError::AlreadyExists(detail),
+        Some("NotFoundError") => GalleryBackendError::NotFound(detail),
+        Some("NotAllowedError" | "SecurityError") => GalleryBackendError::ReadOnly(detail),
+        Some("TypeMismatchError" | "DataError") => GalleryBackendError::Invalid(detail),
+        Some("NoModificationAllowedError" | "InvalidStateError") => GalleryBackendError::Io(detail),
+        _ if detail == layer_core::package::storage_budget::STORAGE_UNAVAILABLE => {
+            GalleryBackendError::DiskFull { name: name.to_owned(), detail }
+        }
+        _ => GalleryBackendError::Io(detail),
     }
 }
 
@@ -28,19 +91,19 @@ pub use wasm::{OpfsGalleryBackend, OpfsStore};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
-    use super::{map_opfs_error, safari_eviction_risk};
+    use super::{ScanCache, map_opfs_error, safari_eviction_risk};
     use crate::gallery::folder::FolderGallery;
     use crate::gallery::{
         GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry,
         StoreFolder, StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel,
     };
     use layer_ui::gallery::{
-        FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryFolderKind,
+        FolderId, FolderRole, GalleryAccessState, GalleryFolderKind,
     };
     use layer_ui::{DestinationFingerprint, FingerprintWriter};
     use serde::Deserialize;
     use serde_json::json;
-    use std::cell::{Cell, RefCell};
+    use std::cell::Cell;
     use std::io::Write;
     use wasm_bindgen::{JsCast, JsValue};
     use wasm_bindgen_futures::JsFuture;
@@ -58,7 +121,7 @@ mod wasm {
 
     pub struct OpfsStore {
         persisted: Cell<Option<bool>>,
-        scan_cache: RefCell<Option<Vec<RawEntry>>>,
+        scan_cache: ScanCache<RawEntry>,
     }
 
     impl Default for OpfsStore {
@@ -66,7 +129,7 @@ mod wasm {
     }
 
     impl OpfsStore {
-        pub fn new() -> Self { Self { persisted: Cell::new(None), scan_cache: RefCell::new(None) } }
+        pub fn new() -> Self { Self { persisted: Cell::new(None), scan_cache: ScanCache::new() } }
 
         async fn ensure_persisted(&self) {
             if self.persisted.get().is_none() {
@@ -89,14 +152,14 @@ mod wasm {
 
         async fn list_raw(&self) -> Result<Vec<RawEntry>, GalleryBackendError> {
             let value = layer_web_store::call("gallery-list", json!({}), None).await
-                .map_err(|e| map_opfs_error(e, BROWSER_FOLDER_NAME))?;
+                .map_err(|e| map_opfs_error(e.name.as_deref(), e.message, BROWSER_FOLDER_NAME))?;
             let reply: RawListReply = serde_wasm_bindgen::from_value(value).map_err(|e| GalleryBackendError::Io(e.to_string()))?;
             Ok(reply.entries)
         }
 
         async fn read_raw(&self, path: &str) -> Result<(Vec<u8>, u64), GalleryBackendError> {
             let value = layer_web_store::call("gallery-read", json!({ "path": path }), None).await
-                .map_err(|e| map_opfs_error(e, path))?;
+                .map_err(|e| map_opfs_error(e.name.as_deref(), e.message, path))?;
             let buffers = js_sys::Reflect::get(&value, &JsValue::from_str("buffers")).ok()
                 .map(|b| js_sys::Array::from(&b)).unwrap_or_default();
             let array: js_sys::Uint8Array = buffers.get(0).dyn_into()
@@ -106,16 +169,28 @@ mod wasm {
             Ok((array.to_vec(), modified_ms))
         }
 
-        async fn write_raw(&self, path: &str, bytes: &[u8], no_replace: bool) -> Result<RawWriteReply, GalleryBackendError> {
+        async fn write_raw(&self, path: &str, bytes: &[u8], no_replace: bool, expected: Option<&DestinationFingerprint>) -> Result<RawWriteReply, GalleryBackendError> {
             self.ensure_persisted().await;
-            let value = layer_web_store::call("gallery-write", json!({ "path": path, "no_replace": no_replace }), Some(bytes))
-                .await.map_err(|e| map_opfs_error(e, path))?;
+            let mut meta = json!({ "path": path, "no_replace": no_replace });
+            if let Some(fp) = expected {
+                meta["expected"] = json!({ "bytes": fp.bytes, "sha256": fp.sha256 });
+            }
+            let result = layer_web_store::call("gallery-write", meta, Some(bytes))
+                .await
+                .map_err(|e| map_opfs_error(e.name.as_deref(), e.message, path));
+            self.scan_cache.invalidate();
+            let value = result?;
             serde_wasm_bindgen::from_value(value).map_err(|e| GalleryBackendError::Io(e.to_string()))
         }
 
         async fn rpc_mut(&self, op: &str, meta: serde_json::Value, name: &str) -> Result<(), GalleryBackendError> {
             self.ensure_persisted().await;
-            layer_web_store::call(op, meta, None).await.map(|_| ()).map_err(|e| map_opfs_error(e, name))
+            let result = layer_web_store::call(op, meta, None)
+                .await
+                .map(|_| ())
+                .map_err(|e| map_opfs_error(e.name.as_deref(), e.message, name));
+            self.scan_cache.invalidate();
+            result
         }
     }
 
@@ -128,7 +203,7 @@ mod wasm {
         }
 
         fn case_insensitive(&self) -> bool { false }
-        fn end_list(&self, _folder: &FolderId) { *self.scan_cache.borrow_mut() = None; }
+        fn end_list(&self, _folder: &FolderId) { self.scan_cache.end(); }
 
         fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
             ready(if Self::ensure_primary(folder).is_ok() { self.access_state() } else { GalleryAccessState::Unreachable })
@@ -137,18 +212,14 @@ mod wasm {
         fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
             Box::pin(async move {
                 Self::ensure_primary(folder)?;
-                *self.scan_cache.borrow_mut() = Some(self.list_raw().await?);
-                Ok(())
+                self.scan_cache.begin_with(|| self.list_raw()).await
             })
         }
 
         fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
             Box::pin(async move {
                 Self::ensure_primary(folder)?;
-                let raw = match self.scan_cache.borrow().clone() {
-                    Some(list) => list,
-                    None => self.list_raw().await?,
-                };
+                let raw = self.scan_cache.get_or_fetch(|| self.list_raw()).await?;
                 let flat: Vec<(&str, bool, u64, u64)> = raw.iter().map(|e| (e.path.as_str(), e.directory, e.modified_ms, e.size)).collect();
                 Ok(flat_entries_in_dir(&flat, rel_dir))
             })
@@ -179,7 +250,7 @@ mod wasm {
             Box::pin(async move {
                 Self::ensure_primary(folder)?;
                 let (bytes, fingerprint) = encoded?;
-                let reply = self.write_raw(rel_path, &bytes, true).await?;
+                let reply = self.write_raw(rel_path, &bytes, true, None).await?;
                 Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None })
             })
         }
@@ -188,16 +259,8 @@ mod wasm {
             let encoded = serialize_write(write);
             Box::pin(async move {
                 Self::ensure_primary(folder)?;
-                if let Some(expected_fp) = expected {
-                    match self.observe_file(folder, rel_path, Some(expected_fp)).await {
-                        FileObservation::Present(actual) if actual == *expected_fp => {}
-                        FileObservation::Missing => {}
-                        FileObservation::Present(_) => return Err(GalleryBackendError::AlreadyExists("Conflict".into())),
-                        FileObservation::Unreadable => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
-                    }
-                }
                 let (bytes, fingerprint) = encoded?;
-                let reply = self.write_raw(rel_path, &bytes, false).await?;
+                let reply = self.write_raw(rel_path, &bytes, false, expected).await?;
                 Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None })
             })
         }
@@ -212,8 +275,12 @@ mod wasm {
         fn remove<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
             Box::pin(async move {
                 Self::ensure_primary(folder)?;
-                layer_web_store::call("gallery-remove", json!({ "path": rel_path, "recursive": recursive }), None)
-                    .await.map(|_| ()).map_err(|e| map_opfs_error(e, rel_path))
+                let result = layer_web_store::call("gallery-remove", json!({ "path": rel_path, "recursive": recursive }), None)
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| map_opfs_error(e.name.as_deref(), e.message, rel_path));
+                self.scan_cache.invalidate();
+                result
             })
         }
 
@@ -269,6 +336,352 @@ mod wasm {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gallery::folder::FolderGallery;
+    use crate::gallery::{
+        GalleryBackend, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry, StoreFolder,
+        StoreRead, StoreWriteMeta, WriteFn, flat_entries_in_dir, ready, split_rel,
+    };
+    use layer_ui::gallery::{
+        FolderId, FolderRole, GalleryAccessState, GalleryEntryId, GalleryFolderKind, GalleryRef,
+    };
+    use layer_ui::{DestinationFingerprint, FingerprintWriter};
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::io::Write;
+    use std::pin::Pin;
+    use std::sync::{Arc, Mutex};
+    use std::task::{Context, Poll, Waker};
+
+    struct YieldOnce(bool);
+    impl Future for YieldOnce {
+        type Output = ();
+        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+            if self.0 {
+                Poll::Ready(())
+            } else {
+                self.0 = true;
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            }
+        }
+    }
+
+    async fn yield_once() {
+        YieldOnce(false).await;
+    }
+
+    struct ManualGate<T> {
+        value: Mutex<Option<T>>,
+    }
+
+    impl<T> ManualGate<T> {
+        fn new() -> Arc<Self> {
+            Arc::new(Self { value: Mutex::new(None) })
+        }
+
+        fn release(&self, value: T) {
+            *self.value.lock().unwrap() = Some(value);
+        }
+
+        fn wait(self: &Arc<Self>) -> GateFuture<T> {
+            GateFuture(Arc::clone(self))
+        }
+    }
+
+    struct GateFuture<T>(Arc<ManualGate<T>>);
+    impl<T: Unpin> Future for GateFuture<T> {
+        type Output = T;
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<T> {
+            match self.0.value.lock().unwrap().take() {
+                Some(v) => Poll::Ready(v),
+                None => Poll::Pending,
+            }
+        }
+    }
+
+    fn fingerprint_bytes(bytes: &[u8]) -> DestinationFingerprint {
+        let mut fp = FingerprintWriter::new(std::io::sink());
+        fp.write_all(bytes).unwrap();
+        fp.finish()
+    }
+
+    #[derive(Clone)]
+    struct MockOpfsRawEntry {
+        path: String,
+        directory: bool,
+        size: u64,
+        modified_ms: u64,
+    }
+
+    #[derive(Default)]
+    struct MockOpfsState {
+        files: BTreeMap<String, (Vec<u8>, u64)>,
+        dirs: BTreeSet<String>,
+        scan_cache: Option<Vec<MockOpfsRawEntry>>,
+        active_scans: usize,
+        next_ms: u64,
+    }
+
+    impl MockOpfsState {
+        fn snapshot(&self) -> Vec<MockOpfsRawEntry> {
+            let mut out = Vec::new();
+            for dir in &self.dirs {
+                out.push(MockOpfsRawEntry { path: dir.clone(), directory: true, size: 0, modified_ms: 0 });
+            }
+            for (path, (bytes, modified_ms)) in &self.files {
+                out.push(MockOpfsRawEntry {
+                    path: path.clone(),
+                    directory: false,
+                    size: bytes.len() as u64,
+                    modified_ms: *modified_ms,
+                });
+            }
+            out.sort_by(|a, b| a.path.cmp(&b.path));
+            out
+        }
+    }
+
+    struct AsyncMockOpfsStore {
+        state: Arc<Mutex<MockOpfsState>>,
+    }
+
+    impl AsyncMockOpfsStore {
+        fn new() -> Self {
+            Self { state: Arc::new(Mutex::new(MockOpfsState { next_ms: 1_000, ..Default::default() })) }
+        }
+
+        async fn list_raw(&self) -> Result<Vec<MockOpfsRawEntry>, GalleryBackendError> {
+            yield_once().await;
+            Ok(self.state.lock().unwrap().snapshot())
+        }
+
+        fn serialize(write: WriteFn<'_>) -> Result<(Vec<u8>, DestinationFingerprint), GalleryBackendError> {
+            let mut buf = Vec::new();
+            let mut fp = FingerprintWriter::new(&mut buf);
+            write(&mut fp).map_err(GalleryBackendError::Io)?;
+            fp.flush().map_err(|e| GalleryBackendError::Io(e.to_string()))?;
+            let fingerprint = fp.finish();
+            Ok((buf, fingerprint))
+        }
+    }
+
+    impl GalleryStore for AsyncMockOpfsStore {
+        fn folders(&self) -> Vec<StoreFolder> {
+            vec![StoreFolder {
+                id: FolderId::primary(),
+                role: FolderRole::Primary,
+                kind: GalleryFolderKind::Browser,
+                initial_access: GalleryAccessState::Ready,
+            }]
+        }
+
+        fn case_insensitive(&self) -> bool { false }
+
+        fn probe_access<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, GalleryAccessState> {
+            ready(if folder == &FolderId::primary() { GalleryAccessState::Ready } else { GalleryAccessState::Unreachable })
+        }
+
+        fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            Box::pin(async move {
+                let entries = self.list_raw().await?;
+                let mut guard = self.state.lock().unwrap();
+                guard.active_scans += 1;
+                guard.scan_cache = Some(entries);
+                Ok(())
+            })
+        }
+
+        fn end_list(&self, _folder: &FolderId) {
+            let mut guard = self.state.lock().unwrap();
+            guard.active_scans = guard.active_scans.saturating_sub(1);
+            if guard.active_scans == 0 {
+                guard.scan_cache = None;
+            }
+        }
+
+        fn list<'a>(&'a self, _folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
+            Box::pin(async move {
+                let cached = self.state.lock().unwrap().scan_cache.clone();
+                let raw = match cached {
+                    Some(list) => list,
+                    None => self.list_raw().await?,
+                };
+                let flat: Vec<(&str, bool, u64, u64)> = raw.iter().map(|e| (e.path.as_str(), e.directory, e.modified_ms, e.size)).collect();
+                Ok(flat_entries_in_dir(&flat, rel_dir))
+            })
+        }
+
+        fn open_read<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
+            Box::pin(async move {
+                yield_once().await;
+                let guard = self.state.lock().unwrap();
+                let (bytes, _) = guard.files.get(rel_path).ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned()))?;
+                Ok(StoreRead::Bytes(bytes.clone()))
+            })
+        }
+
+        fn open_gallery_file<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+            Box::pin(async move {
+                yield_once().await;
+                let guard = self.state.lock().unwrap();
+                let (bytes, modified_ms) = guard.files.get(rel_path).ok_or_else(|| GalleryBackendError::NotFound(rel_path.to_owned()))?;
+                Ok(OpenedGalleryFile {
+                    name: split_rel(rel_path).1.to_owned(),
+                    uri: format!("opfs://capy-gallery/{rel_path}"),
+                    local_path: None,
+                    bytes_data: Some(bytes.clone()),
+                    #[cfg(not(target_arch = "wasm32"))]
+                    open_native: None,
+                    modified_ms: *modified_ms,
+                    bytes: bytes.len() as u64,
+                })
+            })
+        }
+
+        fn write_new<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            let encoded = Self::serialize(write);
+            Box::pin(async move {
+                let (bytes, fingerprint) = encoded?;
+                yield_once().await;
+                let mut guard = self.state.lock().unwrap();
+                if guard.files.contains_key(rel_path) {
+                    guard.scan_cache = None;
+                    return Err(map_opfs_error(Some("AlreadyExistsError"), "Gallery entry already exists".into(), rel_path));
+                }
+                guard.next_ms += 10;
+                let modified_ms = guard.next_ms;
+                let len = bytes.len() as u64;
+                guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
+                guard.scan_cache = None;
+                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None })
+            })
+        }
+
+        fn replace_checked<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
+            let encoded = Self::serialize(write);
+            Box::pin(async move {
+                let (bytes, fingerprint) = encoded?;
+                yield_once().await;
+                let mut guard = self.state.lock().unwrap();
+                if let Some(exp) = expected
+                    && let Some((existing, _)) = guard.files.get(rel_path)
+                    && fingerprint_bytes(existing) != *exp
+                {
+                    guard.scan_cache = None;
+                    return Err(map_opfs_error(Some("ConflictError"), "Gallery entry changed".into(), rel_path));
+                }
+                guard.next_ms += 10;
+                let modified_ms = guard.next_ms;
+                let len = bytes.len() as u64;
+                guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
+                guard.scan_cache = None;
+                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None })
+            })
+        }
+
+        fn rename_no_replace<'a>(&'a self, _folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            Box::pin(async move {
+                yield_once().await;
+                let mut guard = self.state.lock().unwrap();
+                if guard.files.contains_key(to_rel) {
+                    guard.scan_cache = None;
+                    return Err(map_opfs_error(Some("AlreadyExistsError"), "Gallery entry already exists".into(), to_rel));
+                }
+                let entry = guard.files.remove(from_rel).ok_or_else(|| GalleryBackendError::NotFound(from_rel.to_owned()))?;
+                guard.files.insert(to_rel.to_owned(), entry);
+                guard.scan_cache = None;
+                Ok(())
+            })
+        }
+
+        fn remove<'a>(&'a self, _folder: &'a FolderId, rel_path: &'a str, _recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            Box::pin(async move {
+                yield_once().await;
+                let mut guard = self.state.lock().unwrap();
+                guard.files.remove(rel_path);
+                guard.dirs.remove(rel_path);
+                guard.scan_cache = None;
+                Ok(())
+            })
+        }
+
+        fn mkdir<'a>(&'a self, _folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+            Box::pin(async move {
+                yield_once().await;
+                let mut guard = self.state.lock().unwrap();
+                guard.dirs.insert(rel_dir.to_owned());
+                guard.scan_cache = None;
+                Ok(())
+            })
+        }
+    }
+
+    fn drive_pair<A, B, FA: Future<Output = A>, FB: Future<Output = B>>(fa: FA, fb: FB) -> (A, B) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fa = Box::pin(fa);
+        let mut fb = Box::pin(fb);
+        let mut out_a = None;
+        let mut out_b = None;
+        for _ in 0..256 {
+            if out_a.is_none()
+                && let Poll::Ready(v) = fa.as_mut().poll(&mut cx)
+            {
+                out_a = Some(v);
+            }
+            if out_b.is_none()
+                && let Poll::Ready(v) = fb.as_mut().poll(&mut cx)
+            {
+                out_b = Some(v);
+            }
+            match (out_a, out_b) {
+                (Some(a), Some(b)) => return (a, b),
+                (a, b) => {
+                    out_a = a;
+                    out_b = b;
+                }
+            }
+        }
+        panic!("interleaved futures did not settle");
+    }
+
+    fn drive_triple<A, B, C, FA: Future<Output = A>, FB: Future<Output = B>, FC: Future<Output = C>>(
+        fa: FA,
+        fb: FB,
+        fc: FC,
+    ) -> (A, B, C) {
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut fa = Box::pin(fa);
+        let mut fb = Box::pin(fb);
+        let mut fc = Box::pin(fc);
+        let mut out_a = None;
+        let mut out_b = None;
+        let mut out_c = None;
+        for _ in 0..512 {
+            if out_a.is_none()
+                && let Poll::Ready(v) = fa.as_mut().poll(&mut cx)
+            {
+                out_a = Some(v);
+            }
+            if out_b.is_none()
+                && let Poll::Ready(v) = fb.as_mut().poll(&mut cx)
+            {
+                out_b = Some(v);
+            }
+            if out_c.is_none()
+                && let Poll::Ready(v) = fc.as_mut().poll(&mut cx)
+            {
+                out_c = Some(v);
+            }
+            match (out_a, out_b, out_c) {
+                (Some(a), Some(b), Some(c)) => return (a, b, c),
+                (a, b, c) => {
+                    out_a = a;
+                    out_b = b;
+                    out_c = c;
+                }
+            }
+        }
+        panic!("interleaved triple futures did not settle");
+    }
 
     #[test]
     fn safari_eviction_risk_only_flags_unpersisted_non_standalone_safari() {
@@ -281,9 +694,144 @@ mod tests {
     }
 
     #[test]
-    fn opfs_error_maps_quota_and_collisions() {
-        assert!(matches!(map_opfs_error("QuotaExceededError: Storage full".into(), "Art"), GalleryBackendError::DiskFull { .. }));
-        assert!(matches!(map_opfs_error("Gallery entry already exists".into(), "Art"), GalleryBackendError::AlreadyExists(_)));
-        assert!(matches!(map_opfs_error("NotFoundError".into(), "Art"), GalleryBackendError::NotFound(_)));
+    fn opfs_error_classifies_by_dom_exception_name_not_message_substrings() {
+        assert!(matches!(
+            map_opfs_error(
+                Some("NotFoundError"),
+                "A requested file or directory could not be found at the time an operation was processed.".into(),
+                "Untitled 1.capy",
+            ),
+            GalleryBackendError::NotFound(_)
+        ));
+        assert!(matches!(map_opfs_error(Some("QuotaExceededError"), String::new(), "Art"), GalleryBackendError::DiskFull { .. }));
+        assert!(matches!(map_opfs_error(Some("AlreadyExistsError"), "exists".into(), "Art"), GalleryBackendError::AlreadyExists(_)));
+        assert!(matches!(map_opfs_error(Some("ConflictError"), "changed".into(), "Art"), GalleryBackendError::AlreadyExists(_)));
+        assert!(matches!(map_opfs_error(Some("NotAllowedError"), "denied".into(), "Art"), GalleryBackendError::ReadOnly(_)));
+        assert!(matches!(map_opfs_error(Some("SecurityError"), "blocked".into(), "Art"), GalleryBackendError::ReadOnly(_)));
+        assert!(matches!(map_opfs_error(Some("TypeMismatchError"), "is dir".into(), "Art"), GalleryBackendError::Invalid(_)));
+        assert!(matches!(map_opfs_error(Some("DataError"), "bad".into(), "Art"), GalleryBackendError::Invalid(_)));
+        assert!(matches!(map_opfs_error(Some("NoModificationAllowedError"), "busy".into(), "Art"), GalleryBackendError::Io(_)));
+        assert!(matches!(map_opfs_error(Some("InvalidStateError"), "closed".into(), "Art"), GalleryBackendError::Io(_)));
+        assert!(matches!(
+            map_opfs_error(None, layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into(), "Art"),
+            GalleryBackendError::DiskFull { .. }
+        ));
+        assert!(matches!(map_opfs_error(None, "file not found".into(), "Art"), GalleryBackendError::Io(_)));
+        assert!(matches!(map_opfs_error(None, "entry already exists".into(), "Art"), GalleryBackendError::Io(_)));
+    }
+
+    #[test]
+    fn scan_cache_never_holds_refcell_borrow_across_await_when_list_and_begin_overlap() {
+        let cache = ScanCache::<String>::new();
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let list_gate = ManualGate::<Result<Vec<String>, ()>>::new();
+        let begin_gate = ManualGate::<Result<Vec<String>, ()>>::new();
+        let mut list_fut = Box::pin(cache.get_or_fetch(|| list_gate.wait()));
+        let mut begin_fut = Box::pin(cache.begin_with(|| begin_gate.wait()));
+
+        assert!(matches!(list_fut.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(begin_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        begin_gate.release(Ok(vec!["Seed A.capy".into()]));
+        assert!(matches!(begin_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+
+        let second_begin_gate = ManualGate::<Result<Vec<String>, ()>>::new();
+        let mut second_begin_fut = Box::pin(cache.begin_with(|| second_begin_gate.wait()));
+        assert!(matches!(second_begin_fut.as_mut().poll(&mut cx), Poll::Pending));
+
+        let mut hit_fut = Box::pin(cache.get_or_fetch(|| async { panic!("cached scan must not refetch") }));
+        assert_eq!(hit_fut.as_mut().poll(&mut cx), Poll::Ready(Ok::<_, ()>(vec!["Seed A.capy".into()])));
+
+        second_begin_gate.release(Ok(vec!["Seed A.capy".into(), "Seed A (Web).capy".into()]));
+        assert!(matches!(second_begin_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(()))));
+
+        cache.end();
+        let mut still_cached = Box::pin(cache.get_or_fetch(|| async { panic!("overlapping sibling scan must stay cached") }));
+        assert_eq!(
+            still_cached.as_mut().poll(&mut cx),
+            Poll::Ready(Ok::<_, ()>(vec!["Seed A.capy".into(), "Seed A (Web).capy".into()]))
+        );
+
+        cache.invalidate();
+        let fresh_gate = ManualGate::<Result<Vec<String>, ()>>::new();
+        let mut after_invalidate = Box::pin(cache.get_or_fetch(|| fresh_gate.wait()));
+        assert!(matches!(after_invalidate.as_mut().poll(&mut cx), Poll::Pending));
+        fresh_gate.release(Ok(vec!["Fresh.capy".into()]));
+        assert_eq!(after_invalidate.as_mut().poll(&mut cx), Poll::Ready(Ok(vec!["Fresh.capy".into()])));
+
+        cache.end();
+        list_gate.release(Ok(vec!["FromList.capy".into()]));
+        assert_eq!(list_fut.as_mut().poll(&mut cx), Poll::Ready(Ok(vec!["FromList.capy".into()])));
+    }
+
+    #[test]
+    fn concurrent_two_tab_save_keeps_both_edits_and_trash_restore_survives_overlapping_refresh() {
+        let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
+        let seed_ref = GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId::new("Seed A.capy").unwrap(),
+        };
+        let initial = pollster::block_on(backend.write_package(
+            &seed_ref,
+            None,
+            "Web",
+            Box::new(|w| w.write_all(b"initial-v1").map_err(|e| e.to_string())),
+        ))
+        .unwrap();
+
+        let (refresh_res, tab_a_res, tab_b_res) = drive_triple(
+            backend.list(2_000),
+            backend.write_package(
+                &seed_ref,
+                Some(&initial.fingerprint),
+                "Web",
+                Box::new(|w| w.write_all(b"tab-a-stroke").map_err(|e| e.to_string())),
+            ),
+            backend.write_package(
+                &seed_ref,
+                Some(&initial.fingerprint),
+                "Web",
+                Box::new(|w| w.write_all(b"tab-b-stroke").map_err(|e| e.to_string())),
+            ),
+        );
+        refresh_res.unwrap();
+        let saved_a = tab_a_res.unwrap();
+        let saved_b = tab_b_res.unwrap();
+        assert_eq!(saved_a.id, seed_ref);
+        assert_eq!(saved_a.conflict_copy, None);
+        assert_eq!(saved_b.conflict_copy.as_deref(), Some("Seed A (Web)"));
+        assert_eq!(saved_b.id.entry.0, "Seed A (Web).capy");
+
+        let listing = pollster::block_on(backend.list(3_000)).unwrap();
+        assert_eq!(listing.entries.len(), 2);
+        let state = backend.store().state.lock().unwrap();
+        assert_eq!(state.files.get("Seed A.capy").unwrap().0, b"tab-a-stroke");
+        assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, b"tab-b-stroke");
+        drop(state);
+
+        let (trash_res, list_during_trash) = drive_pair(
+            backend.move_to_trash(std::slice::from_ref(&seed_ref), 4_000),
+            backend.list(4_000),
+        );
+        list_during_trash.unwrap();
+        let trashed = trash_res.unwrap();
+        assert_eq!(trashed.len(), 1);
+        let trashed_ref = trashed[0].1.clone();
+
+        let (restore_res, list_during_restore) = drive_pair(
+            backend.restore_from_trash(std::slice::from_ref(&trashed_ref)),
+            backend.list(5_000),
+        );
+        list_during_restore.unwrap();
+        let restored = restore_res.unwrap();
+        assert_eq!(restored[0].1, seed_ref);
+
+        let after_restore = pollster::block_on(backend.list(6_000)).unwrap();
+        assert_eq!(after_restore.entries.len(), 2);
+        assert!(after_restore.entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
+        let state = backend.store().state.lock().unwrap();
+        assert_eq!(state.files.get("Seed A.capy").unwrap().0, b"tab-a-stroke");
+        assert_eq!(state.files.get("Seed A (Web).capy").unwrap().0, b"tab-b-stroke");
     }
 }

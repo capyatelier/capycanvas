@@ -40,30 +40,82 @@ pub fn configure_store_transport(transport:js_sys::Function,wake:js_sys::Functio
 pub fn configured()->bool {TRANSPORT.with_borrow(Option::is_some)}
 fn js(value:&str)->JsValue {JsValue::from_str(value)}
 fn configure_reads() {ReadCache::process().set_scheduler(Arc::new(|cache|spawn_local(async move {cache.drive();})));}
-fn error(value:JsValue)->String {
-    if js_sys::Reflect::get(&value,&js("name")).ok().and_then(|name|name.as_string()).as_deref()==Some("QuotaExceededError") {return layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into();}
-    value.as_string().or_else(||js_sys::Reflect::get(&value,&js("message")).ok().and_then(|message|message.as_string())).unwrap_or_else(||format!("{value:?}"))
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StoreError {
+    pub name: Option<String>,
+    pub message: String,
 }
-fn begin_call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Result<js_sys::Promise,String> {
-    let request=js_sys::Object::new();let buffers=js_sys::Array::new();
-    if let Some(bytes)=bytes {buffers.push(&js_sys::Uint8Array::from(bytes));}
-    js_sys::Reflect::set(&request,&js("operation"),&js(operation)).map_err(error)?;
-    let metadata=metadata.serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true)).map_err(|error|error.to_string())?;
-    js_sys::Reflect::set(&request,&js("metadata"),&metadata).map_err(error)?;
-    js_sys::Reflect::set(&request,&js("buffers"),&buffers).map_err(error)?;
-    let transport=TRANSPORT.with_borrow(Clone::clone).ok_or("Drawing storage unavailable")?;
-    transport.call1(&JsValue::NULL,&request).map_err(error)?.dyn_into::<js_sys::Promise>().map_err(error)
+
+impl StoreError {
+    fn new(name: Option<String>, message: impl Into<String>) -> Self {
+        Self { name, message: message.into() }
+    }
+
+    fn from_js(value: JsValue) -> Self {
+        let name = js_sys::Reflect::get(&value, &js("name")).ok().and_then(|name| name.as_string());
+        if name.as_deref() == Some("QuotaExceededError") {
+            return Self::new(name, layer_core::package::storage_budget::STORAGE_UNAVAILABLE);
+        }
+        let message = value
+            .as_string()
+            .or_else(|| js_sys::Reflect::get(&value, &js("message")).ok().and_then(|message| message.as_string()))
+            .unwrap_or_else(|| format!("{value:?}"));
+        Self::new(name, message)
+    }
 }
-pub async fn call(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>)->Result<JsValue,String> {observed(operation,metadata,bytes,None).await}
-fn damaged(value:&JsValue)->bool {
-    matches!(js_sys::Reflect::get(value,&js("name")).ok().and_then(|name|name.as_string()).as_deref(),Some("NotFoundError"|"DataError"))
+
+impl std::fmt::Display for StoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
 }
-async fn observed(operation:&str,metadata:serde_json::Value,bytes:Option<&[u8]>,transient:Option<&AtomicBool>)->Result<JsValue,String> {
-    let transfer_bytes=bytes.map_or_else(||if matches!(operation,"read_source"|"read_at"|"copy_read_at"|"legacy-range") {metadata["length"].as_u64().unwrap_or(0)}else {0},|bytes|bytes.len() as u64);
-    let _transfer=BufferUse::new(transfer_bytes);
-    let mark=||if let Some(transient)=transient {transient.store(true,Ordering::Relaxed);};
-    let promise=begin_call(operation,metadata,bytes).inspect_err(|_|mark())?;
-    JsFuture::from(promise).await.map_err(|value|{if !damaged(&value) {mark();}error(value)})
+
+impl From<StoreError> for String {
+    fn from(error: StoreError) -> Self {
+        error.message
+    }
+}
+
+fn error(value: JsValue) -> String { StoreError::from_js(value).message }
+
+fn begin_call(operation: &str, metadata: serde_json::Value, bytes: Option<&[u8]>) -> Result<js_sys::Promise, StoreError> {
+    let request = js_sys::Object::new();
+    let buffers = js_sys::Array::new();
+    if let Some(bytes) = bytes { buffers.push(&js_sys::Uint8Array::from(bytes)); }
+    js_sys::Reflect::set(&request, &js("operation"), &js(operation)).map_err(StoreError::from_js)?;
+    let metadata = metadata
+        .serialize(&serde_wasm_bindgen::Serializer::new().serialize_maps_as_objects(true))
+        .map_err(|error| StoreError::new(None, error.to_string()))?;
+    js_sys::Reflect::set(&request, &js("metadata"), &metadata).map_err(StoreError::from_js)?;
+    js_sys::Reflect::set(&request, &js("buffers"), &buffers).map_err(StoreError::from_js)?;
+    let transport = TRANSPORT.with_borrow(Clone::clone).ok_or_else(|| StoreError::new(None, "Drawing storage unavailable"))?;
+    transport
+        .call1(&JsValue::NULL, &request)
+        .map_err(StoreError::from_js)?
+        .dyn_into::<js_sys::Promise>()
+        .map_err(StoreError::from_js)
+}
+
+pub async fn call(operation: &str, metadata: serde_json::Value, bytes: Option<&[u8]>) -> Result<JsValue, StoreError> {
+    observed(operation, metadata, bytes, None).await
+}
+
+fn damaged(value: &JsValue) -> bool {
+    matches!(js_sys::Reflect::get(value, &js("name")).ok().and_then(|name| name.as_string()).as_deref(), Some("NotFoundError" | "DataError"))
+}
+
+async fn observed(operation: &str, metadata: serde_json::Value, bytes: Option<&[u8]>, transient: Option<&AtomicBool>) -> Result<JsValue, StoreError> {
+    let transfer_bytes = bytes.map_or_else(
+        || if matches!(operation, "read_source" | "read_at" | "copy_read_at" | "legacy-range") { metadata["length"].as_u64().unwrap_or(0) } else { 0 },
+        |bytes| bytes.len() as u64,
+    );
+    let _transfer = BufferUse::new(transfer_bytes);
+    let mark = || if let Some(transient) = transient { transient.store(true, Ordering::Relaxed); };
+    let promise = begin_call(operation, metadata, bytes).inspect_err(|_| mark())?;
+    JsFuture::from(promise).await.map_err(|value| {
+        if !damaged(&value) { mark(); }
+        StoreError::from_js(value)
+    })
 }
 
 pub async fn remember_handles(handles:JsValue)->Result<(),String> {

@@ -87,6 +87,7 @@ pub struct SafStore<B: AndroidGalleryBridge + 'static> {
     fallback: FsStore,
     index: Mutex<HashMap<String, IndexedEntry>>,
     scan_cache: Mutex<Option<Vec<AndroidRawEntry>>>,
+    write_lock: Mutex<()>,
     stamp: AtomicU64,
     temp_seq: AtomicU64,
 }
@@ -105,6 +106,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             fallback: FsStore::new(vec![fallback_root]),
             index: Mutex::new(HashMap::new()),
             scan_cache: Mutex::new(None),
+            write_lock: Mutex::new(()),
             stamp: AtomicU64::new(1),
             temp_seq: AtomicU64::new(1),
         }
@@ -187,14 +189,6 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             self.notify_external_change();
             return Ok(StoreWriteMeta { fingerprint, modified_ms: 0, bytes: bytes.len() as u64, local_path: None });
         }
-        if let Some(expected_fp) = expected {
-            match self.observe_primary(rel_path, tree_uri.as_deref()) {
-                FileObservation::Present(actual) if actual == *expected_fp => {}
-                FileObservation::Missing => {}
-                FileObservation::Present(_) => return Err(GalleryBackendError::AlreadyExists("Conflict".into())),
-                FileObservation::Unreadable => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
-            }
-        }
         let temp = self.next_temp_path("capy")?;
         let _g = TempFileGuard(temp.clone());
         let mut buf = BufWriter::new(File::create(&temp).map_err(|e| GalleryBackendError::Io(e.to_string()))?);
@@ -205,6 +199,15 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             fp.finish()
         };
         drop(buf);
+        let _guard = self.write_lock.lock().unwrap();
+        if let Some(expected_fp) = expected {
+            match self.observe_primary(rel_path, tree_uri.as_deref()) {
+                FileObservation::Present(actual) if actual == *expected_fp => {}
+                FileObservation::Missing => {}
+                FileObservation::Present(_) => return Err(GalleryBackendError::AlreadyExists("Conflict".into())),
+                FileObservation::Unreadable => return Err(GalleryBackendError::Unreachable("Drawings folder can't be reached".into())),
+            }
+        }
         let reply = self.bridge.write_from_file(&self.folder_name, tree_uri.as_deref(), rel_path, &temp, no_replace)?;
         self.index.lock().unwrap().insert(rel_path.to_owned(), IndexedEntry { uri: reply.uri, modified_ms: reply.modified_ms, size: reply.size });
         self.notify_external_change();
@@ -529,6 +532,43 @@ mod tests {
 
         bridge.saf_granted.store(false, Ordering::Release);
         assert!(pollster::block_on(reloaded.list(22_000)).unwrap().entries.iter().all(|e| e.drawing.name != "PriorInstall"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saf_store_checks_expected_fingerprint_after_staging_so_mid_save_race_creates_conflict_copy() {
+        let root = std::env::temp_dir().join(format!("capy-android-race-{}", PortableId::random()));
+        fs::create_dir_all(&root).unwrap();
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Race".into(), &roots);
+
+        let id = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
+        let saved = pollster::block_on(backend.write_package(
+            &id,
+            None,
+            "Tablet",
+            Box::new(|w| w.write_all(b"v1-original").map_err(|e| e.to_string())),
+        )).unwrap();
+
+        let raced_path = bridge.mediastore_dir.join(&id.entry.0);
+        let injected = Arc::new(AtomicBool::new(false));
+        let injected_flag = Arc::clone(&injected);
+        let result = pollster::block_on(backend.write_package(
+            &id,
+            Some(&saved.fingerprint),
+            "Tablet",
+            Box::new(move |w| {
+                if !injected_flag.swap(true, Ordering::AcqRel) {
+                    fs::write(&raced_path, b"v2-concurrent-writer").unwrap();
+                }
+                w.write_all(b"v3-this-writer").map_err(|e| e.to_string())
+            }),
+        )).unwrap();
+
+        assert_eq!(result.conflict_copy.as_deref(), Some("Sketch (Tablet)"));
+        assert_eq!(fs::read(bridge.mediastore_dir.join(&id.entry.0)).unwrap(), b"v2-concurrent-writer");
+        assert_eq!(fs::read(bridge.mediastore_dir.join(&result.id.entry.0)).unwrap(), b"v3-this-writer");
         let _ = fs::remove_dir_all(&root);
     }
 }

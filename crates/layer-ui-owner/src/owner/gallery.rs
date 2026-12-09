@@ -5684,4 +5684,64 @@ mod tests {
         }
         assert_frame_zero_bounds(canvas_snap, gallery_snap);
     }
+
+    #[test]
+    fn launching_into_gallery_before_startup_finishes_still_completes_launch_cover() {
+        let (dir, roots) = temp_roots("gallery-launch-cover");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            400,
+            300,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Existing")).unwrap();
+        pollster::block_on(backend.write_package(
+            &target,
+            None,
+            "Browser",
+            Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
+        )).unwrap();
+
+        let mut owner = OwnerFixture::with_gallery([390, 844], roots, backend);
+        assert!(
+            settle_until(&mut owner, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                    && owner.runtime().gallery.canvas_idle
+            }),
+            "decided={} screen={:?} canvas_idle={} drawings={} replaceable={} modified={}",
+            matches!(owner.runtime().gallery.launch, Launch::Decided),
+            owner.runtime().gallery.state.screen,
+            owner.runtime().gallery.canvas_idle,
+            owner.runtime().gallery.state.drawings.len(),
+            owner.runtime().drawing_tabs.startup_replaceable,
+            owner.session().state().document_file.modified,
+        );
+        assert!(!owner.runtime().snapshot.launch.finished);
+        assert!(!owner.runtime().is_canvas_idle());
+
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.deliver();
+        assert_eq!(owner.frame_demand(), ctk_runtime::model::Demand::Work);
+        owner.turn();
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(16);
+
+        assert!(owner.runtime().snapshot.launch.finished);
+        assert!(!owner.runtime().snapshot.launch.visible);
+        assert_eq!(owner.runtime().snapshot.gallery.screen, ScreenMode::Gallery);
+        assert!(owner.runtime().is_canvas_idle());
+        assert_eq!(owner.frame_demand(), ctk_runtime::model::Demand::Wait);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

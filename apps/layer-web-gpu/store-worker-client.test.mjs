@@ -349,7 +349,7 @@ function memoryOpfsRoot() {
 
 test('OPFS gallery worker supports atomic write, no-replace, list, read, rename, remove and closes SyncAccessHandles',async()=>{
   const tasks=[],replies=[],opfs=memoryOpfsRoot();
-  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},MessageChannel:channels(tasks),
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
     self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Number,Date,Math,Error,Object,Set,Map,
     createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
   runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
@@ -424,6 +424,82 @@ test('gallery mutations serialize under capy-gallery navigator lock and broadcas
     await second;
     assert.deepEqual(lockLog,[['enter','capy-gallery'],['exit','capy-gallery'],['enter','capy-gallery'],['exit','capy-gallery']]);
     assert.deepEqual(broadcasts,[['capy-gallery',{type:'changed'}],['capy-gallery',{type:'changed'}]]);
+  } finally {
+    globalThis.Worker=originalWorker;
+    if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;
+    if(originalBc)globalThis.BroadcastChannel=originalBc;else delete globalThis.BroadcastChannel;
+  }
+});
+
+test('two tabs racing gallery-write with the same expected fingerprint preserve first writer and reject second with ConflictError',async()=>{
+  const originalWorker=globalThis.Worker,originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator'),originalBc=globalThis.BroadcastChannel;
+  const opfs=memoryOpfsRoot(),broadcasts=[];
+  let lockChain=Promise.resolve();
+  Object.defineProperty(globalThis,'navigator',{configurable:true,value:{locks:{request(_name,optionsOrCb,maybeCb){
+    const cb=typeof optionsOrCb==='function'?optionsOrCb:maybeCb;
+    const run=lockChain.then(()=>cb({}));
+    lockChain=run.catch(()=>{});
+    return run;
+  }}}});
+  globalThis.BroadcastChannel=class {
+    constructor(name){this.name=name;}
+    postMessage(msg){broadcasts.push([this.name,msg]);}
+  };
+  const workerSource=readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,'');
+  globalThis.Worker=class {
+    constructor(){
+      const tasks=[];
+      this.scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+        self:{location:{origin:'https://gallery.example'},postMessage:data=>queueMicrotask(()=>this.onmessage?.({data}))},
+        Uint8Array,Number,Date,Math,Error,Object,Set,Map,createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+      runInNewContext(workerSource,this.scope);
+      this.tasks=tasks;
+    }
+    postMessage(message){
+      this.scope.self.onmessage({data:message});
+      queueMicrotask(()=>{const task=this.tasks.shift();if(task)void task();});
+    }
+    terminate(){}
+  };
+  async function fingerprint(bytes){
+    const digest=new Uint8Array(await globalThis.crypto.subtle.digest('SHA-256',bytes));
+    return {bytes:bytes.byteLength,sha256:Array.from(digest,b=>b.toString(16).padStart(2,'0')).join('')};
+  }
+  try {
+    const tabA=createStoreWorker(()=>{});
+    const tabB=createStoreWorker(()=>{});
+    const v1=new TextEncoder().encode('capy-drawing-v1');
+    const vA=new TextEncoder().encode('capy-drawing-tab-a-edit');
+    const vB=new TextEncoder().encode('capy-drawing-tab-b-edit');
+    const vA2=new TextEncoder().encode('capy-drawing-tab-a-followup');
+
+    await tabA(request('gallery-write',{path:'Shared.capy',no_replace:true},[v1.slice()]));
+    const fp1=await fingerprint(v1);
+
+    const [outcomeA,outcomeB]=await Promise.allSettled([
+      tabA(request('gallery-write',{path:'Shared.capy',no_replace:false,expected:fp1},[vA.slice()])),
+      tabB(request('gallery-write',{path:'Shared.capy',no_replace:false,expected:fp1},[vB.slice()])),
+    ]);
+    assert.equal(outcomeA.status,'fulfilled');
+    assert.equal(outcomeB.status,'rejected');
+    assert.equal(outcomeB.reason.name,'ConflictError');
+
+    const stored=await tabB(request('gallery-read',{path:'Shared.capy'}));
+    assert.equal(new TextDecoder().decode(stored.buffers[0]),'capy-drawing-tab-a-edit');
+
+    const fpA=await fingerprint(vA);
+    await tabA(request('gallery-write',{path:'Shared.capy',no_replace:false,expected:fpA},[vA2.slice()]));
+    const updated=await tabA(request('gallery-read',{path:'Shared.capy'}));
+    assert.equal(new TextDecoder().decode(updated.buffers[0]),'capy-drawing-tab-a-followup');
+
+    await tabA(request('gallery-mkdir',{path:'.recently-deleted'}));
+    await assert.rejects(tabA(request('gallery-read',{path:'.recently-deleted/.meta.json'})),{name:'NotFoundError'});
+    await assert.rejects(tabA(request('gallery-read',{path:'Missing.capy'})),{name:'NotFoundError'});
+
+    await tabA(request('gallery-write',{path:'Recreated.capy',no_replace:false,expected:fp1},[vB.slice()]));
+    const recreated=await tabA(request('gallery-read',{path:'Recreated.capy'}));
+    assert.equal(new TextDecoder().decode(recreated.buffers[0]),'capy-drawing-tab-b-edit');
+    assert.ok(broadcasts.length>=3);
   } finally {
     globalThis.Worker=originalWorker;
     if(originalNavigator)Object.defineProperty(globalThis,'navigator',originalNavigator);else delete globalThis.navigator;

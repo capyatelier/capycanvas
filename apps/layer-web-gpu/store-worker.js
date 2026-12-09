@@ -37,7 +37,7 @@ async function parent(name,create=false) {
   return [await directory(names.join('/'),create),leaf];
 }
 async function galleryDir(name='',create=false) {
-  let current=await (galleryRoot??=navigator.storage.getDirectory().then(base=>base.getDirectoryHandle('capy-gallery',{create:true})));
+  let current=await (galleryRoot??=navigator.storage.getDirectory().then(base=>base.getDirectoryHandle('capy-gallery',{create:true})).catch(error=>{galleryRoot=undefined;throw error;}));
   for(const part of parts(name,true))current=await current.getDirectoryHandle(part,{create});
   return current;
 }
@@ -66,9 +66,29 @@ async function writeSyncOrWritable(handle,bytes) {
   try {await writable.write(bytes);await writable.close();}
   catch(error){try{await writable.abort();}catch{}throw error;}
 }
-async function galleryWriteAtomic(name,bytes,noReplace=false) {
+async function sha256Hex(bytes) {
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
+  let hex='';
+  for(const byte of digest)hex+=byte.toString(16).padStart(2,'0');
+  return hex;
+}
+async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null) {
   const [dir,leaf]=await galleryParent(name,true);
   if(noReplace&&await galleryExists(dir,leaf))throw Object.assign(Error('Gallery entry already exists'),{name:'AlreadyExistsError'});
+  if(expected!=null) {
+    if(typeof expected.bytes!=='number'||!Number.isSafeInteger(expected.bytes)||expected.bytes<0||typeof expected.sha256!=='string') {
+      throw Object.assign(Error('Invalid expected gallery fingerprint'),{name:'DataError'});
+    }
+    let existingHandle=null;
+    try {existingHandle=await dir.getFileHandle(leaf);}
+    catch(error){if(error.name!=='NotFoundError')throw error;}
+    if(existingHandle) {
+      const info=await existingHandle.getFile();
+      if(info.size!==expected.bytes)throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
+      const existingBytes=new Uint8Array(await info.arrayBuffer());
+      if(await sha256Hex(existingBytes)!==expected.sha256.toLowerCase())throw Object.assign(Error('Gallery entry changed'),{name:'ConflictError'});
+    }
+  }
   const tempName=`.tmp-${Date.now().toString(36)}-${(++galleryNonce).toString(36)}`;
   const tempHandle=await dir.getFileHandle(tempName,{create:true});
   try {
@@ -195,7 +215,7 @@ async function execute(request,owner,accepted) {
     }
     case 'gallery-write': {
       const bytes=buffers[0]??new Uint8Array(0);
-      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace));
+      return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.expected??null);
     }
     case 'gallery-rename': {
       const [fromDir,fromLeaf]=await galleryParent(meta.from,false);

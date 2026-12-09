@@ -519,13 +519,15 @@ pub struct SessionRecovery {
     armed:Option<u64>,
     taken:BTreeSet<u64>,
     desired_last_screen:Option<crate::gallery::ScreenMode>,
+    had_saved_session:bool,
 }
 impl SessionRecovery {
     pub fn claim(saved:SessionManifest,previous:BTreeMap<String,String>,placeholder:Option<u64>)->Result<Self,String> {
+        let had_saved_session=saved.generation>0 || !saved.drawings.is_empty() || saved.last_screen.is_some();
         let manifest=saved.recover_interrupted()?;
         let mut plan:Vec<_>=manifest.drawings.iter().filter(|drawing|drawing.id==manifest.active).map(|drawing|drawing.key.clone()).collect();
         plan.extend(manifest.drawings.iter().filter(|drawing|drawing.id!=manifest.active).map(|drawing|drawing.key.clone()));
-        Ok(Self {claim:CLAIMS.fetch_add(1,Ordering::Relaxed),manifest,plan,placeholder,previous,taken:placeholder.into_iter().collect(),..Default::default()})
+        Ok(Self {claim:CLAIMS.fetch_add(1,Ordering::Relaxed),manifest,plan,placeholder,previous,taken:placeholder.into_iter().collect(),had_saved_session,..Default::default()})
     }
     pub fn manifest(&self)->&SessionManifest {&self.manifest}
     pub fn replaceable(&self,id:u64)->bool {self.placeholder==Some(id)}
@@ -606,9 +608,7 @@ impl SessionRecovery {
         self.manifest=self.manifest.stage(live,active)?;Ok(self.manifest.clone())
     }
     pub fn last_screen(&self)->Option<crate::gallery::ScreenMode> {self.manifest.last_screen}
-    pub fn had_saved_session(&self)->bool {
-        self.manifest.generation>0 || !self.manifest.drawings.is_empty() || self.manifest.last_screen.is_some()
-    }
+    pub fn had_saved_session(&self)->bool { self.had_saved_session }
     pub fn set_last_screen(&mut self,screen:Option<crate::gallery::ScreenMode>) {
         self.desired_last_screen=screen;
     }
@@ -1326,5 +1326,23 @@ pub(crate) mod tests {
         assert!(std::fs::read_dir(&root).unwrap().any(|entry|entry.unwrap().file_name().to_string_lossy().starts_with("preserved-")));
         assert!(std::fs::read_dir(&root).unwrap().any(|entry|std::fs::read(entry.unwrap().path()).is_ok_and(|bytes|bytes==b"incomplete session")));
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn had_saved_session_is_false_for_empty_manifest_and_true_for_prior_session() {
+        let fresh = SessionRecovery::claim(SessionManifest::default(), BTreeMap::new(), Some(1)).unwrap();
+        assert!(!fresh.had_saved_session());
+        let with_screen = SessionRecovery::claim(
+            SessionManifest { last_screen: Some(crate::gallery::ScreenMode::Gallery), ..Default::default() },
+            BTreeMap::new(),
+            Some(1),
+        ).unwrap();
+        assert!(with_screen.had_saved_session());
+        let with_generation = SessionRecovery::claim(
+            SessionManifest { generation: 1, ..Default::default() },
+            BTreeMap::new(),
+            Some(1),
+        ).unwrap();
+        assert!(with_generation.had_saved_session());
     }
 }

@@ -1387,7 +1387,7 @@ impl RenderWorker {
         worker.initialized = true;
         let detached = DetachedWorker {
             commands, _chrome: chrome, replies, report: worker.report.clone(), in_flight: worker.in_flight.clone(), wake: worker.wake.clone(),
-            startup_generation: 0, launch_requests: Vec::new(), hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
+            startup_generation: 0, launch_requests: Vec::new(), pending_launch: None, hdr_views: Vec::new(), hidden: false, frames: 0, artwork_captures: 0, held_contexts: None,
             held_snapshots: None,
         };
         (worker, detached)
@@ -1554,6 +1554,9 @@ impl RenderWorker {
         let (aim, presentation_ns) = self.clock.aim(now_ns, scheduled_ns, stroke_pacing);
         self.aim = aim;
         presentation_ns
+    }
+    pub fn is_retired(&self) -> bool {
+        self.retirement.is_some()
     }
     pub fn ready(&mut self) -> Result<bool, String> {
         if let Some(error) = self.failure.get().cloned() {
@@ -2223,6 +2226,7 @@ pub struct DetachedWorker {
     wake: Arc<dyn WakeHost>,
     startup_generation: u64,
     launch_requests: Vec<Option<u64>>,
+    pending_launch: Option<LaunchRequest>,
     hdr_views: Vec<Option<layer_core::color::hdr::SdrRendition>>,
     hidden: bool,
     frames: usize,
@@ -2255,7 +2259,10 @@ impl DetachedWorker {
                 }
                 Command::Snapshot(request, sender) => if let Some(held) = &mut self.held_snapshots { held.push((request, sender)) },
                 Command::Startup(generation, _) => self.startup_generation = generation,
-                Command::LaunchFrame(request) => self.launch_requests.push(request.map(|request| request.frame)),
+                Command::LaunchFrame(request) => {
+                    self.launch_requests.push(request.as_ref().map(|request| request.frame));
+                    self.pending_launch = request;
+                }
                 Command::Frame(..) => {
                     self.in_flight.fetch_sub(1, Ordering::AcqRel);
                     self.wake.canvas_frames_submitted(1);
@@ -2285,6 +2292,11 @@ impl DetachedWorker {
     pub fn artwork_captures(&self) -> usize { self.artwork_captures }
     pub fn take_launch_requests(&mut self) -> Vec<Option<u64>> {
         std::mem::take(&mut self.launch_requests)
+    }
+    pub fn complete_launch_frame(&mut self) -> bool {
+        let Some(request) = self.pending_launch.take() else { return false };
+        let _ = self.replies.send(Reply::LaunchPresented(request));
+        true
     }
     pub fn frames_in_flight(&self) -> Arc<AtomicUsize> {
         Arc::clone(&self.in_flight)

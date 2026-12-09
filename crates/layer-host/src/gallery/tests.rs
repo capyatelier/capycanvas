@@ -531,6 +531,48 @@ fn policy_concurrent_destination_never_gets_overwritten_on_move_duplicate_restor
 }
 
 #[test]
+fn policy_two_writers_racing_after_observe_preserve_both_edits_via_conflict_copy() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let v1 = sample_package_bytes([400, 400], [10, 20, 30, 255]);
+    let v_writer_b = sample_package_bytes([400, 400], [40, 200, 60, 255]);
+    let v_writer_a = sample_package_bytes([400, 400], [220, 50, 40, 255]);
+
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "Shared")).unwrap();
+    let initial = write_pkg(&b, &id, None, "Browser", v1).unwrap();
+
+    let b_bytes = v_writer_b.clone();
+    b.store().inject_before_commit(Box::new(move |data| {
+        MemoryStore::put_file_in(data, &FolderId::primary(), "Shared.capy", b_bytes, 2_500);
+    }));
+
+    let outcome_a = write_pkg(&b, &id, Some(&initial.fingerprint), "Browser", v_writer_a.clone()).unwrap();
+    assert_eq!(outcome_a.conflict_copy.as_deref(), Some("Shared (Browser)"));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Shared.capy"), Some(v_writer_b));
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &outcome_a.id.entry.0), Some(v_writer_a));
+}
+
+#[test]
+fn policy_move_to_trash_treats_missing_trash_meta_as_empty_index() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let pkg = sample_package_bytes([512, 512], [80, 120, 200, 255]);
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "Clean")).unwrap();
+    write_pkg(&b, &id, None, "Browser", pkg.clone()).unwrap();
+    b.store().put_dir(&FolderId::primary(), GALLERY_TRASH_DIR);
+    let meta_rel = format!("{GALLERY_TRASH_DIR}/{GALLERY_TRASH_META_FILE}");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &meta_rel), None);
+
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 12_345)).unwrap();
+    assert_eq!(trashed.len(), 1);
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &id.entry.0), None);
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), &trashed[0].1.entry.0), Some(pkg.clone()));
+    assert!(b.store().read_bytes(&FolderId::primary(), &meta_rel).is_some());
+
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed[0].1))).unwrap();
+    assert_eq!(restored[0].1.entry.0, "Clean.capy");
+    assert_eq!(b.store().read_bytes(&FolderId::primary(), "Clean.capy"), Some(pkg));
+}
+
+#[test]
 fn policy_blocked_or_unwritable_primary_never_writes_and_routes_duplicate_and_import_to_fallback() {
     let external = temp_dir("blocked-import");
     let b = FolderGallery::with_memory_cache(MemoryStore::new(true, false));

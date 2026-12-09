@@ -1377,9 +1377,16 @@ impl OwnerRuntime {
         self.session.engine().backend().launch_request_due(frame)
     }
 
+    fn is_canvas_idle(&self) -> bool {
+        self.gallery.is_canvas_idle()
+            && (self.session.launch_state(self.launch_readiness()).finished
+                || self.session.engine().backend().is_retired())
+    }
+
     fn frame_demand(&self, now_ns: u64) -> Demand {
-        self.shared.composed_chrome.set_canvas_idle(self.gallery.is_canvas_idle() || self.canvas_stopped);
-        if self.waiting_for_worker || self.canvas_stopped || self.gallery.is_canvas_idle() {
+        let canvas_idle = self.is_canvas_idle();
+        self.shared.composed_chrome.set_canvas_idle(canvas_idle || self.canvas_stopped);
+        if self.waiting_for_worker || self.canvas_stopped || canvas_idle {
             return Demand::Wait;
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
@@ -2565,7 +2572,7 @@ impl OwnerRuntime {
     }
 
     fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
-        if !self.configured_geometry || self.gallery.is_canvas_idle() {
+        if !self.configured_geometry || self.is_canvas_idle() {
             return Ok(());
         }
         let extent = self.physical_extent();
@@ -3556,7 +3563,7 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::CanvasGeometry { layout } => {
-                self.rt.shared.composed_chrome.set_canvas_idle(self.rt.gallery.is_canvas_idle() || self.rt.canvas_stopped);
+                self.rt.shared.composed_chrome.set_canvas_idle(self.rt.is_canvas_idle() || self.rt.canvas_stopped);
                 if !layout.configured || self.rt.configured_geometry && layout.geometry_epoch <= self.rt.geometry_epoch { return; }
                 let scale = OutputScale::new(layout.scale);
                 let epoch_changed = self.rt.geometry_epoch != layout.geometry_epoch;
@@ -4196,7 +4203,7 @@ impl ModelApp for OwnerLoopState {
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
         self.rt.publish_language();
-        if !self.rt.gallery.is_canvas_idle()
+        if !self.rt.is_canvas_idle()
             && let Err(error) = self.rt.session.renderer_mut().ready()
             && let Err(stop) = self.rt.stop_canvas(error)
         {
