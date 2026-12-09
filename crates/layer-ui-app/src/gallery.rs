@@ -1206,7 +1206,7 @@ mod tests {
         let close_start = 2_000_000_000u64;
         view.screen = ScreenMode::Gallery;
         host.update_snapshot(gallery_snapshot(&base, view.clone()), close_start);
-        for ms in [0u64, 50, 99, 100, 110, 120, 180, 239, 240] {
+        for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 500, 520] {
             let t = close_start + ms * 1_000_000;
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
@@ -1215,7 +1215,7 @@ mod tests {
                 "close at {ms}ms overlapped canvas chrome and gallery: {s:?}"
             );
             assert!(s.hide_live_canvas, "close at {ms}ms must keep live canvas hidden: {s:?}");
-            if ms < 240 {
+            if ms < 500 {
                 assert!(s.hero_rect.is_some(), "close at {ms}ms must target real tile hero: {s:?}");
             }
         }
@@ -1228,7 +1228,7 @@ mod tests {
         view.items = vec![closed_item];
         view.screen = ScreenMode::Canvas;
         host.update_snapshot(gallery_snapshot(&base, view), open_start);
-        for ms in [0u64, 50, 99, 100, 110, 120, 180, 239, 240, 300] {
+        for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 520, 560] {
             let t = open_start + ms * 1_000_000;
             let _ = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
@@ -1241,7 +1241,7 @@ mod tests {
                 "open at {ms}ms must keep live canvas hidden until CanvasReady: {s:?}"
             );
         }
-        let ready_t = open_start + 320_000_000;
+        let ready_t = open_start + 600_000_000;
         assert!(host.note_canvas_ready(ready_t));
         let _ = host.build_scene(viewport, 1.0, Some(true), ready_t + 20_000_000);
         let fade = switch_sample(&host, ready_t + 20_000_000);
@@ -1433,10 +1433,17 @@ mod tests {
         );
         let after_open = switch_sample(&host, reverse_open_at + 16_000_000);
         assert!(after_open.active && after_open.target == ctk::ScreenTarget::Primary);
-        let post_open_rect = after_open.hero_rect.expect("hero rect one frame after close->open reversal");
+        let next_open_rect = after_open.hero_rect.expect("hero rect one frame after close->open reversal");
         assert!(
-            post_open_rect.width > pre_open_rect.width && post_open_rect.width < viewport[0],
-            "one frame after close->open reversal must glide forward from pre-reversal rect: pre={pre_open_rect:?} post={post_open_rect:?}"
+            next_open_rect.width > tile0_rect.width && next_open_rect.width < viewport[0],
+            "one frame after close->open reversal must stay in bounds while decelerating: pre={pre_open_rect:?} next={next_open_rect:?}"
+        );
+        let settled_open_rect = switch_sample(&host, reverse_open_at + 80_000_000)
+            .hero_rect
+            .expect("hero rect gliding forward after close->open reversal");
+        assert!(
+            settled_open_rect.width > pre_open_rect.width && settled_open_rect.width < viewport[0],
+            "after turnaround close->open reversal must glide forward toward canvas: pre={pre_open_rect:?} post={settled_open_rect:?}"
         );
 
         let gallery_btn_center = center_of(gallery_btn_rect);
@@ -1522,10 +1529,17 @@ mod tests {
         );
         let after_close = switch_sample(&host, reverse_close_at + 16_000_000);
         assert!(after_close.active && after_close.target == ctk::ScreenTarget::Secondary);
-        let post_close_rect = after_close.hero_rect.expect("hero rect one frame after open->close reversal");
+        let next_close_rect = after_close.hero_rect.expect("hero rect one frame after open->close reversal");
         assert!(
-            post_close_rect.width < pre_close_rect.width && post_close_rect.width > tile0_rect.width,
-            "one frame after open->close reversal must glide back toward tile0 from pre-reversal rect: pre={pre_close_rect:?} post={post_close_rect:?}"
+            next_close_rect.width > tile0_rect.width && next_close_rect.width < viewport[0],
+            "one frame after open->close reversal must stay in bounds while decelerating: pre={pre_close_rect:?} next={next_close_rect:?}"
+        );
+        let settled_close_rect = switch_sample(&host, reverse_close_at + 80_000_000)
+            .hero_rect
+            .expect("hero rect gliding back after open->close reversal");
+        assert!(
+            settled_close_rect.width < pre_close_rect.width && settled_close_rect.width > tile0_rect.width,
+            "after turnaround open->close reversal must glide back toward tile0: pre={pre_close_rect:?} post={settled_close_rect:?}"
         );
 
         let _ = host.build_scene(viewport, 1.0, Some(true), reverse_close_at + 32_000_000);
@@ -1691,7 +1705,7 @@ mod tests {
         view.active_drawing = Some(alpha);
         let close_start = 3_000_000_000u64;
         host.update_snapshot(gallery_snapshot(&base, view), close_start);
-        let near_end = switch_sample(&host, close_start + 235_000_000);
+        let near_end = switch_sample(&host, close_start + 480_000_000);
         let hero = near_end.hero_rect.expect("closing hero rect near landing");
         assert!(
             (hero.x - slot0_rect.x).abs() < 8.0 && (hero.y - slot0_rect.y).abs() < 8.0,
@@ -1830,7 +1844,7 @@ mod tests {
 
         host.set_transition_hero_whole(Some(whole_slot));
         host.set_gallery_live_texture(alpha_key, Some(live_tile_slot));
-        let mid_ns = close_start + 120_000_000;
+        let mid_ns = close_start + 180_000_000;
         let mid = host.build_scene(viewport, 1.0, Some(true), mid_ns);
         let mid_clip = switch_sample(&host, mid_ns).hero_rect.expect("mid-flight clip");
         let mid_whole = mid
@@ -1860,7 +1874,7 @@ mod tests {
             "mid-flight zoom-out must optically pull back well before the end of the flight: whole={mid_whole:?}, clip={mid_clip:?}"
         );
 
-        let settled_ns = close_start + 500_000_000;
+        let settled_ns = close_start + 600_000_000;
         let settled = host.build_scene(viewport, 1.0, Some(true), settled_ns);
         assert!(!switch_sample(&host, settled_ns).active);
         let tile_rect = settled
@@ -1990,7 +2004,7 @@ mod tests {
         host.ack_scene_presented(2);
         assert!(host.has_active_transitions());
 
-        let settled = host.build_scene(viewport, 1.0, Some(true), close_start + 400_000_000);
+        let settled = host.build_scene(viewport, 1.0, Some(true), close_start + 600_000_000);
         assert!(!settled.animating);
         assert!(host.is_gallery_settled());
 
@@ -2012,7 +2026,7 @@ mod tests {
             ctk::PointerPhase::Down,
             tile0_center,
             viewport,
-            close_start + 410_000_000,
+            close_start + 610_000_000,
         );
         let out_down = host.dispatch_pointer_for_scene(down, 2, None);
         assert!(out_down.consumed);
@@ -2022,7 +2036,7 @@ mod tests {
             ctk::PointerPhase::Up,
             tile0_center,
             viewport,
-            close_start + 420_000_000,
+            close_start + 620_000_000,
         );
         let out_up = host.dispatch_pointer_for_scene(up, 2, None);
         assert_eq!(

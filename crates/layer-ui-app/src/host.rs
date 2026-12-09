@@ -1018,7 +1018,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
-                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, 0.0, reduced, motion);
+                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, ctk::ScrubSample { progress: 0.0, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
@@ -1027,7 +1027,7 @@ impl WorkspaceHost {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
-                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, progress, reduced, motion);
+                self.state.screen_switch.scrub_close(hero_key, bounds.clip_rect, tile_rect, ctk::ScrubSample { progress, now_ns }, reduced, motion);
                 self.state.pending_full_redraw = true;
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }

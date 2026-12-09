@@ -4031,6 +4031,7 @@ mod tests {
         let _ = app.build_scene(viewport, 1.0, 1_000_000_000);
 
         let close_start = 2_000_000_000u64;
+        let close_end = close_start + layer_ui_kit::CAPY_METRICS.motion.shared_element().close.as_nanos() as u64;
         gallery.screen = layer_ui::gallery::ScreenMode::Gallery;
         snap.gallery = Arc::new(gallery);
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: close_start });
@@ -4042,14 +4043,14 @@ mod tests {
             query: CapyUiEvent::QueryInventory(tx),
             viewport,
             scale: 1.0,
-            now_ns: close_start + 400_000_000,
+            now_ns: close_end + 1_000_000,
         });
         let _inv = rx.recv().expect("inventory reply");
         assert!(
             settled_query.dirty.rebuild,
             "QueryInventory that settles a screen switch must schedule a rebuild so the compositor receives the settled frame"
         );
-        let settled = app.build_scene(viewport, 1.0, close_start + 401_000_000);
+        let settled = app.build_scene(viewport, 1.0, close_end + 2_000_000);
         assert!(!settled.animating);
         assert!(settled.scene.full_redraw);
 
@@ -4058,7 +4059,7 @@ mod tests {
             query: CapyUiEvent::QueryInventory(tx2),
             viewport,
             scale: 1.0,
-            now_ns: close_start + 500_000_000,
+            now_ns: close_end + 100_000_000,
         });
         let _inv2 = rx2.recv().expect("steady inventory reply");
         assert!(!steady_query.dirty.rebuild);

@@ -264,7 +264,7 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
         .fill(tokens.bar_border)
         .finish();
 
-    if !spec.phone {
+    if !spec.phone && ctx.interactive {
         ctx.window_drag_hit(bar, controls.hit(GalleryPart::DragRegion));
     }
 

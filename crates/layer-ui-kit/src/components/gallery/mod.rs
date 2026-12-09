@@ -401,7 +401,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     let mut root_children = Vec::new();
 
     ctx.declare(spec.viewport).fill(tokens.background).finish();
-    ctx.hit_unconditional_cursor(spec.viewport, CursorIcon::Default, controls.hit(GalleryPart::Background));
+    if ctx.interactive {
+        ctx.hit_unconditional_cursor(spec.viewport, CursorIcon::Default, controls.hit(GalleryPart::Background));
+    }
 
     let back_rect = bar::paint_top_bar(
         ctx,
