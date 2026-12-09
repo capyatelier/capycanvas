@@ -986,7 +986,11 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         });
     }
 
-    pub fn box_shadows(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, layers: &[BoxShadow]) {
+    pub fn box_shadows(&mut self, rect: Rect, radii: Radii, layers: &[BoxShadow]) {
+        self.box_shadows_shaped(rect, radii, ShapeKind::Squircle, layers);
+    }
+
+    pub fn box_shadows_shaped(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, layers: &[BoxShadow]) {
         for layer in layers.iter().filter(|layer| layer.color.0[3] > 0.0) {
             self.declare(rect).radii(radii).shape(shape)
                 .shadow(Shadow { color: layer.color, offset: layer.offset, blur_radius: layer.blur })
@@ -1075,6 +1079,12 @@ pub struct Element<'p, 'a, T = (), O = ()> {
 
 impl<T, O> Element<'_, '_, T, O> {
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape = shape; self }
+    pub fn circle(mut self) -> Self {
+        self.shape = ShapeKind::Circle;
+        self.radii = Radii::uniform(self.rect.width.min(self.rect.height) * 0.5);
+        self
+    }
+    pub fn pill(self) -> Self { self.circle() }
     pub fn radii(mut self, radii: Radii) -> Self { self.radii = radii; self }
     pub fn radius(mut self, radius: f32) -> Self { self.radii = Radii::uniform(radius); self }
     pub fn fill(mut self, color: Color) -> Self { self.fill = Some(color); self }

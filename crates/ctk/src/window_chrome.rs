@@ -6,7 +6,7 @@ use crate::paint::PaintCtx;
 use crate::style::WindowControlsCatalog;
 use crate::tree::hash_key;
 use crate::update::{PressGrant, Update};
-use ctk_scene::{Radii, Rect, ShapeKind};
+use ctk_scene::{Radii, Rect};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
@@ -384,8 +384,7 @@ impl<C: Copy> WindowControls<C> {
             WindowControlButton::Close => style.close_icon,
         };
         ctx.declare(disc_rect)
-            .shape(ShapeKind::Circle)
-            .radius(disc_d * 0.5)
+            .circle()
             .fill(disc_fill)
             .border(style.disc_border)
             .focus_ring(style.focus_ring)
@@ -513,6 +512,7 @@ impl WindowChromeInteraction {
 
 #[cfg(test)]
 mod tests {
+    use ctk_scene::ShapeKind;
     use super::*;
 
     const MOUSE: PointerSource = PointerSource::Mouse { button: crate::dispatch::MouseButton::Primary };

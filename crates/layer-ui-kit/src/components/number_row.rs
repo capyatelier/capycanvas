@@ -652,7 +652,7 @@ impl NumberRow<'_> {
                     }));
                     ctx.with_transform(thumb_transform, |ctx| {
                         ctx.declare(Rect::new(travel.x - knob * 0.5, track.y + (track.height - knob) * 0.5, knob, knob))
-                            .shape(ctk_scene::ShapeKind::Circle).radius(knob * 0.5).fill(c.thumb)
+                            .circle().fill(c.thumb)
                             .border(Border::new(shade.with_alpha(0.10), m.border.standard))
                             .shadow(ctk::Shadow { color: shade.with_alpha(0.20), offset: [0.0, 2.0], blur_radius: 4.0 })
                             .focus_ring(focus).finish();

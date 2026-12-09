@@ -696,8 +696,7 @@ pub(crate) fn paint_select_check<T, O>(
     let fill = if selected { tokens.check_selected_fill } else { tokens.check_fill };
     let border = if selected { ctk::Border::NONE } else { tokens.check_border };
     ctx.declare(rect)
-        .shape(ctk_scene::ShapeKind::Circle)
-        .radii(Radii::uniform(rect.width * 0.5))
+        .circle()
         .fill(fill)
         .border(border)
         .finish();

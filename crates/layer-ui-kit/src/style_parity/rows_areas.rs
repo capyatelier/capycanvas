@@ -163,7 +163,7 @@ fn dialog_areas() -> Vec<Row> {
         row!("backdrop.sidebar.fill", ".sidebar-pane:backdrop background-color var(--sidebar-backdrop-color) (libadwaita _sidebars.scss:7)", |d| c(d.hex(d.pal.sidebar_backdrop)), |d| c(d.theme.palette.sidebar_backdrop)),
         src!("backdrop.header.content", "headerbar:backdrop windowhandle filter opacity(0.5) (libadwaita _header-bar.scss:46)", |_d| n(0.5), "theme.rs", "const BACKDROP_CONTENT_OPACITY: f32 = 0.5;", |_d| n(crate::theme::BACKDROP_CONTENT_OPACITY)),
         src!("backdrop.toolbar.content", "toolbarview .top-bar:backdrop > * filter opacity(.5) (libadwaita _toolbars.scss:131)", |_d| n(0.5), "theme.rs", "const BACKDROP_CONTENT_OPACITY: f32 = 0.5;", |_d| n(crate::theme::BACKDROP_CONTENT_OPACITY)),
-        src!("brushsettings.rail.row.radius", ".brush-settings-rail list.navigation-sidebar > row border-radius 6px", |_d| n(6.0), "components/form.rs", "if m.panel { m.f.panel_nav_radius }", |d| n(d.theme.metrics.form.panel_nav_radius)),
+        src!("brushsettings.rail.row.radius", ".brush-settings-rail list.navigation-sidebar > row border-radius 6px", |_d| n(6.0), "components/form.rs", "if m.panel { m.f.panel_nav_radius }", |d| n(fit(d.theme.metrics.form.panel_nav_radius))),
         src!("brushsettings.tip.radius", ".brush-settings-panel button.brush-tip-tile border-radius 6px", |_d| n(6.0), "components/form.rs", "Radii::uniform(m.f.well_radius)", |d| n(fit(d.theme.metrics.form.well_radius))),
         src!("brushsettings.tip.size", ".brush-settings-panel button.brush-tip-tile min 42x42", |_d| n(42.0), "components/form.rs", "let [tile, gap, _] = self.f.well_tile;", |d| n(d.theme.metrics.form.well_tile[0])),
     ]

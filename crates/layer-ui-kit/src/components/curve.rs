@@ -66,7 +66,7 @@ impl CurveDirections {
         let c = &theme.palette;
         let center = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
         let radius = rect.width.min(rect.height) * 0.5 - 5.0;
-        ctx.declare(circle_rect(center[0], center[1], radius)).shape(ShapeKind::Circle).radius(radius)
+        ctx.declare(circle_rect(center[0], center[1], radius)).circle()
             .stroke(c.text.with_alpha(0.18), 1.0, 0.0, StrokeAlign::Center).finish();
         for (vector, color, width) in [(self.input, c.text.with_alpha(0.55), 1.5), (self.adjusted, c.calibration_curve, 2.5)] {
             let Some([x, y]) = vector else { continue };
@@ -142,7 +142,7 @@ impl CurveEditor<'_> {
         }
         if let Some(marker) = view.marker {
             let pos = to_xy(marker);
-            ctx.declare(circle_rect(pos[0], pos[1], 5.0)).shape(ShapeKind::Circle).radius(5.0).stroke(c.text.with_alpha(0.8), 1.5, 0.0, StrokeAlign::Center).finish();
+            ctx.declare(circle_rect(pos[0], pos[1], 5.0)).circle().stroke(c.text.with_alpha(0.8), 1.5, 0.0, StrokeAlign::Center).finish();
         }
         if let Some(directions) = self.directions { directions.paint(ctx, theme, inner); }
         let handle_stroke = if self.disabled { c.secondary_text.with_alpha(0.5) } else { c.text };
@@ -151,15 +151,13 @@ impl CurveEditor<'_> {
             if view.controls.selected == Some(idx) && !self.disabled {
                 let sr = 6.0;
                 ctx.declare(circle_rect(pos[0], pos[1], sr))
-                    .shape(ShapeKind::Circle)
-                    .radius(sr)
+                    .circle()
                     .stroke(c.accent, 1.5, 0.0, StrokeAlign::Center)
                     .finish();
             }
             let hr = 3.5;
             ctx.declare(circle_rect(pos[0], pos[1], hr))
-                .shape(ShapeKind::Circle)
-                .radius(hr)
+                .circle()
                 .fill(c.panel_opaque)
                 .border(Border::new(handle_stroke, 1.5))
                 .finish();

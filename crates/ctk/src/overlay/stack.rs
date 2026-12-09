@@ -125,7 +125,7 @@ impl PopoverSurface {
     }
 
     pub fn paint<T, O>(&self, ctx: &mut crate::PaintCtx<'_, T, O>, base: &MenuStyle) {
-        let radii = Radii::uniform(base.surface_radius);
+        let radii = Radii::uniform(self.outline.radius);
         for (shadow, spread) in base.surface_shadows.into_iter().flatten() {
             if shadow.color.0[3] > 0. { ctx.declare(self.outline.rect).shape(base.surface_shape)
                 .radii(radii).shadow(shadow).shadow_spread(spread).finish(); }

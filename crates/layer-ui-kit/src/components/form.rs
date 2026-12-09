@@ -8,7 +8,7 @@ use ctk::text_edit::{ImeEvent, KEYSYM_DOWN, KEYSYM_UP, KeyModifiers, KeyPress};
 use ctk::{Border, BoxShadow, Button, Checkbox, DialogKey, DoubleClickTracker, Grid, Interaction, Pickup, ScrollAreaKey, ScrollView, ListMotion, ListRows, LocalHit, MenuButton, MouseButton, PaintCtx,
     PointerEvent, PointerPhase, PointerSource, ReorderDrag, ReorderStep, SegmentedControl, SegmentedItem, SliderGroup, SliderHit, TextField, TextFieldEvent, TextFieldKind,
     TextFieldView, ToggleSwitch, TypeStyle, Update, dialog_key, hash_key};
-use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
+use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAlign, TextTruncate, TransformId};
 
 use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
@@ -910,7 +910,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let dot = BRUSH_SETTING_DOT_SIZE;
                         let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
                         ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                            .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(fill).finish();
+                            .circle().fill(fill).finish();
                     }
                 }
                 FormBlock::Lead(text) => {
@@ -1252,7 +1252,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let button = Rect::new(plot.max_x() - size, plot.max_y() - size, size, size);
                         let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Activate }, button, !curve.disabled, MountedFocus::Button, reset,
                             |r| labeled_node(Role::Button, "", *reset, Some(r)));
-                        Button::new(CapyButton::Ghost, button).shape(ShapeKind::Circle).radius(size * 0.5).icon("layer-reset-symbolic").state(state).paint(ctx, theme);
+                        Button::new(CapyButton::Ghost, button).circle().icon("layer-reset-symbolic").state(state).paint(ctx, theme);
                     }
                     if let Some(fields) = readouts {
                         let width = (row.width - m.gap) * 0.5;
@@ -1384,7 +1384,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let dot = BRUSH_SETTING_DOT_SIZE;
             let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
             ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(fill).finish();
+                .circle().fill(fill).finish();
         }
     }
 
@@ -1497,7 +1497,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node
                 });
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
-                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
                 let icon = theme.metrics.icon.md;
                 let chevron = Rect::new(control.max_x() - icon, area.y + ((area.height - icon) * 0.5).round(), icon, icon);
                 ctx.declare(chevron).icon(theme.metrics.icons.dropdown_arrow, text_ink, Some(icon)).finish();
@@ -1507,7 +1507,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Detail { value, next } => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, |r| named(Role::Button, r));
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
-                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
                 let icon = theme.metrics.icon.md;
                 let end = if *next {
                     ctx.declare(Rect::new(control.max_x() - icon, area.y + ((area.height - icon) * 0.5).round(), icon, icon))
@@ -1520,7 +1520,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             FormControl::Next => {
                 let state = bind_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, |r| named(Role::Button, r));
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
-                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
                 let size = control.width;
                 ctx.declare(Rect::new(control.x, area.y + ((area.height - size) * 0.5).round(), size, size))
                     .icon(theme.metrics.icons.submenu_arrow, text_ink, Some(control.width)).finish();
@@ -1532,7 +1532,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     node
                 });
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
-                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
                 let size = control.width;
                 let turn = ctx.transition_control_value("arrow", f32::from(u8::from(*open)), Some(theme.metrics.motion.rotation()));
                 ctx.declare(Rect::new(control.x, area.y + ((area.height - size) * 0.5).round(), size, size))
@@ -1543,7 +1543,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let state = bind_tipped_control(ctx, binding, part(FormTarget::Activate), area, row.enabled, MountedFocus::Button, tip,
                     |r| labeled_node(Role::Button, "", *label, Some(r)));
                 let tint = theme.state_tint(Color::TRANSPARENT, state, ROW_HOVER, ROW_PRESS);
-                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).shape(ShapeKind::Circle).fill(tint).finish(); }
+                if tint.0[3] > 0.0 { ctx.declare(area).radii(radii).fill(tint).finish(); }
                 let ink = if !row.enabled { m.off } else if *destructive { theme.palette.destructive } else { m.fg };
                 let style = TypeStyle { weight: m.heading.weight, ..m.label };
                 let size = theme.metrics.icon.md;
@@ -1876,15 +1876,15 @@ fn paint_preview<O: Copy + Eq + Hash, I>(
     let state = bind_control(ctx, binding, part, card, entry.enabled, MountedFocus::Button, |r| labeled_node(Role::Button, "", entry.label, Some(r)));
     let (tint, border) = selection(theme, false, state);
     let radii = Radii::uniform(m.f.preview_radius);
-    ctx.declare(card).shape(ShapeKind::Circle).radii(radii).fill(theme.palette.view).finish();
-    ctx.declare(card).shape(ShapeKind::Circle).radii(radii).fill(tint).border(border).finish();
+    ctx.declare(card).radii(radii).fill(theme.palette.view).finish();
+    ctx.declare(card).radii(radii).fill(tint).border(border).finish();
     if let Some(swatch) = entry.swatch {
         let aspect = swatch.aspect.unwrap_or(1.0).max(0.01);
         let [fit_w, fit_h] = size.fit;
         let side = (fit_w / aspect).min(fit_h);
         let sheet = Rect::new((card.x + (width - side * aspect) * 0.5).round(), (card.y + (height - side) * 0.5).round(), (side * aspect).round().max(4.0), side.round().max(4.0));
         let c = &theme.palette;
-        ctx.box_shadows(sheet, Radii::ZERO, ShapeKind::Circle, &[
+        ctx.box_shadows(sheet, Radii::ZERO, &[
             BoxShadow { color: c.shadow.with_alpha(m.f.sheet_shadow_alpha[0]), offset: [0.0, 1.0], blur: 2.0, spread: 0.0 },
             BoxShadow { color: c.shadow.with_alpha(m.f.sheet_shadow_alpha[1]), offset: [0.0, 4.0], blur: 14.0, spread: 0.0 },
         ]);
@@ -2068,7 +2068,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         let dot = BRUSH_SETTING_DOT_SIZE;
         let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
         ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-            .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(fill).finish();
+            .circle().fill(fill).finish();
     }
     if let Some(eye) = &num.eye {
         let eye_h = m.control;
@@ -2256,7 +2256,7 @@ fn paint_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Me
     if entry.marked {
         let dot = m.label.line_height * 0.4;
         right -= dot;
-        ctx.declare(Rect::new(right, cell.y + (cell.height - dot) * 0.5, dot, dot)).shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5))
+        ctx.declare(Rect::new(right, cell.y + (cell.height - dot) * 0.5, dot, dot)).circle()
             .fill(theme.palette.accent).finish();
         right -= m.gap;
     }
@@ -2281,19 +2281,19 @@ fn paint_chips<O: Copy + Eq + Hash, I: Copy + Hash>(ctx: &mut PaintCtx<'_, Local
         if entry.marked {
             let dot = m.label.line_height * 0.4;
             ctx.declare(Rect::new(cell.max_x() - m.pad - dot, cell.y + (cell.height - dot) * 0.5, dot, dot))
-                .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(theme.palette.accent).finish();
+                .circle().fill(theme.palette.accent).finish();
         }
     }
 }
 
 pub(crate) fn paint_card<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, card: Rect, radius: f32) {
     let c = &theme.palette;
-    ctx.box_shadows(card, Radii::uniform(radius), ShapeKind::Circle, &[
+    ctx.box_shadows(card, Radii::uniform(radius), &[
         BoxShadow { color: c.card_ring, offset: [0.0; 2], blur: 0.0, spread: 1.0 },
         BoxShadow { color: c.card_shadow, offset: [0.0, 1.0], blur: 3.0, spread: 1.0 },
         BoxShadow { color: c.card_far_shadow, offset: [0.0, 2.0], blur: 6.0, spread: 2.0 },
     ]);
-    ctx.declare(card).radius(radius).shape(ShapeKind::Circle).fill(c.card).finish();
+    ctx.declare(card).radius(radius).fill(c.card).finish();
 }
 
 fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &FormChip<'_>, cell: Rect, state: Interaction, layout: SwatchLayout) {
@@ -2304,17 +2304,16 @@ fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &
         return;
     }
     let f = &theme.metrics.form;
-    let round = Radii::uniform(cell.width * 0.5);
     let ring = Border::new(c.text.with_alpha(f.swatch_ring_opacity), 1.0);
     if let Some(alphas) = chip.swatch.glass {
         paint_glass_preview(ctx, theme, cell, alphas[usize::from(c.dark)], state);
     } else {
         let fill = if chip.swatch.color.0[3] > 0.0 { chip.swatch.color } else { c.text.with_alpha(f.swatch_empty_opacity) };
-        ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(theme.state_tint(fill, state, 0.08, 0.16)).border(ring).finish();
+        ctx.declare(cell).circle().fill(theme.state_tint(fill, state, 0.08, 0.16)).border(ring).finish();
     }
     if chip.selected || state.is_focus_visible() {
         let outline = cell.expand(f.swatch_outline[0] + f.swatch_outline[1]);
-        ctx.declare(outline).radii(Radii::uniform(outline.width * 0.5)).shape(ShapeKind::Circle).border(Border::new(c.text, f.swatch_outline[1])).finish();
+        ctx.declare(outline).circle().border(Border::new(c.text, f.swatch_outline[1])).finish();
     }
     let icon = chip.icon.or(chip.selected.then_some("check"));
     if let Some(icon) = icon {
@@ -2325,19 +2324,18 @@ fn paint_chip<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, chip: &
 }
 
 fn paint_glass_preview<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, cell: Rect, alpha: f32, state: Interaction) {
-    let round = Radii::uniform(cell.width * 0.5);
     let see_through = alpha < 1.0;
     if see_through {
         let [light, shade] = layer_ui::TRANSPARENCY_CHECKER.map(|gray| Color::from_rgb_u8(gray.0, 1.0).0);
-        ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill_style(FillStyle::checker(cell.width / GLASS_CHECKS, light, shade)).finish();
+        ctx.declare(cell).circle().fill_style(FillStyle::checker(cell.width / GLASS_CHECKS, light, shade)).finish();
     }
     let tint = GLASS_TINT[usize::from(theme.palette.dark)];
-    ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(Color::rgba(tint, tint, tint, alpha)).finish();
+    ctx.declare(cell).circle().fill(Color::rgba(tint, tint, tint, alpha)).finish();
     if see_through {
         let sheen = GradientStops::two([1.0, 1.0, 1.0, (GLASS_SHEEN[0] + GLASS_SHEEN[1] * (1.0 - alpha)).min(1.0)], [1.0, 1.0, 1.0, 0.0]);
-        ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill_style(FillStyle::radial(GLASS_SHEEN_CENTER, 0.5, sheen)).finish();
+        ctx.declare(cell).circle().fill_style(FillStyle::radial(GLASS_SHEEN_CENTER, 0.5, sheen)).finish();
     }
-    ctx.declare(cell).radii(round).shape(ShapeKind::Circle).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).border(Border::new(GLASS_RING, 1.0)).finish();
+    ctx.declare(cell).circle().fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).border(Border::new(GLASS_RING, 1.0)).finish();
 }
 
 const GLASS_CHECKS: f32 = 4.0;
@@ -2351,7 +2349,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     let base = if entry.selected { m.fg.with_alpha(m.fg.0[3] * NAV_SELECTED) } else { Color::TRANSPARENT };
     let fill = theme.state_tint(base, state, NAV_HOVER, NAV_PRESS);
     let border = if state.is_focus_visible() { Border::new(c.accent, theme.metrics.border.selected) } else { Border::NONE };
-    ctx.declare(cell).radius(if m.panel { m.f.panel_nav_radius } else { m.f.nav_row_radius }).shape(ShapeKind::Circle).fill(fill).border(border).finish();
+    ctx.declare(cell).radius(if m.panel { m.f.panel_nav_radius } else { m.f.nav_row_radius }).fill(fill).border(border).finish();
     let ink = if entry.enabled { m.fg } else { m.off };
     let size = theme.metrics.icon.md;
     let mut x = cell.x + m.nav_row_pad();
@@ -2381,7 +2379,7 @@ fn paint_nav_entry<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m:
     if entry.marked {
         let dot = BRUSH_SETTING_DOT_SIZE;
         ctx.declare(Rect::new(cell.max_x() - m.nav_row_pad() - dot, cell.y + ((cell.height - dot) * 0.5).round(), dot, dot))
-            .shape(ShapeKind::Circle).radii(Radii::uniform(dot * 0.5)).fill(c.accent).finish();
+            .circle().fill(c.accent).finish();
     }
 }
 
@@ -2838,7 +2836,7 @@ mod tests {
         let theme = CapyTheme::light_default();
         let f = theme.metrics.form;
         assert_eq!((f.dialog_radius, f.header_height, f.list_radius, f.row_height, f.row_pad, f.switch_size, f.switch_knob),
-            (15.0, 46.0, 12.0, 54.0, [14.0, 8.0], [46.0, 26.0], 20.0));
+            (layer_ui::squircle_radius(15.0), 46.0, layer_ui::squircle_radius(12.0), 54.0, [14.0, 8.0], [46.0, 26.0], 20.0));
         assert_eq!((f.nav_row_height + f.nav_row_gap, f.nav_row_margin, f.nav_row_pad, f.nav_icon_gap), (44.0, 6.0, 14.0, 12.0));
         assert_eq!([f.sidebar_width(1000.0), f.sidebar_width(500.0)], [210.0, 190.0]);
         assert_eq!(layer_ui::preferences_content_width(790.0, 0.0), 567.0);
@@ -2907,7 +2905,7 @@ mod tests {
         assert!(compact.cards.is_empty());
         assert_eq!(compact.slots.iter().map(|slot| [slot.area.y, slot.area.height]).collect::<Vec<_>>()[..2], [[0.0, 26.0], [38.0, 34.0]]);
         let alert = theme.dialog_style(crate::CapyDialog::Alert, ctk::SurfaceTone::Opaque, Interaction::NONE);
-        assert_eq!((alert.radius, alert.response_height), (18.0, 44.0));
+        assert_eq!((alert.radius, alert.response_height), (layer_ui::squircle_radius(18.0), 44.0));
         let sheet_areas: Vec<[f32; 2]> = sheet.slots.iter().map(|slot| [slot.area.y, slot.area.height]).collect();
         assert_eq!(sheet_areas, [[0.0, 55.0], [67.0, 142.0], [221.0, 55.0]]);
         assert_eq!(sheet.slots[1].area.x, 0.0);
@@ -2918,7 +2916,7 @@ mod tests {
             [(false, [false, false]), (false, [true, false]), (true, [false, true]), (false, [false, false]), (false, [true, true])]);
         assert_eq!(layout.height, 267.0);
         let style = theme.dialog_style(crate::CapyDialog::Modal, ctk::SurfaceTone::Opaque, Interaction::NONE);
-        assert_eq!((style.radius, style.surface_fill, style.heading.weight), (15.0, theme.palette.settings, 700.0));
+        assert_eq!((style.radius, style.surface_fill, style.heading.weight), (layer_ui::squircle_radius(15.0), theme.palette.settings, 700.0));
         assert_eq!(style.shadows.map(|s| (s.blur, s.spread)), [(14.0, 2.0), (5.0, 2.0), (0.0, 1.0)]);
         let switch = theme.toggle_style(CapyToggle::Row, ctk::SurfaceTone::Opaque, Interaction::NONE);
         assert_eq!((switch.width, switch.height, switch.knob_diameter, switch.knob_shadow.blur), (46.0, 26.0, 20.0, 4.0));

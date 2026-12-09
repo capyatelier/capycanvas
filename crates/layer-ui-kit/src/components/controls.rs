@@ -4,7 +4,7 @@ use ctk::{
     place, with_shared_measurer,
 };
 use ctk_scene::{
-    Color, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest, TextStyle,
+    Color, Radii, Rect, TextAlign, TextMeasureRequest, TextStyle,
     TextTruncate, TransformId,
 };
 use layer_core::color::RgbSpace;
@@ -350,7 +350,7 @@ impl ColorPair {
             let rgba = crate::theme::linear_srgb_from_rgb_color(self.colors[i]);
             let spec = HdrSwatchTileSpec::circle(disc, Some(rgba), false, self.headroom, self.rendition, 0., false, state);
             paint_swatch_fill(ctx, theme, &spec);
-            ctx.declare(disc).shape(ShapeKind::Circle).radius(r)
+            ctx.declare(disc).circle()
                 .stroke(theme.palette.text, scale, 0., ctk_scene::StrokeAlign::Center).finish();
         }
     }
@@ -1008,7 +1008,7 @@ pub fn paint_gradient_bar<T, O>(
             let rad = if i == selected { 4.0 } else { 2.5 };
             let fill = if i == selected { theme.palette.accent } else { theme.palette.text };
             let r = Rect::new(cx - rad, cy - rad, rad * 2.0, rad * 2.0);
-            ctx.declare(r).shape(ShapeKind::Circle).radius(rad).fill(fill).finish();
+            ctx.declare(r).circle().fill(fill).finish();
         }
     }
 }
@@ -1793,6 +1793,7 @@ pub(super) fn toolbar_number_label_width(label: &str, show_text: bool, m: &CapyM
 
 #[cfg(test)]
 mod tests {
+    use ctk_scene::ShapeKind;
     use super::*;
     use ctk::{Component, Components, SceneAssembly};
     use ctk_scene::{DrawCmd, TransformTree};

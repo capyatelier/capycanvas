@@ -1018,7 +1018,7 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
         if !chrome.plain && page.scroll.offset_y() > 0.0 {
             let bar = Rect::new(pane.x, pane.y, pane.width, header);
             let raised = [BoxShadow { color: c.raised_bar, offset: [0.0, 1.0], blur: 0.0, spread: 0.0 }, BoxShadow { color: c.raised_bar, offset: [0.0, 2.0], blur: 4.0, spread: 0.0 }];
-            ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, style.shape, &raised));
+            ctx.with_clip(Rect::new(body.x, body.y, body.width, theme.metrics.spacing.sm), Radii::ZERO, |ctx| ctx.box_shadows(bar, Radii::ZERO, &raised));
         }
     };
     match page.stack {
@@ -1194,7 +1194,7 @@ where
                     let state = ctk::paint::MountedButton { hit, node, enabled: true }.bind(ctx, owner, target, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(tip, target));
                     let dot = crate::components::controls::BRUSH_SETTING_DOT_SIZE;
                     ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                        .shape(ctk_scene::ShapeKind::Circle).radii(ctk_scene::Radii::uniform(dot * 0.5)).fill(theme.state_tint(theme.palette.accent, state, 0.16, 0.32)).finish();
+                        .circle().fill(theme.state_tint(theme.palette.accent, state, 0.16, 0.32)).finish();
                 }
             }
             ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
@@ -1234,7 +1234,7 @@ where
                             let measured = ctx.measure_text(error, err_style, Some((max_w - 16.0).max(40.0)));
                             let pill = Rect::new(field_rect.x, field_rect.max_y() + 4.0, (measured.width.ceil() + 16.0).min(max_w), measured.height.ceil() + 8.0);
                             let radius = m.form.name_error_radius;
-                            ctx.box_shadows(pill, Radii::uniform(radius), ctk_scene::ShapeKind::Circle, &[
+                            ctx.box_shadows(pill, Radii::uniform(radius), &[
                                 BoxShadow { color: theme.palette.shadow.with_alpha(0.18), offset: [0.0, 1.0], blur: 5.0, spread: 0.0 },
                             ]);
                             ctx.declare(pill).radii(Radii::uniform(radius)).fill(theme.palette.card)

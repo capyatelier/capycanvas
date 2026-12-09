@@ -45,6 +45,11 @@ impl<'a, C: Copy> Button<'a, C> {
     pub fn state(mut self, state: Interaction) -> Self { self.state = state; self }
     pub fn radius(mut self, radius: f32) -> Self { self.radius_override = Some(radius); self }
     pub fn shape(mut self, shape: ShapeKind) -> Self { self.shape_override = Some(shape); self }
+    pub fn circle(mut self) -> Self {
+        self.shape_override = Some(ShapeKind::Circle);
+        self.radius_override = Some(self.rect.width.min(self.rect.height) * 0.5);
+        self
+    }
     pub fn align(mut self, align: TextAlign) -> Self { self.text_align = align; self }
 
     pub fn paint<T, O, Th: ButtonCatalog<Class = C>>(
@@ -208,8 +213,7 @@ impl GripDots {
             let (dx, dy) = if self.horizontal { (off, 0.0) } else { (0.0, off) };
             let dot = Rect::new(cx + dx - r, cy + dy - r, r * 2.0, r * 2.0);
             ctx.declare(dot)
-                .shape(ShapeKind::Circle)
-                .radii(Radii::uniform(r))
+                .circle()
                 .fill(self.color)
                 .finish();
         }

@@ -436,7 +436,7 @@ impl<C: Copy, T, O: Copy> DialogSurface<'_, C, T, O> {
         let pull = self.motion.pull.map(|pull| (pull.transform, [0.0, pull.offset]));
         let card_exit = dismiss.map(|(settle, captured, travel)| crate::retained::SurfaceExit::SlideSettle { settle, captured, travel });
         ctx.surface_with_exit(self.dialog, motion, self.motion.transform, pivot, card_exit, |ctx| ctx.translated(pull, |ctx| {
-            ctx.box_shadows(card, Radii::uniform(style.radius), style.shape, &style.shadows);
+            ctx.box_shadows_shaped(card, Radii::uniform(style.radius), style.shape, &style.shadows);
             ctx.declare(card)
                 .radius(style.radius).shape(style.shape).fill(style.surface_fill).border(style.surface_border)
                 .finish();

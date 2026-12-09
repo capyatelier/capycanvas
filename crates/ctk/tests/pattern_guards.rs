@@ -499,3 +499,27 @@ fn g17_drag_release_handoff_uses_shared_dual_clock_ctk_primitives() {
     assert_eq!(single_clock_settle_calls("self.settle.release_at(&spec, raw, device_ns, now_ns, reduced)"), 0);
     assert_eq!(split_owner_swipe_settle("out.present_settle((\"sheet-pull\", dialog.0), settle);"), 0);
 }
+
+const CIRCLE_SHAPE_ALLOW: [(&str, usize, &str); 7] = [
+    ("ctk/src/hit.rs", 3, "circle hit-shape geometry"),
+    ("ctk/src/paint.rs", 2, "circle_hit and Element::circle/pill opt-in"),
+    ("ctk/src/widget/button.rs", 2, "Button::circle opt-in and IconButton circle clamping"),
+    ("layer-ui-kit/src/color_shaders.rs", 1, "circular HDR swatch shader dispatch"),
+    ("layer-ui-kit/src/components/bubble.rs", 15, "tool bubbles intentional circle motif"),
+    ("layer-ui-kit/src/components/charts.rs", 10, "circular swatches, color wheel markers, proof dial, dab preview"),
+    ("layer-ui-kit/src/theme.rs", 4, "intentional circle/pill classes: CircleIcon, WindowClose, Chip, Toggle::Row"),
+];
+
+#[test]
+fn g18_only_circles_pills_and_bubbles_use_circle_corners() {
+    let mut found = scan_in(&["ctk", "layer-ui-kit", "layer-ui-app"], |line| count(line, &["ShapeKind::Circle"]));
+    found.retain(|path, _| !path.starts_with("layer-ui-kit/src/style_parity/"));
+    assert_allowed(
+        "G18 direct ShapeKind::Circle outside allowed circle/pill/bubble opt-ins; use default Squircle or Element::circle()/pill()",
+        found,
+        &CIRCLE_SHAPE_ALLOW,
+    );
+    assert_eq!(count("ctx.declare(card).shape(ShapeKind::Circle).radius(15.0)", &["ShapeKind::Circle"]), 1);
+    assert_eq!(count("ctx.declare(card).radius(15.0).fill(bg).finish()", &["ShapeKind::Circle"]), 0);
+    assert_eq!(count("ctx.declare(dot).circle().fill(accent).finish()", &["ShapeKind::Circle"]), 0);
+}

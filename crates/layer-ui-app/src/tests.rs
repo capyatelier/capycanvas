@@ -17523,3 +17523,218 @@ fn brush_library_sidebar_and_narrow_chips_bind_visible_only_for_large_set_lists(
         );
     }
 }
+
+#[test]
+fn every_non_bubble_circle_corner_draw_command_is_a_true_circle_or_pill() {
+    use ctk_scene::ShapeKind;
+
+    let check_scene = |label: &str, scene: &ctk_scene::SceneTransaction| {
+        let mut offenders = Vec::new();
+        for cmd in &scene.display_list.commands {
+            let entry = match cmd {
+                DrawCmd::QuadSdf { rect, radii, shape, .. } => Some(("QuadSdf", *rect, *radii, *shape)),
+                DrawCmd::FillQuad(fill) => Some(("FillQuad", fill.rect, fill.radii, fill.shape)),
+                DrawCmd::ShadowSdf { rect, radii, shape, .. } => Some(("ShadowSdf", *rect, *radii, *shape)),
+                DrawCmd::GlassPanel { rect, radii, shape, .. } => Some(("GlassPanel", *rect, *radii, *shape)),
+                DrawCmd::StrokeQuad { rect, radii, shape, .. } => Some(("StrokeQuad", *rect, *radii, *shape)),
+                DrawCmd::ConcaveFillet { rect, radii, shape, .. } => Some(("ConcaveFillet", *rect, *radii, *shape)),
+                DrawCmd::Popover { outline, .. } => {
+                    Some(("Popover", outline.rect, ctk_scene::Radii::uniform(outline.radius), outline.shape))
+                }
+                _ => None,
+            };
+            let Some((kind, rect, radii, ShapeKind::Circle)) = entry else { continue };
+            let half = rect.width.min(rect.height) * 0.5;
+            let corners = radii.0;
+            let has_non_circle_corner = half > 0.5 && corners.iter().any(|&r| r > 0.0 && r + 0.5 < half);
+            if has_non_circle_corner {
+                offenders.push(format!("{kind} rect={rect:?} radii={corners:?} half={half:.2}"));
+            }
+        }
+        assert!(
+            offenders.is_empty(),
+            "{label}: found {} circular-arc rounded rect(s) that should use ShapeKind::Squircle:\n{}",
+            offenders.len(),
+            offenders.join("\n")
+        );
+    };
+
+    let viewport = [1200.0, 900.0];
+    let build_for = |setup: &[UiAction], dark: bool| -> ctk_scene::SceneTransaction {
+        let mut session = Box::new(test_session());
+        for action in setup {
+            session.dispatch(action.clone()).unwrap();
+        }
+        let mut host = Box::new(WorkspaceHost::new());
+        host.set_reduced_motion(true);
+        let snap = snap_from(&mut session, None, 1);
+        host.update_snapshot(snap, 0);
+        host.build_scene(viewport, 1.0, Some(dark), 0).scene
+    };
+
+    for dark in [false, true] {
+        let theme = if dark { "Dark" } else { "Light" };
+
+        let ws = build_for(&[], dark);
+        check_scene(&format!("Workspace ({theme})"), &ws);
+
+        let new_drawing = build_for(
+            &[
+                UiAction::Invoke { command: CommandId::NewDocument },
+                UiAction::NewDrawing {
+                    action: layer_ui::NewDrawingAction::Open { screen: None, untitled: 2 },
+                },
+            ],
+            dark,
+        );
+        check_scene(&format!("NewDrawing ({theme})"), &new_drawing);
+        assert!(
+            new_drawing.display_list.commands.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Squircle, .. }
+                    if rect.width >= 400.0 && rect.height >= 300.0 && radii.0[0] > 10.0
+            )),
+            "NewDrawing ({theme}): dialog surface must render with squircle corners"
+        );
+        assert!(
+            new_drawing.display_list.commands.iter().any(|cmd| matches!(
+                cmd,
+                DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Squircle, .. }
+                    if rect.width >= 100.0 && rect.width <= 360.0 && (radii.0[0] - 22.0).abs() < 0.5
+            )),
+            "NewDrawing ({theme}): paper preview box must render with 22px squircle corners"
+        );
+
+        let prefs = build_for(
+            &[UiAction::OpenSettings { page: layer_ui::SettingsPage::Appearance }],
+            dark,
+        );
+        check_scene(&format!("Preferences ({theme})"), &prefs);
+
+        {
+            let mut session = Box::new(test_session());
+            session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+            let id = session.state().requests.last().unwrap().id;
+            let source = session.capture_project_export(id).unwrap();
+            let capabilities = layer_ui::ExportDialogCapabilities {
+                formats: vec![layer_ui::ExportFormat::Png, layer_ui::ExportFormat::Jpeg],
+                profile_import: false,
+            };
+            session
+                .begin_export_dialog(
+                    id,
+                    layer_ui::ExportDialogContext::new(source, capabilities, Vec::new()),
+                    layer_ui::ExportPresets::default(),
+                )
+                .unwrap();
+            let mut host = Box::new(WorkspaceHost::new());
+            host.set_reduced_motion(true);
+            host.update_snapshot(snap_from(&mut session, None, 1), 0);
+            let export = host.build_scene(viewport, 1.0, Some(dark), 0).scene;
+            check_scene(&format!("Export ({theme})"), &export);
+        }
+
+        {
+            let mut session = Box::new(test_session());
+            session
+                .dispatch(UiAction::ColorSlotMenu {
+                    slot: layer_ui::ColorSlot::Foreground,
+                    library: false,
+                })
+                .unwrap();
+            let req = session
+                .state()
+                .requests
+                .iter()
+                .find(|r| matches!(r.kind, layer_ui::HostRequestKind::ColorSlot { .. }))
+                .unwrap()
+                .id;
+            session
+                .dispatch(UiAction::ColorEditor {
+                    action: layer_ui::ColorEditorDialogAction::Open { request: req },
+                })
+                .unwrap();
+            let mut host = Box::new(WorkspaceHost::new());
+            host.set_reduced_motion(true);
+            host.update_snapshot(snap_from(&mut session, None, 1), 0);
+            let color_editor = host.build_scene(viewport, 1.0, Some(dark), 0).scene;
+            check_scene(&format!("ColorEditor ({theme})"), &color_editor);
+        }
+
+        let alert = build_for(&[UiAction::Invoke { command: CommandId::ImageSize }], dark);
+        check_scene(&format!("ImageSizeAlert ({theme})"), &alert);
+
+        let brush = build_for(&[UiAction::Invoke { command: CommandId::EditBrush }], dark);
+        check_scene(&format!("BrushSettings ({theme})"), &brush);
+
+        {
+            let mut session = Box::new(test_session());
+            let mut host = Box::new(WorkspaceHost::new());
+            host.set_reduced_motion(true);
+            let snap = snap_from(&mut session, None, 1);
+            host.update_snapshot(snap, 0);
+            let _ = host.build_scene(viewport, 1.0, Some(dark), 0);
+            assert!(host.open_menu_popup(layer_ui::ApplicationMenu::File, ctk_scene::Rect::new(40.0, 4.0, 40.0, 28.0), 10));
+            let popup = host
+                .popup_scene(ctk::PopupSlot::Menu, Some(dark), 1.0)
+                .expect("open File popup menu scene");
+            check_scene(&format!("FileMenuPopover ({theme})"), &popup);
+            assert!(
+                popup.display_list.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    DrawCmd::Popover { outline, .. } if outline.shape == ShapeKind::Squircle
+                )),
+                "FileMenuPopover ({theme}): popover surface must use ShapeKind::Squircle"
+            );
+        }
+
+        {
+            let mut bubble_session = Box::new(test_session_with_preset(
+                Platform::Gtk,
+                [1200, 900],
+                layer_ui::WorkspacePreset::Painter,
+            ));
+            let grab = bubble_session
+                .state()
+                .workspace
+                .layout
+                .panels
+                .iter()
+                .find_map(|cfg| {
+                    let layer_ui::PanelContent::Toolbar { tiles, .. } = &cfg.content else {
+                        return None;
+                    };
+                    let tile = tiles.iter().find(|t| t.control == layer_ui::ToolbarControl::Color)?;
+                    Some(layer_ui::BubbleGrab::Tile { panel: cfg.id, tile: tile.id })
+                })
+                .expect("color tile in Painter preset");
+            for (phase, pos) in [
+                (ContactPhase::Down, [120.0, 200.0]),
+                (ContactPhase::Move, [600.0, 450.0]),
+                (ContactPhase::Up, [600.0, 450.0]),
+            ] {
+                let _ = bubble_session.dispatch(UiAction::Bubble {
+                    action: layer_ui::BubbleAction::Drag {
+                        grab,
+                        phase,
+                        position: pos,
+                        viewport,
+                        velocity: None,
+                    },
+                });
+            }
+            let mut bubble_host = Box::new(WorkspaceHost::new());
+            bubble_host.set_reduced_motion(true);
+            bubble_host.update_snapshot(snap_from(&mut bubble_session, None, 1), 0);
+            let bubble_scene = bubble_host.build_scene(viewport, 1.0, Some(dark), 0).scene;
+            assert!(
+                bubble_scene.display_list.commands.iter().any(|cmd| matches!(
+                    cmd,
+                    DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, .. }
+                        if radii.0[0] + 0.5 >= rect.width.min(rect.height) * 0.5
+                )),
+                "Bubbles ({theme}): tool bubbles must keep their circle motif"
+            );
+        }
+    }
+}

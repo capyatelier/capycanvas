@@ -22,6 +22,14 @@ macro_rules! excluded {
     };
 }
 
+macro_rules! deliberate {
+    ($id:expr, $gtk:expr, |$w:ident| $want:expr, $reason:expr, |$h:ident| $have:expr) => {
+        Row { id: $id, gtk: $gtk, want: |$w| $want, have: Have::Deliberate { reason: $reason, value: |$h| $have } }
+    };
+}
+
+pub(super) const OWNER_SQUIRCLE: &str = "owner 12-08: \"change any remaining circle border radii to squircle such as dialog corners paper preview box, etc, note this is departure from gtk. only keep circle radii where intentional like te bubbles shoudl keep the circle motif\"";
+
 mod rows;
 mod rows_areas;
 mod rows_closing;
@@ -32,6 +40,7 @@ mod rows_source;
 pub(super) enum V {
     N(f32),
     C([f32; 4]),
+    S(ctk_scene::ShapeKind),
 }
 
 impl V {
@@ -39,6 +48,7 @@ impl V {
         match (self, other) {
             (Self::N(a), Self::N(b)) => (a - b).abs() <= 0.05,
             (Self::C(a), Self::C(b)) => a[3] < 0.004 && b[3] < 0.004 || (0..4).all(|i| (a[i] - b[i]).abs() <= 0.005),
+            (Self::S(a), Self::S(b)) => a == b,
             _ => false,
         }
     }
@@ -50,6 +60,7 @@ impl V {
                 let [r, g, b] = [0, 1, 2].map(|i| (c[i].clamp(0.0, 1.0) * 255.0).round() as u8);
                 if c[3] >= 0.9995 { format!("#{r:02x}{g:02x}{b:02x}") } else { format!("#{r:02x}{g:02x}{b:02x}@{:.1}%", c[3] * 100.0) }
             }
+            Self::S(shape) => format!("{shape:?}"),
         }
     }
 }
@@ -100,10 +111,12 @@ pub(super) fn eff(radius: f32, shape: ctk_scene::ShapeKind) -> f32 {
     if shape == ctk_scene::ShapeKind::Squircle { fit(radius) } else { radius }
 }
 pub(super) fn c(v: Color) -> V { V::C(v.0) }
+pub(super) fn s(v: ctk_scene::ShapeKind) -> V { V::S(v) }
 
 pub(super) enum Have {
     Token(Get),
     Source { file: &'static str, needle: &'static str, value: Get },
+    Deliberate { reason: &'static str, value: Get },
     Excluded(&'static str),
 }
 
@@ -116,7 +129,7 @@ pub(super) struct Row {
 
 fn component(id: &str) -> &str { id.split('.').next().unwrap() }
 
-struct Outcome { id: &'static str, theme: &'static str, want: V, have: Option<V>, note: &'static str }
+struct Outcome { id: &'static str, theme: &'static str, want: V, have: Option<V>, note: &'static str, deliberate: bool }
 
 fn run() -> Vec<Outcome> {
     let rows = rows::all();
@@ -125,26 +138,32 @@ fn run() -> Vec<Outcome> {
         let ctx = Ctx::new(dark);
         for row in &rows {
             let want = (row.want)(&ctx);
-            let (have, note) = match &row.have {
-                Have::Token(get) => (Some(get(&ctx)), ""),
+            let (have, note, deliberate) = match &row.have {
+                Have::Token(get) => (Some(get(&ctx)), "", false),
                 Have::Source { file, needle, value } => {
                     let text = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/").to_owned() + file).unwrap();
                     assert!(text.contains(needle), "{}: {file} no longer contains {needle:?}", row.id);
-                    (Some(value(&ctx)), "literal in component")
+                    (Some(value(&ctx)), "literal in component", false)
                 }
-                Have::Excluded(reason) => (Some(want), *reason),
+                Have::Deliberate { reason, value } => (Some(value(&ctx)), *reason, true),
+                Have::Excluded(reason) => (Some(want), *reason, false),
             };
-            out.push(Outcome { id: row.id, theme: name, want, have, note });
+            out.push(Outcome { id: row.id, theme: name, want, have, note, deliberate });
         }
     }
     out
 }
 
 fn failures(outcomes: &[Outcome]) -> Vec<&Outcome> {
-    outcomes.iter().filter(|o| o.have.is_none_or(|have| !have.close(o.want))).collect()
+    outcomes.iter().filter(|o| !o.deliberate && o.have.is_none_or(|have| !have.close(o.want))).collect()
+}
+
+fn deliberates(outcomes: &[Outcome]) -> Vec<&Outcome> {
+    outcomes.iter().filter(|o| o.deliberate && o.have.is_none_or(|have| !have.close(o.want))).collect()
 }
 
 const PINNED_FAILURES: &[(&str, usize)] = rows::PINNED;
+const PINNED_DELIBERATE: &[(&str, usize)] = rows::PINNED_DELIBERATE;
 
 const RULES: &str = include_str!("rules.tsv");
 const CLASSES: &str = include_str!("classes.tsv");
@@ -163,13 +182,22 @@ fn row_ids() -> Vec<&'static str> {
 #[test]
 fn every_gtk_style_row_matches_the_ctk_theme_in_light_and_dark() {
     let outcomes = run();
+    let group = |list: &[&Outcome]| -> Vec<(&str, usize)> {
+        let mut by_component = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
+        for o in list { by_component.entry(component(o.id)).or_default().insert(o.id); }
+        by_component.into_iter().map(|(name, ids)| (name, ids.len())).collect()
+    };
     let failing = failures(&outcomes);
-    let mut by_component = std::collections::BTreeMap::<&str, std::collections::BTreeSet<&str>>::new();
-    for o in &failing { by_component.entry(component(o.id)).or_default().insert(o.id); }
-    let found: Vec<(&str, usize)> = by_component.iter().map(|(name, ids)| (*name, ids.len())).collect();
+    let found = group(&failing);
     if found != PINNED_FAILURES {
         let list: Vec<String> = failing.iter().map(|o| format!("{} [{}] gtk {} ctk {}{}", o.id, o.theme, o.want.show(), o.have.map_or("-".into(), V::show), if o.note.is_empty() { String::new() } else { format!(" ({})", o.note) })).collect();
         panic!("failing rows by component {found:?} differ from the pin {PINNED_FAILURES:?}; lower the pin when a row is fixed\n{}", list.join("\n"));
+    }
+    let deliberate = deliberates(&outcomes);
+    let found_deliberate = group(&deliberate);
+    if found_deliberate != PINNED_DELIBERATE {
+        let list: Vec<String> = deliberate.iter().map(|o| format!("{} [{}] gtk {} ctk {} ({})", o.id, o.theme, o.want.show(), o.have.map_or("-".into(), V::show), o.note)).collect();
+        panic!("deliberate rows by component {found_deliberate:?} differ from the pin {PINNED_DELIBERATE:?}\n{}", list.join("\n"));
     }
 }
 

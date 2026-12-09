@@ -168,10 +168,17 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let corner = theme.metrics.radius.corner_shape;
             assert_eq!(corner, ctk_scene::ShapeKind::Squircle);
-            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill] {
+            for class in [CapyButton::Header, CapyButton::Standard, CapyButton::Tile, CapyButton::Pill, CapyButton::Response, CapyButton::ResponseSuggested] {
                 assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
             }
+            for class in [CapyButton::CircleIcon, CapyButton::WindowClose, CapyButton::Chip] {
+                assert_eq!(theme.button_style(class, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
+            }
+            for class in [CapyDialog::Modal, CapyDialog::Manager, CapyDialog::Alert, CapyDialog::Sheet, CapyDialog::Floating, CapyDialog::FloatingSheet, CapyDialog::Search] {
+                assert_eq!(theme.dialog_style(class, SurfaceTone::Opaque, Interaction::default()).shape, corner);
+            }
             assert_eq!(theme.toggle_style(CapyToggle::Panel, SurfaceTone::Opaque, Interaction::default()).shape, corner);
+            assert_eq!(theme.toggle_style(CapyToggle::Row, SurfaceTone::Opaque, Interaction::default()).shape, ctk_scene::ShapeKind::Circle);
         }
     }
 
@@ -180,7 +187,7 @@ mod tests {
         for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
             let style = theme.popup_menu_style(CapyMenu::Context, Some(layer_ui::MenuTarget::Button.presentation()));
             assert_eq!((style.row_height, style.pad_x, style.item_pad_x, style.shortcut_gap), (32., 7., 12., 12.));
-            assert_eq!(style.surface_shape, ctk_scene::ShapeKind::Circle);
+            assert_eq!(style.surface_shape, ctk_scene::ShapeKind::Squircle);
             assert_eq!(style.text_color, theme.palette.view_foreground);
             assert_eq!(style.separator_color, theme.palette.border);
             assert_eq!(style.submenu_color.0[3], style.text_color.0[3] * 0.30);
@@ -204,7 +211,7 @@ mod tests {
         for (theme, class) in [CapyTheme::light_default(), CapyTheme::dark_default()].into_iter()
             .flat_map(|theme| [CapyMenu::Button, CapyMenu::ChoiceList].map(|class| (theme, class))) {
             let style = theme.popup_menu_style(class, None);
-            let anchor = Rect::new(53., 11., 41., 26.);
+            let anchor = Rect::new(53., 11., 61., 26.);
             let mut menus = PopupStack::new();
             menus.set_viewport(Rect::new(0., 0., 300., 200.));
             menus.open_menu((), String::new(), vec![vec![PopupItemSpec::command("Open", Some(()))]], anchor, &style, 1);

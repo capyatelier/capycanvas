@@ -4,7 +4,7 @@ use ctk::widget::TextFieldKind;
 use ctk_scene::{Color, ShapeKind};
 use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
-use super::{Ctx, Have, Row, c, eff, n};
+use super::{Ctx, Have, OWNER_SQUIRCLE, Row, c, eff, n, s};
 use crate::theme::{CapyButton, CapyCheckbox, CapyDialog, CapyMenu, CapySegmented, CapySurface, CapyTabBar, CapyTextInput, CapyToggle};
 
 const REST: Interaction = Interaction::NONE;
@@ -15,6 +15,7 @@ const DIS: Interaction = Interaction::DISABLED;
 const FOCUS: Interaction = Interaction::FOCUSED;
 
 pub(super) const PINNED: &[(&str, usize)] = &[];
+pub(super) const PINNED_DELIBERATE: &[(&str, usize)] = &[("button", 2), ("dialog", 2), ("form", 3), ("menu", 1)];
 
 fn btn(d: &Ctx, class: CapyButton, state: Interaction) -> ButtonStyle {
     d.theme.button_style(class, SurfaceTone::Opaque, state)
@@ -43,6 +44,7 @@ fn buttons() -> Vec<Row> {
         row!("button.response.hover.fill", "dialog.alert .response-area > button:hover, adw 15%", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.15)), |d| c(btn(d, CapyButton::Response, HOVER).fill)),
         row!("button.response.active.fill", "dialog.alert .response-area > button:active, adw 30%", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.30)), |d| c(btn(d, CapyButton::Response, PRESS).fill)),
         row!("button.response.radius", "dialog.alert .response-area > button border-radius 12px", |_d| n(12.0), |d| n(eff(btn(d, CapyButton::Response, REST).radius, btn(d, CapyButton::Response, REST).shape))),
+        deliberate!("button.response.shape", "dialog.alert .response-area > button circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(btn(d, CapyButton::Response, REST).shape)),
         row!("button.response.pad_x", "dialog.alert .response-area > button padding 10px 20px", |_d| n(20.0), |d| n(btn(d, CapyButton::Response, REST).pad_x)),
         row!("button.response.weight", "adw button font-weight bold", |_d| n(700.0), |d| n(btn(d, CapyButton::Response, REST).text.weight)),
         row!("button.response.size", "window font-size var(--ui-text-size) 11pt", |_d| n(UI_TEXT_PX), |d| n(btn(d, CapyButton::Response, REST).text.size)),
@@ -53,6 +55,7 @@ fn buttons() -> Vec<Row> {
         row!("button.responsesuggested.active.fill", "button.suggested-action:active image(RGB(0 0 6/20%))", |d| c(d.over(d.hex(d.pal.accent), crate::theme::color_from_hex(layer_color::HexColor([0, 0, 6]), 0.20))), |d| c(btn(d, CapyButton::ResponseSuggested, PRESS).fill)),
         row!("button.responsesuggested.color", "button.suggested-action color accent-fg-color", |d| c(d.hex(d.pal.accent_foreground)), |d| c(btn(d, CapyButton::ResponseSuggested, REST).text_color)),
         row!("button.responsesuggested.radius", "dialog.alert .response-area > button border-radius 12px", |_d| n(12.0), |d| n(eff(btn(d, CapyButton::ResponseSuggested, REST).radius, btn(d, CapyButton::ResponseSuggested, REST).shape))),
+        deliberate!("button.responsesuggested.shape", "dialog.alert .response-area > button.suggested-action circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(btn(d, CapyButton::ResponseSuggested, REST).shape)),
         row!("button.destructive.rest.fill", "button.destructive-action background 15% of destructive-color", |d| c(d.theme.palette.destructive.with_alpha(0.15)), |d| c(btn(d, CapyButton::Destructive, REST).fill)),
         row!("button.destructive.hover.fill", "button.destructive-action:hover 20%", |d| c(d.theme.palette.destructive.with_alpha(0.20)), |d| c(btn(d, CapyButton::Destructive, HOVER).fill)),
         row!("button.destructive.active.fill", "button.destructive-action:active 35%", |d| c(d.theme.palette.destructive.with_alpha(0.35)), |d| c(btn(d, CapyButton::Destructive, PRESS).fill)),
@@ -265,10 +268,11 @@ fn popups() -> Vec<Row> {
         row!("menu.popover.fill", "popover > contents background-color var(--popover-bg-color) = --capy-panel", |d| c(d.hex(d.pal.panel)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_fill)),
         row!("menu.popover.border.width", "popover > contents border 1px", |_d| n(1.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_border.width)),
         row!("menu.popover.border.color", "popover > contents border-color var(--line-popover-border)", |d| c(d.glass(d.pal.lines.popover_border)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_border.color)),
-        row!("menu.popover.radius", "popover > contents border-radius 15px", |_d| n(15.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_radius)),
+        row!("menu.popover.radius", "popover > contents border-radius 15px", |_d| n(15.0), |d| { let m = d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST); n(eff(m.surface_radius, m.surface_shape)) }),
+        deliberate!("menu.popover.shape", "popover > contents circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).surface_shape)),
         row!("menu.row.height", "popover.menu modelbutton min-height 32px", |_d| n(32.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).row_height)),
         row!("menu.row.pad_x", "popover.menu modelbutton padding 0 12px", |_d| n(12.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).item_pad_x)),
-        row!("menu.row.radius", "popover.menu modelbutton border-radius 9px", |_d| n(9.0), |d| n(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).item_radius)),
+        row!("menu.row.radius", "popover.menu modelbutton border-radius 9px", |_d| n(9.0), |d| n(eff(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).item_radius, ShapeKind::Squircle))),
         row!("menu.row.hover.fill", "modelbutton:hover background popover fg 10% (adw)", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.10)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, HOVER).item_fill)),
         row!("menu.row.active.fill", "modelbutton:active background popover fg 19%?", |d| c(d.native_fg().with_alpha(d.native_fg().0[3] * 0.19)), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, PRESS).item_fill)),
         row!("menu.row.text.color", "popover > contents color var(--popover-fg-color)", |d| c(d.native_fg()), |d| c(d.theme.menu_style(CapyMenu::Button, SurfaceTone::Opaque, REST).text_color)),
@@ -284,8 +288,10 @@ fn popups() -> Vec<Row> {
         row!("tooltip.pad_y", "tooltip padding 6px 10px + 1px border", |_d| n(7.0), |d| n(d.theme.tooltip_style(crate::theme::CapyClass, SurfaceTone::Opaque).pad_y)),
         row!("tooltip.color", "tooltip.background color white", |_d| c(ctk_scene::Color::WHITE), |d| c(d.theme.tooltip_style(crate::theme::CapyClass, SurfaceTone::Opaque).text_color)),
         row!("dialog.modal.fill", "dialog-host > dialog.background sheet background-color var(--window-bg-color) = dialog bg capy-settings", |d| c(d.hex(d.pal.settings)), |d| c(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).surface_fill)),
-        row!("dialog.modal.radius", "floating-sheet > sheet border-radius 15px", |_d| n(15.0), |d| n(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).radius)),
-        row!("dialog.alert.radius", "dialog.alert sheet border-radius 18px (adw alert 1.9)", |_d| n(18.0), |d| n(d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST).radius)),
+        row!("dialog.modal.radius", "floating-sheet > sheet border-radius 15px", |_d| n(15.0), |d| { let style = d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST); n(eff(style.radius, style.shape)) }),
+        deliberate!("dialog.modal.shape", "floating-sheet > sheet circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, REST).shape)),
+        row!("dialog.alert.radius", "dialog.alert sheet border-radius 18px (adw alert 1.9)", |_d| n(18.0), |d| { let style = d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST); n(eff(style.radius, style.shape)) }),
+        deliberate!("dialog.alert.shape", "dialog.alert sheet circular arc corners", |_d| s(ShapeKind::Circle), OWNER_SQUIRCLE, |d| s(d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST).shape)),
         row!("dialog.alert.fill", "dialog-host > dialog.alert sheet background-color var(--dialog-bg-color)", |d| c(d.hex(d.pal.settings)), |d| c(d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST).surface_fill)),
         row!("dialog.alert.response.height", "dialog.alert .response-area > button min-height 24 + padding 10*2 = 44", |_d| n(44.0), |d| n(d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST).response_height)),
         row!("dialog.alert.heading.color", "dialog.alert sheet color var(--dialog-fg-color)", |d| c(d.native_fg()), |d| c(d.theme.dialog_style(CapyDialog::Alert, SurfaceTone::Opaque, REST).heading_color)),

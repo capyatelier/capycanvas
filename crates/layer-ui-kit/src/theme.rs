@@ -81,7 +81,7 @@ use layer_ui::{
     CORNER_FIT, UI_TEXT_PX, squircle_radius,
 };
 
-const ALERT_RADIUS: f32 = 18.0;
+const ALERT_RADIUS: f32 = squircle_radius(18.0);
 const BODY_LINE_SCALE: f32 = 1.4;
 pub const FLAT_BUTTON_TINT: [f32; 2] = [0.07, 0.16];
 pub const LIST_ROW_TINT: [f32; 2] = [0.04, 0.08];
@@ -671,7 +671,7 @@ pub struct FormMetrics {
 
 impl FormMetrics {
     pub const ADWAITA: Self = Self {
-        dialog_radius: 15.0,
+        dialog_radius: squircle_radius(15.0),
         header_height: 46.0,
         header_pad: [6.0, 6.0],
         header_button: 34.0,
@@ -685,13 +685,13 @@ impl FormMetrics {
         nav_row_gap: 2.0,
         nav_row_margin: 6.0,
         nav_row_pad: 14.0,
-        nav_row_radius: 9.0,
+        nav_row_radius: squircle_radius(9.0),
         nav_icon_gap: 12.0,
         page_margin: 24.0,
         group_gap: 24.0,
         group_header: 34.0,
         group_header_gap: 6.0,
-        list_radius: 12.0,
+        list_radius: squircle_radius(12.0),
         row_height: 54.0,
         row_pad: [14.0, 8.0],
         row_spacing: 6.0,
@@ -707,7 +707,7 @@ impl FormMetrics {
         sheet_margin: 18.0,
         sheet_gap: 12.0,
         response_height: 44.0,
-        response_radius_pad: [12.0, 20.0],
+        response_radius_pad: [squircle_radius(12.0), 20.0],
         sheet_width: 360.0,
         footer_pad: [0.0, 20.0, 20.0],
         footer_gap: 8.0,
@@ -743,10 +743,10 @@ impl FormMetrics {
         well_tile: [42.0, 4.0, 2.0],
         well_radius: squircle_radius(6.0),
         tip_order_margin: [2.0, 4.0],
-        name_error_radius: 6.0,
+        name_error_radius: squircle_radius(6.0),
         panel_header_button: [30.0, squircle_radius(6.0)],
         pad_radius: squircle_radius(8.0),
-        panel_nav_radius: 6.0,
+        panel_nav_radius: squircle_radius(6.0),
         panel_nav_pad: [6.0, 6.0],
         panel_rail_pad: [6.0, 10.0],
         panel_header_pad: [10.0, 10.0, 8.0, 14.0],
@@ -1526,7 +1526,6 @@ impl ButtonCatalog for CapyTheme {
                     s.text = t.label;
                     s.pad_x = m.form.footer_button_pad;
                 } else if class == CapyButton::ResponseSuggested {
-                    s.shape = ShapeKind::Circle;
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
                 }
             }
@@ -1648,12 +1647,11 @@ impl ButtonCatalog for CapyTheme {
                     s.text = t.label;
                     s.pad_x = m.form.footer_button_pad;
                 } else {
-                    s.shape = ShapeKind::Circle;
-                    s.radius = m.form.field_radius;
                     s.text = t.header;
                     s.pad_x = m.form.row_pad[0] + 3.0;
                 }
                 if class == CapyButton::WindowClose {
+                    s.shape = ShapeKind::Circle;
                     s.radius = m.form.close_diameter * 0.5;
                 } else if class == CapyButton::Response {
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
@@ -2127,9 +2125,8 @@ impl MenuCatalog for CapyTheme {
         s.pad_x = 7.0;
         s.pad_y = 7.0;
         s.separator_height = 13.0;
-        s.surface_radius = 15.0;
-        s.surface_shape = ctk_scene::ShapeKind::Circle;
-        s.item_radius = 9.0;
+        s.surface_radius = squircle_radius(15.0);
+        s.item_radius = squircle_radius(9.0);
         s.item_pad_x = 12.;
         s.arrow_outset = if class == CapyMenu::Phone { 2. } else { 0. };
         if class == CapyMenu::Phone { s.gutter_gap = self.metrics.form.phone_gutter_gap; }
@@ -2234,7 +2231,6 @@ impl DialogCatalog for CapyTheme {
             s.heading_color = self.palette.view_foreground;
             s.body_color = self.palette.view_foreground;
         }
-        s.shape = ShapeKind::Circle;
         s.shadows = [
             BoxShadow { color: shade(0.03), offset: [0.0; 2], blur: 14.0, spread: 2.0 },
             BoxShadow { color: shade(0.10), offset: [0.0; 2], blur: 5.0, spread: 2.0 },

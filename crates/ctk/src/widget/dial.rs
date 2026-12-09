@@ -1,4 +1,4 @@
-use ctk_scene::{Color, PolylineVertex, Radii, Rect, ShapeKind};
+use ctk_scene::{Color, PolylineVertex, Rect};
 
 use crate::dispatch::{DoubleClickTracker, PointerEvent, PointerPhase};
 use crate::paint::PaintCtx;
@@ -209,8 +209,7 @@ impl Dial {
             side,
         );
         ctx.declare(disc)
-            .shape(ShapeKind::Circle)
-            .radii(Radii::uniform(radius))
+            .circle()
             .fill(self.style.disc_fill)
             .border(self.style.disc_border)
             .focus_ring(self.style.focus_ring)

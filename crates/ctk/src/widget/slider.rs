@@ -1,4 +1,4 @@
-use ctk_scene::{Radii, Rect, ShapeKind, TextAlign, TextTruncate, TransformId};
+use ctk_scene::{Radii, Rect, TextAlign, TextTruncate, TransformId};
 
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
@@ -87,8 +87,7 @@ fn paint_thumb<T, O>(
 ) {
     ctx.with_transform(transform, |ctx| {
         ctx.declare(thumb)
-            .shape(ShapeKind::Circle)
-            .radii(Radii::uniform(thumb.width * 0.5))
+            .circle()
             .fill(style.thumb_fill)
             .border(style.thumb_border)
             .finish();

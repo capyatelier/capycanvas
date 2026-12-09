@@ -125,7 +125,7 @@ pub(super) fn paint_header_editor<O: Copy + Eq + std::hash::Hash>(
     let (layout, c) = (editor.layout, &theme.palette);
     let surface = theme.metrics.radius.surface;
     let shadow = ctk::BoxShadow { color: c.shadow.with_alpha(he::SHADOW_ALPHA), offset: [0.0, he::SHADOW_OFFSET], blur: he::SHADOW_BLUR, spread: 0.0 };
-    out.box_shadows(layout.rect, Radii::uniform(surface), theme.metrics.radius.corner_shape, &[shadow]);
+    out.box_shadows(layout.rect, Radii::uniform(surface), &[shadow]);
     out.declare(layout.rect).radius(surface).fill(c.surround).finish();
     for &(source, rect) in &layout.chips {
         let hit = controls.hit(HeaderPart::EditorChip(source));
