@@ -236,8 +236,8 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     let visual = interaction.visual_state(id, &snap.bubble_placements, snap.acked_action_seq, ids, |part, node| {
         out.interaction_for_owned(&owner, &LocalHit::probe(mount, part.part_key()), Some(node))
     });
-    let (mode, include) = s.glass.surface_state(GlassSurfaceId::Bubble(id),
-        visual.lifted || visual.homing || interaction.motion_ids().any(|active| active == id));
+    let bubble_moving = visual.lifted || visual.homing || interaction.motion_ids().any(|active| active == id);
+    let (mode, include) = s.glass.surface_state(GlassSurfaceId::Bubble(id), bubble_moving);
     let mut parts = crate::targets::MountedParts::take_bubble(&s.parts_builder, mount);
     out.set_root_transform(tx);
     let textures = BubbleTextures { stamp: s.bubbles.stamp_textures.get(&id).copied(), layer: layer_thumbnail(snap, bubble, ctx, output.as_deref_mut()) };
@@ -259,9 +259,9 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
         );
         if let (Some(card), Some(output)) = (&bubble.view.card, output) {
             out.stamp_owner(owner);
-            out.with_clip(painted.clip.0, painted.clip.1, |out| {
+            out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(bubble_moving, |out| {
                 paint_mounted_panel(s, f, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, None, output);
-            });
+            }));
         }
         painted
     });

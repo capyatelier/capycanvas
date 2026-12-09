@@ -72,12 +72,14 @@ fn with_chrome_effect(
     out: &mut crate::retained::CapyPaintCtx<'_>,
     f: impl FnOnce(&mut BuildInputs<'_, '_>, &mut crate::retained::CapyPaintCtx<'_>),
 ) {
-    let effect = inputs.read(|ctx| ctx.frame().canvas_chrome_effect);
-    if effect == EffectId::ROOT {
-        f(inputs, out);
-    } else {
-        out.with_effect(effect, |out| f(inputs, out));
-    }
+    let (effect, moving) = inputs.read(|ctx| (ctx.frame().canvas_chrome_effect, ctx.frame().canvas_chrome_moving));
+    out.with_surface_motion(moving, |out| {
+        if effect == EffectId::ROOT {
+            f(inputs, out);
+        } else {
+            out.with_effect(effect, |out| f(inputs, out));
+        }
+    });
 }
 
 impl Component for CapyComponent {
@@ -900,6 +902,12 @@ pub(crate) fn build_scene_inner(
     let expansion = if repaint.is_some() { state.layout.expansion.clone() } else {
         effective_layout.and_then(|layout| state.expansion.presented(layout, &theme, viewport, now_ns))
     };
+    let document_stand_in_texture = snapshot.as_deref()
+        .and_then(|s| s.gallery.active_drawing.as_ref())
+        .map(crate::textures::gallery_thumb_key)
+        .filter(|&k| k != 0)
+        .and_then(|k| state.gallery_live_textures.get(&k).copied().or_else(|| state.gallery_thumbs.get(&k).map(|(_, tex)| *tex)))
+        .or(state.transition_hero_whole);
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {
         snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges,
@@ -907,6 +915,7 @@ pub(crate) fn build_scene_inner(
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_open, gallery_sidebar_progress, canvas_chrome_visible, canvas_chrome_effect,
+        canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
         transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_paper_color,
     };
@@ -973,7 +982,12 @@ pub(crate) fn build_scene_inner(
                 snap.brush.toolbar_context_generation,
             );
         }
-        state.panels.shared.desired_waveform_key = output.waveform_request.as_ref().map(|source| source.revision);
+        match output.waveform_request.as_ref() {
+            None => state.panels.shared.desired_waveform_key = None,
+            Some(demand) => if let Some(source) = demand.live() {
+                state.panels.shared.desired_waveform_key = Some(source.revision);
+            }
+        }
         for (&key, b) in scroll_bindings.iter() {
             let live = state.scroll_view_mut(key).map_or(b.built_offset_y, |view| { view.on_binding(*b); view.offset_y() });
             if live != b.built_offset_y {

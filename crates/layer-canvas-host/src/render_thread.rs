@@ -3622,10 +3622,10 @@ impl Worker {
         if ink_draw {
             self.presentation.request_ink();
         }
-        self.last_canvas_draw = Some(web_time::Instant::now());
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
+            self.last_canvas_draw = Some(web_time::Instant::now());
             self.present(
                 frame.aim,
                 #[cfg(any(test, feature = "test-support"))]
@@ -4023,7 +4023,6 @@ impl Worker {
             if let Some(untaken) = slot.as_mut() { damage = with_untaken_damage(damage, &mut untaken.damage); }
             *slot = published.map(|published| PublishedBackdrop { damage, ..published });
         }
-        self.present_navigator()?;
         #[cfg(any(test, feature = "test-support"))]
         if let Some(timing) = &timing {
             timing.mark(2);
@@ -4111,6 +4110,7 @@ impl Worker {
         self.pending_present = !presented || (self.launch_frame.waiting() && self.last_view.is_some());
         if presented { self.geometry_changed = false; }
         self.renderer.after_present();
+        self.present_navigator()?;
         Ok(())
     }
     fn capture_presenter(&self, color: crate::display_color::ViewColor, geometry: Geometry) -> Result<ViewportPresenter, String> {

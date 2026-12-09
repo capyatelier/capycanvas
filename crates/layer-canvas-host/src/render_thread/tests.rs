@@ -3571,3 +3571,76 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
     assert!(harness.presented_rx.try_recv().is_ok());
     harness.stop();
 }
+
+#[test]
+fn navigator_only_refresh_does_not_stall_composed_chrome_presents() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome nav test"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&texture, 0);
+    let mut harness = QuietWorker::start_with_first_present(
+        [128, 128],
+        [128, 128],
+        false,
+        CanvasPlatform::test(),
+        0,
+        Some(chrome.clone()),
+        |_| {},
+    );
+    let slot = harness.worker.navigator_handle();
+    let target = NavigatorTarget {
+        extent: [64, 64],
+        placement: layer_render_wgpu::OverviewPlacement {
+            bounds: [0., 0., 64., 64.],
+            clip: None,
+            work_area: [[0., 0.], [64., 0.], [64., 64.], [0., 64.]],
+            outline_linear: [1.; 3],
+            scale: 1.,
+            opacity: 1.,
+        },
+    };
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+    harness.worker.clock.observe(1_000_000_000, 120_000_000);
+    std::thread::sleep(Duration::from_millis(260));
+    chrome.publish(&texture, 0);
+    assert!(
+        harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
+        "baseline idle canvas must already be past the 240ms quiet window before Navigator refresh"
+    );
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    harness.worker.set_navigator(Some(target)).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while slot.lock().unwrap().is_none() {
+        let _ = harness.worker.ready().unwrap();
+        if harness.worker.in_flight.load(Ordering::Acquire) == 0
+            && harness.worker.can_submit()
+            && harness.worker.next_frame() == FrameDemand::Work
+        {
+            harness.submit_doc(&[], false);
+        }
+        assert!(std::time::Instant::now() < deadline, "standalone Navigator must publish");
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
+    }
+    assert!(harness.presented_rx.try_recv().is_err(), "Navigator-only refresh must not trigger a main present");
+
+    chrome.publish(&texture, 0);
+    assert!(
+        harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_ok(),
+        "composed UI frame after Navigator-only refresh must present immediately without waiting for the 240ms canvas quiet window"
+    );
+    harness.stop();
+}

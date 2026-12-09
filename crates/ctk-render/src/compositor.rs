@@ -3169,7 +3169,7 @@ impl UiRenderer {
                         } else if let Some(ext) = self.external_textures.get(&batch.texture_id) {
                             ext
                         } else {
-                            &self.icon_bind_group
+                            continue;
                         };
                         pass.set_bind_group(2, group, &[]);
                         active_texture = Some(tex_key);

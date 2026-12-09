@@ -41,11 +41,16 @@ fn paint_scope(ctx: &mut PanelContentContext<'_>, rects: ScopePanelRects, wavefo
     }
     let chart_r = rects.chart;
     if waveform {
-        ctx.output.waveform_request = ctx.snapshot.waveform_request(ctx.theme.palette.dark);
-        let tex = ctx.output.waveform_request.as_ref().and_then(|source| {
+        let request = ctx.snapshot.waveform_request(ctx.theme.palette.dark);
+        let stand_in_tex = ctx.shared.waveform_texture.map(|(_, tex, ..)| tex);
+        let live_tex = request.as_ref().and_then(|source| {
             ctx.shared.waveform_texture.filter(|(rev, ..)| *rev == source.revision).map(|(_, tex, ..)| tex)
         });
+        let tex = if ctx.paint.surface_in_motion() { stand_in_tex } else { live_tex };
         paint_waveform_chart(&mut ctx.paint, ctx.theme, chart_r, tex, &view.axis);
+        if let Some(request) = request {
+            ctx.output.waveform_request = Some(ctx.paint.motion_content(chart_r, ctk::MotionStandIn::None, |_| request));
+        }
     } else {
         let labels = paint_histogram_chart(&mut ctx.paint, ctx.theme, chart_r, view.histogram_plot(), &view.axis);
         for (index, (bounds, label)) in labels.into_iter().zip(&view.axis).enumerate() {

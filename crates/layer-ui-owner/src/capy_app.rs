@@ -444,8 +444,15 @@ impl PresentationClock for FrameClockAdapter {
     }
 }
 
+#[derive(Default)]
+struct NavigatorStandIn {
+    document: Option<layer_core::PortableId>,
+    published: Option<layer_canvas_host::render_thread::PublishedNavigator>,
+}
+
 pub struct SharedHostTextures {
     navigator: Mutex<layer_canvas_host::render_thread::NavigatorSlot>,
+    navigator_stand_in: Mutex<NavigatorStandIn>,
     extras: Mutex<std::collections::HashMap<u64, (wgpu::Texture, u64)>>,
 }
 
@@ -453,6 +460,7 @@ impl SharedHostTextures {
     pub fn new(navigator: layer_canvas_host::render_thread::NavigatorSlot) -> Self {
         Self {
             navigator: Mutex::new(navigator),
+            navigator_stand_in: Mutex::new(NavigatorStandIn::default()),
             extras: Mutex::new(std::collections::HashMap::new()),
         }
     }
@@ -461,6 +469,26 @@ impl SharedHostTextures {
         if let Ok(mut guard) = self.navigator.lock() {
             *guard = navigator;
         }
+        if let Ok(mut stand_in) = self.navigator_stand_in.lock() {
+            stand_in.published = None;
+        }
+    }
+
+    pub fn set_active_document(&self, document: layer_core::PortableId) -> bool {
+        let switched = if let Ok(mut stand_in) = self.navigator_stand_in.lock() {
+            if stand_in.document == Some(document) {
+                return false;
+            }
+            let had_doc = stand_in.document.is_some();
+            *stand_in = NavigatorStandIn { document: Some(document), published: None };
+            had_doc
+        } else {
+            return false;
+        };
+        if switched && let Ok(slot) = self.navigator.lock() && let Ok(mut nav) = slot.lock() {
+            *nav = None;
+        }
+        true
     }
 
     pub fn set_extra(&self, id: u64, texture: wgpu::Texture) {
@@ -484,10 +512,22 @@ impl ctk_runtime::platform::HostTextureSource for SharedHostTextures {
             && let Ok(nav_guard) = slot_guard.lock()
             && let Some(navigator) = nav_guard.clone()
         {
+            if let Ok(mut stand_in) = self.navigator_stand_in.lock() {
+                stand_in.published = Some(navigator.clone());
+            }
             out.push(ctk_runtime::platform::HostTexture {
                 id: layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID,
                 texture: navigator.texture,
                 revision: navigator.revision,
+            });
+        }
+        if let Ok(stand_in) = self.navigator_stand_in.lock()
+            && let Some(published) = stand_in.published.as_ref()
+        {
+            out.push(ctk_runtime::platform::HostTexture {
+                id: layer_ui_kit::components::charts::NAVIGATOR_STAND_IN_TEXTURE_ID,
+                texture: published.texture.clone(),
+                revision: published.revision,
             });
         }
         if let Ok(extras) = self.extras.lock() {
@@ -1581,15 +1621,25 @@ impl CtkApp for CapyCtkApp {
                 actions.push(CapyAction(OwnerMsg::SetFilterPreviewDemand(demand)));
             }
         }
-        let navigator = built.panels.navigator_overviews.first().copied();
-        if self.navigator != navigator {
-            self.navigator = navigator;
-            actions.push(CapyAction(OwnerMsg::SetNavigator(navigator)));
+        match built.panels.navigator_overviews.first().copied() {
+            None => if self.navigator.take().is_some() {
+                actions.push(CapyAction(OwnerMsg::SetNavigator(None)));
+            },
+            Some(demand) => if let Some(spec) = demand.into_live() && self.navigator != Some(spec) {
+                self.navigator = Some(spec);
+                actions.push(CapyAction(OwnerMsg::SetNavigator(Some(spec))));
+            },
         }
-        let waveform_revision = built.panels.waveform_request.as_ref().map(|source| source.revision);
-        if self.waveform_revision != waveform_revision {
-            self.waveform_revision = waveform_revision;
-            actions.push(CapyAction(OwnerMsg::SetWaveform(built.panels.waveform_request)));
+        match built.panels.waveform_request {
+            None => if self.waveform_revision.take().is_some() {
+                actions.push(CapyAction(OwnerMsg::SetWaveform(None)));
+            },
+            Some(demand) => if let Some(request) = demand.into_live()
+                && self.waveform_revision != Some(request.revision)
+            {
+                self.waveform_revision = Some(request.revision);
+                actions.push(CapyAction(OwnerMsg::SetWaveform(Some(request))));
+            },
         }
         let canvas_chrome_revision = self.host.snapshot().map_or(0, |snap| {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
@@ -3415,6 +3465,291 @@ mod tests {
             assert!(overview.is_none() && chrome.latest().revision == revision && !rx.try_iter().any(|m| matches!(m, OwnerMsg::ChromeChanged)),
                 "moving the Navigator must neither wait on a canvas frame nor re-render its overview (step {step})");
         }
+    }
+
+    #[test]
+    fn navigator_in_column_issues_no_bake_work_during_swipe_open_expand_or_resize() {
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let vp = [1376.0, 1032.0];
+        let scale = 2.0;
+        let (mut session, snap0, _) = measured_preset(vp, Platform::Ios, layer_ui::WorkspacePreset::Illustrator, scale);
+        let pub_snap = |session: &mut layer_ui::UiSession<TestDummyRenderer>, prev: &layer_ui::UiSnapshot, seq: u64| {
+            let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            prev.publish_session(session, change, seq)
+        };
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Navigator).unwrap();
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnCollapsed { group, collapsed: true } }).unwrap();
+        let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+        let collapsed_snap = pub_snap(&mut session, &snap0, 2);
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let set_nav = |built: &BuiltAppScene<CapyAction>| built.actions.iter().find_map(|CapyAction(m)| match m {
+            OwnerMsg::SetNavigator(spec) => Some(*spec),
+            _ => None,
+        });
+        let has_tex = |built: &BuiltAppScene<CapyAction>, target: u64| built.scene.display_list.commands.iter().any(|cmd| matches!(
+            cmd,
+            ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == target
+        ));
+
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(collapsed_snap.clone()), now_ns: 1_000_000 });
+        let idle = app.build_scene(vp, scale, 1_000_000);
+        assert!(set_nav(&idle).flatten().is_none());
+
+        let rail = app.host.target_rect(TargetQuery::Collapsed(layer_ui::Panel::Navigator)).expect("collapsed Navigator rail icon");
+        let swipe_start = [rail.x + rail.width * 0.5, rail.y + rail.height * 0.5];
+        let touch = ctk::PointerSource::Touch { id: 1 };
+        let mut swipe_bakes = Vec::new();
+        let t_sw = 5_000_000u64;
+        app.handle_input(AppInput::Pointer {
+            phase: PointerPhase::Down, source: touch, pos: swipe_start, viewport: vp,
+            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_sw, now_ns: t_sw,
+        });
+        let _ = app.build_scene(vp, scale, t_sw);
+        let mut swiped_open = false;
+        let mut swipe_snap = collapsed_snap.clone();
+        let mut seq = 3u64;
+        for step in 1..=14u64 {
+            let t = t_sw + step * 8_000_000;
+            let pos = [swipe_start[0] - step as f32 * 14.0, swipe_start[1]];
+            let outcome = app.handle_input(AppInput::Pointer {
+                phase: PointerPhase::Move, source: touch, pos, viewport: vp,
+                modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t, now_ns: t,
+            });
+            for op in outcome.ops {
+                if let ctk::OutcomeOp::Action(CapyAction(OwnerMsg::DispatchAsync { action, .. })) = op {
+                    let _ = session.dispatch(action).unwrap();
+                    swipe_snap = pub_snap(&mut session, &swipe_snap, seq);
+                    seq += 1;
+                    let _ = session.dispatch(layer_ui_app::measure_column_drawers_action(&swipe_snap, vp)).unwrap();
+                    swipe_snap = pub_snap(&mut session, &swipe_snap, seq);
+                    seq += 1;
+                    app.notify(AppEvent::Snapshot { snapshot: Arc::new(swipe_snap.clone()), now_ns: t });
+                    swiped_open = true;
+                }
+            }
+            let built = app.build_scene(vp, scale, t);
+            if swiped_open {
+                assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
+                    "touch swipe drag frame {step} must use stand-in, not live Navigator texture");
+                if let Some(Some(spec)) = set_nav(&built) {
+                    swipe_bakes.push((step, spec.extent));
+                }
+            }
+        }
+        assert!(swiped_open, "inward touch swipe on collapsed Navigator icon must open drawer");
+        let t_rel = t_sw + 15 * 8_000_000;
+        app.handle_input(AppInput::Pointer {
+            phase: PointerPhase::Up, source: touch, pos: [swipe_start[0] - 196.0, swipe_start[1]], viewport: vp,
+            modifiers: Default::default(), press_grant: None, presentation: None, input_ns: t_rel, now_ns: t_rel,
+        });
+        let mut swipe_settled = None;
+        for step in 0..80u64 {
+            let t = t_rel + step * 8_000_000;
+            let built = app.build_scene(vp, scale, t);
+            let nav = set_nav(&built);
+            if built.animating {
+                if let Some(Some(spec)) = nav {
+                    swipe_bakes.push((100 + step, spec.extent));
+                }
+            } else {
+                swipe_settled = nav.flatten();
+                break;
+            }
+        }
+        assert!(swipe_bakes.is_empty(), "touch swipe-open issued Navigator bake work during swipe/spring: {swipe_bakes:?}");
+        assert!(swipe_settled.is_some(), "Navigator must request live bake once touch swipe settles");
+
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Navigator } }).unwrap();
+        let closed_after_swipe = pub_snap(&mut session, &swipe_snap, seq);
+        seq += 1;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(closed_after_swipe.clone()), now_ns: 900_000_000 });
+        for step in 0..80u64 {
+            if !app.build_scene(vp, scale, 900_000_000 + step * 8_000_000).animating { break; }
+        }
+
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Navigator } }).unwrap();
+        let drawer_snap = pub_snap(&mut session, &closed_after_swipe, seq);
+        seq += 1;
+        let _ = session.dispatch(layer_ui_app::measure_column_drawers_action(&drawer_snap, vp)).unwrap();
+        let drawer_snap = pub_snap(&mut session, &drawer_snap, seq);
+        let t0 = 1_700_000_000u64;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(drawer_snap.clone()), now_ns: t0 });
+
+        let mut drawer_anim_bakes = Vec::new();
+        let mut drawer_settled_bake = None;
+        let mut saw_animating = false;
+        let mut saw_stand_in_quad = false;
+        let mut max_anim_build_ms = 0.0f64;
+        for step in 0..80u64 {
+            let t = t0 + step * 8_000_000;
+            let frame_start = std::time::Instant::now();
+            let built = app.build_scene(vp, scale, t);
+            let build_ms = frame_start.elapsed().as_secs_f64() * 1000.0;
+            let nav = set_nav(&built);
+            if built.animating {
+                saw_animating = true;
+                max_anim_build_ms = max_anim_build_ms.max(build_ms);
+                assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
+                    "animated drawer frame {step} must not draw live Navigator texture");
+                if has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_STAND_IN_TEXTURE_ID) {
+                    saw_stand_in_quad = true;
+                }
+                if let Some(Some(spec)) = nav {
+                    drawer_anim_bakes.push((step, spec.extent));
+                }
+            } else {
+                if let Some(Some(spec)) = nav {
+                    drawer_settled_bake = Some((step, spec.extent));
+                }
+                assert!(has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
+                    "settled drawer must draw live Navigator image");
+                break;
+            }
+        }
+        assert!(saw_animating && saw_stand_in_quad, "drawer swipe-open must animate using the scaled stand-in texture");
+        assert!(drawer_anim_bakes.is_empty(), "drawer swipe-open issued Navigator bake work on animated frames: {drawer_anim_bakes:?}");
+        assert!(drawer_settled_bake.is_some(), "Navigator must request its live bake once drawer motion settles");
+        assert!(max_anim_build_ms < 25.0, "animated drawer frame build exceeded debug budget: {max_anim_build_ms:.2} ms");
+
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Navigator } }).unwrap();
+        let closed_snap = pub_snap(&mut session, &drawer_snap, seq + 1);
+        let t_close = 2_500_000_000u64;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(closed_snap.clone()), now_ns: t_close });
+        for step in 0..80u64 {
+            let built = app.build_scene(vp, scale, t_close + step * 8_000_000);
+            if !built.animating { break; }
+        }
+
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnCollapsed { group, collapsed: false } }).unwrap();
+        let expanded_snap = pub_snap(&mut session, &closed_snap, seq + 2);
+        let t_exp = 3_300_000_000u64;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(expanded_snap), now_ns: t_exp });
+        let mut expand_anim_bakes = Vec::new();
+        let mut expand_settled_bake = None;
+        let mut expand_saw_anim = false;
+        for step in 0..80u64 {
+            let t = t_exp + step * 8_000_000;
+            let built = app.build_scene(vp, scale, t);
+            let nav = set_nav(&built);
+            if built.animating {
+                expand_saw_anim = true;
+                if let Some(Some(spec)) = nav {
+                    expand_anim_bakes.push((step, spec.extent));
+                }
+            } else {
+                if let Some(Some(spec)) = nav {
+                    expand_settled_bake = Some((step, spec.extent));
+                }
+                break;
+            }
+        }
+        assert!(expand_saw_anim, "column expand must animate");
+        assert!(expand_anim_bakes.is_empty(), "column expand issued Navigator bake work on animated frames: {expand_anim_bakes:?}");
+        let initial_extent = expand_settled_bake.expect("Navigator must request its live bake once column expand settles").1;
+
+        let nav_group_bounds = app.host.resolved_layout().unwrap().groups.iter()
+            .find(|g| g.panels.contains(&layer_ui::Panel::Navigator)).unwrap().bounds;
+        let split = app.host.resolved_layout().unwrap().dividers.iter()
+            .find(|d| !d.band && d.axis == layer_ui::Axis::Vertical
+                && (d.bounds.y - (nav_group_bounds.y + nav_group_bounds.height)).abs() <= 4.0)
+            .expect("horizontal divider below Navigator")
+            .bounds;
+        let start = [split.x + split.width * 0.5, split.y + split.height * 0.5];
+        let mut resize_bakes = Vec::new();
+        let t_drag = 4_100_000_000u64;
+        app.handle_input(AppInput::Pointer {
+            phase: PointerPhase::Down, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+            pos: start, viewport: vp, modifiers: Default::default(), press_grant: None, presentation: None,
+            input_ns: t_drag, now_ns: t_drag,
+        });
+        let _ = app.build_scene(vp, scale, t_drag);
+        for step in 1..=20u64 {
+            let t = t_drag + step * 16_000_000;
+            app.handle_input(AppInput::Pointer {
+                phase: PointerPhase::Move, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+                pos: [start[0], start[1] - step as f32 * 3.0], viewport: vp, modifiers: Default::default(),
+                press_grant: None, presentation: None, input_ns: t, now_ns: t,
+            });
+            let built = app.build_scene(vp, scale, t);
+            assert!(!has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_TEXTURE_ID),
+                "resize drag frame {step} must draw stand-in, not live Navigator texture");
+            assert!(has_tex(&built, layer_ui_kit::components::charts::NAVIGATOR_STAND_IN_TEXTURE_ID),
+                "resize drag frame {step} must keep drawing the stand-in texture");
+            if let Some(Some(spec)) = set_nav(&built) {
+                resize_bakes.push((step, spec.extent));
+            }
+        }
+        assert!(resize_bakes.is_empty(), "column divider resize issued Navigator bake work during drag: {resize_bakes:?}");
+        let t_up = t_drag + 21 * 16_000_000;
+        app.handle_input(AppInput::Pointer {
+            phase: PointerPhase::Up, source: ctk::PointerSource::Mouse { button: MouseButton::Primary },
+            pos: [start[0], start[1] - 60.0], viewport: vp, modifiers: Default::default(),
+            press_grant: None, presentation: None, input_ns: t_up, now_ns: t_up,
+        });
+        let mut final_resize_bake = None;
+        for step in 0..40u64 {
+            let built = app.build_scene(vp, scale, t_up + step * 8_000_000);
+            if let Some(Some(spec)) = set_nav(&built) {
+                final_resize_bake = Some(spec.extent);
+            }
+            if !built.animating && final_resize_bake.is_some() { break; }
+        }
+        let final_extent = final_resize_bake.expect("Navigator must request re-bake at final size once resize settles");
+        assert_ne!(final_extent, initial_extent, "column resize must actually change Navigator extent");
+    }
+
+    #[test]
+    fn waveform_panel_also_defers_bake_work_during_column_animation() {
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let vp = [1376.0, 1032.0];
+        let scale = 2.0;
+        let (mut session, snap0, _) = measured_preset(vp, Platform::Ios, layer_ui::WorkspacePreset::Photographer, scale);
+        let pub_snap = |session: &mut layer_ui::UiSession<TestDummyRenderer>, prev: &layer_ui::UiSnapshot, seq: u64| {
+            let change = layer_ui::UiChange { revision: session.state().revision, regions: layer_ui::regions::ALL, ..Default::default() };
+            let mut next = prev.publish_session(session, change, seq);
+            Arc::make_mut(&mut next.histograms).waveform.data = Some(Arc::new(sample_waveform()));
+            next
+        };
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Waveform).unwrap();
+        let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: layer_ui::Panel::Waveform }).unwrap();
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnCollapsed { group, collapsed: true } }).unwrap();
+        let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+        let collapsed = pub_snap(&mut session, &snap0, 2);
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let set_wave = |built: &BuiltAppScene<CapyAction>| built.actions.iter().find_map(|CapyAction(m)| match m {
+            OwnerMsg::SetWaveform(req) => Some(req.is_some()),
+            _ => None,
+        });
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(collapsed.clone()), now_ns: 1_000_000 });
+        let _ = app.build_scene(vp, scale, 1_000_000);
+
+        let _ = session.dispatch(UiAction::Customize { action: layer_ui::CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Waveform } }).unwrap();
+        let opened = pub_snap(&mut session, &collapsed, 3);
+        let _ = session.dispatch(layer_ui_app::measure_column_drawers_action(&opened, vp)).unwrap();
+        let opened = pub_snap(&mut session, &opened, 4);
+        let t0 = 10_000_000u64;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(opened), now_ns: t0 });
+        let mut anim_bakes = 0usize;
+        let mut settled_bake = false;
+        let mut saw_anim = false;
+        for step in 0..80u64 {
+            let built = app.build_scene(vp, scale, t0 + step * 8_000_000);
+            if built.animating {
+                saw_anim = true;
+                if set_wave(&built) == Some(true) { anim_bakes += 1; }
+            } else {
+                settled_bake |= set_wave(&built) == Some(true);
+                break;
+            }
+        }
+        assert!(saw_anim && anim_bakes == 0 && settled_bake,
+            "Waveform panel must defer bake during column animation and request once settled: saw_anim={saw_anim} anim_bakes={anim_bakes} settled_bake={settled_bake}");
     }
 
     #[test]

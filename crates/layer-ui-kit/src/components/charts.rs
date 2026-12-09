@@ -1586,11 +1586,14 @@ pub struct NavigatorOverviewSpec {
 }
 
 pub const NAVIGATOR_TEXTURE_ID: u64 = 0x4e41_5649_4741_544f;
+pub const NAVIGATOR_STAND_IN_TEXTURE_ID: u64 = 0x4e41_5649_4741_5450;
 
 pub struct NavigatorImage {
     pub geometry: Option<layer_ui::NavigatorGeometry>,
     pub clip: Rect,
     pub scale: f32,
+    pub fallback_texture: Option<u64>,
+    pub paper_fill: Color,
 }
 
 pub fn paint_navigator_frame<T, O>(
@@ -1598,7 +1601,7 @@ pub fn paint_navigator_frame<T, O>(
     theme: &CapyTheme,
     rect: Rect,
     state: Interaction, image: NavigatorImage,
-) -> Option<NavigatorOverviewSpec> {
+) -> Option<ctk::MotionContent<NavigatorOverviewSpec>> {
     if state.contains(Interaction::FOCUS_VISIBLE) {
         ctx.declare(rect)
             .radius(theme.metrics.radius.sm)
@@ -1606,14 +1609,28 @@ pub fn paint_navigator_frame<T, O>(
             .finish();
     }
     let bounds = snap_rect_inward(crate::bounds_to_rect(image.geometry?.image).translate(rect.x, rect.y), image.scale);
-    if !bounds.intersect(image.clip).is_empty() {
-        ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
-    }
+    let visible = !bounds.intersect(image.clip).is_empty();
+    let stand_in = if visible {
+        ctx.paint_stand_in(bounds, ctk::MotionStandIn::Placeholder { fill: image.paper_fill, radii: Radii::ZERO });
+        if let Some(id) = image.fallback_texture {
+            ctx.paint_stand_in(bounds, ctk::MotionStandIn::Texture { id, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE });
+        }
+        ctk::MotionStandIn::Texture { id: NAVIGATOR_STAND_IN_TEXTURE_ID, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE }
+    } else {
+        ctk::MotionStandIn::None
+    };
     let [r, g, b, _] = theme.palette.text.0;
-    Some(NavigatorOverviewSpec {
+    let spec = NavigatorOverviewSpec {
         extent: [bounds.width, bounds.height].map(|side| (side * image.scale).round().max(1.0) as u32),
         outline_linear: [r, g, b].map(layer_core::color::srgb_decode),
-    })
+    };
+    Some(ctx.motion_content(bounds, stand_in, |ctx| {
+        if visible {
+            ctx.paint_stand_in(bounds, stand_in);
+            ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+        }
+        spec
+    }))
 }
 
 pub fn paint_flat_button_background<T, O>(
@@ -2403,7 +2420,9 @@ mod tests {
             let geometry = layer_ui::NavigatorGeometry::new(&camera, [1000, 500], [rect.width, rect.height]);
             let mut spec = None;
             let commands = paint_with(|ctx, theme| {
-                spec = paint_navigator_frame(ctx, theme, rect, Interaction::NONE, NavigatorImage { geometry, clip, scale: 1.5 });
+                spec = paint_navigator_frame(ctx, theme, rect, Interaction::NONE, NavigatorImage {
+                    geometry, clip, scale: 1.5, fallback_texture: None, paper_fill: Color::WHITE,
+                });
             });
             (spec, commands.iter().any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: NAVIGATOR_TEXTURE_ID, .. })))
         };
@@ -2411,6 +2430,20 @@ mod tests {
         let (shown, drawn_shown) = frame(Rect::new(0., 0., 400., 400.));
         assert!(!drawn_hidden && drawn_shown, "only the visible overview is drawn");
         assert!(hidden.is_some() && hidden == shown, "the clipped overview requests the texture it will show");
+
+        let geometry = layer_ui::NavigatorGeometry::new(&camera, [1000, 500], [rect.width, rect.height]);
+        let mut moving_demand = None;
+        let moving_cmds = paint_with(|ctx, theme| {
+            ctx.with_surface_motion(true, |ctx| {
+                moving_demand = paint_navigator_frame(ctx, theme, rect, Interaction::NONE, NavigatorImage {
+                    geometry, clip: Rect::new(0., 0., 400., 400.), scale: 1.5, fallback_texture: Some(99), paper_fill: Color::WHITE,
+                });
+            });
+        });
+        assert!(moving_demand.is_some_and(|d| d.is_stand_in()));
+        assert!(!moving_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: NAVIGATOR_TEXTURE_ID, .. })));
+        assert!(moving_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: NAVIGATOR_STAND_IN_TEXTURE_ID, .. })));
+        assert!(moving_cmds.iter().any(|cmd| matches!(cmd, DrawCmd::Image { texture_id: 99, .. })));
     }
 
     #[test]

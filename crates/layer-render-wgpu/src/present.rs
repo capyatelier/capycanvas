@@ -1560,6 +1560,7 @@ impl ViewportPresenter {
 
     pub fn warm_document_capture(&mut self, renderer: &WgpuRasterizer) {
         self.prepare_paper_lighting(renderer);
+        self.prepare_overviews(renderer);
         let shown = self.shown_pipelines(renderer, lit_paper(renderer));
         let drawn = drawn_entries(renderer);
         let generation = renderer.compilation.generation();
@@ -1567,7 +1568,7 @@ impl ViewportPresenter {
             &self.surround_pipeline,
             &self.cursor_pipeline,
             &self.recipes.transition.pipeline,
-        ]) {
+        ]).chain(self.recipes.overviews[1].get()) {
             renderer
                 .compilation
                 .warm(pipeline, crate::startup::OTHER, generation);

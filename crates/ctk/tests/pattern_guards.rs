@@ -575,3 +575,30 @@ fn g19_apple_ipad_controller_hides_system_overlays_and_defers_top_edge() {
         assert_eq!(value, expected, "G19 apps/layer-apple-gpu/iOS/Info.plist {key} must be {expected}");
     }
 }
+
+#[test]
+fn g20_baked_panel_content_uses_ctk_motion_stand_in() {
+    let direct_nav_texture_line = |line: &str| {
+        usize::from(line.contains("NAVIGATOR_TEXTURE_ID") && line.contains(".image("))
+    };
+    let direct_nav_texture = scan_in(&APP_AND_KIT, direct_nav_texture_line);
+    assert_allowed(
+        "G20 direct NAVIGATOR_TEXTURE_ID draw outside paint_navigator_frame; use ctk::PaintCtx::motion_content",
+        direct_nav_texture,
+        &[("layer-ui-kit/src/components/charts.rs", 1, "paint_navigator_frame inside motion_content live closure")],
+    );
+    let crates_root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+    let panel_hosts = scan_in(&["layer-ui-app"], |line| {
+        usize::from(line.contains("paint_mounted_panel(") && !line.contains("pub(crate) fn paint_mounted_panel"))
+    });
+    assert!(!panel_hosts.is_empty());
+    for path in panel_hosts.keys() {
+        let source = std::fs::read_to_string(crates_root.join(path)).expect("read panel host file");
+        assert!(
+            source.contains("with_surface_motion("),
+            "G20 panel host {path} calls paint_mounted_panel without ctk::PaintCtx::with_surface_motion"
+        );
+    }
+    assert_eq!(direct_nav_texture_line("ctx.declare(bounds).image(NAVIGATOR_TEXTURE_ID, [0., 0., 1., 1.], Color::WHITE)"), 1);
+    assert_eq!(direct_nav_texture_line("ctx.paint_stand_in(bounds, MotionStandIn::Texture { id: NAVIGATOR_STAND_IN_TEXTURE_ID, uv, tint })"), 0);
+}

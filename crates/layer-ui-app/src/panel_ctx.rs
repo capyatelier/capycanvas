@@ -71,8 +71,8 @@ pub struct PanelRenderOutput {
     pub requested_tile_images: Vec<crate::TileImageRequest>,
     pub requested_toolbar_stamp: bool,
     pub requested_filter_previews: Vec<std::sync::Arc<str>>,
-    pub waveform_request: Option<layer_ui::snapshot::WaveformRequest>,
-    pub navigator_overviews: Vec<NavigatorOverviewSpec>,
+    pub waveform_request: Option<ctk::MotionContent<layer_ui::snapshot::WaveformRequest>>,
+    pub navigator_overviews: Vec<ctk::MotionContent<NavigatorOverviewSpec>>,
     pub(crate) inventory: Vec<PanelInventory>,
 }
 impl PanelRenderOutput {
@@ -121,6 +121,7 @@ pub(crate) fn paint_mounted_panel<'a>(
             slider_overrides: None, allocator: &s.allocator, a11y_parent,
             output, panel_clip: body, viewport: f.viewport, scrollbars: f.scrollbars,
             file_drop: (panel == Panel::Layers).then(|| s.file_drop_row(snapshot)).flatten(), copied: s.copied,
+            document_stand_in_texture: f.document_stand_in_texture,
         };
         let card = pctx.layer_card().map(|card| {
             let disclosure = &snapshot.document.layer_properties.disclosure;
@@ -224,6 +225,7 @@ pub struct PanelContentContext<'a> {
     pub(crate) panel_clip: Rect, pub viewport: [f32; 2], pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) file_drop: Option<layer_ui::LayerDropHint>,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
+    pub(crate) document_stand_in_texture: Option<u64>,
 }
 
 pub(crate) use ctk::paint::MountedFocus;

@@ -864,11 +864,15 @@ impl MountedDockSurface {
         let (Some(snapshot), Some(layout)) = (f.snapshot, f.effective_layout) else { return };
         let interactive = !f.zen_hidden || g.zen_kept;
         let effect = if g.zen_kept { EffectId::ROOT } else { f.zen_effect };
-        let moving = (elevated && (translation[0].abs() > POLICY_MOVE_SETTLE_EPSILON || translation[1].abs() > POLICY_MOVE_SETTLE_EPSILON))
-            || matches!(s.workspace.drag.as_ref().map(|d| &d.kind.contact), Some(WorkspaceDragKind::Divider { .. }))
+        let resize_drag = s.workspace.drag.as_ref().filter(|d| {
+            matches!(d.kind.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
+        });
+        let base_moving = (elevated && (translation[0].abs() > POLICY_MOVE_SETTLE_EPSILON || translation[1].abs() > POLICY_MOVE_SETTLE_EPSILON))
             || s.workspace.size_transitions.contains(DockMotionId::Group(g.id))
             || (s.expansion.moving() && f.expansion.is_some_and(|(e, _)| e.group == g.id))
             || ((f.zen_hidden || f.zen_fading) && !g.zen_kept);
+        let moving = base_moving || resize_drag.is_some();
+        let content_moving = base_moving || resize_drag.is_some_and(|d| !d.is_released());
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
         let glass = GlassState::new(mode, bd);
         let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
@@ -925,8 +929,10 @@ impl MountedDockSurface {
                     declare_group_grip(out, group_node_id, NodeId(a11y::GROUP_GRIP_BASE + u64::from(gid)), gid, grip, loc);
                 }
                 self.panel_output.inventory_panel(f.want_inventory, active, rect);
-                paint_mounted_panel(s, f, out, slot, active, body, group_node_id, snapshot,
-                    Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), &mut self.panel_output);
+                out.with_surface_motion(content_moving, |out| {
+                    paint_mounted_panel(s, f, out, slot, active, body, group_node_id, snapshot,
+                        Some((layout, g)), joined.map(|(config, _, view, _)| (view, config)), &mut self.panel_output);
+                });
                 if let Some(grip) = footer_grip {
                     panel_grip(out, theme, grip, g.axis == Axis::Vertical);
                     out.hit_cursor(grip, CursorIcon::Grab, surface.grip(gid, active));

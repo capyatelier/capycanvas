@@ -341,6 +341,19 @@ fn standalone_navigator_declares_its_output_recipe_at_creation() {
 }
 
 #[test]
+fn warm_document_capture_warms_standalone_navigator_overview_pipeline() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let _batch = r.compilation.batch();
+    let mut capture = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
+    r.compilation.advance();
+    let standalone = capture.recipes.overviews[1].get().expect("standalone overview recipe exists").clone();
+    assert!(!crate::compile::tests::requested(&r.compilation, &standalone, crate::startup::OTHER));
+    capture.warm_document_capture(&r);
+    assert!(crate::compile::tests::requested(&r.compilation, &standalone, crate::startup::OTHER));
+    r.shader_idle(true, true);
+}
+
+#[test]
 fn optional_picker_completion_repaints_without_parking_the_canvas() {
     use std::{sync::{Arc, atomic::{AtomicUsize, Ordering}}, time::{Duration, Instant}};
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();

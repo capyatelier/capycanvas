@@ -377,6 +377,8 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) gallery_sidebar_progress: f32,
     pub(crate) canvas_chrome_visible: bool,
     pub(crate) canvas_chrome_effect: EffectId,
+    pub(crate) canvas_chrome_moving: bool,
+    pub(crate) document_stand_in_texture: Option<u64>,
     pub(crate) transition_backdrop_visible: bool,
     pub(crate) transition_backdrop_fill: bool,
     pub(crate) transition_backdrop_interactive: bool,

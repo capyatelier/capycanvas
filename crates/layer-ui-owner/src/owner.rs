@@ -1232,7 +1232,11 @@ struct NavigatorRequest {
 
 impl NavigatorRequest {
     fn extent(&mut self, now_ns: u64) -> Option<[u32; 2]> {
-        let requested = self.spec?.extent;
+        let Some(spec) = self.spec else {
+            self.shown = None;
+            return None;
+        };
+        let requested = spec.extent;
         if self.shown.is_none_or(|shown| shown != requested && now_ns >= self.resized_ns + NAVIGATOR_RESIZE_INTERVAL_NS) {
             (self.shown, self.resized_ns) = (Some(requested), now_ns);
         }
@@ -1263,8 +1267,10 @@ impl OwnerRuntime {
     }
 
     fn forward_navigator(&mut self, now_ns: u64) -> Option<u64> {
+        let doc_id = self.session.engine().document().scene().artwork().id;
+        let doc_changed = self.host_textures.set_active_document(doc_id);
         let revision = self.session.engine().backend().navigator_handle().lock().ok()?.as_ref().map_or(0, |n| n.revision);
-        if revision != self.navigator.forwarded {
+        if doc_changed || revision != self.navigator.forwarded {
             self.navigator.forwarded = revision;
             let _ = self.comp_tx.send(CompMsg::HostTexturesChanged);
         }

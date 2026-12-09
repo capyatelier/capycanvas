@@ -4082,3 +4082,61 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
     assert_eq!(mhits.hit_test([mounted_rect.x + 27.0, mounted_rect.y + 27.0]).map(|(_, t, _)| *t), Some(local_hit));
     assert_eq!(mhits.hit_test([mounted_rect.max_x() - 1.0, mounted_rect.y + 1.0]), None);
 }
+
+#[test]
+fn surface_motion_scope_nests_stickily_and_substitutes_motion_stand_in() {
+    use crate::{MotionStandIn, PaintCtx, SubtreeBuilder};
+    use ctk_scene::{Color, DrawCmd, Radii, Rect};
+
+    let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
+    let rect = Rect::new(10.0, 20.0, 120.0, 90.0);
+    let mut live_calls = 0usize;
+    {
+        let mut ctx = PaintCtx::from_builder(&mut out);
+        assert!(!ctx.surface_in_motion());
+        let settled = ctx.motion_content(
+            rect,
+            MotionStandIn::Texture { id: 77, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE },
+            |ctx| {
+                live_calls += 1;
+                ctx.declare(rect).image(88, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+                42u32
+            },
+        );
+        assert_eq!(settled.into_live(), Some(42));
+        assert_eq!(live_calls, 1);
+
+        ctx.with_surface_motion(true, |ctx| {
+            assert!(ctx.surface_in_motion());
+            ctx.with_surface_motion(false, |ctx| {
+                assert!(ctx.surface_in_motion());
+                let moving = ctx.motion_content(
+                    rect,
+                    MotionStandIn::Texture { id: 77, uv: [0.0, 0.0, 1.0, 1.0], tint: Color::WHITE },
+                    |_| {
+                        live_calls += 1;
+                        99u32
+                    },
+                );
+                assert!(moving.is_stand_in());
+                assert_eq!(moving.into_live(), None);
+                let placeholder = ctx.motion_content(
+                    rect,
+                    MotionStandIn::Placeholder { fill: Color::WHITE, radii: Radii::ZERO },
+                    |_| {
+                        live_calls += 1;
+                        100u32
+                    },
+                );
+                assert!(placeholder.is_stand_in());
+            });
+            assert!(ctx.surface_in_motion());
+        });
+        assert!(!ctx.surface_in_motion());
+        assert_eq!(live_calls, 1);
+    }
+
+    assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 88, .. })));
+    assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id: 77, .. })));
+    assert!(out.list.commands.iter().any(|c| matches!(c, DrawCmd::QuadSdf { .. })));
+}

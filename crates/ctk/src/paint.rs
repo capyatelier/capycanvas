@@ -104,6 +104,22 @@ pub struct OverlayScope {
     clip: Option<ClipId>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MotionStandIn {
+    None,
+    Texture { id: u64, uv: [f32; 4], tint: Color },
+    Placeholder { fill: Color, radii: Radii },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MotionContent<T>(Option<T>);
+
+impl<T> MotionContent<T> {
+    pub fn into_live(self) -> Option<T> { self.0 }
+    pub fn live(&self) -> Option<&T> { self.0.as_ref() }
+    pub fn is_stand_in(&self) -> bool { self.0.is_none() }
+}
+
 pub struct PaintCtx<'a, T = (), O = ()> {
     pub(crate) out: &'a mut SubtreeBuilder<T, O>,
     pub transform: TransformId,
@@ -111,6 +127,7 @@ pub struct PaintCtx<'a, T = (), O = ()> {
     pub effect: EffectId,
     pub tone: SurfaceTone,
     pub interactive: bool,
+    surface_moving: bool,
     scroll: Option<ActiveScroll>,
     measurer: Option<&'a RefCell<CachedTextMeasurer>>,
     mounts: Option<&'a MountRegistry<O>>,
@@ -201,7 +218,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn from_builder(out: &'a mut SubtreeBuilder<T, O>) -> Self {
         Self {
             out, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
-            tone: SurfaceTone::Opaque, interactive: true,
+            tone: SurfaceTone::Opaque, interactive: true, surface_moving: false,
             scroll: None, measurer: None, mounts: None,
             transitions: None, now_ns: 0, last_control_key: None, focus_scope: crate::FocusScopeId::ROOT, entering: false,
         }
@@ -235,7 +252,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     pub fn reborrow(&mut self) -> PaintCtx<'_, T, O> {
         PaintCtx {
             out: self.out, transform: self.transform, clip: self.clip, effect: self.effect,
-            tone: self.tone, interactive: self.interactive,
+            tone: self.tone, interactive: self.interactive, surface_moving: self.surface_moving,
             scroll: self.scroll, measurer: self.measurer, mounts: self.mounts,
             transitions: self.transitions, now_ns: self.now_ns, last_control_key: None,
             focus_scope: self.focus_scope, entering: self.entering,
@@ -641,6 +658,38 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         let res = f(self);
         self.interactive = prev;
         res
+    }
+
+    pub fn surface_in_motion(&self) -> bool { self.surface_moving }
+
+    pub fn with_surface_motion<R>(&mut self, moving: bool, f: impl FnOnce(&mut Self) -> R) -> R {
+        let prev = self.surface_moving;
+        self.surface_moving |= moving;
+        let res = f(self);
+        self.surface_moving = prev;
+        res
+    }
+
+    pub fn paint_stand_in(&mut self, rect: Rect, stand_in: MotionStandIn) {
+        match stand_in {
+            MotionStandIn::None => {}
+            MotionStandIn::Texture { id, uv, tint } => { self.declare(rect).image(id, uv, tint).finish(); }
+            MotionStandIn::Placeholder { fill, radii } => { self.declare(rect).radii(radii).fill(fill).finish(); }
+        }
+    }
+
+    pub fn motion_content<R>(
+        &mut self,
+        rect: Rect,
+        stand_in: MotionStandIn,
+        live: impl FnOnce(&mut Self) -> R,
+    ) -> MotionContent<R> {
+        if self.surface_moving {
+            self.paint_stand_in(rect, stand_in);
+            MotionContent(None)
+        } else {
+            MotionContent(Some(live(self)))
+        }
     }
 
     pub fn begin_scroll<K: Eq + Hash>(
