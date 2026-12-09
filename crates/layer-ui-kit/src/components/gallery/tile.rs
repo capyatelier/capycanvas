@@ -9,7 +9,8 @@ use crate::{CapyTextInput, CapyTheme, GalleryTokens};
 
 use super::{
     GalleryDrawingSpec, GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryRenameSpec,
-    GalleryScreenContent, item_cell_node, paint_pill, paint_select_check, pill_width,
+    GalleryScreenContent, gallery_rename_error_node_id, item_cell_node, paint_pill,
+    paint_select_check, pill_width,
 };
 
 pub fn fit_drawing_rect(area: Rect, aspect: Option<f32>) -> Rect {
@@ -20,6 +21,74 @@ pub fn fit_drawing_rect(area: Rect, aspect: Option<f32>) -> Rect {
     let width = (area.height * aspect).min(area.width);
     let height = (width / aspect).min(area.height);
     Rect::new(area.x + (area.width - width) * 0.5, area.max_y() - height, width, height)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn paint_rename_editor<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    tokens: &GalleryTokens,
+    spec: &GalleryLayoutSpec,
+    caption: Rect,
+    rename: &GalleryRenameSpec<'_>,
+    grid_children: &mut Vec<NodeId>,
+) -> Rect {
+    let field_rect = Rect::new(caption.x, caption.y, caption.width, gm::RENAME_FIELD_HEIGHT.min(caption.height));
+    let field_part = GalleryPart::RenameField;
+    let field_node = field_part.node();
+    let field_hit = controls.hit(field_part);
+    rename.field.set_node(field_node);
+    let field_state = ctx.interaction_for_owned(&controls.owner, &field_hit, Some(field_node));
+    TextFieldView {
+        class: CapyTextInput::Field,
+        field: rename.field,
+        rect: field_rect,
+        state: field_state,
+        placeholder: None,
+        invalid: rename.error.is_some(),
+    }
+    .paint(ctx, theme);
+    let mounted_field = MountedControl {
+        hit: field_hit,
+        spec: MountedFocus::Text.control(field_node, CursorIcon::Text),
+        shape: MountedHitShape::Rect,
+    }
+    .bind(ctx, controls.owner, field_rect, spec.scroll_viewport);
+    rename.field.place(mounted_field);
+    let err_node = gallery_rename_error_node_id();
+    if mounted_field.is_some() && ctx.declares_a11y() {
+        let label = rename.label.to_owned();
+        let invalid = rename.error.is_some();
+        ctx.a11y_owned_scrolled(None, field_node, controls.owner, field_rect, spec.scroll_viewport, || {
+            let mut node = rename.field.accessibility("gallery-rename-field", &label, field_rect, invalid);
+            if invalid {
+                node.set_error_message(err_node);
+            }
+            node
+        });
+        grid_children.push(field_node);
+    }
+    if let Some(err) = rename.error {
+        let err_h = ctx
+            .measure_text(err, tokens.detail_style, Some(caption.width))
+            .height
+            .ceil()
+            .max(gm::RENAME_ERROR_HEIGHT);
+        let err_rect = Rect::new(caption.x, field_rect.max_y() + 2.0, caption.width, err_h);
+        ctx.declare(err_rect)
+            .text(err, tokens.detail_style, tokens.error_text, TextAlign::Center)
+            .text_wrap(TextWrap::Word)
+            .finish();
+        if mounted_field.is_some() && ctx.declares_a11y() {
+            let err_text = err.to_owned();
+            ctx.a11y_owned_scrolled(None, err_node, controls.owner, err_rect, spec.scroll_viewport, move || {
+                ctk::a11y::label_node("gallery-rename-error", &err_text, err_rect)
+            });
+            grid_children.push(err_node);
+        }
+    }
+    field_rect
 }
 
 pub(crate) fn paint_soft_frame<T, O>(
@@ -211,50 +280,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     }
 
     if let Some(rename) = rename {
-        let field_rect = Rect::new(caption.x, caption.y, caption.width, gm::RENAME_FIELD_HEIGHT.min(caption.height));
-        let field_part = GalleryPart::RenameField;
-        let field_node = field_part.node();
-        let field_hit = controls.hit(field_part);
-        rename.field.set_node(field_node);
-        let field_state = ctx.interaction_for_owned(&controls.owner, &field_hit, Some(field_node));
-        TextFieldView {
-            class: CapyTextInput::Field,
-            field: rename.field,
-            rect: field_rect,
-            state: field_state,
-            placeholder: None,
-            invalid: rename.error.is_some(),
-        }
-        .paint(ctx, theme);
-        let mounted_field = MountedControl {
-            hit: field_hit,
-            spec: MountedFocus::Text.control(field_node, CursorIcon::Text),
-            shape: MountedHitShape::Rect,
-        }
-        .bind(ctx, controls.owner, field_rect, spec.scroll_viewport);
-        rename.field.place(mounted_field);
-        if mounted_field.is_some() && ctx.declares_a11y() {
-            let label = rename.label.to_owned();
-            let invalid = rename.error.is_some();
-            ctx.a11y_owned_scrolled(None, field_node, controls.owner, field_rect, spec.scroll_viewport, || {
-                rename.field.accessibility("gallery-rename-field", &label, field_rect, invalid)
-            });
-            grid_children.push(field_node);
-        }
-        if let Some(err) = rename.error {
-            let err_rect = Rect::new(
-                caption.x,
-                field_rect.max_y() + 2.0,
-                caption.width,
-                gm::RENAME_ERROR_HEIGHT,
-            );
-            ctx.declare(err_rect)
-                .text(err, tokens.detail_style, tokens.error_text, TextAlign::Center)
-                .max_lines(Some(1))
-                .text_truncate(TextTruncate::Ellipsis)
-                .finish();
-        }
-        return Some(field_rect);
+        return Some(paint_rename_editor(ctx, controls, theme, tokens, spec, caption, rename, grid_children));
     }
 
     let max_title_lines = if spec.phone { 2 } else { 1 };

@@ -1,16 +1,16 @@
 use accesskit::NodeId;
 use ctk::paint::{MountedControl, MountedFocus, MountedHitShape};
-use ctk::{Interaction, LocalHit, PaintCtx, StackDropZone, TextFieldView};
+use ctk::{Interaction, LocalHit, PaintCtx, StackDropZone};
 use ctk_scene::{Color, CursorIcon, Radii, Rect, TextAlign, TextTruncate, TextWrap};
 
 use crate::metrics::gallery as gm;
-use crate::{CapyTextInput, CapyTheme, GalleryTokens};
+use crate::{CapyTheme, GalleryTokens};
 
 use super::{
     GalleryLayoutSpec, GalleryMount, GalleryPart, GalleryRenameSpec, GalleryScreenContent,
     GalleryStackSpec, item_cell_node, paint_pill, paint_select_check, pill_width,
 };
-use super::tile::paint_soft_frame;
+use super::tile::{paint_rename_editor, paint_soft_frame};
 
 pub fn stack_front_rect(spec: &GalleryLayoutSpec, cell: Rect, cover_aspect: Option<f32>) -> Rect {
     let area = spec.preview_rect_for_cell(cell);
@@ -128,50 +128,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     }
 
     if let Some(rename) = rename {
-        let field_rect = Rect::new(caption.x, caption.y, caption.width, gm::RENAME_FIELD_HEIGHT.min(caption.height));
-        let field_part = GalleryPart::RenameField;
-        let field_node = field_part.node();
-        let field_hit = controls.hit(field_part);
-        rename.field.set_node(field_node);
-        let field_state = ctx.interaction_for_owned(&controls.owner, &field_hit, Some(field_node));
-        TextFieldView {
-            class: CapyTextInput::Field,
-            field: rename.field,
-            rect: field_rect,
-            state: field_state,
-            placeholder: None,
-            invalid: rename.error.is_some(),
-        }
-        .paint(ctx, theme);
-        let mounted_field = MountedControl {
-            hit: field_hit,
-            spec: MountedFocus::Text.control(field_node, CursorIcon::Text),
-            shape: MountedHitShape::Rect,
-        }
-        .bind(ctx, controls.owner, field_rect, spec.scroll_viewport);
-        rename.field.place(mounted_field);
-        if mounted_field.is_some() && ctx.declares_a11y() {
-            let label = rename.label.to_owned();
-            let invalid = rename.error.is_some();
-            ctx.a11y_owned_scrolled(None, field_node, controls.owner, field_rect, spec.scroll_viewport, || {
-                rename.field.accessibility("gallery-rename-field", &label, field_rect, invalid)
-            });
-            grid_children.push(field_node);
-        }
-        if let Some(err) = rename.error {
-            let err_rect = Rect::new(
-                caption.x,
-                field_rect.max_y() + 2.0,
-                caption.width,
-                gm::RENAME_ERROR_HEIGHT,
-            );
-            ctx.declare(err_rect)
-                .text(err, tokens.detail_style, tokens.error_text, TextAlign::Center)
-                .max_lines(Some(1))
-                .text_truncate(TextTruncate::Ellipsis)
-                .finish();
-        }
-        return Some(field_rect);
+        return Some(paint_rename_editor(ctx, controls, theme, tokens, spec, caption, rename, grid_children));
     }
 
     let max_title_lines = if spec.phone { 2 } else { 1 };

@@ -479,3 +479,171 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
         assert_disjoint(&phone_rows);
     }
 }
+
+#[test]
+fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
+    use accesskit::{Invalid, Node, Role};
+    use ctk::TreeBuilder;
+    use ctk_scene::{DrawCmd, TextTruncate, TextWrap};
+    use crate::components::header::ids::{DRAWING_WORKSPACE_ROOT_NODE_ID, ROOT_NODE_ID};
+
+    CapyTheme::install_ui_font();
+    ctk::with_shared_measurer(|m| {
+        m.fonts().wait_until_ready();
+        m.sync_fonts();
+    });
+
+    let err = "That name can\u{2019}t be used for a file.";
+    let labels = WindowControlLabels::<Arc<str>> {
+        minimize: "Minimize".into(),
+        maximize: "Maximize".into(),
+        restore: "Restore".into(),
+        close: "Close".into(),
+    };
+    let crumbs = [Crumb { label: "Capy Canvas", link: false }];
+    let items = [
+        GalleryItemSpec::Drawing(GalleryDrawingSpec {
+            title: "Harbor study",
+            detail: "2,400 × 1,600",
+            a11y_label: "Harbor study",
+            preview_texture: None,
+            aspect_ratio: Some(1.5),
+            open: false,
+            in_fallback: false,
+            cloud: CloudState::Local,
+            selected: false,
+            has_import_notes: false,
+            importing: false,
+        }),
+        GalleryItemSpec::Stack(GalleryStackSpec {
+            title: "Sketchbook",
+            detail: "2 drawings",
+            a11y_label: "Sketchbook",
+            cover: None,
+            cover_aspect: Some(1.5),
+            has_open: false,
+            in_fallback: false,
+            is_trash: false,
+            selected: false,
+        }),
+    ];
+
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for width in [360.0_f32, 390.0_f32] {
+            let viewport = [width, 844.0];
+            for index in [0usize, 1usize] {
+                let mut field = ctk::TextField::new(ctk::TextFieldKind::Text);
+                field.open("CON", theme.metrics.typography.body.size, 1.0);
+                let pool = StableTransformPool::new();
+                let content = GalleryScreenContent {
+                    viewport,
+                    safe_area: EdgeInsets::default(),
+                    keyboard_height: 0.0,
+                    phone: true,
+                    rtl: false,
+                    chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), WindowCapabilities::default()),
+                    window_control_order: WindowControlOrder::RIGHT,
+                    window_control_labels: &labels,
+                    path: &crumbs,
+                    nested: false,
+                    zen_icon: "capy-looking-up",
+                    back_label: "Back",
+                    more_label: "More",
+                    new_drawing_label: "New drawing",
+                    is_trash: false,
+                    trash_note: None,
+                    empty_trash_label: None,
+                    empty_trash_enabled: false,
+                    select_mode: false,
+                    select_label: "Select",
+                    done_label: "Done",
+                    select_all_label: "Select All",
+                    selection_count_label: None,
+                    has_selection: false,
+                    new_label: "New",
+                    import_label: "Import…",
+                    share_label: None,
+                    duplicate_label: "Duplicate",
+                    stack_label: "Stack",
+                    move_to_primary_label: None,
+                    delete_label: "Delete",
+                    can_stack_selection: false,
+                    can_move_selection: false,
+                    can_import: true,
+                    can_create: true,
+                    can_select: true,
+                    banner: None,
+                    empty: GalleryEmptySpec {
+                        new_label: "New drawing",
+                        import_label: "Import…",
+                        reconnect_prompt: None,
+                        reconnect_label: None,
+                        trash_empty_label: None,
+                        can_create: true,
+                        can_import: true,
+                    },
+                    show_empty: false,
+                    hidden_hero_index: None,
+                    sidebar_open: false,
+                    sidebar_progress: 0.0,
+                    sidebar_items: &[],
+                    sidebar_drop_target: None,
+                    items: &items,
+                    rename: Some(GalleryRenameSpec { index, field: &field, error: Some(err), label: "Rename" }),
+                    drop_target: None,
+                    drag_ghost: None,
+                    scroll_key: ScrollAreaKey(1),
+                    scroll_offset_y: 0.0,
+                    scrollbar_presentation: None,
+                    scroll_transforms: &pool,
+                    a11y_root_label: "Capy Canvas",
+                    a11y_grid_label: "Capy Canvas",
+                    open_badge: "Open",
+                    device_badge: "App storage",
+                    cloud_badge: "Not downloaded",
+                    downloading_badge: "Downloading…",
+                    import_notes_badge: "Import notes",
+                    import_progress: None,
+                };
+
+                let mut comps = Components::new();
+                comps.set_accessibility_active(true);
+                comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                    let mount = ctx.mount_id(&0).expect("probe mount");
+                    let _ = mount_gallery_screen(ctx, 0u8, mount, &theme, &content);
+                })));
+                let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+                {
+                    let mut target = assembly.splice_target();
+                    comps.build_scene(&(), viewport, 1.0, &mut target);
+                }
+                let cmds = &assembly.list.commands;
+
+                let run = cmds.iter().find_map(|cmd| match cmd {
+                    DrawCmd::TextRun(run) if run.text.as_ref() == err => Some(run),
+                    _ => None,
+                }).expect("rename error TextRun");
+                assert_eq!(run.wrap, TextWrap::Word);
+                assert_eq!(run.truncate, TextTruncate::None);
+                assert_eq!(run.max_lines, None);
+                assert!(run.rect.height > gm::RENAME_ERROR_HEIGHT, "wrapped height must exceed single line: {:?}", run.rect);
+
+                let mut tree = TreeBuilder::new(ROOT_NODE_ID, ROOT_NODE_ID);
+                tree.push_child(ROOT_NODE_ID, DRAWING_WORKSPACE_ROOT_NODE_ID, Node::new(Role::GenericContainer));
+                let update = comps.build_accessibility(&(), tree, Node::new(Role::Window));
+                let err_id = gallery_rename_error_node_id();
+                let (_, err_node) = update.nodes.iter().find(|(id, _)| *id == err_id).expect("gallery-rename-error a11y node");
+                assert_eq!(err_node.role(), Role::Label);
+                assert_eq!(err_node.author_id(), Some("gallery-rename-error"));
+                assert_eq!(err_node.label(), Some(err));
+                let bounds = err_node.bounds().expect("error a11y bounds");
+                assert!((bounds.width() as f32 - run.rect.width).abs() < 1.0);
+                assert!((bounds.height() as f32 - run.rect.height).abs() < 1.0);
+
+                let (_, field_node) = update.nodes.iter().find(|(id, _)| *id == GalleryPart::RenameField.node()).expect("rename field node");
+                assert_eq!(field_node.invalid(), Some(Invalid::True));
+                assert_eq!(field_node.error_message(), Some(err_id));
+            }
+        }
+    }
+}

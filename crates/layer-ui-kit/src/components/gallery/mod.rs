@@ -39,6 +39,10 @@ pub fn gallery_grid_node_id() -> NodeId {
     keyed_node(GALLERY_NODE_BASE, hash_key("gallery-grid"))
 }
 
+pub fn gallery_rename_error_node_id() -> NodeId {
+    keyed_node(GALLERY_NODE_BASE, hash_key("gallery-rename-error"))
+}
+
 pub fn gallery_scroll_key() -> ScrollAreaKey {
     ScrollAreaKey(hash_key("gallery-grid-scroll"))
 }
