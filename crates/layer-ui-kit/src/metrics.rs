@@ -348,5 +348,4 @@ pub mod gallery {
     pub const IMPORT_NOTE_BADGE_SIZE: f32 = 18.0;
     pub const IMPORTABLE_ASPECT: f32 = 0.78;
     pub const IMPORTABLE_ICON_SIZE: f32 = 40.0;
-    pub const IMPORTABLE_BORDER_WIDTH: f32 = 1.0;
 }

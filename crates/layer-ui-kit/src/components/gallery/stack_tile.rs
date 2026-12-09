@@ -65,9 +65,12 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
                 .icon("user-trash-symbolic", tokens.detail_color, Some(gm::CLOUD_ICON_SIZE * 2.0))
                 .finish();
         } else {
-            ctx.declare(front).fill(tokens.preview_paper).finish();
+            ctx.declare(front).fill(tokens.empty_stack_fill).finish();
         }
     });
+    if stack.cover.is_none() && !stack.is_trash {
+        ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
+    }
     paint_soft_frame(ctx, theme, tokens, front, state, stack.selected);
 
     let mut badge_x = if content.rtl {

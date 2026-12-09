@@ -360,7 +360,7 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
             .shape(tokens.corner_shape)
             .radii(radii)
             .fill(theme.state_tint(tokens.preview_overlay, state, gm::TILE_HOVER_TINT, gm::TILE_PRESS_TINT))
-            .border(ctk::Border::new(tokens.bar_border, gm::IMPORTABLE_BORDER_WIDTH))
+            .border(tokens.tile_edge)
             .focus_ring(tokens.focus_ring(state))
             .finish();
     }
