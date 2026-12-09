@@ -45,9 +45,9 @@ pub use coords::{
     ControlLocal, OutputScale, PhysicalPx, Point, PopupLocal, TextScale, WindowLogical,
 };
 pub use dispatch::{
-    CaptureCursorPolicy, CaptureTransition, ContactDevice, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
+    CaptureCursorPolicy, CaptureTransition, ContactArbiter, ContactDevice, ContactLane, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
     DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, AckedSeq, OptimisticValue, ActivateOn, Activation, ContainerDrag, ContainerHandle,
-    PointerEvent, PointerPhase, PointerSource, ScrollInput, button_pointer_update, click_button_pointer,
+    PalmPolicy, PointerEvent, PointerPhase, PointerSource, ScrollInput, TouchDecision, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{
     DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSlot, PopupSurfaceSpec, ShellEpochs,

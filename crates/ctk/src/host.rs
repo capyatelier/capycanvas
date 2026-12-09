@@ -3,8 +3,8 @@ use std::hash::Hash;
 use accesskit::{ActionRequest, NodeId};
 use ctk_scene::{CursorIcon, Rect};
 
-use crate::component::{Component, ComponentHit, ComponentInput, Components};
-use crate::dispatch::{CaptureCursorPolicy, CaptureTransition, Effect, PointerEvent, PointerPhase, PointerSource};
+use crate::component::{Component, ComponentHit, ComponentInput, Components, PointerAdmission};
+use crate::dispatch::{CaptureCursorPolicy, CaptureTransition, ContactLane, Effect, PointerEvent, PointerPhase, PointerSource};
 use crate::epoch::ShellEpochs;
 use crate::focus::FocusScopeKind;
 use crate::glass::GlassOwnership;
@@ -33,6 +33,7 @@ pub struct EventOutcome<Op> {
     pub a11y_changed: bool,
     pub cursor_changed: bool,
     pub consumed: bool,
+    pub suppressed: bool,
 }
 
 pub type WindowOutcome<Msg> = EventOutcome<UpdateOp<Msg>>;
@@ -68,6 +69,7 @@ impl<Op> Default for EventOutcome<Op> {
             a11y_changed: false,
             cursor_changed: false,
             consumed: false,
+            suppressed: false,
         }
     }
 }
@@ -152,7 +154,7 @@ impl HoverSample {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CaptureCursor { Fixed(CursorIcon), UnderPointer(PointerSource) }
+enum CaptureCursor { Fixed(Option<PointerSource>, CursorIcon), UnderPointer(PointerSource) }
 
 pub struct WindowShell<PK, PM, G, T, O> {
     pub glass: GlassOwnership<G>,
@@ -295,7 +297,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     }
 
     pub fn desired_cursor(&self) -> CursorIcon {
-        let captured = if let Some(CaptureCursor::Fixed(cursor)) = self.capture_cursor { Some(cursor) } else { None };
+        let captured = if let Some(CaptureCursor::Fixed(_, cursor)) = self.capture_cursor { Some(cursor) } else { None };
         resolve_cursor(None, captured, self.hovered_cursor, self.canvas_cursor_hint)
     }
 
@@ -332,7 +334,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     }
 
     pub fn set_capture_cursor(&mut self, cursor: Option<CursorIcon>) -> bool {
-        self.set_capture_cursor_mode(cursor.map(CaptureCursor::Fixed))
+        self.set_capture_cursor_mode(cursor.map(|icon| CaptureCursor::Fixed(None, icon)))
     }
 
     fn set_capture_cursor_mode(&mut self, cursor: Option<CaptureCursor>) -> bool {
@@ -367,19 +369,31 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     {
         match transition {
             CaptureTransition::Started(source, policy) => {
+                if !allows_hover(source) && self.capture_cursor.is_some() {
+                    return;
+                }
                 let cursor = match policy {
                     CaptureCursorPolicy::UnderPointer if allows_hover(source) => Some(CaptureCursor::UnderPointer(source)),
-                    _ => down_cursor.or(self.hovered_cursor).map(CaptureCursor::Fixed),
+                    _ => down_cursor.or(self.hovered_cursor).map(|icon| CaptureCursor::Fixed(Some(source), icon)),
                 };
                 if self.set_capture_cursor_mode(cursor) {
                     out.cursor_changed = true;
                 }
             }
-            CaptureTransition::Released(_) | CaptureTransition::Cancelled(_) => {
-                if let CaptureTransition::Cancelled(source) = transition && self.hover_sample.is_some_and(|sample| sample.tracks(source)) {
+            CaptureTransition::Released(source) | CaptureTransition::Cancelled(source) => {
+                if matches!(transition, CaptureTransition::Cancelled(_)) && self.hover_sample.is_some_and(|sample| sample.tracks(source)) {
                     out.cursor_changed |= self.set_hovered_cursor(None);
                 }
-                out.cursor_changed |= self.set_capture_cursor(None);
+                let owns_cursor = match self.capture_cursor {
+                    Some(CaptureCursor::Fixed(Some(owner), _)) | Some(CaptureCursor::UnderPointer(owner)) => {
+                        owner.matches_continuation(source)
+                    }
+                    Some(CaptureCursor::Fixed(None, _)) => true,
+                    None => false,
+                };
+                if owns_cursor {
+                    out.cursor_changed |= self.set_capture_cursor_mode(None);
+                }
                 if self.glass.mark_all_moving_settled() {
                     out.glass_changed = true;
                 }
@@ -563,6 +577,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
     {
         let mut out = WindowOutcome::default();
         let prev_cursor = self.cursor_decision();
+        components.observe_hover_source(source, pos.is_some());
         if let Some(device) = source.and_then(CursorDevice::of).filter(|device| pos.is_none() && self.cursor_device != Some(*device)) {
             self.resting_cursors.retain(|(known, _)| *known != device);
             out.cursor_changed = self.cursor_decision() != prev_cursor;
@@ -956,18 +971,42 @@ where
     S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
+    match components.admit_pointer(&event) {
+        PointerAdmission::Suppress => {
+            out.suppressed = true;
+            return out;
+        }
+        PointerAdmission::PenCancelTouch => {
+            if components.has_lane_capture(ContactLane::Touch) {
+                let before_cancel = components.interaction_snapshot();
+                let (cancel_upd, cancel_tr) = {
+                    let mut ctx = make_ctx(state, scrolls);
+                    components.cancel_lane_now(ContactLane::Touch, &mut ctx, event.now_ns)
+                };
+                let shell = state.as_mut();
+                shell.apply_capture_transition(cancel_tr, None, &mut out);
+                shell.invalidate_pointer_paint(components, &before_cancel, &mut out);
+                shell.apply_update(components, cancel_upd, &mut out);
+            }
+        }
+        PointerAdmission::Allow => {}
+    }
+    let lane = ContactLane::of(event.source);
+    let preserve_pointer_chrome = components.is_background_touch(&event);
     let down = event.phase == PointerPhase::Down;
-    let needs_hit = down || (components.has_capture() && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
+    let needs_hit = down || (components.has_lane_capture(lane) && matches!(event.phase, PointerPhase::Move | PointerPhase::Up));
     let current = needs_hit.then(|| hits.hit_and_cursor(event.pos, scrolls, Some(event.source))).flatten();
     if down && current.is_some_and(|(h, _, _)| !components.target_is_live(&h.target)) { return out; }
     let hit = current.map(|(routed, rect, _)| (routed.clone(), rect));
     let cursor = current.map(|(_, _, cursor)| cursor);
     let shell = state.as_mut();
     let prev_cursor = shell.cursor_decision();
-    shell.focus_cursor_device(Some(event.source));
+    if !preserve_pointer_chrome {
+        shell.focus_cursor_device(Some(event.source));
+    }
     let before_glass = shell.glass.revision();
-    let cancelled_hover = shell.remember_pointer_position(&event);
-    if down {
+    let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
+    if down && !preserve_pointer_chrome {
         if shell.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;
@@ -986,7 +1025,7 @@ where
         let mut ctx = make_ctx(state, scrolls);
         components.route_mounted_pointer(&mut ctx, hits, scrolls, event, hit)
     };
-    let pressed_cursor = components.pressed()
+    let pressed_cursor = components.pressed_in(lane)
         .filter(|(owner, target)| current.is_none_or(|(hit, _, _)| (&hit.owner, &hit.target) != (owner, target)))
         .and_then(|(owner, target)| hits.declared_cursor(owner, target, source)).or(cursor);
     let shell = state.as_mut();
@@ -1087,9 +1126,9 @@ where
         let (hit, rect) = hit.as_ref().map_or((None, Rect::ZERO), |(hit, rect)| (Some(hit), *rect));
         components.route_input(target_key, &mut ctx, hit, rect, input)
     };
-    if upd.capture == crate::dispatch::CaptureAction::Release && components.captured_owner().as_ref() == Some(target_key) {
+    if upd.capture == crate::dispatch::CaptureAction::Release && components.has_captured_owner(target_key) {
         let previous = components.interaction_snapshot();
-        let transition = components.release_capture();
+        let transition = components.release_capture_for(target_key);
         state.as_mut().apply_capture_transition(transition, None, &mut out);
         state.as_mut().invalidate_pointer_paint(components, &previous, &mut out);
     }

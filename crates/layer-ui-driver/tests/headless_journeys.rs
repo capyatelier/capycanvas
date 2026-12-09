@@ -118,7 +118,7 @@ fn canvas_hover_outline_yields_to_chrome_and_touch_then_returns() {
         hover(b);
         assert!(shows(b,true) && shows(a,false), "canvas reentry, pen={pen}");
         headless.inject(HeadlessEvent::Touch { slot: 2, phase: InputPhase::Down, position_logical: a });
-        if !shows(b,false) { failures.push((pen,"touch")); }
+        if !shows(b,pen) { failures.push((pen,"touch")); }
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (resume_tx, resume_rx) = std::sync::mpsc::channel();
         app.owner.send(layer_ui_owner::OwnerMsg::LocalWork(Box::new(move || {

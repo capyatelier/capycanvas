@@ -3998,6 +3998,9 @@ fn optimistic_value_suppresses_stale_snapshots_until_acknowledged() {
     assert_eq!(*state.resolve(&authoritative_closed), None);
 }
 
+#[path = "contact_matrix_tests.rs"]
+mod contact_matrix_tests;
+
 #[test]
 fn acked_seq_holds_watermark_below_deferred_actions_until_they_settle() {
     let mut ack = crate::AckedSeq::new();

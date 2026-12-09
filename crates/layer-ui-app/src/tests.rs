@@ -15854,6 +15854,144 @@ fn every_activatable_part_takes_a_tap_that_jitters_within_the_slop_and_drops_one
 }
 
 #[test]
+fn every_button_and_tab_activates_on_pen_tap_with_concurrent_resting_touch() {
+    use crate::header::HeaderPart as H;
+    use crate::panels::PanelPart as PP;
+    use crate::workspace::WorkspacePart as W;
+    let viewport = [1194.0, 834.0];
+    let scale = 2.0f32;
+    let mut covered = std::collections::BTreeSet::new();
+    let mut failures = Vec::new();
+    let mut total_tested = 0usize;
+
+    for (workspace_name, preset) in [("sketch", WorkspacePreset::Painter), ("paint", WorkspacePreset::Illustrator)] {
+        let mut session = test_session_with_preset(Platform::Ios, [1194, 834], preset);
+        let choices = vec![
+            layer_ui::WorkspaceChoice { id: "sketch".into(), name: "Sketch".into() },
+            layer_ui::WorkspaceChoice { id: "paint".into(), name: "Paint".into() },
+            layer_ui::WorkspaceChoice { id: "photo".into(), name: "Photo".into() },
+        ];
+        let baseline = session.state().workspace.layout.clone();
+        session.configure_workspace_manager(layer_ui::ManagedWorkspace {
+            id: workspace_name.into(),
+            name: workspace_name.into(),
+            baseline,
+            choices: choices.clone(),
+            switcher: choices,
+        }).unwrap();
+        let snap = snap_with_n_layers(&apply_host_measurements(&mut session, viewport, scale, 1), 10);
+        let make_host = || {
+            let mut host = WorkspaceHost::with_platform(Platform::Ios);
+            host.set_gesture_policy(ctk::GesturePolicy::logical(1.0));
+            host.update_snapshot(snap.clone(), 0);
+            let _ = host.build_scene(viewport, scale, Some(true), 1);
+            host
+        };
+        let probe = make_host();
+        let layout = probe.latest_layout();
+        let hits_itself = |hit: &ctk::LocalHit, at: [f32; 2]| {
+            layout.hits.routed_hit_scrolled(at, &[]).is_some_and(|(routed, _)| routed.target == *hit)
+        };
+        let resting_tile = layout.hits.iter().find_map(|(rect, hit)| {
+            let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            (matches!(layout.parts.panel(*hit), Some((_, PP::ToolbarTile { .. }))) && hits_itself(hit, at)).then_some(at)
+        }).expect("a mounted toolbar tile for resting palm");
+        let empty_canvas = [viewport[0] * 0.5, viewport[1] * 0.5];
+
+        let mut targets: Vec<(String, [f32; 2])> = Vec::new();
+        for (rect, hit) in layout.hits.iter() {
+            let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+            if rect.x < 0.0 || rect.y < 0.0 || rect.max_x() > viewport[0] || rect.max_y() > viewport[1] || !hits_itself(hit, at) {
+                continue;
+            }
+            let tag = if let Some(part) = layout.parts.header(*hit) {
+                match part {
+                    H::WorkspaceSwitch { .. } => Some("header::WorkspaceSwitch"),
+                    H::WorkspaceCompact => Some("header::WorkspaceCompact"),
+                    H::WorkspaceOptions => Some("header::WorkspaceOptions"),
+                    H::Item { .. } => Some("header::Item"),
+                    _ => None,
+                }
+            } else if let Some(part) = layout.parts.workspace(*hit) {
+                match part {
+                    W::PanelTab { .. } => Some("workspace::PanelTab"),
+                    W::CollapsedColumnIcon { .. } => Some("workspace::CollapsedColumnIcon"),
+                    _ => None,
+                }
+            } else if let Some((_, part)) = layout.parts.panel(*hit) {
+                match part {
+                    PP::ToolbarTile { .. } => Some("panel::ToolbarTile"),
+                    PP::Action { .. } | PP::CircleAction { .. } | PP::LocalButton { .. } => Some("panel::Button"),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            if let Some(tag) = tag {
+                targets.push((tag.to_string(), at));
+            }
+        }
+
+        let describe = |out: crate::UiEventOutcome, host: &WorkspaceHost| -> Vec<String> {
+            let mut sig: Vec<String> = out.ui_actions().map(|a| format!("{a:?}")).collect();
+            if host.active_menu_popup().is_some() { sig.push("MenuOpen".into()); }
+            if out.consumed { sig.push("Consumed".into()); }
+            sig
+        };
+
+        for (tag, at) in targets {
+            let mut baseline_host = make_host();
+            let _ = baseline_host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 5_000_000);
+            let b_down = baseline_host.pen_event(ContactPhase::Down, at, viewport, 10_000_000);
+            let b_move = baseline_host.pen_event(ContactPhase::Move, [at[0] + 3.0, at[1] + 2.0], viewport, 18_000_000);
+            let b_up = baseline_host.pen_event(ContactPhase::Up, [at[0] + 3.0, at[1] + 2.0], viewport, 26_000_000);
+            let mut expected = describe(b_down, &baseline_host);
+            expected.extend(describe(b_move, &baseline_host));
+            expected.extend(describe(b_up, &baseline_host));
+            if !expected.iter().any(|s| s != "Consumed") {
+                continue;
+            }
+            covered.insert(tag.clone());
+            total_tested += 1;
+
+            for (palm_label, palm_pos, lift_mid) in [
+                ("tile-before", resting_tile, false),
+                ("tile-lifted-mid-tap", resting_tile, true),
+                ("canvas-before", empty_canvas, false),
+            ] {
+                if (palm_pos[0] - at[0]).hypot(palm_pos[1] - at[1]) < 2.0 {
+                    continue;
+                }
+                let mut host = make_host();
+                let _ = host.touch_event(42, ContactPhase::Down, palm_pos, viewport, 2_000_000);
+                let _ = host.pointer_hover_with(Some(at), Some(ctk::PointerSource::Pen { tool_id: 1 }), KeyModifiers::default(), 5_000_000);
+                let down = host.pen_event(ContactPhase::Down, at, viewport, 10_000_000);
+                let mv = host.pen_event(ContactPhase::Move, [at[0] + 3.0, at[1] + 2.0], viewport, 18_000_000);
+                if lift_mid {
+                    let _ = host.touch_event(42, ContactPhase::Up, palm_pos, viewport, 22_000_000);
+                }
+                let up = host.pen_event(ContactPhase::Up, [at[0] + 3.0, at[1] + 2.0], viewport, 26_000_000);
+                if !lift_mid {
+                    let _ = host.touch_event(42, ContactPhase::Up, palm_pos, viewport, 40_000_000);
+                }
+                let mut got = describe(down, &host);
+                got.extend(describe(mv, &host));
+                got.extend(describe(up, &host));
+                if got != expected {
+                    failures.push(format!("{workspace_name} {tag} @ {at:?} ({palm_label}): expected {expected:?}, got {got:?}"));
+                }
+            }
+        }
+    }
+
+    for want in ["header::WorkspaceSwitch", "header::Item", "workspace::PanelTab", "panel::ToolbarTile"] {
+        assert!(covered.contains(want), "missing {want} in covered set {covered:?}");
+    }
+    assert!(total_tested >= 15, "expected broad button/tab coverage, tested {total_tested}");
+    assert!(failures.is_empty(), "{} failures:\n{}", failures.len(), failures.join("\n"));
+}
+
+#[test]
 fn a_column_edge_takes_its_drag_resize_cursor_and_double_press_reset_over_one_zone_per_device() {
     use ClaimDevice::{Finger, Mouse, Pen};
     use crate::panels::PanelPart as PP;

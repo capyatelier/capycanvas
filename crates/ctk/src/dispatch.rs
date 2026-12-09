@@ -508,6 +508,202 @@ pub enum CaptureTransition {
     Cancelled(PointerSource),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContactLane {
+    Mouse = 0,
+    Pen = 1,
+    Touch = 2,
+}
+
+impl ContactLane {
+    pub const COUNT: usize = 3;
+    pub const ALL: [Self; Self::COUNT] = [Self::Mouse, Self::Pen, Self::Touch];
+    pub const PRIORITY: [Self; Self::COUNT] = [Self::Pen, Self::Mouse, Self::Touch];
+
+    pub const fn of(source: PointerSource) -> Self {
+        match source {
+            PointerSource::Mouse { .. } => Self::Mouse,
+            PointerSource::Pen { .. } => Self::Pen,
+            PointerSource::Touch { .. } => Self::Touch,
+        }
+    }
+
+    pub const fn index(self) -> usize {
+        self as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum PalmPolicy {
+    #[default]
+    PenAware,
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TouchDecision {
+    Allow,
+    Suppress,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ContactArbiter {
+    policy: PalmPolicy,
+    pen_seen: bool,
+    pen_hovering: bool,
+    pen_contacts: Vec<u64>,
+    active_touches: Vec<u64>,
+    suppressed_touches: Vec<u64>,
+}
+
+impl ContactArbiter {
+    pub fn new(policy: PalmPolicy) -> Self {
+        Self { policy, ..Self::default() }
+    }
+
+    pub fn policy(&self) -> PalmPolicy {
+        self.policy
+    }
+
+    pub fn set_policy(&mut self, policy: PalmPolicy) {
+        self.policy = policy;
+        if policy == PalmPolicy::Disabled {
+            self.suppressed_touches.clear();
+        }
+    }
+
+    pub fn pen_seen(&self) -> bool {
+        self.pen_seen
+    }
+
+    pub fn set_pen_seen(&mut self, seen: bool) {
+        self.pen_seen = seen;
+    }
+
+    pub fn pen_active(&self) -> bool {
+        !self.pen_contacts.is_empty()
+    }
+
+    pub fn pen_hovering(&self) -> bool {
+        self.pen_hovering
+    }
+
+    pub fn pen_engaged(&self) -> bool {
+        self.pen_active() || self.pen_hovering
+    }
+
+    pub fn is_touch_suppressed(&self, id: u64) -> bool {
+        self.suppressed_touches.contains(&id)
+    }
+
+    pub fn will_suppress_touch(&self, id: u64, phase: PointerPhase) -> bool {
+        if self.suppressed_touches.contains(&id) {
+            return true;
+        }
+        phase == PointerPhase::Down && self.policy == PalmPolicy::PenAware && self.pen_engaged()
+    }
+
+    pub fn observe_hover(&mut self, source: Option<PointerSource>, present: bool) {
+        match source {
+            Some(PointerSource::Pen { .. }) => {
+                if present {
+                    self.pen_seen = true;
+                    self.pen_hovering = true;
+                } else {
+                    self.pen_hovering = false;
+                }
+            }
+            Some(PointerSource::Mouse { .. }) => {
+                if present {
+                    self.pen_hovering = false;
+                }
+            }
+            None if !present => {
+                self.pen_hovering = false;
+            }
+            _ => {}
+        }
+    }
+
+    pub fn on_pen_event(&mut self, tool_id: u64, phase: PointerPhase) -> bool {
+        self.pen_seen = true;
+        match phase {
+            PointerPhase::Down => {
+                self.pen_hovering = false;
+                if !self.pen_contacts.contains(&tool_id) {
+                    self.pen_contacts.push(tool_id);
+                }
+                if self.policy == PalmPolicy::PenAware {
+                    for id in self.active_touches.drain(..) {
+                        if !self.suppressed_touches.contains(&id) {
+                            self.suppressed_touches.push(id);
+                        }
+                    }
+                    return true;
+                }
+                false
+            }
+            PointerPhase::Move => {
+                if !self.pen_contacts.contains(&tool_id) {
+                    self.pen_contacts.push(tool_id);
+                }
+                false
+            }
+            PointerPhase::Up => {
+                self.pen_contacts.retain(|id| *id != tool_id);
+                false
+            }
+            PointerPhase::Cancel | PointerPhase::Leave => {
+                self.pen_contacts.retain(|id| *id != tool_id);
+                self.pen_hovering = false;
+                false
+            }
+        }
+    }
+
+    pub fn on_mouse_down(&mut self) {
+        self.pen_hovering = false;
+    }
+
+    pub fn suppress_touch(&mut self, id: u64) {
+        self.active_touches.retain(|known| *known != id);
+        if !self.suppressed_touches.contains(&id) {
+            self.suppressed_touches.push(id);
+        }
+    }
+
+    pub fn admit_touch(&mut self, id: u64, phase: PointerPhase) -> TouchDecision {
+        if self.suppressed_touches.contains(&id) {
+            if matches!(phase, PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave) {
+                self.suppressed_touches.retain(|known| *known != id);
+            }
+            return TouchDecision::Suppress;
+        }
+        match phase {
+            PointerPhase::Down => {
+                if self.policy == PalmPolicy::PenAware && self.pen_engaged() {
+                    self.suppress_touch(id);
+                    return TouchDecision::Suppress;
+                }
+                if !self.active_touches.contains(&id) {
+                    self.active_touches.push(id);
+                }
+                TouchDecision::Allow
+            }
+            PointerPhase::Move => TouchDecision::Allow,
+            PointerPhase::Up | PointerPhase::Cancel | PointerPhase::Leave => {
+                self.active_touches.retain(|known| *known != id);
+                TouchDecision::Allow
+            }
+        }
+    }
+
+    pub fn reset_touches(&mut self) {
+        self.active_touches.clear();
+        self.suppressed_touches.clear();
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct ActiveCapture<K> {
     owner: K,
@@ -533,8 +729,7 @@ impl<K> ActiveCapture<K> {
 
 #[derive(Clone, Debug)]
 pub(crate) struct InputDispatcher<K> {
-    active_capture: Option<ActiveCapture<K>>,
-
+    captures: [Option<ActiveCapture<K>>; ContactLane::COUNT],
 }
 
 impl<K> Default for InputDispatcher<K> {
@@ -544,44 +739,79 @@ impl<K> Default for InputDispatcher<K> {
 }
 
 impl<K> InputDispatcher<K> {
-    pub(crate) fn new() -> Self { Self { active_capture: None } }
-
-    pub(crate) fn has_capture(&self) -> bool {
-        self.active_capture.is_some()
+    pub(crate) fn new() -> Self {
+        Self { captures: [None, None, None] }
     }
 
-    pub(crate) fn shows_press(&self) -> bool {
-        self.active_capture.as_ref().is_none_or(|c| !c.deferred_touch_press)
+    pub(crate) fn has_capture(&self) -> bool {
+        self.captures.iter().any(Option::is_some)
+    }
+
+    pub(crate) fn has_lane_capture(&self, lane: ContactLane) -> bool {
+        self.captures[lane.index()].is_some()
+    }
+
+    pub(crate) fn has_pointer_lane_capture(&self) -> bool {
+        self.captures[ContactLane::Mouse.index()].is_some() || self.captures[ContactLane::Pen.index()].is_some()
+    }
+
+    pub(crate) fn shows_press_in(&self, lane: ContactLane) -> bool {
+        self.captures[lane.index()].as_ref().is_none_or(|c| !c.deferred_touch_press)
     }
 
     pub fn captured_owner(&self) -> Option<K>
     where
         K: Clone,
     {
-        self.active_capture.as_ref().map(|c| c.owner.clone())
+        ContactLane::PRIORITY
+            .into_iter()
+            .find_map(|lane| self.captures[lane.index()].as_ref().map(|c| c.owner.clone()))
     }
 
-    pub(crate) fn take_capture_source(&mut self) -> Option<PointerSource> {
-        self.active_capture.take().map(|cap| cap.source)
+    pub(crate) fn captured_owner_in(&self, lane: ContactLane) -> Option<K>
+    where
+        K: Clone,
+    {
+        self.captures[lane.index()].as_ref().map(|c| c.owner.clone())
+    }
+
+    pub(crate) fn captured_owners(&self) -> impl Iterator<Item = &K> {
+        self.captures.iter().flatten().map(|c| &c.owner)
+    }
+
+    pub(crate) fn take_capture_source_for(&mut self, owner: &K) -> Option<(ContactLane, PointerSource)>
+    where
+        K: PartialEq,
+    {
+        for lane in ContactLane::PRIORITY {
+            if self.captures[lane.index()].as_ref().is_some_and(|c| &c.owner == owner) {
+                return self.captures[lane.index()].take().map(|cap| (lane, cap.source));
+            }
+        }
+        None
     }
 
     pub(crate) fn clear_capture_if(&mut self, mut pred: impl FnMut(&K) -> bool) -> bool {
-        if self.active_capture.as_ref().is_some_and(|c| pred(&c.owner)) {
-            self.active_capture = None;
-            return true;
+        let mut cleared = false;
+        for slot in &mut self.captures {
+            if slot.as_ref().is_some_and(|c| pred(&c.owner)) {
+                *slot = None;
+                cleared = true;
+            }
         }
-        false
+        cleared
     }
 
-    pub(crate) fn cancel_active<I>(
+    pub(crate) fn cancel_lane<I>(
         &mut self,
+        lane: ContactLane,
         now_ns: u64,
         cancel_fn: impl FnOnce(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where
         K: Clone,
     {
-        let Some(cap) = self.active_capture.take() else {
+        let Some(cap) = self.captures[lane.index()].take() else {
             return (Update::ignored(), CaptureTransition::Unchanged);
         };
         let ev = cap.cancel_event(now_ns);
@@ -589,10 +819,31 @@ impl<K> InputDispatcher<K> {
     }
 
     #[cfg(test)]
+    pub(crate) fn cancel_active<I>(
+        &mut self,
+        now_ns: u64,
+        mut cancel_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
+    ) -> (Update<I>, CaptureTransition)
+    where
+        K: Clone,
+    {
+        let mut combined = Update::ignored();
+        let mut transition = CaptureTransition::Unchanged;
+        for lane in ContactLane::PRIORITY {
+            let (upd, tr) = self.cancel_lane(lane, now_ns, |owner, ev| cancel_fn(owner, ev));
+            combined.merge(upd);
+            if transition == CaptureTransition::Unchanged && tr != CaptureTransition::Unchanged {
+                transition = tr;
+            }
+        }
+        (combined, transition)
+    }
+
+    #[cfg(test)]
     pub(crate) fn on_popup_opened<I>(
         &mut self,
         now_ns: u64,
-        cancel_fn: impl FnOnce(K, &PointerEvent) -> Update<I>,
+        cancel_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where
         K: Clone,
@@ -607,6 +858,7 @@ impl<K> InputDispatcher<K> {
         mut route_fn: impl FnMut(K, &PointerEvent) -> Update<I>,
     ) -> (Update<I>, CaptureTransition)
     where K: Clone {
+        let slot = &mut self.captures[ContactLane::of(event.source).index()];
         match event.phase {
             PointerPhase::Down => {
                 if matches!(
@@ -616,12 +868,12 @@ impl<K> InputDispatcher<K> {
                 ) {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
-                if event.source.is_touch() && self.active_capture.is_some() {
+                if event.source.is_touch() && slot.is_some() {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
                 let mut combined = Update::ignored();
                 let mut cancelled_stale = None;
-                if let Some(stale) = self.active_capture.take() {
+                if let Some(stale) = slot.take() {
                     let cancel_ev = stale.cancel_event(event.now_ns);
                     cancelled_stale = Some(stale.source);
                     combined.merge(route_fn(stale.owner, &cancel_ev));
@@ -633,7 +885,7 @@ impl<K> InputDispatcher<K> {
                 };
                 let resp = route_fn(owner.clone(), event);
                 let transition = if resp.requests_capture() {
-                    self.active_capture = Some(ActiveCapture {
+                    *slot = Some(ActiveCapture {
                         owner, source: event.source, current: event.pos, viewport: event.viewport,
                         modifiers: event.modifiers,
                         deferred_touch_press: event.source.is_touch() && resp.capture == CaptureAction::Scroll,
@@ -649,7 +901,7 @@ impl<K> InputDispatcher<K> {
                 (combined, transition)
             }
             PointerPhase::Move => {
-                let Some(cap) = self.active_capture.as_mut() else {
+                let Some(cap) = slot.as_mut() else {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 };
                 if !cap.source.matches_continuation(event.source) {
@@ -661,19 +913,19 @@ impl<K> InputDispatcher<K> {
                 let owner = cap.owner.clone();
                 let resp = route_fn(owner, event);
                 if resp.capture == CaptureAction::Release {
-                    let src = self.active_capture.take().unwrap().source;
+                    let src = slot.take().unwrap().source;
                     return (resp, CaptureTransition::Released(src));
                 }
                 (resp, CaptureTransition::Unchanged)
             }
             PointerPhase::Up | PointerPhase::Cancel => {
-                let Some(cap) = self.active_capture.as_ref() else {
+                let Some(cap) = slot.as_ref() else {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 };
                 if !cap.source.matches_continuation(event.source) {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
-                let cap = self.active_capture.take().unwrap();
+                let cap = slot.take().unwrap();
                 let resp = route_fn(cap.owner, event);
                 let transition = if event.phase == PointerPhase::Up {
                     CaptureTransition::Released(cap.source)
@@ -683,14 +935,13 @@ impl<K> InputDispatcher<K> {
                 (resp, transition)
             }
             PointerPhase::Leave => {
-                if self
-                    .active_capture
+                if slot
                     .as_ref()
                     .is_none_or(|cap| !cap.source.matches_continuation(event.source))
                 {
                     return (Update::ignored(), CaptureTransition::Unchanged);
                 }
-                let cap = self.active_capture.take().unwrap();
+                let cap = slot.take().unwrap();
                 let leave_ev = PointerEvent::from_source(
                     cap.source,
                     PointerPhase::Leave,

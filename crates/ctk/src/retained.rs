@@ -7,6 +7,7 @@ use ctk_scene::{
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
+use crate::dispatch::ContactLane;
 use crate::focus::{FocusEntry, FocusManager, ModalFocus};
 use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
@@ -19,11 +20,11 @@ use crate::tree::PodDamageTracker;
 pub struct InputLayouts<L> {
     submitted: VecDeque<(u64, Arc<L>)>,
     presented: u64,
-    capture: Option<(u64, Arc<L>)>,
+    captures: [Option<(u64, Arc<L>)>; ContactLane::COUNT],
 }
 
 impl<L> Default for InputLayouts<L> {
-    fn default() -> Self { Self { submitted: VecDeque::new(), presented: 0, capture: None } }
+    fn default() -> Self { Self { submitted: VecDeque::new(), presented: 0, captures: [None, None, None] } }
 }
 
 impl<L> InputLayouts<L> {
@@ -34,7 +35,12 @@ impl<L> InputLayouts<L> {
     }
 
     pub fn at(&self, seq: u64) -> Option<&Arc<L>> {
-        self.submitted.iter().rev().chain(&self.capture).find(|(id, _)| *id == seq).map(|(_, layout)| layout)
+        self.submitted
+            .iter()
+            .rev()
+            .chain(self.captures.iter().flatten())
+            .find(|(id, _)| *id == seq)
+            .map(|(_, layout)| layout)
     }
 
     pub fn at_mut(&mut self, seq: u64) -> Option<&mut Arc<L>> {
@@ -51,9 +57,20 @@ impl<L> InputLayouts<L> {
 
     pub fn presented_seq(&self) -> u64 { self.presented }
     pub fn presented(&self) -> Option<&Arc<L>> { if self.presented == 0 { None } else { self.at(self.presented) } }
-    pub fn captured(&self) -> Option<&Arc<L>> { self.capture.as_ref().map(|(_, layout)| layout) }
-    pub fn capture(&mut self, seq: u64, layout: Arc<L>) { self.capture = Some((seq, layout)); }
-    pub fn release(&mut self) { self.capture = None; }
+    pub fn captured(&self) -> Option<&Arc<L>> {
+        ContactLane::PRIORITY
+            .into_iter()
+            .find_map(|lane| self.captures[lane.index()].as_ref().map(|(_, layout)| layout))
+    }
+    pub fn captured_for(&self, lane: ContactLane) -> Option<&Arc<L>> {
+        self.captures[lane.index()].as_ref().map(|(_, layout)| layout)
+    }
+    pub fn capture(&mut self, seq: u64, layout: Arc<L>) { self.capture_for(ContactLane::Mouse, seq, layout); }
+    pub fn capture_for(&mut self, lane: ContactLane, seq: u64, layout: Arc<L>) {
+        self.captures[lane.index()] = Some((seq, layout));
+    }
+    pub fn release(&mut self) { self.captures = [None, None, None]; }
+    pub fn release_lane(&mut self, lane: ContactLane) { self.captures[lane.index()] = None; }
     pub fn submitted_count(&self) -> usize { self.submitted.len() }
 }
 

@@ -264,6 +264,73 @@ The result is stored once in the drag's undo step. Later content changes do not
 resize an established float. Hosts report natural content height, fixed control
 height, and a native row height; they do not implement their own sizing policy.
 
+## Contact matrix
+
+`ctk` and `ctk-runtime` track three independent contact lanes: **Mouse**,
+**Pen**, and **Touch**. Recognition, capture, pressed target, slop origin, and
+long-press timers belong to their lane, so a resting touch in the Touch lane
+can never capture, drop, or cancel a Pen or Mouse contact.
+
+Cross-modality arbitration lives in one framework policy (`PalmPolicy` /
+`ContactArbiter`) rather than in components or apps, so future automatic palm
+rejection (for example by contact geometry or timing) plugs into that single
+policy without changing app code.
+
+Default policy rules (`PalmPolicy::PenAware`):
+
+- **Independent lanes**: Pen, Touch, and Mouse keep separate capture, gesture,
+  pressed-target, and slop state. Lifting a resting touch never releases a
+  Pen or Mouse capture.
+- **Pen over resting touch**: Once Pen lands (on UI, a popup, or the canvas),
+  any resting Touch contact on UI or canvas is cancelled and suppressed until
+  it lifts; its later motion and lift cannot activate, hold, dismiss a popup,
+  or hold a canvas operation open.
+- **Palm during pen**: Touch contacts that arrive while Pen is down or actively
+  hovering are suppressed until they lift; they cannot capture UI, clear Pen
+  hover, close tooltips, dismiss open popups or drawers, or start a canvas
+  gesture or stroke.
+- **Touch when no pen is active**: Single-finger UI taps/scrolls/drags and
+  multi-finger canvas gestures (pan/pinch/rotate, two-finger Undo, three-finger
+  Redo/Scrub) continue to work normally when no Pen is down or hovering, both
+  before and after `pen_seen`. Once `pen_seen` is set under
+  `FingerDrawing::Auto`, a single touch on canvas never draws.
+- **Mouse independence**: Mouse never blocks on, and is never cancelled by,
+  resting or arriving Touch contacts.
+- **Stroke lifecycle gate**: A canvas stroke has one lifecycle: `Idle`,
+  `ContactHeld` (contact physically down), and `Committing` (contact lifted,
+  waiting for frame commit or Apple Pencil estimate settlement). Workspace
+  switching is refused only during `ContactHeld`; during `Committing` it defers
+  behind the commit and executes automatically once `Idle`.
+
+| # | Contacts & arrival/departure order | Target(s) | App state | Hand rest | Motion / hold | Activates | Cancelled / suppressed | Capture owner | Canvas op active |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 1 | Pen hover -> Down -> Up | Button/tab | Idle | None | 0–6 px jitter (<= slop), < hold | Button/tab on Up | None (hover resumes on Up) | Pen until Up | No |
+| 2 | Pen Down -> Move -> Up | Button/tab | Idle | None | > slop (> 8 logical px) | Nothing | Tap suppressed | Pen until Up | No |
+| 3 | Pen Down -> hold -> Up | Button/tab (`holds_for_context`) | Idle | None | <= slop, >= hold | Context menu; Up click suppressed | Press capture on hold | Pen hold until Up | No |
+| 4 | Pen Down -> Move -> Up | Slider / immediate drag source | Idle | None | > slop | Slider drag / immediate drag | Tap suppressed | Pen until Up | No |
+| 5 | Pen Down -> Move -> Up | Scroll area (child button) | Idle | None | <= slop vs > slop | <= slop activates button; > slop cancels tap (no pen drag-scroll) | Tap if > slop | Pen until Up | No |
+| 6 | Touch × 1 Down -> Up | Button/tab | Idle | None | <= slop vs > slop vs >= hold | <= slop activates; > slop scrolls/none; >= hold opens menu/tooltip | Competing tap on drag/hold | Touch until Up | No |
+| 7 | Touch × 2 / × 3 on canvas (no pen) | Canvas | Idle | None | Pan/pinch/rotate, 2-tap, 3-tap, 3-scrub | Canvas navigation / Undo / Redo / Clear (even after `pen_seen`) | Provisional finger stroke if any | Touch chord on canvas | No |
+| 8 | Touch × 1 on canvas (no pen) | Canvas | Idle | None | Drag / hold | Draws only if `finger_drawing()`; else no stroke (hold picker if no pen arrives) | None | Canvas touch | Only while drawing (`ContactHeld`) |
+| 9 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: button/tab/tile/tooltip; Pen: button/tab | Idle | Before pen | Pen <= slop | Pen button/tab on Pen Up | Resting touch gesture/hold/tooltip cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |
+| 10 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: slider or drag source; Pen: button/tab or slider | Idle | Before pen | Pen tap or drag | Pen target activates/drags | Resting touch capture cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |
+| 11 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: scroll area; Pen: button/tab | Idle | Before pen | Pen <= slop | Pen button/tab on Pen Up | Resting touch scroll/tap cancelled on Pen Down | Pen (Pen lane); Touch suppressed | No |
+| 12 | Touch Down -> Pen Down -> Pen Up -> Touch Up | Touch: canvas or nothing; Pen: button/tab (`Paint`) | Idle | Before pen | Pen <= slop | Pen button/tab activates; workspace switches | Resting canvas touch withdrawn & suppressed on Pen Down | Pen (UI); Touch suppressed | No (withdrawn on Pen Down) |
+| 13 | Touch Down on canvas -> Pen stroke -> Pen Up -> Pen tap `Paint` | Touch: canvas; Pen: canvas then `Paint` | Idle -> Stroke -> Committing | Before & across pen | Pen stroke, then <= slop tap | Stroke commits, then `Paint` activates and switches | Resting canvas touch stays suppressed until lift | Pen (canvas, then UI) | Held during stroke; Committing -> Idle after Up |
+| 14 | Pen Down -> Touch Down/Move -> Pen Up | Pen: button/tab; Touch: any UI/canvas/nothing | Idle | During pen tap | Pen <= slop | Pen button/tab on Pen Up | Arriving touch suppressed (no capture, hover clear, or dismissal) | Pen keeps capture | No |
+| 15 | Pen Down -> Touch Down/Move -> Pen Move -> Pen Up | Pen: slider or drag source; Touch: any | Drag in progress | During pen drag | Pen > slop | Pen drag completes cleanly | Arriving touch suppressed | Pen keeps capture | No |
+| 16 | Pen Hover -> Touch Down -> Pen Down -> Pen Up | Pen: popup item or button; Touch: outside popup | Popup open | During pen hover | Pen <= slop | Popup item activates on Pen Down/Up | Touch suppressed while Pen hovers (popup stays open) | Pen owns hover then popup | No |
+| 17 | Pen stroke on canvas -> Touch Down/Move -> Pen Up -> Touch Up | Pen: canvas; Touch: canvas or UI | Stroke in progress | During pen stroke | Pen stroke | Stroke completes and commits; UI untouched | Arriving touch suppressed on both canvas and UI | Pen owns canvas stroke | Yes (`ContactHeld`) -> `Committing` -> `Idle` |
+| 18 | Touch Down -> Pen Down -> Touch Up -> Pen Up | Touch: UI or canvas; Pen: button/tab or slider | Idle | Lifted mid-tap | Pen <= slop (or drag) | Pen button/tab activates (or slider finishes) on Pen Up | Only Touch lane ends; Pen capture, pressed target, slop, and hit layout preserved | Pen retains capture across Touch Up | No |
+| 19 | Touch × 2 Down -> Pen Down -> Touch Up × 2 -> Pen Up | Touch: canvas/UI; Pen: button/tab | Idle | Before pen, lifted mid-tap | Pen <= slop | Pen button/tab activates on Pen Up | Touch chord cancelled on Pen Down; lifts ignored | Pen retains capture | No |
+| 20 | Touch Down -> Mouse Down -> Mouse Up -> Touch Up | Touch: UI or canvas; Mouse: button/tab | Idle | Touch resting | Mouse <= slop | Mouse button/tab activates on Mouse Up | Touch does not block or cancel Mouse; canvas touch withdrawn if Mouse acts | Mouse (Mouse lane) | No |
+| 21 | Mouse Down -> Touch Down/Move/Up -> Mouse Up | Mouse: button/tab or slider; Touch: UI/canvas | Idle or drag | Touch during mouse | Mouse click or drag | Mouse click/drag completes on Mouse Up | Touch does not cancel Mouse capture, hover, or open menu | Mouse keeps capture | No |
+| 22 | Active canvas stroke held -> Workspace switch dispatched | Canvas (contact held) | Stroke in progress | None or palm | Contact still down | Refused (`Finish the canvas interaction first`) | Switch refused; stroke undisturbed | Active canvas contact | Yes (`ContactHeld`) |
+| 23 | Stroke lifted (settling/committing) -> Pen/Mouse/Touch taps `Paint` | Header `Paint` tab | Stroke committing | None or palm | <= slop tap | Tap registers; switch defers behind commit and runs on `Idle` | None (commit finishes, then switch proceeds) | Tapping lane, then none | `Committing` -> `Idle` (never refuses) |
+| 24 | Pen/Mouse/Touch (no pen active) Down outside open popup | Outside popup (not trigger) | Popup open | None | Any | Popup dismissed; press consumed (`PopupDismissal`) | Press does not leak to canvas or underlying button | `PopupDismissal` until Up | No |
+| 25 | Active scroll glide/fling -> Pen tap on unrelated header button vs on scrolling list | Header button vs scroll area | Glide in progress | None or palm | <= slop tap | Header button activates; tap on scrolling list stops glide without activating row | Scroll glide stops on list contact | Pen lane | No |
+| 26 | Touch resting on backdrop or control -> Pen taps modal dialog button | Modal dialog | Modal dialog open | Before/during/mid-tap | Pen <= slop | Modal dialog button activates on Pen Up | Resting touch suppressed; backdrop blocks canvas/chrome behind modal | Pen (modal dialog) | No |
+
 ## Required validation when implementing
 
 Check each changed source with mouse, touch, and pen; mouse/touch success is not

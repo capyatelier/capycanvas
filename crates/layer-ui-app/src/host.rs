@@ -1759,6 +1759,10 @@ impl WorkspaceHost {
         self.dispatch_pointer_for_scene(event, 0, None)
     }
     pub fn dispatch_pointer_for_scene(&mut self, event: PointerEvent, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+        if self.components.consume_suppressed_pointer(&event) {
+            return UiEventOutcome::default();
+        }
+        let lane = ctk::ContactLane::of(event.source);
         let down = event.phase == PointerPhase::Down;
         let mut reversed_press = false;
         let snapped = if down && self.state.screen_switch.is_animating() {
@@ -1795,7 +1799,7 @@ impl WorkspaceHost {
             ctk::EdgeBackStep::Ignored | ctk::EdgeBackStep::Tracking => {}
         }
         let (event_pos, event_viewport) = (event.pos, event.viewport);
-        let had_capture = self.components.has_capture();
+        let had_capture = self.components.has_lane_capture(lane);
         let mut use_current_layout = snapped.is_some() || reversed_press;
         let geometry_seq = if use_current_layout || (!down && self.snapped_pointer_capture) {
             0
@@ -1825,12 +1829,15 @@ impl WorkspaceHost {
             };
             layout = current;
         }
-        let scrollbar_changed = self.state.shell.observe_input_device(event.source);
+        let background_touch = self.components.is_background_touch(&event);
+        let scrollbar_changed = if background_touch { false } else { self.state.shell.observe_input_device(event.source) };
         let origin = if down {
-            self.pending_layer_context = None;
-            self.sync_popup_viewport(layout.viewport);
+            if !background_touch {
+                self.pending_layer_context = None;
+                self.sync_popup_viewport(layout.viewport);
+            }
             None
-        } else { self.inputs.captured().cloned() };
+        } else { self.inputs.captured_for(lane).cloned() };
         let ctx_layout = layout.clone();
         let (now_ns, focused) = (event.now_ns, self.components.focused_node());
         let mut win = dispatch_pointer_event(
@@ -1853,18 +1860,21 @@ impl WorkspaceHost {
             },
             |s, sc| CapyEventCtx::with_contact(s, ctx_layout.clone(), origin.clone(), sc, focused, now_ns),
         );
+        if win.suppressed {
+            return snapped.unwrap_or_default();
+        }
         win.needs_rebuild |= scrollbar_changed;
         if win.has_intents() { win.needs_rebuild = true; }
         let mut out = self.finish_outcome(win, now_ns);
-        if down && self.components.has_capture() && !had_capture {
+        if down && self.components.has_lane_capture(lane) && !had_capture {
             if use_current_layout {
                 self.snapped_pointer_capture = true;
-                self.inputs.capture(0, layout.clone());
+                self.inputs.capture_for(lane, 0, layout.clone());
             } else {
-                self.inputs.capture(scene_seq, layout.clone());
+                self.inputs.capture_for(lane, scene_seq, layout.clone());
             }
         }
-        if down && let Some(contact) = self.chrome_contact(&layout, event_pos, event_viewport) {
+        if down && !background_touch && let Some(contact) = self.chrome_contact(&layout, event_pos, event_viewport) {
             out.ops.insert(0, AppOutputOp::Action(contact));
         }
         merge_snapped_outcome(snapped, out)
@@ -1910,8 +1920,12 @@ impl WorkspaceHost {
     fn finish_outcome(&mut self, mut win: WindowOutcome<AppIntent>, now_ns: u64) -> UiEventOutcome {
         win.needs_rebuild |= self.state.shell.sync_scroll_hover(&self.state.layout.scroll_bindings, now_ns);
         self.reconcile_closed_menu(&mut win);
+        for lane in ctk::ContactLane::ALL {
+            if !self.components.has_lane_capture(lane) {
+                self.inputs.release_lane(lane);
+            }
+        }
         if !self.components.has_capture() {
-            self.inputs.release();
             self.snapped_pointer_capture = false;
         }
         let mut out = UiEventOutcome::default();
