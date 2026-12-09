@@ -24,7 +24,7 @@ pub(super) struct ChangedCells {
     forced:BTreeSet<Key>,
     retired:Vec<wgpu::Buffer>,
     side:u32,
-    admission:Option<(display_mips::Plan,u64)>,
+    admission:Option<display_mips::Plan>,
     baseline:Option<Arc<crate::scene::scale::SignatureFrame>>,
     charge:crate::residency::Charge,
 }
@@ -71,8 +71,10 @@ impl ChangedCells {
         let Some(cache)=r.scale_display.as_ref().filter(|c|c.evaluation==scene::scale::Evaluation::Display && c.plan.level>0) else {
             self.retire(r,&BTreeSet::new(),self.side);self.admission=None;return;
         };
-        let admission=(cache.plan,cache.working_bytes());
-        if unchanged && self.admission==Some(admission) && !packet.reset_layers && !packet.composite_all
+        let available=r.memory.display_grant()
+            .saturating_sub(cache.storage_bytes()+r.scene.as_ref().map_or(0,|scene|scene.working_bytes()));
+        if unchanged && self.admission==Some(cache.plan) && self.storage_bytes()<=LIMIT && self.storage_bytes()<=available
+            && !packet.reset_layers && !packet.composite_all
             && packet.restore_rasters.is_empty() && packet.dabs.is_empty() && packet.dab_batches.is_empty()
             && r.transform_damage.is_empty() && r.document_damage.is_empty() && r.transform_preview.is_none() && r.moving_layer.is_none() && r.moving_pixels.is_empty()
             && r.preview_layers.is_empty()
@@ -92,8 +94,6 @@ impl ChangedCells {
                     .map(move |p| (id, p.coordinate)))).collect();
         let bytes=16+u64::from((PAGE_SIZE/side).pow(2))*4;
         let required=self.disabled.size()+wanted.len() as u64*bytes;
-        let available=r.memory.display_grant()
-            .saturating_sub(cache.storage_bytes()+r.scene.as_ref().map_or(0,|scene|scene.working_bytes()));
         if required>LIMIT || required>available {
             self.retire(r,&BTreeSet::new(),self.side);return;
         }
@@ -102,7 +102,7 @@ impl ChangedCells {
         let Ok(reservation)=r.admit_display(None,crate::residency::Class::Authored,missing,crate::frame_demand::Allowance::Fresh) else {
             self.retire(r,&BTreeSet::new(),self.side);return;
         };
-        self.admission=Some(admission);
+        self.admission=Some(cache.plan);
         self.baseline=cache.expected_frame();
         self.side=side;
         for key in wanted {

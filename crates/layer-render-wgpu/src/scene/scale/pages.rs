@@ -348,7 +348,6 @@ impl Cache {
         self.graph.prepared.iter().flatten().map(|half| coordinates(self.plan.bounds,self.plan.level).filter(|coordinate|self.branch_ready(half,bounds(*coordinate,self.plan.level,self.plan.extent),Class::Prefetch)).count()).sum()
     }
     pub(crate) fn resident_bytes(&self) -> u64 { self.pixels.storage_bytes() }
-    pub(crate) fn working_bytes(&self) -> u64 { self.storage_bytes().saturating_sub(self.resident_bytes()) }
     pub(super) fn output_plan(&self) -> display_mips::Plan { self.pixels.root().map_or(self.plan, |i| i.plan) }
 }
 
