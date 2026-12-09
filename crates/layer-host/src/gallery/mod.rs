@@ -374,6 +374,24 @@ pub struct StoreWriteMeta {
     pub actual_rel_path: Option<String>,
 }
 
+pub enum ImageThumbSource {
+    Cached(GalleryDecodedThumb),
+    Encoded(StoreRead),
+    Unavailable,
+}
+
+impl ImageThumbSource {
+    pub fn decode(self, decode: crate::photo_reader::Decoder) -> Option<layer_core::package::preview::Preview> {
+        let (limits, cancelled) = (layer_ui::photo_decode_limits(), std::sync::atomic::AtomicBool::new(false));
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Encoded(StoreRead::File { mut file, .. }) => crate::photo_reader::thumbnail(&mut file, decode, limits, &cancelled).ok(),
+            Self::Encoded(StoreRead::Bytes(encoded)) => crate::photo_reader::thumbnail(&mut std::io::Cursor::new(encoded), decode, limits, &cancelled).ok(),
+            Self::Cached(_) | Self::Unavailable => None,
+        }
+    }
+}
+
 pub enum StoreRead {
     #[cfg(not(target_arch = "wasm32"))]
     File { file: std::fs::File, len: u64 },
@@ -538,9 +556,10 @@ pub trait GalleryBackend: GalleryThread {
     fn directory_stamp(&self) -> GalleryFuture<'_, u64>;
     fn read_summary<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<PackageSummary, GalleryBackendError>>;
     fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>>;
-    fn read_image_thumbnail<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64, _decode: crate::photo_reader::Decoder) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
-        ready(Ok(None))
+    fn read_image_source<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
+        ready(Ok(ImageThumbSource::Unavailable))
     }
+    fn put_image_thumbnail(&self, _id: &GalleryRef, _modified_ms: u64, _bytes: u64, _preview: &layer_core::package::preview::Preview) {}
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
     fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;

@@ -195,6 +195,7 @@ struct FixtureServices(
     Arc<StorageGate>,
     Option<layer_ui::Platform>,
     Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
+    Option<layer_host::photo_reader::Decoder>,
 );
 
 impl HostServices for FixtureServices {
@@ -227,6 +228,10 @@ impl HostServices for FixtureServices {
     ) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
         self.3.clone().or_else(|| roots.and_then(crate::capy_app::default_gallery_backend))
     }
+
+    fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> {
+        self.4
+    }
 }
 
 pub(super) struct OwnerFixture {
@@ -251,6 +256,7 @@ struct StartOptions {
     detached_spawns: bool,
     runtime_clock: Option<Arc<dyn ctk_runtime::platform::RuntimeClock>>,
     held_lanes: Vec<String>,
+    photo_decoder: Option<layer_host::photo_reader::Decoder>,
 }
 
 impl OwnerFixture {
@@ -308,6 +314,18 @@ impl OwnerFixture {
         Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, held_lanes, ..Default::default() })
     }
 
+    pub(super) fn with_gallery_and_decoder(
+        initial_logical: [u32; 2],
+        storage: layer_host::StorageRoots,
+        gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
+        photo_decoder: layer_host::photo_reader::Decoder,
+    ) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        let options = StartOptions { gallery: Some(gallery), detached_spawns: true, photo_decoder: Some(photo_decoder), ..Default::default() };
+        Self::start_with(initial_logical, Some(storage), platform, None, None, options)
+    }
+
     pub(super) fn with_gallery_and_platform(
         initial_logical: [u32; 2],
         storage: layer_host::StorageRoots,
@@ -350,7 +368,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -369,7 +387,7 @@ impl OwnerFixture {
         let signals = Arc::new(OwnerSignals { waker: waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
         let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
         let gate = Arc::new(StorageGate::new());
-        let services = FixtureServices(storage, Arc::clone(&gate), platform, gallery);
+        let services = FixtureServices(storage, Arc::clone(&gate), platform, gallery, photo_decoder);
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });

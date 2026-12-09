@@ -3,7 +3,7 @@ use super::thumb_cache::ThumbnailCache;
 use super::{
     BeforePublishFn, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
-    OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
+    ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreWriteMeta,
     WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
@@ -697,33 +697,25 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn read_image_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, decode: crate::photo_reader::Decoder) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
+    fn read_image_source<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
         Box::pin(async move {
             if let Some(CachedThumbData { png: Some(png), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
                 && let Ok(decoded) = decode_png_rgba(&png)
             {
-                return Ok(Some(decoded));
+                return Ok(ImageThumbSource::Cached(decoded));
             }
             id.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_readable(&id.folder).await?;
             if bytes > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES || !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
-                return Ok(None);
+                return Ok(ImageThumbSource::Unavailable);
             }
             let read = self.store.open_read(&id.folder, &id.entry.0).await?;
-            if read.len() > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES {
-                return Ok(None);
-            }
-            let (limits, cancelled) = (layer_ui::photo_decode_limits(), AtomicBool::new(false));
-            let preview = match read {
-                #[cfg(not(target_arch = "wasm32"))]
-                StoreRead::File { mut file, .. } => crate::photo_reader::thumbnail(&mut file, decode, limits, &cancelled),
-                StoreRead::Bytes(encoded) => crate::photo_reader::thumbnail(&mut std::io::Cursor::new(encoded), decode, limits, &cancelled),
-            };
-            let Ok(preview) = preview else { return Ok(None) };
-            let [width, height] = preview.size();
-            self.thumbs.put(id, modified_ms, bytes, Some([width, height]), false, false, Some(preview.encoded()));
-            Ok(Some(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }))
+            Ok(if read.len() > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES { ImageThumbSource::Unavailable } else { ImageThumbSource::Encoded(read) })
         })
+    }
+
+    fn put_image_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, preview: &Preview) {
+        self.thumbs.put(id, modified_ms, bytes, Some(preview.size()), false, false, Some(preview.encoded()));
     }
 
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {
