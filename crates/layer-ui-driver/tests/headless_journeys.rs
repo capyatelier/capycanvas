@@ -4244,7 +4244,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
 
         let abr_bytes = layer_host::brush_files::export_abr(&pack, |kind, id| match (kind, id) {
             (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
-            _ => Err("missing".into()),
+            _ => Err(layer_ui::BrushImportRefusal::MissingAsset),
         }).expect("export abr");
         let abr_file = dir.join("imported-ink.abr");
         std::fs::write(&abr_file, abr_bytes).unwrap();

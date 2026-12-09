@@ -693,3 +693,39 @@ brush-library-export-abr-loss-curves = Les courbes de stylet personnalisées ne 
 brush-library-export-abr-loss-taper = Les réglages d'effilement du trait ne sont pas enregistrés dans les fichiers .abr.
 brush-library-export-abr-loss-secondary-color = Les couleurs secondaires personnalisées ne sont pas enregistrées dans les fichiers .abr.
 brush-library-export-abr-loss-builtin-paper = Les textures de papier intégrées ne sont pas incluses dans les fichiers .abr.
+brush-library-import-note-tips-scaled-down = Les pointes de plus de 512 px ont été réduites tout en conservant la taille de chaque pinceau.
+brush-library-import-note-abr-damaged-sections = Des parties endommagées ou non prises en charge de { $file } ont été ignorées.
+brush-library-import-note-abr-unsupported-dynamics = Certains réglages de dynamique du stylet Photoshop ne sont pas pris en charge et ont été désactivés.
+brush-library-import-note-abr-bristle-tips = Les pointes à poils et érodables de Photoshop ont été importées comme pointes rondes.
+brush-library-import-note-abr-color-purity = La pureté des couleurs de Photoshop n'est pas prise en charge et a été désactivée.
+brush-library-import-note-abr-dual-brush = Les pinceaux doubles de Photoshop sont importés avec leur première pointe uniquement.
+brush-library-import-note-abr-wet-edges = Les bords humides ne sont pas pris en charge et ont été désactivés.
+brush-library-import-note-abr-tip-noise = Le bruit de pointe n'est pas pris en charge et a été désactivé.
+brush-library-import-note-abr-blend-mode = Un mode de fusion Photoshop non pris en charge a été remplacé par Normal.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] 1 pinceau dont l'image de pointe manquait a été ignoré.
+   *[other] { $count } pinceaux dont les images de pointe manquaient ont été ignorés.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] 1 pinceau faisait référence à une texture manquante et a été importé sans texture.
+   *[other] { $count } pinceaux faisaient référence à des textures manquantes et ont été importés sans texture.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] 1 outil hors pinceau dans ce fichier Clip Studio a été ignoré.
+   *[other] { $count } outils hors pinceaux dans ce fichier Clip Studio ont été ignorés.
+}
+brush-library-import-note-sut-missing-materials = Certaines pointes ou textures Clip Studio n'étaient pas incluses ; des pointes rondes ou des traits unis ont été utilisés.
+brush-library-import-note-sut-mm-ppi = Les tailles de pinceau en millimètres ont été converties à 350 PPI.
+brush-library-import-note-sut-preview-tips = Les pointes utilisent les images d'aperçu du fichier Clip Studio.
+brush-library-import-note-sut-brush-limit = Seuls les { $limit } premiers pinceaux de ce fichier Clip Studio ont été importés.
+brush-library-import-refusal-cancelled = L'importation des pinceaux a été annulée.
+brush-library-import-refusal-memory-budget = Ce fichier de pinceaux est trop volumineux pour la mémoire disponible.
+brush-library-import-refusal-too-many-files = Trop de fichiers de pinceaux ont été sélectionnés à la fois.
+brush-library-import-refusal-too-many-brushes = Cette importation contient trop de pinceaux.
+brush-library-import-refusal-too-many-assets = Cette importation contient trop de pointes et de textures.
+brush-library-import-refusal-unsupported-version = Ce fichier de pinceaux utilise une version de format non prise en charge.
+brush-library-import-refusal-damaged-file = Ce fichier de pinceaux est endommagé et illisible.
+brush-library-import-refusal-missing-asset = Une image de pointe ou de texture manque dans ce fichier de pinceaux.
+brush-library-import-refusal-invalid-image = Ce fichier de pinceaux contient une image de pointe ou de texture illisible.
+brush-library-import-refusal-no-brushes = Ce fichier ne contient aucun pinceau importable.
+brush-library-export-refusal-no-brushes = Choisissez au moins un pinceau à exporter.

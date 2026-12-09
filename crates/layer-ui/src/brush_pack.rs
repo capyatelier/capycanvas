@@ -544,22 +544,116 @@ pub struct ImportBrushEntry {
     pub pack_set: Option<PortableSetRef>, pub selected: bool, pub assets: Vec<(BrushAssetKind, String, u64)>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum BrushImportNote {
+    TipsScaledDown,
+    AbrDamagedSections { file: String },
+    AbrUnsupportedDynamics,
+    AbrBristleTipsRound,
+    AbrColorPurityLeftOff,
+    AbrDualBrushFirstTipOnly,
+    AbrWetEdgesLeftOff,
+    AbrTipNoiseLeftOff,
+    AbrUnsupportedBlendMode,
+    AbrMissingTips { count: usize },
+    AbrMissingTextures { count: usize },
+    SutSkippedNonBrushes { count: usize },
+    SutMissingMaterials,
+    SutPhysicalSizeDefaultPpi,
+    SutPreviewTips,
+    SutBrushLimit { limit: usize },
+}
+
+impl BrushImportNote {
+    pub fn message(&self, l: &Localizer) -> String {
+        let count_arg = |count: usize| {
+            let mut a = fluent_bundle::FluentArgs::new();
+            a.set("count", count as i64);
+            a
+        };
+        match self {
+            Self::TipsScaledDown => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_TIPS_SCALED_DOWN).to_string(),
+            Self::AbrDamagedSections { file } => {
+                let mut a = fluent_bundle::FluentArgs::new();
+                a.set("file", file.as_str());
+                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_DAMAGED_SECTIONS, &a)
+            }
+            Self::AbrUnsupportedDynamics => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_UNSUPPORTED_DYNAMICS).to_string(),
+            Self::AbrBristleTipsRound => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_BRISTLE_TIPS).to_string(),
+            Self::AbrColorPurityLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_COLOR_PURITY).to_string(),
+            Self::AbrDualBrushFirstTipOnly => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_DUAL_BRUSH).to_string(),
+            Self::AbrWetEdgesLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_WET_EDGES).to_string(),
+            Self::AbrTipNoiseLeftOff => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_TIP_NOISE).to_string(),
+            Self::AbrUnsupportedBlendMode => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_BLEND_MODE).to_string(),
+            Self::AbrMissingTips { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_MISSING_TIPS, &count_arg(*count)),
+            Self::AbrMissingTextures { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_ABR_MISSING_TEXTURES, &count_arg(*count)),
+            Self::SutSkippedNonBrushes { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_NON_BRUSHES, &count_arg(*count)),
+            Self::SutMissingMaterials => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_MISSING_MATERIALS).to_string(),
+            Self::SutPhysicalSizeDefaultPpi => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_MM_PPI).to_string(),
+            Self::SutPreviewTips => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_PREVIEW_TIPS).to_string(),
+            Self::SutBrushLimit { limit } => {
+                let mut a = fluent_bundle::FluentArgs::new();
+                a.set("limit", *limit as i64);
+                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_BRUSH_LIMIT, &a)
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushImportRefusal {
+    Unreadable,
+    Cancelled,
+    MemoryBudget,
+    TooManyFiles,
+    TooManyBrushes,
+    TooManyAssets,
+    UnsupportedVersion,
+    DamagedFile,
+    MissingAsset,
+    InvalidImage,
+    NoImportableBrushes,
+    ExportNoBrushes,
+}
+
+impl BrushImportRefusal {
+    pub fn message(self, l: &Localizer) -> String {
+        l.text(match self {
+            Self::Unreadable => MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE,
+            Self::Cancelled => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_CANCELLED,
+            Self::MemoryBudget => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_MEMORY_BUDGET,
+            Self::TooManyFiles => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_TOO_MANY_FILES,
+            Self::TooManyBrushes => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_TOO_MANY_BRUSHES,
+            Self::TooManyAssets => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_TOO_MANY_ASSETS,
+            Self::UnsupportedVersion => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_UNSUPPORTED_VERSION,
+            Self::DamagedFile => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_DAMAGED_FILE,
+            Self::MissingAsset => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_MISSING_ASSET,
+            Self::InvalidImage => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_INVALID_IMAGE,
+            Self::NoImportableBrushes => MessageId::BRUSH_LIBRARY_IMPORT_REFUSAL_NO_BRUSHES,
+            Self::ExportNoBrushes => MessageId::BRUSH_LIBRARY_EXPORT_REFUSAL_NO_BRUSHES,
+        })
+        .to_string()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct ImportFileSummary {
-    pub file_index: usize, pub source_name: String, pub pack_name: Option<String>, pub unreadable_reason: Option<String>,
-    pub sets: Vec<PackSet>, pub brushes: Vec<ImportBrushEntry>, pub notes: Vec<String>,
+    pub file_index: usize, pub source_name: String, pub pack_name: Option<String>, pub unreadable_reason: Option<BrushImportRefusal>,
+    pub sets: Vec<PackSet>, pub brushes: Vec<ImportBrushEntry>, pub notes: Vec<BrushImportNote>,
     pub destination: ImportFileDestination, pub dropped_refusal: Option<(String, String)>,
 }
 
 impl ImportFileSummary {
-    pub fn unreadable(source_name: String, reason: String) -> Self {
+    pub fn unreadable(source_name: String, reason: BrushImportRefusal) -> Self {
         Self {
             file_index: usize::MAX, source_name, pack_name: None, unreadable_reason: Some(reason),
             sets: Vec::new(), brushes: Vec::new(), notes: Vec::new(),
             destination: ImportFileDestination::KeepPackSets, dropped_refusal: None,
         }
     }
-    pub fn with_notes(mut self, notes: Vec<String>) -> Self { self.notes = notes; self }
+    pub fn with_notes(mut self, notes: Vec<BrushImportNote>) -> Self { self.notes = notes; self }
 }
 
 pub fn abr_export_loss_notes(manifest: &BrushArchiveManifest, l: &Localizer) -> Vec<String> {

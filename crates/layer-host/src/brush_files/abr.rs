@@ -1,6 +1,7 @@
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack_assets,
-    normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset, store_tip_asset,
+    manifest_refusal, normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset,
+    store_tip_asset,
 };
 use layer_core::authored::PortableId;
 use layer_core::paper::paper_id_from_asset;
@@ -12,10 +13,12 @@ use layer_core::{
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
-    BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef, PortableSetRef,
+    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
+    PortableBrushRef, PortableSetRef,
 };
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
 use layer_ui::{SavedBrushTexture, SavedBrushTip, ToolMemory};
+use psd_format::PsdError;
 use psd_format::abr::{AbrFile, AbrSample, LegacyTip, parse_within, write_v6_folders};
 use psd_format::descriptor::{Descriptor, Id, UnicodeString, Value};
 use psd_format::patterns::PsdPattern;
@@ -247,7 +250,7 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
     Some((dw, dh, pixels))
 }
 
-fn apply_control(settings: &mut BTreeMap<String, f32>, base: &str, ctrl: i32, amount: f32, fade: u32, notes: &mut Vec<String>) {
+fn apply_control(settings: &mut BTreeMap<String, f32>, base: &str, ctrl: i32, amount: f32, fade: u32, notes: &mut Vec<BrushImportNote>) {
     if ctrl == 0 || amount <= 0.0 { return; }
     let amount = amount.clamp(0.0, 1.0);
     match ctrl {
@@ -261,19 +264,28 @@ fn apply_control(settings: &mut BTreeMap<String, f32>, base: &str, ctrl: i32, am
         2 => { settings.insert(format!("{base}@pressure"), amount); }
         3 => { settings.insert(format!("{base}@tilt"), amount); }
         4 => { settings.insert(format!("{base}@twist"), amount); }
-        _ => push_note(notes, "Some Photoshop pen dynamics controls aren't supported and were left off."),
+        _ => push_note(notes, BrushImportNote::AbrUnsupportedDynamics),
     }
 }
 
-pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushArchive, String> {
+fn psd_refusal(err: PsdError) -> BrushImportRefusal {
+    match err {
+        PsdError::UnsupportedVersion(_) => BrushImportRefusal::UnsupportedVersion,
+        PsdError::LimitExceeded(_) | PsdError::OutOfMemory(_) => BrushImportRefusal::MemoryBudget,
+        PsdError::InvalidSignature { .. } => BrushImportRefusal::Unreadable,
+        _ => BrushImportRefusal::DamagedFile,
+    }
+}
+
+pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushArchive, BrushImportRefusal> {
     check_cancelled(cancelled)?;
     budget.charge_file()?;
     budget.charge_bytes(bytes.len() as u64)?;
     let remaining = usize::try_from(budget.max_bytes.saturating_sub(budget.used_bytes)).unwrap_or(usize::MAX);
-    let abr: AbrFile = parse_within(bytes, remaining).map_err(|e| e.to_string())?;
+    let abr: AbrFile = parse_within(bytes, remaining).map_err(psd_refusal)?;
     let mut notes = Vec::new();
     if !abr.warnings.is_empty() {
-        push_note(&mut notes, format!("Skipped damaged or unsupported sections in {source_name}."));
+        push_note(&mut notes, BrushImportNote::AbrDamagedSections { file: source_name.to_owned() });
     }
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     let mut assets = BTreeMap::new();
@@ -354,7 +366,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 }
             } else {
                 if brsh.class_id.is("dBrush") || brsh.class_id.is("dTips") {
-                    push_note(&mut notes, "Bristle and erodible Photoshop tips were imported as round tips.");
+                    push_note(&mut notes, BrushImportNote::AbrBristleTipsRound);
                 }
                 let diam = desc_num(brsh, "Dmtr").unwrap_or(24.0) as f32;
                 settings.insert("size".into(), diam.clamp(0.5, 2048.0));
@@ -471,17 +483,17 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 if cj > 0.0 { settings.insert(format!("{pfx}_secondary_jitter"), cj); }
                 if per_tip { apply_control(&mut settings, "stamp_secondary_jitter", cc, 1.0, cf, &mut notes); }
                 if desc_pct(preset, "purity").is_some_and(|p| p.abs() > 0.01) {
-                    push_note(&mut notes, "Photoshop color purity isn't supported and was ignored.");
+                    push_note(&mut notes, BrushImportNote::AbrColorPurityLeftOff);
                 }
             }
             if desc_obj(preset, "dualBrush").and_then(|d| desc_bool(d, "useDualBrush")) == Some(true) {
-                push_note(&mut notes, "Dual brushes aren't supported; their primary tip was imported.");
+                push_note(&mut notes, BrushImportNote::AbrDualBrushFirstTipOnly);
             }
             if desc_bool(preset, "Wtdg") == Some(true) {
-                push_note(&mut notes, "Wet edges aren't supported and were left off.");
+                push_note(&mut notes, BrushImportNote::AbrWetEdgesLeftOff);
             }
             if desc_bool(preset, "Nose") == Some(true) {
-                push_note(&mut notes, "Tip noise isn't supported and was left off.");
+                push_note(&mut notes, BrushImportNote::AbrTipNoiseLeftOff);
             }
             if desc_bool(preset, "Rpt ") == Some(true) {
                 settings.insert("overlap".into(), BrushAccumulation::Flow as u8 as f32);
@@ -513,7 +525,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     if let Some(mode) = abr_blend_mode(&code) {
                         settings.insert("blend_mode".into(), mode as u8 as f32);
                     } else {
-                        push_note(&mut notes, "An unsupported Photoshop blend mode defaulted to Normal.");
+                        push_note(&mut notes, BrushImportNote::AbrUnsupportedBlendMode);
                     }
                 }
             }
@@ -543,20 +555,20 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             });
         }
         if missing_tips > 0 {
-            push_note(&mut notes, format!("Skipped {missing_tips} preset(s) whose sampled tip image was missing."));
+            push_note(&mut notes, BrushImportNote::AbrMissingTips { count: missing_tips });
         }
         if missing_patterns > 0 {
-            push_note(&mut notes, format!("{missing_patterns} preset(s) referenced missing patterns and were imported without texture."));
+            push_note(&mut notes, BrushImportNote::AbrMissingTextures { count: missing_patterns });
         }
     }
     if any_downsampled {
-        push_note(&mut notes, "Tips larger than 512 px were downsampled while keeping each brush's size.");
+        push_note(&mut notes, BrushImportNote::TipsScaledDown);
     }
     if manifest.brushes.is_empty() {
-        return Err("This Photoshop brush file holds no importable brushes".into());
+        return Err(BrushImportRefusal::NoImportableBrushes);
     }
     finalize_pack_assets(&mut manifest, &assets);
-    manifest.validate().map_err(|e| e.to_string())?;
+    manifest.validate().map_err(manifest_refusal)?;
     Ok(ReadBrushArchive { manifest, assets, notes })
 }
 
@@ -612,8 +624,8 @@ fn abr_uuid(seq: usize, key: &str) -> String {
 
 pub fn export_abr(
     manifest: &BrushArchiveManifest,
-    mut load_asset_png: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, String>,
-) -> Result<Vec<u8>, String> {
+    mut load_asset_png: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
+) -> Result<Vec<u8>, BrushImportRefusal> {
     let set_names: HashMap<PortableId, String> = manifest.sets.iter().map(|s| (s.uid, s.name.clone())).collect();
     let mut samples: Vec<AbrSample> = Vec::new();
     let mut sample_ids: HashMap<String, String> = HashMap::new();
@@ -623,8 +635,8 @@ pub fn export_abr(
     let mut folders: Vec<Vec<String>> = Vec::new();
 
     for b in &manifest.brushes {
-        let base = b.base_preset()?;
-        let snap = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.tip.as_ref(), b.texture.as_ref(), b.brush_type)?;
+        let base = b.base_preset().map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let snap = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.tip.as_ref(), b.texture.as_ref(), b.brush_type).map_err(|_| BrushImportRefusal::DamagedFile)?;
         let roundness = (if snap.aspect > 1.0 { 1.0 / snap.aspect } else { snap.aspect }).clamp(0.01, 1.0);
         let angle_deg = (-snap.angle_radians).to_degrees();
         let tip_asset = match &snap.tip {
@@ -640,9 +652,9 @@ pub fn export_abr(
                     raw
                 } else if let Some(id) = tip_id_from_asset(asset) {
                     let png = load_asset_png(BrushAssetKind::Tip, id)?;
-                    decode_tip_png(&png)?
+                    decode_tip_png(&png).map_err(|_| BrushImportRefusal::InvalidImage)?
                 } else {
-                    return Err("Missing brush tip asset for .abr export".into());
+                    return Err(BrushImportRefusal::MissingAsset);
                 };
                 let sid = abr_uuid(samples.len() + 1, asset);
                 samples.push(AbrSample { id: sid.clone(), width: w, height: h, depth: 8, data: pixels });
@@ -756,6 +768,6 @@ pub fn export_abr(
         };
         folders.push(folder);
     }
-    if presets.is_empty() { return Err("Choose at least one brush to export".into()); }
-    write_v6_folders(2, &samples, &patterns, &presets, &folders, true).map_err(|e| e.to_string())
+    if presets.is_empty() { return Err(BrushImportRefusal::ExportNoBrushes); }
+    write_v6_folders(2, &samples, &patterns, &presets, &folders, true).map_err(psd_refusal)
 }

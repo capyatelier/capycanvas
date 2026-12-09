@@ -11,7 +11,8 @@ use layer_host::delivery::{Comparison, Pixels};
 use layer_host::papers::{AdmittedBrushAsset, PaperTask};
 use layer_ui::brush_library::{BrushLibraryAction, ResolvedLibrary, SetKey};
 use layer_ui::brush_pack::{
-    BrushArchiveKind, BrushExportTarget, BrushLibraryHostRequest, ImportFileSummary, ImportPackFilePlan,
+    BrushArchiveKind, BrushExportTarget, BrushImportRefusal, BrushLibraryHostRequest,
+    ImportFileSummary, ImportPackFilePlan,
     StagedBrushBackup, StagedBrushImport, StagedPreviewAsset, build_import_file_summary,
 };
 use layer_ui::paper_library::{BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity, BrushAssetKind, PaperRequest, PaperResult};
@@ -68,7 +69,7 @@ enum ResultKind {
     BrushPicked { destination: Option<SetKey>, choice: Result<FileChoice, ServiceError> },
     BrushStaged {
         destination: Option<SetKey>, mixed_other_files: bool, capacity: BrushAssetCapacity,
-        results: Vec<(String, Result<StagedBrushFile, String>)>, preview_assets: Vec<StagedPreviewAsset>,
+        results: Vec<(String, Result<StagedBrushFile, BrushImportRefusal>)>, preview_assets: Vec<StagedPreviewAsset>,
     },
     BrushAssetsAdmitted(Result<BrushLibraryAction, String>),
     BrushExportReady { name: String, ext: &'static str, title: Arc<str>, accept: Arc<str>, result: Result<Vec<u8>, String> },
@@ -494,7 +495,7 @@ impl HostRequests {
             let (mut budget, mut results, mut preview_assets, mut seen) = (BrushJobBudget::for_process(), Vec::with_capacity(files.len()), Vec::new(), HashSet::new());
             for file in files {
                 let name = file.name().to_owned();
-                let res = file.ensure_readable().await.map_err(|e| e.to_string()).and_then(|()| file.read().map_err(|e| e.to_string())).and_then(|mut r| {
+                let res = file.ensure_readable().await.map_err(|_| BrushImportRefusal::Unreadable).and_then(|()| file.read().map_err(|_| BrushImportRefusal::Unreadable)).and_then(|mut r| {
                     read_brush_file(&mut r, &name, document_ppi, &mut budget, control.cancellation_flag()).map(|a| {
                         if a.manifest.kind == BrushArchiveKind::Pack {
                             for ((kind, id), png) in &a.assets {
@@ -1336,7 +1337,8 @@ impl HostRequests {
                                 name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "capybrushes");
                                 let pngs = load_manifest_assets(services.as_ref(), &manifest).await?;
                                 let mut bytes = Vec::new();
-                                write_capybrushes(&mut bytes, &manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or_else(|| "Missing brush asset".into()))?;
+                                write_capybrushes(&mut bytes, &manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or(BrushImportRefusal::MissingAsset))
+                                    .map_err(|e| e.message(&loc))?;
                                 Ok(bytes)
                             }.await;
                             ResultKind::BrushExportReady { name, ext: "capybrushes", title, accept, result }
@@ -1352,7 +1354,8 @@ impl HostRequests {
                                 let manifest = tools.capture_abr_pack(&target, &loc)?;
                                 name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "abr");
                                 let pngs = load_manifest_assets(services.as_ref(), &manifest).await?;
-                                export_abr(&manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or_else(|| "Missing brush asset".into()))
+                                export_abr(&manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or(BrushImportRefusal::MissingAsset))
+                                    .map_err(|e| e.message(&loc))
                             }.await;
                             ResultKind::BrushExportReady { name, ext: "abr", title, accept, result }
                         });
@@ -1520,7 +1523,7 @@ impl HostRequests {
                             preview_brushes.extend(previews);
                             staged_vec.push(file);
                         }
-                        Ok(_) => summaries.push(ImportFileSummary::unreadable(source_name, loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string())),
+                        Ok(_) => summaries.push(ImportFileSummary::unreadable(source_name, BrushImportRefusal::Unreadable)),
                         Err(reason) => summaries.push(ImportFileSummary::unreadable(source_name, reason)),
                     }
                 }

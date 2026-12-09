@@ -694,3 +694,39 @@ brush-library-export-abr-loss-curves = Curvas de caneta personalizadas não são
 brush-library-export-abr-loss-taper = Configurações de afinamento do traço não são salvas em arquivos .abr.
 brush-library-export-abr-loss-secondary-color = Cores secundárias personalizadas não são salvas em arquivos .abr.
 brush-library-export-abr-loss-builtin-paper = Texturas de papel integradas não são incorporadas em arquivos .abr.
+brush-library-import-note-tips-scaled-down = Pontas maiores que 512 px foram reduzidas mantendo o tamanho de cada pincel.
+brush-library-import-note-abr-damaged-sections = Partes danificadas ou incompatíveis de { $file } foram ignoradas.
+brush-library-import-note-abr-unsupported-dynamics = Algumas dinâmicas de caneta do Photoshop não são compatíveis e foram desativadas.
+brush-library-import-note-abr-bristle-tips = Pontas de cerdas e desgastáveis do Photoshop foram importadas como pontas redondas.
+brush-library-import-note-abr-color-purity = A pureza de cor do Photoshop não é compatível e foi desativada.
+brush-library-import-note-abr-dual-brush = Pincéis duplos do Photoshop são importados apenas com a primeira ponta.
+brush-library-import-note-abr-wet-edges = Bordas úmidas não são compatíveis e foram desativadas.
+brush-library-import-note-abr-tip-noise = Ruído da ponta não é compatível e foi desativado.
+brush-library-import-note-abr-blend-mode = Um modo de mesclagem incompatível do Photoshop foi definido como Normal.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] Ignorado 1 pincel cuja imagem da ponta estava ausente.
+   *[other] Ignorados { $count } pincéis cujas imagens da ponta estavam ausentes.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] 1 pincel referenciava uma textura ausente e foi importado sem textura.
+   *[other] { $count } pincéis referenciavam texturas ausentes e foram importados sem textura.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] Ignorada 1 ferramenta que não é pincel neste arquivo do Clip Studio.
+   *[other] Ignoradas { $count } ferramentas que não são pincéis neste arquivo do Clip Studio.
+}
+brush-library-import-note-sut-missing-materials = Algumas pontas ou texturas do Clip Studio não estavam incluídas, por isso foram usadas pontas redondas ou traços lisos.
+brush-library-import-note-sut-mm-ppi = Tamanhos de pincel em milímetros foram convertidos a 350 PPI.
+brush-library-import-note-sut-preview-tips = As pontas usam imagens de pré-visualização do arquivo do Clip Studio.
+brush-library-import-note-sut-brush-limit = Apenas os primeiros { $limit } pincéis deste arquivo do Clip Studio foram importados.
+brush-library-import-refusal-cancelled = A importação de pincéis foi cancelada.
+brush-library-import-refusal-memory-budget = Este arquivo de pincéis é grande demais para a memória disponível.
+brush-library-import-refusal-too-many-files = Foram selecionados arquivos de pincéis demais de uma vez.
+brush-library-import-refusal-too-many-brushes = Esta importação tem pincéis demais.
+brush-library-import-refusal-too-many-assets = Esta importação tem pontas e texturas demais.
+brush-library-import-refusal-unsupported-version = Este arquivo de pincéis usa uma versão de formato incompatível.
+brush-library-import-refusal-damaged-file = Este arquivo de pincéis está danificado e não pode ser lido.
+brush-library-import-refusal-missing-asset = Falta uma imagem de ponta ou textura neste arquivo de pincéis.
+brush-library-import-refusal-invalid-image = Este arquivo de pincéis contém uma imagem de ponta ou textura ilegível.
+brush-library-import-refusal-no-brushes = Este arquivo não contém pincéis que possam ser importados.
+brush-library-export-refusal-no-brushes = Escolha pelo menos um pincel para exportar.

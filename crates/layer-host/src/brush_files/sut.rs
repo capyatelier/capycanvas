@@ -1,7 +1,8 @@
 use super::sqlite::{self, Table, Value};
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack_assets,
-    normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset, store_tip_asset,
+    manifest_refusal, normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset,
+    store_tip_asset,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -12,7 +13,10 @@ use layer_core::{
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
-use layer_ui::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef};
+use layer_ui::brush_pack::{
+    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
+    PortableBrushRef,
+};
 use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::FRAC_PI_2;
@@ -413,12 +417,12 @@ pub fn read_sut(
     document_ppi: Option<f64>,
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
-) -> Result<ReadBrushArchive, String> {
+) -> Result<ReadBrushArchive, BrushImportRefusal> {
     check_cancelled(cancelled)?;
     budget.charge_file()?;
     budget.charge_bytes(bytes.len() as u64)?;
-    let db = sqlite::open(bytes).ok_or("Not a readable Clip Studio brush database")?;
-    let nodes = db.table("Node").ok_or("Clip Studio brush file is missing its Node table")?;
+    let db = sqlite::open(bytes).ok_or(BrushImportRefusal::Unreadable)?;
+    let nodes = db.table("Node").ok_or(BrushImportRefusal::DamagedFile)?;
     let variants = db.table("Variant");
     let materials = db.table("MaterialFile");
     let ppi = document_ppi.filter(|p| p.is_finite() && *p > 0.0).unwrap_or(DEFAULT_CSP_PPI);
@@ -497,7 +501,7 @@ pub fn read_sut(
             } else {
                 let mut tip_assets = Vec::new();
                 for key in &keys {
-                    let hit = lookup_cached(&mut tip_cache, key, || -> Result<_, String> {
+                    let hit = lookup_cached(&mut tip_cache, key, || -> Result<_, BrushImportRefusal> {
                         let Some(mats) = materials.as_ref() else { return Ok(None); };
                         let Some((png, _, is_thumb)) = material_png(mats, key) else { return Ok(None); };
                         let Some((w, h, pixels)) = decode_csp_ink(&png, cancelled) else { return Ok(None); };
@@ -645,7 +649,7 @@ pub fn read_sut(
         }
         let mut texture = None;
         if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
-            let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, String> {
+            let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
                 let Some(mats) = materials.as_ref() else { return Ok(None); };
                 let Some((png, layer_size, is_thumb)) = material_png(mats, &tex_key) else { return Ok(None); };
                 let Some((w, h, pixels)) = decode_csp_ink(&png, cancelled) else { return Ok(None); };
@@ -692,27 +696,27 @@ pub fn read_sut(
     }
 
     if skipped_non_brush > 0 {
-        push_note(&mut notes, format!("Skipped {skipped_non_brush} non-brush subtool(s) in this Clip Studio file."));
+        push_note(&mut notes, BrushImportNote::SutSkippedNonBrushes { count: skipped_non_brush });
     }
     if missing_materials > 0 {
-        push_note(&mut notes, "Some referenced Clip Studio materials weren't included; round tips or plain strokes stand in.");
+        push_note(&mut notes, BrushImportNote::SutMissingMaterials);
     }
     if used_default_mm_ppi {
-        push_note(&mut notes, "Physical millimeter sizes were converted at 350 PPI.");
+        push_note(&mut notes, BrushImportNote::SutPhysicalSizeDefaultPpi);
     }
     if any_thumb_tip {
-        push_note(&mut notes, "Brush tips use thumbnail previews from the Clip Studio file.");
+        push_note(&mut notes, BrushImportNote::SutPreviewTips);
     }
     if any_downsampled {
-        push_note(&mut notes, "Tips larger than 512 px were downsampled while keeping each brush's size.");
+        push_note(&mut notes, BrushImportNote::TipsScaledDown);
     }
     if truncated {
-        push_note(&mut notes, format!("Only the first {MOST_BRUSHES} brushes in this Clip Studio file were imported."));
+        push_note(&mut notes, BrushImportNote::SutBrushLimit { limit: MOST_BRUSHES });
     }
     if manifest.brushes.is_empty() {
-        return Err("This Clip Studio file holds no importable brushes".into());
+        return Err(BrushImportRefusal::NoImportableBrushes);
     }
     finalize_pack_assets(&mut manifest, &assets);
-    manifest.validate().map_err(|e| e.to_string())?;
+    manifest.validate().map_err(manifest_refusal)?;
     Ok(ReadBrushArchive { manifest, assets, notes })
 }

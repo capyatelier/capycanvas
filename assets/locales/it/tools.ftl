@@ -693,3 +693,39 @@ brush-library-export-abr-loss-curves = Le curve penna personalizzate non vengono
 brush-library-export-abr-loss-taper = Le impostazioni di assottigliamento del tratto non vengono salvate nei file .abr.
 brush-library-export-abr-loss-secondary-color = I colori secondari personalizzati non vengono salvati nei file .abr.
 brush-library-export-abr-loss-builtin-paper = Le texture carta integrate non vengono incluse nei file .abr.
+brush-library-import-note-tips-scaled-down = Le punte più grandi di 512 px sono state ridotte mantenendo la dimensione di ciascun pennello.
+brush-library-import-note-abr-damaged-sections = Parti danneggiate o non supportate di { $file } sono state saltate.
+brush-library-import-note-abr-unsupported-dynamics = Alcune dinamiche della penna di Photoshop non sono supportate e sono state disattivate.
+brush-library-import-note-abr-bristle-tips = Le punte a setole ed erodibili di Photoshop sono state importate come punte rotonde.
+brush-library-import-note-abr-color-purity = La purezza del colore di Photoshop non è supportata ed è stata disattivata.
+brush-library-import-note-abr-dual-brush = I pennelli doppi di Photoshop vengono importati solo con la prima punta.
+brush-library-import-note-abr-wet-edges = I bordi bagnati non sono supportati e sono stati disattivati.
+brush-library-import-note-abr-tip-noise = Il disturbo della punta non è supportato ed è stato disattivato.
+brush-library-import-note-abr-blend-mode = Un metodo di fusione di Photoshop non supportato è stato impostato su Normale.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] Saltato 1 pennello con immagine della punta mancante.
+   *[other] Saltati { $count } pennelli con immagini della punta mancanti.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] 1 pennello faceva riferimento a una texture mancante ed è stato importato senza texture.
+   *[other] { $count } pennelli facevano riferimento a texture mancanti e sono stati importati senza texture.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] Saltato 1 strumento non pennello in questo file Clip Studio.
+   *[other] Saltati { $count } strumenti non pennello in questo file Clip Studio.
+}
+brush-library-import-note-sut-missing-materials = Alcune punte o texture di Clip Studio non erano incluse, quindi sono state usate punte rotonde o tratti uniformi.
+brush-library-import-note-sut-mm-ppi = Le dimensioni in millimetri dei pennelli sono state convertite a 350 PPI.
+brush-library-import-note-sut-preview-tips = Le punte usano le immagini di anteprima del file Clip Studio.
+brush-library-import-note-sut-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo file Clip Studio.
+brush-library-import-refusal-cancelled = Importazione dei pennelli annullata.
+brush-library-import-refusal-memory-budget = Questo file di pennelli è troppo grande per la memoria disponibile.
+brush-library-import-refusal-too-many-files = Sono stati selezionati troppi file di pennelli insieme.
+brush-library-import-refusal-too-many-brushes = Questa importazione contiene troppi pennelli.
+brush-library-import-refusal-too-many-assets = Questa importazione contiene troppe punte e texture.
+brush-library-import-refusal-unsupported-version = Questo file di pennelli usa una versione di formato non supportata.
+brush-library-import-refusal-damaged-file = Questo file di pennelli è danneggiato e non può essere letto.
+brush-library-import-refusal-missing-asset = In questo file di pennelli manca un'immagine di punta o texture.
+brush-library-import-refusal-invalid-image = Questo file di pennelli contiene un'immagine di punta o texture illeggibile.
+brush-library-import-refusal-no-brushes = Questo file non contiene pennelli importabili.
+brush-library-export-refusal-no-brushes = Scegli almeno un pennello da esportare.

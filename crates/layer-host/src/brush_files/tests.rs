@@ -3,7 +3,10 @@ use super::*;
 use layer_core::authored::PortableId;
 use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
 use layer_core::{BrushBlendMode, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement, TaperMode};
-use layer_ui::brush_pack::{BrushArchiveKind, BrushArchiveManifest, PackBrush, PackSet, PortableBrushRef, PortableSetRef};
+use layer_ui::brush_pack::{
+    BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
+    PackSet, PortableBrushRef, PortableSetRef,
+};
 use layer_ui::paper_library::{BrushAssetKind, stored_paper};
 use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip};
 use psd_format::abr::{AbrSample, LegacyBrush, LegacyTip, write_v12, write_v6_folders};
@@ -146,9 +149,10 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     let SavedBrushTexture::Image { asset: tex_asset } = b0.texture.as_ref().unwrap() else { panic!() };
     let tex_img = stored_paper(layer_core::paper::paper_id_from_asset(tex_asset).unwrap(), &parsed.assets[&(BrushAssetKind::Texture, layer_core::paper::paper_id_from_asset(tex_asset).unwrap().into())]).unwrap();
     assert_eq!(tex_img.extent, [16, 8]);
-    assert!(parsed.notes.iter().any(|n| n.contains("512 px")));
-    assert!(parsed.notes.iter().any(|n| n.contains("Dual brushes")));
-    assert!(parsed.notes.iter().any(|n| n.contains("missing")));
+    assert!(parsed.notes.contains(&BrushImportNote::TipsScaledDown));
+    assert!(parsed.notes.contains(&BrushImportNote::AbrDualBrushFirstTipOnly));
+    assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTips { count: 1 }));
+    assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTextures { count: 1 }));
 }
 
 #[test]
@@ -186,7 +190,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
 
     let abr_bytes = export_abr(&manifest, |kind, id| match (kind, id) {
         (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
-        _ => Err("missing".into()),
+        _ => Err(BrushImportRefusal::MissingAsset),
     }).unwrap();
     let (ver, samp_n, desc_n, has_phry) = independent_v6_check(&abr_bytes).expect("independent v6 reader");
     assert_eq!((ver, samp_n, desc_n, has_phry), (6, 1, 1, true));
@@ -352,14 +356,14 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
     assert_eq!(missing.set, None);
     assert_eq!(missing.tip, Some(SavedBrushTip::Round));
 
-    assert!(at_default.notes.iter().any(|n| n.contains("non-brush")));
-    assert!(at_default.notes.iter().any(|n| n.contains("350 PPI")));
-    assert!(at_default.notes.iter().any(|n| n.contains("thumbnail")));
-    assert!(at_default.notes.iter().any(|n| n.contains("materials")));
+    assert!(at_default.notes.contains(&BrushImportNote::SutSkippedNonBrushes { count: 1 }));
+    assert!(at_default.notes.contains(&BrushImportNote::SutPhysicalSizeDefaultPpi));
+    assert!(at_default.notes.contains(&BrushImportNote::SutPreviewTips));
+    assert!(at_default.notes.contains(&BrushImportNote::SutMissingMaterials));
 
     let at_600 = read_sut(&db, "pack.sutg", Some(600.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert!((at_600.manifest.brushes[0].settings["size"] - (2.0 * 600.0 / 25.4) as f32).abs() < 0.05);
-    assert!(!at_600.notes.iter().any(|n| n.contains("350 PPI")));
+    assert!(!at_600.notes.contains(&BrushImportNote::SutPhysicalSizeDefaultPpi));
 
     let many_nodes: Vec<Vec<SqlValue>> = (1..=260).map(|i| vec![SqlValue::Text(format!("B{i}")), SqlValue::Int(i)]).collect();
     let many_vars: Vec<Vec<SqlValue>> = (1..=260).map(|i| vec![SqlValue::Int(i), SqlValue::Real(12.0)]).collect();
@@ -369,7 +373,7 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
     ]);
     let big = read_sut(&big_db, "big.sutg", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
     assert_eq!(big.manifest.brushes.len(), 256);
-    assert!(big.notes.iter().any(|n| n.contains("256")));
+    assert!(big.notes.contains(&BrushImportNote::SutBrushLimit { limit: 256 }));
     let _ = BrushTipOrder::Repeat;
 }
 
@@ -383,8 +387,8 @@ fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
         curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), texture: None, brush_type: None, meta: None,
     });
     let mut capy_seed = Vec::new();
-    write_capybrushes(&mut capy_seed, &manifest, |_, _| Err("none".into())).unwrap();
-    let abr_seed = export_abr(&manifest, |_, _| Err("none".into())).unwrap();
+    write_capybrushes(&mut capy_seed, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let abr_seed = export_abr(&manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
     let sut_seed = test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Pen".into()), SqlValue::Int(1)]]),
         ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL)", vec![vec![SqlValue::Int(1), SqlValue::Real(10.0)]]),
@@ -579,8 +583,8 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert_eq!(b.settings.get("charge"), Some(&0.70));
     assert_eq!(b.settings.get("pull"), Some(&0.60));
     assert_eq!(b.settings.get("wetness_jitter"), Some(&0.35));
-    assert!(imported.notes.iter().any(|n| n.contains("Wet edges")));
-    assert!(!imported.notes.iter().any(|n| n.contains("tip noise")));
+    assert!(imported.notes.contains(&BrushImportNote::AbrWetEdgesLeftOff));
+    assert!(!imported.notes.contains(&BrushImportNote::AbrTipNoiseLeftOff));
 
     let u_root = vec![1, 1, 1, 1];
     let u_b1 = vec![2, 2, 2, 2];
@@ -601,4 +605,160 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert!((sb.settings["pull"] - 0.75).abs() < 1e-5);
     assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);
     assert_eq!(sb.settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
+}
+
+#[test]
+fn brush_import_notes_and_refusals_localize_on_sheet() {
+    use layer_ui::brush_library::{BrushLibrarySheetView, ResolvedLibrary};
+    use layer_ui::brush_pack::{
+        ImportFileSummary, StagedBrushImport, build_import_file_summary,
+    };
+    use layer_ui::paper_library::BrushAssetCapacity;
+    use layer_ui::{Localizer, Platform, UiLanguage, UiSession, new_drawing};
+
+    let cancel = AtomicBool::new(false);
+    let preset = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Dual"))
+        .with(
+            "Brsh",
+            Value::Descriptor(
+                Descriptor::new("computedBrush")
+                    .with("Dmtr", unit_f(b"#Pxl", 32.0))
+                    .with("Hrdn", unit_f(b"#Prc", 80.0)),
+            ),
+        )
+        .with(
+            "dualBrush",
+            Value::Descriptor(
+                Descriptor::new("dualBrush").with("useDualBrush", Value::Boolean(true)),
+            ),
+        );
+    let mut damaged_abr = write_v6_folders(2, &[], &[], &[preset], &[vec![]], true).unwrap();
+    damaged_abr.extend_from_slice(b"8BIMsamp\x00\x00\x00\x10\xFF\xFF");
+
+    let parsed = read_brush_file(
+        &mut Cursor::new(&damaged_abr),
+        "damaged.abr",
+        None,
+        &mut BrushJobBudget::for_process(),
+        &cancel,
+    )
+    .unwrap();
+    assert!(parsed.notes.contains(&BrushImportNote::AbrDamagedSections {
+        file: "damaged.abr".into(),
+    }));
+    assert!(parsed.notes.contains(&BrushImportNote::AbrDualBrushFirstTipOnly));
+
+    let refused = read_brush_file(
+        &mut Cursor::new(b"\x00\x06\x00\x028BIMdesc\x00\x00\x00\x04\x00\x00"),
+        "broken.abr",
+        None,
+        &mut BrushJobBudget::for_process(),
+        &cancel,
+    )
+    .unwrap_err();
+
+    let en = Localizer::shared(UiLanguage::English);
+    let ja = Localizer::shared(UiLanguage::Japanese);
+    let doc = new_drawing(32, 32, &ja).unwrap();
+    let mut session = UiSession::new_localized(
+        crate::Renderer::default(),
+        doc,
+        [256, 256],
+        Platform::Gtk,
+        ja.clone(),
+    )
+    .unwrap();
+    let tools = session.editing_state().tools;
+    let resolved = ResolvedLibrary::of(&tools);
+    let mut next_swatch = 0;
+    let (summary, previews) = build_import_file_summary(
+        (7, &mut next_swatch),
+        0,
+        "damaged.abr".into(),
+        &parsed.manifest,
+        None,
+        (&tools, &resolved, &ja),
+    );
+    let summary = summary.with_notes(parsed.notes.clone());
+    let broken = ImportFileSummary::unreadable("broken.abr".into(), refused);
+    session.open_brush_import_sheet(StagedBrushImport {
+        token: 7,
+        files: vec![summary, broken],
+        capacity: BrushAssetCapacity {
+            used_entries: 0,
+            max_entries: 1024,
+            used_bytes: 0,
+            max_bytes: 256 << 20,
+        },
+        mixed_other_files: false,
+        preview_brushes: previews,
+        preview_assets: Vec::new(),
+    });
+    let view = session
+        .state()
+        .brush_settings
+        .as_ref()
+        .and_then(|v| v.library.as_deref())
+        .expect("Brush Library view should be open");
+    let Some(BrushLibrarySheetView::Import { files, .. }) = view.sheet.as_ref() else {
+        panic!("expected Import sheet");
+    };
+    assert_eq!(files.len(), 2);
+    let expected_ja_notes: Vec<String> = parsed.notes.iter().map(|n| n.message(&ja)).collect();
+    let expected_en_notes: Vec<String> = parsed.notes.iter().map(|n| n.message(&en)).collect();
+    assert_eq!(files[0].notes, expected_ja_notes);
+    for (rendered, english) in files[0].notes.iter().zip(&expected_en_notes) {
+        assert_ne!(rendered, english, "import note stayed raw English");
+    }
+    assert_eq!(files[1].unreadable_reason, Some(refused.message(&ja)));
+    assert_ne!(files[1].unreadable_reason, Some(refused.message(&en)));
+
+    let all_notes = [
+        BrushImportNote::TipsScaledDown,
+        BrushImportNote::AbrDamagedSections { file: "a.abr".into() },
+        BrushImportNote::AbrUnsupportedDynamics,
+        BrushImportNote::AbrBristleTipsRound,
+        BrushImportNote::AbrColorPurityLeftOff,
+        BrushImportNote::AbrDualBrushFirstTipOnly,
+        BrushImportNote::AbrWetEdgesLeftOff,
+        BrushImportNote::AbrTipNoiseLeftOff,
+        BrushImportNote::AbrUnsupportedBlendMode,
+        BrushImportNote::AbrMissingTips { count: 1 },
+        BrushImportNote::AbrMissingTips { count: 3 },
+        BrushImportNote::AbrMissingTextures { count: 1 },
+        BrushImportNote::AbrMissingTextures { count: 2 },
+        BrushImportNote::SutSkippedNonBrushes { count: 1 },
+        BrushImportNote::SutSkippedNonBrushes { count: 4 },
+        BrushImportNote::SutMissingMaterials,
+        BrushImportNote::SutPhysicalSizeDefaultPpi,
+        BrushImportNote::SutPreviewTips,
+        BrushImportNote::SutBrushLimit { limit: 256 },
+    ];
+    for note in &all_notes {
+        let ja_text = note.message(&ja);
+        let en_text = note.message(&en);
+        assert!(!ja_text.is_empty());
+        assert_ne!(ja_text, en_text, "note {note:?} stayed English in Japanese");
+    }
+    let all_refusals = [
+        BrushImportRefusal::Unreadable,
+        BrushImportRefusal::Cancelled,
+        BrushImportRefusal::MemoryBudget,
+        BrushImportRefusal::TooManyFiles,
+        BrushImportRefusal::TooManyBrushes,
+        BrushImportRefusal::TooManyAssets,
+        BrushImportRefusal::UnsupportedVersion,
+        BrushImportRefusal::DamagedFile,
+        BrushImportRefusal::MissingAsset,
+        BrushImportRefusal::InvalidImage,
+        BrushImportRefusal::NoImportableBrushes,
+        BrushImportRefusal::ExportNoBrushes,
+    ];
+    for refusal in all_refusals {
+        let ja_text = refusal.message(&ja);
+        let en_text = refusal.message(&en);
+        assert!(!ja_text.is_empty());
+        assert_ne!(ja_text, en_text, "refusal {refusal:?} stayed English in Japanese");
+    }
 }

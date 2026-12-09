@@ -123,10 +123,10 @@ pub use brush_library::{
     kind_mismatch_reason, LIBRARY_TOOLS, MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
 };
 pub use brush_pack::{
-    BrushArchiveKind, BrushArchiveManifest, BrushExportTarget, BrushLibraryHostRequest,
-    ImportFileChoice, ImportFileDestination, ImportFileSummary, ImportPackFilePlan,
-    PackWorkspaceTiles, RestoreBackupMode, StagedBrushBackup, StagedBrushImport, TileDiffEntry,
-    TileDiffKind, IMPORT_SWATCH_FIRST,
+    BrushArchiveKind, BrushArchiveManifest, BrushExportTarget, BrushImportNote, BrushImportRefusal,
+    BrushLibraryHostRequest, ImportFileChoice, ImportFileDestination, ImportFileSummary,
+    ImportPackFilePlan, PackWorkspaceTiles, RestoreBackupMode, StagedBrushBackup,
+    StagedBrushImport, TileDiffEntry, TileDiffKind, IMPORT_SWATCH_FIRST,
 };
 mod brush_settings;
 mod brush_previews;

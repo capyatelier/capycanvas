@@ -1671,14 +1671,14 @@ fn import_notes_and_abr_export_sheet_surface_loss_notes_and_emit_request() {
     let resolved = ResolvedLibrary::of(&s.tools);
     let mut next_swatch = 0;
     let (summary, previews) = build_import_file_summary((11, &mut next_swatch), 0, "ink.abr".into(), &pack, None, (&s.tools, &resolved, &loc));
-    let note = "Dual brushes aren't supported; their primary tip was imported.".to_string();
+    let note = crate::brush_pack::BrushImportNote::AbrDualBrushFirstTipOnly;
     s.open_brush_import_sheet(StagedBrushImport {
         token: 11, files: vec![summary.with_notes(vec![note.clone()])],
         capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
         mixed_other_files: false, preview_brushes: previews, preview_assets: Vec::new(),
     });
     let Some(BrushLibrarySheetView::Import { files, .. }) = library_view(&s).sheet else { panic!("expected Import") };
-    assert_eq!(files[0].notes, vec![note]);
+    assert_eq!(files[0].notes, vec![note.message(&loc)]);
 
     let target = BrushExportTarget::Brush { id: pencil_id };
     brush_library(&mut s, BrushLibraryAction::PromptExportAbr { target: target.clone() }).unwrap();

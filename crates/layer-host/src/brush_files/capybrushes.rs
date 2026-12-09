@@ -1,8 +1,8 @@
-use super::{check_cancelled, BrushJobBudget};
+use super::{check_cancelled, manifest_refusal, BrushJobBudget};
 use layer_core::package::archive::{crc32, write_archive, Directory, InputMember, BRUSHES_MIMETYPE};
 use layer_ui::brush_pack::{
-    canonical_asset_path, parse_manifest_strict, BrushArchiveManifest, PackAsset,
-    MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA,
+    canonical_asset_path, parse_manifest_strict, BrushArchiveManifest, BrushImportNote,
+    BrushImportRefusal, PackAsset, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA,
 };
 use layer_ui::paper_library::{sha256_hex, stored_paper, stored_tip, BrushAssetKind, BRUSH_ASSET_BYTES};
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,39 +13,43 @@ use std::sync::atomic::AtomicBool;
 pub struct ReadBrushArchive {
     pub manifest: BrushArchiveManifest,
     pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
-    pub notes: Vec<String>,
+    pub notes: Vec<BrushImportNote>,
 }
 
 pub(super) fn read_archive_manifest<R: Read + Seek>(
     input: &mut R, budget: Option<&mut BrushJobBudget>,
-) -> Result<(Directory, BrushArchiveManifest), String> {
-    let dir = Directory::read_with_mimetype(input, BRUSHES_MIMETYPE, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA as u64)?;
-    let member = dir.member("manifest.json").cloned().ok_or_else(|| "Missing brush manifest".to_string())?;
+) -> Result<(Directory, BrushArchiveManifest), BrushImportRefusal> {
+    let dir = Directory::read_with_mimetype(input, BRUSHES_MIMETYPE, MAX_BRUSH_ARCHIVE_ENTRIES, MAX_BRUSH_ARCHIVE_METADATA as u64)
+        .map_err(|_| BrushImportRefusal::Unreadable)?;
+    let member = dir.member("manifest.json").cloned().ok_or(BrushImportRefusal::DamagedFile)?;
     if let Some(budget) = budget { budget.charge_bytes(member.length)?; }
-    let bytes = dir.read_member(input, &member, MAX_BRUSH_ARCHIVE_METADATA)?;
-    let manifest = parse_manifest_strict(&bytes).map_err(|e| e.to_string())?;
+    let bytes = dir.read_member(input, &member, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::DamagedFile)?;
+    let manifest = parse_manifest_strict(&bytes).map_err(manifest_refusal)?;
     Ok((dir, manifest))
 }
 
 pub fn write_capybrushes(
-    output: &mut impl Write, manifest: &BrushArchiveManifest, mut load_asset_png: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, String>,
-) -> Result<(), String> {
+    output: &mut impl Write, manifest: &BrushArchiveManifest, mut load_asset_png: impl FnMut(BrushAssetKind, &str) -> Result<Vec<u8>, BrushImportRefusal>,
+) -> Result<(), BrushImportRefusal> {
     let required = manifest.required_assets();
     let mut final_manifest = manifest.clone();
     final_manifest.assets.clear();
     let (mut asset_blobs, mut total_png_bytes) = (Vec::with_capacity(required.len()), 0u64);
     for (kind, id) in required {
         let png = load_asset_png(kind, &id)?;
-        match kind { BrushAssetKind::Tip => { stored_tip(&id, &png)?; } BrushAssetKind::Texture => { stored_paper(&id, &png)?; } }
-        total_png_bytes = total_png_bytes.checked_add(png.len() as u64).ok_or("Brush file exceeds size limit")?;
-        if total_png_bytes > BRUSH_ASSET_BYTES { return Err("Brush file exceeds asset size limit".into()); }
+        match kind {
+            BrushAssetKind::Tip => { stored_tip(&id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; }
+            BrushAssetKind::Texture => { stored_paper(&id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; }
+        }
+        total_png_bytes = total_png_bytes.checked_add(png.len() as u64).ok_or(BrushImportRefusal::TooManyAssets)?;
+        if total_png_bytes > BRUSH_ASSET_BYTES { return Err(BrushImportRefusal::TooManyAssets); }
         let path = canonical_asset_path(kind, &id);
         final_manifest.assets.push(PackAsset { kind, id, path: path.clone(), sha256: sha256_hex(&png), bytes: png.len() as u64 });
         asset_blobs.push((path, png));
     }
-    final_manifest.validate().map_err(|e| e.to_string())?;
-    let manifest_bytes = serde_json::to_vec(&final_manifest).map_err(|e| e.to_string())?;
-    if manifest_bytes.len() > MAX_BRUSH_ARCHIVE_METADATA { return Err("Brush manifest exceeds size limit".into()); }
+    final_manifest.validate().map_err(manifest_refusal)?;
+    let manifest_bytes = serde_json::to_vec(&final_manifest).map_err(|_| BrushImportRefusal::DamagedFile)?;
+    if manifest_bytes.len() > MAX_BRUSH_ARCHIVE_METADATA { return Err(BrushImportRefusal::TooManyAssets); }
     let (mut mime_reader, mut manifest_reader) = (Cursor::new(BRUSHES_MIMETYPE), Cursor::new(manifest_bytes.as_slice()));
     let mut asset_readers: Vec<_> = asset_blobs.into_iter().map(|(p, b)| (p, b.len() as u64, crc32(&b), Cursor::new(b))).collect();
     let mut members = Vec::with_capacity(2 + asset_readers.len());
@@ -54,37 +58,37 @@ pub fn write_capybrushes(
     for (path, length, crc, reader) in &mut asset_readers {
         members.push(InputMember { name: path.as_str(), length: *length, crc32: *crc, input: reader });
     }
-    write_archive(output, &mut members, MAX_BRUSH_ARCHIVE_METADATA)
+    write_archive(output, &mut members, MAX_BRUSH_ARCHIVE_METADATA).map_err(|_| BrushImportRefusal::Unreadable)
 }
 
-pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushArchive, String> {
+pub fn read_capybrushes<R: Read + Seek>(input: &mut R, budget: &mut BrushJobBudget, cancelled: &AtomicBool) -> Result<ReadBrushArchive, BrushImportRefusal> {
     check_cancelled(cancelled)?;
     budget.charge_file()?;
-    if input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())? > budget.max_bytes { return Err("Brush file exceeds the memory budget".into()); }
+    if input.seek(SeekFrom::End(0)).map_err(|_| BrushImportRefusal::Unreadable)? > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
     let (dir, manifest) = read_archive_manifest(input, Some(budget))?;
     check_cancelled(cancelled)?;
     budget.charge_brushes(manifest.brushes.len())?;
     let mut expected_paths = BTreeSet::from(["mimetype".to_string(), "manifest.json".to_string()]);
     let mut total_png_bytes = 0u64;
     for asset in &manifest.assets {
-        let Some(member) = dir.member(&asset.path) else { return Err("Brush file is missing a declared tip or texture".into()); };
-        if member.compressed_length.is_some() || member.length != asset.bytes { return Err("Brush asset length or encoding is invalid".into()); }
-        total_png_bytes = total_png_bytes.checked_add(asset.bytes).ok_or("Brush file exceeds size limit")?;
+        let Some(member) = dir.member(&asset.path) else { return Err(BrushImportRefusal::MissingAsset); };
+        if member.compressed_length.is_some() || member.length != asset.bytes { return Err(BrushImportRefusal::DamagedFile); }
+        total_png_bytes = total_png_bytes.checked_add(asset.bytes).ok_or(BrushImportRefusal::TooManyAssets)?;
         expected_paths.insert(asset.path.clone());
     }
-    if dir.members.len() != expected_paths.len() { return Err("Brush file contains unexpected archive entries".into()); }
+    if dir.members.len() != expected_paths.len() { return Err(BrushImportRefusal::DamagedFile); }
     budget.charge_assets(manifest.assets.len(), total_png_bytes)?;
     let mut assets = BTreeMap::new();
     for asset in &manifest.assets {
         check_cancelled(cancelled)?;
         let member = dir.member(&asset.path).unwrap().clone();
-        let png = dir.read_member(input, &member, asset.bytes as usize)?;
-        if sha256_hex(&png) != asset.sha256 { return Err("Brush asset checksum does not match manifest".into()); }
+        let png = dir.read_member(input, &member, asset.bytes as usize).map_err(|_| BrushImportRefusal::DamagedFile)?;
+        if sha256_hex(&png) != asset.sha256 { return Err(BrushImportRefusal::DamagedFile); }
         let decoded_bytes = match asset.kind {
-            BrushAssetKind::Tip => { let (w, h, _) = stored_tip(&asset.id, &png)?; u64::from(w).saturating_mul(u64::from(h)) }
-            BrushAssetKind::Texture => { let s = stored_paper(&asset.id, &png)?; u64::from(s.extent[0]).saturating_mul(u64::from(s.extent[1])) }
+            BrushAssetKind::Tip => { let (w, h, _) = stored_tip(&asset.id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; u64::from(w).saturating_mul(u64::from(h)) }
+            BrushAssetKind::Texture => { let s = stored_paper(&asset.id, &png).map_err(|_| BrushImportRefusal::InvalidImage)?; u64::from(s.extent[0]).saturating_mul(u64::from(s.extent[1])) }
         };
-        if decoded_bytes > budget.max_bytes { return Err("Brush asset exceeds the memory budget".into()); }
+        if decoded_bytes > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
         assets.insert((asset.kind, asset.id.clone()), png);
     }
     Ok(ReadBrushArchive { manifest, assets, notes: Vec::new() })
@@ -163,11 +167,11 @@ mod tests {
             .apply(&mut tools, &mut slots, &loc)
             .unwrap();
 
-        let load_png = |kind: BrushAssetKind, id: &str| -> Result<Vec<u8>, String> {
+        let load_png = |kind: BrushAssetKind, id: &str| -> Result<Vec<u8>, BrushImportRefusal> {
             match (kind, id) {
                 (BrushAssetKind::Tip, i) if i == tip_id => Ok(tip_png.clone()),
                 (BrushAssetKind::Texture, i) if i == tex_id => Ok(tex_png.clone()),
-                _ => Err("missing test asset".into()),
+                _ => Err(BrushImportRefusal::MissingAsset),
             }
         };
 

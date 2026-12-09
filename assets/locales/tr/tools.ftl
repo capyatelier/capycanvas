@@ -692,3 +692,39 @@ brush-library-export-abr-loss-curves = Özel kalem eğrileri .abr dosyalarında 
 brush-library-export-abr-loss-taper = Çizgi inceltme ayarları .abr dosyalarında saklanmaz.
 brush-library-export-abr-loss-secondary-color = Özel ikincil renkler .abr dosyalarında saklanmaz.
 brush-library-export-abr-loss-builtin-paper = Yerleşik kağıt dokuları .abr dosyalarına gömülmez.
+brush-library-import-note-tips-scaled-down = 512 px boyutundan büyük uçlar her fırçanın boyutu korunarak küçültüldü.
+brush-library-import-note-abr-damaged-sections = { $file } içindeki hasarlı veya desteklenmeyen bölümler atlandı.
+brush-library-import-note-abr-unsupported-dynamics = Bazı Photoshop kalem dinamikleri desteklenmiyor ve kapatıldı.
+brush-library-import-note-abr-bristle-tips = Kıl ve aşınabilir Photoshop uçları yuvarlak uç olarak içe aktarıldı.
+brush-library-import-note-abr-color-purity = Photoshop renk saflığı desteklenmiyor ve kapatıldı.
+brush-library-import-note-abr-dual-brush = Photoshop çift fırçaları yalnızca ilk ucuyla içe aktarılır.
+brush-library-import-note-abr-wet-edges = Islak kenarlar desteklenmiyor ve kapatıldı.
+brush-library-import-note-abr-tip-noise = Uç paraziti desteklenmiyor ve kapatıldı.
+brush-library-import-note-abr-blend-mode = Desteklenmeyen bir Photoshop karıştırma modu Normal olarak ayarlandı.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] Uç görseli eksik olan 1 fırça atlandı.
+   *[other] Uç görselleri eksik olan { $count } fırça atlandı.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] 1 fırça eksik bir dokuya başvuruyordu ve dokusuz içe aktarıldı.
+   *[other] { $count } fırça eksik dokulara başvuruyordu ve dokusuz içe aktarıldı.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] Bu Clip Studio dosyasındaki fırça olmayan 1 araç atlandı.
+   *[other] Bu Clip Studio dosyasındaki fırça olmayan { $count } araç atlandı.
+}
+brush-library-import-note-sut-missing-materials = Bazı Clip Studio uçları veya dokuları dahil edilmediği için yuvarlak uçlar veya düz çizgiler kullanıldı.
+brush-library-import-note-sut-mm-ppi = Milimetre cinsinden fırça boyutları 350 PPI ile dönüştürüldü.
+brush-library-import-note-sut-preview-tips = Fırça uçları Clip Studio dosyasındaki önizleme görsellerini kullanır.
+brush-library-import-note-sut-brush-limit = Bu Clip Studio dosyasındaki yalnızca ilk { $limit } fırça içe aktarıldı.
+brush-library-import-refusal-cancelled = Fırça içe aktarma iptal edildi.
+brush-library-import-refusal-memory-budget = Bu fırça dosyası kullanılabilir bellek için çok büyük.
+brush-library-import-refusal-too-many-files = Aynı anda çok fazla fırça dosyası seçildi.
+brush-library-import-refusal-too-many-brushes = Bu içe aktarmada çok fazla fırça var.
+brush-library-import-refusal-too-many-assets = Bu içe aktarmada çok fazla uç ve doku var.
+brush-library-import-refusal-unsupported-version = Bu fırça dosyası desteklenmeyen bir biçim sürümü kullanıyor.
+brush-library-import-refusal-damaged-file = Bu fırça dosyası hasarlı ve okunamıyor.
+brush-library-import-refusal-missing-asset = Bu fırça dosyasında bir uç veya doku görseli eksik.
+brush-library-import-refusal-invalid-image = Bu fırça dosyası okunamayan bir uç veya doku görseli içeriyor.
+brush-library-import-refusal-no-brushes = Bu dosya içe aktarılabilecek fırça içermiyor.
+brush-library-export-refusal-no-brushes = Dışa aktarmak için en az bir fırça seçin.

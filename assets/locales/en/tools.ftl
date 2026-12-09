@@ -694,3 +694,39 @@ brush-library-export-abr-loss-curves = Custom pen curves aren't stored in .abr f
 brush-library-export-abr-loss-taper = Stroke taper settings aren't stored in .abr files.
 brush-library-export-abr-loss-secondary-color = Custom secondary colors aren't stored in .abr files.
 brush-library-export-abr-loss-builtin-paper = Built-in paper textures aren't embedded in .abr files.
+brush-library-import-note-tips-scaled-down = Tips larger than 512 px were scaled down while keeping each brush's size.
+brush-library-import-note-abr-damaged-sections = Skipped damaged or unsupported parts of { $file }.
+brush-library-import-note-abr-unsupported-dynamics = Some Photoshop pen dynamics aren't supported and were left off.
+brush-library-import-note-abr-bristle-tips = Bristle and erodible Photoshop tips were imported as round tips.
+brush-library-import-note-abr-color-purity = Photoshop color purity isn't supported and was left off.
+brush-library-import-note-abr-dual-brush = Photoshop dual brushes import with their first tip only.
+brush-library-import-note-abr-wet-edges = Wet edges aren't supported and were left off.
+brush-library-import-note-abr-tip-noise = Tip noise isn't supported and was left off.
+brush-library-import-note-abr-blend-mode = An unsupported Photoshop blend mode was set to Normal.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] Skipped 1 brush whose tip image was missing.
+   *[other] Skipped { $count } brushes whose tip images were missing.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] 1 brush referenced a missing texture and was imported without texture.
+   *[other] { $count } brushes referenced missing textures and were imported without texture.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] Skipped 1 non-brush tool in this Clip Studio file.
+   *[other] Skipped { $count } non-brush tools in this Clip Studio file.
+}
+brush-library-import-note-sut-missing-materials = Some Clip Studio tips or textures weren't included, so round tips or plain strokes were used.
+brush-library-import-note-sut-mm-ppi = Millimeter brush sizes were converted at 350 PPI.
+brush-library-import-note-sut-preview-tips = Brush tips use preview images from the Clip Studio file.
+brush-library-import-note-sut-brush-limit = Only the first { $limit } brushes in this Clip Studio file were imported.
+brush-library-import-refusal-cancelled = Brush import was cancelled.
+brush-library-import-refusal-memory-budget = This brush file is too large for available memory.
+brush-library-import-refusal-too-many-files = Too many brush files were selected at once.
+brush-library-import-refusal-too-many-brushes = This import has too many brushes.
+brush-library-import-refusal-too-many-assets = This import has too many tips and textures.
+brush-library-import-refusal-unsupported-version = This brush file uses an unsupported format version.
+brush-library-import-refusal-damaged-file = This brush file is damaged and can't be read.
+brush-library-import-refusal-missing-asset = This brush file is missing a tip or texture image.
+brush-library-import-refusal-invalid-image = This brush file contains an unreadable tip or texture image.
+brush-library-import-refusal-no-brushes = This file contains no brushes that can be imported.
+brush-library-export-refusal-no-brushes = Choose at least one brush to export.

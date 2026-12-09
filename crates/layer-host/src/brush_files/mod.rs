@@ -14,8 +14,8 @@ use layer_core::tip_masks::{MAX_TIP_SIDE, encode_tip_png, tip_asset_id, tip_iden
 use layer_core::{BrushAccumulation, ImageResolution, MAX_PAPER_IMAGE_EXTENT, MemoryBudget};
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
-    BrushArchiveManifest, MAX_BRUSH_JOB_BRUSHES, PackAsset, PackSet, PortableSetRef,
-    canonical_asset_path,
+    BrushArchiveManifest, BrushImportNote, BrushImportRefusal, MAX_BRUSH_JOB_BRUSHES,
+    ManifestError, PackAsset, PackSet, PortableSetRef, canonical_asset_path,
 };
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
@@ -50,28 +50,35 @@ impl BrushJobBudget {
         }
     }
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self { self.max_bytes = max_bytes; self }
-    pub fn charge_bytes(&mut self, bytes: u64) -> Result<(), String> {
-        self.used_bytes = self.used_bytes.checked_add(bytes).filter(|&n| n <= self.max_bytes).ok_or("Brush import exceeds the memory budget")?;
+    pub fn charge_bytes(&mut self, bytes: u64) -> Result<(), BrushImportRefusal> {
+        self.used_bytes = self.used_bytes.checked_add(bytes).filter(|&n| n <= self.max_bytes).ok_or(BrushImportRefusal::MemoryBudget)?;
         Ok(())
     }
-    pub fn charge_file(&mut self) -> Result<(), String> {
-        self.used_files = self.used_files.checked_add(1).filter(|&n| n <= self.max_files).ok_or("Too many brush files selected at once")?;
+    pub fn charge_file(&mut self) -> Result<(), BrushImportRefusal> {
+        self.used_files = self.used_files.checked_add(1).filter(|&n| n <= self.max_files).ok_or(BrushImportRefusal::TooManyFiles)?;
         Ok(())
     }
-    pub fn charge_brushes(&mut self, count: usize) -> Result<(), String> {
-        self.used_brushes = self.used_brushes.checked_add(count).filter(|&n| n <= self.max_brushes).ok_or("Brush import exceeds the maximum number of brushes")?;
+    pub fn charge_brushes(&mut self, count: usize) -> Result<(), BrushImportRefusal> {
+        self.used_brushes = self.used_brushes.checked_add(count).filter(|&n| n <= self.max_brushes).ok_or(BrushImportRefusal::TooManyBrushes)?;
         Ok(())
     }
-    pub fn charge_assets(&mut self, count: usize, total_png_bytes: u64) -> Result<(), String> {
+    pub fn charge_assets(&mut self, count: usize, total_png_bytes: u64) -> Result<(), BrushImportRefusal> {
         let next = self.used_assets.saturating_add(count);
-        if next > self.max_assets || total_png_bytes > BRUSH_ASSET_BYTES { return Err("Brush import exceeds brush asset capacity".into()); }
+        if next > self.max_assets || total_png_bytes > BRUSH_ASSET_BYTES { return Err(BrushImportRefusal::TooManyAssets); }
         self.used_assets = next;
         self.charge_bytes(total_png_bytes)
     }
 }
 
-pub fn check_cancelled(cancelled: &AtomicBool) -> Result<(), String> {
-    if cancelled.load(Ordering::Relaxed) { Err("Brush import was cancelled".into()) } else { Ok(()) }
+pub fn check_cancelled(cancelled: &AtomicBool) -> Result<(), BrushImportRefusal> {
+    if cancelled.load(Ordering::Relaxed) { Err(BrushImportRefusal::Cancelled) } else { Ok(()) }
+}
+
+pub(super) fn manifest_refusal(err: ManifestError) -> BrushImportRefusal {
+    match err {
+        ManifestError::UnsupportedVersion => BrushImportRefusal::UnsupportedVersion,
+        _ => BrushImportRefusal::DamagedFile,
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -79,7 +86,7 @@ pub struct StagedBrushFile {
     pub source_name: String,
     pub manifest: BrushArchiveManifest,
     pub assets: BTreeMap<(BrushAssetKind, String), Vec<u8>>,
-    pub notes: Vec<String>,
+    pub notes: Vec<BrushImportNote>,
 }
 
 pub fn read_brush_file<R: Read + Seek>(
@@ -88,23 +95,23 @@ pub fn read_brush_file<R: Read + Seek>(
     document_ppi: Option<f64>,
     budget: &mut BrushJobBudget,
     cancelled: &AtomicBool,
-) -> Result<ReadBrushArchive, String> {
+) -> Result<ReadBrushArchive, BrushImportRefusal> {
     check_cancelled(cancelled)?;
-    let size = input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
-    if size > budget.max_bytes { return Err("Brush file exceeds the memory budget".into()); }
-    input.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    let size = input.seek(SeekFrom::End(0)).map_err(|_| BrushImportRefusal::Unreadable)?;
+    if size > budget.max_bytes { return Err(BrushImportRefusal::MemoryBudget); }
+    input.seek(SeekFrom::Start(0)).map_err(|_| BrushImportRefusal::Unreadable)?;
     let mut prefix = vec![0u8; (size as usize).min(8192)];
-    input.read_exact(&mut prefix).map_err(|e| e.to_string())?;
-    input.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    input.read_exact(&mut prefix).map_err(|_| BrushImportRefusal::Unreadable)?;
+    input.seek(SeekFrom::Start(0)).map_err(|_| BrushImportRefusal::Unreadable)?;
     match detect_brush_format(&prefix, source_name) {
         Some(BrushFileFormat::Abr) => {
             let mut bytes = Vec::with_capacity(size as usize);
-            input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            input.read_to_end(&mut bytes).map_err(|_| BrushImportRefusal::Unreadable)?;
             read_abr(&bytes, source_name, budget, cancelled)
         }
         Some(BrushFileFormat::Sut) => {
             let mut bytes = Vec::with_capacity(size as usize);
-            input.read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+            input.read_to_end(&mut bytes).map_err(|_| BrushImportRefusal::Unreadable)?;
             read_sut(&bytes, source_name, document_ppi, budget, cancelled)
         }
         _ => read_capybrushes(input, budget, cancelled),
@@ -131,9 +138,8 @@ pub(super) fn normalize_angle_radians(mut rad: f32) -> f32 {
     rad.clamp(-pi, pi)
 }
 
-pub(super) fn push_note(notes: &mut Vec<String>, note: impl Into<String>) {
-    let note = note.into();
-    if !note.is_empty() && !notes.contains(&note) { notes.push(note); }
+pub(super) fn push_note(notes: &mut Vec<BrushImportNote>, note: BrushImportNote) {
+    if !notes.contains(&note) { notes.push(note); }
 }
 
 pub(super) fn ensure_folder_set(
@@ -181,9 +187,9 @@ pub(super) fn store_tip_asset(
     w: u32, h: u32, pixels: &[u8],
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
     budget: &mut BrushJobBudget,
-) -> Result<(String, bool), String> {
+) -> Result<(String, bool), BrushImportRefusal> {
     if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize) {
-        return Err("Invalid brush tip bitmap".into());
+        return Err(BrushImportRefusal::InvalidImage);
     }
     let max_dim = w.max(h);
     let downsampled = max_dim > MAX_TIP_SIDE;
@@ -206,7 +212,7 @@ pub(super) fn store_tip_asset(
     let id = tip_identity(side, side, &square);
     let key = (BrushAssetKind::Tip, id.clone());
     if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
-        let png = encode_tip_png(side, side, &square)?;
+        let png = encode_tip_png(side, side, &square).map_err(|_| BrushImportRefusal::InvalidImage)?;
         budget.charge_assets(1, png.len() as u64)?;
         e.insert(png);
     }
@@ -217,9 +223,9 @@ pub(super) fn store_texture_asset(
     w: u32, h: u32, pixels: &[u8],
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
     budget: &mut BrushJobBudget,
-) -> Result<String, String> {
+) -> Result<String, BrushImportRefusal> {
     if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize) {
-        return Err("Invalid brush texture bitmap".into());
+        return Err(BrushImportRefusal::InvalidImage);
     }
     let max_dim = w.max(h);
     let (tw, th, gray) = if max_dim > MAX_PAPER_IMAGE_EXTENT {
@@ -233,14 +239,14 @@ pub(super) fn store_texture_asset(
     let interp = SourceInterpretation {
         channels: SourceChannels::Gray, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false,
     };
-    let mut builder = SourceBuilder::new([tw, th], interp, 1 << 26)?;
-    for row in gray.chunks_exact(tw as usize) { builder.push_row(row)?; }
-    let mut source = builder.finish()?;
+    let mut builder = SourceBuilder::new([tw, th], interp, 1 << 26).map_err(|_| BrushImportRefusal::InvalidImage)?;
+    for row in gray.chunks_exact(tw as usize) { builder.push_row(row).map_err(|_| BrushImportRefusal::InvalidImage)?; }
+    let mut source = builder.finish().map_err(|_| BrushImportRefusal::InvalidImage)?;
     source.resolution = Some(ImageResolution::ppi(300));
-    let id = paper_identity(&source)?;
+    let id = paper_identity(&source).map_err(|_| BrushImportRefusal::InvalidImage)?;
     let key = (BrushAssetKind::Texture, id.clone());
     if let std::collections::btree_map::Entry::Vacant(e) = assets.entry(key) {
-        let png = encode_paper_png(&source)?;
+        let png = encode_paper_png(&source).map_err(|_| BrushImportRefusal::InvalidImage)?;
         budget.charge_assets(1, png.len() as u64)?;
         e.insert(png);
     }

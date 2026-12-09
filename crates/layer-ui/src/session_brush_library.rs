@@ -1042,7 +1042,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                         let mut a = fluent_bundle::FluentArgs::new(); a.set("set", s.as_str()); a.set("reason", r.as_str());
                         l.format(MessageId::BRUSH_LIBRARY_IMPORT_DROP_UNAVAILABLE, &a)
                     });
-                    file_views.push(ImportSheetFileView { file_index: file.file_index, source_name: file.source_name.clone(), unreadable_reason: file.unreadable_reason.clone(), dropped_refusal, notes: file.notes.clone(), destination_label, destination_options: opts, brushes, all_selected });
+                    file_views.push(ImportSheetFileView {
+                        file_index: file.file_index,
+                        source_name: file.source_name.clone(),
+                        unreadable_reason: file.unreadable_reason.map(|r| r.message(l)),
+                        dropped_refusal,
+                        notes: file.notes.iter().map(|n| n.message(l)).collect(),
+                        destination_label,
+                        destination_options: opts,
+                        brushes,
+                        all_selected,
+                    });
                 }
                 let (needed_entries, needed_bytes) = selected_import_assets(files);
                 let capacity_error = import_capacity_error(*capacity, needed_entries, needed_bytes, l);

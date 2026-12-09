@@ -701,3 +701,42 @@ brush-library-export-abr-loss-curves = Пользовательские крив
 brush-library-export-abr-loss-taper = Настройки сужения штриха не сохраняются в файлах .abr.
 brush-library-export-abr-loss-secondary-color = Пользовательские дополнительные цвета не сохраняются в файлах .abr.
 brush-library-export-abr-loss-builtin-paper = Встроенные текстуры бумаги не встраиваются в файлы .abr.
+brush-library-import-note-tips-scaled-down = Отпечатки больше 512 px уменьшены с сохранением размера каждой кисти.
+brush-library-import-note-abr-damaged-sections = Повреждённые или неподдерживаемые части { $file } были пропущены.
+brush-library-import-note-abr-unsupported-dynamics = Некоторые параметры динамики пера Photoshop не поддерживаются и отключены.
+brush-library-import-note-abr-bristle-tips = Щетинные и стираемые кончики Photoshop импортированы как круглые.
+brush-library-import-note-abr-color-purity = Чистота цвета Photoshop не поддерживается и отключена.
+brush-library-import-note-abr-dual-brush = Двойные кисти Photoshop импортируются только с первым отпечатком.
+brush-library-import-note-abr-wet-edges = Влажные края не поддерживаются и отключены.
+brush-library-import-note-abr-tip-noise = Шум отпечатка не поддерживается и отключён.
+brush-library-import-note-abr-blend-mode = Неподдерживаемый режим наложения Photoshop заменён на Обычный.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] Пропущена { $count } кисть с отсутствующим изображением отпечатка.
+    [few] Пропущены { $count } кисти с отсутствующими изображениями отпечатков.
+   *[other] Пропущено { $count } кистей с отсутствующими изображениями отпечатков.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] { $count } кисть ссылалась на отсутствующую текстуру и импортирована без текстуры.
+    [few] { $count } кисти ссылались на отсутствующие текстуры и импортированы без текстуры.
+   *[other] { $count } кистей ссылались на отсутствующие текстуры и импортированы без текстуры.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] Пропущен { $count } инструмент, не являющийся кистью, в этом файле Clip Studio.
+    [few] Пропущены { $count } инструмента, не являющихся кистями, в этом файле Clip Studio.
+   *[other] Пропущено { $count } инструментов, не являющихся кистями, в этом файле Clip Studio.
+}
+brush-library-import-note-sut-missing-materials = Часть отпечатков или текстур Clip Studio отсутствует, поэтому использованы круглые кончики или обычные штрихи.
+brush-library-import-note-sut-mm-ppi = Размеры кистей в миллиметрах пересчитаны при 350 PPI.
+brush-library-import-note-sut-preview-tips = В качестве отпечатков кистей использованы изображения предпросмотра из файла Clip Studio.
+brush-library-import-note-sut-brush-limit = Импортированы только первые { $limit } кистей из этого файла Clip Studio.
+brush-library-import-refusal-cancelled = Импорт кистей отменён.
+brush-library-import-refusal-memory-budget = Этот файл кистей слишком велик для доступной памяти.
+brush-library-import-refusal-too-many-files = Выбрано слишком много файлов кистей сразу.
+brush-library-import-refusal-too-many-brushes = В этом импорте слишком много кистей.
+brush-library-import-refusal-too-many-assets = В этом импорте слишком много отпечатков и текстур.
+brush-library-import-refusal-unsupported-version = Этот файл кистей использует неподдерживаемую версию формата.
+brush-library-import-refusal-damaged-file = Этот файл кистей повреждён и не может быть прочитан.
+brush-library-import-refusal-missing-asset = В этом файле кистей отсутствует изображение отпечатка или текстуры.
+brush-library-import-refusal-invalid-image = Этот файл кистей содержит нечитаемое изображение отпечатка или текстуры.
+brush-library-import-refusal-no-brushes = В этом файле нет кистей, которые можно импортировать.
+brush-library-export-refusal-no-brushes = Выберите хотя бы одну кисть для экспорта.

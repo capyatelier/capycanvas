@@ -693,3 +693,39 @@ brush-library-export-abr-loss-curves = Eigene Stiftkurven werden nicht in .abr-D
 brush-library-export-abr-loss-taper = Strichverjüngung wird nicht in .abr-Dateien gespeichert.
 brush-library-export-abr-loss-secondary-color = Eigene Zweitfarben werden nicht in .abr-Dateien gespeichert.
 brush-library-export-abr-loss-builtin-paper = Integrierte Papiertexturen werden nicht in .abr-Dateien eingebettet.
+brush-library-import-note-tips-scaled-down = Pinselspitzen über 512 px wurden unter Beibehaltung der Pinselgröße verkleinert.
+brush-library-import-note-abr-damaged-sections = Beschädigte oder nicht unterstützte Teile in { $file } wurden übersprungen.
+brush-library-import-note-abr-unsupported-dynamics = Einige Photoshop-Stiftdynamiken werden nicht unterstützt und wurden ausgeschaltet.
+brush-library-import-note-abr-bristle-tips = Borsten- und abnutzbare Photoshop-Spitzen wurden als runde Spitzen importiert.
+brush-library-import-note-abr-color-purity = Photoshop-Farbreinheit wird nicht unterstützt und wurde ausgeschaltet.
+brush-library-import-note-abr-dual-brush = Photoshop-Doppelpinsel werden nur mit ihrer ersten Spitze importiert.
+brush-library-import-note-abr-wet-edges = Nasse Kanten werden nicht unterstützt und wurden ausgeschaltet.
+brush-library-import-note-abr-tip-noise = Spitzenrauschen wird nicht unterstützt und wurde ausgeschaltet.
+brush-library-import-note-abr-blend-mode = Ein nicht unterstützter Photoshop-Mischmodus wurde auf Normal gesetzt.
+brush-library-import-note-abr-missing-tips = { $count ->
+    [one] 1 Pinsel mit fehlendem Spitzenbild wurde übersprungen.
+   *[other] { $count } Pinsel mit fehlenden Spitzenbildern wurden übersprungen.
+}
+brush-library-import-note-abr-missing-textures = { $count ->
+    [one] 1 Pinsel verwies auf eine fehlende Textur und wurde ohne Textur importiert.
+   *[other] { $count } Pinsel verwiesen auf fehlende Texturen und wurden ohne Textur importiert.
+}
+brush-library-import-note-sut-non-brushes = { $count ->
+    [one] 1 Werkzeug ohne Pinsel in dieser Clip-Studio-Datei wurde übersprungen.
+   *[other] { $count } Werkzeuge ohne Pinsel in dieser Clip-Studio-Datei wurden übersprungen.
+}
+brush-library-import-note-sut-missing-materials = Einige Clip-Studio-Spitzen oder -Texturen waren nicht enthalten; es wurden runde Spitzen oder glatte Striche verwendet.
+brush-library-import-note-sut-mm-ppi = Pinselgrößen in Millimetern wurden mit 350 PPI umgerechnet.
+brush-library-import-note-sut-preview-tips = Pinselspitzen verwenden Vorschaubilder aus der Clip-Studio-Datei.
+brush-library-import-note-sut-brush-limit = Nur die ersten { $limit } Pinsel dieser Clip-Studio-Datei wurden importiert.
+brush-library-import-refusal-cancelled = Der Pinselimport wurde abgebrochen.
+brush-library-import-refusal-memory-budget = Diese Pinseldatei ist zu groß für den verfügbaren Speicher.
+brush-library-import-refusal-too-many-files = Es wurden zu viele Pinseldateien auf einmal ausgewählt.
+brush-library-import-refusal-too-many-brushes = Dieser Import enthält zu viele Pinsel.
+brush-library-import-refusal-too-many-assets = Dieser Import enthält zu viele Spitzen und Texturen.
+brush-library-import-refusal-unsupported-version = Diese Pinseldatei verwendet eine nicht unterstützte Formatversion.
+brush-library-import-refusal-damaged-file = Diese Pinseldatei ist beschädigt und kann nicht gelesen werden.
+brush-library-import-refusal-missing-asset = In dieser Pinseldatei fehlt ein Spitzen- oder Texturbild.
+brush-library-import-refusal-invalid-image = Diese Pinseldatei enthält ein nicht lesbares Spitzen- oder Texturbild.
+brush-library-import-refusal-no-brushes = Diese Datei enthält keine importierbaren Pinsel.
+brush-library-export-refusal-no-brushes = Wähle mindestens einen Pinsel zum Exportieren.
