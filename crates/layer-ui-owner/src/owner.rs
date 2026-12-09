@@ -2801,16 +2801,8 @@ impl OwnerRuntime {
         session.renderer_mut().present_frames = true;
 
         let previous_selected = self.drawing_tabs.selected();
-        let previous_identity = (
-            self.session.engine().document().scene().artwork().id,
-            self.session.engine().document().owner,
-            self.session.state().document_file.epoch,
-        );
-        let incoming_identity = (
-            session.engine().document().scene().artwork().id,
-            session.engine().document().owner,
-            session.state().document_file.epoch,
-        );
+        let previous_identity = gallery::DocumentIdentity::of_session(&self.session);
+        let incoming_identity = gallery::DocumentIdentity::of_session(&session);
         self.drawing_tabs
             .adopt_session(&mut self.session, session, startup_drawing);
         if self.drawing_tabs.selected() == previous_selected && previous_identity != incoming_identity {

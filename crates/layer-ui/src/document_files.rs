@@ -456,10 +456,6 @@ impl GallerySaveToken {
     pub fn document_owner(&self) -> u64 {
         self.checkpoint.owner
     }
-
-    pub fn session_generation(&self) -> u64 {
-        self.checkpoint.session_generation
-    }
 }
 
 struct FileBoundary {
@@ -1237,7 +1233,6 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn matches_gallery_save_token(&self, token: &GallerySaveToken) -> bool {
         token.checkpoint.document == self.engine.document().artwork.id
             && token.checkpoint.owner == self.engine.document().owner
-            && token.checkpoint.session_generation == self.state.document_file.epoch
     }
 
     pub fn record_gallery_save(

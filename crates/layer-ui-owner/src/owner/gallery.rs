@@ -89,18 +89,16 @@ pub(crate) enum GalleryDone {
 pub struct GalleryReply(pub(crate) GalleryDone);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct DocumentIdentity {
+pub(super) struct DocumentIdentity {
     document_id: PortableId,
     owner: u64,
-    epoch: u64,
 }
 
 impl DocumentIdentity {
-    fn of_session<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>) -> Self {
+    pub(super) fn of_session<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>) -> Self {
         Self {
             document_id: session.engine().document().scene().artwork().id,
             owner: session.engine().document().owner,
-            epoch: session.state().document_file.epoch,
         }
     }
 
@@ -108,7 +106,6 @@ impl DocumentIdentity {
         Self {
             document_id: token.document_id(),
             owner: token.document_owner(),
-            epoch: token.session_generation(),
         }
     }
 }
@@ -5177,6 +5174,89 @@ mod tests {
             4,
             "B must save to its own file"
         );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn returning_to_a_tab_before_its_save_finishes_keeps_the_saved_drawing() {
+        let (dir, roots) = temp_roots("return-before-save-finishes");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &fallback, &cache, true));
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+
+        create_named_drawing(&mut owner, "Beta", None);
+        let tab_b = owner.runtime().drawing_tabs.selected();
+        create_named_drawing(&mut owner, "Alpha", None);
+        let tab_a = owner.runtime().drawing_tabs.selected();
+        assert_ne!(tab_a, tab_b);
+        let alpha_files = |primary: &std::path::Path| {
+            capy_files_in(primary)
+                .into_iter()
+                .filter(|path| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("Alpha")))
+                .collect::<Vec<_>>()
+        };
+
+        for round in 1..=2 {
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |owner| {
+                owner.session().engine().document().artwork.paint.iter().count() == 2 * round
+            }));
+            let started = backend.writes_started();
+            backend.set_hold_writes(true);
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |_| backend.writes_started() == started + 1));
+
+            for tab in [tab_b, tab_a] {
+                owner.send(OwnerMsg::SelectDrawingTab(tab.to_string()));
+                assert!(settle_until(&mut owner, |owner| owner.runtime().drawing_tabs.selected() == tab));
+            }
+            backend.set_hold_writes(false);
+            assert!(settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.in_flight_writes.is_empty()
+                    && backend.writes_finished() == backend.writes_started()
+            }));
+
+            let alpha = GalleryRef {
+                folder: FolderId::primary(),
+                entry: layer_ui::gallery::GalleryEntryId::new("Alpha.capy").unwrap(),
+            };
+            assert_eq!(
+                owner.runtime().gallery.tabs.get(&tab_a).and_then(GalleryTab::saved_ref),
+                Some(&alpha),
+                "round {round}: the returning tab must keep the drawing its save wrote"
+            );
+            assert_eq!(
+                owner.session().state().document_file.origin,
+                DocumentOrigin::Gallery { folder: alpha.folder.clone(), entry: alpha.entry.clone() }
+            );
+            assert!(!owner.session().state().document_file.modified);
+
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |owner| {
+                owner.session().engine().document().artwork.paint.iter().count() == 2 * round + 1
+            }));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.in_flight_writes.is_empty()
+                    && backend.writes_finished() == backend.writes_started()
+                    && !owner.session().state().document_file.modified
+            }));
+            assert_eq!(
+                alpha_files(&primary),
+                vec![primary.join("Alpha.capy")],
+                "round {round}: saving again must update the same drawing, without a second drawing or conflict copy"
+            );
+            assert_eq!(capy_layer_count(&primary.join("Alpha.capy")), 2 * round + 1);
+        }
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
