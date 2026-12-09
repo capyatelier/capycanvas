@@ -5,11 +5,9 @@ use layer_core::package::{codec::CapturedPreview, preview::{MAX_PREVIEW_DIMENSIO
 pub(super) const PREVIEW_PIXEL_BYTES: u64 = 128 * 1024 * 1024;
 
 impl SnapshotGpu {
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn package_preview(&self, capture: &ArtworkCapture, cancelled: &AtomicBool) -> Option<CapturedPreview> {
-        #[cfg(not(target_arch = "wasm32"))]
-        return pollster::block_on(self.package_preview_async(capture, cancelled));
-        #[cfg(target_arch = "wasm32")]
-        { let _ = (capture, cancelled); None }
+        pollster::block_on(self.package_preview_async(capture, cancelled))
     }
 
     pub async fn package_preview_async(&self, capture: &ArtworkCapture, cancelled: &AtomicBool) -> Option<CapturedPreview> {

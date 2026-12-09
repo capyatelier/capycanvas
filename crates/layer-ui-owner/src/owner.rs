@@ -6131,7 +6131,7 @@ mod tests {
         let destination = requests::SaveDestination::existing(session.save_destination_expectation().unwrap());
         let job = AtomicBool::new(false);
         let result = requests::CapturedSave::new(&mut session, id, destination)
-            .and_then(|save| pollster::block_on(save.write_async(&job, |_, cancelled| {
+            .and_then(|save| pollster::block_on(save.write_async(&job, async |_, cancelled| {
                 cancelled.store(true, Ordering::Relaxed);
                 Ok(None)
             })));
@@ -6603,20 +6603,20 @@ mod tests {
         let job = AtomicBool::new(false);
         add_layer(&mut session);
         let (id, save) = start(&mut session);
-        let failed = save.write(&job, |_, _| Err("The disk is full".into()));
+        let failed = save.write(&job, async |_, _| Err("The disk is full".into()));
         requests::finish_save(&mut session, id, failed, &job).unwrap();
         assert!(session.state().document_file.modified, "a failed save keeps the drawing modified");
         assert!(session.state().host_error.is_some(), "a failed save is reported");
         assert!(!path.exists());
         let (id, save) = start(&mut session);
         add_layer(&mut session);
-        let written = save.write(&job, |_, _| Ok(None));
+        let written = save.write(&job, async |_, _| Ok(None));
         assert!(written.is_ok(), "the retry writes the drawing");
         requests::finish_save(&mut session, id, written, &job).unwrap();
         assert!(path.exists());
         assert!(session.state().document_file.modified, "an edit made while saving is still unsaved");
         let (id, save) = start(&mut session);
-        let written = save.write(&job, |_, _| Ok(None));
+        let written = save.write(&job, async |_, _| Ok(None));
         requests::finish_save(&mut session, id, written, &job).unwrap();
         assert!(!session.state().document_file.modified, "the next save covers it");
         let _ = std::fs::remove_dir_all(&dir);
@@ -8212,7 +8212,7 @@ mod tests {
                 let destination = requests::SaveDestination::existing(expected);
                 let job = AtomicBool::new(false);
                 let result = requests::CapturedSave::new(session, id, destination)
-                    .and_then(|save| save.write(&job, |_, _| Ok(None)));
+                    .and_then(|save| save.write(&job, async |_, _| Ok(None)));
                 requests::finish_save(session, id, result, &job).unwrap();
             } else {
                 session.complete_document_request(id, Ok(false)).unwrap();

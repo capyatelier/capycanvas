@@ -1511,9 +1511,12 @@ impl HostRequests {
         self.submit_async(id, move || async move {
             let saved = match capture {
                 Ok((save, context, gpu)) => match context.resolve().await {
-                    Ok(context) => save.write_async(job.cancellation_flag(), |capture, cancelled| {
+                    Ok(context) => save.write_async(job.cancellation_flag(), async |capture, cancelled| {
                         layer_canvas_host::render_thread::install_context(context, capture)?;
-                        Ok(gpu.and_then(|gpu| gpu.package_preview(capture, cancelled)))
+                        Ok(match gpu {
+                            Some(gpu) => gpu.package_preview_async(capture, cancelled).await,
+                            None => None,
+                        })
                     }).await,
                     Err(error) => Err(error),
                 },
@@ -1924,7 +1927,7 @@ impl CapturedSave {
     pub(super) fn write(
         self,
         cancelled: &AtomicBool,
-        prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
+        prepare: impl AsyncFnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
             -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
     ) -> Result<(DocumentLocation, DestinationFingerprint), String> {
         pollster::block_on(self.write_async(cancelled, prepare))
@@ -1933,10 +1936,10 @@ impl CapturedSave {
     pub(super) async fn write_async(
         mut self,
         cancelled: &AtomicBool,
-        prepare: impl FnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
+        prepare: impl AsyncFnOnce(&mut layer_core::ArtworkCapture, &AtomicBool)
             -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
     ) -> Result<(DocumentLocation, DestinationFingerprint), String> {
-        let preview = prepare(&mut self.project, cancelled)?;
+        let preview = prepare(&mut self.project, cancelled).await?;
         let package = layer_core::package::codec::PreparedPackage::prepare(&self.project, preview, cancelled)?;
         match self.target {
             SaveTarget::Path(path) => {
@@ -2267,7 +2270,7 @@ mod tests {
             let save = CapturedSave::new(&mut session, id, destination).unwrap();
 
             let cancelled = AtomicBool::new(false);
-            let mut fut = std::pin::pin!(save.write_async(&cancelled, |_, _| Ok(None)));
+            let mut fut = std::pin::pin!(save.write_async(&cancelled, async |_, _| Ok(None)));
             let waker = std::task::Waker::noop();
             let mut cx = std::task::Context::from_waker(waker);
 
@@ -2340,7 +2343,7 @@ mod tests {
         let cancel_dest = SaveDestination::chosen(&cancel_handle, &localization).unwrap();
         let cancel_flag = AtomicBool::new(false);
         let cancel_result = CapturedSave::new(&mut cancel_session, cancel_id, cancel_dest).and_then(|save| {
-            pollster::block_on(save.write_async(&cancel_flag, |_, flag| {
+            pollster::block_on(save.write_async(&cancel_flag, async |_, flag| {
                 flag.store(true, Ordering::Relaxed);
                 Ok(None)
             }))
@@ -2368,7 +2371,7 @@ mod tests {
         let fail_dest = SaveDestination::chosen(&fail_handle, &localization).unwrap();
         let fail_flag = AtomicBool::new(false);
         let fail_result = CapturedSave::new(&mut fail_session, fail_id, fail_dest)
-            .and_then(|save| pollster::block_on(save.write_async(&fail_flag, |_, _| Ok(None))));
+            .and_then(|save| pollster::block_on(save.write_async(&fail_flag, async |_, _| Ok(None))));
         assert!(fail_result.is_err());
         finish_save(&mut fail_session, fail_id, fail_result, &fail_flag).unwrap();
         assert!(fail_session.state().document_file.modified);
