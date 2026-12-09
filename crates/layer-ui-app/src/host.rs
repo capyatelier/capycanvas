@@ -553,6 +553,7 @@ pub struct WorkspaceHost {
     key_modifiers: KeyModifiers,
     repaint_panel: Option<Panel>,
     snapped_pointer_capture: bool,
+    edge_back: ctk::EdgeBackTrack,
 }
 impl Default for WorkspaceHost { fn default() -> Self { Self::new() } }
 
@@ -571,6 +572,7 @@ impl WorkspaceHost {
             inputs: Default::default(), scroll_offsets: Vec::new(),
             pending_layer_context: None, text_edit_target: None, key_modifiers: KeyModifiers::default(), repaint_panel: None,
             snapped_pointer_capture: false,
+            edge_back: ctk::EdgeBackTrack::default(),
         }
     }
 
@@ -957,6 +959,21 @@ impl WorkspaceHost {
             && self.state.screen_switch.target() == ctk::ScreenTarget::Secondary
     }
 
+    fn gallery_edge_back_enabled(&self) -> bool {
+        if !self.is_gallery_settled()
+            || self.popup_takes_keys()
+            || self.text_input_active()
+            || self.state.gallery_rename.is_open()
+            || self.state.gallery_phone_sidebar_open
+        {
+            return false;
+        }
+        let Some(snap) = self.state.snapshot.as_deref() else {
+            return false;
+        };
+        !snap.gallery.select_mode && !matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Root)
+    }
+
     pub fn back_navigable(&self) -> bool {
         if !self.is_gallery_settled() {
             return true;
@@ -1174,7 +1191,7 @@ impl WorkspaceHost {
         self.components.focus().control_takes_key(key) || self.text_input_active() || self.state.panels.inline_rename_editor().is_some() || self.popup_takes_keys()
     }
     pub fn has_active_drag(&self) -> bool {
-        self.components.has_capture() || self.state.workspace.has_active_interaction()
+        self.edge_back.is_claimed() || self.components.has_capture() || self.state.workspace.has_active_interaction()
             || self.state.bubbles.interaction.has_active_interaction() || self.state.panels.has_any_active_interaction()
             || self.state.brush_settings.library.has_active_drag()
     }
@@ -1751,6 +1768,25 @@ impl WorkspaceHost {
         } else {
             None
         };
+        let chrome = self.state.window_chrome.chrome();
+        let lead_inset = if chrome.rtl { chrome.insets.safe_area.right } else { chrome.insets.safe_area.left };
+        match self.edge_back.pointer(&event, self.gallery_edge_back_enabled(), chrome.rtl, lead_inset) {
+            ctk::EdgeBackStep::Claimed => {
+                let mut win = WindowOutcome { consumed: true, ..Default::default() };
+                let node = self.components.focused_node();
+                ctk::cancel_active_capture(&mut self.components, &mut self.state, event.now_ns, &mut win, |s| CapyEventCtx::new(s, &[], node, event.now_ns));
+                self.inputs.release();
+                self.snapped_pointer_capture = false;
+                return merge_snapped_outcome(snapped, self.finish_outcome(win, event.now_ns));
+            }
+            ctk::EdgeBackStep::Dragging | ctk::EdgeBackStep::Cancelled => {
+                return merge_snapped_outcome(snapped, UiEventOutcome { consumed: true, ..Default::default() });
+            }
+            ctk::EdgeBackStep::Committed => {
+                return merge_snapped_outcome(snapped, self.handle_back_gesture(BackGesture::Committed, event.now_ns));
+            }
+            ctk::EdgeBackStep::Ignored | ctk::EdgeBackStep::Tracking => {}
+        }
         let (event_pos, event_viewport) = (event.pos, event.viewport);
         let had_capture = self.components.has_capture();
         let mut use_current_layout = snapped.is_some() || reversed_press;
@@ -2075,4 +2111,135 @@ fn merge_snapped_outcome(snapped: Option<UiEventOutcome>, mut out: UiEventOutcom
         out.a11y_changed = true;
     }
     out
+}
+
+#[cfg(test)]
+mod edge_back_tests {
+    use super::*;
+    use crate::tests::OutcomeActions;
+    use layer_ui::gallery::{
+        CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem,
+        GalleryRef, GalleryRoute, GalleryView, ScreenMode,
+    };
+
+    const MS: u64 = 1_000_000;
+
+    fn folder_host(route: GalleryRoute, select_mode: bool, rtl: bool) -> (WorkspaceHost, GalleryRef) {
+        let mut session = crate::tests::test_session_with_preset(
+            Platform::Ios,
+            [390, 844],
+            layer_ui::WorkspacePreset::Illustrator,
+        );
+        let drawing_id = GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId::new("Sketches/Harbour.capy").unwrap(),
+        };
+        let mut snap = crate::tests::snap_from(&mut session, None, 1);
+        Arc::make_mut(&mut snap).gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            route,
+            select_mode,
+            items: vec![GalleryItem::Drawing(GalleryDrawing {
+                id: drawing_id.clone(),
+                name: "Harbour".into(),
+                stack: Some("Sketches".into()),
+                canvas_size: Some([1200, 900]),
+                modified_ms: 1_700_000_000_000,
+                bytes: 4096,
+                cloud: CloudState::Local,
+                on_this_device: false,
+                open_tab: None,
+                deleted_ms: None,
+                original_stack: None,
+                has_import_report: false,
+                has_import_notes: false,
+                importing: false,
+            })],
+            ..GalleryView::default()
+        });
+        let mut host = WorkspaceHost::with_platform(Platform::Ios);
+        host.set_accessibility_active(true);
+        host.set_window_chrome(ctk::WindowChromeState::default().with_rtl(rtl));
+        host.update_snapshot(snap, 0);
+        let _ = host.build_scene([390.0, 844.0], 1.0, Some(false), 1_000);
+        (host, drawing_id)
+    }
+
+    fn touch(phase: PointerPhase, pos: [f32; 2], t: u64) -> PointerEvent {
+        PointerEvent::from_source(PointerSource::Touch { id: 1 }, phase, pos, [390.0, 844.0], t)
+            .with_device_ns(t)
+    }
+
+    fn has_leave(out: &UiEventOutcome) -> bool {
+        out.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::LeaveStack }))
+    }
+
+    fn has_open(out: &UiEventOutcome, target: &GalleryRef) -> bool {
+        out.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenDrawing { target: id } } if id == target))
+    }
+
+    #[test]
+    fn phone_folder_edge_swipe_goes_up_in_ltr_and_rtl_without_breaking_taps_or_scroll() {
+        let stack = GalleryRoute::Stack { name: "Sketches".into() };
+
+        let (mut host, drawing_id) = folder_host(stack.clone(), false, false);
+        let tree = host.build_accessibility_tree();
+        let tile = tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("gallery-item-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("tile bounds");
+        let tile_y = (tile.y0 + tile.y1) as f32 * 0.5;
+
+        let down = host.dispatch_pointer(touch(PointerPhase::Down, [16.0, tile_y], 10 * MS));
+        assert!(!has_leave(&down));
+        let mv1 = host.dispatch_pointer(touch(PointerPhase::Move, [36.0, tile_y + 2.0], 26 * MS));
+        assert!(mv1.consumed && !has_leave(&mv1));
+        let mv2 = host.dispatch_pointer(touch(PointerPhase::Move, [96.0, tile_y + 3.0], 42 * MS));
+        assert!(mv2.consumed && !has_leave(&mv2));
+        let up = host.dispatch_pointer(touch(PointerPhase::Up, [96.0, tile_y + 3.0], 58 * MS));
+        assert!(has_leave(&up));
+        assert!(!has_open(&up, &drawing_id));
+
+        let (mut host, drawing_id) = folder_host(stack.clone(), false, false);
+        let _ = host.dispatch_pointer(touch(PointerPhase::Down, [20.0, tile_y], 10 * MS));
+        let tap_up = host.dispatch_pointer(touch(PointerPhase::Up, [20.0, tile_y], 30 * MS));
+        assert!(!has_leave(&tap_up));
+        assert!(has_open(&tap_up, &drawing_id));
+
+        let (mut host, _) = folder_host(stack.clone(), false, false);
+        let _ = host.dispatch_pointer(touch(PointerPhase::Down, [14.0, tile_y], 10 * MS));
+        let _ = host.dispatch_pointer(touch(PointerPhase::Move, [16.0, tile_y + 30.0], 26 * MS));
+        let scroll_up = host.dispatch_pointer(touch(PointerPhase::Up, [90.0, tile_y + 30.0], 42 * MS));
+        assert!(!has_leave(&scroll_up));
+
+        let (mut host, _) = folder_host(stack.clone(), false, true);
+        let _ = host.dispatch_pointer(touch(PointerPhase::Down, [12.0, tile_y], 10 * MS));
+        let _ = host.dispatch_pointer(touch(PointerPhase::Move, [90.0, tile_y], 26 * MS));
+        let wrong_side = host.dispatch_pointer(touch(PointerPhase::Up, [90.0, tile_y], 42 * MS));
+        assert!(!has_leave(&wrong_side));
+
+        let _ = host.dispatch_pointer(touch(PointerPhase::Down, [378.0, tile_y], 100 * MS));
+        let _ = host.dispatch_pointer(touch(PointerPhase::Move, [356.0, tile_y], 116 * MS));
+        let rtl_up = host.dispatch_pointer(touch(PointerPhase::Up, [296.0, tile_y], 132 * MS));
+        assert!(has_leave(&rtl_up));
+
+        let (mut host, _) = folder_host(GalleryRoute::Root, false, false);
+        let _ = host.dispatch_pointer(touch(PointerPhase::Down, [12.0, tile_y], 10 * MS));
+        let _ = host.dispatch_pointer(touch(PointerPhase::Move, [90.0, tile_y], 26 * MS));
+        let root_up = host.dispatch_pointer(touch(PointerPhase::Up, [90.0, tile_y], 42 * MS));
+        assert!(!has_leave(&root_up));
+
+        let (mut host, _) = folder_host(stack.clone(), true, false);
+        let _ = host.dispatch_pointer(touch(PointerPhase::Down, [12.0, tile_y], 10 * MS));
+        let _ = host.dispatch_pointer(touch(PointerPhase::Move, [90.0, tile_y], 26 * MS));
+        let select_up = host.dispatch_pointer(touch(PointerPhase::Up, [90.0, tile_y], 42 * MS));
+        assert!(!has_leave(&select_up));
+
+        let (mut host, _) = folder_host(stack, false, false);
+        let mouse = |phase, pos, t| PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, [390.0, 844.0], t);
+        let _ = host.dispatch_pointer(mouse(PointerPhase::Down, [12.0, tile_y], 10 * MS));
+        let _ = host.dispatch_pointer(mouse(PointerPhase::Move, [90.0, tile_y], 26 * MS));
+        let mouse_up = host.dispatch_pointer(mouse(PointerPhase::Up, [90.0, tile_y], 42 * MS));
+        assert!(!has_leave(&mouse_up));
+    }
 }

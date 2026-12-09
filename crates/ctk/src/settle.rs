@@ -603,6 +603,137 @@ impl SwipeTrack {
     pub fn settling(&self, now_ns: u64) -> bool { self.settle.settling(now_ns) }
 }
 
+const EDGE_BACK_WIDTH: f32 = 28.0;
+const EDGE_BACK_SLOP: f32 = 12.0;
+const EDGE_BACK_COMMIT: f32 = 56.0;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EdgeBackStep {
+    Ignored,
+    Tracking,
+    Claimed,
+    Dragging,
+    Committed,
+    Cancelled,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum EdgeBackState {
+    #[default]
+    Idle,
+    Armed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity },
+    Claimed { id: u64, origin: [f32; 2], rtl: bool, velocity: DragVelocity },
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct EdgeBackTrack {
+    state: EdgeBackState,
+}
+
+impl EdgeBackTrack {
+    pub fn reset(&mut self) {
+        self.state = EdgeBackState::Idle;
+    }
+
+    pub fn is_claimed(&self) -> bool {
+        matches!(self.state, EdgeBackState::Claimed { .. })
+    }
+
+    pub fn pointer(&mut self, event: &crate::PointerEvent, enabled: bool, rtl: bool, lead_inset: f32) -> EdgeBackStep {
+        use crate::PointerPhase as P;
+        let crate::PointerSource::Touch { id } = event.source else {
+            if event.phase == P::Down {
+                self.state = EdgeBackState::Idle;
+            }
+            return EdgeBackStep::Ignored;
+        };
+        match event.phase {
+            P::Down => {
+                if !matches!(self.state, EdgeBackState::Idle) {
+                    let was_claimed = self.is_claimed();
+                    self.state = EdgeBackState::Idle;
+                    return if was_claimed { EdgeBackStep::Cancelled } else { EdgeBackStep::Ignored };
+                }
+                if !enabled || event.viewport[0] <= 0.0 {
+                    return EdgeBackStep::Ignored;
+                }
+                let zone = lead_inset.max(0.0) + EDGE_BACK_WIDTH;
+                let near_edge = if rtl { event.pos[0] >= event.viewport[0] - zone } else { event.pos[0] <= zone };
+                if near_edge {
+                    self.state = EdgeBackState::Armed {
+                        id,
+                        origin: event.pos,
+                        rtl,
+                        velocity: DragVelocity::start(event.pos, event.device_ns),
+                    };
+                    EdgeBackStep::Tracking
+                } else {
+                    EdgeBackStep::Ignored
+                }
+            }
+            P::Move => match self.state {
+                EdgeBackState::Idle => EdgeBackStep::Ignored,
+                EdgeBackState::Armed { id: tracked, .. } | EdgeBackState::Claimed { id: tracked, .. } if tracked != id => {
+                    EdgeBackStep::Ignored
+                }
+                EdgeBackState::Armed { id, origin, rtl, mut velocity } => {
+                    if !enabled {
+                        self.state = EdgeBackState::Idle;
+                        return EdgeBackStep::Ignored;
+                    }
+                    velocity.move_to(event.pos, event.device_ns);
+                    let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
+                    let dy = (event.pos[1] - origin[1]).abs();
+                    if inward >= EDGE_BACK_SLOP && inward > dy * 1.2 {
+                        self.state = EdgeBackState::Claimed { id, origin, rtl, velocity };
+                        EdgeBackStep::Claimed
+                    } else if dy >= EDGE_BACK_SLOP || inward <= -EDGE_BACK_SLOP {
+                        self.state = EdgeBackState::Idle;
+                        EdgeBackStep::Ignored
+                    } else {
+                        self.state = EdgeBackState::Armed { id, origin, rtl, velocity };
+                        EdgeBackStep::Tracking
+                    }
+                }
+                EdgeBackState::Claimed { id, origin, rtl, mut velocity } => {
+                    velocity.move_to(event.pos, event.device_ns);
+                    self.state = EdgeBackState::Claimed { id, origin, rtl, velocity };
+                    EdgeBackStep::Dragging
+                }
+            },
+            P::Up => match self.state {
+                EdgeBackState::Idle => EdgeBackStep::Ignored,
+                EdgeBackState::Armed { id: tracked, .. } | EdgeBackState::Claimed { id: tracked, .. } if tracked != id => {
+                    EdgeBackStep::Ignored
+                }
+                EdgeBackState::Armed { .. } => {
+                    self.state = EdgeBackState::Idle;
+                    EdgeBackStep::Ignored
+                }
+                EdgeBackState::Claimed { origin, rtl, mut velocity, .. } => {
+                    self.state = EdgeBackState::Idle;
+                    velocity.move_to(event.pos, event.device_ns);
+                    let inward = if rtl { origin[0] - event.pos[0] } else { event.pos[0] - origin[0] };
+                    let speed = velocity.velocity_at(event.device_ns)[0] * if rtl { -1.0 } else { 1.0 };
+                    let committed = enabled && (inward >= EDGE_BACK_COMMIT || (inward >= EDGE_BACK_SLOP && speed >= SWIPE_FLING_VELOCITY));
+                    if committed { EdgeBackStep::Committed } else { EdgeBackStep::Cancelled }
+                }
+            },
+            P::Cancel | P::Leave => match self.state {
+                EdgeBackState::Claimed { id: tracked, .. } if tracked == id => {
+                    self.state = EdgeBackState::Idle;
+                    EdgeBackStep::Cancelled
+                }
+                EdgeBackState::Armed { id: tracked, .. } if tracked == id => {
+                    self.state = EdgeBackState::Idle;
+                    EdgeBackStep::Ignored
+                }
+                _ => EdgeBackStep::Ignored,
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -865,5 +996,39 @@ mod tests {
             let spost: Vec<f32> = (0..80).map(|i| track.sample(swipe_up_now + i * frame_ns)).collect();
             assert_strictly_decreasing("swipe track spring", last_swipe_offset, &spost, 1.0);
         }
+    }
+
+    #[test]
+    fn edge_back_track_handles_ltr_rtl_flick_vertical_decline_and_non_touch() {
+        let vp = [390.0, 844.0];
+        let touch = |phase, pos, t| crate::PointerEvent::from_source(
+            crate::PointerSource::Touch { id: 1 }, phase, pos, vp, t,
+        ).with_device_ns(t);
+
+        let mut track = EdgeBackTrack::default();
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Down, [12.0, 300.0], 0), true, false, 0.0), EdgeBackStep::Tracking);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [30.0, 302.0], 16 * MS), true, false, 0.0), EdgeBackStep::Claimed);
+        assert!(track.is_claimed());
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [80.0, 304.0], 32 * MS), true, false, 0.0), EdgeBackStep::Dragging);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Up, [80.0, 304.0], 48 * MS), true, false, 0.0), EdgeBackStep::Committed);
+        assert!(!track.is_claimed());
+
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Down, [378.0, 300.0], 100 * MS), true, true, 0.0), EdgeBackStep::Tracking);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [358.0, 301.0], 116 * MS), true, true, 0.0), EdgeBackStep::Claimed);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Up, [310.0, 301.0], 132 * MS), true, true, 0.0), EdgeBackStep::Committed);
+
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Down, [10.0, 300.0], 200 * MS), true, false, 0.0), EdgeBackStep::Tracking);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [12.0, 320.0], 216 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Up, [80.0, 320.0], 232 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Down, [10.0, 300.0], 300 * MS), true, false, 0.0), EdgeBackStep::Tracking);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [32.0, 300.0], 316 * MS), true, false, 0.0), EdgeBackStep::Claimed);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Move, [16.0, 300.0], 380 * MS), true, false, 0.0), EdgeBackStep::Dragging);
+        assert_eq!(track.pointer(&touch(crate::PointerPhase::Up, [16.0, 300.0], 440 * MS), true, false, 0.0), EdgeBackStep::Cancelled);
+
+        let mouse = |phase, pos, t| crate::PointerEvent::mouse(crate::MouseButton::Primary, phase, pos, vp, t);
+        assert_eq!(track.pointer(&mouse(crate::PointerPhase::Down, [10.0, 300.0], 500 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+        assert_eq!(track.pointer(&mouse(crate::PointerPhase::Move, [90.0, 300.0], 516 * MS), true, false, 0.0), EdgeBackStep::Ignored);
+        assert_eq!(track.pointer(&mouse(crate::PointerPhase::Up, [90.0, 300.0], 532 * MS), true, false, 0.0), EdgeBackStep::Ignored);
     }
 }
