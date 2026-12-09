@@ -139,6 +139,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 if !metadata.builtin {
                     add(ManagerAction::Rename(id.clone()), available, false);
                 }
+                add(ManagerAction::Export(id.clone()), available && idle, false);
                 add(
                     ManagerAction::Delete(id.clone()),
                     available && idle && !metadata.builtin,
@@ -154,6 +155,7 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
                 );
                 if available {
                     add(ManagerAction::Rename(id.clone()), true, false);
+                    add(ManagerAction::Export(id.clone()), idle, false);
                     add(ManagerAction::Delete(id.clone()), true, false);
                 }
             }

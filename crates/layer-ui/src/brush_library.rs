@@ -283,6 +283,19 @@ pub enum BrushLibraryAction {
     ConfirmAddBrushes { destination: SetKey, ids: Arc<[u32]> },
     PromptRestoreLayout,
     CloseSheet,
+    RequestImport { destination: Option<SetKey> },
+    RequestExport { target: crate::brush_pack::BrushExportTarget },
+    OpenAboutBrush { id: u32 },
+    ToggleImportBrush { file_index: usize, uid: PortableId },
+    SetImportFileAll { file_index: usize, selected: bool },
+    SetImportDestination { file_index: usize, destination: crate::brush_pack::ImportFileDestination },
+    ConfirmImportSheet,
+    CommitImportPack { files: Vec<crate::brush_pack::ImportPackFilePlan> },
+    SetRestoreBackupMode { mode: crate::brush_pack::RestoreBackupMode },
+    ConfirmRestoreBackupSheet,
+    CommitRestoreBackup { manifest: Box<crate::brush_pack::BrushArchiveManifest>, mode: crate::brush_pack::RestoreBackupMode },
+    ToggleRestoreTile { set: SetKey },
+    ConfirmRestoreTiles { changes: Vec<(SetKey, bool)> },
 }
 
 impl BrushLibraryAction {
@@ -308,6 +321,8 @@ impl BrushLibraryAction {
             Self::UnpinBrush { id } => BrushLibraryOp::SetPin { id, pinned: false },
             Self::RestoreBuiltinLayout => BrushLibraryOp::RestoreBuiltinLayout,
             Self::DeleteBrushes { ids } => BrushLibraryOp::DeleteBrushes { ids },
+            Self::CommitImportPack { files } => BrushLibraryOp::ImportPack { files },
+            Self::CommitRestoreBackup { manifest, mode } => BrushLibraryOp::RestoreBackup { manifest, mode },
             other => return Err(other),
         })
     }
@@ -1124,6 +1139,9 @@ impl BrushHistoryPatch {
                     }
                 }
                 (None, Some(a)) => { brushes.entry(id).or_insert((None, Some(strip_brush_uid(a.clone())))); }
+                (Some(b), Some(a)) if b.base != a.base || b.meta != a.meta => {
+                    brushes.entry(id).or_insert((Some(strip_brush_uid(b.clone())), Some(strip_brush_uid(a.clone()))));
+                }
                 (Some(b), Some(a)) if b.name != a.name => {
                     brush_names.entry(id).or_insert((b.name.clone(), a.name.clone(), b.generation, a.generation));
                 }
@@ -1245,7 +1263,7 @@ impl BrushHistoryPatch {
             let matches = match (current.sets.get(&id), expected) {
                 (Some(cur), Some(exp)) => {
                     same_own_set(cur, exp)
-                        && (target.is_some() || redo || resolved.brushes_of(SetKey::Own(id)).iter().all(|&bid| !brush_live(bid)))
+                        && (target.is_some() || redo || self.members.contains_key(&SetKey::Own(id)) || resolved.brushes_of(SetKey::Own(id)).iter().all(|&bid| !brush_live(bid)))
                 }
                 (None, None) => true,
                 _ => false,
@@ -1350,7 +1368,12 @@ impl BrushHistoryPatch {
             match if redo { a } else { b } {
                 Some(own) => {
                     let mut restored = strip_brush_uid(own.clone());
-                    restored.uid = current.deleted_brush_uids.remove(&id);
+                    restored.uid = current
+                        .brushes
+                        .get(&id)
+                        .and_then(|cur| cur.uid)
+                        .or_else(|| current.deleted_brush_uids.remove(&id))
+                        .or(own.uid);
                     current.brushes.insert(id, restored);
                     current.deleted.remove(&id);
                     current.deletion_epochs.remove(&id);
@@ -1383,7 +1406,12 @@ impl BrushHistoryPatch {
             match if redo { a } else { b } {
                 Some(set) => {
                     let mut restored = strip_set_uid(set.clone());
-                    restored.uid = current.deleted_set_uids.remove(&id);
+                    restored.uid = current
+                        .sets
+                        .get(&id)
+                        .and_then(|cur| cur.uid)
+                        .or_else(|| current.deleted_set_uids.remove(&id))
+                        .or(set.uid);
                     current.sets.insert(id, restored);
                     current.bump_next_set(id);
                 }
@@ -1502,6 +1530,9 @@ pub enum BrushLibraryOp {
         preset: u32,
         delta: Box<BrushValuesDelta>,
     },
+    EnsureUids { brushes: Vec<u32>, sets: Vec<u32> },
+    ImportPack { files: Vec<crate::brush_pack::ImportPackFilePlan> },
+    RestoreBackup { manifest: Box<crate::brush_pack::BrushArchiveManifest>, mode: crate::brush_pack::RestoreBackupMode },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1519,6 +1550,9 @@ pub enum BrushOpEffect {
     Unselected(Vec<u32>),
     Deleted { brushes: Vec<(u32, u32)>, source_tool: Option<Tool>, notice: String },
     History { redo: bool, step_id: u64, applied_values: Option<u32> },
+    EnsuredUids { brushes: Vec<(u32, PortableId)>, sets: Vec<(u32, PortableId)> },
+    Imported { count: usize, first_brush: Option<u32>, first_set: Option<SetKey>, notice: String },
+    RestoredBackup { mode: crate::brush_pack::RestoreBackupMode, tiles: Vec<(String, Vec<SetKey>)>, notice: String },
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -1573,6 +1607,15 @@ fn apply_patch_with_slots(
 
 impl BrushLibraryReceipt {
     pub(crate) fn replay_committed(&self, tools: &mut ToolMemory, tool_slots: &mut crate::ToolSlotMemory) {
+        if let BrushOpEffect::EnsuredUids { brushes, sets } = &self.effect {
+            for &(id, uid) in brushes {
+                if let Some(own) = tools.brushes.get_mut(&id) { own.uid = Some(uid); }
+            }
+            for &(id, uid) in sets {
+                if let Some(set) = tools.sets.get_mut(&id) { set.uid = Some(uid); }
+            }
+            return;
+        }
         if self.changed && !matches!(self.effect, BrushOpEffect::History { .. }) {
             apply_patch_with_slots(&self.patch, &self.slot_changes, tools, tool_slots, true);
         }
@@ -1786,6 +1829,35 @@ impl BrushLibraryOp {
                 r.effect = BrushOpEffect::History { redo: *redo, step_id: *step_id, applied_values: Some(*preset) };
                 return Ok(r);
             }
+            Self::EnsureUids { brushes, sets } => {
+                r.effect = BrushOpEffect::EnsuredUids {
+                    brushes: brushes.iter().filter_map(|&id| tools.ensure_brush_uid(id).map(|u| (id, u))).collect(),
+                    sets: sets.iter().filter_map(|&id| tools.ensure_set_uid(id).map(|u| (id, u))).collect(),
+                };
+                return Ok(r);
+            }
+            Self::ImportPack { files } => {
+                let imported = crate::brush_pack::apply_import_pack(tools, files, l)?;
+                let (count, resolved_after) = (imported.created_brushes.len(), ResolvedLibrary::of(tools));
+                let set_names: Vec<String> = imported.target_sets.iter().map(|&s| resolved_after.set_label(tools, s, l).to_string()).collect();
+                let mut args = fluent_bundle::FluentArgs::new();
+                args.set("count", count as i64);
+                let label = l.format(MessageId::BRUSH_LIBRARY_STEP_IMPORT, &args);
+                args.set("sets", set_names.join(", "));
+                let notice = l.format(MessageId::BRUSH_LIBRARY_NOTICE_IMPORTED, &args);
+                (touched.sets, touched.brushes) = (imported.created_sets, imported.created_brushes.clone());
+                let (first_brush, first_set) = (imported.created_brushes.first().copied(), imported.target_sets.first().copied());
+                (r.changed, r.label, r.target_brush, r.target_set) = (true, label, first_brush, first_set);
+                r.effect = BrushOpEffect::Imported { count, first_brush, first_set, notice };
+            }
+            Self::RestoreBackup { manifest, mode } => {
+                let restored = crate::brush_pack::apply_restore_backup(tools, manifest, *mode, l)?;
+                r.changed = restored.changed;
+                if restored.changed {
+                    (touched.bulk_layout, touched.pins, r.label) = (true, restored.touched_pins, l.text(MessageId::BRUSH_LIBRARY_STEP_RESTORE).to_string());
+                }
+                r.effect = BrushOpEffect::RestoredBackup { mode: *mode, tiles: restored.resolved_tiles, notice: l.text(MessageId::BRUSH_LIBRARY_NOTICE_RESTORED).to_string() };
+            }
         }
         if r.changed {
             r.slot_changes = reconcile_slots(tool_slots, tools, &deleted);
@@ -1871,23 +1943,39 @@ pub fn apply_library_set_tile(
     add: bool,
     set_exists: bool,
 ) -> Result<bool, String> {
-    let control = crate::ToolbarControl::BrushSet { set };
-    let existing = layout.panels.iter()
-        .find_map(|p| p.tiles().iter().find(|t| t.control == control && t.library_added).map(|t| (p.id, t.id)));
-    if add {
-        if !set_exists { return Err("Unknown brush set".into()); }
-        if existing.is_some() { return Ok(false); }
-        let panel = layout.panels.iter().find(|p| p.id == crate::Panel::Toolbar)
-            .or_else(|| layout.panels.iter().find(|p| p.id.kind() == crate::PanelKind::Tiles))
-            .map(|p| p.id)
-            .ok_or("No toolbar is available in this workspace")?;
-        layout.insert_library_tool(panel, control)?;
-        Ok(true)
-    } else {
-        let Some((panel, tile_id)) = existing else { return Ok(false); };
-        layout.remove_tool(panel, tile_id)?;
-        Ok(true)
+    apply_library_set_tiles(layout, &[(set, add)], |_| set_exists)
+}
+
+pub fn apply_library_set_tiles(
+    layout: &mut crate::DockLayout,
+    changes: &[(SetKey, bool)],
+    set_exists: impl Fn(SetKey) -> bool,
+) -> Result<bool, String> {
+    let mut changed = false;
+    for &(set, add) in changes {
+        let control = crate::ToolbarControl::BrushSet { set };
+        let existing = layout
+            .panels
+            .iter()
+            .find_map(|p| p.tiles().iter().find(|t| t.control == control && t.library_added).map(|t| (p.id, t.id)));
+        if add {
+            if !set_exists(set) { return Err("Unknown brush set".into()); }
+            if existing.is_some() { continue; }
+            let panel = layout
+                .panels
+                .iter()
+                .find(|p| p.id == crate::Panel::Toolbar)
+                .or_else(|| layout.panels.iter().find(|p| p.id.kind() == crate::PanelKind::Tiles))
+                .map(|p| p.id)
+                .ok_or("No toolbar is available in this workspace")?;
+            layout.insert_library_tool(panel, control)?;
+            changed = true;
+        } else if let Some((panel, tile_id)) = existing {
+            layout.remove_tool(panel, tile_id)?;
+            changed = true;
+        }
     }
+    Ok(changed)
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -2095,12 +2183,37 @@ impl BrushWindowHistory {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum BrushLibrarySheet {
     DeleteSet { set: SetKey, destination: Option<SetKey>, expected_generation: u64 },
     AddBrushes { destination: SetKey, query: String, selected: BTreeSet<u32> },
     RestoreLayout,
+    Import {
+        token: u64, files: Vec<crate::brush_pack::ImportFileSummary>, capacity: crate::paper_library::BrushAssetCapacity,
+        mixed_other_files: bool, previews: BTreeMap<u32, crate::brush_pack::PackBrush>,
+    },
+    RestoreBackup { token: u64, source_name: String, asset_count: usize, asset_bytes: u64, capacity: crate::paper_library::BrushAssetCapacity, mixed_other_files: bool, mode: crate::brush_pack::RestoreBackupMode },
+    RestoreTiles { workspace_name: String, entries: Vec<crate::brush_pack::TileDiffEntry>, skipped_other_workspaces: bool },
+    AboutBrush { id: u32 },
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportSheetBrushView { pub uid: PortableId, pub swatch_id: u32, pub label: String, pub icon: &'static str, pub selected: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportSheetDestinationOption { pub label: String, pub destination: crate::brush_pack::ImportFileDestination, pub selected: bool, pub enabled: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct ImportSheetFileView {
+    pub file_index: usize, pub source_name: String, pub unreadable_reason: Option<String>, pub dropped_refusal: Option<String>,
+    pub destination_label: String, pub destination_options: Vec<ImportSheetDestinationOption>, pub brushes: Vec<ImportSheetBrushView>, pub all_selected: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RestoreTileRowView { pub set: SetKey, pub label: String, pub add: bool, pub checked: bool }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct AboutBrushField { pub label: Arc<str>, pub value: String }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct LibrarySetDestination {
@@ -2171,6 +2284,21 @@ pub enum BrushLibrarySheetView {
         body: Arc<str>,
         confirm_label: Arc<str>,
     },
+    Import {
+        title: Arc<str>, mixed_note: Option<Arc<str>>, capacity_error: Option<String>,
+        files: Vec<ImportSheetFileView>, selected_count: usize, can_confirm: bool, confirm_label: String,
+        destination_field_label: Arc<str>, select_all_label: Arc<str>, select_none_label: Arc<str>,
+    },
+    RestoreBackup {
+        title: Arc<str>, body: Arc<str>, source_name: String, mode: crate::brush_pack::RestoreBackupMode,
+        merge_label: Arc<str>, merge_detail: Arc<str>, replace_label: Arc<str>, replace_detail: Arc<str>,
+        mixed_note: Option<Arc<str>>, capacity_error: Option<String>, can_confirm: bool, confirm_label: Arc<str>,
+    },
+    RestoreTiles {
+        title: Arc<str>, body: String, rows: Vec<RestoreTileRowView>, skipped_note: Option<Arc<str>>,
+        confirm_label: Arc<str>, can_confirm: bool,
+    },
+    AboutBrush { title: String, fields: Vec<AboutBrushField>, empty_note: Option<Arc<str>> },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -2206,6 +2334,7 @@ pub struct BrushLibraryView {
     pub search_query: String, pub preview_size: BrushPreviewSize, pub show_hidden: bool,
     pub select_mode: bool, pub selected_ids: Vec<u32>, pub has_own_selected: bool, pub selected_count_label: String, pub can_undo: bool, pub can_redo: bool,
     pub undo_tooltip: String, pub redo_tooltip: String, pub active_brush_hidden: bool,
+    pub share_preferred: bool,
     pub destinations: Vec<LibraryToolDestination>,
     pub sheet: Option<BrushLibrarySheetView>,
 }
@@ -2346,6 +2475,10 @@ impl BrushLibraryView {
     }
 
     pub fn library_menu(&self, loc: &Localizer) -> crate::ContextMenu {
+        let import = crate::ContextMenuItem::command(
+            loc.text(MessageId::BRUSH_LIBRARY_IMPORT).to_string(),
+            lib_action(BrushLibraryAction::RequestImport { destination: None }),
+        );
         let select = crate::ContextMenuItem::command(
             if self.select_mode { loc.text(MessageId::COMMON_DONE).to_string() } else { loc.text(MessageId::BRUSH_LIBRARY_SELECT).to_string() },
             lib_action(BrushLibraryAction::SetSelectMode { active: !self.select_mode }),
@@ -2359,8 +2492,12 @@ impl BrushLibraryView {
         let preview_sub = crate::ContextMenuItem::submenu(&loc.text(MessageId::BRUSH_LIBRARY_PREVIEW_SIZE), vec![preview_items]);
         let mut show_hidden = crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_SHOW_HIDDEN).to_string(), lib_action(BrushLibraryAction::ToggleShowHidden));
         show_hidden.selected = Some(self.show_hidden);
+        let backup = crate::ContextMenuItem::command(
+            loc.text(MessageId::BRUSH_LIBRARY_EXPORT_BACKUP).to_string(),
+            lib_action(BrushLibraryAction::RequestExport { target: crate::brush_pack::BrushExportTarget::LibraryBackup }),
+        );
         let restore = crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_RESTORE_BUILTIN_LAYOUT).to_string(), lib_action(BrushLibraryAction::PromptRestoreLayout));
-        crate::ContextMenu { title: self.eyebrow.to_string(), sections: vec![vec![select], vec![preview_sub, show_hidden], vec![restore]] }
+        crate::ContextMenu { title: self.eyebrow.to_string(), sections: vec![vec![import, select], vec![preview_sub, show_hidden], vec![backup, restore]] }
     }
 
     pub fn move_set_refusal_reason(&self, set: SetKey, target_tool: Tool, loc: &Localizer) -> Option<String> {
@@ -2392,7 +2529,7 @@ impl BrushLibraryView {
 
     pub fn set_menu(&self, set: SetKey, loc: &Localizer) -> Option<crate::ContextMenu> {
         let index = self.sets.iter().position(|r| r.key == set)?;
-        build_set_context_menu(&self.sets[index], index, self.sets.len(), &self.destinations, loc)
+        build_set_context_menu(&self.sets[index], index, self.sets.len(), &self.destinations, self.share_preferred, loc)
     }
 
     pub fn destination_submenu(&self, ids: &[u32], copy: bool, loc: &Localizer) -> crate::ContextMenuItem {
@@ -2471,6 +2608,20 @@ impl BrushLibraryView {
         }
         sections.push(org);
 
+        let transfer = if multi {
+            let msg = if self.share_preferred { MessageId::BRUSH_LIBRARY_SHARE_SELECTED } else { MessageId::BRUSH_LIBRARY_EXPORT_SELECTED };
+            vec![crate::ContextMenuItem::command(loc.text(msg).to_string(), lib_action(BrushLibraryAction::RequestExport {
+                target: crate::brush_pack::BrushExportTarget::Brushes { ids: target_ids.clone(), name: self.set_title.to_string() },
+            }))]
+        } else {
+            let msg = if self.share_preferred { MessageId::BRUSH_LIBRARY_SHARE_BRUSH } else { MessageId::BRUSH_LIBRARY_EXPORT_BRUSH };
+            vec![
+                crate::ContextMenuItem::command(loc.text(msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: crate::brush_pack::BrushExportTarget::Brush { id } })),
+                crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_ABOUT).to_string(), lib_action(BrushLibraryAction::OpenAboutBrush { id })),
+            ]
+        };
+        sections.push(transfer);
+
         let mut vis = Vec::new();
         if multi {
             let wanted: HashSet<u32> = target_ids.iter().copied().collect();
@@ -2508,6 +2659,7 @@ pub(crate) fn build_set_context_menu(
     index: usize,
     total: usize,
     destinations: &[LibraryToolDestination],
+    share_preferred: bool,
     loc: &Localizer,
 ) -> Option<crate::ContextMenu> {
     let set = row.key;
@@ -2550,6 +2702,12 @@ pub(crate) fn build_set_context_menu(
         org.push(down);
     }
     sections.push(org);
+
+    let export_msg = if share_preferred { MessageId::BRUSH_LIBRARY_SHARE_SET } else { MessageId::BRUSH_LIBRARY_EXPORT_SET };
+    sections.push(vec![
+        crate::ContextMenuItem::command(loc.text(MessageId::BRUSH_LIBRARY_IMPORT_INTO_SET).to_string(), lib_action(BrushLibraryAction::RequestImport { destination: Some(set) })),
+        crate::ContextMenuItem::command(loc.text(export_msg).to_string(), lib_action(BrushLibraryAction::RequestExport { target: crate::brush_pack::BrushExportTarget::Set { set } })),
+    ]);
 
     let mut vis = Vec::new();
     if row.hidden {
@@ -2890,7 +3048,7 @@ impl ToolMemory {
         (&self.layouts, &self.members, &self.hidden_sets, &self.hidden_brushes) != (&snap.0, &snap.1, &snap.2, &snap.3)
     }
 
-    fn reconcile_remembered(&mut self) {
+    pub(crate) fn reconcile_remembered(&mut self) {
         let resolved = ResolvedLibrary::of(self);
         let mut tools_map = std::mem::take(&mut self.tools);
         tools_map.retain(|&t, &mut id| self.resolved_operation_tool_in(&resolved, id) == Ok(t) || resolved.resolved_tool_of(id) == Some(t));

@@ -751,7 +751,11 @@ impl WorkspaceHost {
             None => layer_ui::FileDropTarget::Canvas,
             Some((seq, captured)) => {
                 let layout = self.input_layout_at(seq, captured)?;
-                ctk::drop_target_at(&layout.hits, &self.scroll_offsets, pos, |hit| layout.parts.file_drop_target(&layout.hits, &self.scroll_offsets, hit, pos))?
+                ctk::drop_target_at(&layout.hits, &self.scroll_offsets, pos, |hit| layout.parts.file_drop_target(&layout.hits, &self.scroll_offsets, hit, pos))
+                    .or_else(|| (!crate::overlays::modal_open(&snap) && names.is_some_and(|n| n.iter().any(|f| {
+                        let p = std::path::Path::new(f);
+                        layer_ui::ImportIntent::is_brush_path(p) || layer_ui::ImportIntent::is_workspace_package_path(p)
+                    }))).then_some(layer_ui::FileDropTarget::Canvas))?
             }
         };
         let available = |id| snap.commands.iter().any(|command| command.id == id && command.enabled);
@@ -840,8 +844,13 @@ impl WorkspaceHost {
     pub fn set_brush_swatch(&mut self, id: u32, rev: u64, tex: u64, width: u32, height: u32) -> bool {
         let snapshot = self.state.snapshot.as_deref();
         let library = &self.state.brush_settings.library;
+        let import_open = snapshot.is_some_and(|s| matches!(
+            s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()),
+            Some(layer_ui::BrushLibrarySheetView::Import { .. })
+        ));
         self.state.panels.set_brush_swatch(id, rev, tex, width, height, |brush| {
             library.is_swatch_visible(brush)
+                || (import_open && brush >= layer_ui::IMPORT_SWATCH_FIRST)
                 || snapshot.is_some_and(|snap| snap.bubbles.iter().flat_map(|b| b.view.brush_previews()).any(|id| id == brush))
         })
     }

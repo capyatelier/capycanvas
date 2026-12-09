@@ -24,7 +24,7 @@ use objc2::Message;
 use objc2::rc::{Retained, Weak};
 use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
-use objc2_core_foundation::{CGPoint, CGRect};
+use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
     NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSNumber, NSObject, NSObjectProtocol, NSRange,
     NSSet, NSString, NSURL,
@@ -1194,6 +1194,29 @@ impl NativeWindow for UIKitWindow {
             let _: () = unsafe {
                 msg_send![&*controller, presentViewController: &*picker, animated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None]
             };
+        }
+    }
+
+    fn share_files(&self, paths: Vec<PathBuf>, done: Completion<()>) {
+        let Some(cls) = objc2::runtime::AnyClass::get(c"UIActivityViewController") else { return done(Err(ServiceError::Unsupported)); };
+        let urls: Vec<_> = paths.iter().map(|p| crate::services::file_url(p)).collect();
+        let items = NSArray::from_retained_slice(&urls);
+        let sheet: Retained<AnyObject> = unsafe {
+            let alloc: objc2::rc::Allocated<AnyObject> = msg_send![cls, alloc];
+            msg_send![alloc, initWithActivityItems: &*items, applicationActivities: Option::<&AnyObject>::None]
+        };
+        let popover: Option<Retained<objc2::runtime::AnyObject>> = unsafe { msg_send![&*sheet, popoverPresentationController] };
+        if let Some(popover) = popover {
+            let bounds = self.view.bounds();
+            let rect = CGRect::new(CGPoint::new(bounds.size.width * 0.5, bounds.size.height * 0.5), CGSize::new(1.0, 1.0));
+            let _: () = unsafe { msg_send![&*popover, setSourceView: Some(&*self.view)] };
+            let _: () = unsafe { msg_send![&*popover, setSourceRect: rect] };
+        }
+        if let Some(controller) = self.window.rootViewController() {
+            let _: () = unsafe { msg_send![&*controller, presentViewController: &*sheet, animated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None] };
+            done(Ok(()));
+        } else {
+            done(Err(ServiceError::Failed("The window closed".into())));
         }
     }
 }

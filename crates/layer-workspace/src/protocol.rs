@@ -339,6 +339,15 @@ pub enum StructuralOp {
         now: u64,
         language: layer_ui::UiLanguage,
     },
+    ApplyLibraryTiles {
+        workspace_id: String,
+        #[serde(with = "model::counter")]
+        fence: u64,
+        expected: Generations,
+        changes: Vec<(layer_ui::SetKey, bool)>,
+        now: u64,
+        language: layer_ui::UiLanguage,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -363,6 +372,11 @@ pub enum StructuralOpResult {
         set_name: String,
         added: bool,
     },
+    TilesApplied {
+        workspace_id: String,
+        generations: Generations,
+        head: Option<Box<layer_ui::LayoutHead>>,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -373,16 +387,21 @@ pub struct ExportedPackage {
     pub bytes: Vec<u8>,
 }
 
+pub trait ImportSource: Send + Sync + std::fmt::Debug {
+    fn read_bounded(&self, limit: usize) -> Result<Vec<u8>, StoreError>;
+}
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "value", rename_all = "snake_case")]
 pub enum ImportPayload {
     #[default]
     Detached,
-    Bytes(Vec<u8>),
     Path(String),
+    #[serde(skip)]
+    Handle(std::sync::Arc<dyn ImportSource>),
     #[cfg(target_arch = "wasm32")]
     #[serde(skip)]
-    JsBytes(js_sys::Uint8Array),
+    JsFile(web_sys::File),
 }
 impl ImportPayload {
     fn is_detached(&self) -> bool { matches!(self, Self::Detached) }

@@ -4,6 +4,40 @@ use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 
 type Result<T> = std::result::Result<T, StoreError>;
+
+pub async fn store_workspace_brush_tiles<S: WorkspaceStore>(
+    store: &S, current_live: Option<(String, layer_ui::DockLayout)>, tools: &layer_ui::ToolMemory,
+) -> Result<Vec<layer_ui::PackWorkspaceTiles>> {
+    let StoreResponse::List(items) = store.execute(StoreRequest::List).await? else { return Err(StoreError::invalid("Unexpected workspace list reply.")); };
+    let mut out = Vec::new();
+    for summary in items.into_iter().filter(|s| s.metadata.kind == ItemKind::Workspace) {
+        let layout = if let Some((id, live)) = &current_live && *id == summary.id {
+            live.clone()
+        } else if let Ok(StoreResponse::Entity(stored)) = store.execute(StoreRequest::Load { id: summary.id.clone() }).await
+            && let HeadContent::Workspace { head, .. } = stored.entity.content
+        {
+            head.current.layout
+        } else { continue };
+        let mut sets = Vec::new();
+        for tile in layout.panels.iter().flat_map(|p| p.tiles()).filter(|t| t.library_added) {
+            if let layer_ui::ToolbarControl::BrushSet { set } = tile.control
+                && let Ok(portable) = tools.portable_set_ref(set) && !sets.contains(&portable)
+            { sets.push(portable); }
+        }
+        if !sets.is_empty() { out.push(layer_ui::PackWorkspaceTiles { workspace_id: summary.id, workspace_name: summary.metadata.name, sets }); }
+    }
+    Ok(out)
+}
+
+pub async fn store_pending_brush_assets<S: WorkspaceStore>(store: &S, loc: &layer_ui::Localizer) -> std::collections::BTreeSet<(layer_ui::paper_library::BrushAssetKind, String)> {
+    let mut assets = std::collections::BTreeSet::new();
+    if let Ok(StoreResponse::Pending(batches)) = store.execute(StoreRequest::Pending).await {
+        for json in batches.into_iter().filter_map(|b| b.editing_json) {
+            assets.extend(layer_ui::EditingState::restore(&json, loc).tools.collect_referenced_brush_assets());
+        }
+    }
+    assets
+}
 #[derive(Clone)]
 struct PendingSave {
     batch: CommitBatch,
@@ -283,7 +317,9 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             .await;
         match response {
             Ok(StoreResponse::OpApplied(mut result)) => {
-                if let StructuralOpResult::TileUpdated { workspace_id, generations, head, .. } = &mut *result {
+                if let StructuralOpResult::TileUpdated { workspace_id, generations, head, .. }
+                    | StructuralOpResult::TilesApplied { workspace_id, generations, head } = &mut *result
+                {
                     let mut guard = self.state.borrow_mut();
                     let s = &mut *guard;
                     if let Some(saved) = &mut s.saved
@@ -326,28 +362,33 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
             }
         }
     }
+    fn active_workspace_claim(&self) -> Result<(String, u64, Generations)> {
+        let s = self.state.borrow();
+        let saved = s.saved.as_ref().ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
+        let fence = saved.claim.as_ref().ok_or_else(StoreError::conflict)?.fence;
+        Ok((saved.entity.id.clone(), fence, saved.generations))
+    }
     pub async fn set_library_tile(&self, set: layer_ui::SetKey, add: bool, now: u64) -> Result<StructuralOpResult> {
         self.flush().await?;
-        let (workspace_id, fence, expected) = {
-            let s = self.state.borrow();
-            let saved = s.saved.as_ref().ok_or_else(|| StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::NoWorkspaceIsActive))?;
-            let fence = saved.claim.as_ref().ok_or_else(StoreError::conflict)?.fence;
-            (saved.entity.id.clone(), fence, saved.generations)
-        };
-        let language = self.localization().language();
-        self.apply_structural_op(
-            StructuralOp::SetLibraryTile {
-                workspace_id,
-                fence,
-                expected,
-                set,
-                add,
-                now,
-                language,
-            },
-            now,
-        )
-        .await
+        let (workspace_id, fence, expected) = self.active_workspace_claim()?;
+        self.apply_structural_op(StructuralOp::SetLibraryTile { workspace_id, fence, expected, set, add, now, language: self.localization().language() }, now).await
+    }
+    pub async fn apply_library_tiles(&self, changes: Vec<(layer_ui::SetKey, bool)>, now: u64) -> Result<StructuralOpResult> {
+        self.flush().await?;
+        let (workspace_id, fence, expected) = self.active_workspace_claim()?;
+        self.apply_structural_op(StructuralOp::ApplyLibraryTiles { workspace_id, fence, expected, changes, now, language: self.localization().language() }, now).await
+    }
+    pub fn live_workspace_layout(&self) -> Option<(String, layer_ui::DockLayout)> {
+        self.state.borrow().latest.as_ref().and_then(|e| match &e.content {
+            HeadContent::Workspace { head, .. } => Some((e.id.clone(), head.current.layout.clone())),
+            HeadContent::Toolbar { .. } => None,
+        })
+    }
+    pub async fn workspace_brush_tiles(&self, tools: &layer_ui::ToolMemory) -> Result<Vec<layer_ui::PackWorkspaceTiles>> {
+        store_workspace_brush_tiles(&self.store, self.live_workspace_layout(), tools).await
+    }
+    pub async fn pending_referenced_brush_assets(&self) -> std::collections::BTreeSet<(layer_ui::paper_library::BrushAssetKind, String)> {
+        store_pending_brush_assets(&self.store, &self.localization()).await
     }
     pub fn observe_editing(&self, editing: layer_ui::EditingState) { self.state.borrow_mut().editing = Some(Box::new(editing)); }
     pub(crate) fn editing_baseline(&self) -> Box<layer_ui::EditingState> { self.state.borrow().saved_editing.clone().unwrap_or_else(||Box::new(layer_ui::EditingState::new_localized(&self.localization()))) }

@@ -323,7 +323,8 @@ impl UiSnapshot {
             swipe_actions: Vec::new(),
             workspace_options,
         };
-        crate::brush_library::build_set_context_menu(&row, index, tool_dest.sets.len(), &self.brush.library_destinations, loc)
+        let share_preferred = matches!(self.settings.platform, crate::Platform::Android | crate::Platform::Ios);
+        crate::brush_library::build_set_context_menu(&row, index, tool_dest.sets.len(), &self.brush.library_destinations, share_preferred, loc)
     }
 
     pub fn context_menu(&self, target: crate::ContextTarget) -> Option<crate::ContextMenu> {

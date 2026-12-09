@@ -36,7 +36,7 @@ js-sys = "0.3"
 serde-wasm-bindgen = "0.6"
 wasm-bindgen = "0.2.128"
 wasm-bindgen-futures = "0.4.78"
-web-sys = { version = "0.3", features = ["console", "Performance", "Storage", "Window"] }
+web-sys = { version = "0.3", features = ["Blob", "console", "File", "Performance", "Storage", "Window"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 libc = { version = "0.2", optional = true }

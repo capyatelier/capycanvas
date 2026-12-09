@@ -1,6 +1,18 @@
 // IndexedDB transport only. The synchronous Wasm reducer owns validation,
 // fencing, counters, receipts, names, migration and retention policy.
 const ownerLock = "capy-workspace-owner:";
+const maxPackageBytes = 128 * 1024 * 1024;
+export async function readImportPayload(file) {
+  if (file == null) return undefined;
+  if (file.size > maxPackageBytes) {
+    throw JSON.stringify({ kind: "invalid_data", message: "The package exceeds the supported size." });
+  }
+  const buffer = await file.arrayBuffer();
+  if (buffer.byteLength > maxPackageBytes) {
+    throw JSON.stringify({ kind: "invalid_data", message: "The package exceeds the supported size." });
+  }
+  return new Uint8Array(buffer);
+}
 export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", indexedDB = globalThis.indexedDB, decode = false } = {}) {
   let database, opening, versionChecked = false;
   async function liveOwners() {
@@ -66,9 +78,10 @@ export function createWorkspaceStore(reduce, { name = "capycanvas.workspaces", i
     });
   }
   return {
-    async execute(request, bytes) {
+    async execute(request, file) {
       const header = typeof request === "string" ? request : request.header;
-      const payload = bytes ?? (typeof request === "string" ? undefined : request.bytes);
+      const source = file ?? (typeof request === "string" ? undefined : request.file);
+      const payload = source != null ? await readImportPayload(source) : undefined;
       const command = JSON.parse(header);
       if (command.type === "commit" || command.type === "apply_op") await transaction(header, true);
       return transaction(header, false, false, payload);
@@ -103,8 +116,8 @@ export function createWorkspaceClient(url, { onSettled = () => {}, module, prelo
           if (failed && !isReopen) { reject(failed); return; }
           if (!worker) start();
           const id = ++sequence; pending.set(id,{resolve,reject});
-          if (request && typeof request === "object" && request.bytes instanceof Uint8Array) {
-            worker.postMessage({id, request: request.header, bytes: request.bytes}, [request.bytes.buffer]);
+          if (request && typeof request === "object" && request.file != null) {
+            worker.postMessage({id, request: request.header, file: request.file});
           } else {
             worker.postMessage({id, request});
           }

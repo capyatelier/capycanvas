@@ -1038,6 +1038,7 @@ pub enum HostRequestKind {
     ExportKeymap { name: String, text: String },
     ImportKeymap,
     Paper { request: crate::paper_library::PaperRequest },
+    BrushLibrary { request: crate::brush_pack::BrushLibraryHostRequest },
 }
 
 fn cursor_label(value: CursorShape, localizer: &Localizer) -> String {

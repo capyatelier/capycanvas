@@ -1234,6 +1234,7 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub set_label: Arc<str>,
     pub name_check: Option<BrushNameCheck>,
     pub own: bool,
+    pub share_preferred: bool,
     pub space: layer_core::color::RgbSpace,
     pub paints_color: bool,
     pub brush: &'a BrushSnapshot,
@@ -1898,6 +1899,26 @@ pub(crate) fn view(
         } else {
             Vec::new()
         },
+        vec![
+            crate::ContextMenuItem::command(
+                localizer.text(if input.share_preferred {
+                    MessageId::BRUSH_LIBRARY_SHARE_BRUSH
+                } else {
+                    MessageId::BRUSH_LIBRARY_EXPORT_BRUSH
+                }).to_string(),
+                scoped(crate::UiAction::BrushLibrary {
+                    action: crate::BrushLibraryAction::RequestExport {
+                        target: crate::brush_pack::BrushExportTarget::Brush { id: input.preset },
+                    },
+                }),
+            ),
+            crate::ContextMenuItem::command(
+                localizer.text(MessageId::BRUSH_LIBRARY_ABOUT).to_string(),
+                scoped(crate::UiAction::BrushLibrary {
+                    action: crate::BrushLibraryAction::OpenAboutBrush { id: input.preset },
+                }),
+            ),
+        ],
         vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, changes > 0)],
     ].into_iter().filter(|items: &Vec<_>| !items.is_empty()).collect() };
     let name_tooltip = localizer.text(if input.own { MessageId::BRUSH_SETTINGS_NAME_TOOLTIP } else { MessageId::BRUSH_SETTINGS_NAME_BUILT_IN });

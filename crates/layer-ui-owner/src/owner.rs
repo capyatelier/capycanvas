@@ -684,6 +684,7 @@ struct OwnerRuntime {
     window_close_queued: bool,
     backgrounded: bool,
     queued_opens: std::collections::VecDeque<Vec<ctk_runtime::services::FileHandle>>,
+    brush_assets_swept: bool,
     snapshot: UiSnapshot,
     cursor: CanvasCursor,
     cursor_dirty: bool,
@@ -1622,7 +1623,7 @@ impl OwnerRuntime {
             .is_enabled()
             .then(|| self.session.new_drawing_order().cloned())
             .flatten();
-        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen, untitled) {
+        match self.requests.dispatch(&self.drawing_tabs.tabs, &mut self.session, self.shell.as_ref(), self.screen, untitled, self.workspaces.as_ref()) {
             Ok(regions) => {
                 change.regions |= regions;
                 change.revision = self.session.state().revision;
@@ -2133,7 +2134,19 @@ impl OwnerRuntime {
         }
     }
 
+    fn service_workspace_exports_and_sweep(&mut self) {
+        if let Some(pkg) = self.workspaces.as_mut().and_then(WorkspaceController::take_exported_package) {
+            self.requests.deliver_exported_package(self.drawing_tabs.selected(), self.session.engine().document().owner, pkg, &self.localization);
+        }
+        if !self.brush_assets_swept && self.workspaces.as_ref().is_none_or(|c| c.accepts_input(wall_now_ms())) {
+            self.brush_assets_swept = true;
+            let referenced = self.session.editing_state().tools.collect_referenced_brush_assets().into_iter().collect();
+            self.requests.sweep_brush_assets(referenced, self.workspaces.as_ref().map(|c| c.manager().store.clone()), self.localization.clone());
+        }
+    }
+
     fn apply_workspace_change(&mut self, mut change: UiChange) -> bool {
+        self.service_workspace_exports_and_sweep();
         if self.workspace_presentation_stale() { change.regions |= layer_ui::regions::HOST; }
         if change.regions == 0 && !change.needs_present() {
             return false;
@@ -2328,6 +2341,9 @@ impl OwnerRuntime {
                 Some(position) => (None, Some(layer_ui::ImageLayerDestination { target: layer_ui::occurrence_handle(id)?, position })),
                 None => return Ok(None),
             },
+            layer_ui::FileDropTarget::BrushLibrary { .. } => {
+                return Err(self.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
+            }
         };
         let names: Vec<_> = files.iter().map(|file| file.name()).collect();
         let intent = target.intent(Some(&names)).map_err(|refusal| refusal.message(&self.localization).to_string())?;
@@ -3261,6 +3277,7 @@ impl OwnerRuntime {
             window_close_queued: false,
             backgrounded: false,
             queued_opens: std::collections::VecDeque::new(),
+            brush_assets_swept: false,
             snapshot: initial_snapshot,
             cursor: CanvasCursor::default(),
             cursor_dirty: false,
@@ -3652,7 +3669,10 @@ impl OwnerLoopState {
             OwnerMsg::HostCompleted(completion) => {
                 match self.rt.requests.complete(&mut self.rt.drawing_tabs, &mut self.rt.session, completion) {
                     Ok(Some(change)) => {
+                        let regions = change.regions;
                         self.rt.publish_snapshot(change, SnapshotSource::Action);
+                        self.rt.observe_workspace_regions(regions);
+                        if (regions & layer_ui::regions::HOST) != 0 { self.rt.tick_workspaces(); }
                         self.rt.service_document_close();
                     }
                     Ok(None) => self.rt.publish_progress(),
@@ -3792,18 +3812,73 @@ impl OwnerLoopState {
                 }
             }
             OwnerMsg::OpenFiles(files) => {
-                self.rt.queued_opens.push_back(files);
-                self.rt.drain_queued_requests();
-                *immediate_expedite = true;
+                if !files.is_empty() {
+                    self.rt.requests.classify_files(files, None);
+                    *immediate_expedite = true;
+                }
             }
             OwnerMsg::FileDrop { files, target, position_logical: [x, y] } => {
-                let scale = self.rt.scale.factor();
-                match self.rt.drop_files(files, target, layer_core::Point { x: x * scale, y: y * scale }) {
-                    Ok(Some(change)) => {
-                        self.rt.publish_snapshot(change, SnapshotSource::Action);
+                if self.rt.close_state != WindowCloseState::Open || self.rt.window_close_queued {
+                    self.rt.surface_host_error(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.rt.localization).to_string());
+                } else if !files.is_empty() {
+                    let scale = self.rt.scale.factor();
+                    self.rt.requests.classify_files(files, Some((target, layer_core::Point { x: x * scale, y: y * scale })));
+                }
+                *immediate_expedite = true;
+            }
+            OwnerMsg::ClassifiedFiles { files, drop } => {
+                use layer_host::brush_files::{PrefixClass, WorkspaceFileKind};
+                let (mut brushes, mut workspaces_in, mut others) = (Vec::new(), Vec::new(), Vec::new());
+                for (file, class) in files {
+                    match class {
+                        PrefixClass::BrushArchive => brushes.push(file),
+                        PrefixClass::WorkspacePackage(kind) => workspaces_in.push((file, kind)),
+                        PrefixClass::Drawing | PrefixClass::Other => others.push(file),
                     }
-                    Ok(None) => {}
-                    Err(error) => self.rt.surface_host_error(error),
+                }
+                if let Some((layer_ui::FileDropTarget::BrushLibrary { set }, _)) = drop {
+                    if brushes.is_empty() {
+                        self.rt.surface_host_error(self.rt.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
+                    } else {
+                        self.rt.requests.stage_dropped_brush_files(
+                            self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
+                            brushes, set, !workspaces_in.is_empty() || !others.is_empty(),
+                        );
+                    }
+                    *immediate_expedite = true;
+                    return;
+                }
+                if !brushes.is_empty() {
+                    self.rt.requests.stage_dropped_brush_files(
+                        self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner,
+                        brushes, None, !workspaces_in.is_empty() || !others.is_empty(),
+                    );
+                }
+                for (file, kind) in workspaces_in {
+                    let pkg_kind = match kind {
+                        WorkspaceFileKind::WorkspaceBackup => layer_workspace::PackageKind::WorkspaceBackup,
+                        WorkspaceFileKind::Toolbar => layer_workspace::PackageKind::Toolbar,
+                    };
+                    let payload = self.rt.services.workspace_import_payload(&file);
+                    if let Some(controller) = self.rt.workspaces.as_mut() {
+                        match controller.import_payload(&mut self.rt.session, payload, pkg_kind, wall_now_ms()) {
+                            Ok(change) => { self.rt.apply_workspace_change(change); }
+                            Err(e) => self.rt.surface_host_error(e.to_string()),
+                        }
+                    }
+                }
+                if !others.is_empty() {
+                    match drop {
+                        Some((target, center)) => match self.rt.drop_files(others, target, center) {
+                            Ok(Some(change)) => { self.rt.publish_snapshot(change, SnapshotSource::Action); }
+                            Ok(None) => {}
+                            Err(error) => self.rt.surface_host_error(error),
+                        },
+                        None => {
+                            self.rt.queued_opens.push_back(others);
+                            self.rt.drain_queued_requests();
+                        }
+                    }
                 }
                 *immediate_expedite = true;
             }
@@ -8635,5 +8710,186 @@ mod tests {
             ..idle_input(t0, period, 0)
         });
         assert_eq!(earlier_workspace.deadline_ns(), Some(t0 + 50_000_000), "workspace tick sooner than WaitUntil must not be masked");
+    }
+
+    #[test]
+    fn workspace_import_never_reads_file_on_editor_thread() {
+        use ctk_runtime::services::{FileHandle, PlatformFile, ReadSeek};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        struct OffThreadOnlyFile {
+            editor_thread: std::thread::ThreadId,
+            bytes: Arc<[u8]>,
+            reads: Arc<AtomicUsize>,
+            worker_seen: Arc<AtomicBool>,
+        }
+        impl PlatformFile for OffThreadOnlyFile {
+            fn name(&self) -> &str { "portable.capyworkspace" }
+            fn uri(&self) -> &str { "content://test/portable.capyworkspace" }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn byte_len(&self) -> Option<u64> { Some(self.bytes.len() as u64) }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                assert_ne!(std::thread::current().id(), self.editor_thread, "workspace import must never read on editor thread");
+                self.reads.fetch_add(1, Ordering::SeqCst);
+                if std::thread::current().name() == Some("workspace-storage") {
+                    self.worker_seen.store(true, Ordering::SeqCst);
+                }
+                Ok(Box::new(std::io::Cursor::new(self.bytes.clone())))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> {
+                Err(std::io::Error::other("read-only"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-ws-import-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = layer_workspace::HostStore::shared(&dir).unwrap();
+        let mgr = layer_workspace::WorkspaceManager::new(store, Platform::Gtk);
+        let active = pollster::block_on(mgr.resume_startup("default", 1)).unwrap();
+        let exported = pollster::block_on(mgr.export_item(&active.entity.id)).unwrap();
+
+        let reads = Arc::new(AtomicUsize::new(0));
+        let worker_seen = Arc::new(AtomicBool::new(false));
+        let file = FileHandle::new(OffThreadOnlyFile {
+            editor_thread: std::thread::current().id(),
+            bytes: Arc::from(exported),
+            reads: reads.clone(),
+            worker_seen: worker_seen.clone(),
+        });
+        struct DefaultHost;
+        impl HostServices for DefaultHost {
+            fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform {
+                layer_canvas_host::platform::CanvasPlatform::test()
+            }
+            fn workspace_store(&self) -> Option<layer_workspace::HostStore> { None }
+        }
+        let payload = DefaultHost.workspace_import_payload(&file);
+        assert_eq!(reads.load(Ordering::SeqCst), 0, "constructing workspace import payload must not read file");
+
+        let (imported, _) = pollster::block_on(mgr.import_workspace_payload_detailed(payload, 2)).unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+        assert!(worker_seen.load(Ordering::SeqCst), "file read must run on workspace-storage worker");
+        assert!(!imported.entity.id.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn workspace_export_brush_share_mixed_drop_and_startup_sweep() {
+        use ctk_runtime::services::{
+            ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, FileHandle,
+            Pending, PlatformServices, ServiceCapabilities, SystemSettingsSource,
+        };
+        use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView};
+        use layer_ui::brush_pack::BrushExportTarget;
+        use layer_ui::paper_library::BrushAssetKind;
+        use layer_ui::{
+            BrushMenuAction, BrushSettingsAction, CommandId, ManagerAction, UiAction, WorkspaceCommand,
+            WorkspaceInput,
+        };
+
+        struct RecordingShareServices {
+            inner: ctk_runtime::services::UnsupportedServices,
+            shared: Mutex<Vec<(String, Vec<u8>)>>,
+        }
+        impl PlatformServices for RecordingShareServices {
+            fn capabilities(&self) -> ServiceCapabilities {
+                ServiceCapabilities { share_files: true, ..self.inner.capabilities() }
+            }
+            fn open_uri(&self, uri: &str, done: Completion<()>) { self.inner.open_uri(uri, done); }
+            fn choose_files(&self, req: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
+                self.inner.choose_files(req, done)
+            }
+            fn share_files(&self, files: Vec<FileHandle>, done: Completion<()>) {
+                use std::io::Read;
+                let mut out = self.shared.lock().unwrap();
+                for f in files {
+                    let mut bytes = Vec::new();
+                    f.read().unwrap().read_to_end(&mut bytes).unwrap();
+                    out.push((f.name().to_owned(), bytes));
+                }
+                done(Ok(()));
+            }
+            fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds { self.inner.clipboard_kinds(source) }
+            fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending {
+                self.inner.read_clipboard(source, accept, done)
+            }
+            fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>) {
+                self.inner.write_clipboard(source, payload, done);
+            }
+            fn system_settings(&self) -> &SystemSettingsSource { self.inner.system_settings() }
+        }
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-p7c-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let orphan_pixels = vec![42u8; 64];
+        let orphan_id = layer_core::tip_masks::tip_identity(8, 8, &orphan_pixels);
+        let orphan_png = layer_core::tip_masks::encode_tip_png(8, 8, &orphan_pixels).unwrap();
+        layer_host::papers::admit_brush_assets(&roots.papers(), &[
+            layer_host::papers::AdmittedBrushAsset { kind: BrushAssetKind::Tip, id: orphan_id.clone(), png: orphan_png },
+        ]).unwrap();
+
+        let recorder = Arc::new(RecordingShareServices { inner: Default::default(), shared: Mutex::default() });
+        let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, roots.clone(), recorder.clone());
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only() && o.runtime().brush_assets_swept));
+
+        let own_id = {
+            owner.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary });
+            assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush_settings.is_some()));
+            let base = owner.runtime().session.state().brush.preset;
+            owner.dispatch(UiAction::BrushSettings {
+                action: BrushSettingsAction::Menu { id: base, action: BrushMenuAction::Duplicate },
+            });
+            assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush.preset >= layer_ui::OWN_BRUSH_FIRST));
+            owner.runtime().session.state().brush.preset
+        };
+
+        owner.dispatch(UiAction::BrushLibrary {
+            action: BrushLibraryAction::RequestExport { target: BrushExportTarget::Brush { id: own_id } },
+        });
+        assert!(settle_until(&mut owner, |_| recorder.shared.lock().unwrap().iter().any(|(n, _)| n.ends_with(".capybrushes"))));
+        let (pack_name, pack_bytes) = recorder.shared.lock().unwrap().pop().unwrap();
+        assert!(pack_name.ends_with(".capybrushes"));
+        let decoded = layer_host::brush_files::read_capybrushes(
+            &mut std::io::Cursor::new(&pack_bytes),
+            &mut layer_host::brush_files::BrushJobBudget::for_process(),
+            &std::sync::atomic::AtomicBool::new(false),
+        ).unwrap();
+        assert_eq!(decoded.manifest.brushes.len(), 1);
+
+        let ws_id = owner.runtime().workspaces.as_ref().unwrap().manager.active_id().unwrap().to_owned();
+        owner.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Manage });
+        assert!(settle_until(&mut owner, |o| o.runtime().workspaces.as_ref().unwrap().view.dialog_open()));
+        owner.dispatch(UiAction::WorkspaceManager {
+            command: WorkspaceCommand::Input { input: WorkspaceInput::Action { action: ManagerAction::Export(ws_id) } },
+        });
+        assert!(settle_until(&mut owner, |_| recorder.shared.lock().unwrap().iter().any(|(n, _)| n.ends_with(".capyworkspace"))));
+        let (ws_name, ws_bytes) = recorder.shared.lock().unwrap().pop().unwrap();
+        assert!(ws_name.ends_with(".capyworkspace"));
+        assert!(std::str::from_utf8(&ws_bytes).unwrap().contains("\"capycanvas-workspace\""));
+
+        let pack_path = dir.join("dropped.capybrushes");
+        let other_path = dir.join("note.png");
+        std::fs::write(&pack_path, &pack_bytes).unwrap();
+        std::fs::write(&other_path, b"\x89PNG\r\n\x1a\nnot-a-brush").unwrap();
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(pack_path), FileHandle::local(other_path)],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            matches!(
+                o.runtime().session.state().brush_settings.as_ref()
+                    .and_then(|v| v.library.as_ref()?.sheet.as_ref()),
+                Some(BrushLibrarySheetView::Import { mixed_note: Some(_), files, .. }) if files.len() == 1
+            )
+        }));
+
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan_id).is_err(), "startup sweep must remove unreferenced orphan brush asset");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

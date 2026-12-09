@@ -5,6 +5,7 @@ use super::*;
 mod tests;
 
 const HELD_SAMPLES: usize = 4096;
+pub(super) const BRUSH_ASSET_HOLD_TIMEOUT_NS: u64 = 1_000_000_000;
 
 fn stopped_copy(cause: &layer_engine::WetCaptureError) -> Option<DocumentHostErrorCopy> {
     (*cause == layer_engine::WetCaptureError::RendererStopped).then(|| {
@@ -396,7 +397,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.raise_message_notice(MessageId::COMMON_BRUSH_UNAVAILABLE);
             return;
         }
+        if starts_contact(&event) && self.active_brush_assets_failed() {
+            self.discarded_contacts.push(event.device_id);
+            self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
+            return;
+        }
+        if starts_contact(&event) && self.layer_interaction.tool == LayerCanvasTool::Paint {
+            self.pin_active_brush_masks_for_stroke();
+        }
         let held = starts_contact(&event) && !self.paint_ready();
+        if held && self.active_brush_assets_pending() && self.papers.held_asset_wait_since_ns.is_none() {
+            self.papers.held_asset_wait_since_ns = self.frame_clock.map(|(now, _)| now);
+        }
         if !held && self.deferred_edits.is_empty() {
             match self.region_tap_capture(&event) {
                 Ok(Some(capture)) => {
@@ -431,7 +443,50 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn holding_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(edit.input, EditInput::Pen { .. }))
     }
+    pub(super) fn active_brush_assets_pending(&self) -> bool {
+        self.layer_interaction.tool == LayerCanvasTool::Paint
+            && (!self.papers.active_missing_tips.is_empty() || !self.papers.active_missing_textures.is_empty())
+    }
+    pub(super) fn active_brush_assets_failed(&self) -> bool {
+        self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_asset_failed
+    }
+    pub(super) fn brush_asset_hold_deadline(&self) -> Option<Option<u64>> {
+        (self.holding_input() && self.active_brush_assets_pending())
+            .then(|| self.papers.held_asset_wait_since_ns.map(|since| since.saturating_add(BRUSH_ASSET_HOLD_TIMEOUT_NS)))
+    }
+    pub(super) fn retire_held_brush_asset_contacts(&mut self) {
+        let mut had_pen = false;
+        while let Some(index) = self.deferred_edits.iter().position(|edit| matches!(edit.input, EditInput::Pen { .. })) {
+            had_pen = true;
+            self.discard_held_contact(index);
+        }
+        self.papers.held_asset_wait_since_ns = None;
+        self.release_stroke_pinned_masks_if_idle();
+        if had_pen {
+            self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
+        }
+    }
+    pub(super) fn poll_brush_asset_hold(&mut self, now_ns: u64) -> u32 {
+        self.release_stroke_pinned_masks_if_idle();
+        if !self.holding_input() || !self.active_brush_assets_pending() {
+            self.papers.held_asset_wait_since_ns = None;
+            return 0;
+        }
+        if self.papers.active_asset_failed {
+            self.retire_held_brush_asset_contacts();
+            return regions::COMMANDS;
+        }
+        let since = *self.papers.held_asset_wait_since_ns.get_or_insert(now_ns);
+        if now_ns.saturating_sub(since) >= BRUSH_ASSET_HOLD_TIMEOUT_NS {
+            self.retire_held_brush_asset_contacts();
+            return regions::COMMANDS;
+        }
+        0
+    }
     pub fn paint_ready(&self) -> bool {
+        if self.active_brush_assets_pending() {
+            return false;
+        }
         let engine = &self.engine;
         engine.backend().paint_ready(engine.document(), engine.brush(), engine.transform_preview().is_some())
     }

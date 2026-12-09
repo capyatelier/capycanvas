@@ -342,6 +342,22 @@ impl Host {
         }
     }
 
+    pub(crate) fn share_files(&self, files: &[(String, Vec<u8>)]) -> Result<(), ServiceError> {
+        let shared = self.with_env(|env| {
+            let names = env.new_object_array(files.len() as jint, "java/lang/String", JObject::null())?;
+            let payloads = env.new_object_array(files.len() as jint, "[B", JObject::null())?;
+            for (i, (name, bytes)) in files.iter().enumerate() {
+                env.set_object_array_element(&names, i as jint, env.new_string(name)?)?;
+                env.set_object_array_element(&payloads, i as jint, env.byte_array_from_slice(bytes)?)?;
+            }
+            self.call(env, "shareFiles", "([Ljava/lang/String;[[B)Z", &[JValue::Object(&names), JValue::Object(&payloads)])?.z()
+        });
+        match shared {
+            Some(true) => Ok(()),
+            _ => Err(ServiceError::Failed("Android could not open the share sheet".into())),
+        }
+    }
+
     fn call<'local>(&self, env: &mut JNIEnv<'local>, name: &str, signature: &str, args: &[JValue]) -> jni::errors::Result<JValueOwned<'local>> {
         let class: &JClass = self.shell.as_obj().into();
         env.call_static_method(class, name, signature, args)

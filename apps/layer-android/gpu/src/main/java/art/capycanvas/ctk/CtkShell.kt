@@ -449,6 +449,30 @@ object CtkShell {
         return true
     }
 
+    @JvmStatic
+    fun shareFiles(names: Array<String>, payloads: Array<ByteArray>): Boolean = try {
+        val activity = activity!!
+        if (names.isEmpty() || names.size != payloads.size) false
+        else {
+            val uris = ArrayList<Uri>(names.size)
+            for (i in names.indices) uris += CtkClipboardProvider.publishFile(activity, names[i], payloads[i])
+            val mime = if (uris.size == 1) activity.contentResolver.getType(uris[0]) ?: "application/octet-stream" else "*/*"
+            val intent = Intent(if (uris.size == 1) Intent.ACTION_SEND else Intent.ACTION_SEND_MULTIPLE).apply {
+                type = mime
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                if (uris.size == 1) putExtra(Intent.EXTRA_STREAM, uris[0]) else putParcelableArrayListExtra(Intent.EXTRA_STREAM, uris)
+                clipData = ClipData.newUri(activity.contentResolver, names[0], uris[0]).also { c ->
+                    for (i in 1 until uris.size) c.addItem(ClipData.Item(uris[i]))
+                }
+            }
+            val chooser = Intent.createChooser(intent, null).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            activity.runOnUiThread { try { activity.startActivity(chooser) } catch (_: ActivityNotFoundException) {} }
+            true
+        }
+    } catch (_: Exception) {
+        false
+    }
+
     private fun clipboard(): ClipboardManager? = activity?.getSystemService(ClipboardManager::class.java)
 
     @JvmStatic

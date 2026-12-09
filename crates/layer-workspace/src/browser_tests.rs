@@ -683,11 +683,13 @@ fn browser_transactions_match_sqlite_contract() {
         },
         32029,
     );
+    let bad_path = std::env::temp_dir().join(format!("capy-contract-bad-{}.capyworkspace", new_id()));
+    std::fs::write(&bad_path, b"not-a-valid-package").unwrap();
     execute(
         StoreRequest::ImportPackage {
             operation_id: "contract-bad-import".into(),
             owner: other.clone(),
-            payload: ImportPayload::Bytes(b"not-a-valid-package".to_vec()),
+            payload: ImportPayload::Path(bad_path.to_string_lossy().into_owned()),
             expected: PackageKind::WorkspaceBackup,
             now: 32030,
             language: layer_ui::UiLanguage::English,
@@ -695,6 +697,7 @@ fn browser_transactions_match_sqlite_contract() {
         },
         32030,
     );
+    let _ = std::fs::remove_file(&bad_path);
     let after_retention = 32030 + 8 * 24 * 60 * 60 * 1000;
     execute(StoreRequest::Maintenance { owner: None, clear_older: false }, after_retention);
     execute(

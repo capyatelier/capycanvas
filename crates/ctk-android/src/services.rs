@@ -212,6 +212,23 @@ mod platform {
             complete_on_worker(done, move || host.open_uri(&uri));
         }
 
+        fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+            ctk_runtime::services::ServiceCapabilities { share_files: true, ..Default::default() }
+        }
+
+        fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
+            let host = self.host;
+            complete_on_worker(done, move || {
+                let mut prepared = Vec::with_capacity(files.len());
+                for file in files {
+                    let mut bytes = Vec::new();
+                    file.read().and_then(|mut r| r.read_to_end(&mut bytes)).map_err(|e| ServiceError::Failed(e.to_string()))?;
+                    prepared.push((file.name().to_owned(), bytes));
+                }
+                host.share_files(&prepared)
+            });
+        }
+
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
     }
 }

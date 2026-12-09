@@ -611,3 +611,71 @@ brush-library-active-hidden = Текущая кисть скрыта
 brush-library-new-or-manage = Новый набор или управление кистями
 brush-library-edit-brush-chevron = Настроить «{ $name }»
 brush-library-hidden-badge = Скрыто
+brush-library-tip-load-failed = Не удалось загрузить кончик этой кисти
+brush-library-import = Импортировать кисти…
+brush-library-import-into-set = Импортировать в набор…
+brush-library-export-brush = Экспортировать кисть…
+brush-library-share-brush = Поделиться кистью…
+brush-library-export-set = Экспортировать набор…
+brush-library-share-set = Поделиться набором…
+brush-library-export-selected = Экспортировать…
+brush-library-share-selected = Поделиться…
+brush-library-export-backup = Экспортировать резервную копию библиотеки…
+brush-library-about = О кисти…
+brush-library-about-title = О кисти «{ $name }»
+brush-library-about-maker = Автор
+brush-library-about-pack = Пакет
+brush-library-about-original-name = Исходное имя
+brush-library-about-source-file = Исходный файл
+brush-library-about-none = Сведения об источнике не сохранены
+brush-library-import-sheet-title = Импорт кистей
+brush-library-import-keep-sets = Сохранить наборы из пакета
+brush-library-import-new-set = Новый набор «{ $name }»
+brush-library-import-destination = Назначение
+brush-library-import-select-all = Выбрать все
+brush-library-import-select-none = Снять выбор
+brush-library-import-mixed-note = Остальные файлы откроются как обычно.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Больше нет места для кончиков и текстур. Сначала удалите неиспользуемые.
+    [one] Осталось место для { $remaining } кончика или текстуры. Выберите меньше кистей или удалите неиспользуемые.
+    [few] Осталось место для { $remaining } кончиков и текстур. Выберите меньше кистей или удалите неиспользуемые.
+   *[other] Осталось место для { $remaining } кончиков и текстур. Выберите меньше кистей или удалите неиспользуемые.
+}
+brush-library-import-capacity-full = Недостаточно места для этих кончиков и текстур. Выберите меньше кистей или удалите неиспользуемые.
+brush-library-import-drop-unavailable = Не удалось выбрать «{ $set }»: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Импорт
+   *[other] Импорт ({ $count })
+}
+brush-library-import-unreadable = Не удаётся прочитать этот файл
+brush-library-step-import = { $count ->
+    [one] Импорт { $count } кисти
+    [few] Импорт { $count } кистей
+   *[other] Импорт { $count } кистей
+}
+brush-library-notice-imported = { $count ->
+    [one] Импортирована { $count } кисть в { $sets }
+    [few] Импортированы { $count } кисти в { $sets }
+   *[other] Импортировано { $count } кистей в { $sets }
+}
+brush-library-restore-title = Восстановить библиотеку
+brush-library-restore-body = Выберите, как применить эту резервную копию к библиотеке кистей. Действие можно отменить за один шаг.
+brush-library-restore-merge = Объединить с моей библиотекой
+brush-library-restore-merge-detail = Добавляет недостающие кисти и наборы и обновляет порядок, закреплённые и скрытые элементы из копии.
+brush-library-restore-replace = Заменить мою библиотеку
+brush-library-restore-replace-detail = Полностью соответствует копии. Остальные ваши кисти сохранятся в наборе «Сохранено до восстановления».
+brush-library-restore-merge-confirm = Объединить
+brush-library-restore-replace-confirm = Заменить
+brush-library-kept-set = Сохранено до восстановления
+brush-library-step-restore = Восстановить библиотеку
+brush-library-notice-restored = Библиотека кистей восстановлена
+brush-library-ambiguous-uid = У двух ваших кистей одинаковый идентификатор; сделайте резервную копию и свяжитесь с поддержкой
+brush-library-restore-tiles-title = Обновить кнопки панели
+brush-library-restore-tiles-body = Выберите, какие кнопки наборов кистей обновить в «{ $workspace }».
+brush-library-restore-tiles-add = Добавить: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Удалить: { $name }
+brush-library-restore-tiles-skipped = Другие рабочие пространства из этой копии не изменены.
+brush-library-restore-tiles-apply = Применить кнопки
+brush-library-notice-updated-tiles = Кнопки панели обновлены
+brush-library-drop-brushes = Импортировать кисти
+brush-library-drop-into-set = Импортировать в { $set }

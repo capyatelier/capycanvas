@@ -111,15 +111,22 @@ pub use session::tilt_calibration::{PenDeviceInfo, TiltCalibrationAction, TiltCa
 mod color;
 mod tool_settings;
 pub mod brush_library;
+pub mod brush_pack;
 pub use brush_library::{
-    apply_library_set_tile, AddBrushesCandidate, AddBrushesGroup, BrushHistoryPatch, BrushKind,
-    BrushKindCounts,
-    BrushLibraryAction, BrushLibraryOp, BrushLibraryReceipt, BrushLibrarySheetView,
-    BrushLibraryView, BrushMeta, BrushPreviewSize, BrushSwipeAction, BrushSwipePolicy,
-    BrushSwipeTone, DeleteSetMode, LibraryBrushRow, LibraryPage, LibrarySetDestination,
-    LibrarySetRow, LibrarySource, LibraryToolDestination, LibraryToolOption, OwnSet,
-    ResolvedLibrary, SetKey, WorkspaceTileOption, kind_mismatch_reason, LIBRARY_TOOLS,
-    MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
+    apply_library_set_tile, apply_library_set_tiles, AboutBrushField, AddBrushesCandidate,
+    AddBrushesGroup, BrushHistoryPatch, BrushKind, BrushKindCounts, BrushLibraryAction,
+    BrushLibraryOp, BrushLibraryReceipt, BrushLibrarySheetView, BrushLibraryView, BrushMeta,
+    BrushPreviewSize, BrushSwipeAction, BrushSwipePolicy, BrushSwipeTone, DeleteSetMode,
+    ImportSheetBrushView, ImportSheetDestinationOption, ImportSheetFileView, LibraryBrushRow,
+    LibraryPage, LibrarySetDestination, LibrarySetRow, LibrarySource, LibraryToolDestination,
+    LibraryToolOption, OwnSet, ResolvedLibrary, RestoreTileRowView, SetKey, WorkspaceTileOption,
+    kind_mismatch_reason, LIBRARY_TOOLS, MAX_RECENT_BRUSHES, OWN_SET_FIRST, SET_NAME_LIMIT,
+};
+pub use brush_pack::{
+    BrushArchiveKind, BrushArchiveManifest, BrushExportTarget, BrushLibraryHostRequest,
+    ImportFileChoice, ImportFileDestination, ImportFileSummary, ImportPackFilePlan,
+    PackWorkspaceTiles, RestoreBackupMode, StagedBrushBackup, StagedBrushImport, TileDiffEntry,
+    TileDiffKind, IMPORT_SWATCH_FIRST,
 };
 mod brush_settings;
 mod brush_previews;
@@ -416,6 +423,7 @@ pub const FILE_MENU: MenuSpec = MenuSpec {
             CommandId::NewDocument,
             CommandId::OpenDocument,
             CommandId::ImportImage,
+            CommandId::ImportBrushes,
             CommandId::NewWindow,
         ],
         &[

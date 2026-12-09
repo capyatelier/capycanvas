@@ -21,6 +21,7 @@ pub fn photo_decode_limits() -> layer_color::photo::DecodeLimits {
 pub enum ImportIntent {
     Open,
     Place,
+    Brushes { destination: Option<crate::SetKey> },
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileDropRefusal {
@@ -43,15 +44,50 @@ pub enum FileDropTarget {
     Layer { id: u64, fraction: f32 },
     Tabs,
     Gallery,
+    BrushLibrary { set: Option<crate::SetKey> },
 }
 impl FileDropTarget {
     pub fn intent<S: AsRef<str>>(self, names: Option<&[S]>) -> Result<ImportIntent, FileDropRefusal> {
-        let drawings = |names: &[S]| names.iter().map(|name| ImportIntent::is_drawing_path(std::path::Path::new(name.as_ref()))).collect::<Vec<_>>();
+        let drawings = |names: &[&str]| names.iter().map(|name| ImportIntent::is_drawing_path(std::path::Path::new(name))).collect::<Vec<_>>();
         match (self, names) {
             (Self::Tabs | Self::Gallery, Some([])) => Err(FileDropRefusal::Empty),
             (Self::Tabs | Self::Gallery, _) => Ok(ImportIntent::Open),
+            (Self::BrushLibrary { .. }, Some([])) => Err(FileDropRefusal::Empty),
+            (Self::BrushLibrary { set }, None) => Ok(ImportIntent::Brushes { destination: set }),
+            (Self::BrushLibrary { set }, Some(names)) => {
+                if names.iter().any(|name| ImportIntent::is_brush_path(std::path::Path::new(name.as_ref()))) {
+                    Ok(ImportIntent::Brushes { destination: set })
+                } else {
+                    Err(FileDropRefusal::Empty)
+                }
+            }
             (_, None) => Ok(ImportIntent::Place),
-            (target, Some(names)) => ImportIntent::for_drop(drawings(names), matches!(target, Self::Layer { .. })),
+            (target, Some(names)) => {
+                let mut brush_count = 0usize;
+                let mut workspace_count = 0usize;
+                let mut other = Vec::new();
+                for name in names {
+                    let path = std::path::Path::new(name.as_ref());
+                    if ImportIntent::is_brush_path(path) {
+                        brush_count += 1;
+                    } else if ImportIntent::is_workspace_package_path(path) {
+                        workspace_count += 1;
+                    } else {
+                        other.push(name.as_ref());
+                    }
+                }
+                if other.is_empty() {
+                    if brush_count > 0 {
+                        Ok(ImportIntent::Brushes { destination: None })
+                    } else if workspace_count > 0 {
+                        Ok(ImportIntent::Open)
+                    } else {
+                        Err(FileDropRefusal::Empty)
+                    }
+                } else {
+                    ImportIntent::for_drop(drawings(&other), matches!(target, Self::Layer { .. }))
+                }
+            }
         }
     }
     pub fn hint<S: AsRef<str>>(self, names: Option<&[S]>, available: impl Fn(crate::CommandId) -> bool, localization: &crate::Localizer) -> FileDropHint {
@@ -62,7 +98,7 @@ impl FileDropTarget {
         };
         let label = match intent {
             Ok(_) if accepted && self == Self::Gallery => Some(localization.text(crate::MessageId::GALLERY_IMPORT)),
-            Ok(intent) if accepted && self == Self::Canvas => Some(intent.drop_label(localization)),
+            Ok(intent) if accepted && matches!(self, Self::Canvas | Self::BrushLibrary { .. }) => Some(intent.drop_label(localization)),
             Err(refusal) if matches!(self, Self::Canvas | Self::Gallery) => Some(refusal.message(localization)),
             _ => None,
         };
@@ -80,10 +116,20 @@ impl ImportIntent {
         localization.text(match self {
             Self::Open => crate::MessageId::DOCUMENTS_DROP_DRAWINGS,
             Self::Place => crate::MessageId::DOCUMENTS_DROP_IMAGES,
+            Self::Brushes { .. } => crate::MessageId::BRUSH_LIBRARY_DROP_BRUSHES,
         })
     }
     pub fn is_drawing_path(path: &std::path::Path) -> bool {
         path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("capy"))
+    }
+    pub fn is_brush_path(path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("capybrushes"))
+    }
+    pub fn is_workspace_package_path(path: &std::path::Path) -> bool {
+        path.extension().is_some_and(|extension| {
+            extension.eq_ignore_ascii_case("capyworkspace")
+                || extension.eq_ignore_ascii_case("capytoolbar")
+        })
     }
     pub fn for_drop(drawings: impl IntoIterator<Item = bool>, onto_layer: bool) -> Result<Self, FileDropRefusal> {
         let (files, drawings) = drawings.into_iter().fold((0usize, 0usize), |(files, drawings), drawing| (files + 1, drawings + usize::from(drawing)));
@@ -99,6 +145,7 @@ impl ImportIntent {
         match self {
             Self::Open => crate::CommandId::OpenDocument,
             Self::Place => crate::CommandId::ImportImage,
+            Self::Brushes { .. } => crate::CommandId::ImportBrushes,
         }
     }
 }
@@ -129,6 +176,7 @@ impl ImportSource {
             Self::Photo
         };
         match (intent, source) {
+            (ImportIntent::Brushes { .. }, _) => Err("Brush files import through the brush library".into()),
             (ImportIntent::Place, Self::Master) => Err("Choose a supported photo to place".into()),
             _ => Ok(source),
         }
@@ -779,6 +827,15 @@ mod tests {
         assert!(layer.hint(Some(&["a.png"]), enabled, &localization).accepted);
         assert_eq!(FileDropTarget::Tabs.intent(Some(&["a.capy", "b.png"])), Ok(ImportIntent::Open));
         assert_eq!(FileDropTarget::Tabs.intent(Some(&[] as &[&str])), Err(FileDropRefusal::Empty));
+        let set = crate::SetKey::Builtin(crate::ToolGroup::Pen);
+        let lib = FileDropTarget::BrushLibrary { set: Some(set) };
+        assert_eq!(lib.intent(Some(&["inks.capybrushes"])), Ok(ImportIntent::Brushes { destination: Some(set) }));
+        assert_eq!(lib.intent(None::<&[&str]>), Ok(ImportIntent::Brushes { destination: Some(set) }));
+        assert_eq!(lib.intent(Some(&["photo.png"])), Err(FileDropRefusal::Empty));
+        assert!(lib.hint(Some(&["inks.capybrushes"]), enabled, &localization).accepted);
+        assert_eq!(canvas.intent(Some(&["inks.capybrushes"])), Ok(ImportIntent::Brushes { destination: None }));
+        assert_eq!(canvas.intent(Some(&["Sketch.capy", "inks.capybrushes"])), Ok(ImportIntent::Open));
+        assert!(canvas.hint(Some(&["Sketch.capy", "inks.capybrushes"]), enabled, &localization).accepted);
     }
 
     #[test]

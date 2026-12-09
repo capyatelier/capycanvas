@@ -31,7 +31,7 @@ use crate::property_nodes::PropertyTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrushItem {
-    Grip, Name, Undo, Redo, Menu, Close, Type, Search, Sections, More,
+    Grip, Name, Undo, Redo, Import, Menu, Close, Type, Search, Sections, More,
     Section(BrushSettingsSection), PenHeading(PenInput),
     Setting(&'static str), Choice(&'static str), TipShape, TipImages, Textures,
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
@@ -401,9 +401,11 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
 
     if view.page == LibraryPage::Library && let Some(lib) = view.library.as_ref() {
         let compact = view.narrow || view.phone;
+        let import_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT);
         let tools = vec![
             tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
             tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
+            tool(BrushItem::Import, &*import_tip, "layer-open-document-symbolic", true),
             tool(BrushItem::Menu, &*more, "layer-more-symbolic", true),
             close,
         ];
@@ -573,6 +575,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Undo, _) => scoped(BrushSettingsAction::Undo),
         (B::Redo, _) => scoped(BrushSettingsAction::Redo),
         (B::Close, _) => action(BrushSettingsAction::Close),
+        (B::Import, _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport { destination: None } }),
         (B::Menu, _) if view.page == LibraryPage::Library => {
             let lib = view.library.as_ref()?;
             Some(Activation::Menu(lib.library_menu(&snap.settings.localization)))
@@ -908,7 +911,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     }
     if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
         if down && let Some((part, hit)) = pressed.zip(hit)
-            && matches!(part.item, DialogItem::Brush(BrushItem::Undo | BrushItem::Redo | BrushItem::Menu | BrushItem::Close))
+            && matches!(part.item, DialogItem::Brush(BrushItem::Undo | BrushItem::Redo | BrushItem::Import | BrushItem::Menu | BrushItem::Close))
         {
             return part_update(ctx, part, hit);
         }

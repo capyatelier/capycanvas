@@ -65,6 +65,18 @@
 				<string>art.capycanvas.capytoolbar</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Capy Canvas Brushes</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Owner</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>art.capycanvas.capybrushes</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
@@ -220,6 +232,26 @@
 				<array>
 					<string>capykeys</string>
 				</array>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.data</string>
+				<string>public.zip-archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Capy Canvas Brushes</string>
+			<key>UTTypeIdentifier</key>
+			<string>art.capycanvas.capybrushes</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>capybrushes</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/vnd.capycanvas.brushes</string>
 			</dict>
 		</dict>
 	</array>

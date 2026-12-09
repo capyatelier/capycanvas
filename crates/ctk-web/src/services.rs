@@ -149,5 +149,18 @@ impl PlatformServices for WebServices {
 
     fn open_uri(&self, uri: &str, done: Completion<()>) { done(open_link(uri)); }
 
+    fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+        let share_files = web_sys::window().is_some_and(|w| {
+            let nav: JsValue = w.navigator().into();
+            js_sys::Reflect::get(&nav, &"share".into()).ok().is_some_and(|v| v.is_function())
+                && js_sys::Reflect::get(&nav, &"canShare".into()).ok().is_some_and(|v| v.is_function())
+        });
+        ctk_runtime::services::ServiceCapabilities { share_files, ..Default::default() }
+    }
+
+    fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
+        crate::files::share(files, done);
+    }
+
     fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
 }

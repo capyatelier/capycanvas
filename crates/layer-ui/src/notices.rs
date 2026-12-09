@@ -29,7 +29,7 @@ pub struct Notice {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo }
+pub enum NoticeActionId { CloneSource, UseReference, Flatten, AddMask, EditMask, NewPaintLayer, NewPaintLayerBelow, RasterizeLayer, UseVectorPen, ResetSetting, Merge, Undo, ShowBrushes }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct NoticeAction {
@@ -129,6 +129,7 @@ impl NoticeCopy {
             }
             (_, NoticeActionId::UseVectorPen | NoticeActionId::ResetSetting) => String::new(),
             (_, NoticeActionId::Undo) => CommandId::Undo.localized_label(localization).to_string(),
+            (_, NoticeActionId::ShowBrushes) => localization.text(MessageId::WORKSPACE_ACTION_SHOW).to_string(),
         }
     }
 }
@@ -389,6 +390,35 @@ impl<R: CanvasRenderer> UiSession<R> {
         let label = CommandId::Undo.localized_label(self.localization()).to_string();
         let action = NoticeAction { id: NoticeActionId::Undo, label, enabled: true, accent: true, reason: None };
         self.raise_notice(text, vec![(action, NoticeRun::UndoBrushWindow(step_id))]);
+        self.notices.window = true;
+    }
+
+    pub(super) fn notify_brush_import(&mut self, text: String, first_brush: Option<u32>, step_id: u64) {
+        let mut actions = Vec::new();
+        if let Some(id) = first_brush {
+            let show = NoticeAction {
+                id: NoticeActionId::ShowBrushes,
+                label: self.localization().text(MessageId::WORKSPACE_ACTION_SHOW).to_string(),
+                enabled: true,
+                accent: true,
+                reason: None,
+            };
+            actions.push((
+                show,
+                NoticeRun::Dispatch(Box::new(UiAction::BrushLibrary {
+                    action: crate::BrushLibraryAction::ShowInLibrary { id },
+                })),
+            ));
+        }
+        let undo = NoticeAction {
+            id: NoticeActionId::Undo,
+            label: CommandId::Undo.localized_label(self.localization()).to_string(),
+            enabled: true,
+            accent: actions.is_empty(),
+            reason: None,
+        };
+        actions.push((undo, NoticeRun::UndoBrushWindow(step_id)));
+        self.raise_notice(text, actions);
         self.notices.window = true;
     }
 

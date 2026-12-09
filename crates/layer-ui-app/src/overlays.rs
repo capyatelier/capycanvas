@@ -174,7 +174,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let (back, cancel, apply, done) = (loc.text(layer_ui::MessageId::COMMON_BACK), loc.text(layer_ui::MessageId::COMMON_CANCEL),
         loc.text(layer_ui::MessageId::COMMON_APPLY), loc.text(layer_ui::MessageId::COMMON_DONE));
     let stacked = frame.snapshot.and_then(OpenDialog::beneath).into_iter().chain(frame.snapshot.and_then(OpenDialog::of));
-    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars, state.copied))
+    let pages = stacked.flat_map(|dialog| dialog.pages(&state.dialogs, (&back, &cancel, &apply, &done), editor, &state.allocator, &scrollbars, state.copied, &state.panels.shared))
         .map(|page| PageDialog { presentation: if page.intent.role == DialogRole::Alert { alert } else { page.presentation }, ..page }).collect();
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
@@ -209,8 +209,15 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
         }
         out
     });
-    inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
+    let mut swatch_requests = Vec::new();
+    for &key in &missing {
+        if key >= u64::from(layer_ui::IMPORT_SWATCH_FIRST) && let Ok(id) = u32::try_from(key) && !swatch_requests.contains(&id) {
+            swatch_requests.push(id);
+        }
+    }
+    inputs.publish((mount, parts, tile_requests, swatch_requests), |ctx, (mount, parts, tile_requests, swatch_requests)| {
         ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+        ctx.state().requested_brush_swatches.borrow_mut().extend(swatch_requests);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
     });
 }

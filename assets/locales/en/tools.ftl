@@ -607,3 +607,68 @@ brush-library-active-hidden = Active brush is hidden
 brush-library-new-or-manage = New set or manage brushes
 brush-library-edit-brush-chevron = Edit { $name }
 brush-library-hidden-badge = Hidden
+brush-library-tip-load-failed = Couldn't load this brush's tip
+brush-library-import = Import Brushes…
+brush-library-import-into-set = Import into Set…
+brush-library-export-brush = Export Brush…
+brush-library-share-brush = Share Brush…
+brush-library-export-set = Export Set…
+brush-library-share-set = Share Set…
+brush-library-export-selected = Export…
+brush-library-share-selected = Share…
+brush-library-export-backup = Export Library Backup…
+brush-library-about = About…
+brush-library-about-title = About { $name }
+brush-library-about-maker = Maker
+brush-library-about-pack = Pack
+brush-library-about-original-name = Original name
+brush-library-about-source-file = Source file
+brush-library-about-none = No source information recorded
+brush-library-import-sheet-title = Import Brushes
+brush-library-import-keep-sets = Keep the pack's sets
+brush-library-import-new-set = New set “{ $name }”
+brush-library-import-destination = Destination
+brush-library-import-select-all = Select All
+brush-library-import-select-none = Select None
+brush-library-import-mixed-note = Other files in this drop will open as usual.
+brush-library-import-capacity-room = { $remaining ->
+    [0] There's no room for more tips and textures. Delete ones you don't use first.
+    [one] There's room for 1 more tip or texture. Import fewer brushes, or delete ones you don't use.
+   *[other] There's room for { $remaining } more tips and textures. Import fewer brushes, or delete ones you don't use.
+}
+brush-library-import-capacity-full = There's not enough room for these tips and textures. Import fewer brushes, or delete ones you don't use.
+brush-library-import-drop-unavailable = Couldn't use “{ $set }”: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Import
+   *[other] Import ({ $count })
+}
+brush-library-import-unreadable = Can't read this file
+brush-library-step-import = { $count ->
+    [one] Import 1 brush
+   *[other] Import { $count } brushes
+}
+brush-library-notice-imported = { $count ->
+    [one] Imported 1 brush into { $sets }
+   *[other] Imported { $count } brushes into { $sets }
+}
+brush-library-restore-title = Restore Library
+brush-library-restore-body = Choose how to apply this backup to your Brush Library. You can undo this in one step.
+brush-library-restore-merge = Merge into my library
+brush-library-restore-merge-detail = Adds missing brushes and sets, and updates order, pins and hidden items from the backup.
+brush-library-restore-replace = Replace my library
+brush-library-restore-replace-detail = Matches the backup exactly. Your other brushes are kept in “Kept from before restore”.
+brush-library-restore-merge-confirm = Merge
+brush-library-restore-replace-confirm = Replace
+brush-library-kept-set = Kept from before restore
+brush-library-step-restore = Restore Library
+brush-library-notice-restored = Restored Brush Library
+brush-library-ambiguous-uid = Two of your brushes share an identity; make a backup and contact support
+brush-library-restore-tiles-title = Update Toolbar Tiles
+brush-library-restore-tiles-body = Choose which brush set tiles to update in { $workspace }.
+brush-library-restore-tiles-add = Add: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Remove: { $name }
+brush-library-restore-tiles-skipped = Other workspaces in this backup weren't changed.
+brush-library-restore-tiles-apply = Apply Tiles
+brush-library-notice-updated-tiles = Updated toolbar tiles
+brush-library-drop-brushes = Import brushes
+brush-library-drop-into-set = Import into { $set }

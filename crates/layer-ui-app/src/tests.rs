@@ -17147,6 +17147,75 @@ fn brush_library_sheets_delete_add_and_restore_layout() {
 }
 
 #[test]
+fn import_sheet_requests_only_visible_brush_swatches_and_header_import_clicks() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_core::{DefaultBrushPreset, PortableId};
+    use layer_ui::brush_pack::{
+        BrushArchiveKind, BrushArchiveManifest, PackBrush, PortableBrushRef, StagedBrushImport,
+        build_import_file_summary,
+    };
+    use layer_ui::paper_library::BrushAssetCapacity;
+    use layer_ui::{BrushLibraryAction, BrushLibrarySheetView, ResolvedLibrary};
+    use layer_ui_kit::components::form::FormTarget as T;
+
+    let viewport = [1400.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::Invoke { command: CommandId::BrushLibrary }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let first = host.build_scene(viewport, 1.0, Some(true), 0);
+    for a in first.actions.iter().filter(|a| matches!(a, UiAction::BrushSettings { .. })).cloned() {
+        session.dispatch(a).unwrap();
+    }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 100);
+
+    let import_pt = node_center(&mut host, dialog_node(DialogItem::Brush(B::Import), T::Activate));
+    let clicked = host.pointer_click(import_pt, viewport, 200);
+    assert!(clicked.ui_actions().any(|a| matches!(a, UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport { destination: None } })));
+
+    let mut pack = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+    pack.name = Some("Big Pack".into());
+    for i in 0..24 {
+        pack.brushes.push(PackBrush {
+            uid: PortableId::random(),
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: format!("Pack Brush {i}"),
+            set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
+            tip: None, texture: None, brush_type: None, meta: None,
+        });
+    }
+    let loc = session.localization().clone();
+    let tools = session.editing_state().tools;
+    let resolved = ResolvedLibrary::of(&tools);
+    let mut next_swatch = 0;
+    let (summary, previews) = build_import_file_summary((9, &mut next_swatch), 0, "big.capybrushes".into(), &pack, None, (&tools, &resolved, &loc));
+    let swatch_ids: Vec<u32> = summary.brushes.iter().map(|b| b.swatch_id).collect();
+    session.open_brush_import_sheet(StagedBrushImport {
+        token: 9,
+        files: vec![summary],
+        capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
+        mixed_other_files: false,
+        preview_brushes: previews,
+        preview_assets: Vec::new(),
+    });
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 300);
+    assert!(matches!(
+        snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()),
+        Some(BrushLibrarySheetView::Import { .. })
+    ));
+
+    let built = host.build_scene(viewport, 1.0, Some(true), 400);
+    let requested: Vec<u32> = built.panels.requested_brush_swatches.iter().copied().filter(|&id| id >= layer_ui::IMPORT_SWATCH_FIRST).collect();
+    assert!(requested.contains(&swatch_ids[0]), "first visible import brush must request swatch");
+    assert!(!requested.contains(&swatch_ids[23]), "offscreen import brush must not request swatch: {requested:?}");
+    assert!(requested.len() < swatch_ids.len());
+    assert!(host.set_brush_swatch(swatch_ids[0], 1, 0x9999, 128, 32));
+}
+
+#[test]
 fn brush_library_keyboard_shortcuts_and_accessible_names() {
     use crate::brush_library::LibraryItem;
     use crate::brush_settings::BrushItem as B;

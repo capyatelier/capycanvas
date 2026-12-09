@@ -77,7 +77,7 @@ test('preloaded storage receives its compiled module and reuses it after reconne
   } finally { globalThis.Worker=previous; }
 });
 
-test('binary import requests transfer their ArrayBuffer beside a tiny JSON header and decoded replies bypass JSON strings', async () => {
+test('file-handle import requests send the File handle without reading bytes on the editor thread and reject oversized files in the worker before allocation', async () => {
   const previous=globalThis.Worker, workers=[];
   class Worker {
     posted=[];
@@ -89,17 +89,36 @@ test('binary import requests transfer their ArrayBuffer beside a tiny JSON heade
   try {
     const client=createWorkspaceClient('workspace-worker.js');
     const header=JSON.stringify({type:'import_package',operation_id:'op-1',expected:'workspace_backup'});
-    const bytes=new Uint8Array(128 * 1024 * 1024);
-    const buffer=bytes.buffer;
-    const pending=client.execute({header, bytes});
+    let readOnEditor=0;
+    const handle={
+      size: 128 * 1024 * 1024 + 1,
+      arrayBuffer() { readOnEditor++; throw new Error('editor thread must not read file bytes'); },
+    };
+    const pending=client.execute({header, file: handle});
+    assert.equal(readOnEditor,0);
     assert.equal(workers.length,1);
     assert.equal(workers[0].posted.length,1);
     assert.equal(workers[0].posted[0].message.request,header);
     assert.ok(workers[0].posted[0].message.request.length < 256);
-    assert.equal(workers[0].posted[0].message.bytes,bytes);
-    assert.deepEqual(workers[0].posted[0].transfer,[buffer]);
+    assert.equal(workers[0].posted[0].message.file,handle);
+    assert.equal(workers[0].posted[0].transfer,undefined);
     const decoded={type:'imported_package',value:{id:'ws-1',notes:[]}};
     workers[0].onmessage({data:{id:workers[0].posted[0].message.id,response:decoded}});
     assert.deepEqual(await pending,decoded);
   } finally { globalThis.Worker=previous; }
+});
+
+test('worker-side readImportPayload rejects oversized File handles before calling arrayBuffer', async () => {
+  const {readImportPayload}=await import('./workspace-store.js');
+  let reads=0;
+  const oversized={size: 128 * 1024 * 1024 + 1, arrayBuffer() { reads++; return Promise.resolve(new ArrayBuffer(0)); }};
+  await assert.rejects(
+    readImportPayload(oversized),
+    error => JSON.parse(error).kind === 'invalid_data',
+  );
+  assert.equal(reads,0);
+  const okBytes=new Uint8Array([123,125]);
+  const valid={size: 2, arrayBuffer() { reads++; return Promise.resolve(okBytes.buffer); }};
+  assert.deepEqual(await readImportPayload(valid), okBytes);
+  assert.equal(reads,1);
 });

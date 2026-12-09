@@ -94,6 +94,8 @@ pub(crate) struct Recorder {
     pub(crate) rebuilds: usize,
     pub(crate) painting_unready: bool,
     pub(crate) brush_unavailable: bool,
+    pub(crate) prepare_asset_fails: bool,
+    pub(crate) released_assets: Vec<AssetId>,
     pub(crate) raster_dependencies_blocked: bool,
     pub(crate) vector_preview: Option<layer_render::VectorPreview>,
     pub(crate) vector_motion: Option<layer_render::VectorMotion>,
@@ -311,9 +313,11 @@ impl CanvasRenderer for Recorder {
         Ok(())
     }
     fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> {
-        Ok(())
+        if self.prepare_asset_fails { Err(BackendError("asset upload failed")) } else { Ok(()) }
     }
-    fn release_asset(&mut self, _: &AssetId) {}
+    fn release_asset(&mut self, asset: &AssetId) {
+        self.released_assets.push(asset.clone());
+    }
     fn submit(&mut self, packet: FramePacket<'_>) -> Result<(), Self::Error> {
         self.evaluation.elapsed = packet.time_seconds;
         self.rebuilds += usize::from(packet.reset_layers);

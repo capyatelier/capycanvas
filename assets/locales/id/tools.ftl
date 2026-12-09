@@ -767,3 +767,62 @@ brush-library-active-hidden = Kuas aktif disembunyikan
 brush-library-new-or-manage = Set baru atau kelola kuas
 brush-library-edit-brush-chevron = Edit { $name }
 brush-library-hidden-badge = Tersembunyi
+brush-library-tip-load-failed = Tidak dapat memuat ujung kuas ini
+brush-library-import = Impor Kuas…
+brush-library-import-into-set = Impor ke Set…
+brush-library-export-brush = Ekspor Kuas…
+brush-library-share-brush = Bagikan Kuas…
+brush-library-export-set = Ekspor Set…
+brush-library-share-set = Bagikan Set…
+brush-library-export-selected = Ekspor…
+brush-library-share-selected = Bagikan…
+brush-library-export-backup = Ekspor Cadangan Pustaka…
+brush-library-about = Tentang…
+brush-library-about-title = Tentang { $name }
+brush-library-about-maker = Pembuat
+brush-library-about-pack = Paket
+brush-library-about-original-name = Nama asli
+brush-library-about-source-file = File sumber
+brush-library-about-none = Tidak ada informasi sumber yang tercatat
+brush-library-import-sheet-title = Impor Kuas
+brush-library-import-keep-sets = Pertahankan set dari paket
+brush-library-import-new-set = Set baru “{ $name }”
+brush-library-import-destination = Tujuan
+brush-library-import-select-all = Pilih Semua
+brush-library-import-select-none = Kosongkan Pilihan
+brush-library-import-mixed-note = File lain yang dijatuhkan akan dibuka seperti biasa.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Tidak ada ruang lagi untuk ujung dan tekstur. Hapus dulu yang tidak Anda pakai.
+    [one] Masih ada ruang untuk 1 ujung atau tekstur lagi. Impor lebih sedikit kuas, atau hapus yang tidak Anda pakai.
+   *[other] Masih ada ruang untuk { $remaining } ujung dan tekstur lagi. Impor lebih sedikit kuas, atau hapus yang tidak Anda pakai.
+}
+brush-library-import-capacity-full = Ruang tidak cukup untuk ujung dan tekstur ini. Impor lebih sedikit kuas, atau hapus yang tidak Anda pakai.
+brush-library-import-drop-unavailable = Tidak dapat menggunakan “{ $set }”: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Impor
+   *[other] Impor ({ $count })
+}
+brush-library-import-unreadable = Tidak dapat membaca file ini
+brush-library-step-import = Impor { $count } kuas
+brush-library-notice-imported = { $count } kuas diimpor ke { $sets }
+brush-library-restore-title = Pulihkan Pustaka
+brush-library-restore-body = Pilih cara menerapkan cadangan ini ke Pustaka Kuas Anda. Anda dapat membatalkannya dalam satu langkah.
+brush-library-restore-merge = Gabungkan ke pustaka saya
+brush-library-restore-merge-detail = Menambahkan kuas dan set yang belum ada, serta memperbarui urutan, sematan, dan item tersembunyi dari cadangan.
+brush-library-restore-replace = Ganti pustaka saya
+brush-library-restore-replace-detail = Menyamakan persis dengan cadangan. Kuas Anda yang lain disimpan di “Disimpan sebelum pemulihan”.
+brush-library-restore-merge-confirm = Gabungkan
+brush-library-restore-replace-confirm = Ganti
+brush-library-kept-set = Disimpan sebelum pemulihan
+brush-library-step-restore = Pulihkan Pustaka
+brush-library-notice-restored = Pustaka Kuas dipulihkan
+brush-library-ambiguous-uid = Dua kuas Anda berbagi identitas yang sama; buat cadangan dan hubungi dukungan
+brush-library-restore-tiles-title = Perbarui Tombol Bilah Alat
+brush-library-restore-tiles-body = Pilih tombol set kuas yang ingin diperbarui di { $workspace }.
+brush-library-restore-tiles-add = Tambah: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Hapus: { $name }
+brush-library-restore-tiles-skipped = Ruang kerja lain dalam cadangan ini tidak diubah.
+brush-library-restore-tiles-apply = Terapkan Tombol
+brush-library-notice-updated-tiles = Tombol bilah alat diperbarui
+brush-library-drop-brushes = Impor kuas
+brush-library-drop-into-set = Impor ke { $set }

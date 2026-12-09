@@ -2,14 +2,38 @@ use layer_core::authored::{Image, PortableId};
 use layer_core::color::source::SourceImage;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, sync::{Arc, Weak}};
+use std::{collections::{BTreeMap, BTreeSet, VecDeque}, sync::{Arc, Weak}};
 
 pub const PAPER_LIBRARY_ENTRIES: usize = 64;
 pub const PAPER_LIBRARY_BYTES: u64 = 256 * 1024 * 1024;
 pub const TIP_LIBRARY_ENTRIES: usize = 64;
 pub const TIP_LIBRARY_BYTES: u64 = 64 * 1024 * 1024;
+pub const BRUSH_ASSET_ENTRIES: usize = 1024;
+pub const BRUSH_ASSET_BYTES: u64 = 256 * 1024 * 1024;
+pub const RESIDENT_MASK_BYTES: usize = 64 * 1024 * 1024;
 const LOADED_IMAGES: usize = 3;
 const MAX_NAME_CHARS: usize = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BrushAssetKind { Tip, Texture }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrushAssetCapacity { pub used_entries: usize, pub max_entries: usize, pub used_bytes: u64, pub max_bytes: u64 }
+
+impl BrushAssetCapacity {
+    pub fn remaining_entries(self) -> usize { self.max_entries.saturating_sub(self.used_entries) }
+    pub fn remaining_bytes(self) -> u64 { self.max_bytes.saturating_sub(self.used_bytes) }
+    pub fn fits(self, new_entries: usize, new_bytes: u64) -> bool {
+        self.used_entries.saturating_add(new_entries) <= self.max_entries && self.used_bytes.saturating_add(new_bytes) <= self.max_bytes
+    }
+}
+
+pub fn sha256_hex(bytes: &[u8]) -> String {
+    let mut hash = Sha256::new();
+    hash.update(bytes);
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PaperEntry {
@@ -337,10 +361,18 @@ pub(crate) struct PaperLibrary {
     pub tip_entries: Option<Vec<PaperEntry>>,
     tips: BTreeMap<String, TextureMask>,
     textures: BTreeMap<String, TextureMask>,
-    pub uploaded_tips: std::collections::BTreeSet<String>,
-    pub requested_tips: std::collections::BTreeSet<String>,
-    pub uploaded_textures: std::collections::BTreeSet<String>,
-    pub requested_textures: std::collections::BTreeSet<String>,
+    mask_lru: VecDeque<(BrushAssetKind, String)>,
+    resident_mask_bytes: usize,
+    pub uploaded_tips: BTreeSet<String>,
+    pub requested_tips: BTreeSet<String>,
+    pub uploaded_textures: BTreeSet<String>,
+    pub requested_textures: BTreeSet<String>,
+    pub active_missing_tips: BTreeSet<String>,
+    pub active_missing_textures: BTreeSet<String>,
+    pub active_asset_failed: bool,
+    pub held_asset_wait_since_ns: Option<u64>,
+    pub stroke_pinned_tips: BTreeSet<String>,
+    pub stroke_pinned_textures: BTreeSet<String>,
     pending_tip_imports: BTreeMap<u32, u32>,
     latest_tip_import: BTreeMap<u32, u32>,
     pending_texture_imports: BTreeMap<u32, u32>,
@@ -359,10 +391,18 @@ impl PaperLibrary {
         self.tip_entries.clone_from(&previous.tip_entries);
         self.tips.clone_from(&previous.tips);
         self.textures.clone_from(&previous.textures);
+        self.mask_lru.clone_from(&previous.mask_lru);
+        self.resident_mask_bytes = previous.resident_mask_bytes;
         self.uploaded_tips.clear();
         self.requested_tips.clear();
         self.uploaded_textures.clear();
         self.requested_textures.clear();
+        self.active_missing_tips.clear();
+        self.active_missing_textures.clear();
+        self.active_asset_failed = false;
+        self.held_asset_wait_since_ns = None;
+        self.stroke_pinned_tips.clear();
+        self.stroke_pinned_textures.clear();
         self.pending_tip_imports.clone_from(&previous.pending_tip_imports);
         self.latest_tip_import.clone_from(&previous.latest_tip_import);
         self.pending_texture_imports.clone_from(&previous.pending_texture_imports);
@@ -390,7 +430,11 @@ impl PaperLibrary {
             entries.retain(|entry| entry.id != id);
         }
         self.images.retain(|(existing, _)| existing != id);
-        self.textures.remove(id);
+        if let Some((_, _, removed)) = self.textures.remove(id) {
+            self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(removed.len());
+            self.mask_lru.retain(|(kind, key)| !(*kind == BrushAssetKind::Texture && key == id));
+            self.uploaded_textures.remove(id);
+        }
         self.sources.retain(|_, source| source.strong_count() != 0);
     }
     pub fn merge_tip_entry(&mut self, entry: PaperEntry) {
@@ -461,32 +505,50 @@ impl PaperLibrary {
     pub fn set_tip_entries(&mut self, entries: Vec<PaperEntry>) {
         self.tip_entries = Some(entries);
     }
-    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
-        if !valid_paper_id(id) || width == 0 || height == 0
-            || pixels.len() != (width as usize).saturating_mul(height as usize)
-        {
-            return None;
+    fn touch_mask(&mut self, kind: BrushAssetKind, id: &str) {
+        self.mask_lru.retain(|(k, k_id)| !(*k == kind && k_id == id));
+        self.mask_lru.push_back((kind, id.to_string()));
+    }
+    fn keep_mask(&mut self, kind: BrushAssetKind, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
+        if !valid_paper_id(id) || width == 0 || height == 0 || pixels.len() != (width as usize).saturating_mul(height as usize) { return None; }
+        let (map, req) = match kind {
+            BrushAssetKind::Tip => (&mut self.tips, &mut self.requested_tips),
+            BrushAssetKind::Texture => (&mut self.textures, &mut self.requested_textures),
+        };
+        if let Some((_, _, old)) = map.insert(id.to_string(), (width, height, pixels.clone())) {
+            self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(old.len());
         }
-        self.tips.insert(id.to_string(), (width, height, pixels.clone()));
-        self.requested_tips.remove(id);
+        self.resident_mask_bytes = self.resident_mask_bytes.saturating_add(pixels.len());
+        req.remove(id);
+        self.touch_mask(kind, id);
         Some((width, height, pixels))
+    }
+    pub fn keep_tip(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
+        self.keep_mask(BrushAssetKind::Tip, id, width, height, pixels)
     }
     pub fn keep_texture(&mut self, id: &str, width: u32, height: u32, pixels: Arc<[u8]>) -> Option<TextureMask> {
-        if !valid_paper_id(id) || width == 0 || height == 0
-            || pixels.len() != (width as usize).saturating_mul(height as usize)
-        {
-            return None;
+        self.keep_mask(BrushAssetKind::Texture, id, width, height, pixels)
+    }
+    pub fn evict_unpinned_masks(&mut self, pinned_tips: &BTreeSet<String>, pinned_textures: &BTreeSet<String>, budget_bytes: usize) -> Vec<layer_core::AssetId> {
+        let (mut evicted, mut index) = (Vec::new(), 0);
+        while self.resident_mask_bytes > budget_bytes && index < self.mask_lru.len() {
+            let (kind, id) = &self.mask_lru[index];
+            let pinned = match kind { BrushAssetKind::Tip => pinned_tips.contains(id), BrushAssetKind::Texture => pinned_textures.contains(id) };
+            if pinned { index += 1; continue; }
+            let (kind, id) = self.mask_lru.remove(index).unwrap();
+            let (removed, asset_id) = match kind {
+                BrushAssetKind::Tip => { self.uploaded_tips.remove(&id); (self.tips.remove(&id), layer_core::tip_masks::tip_asset_id(&id)) }
+                BrushAssetKind::Texture => { self.uploaded_textures.remove(&id); (self.textures.remove(&id), layer_core::paper::paper_asset_id(&id)) }
+            };
+            if let Some((_, _, pixels)) = removed { self.resident_mask_bytes = self.resident_mask_bytes.saturating_sub(pixels.len()); }
+            evicted.push(layer_core::AssetId::from(asset_id.as_str()));
         }
-        self.textures.insert(id.to_string(), (width, height, pixels.clone()));
-        self.requested_textures.remove(id);
-        Some((width, height, pixels))
+        evicted
     }
-    pub fn tip_pixels(&self, id: &str) -> Option<TextureMask> {
-        self.tips.get(id).cloned()
-    }
-    pub fn texture_pixels(&self, id: &str) -> Option<TextureMask> {
-        self.textures.get(id).cloned()
-    }
+    pub fn tip_pixels(&mut self, id: &str) -> Option<TextureMask> { let m = self.tips.get(id).cloned()?; self.touch_mask(BrushAssetKind::Tip, id); Some(m) }
+    pub fn texture_pixels(&mut self, id: &str) -> Option<TextureMask> { let m = self.textures.get(id).cloned()?; self.touch_mask(BrushAssetKind::Texture, id); Some(m) }
+    #[cfg(test)]
+    pub fn resident_mask_bytes(&self) -> usize { self.resident_mask_bytes }
     pub fn cached_tips(&self) -> Vec<(String, u32, u32, Arc<[u8]>)> {
         self.tips
             .iter()
@@ -515,7 +577,6 @@ impl PaperLibrary {
     }
     pub fn set_entries(&mut self, entries: Vec<PaperEntry>) {
         self.images.retain(|(id, _)| entries.iter().any(|entry| entry.id == *id));
-        self.textures.retain(|id, _| entries.iter().any(|entry| entry.id == *id));
         self.sources.retain(|_, source| source.strong_count() != 0);
         self.entries = Some(entries);
     }
@@ -581,5 +642,33 @@ mod tests {
         library.set_entries(Vec::new()); inherited.set_entries(Vec::new());
         assert!(library.sources.is_empty() && inherited.sources.is_empty());
         assert!(library.images.is_empty() && inherited.images.is_empty());
+    }
+
+    #[test]
+    fn resident_mask_lru_caps_bytes_and_keeps_pinned_assets() {
+        let mut library = PaperLibrary::default();
+        let tip_a = "aa".repeat(32);
+        let tip_b = "bb".repeat(32);
+        let tex_c = "cc".repeat(32);
+        let tip_d = "dd".repeat(32);
+        library.keep_tip(&tip_a, 16, 16, vec![1u8; 256].into()).unwrap();
+        library.keep_tip(&tip_b, 16, 16, vec![2u8; 256].into()).unwrap();
+        library.keep_texture(&tex_c, 16, 16, vec![3u8; 256].into()).unwrap();
+        assert!(library.tip_pixels(&tip_a).is_some());
+        library.keep_tip(&tip_d, 16, 16, vec![4u8; 256].into()).unwrap();
+
+        let mut pinned_tips = BTreeSet::new();
+        pinned_tips.insert(tip_b.clone());
+        let pinned_textures = BTreeSet::new();
+
+        let evicted = library.evict_unpinned_masks(&pinned_tips, &pinned_textures, 512);
+        assert_eq!(evicted.len(), 2);
+        assert_eq!(evicted[0], layer_core::AssetId::from(layer_core::paper::paper_asset_id(&tex_c).as_str()));
+        assert_eq!(evicted[1], layer_core::AssetId::from(layer_core::tip_masks::tip_asset_id(&tip_a).as_str()));
+        assert_eq!(library.resident_mask_bytes(), 512);
+        assert!(library.tip_pixels(&tip_b).is_some());
+        assert!(library.tip_pixels(&tip_d).is_some());
+        assert!(library.texture_pixels(&tex_c).is_none());
+        assert!(library.tip_pixels(&tip_a).is_none());
     }
 }

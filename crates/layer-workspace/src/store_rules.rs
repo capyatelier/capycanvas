@@ -4,6 +4,23 @@ use crate::*;
 
 type Result<T> = std::result::Result<T, StoreError>;
 
+pub(crate) fn read_import_bytes(payload: ImportPayload) -> Result<Vec<u8>> {
+    let bytes = match payload {
+        #[cfg(not(target_arch = "wasm32"))]
+        ImportPayload::Path(path) => {
+            use std::io::Read;
+            let mut buf = Vec::new();
+            let file = std::fs::File::open(&path).map_err(|e| StoreError::new(ErrorKind::Unavailable, e.to_string()))?;
+            file.take(MAX_PACKAGE_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| StoreError::new(ErrorKind::Unavailable, e.to_string()))?;
+            buf
+        }
+        ImportPayload::Handle(source) => source.read_bounded(MAX_PACKAGE_BYTES)?,
+        _ => return Err(StoreError::invalid("Missing package payload.")),
+    };
+    if bytes.len() > MAX_PACKAGE_BYTES { return Err(StoreError::invalid("The package exceeds the supported size.")); }
+    Ok(bytes)
+}
+
 pub(crate) fn advance(value: u64) -> Result<u64> {
     value
         .checked_add(1)
@@ -383,7 +400,9 @@ pub(crate) fn apply_structural_editing_op(
                 },
             ))
         }
-        StructuralOp::SetLibraryTile { .. } => Err(StoreError::invalid("Tile operation requires workspace transaction.")),
+        StructuralOp::SetLibraryTile { .. } | StructuralOp::ApplyLibraryTiles { .. } => {
+            Err(StoreError::invalid("Tile operation requires workspace transaction."))
+        }
     }
 }
 
@@ -468,25 +487,41 @@ pub(crate) fn apply_library_tile_op(
     read: &mut impl FnMut(&str) -> Result<String>,
 ) -> Result<(Option<layer_ui::LayoutHead>, String)> {
     let loc = layer_ui::Localizer::shared(language);
+    let tools = editing_raw.map(|raw| layer_ui::EditingState::restore(raw, &loc).tools).unwrap_or_default();
+    let resolved = layer_ui::ResolvedLibrary::of(&tools);
+    let set_name = if resolved.tool_of_set(set).is_some() {
+        resolved.set_label(&tools, set, &loc).to_string()
+    } else {
+        match set {
+            layer_ui::SetKey::Builtin(g) => g.localized_label(&loc).to_string(),
+            layer_ui::SetKey::Own(_) => loc.text(layer_ui::MessageId::BRUSH_LIBRARY_TITLE).to_string(),
+        }
+    };
+    let head = apply_library_tiles_op(editing_raw, content, &[(set, add)], now, language, pack_components, read)?;
+    Ok((head, set_name))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn apply_library_tiles_op(
+    editing_raw: Option<&str>,
+    content: &mut StoredWorkspace,
+    changes: &[(layer_ui::SetKey, bool)],
+    now: u64,
+    language: layer_ui::UiLanguage,
+    pack_components: Option<&mut std::collections::BTreeMap<String, String>>,
+    read: &mut impl FnMut(&str) -> Result<String>,
+) -> Result<Option<layer_ui::LayoutHead>> {
+    let loc = layer_ui::Localizer::shared(language);
     let tools = editing_raw
         .map(|raw| layer_ui::EditingState::restore(raw, &loc).tools)
         .unwrap_or_default();
     let resolved = layer_ui::ResolvedLibrary::of(&tools);
-    let set_exists = resolved.tool_of_set(set).is_some();
-    let set_name = if set_exists {
-        resolved.set_label(&tools, set, &loc).to_string()
-    } else {
-        match set {
-            layer_ui::SetKey::Builtin(group) => group.localized_label(&loc).to_string(),
-            layer_ui::SetKey::Own(_) => loc.text(layer_ui::MessageId::BRUSH_LIBRARY_TITLE).to_string(),
-        }
-    };
     let (head, _) = content.head(read)?;
     let mut layout = head.current.layout.clone();
-    if !layer_ui::apply_library_set_tile(&mut layout, set, add, set_exists)
+    if !layer_ui::apply_library_set_tiles(&mut layout, changes, |set| resolved.tool_of_set(set).is_some())
         .map_err(|e| StoreError::refusal(ErrorKind::InvalidData, e))?
     {
-        return Ok((None, set_name));
+        return Ok(None);
     }
     let mut edit = layer_ui::LayoutEdit { head, unsaved: std::collections::BTreeMap::new() };
     edit.append(&layout, layer_ui::LayoutChange::Automatic);
@@ -501,7 +536,7 @@ pub(crate) fn apply_library_tile_op(
         serde_json::to_string(&delta)?
     };
     content.apply(StoredHistory::parse(&encoded_delta)?)?;
-    Ok((Some(edit.head), set_name))
+    Ok(Some(edit.head))
 }
 pub(crate) fn validate_payload(
     batch: &CommitBatch,

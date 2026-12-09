@@ -536,21 +536,36 @@ impl SqliteStore {
                 if let Some(editing) = next_editing { write_editing(&tx, &editing)?; }
                 result
             }
-            StructuralOp::SetLibraryTile { workspace_id, fence, expected, set, add, now: op_now, language } => {
+            StructuralOp::SetLibraryTile { workspace_id, fence, expected, now: op_now, language, .. }
+            | StructuralOp::ApplyLibraryTiles { workspace_id, fence, expected, now: op_now, language, .. } => {
                 let row = header(&tx, workspace_id)?;
                 if row.kind != "workspace" { return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::InconsistentItemType)); }
                 check_claim(row.claim.as_ref(), owner, *fence, tx_now)?;
                 if row.generations.layout != expected.layout { return Err(StoreError::conflict()); }
                 let mut content = workspace_content(&tx, workspace_id)?;
                 let mut new_components = std::collections::BTreeMap::new();
-                let (head, set_name) = apply_library_tile_op(read_editing(&tx)?.as_deref(), &mut content, *set, *add, *op_now, *language, Some(&mut new_components), &mut |id| component(&tx, id))?;
+                let editing = read_editing(&tx)?;
+                let (head, single) = match op {
+                    StructuralOp::SetLibraryTile { set, add, .. } => {
+                        let (h, name) = apply_library_tile_op(editing.as_deref(), &mut content, *set, *add, *op_now, *language, Some(&mut new_components), &mut |id| component(&tx, id))?;
+                        (h, Some((name, *add)))
+                    }
+                    StructuralOp::ApplyLibraryTiles { changes, .. } => (
+                        apply_library_tiles_op(editing.as_deref(), &mut content, changes, *op_now, *language, Some(&mut new_components), &mut |id| component(&tx, id))?,
+                        None,
+                    ),
+                    StructuralOp::Brush { .. } => unreachable!(),
+                };
                 let mut generations = row.generations;
                 if head.is_some() {
                     insert_components(&tx, &new_components)?;
                     generations.layout = advance(generations.layout)?;
                     tx.execute("UPDATE items SET content=?2,layout_generation=?3 WHERE id=?1", params![workspace_id, content.encode()?, generations.layout.to_string()])?;
                 }
-                StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added: *add }
+                match single {
+                    Some((set_name, added)) => StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added },
+                    None => StructuralOpResult::TilesApplied { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new) },
+                }
             }
         };
         tx.execute("INSERT INTO op_results(id,hash,result,recorded_at_ms) VALUES(?1,?2,?3,?4)", params![operation_id, hash, serde_json::to_string(&result)?, tx_now as i64])?;
@@ -584,21 +599,6 @@ impl SqliteStore {
         tx.commit()?;
         for (item_id, guard) in guards { self.ownership.publish(&item_id, &owner, 1, guard); }
         Ok(StoreResponse::ImportedPackage { stored, id, notes })
-    }
-}
-fn read_import_bytes(payload: ImportPayload) -> Result<Vec<u8>> {
-    match payload {
-        ImportPayload::Bytes(bytes) if bytes.len() <= MAX_PACKAGE_BYTES => Ok(bytes),
-        ImportPayload::Bytes(_) => Err(StoreError::invalid("The package exceeds the supported size.")),
-        ImportPayload::Path(path) => {
-            use std::io::Read;
-            let mut buf = Vec::new();
-            let file = std::fs::File::open(&path).map_err(|e| StoreError::new(ErrorKind::Unavailable, e.to_string()))?;
-            let read = file.take(MAX_PACKAGE_BYTES as u64 + 1).read_to_end(&mut buf).map_err(|e| StoreError::new(ErrorKind::Unavailable, e.to_string()))?;
-            if read > MAX_PACKAGE_BYTES { return Err(StoreError::invalid("The package exceeds the supported size.")); }
-            Ok(buf)
-        }
-        ImportPayload::Detached => Err(StoreError::invalid("Missing package payload.")),
     }
 }
 fn insert_components(tx: &Connection, components: &std::collections::BTreeMap<String, String>) -> Result<()> {

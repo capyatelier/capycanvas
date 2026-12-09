@@ -497,6 +497,7 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     };
     assert_eq!(menu(&s), [
         vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), false)],
+        vec![("Export Brush…".into(), true), ("About…".into(), true)],
         vec![("Reset All Changes".into(), false)],
     ]);
     s.dispatch(UiAction::BrushSettings { action: A::Duplicate }).unwrap();
@@ -504,6 +505,7 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
     assert_eq!(menu(&s), [
         vec![("Duplicate".into(), true), ("Save Changes as New Brush".into(), true)],
         vec![("Rename…".into(), true), ("Update Default".into(), true), ("Delete".into(), true)],
+        vec![("Export Brush…".into(), true), ("About…".into(), true)],
         vec![("Reset All Changes".into(), true)],
     ]);
 }

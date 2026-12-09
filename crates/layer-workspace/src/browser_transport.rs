@@ -12,6 +12,7 @@ fn serialize(value: &impl Serialize) -> Result<JsValue, JsValue> {
         .map_err(Into::into)
 }
 
+#[derive(Clone)]
 pub struct BrowserStore(js_sys::Function);
 impl BrowserStore {
     pub fn new(execute: js_sys::Function) -> Self {
@@ -22,20 +23,15 @@ impl WorkspaceStore for BrowserStore {
     async fn execute(&self, request: StoreRequest) -> Result<StoreResponse, StoreError> {
         let payload = match request {
             StoreRequest::ImportPackage {
-                operation_id, owner, payload: payload @ (ImportPayload::Bytes(_) | ImportPayload::JsBytes(_)),
+                operation_id, owner, payload: ImportPayload::JsFile(file),
                 expected, now, language, bind_window,
             } => {
                 let header = serde_json::to_string(&StoreRequest::ImportPackage {
                     operation_id, owner, payload: ImportPayload::Detached, expected, now, language, bind_window,
                 })?;
-                let array = match payload {
-                    ImportPayload::Bytes(bytes) => js_sys::Uint8Array::from(bytes.as_slice()),
-                    ImportPayload::JsBytes(array) => array,
-                    _ => unreachable!(),
-                };
                 let obj = js_sys::Object::new();
                 js_sys::Reflect::set(&obj, &"header".into(), &JsValue::from_str(&header)).map_err(store_error)?;
-                js_sys::Reflect::set(&obj, &"bytes".into(), &array).map_err(store_error)?;
+                js_sys::Reflect::set(&obj, &"file".into(), &file).map_err(store_error)?;
                 obj.into()
             }
             other => JsValue::from_str(&serde_json::to_string(&other)?),
@@ -114,15 +110,16 @@ pub fn workspace_database(
     import_bytes: Option<js_sys::Uint8Array>,
 ) -> Result<JsValue, JsValue> {
     let result = (|| -> Result<JsValue, StoreError> {
-        let mut request: StoreRequest = serde_json::from_str(&request)?;
-        if let StoreRequest::ImportPackage { payload, .. } = &mut request
-            && let Some(bytes) = import_bytes
-        {
-            if bytes.byte_length() as usize > MAX_PACKAGE_BYTES {
-                return Err(StoreError::invalid("The package exceeds the supported size."));
+        let request: StoreRequest = serde_json::from_str(&request)?;
+        let import_slice = match import_bytes {
+            Some(bytes) => {
+                if bytes.byte_length() as usize > MAX_PACKAGE_BYTES {
+                    return Err(StoreError::invalid("The package exceeds the supported size."));
+                }
+                Some(bytes.to_vec())
             }
-            *payload = ImportPayload::Bytes(bytes.to_vec());
-        }
+            None => None,
+        };
         let protection = if compatibility.is_null() || compatibility.is_undefined() {None} else {
             let environment: snapshots::SnapshotEnvironment = serde_wasm_bindgen::from_value(compatibility).map_err(|error|StoreError::invalid(error.to_string()))?;
             Some(snapshots::protect(snapshot.as_string().as_deref(),environment,&request)?)
@@ -181,7 +178,11 @@ pub fn workspace_database(
         } else if let Some(response) = protected {
             response
         } else {
-            let (database, response) = cached.database.execute_owned(request, now.max(0.) as u64)?;
+            let (database, response) = cached.database.execute_owned_with_import(
+                request,
+                now.max(0.) as u64,
+                import_slice.as_deref(),
+            )?;
             cached.database = database;
             response
         };

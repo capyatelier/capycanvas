@@ -4,6 +4,6 @@ let ready;
 const store = createWorkspaceStore(workspace_database, { decode: true });
 self.onmessage = async ({data}) => {
   if (data.module) { ready = init({module_or_path:data.module}); return; }
-  try { await (ready ||= init()); self.postMessage({id:data.id,response:await store.execute(data.request, data.bytes)}); }
+  try { await (ready ||= init()); self.postMessage({id:data.id,response:await store.execute(data.request, data.file)}); }
   catch(error) { self.postMessage({id:data.id,error:typeof error === "string" ? error : JSON.stringify({kind:"unavailable",message:String(error)})}); }
 };

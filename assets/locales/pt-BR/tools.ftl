@@ -607,3 +607,68 @@ brush-library-active-hidden = O pincel ativo está oculto
 brush-library-new-or-manage = Novo conjunto ou gerenciar pincéis
 brush-library-edit-brush-chevron = Editar { $name }
 brush-library-hidden-badge = Oculto
+brush-library-tip-load-failed = Não foi possível carregar a ponta deste pincel
+brush-library-import = Importar pincéis…
+brush-library-import-into-set = Importar para o conjunto…
+brush-library-export-brush = Exportar pincel…
+brush-library-share-brush = Compartilhar pincel…
+brush-library-export-set = Exportar conjunto…
+brush-library-share-set = Compartilhar conjunto…
+brush-library-export-selected = Exportar…
+brush-library-share-selected = Compartilhar…
+brush-library-export-backup = Exportar backup da biblioteca…
+brush-library-about = Sobre…
+brush-library-about-title = Sobre { $name }
+brush-library-about-maker = Criador
+brush-library-about-pack = Pacote
+brush-library-about-original-name = Nome original
+brush-library-about-source-file = Arquivo de origem
+brush-library-about-none = Nenhuma informação de origem registrada
+brush-library-import-sheet-title = Importar pincéis
+brush-library-import-keep-sets = Manter os conjuntos do pacote
+brush-library-import-new-set = Novo conjunto “{ $name }”
+brush-library-import-destination = Destino
+brush-library-import-select-all = Selecionar tudo
+brush-library-import-select-none = Desmarcar tudo
+brush-library-import-mixed-note = Os outros arquivos serão abertos normalmente.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Não há espaço para mais pontas e texturas. Exclua primeiro as que você não usa.
+    [one] Há espaço para mais 1 ponta ou textura. Importe menos pincéis ou exclua os que você não usa.
+   *[other] Há espaço para mais { $remaining } pontas e texturas. Importe menos pincéis ou exclua os que você não usa.
+}
+brush-library-import-capacity-full = Não há espaço suficiente para estas pontas e texturas. Importe menos pincéis ou exclua os que você não usa.
+brush-library-import-drop-unavailable = Não foi possível usar “{ $set }”: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Importar
+   *[other] Importar ({ $count })
+}
+brush-library-import-unreadable = Não é possível ler este arquivo
+brush-library-step-import = { $count ->
+    [one] Importar 1 pincel
+   *[other] Importar { $count } pincéis
+}
+brush-library-notice-imported = { $count ->
+    [one] 1 pincel importado para { $sets }
+   *[other] { $count } pincéis importados para { $sets }
+}
+brush-library-restore-title = Restaurar biblioteca
+brush-library-restore-body = Escolha como aplicar este backup à sua biblioteca de pincéis. Você pode desfazer em uma etapa.
+brush-library-restore-merge = Mesclar à minha biblioteca
+brush-library-restore-merge-detail = Adiciona os pincéis e conjuntos ausentes e atualiza a ordem, os fixados e os ocultos a partir do backup.
+brush-library-restore-replace = Substituir minha biblioteca
+brush-library-restore-replace-detail = Segue o backup exatamente. Seus outros pincéis ficam guardados em “Mantidos antes de restaurar”.
+brush-library-restore-merge-confirm = Mesclar
+brush-library-restore-replace-confirm = Substituir
+brush-library-kept-set = Mantidos antes de restaurar
+brush-library-step-restore = Restaurar biblioteca
+brush-library-notice-restored = Biblioteca de pincéis restaurada
+brush-library-ambiguous-uid = Dois dos seus pincéis compartilham a mesma identidade; faça um backup e fale com o suporte
+brush-library-restore-tiles-title = Atualizar botões da barra
+brush-library-restore-tiles-body = Escolha quais botões de conjuntos de pincéis atualizar em { $workspace }.
+brush-library-restore-tiles-add = Adicionar: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Remover: { $name }
+brush-library-restore-tiles-skipped = Outros espaços de trabalho neste backup não foram alterados.
+brush-library-restore-tiles-apply = Aplicar botões
+brush-library-notice-updated-tiles = Botões da barra atualizados
+brush-library-drop-brushes = Importar pincéis
+brush-library-drop-into-set = Importar para { $set }

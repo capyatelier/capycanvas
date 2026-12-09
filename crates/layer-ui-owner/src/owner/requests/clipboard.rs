@@ -86,7 +86,10 @@ impl HostRequests {
         let images = layer_ui::ImageImportBatch::new(session.state().settings.photo_open, session.engine().document().composition().color.space,
             layer_ui::photo_decode_limits());
         let cancelled = self.running.get(&id).cloned().unwrap_or_default();
-        self.submit(id, move || ResultKind::Clip(ClipResult::Imported(read_images(images, sources, cancelled.cancellation_flag()), context)));
+        self.submit_async(id, move || async move {
+            for source in &sources { if let ImageSource::File(file) = source { let _ = file.ensure_readable().await; } }
+            ResultKind::Clip(ClipResult::Imported(read_images(images, sources, cancelled.cancellation_flag()), context))
+        });
     }
 
     pub(super) fn finish_clip(&mut self, session: &mut Session, id: RequestId, result: ClipResult, job: CaptureControl) -> Option<Result<bool, String>> {

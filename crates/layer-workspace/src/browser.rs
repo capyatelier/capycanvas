@@ -247,19 +247,24 @@ impl BrowserDatabase {
     }
     pub fn execute(&mut self, request: StoreRequest, now: u64) -> Result<StoreResponse> {
         let mut transaction = self.clone();
-        let response = transaction.apply(request, now)?;
+        let response = transaction.apply(request, now, None)?;
         *self = transaction;
         Ok(response)
     }
-    /// Consume a transaction-local database without copying its retained history.
-    /// On failure the candidate is dropped; the caller must reload its durable
-    /// snapshot.
-    pub fn execute_owned(mut self, request: StoreRequest, now: u64) -> Result<(Self, StoreResponse)> {
-        let response = self.apply(request, now)?;
+    pub fn execute_owned(self, request: StoreRequest, now: u64) -> Result<(Self, StoreResponse)> {
+        self.execute_owned_with_import(request, now, None)
+    }
+    pub(crate) fn execute_owned_with_import(
+        mut self,
+        request: StoreRequest,
+        now: u64,
+        import_bytes: Option<&[u8]>,
+    ) -> Result<(Self, StoreResponse)> {
+        let response = self.apply(request, now, import_bytes)?;
         Ok((self, response))
     }
 
-    fn apply(&mut self, request: StoreRequest, now: u64) -> Result<StoreResponse> {
+    fn apply(&mut self, request: StoreRequest, now: u64, import_bytes: Option<&[u8]>) -> Result<StoreResponse> {
         use StoreRequest::*;
         Ok(match request {
             Editing { language } => {
@@ -364,12 +369,17 @@ impl BrowserDatabase {
                 }
             }
             ImportPackage { operation_id, owner, payload, expected, now: pkg_now, language, bind_window } => {
-                let ImportPayload::Bytes(bytes) = payload else {
-                    return Err(StoreError::invalid("Missing package payload."));
+                let owned_bytes;
+                let bytes: &[u8] = if let Some(bytes) = import_bytes {
+                    if bytes.len() > MAX_PACKAGE_BYTES { return Err(StoreError::invalid("The package exceeds the supported size.")); }
+                    bytes
+                } else {
+                    owned_bytes = read_import_bytes(payload)?;
+                    &owned_bytes
                 };
                 let (batch, id, notes) = prepare_import_batch(
                     self.editing.as_deref(),
-                    &bytes,
+                    bytes,
                     operation_id.clone(),
                     &owner,
                     expected,
@@ -583,19 +593,31 @@ impl BrowserDatabase {
                 if let Some(editing) = next_editing { self.editing = Some(editing); }
                 result
             }
-            StructuralOp::SetLibraryTile { workspace_id, fence, expected, set, add, now: op_now, language } => {
+            StructuralOp::SetLibraryTile { workspace_id, fence, expected, now: op_now, language, .. }
+            | StructuralOp::ApplyLibraryTiles { workspace_id, fence, expected, now: op_now, language, .. } => {
                 let mut record = self.record(workspace_id)?.clone();
-                if record.metadata()?.kind != ItemKind::Workspace {
-                    return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::InconsistentItemType));
-                }
+                if record.metadata()?.kind != ItemKind::Workspace { return Err(StoreError::known(ErrorKind::InvalidData, WorkspaceRefusal::InconsistentItemType)); }
                 check_claim(record.claim.as_ref(), &owner, *fence, now)?;
                 if record.generations.layout != expected.layout { return Err(StoreError::conflict()); }
                 let mut content = record.workspace()?;
-                let (head, set_name) = apply_library_tile_op(self.editing.as_deref(), &mut content, *set, *add, *op_now, *language, None, &mut |_| Err(missing_resource()))?;
+                let (head, single) = match &op {
+                    StructuralOp::SetLibraryTile { set, add, .. } => {
+                        let (h, name) = apply_library_tile_op(self.editing.as_deref(), &mut content, *set, *add, *op_now, *language, None, &mut |_| Err(missing_resource()))?;
+                        (h, Some((name, *add)))
+                    }
+                    StructuralOp::ApplyLibraryTiles { changes, .. } => (
+                        apply_library_tiles_op(self.editing.as_deref(), &mut content, changes, *op_now, *language, None, &mut |_| Err(missing_resource()))?,
+                        None,
+                    ),
+                    StructuralOp::Brush { .. } => unreachable!(),
+                };
                 if head.is_some() { record.set_workspace(&content)?; }
                 let generations = record.generations;
                 self.items.insert(workspace_id.clone(), record);
-                StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added: *add }
+                match single {
+                    Some((set_name, added)) => StructuralOpResult::TileUpdated { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new), set_name, added },
+                    None => StructuralOpResult::TilesApplied { workspace_id: workspace_id.clone(), generations, head: head.map(Box::new) },
+                }
             }
         };
         self.op_seq = self.op_seq.wrapping_add(1);

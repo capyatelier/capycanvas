@@ -523,7 +523,7 @@ pub struct BrushLibraryRowSpec<'a> {
 pub struct BrushPreviewRowSpec<'a> {
     pub key: u64,
     pub rect: Rect,
-    pub icon: &'static str,
+    pub icon: &'a str,
     pub label: &'a str,
     pub swatch: Option<BrushSwatchTexture>,
     pub changed: bool,
@@ -641,7 +641,7 @@ pub fn paint_brush_preview_row<T, O>(
         ctx.declare(icon_pill).radius(m.radius.control).fill(caption_bg).finish();
         let icon_sz = m.icon.md.min(icon_pill.width - 4.0).max(10.0);
         let icon_rect = centered_square(icon_pill, icon_sz);
-        ctx.declare(icon_rect).icon(spec.icon, fg, None).finish();
+        ctx.declare(icon_rect).icon_id(ctk_scene::IconId::intern(spec.icon), fg, None).finish();
 
         let mut left_used = icon_pill.max_x();
         if lib.is_some_and(|l| l.pinned) {

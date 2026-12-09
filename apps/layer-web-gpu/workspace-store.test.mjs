@@ -259,12 +259,12 @@ async function checkBrushLibraryIndexedDb(evaluate, initialCommit) {
         type: 'export_package', operation_id: 'op-exp', owner: wsOwner,
         id: wsId, entity: null, language: 'en', now: now + 90
       });
-      const pkgBytes = new Uint8Array(exported.value.bytes);
+      const pkgFile = new Blob([new Uint8Array(exported.value.bytes)]);
       const importHeader = JSON.stringify({
         type: 'import_package', operation_id: 'op-imp', owner: ownerB,
         expected: 'workspace_backup', now: now + 100, language: 'en', bind_window: true
       });
-      const importedDecoded = await decodedStore.execute({ header: importHeader, bytes: pkgBytes });
+      const importedDecoded = await decodedStore.execute({ header: importHeader, file: pkgFile });
       const toolsDecoded = await decodedStore.execute(JSON.stringify({type: 'tools', language: 'en'}));
       const editingDecoded = await decodedStore.execute(JSON.stringify({type: 'editing', language: 'en'}));
 

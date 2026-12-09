@@ -62,8 +62,9 @@ foreach($tag in $languages){
     $expected=$name.Groups[1].Value+$(if($result.unsigned_test_identity){' (MSIX Test)'}else{''})
     if(!$name.Success -or $candidates.Count -ne 1 -or $candidates[0].SelectSingleNode('Value').InnerText -cne $expected){throw "$($tag): MSIX application name differs from the shared catalog."}
 }
-$fileType=$application.Extensions.Extension.FileTypeAssociation.SupportedFileTypes.FileType
-if($fileType.InnerText -ne '.capy' -or $fileType.ContentType -ne 'application/vnd.capycanvas'){throw 'MSIX does not associate the Capy drawing identity.'}
+$fileTypes=@($application.Extensions.Extension|ForEach-Object {$_.FileTypeAssociation.SupportedFileTypes.FileType})
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.capy' -and $_.ContentType -eq 'application/vnd.capycanvas'})){throw 'MSIX does not associate the Capy drawing identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.capybrushes' -and $_.ContentType -eq 'application/vnd.capycanvas.brushes'})){throw 'MSIX does not associate the Capy brushes identity.'}
 $oid='OID.2.25.311729368913984317654407730594956997722=1'
 if($identity.Publisher.Contains($oid) -ne [bool]$result.unsigned_test_identity){throw 'Unsigned test publisher isolation is incorrect.'}
 $logos=Join-Path $run 'repeat logos'

@@ -176,6 +176,16 @@ impl ScenePartTables {
         use layer_ui::FileDropTarget as T;
         if hit.owner == ComponentKey::Canvas { return Some(T::Canvas); }
         if hit.owner == ComponentKey::Gallery { return Some(T::Gallery); }
+        if hit.owner == ComponentKey::BrushSettings {
+            if let Some(Part::Overlay(OverlayPart::Form(FormPart {
+                item: DialogItem::Brush(crate::brush_settings::BrushItem::Library(crate::brush_library::LibraryItem::Set(set))),
+                ..
+            }))) = self.resolve(hit.target)
+            {
+                return Some(T::BrushLibrary { set: Some(*set) });
+            }
+            return Some(T::BrushLibrary { set: None });
+        }
         match self.resolve(hit.target)? {
             Part::Panel(Panel::Layers, _) => hit_test_layer_row_scrolled(hits, self, hit.target.mount, pos, scrolls)
                 .map(|(id, geometry)| T::Layer { id, fraction: ((pos[1] - geometry.row.y) / geometry.row.height.max(1.)).clamp(0., 1.) }),

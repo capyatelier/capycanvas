@@ -116,8 +116,22 @@ pub trait PlatformFile: Send + Sync + 'static {
     fn name(&self) -> &str;
     fn uri(&self) -> &str;
     fn local_path(&self) -> Option<&Path>;
+    fn byte_len(&self) -> Option<u64> { None }
     fn read(&self) -> io::Result<Box<dyn ReadSeek>>;
     fn write(&self) -> io::Result<Box<dyn Write + Send>>;
+    fn read_prefix(&self, max_bytes: usize, done: Completion<Vec<u8>>) {
+        let result = self
+            .read()
+            .and_then(|input| {
+                let mut bytes = Vec::new();
+                input.take(max_bytes as u64).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .map_err(|error| ServiceError::Failed(error.to_string()));
+        done(result);
+    }
+    fn ensure_readable(&self, done: Completion<()>) { done(Ok(())); }
+    fn as_any(&self) -> Option<&dyn std::any::Any> { None }
     fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
         let result = self
             .write()
@@ -130,17 +144,38 @@ pub trait PlatformFile: Send + Sync + 'static {
     }
 }
 
-struct CommitState {
-    result: Option<Result<(), ServiceError>>,
+struct CompletionState<T> {
+    result: Option<Result<T, ServiceError>>,
     waker: Option<std::task::Waker>,
 }
 
-pub struct CommitFuture {
-    state: Arc<Mutex<CommitState>>,
+pub struct ServiceFuture<T> {
+    state: Arc<Mutex<CompletionState<T>>>,
 }
 
-impl std::future::Future for CommitFuture {
-    type Output = Result<(), ServiceError>;
+impl<T> ServiceFuture<T> {
+    fn pair() -> (Self, Completion<T>)
+    where
+        T: crate::platform::MaybeSend + 'static,
+    {
+        let state = Arc::new(Mutex::new(CompletionState { result: None, waker: None }));
+        let complete = Arc::clone(&state);
+        let done: Completion<T> = Box::new(move |result| {
+            let waker = {
+                let mut guard = complete.lock().unwrap();
+                guard.result = Some(result);
+                guard.waker.take()
+            };
+            if let Some(waker) = waker {
+                waker.wake();
+            }
+        });
+        (Self { state }, done)
+    }
+}
+
+impl<T> std::future::Future for ServiceFuture<T> {
+    type Output = Result<T, ServiceError>;
 
     fn poll(
         self: std::pin::Pin<&mut Self>,
@@ -156,6 +191,8 @@ impl std::future::Future for CommitFuture {
     }
 }
 
+pub type CommitFuture = ServiceFuture<()>;
+
 #[derive(Clone)]
 pub struct FileHandle(Arc<dyn PlatformFile>);
 
@@ -163,22 +200,19 @@ impl FileHandle {
     pub fn new(file: impl PlatformFile) -> Self { Self(Arc::new(file)) }
     pub fn local(path: impl Into<PathBuf>) -> Self { Self::new(LocalFile::new(path.into())) }
     pub fn commit_bytes(&self, bytes: Vec<u8>) -> CommitFuture {
-        let state = Arc::new(Mutex::new(CommitState { result: None, waker: None }));
-        let complete = Arc::clone(&state);
-        self.0.commit_bytes(
-            bytes,
-            Box::new(move |result| {
-                let waker = {
-                    let mut guard = complete.lock().unwrap();
-                    guard.result = Some(result);
-                    guard.waker.take()
-                };
-                if let Some(waker) = waker {
-                    waker.wake();
-                }
-            }),
-        );
-        CommitFuture { state }
+        let (future, done) = ServiceFuture::pair();
+        self.0.commit_bytes(bytes, done);
+        future
+    }
+    pub fn read_prefix(&self, max_bytes: usize) -> ServiceFuture<Vec<u8>> {
+        let (future, done) = ServiceFuture::pair();
+        self.0.read_prefix(max_bytes, done);
+        future
+    }
+    pub fn ensure_readable(&self) -> CommitFuture {
+        let (future, done) = ServiceFuture::pair();
+        self.0.ensure_readable(done);
+        future
     }
 }
 
@@ -221,6 +255,7 @@ impl PlatformFile for LocalFile {
     fn name(&self) -> &str { &self.name }
     fn uri(&self) -> &str { &self.uri }
     fn local_path(&self) -> Option<&Path> { Some(&self.path) }
+    fn byte_len(&self) -> Option<u64> { std::fs::metadata(&self.path).ok().map(|m| m.len()) }
     fn read(&self) -> io::Result<Box<dyn ReadSeek>> { Ok(Box::new(std::fs::File::open(&self.path)?)) }
     fn write(&self) -> io::Result<Box<dyn Write + Send>> { Ok(Box::new(std::fs::File::create(&self.path)?)) }
 }

@@ -182,18 +182,21 @@ impl LibrarySetHeaderLayout {
 pub struct LibrarySelectionBarLayout {
     pub done: Rect,
     pub delete: Rect,
+    pub export: Rect,
     pub copy: Rect,
     pub move_btn: Rect,
     pub count: Rect,
 }
 
 impl LibrarySelectionBarLayout {
+    #[allow(clippy::too_many_arguments)]
     pub fn compute<T, O>(
         out: &PaintCtx<'_, T, O>,
         theme: &CapyTheme,
         rect: Rect,
         move_lbl: &str,
         copy_lbl: &str,
+        export_lbl: &str,
         del_lbl: &str,
         done_lbl: &str,
     ) -> Self {
@@ -211,6 +214,7 @@ impl LibrarySelectionBarLayout {
         };
         let done = next(done_lbl);
         let delete = next(del_lbl);
+        let export = next(export_lbl);
         let copy = next(copy_lbl);
         let move_btn = next(move_lbl);
         let count = Rect::new(
@@ -219,7 +223,7 @@ impl LibrarySelectionBarLayout {
             (right - rect.x - pad_x).max(0.0),
             m.typography.body.line_height,
         );
-        Self { done, delete, copy, move_btn, count }
+        Self { done, delete, export, copy, move_btn, count }
     }
 
     pub fn paint_count<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, count_text: &str) {

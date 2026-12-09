@@ -1238,7 +1238,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some((width, height, pixels)) = mask
             && let Some((width, height, shared)) = self.papers.keep_texture(id, width, height, pixels)
         {
-            self.try_upload_texture_mask(id, width, height, &shared);
+            let _ = self.try_upload_texture_mask(id, width, height, &shared);
+            self.evict_excess_brush_masks();
         }
         Some(image)
     }
@@ -1284,6 +1285,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.apply_loaded_paper();
         if active_uses {
             self.reconfigure_active_brush()?;
+            if self.papers.active_asset_failed {
+                if self.holding_input() {
+                    self.retire_held_brush_asset_contacts();
+                } else {
+                    self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
+                }
+            }
         } else {
             self.refresh_tools();
         }

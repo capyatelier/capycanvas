@@ -605,3 +605,61 @@ brush-library-active-hidden = 目前筆刷已隱藏
 brush-library-new-or-manage = 新增筆刷組或管理筆刷
 brush-library-edit-brush-chevron = 編輯 { $name }
 brush-library-hidden-badge = 已隱藏
+brush-library-tip-load-failed = 無法載入此筆刷的筆尖
+brush-library-import = 匯入筆刷…
+brush-library-import-into-set = 匯入至筆刷組…
+brush-library-export-brush = 匯出筆刷…
+brush-library-share-brush = 分享筆刷…
+brush-library-export-set = 匯出筆刷組…
+brush-library-share-set = 分享筆刷組…
+brush-library-export-selected = 匯出…
+brush-library-share-selected = 分享…
+brush-library-export-backup = 匯出筆刷庫備份…
+brush-library-about = 關於…
+brush-library-about-title = 關於「{ $name }」
+brush-library-about-maker = 作者
+brush-library-about-pack = 筆刷包
+brush-library-about-original-name = 原名
+brush-library-about-source-file = 來源檔案
+brush-library-about-none = 未記錄來源資訊
+brush-library-import-sheet-title = 匯入筆刷
+brush-library-import-keep-sets = 保留筆刷包的分組
+brush-library-import-new-set = 新增筆刷組「{ $name }」
+brush-library-import-destination = 匯入位置
+brush-library-import-select-all = 全選
+brush-library-import-select-none = 全不選
+brush-library-import-mixed-note = 一同拖放的其他檔案會照常開啟。
+brush-library-import-capacity-room = { $remaining ->
+    [0] 沒有剩餘空間可容納更多筆尖與紋理。請先刪除不再使用的項目。
+   *[other] 還可以容納 { $remaining } 個筆尖與紋理。請減少匯入的筆刷，或刪除不再使用的項目。
+}
+brush-library-import-capacity-full = 剩餘空間不足以容納這些筆尖與紋理。請減少匯入的筆刷，或刪除不再使用的項目。
+brush-library-import-drop-unavailable = 無法使用「{ $set }」：{ $reason }
+brush-library-import-confirm = { $count ->
+    [0] 匯入
+   *[other] 匯入 ({ $count })
+}
+brush-library-import-unreadable = 無法讀取此檔案
+brush-library-step-import = 匯入 { $count } 支筆刷
+brush-library-notice-imported = 已將 { $count } 支筆刷匯入 { $sets }
+brush-library-restore-title = 還原筆刷庫
+brush-library-restore-body = 選擇如何將此備份套用至你的筆刷庫。可一步復原。
+brush-library-restore-merge = 合併至我的筆刷庫
+brush-library-restore-merge-detail = 新增缺少的筆刷與分組，並依備份更新順序、釘選與隱藏狀態。
+brush-library-restore-replace = 取代我的筆刷庫
+brush-library-restore-replace-detail = 與備份完全一致。你的其他筆刷會保留在「還原前保留」組中。
+brush-library-restore-merge-confirm = 合併
+brush-library-restore-replace-confirm = 取代
+brush-library-kept-set = 還原前保留
+brush-library-step-restore = 還原筆刷庫
+brush-library-notice-restored = 已還原筆刷庫
+brush-library-ambiguous-uid = 你有兩支筆刷共用相同識別碼；請先備份並聯絡支援團隊
+brush-library-restore-tiles-title = 更新工具列按鈕
+brush-library-restore-tiles-body = 選擇要在「{ $workspace }」中更新的筆刷組按鈕。
+brush-library-restore-tiles-add = 新增：{ $name }（{ $tool }）
+brush-library-restore-tiles-remove = 移除：{ $name }
+brush-library-restore-tiles-skipped = 此備份中的其他工作區未變更。
+brush-library-restore-tiles-apply = 套用按鈕
+brush-library-notice-updated-tiles = 已更新工具列按鈕
+brush-library-drop-brushes = 匯入筆刷
+brush-library-drop-into-set = 匯入至 { $set }

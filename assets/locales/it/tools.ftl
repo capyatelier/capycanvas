@@ -606,3 +606,68 @@ brush-library-active-hidden = Il pennello attivo è nascosto
 brush-library-new-or-manage = Nuovo set o gestisci pennelli
 brush-library-edit-brush-chevron = Modifica { $name }
 brush-library-hidden-badge = Nascosto
+brush-library-tip-load-failed = Impossibile caricare la punta di questo pennello
+brush-library-import = Importa pennelli…
+brush-library-import-into-set = Importa nel set…
+brush-library-export-brush = Esporta pennello…
+brush-library-share-brush = Condividi pennello…
+brush-library-export-set = Esporta set…
+brush-library-share-set = Condividi set…
+brush-library-export-selected = Esporta…
+brush-library-share-selected = Condividi…
+brush-library-export-backup = Esporta backup libreria…
+brush-library-about = Informazioni…
+brush-library-about-title = Informazioni su { $name }
+brush-library-about-maker = Autore
+brush-library-about-pack = Pacchetto
+brush-library-about-original-name = Nome originale
+brush-library-about-source-file = File sorgente
+brush-library-about-none = Nessuna informazione di origine registrata
+brush-library-import-sheet-title = Importa pennelli
+brush-library-import-keep-sets = Mantieni i set del pacchetto
+brush-library-import-new-set = Nuovo set “{ $name }”
+brush-library-import-destination = Destinazione
+brush-library-import-select-all = Seleziona tutto
+brush-library-import-select-none = Deseleziona tutto
+brush-library-import-mixed-note = Gli altri file verranno aperti normalmente.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Non c’è più spazio per altre punte e texture. Elimina prima quelle che non usi.
+    [one] C’è spazio per 1 altra punta o texture. Importa meno pennelli oppure elimina quelli che non usi.
+   *[other] C’è spazio per altre { $remaining } punte e texture. Importa meno pennelli oppure elimina quelli che non usi.
+}
+brush-library-import-capacity-full = Non c’è abbastanza spazio per queste punte e texture. Importa meno pennelli oppure elimina quelli che non usi.
+brush-library-import-drop-unavailable = Impossibile usare “{ $set }”: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Importa
+   *[other] Importa ({ $count })
+}
+brush-library-import-unreadable = Impossibile leggere questo file
+brush-library-step-import = { $count ->
+    [one] Importa 1 pennello
+   *[other] Importa { $count } pennelli
+}
+brush-library-notice-imported = { $count ->
+    [one] 1 pennello importato in { $sets }
+   *[other] { $count } pennelli importati in { $sets }
+}
+brush-library-restore-title = Ripristina libreria
+brush-library-restore-body = Scegli come applicare questo backup alla libreria dei pennelli. Puoi annullare l'operazione in un solo passaggio.
+brush-library-restore-merge = Unisci alla mia libreria
+brush-library-restore-merge-detail = Aggiunge pennelli e set mancanti e aggiorna ordine, fissati e nascosti dal backup.
+brush-library-restore-replace = Sostituisci la mia libreria
+brush-library-restore-replace-detail = Applica esattamente il backup. Gli altri tuoi pennelli vengono conservati in “Conservati prima del ripristino”.
+brush-library-restore-merge-confirm = Unisci
+brush-library-restore-replace-confirm = Sostituisci
+brush-library-kept-set = Conservati prima del ripristino
+brush-library-step-restore = Ripristina libreria
+brush-library-notice-restored = Libreria pennelli ripristinata
+brush-library-ambiguous-uid = Due dei tuoi pennelli condividono la stessa identità; esegui un backup e contatta l'assistenza
+brush-library-restore-tiles-title = Aggiorna pulsanti della barra
+brush-library-restore-tiles-body = Scegli quali pulsanti dei set di pennelli aggiornare in { $workspace }.
+brush-library-restore-tiles-add = Aggiungi: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Rimuovi: { $name }
+brush-library-restore-tiles-skipped = Gli altri spazi di lavoro in questo backup non sono stati modificati.
+brush-library-restore-tiles-apply = Applica pulsanti
+brush-library-notice-updated-tiles = Pulsanti della barra aggiornati
+brush-library-drop-brushes = Importa pennelli
+brush-library-drop-into-set = Importa in { $set }

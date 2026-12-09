@@ -605,3 +605,61 @@ brush-library-active-hidden = Cọ đang dùng đang bị ẩn
 brush-library-new-or-manage = Bộ mới hoặc quản lý cọ
 brush-library-edit-brush-chevron = Chỉnh sửa { $name }
 brush-library-hidden-badge = Đã ẩn
+brush-library-tip-load-failed = Không thể tải đầu cọ này
+brush-library-import = Nhập cọ…
+brush-library-import-into-set = Nhập vào bộ…
+brush-library-export-brush = Xuất cọ…
+brush-library-share-brush = Chia sẻ cọ…
+brush-library-export-set = Xuất bộ…
+brush-library-share-set = Chia sẻ bộ…
+brush-library-export-selected = Xuất…
+brush-library-share-selected = Chia sẻ…
+brush-library-export-backup = Xuất bản sao lưu thư viện…
+brush-library-about = Giới thiệu…
+brush-library-about-title = Giới thiệu { $name }
+brush-library-about-maker = Tác giả
+brush-library-about-pack = Gói
+brush-library-about-original-name = Tên gốc
+brush-library-about-source-file = Tệp nguồn
+brush-library-about-none = Chưa ghi nhận thông tin nguồn
+brush-library-import-sheet-title = Nhập cọ
+brush-library-import-keep-sets = Giữ nguyên các bộ của gói
+brush-library-import-new-set = Bộ mới “{ $name }”
+brush-library-import-destination = Đích đến
+brush-library-import-select-all = Chọn tất cả
+brush-library-import-select-none = Bỏ chọn tất cả
+brush-library-import-mixed-note = Các tệp khác sẽ mở như bình thường.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Không còn chỗ cho thêm đầu cọ và chất liệu. Hãy xóa những cái bạn không dùng trước.
+   *[other] Chỉ còn chỗ cho thêm { $remaining } đầu cọ và chất liệu. Hãy nhập ít cọ hơn, hoặc xóa những cái bạn không dùng.
+}
+brush-library-import-capacity-full = Không đủ chỗ cho các đầu cọ và chất liệu này. Hãy nhập ít cọ hơn, hoặc xóa những cái bạn không dùng.
+brush-library-import-drop-unavailable = Không thể dùng “{ $set }”: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Nhập
+   *[other] Nhập ({ $count })
+}
+brush-library-import-unreadable = Không thể đọc tệp này
+brush-library-step-import = Nhập { $count } cọ
+brush-library-notice-imported = Đã nhập { $count } cọ vào { $sets }
+brush-library-restore-title = Khôi phục thư viện
+brush-library-restore-body = Chọn cách áp dụng bản sao lưu này cho Thư viện cọ. Bạn có thể hoàn tác trong một bước.
+brush-library-restore-merge = Gộp vào thư viện của tôi
+brush-library-restore-merge-detail = Thêm các cọ và bộ còn thiếu, đồng thời cập nhật thứ tự, mục ghim và mục ẩn từ bản sao lưu.
+brush-library-restore-replace = Thay thế thư viện của tôi
+brush-library-restore-replace-detail = Khớp hoàn toàn với bản sao lưu. Các cọ khác của bạn được giữ trong “Giữ lại trước khi khôi phục”.
+brush-library-restore-merge-confirm = Gộp
+brush-library-restore-replace-confirm = Thay thế
+brush-library-kept-set = Giữ lại trước khi khôi phục
+brush-library-step-restore = Khôi phục thư viện
+brush-library-notice-restored = Đã khôi phục Thư viện cọ
+brush-library-ambiguous-uid = Hai cọ của bạn dùng chung định danh; hãy sao lưu và liên hệ hỗ trợ
+brush-library-restore-tiles-title = Cập nhật nút thanh công cụ
+brush-library-restore-tiles-body = Chọn các nút bộ cọ cần cập nhật trong { $workspace }.
+brush-library-restore-tiles-add = Thêm: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Xóa: { $name }
+brush-library-restore-tiles-skipped = Các không gian làm việc khác trong bản sao lưu này không thay đổi.
+brush-library-restore-tiles-apply = Áp dụng
+brush-library-notice-updated-tiles = Đã cập nhật nút thanh công cụ
+brush-library-drop-brushes = Nhập cọ
+brush-library-drop-into-set = Nhập vào { $set }

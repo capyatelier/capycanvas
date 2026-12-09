@@ -1022,3 +1022,137 @@ fn a_contact_with_a_brush_this_device_cannot_compile_is_refused_with_a_notice_an
     assert_eq!(s.engine.metrics().committed_strokes, 1);
     assert_ne!(s.engine.checkpoint(), checkpoint);
 }
+
+#[test]
+fn first_stroke_on_unloaded_tip_holds_tap_and_lift_until_ready_and_preserves_brush_on_switch() {
+    let mut s = session(Platform::Gtk);
+    s.frame(1, 1).unwrap();
+    let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let pencil = layer_core::DefaultBrushPreset::Pencil as u32;
+    let tip_pixels: Arc<[u8]> = vec![220u8; 16 * 16].into();
+    let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_pixels);
+    let tip_asset = layer_core::tip_masks::tip_asset_id(&tip_id);
+    s.try_mutate_session(|m| {
+        m.tools.set_tip(pb, crate::brush_settings::SavedBrushTip::Image { asset: tip_asset.clone() })
+    })
+    .unwrap();
+    s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+    assert!(!s.paint_ready());
+    assert!(s.state.requests.iter().any(|r| matches!(
+        &r.kind,
+        HostRequestKind::Paper { request: crate::paper_library::PaperRequest::LoadTip { id } } if id == &tip_id
+    )));
+
+    for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] {
+        s.pen(event(&s, sequence, phase, 0.5));
+    }
+    assert!(s.holding_input());
+    assert_eq!(s.engine.metrics().committed_strokes, 0);
+
+    s.dispatch(UiAction::SelectBrush { id: pencil }).unwrap();
+    assert_eq!(s.state.brush.preset, pb);
+
+    s.tip_loaded(&tip_id, 16, 16, tip_pixels).unwrap();
+    assert!(s.paint_ready());
+    settle(&mut s);
+    assert!(!s.holding_input() && s.deferred_edits.is_empty());
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    assert_eq!(
+        s.renderer_mut().last_style.as_ref().map(|style| &style.tip),
+        Some(&layer_core::BrushTip::Mask(layer_core::AssetId::from(tip_asset.as_str())))
+    );
+    assert_eq!(s.state.brush.preset, pencil);
+}
+
+#[test]
+fn first_stroke_waiting_for_tip_handles_cancel_failure_timeout_drawing_switch_and_pinned_eviction() {
+    let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
+    let tip_pixels: Arc<[u8]> = vec![190u8; 16 * 16].into();
+    let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_pixels);
+    let tip_asset = layer_core::tip_masks::tip_asset_id(&tip_id);
+    let setup = || {
+        let mut s = session(Platform::Gtk);
+        s.frame(1_000_000, 1_000_000).unwrap();
+        s.try_mutate_session(|m| {
+            m.tools.set_tip(pb, crate::brush_settings::SavedBrushTip::Image { asset: tip_asset.clone() })
+        })
+        .unwrap();
+        s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
+        s
+    };
+
+    let mut cancelled = setup();
+    cancelled.pen(event(&cancelled, 1, PenPhase::Down, 0.5));
+    cancelled.pen(event(&cancelled, 2, PenPhase::Move, 0.5));
+    cancelled.pen(event(&cancelled, 3, PenPhase::Cancel, 0.5));
+    assert!(!cancelled.holding_input());
+    cancelled.tip_loaded(&tip_id, 16, 16, tip_pixels.clone()).unwrap();
+    settle(&mut cancelled);
+    assert_eq!(cancelled.engine.metrics().committed_strokes, 0);
+    assert_eq!(notice_text(&cancelled), None);
+
+    let mut load_failed = setup();
+    let req = load_failed.state.requests.iter().find_map(|r| matches!(
+        &r.kind,
+        HostRequestKind::Paper { request: crate::paper_library::PaperRequest::LoadTip { id } } if id == &tip_id
+    ).then_some(r.id)).unwrap();
+    load_failed.pen(event(&load_failed, 1, PenPhase::Down, 0.5));
+    load_failed.pen(event(&load_failed, 2, PenPhase::Up, 0.5));
+    load_failed.dispatch(UiAction::CompleteRequest { id: req, error: Some("missing".into()) }).unwrap();
+    settle(&mut load_failed);
+    assert_eq!(load_failed.engine.metrics().committed_strokes, 0);
+    assert_eq!(
+        notice_text(&load_failed),
+        Some(load_failed.localization().text(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED).as_ref())
+    );
+
+    let mut upload_failed = setup();
+    upload_failed.renderer_mut().prepare_asset_fails = true;
+    upload_failed.pen(event(&upload_failed, 1, PenPhase::Down, 0.5));
+    upload_failed.pen(event(&upload_failed, 2, PenPhase::Up, 0.5));
+    upload_failed.tip_loaded(&tip_id, 16, 16, tip_pixels.clone()).unwrap();
+    settle(&mut upload_failed);
+    assert_eq!(upload_failed.engine.metrics().committed_strokes, 0);
+    assert_eq!(
+        notice_text(&upload_failed),
+        Some(upload_failed.localization().text(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED).as_ref())
+    );
+
+    let mut timed_out = setup();
+    timed_out.pen(event(&timed_out, 1, PenPhase::Down, 0.5));
+    timed_out.pen(event(&timed_out, 2, PenPhase::Up, 0.5));
+    timed_out.frame(500_000_000, 500_000_000).unwrap();
+    assert!(timed_out.holding_input());
+    timed_out.frame(1_001_000_000, 1_001_000_000).unwrap();
+    assert!(!timed_out.holding_input());
+    assert_eq!(timed_out.engine.metrics().committed_strokes, 0);
+    assert_eq!(
+        notice_text(&timed_out),
+        Some(timed_out.localization().text(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED).as_ref())
+    );
+
+    let mut switched = setup();
+    switched.pen(event(&switched, 1, PenPhase::Down, 0.5));
+    switched.pen(event(&switched, 2, PenPhase::Up, 0.5));
+    switched.state.document_file.epoch += 1;
+    switched.tip_loaded(&tip_id, 16, 16, tip_pixels.clone()).unwrap();
+    settle(&mut switched);
+    assert_eq!(switched.engine.metrics().committed_strokes, 0);
+
+    let mut pinned = setup();
+    pinned.tip_loaded(&tip_id, 16, 16, tip_pixels).unwrap();
+    pinned.pen(event(&pinned, 1, PenPhase::Down, 0.5));
+    let filler: Arc<[u8]> = vec![42u8; 4096 * 4096].into();
+    for index in 0..5u8 {
+        let mut bytes = vec![index.wrapping_add(1); 4096 * 4096];
+        bytes[0] = index;
+        let other_id = layer_core::tip_masks::tip_identity(4096, 4096, &bytes);
+        pinned.tip_loaded(&other_id, 4096, 4096, bytes.into()).unwrap();
+    }
+    drop(filler);
+    let pinned_asset = layer_core::AssetId::from(tip_asset.as_str());
+    assert!(!pinned.renderer_mut().released_assets.is_empty());
+    assert!(!pinned.renderer_mut().released_assets.contains(&pinned_asset));
+    assert!(pinned.papers.uploaded_tips.contains(&tip_id));
+    assert!(pinned.papers.resident_mask_bytes() <= crate::paper_library::RESIDENT_MASK_BYTES + 16 * 16);
+}

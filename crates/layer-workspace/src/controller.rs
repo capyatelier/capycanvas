@@ -117,12 +117,13 @@ struct Install {
 enum PendingBrushCommand {
     Op(Box<layer_ui::BrushLibraryOp>),
     Tile { set: layer_ui::SetKey, add: bool },
+    Tiles(Vec<(layer_ui::SetKey, bool)>),
 }
 impl PendingBrushCommand {
     fn history_step_id(&self) -> Option<u64> {
         match self {
             Self::Op(op) => op.history_step_id(),
-            Self::Tile { .. } => None,
+            Self::Tile { .. } | Self::Tiles(_) => None,
         }
     }
 }
@@ -147,6 +148,9 @@ enum Outcome {
         head: Option<Box<layer_ui::LayoutHead>>,
         set_name: String,
         added: bool,
+    },
+    LibraryTilesAccepted {
+        head: Option<Box<layer_ui::LayoutHead>>,
     },
     Exported(Box<ExportedPackage>),
     Done,
@@ -282,6 +286,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
     }
     pub fn localization(&self) -> &Arc<layer_ui::Localizer> {
         &self.localization
+    }
+    pub fn manager(&self) -> &WorkspaceManager<S> {
+        &self.manager
     }
     pub fn set_localization(&mut self, localization: Arc<layer_ui::Localizer>) -> bool {
         if self.localization.language() == localization.language() {
@@ -1072,8 +1079,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     WorkspaceInput::Switch { id } => self.switch(session, id, now)?,
                     WorkspaceInput::Confirm => self.confirm(session, now)?,
                     WorkspaceInput::Retry => self.retry(session, now)?,
-                    WorkspaceInput::Import { text, kind } => {
-                        self.import_payload(session, ImportPayload::Bytes(text.into_bytes()), kind, now)?
+                    WorkspaceInput::Import { path, kind } => {
+                        self.import_payload(session, ImportPayload::Path(path), kind, now)?
                     }
                     WorkspaceInput::Export { id } => self.export(session, id)?,
                     _ => unreachable!(),
@@ -1419,7 +1426,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         });
         Ok(UiChange::default())
     }
-    #[cfg(test)]
+    #[cfg(all(test, feature = "native"))]
     pub(crate) fn idle(&self) -> bool {
         self.task.is_none() && self.brush_ops.is_empty() && !self.tools_reload_retry && !self.view.busy
     }
@@ -1572,6 +1579,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                 self.brush_ops.push_back(PendingBrushCommand::Tile { set, add });
                 return Ok(None);
             }
+            WorkspaceCommand::ApplyLibraryTiles { changes } => {
+                self.brush_ops.push_back(PendingBrushCommand::Tiles(changes));
+                return Ok(None);
+            }
             WorkspaceCommand::Input { input } => input,
         }))
     }
@@ -1600,7 +1611,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                     WorkspaceCommand::BrushLibraryOp { op } => {
                         merge(&mut self.routed, session.finish_rejected_brush_op(op.history_step_id()));
                     }
-                    WorkspaceCommand::SetLibraryTile { .. } => {
+                    WorkspaceCommand::SetLibraryTile { .. } | WorkspaceCommand::ApplyLibraryTiles { .. } => {
                         merge(&mut self.routed, session.finish_rejected_brush_op(None));
                     }
                     _ => {}
@@ -1773,6 +1784,14 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         Outcome::LibraryTileAccepted { head, set_name, added } => {
                             let _ = self.manager.take_tools_reload();
                             let (c, head_gen) = session.apply_accepted_library_tile(head.map(|h| *h), &set_name, added);
+                            merge(&mut change, c);
+                            if let Some(g) = head_gen { self.generation = Some(g); }
+                            self.route_requests(session, now);
+                            self.observe_state(session, now, true);
+                        }
+                        Outcome::LibraryTilesAccepted { head } => {
+                            let _ = self.manager.take_tools_reload();
+                            let (c, head_gen) = session.apply_accepted_library_tiles(head.map(|h| *h));
                             merge(&mut change, c);
                             if let Some(g) = head_gen { self.generation = Some(g); }
                             self.route_requests(session, now);
@@ -2145,6 +2164,11 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         }
                         PendingBrushCommand::Tile { set, add } => match m.set_library_tile(set, add, now).await {
                             Ok(StructuralOpResult::TileUpdated { head, set_name, added, .. }) => Ok(Outcome::LibraryTileAccepted { head, set_name, added }),
+                            Ok(_) => reject(StoreError::invalid("Unexpected tile operation reply."), None),
+                            Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
+                        },
+                        PendingBrushCommand::Tiles(changes) => match m.apply_library_tiles(changes, now).await {
+                            Ok(StructuralOpResult::TilesApplied { head, .. }) => Ok(Outcome::LibraryTilesAccepted { head }),
                             Ok(_) => reject(StoreError::invalid("Unexpected tile operation reply."), None),
                             Err(error) => reject(error, m.reload_tools().await.ok().flatten()),
                         },

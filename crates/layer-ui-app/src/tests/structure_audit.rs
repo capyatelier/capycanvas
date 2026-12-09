@@ -531,6 +531,10 @@ fn dialog_intent(dialog: &OpenDialog<'_>) -> layer_ui::DialogIntent {
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::DeleteSet { .. }) => layer_ui::DialogIntent::alert_editor(Some(layer_ui::DialogPrimary::Action), true),
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::AddBrushes { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::RestoreLayout { .. }) => layer_ui::DialogIntent::alert(),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::Import { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::RestoreBackup { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::RestoreTiles { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
+        OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::AboutBrush { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Close)),
     }
 }
 

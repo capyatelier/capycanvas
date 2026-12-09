@@ -605,3 +605,68 @@ brush-library-active-hidden = Etkin fırça gizli
 brush-library-new-or-manage = Yeni set veya fırçaları yönet
 brush-library-edit-brush-chevron = { $name } fırçasını düzenle
 brush-library-hidden-badge = Gizli
+brush-library-tip-load-failed = Bu fırçanın ucu yüklenemedi
+brush-library-import = Fırçaları İçe Aktar…
+brush-library-import-into-set = Sete İçe Aktar…
+brush-library-export-brush = Fırçayı Dışa Aktar…
+brush-library-share-brush = Fırçayı Paylaş…
+brush-library-export-set = Seti Dışa Aktar…
+brush-library-share-set = Seti Paylaş…
+brush-library-export-selected = Dışa Aktar…
+brush-library-share-selected = Paylaş…
+brush-library-export-backup = Kitaplık Yedeğini Dışa Aktar…
+brush-library-about = Hakkında…
+brush-library-about-title = { $name } Hakkında
+brush-library-about-maker = Oluşturan
+brush-library-about-pack = Paket
+brush-library-about-original-name = Özgün ad
+brush-library-about-source-file = Kaynak dosya
+brush-library-about-none = Kayıtlı kaynak bilgisi yok
+brush-library-import-sheet-title = Fırçaları İçe Aktar
+brush-library-import-keep-sets = Paketin setlerini koru
+brush-library-import-new-set = Yeni set “{ $name }”
+brush-library-import-destination = Hedef
+brush-library-import-select-all = Tümünü Seç
+brush-library-import-select-none = Seçimi Temizle
+brush-library-import-mixed-note = Diğer dosyalar her zamanki gibi açılacak.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Daha fazla uç ve doku için yer kalmadı. Önce kullanmadıklarınızı silin.
+    [one] 1 uç veya doku daha için yer var. Daha az fırça içe aktarın veya kullanmadıklarınızı silin.
+   *[other] { $remaining } uç ve doku daha için yer var. Daha az fırça içe aktarın veya kullanmadıklarınızı silin.
+}
+brush-library-import-capacity-full = Bu uçlar ve dokular için yeterli yer yok. Daha az fırça içe aktarın veya kullanmadıklarınızı silin.
+brush-library-import-drop-unavailable = “{ $set }” kullanılamadı: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] İçe Aktar
+   *[other] İçe Aktar ({ $count })
+}
+brush-library-import-unreadable = Bu dosya okunamıyor
+brush-library-step-import = { $count ->
+    [one] 1 fırçayı içe aktar
+   *[other] { $count } fırçayı içe aktar
+}
+brush-library-notice-imported = { $count ->
+    [one] 1 fırça { $sets } içine aktarıldı
+   *[other] { $count } fırça { $sets } içine aktarıldı
+}
+brush-library-restore-title = Kitaplığı Geri Yükle
+brush-library-restore-body = Bu yedeğin Fırça Kitaplığınıza nasıl uygulanacağını seçin. Tek adımda geri alabilirsiniz.
+brush-library-restore-merge = Kitaplığımla birleştir
+brush-library-restore-merge-detail = Eksik fırça ve setleri ekler; sıra, sabitlenmiş ve gizli öğeleri yedekten günceller.
+brush-library-restore-replace = Kitaplığımı değiştir
+brush-library-restore-replace-detail = Yedekle birebir eşleşir. Diğer fırçalarınız “Geri yüklemeden önce saklananlar” setinde korunur.
+brush-library-restore-merge-confirm = Birleştir
+brush-library-restore-replace-confirm = Değiştir
+brush-library-kept-set = Geri yüklemeden önce saklananlar
+brush-library-step-restore = Kitaplığı Geri Yükle
+brush-library-notice-restored = Fırça Kitaplığı geri yüklendi
+brush-library-ambiguous-uid = İki fırçanız aynı kimliği paylaşıyor; yedek alın ve destekle iletişime geçin
+brush-library-restore-tiles-title = Araç Çubuğu Kutucuklarını Güncelle
+brush-library-restore-tiles-body = { $workspace } içinde hangi fırça seti kutucuklarının güncelleneceğini seçin.
+brush-library-restore-tiles-add = Ekle: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Kaldır: { $name }
+brush-library-restore-tiles-skipped = Bu yedekteki diğer çalışma alanları değiştirilmedi.
+brush-library-restore-tiles-apply = Kutucukları Uygula
+brush-library-notice-updated-tiles = Araç çubuğu kutucukları güncellendi
+brush-library-drop-brushes = Fırçaları içe aktar
+brush-library-drop-into-set = { $set } içine aktar

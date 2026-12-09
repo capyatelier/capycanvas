@@ -12,7 +12,7 @@ use ctk_scene::{Color, CursorIcon, FillStyle, GradientStops, Radii, Rect, TextAl
 
 use layer_ui::{BoxedListMetrics, NumericControl, NumericOperation};
 
-use super::controls::{BRUSH_SETTING_DOT_SIZE, ToolNumberStyle};
+use super::controls::{BRUSH_SETTING_DOT_SIZE, BrushLibraryRowSpec, BrushPreviewRowSpec, BrushSwatchTexture, ToolNumberStyle, paint_brush_preview_row};
 use super::field::FieldFrame;
 use super::number_row::{MountedNumericControl, NUMBER_ROW_HEIGHT, NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsButton, resolve_slider_fill_and_text};
 use crate::metrics::brush_settings_header as bsh;
@@ -449,6 +449,7 @@ impl Metrics {
         text.max(self.control) + self.gap
     }
     fn boxed_entry_height(&self, entry: &FormEntry<'_>) -> f32 {
+        if entry.mask && entry.image_key.is_some() { return crate::metrics::brush_library::BRUSH_ROW_COMPACT; }
         if !self.boxed { return self.entry_height(entry); }
         let text = self.label.line_height + if entry.detail.is_empty() { 0.0 } else { self.f.subtitle_gap + self.subtitle.line_height };
         (text + self.f.row_pad[1] * 2.0).max(self.f.row_height)
@@ -987,10 +988,10 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 }
                 FormBlock::Number(num) => paint_number_row(ctx, theme, &m, num, area, binding),
                 FormBlock::More { id, label, open, tooltip } => paint_more_row(ctx, theme, &m, MoreRow { id: *id, label, open: *open, tooltip }, area, binding),
-                FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Check),
-                FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Reserve(0.0)),
-                FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Next),
-                FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, slot.edges, Trailing::Mark),
+                FormBlock::Checks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, visible, slot.edges, Trailing::Check),
+                FormBlock::Choices { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, visible, slot.edges, Trailing::Reserve(0.0)),
+                FormBlock::Links { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, visible, slot.edges, Trailing::Next),
+                FormBlock::Picks { id, entries } => paint_entry_rows(ctx, theme, &m, binding, *id, entries, area, visible, slot.edges, Trailing::Mark),
                 FormBlock::Ordered { id, rows, drag } => {
                     let om = Metrics { pad: m.f.ordered_pad, ..m };
                     let mut top = area.y;
@@ -2184,9 +2185,9 @@ fn selection(theme: &CapyTheme, selected: bool, state: Interaction) -> (Color, B
 enum Trailing { Check, Reserve(f32), Next, Mark }
 
 #[allow(clippy::too_many_arguments)]
-fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy>(
+fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Metrics, binding: &mut FormBinding<'_, O, I>, id: I, entries: &[FormEntry<'_>],
-    area: Rect, edges: [bool; 2], trailing: Trailing,
+    area: Rect, visible: Rect, edges: [bool; 2], trailing: Trailing,
 ) {
     let mut top = area.y;
     let last = entries.len().saturating_sub(1);
@@ -2194,7 +2195,18 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy>(
         let height = if trailing == Trailing::Next { m.boxed_entry_height(&FormEntry { detail: "", ..*entry }) } else { m.boxed_entry_height(entry) };
         let cell = Rect::new(area.x, top, area.width, height);
         top = cell.max_y();
-        if m.boxed && index > 0 { ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish(); }
+        let brush_preview = trailing == Trailing::Check && entry.mask && entry.image_key.is_some();
+        let cell_visible = !cell.intersect(visible).is_empty();
+        if brush_preview && !cell_visible && !ctx.declares_a11y() { continue; }
+        if brush_preview && cell_visible && entry.image.is_none()
+            && let Some(key) = entry.image_key
+            && let Some(missing) = binding.missing_images.as_deref_mut()
+        {
+            missing.push(key);
+        }
+        if m.boxed && index > 0 && (!brush_preview || cell_visible) {
+            ctx.declare(Rect::new(cell.x, cell.y, cell.width, 1.0)).fill(theme.palette.card_shade).finish();
+        }
         let state = bind_control(ctx, binding, FormPart { item: id, target: FormTarget::Option(index) }, cell, entry.enabled, MountedFocus::Button,
             |r| match trailing {
                 Trailing::Check => check_node(entry, r),
@@ -2202,6 +2214,20 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy>(
                 Trailing::Next => choice_node(Role::Button, entry, r),
                 Trailing::Mark => { let mut node = choice_node(Role::RadioButton, entry, r); node.set_toggled(toggled(entry.selected)); node }
             });
+        if brush_preview {
+            if cell_visible {
+                let swatch = entry.image.map(|t| if entry.marked { BrushSwatchTexture::Bundled(t) } else { BrushSwatchTexture::Mask(t) });
+                paint_brush_preview_row(ctx, theme, BrushPreviewRowSpec {
+                    key: hash_key((id, index)), rect: cell, icon: entry.icon.unwrap_or(""), label: entry.label,
+                    swatch, changed: false, unavailable: !entry.enabled, state,
+                    library: Some(BrushLibraryRowSpec {
+                        subtitle: entry.detail, pinned: false, hidden: false, accent_ring: state.is_focus_visible(),
+                        select_mode: Some(entry.selected), grip: false, chevron: None, show_again: None, swipe_offset: 0.0, lifted: false,
+                    }),
+                });
+            }
+            continue;
+        }
         let corner = |edge: bool| if edge { m.f.list_radius } else { 0.0 };
         let [top_edge, bottom_edge] = [edges[0] && index == 0, edges[1] && index == last];
         let boxed = m.boxed.then(|| Radii::new(corner(top_edge), corner(top_edge), corner(bottom_edge), corner(bottom_edge)));

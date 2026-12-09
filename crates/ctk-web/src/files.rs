@@ -2,7 +2,7 @@ use ctk_runtime::services::{Completion, FileChoice, FileChooserMode, FileChooser
 use std::cell::{Cell, RefCell};
 use std::io::{self, Cursor, Write};
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -12,54 +12,82 @@ thread_local! {
     static NEXT_FILE: Cell<u64> = const { Cell::new(1) };
 }
 
+fn push_handle(value: JsValue) -> usize {
+    HANDLES.with(|handles| {
+        let mut handles = handles.borrow_mut();
+        handles.push(value);
+        handles.len() - 1
+    })
+}
+
+fn get_handle(index: usize) -> Option<JsValue> {
+    HANDLES.with(|handles| handles.borrow().get(index).cloned())
+}
+
 struct WebFile {
     name: String,
     uri: String,
-    bytes: Arc<[u8]>,
+    size: u64,
+    bytes: Arc<Mutex<Option<Arc<[u8]>>>>,
+    file: Option<usize>,
     handle: Option<usize>,
 }
 
 impl WebFile {
-    fn handle(name: String, bytes: Arc<[u8]>, handle: Option<JsValue>) -> FileHandle {
+    fn handle(name: String, size: u64, bytes: Option<Arc<[u8]>>, file: Option<web_sys::File>, handle: Option<JsValue>) -> FileHandle {
         let id = NEXT_FILE.with(|next| next.replace(next.get() + 1));
-        let handle = handle.map(|handle| HANDLES.with(|handles| {
-            let mut handles = handles.borrow_mut();
-            handles.push(handle);
-            handles.len() - 1
-        }));
-        FileHandle::new(Self { uri: format!("web-file:{id}/{name}"), name, bytes, handle })
+        let file = file.map(|file| push_handle(file.into()));
+        let handle = handle.map(push_handle);
+        FileHandle::new(Self { uri: format!("web-file:{id}/{name}"), name, size, bytes: Arc::new(Mutex::new(bytes)), file, handle })
     }
+    fn file_object(&self) -> Option<web_sys::File> {
+        self.file.and_then(get_handle).and_then(|value| value.dyn_into().ok())
+    }
+}
+
+pub fn web_file(file: &FileHandle) -> Option<web_sys::File> {
+    file.as_any()?.downcast_ref::<WebFile>()?.file_object()
 }
 
 impl PlatformFile for WebFile {
     fn name(&self) -> &str { &self.name }
     fn uri(&self) -> &str { &self.uri }
     fn local_path(&self) -> Option<&Path> { None }
-    fn read(&self) -> io::Result<Box<dyn ReadSeek>> { Ok(Box::new(Cursor::new(self.bytes.clone()))) }
-    fn write(&self) -> io::Result<Box<dyn Write + Send>> {
-        Ok(Box::new(WebWriter { name: self.name.clone(), handle: self.handle, bytes: Vec::new() }))
+    fn byte_len(&self) -> Option<u64> { Some(self.size) }
+    fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
+    fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
+        let bytes = self.bytes.lock().unwrap().clone().ok_or_else(|| io::Error::other("Web file bytes were not loaded"))?;
+        Ok(Box::new(Cursor::new(bytes)))
     }
+    fn read_prefix(&self, max_bytes: usize, done: Completion<Vec<u8>>) {
+        if let Some(bytes) = self.bytes.lock().unwrap().clone() { return done(Ok(bytes[..bytes.len().min(max_bytes)].to_vec())); }
+        let Some(file) = self.file_object() else { return done(Ok(Vec::new())); };
+        wasm_bindgen_futures::spawn_local(async move {
+            let result = async {
+                let slice = file.slice_with_f64_and_f64(0.0, file.size().min(max_bytes as f64))?;
+                let buffer = JsFuture::from(slice.array_buffer()).await?;
+                Ok::<_, JsValue>(js_sys::Uint8Array::new(&buffer).to_vec())
+            }.await.map_err(|e| ServiceError::Failed(format!("{e:?}")));
+            done(result);
+        });
+    }
+    fn ensure_readable(&self, done: Completion<()>) {
+        if self.bytes.lock().unwrap().is_some() { return done(Ok(())); }
+        let Some(file) = self.file_object() else { return done(Ok(())); };
+        let slot = Arc::clone(&self.bytes);
+        wasm_bindgen_futures::spawn_local(async move {
+            done(file_bytes(&file).await.map(|b| *slot.lock().unwrap() = Some(b)).map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+        });
+    }
+    fn write(&self) -> io::Result<Box<dyn Write + Send>> { Ok(Box::new(WebWriter { name: self.name.clone(), handle: self.handle, bytes: Vec::new() })) }
     fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
-        let handle = self
-            .handle
-            .and_then(|index| HANDLES.with(|handles| handles.borrow().get(index).cloned()));
-        let name = self.name.clone();
+        let (handle, name) = (self.handle.and_then(get_handle), self.name.clone());
         match handle {
-            Some(handle) => {
-                wasm_bindgen_futures::spawn_local(async move {
-                    let array = js_sys::Uint8Array::from(bytes.as_slice());
-                    let result = write_handle(&handle, &array)
-                        .await
-                        .map_err(|error| ServiceError::Failed(format!("{error:?}")));
-                    done(result);
-                });
-            }
-            None => {
+            Some(handle) => wasm_bindgen_futures::spawn_local(async move {
                 let array = js_sys::Uint8Array::from(bytes.as_slice());
-                let result = download(&name, &array)
-                    .map_err(|error| ServiceError::Failed(format!("{error:?}")));
-                done(result);
-            }
+                done(write_handle(&handle, &array).await.map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+            }),
+            None => done(download(&name, &js_sys::Uint8Array::from(bytes.as_slice())).map_err(|e| ServiceError::Failed(format!("{e:?}")))),
         }
     }
 }
@@ -142,14 +170,59 @@ pub(crate) async fn file_bytes(file: &web_sys::File) -> Result<Arc<[u8]>, JsValu
     Ok(js_sys::Uint8Array::new(&buffer).to_vec().into())
 }
 
-pub(crate) async fn from_file(file: web_sys::File, handle: Option<JsValue>) -> Result<FileHandle, JsValue> {
-    let bytes = file_bytes(&file).await?;
-    Ok(WebFile::handle(file.name(), bytes, handle))
+pub(crate) fn from_file(file: web_sys::File, handle: Option<JsValue>) -> FileHandle {
+    let name = file.name();
+    let size = file.size().max(0.0) as u64;
+    WebFile::handle(name, size, None, Some(file), handle)
 }
 
 pub(crate) async fn from_handle(handle: JsValue) -> Result<FileHandle, JsValue> {
     let file: web_sys::File = call(&handle, "getFile", &[]).await?.dyn_into()?;
-    from_file(file, Some(handle)).await
+    Ok(from_file(file, Some(handle)))
+}
+
+fn web_mime(name: &str) -> &'static str {
+    match Path::new(name).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase).as_deref() {
+        Some("json") => "application/json",
+        Some("png") => "image/png",
+        _ => "application/octet-stream",
+    }
+}
+
+pub(crate) fn share(files: Vec<FileHandle>, done: Completion<()>) {
+    wasm_bindgen_futures::spawn_local(async move { done(share_async(files).await); });
+}
+
+async fn share_async(files: Vec<FileHandle>) -> Result<(), ServiceError> {
+    if files.is_empty() { return Ok(()); }
+    let mut prepared = Vec::with_capacity(files.len());
+    for file in files {
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file.read().map_err(|e| ServiceError::Failed(e.to_string()))?, &mut bytes)
+            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+        prepared.push((file.name().to_owned(), bytes));
+    }
+    if let Some(navigator) = web_sys::window().map(|w| JsValue::from(w.navigator())) && method(&navigator, "share").is_ok() {
+        let js_files = js_sys::Array::new();
+        for (name, bytes) in &prepared {
+            let bag = web_sys::FilePropertyBag::new();
+            bag.set_type(web_mime(name));
+            if let Ok(f) = web_sys::File::new_with_u8_array_sequence_and_options(&js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice())), name, &bag) {
+                js_files.push(&f);
+            }
+        }
+        let data = js_sys::Object::new();
+        let _ = js_sys::Reflect::set(&data, &"files".into(), &js_files);
+        if call(&navigator, "canShare", &[&data]).await.ok().and_then(|v| v.as_bool()).unwrap_or(false) {
+            return match call(&navigator, "share", &[&data]).await {
+                Ok(_) => Ok(()),
+                Err(e) if js_sys::Reflect::get(&e, &"name".into()).ok().and_then(|n| n.as_string()).as_deref() == Some("AbortError") => Ok(()),
+                Err(e) => Err(ServiceError::Failed(format!("{e:?}"))),
+            };
+        }
+    }
+    for (name, bytes) in prepared { download(&name, &js_sys::Uint8Array::from(bytes.as_slice())).map_err(|e| ServiceError::Failed(format!("{e:?}")))?; }
+    Ok(())
 }
 
 fn picker_types(filters: &[FileFilter]) -> js_sys::Array {
@@ -204,12 +277,12 @@ async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {
             match call(&window, "showSaveFilePicker", &[&options]).await {
                 Ok(handle) => {
                     let name = js_sys::Reflect::get(&handle, &"name".into()).ok().and_then(|name| name.as_string()).unwrap_or(name);
-                    Ok(FileChoice::Selected(vec![WebFile::handle(name, Arc::from([]), Some(handle))]))
+                    Ok(FileChoice::Selected(vec![WebFile::handle(name, 0, Some(Arc::from([])), None, Some(handle))]))
                 }
                 Err(error) => refusal(error),
             }
         }
-        FileChooserMode::Save { name } => Ok(FileChoice::Selected(vec![WebFile::handle(name, Arc::from([]), None)])),
+        FileChooserMode::Save { name } => Ok(FileChoice::Selected(vec![WebFile::handle(name, 0, Some(Arc::from([])), None, None)])),
     }
 }
 
@@ -230,7 +303,7 @@ async fn input_files(accept: &str, multiple: bool) -> Result<FileChoice, Service
     let mut files = Vec::new();
     for index in 0..list.length() {
         let Some(file) = list.get(index) else { continue };
-        files.push(from_file(file, None).await.map_err(|error| ServiceError::Failed(format!("{error:?}")))?);
+        files.push(from_file(file, None));
     }
     Ok(FileChoice::Selected(files))
 }

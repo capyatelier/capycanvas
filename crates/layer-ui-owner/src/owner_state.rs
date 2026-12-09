@@ -149,6 +149,7 @@ pub enum OwnerMsg {
     OpenPath(PathBuf, mpsc::Sender<Result<[u32; 2], String>>),
     OpenFiles(Vec<ctk_runtime::services::FileHandle>),
     FileDrop { files: Vec<ctk_runtime::services::FileHandle>, target: layer_ui::FileDropTarget, position_logical: [f32; 2] },
+    ClassifiedFiles { files: Vec<(ctk_runtime::services::FileHandle, layer_host::brush_files::PrefixClass)>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)> },
     Query(mpsc::Sender<OwnerQuery>),
     LocalWork(Box<dyn FnOnce() + Send>),
     RequestClose,

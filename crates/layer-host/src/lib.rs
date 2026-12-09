@@ -1,6 +1,7 @@
 #![cfg_attr(test, allow(unused_must_use))]
 //! Shared transport facade for native hosts. No UI toolkit or surface ownership.
 //! Call from one engine/render owner; platform callbacks enqueue owned batches.
+pub mod brush_files;
 #[cfg(not(target_arch="wasm32"))]
 pub mod bubbles;
 pub mod browser_memory;

@@ -605,3 +605,61 @@ brush-library-active-hidden = 사용 중인 브러시가 숨겨져 있습니다
 brush-library-new-or-manage = 새 세트 또는 브러시 관리
 brush-library-edit-brush-chevron = { $name } 편집
 brush-library-hidden-badge = 숨김
+brush-library-tip-load-failed = 이 브러시의 팁을 불러올 수 없습니다
+brush-library-import = 브러시 가져오기…
+brush-library-import-into-set = 세트로 가져오기…
+brush-library-export-brush = 브러시 내보내기…
+brush-library-share-brush = 브러시 공유…
+brush-library-export-set = 세트 내보내기…
+brush-library-share-set = 세트 공유…
+brush-library-export-selected = 내보내기…
+brush-library-share-selected = 공유…
+brush-library-export-backup = 라이브러리 백업 내보내기…
+brush-library-about = 정보…
+brush-library-about-title = { $name } 정보
+brush-library-about-maker = 제작자
+brush-library-about-pack = 팩
+brush-library-about-original-name = 원래 이름
+brush-library-about-source-file = 원본 파일
+brush-library-about-none = 기록된 출처 정보가 없습니다
+brush-library-import-sheet-title = 브러시 가져오기
+brush-library-import-keep-sets = 팩의 세트 구성 유지
+brush-library-import-new-set = 새 세트 “{ $name }”
+brush-library-import-destination = 대상
+brush-library-import-select-all = 모두 선택
+brush-library-import-select-none = 선택 해제
+brush-library-import-mixed-note = 함께 놓은 다른 파일은 평소대로 열립니다.
+brush-library-import-capacity-room = { $remaining ->
+    [0] 팁과 텍스처를 더 넣을 공간이 없습니다. 쓰지 않는 항목을 먼저 삭제하세요.
+   *[other] 팁과 텍스처를 { $remaining }개 더 넣을 수 있습니다. 가져올 브러시를 줄이거나 쓰지 않는 항목을 삭제하세요.
+}
+brush-library-import-capacity-full = 이 팁과 텍스처를 넣을 공간이 부족합니다. 가져올 브러시를 줄이거나 쓰지 않는 항목을 삭제하세요.
+brush-library-import-drop-unavailable = “{ $set }”을(를) 사용할 수 없음: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] 가져오기
+   *[other] 가져오기 ({ $count })
+}
+brush-library-import-unreadable = 이 파일을 읽을 수 없습니다
+brush-library-step-import = 브러시 { $count }개 가져오기
+brush-library-notice-imported = 브러시 { $count }개를 { $sets }(으)로 가져왔습니다
+brush-library-restore-title = 라이브러리 복원
+brush-library-restore-body = 이 백업을 브러시 라이브러리에 적용할 방법을 선택하세요. 한 번의 실행 취소로 되돌릴 수 있습니다.
+brush-library-restore-merge = 내 라이브러리에 병합
+brush-library-restore-merge-detail = 없는 브러시와 세트를 추가하고 백업의 순서, 고정 및 숨김 상태를 적용합니다.
+brush-library-restore-replace = 내 라이브러리 바꾸기
+brush-library-restore-replace-detail = 백업과 똑같이 맞춥니다. 나머지 브러시는 “복원 전 보관” 세트에 유지됩니다.
+brush-library-restore-merge-confirm = 병합
+brush-library-restore-replace-confirm = 바꾸기
+brush-library-kept-set = 복원 전 보관
+brush-library-step-restore = 라이브러리 복원
+brush-library-notice-restored = 브러시 라이브러리를 복원했습니다
+brush-library-ambiguous-uid = 두 브러시가 같은 식별자를 공유합니다. 백업을 만든 뒤 지원팀에 문의하세요
+brush-library-restore-tiles-title = 도구 모음 타일 업데이트
+brush-library-restore-tiles-body = { $workspace }에서 업데이트할 브러시 세트 타일을 선택하세요.
+brush-library-restore-tiles-add = 추가: { $name } ({ $tool })
+brush-library-restore-tiles-remove = 제거: { $name }
+brush-library-restore-tiles-skipped = 이 백업의 다른 작업 공간은 변경되지 않았습니다.
+brush-library-restore-tiles-apply = 타일 적용
+brush-library-notice-updated-tiles = 도구 모음 타일을 업데이트했습니다
+brush-library-drop-brushes = 브러시 가져오기
+brush-library-drop-into-set = { $set }(으)로 가져오기

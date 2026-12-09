@@ -522,6 +522,10 @@ pub fn tool_set_plus_menu(tool: Tool, localization: &Localizer) -> crate::Contex
                 UiAction::BrushLibrary { action: crate::BrushLibraryAction::NewSet { tool } },
             ),
             crate::ContextMenuItem::command(
+                CommandId::ImportBrushes.localized_label(localization).to_string(),
+                UiAction::BrushLibrary { action: crate::BrushLibraryAction::RequestImport { destination: None } },
+            ),
+            crate::ContextMenuItem::command(
                 CommandId::BrushLibrary.localized_label(localization).to_string(),
                 UiAction::Invoke { command: CommandId::BrushLibrary },
             ),
@@ -1744,7 +1748,7 @@ impl ToolMemory {
         }
     }
     #[allow(clippy::too_many_arguments)]
-    fn configured(
+    pub(crate) fn configured(
         base_id: u32,
         brush: BrushSnapshot,
         values: &BTreeMap<String, f32>,

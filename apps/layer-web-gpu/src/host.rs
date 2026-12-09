@@ -35,6 +35,12 @@ impl HostServices for WebHostServices {
         self.client_method("execute").map(HostStore::new)
     }
 
+    fn workspace_import_payload(&self, file: &ctk_runtime::services::FileHandle) -> layer_workspace::ImportPayload {
+        ctk_web::web_file(file)
+            .map(layer_workspace::ImportPayload::JsFile)
+            .unwrap_or(layer_workspace::ImportPayload::Detached)
+    }
+
     fn workspace_owner(&self) -> layer_workspace::Owner {
         let owner = layer_workspace::browser_owner();
         if let Some(hold) = self.client_method("holdOwner") {

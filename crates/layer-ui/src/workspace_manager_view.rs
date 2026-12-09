@@ -374,7 +374,7 @@ pub enum WorkspaceInput {
         error: String,
     },
     Import {
-        text: String,
+        path: String,
         kind: PackageKind,
     },
     Export {
@@ -417,7 +417,7 @@ impl WorkspaceView {
         if self.page != Some(ManagerPage::Workspaces) { return; }
         self.rows.sort_by_key(|row| self.order.iter().position(|id| id == &row.id).unwrap_or(usize::MAX));
         for row in &mut self.rows {
-            row.options = row.actions.iter().filter(|button| button.enabled && matches!(button.action, ManagerAction::Rename(_) | ManagerAction::Delete(_))).cloned().collect();
+            row.options = row.actions.iter().filter(|button| button.enabled && matches!(button.action, ManagerAction::Rename(_) | ManagerAction::Export(_) | ManagerAction::Delete(_))).cloned().collect();
             let selected = pins.contains(&row.id);
             row.pin = Some(WorkspacePin {
                 label: localization.text(if selected { MessageId::WORKSPACE_HIDE_FROM_TOP_BAR } else { MessageId::WORKSPACE_SHOW_IN_TOP_BAR }).to_string(),

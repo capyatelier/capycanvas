@@ -605,3 +605,61 @@ brush-library-active-hidden = 当前画笔已隐藏
 brush-library-new-or-manage = 新建组或管理画笔
 brush-library-edit-brush-chevron = 编辑 { $name }
 brush-library-hidden-badge = 已隐藏
+brush-library-tip-load-failed = 无法加载此画笔的笔尖
+brush-library-import = 导入画笔…
+brush-library-import-into-set = 导入到画笔组…
+brush-library-export-brush = 导出画笔…
+brush-library-share-brush = 分享画笔…
+brush-library-export-set = 导出画笔组…
+brush-library-share-set = 分享画笔组…
+brush-library-export-selected = 导出…
+brush-library-share-selected = 分享…
+brush-library-export-backup = 导出画笔库备份…
+brush-library-about = 关于…
+brush-library-about-title = 关于“{ $name }”
+brush-library-about-maker = 作者
+brush-library-about-pack = 画笔包
+brush-library-about-original-name = 原名
+brush-library-about-source-file = 来源文件
+brush-library-about-none = 未记录来源信息
+brush-library-import-sheet-title = 导入画笔
+brush-library-import-keep-sets = 保留画笔包的分组
+brush-library-import-new-set = 新建画笔组“{ $name }”
+brush-library-import-destination = 导入位置
+brush-library-import-select-all = 全选
+brush-library-import-select-none = 全不选
+brush-library-import-mixed-note = 一同拖入的其他文件将照常打开。
+brush-library-import-capacity-room = { $remaining ->
+    [0] 没有剩余空间容纳更多笔尖与纹理。请先删除不再使用的项目。
+   *[other] 还可以容纳 { $remaining } 个笔尖与纹理。请减少导入的画笔，或删除不再使用的项目。
+}
+brush-library-import-capacity-full = 剩余空间不足以容纳这些笔尖与纹理。请减少导入的画笔，或删除不再使用的项目。
+brush-library-import-drop-unavailable = 无法导入到“{ $set }”：{ $reason }
+brush-library-import-confirm = { $count ->
+    [0] 导入
+   *[other] 导入 ({ $count })
+}
+brush-library-import-unreadable = 无法读取此文件
+brush-library-step-import = 导入 { $count } 支画笔
+brush-library-notice-imported = 已导入 { $count } 支画笔到 { $sets }
+brush-library-restore-title = 恢复画笔库
+brush-library-restore-body = 选择如何将此备份应用到你的画笔库。可一步撤销。
+brush-library-restore-merge = 合并到我的画笔库
+brush-library-restore-merge-detail = 添加缺失的画笔与分组，并按备份更新顺序、置顶与隐藏状态。
+brush-library-restore-replace = 替换我的画笔库
+brush-library-restore-replace-detail = 与备份保持一致。你的其他画笔会保留在“恢复前保留”组中。
+brush-library-restore-merge-confirm = 合并
+brush-library-restore-replace-confirm = 替换
+brush-library-kept-set = 恢复前保留
+brush-library-step-restore = 恢复画笔库
+brush-library-notice-restored = 已恢复画笔库
+brush-library-ambiguous-uid = 你有两支画笔共用同一标识；请先备份并联系支持人员
+brush-library-restore-tiles-title = 更新工具栏按钮
+brush-library-restore-tiles-body = 选择要在“{ $workspace }”中更新的画笔组按钮。
+brush-library-restore-tiles-add = 添加：{ $name }（{ $tool }）
+brush-library-restore-tiles-remove = 移除：{ $name }
+brush-library-restore-tiles-skipped = 此备份中的其他工作区未作更改。
+brush-library-restore-tiles-apply = 应用按钮
+brush-library-notice-updated-tiles = 已更新工具栏按钮
+brush-library-drop-brushes = 导入画笔
+brush-library-drop-into-set = 导入到 { $set }

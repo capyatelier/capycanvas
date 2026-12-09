@@ -307,6 +307,40 @@ pub trait HostServices: Send + Sync + 'static {
     }
     fn canvas_platform(&self) -> layer_canvas_host::platform::CanvasPlatform;
     fn workspace_store(&self) -> Option<layer_workspace::HostStore>;
+    fn workspace_import_payload(&self, file: &ctk_runtime::services::FileHandle) -> layer_workspace::ImportPayload {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            if let Some(path) = file.local_path() {
+                return layer_workspace::ImportPayload::Path(path.to_string_lossy().into_owned());
+            }
+            #[derive(Debug)]
+            struct HandleImportSource(ctk_runtime::services::FileHandle);
+            impl layer_workspace::ImportSource for HandleImportSource {
+                fn read_bounded(&self, limit: usize) -> Result<Vec<u8>, layer_workspace::StoreError> {
+                    use std::io::Read;
+                    let mut buf = Vec::new();
+                    let reader = self
+                        .0
+                        .read()
+                        .map_err(|e| layer_workspace::StoreError::new(layer_workspace::ErrorKind::Unavailable, e.to_string()))?;
+                    let read = reader
+                        .take(limit as u64 + 1)
+                        .read_to_end(&mut buf)
+                        .map_err(|e| layer_workspace::StoreError::new(layer_workspace::ErrorKind::Unavailable, e.to_string()))?;
+                    if read > limit {
+                        return Err(layer_workspace::StoreError::invalid("The package exceeds the supported size."));
+                    }
+                    Ok(buf)
+                }
+            }
+            layer_workspace::ImportPayload::Handle(Arc::new(HandleImportSource(file.clone())))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            let _ = file;
+            layer_workspace::ImportPayload::Detached
+        }
+    }
     fn workspace_owner(&self) -> layer_workspace::Owner {
         layer_workspace::Owner::fresh()
     }

@@ -1999,13 +1999,14 @@ impl OwnerRuntime {
         let policy = self.session.state().settings.photo_open;
         let localization = self.localization.clone();
         let device_name = self.gallery.device_name.clone();
-        lane.request(
+        lane.request_async(
             || false,
-            move || {
+            move || async move {
                 let mut imported = 0usize;
                 let mut first_error = None;
                 let cancelled = AtomicBool::new(false);
                 for file in files {
+                    if file.local_path().is_none() { let _ = file.ensure_readable().await; }
                     let file_name = file.name().to_owned();
                     let stem = file_name
                         .rsplit_once('.')

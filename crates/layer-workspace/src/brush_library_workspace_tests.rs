@@ -1,5 +1,18 @@
 use crate::*;
 use layer_core::DefaultBrushPreset;
+
+#[derive(Debug)]
+struct TestImportSource(Vec<u8>);
+impl ImportSource for TestImportSource {
+    fn read_bounded(&self, limit: usize) -> Result<Vec<u8>, StoreError> {
+        if self.0.len() > limit { return Err(StoreError::invalid("The package exceeds the supported size.")); }
+        Ok(self.0.clone())
+    }
+}
+
+fn import_handle(bytes: Vec<u8>) -> ImportPayload {
+    ImportPayload::Handle(Arc::new(TestImportSource(bytes)))
+}
 use layer_ui::{
     BrushLibraryAction, BrushLibraryOp, BrushMenuAction, BrushSettingsAction, BubbleSource,
     DeleteSetMode, Localizer, Platform, ResolvedLibrary, SetKey, Tool, ToolSlotId, ToolVariant,
@@ -896,10 +909,12 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
     assert_eq!(win2.editing().tools.own_brush_uid(legacy_brush), Some(brush_uid));
     assert_eq!(win2.editing().tools.own_set_uid(legacy_set_id), Some(set_uid));
 
-    let text = String::from_utf8(exported1.bytes.clone()).unwrap();
+    let pkg_path = std::env::temp_dir().join(format!("capy-ws-import-{}.capyworkspace", new_id()));
+    std::fs::write(&pkg_path, &exported1.bytes).unwrap();
+    let pkg_path_str = pkg_path.to_string_lossy().into_owned();
     win2.controller.input(
         &mut win2.host.session,
-        WorkspaceInput::Import { text: text.clone(), kind: PackageKind::WorkspaceBackup },
+        WorkspaceInput::Import { path: pkg_path_str.clone(), kind: PackageKind::WorkspaceBackup },
         2_500,
     ).unwrap();
     win2.pump();
@@ -911,10 +926,11 @@ fn run_ui_portable_export_and_import_suite<S: RawStoreInspect>(
     let mut fresh = ControllerWindow::open(fresh_store, platform, 3_000);
     fresh.controller.input(
         &mut fresh.host.session,
-        WorkspaceInput::Import { text, kind: PackageKind::WorkspaceBackup },
+        WorkspaceInput::Import { path: pkg_path_str, kind: PackageKind::WorkspaceBackup },
         3_100,
     ).unwrap();
     fresh.pump();
+    let _ = std::fs::remove_file(&pkg_path);
     let notice = fresh.host.session.state().notice.as_ref().expect("skipped refs notice");
     assert!(notice.text.contains('2') || notice.text.contains('4'), "{}", notice.text);
     assert!(fresh.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles())
@@ -1006,7 +1022,7 @@ impl WorkspaceStore for FaultyStore {
             }
             StoreRequest::ImportPackage { payload, .. } if self.faults.borrow().reject_imports => {
                 let record = match payload {
-                    ImportPayload::Bytes(b) => (b.as_ptr() as usize, b.len(), None),
+                    ImportPayload::Handle(_) => (1, 0, None),
                     ImportPayload::Path(p) => (0, 0, Some(p.clone())),
                     ImportPayload::Detached => (0, 0, None),
                 };
@@ -1436,22 +1452,31 @@ fn layout_move_during_tile_op_applies_on_accepted_head_and_stale_tile_reply_is_i
 }
 
 #[test]
-fn import_128_mib_does_o1_editor_thread_work_without_payload_copy() {
+fn import_handle_and_path_never_read_bytes_on_editor_thread() {
+    #[derive(Debug)]
+    struct UnreadHandle(Arc<std::sync::atomic::AtomicUsize>);
+    impl ImportSource for UnreadHandle {
+        fn read_bounded(&self, _limit: usize) -> Result<Vec<u8>, StoreError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(Vec::new())
+        }
+    }
     let store = FaultyStore::new(BrowserTestStore::new());
     let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
     store.faults.borrow_mut().reject_imports = true;
 
-    let size = 128 * 1024 * 1024;
-    let payload = vec![b' '; size];
-    let ptr = payload.as_ptr() as usize;
-    let started = std::time::Instant::now();
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     win.controller
-        .import_payload(&mut win.host.session, ImportPayload::Bytes(payload), PackageKind::WorkspaceBackup, win.now + 10)
+        .import_payload(
+            &mut win.host.session,
+            ImportPayload::Handle(Arc::new(UnreadHandle(Arc::clone(&reads)))),
+            PackageKind::WorkspaceBackup,
+            win.now + 10,
+        )
         .unwrap();
     win.pump();
-    let elapsed = started.elapsed();
-    assert!(elapsed < std::time::Duration::from_millis(250), "elapsed {elapsed:?}");
-    assert_eq!(store.faults.borrow().captured_imports[0], (ptr, size, None));
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 0);
+    assert_eq!(store.faults.borrow().captured_imports[0], (1, 0, None));
 
     let path = "/nonexistent/capycanvas-128mib-import.capy".to_string();
     win.controller
@@ -1707,7 +1732,7 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
 
     let imported_brush_bar_id = pollster::block_on(
         win.controller.manager.import_reusable_payload_detailed(
-            ImportPayload::Bytes(brush_pkg.bytes),
+            import_handle(brush_pkg.bytes),
             PackageKind::Toolbar,
             1_300,
         ),
@@ -1748,7 +1773,7 @@ fn exported_toolbar_uids_survive_undo_and_redo_for_brush_and_set() {
 
     let imported_set_bar_id = pollster::block_on(
         win.controller.manager.import_reusable_payload_detailed(
-            ImportPayload::Bytes(set_pkg.bytes),
+            import_handle(set_pkg.bytes),
             PackageKind::Toolbar,
             1_600,
         ),
@@ -2061,4 +2086,75 @@ fn sheets_confirm_captured_add_payload_and_refuse_stale_delete_set_generation() 
         before_count + 1,
         "queued AddBrushes confirm must copy only the brush selected at confirmation, not a later toggle"
     );
+}
+
+#[test]
+fn managed_brush_export_backup_restore_and_apply_library_tiles() {
+    let store = BrowserTestStore::new();
+    let mut win = ControllerWindow::open(store.clone(), Platform::Gtk, 1_000);
+    let loc = Localizer::shared(UiLanguage::English);
+
+    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenLibrary });
+    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::NewSet { tool: Tool::Pen } });
+    let own_set = win
+        .host
+        .session
+        .state()
+        .brush_settings
+        .as_ref()
+        .unwrap()
+        .library
+        .as_ref()
+        .unwrap()
+        .sets
+        .iter()
+        .find(|s| s.own)
+        .unwrap()
+        .key;
+    let SetKey::Own(own_set_id) = own_set else { panic!() };
+    win.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::AddSetTile { set: own_set } });
+    assert!(win.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == ToolbarControl::BrushSet { set: own_set } && t.library_added));
+    assert!(win.editing().tools.own_set_uid(own_set_id).is_none());
+
+    win.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::RequestExport { target: layer_ui::BrushExportTarget::LibraryBackup },
+    });
+    assert!(win.editing().tools.own_set_uid(own_set_id).is_some(), "EnsureUids persists portable UIDs before export request");
+    assert!(win.host.session.state().requests.iter().any(|r| matches!(
+        &r.kind,
+        layer_ui::HostRequestKind::BrushLibrary {
+            request: layer_ui::BrushLibraryHostRequest::Export { target: layer_ui::BrushExportTarget::LibraryBackup }
+        }
+    )));
+
+    let tiles = pollster::block_on(win.controller.manager().workspace_brush_tiles(&win.editing().tools)).unwrap();
+    assert_eq!(tiles.len(), 1);
+    assert_eq!(tiles[0].sets.len(), 1);
+
+    let backup = win.editing().tools.capture_brush_pack(&layer_ui::BrushExportTarget::LibraryBackup, &[], &loc).unwrap();
+    win.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::CommitRestoreBackup {
+            manifest: Box::new(backup),
+            mode: layer_ui::RestoreBackupMode::Replace,
+        },
+    });
+    let sheet = win
+        .host
+        .session
+        .state()
+        .brush_settings
+        .as_ref()
+        .and_then(|v| v.library.as_ref()?.sheet.as_ref())
+        .cloned()
+        .expect("RestoreTiles sheet opens for removal-only diff");
+    let layer_ui::BrushLibrarySheetView::RestoreTiles { rows, .. } = sheet else { panic!("expected RestoreTiles") };
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].add && rows[0].set == own_set);
+
+    let gen_before = win.host.session.workspace_layout_generation();
+    win.dispatch(UiAction::BrushLibrary {
+        action: BrushLibraryAction::ConfirmRestoreTiles { changes: vec![(own_set, false)] },
+    });
+    assert!(!win.host.session.state().workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == ToolbarControl::BrushSet { set: own_set } && t.library_added));
+    assert_ne!(win.host.session.workspace_layout_generation(), gen_before);
 }

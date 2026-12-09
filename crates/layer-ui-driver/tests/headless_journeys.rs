@@ -3833,9 +3833,25 @@ fn brush_library_journey_light_and_dark() {
             let v = s.brush_settings.as_deref().unwrap();
             (v.bounds, v.library.as_ref().unwrap().brushes[0].id)
         };
-        let chev_rect = wait_rect("first brush chevron", &|n| {
-            n.role() == Role::Button && n.label() == Some(edit_brush_label.as_str()) && in_panel(n, panel_bounds)
-        });
+        let chev_rect = {
+            let mut found = None;
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_frame();
+                    headless.sync_shell();
+                    found = headless.accessibility().latest_tree().and_then(|tree| {
+                        tree.nodes.iter()
+                            .filter(|(_, n)| n.role() == Role::Button && n.label() == Some(edit_brush_label.as_str()) && in_panel(n, panel_bounds))
+                            .filter_map(|(_, n)| n.bounds())
+                            .min_by(|a, b| a.y0.total_cmp(&b.y0))
+                            .map(|b| [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32])
+                    });
+                    found.is_some()
+                }),
+                "{theme:?}: missing node for first brush chevron"
+            );
+            found.unwrap()
+        };
         click_point(rect_center(chev_rect));
         wait_panel("chevron drills into brush page", &|v| {
             v.is_some_and(|v| v.page == LibraryPage::Brush && v.can_back && v.preset == first_brush)
@@ -4078,6 +4094,209 @@ fn brush_library_journey_light_and_dark() {
         });
         click_point(rect_center(close_rect));
         wait_panel("Library closes cleanly", &|v| v.is_none());
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+fn write_test_capybrushes(
+    path: &std::path::Path,
+    manifest: &layer_ui::brush_pack::BrushArchiveManifest,
+    assets: &[(&str, &[u8])],
+) {
+    use layer_core::package::archive::{crc32, write_archive, InputMember, BRUSHES_MIMETYPE};
+    let manifest_bytes = serde_json::to_vec(manifest).unwrap();
+    let mut mime = std::io::Cursor::new(BRUSHES_MIMETYPE);
+    let mut mjson = std::io::Cursor::new(manifest_bytes.as_slice());
+    let mut asset_cursors: Vec<(&str, std::io::Cursor<&[u8]>, u64, u32)> = assets
+        .iter()
+        .map(|&(p, b)| (p, std::io::Cursor::new(b), b.len() as u64, crc32(b)))
+        .collect();
+    let mut members: Vec<InputMember<'_>> = vec![
+        InputMember { name: "mimetype", length: BRUSHES_MIMETYPE.len() as u64, crc32: crc32(BRUSHES_MIMETYPE), input: &mut mime },
+        InputMember { name: "manifest.json", length: manifest_bytes.len() as u64, crc32: crc32(&manifest_bytes), input: &mut mjson },
+    ];
+    for (p, c, len, crc) in &mut asset_cursors {
+        members.push(InputMember { name: p, length: *len, crc32: *crc, input: c });
+    }
+    let mut bytes = Vec::new();
+    write_archive(&mut bytes, &mut members, 1 << 20).unwrap();
+    std::fs::write(path, bytes).unwrap();
+}
+
+fn drop_files_on_canvas(headless: &HeadlessApp, files: Vec<std::path::PathBuf>) {
+    use ctk_runtime::services::{DataKinds, DataPayload, DropFeedback, DropInput, DropPhase, FileHandle};
+    let area = headless.app().query_owner().unwrap().work_area_logical;
+    let pos = [(area[0] + area[2] * 0.5) as f32, (area[1] + area[3] * 0.5) as f32];
+    let handles: Vec<FileHandle> = files.into_iter().map(FileHandle::local).collect();
+    let t = headless.clock().now_ns();
+    for (phase, payload) in [
+        (DropPhase::Enter, None),
+        (DropPhase::Drop, Some(DataPayload { files: handles, ..Default::default() })),
+    ] {
+        headless.inject(HeadlessEvent::Drop(DropInput {
+            phase,
+            surface: None,
+            position_logical: pos,
+            kinds: DataKinds::FILES,
+            payload,
+            feedback: DropFeedback::default(),
+            time_ns: t,
+        }));
+        headless.advance_frame();
+        headless.sync_shell();
+    }
+}
+
+#[test]
+fn brush_library_pack_backup_and_sheets_journey() {
+    use layer_core::{DefaultBrushPreset, PortableId};
+    use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView, BrushMeta, SetKey};
+    use layer_ui::brush_pack::{
+        BrushArchiveKind, BrushArchiveManifest, PackAsset, PackBrush, PackSet, PackWorkspaceTiles,
+        PortableBrushRef, PortableSetRef, RestoreBackupMode, canonical_asset_path,
+    };
+    use layer_ui::paper_library::{BrushAssetKind, sha256_hex};
+    use layer_ui::Tool;
+
+    let tip_pixels = vec![180u8; 64];
+    let tip_id = layer_core::tip_masks::tip_identity(8, 8, &tip_pixels);
+    let tip_png = layer_core::tip_masks::encode_tip_png(8, 8, &tip_pixels).unwrap();
+    let tip_path = canonical_asset_path(BrushAssetKind::Tip, &tip_id);
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("p7c-journey-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&dir);
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(roots.workspaces())
+                .with_storage_roots(roots.clone()),
+        )
+        .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_frame();
+            app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)
+        }));
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        let sheet_of = |s: &layer_ui::UiSnapshot| s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.clone());
+        assert!(headless.wait_until(Duration::from_secs(10), || { headless.advance_frame(); snap().settings.theme == theme }));
+
+        let pack_brush_uid = PortableId::random();
+        let mut pack = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        pack.name = Some("Ink Studio".into());
+        pack.brushes.push(PackBrush {
+            uid: pack_brush_uid,
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "Sumi Wash".into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+            texture: None,
+            brush_type: None,
+            meta: Some(BrushMeta { maker: Some("Atelier Capy".into()), pack: Some("Ink Studio".into()), original_name: Some("Sumi Wash".into()), source_file: None, source_uid: None }),
+        });
+        pack.assets.push(PackAsset {
+            kind: BrushAssetKind::Tip, id: tip_id.clone(), path: tip_path.clone(),
+            sha256: sha256_hex(&tip_png), bytes: tip_png.len() as u64,
+        });
+        let pack_file = dir.join("ink-studio.capybrushes");
+        write_test_capybrushes(&pack_file, &pack, &[(&tip_path, &tip_png)]);
+
+        drop_files_on_canvas(&headless, vec![pack_file]);
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::Import { can_confirm: true, .. }))
+        }), "{theme:?}: Import sheet did not open");
+
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmImportSheet }).unwrap();
+        let mut imported_id = None;
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            if sheet_of(&s).is_some() { return false; }
+            imported_id = s.brush_settings.as_deref()
+                .and_then(|v| v.library.as_ref()?.brushes.iter().find(|b| b.label.as_ref() == "Sumi Wash").map(|b| b.id));
+            imported_id.is_some()
+        }), "{theme:?}: imported brush did not commit");
+        let imported_id = imported_id.unwrap();
+        assert!(roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png")).is_file());
+
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::OpenAboutBrush { id: imported_id } }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::AboutBrush { fields, .. }) if fields.iter().any(|f| f.value == "Atelier Capy"))
+        }), "{theme:?}: AboutBrush sheet did not show maker metadata");
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            sheet_of(&snap()).is_none()
+        }), "{theme:?}: AboutBrush sheet did not close");
+
+        let ws_id = app.query_owner().unwrap().workspace_id.unwrap();
+        let backup_set_uid = PortableId::random();
+        let backup_brush_uid = PortableId::random();
+        let mut backup = BrushArchiveManifest::empty(BrushArchiveKind::Backup);
+        backup.sets.push(PackSet { uid: backup_set_uid, tool: Tool::Brush, name: "Restored Inks".into(), origin: None });
+        backup.brushes.push(PackBrush {
+            uid: backup_brush_uid,
+            base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: "Dry Reed".into(),
+            set: Some(PortableSetRef::Own(backup_set_uid)),
+            settings: Default::default(), colors: Default::default(), curves: Default::default(),
+            tip: None, texture: None, brush_type: None, meta: None,
+        });
+        backup.members.insert(PortableSetRef::Own(backup_set_uid), vec![PortableBrushRef::Own(backup_brush_uid)]);
+        backup.tiles.push(PackWorkspaceTiles { workspace_id: ws_id, workspace_name: "Default".into(), sets: vec![PortableSetRef::Own(backup_set_uid)] });
+        let backup_file = dir.join("studio-backup.capybrushes");
+        write_test_capybrushes(&backup_file, &backup, &[]);
+
+        drop_files_on_canvas(&headless, vec![backup_file]);
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            matches!(sheet_of(&snap()), Some(BrushLibrarySheetView::RestoreBackup { can_confirm: true, .. }))
+        }), "{theme:?}: RestoreBackup sheet did not open");
+
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetRestoreBackupMode { mode: RestoreBackupMode::Merge } }).unwrap();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmRestoreBackupSheet }).unwrap();
+        let mut restored_tile_set = None;
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            if let Some(BrushLibrarySheetView::RestoreTiles { rows, can_confirm: true, .. }) = sheet_of(&snap()) {
+                restored_tile_set = rows.first().map(|r| r.set);
+                return restored_tile_set.is_some();
+            }
+            false
+        }), "{theme:?}: RestoreTiles sheet did not open after backup restore");
+
+        let tile_set: SetKey = restored_tile_set.unwrap();
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmRestoreTiles { changes: vec![(tile_set, true)] } }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            sheet_of(&s).is_none()
+                && s.layout.workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == layer_ui::ToolbarControl::BrushSet { set: tile_set })
+        }), "{theme:?}: RestoreTiles did not apply set tile");
+
+        app.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Undo }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            snap().brush_settings.as_deref()
+                .is_some_and(|v| v.library.as_ref().is_some_and(|l| !l.sets.iter().any(|s| s.label.as_ref() == "Restored Inks")))
+        }), "{theme:?}: Undo did not revert backup restore");
 
         headless.close();
         let _ = std::fs::remove_dir_all(dir);

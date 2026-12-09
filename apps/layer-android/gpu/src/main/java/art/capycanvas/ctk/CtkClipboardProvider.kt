@@ -16,6 +16,7 @@ import java.util.UUID
 class CtkClipboardProvider : ContentProvider() {
     companion object {
         private fun directory(context: Context) = File(context.cacheDir, "ctk-clipboard")
+        private fun shareDirectory(context: Context) = File(context.cacheDir, "ctk-share")
 
         fun publish(context: Context, png: ByteArray): Uri {
             val directory = directory(context).apply { mkdirs() }
@@ -24,16 +25,38 @@ class CtkClipboardProvider : ContentProvider() {
             directory.listFiles()?.filter { it.name != name }?.forEach { it.delete() }
             return Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority("${context.packageName}.ctkclipboard").appendPath(name).build()
         }
+
+        fun publishFile(context: Context, name: String, bytes: ByteArray): Uri {
+            val safe = File(name).name.ifBlank { "export.bin" }
+            val id = UUID.randomUUID().toString()
+            val dir = File(shareDirectory(context), id).apply { mkdirs() }
+            File(dir, safe).writeBytes(bytes)
+            return Uri.Builder().scheme(ContentResolver.SCHEME_CONTENT).authority("${context.packageName}.ctkclipboard")
+                .appendPath("share").appendPath(id).appendPath(safe).build()
+        }
     }
 
     private fun file(uri: Uri): File? {
-        val directory = directory(context ?: return null)
+        val ctx = context ?: return null
+        val segments = uri.pathSegments
+        if (segments.size == 3 && segments[0] == "share") {
+            val base = shareDirectory(ctx).canonicalFile
+            val target = File(File(base, segments[1]), segments[2]).canonicalFile
+            return target.takeIf { it.path.startsWith(base.path + File.separator) && it.isFile }
+        }
+        val directory = directory(ctx)
         return uri.lastPathSegment?.let { File(directory, it) }?.takeIf { it.parentFile == directory && it.isFile }
     }
 
     override fun onCreate() = true
 
-    override fun getType(uri: Uri) = "image/png"
+    override fun getType(uri: Uri): String = when (uri.lastPathSegment?.substringAfterLast('.', "")?.lowercase()) {
+        "capybrushes" -> "application/vnd.capycanvas.brushes"
+        "capy" -> "application/vnd.capycanvas"
+        "capyworkspace", "capytoolbar", "json" -> "application/json"
+        "png" -> "image/png"
+        else -> "application/octet-stream"
+    }
 
     override fun openFile(uri: Uri, mode: String): ParcelFileDescriptor =
         ParcelFileDescriptor.open(file(uri) ?: throw FileNotFoundException(uri.toString()), ParcelFileDescriptor.MODE_READ_ONLY)

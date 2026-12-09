@@ -1,4 +1,5 @@
 import SwiftUI
+import Darwin
 
 /// Presents the shared Rust workspace controller for one editor window. Rust
 /// runs it on the drawing owner; SQLite stays on its storage worker.
@@ -123,8 +124,9 @@ import SwiftUI
     func openURL(_ url: URL, kind: WorkspacePackageKind) {
         Task { [weak self] in
             do {
-                let text = try await WorkspacePackageFiles.read(from: url)
-                self?.send(["type": "import", "kind": kind.rawValue, "text": text])
+                let fd = try await WorkspacePackageFiles.openDescriptor(from: url)
+                guard let self else { Darwin.close(fd); return }
+                self.send(["type": "import_fd", "kind": kind.rawValue, "fd": Int(fd)])
             } catch { self?.send(["type": "focus_failed", "error": error.localizedDescription]) }
         }
     }

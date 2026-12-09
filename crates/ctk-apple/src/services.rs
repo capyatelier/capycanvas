@@ -181,6 +181,39 @@ mod apple {
             dispatch2::DispatchQueue::main().exec_async(move || done(open_link(&uri)));
         }
 
+        fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+            ctk_runtime::services::ServiceCapabilities { share_files: cfg!(target_os = "ios"), ..Default::default() }
+        }
+
+        fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
+            #[cfg(target_os = "ios")]
+            {
+                std::thread::spawn(move || {
+                    let prepared: Result<Vec<std::path::PathBuf>, ServiceError> = files.into_iter().map(|file| {
+                        if let Some(path) = file.local_path() { return Ok(path.to_path_buf()); }
+                        let dest = super::save_placeholder(file.name()).map_err(|e| ServiceError::Failed(e.to_string()))?;
+                        let mut bytes = Vec::new();
+                        std::io::Read::read_to_end(&mut file.read().map_err(|e| ServiceError::Failed(e.to_string()))?, &mut bytes)
+                            .map_err(|e| ServiceError::Failed(e.to_string()))?;
+                        std::fs::write(&dest, &bytes).map_err(|e| ServiceError::Failed(e.to_string()))?;
+                        Ok(dest)
+                    }).collect();
+                    match prepared {
+                        Ok(paths) => dispatch2::DispatchQueue::main().exec_async(move || match crate::shell::native_window() {
+                            Some(native) => native.share_files(paths, done),
+                            None => done(Err(ServiceError::Failed("The window closed".into()))),
+                        }),
+                        Err(e) => done(Err(e)),
+                    }
+                });
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                let _ = files;
+                complete_on_worker(done, || Err(ServiceError::Unsupported));
+            }
+        }
+
         fn system_settings(&self) -> &SystemSettingsSource { &self.settings }
     }
 

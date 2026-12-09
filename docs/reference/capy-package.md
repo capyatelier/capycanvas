@@ -1000,3 +1000,34 @@ oracle in `snapshot/tests.rs`, publication and ownership assertions in
 `raster_storage.rs`, Save/Undo/Redo policy tests and source-analysis lease tests.
 Round trips alone do not establish semantic fidelity, compressed-byte reuse,
 allocation bounds or host qualification.
+
+## Brush packages (`.capybrushes`)
+
+Portable brush packs and library backups reuse the canonical ZIP container from
+`layer-core::package::archive` with package identity
+`application/vnd.capycanvas.brushes` as the uncompressed first `mimetype`
+member. `manifest.json` is UTF-8 JSON (stored or deflated, up to 16 MiB) with a
+closed field set and duplicate-key rejection before map decoding. Custom tip and
+texture PNGs are stored uncompressed under `assets/tips/<sha256>.png` and
+`assets/textures/<sha256>.png`, verified by manifest SHA-256 and decoded pixel
+identity.
+
+| Field | Meaning |
+| --- | --- |
+| `format` | Required literal `capy.brushes`. |
+| `version` | Required integer `1`. |
+| `kind` | Required `pack` or `backup`. |
+| `name` | Optional pack name. |
+| `sets` | Own sets with portable `uid`, `tool`, `name` and optional `origin`. |
+| `brushes` | Authored brushes (`uid`, `base` built-in preset, `name`, optional `set`, keyed settings, colors, curves, tip, texture, brush type, `meta`). Packs carry effective authored values; backups carry own brush baselines. |
+| `assets` | Required asset table (`kind`, content-identity `id`, canonical `path`, PNG `sha256`, `bytes`) covering every custom tip and texture referenced by the manifest. |
+| `layouts`, `members`, `overrides`, `pins`, `hidden_sets`, `hidden_brushes`, `tiles` | Backup-only library arrangement, live overrides (for built-ins and own brushes), pins, hidden items and per-workspace set tile lists (`pack` leaves these empty except `members`). |
+
+Duplicate brush or set UIDs inside a file, or multiple local items sharing a
+referenced UID on the device, are refused before mutating library state.
+Importing a `pack` always creates independent own brushes and sets with fresh
+UIDs (recording the source UID in `meta`). Restoring a `backup` matches by UID
+(Merge or Replace, keeping unmatched own brushes in "Kept from before restore"
+sets) as one brush-library step, and offers current-workspace toolbar tile
+additions and removals as a separate explicit workspace step.
+

@@ -604,3 +604,61 @@ brush-library-active-hidden = แปรงที่ใช้งานอยู�
 brush-library-new-or-manage = ชุดใหม่หรือจัดการแปรง
 brush-library-edit-brush-chevron = แก้ไข { $name }
 brush-library-hidden-badge = ซ่อนอยู่
+brush-library-tip-load-failed = ไม่สามารถโหลดหัวแปรงนี้ได้
+brush-library-import = นำเข้าแปรง…
+brush-library-import-into-set = นำเข้าสู่ชุด…
+brush-library-export-brush = ส่งออกแปรง…
+brush-library-share-brush = แชร์แปรง…
+brush-library-export-set = ส่งออกชุด…
+brush-library-share-set = แชร์ชุด…
+brush-library-export-selected = ส่งออก…
+brush-library-share-selected = แชร์…
+brush-library-export-backup = ส่งออกข้อมูลสำรองคลังแปรง…
+brush-library-about = เกี่ยวกับ…
+brush-library-about-title = เกี่ยวกับ { $name }
+brush-library-about-maker = ผู้สร้าง
+brush-library-about-pack = แพ็ก
+brush-library-about-original-name = ชื่อเดิม
+brush-library-about-source-file = ไฟล์ต้นฉบับ
+brush-library-about-none = ไม่มีข้อมูลแหล่งที่มาบันทึกไว้
+brush-library-import-sheet-title = นำเข้าแปรง
+brush-library-import-keep-sets = คงชุดของแพ็กไว้
+brush-library-import-new-set = ชุดใหม่ “{ $name }”
+brush-library-import-destination = ปลายทาง
+brush-library-import-select-all = เลือกทั้งหมด
+brush-library-import-select-none = ไม่เลือกเลย
+brush-library-import-mixed-note = ไฟล์อื่นที่วางมาด้วยจะเปิดตามปกติ
+brush-library-import-capacity-room = { $remaining ->
+    [0] ไม่มีพื้นที่เหลือสำหรับหัวแปรงและพื้นผิวเพิ่มแล้ว ลบรายการที่ไม่ใช้ก่อน
+   *[other] เหลือพื้นที่สำหรับหัวแปรงและพื้นผิวอีก { $remaining } รายการ นำเข้าแปรงน้อยลง หรือลบรายการที่ไม่ใช้
+}
+brush-library-import-capacity-full = พื้นที่ไม่พอสำหรับหัวแปรงและพื้นผิวเหล่านี้ นำเข้าแปรงน้อยลง หรือลบรายการที่ไม่ใช้
+brush-library-import-drop-unavailable = ใช้ “{ $set }” ไม่ได้: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] นำเข้า
+   *[other] นำเข้า ({ $count })
+}
+brush-library-import-unreadable = ไม่สามารถอ่านไฟล์นี้ได้
+brush-library-step-import = นำเข้า { $count } แปรง
+brush-library-notice-imported = นำเข้า { $count } แปรงไปยัง { $sets } แล้ว
+brush-library-restore-title = กู้คืนคลังแปรง
+brush-library-restore-body = เลือกวิธีใช้ข้อมูลสำรองนี้กับคลังแปรงของคุณ คุณสามารถเลิกทำได้ในขั้นตอนเดียว
+brush-library-restore-merge = ผสานเข้ากับคลังของฉัน
+brush-library-restore-merge-detail = เพิ่มแปรงและชุดที่ยังไม่มี พร้อมอัปเดตลำดับ การปักหมุด และรายการที่ซ่อนจากข้อมูลสำรอง
+brush-library-restore-replace = แทนที่คลังของฉัน
+brush-library-restore-replace-detail = ตรงกับข้อมูลสำรองทุกอย่าง แปรงอื่นของคุณจะถูกเก็บไว้ในชุด “เก็บไว้ก่อนกู้คืน”
+brush-library-restore-merge-confirm = ผสาน
+brush-library-restore-replace-confirm = แทนที่
+brush-library-kept-set = เก็บไว้ก่อนกู้คืน
+brush-library-step-restore = กู้คืนคลังแปรง
+brush-library-notice-restored = กู้คืนคลังแปรงแล้ว
+brush-library-ambiguous-uid = แปรงสองอันของคุณใช้ข้อมูลระบุซ้ำกัน กรุณาสำรองข้อมูลและติดต่อฝ่ายสนับสนุน
+brush-library-restore-tiles-title = อัปเดตปุ่มแถบเครื่องมือ
+brush-library-restore-tiles-body = เลือกปุ่มชุดแปรงที่จะอัปเดตใน { $workspace }
+brush-library-restore-tiles-add = เพิ่ม: { $name } ({ $tool })
+brush-library-restore-tiles-remove = ลบ: { $name }
+brush-library-restore-tiles-skipped = พื้นที่ทำงานอื่นในข้อมูลสำรองนี้ไม่ได้ถูกเปลี่ยนแปลง
+brush-library-restore-tiles-apply = ใช้การเปลี่ยนแปลง
+brush-library-notice-updated-tiles = อัปเดตปุ่มแถบเครื่องมือแล้ว
+brush-library-drop-brushes = นำเข้าแปรง
+brush-library-drop-into-set = นำเข้าสู่ { $set }

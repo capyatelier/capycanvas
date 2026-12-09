@@ -7,4 +7,9 @@
       <match type="string" value="CAPY" offset="0"/>
     </magic>
   </mime-type>
+  <mime-type type="application/vnd.capycanvas.brushes">
+    <comment>Capy Canvas brushes</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.capybrushes"/>
+  </mime-type>
 </mime-info>

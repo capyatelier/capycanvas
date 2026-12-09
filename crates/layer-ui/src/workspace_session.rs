@@ -376,7 +376,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         region.scope = state.fill_scope;
         region.refinement.smooth_edges = state.region_smooth_edges;
         let requests_before = self.state.requests.len();
-        self.prepare_brush_tips(&mut brush)?;
+        self.prepare_brush_tips(&mut brush, true)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.engine.set_paint_color(state.colors.definition());
         self.state.brush = BrushState { preset: state.preset, base, tool: resolved_tool,
@@ -436,7 +436,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut brush = tools.brush_in(self.state.brush.preset, self.engine.document().composition().color.space)?;
         self.state.colors.load_paint(&mut brush, self.engine.document().composition().color.space)?;
         let requests_before = self.state.requests.len();
-        self.prepare_brush_tips(&mut brush)?;
+        self.prepare_brush_tips(&mut brush, true)?;
         self.mutate_session(|m| *m.tools = tools)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.state.brush.diameter = brush.diameter;

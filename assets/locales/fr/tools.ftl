@@ -606,3 +606,68 @@ brush-library-active-hidden = Le pinceau actif est masqué
 brush-library-new-or-manage = Nouvel ensemble ou gérer les pinceaux
 brush-library-edit-brush-chevron = Modifier { $name }
 brush-library-hidden-badge = Masqué
+brush-library-tip-load-failed = Impossible de charger la pointe de ce pinceau
+brush-library-import = Importer des pinceaux…
+brush-library-import-into-set = Importer dans l'ensemble…
+brush-library-export-brush = Exporter le pinceau…
+brush-library-share-brush = Partager le pinceau…
+brush-library-export-set = Exporter l'ensemble…
+brush-library-share-set = Partager l'ensemble…
+brush-library-export-selected = Exporter…
+brush-library-share-selected = Partager…
+brush-library-export-backup = Exporter la sauvegarde de la bibliothèque…
+brush-library-about = À propos…
+brush-library-about-title = À propos de { $name }
+brush-library-about-maker = Créateur
+brush-library-about-pack = Pack
+brush-library-about-original-name = Nom d'origine
+brush-library-about-source-file = Fichier source
+brush-library-about-none = Aucune information d'origine enregistrée
+brush-library-import-sheet-title = Importer des pinceaux
+brush-library-import-keep-sets = Conserver les ensembles du pack
+brush-library-import-new-set = Nouvel ensemble « { $name } »
+brush-library-import-destination = Destination
+brush-library-import-select-all = Tout sélectionner
+brush-library-import-select-none = Tout désélectionner
+brush-library-import-mixed-note = Les autres fichiers s'ouvriront comme d'habitude.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Il n’y a plus de place pour d’autres pointes et textures. Supprimez d’abord celles que vous n’utilisez pas.
+    [one] Il reste de la place pour 1 pointe ou texture supplémentaire. Importez moins de pinceaux ou supprimez ceux que vous n’utilisez pas.
+   *[other] Il reste de la place pour { $remaining } pointes et textures supplémentaires. Importez moins de pinceaux ou supprimez ceux que vous n’utilisez pas.
+}
+brush-library-import-capacity-full = Il n’y a pas assez de place pour ces pointes et textures. Importez moins de pinceaux ou supprimez ceux que vous n’utilisez pas.
+brush-library-import-drop-unavailable = Impossible d'utiliser « { $set } » : { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Importer
+   *[other] Importer ({ $count })
+}
+brush-library-import-unreadable = Impossible de lire ce fichier
+brush-library-step-import = { $count ->
+    [one] Importer 1 pinceau
+   *[other] Importer { $count } pinceaux
+}
+brush-library-notice-imported = { $count ->
+    [one] 1 pinceau importé dans { $sets }
+   *[other] { $count } pinceaux importés dans { $sets }
+}
+brush-library-restore-title = Restaurer la bibliothèque
+brush-library-restore-body = Choisissez comment appliquer cette sauvegarde à votre bibliothèque de pinceaux. Vous pouvez l'annuler en une étape.
+brush-library-restore-merge = Fusionner avec ma bibliothèque
+brush-library-restore-merge-detail = Ajoute les pinceaux et ensembles manquants, et met à jour l'ordre, les épinglés et les éléments masqués depuis la sauvegarde.
+brush-library-restore-replace = Remplacer ma bibliothèque
+brush-library-restore-replace-detail = Reproduit exactement la sauvegarde. Vos autres pinceaux sont conservés dans « Conservés avant restauration ».
+brush-library-restore-merge-confirm = Fusionner
+brush-library-restore-replace-confirm = Remplacer
+brush-library-kept-set = Conservés avant restauration
+brush-library-step-restore = Restaurer la bibliothèque
+brush-library-notice-restored = Bibliothèque de pinceaux restaurée
+brush-library-ambiguous-uid = Deux de vos pinceaux partagent la même identité ; faites une sauvegarde et contactez l'assistance
+brush-library-restore-tiles-title = Mettre à jour la barre d'outils
+brush-library-restore-tiles-body = Choisissez les boutons d'ensembles de pinceaux à mettre à jour dans { $workspace }.
+brush-library-restore-tiles-add = Ajouter : { $name } ({ $tool })
+brush-library-restore-tiles-remove = Retirer : { $name }
+brush-library-restore-tiles-skipped = Les autres espaces de travail de cette sauvegarde n'ont pas été modifiés.
+brush-library-restore-tiles-apply = Appliquer
+brush-library-notice-updated-tiles = Barre d'outils mise à jour
+brush-library-drop-brushes = Importer des pinceaux
+brush-library-drop-into-set = Importer dans { $set }

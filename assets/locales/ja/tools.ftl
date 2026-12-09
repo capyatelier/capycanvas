@@ -605,3 +605,61 @@ brush-library-active-hidden = 使用中のブラシは非表示です
 brush-library-new-or-manage = 新しいセットまたはブラシ管理
 brush-library-edit-brush-chevron = { $name }を編集
 brush-library-hidden-badge = 非表示
+brush-library-tip-load-failed = このブラシの先端を読み込めませんでした
+brush-library-import = ブラシを読み込む…
+brush-library-import-into-set = セットに読み込む…
+brush-library-export-brush = ブラシを書き出す…
+brush-library-share-brush = ブラシを共有…
+brush-library-export-set = セットを書き出す…
+brush-library-share-set = セットを共有…
+brush-library-export-selected = 書き出す…
+brush-library-share-selected = 共有…
+brush-library-export-backup = ライブラリのバックアップを書き出す…
+brush-library-about = 詳細…
+brush-library-about-title = { $name } について
+brush-library-about-maker = 作者
+brush-library-about-pack = パック
+brush-library-about-original-name = 元の名前
+brush-library-about-source-file = 元のファイル
+brush-library-about-none = 配布元情報は記録されていません
+brush-library-import-sheet-title = ブラシを読み込む
+brush-library-import-keep-sets = パックのセット構成を保つ
+brush-library-import-new-set = 新しいセット「{ $name }」
+brush-library-import-destination = 読み込み先
+brush-library-import-select-all = すべて選択
+brush-library-import-select-none = 選択解除
+brush-library-import-mixed-note = その他のファイルは通常通り開かれます。
+brush-library-import-capacity-room = { $remaining ->
+    [0] 先端とテクスチャの空き容量がありません。使わないものを先に削除してください。
+   *[other] 先端とテクスチャはあと { $remaining } 件まで入ります。読み込むブラシを減らすか、使わないものを削除してください。
+}
+brush-library-import-capacity-full = これらの先端とテクスチャを入れる空き容量がありません。読み込むブラシを減らすか、使わないものを削除してください。
+brush-library-import-drop-unavailable = 「{ $set }」は使用できません: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] 読み込む
+   *[other] 読み込む ({ $count })
+}
+brush-library-import-unreadable = このファイルを読み込めません
+brush-library-step-import = { $count } 件のブラシを読み込む
+brush-library-notice-imported = { $count } 件のブラシを { $sets } に読み込みました
+brush-library-restore-title = ライブラリを復元
+brush-library-restore-body = このバックアップをブラシライブラリに適用する方法を選びます。1回の取り消しで元に戻せます。
+brush-library-restore-merge = ライブラリに統合
+brush-library-restore-merge-detail = 不足しているブラシとセットを追加し、並び順・ピン留め・非表示設定をバックアップから反映します。
+brush-library-restore-replace = ライブラリを置き換え
+brush-library-restore-replace-detail = バックアップの内容に一致させます。それ以外のブラシは「復元前のブラシ」セットに残ります。
+brush-library-restore-merge-confirm = 統合
+brush-library-restore-replace-confirm = 置き換え
+brush-library-kept-set = 復元前のブラシ
+brush-library-step-restore = ライブラリを復元
+brush-library-notice-restored = ブラシライブラリを復元しました
+brush-library-ambiguous-uid = 同じ識別子を持つブラシが重複しています。バックアップを作成してサポートへお問い合わせください
+brush-library-restore-tiles-title = ツールバーのタイルを更新
+brush-library-restore-tiles-body = { $workspace } で更新するブラシセットタイルを選んでください。
+brush-library-restore-tiles-add = 追加: { $name }（{ $tool }）
+brush-library-restore-tiles-remove = 削除: { $name }
+brush-library-restore-tiles-skipped = このバックアップ内の他のワークスペースは変更されていません。
+brush-library-restore-tiles-apply = タイルを適用
+brush-library-notice-updated-tiles = ツールバーのタイルを更新しました
+brush-library-drop-brushes = ブラシを読み込む
+brush-library-drop-into-set = { $set } に読み込む

@@ -8,4 +8,4 @@ Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;
 StartupNotify=true
 StartupWMClass=art.capycanvas.CapyCanvas.Devel
-MimeType=application/vnd.capycanvas;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;
+MimeType=application/vnd.capycanvas;application/vnd.capycanvas.brushes;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;

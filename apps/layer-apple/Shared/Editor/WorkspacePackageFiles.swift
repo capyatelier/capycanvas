@@ -1,4 +1,5 @@
 import Foundation
+import Darwin
 
 enum WorkspacePackageKind: String, CaseIterable {
     case workspaceBackup = "workspace_backup", toolbar
@@ -8,26 +9,22 @@ enum WorkspacePackageKind: String, CaseIterable {
     static func forURL(_ url: URL) -> Self? { allCases.first { $0.fileExtension == url.pathExtension.lowercased() } }
 }
 
-/// Read externally opened packages off the editor queue. Rust owns validation
-/// and import; the workspace manager has no separate package picker or exporter.
 enum WorkspacePackageFiles {
     private static let io = DispatchQueue(label: "art.capycanvas.workspace-packages", qos: .userInitiated)
-    static func read(from url: URL) async throws -> String {
+    static func openDescriptor(from url: URL) async throws -> Int32 {
         try await withCheckedThrowingContinuation { continuation in
             io.async {
                 do {
-                    let text = try ProjectFileIO.coordinate(url, writing: false) { source in
+                    let fd: Int32 = try ProjectFileIO.coordinate(url, writing: false) { source in
                         let file = try FileHandle(forReadingFrom: source)
                         defer { try? file.close() }
-                        let maximum = 128 * 1024 * 1024
-                        let data = try file.read(upToCount: maximum + 1) ?? Data()
-                        guard data.count <= maximum else { throw HostFailure(message: "The workspace package is too large") }
-                        guard let decoded = String(data: data, encoding: .utf8) else {
-                            throw HostFailure(message: "The workspace package is not valid UTF-8")
+                        let duplicated = Darwin.dup(file.fileDescriptor)
+                        guard duplicated >= 0 else {
+                            throw HostFailure(message: "Could not open the workspace package")
                         }
-                        return decoded
+                        return duplicated
                     }
-                    continuation.resume(returning: text)
+                    continuation.resume(returning: fd)
                 } catch { continuation.resume(throwing: error) }
             }
         }

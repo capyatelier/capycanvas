@@ -589,19 +589,20 @@ fn manager_workspace_options_contain_only_available_localized_metadata_actions()
             assert!(pin.enabled);
             assert!(matches!(&pin.edit, SwitcherEdit::Toggle { id } if id == &row.id));
             assert_eq!(pin.selected, f.controller.manager.switcher_ids().contains(&row.id));
-            if item.metadata.builtin {
-                assert!(row.options.is_empty());
+            let expected = if item.metadata.builtin {
+                vec![ManagerAction::Export(row.id.clone())]
             } else {
-                assert_eq!(row.options.iter().map(|button| button.action.clone()).collect::<Vec<_>>(),
-                    [ManagerAction::Rename(row.id.clone()), ManagerAction::Delete(row.id.clone())]);
-                for button in &row.options {
-                    assert!(button.enabled && !button.primary);
-                    assert_eq!(button.label, localization.text(match button.action {
-                        ManagerAction::Rename(_) => layer_ui::MessageId::WORKSPACE_ACTION_RENAME,
-                        ManagerAction::Delete(_) => layer_ui::MessageId::WORKSPACE_ACTION_DELETE,
-                        _ => unreachable!(),
-                    }).as_ref());
-                }
+                vec![ManagerAction::Rename(row.id.clone()), ManagerAction::Export(row.id.clone()), ManagerAction::Delete(row.id.clone())]
+            };
+            assert_eq!(row.options.iter().map(|button| button.action.clone()).collect::<Vec<_>>(), expected);
+            for button in &row.options {
+                assert!(button.enabled && !button.primary);
+                assert_eq!(button.label, localization.text(match button.action {
+                    ManagerAction::Rename(_) => layer_ui::MessageId::WORKSPACE_ACTION_RENAME,
+                    ManagerAction::Export(_) => layer_ui::MessageId::COMMAND_EXPORT_DOCUMENT,
+                    ManagerAction::Delete(_) => layer_ui::MessageId::WORKSPACE_ACTION_DELETE,
+                    _ => unreachable!(),
+                }).as_ref());
             }
         }
     }
@@ -2153,9 +2154,12 @@ fn import_toolbar_package_selects_it_and_backup_adopts() {
     let m = f.controller.manager.clone();
     let saved = pollster::block_on(m.save_toolbar(panel, "Shared Ink", 1000)).unwrap();
     let package = export_package(&pollster::block_on(m.item(&saved)).unwrap()).unwrap();
+    let toolbar_path = std::env::temp_dir().join(format!("capy-ctrl-tb-{}.capytoolbar", new_id()));
+    std::fs::write(&toolbar_path, &package).unwrap();
     f.input(serde_json::json!({
-        "type":"import","kind":"toolbar","text":String::from_utf8(package).unwrap()
+        "type":"import","kind":"toolbar","path":toolbar_path.to_string_lossy()
     }));
+    let _ = std::fs::remove_file(&toolbar_path);
     assert_eq!(f.controller.view.page, Some(ManagerPage::ToolbarLibrary));
     let selected = f.controller.view.selected.clone().unwrap();
     assert_ne!(selected, saved);
@@ -2163,8 +2167,11 @@ fn import_toolbar_package_selects_it_and_backup_adopts() {
     assert!(f.controller.view.details.is_some());
     f.input(serde_json::json!({"type":"dismiss"}));
     let before = f.controller.view.id.clone();
-    let backup = String::from_utf8(export_package(&pollster::block_on(m.item(&current.id)).unwrap()).unwrap()).unwrap();
-    f.input(serde_json::json!({"type":"import","kind":"workspace_backup","text":backup}));
+    let backup = export_package(&pollster::block_on(m.item(&current.id)).unwrap()).unwrap();
+    let backup_path = std::env::temp_dir().join(format!("capy-ctrl-ws-{}.capyworkspace", new_id()));
+    std::fs::write(&backup_path, &backup).unwrap();
+    f.input(serde_json::json!({"type":"import","kind":"workspace_backup","path":backup_path.to_string_lossy()}));
+    let _ = std::fs::remove_file(&backup_path);
     assert!(f.controller.view.error.is_none(), "{:?}", f.controller.view.error);
     assert_ne!(f.controller.view.id, before);
     assert!(f.controller.view.name.starts_with("My Workspace"));

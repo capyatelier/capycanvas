@@ -355,6 +355,7 @@ pub struct UiSession<R: CanvasRenderer> {
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
     pub(crate) brush_history: crate::brush_library::BrushWindowHistory,
     pub(crate) brush_op_queue: crate::session_gate::BrushOpQueue,
+    pending_brush_export: Option<crate::brush_pack::BrushExportTarget>,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
     active_dispatch_seq: Option<u64>,
@@ -661,6 +662,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             brush_settings: None,
             brush_history: Default::default(),
             brush_op_queue,
+            pending_brush_export: None,
             brush_pad: None,
             deferred_edits: Default::default(),
             active_dispatch_seq: None,
@@ -4262,7 +4264,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             UiAction::FileDrop { id, intent } => {
                 if let Some(reason) = self.command_disabled_reason(intent.command()) { return Err(reason.into()); }
-                self.request_document_with_id(id, match intent { ImportIntent::Open => DocumentRequest::Open, ImportIntent::Place => DocumentRequest::Place })?;
+                let request = match intent {
+                    ImportIntent::Open => DocumentRequest::Open,
+                    ImportIntent::Place => DocumentRequest::Place,
+                    ImportIntent::Brushes { .. } => return Err("Brush files import through the brush library".into()),
+                };
+                self.request_document_with_id(id, request)?;
                 (DOCUMENT | HOST, false)
             }
             UiAction::Invoke { command } => {
@@ -4273,6 +4280,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             | CommandId::Sculpt
                             | CommandId::ResetBrush
                             | CommandId::NewBrushSet
+                            | CommandId::ExportBrushSet
                             | CommandId::UndoWorkspace
                             | CommandId::RedoWorkspace
                             | CommandId::ResetLayout
@@ -4911,16 +4919,28 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (regions, false)
             }
             UiAction::CompleteRequest { id, error } => {
+                let failed_paper = error.as_ref().and_then(|_| {
+                    self.state.requests.iter().find_map(|r| match &r.kind {
+                        HostRequestKind::Paper { request } if r.id == id => Some(request.clone()),
+                        _ => None,
+                    })
+                });
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);
-                if let Some(error) = error { self.raise_request_failure(error); }
-                (HOST, false)
+                let handled = failed_paper.as_ref().is_some_and(|req| self.note_paper_request_failed(req));
+                if let Some(error) = error && !handled { self.raise_request_failure(error); }
+                (HOST | if handled { COMMANDS } else { 0 }, false)
             }
             UiAction::CompleteRequestFailure { id, reason } => {
+                let failed_paper = self.state.requests.iter().find_map(|r| match &r.kind {
+                    HostRequestKind::Paper { request } if r.id == id => Some(request.clone()),
+                    _ => None,
+                });
                 self.retire_host_request(id)?;
                 self.papers.retire_import(id);
-                self.raise_message_notice(reason.message_id());
-                (HOST, false)
+                let handled = failed_paper.as_ref().is_some_and(|req| self.note_paper_request_failed(req));
+                if !handled { self.raise_message_notice(reason.message_id()); }
+                (HOST | if handled { COMMANDS } else { 0 }, false)
             }
             UiAction::CloseSettings => {
                 self.state.settings_open = false;
@@ -5576,7 +5596,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn ui_work_demand(&self) -> FrameDemand {
         if self.ui_work_pending() { return FrameDemand::Work; }
         let timers = [self.touch_repeat_pending().then(|| self.touch.contacts.repeat_deadline()),
-            self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline())];
+            self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline()),
+            self.brush_asset_hold_deadline()];
         timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline)))
     }
     fn deadline(&self, deadline_ns: Option<u64>) -> FrameDemand {
@@ -5636,7 +5657,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let fill_changed=self.advance_fill_gesture(now_ns)?;
         self.update_shader_idle();
-        let mut changed = stamp_changed | fill_changed | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
+        let mut changed = stamp_changed | fill_changed | self.poll_brush_asset_hold(now_ns) | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
             | self.advance_edge_contact(now_ns)?.regions;
         if std::mem::take(&mut self.pressure_meter_changed) { changed |= regions::PRESSURE_CALIBRATION; }
         if std::mem::take(&mut self.tilt_meter_changed) { changed |= regions::TILT_CALIBRATION; }
@@ -6538,9 +6559,24 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let created = self.brush_library_action(crate::BrushLibraryAction::NewSet { tool })?;
                 Ok((open.regions | created.regions, false))
             }
-            CommandId::ImportBrushes | CommandId::ExportBrushSet => {
-                let open = self.brush_library_action(crate::BrushLibraryAction::OpenLibrary)?;
-                Ok((open.regions, false))
+            CommandId::ImportBrushes => {
+                let change = self.brush_library_action(crate::BrushLibraryAction::RequestImport { destination: None })?;
+                Ok((change.regions, false))
+            }
+            CommandId::ExportBrushSet => {
+                let set = self
+                    .brush_settings
+                    .as_ref()
+                    .and_then(|s| match s.source {
+                        crate::brush_library::LibrarySource::Set { set, .. } => Some(set),
+                        _ => None,
+                    })
+                    .or(self.state.library_faces.active_set)
+                    .unwrap_or_else(|| crate::SetKey::Builtin(tools::group(self.state.brush.base)));
+                let change = self.brush_library_action(crate::BrushLibraryAction::RequestExport {
+                    target: crate::brush_pack::BrushExportTarget::Set { set },
+                })?;
+                Ok((change.regions, false))
             }
             CommandId::ResetBrush => {
                 let change = self.brush_settings_action(crate::BrushSettingsAction::ResetAll)?;
@@ -6865,7 +6901,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             brush.mappings = mappings.into();
         }
-        self.prepare_brush_tips(&mut brush)?;
+        self.prepare_brush_tips(&mut brush, true)?;
         brush.diameter = self.state.brush.diameter;
         brush.opacity = self.state.brush.opacity;
         let tool = stroke_paint(
@@ -6900,7 +6936,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub(super) fn activate_brush_keeping_memory(&mut self, id: u32) -> Result<(), String> {
         let switched = self.state.brush.preset != id;
         let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
-        self.prepare_brush_tips(&mut brush)?;
+        self.prepare_brush_tips(&mut brush, true)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.state.brush.preset = id;
         self.state.brush.base = self.tools.base_id(id);
@@ -6927,7 +6963,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.check_session_gate()?;
         let switched = self.state.brush.preset != id;
         let mut brush = self.tools.brush_in(id, self.engine.document().composition().color.space)?;
-        self.prepare_brush_tips(&mut brush)?;
+        self.prepare_brush_tips(&mut brush, true)?;
         self.cancel_layer_gesture()?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.layer_interaction.tool = LayerCanvasTool::Paint;
@@ -6990,7 +7026,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
             self.try_mutate_session(|m| m.tools.set_override(preset, &id, value, m.localization))?;
             let mut brush = self.tools.brush_in(preset, space)?;
-            self.prepare_brush_tips(&mut brush)?;
+            self.prepare_brush_tips(&mut brush, true)?;
             self.state.brush.diameter = brush.diameter;
             self.state.brush.opacity = brush.opacity;
             self.engine.set_brush(brush).map_err(error)?;
@@ -7426,7 +7462,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn stroke_contact_active(&self) -> bool {
         self.painted_selections.has_contact() || (self.layer_interaction.tool==LayerCanvasTool::Paint
             && !self.objects.placing() && !self.operation.active()
-            && (self.pen_contact || self.engine.has_active_stroke() || self.deferred_contact()==Some(true)
+            && (self.pen_contact || self.engine.has_active_stroke()
+                || (self.deferred_contact()==Some(true) && !self.active_brush_assets_pending())
                 || self.vector_lines.active() || self.vector_lines.erasing()))
     }
     fn paint_contact_busy(&self) -> bool {

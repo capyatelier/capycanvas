@@ -1283,3 +1283,354 @@ fn moving_library_window_reuses_shared_view_without_deep_cloning() {
     let ptr_after = snap_after.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes.as_ptr();
     assert_eq!(ptr_before, ptr_after, "dragging the library window must reuse shared library view without deep-cloning brushes");
 }
+
+#[test]
+fn pack_import_creates_independent_copy_routes_mixed_sets_and_undoes_cleanly() {
+    use crate::brush_pack::{
+        build_import_file_summary, BrushArchiveKind, BrushArchiveManifest, BrushExportTarget,
+        BrushLibraryHostRequest, ImportFileDestination, ImportPackFilePlan, PackBrush, PackSet,
+        PortableBrushRef, PortableSetRef, StagedBrushImport,
+    };
+    use crate::{
+        BrushLibraryAction, BrushLibrarySheetView, BrushMeta, BrushSettingsAction,
+        HostRequestKind, NoticeActionId, ResolvedLibrary,
+    };
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let orig = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: orig, name: "Original Ink".into() }).unwrap();
+    assert!(s.tools.own_brush_uid(orig).is_none());
+
+    brush_library(&mut s, BrushLibraryAction::RequestExport {
+        target: BrushExportTarget::Brush { id: orig },
+    }).unwrap();
+    let orig_uid = s.tools.own_brush_uid(orig).expect("export allocates portable UID");
+    assert!(s.state.requests.iter().any(|r| matches!(
+        &r.kind,
+        HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::Export { target: BrushExportTarget::Brush { id } } } if *id == orig
+    )));
+
+    let pack = s.tools.capture_brush_pack(&BrushExportTarget::Brush { id: orig }, &[], &loc).unwrap();
+    assert_eq!(pack.kind, BrushArchiveKind::Pack);
+    assert_eq!(pack.brushes.len(), 1);
+    assert_eq!(pack.brushes[0].uid, orig_uid);
+
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 42.0 }).unwrap();
+    let edited_diameter = s.tools.brush(orig).unwrap().diameter;
+
+    brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
+    let dest_set = library_view(&s).sets.iter().find(|r| r.own).unwrap().key;
+    let before_dest_len = ResolvedLibrary::of(&s.tools).brushes_of(dest_set).len();
+
+    brush_library(&mut s, BrushLibraryAction::CommitImportPack {
+        files: vec![ImportPackFilePlan {
+            source_name: "inks.capybrushes".into(),
+            manifest: pack.clone(),
+            selected_brushes: vec![orig_uid],
+            destination: ImportFileDestination::ExistingSet { set: dest_set },
+        }],
+    }).unwrap();
+
+    let after_dest = ResolvedLibrary::of(&s.tools).brushes_of(dest_set).to_vec();
+    assert_eq!(after_dest.len(), before_dest_len + 1);
+    let imported_id = *after_dest.last().unwrap();
+    assert_ne!(imported_id, orig, "pack import must create an independent brush");
+    assert_ne!(s.tools.own_brush_uid(imported_id), Some(orig_uid), "pack import must mint a fresh UID");
+    let imported_meta = s.tools.brushes.get(&imported_id).unwrap().meta.as_ref().unwrap();
+    assert_eq!(imported_meta.source_uid, Some(orig_uid));
+    assert_eq!(imported_meta.source_file.as_deref(), Some("inks.capybrushes"));
+    assert_eq!(s.tools.brush(orig).unwrap().diameter, edited_diameter, "edited original must stay untouched");
+
+    let notice = s.state.notice.clone().expect("import raises notice");
+    assert!(notice.actions.iter().any(|a| a.id == NoticeActionId::ShowBrushes));
+    assert!(notice.actions.iter().any(|a| a.id == NoticeActionId::Undo));
+
+    brush_library(&mut s, BrushLibraryAction::OpenAboutBrush { id: imported_id }).unwrap();
+    let view = library_view(&s);
+    let Some(BrushLibrarySheetView::AboutBrush { fields, empty_note, .. }) = view.sheet.as_ref() else {
+        panic!("expected AboutBrush sheet");
+    };
+    assert!(empty_note.is_none());
+    assert!(fields.iter().any(|f| f.value == "inks.capybrushes"));
+    brush_library(&mut s, BrushLibraryAction::CloseSheet).unwrap();
+
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(!s.tools.exists(imported_id), "one Undo removes imported brush");
+    assert_eq!(ResolvedLibrary::of(&s.tools).tool_of_set(dest_set), Some(Tool::Brush), "pre-existing set stays intact");
+
+    let draw_set_uid = PortableId::random();
+    let erase_set_uid = PortableId::random();
+    let draw_uid = PortableId::random();
+    let erase_uid = PortableId::random();
+    let mixed_pack = BrushArchiveManifest {
+        format: crate::brush_pack::BRUSH_ARCHIVE_FORMAT.into(),
+        version: crate::brush_pack::BRUSH_ARCHIVE_VERSION,
+        kind: BrushArchiveKind::Pack,
+        name: Some("Mixed".into()),
+        sets: vec![
+            PackSet { uid: draw_set_uid, tool: Tool::Pen, name: "Pack Draw".into(), origin: None },
+            PackSet { uid: erase_set_uid, tool: Tool::Eraser, name: "Pack Erase".into(), origin: None },
+        ],
+        brushes: vec![
+            PackBrush {
+                uid: draw_uid,
+                base: PortableBrushRef::Builtin(DefaultBrushPreset::GPen),
+                name: "Pack GPen".into(),
+                set: Some(PortableSetRef::Own(draw_set_uid)),
+                settings: Default::default(), colors: Default::default(), curves: Default::default(),
+                tip: None, texture: None, brush_type: None,
+                meta: Some(BrushMeta { maker: Some("Momo".into()), ..Default::default() }),
+            },
+            PackBrush {
+                uid: erase_uid,
+                base: PortableBrushRef::Builtin(tools::preset(Tool::Eraser.default_preset()).unwrap()),
+                name: "Pack Eraser".into(),
+                set: Some(PortableSetRef::Own(erase_set_uid)),
+                settings: Default::default(), colors: Default::default(), curves: Default::default(),
+                tip: None, texture: None, brush_type: None, meta: None,
+            },
+        ],
+        assets: Vec::new(), layouts: Default::default(), members: Default::default(),
+        overrides: Vec::new(), pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
+    };
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let mut next_swatch = 0usize;
+    let (summary_default, previews) = build_import_file_summary((42, &mut next_swatch), 0, "mixed.capybrushes".into(), &mixed_pack, None, (&s.tools, &resolved, &loc));
+    assert_eq!(summary_default.destination, ImportFileDestination::KeepPackSets);
+
+    let (summary_on_draw, _) = build_import_file_summary((43, &mut next_swatch), 0, "mixed.capybrushes".into(), &mixed_pack, Some(dest_set), (&s.tools, &resolved, &loc));
+    assert_eq!(summary_on_draw.destination, ImportFileDestination::ExistingSet { set: dest_set });
+    assert!(summary_on_draw.dropped_refusal.is_none());
+
+    let erase_only = BrushArchiveManifest {
+        sets: vec![mixed_pack.sets[1].clone()],
+        brushes: vec![mixed_pack.brushes[1].clone()],
+        ..mixed_pack.clone()
+    };
+    let (summary_refused, _) = build_import_file_summary((44, &mut next_swatch), 0, "erasers.capybrushes".into(), &erase_only, Some(dest_set), (&s.tools, &resolved, &loc));
+    assert!(matches!(summary_refused.destination, ImportFileDestination::NewSet { tool: Tool::Eraser, .. }));
+    assert!(summary_refused.dropped_refusal.is_some());
+
+    s.open_brush_import_sheet(StagedBrushImport {
+        token: 42,
+        files: vec![summary_default],
+        capacity: crate::paper_library::BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
+        mixed_other_files: true,
+        preview_brushes: previews,
+        preview_assets: Vec::new(),
+    });
+    let view = library_view(&s);
+    let Some(BrushLibrarySheetView::Import { mixed_note, capacity_error, files, selected_count, can_confirm, .. }) = view.sheet.as_ref() else {
+        panic!("expected Import sheet");
+    };
+    assert!(mixed_note.is_some());
+    assert!(capacity_error.is_none());
+    assert_eq!(*selected_count, 2);
+    assert!(*can_confirm);
+    let staged_swatch_id = files[0].brushes[0].swatch_id;
+    assert!(staged_swatch_id >= crate::IMPORT_SWATCH_FIRST);
+    assert!(s.brush_swatch(staged_swatch_id, None).is_ok());
+    brush_library(&mut s, BrushLibraryAction::ConfirmImportSheet).unwrap();
+    assert!(s.state.requests.iter().any(|r| matches!(
+        &r.kind,
+        HostRequestKind::BrushLibrary { request: BrushLibraryHostRequest::CommitImport { token: 42, files } } if files.len() == 1 && files[0].selected_brushes.len() == 2
+    )));
+
+    brush_library(&mut s, BrushLibraryAction::CommitImportPack {
+        files: vec![ImportPackFilePlan {
+            source_name: "mixed.capybrushes".into(),
+            manifest: mixed_pack,
+            selected_brushes: vec![draw_uid, erase_uid],
+            destination: ImportFileDestination::ExistingSet { set: dest_set },
+        }],
+    }).unwrap();
+    let res_after = ResolvedLibrary::of(&s.tools);
+    assert_eq!(res_after.brushes_of(dest_set).len(), before_dest_len + 1, "fitting draw brush lands in dropped set");
+    let created_erase_set = res_after.sets_of(Tool::Eraser).iter().copied().find(|k| k.is_own()).expect("incompatible eraser routed to compatible set");
+    assert_eq!(res_after.brushes_of(created_erase_set).len(), 1);
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    let res_undone = ResolvedLibrary::of(&s.tools);
+    assert_eq!(res_undone.brushes_of(dest_set).len(), before_dest_len);
+    assert!(res_undone.tool_of_set(created_erase_set).is_none());
+}
+
+#[test]
+fn backup_restore_merge_replace_uid_ambiguity_and_restore_tiles_sheet() {
+    use crate::brush_pack::{BrushExportTarget, RestoreBackupMode};
+    use crate::{BrushLibraryAction, BrushLibrarySheetView, BrushSettingsAction, ResolvedLibrary, SetKey};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = open_brush_library(DefaultBrushPreset::GPen);
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Pen }).unwrap();
+    let set_a = library_view(&s).sets.iter().find(|r| r.own).unwrap().key;
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let brush_a = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: brush_a, name: "Saved Pen".into() }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [brush_a].into(), destination: set_a, index: None }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::PinBrush { id: brush_a }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup }).unwrap();
+    let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &[], &loc).unwrap();
+    let saved_uid = s.tools.own_brush_uid(brush_a).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
+        manifest: Box::new(backup.clone()),
+        mode: RestoreBackupMode::Merge,
+    }).unwrap();
+    let history_before = s.brush_history.latest_step_id();
+    brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
+        manifest: Box::new(backup.clone()),
+        mode: RestoreBackupMode::Merge,
+    }).unwrap();
+    assert_eq!(s.brush_history.latest_step_id(), history_before, "repeated idempotent Merge records no extra undo step");
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let local_extra = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: local_extra, name: "Local Extra".into() }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::AddSetTile { set: set_a }).unwrap();
+    assert!(s.state.workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == crate::ToolbarControl::BrushSet { set: set_a } && t.library_added));
+
+    brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
+        manifest: Box::new(backup.clone()),
+        mode: RestoreBackupMode::Replace,
+    }).unwrap();
+    assert!(s.tools.exists(local_extra), "Replace must preserve unmatched local own brushes");
+    let kept_set = ResolvedLibrary::of(&s.tools).set_of(local_extra).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).set_label(&s.tools, kept_set, &loc).as_ref(), "Kept from before restore");
+
+    let view = library_view(&s);
+    let Some(BrushLibrarySheetView::RestoreTiles { rows, can_confirm, .. }) = view.sheet.as_ref() else {
+        panic!("expected RestoreTiles sheet for removal-only diff");
+    };
+    assert_eq!(rows.len(), 1);
+    assert!(!rows[0].add && rows[0].checked && rows[0].set == set_a);
+    assert!(*can_confirm);
+
+    brush_library(&mut s, BrushLibraryAction::ToggleRestoreTile { set: set_a }).unwrap();
+    let view = library_view(&s);
+    let Some(BrushLibrarySheetView::RestoreTiles { rows, can_confirm, .. }) = view.sheet.as_ref() else { panic!() };
+    assert!(!rows[0].checked && !*can_confirm);
+    brush_library(&mut s, BrushLibraryAction::ToggleRestoreTile { set: set_a }).unwrap();
+    let ws_before_tiles = s.workspace_history.current_revision_id().map(str::to_owned);
+    let brush_step_before_tiles = s.brush_history.latest_step_id();
+    brush_library(&mut s, BrushLibraryAction::ConfirmRestoreTiles { changes: vec![(set_a, false)] }).unwrap();
+    assert!(!s.state.workspace.layout.panels.iter().flat_map(|p| p.tiles()).any(|t| t.control == crate::ToolbarControl::BrushSet { set: set_a } && t.library_added));
+    assert_ne!(s.workspace_history.current_revision_id(), ws_before_tiles.as_deref(), "tile apply records one WorkspaceHistory step");
+    assert_eq!(s.brush_history.latest_step_id(), brush_step_before_tiles, "tile apply stays separate from BrushWindowHistory");
+
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert!(ResolvedLibrary::of(&s.tools).tool_of_set(kept_set).is_none(), "one Undo removes the Kept set");
+    assert!(s.tools.exists(local_extra), "one Undo restores local brush to its original set");
+
+    let mut dup_brush = s.tools.brushes.get(&brush_a).unwrap().clone();
+    dup_brush.name = "Dup UID".into();
+    dup_brush.uid = Some(saved_uid);
+    s.mutate_session(|m| {
+        let id = m.tools.alloc_brush_id().unwrap();
+        m.tools.brushes.insert(id, dup_brush);
+    }).unwrap();
+    let snapshot_before_refusal = s.tools.snapshot();
+    for mode in [RestoreBackupMode::Merge, RestoreBackupMode::Replace] {
+        let err = brush_library(&mut s, BrushLibraryAction::CommitRestoreBackup {
+            manifest: Box::new(backup.clone()),
+            mode,
+        }).unwrap_err();
+        assert_eq!(err, loc.text(MessageId::BRUSH_LIBRARY_AMBIGUOUS_UID).as_ref());
+        assert_eq!(*s.tools, snapshot_before_refusal);
+    }
+    let mut dup_pack_brush = backup.brushes[0].clone();
+    dup_pack_brush.set = None;
+    let pack_with_dup = crate::brush_pack::BrushArchiveManifest {
+        kind: crate::brush_pack::BrushArchiveKind::Pack,
+        sets: Vec::new(),
+        brushes: vec![dup_pack_brush],
+        layouts: Default::default(), members: Default::default(), overrides: Vec::new(),
+        pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
+        ..backup
+    };
+    let pack_err = brush_library(&mut s, BrushLibraryAction::CommitImportPack {
+        files: vec![crate::brush_pack::ImportPackFilePlan {
+            source_name: "dup.capybrushes".into(),
+            manifest: pack_with_dup,
+            selected_brushes: vec![saved_uid],
+            destination: crate::brush_pack::ImportFileDestination::ExistingSet { set: SetKey::Builtin(ToolGroup::Pen) },
+        }],
+    }).unwrap_err();
+    assert_eq!(pack_err, loc.text(MessageId::BRUSH_LIBRARY_AMBIGUOUS_UID).as_ref());
+    assert_eq!(*s.tools, snapshot_before_refusal);
+}
+
+#[test]
+fn import_sheet_not_fitting_disables_import_until_unchecked_and_restore_button_matches_choice() {
+    use crate::brush_pack::{
+        BrushArchiveKind, BrushArchiveManifest, PackAsset, PackBrush, PortableBrushRef,
+        RestoreBackupMode, StagedBrushBackup, StagedBrushImport, build_import_file_summary,
+        canonical_asset_path,
+    };
+    use crate::paper_library::{BrushAssetCapacity, BrushAssetKind};
+    use crate::{BrushLibraryAction, BrushLibrarySheetView, ResolvedLibrary};
+
+    let loc = Localizer::shared(UiLanguage::English);
+    let mut s = open_brush_library(DefaultBrushPreset::Paintbrush);
+    let (tip_a, tip_b) = ("a".repeat(64), "b".repeat(64));
+    let (uid_a, uid_b) = (PortableId::random(), PortableId::random());
+    let pack = BrushArchiveManifest {
+        kind: BrushArchiveKind::Pack,
+        brushes: vec![
+            PackBrush {
+                uid: uid_a, base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name: "Brush A".into(),
+                set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
+                tip: Some(crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_a) }),
+                texture: None, brush_type: None, meta: None,
+            },
+            PackBrush {
+                uid: uid_b, base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name: "Brush B".into(),
+                set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
+                tip: Some(crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_b) }),
+                texture: None, brush_type: None, meta: None,
+            },
+        ],
+        assets: vec![
+            PackAsset { kind: BrushAssetKind::Tip, id: tip_a.clone(), path: canonical_asset_path(BrushAssetKind::Tip, &tip_a), sha256: tip_a, bytes: 1024 },
+            PackAsset { kind: BrushAssetKind::Tip, id: tip_b.clone(), path: canonical_asset_path(BrushAssetKind::Tip, &tip_b), sha256: tip_b, bytes: 1024 },
+        ],
+        ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
+    };
+    let resolved = ResolvedLibrary::of(&s.tools);
+    let mut next_swatch = 0;
+    let (summary, previews) = build_import_file_summary((7, &mut next_swatch), 0, "tight.capybrushes".into(), &pack, None, (&s.tools, &resolved, &loc));
+    s.open_brush_import_sheet(StagedBrushImport {
+        token: 7,
+        files: vec![summary],
+        capacity: BrushAssetCapacity { used_entries: 1023, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
+        mixed_other_files: false,
+        preview_brushes: previews,
+        preview_assets: Vec::new(),
+    });
+    let Some(BrushLibrarySheetView::Import { capacity_error, can_confirm, .. }) = library_view(&s).sheet else { panic!("expected Import") };
+    assert!(!can_confirm);
+    assert!(capacity_error.as_deref().is_some_and(|m| m.contains("1 more tip or texture")));
+    assert!(brush_library(&mut s, BrushLibraryAction::ConfirmImportSheet).is_err());
+
+    brush_library(&mut s, BrushLibraryAction::ToggleImportBrush { file_index: 0, uid: uid_b }).unwrap();
+    let Some(BrushLibrarySheetView::Import { capacity_error, can_confirm, selected_count, .. }) = library_view(&s).sheet else { panic!("expected Import") };
+    assert!(capacity_error.is_none());
+    assert!(can_confirm);
+    assert_eq!(selected_count, 1);
+
+    s.open_brush_restore_sheet(StagedBrushBackup {
+        token: 8, source_name: "backup.capybrushes".into(), asset_count: 0, asset_bytes: 0,
+        capacity: BrushAssetCapacity { used_entries: 0, max_entries: 1024, used_bytes: 0, max_bytes: 256 << 20 },
+        mixed_other_files: false,
+    });
+    let Some(BrushLibrarySheetView::RestoreBackup { confirm_label, .. }) = library_view(&s).sheet else { panic!("expected RestoreBackup") };
+    assert_eq!(confirm_label.as_ref(), "Merge");
+    brush_library(&mut s, BrushLibraryAction::SetRestoreBackupMode { mode: RestoreBackupMode::Replace }).unwrap();
+    let Some(BrushLibrarySheetView::RestoreBackup { confirm_label, .. }) = library_view(&s).sheet else { panic!("expected RestoreBackup") };
+    assert_eq!(confirm_label.as_ref(), "Replace");
+}

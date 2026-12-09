@@ -606,3 +606,68 @@ brush-library-active-hidden = Aktiver Pinsel ist ausgeblendet
 brush-library-new-or-manage = Neues Set oder Pinsel verwalten
 brush-library-edit-brush-chevron = { $name } bearbeiten
 brush-library-hidden-badge = Ausgeblendet
+brush-library-tip-load-failed = Die Spitze dieses Pinsels konnte nicht geladen werden
+brush-library-import = Pinsel importieren…
+brush-library-import-into-set = In Set importieren…
+brush-library-export-brush = Pinsel exportieren…
+brush-library-share-brush = Pinsel teilen…
+brush-library-export-set = Set exportieren…
+brush-library-share-set = Set teilen…
+brush-library-export-selected = Exportieren…
+brush-library-share-selected = Teilen…
+brush-library-export-backup = Bibliothekssicherung exportieren…
+brush-library-about = Info…
+brush-library-about-title = Info zu { $name }
+brush-library-about-maker = Ersteller
+brush-library-about-pack = Paket
+brush-library-about-original-name = Originalname
+brush-library-about-source-file = Quelldatei
+brush-library-about-none = Keine Herkunftsangaben gespeichert
+brush-library-import-sheet-title = Pinsel importieren
+brush-library-import-keep-sets = Sets des Pakets behalten
+brush-library-import-new-set = Neues Set „{ $name }“
+brush-library-import-destination = Ziel
+brush-library-import-select-all = Alle auswählen
+brush-library-import-select-none = Keine auswählen
+brush-library-import-mixed-note = Andere Dateien werden wie gewohnt geöffnet.
+brush-library-import-capacity-room = { $remaining ->
+    [0] Kein Platz mehr für weitere Spitzen und Texturen. Löschen Sie zuerst nicht mehr benötigte.
+    [one] Es ist noch Platz für 1 weitere Spitze oder Textur. Importieren Sie weniger Pinsel oder löschen Sie ungenutzte.
+   *[other] Es ist noch Platz für { $remaining } weitere Spitzen und Texturen. Importieren Sie weniger Pinsel oder löschen Sie ungenutzte.
+}
+brush-library-import-capacity-full = Nicht genug Platz für diese Spitzen und Texturen. Importieren Sie weniger Pinsel oder löschen Sie ungenutzte.
+brush-library-import-drop-unavailable = „{ $set }“ kann nicht verwendet werden: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Importieren
+   *[other] Importieren ({ $count })
+}
+brush-library-import-unreadable = Diese Datei kann nicht gelesen werden
+brush-library-step-import = { $count ->
+    [one] 1 Pinsel importieren
+   *[other] { $count } Pinsel importieren
+}
+brush-library-notice-imported = { $count ->
+    [one] 1 Pinsel in { $sets } importiert
+   *[other] { $count } Pinsel in { $sets } importiert
+}
+brush-library-restore-title = Bibliothek wiederherstellen
+brush-library-restore-body = Wähle, wie diese Sicherung auf deine Pinselbibliothek angewendet wird. Du kannst dies in einem Schritt rückgängig machen.
+brush-library-restore-merge = Mit meiner Bibliothek zusammenführen
+brush-library-restore-merge-detail = Fügt fehlende Pinsel und Sets hinzu und übernimmt Reihenfolge, angeheftete und ausgeblendete Einträge aus der Sicherung.
+brush-library-restore-replace = Meine Bibliothek ersetzen
+brush-library-restore-replace-detail = Übernimmt die Sicherung genau. Deine übrigen Pinsel bleiben unter „Vor Wiederherstellung behalten“ erhalten.
+brush-library-restore-merge-confirm = Zusammenführen
+brush-library-restore-replace-confirm = Ersetzen
+brush-library-kept-set = Vor Wiederherstellung behalten
+brush-library-step-restore = Bibliothek wiederherstellen
+brush-library-notice-restored = Pinselbibliothek wiederhergestellt
+brush-library-ambiguous-uid = Zwei deiner Pinsel teilen dieselbe Kennung; erstelle eine Sicherung und kontaktiere den Support
+brush-library-restore-tiles-title = Werkzeugleisten-Kacheln aktualisieren
+brush-library-restore-tiles-body = Wähle, welche Pinselset-Kacheln in { $workspace } aktualisiert werden sollen.
+brush-library-restore-tiles-add = Hinzufügen: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Entfernen: { $name }
+brush-library-restore-tiles-skipped = Andere Arbeitsbereiche in dieser Sicherung wurden nicht geändert.
+brush-library-restore-tiles-apply = Kacheln anwenden
+brush-library-notice-updated-tiles = Werkzeugleisten-Kacheln aktualisiert
+brush-library-drop-brushes = Pinsel importieren
+brush-library-drop-into-set = In { $set } importieren

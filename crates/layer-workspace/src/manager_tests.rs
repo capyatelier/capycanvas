@@ -773,7 +773,7 @@ fn manager_recovery_library_and_backup_round_trip() {
                 .iter()
                 .map(|a| a.label.as_str())
                 .collect::<Vec<_>>(),
-            vec!["Current workspace", "Rename…", "Delete…"]
+            vec!["Current workspace", "Rename…", "Export…", "Delete…"]
         );
         let starting = m.current().unwrap().starting_layout(Platform::Gtk).unwrap();
         capture.history.append(&starting, layer_ui::LayoutChange::Restored);
@@ -791,8 +791,17 @@ fn manager_recovery_library_and_backup_round_trip() {
         m.observe(recovered.clone(), 9_000);
         m.flush().await.unwrap();
         let source = m.item(&painting.entity.id).await.unwrap();
+        #[derive(Debug)]
+        struct MemImport(Vec<u8>);
+        impl ImportSource for MemImport {
+            fn read_bounded(&self, limit: usize) -> std::result::Result<Vec<u8>, StoreError> {
+                if self.0.len() > limit { return Err(StoreError::invalid("The package exceeds the supported size.")); }
+                Ok(self.0.clone())
+            }
+        }
+        let handle = |b: &[u8]| ImportPayload::Handle(std::sync::Arc::new(MemImport(b.to_vec())));
         let bytes = export_package(&source).unwrap();
-        let restored = m.import_workspace_package(&bytes, 10_000).await.unwrap();
+        let restored = m.import_workspace_payload_detailed(handle(&bytes), 10_000).await.unwrap().0;
         assert_ne!(restored.entity.id, source.id);
         assert_ne!(restored.entity.metadata.name, source.metadata.name);
         assert_eq!(restored.entity.working, source.working);
@@ -830,9 +839,10 @@ fn manager_recovery_library_and_backup_round_trip() {
         }
         let toolbar_bytes = export_package(&library_entity).unwrap();
         let imported_library = m
-            .import_reusable_package(&toolbar_bytes, PackageKind::Toolbar, 15_000)
+            .import_reusable_payload_detailed(handle(&toolbar_bytes), PackageKind::Toolbar, 15_000)
             .await
-            .unwrap();
+            .unwrap()
+            .0;
         assert_eq!(
             m.load(&imported_library)
                 .await
@@ -861,12 +871,21 @@ fn package_validation_and_failed_publication_never_expose_partial_imports() {
         let m = &f.manager;
         let bytes = export_package(&m.item(&m.active_id().unwrap()).await.unwrap()).unwrap();
         let before = m.items().len();
+        #[derive(Debug)]
+        struct MemImport(Vec<u8>);
+        impl ImportSource for MemImport {
+            fn read_bounded(&self, limit: usize) -> std::result::Result<Vec<u8>, StoreError> {
+                if self.0.len() > limit { return Err(StoreError::invalid("The package exceeds the supported size.")); }
+                Ok(self.0.clone())
+            }
+        }
+        let handle = |b: &[u8]| ImportPayload::Handle(std::sync::Arc::new(MemImport(b.to_vec())));
         let mut corrupt: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         let components = corrupt["components"].as_object_mut().unwrap();
         let key = components.keys().next().unwrap().clone();
         components[&key] = "corrupt component".into();
         assert!(
-            m.import_workspace_package(&serde_json::to_vec(&corrupt).unwrap(), 2_000)
+            m.import_workspace_payload_detailed(handle(&serde_json::to_vec(&corrupt).unwrap()), 2_000)
                 .await
                 .is_err()
         );
@@ -895,12 +914,12 @@ fn package_validation_and_failed_publication_never_expose_partial_imports() {
             ErrorKind::UnsupportedSchema
         );
         m.store.fail.set(true);
-        assert!(m.import_workspace_package(&bytes, 2_000).await.is_err());
+        assert!(m.import_workspace_payload_detailed(handle(&bytes), 2_000).await.is_err());
         m.store.fail.set(false);
         m.refresh().await.unwrap();
         assert_eq!(m.items().len(), before);
         assert_eq!(m.active_name().as_deref(), Some("Paint"));
-        assert!(m.import_workspace_package(&bytes, 2_000).await.is_ok());
+        assert!(m.import_workspace_payload_detailed(handle(&bytes), 2_000).await.is_ok());
     });
 }
 

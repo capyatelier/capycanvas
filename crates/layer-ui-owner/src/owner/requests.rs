@@ -1,14 +1,21 @@
 use super::{DrawingTabStore, OwnerSender};
 use crate::{HostServices, OwnerMsg};
 use ctk_runtime::platform::{JobLane, LoopHost, MaybeSend, Outcome, ShellHandle};
-use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices, ServiceError};
+use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformFile, PlatformServices, ServiceError};
 use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_host::ExportPresetStore;
+use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, classify_prefix, read_capybrushes, write_capybrushes};
 use layer_host::delivery::{Comparison, Pixels};
-use layer_host::papers::PaperTask;
-use layer_ui::paper_library::{PaperRequest, PaperResult};
+use layer_host::papers::{AdmittedBrushAsset, PaperTask};
+use layer_ui::brush_library::{BrushLibraryAction, ResolvedLibrary, SetKey};
+use layer_ui::brush_pack::{
+    BrushArchiveKind, BrushExportTarget, BrushLibraryHostRequest, ImportFileSummary, ImportPackFilePlan,
+    StagedBrushBackup, StagedBrushImport, StagedPreviewAsset, build_import_file_summary,
+};
+use layer_ui::paper_library::{BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetCapacity, BrushAssetKind, PaperRequest, PaperResult};
+use layer_workspace::{HostStore, WorkspaceController};
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu};
 use layer_ui::{ChooserFolder, ColorAction, ColorEditorDialogAction, ColorLibrary, ColorLibraryAction, PaletteCommand, PalettePromptAction, ColorFeatureError, DestinationExpectation, DestinationFingerprint, DocumentExport, DocumentHostErrorCopy, DocumentLocation,
     DocumentRequest, ExportDialogAction, ImageLayerDestination, ExportDialogCapabilities, ExportDialogContext, ExportDialogPresetWrite, ExportDialogPreview,
@@ -57,6 +64,39 @@ enum ResultKind {
     PaperPicked(Box<PaperTask>, Result<FileChoice, ServiceError>, layer_host::photo_reader::Decoder),
     PaperLibrary(Box<PaperTask>, Result<PaperResult, String>, Result<PaperResult, String>),
     Lookup(Result<Arc<layer_core::Lut3d>, String>),
+    BrushPicked { destination: Option<SetKey>, choice: Result<FileChoice, ServiceError> },
+    BrushStaged {
+        destination: Option<SetKey>, mixed_other_files: bool, capacity: BrushAssetCapacity,
+        results: Vec<(String, Result<StagedBrushFile, String>)>, preview_assets: Vec<StagedPreviewAsset>,
+    },
+    BrushAssetsAdmitted(Result<BrushLibraryAction, String>),
+    BrushExportReady { name: String, ext: &'static str, title: Arc<str>, accept: Arc<str>, result: Result<Vec<u8>, String> },
+    ExportBytesChosen { bytes: Vec<u8>, choice: Result<FileChoice, ServiceError> },
+    ExportPackageDone(Result<(), String>),
+}
+
+async fn admit_brush_assets(services: &dyn HostServices, assets: &[AdmittedBrushAsset], loc: &Localizer) -> Result<(), String> {
+    if !assets.is_empty() && let Some(store) = services.paper_store().ok().flatten() {
+        store.admit_brush_assets(assets).await.map_err(|e| e.message(loc))?;
+    }
+    Ok(())
+}
+
+struct MemoryFile { name: String, uri: String, bytes: Arc<[u8]> }
+impl PlatformFile for MemoryFile {
+    fn name(&self) -> &str { &self.name }
+    fn uri(&self) -> &str { &self.uri }
+    fn local_path(&self) -> Option<&Path> { None }
+    fn byte_len(&self) -> Option<u64> { Some(self.bytes.len() as u64) }
+    fn read(&self) -> std::io::Result<Box<dyn ctk_runtime::services::ReadSeek>> { Ok(Box::new(std::io::Cursor::new(self.bytes.clone()))) }
+    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> { Err(std::io::Error::other("Read-only export")) }
+}
+
+pub(super) fn sanitize_export_filename(name: &str, fallback: &str, ext: &str) -> String {
+    let clean: String = name.trim().chars().map(|c| if c.is_control() || matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|') { '_' } else { c }).collect();
+    let stem = clean.trim_matches(|c: char| c.is_whitespace() || c == '.');
+    let stem = if stem.is_empty() { fallback } else { stem };
+    if stem.rsplit_once('.').is_some_and(|(_, e)| e.eq_ignore_ascii_case(ext)) { stem.to_owned() } else { format!("{stem}.{ext}") }
 }
 
 pub(super) type Dropped = (Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>);
@@ -389,6 +429,8 @@ pub(super) struct HostRequests {
     drops: HashMap<RequestId, Dropped>,
     opening: usize,
     papers_listed: bool,
+    next_brush_stage: u64,
+    staged_brushes: Option<(u64, Vec<StagedBrushFile>)>,
 }
 
 impl HostRequests {
@@ -396,7 +438,87 @@ impl HostRequests {
         platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         Ok(Self { worker: files, previews: host.job_lane("capy-export-previews")?, owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
-            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false })
+            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_brushes: None })
+    }
+
+    pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
+        let owner = self.owner.clone();
+        self.worker.request_async(|| false, move || async move {
+            let mut out = Vec::with_capacity(files.len());
+            for file in files {
+                let class = classify_prefix(&file.read_prefix(4096).await.unwrap_or_default(), file.name());
+                out.push((file, class));
+            }
+            out
+        }, move |outcome| { if let Outcome::Done(files) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
+    }
+
+    fn stage_brush_files(&mut self, id: RequestId, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool) {
+        let (services, control) = (self.services.clone(), self.running.get(&id).cloned().unwrap_or_default());
+        self.submit_async(id, move || async move {
+            let default_cap = BrushAssetCapacity { used_entries: 0, max_entries: BRUSH_ASSET_ENTRIES, used_bytes: 0, max_bytes: BRUSH_ASSET_BYTES };
+            let capacity = match services.paper_store().ok().flatten() { Some(s) => s.brush_asset_capacity().await.unwrap_or(default_cap), None => default_cap };
+            let (mut budget, mut results, mut preview_assets, mut seen) = (BrushJobBudget::for_process(), Vec::with_capacity(files.len()), Vec::new(), HashSet::new());
+            for file in files {
+                let name = file.name().to_owned();
+                let res = file.ensure_readable().await.map_err(|e| e.to_string()).and_then(|()| file.read().map_err(|e| e.to_string())).and_then(|mut r| {
+                    read_capybrushes(&mut r, &mut budget, control.cancellation_flag()).map(|a| {
+                        if a.manifest.kind == BrushArchiveKind::Pack {
+                            for ((kind, id), png) in &a.assets {
+                                if !seen.insert((*kind, id.clone())) { continue; }
+                                let decoded = match kind {
+                                    BrushAssetKind::Tip => layer_ui::paper_library::stored_tip(id, png).ok().map(|(w, h, p)| (w, h, Arc::<[u8]>::from(p))),
+                                    BrushAssetKind::Texture => layer_ui::paper_library::stored_paper(id, png).ok().and_then(|img| layer_ui::paper_library::texture_mask(&img)),
+                                };
+                                if let Some((w, h, px)) = decoded { preview_assets.push((*kind, id.clone(), w, h, px)); }
+                            }
+                        }
+                        StagedBrushFile { source_name: name.clone(), manifest: a.manifest, assets: a.assets }
+                    })
+                });
+                results.push((name, res));
+            }
+            ResultKind::BrushStaged { destination, mixed_other_files, capacity, results, preview_assets }
+        });
+    }
+
+    pub(super) fn stage_dropped_brush_files(&mut self, tab: u64, drawing: u64, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool) {
+        self.stage_brush_files(RequestId { tab, drawing, request: 0 }, files, destination, mixed_other_files);
+    }
+
+    pub(super) fn deliver_exported_package(&mut self, tab: u64, drawing: u64, pkg: layer_workspace::ExportedPackage, loc: &Localizer) {
+        let (ext, fallback) = match pkg.kind { layer_workspace::PackageKind::WorkspaceBackup => ("capyworkspace", "Workspace"), layer_workspace::PackageKind::Toolbar => ("capytoolbar", "Toolbar") };
+        self.deliver_exported_bytes(RequestId { tab, drawing, request: 0 }, sanitize_export_filename(&pkg.name, fallback, ext), ext,
+            loc.text(layer_ui::MessageId::COMMAND_EXPORT_DOCUMENT), loc.text(layer_ui::MessageId::COMMON_SAVE), pkg.bytes);
+    }
+
+    fn deliver_exported_bytes(&mut self, id: RequestId, file_name: String, ext: &'static str, title: Arc<str>, accept: Arc<str>, bytes: Vec<u8>) {
+        if self.platform.capabilities().share_files {
+            let owner = self.owner.clone();
+            let handle = FileHandle::new(MemoryFile { uri: format!("memory:{file_name}"), name: file_name, bytes: Arc::from(bytes) });
+            self.platform.share_files(vec![handle], Box::new(move |res| {
+                owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::ExportPackageDone(res.map_err(String::from)) }));
+            }));
+            return;
+        }
+        let chooser = Chooser {
+            folder: Some(ChooserFolder::Export),
+            request: FileChooserRequest { mode: FileChooserMode::Save { name: file_name }, title: title.clone(), accept_label: accept, filters: vec![FileFilter { name: title, extensions: vec![ext] }], folder: None },
+        };
+        self.choose_into(id, chooser, move |choice| ResultKind::ExportBytesChosen { bytes, choice });
+    }
+
+    pub(super) fn sweep_brush_assets(&self, mut referenced: HashSet<(BrushAssetKind, String)>, ws_store: Option<HostStore>, loc: Arc<Localizer>) {
+        let services = self.services.clone();
+        self.worker.request_async(|| false, move || async move {
+            let Some(store) = services.paper_store().ok().flatten() else { return };
+            if let Some(ws) = ws_store { referenced.extend(layer_workspace::store_pending_brush_assets(&ws, &loc).await); }
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Ok(Some(roots)) = services.storage_roots() && let Ok(entries) = std::fs::read_dir(roots.workspaces())
+                && entries.flatten().any(|e| { let s = e.file_name().to_string_lossy().into_owned(); s.starts_with("workspaces.") && s.ends_with(".sqlite3") && s != "workspaces.sqlite3" })
+            { return; }
+            let _ = store.sweep_brush_assets(&referenced).await;
+        }, |_| {});
     }
 
     pub(super) fn dropped(&mut self, tab: u64, drawing: u64, request: u32, dropped: Dropped) {
@@ -428,7 +550,20 @@ impl HostRequests {
 
     fn open(&mut self, file: FileHandle, policy: PhotoOpenPolicy, localization: Arc<Localizer>, origin: OpenOrigin) {
         let ask = matches!(origin, OpenOrigin::Request(_));
-        self.load(origin, move |services, cancelled| read_open(file, services.photo_decoder(), policy, &localization, cancelled, ask));
+        let (owner, services) = (self.owner.clone(), self.services.clone());
+        let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
+        self.opening += 1;
+        self.worker.request_async(|| false, move || async move {
+            let _ = file.ensure_readable().await;
+            read_open(file, services.photo_decoder(), policy, &localization, control.cancellation_flag(), ask)
+        }, move |outcome| {
+            let result = match outcome {
+                Outcome::Done(result) => result,
+                Outcome::Cancelled => Err("The file was not opened".into()),
+                Outcome::Failed(error) => Err(error),
+            };
+            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
+        });
     }
 
     fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + MaybeSend + 'static) {
@@ -510,7 +645,8 @@ impl HostRequests {
             (Some(Parked::Images { mut images, rest, context, job }), D::Interpret(profile)) => {
                 self.running.insert(id, job.clone());
                 self.track(id, session);
-                self.submit(id, move || {
+                self.submit_async(id, move || async move {
+                    for src in &rest { if let clipboard::ImageSource::File(file) = src { let _ = file.ensure_readable().await; } }
                     let images = images.interpret(profile, job.is_cancelled()).and_then(|()| clipboard::read_images(*images, rest, job.cancellation_flag()));
                     ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
                 });
@@ -949,6 +1085,7 @@ impl HostRequests {
     }
 
     pub(super) fn dispatch(&mut self, tabs: &layer_ui::DocumentTabs, session: &mut Session, shell: &dyn ShellHandle, screen: Option<ScreenInfo>, untitled_override: Option<u64>,
+        workspaces: Option<&WorkspaceController<HostStore>>,
     ) -> Result<u32, String> {
         let (tab, untitled) = (tabs.selected(), untitled_override.unwrap_or_else(|| tabs.upcoming()));
         let mut regions = super::service_window_requests(session, shell, tabs, &self.owner)?;
@@ -1062,6 +1199,69 @@ impl HostRequests {
                         Err(error) => self.submit(id, move || ResultKind::Action(Err(error))),
                     }
                 }
+                HostRequestKind::BrushLibrary { request } => match request {
+                    BrushLibraryHostRequest::PickImport { destination } => {
+                        let loc = session.localization();
+                        let (title, destination) = (loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT), *destination);
+                        let chooser = Chooser { folder: Some(ChooserFolder::Artwork), request: FileChooserRequest {
+                            mode: FileChooserMode::Open { multiple: true }, title: title.clone(),
+                            accept_label: loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
+                            filters: vec![FileFilter { name: title, extensions: vec!["capybrushes"] }], folder: None,
+                        } };
+                        self.choose_into(id, chooser, move |choice| ResultKind::BrushPicked { destination, choice });
+                    }
+                    BrushLibraryHostRequest::CommitImport { token, files } => {
+                        let (loc, choices) = (session.localization().clone(), files.clone());
+                        let staged = self.staged_brushes.take().filter(|(t, _)| *t == *token).map(|(_, f)| f);
+                        self.submit_async(id, move || async move {
+                            let Some(staged) = staged else { return ResultKind::BrushAssetsAdmitted(Err("Brush import session expired".into())); };
+                            let (mut plans, mut assets) = (Vec::new(), Vec::new());
+                            for choice in choices {
+                                let Some(file) = staged.get(choice.file_index) else { continue };
+                                let selected: HashSet<_> = choice.selected_brushes.iter().copied().collect();
+                                for key in file.manifest.brushes.iter().filter(|b| selected.contains(&b.uid)).flat_map(|b| b.required_assets()) {
+                                    if let Some(png) = file.assets.get(&key) { assets.push(AdmittedBrushAsset { kind: key.0, id: key.1, png: png.clone() }); }
+                                }
+                                plans.push(ImportPackFilePlan { source_name: file.source_name.clone(), manifest: file.manifest.clone(), selected_brushes: choice.selected_brushes, destination: choice.destination });
+                            }
+                            ResultKind::BrushAssetsAdmitted(admit_brush_assets(services.as_ref(), &assets, &loc).await.map(|()| BrushLibraryAction::CommitImportPack { files: plans }))
+                        });
+                    }
+                    BrushLibraryHostRequest::CommitRestoreBackup { token, mode } => {
+                        let (loc, mode) = (session.localization().clone(), *mode);
+                        let staged = self.staged_brushes.take().filter(|(t, _)| *t == *token).and_then(|(_, mut f)| f.pop());
+                        self.submit_async(id, move || async move {
+                            let Some(file) = staged else { return ResultKind::BrushAssetsAdmitted(Err("Brush restore session expired".into())); };
+                            let assets: Vec<_> = file.assets.into_iter().map(|((kind, id), png)| AdmittedBrushAsset { kind, id, png }).collect();
+                            ResultKind::BrushAssetsAdmitted(admit_brush_assets(services.as_ref(), &assets, &loc).await.map(|()| BrushLibraryAction::CommitRestoreBackup { manifest: Box::new(file.manifest), mode }))
+                        });
+                    }
+                    BrushLibraryHostRequest::Export { target } => {
+                        let (tools, loc, target) = (session.editing_state().tools, session.localization().clone(), target.clone());
+                        let backup = matches!(target, BrushExportTarget::LibraryBackup);
+                        let ws_info = backup.then(|| workspaces.map(|c| (c.manager().store.clone(), c.manager().live_workspace_layout()))).flatten();
+                        let (title, accept) = (loc.text(if backup { layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_BACKUP } else { layer_ui::MessageId::BRUSH_LIBRARY_EXPORT_SET }), loc.text(layer_ui::MessageId::COMMON_SAVE));
+                        self.submit_async(id, move || async move {
+                            let ws_tiles = match ws_info { Some((s, live)) => layer_workspace::store_workspace_brush_tiles(&s, live, &tools).await.unwrap_or_default(), None => Vec::new() };
+                            let fallback = if backup { "Brush Library Backup" } else { "Brushes" };
+                            let mut name = format!("{fallback}.capybrushes");
+                            let result = async {
+                                let manifest = tools.capture_brush_pack(&target, &ws_tiles, &loc)?;
+                                name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "capybrushes");
+                                let mut pngs = std::collections::BTreeMap::new();
+                                let required = manifest.required_assets();
+                                if !required.is_empty() {
+                                    let store = services.paper_store().ok().flatten().ok_or("Brush assets are unavailable")?;
+                                    for (k, aid) in required { pngs.insert((k, aid.clone()), store.read_asset_png(k, &aid).await?); }
+                                }
+                                let mut bytes = Vec::new();
+                                write_capybrushes(&mut bytes, &manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or_else(|| "Missing brush asset".into()))?;
+                                Ok(bytes)
+                            }.await;
+                            ResultKind::BrushExportReady { name, ext: "capybrushes", title, accept, result }
+                        });
+                    }
+                },
                 _ => continue,
             }
             self.running.insert(id, CaptureControl::default());
@@ -1160,6 +1360,66 @@ impl HostRequests {
             return Ok(task.adopt(active, tips, false)?.or(papers));
         }
         let completion = match completion.result {
+            ResultKind::ExportBytesChosen { bytes, choice } => {
+                match choice.map(FileChoice::first) {
+                    Ok(Some(file)) => {
+                        self.submit_async(id, move || async move {
+                            let res = match file.local_path() {
+                                Some(path) => layer_core::package::session_store::atomic_replace(path, &bytes),
+                                None => file.commit_bytes(bytes).await.map_err(|e| e.to_string()),
+                            };
+                            ResultKind::ExportPackageDone(res)
+                        });
+                        return Ok(None);
+                    }
+                    Ok(None) => ResultKind::ExportPackageDone(Ok(())),
+                    Err(e) => ResultKind::ExportPackageDone(Err(e.into())),
+                }
+            }
+            result => result,
+        };
+        if let ResultKind::ExportPackageDone(result) = completion {
+            if id.request == 0 { return result.map(|()| None); }
+            let Some(_) = self.retire(&id) else { return Ok(None) };
+            let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
+            let change = session.dispatch(UiAction::CompleteRequest { id: id.request, error: result.err() })?;
+            return Ok(selected.then_some(change));
+        }
+        if let ResultKind::BrushStaged { destination, mixed_other_files, capacity, mut results, preview_assets } = completion {
+            let mut done_change = UiChange::default();
+            if id.request != 0 {
+                let _ = self.retire(&id);
+                if let Some((session, _)) = requester(tabs, active, id) { done_change = session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })?; }
+            }
+            self.next_brush_stage += 1;
+            let token = self.next_brush_stage;
+            let sheet_change = if results.len() == 1 && matches!(&results[0].1, Ok(f) if f.manifest.kind == BrushArchiveKind::Backup) {
+                let (source_name, Ok(file)) = results.pop().unwrap() else { unreachable!() };
+                let (asset_count, asset_bytes) = (file.manifest.assets.len(), file.manifest.assets.iter().map(|a| a.bytes).sum());
+                self.staged_brushes = Some((token, vec![file]));
+                active.open_brush_restore_sheet(StagedBrushBackup { token, source_name, asset_count, asset_bytes, capacity, mixed_other_files })
+            } else {
+                let (tools, loc) = (active.editing_state().tools, active.localization().clone());
+                let resolved = ResolvedLibrary::of(&tools);
+                let (mut staged_vec, mut summaries, mut preview_brushes, mut next_swatch) = (Vec::new(), Vec::with_capacity(results.len()), Vec::new(), 0usize);
+                for (source_name, res) in results {
+                    match res {
+                        Ok(file) if file.manifest.kind == BrushArchiveKind::Pack => {
+                            let (summary, previews) = build_import_file_summary((token, &mut next_swatch), staged_vec.len(), source_name, &file.manifest, destination, (&tools, &resolved, &loc));
+                            summaries.push(summary);
+                            preview_brushes.extend(previews);
+                            staged_vec.push(file);
+                        }
+                        Ok(_) => summaries.push(ImportFileSummary::unreadable(source_name, loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string())),
+                        Err(reason) => summaries.push(ImportFileSummary::unreadable(source_name, reason)),
+                    }
+                }
+                self.staged_brushes = Some((token, staged_vec));
+                active.open_brush_import_sheet(StagedBrushImport { token, files: summaries, capacity, mixed_other_files, preview_brushes, preview_assets })
+            };
+            return Ok(Some(done_change.merged(sheet_change)));
+        }
+        let completion = match completion {
             ResultKind::Preview(revision, images) => {
                 let Some(preview) = self.show_preview(id, revision, images) else { return Ok(None) };
                 let Some((session, selected)) = requester(tabs, active, id) else { return Ok(None) };
@@ -1280,7 +1540,10 @@ impl HostRequests {
                 Some(file) => {
                     let localization = session.localization().clone();
                     self.running.insert(id, job);
-                    self.submit(id, move || ResultKind::Lookup(read_lookup(&file, &localization)));
+                    self.submit_async(id, move || async move {
+                        let _ = file.ensure_readable().await;
+                        ResultKind::Lookup(read_lookup(&file, &localization))
+                    });
                     return Ok(None);
                 }
                 None => session.complete_document_request(id.request, Ok(false)),
@@ -1363,7 +1626,10 @@ impl HostRequests {
             ResultKind::Then(Ok(choice), then) => {
                 self.running.insert(id, job);
                 let file = choice.first();
-                self.submit(id, move || then(file));
+                self.submit_async(id, move || async move {
+                    if let Some(ref f) = file { let _ = f.ensure_readable().await; }
+                    then(file)
+                });
                 return Ok(None);
             }
             ResultKind::Then(Err(error), _) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error.into()) }),
@@ -1371,6 +1637,7 @@ impl HostRequests {
                 Some(file) => {
                     self.running.insert(id, job.clone());
                     self.submit_async(id, move || async move {
+                        let _ = file.ensure_readable().await;
                         let result = match file.read() {
                             Ok(input) => task.work_async(Some((input, file_stem(&file))), job.cancellation_flag(), decode).await,
                             Err(error) => Err(error.to_string()),
@@ -1382,7 +1649,30 @@ impl HostRequests {
                 None => task.adopt(session, Err(String::new()), true).map(Option::unwrap_or_default),
             },
             ResultKind::PaperPicked(task, Err(error), _) => task.adopt(session, Err(error.into()), false).map(Option::unwrap_or_default),
-            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) => unreachable!(),
+            ResultKind::BrushPicked { destination, choice } => match choice {
+                Ok(FileChoice::Selected(files)) if !files.is_empty() => {
+                    self.running.insert(id, job);
+                    self.stage_brush_files(id, files, destination, false);
+                    return Ok(None);
+                }
+                Ok(_) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None }),
+                Err(e) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(e.into()) }),
+            },
+            ResultKind::BrushAssetsAdmitted(Ok(action)) => match session.dispatch(UiAction::BrushLibrary { action }) {
+                Ok(applied) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: None })
+                    .map(|done| applied.merged(done)),
+                Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
+            },
+            ResultKind::BrushAssetsAdmitted(Err(error)) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
+            ResultKind::BrushExportReady { name, ext, title, accept, result } => match result {
+                Ok(bytes) => {
+                    self.running.insert(id, job);
+                    self.deliver_exported_bytes(id, name, ext, title, accept, bytes);
+                    return Ok(None);
+                }
+                Err(error) => session.dispatch(UiAction::CompleteRequest { id: id.request, error: Some(error) }),
+            },
+            ResultKind::Paper(..) | ResultKind::PaperLibrary(..) | ResultKind::BrushStaged { .. } | ResultKind::ExportBytesChosen { .. } | ResultKind::ExportPackageDone(_) => unreachable!(),
         }?;
         self.exports.remove(&id);
         Ok(selected.then_some(result))
@@ -1508,6 +1798,7 @@ impl CapturedSave {
                 if let Some(expected) = &self.expectation
                     && expected.required
                 {
+                    let _ = file.ensure_readable().await;
                     let observed = expected
                         .fingerprint
                         .as_ref()

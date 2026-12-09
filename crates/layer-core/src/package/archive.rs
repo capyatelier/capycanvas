@@ -2,6 +2,7 @@ use std::{collections::BTreeSet, io::{Read, Seek, SeekFrom, Write}};
 use super::values::{DecodeError, DecodeResult};
 
 pub const MIMETYPE: &[u8] = b"application/vnd.capycanvas";
+pub const BRUSHES_MIMETYPE: &[u8] = b"application/vnd.capycanvas.brushes";
 const LIMIT32: u64 = u32::MAX as u64;
 const LIMIT16: u64 = u16::MAX as u64;
 const CREDENTIAL: &str = "META-INF/content_credential.c2pa";
@@ -73,12 +74,15 @@ fn extras(bytes: &[u8], expected: &[u64]) -> Result<(), String> {
 
 impl Directory {
     pub fn read(input: &mut (impl Read + Seek), max_entries: usize, max_metadata: u64) -> DecodeResult<Self> {
-        ready(Self::read_input(&mut SeekInput(input),max_entries,max_metadata))
+        Self::read_with_mimetype(input, MIMETYPE, max_entries, max_metadata)
+    }
+    pub fn read_with_mimetype(input: &mut (impl Read + Seek), mimetype: &[u8], max_entries: usize, max_metadata: u64) -> DecodeResult<Self> {
+        ready(Self::read_input(&mut SeekInput(input), mimetype, max_entries, max_metadata))
     }
     pub async fn read_async(backing:&super::ImmutableBacking,cancelled:&std::sync::atomic::AtomicBool,max_entries:usize,max_metadata:u64)->DecodeResult<Self> {
-        Self::read_input(&mut BackingInput(backing,cancelled),max_entries,max_metadata).await
+        Self::read_input(&mut BackingInput(backing,cancelled), MIMETYPE, max_entries, max_metadata).await
     }
-    async fn read_input(input:&mut impl Input,max_entries:usize,max_metadata:u64)->DecodeResult<Self> {
+    async fn read_input(input:&mut impl Input, mimetype: &[u8], max_entries:usize, max_metadata:u64)->DecodeResult<Self> {
         let length=input.length()?;
         let end_offset = length.checked_sub(22).ok_or("Incomplete ZIP end record")?;
         let end = at::<22>(input, end_offset).await?;
@@ -182,8 +186,8 @@ impl Directory {
         if local != offset || central != directory_end { return Err("Conflicting ZIP member ranges".into()); }
         let directory = Self { members, length };
         let first = &directory.members[0];
-        if first.name != "mimetype" || first.length != MIMETYPE.len() as u64
-            || directory.read_member_input(input,first,MIMETYPE.len()).await? != MIMETYPE {
+        if first.name != "mimetype" || first.length != mimetype.len() as u64
+            || directory.read_member_input(input,first,mimetype.len()).await? != mimetype {
             return Err("Not a Capy Canvas package".into());
         }
         if !directory.members.iter().any(|m| m.name == "manifest.json") { return Err("Missing artwork manifest".into()); }
@@ -216,6 +220,7 @@ pub(crate) fn inflate(bytes: &[u8], length: usize, zlib: bool) -> Result<Vec<u8>
     decoded.truncate(length);
     Ok(decoded)
 }
+pub fn crc32(bytes: &[u8]) -> u32 { crc32fast::hash(bytes) }
 fn verify(member: &Member, crc: u32) -> Result<(), String> {
     if member.name == CREDENTIAL && member.crc32 == 0 || member.crc32 == crc { Ok(()) }
     else { Err("ZIP member checksum failed".into()) }

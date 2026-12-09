@@ -1,56 +1,12 @@
 use crate::*;
+pub use layer_ui::brush_pack::{PortableIdentityMode, PortableUidIndex};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap};
 
 fn package_kind(entity: &Entity) -> PackageKind {
     match entity.metadata.kind {
         ItemKind::Workspace => PackageKind::WorkspaceBackup,
         ItemKind::Toolbar => PackageKind::Toolbar,
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PortableIdentityMode {
-    UniqueMatch,
-    FreshCopy,
-}
-
-#[derive(Clone, Debug, Default)]
-pub struct PortableUidIndex {
-    brushes: HashMap<layer_ui::PortableId, Vec<u32>>,
-    sets: HashMap<layer_ui::PortableId, Vec<u32>>,
-}
-
-impl PortableUidIndex {
-    pub fn from_tools(tools: &layer_ui::ToolMemory) -> Self {
-        let mut index = Self::default();
-        for (id, uid) in tools.own_brush_uids() { index.brushes.entry(uid).or_default().push(id); }
-        for (id, uid) in tools.own_set_uids() { index.sets.entry(uid).or_default().push(id); }
-        index
-    }
-
-    fn resolve(
-        map: &HashMap<layer_ui::PortableId, Vec<u32>>,
-        uid: layer_ui::PortableId,
-        mode: PortableIdentityMode,
-        ambiguous: &'static str,
-    ) -> Result<Option<u32>, StoreError> {
-        match mode {
-            PortableIdentityMode::FreshCopy => Ok(None),
-            PortableIdentityMode::UniqueMatch => match map.get(&uid).map(Vec::as_slice) {
-                None | Some([]) => Ok(None),
-                Some(&[id]) => Ok(Some(id)),
-                Some(_) => Err(StoreError::refusal(ErrorKind::InvalidData, ambiguous)),
-            },
-        }
-    }
-
-    pub fn resolve_brush(&self, uid: layer_ui::PortableId, mode: PortableIdentityMode) -> Result<Option<u32>, StoreError> {
-        Self::resolve(&self.brushes, uid, mode, "Multiple local brushes share the same portable identity.")
-    }
-
-    pub fn resolve_set(&self, uid: layer_ui::PortableId, mode: PortableIdentityMode) -> Result<Option<u32>, StoreError> {
-        Self::resolve(&self.sets, uid, mode, "Multiple local brush sets share the same portable identity.")
     }
 }
 
@@ -226,16 +182,6 @@ pub fn import_package_with_tools(
     )
 }
 
-fn check_unique_uids(uids: impl Iterator<Item = layer_ui::PortableId>, message: &'static str) -> Result<(), StoreError> {
-    let mut seen = HashSet::new();
-    for uid in uids {
-        if !seen.insert(uid) {
-            return Err(StoreError::refusal(ErrorKind::InvalidData, message));
-        }
-    }
-    Ok(())
-}
-
 pub fn import_package_with_tools_localized(
     bytes: &[u8],
     expected: PackageKind,
@@ -275,16 +221,20 @@ pub fn import_package_with_tools_localized(
     if used.len() != package.components.len() {
         return Err(StoreError::invalid("The package contains unreferenced resources."));
     }
-    check_unique_uids(package.portable_brushes.values().copied(), "The package defines duplicate portable brush identities.")?;
-    check_unique_uids(package.portable_sets.values().copied(), "The package defines duplicate portable brush set identities.")?;
+    if !layer_ui::brush_pack::check_unique_uids(package.portable_brushes.values().copied()) {
+        return Err(StoreError::refusal(ErrorKind::InvalidData, "The package defines duplicate portable brush identities."));
+    }
+    if !layer_ui::brush_pack::check_unique_uids(package.portable_sets.values().copied()) {
+        return Err(StoreError::refusal(ErrorKind::InvalidData, "The package defines duplicate portable brush set identities."));
+    }
     let index = tools.map(PortableUidIndex::from_tools);
     let mut brush_map = HashMap::with_capacity(package.portable_brushes.len());
     for (&local_id, &uid) in &package.portable_brushes {
-        brush_map.insert(local_id, index.as_ref().map(|i| i.resolve_brush(uid, mode)).transpose()?.flatten());
+        brush_map.insert(local_id, index.as_ref().map(|i| i.resolve_brush(uid, mode).map_err(|e| StoreError::refusal(ErrorKind::InvalidData, e))).transpose()?.flatten());
     }
     let mut set_map = HashMap::with_capacity(package.portable_sets.len());
     for (&local_id, &uid) in &package.portable_sets {
-        set_map.insert(local_id, index.as_ref().map(|i| i.resolve_set(uid, mode)).transpose()?.flatten());
+        set_map.insert(local_id, index.as_ref().map(|i| i.resolve_set(uid, mode).map_err(|e| StoreError::refusal(ErrorKind::InvalidData, e))).transpose()?.flatten());
     }
     let mut skipped_refs = 0usize;
     visit_entity_controls_mut(&mut content, &mut |control| match control {
@@ -382,16 +332,8 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         Ok((id, notes))
     }
 
-    pub async fn import_reusable_package(&self, bytes: &[u8], kind: PackageKind, now: u64) -> Result<String, StoreError> {
-        Ok(self.import_reusable_payload_detailed(ImportPayload::Bytes(bytes.to_vec()), kind, now).await?.0)
-    }
-
     pub async fn import_workspace_payload_detailed(&self, payload: ImportPayload, now: u64) -> Result<(StoredEntity, Vec<String>), StoreError> {
         let (stored, _, notes) = self.import_package_payload(payload, PackageKind::WorkspaceBackup, now, true).await?;
         Ok((*stored.ok_or_else(|| StoreError::invalid("Unexpected package import reply."))?, notes))
-    }
-
-    pub async fn import_workspace_package(&self, bytes: &[u8], now: u64) -> Result<StoredEntity, StoreError> {
-        Ok(self.import_workspace_payload_detailed(ImportPayload::Bytes(bytes.to_vec()), now).await?.0)
     }
 }

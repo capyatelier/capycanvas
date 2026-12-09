@@ -53,7 +53,7 @@ use crate::retained::CapyPaintCtx;
 pub enum LibraryItem {
     Back, ToolPicker, Search, Recent, Set(SetKey), SetRename, SetMenu, SetShowAgain(SetKey), NewSet,
     Brush(u32), BrushChevron(u32), BrushShowAgain(u32), BrushSwipeAction(u32, u8), SetSwipeAction(SetKey, u8),
-    SelectMove, SelectCopy, SelectDelete, SelectDone, EmptyAddBrushes,
+    SelectMove, SelectCopy, SelectExport, SelectDelete, SelectDone, EmptyAddBrushes,
 }
 
 pub(crate) fn form_part(item: LibraryItem, target: FormTarget) -> FormPart<DialogItem> {
@@ -511,15 +511,19 @@ impl BrushLibraryHost {
         rect: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme,
     ) {
         let (owner, dialog) = (mount.owner(), mount.dialog());
-        let (move_lbl, copy_lbl, del_lbl, done_lbl) = (
-            loc.text(MessageId::BRUSH_LIBRARY_MOVE_TO), loc.text(MessageId::BRUSH_LIBRARY_COPY_TO),
-            loc.text(MessageId::BRUSH_MENU_DELETE), loc.text(MessageId::COMMON_DONE),
+        let (move_lbl, copy_lbl, export_lbl, del_lbl, done_lbl) = (
+            loc.text(MessageId::BRUSH_LIBRARY_MOVE_TO),
+            loc.text(MessageId::BRUSH_LIBRARY_COPY_TO),
+            loc.text(if lib.share_preferred { MessageId::BRUSH_LIBRARY_SHARE_SELECTED } else { MessageId::BRUSH_LIBRARY_EXPORT_SELECTED }),
+            loc.text(MessageId::BRUSH_MENU_DELETE),
+            loc.text(MessageId::COMMON_DONE),
         );
         let has_sel = !lib.selected_ids.is_empty();
-        let layout = LibrarySelectionBarLayout::compute(out, theme, rect, &move_lbl, &copy_lbl, &del_lbl, &done_lbl);
+        let layout = LibrarySelectionBarLayout::compute(out, theme, rect, &move_lbl, &copy_lbl, &export_lbl, &del_lbl, &done_lbl);
         for (item, r, label, enabled, class, popup) in [
             (LibraryItem::SelectDone, layout.done, done_lbl.as_ref(), true, CapyButton::Standard, false),
             (LibraryItem::SelectDelete, layout.delete, del_lbl.as_ref(), lib.has_own_selected, CapyButton::Destructive, false),
+            (LibraryItem::SelectExport, layout.export, export_lbl.as_ref(), has_sel, CapyButton::Standard, false),
             (LibraryItem::SelectCopy, layout.copy, copy_lbl.as_ref(), has_sel, CapyButton::Standard, true),
             (LibraryItem::SelectMove, layout.move_btn, move_lbl.as_ref(), has_sel, CapyButton::Standard, true),
         ] {
@@ -881,6 +885,19 @@ pub(crate) fn activate_item(
             let lib = view.library.as_deref()?;
             if lib.selected_ids.is_empty() { return Some(Update::consumed()); }
             Some(open_library_menu(ctx, item, brush_drag_target_menu(lib, &lib.selected_ids, item == LibraryItem::SelectCopy, loc), anchor, hit, node))
+        }
+        LibraryItem::SelectExport => {
+            let lib = view.library.as_deref()?;
+            if lib.selected_ids.is_empty() {
+                Some(Update::consumed())
+            } else {
+                act(BrushLibraryAction::RequestExport {
+                    target: layer_ui::BrushExportTarget::Brushes {
+                        ids: lib.selected_ids.clone(),
+                        name: lib.set_title.to_string(),
+                    },
+                })
+            }
         }
         LibraryItem::SelectDelete => {
             let lib = view.library.as_deref()?;

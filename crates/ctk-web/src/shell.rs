@@ -508,19 +508,12 @@ impl WebShell {
             "drop" => {
                 let session = self.drag.take().unwrap_or_else(|| DragSession::new(DataKinds::FILES));
                 let list = transfer.files();
-                wasm_bindgen_futures::spawn_local(async move {
-                    let mut files = Vec::new();
-                    for file in (0..list.as_ref().map_or(0, web_sys::FileList::length)).filter_map(|index| list.as_ref()?.get(index)) {
-                        match crate::files::from_file(file, None).await {
-                            Ok(file) => files.push(file),
-                            Err(error) => web_sys::console::error_2(&"Reading a dropped file failed".into(), &error),
-                        }
-                    }
-                    with_shell(|shell| {
-                        let closed = shell.input.route(RouterInput::Drop(session.input(DropPhase::Drop, position, Some(files), time_ns)));
-                        shell.hide_popups(closed);
-                    });
-                });
+                let files: Vec<_> = (0..list.as_ref().map_or(0, web_sys::FileList::length))
+                    .filter_map(|index| list.as_ref()?.get(index))
+                    .map(|file| crate::files::from_file(file, None))
+                    .collect();
+                let closed = self.input.route(RouterInput::Drop(session.input(DropPhase::Drop, position, Some(files), time_ns)));
+                self.hide_popups(closed);
             }
             kind => {
                 let phase = if self.drag.is_none() || kind == "dragenter" { DropPhase::Enter } else { DropPhase::Move };

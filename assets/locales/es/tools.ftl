@@ -606,3 +606,68 @@ brush-library-active-hidden = El pincel activo está oculto
 brush-library-new-or-manage = Nuevo conjunto o gestionar pinceles
 brush-library-edit-brush-chevron = Editar { $name }
 brush-library-hidden-badge = Oculto
+brush-library-tip-load-failed = No se pudo cargar la punta de este pincel
+brush-library-import = Importar pinceles…
+brush-library-import-into-set = Importar al conjunto…
+brush-library-export-brush = Exportar pincel…
+brush-library-share-brush = Compartir pincel…
+brush-library-export-set = Exportar conjunto…
+brush-library-share-set = Compartir conjunto…
+brush-library-export-selected = Exportar…
+brush-library-share-selected = Compartir…
+brush-library-export-backup = Exportar copia de la biblioteca…
+brush-library-about = Acerca de…
+brush-library-about-title = Acerca de { $name }
+brush-library-about-maker = Autor
+brush-library-about-pack = Paquete
+brush-library-about-original-name = Nombre original
+brush-library-about-source-file = Archivo de origen
+brush-library-about-none = No hay información de origen registrada
+brush-library-import-sheet-title = Importar pinceles
+brush-library-import-keep-sets = Conservar los conjuntos del paquete
+brush-library-import-new-set = Nuevo conjunto «{ $name }»
+brush-library-import-destination = Destino
+brush-library-import-select-all = Seleccionar todo
+brush-library-import-select-none = No seleccionar nada
+brush-library-import-mixed-note = Los demás archivos se abrirán como de costumbre.
+brush-library-import-capacity-room = { $remaining ->
+    [0] No queda espacio para más puntas y texturas. Elimina primero las que no uses.
+    [one] Queda espacio para 1 punta o textura más. Importa menos pinceles o elimina los que no uses.
+   *[other] Queda espacio para { $remaining } puntas y texturas más. Importa menos pinceles o elimina los que no uses.
+}
+brush-library-import-capacity-full = No hay espacio suficiente para estas puntas y texturas. Importa menos pinceles o elimina los que no uses.
+brush-library-import-drop-unavailable = No se pudo usar «{ $set }»: { $reason }
+brush-library-import-confirm = { $count ->
+    [0] Importar
+   *[other] Importar ({ $count })
+}
+brush-library-import-unreadable = No se puede leer este archivo
+brush-library-step-import = { $count ->
+    [one] Importar 1 pincel
+   *[other] Importar { $count } pinceles
+}
+brush-library-notice-imported = { $count ->
+    [one] 1 pincel importado en { $sets }
+   *[other] { $count } pinceles importados en { $sets }
+}
+brush-library-restore-title = Restaurar biblioteca
+brush-library-restore-body = Elige cómo aplicar esta copia de seguridad a tu biblioteca de pinceles. Puedes deshacerlo en un solo paso.
+brush-library-restore-merge = Combinar con mi biblioteca
+brush-library-restore-merge-detail = Añade los pinceles y conjuntos que falten, y actualiza el orden, los fijados y los ocultos desde la copia.
+brush-library-restore-replace = Reemplazar mi biblioteca
+brush-library-restore-replace-detail = Coincide exactamente con la copia. Tus demás pinceles se guardan en «Conservados antes de restaurar».
+brush-library-restore-merge-confirm = Combinar
+brush-library-restore-replace-confirm = Reemplazar
+brush-library-kept-set = Conservados antes de restaurar
+brush-library-step-restore = Restaurar biblioteca
+brush-library-notice-restored = Biblioteca de pinceles restaurada
+brush-library-ambiguous-uid = Dos de tus pinceles comparten la misma identidad; crea una copia de seguridad y contacta con soporte
+brush-library-restore-tiles-title = Actualizar botones de la barra
+brush-library-restore-tiles-body = Elige qué botones de conjuntos de pinceles actualizar en { $workspace }.
+brush-library-restore-tiles-add = Añadir: { $name } ({ $tool })
+brush-library-restore-tiles-remove = Quitar: { $name }
+brush-library-restore-tiles-skipped = No se cambiaron los demás espacios de trabajo de esta copia.
+brush-library-restore-tiles-apply = Aplicar botones
+brush-library-notice-updated-tiles = Botones de la barra actualizados
+brush-library-drop-brushes = Importar pinceles
+brush-library-drop-into-set = Importar en { $set }

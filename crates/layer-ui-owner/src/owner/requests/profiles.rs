@@ -92,13 +92,15 @@ impl HostRequests {
             ProfileResult::Listed(listed) => return Ok(Some(self.listed(session, listed))),
             ProfileResult::Picked(target, Ok(choice)) => {
                 let Some(file) = choice.first() else { return Ok(Some(self.listed(session, Ok(self.library.clone())))) };
-                self.profile_job(id, move |directory| {
-                    let directory = match directory { Ok(directory) => directory, Err(error) => return ProfileResult::Listed(Err(error)) };
+                let directory = self.profile_directory();
+                self.submit_async(id, move || async move {
+                    let _ = file.ensure_readable().await;
+                    let directory = match directory { Ok(directory) => directory, Err(error) => return ResultKind::Profiles(ProfileResult::Listed(Err(error))) };
                     let imported = import(&directory, &file, target.as_ref().map(|(_, purpose)| purpose.clone()));
-                    match target {
+                    ResultKind::Profiles(match target {
                         Some((target, _)) => ProfileResult::Read(target, imported, Some(listing(&directory))),
                         None => ProfileResult::Listed(imported.and_then(|_| listing(&directory))),
-                    }
+                    })
                 });
                 return Ok(None);
             }
