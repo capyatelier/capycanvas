@@ -16,7 +16,11 @@ pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
     let extensions = request.filters.iter().flat_map(|filter| filter.extensions.iter().copied());
     let mut mime_types = Vec::new();
     for mime in extensions.map(mime_type) {
-        let offered: &[&'static str] = if mime.starts_with("application/vnd.") { &[mime, CUSTOM_TYPES_ALSO_OFFERED_AS] } else { &[mime] };
+        let offered: &[&'static str] = if mime.starts_with("application/vnd.") || mime.starts_with("application/x-") {
+            &[mime, CUSTOM_TYPES_ALSO_OFFERED_AS]
+        } else {
+            &[mime]
+        };
         for mime in offered {
             if !mime_types.contains(mime) { mime_types.push(*mime); }
         }
@@ -45,6 +49,7 @@ pub(crate) fn mime_type(extension: &str) -> &'static str {
         "avif" => "image/avif",
         "jxl" => "image/jxl",
         "psd" => "image/vnd.adobe.photoshop",
+        "clip" => "application/x-clip-studio-paint",
         "ora" => "image/openraster",
         "icc" | "icm" => "application/vnd.iccprofile",
         "json" => "application/json",
@@ -273,6 +278,10 @@ mod tests {
         assert_eq!((remembered.mime_types, remembered.initial_uri), (vec!["*/*"], None), "a file path is not a storage access location");
         assert_eq!(chooser_intent(&request(FileChooserMode::Save { name: "a.capystrokes".into() }, vec!["capystrokes"], None)).mime_types,
             ["application/octet-stream"]);
+        let layered = chooser_intent(&request(FileChooserMode::Open { multiple: true }, vec!["capy", "psd", "psb", "clip"], None));
+        assert!(layered.mime_types.contains(&"image/vnd.adobe.photoshop"));
+        assert!(layered.mime_types.contains(&"application/x-clip-studio-paint"));
+        assert!(layered.mime_types.contains(&"application/octet-stream"));
     }
 
     #[test]

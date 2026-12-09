@@ -5,6 +5,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+test-support = []
+
 [dependencies]
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }

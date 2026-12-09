@@ -378,6 +378,39 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
 }
 
 #[test]
+fn sut_image_tip_nearly_as_large_as_the_file_keeps_its_image() {
+    let mut state = 0x2545_F491_4F6C_DD1Du64;
+    let noise: Vec<u8> = (0..512 * 512).map(|_| {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state as u8
+    }).collect();
+    let tip_png = layer_core::tip_masks::encode_tip_png(512, 512, &noise).unwrap();
+    let mut pattern = vec![0u8; 6];
+    pattern.extend(utf16le("0:data:big-tip"));
+    pattern.extend([0, 0]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Big".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(pattern)]],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![vec![SqlValue::Text("0:data:big-tip".into()), SqlValue::Blob(tip_png.clone())]],
+        ),
+    ]);
+    assert!(2 * tip_png.len() > db.len(), "the tip and its cell payload must not fit the file size together");
+
+    let read = read_sut(&db, "big.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!(matches!(read.manifest.brushes[0].tip, Some(SavedBrushTip::Image { .. })), "{:?}", read.manifest.brushes[0].tip);
+    assert!(!read.notes.contains(&BrushImportNote::SutMissingMaterials));
+}
+
+#[test]
 fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
     let cancel = AtomicBool::new(false);
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
@@ -605,6 +638,14 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert!((sb.settings["pull"] - 0.75).abs() < 1e-5);
     assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);
     assert_eq!(sb.settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
+
+    assert_eq!(classify_prefix(&sut_db, "oil.sut"), PrefixClass::BrushArchive);
+    assert_eq!(classify_prefix(&sut_db, "misnamed.clip"), PrefixClass::BrushArchive);
+    assert_eq!(sqlite_schema_prefix_len(&sut_db[..256]), Some(16_384));
+    assert_eq!(detect_brush_format(b"CSFCHUNK\0\0\0\0\0\0\0\0", "painting.clip"), None);
+    assert_eq!(detect_brush_format(b"CSFCHUNK\0\0\0\0\0\0\0\0", "misnamed.sut"), None);
+    assert_eq!(classify_prefix(b"CSFCHUNK\0\0\0\0\0\0\0\0", "misnamed.sut"), PrefixClass::LayeredDrawing);
+    assert_eq!(classify_prefix(b"CSFCHUNK\0\0\0\0\0\0\0\0", "misnamed.png"), PrefixClass::LayeredDrawing);
 }
 
 #[test]

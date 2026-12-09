@@ -50,5 +50,6 @@ pollster = "0.4"
 
 [dev-dependencies]
 layer-core = { path = "../layer-core", features = ["test-support"] }
+layer-psd = { path = "../layer-psd", features = ["test-support"] }
 layer-render-wgpu = { path = "../layer-render-wgpu", features = ["test-support"] }
 resvg = { version = "0.50", default-features = false }

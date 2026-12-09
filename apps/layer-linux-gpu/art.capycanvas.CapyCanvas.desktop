@@ -51,6 +51,6 @@ Keywords[tr]=Çizim;Boyama;İllüstrasyon;
 Keywords[it]=Disegno;Pittura;Illustrazione;
 StartupNotify=true
 StartupWMClass=art.capycanvas.CapyCanvas
-MimeType=application/vnd.capycanvas;application/vnd.capycanvas.brushes;application/x-photoshop-brush;application/x-clip-studio-subtool;application/x-procreate-brush;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;image/vnd.adobe.photoshop;
+MimeType=application/vnd.capycanvas;application/vnd.capycanvas.brushes;application/x-photoshop-brush;application/x-clip-studio-subtool;application/x-procreate-brush;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;image/vnd.adobe.photoshop;application/x-clip-studio-paint;
 X-Purism-FormFactor=Workstation;Mobile;
 X-KDE-FormFactor=desktop;tablet;handset;

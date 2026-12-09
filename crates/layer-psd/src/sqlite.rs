@@ -1,56 +1,63 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+
 #[derive(Clone, Debug, PartialEq)]
-pub enum Value {
-    Null,
-    Int(i64),
-    Real(f64),
-    Text(String),
-    Blob(Vec<u8>),
-}
+pub enum Value { Null, Int(i64), Real(f64), Text(String), Blob(Vec<u8>) }
 
 impl Value {
     pub fn as_int(&self) -> Option<i64> {
-        match self {
-            Self::Int(v) => Some(*v),
-            Self::Real(v) if v.is_finite() => Some(*v as i64),
-            _ => None,
-        }
+        match self { Self::Int(v) => Some(*v), Self::Real(v) if v.is_finite() => Some(*v as i64), _ => None }
     }
     pub fn as_real(&self) -> Option<f64> {
-        match self {
-            Self::Int(v) => Some(*v as f64),
-            Self::Real(v) if v.is_finite() => Some(*v),
-            _ => None,
-        }
+        match self { Self::Int(v) => Some(*v as f64), Self::Real(v) if v.is_finite() => Some(*v), _ => None }
     }
-    pub fn as_text(&self) -> Option<&str> {
-        match self { Self::Text(t) => Some(t), _ => None }
-    }
-    pub fn as_blob(&self) -> Option<&[u8]> {
-        match self { Self::Blob(b) => Some(b), _ => None }
-    }
+    pub fn as_text(&self) -> Option<&str> { match self { Self::Text(t) => Some(t), _ => None } }
+    pub fn as_blob(&self) -> Option<&[u8]> { match self { Self::Blob(b) => Some(b), _ => None } }
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
-pub struct Table {
-    pub columns: Vec<String>,
-    pub rows: Vec<Vec<Value>>,
-}
+pub struct Table { pub columns: Vec<String>, pub rows: Vec<Vec<Value>> }
 
 impl Table {
     pub fn col(&self, name: &str) -> Option<usize> {
         self.columns.iter().position(|c| c.eq_ignore_ascii_case(name))
     }
-    pub fn get<'a>(&self, row: &'a [Value], name: &str) -> Option<&'a Value> {
-        row.get(self.col(name)?)
+    pub fn get<'a>(&self, row: &'a [Value], name: &str) -> Option<&'a Value> { row.get(self.col(name)?) }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SqliteReadError { Cancelled, LimitExceeded }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SqliteLimits {
+    pub max_rows: usize,
+    pub max_payload_bytes: usize,
+    pub max_value_bytes: usize,
+    pub max_live_bytes: usize,
+}
+
+impl SqliteLimits {
+    pub fn with_budget(budget_bytes: u64) -> Self {
+        let cap = usize::try_from(budget_bytes).unwrap_or(usize::MAX);
+        Self { max_rows: MOST_ROWS, max_payload_bytes: cap, max_value_bytes: cap, max_live_bytes: cap }
     }
 }
 
-pub struct Database<'a> {
-    bytes: &'a [u8],
-    page_size: usize,
-    usable: usize,
-    utf16: Option<bool>,
+struct Allowance { values: usize, live: usize }
+
+impl Allowance {
+    fn spent(&self) -> bool { self.values == 0 || self.live == 0 }
+
+    fn left(&self) -> usize { self.values.min(self.live) }
+
+    fn charge(&mut self, cost: usize) -> Result<(), SqliteReadError> {
+        if cost > self.left() { return Err(SqliteReadError::LimitExceeded); }
+        self.values -= cost;
+        self.live -= cost;
+        Ok(())
+    }
 }
+
+pub struct Database<'a> { bytes: &'a [u8], page_size: usize, usable: usize, utf16: Option<bool> }
 
 const MOST_ROWS: usize = 100_000;
 const MOST_PAYLOAD: usize = 64 << 20;
@@ -86,22 +93,38 @@ pub fn has_csp_schema(bytes: &[u8]) -> bool {
 }
 
 impl Database<'_> {
+    fn default_limits(&self) -> SqliteLimits {
+        let cap = self.bytes.len().min(MOST_PAYLOAD);
+        SqliteLimits { max_rows: MOST_ROWS, max_payload_bytes: cap, max_value_bytes: cap, max_live_bytes: cap.saturating_mul(2) }
+    }
+
     pub fn table(&self, name: &str) -> Option<Table> {
-        let schema = self.rows(1);
-        let entry = schema.iter().find(|(_, r)| {
+        self.table_inner(name, self.default_limits(), false, &mut || false).ok().flatten()
+    }
+
+    pub fn table_limited(&self, name: &str, limits: SqliteLimits, cancelled: &AtomicBool) -> Result<Option<Table>, SqliteReadError> {
+        self.table_limited_with(name, limits, &mut || cancelled.load(Ordering::Relaxed))
+    }
+
+    pub(crate) fn table_limited_with(&self, name: &str, limits: SqliteLimits, poll: &mut dyn FnMut() -> bool) -> Result<Option<Table>, SqliteReadError> {
+        self.table_inner(name, limits, true, poll)
+    }
+
+    fn table_inner(&self, name: &str, limits: SqliteLimits, strict: bool, poll: &mut dyn FnMut() -> bool) -> Result<Option<Table>, SqliteReadError> {
+        let schema = self.rows_inner(1, limits, strict, poll)?;
+        let Some(entry) = schema.iter().find(|(_, r)| {
             r.first().and_then(Value::as_text) == Some("table")
                 && r.get(1).and_then(Value::as_text).is_some_and(|n| n.eq_ignore_ascii_case(name))
-        })?;
-        let root = u32::try_from(entry.1.get(3)?.as_int()?).ok()?;
+        }) else { return Ok(None); };
+        let Some(root) = entry.1.get(3).and_then(Value::as_int).and_then(|v| u32::try_from(v).ok()) else { return Ok(None); };
         let sql = entry.1.get(4).and_then(Value::as_text).unwrap_or_default();
         let (columns, rowid) = columns(sql);
-        let rows = self.rows(root).into_iter().map(|(id, mut row)| {
-            if let Some(slot) = rowid.and_then(|at| row.get_mut(at)).filter(|v| **v == Value::Null) {
-                *slot = Value::Int(id);
-            }
+        drop(schema);
+        let rows = self.rows_inner(root, limits, strict, poll)?.into_iter().map(|(id, mut row)| {
+            if let Some(slot) = rowid.and_then(|at| row.get_mut(at)).filter(|v| **v == Value::Null) { *slot = Value::Int(id); }
             row
         }).collect();
-        Some(Table { columns, rows })
+        Ok(Some(Table { columns, rows }))
     }
 
     fn page(&self, n: u32) -> Option<&[u8]> {
@@ -110,17 +133,21 @@ impl Database<'_> {
     }
 
     fn rows(&self, root: u32) -> Vec<(i64, Vec<Value>)> {
+        self.rows_inner(root, self.default_limits(), false, &mut || false).unwrap_or_default()
+    }
+
+    fn rows_inner(&self, root: u32, limits: SqliteLimits, strict: bool, poll: &mut dyn FnMut() -> bool) -> Result<Vec<(i64, Vec<Value>)>, SqliteReadError> {
         let mut out = Vec::new();
         let mut seen = vec![false; self.bytes.len() / self.page_size + 1];
         let mut pending = vec![root];
-        let mut payload_budget = self.bytes.len().min(MOST_PAYLOAD);
-        let mut value_budget = payload_budget;
+        let mut payload_budget = limits.max_payload_bytes;
+        let mut allowance = Allowance { values: limits.max_value_bytes, live: limits.max_live_bytes };
         while let Some(n) = pending.pop() {
-            if out.len() >= MOST_ROWS || payload_budget == 0 || value_budget == 0 { break; }
-            match seen.get_mut(n as usize) {
-                Some(s) if !*s => *s = true,
-                _ => continue,
+            if poll() { return Err(SqliteReadError::Cancelled); }
+            if out.len() >= limits.max_rows || payload_budget == 0 || allowance.spent() {
+                return if strict { Err(SqliteReadError::LimitExceeded) } else { Ok(out) };
             }
+            match seen.get_mut(n as usize) { Some(s) if !*s => *s = true, _ => continue }
             let Some(page) = self.page(n) else { continue };
             let h = if n == 1 { 100 } else { 0 };
             let (Some(&kind), Some(count)) = (page.get(h), be16(page, h + 3)) else { continue };
@@ -134,24 +161,32 @@ impl Database<'_> {
                 }
                 0x0D => {
                     for i in 0..count {
+                        if i & 63 == 0 && poll() { return Err(SqliteReadError::Cancelled); }
                         let Some(at) = be16(page, h + 8 + 2 * usize::from(i)) else { break };
-                        if out.len() >= MOST_ROWS || payload_budget == 0 || value_budget == 0 { break; }
-                        if let Some(row) = self.cell(page, usize::from(at), &mut payload_budget, &mut value_budget) { out.push(row); }
+                        if out.len() >= limits.max_rows || payload_budget == 0 || allowance.spent() {
+                            return if strict { Err(SqliteReadError::LimitExceeded) } else { Ok(out) };
+                        }
+                        match self.cell(page, usize::from(at), limits.max_payload_bytes, &mut payload_budget, &mut allowance, poll) {
+                            Ok(Some(row)) => out.push(row),
+                            Ok(None) => {}
+                            Err(err) if strict => return Err(err),
+                            Err(_) => {}
+                        }
                     }
                 }
                 _ => {}
             }
         }
-        out
+        Ok(out)
     }
 
-    fn cell(&self, page: &[u8], at: usize, payload_budget: &mut usize, value_budget: &mut usize) -> Option<(i64, Vec<Value>)> {
-        let (len, a) = varint(page, at)?;
-        let (id, b) = varint(page, at.checked_add(a)?)?;
-        let len = usize::try_from(len).ok().filter(|l| *l <= MOST_PAYLOAD && *l <= *payload_budget)?;
-        let start = at.checked_add(a)?.checked_add(b)?;
-        let u = self.usable;
-        let most_here = u - 35;
+    fn cell(&self, page: &[u8], at: usize, max_payload: usize, payload_budget: &mut usize, allowance: &mut Allowance, poll: &mut dyn FnMut() -> bool) -> Result<Option<(i64, Vec<Value>)>, SqliteReadError> {
+        let Some((len, a)) = varint(page, at) else { return Ok(None) };
+        let Some((id, b)) = at.checked_add(a).and_then(|p| varint(page, p)) else { return Ok(None) };
+        let Ok(len) = usize::try_from(len) else { return Ok(None) };
+        if len > max_payload || len > *payload_budget { return Err(SqliteReadError::LimitExceeded); }
+        let Some(start) = at.checked_add(a).and_then(|p| p.checked_add(b)) else { return Ok(None) };
+        let (u, most_here) = (self.usable, self.usable - 35);
         let local = if len <= most_here {
             len
         } else {
@@ -159,65 +194,123 @@ impl Database<'_> {
             let k = least + (len - least) % (u - 4);
             if k <= most_here { k } else { least }
         };
-        *payload_budget = payload_budget.saturating_sub(len.max(1));
-        let mut payload = page.get(start..start.checked_add(local)?)?.to_vec();
-        let mut next = if local < len { be32(page, start.checked_add(local)?)? } else { 0 };
-        let mut hops = 0;
-        while payload.len() < len && next != 0 && hops < self.bytes.len() / self.page_size {
-            let over = self.page(next)?;
-            let take = (len - payload.len()).min(u - 4);
-            payload.extend_from_slice(over.get(4..4 + take)?);
-            next = be32(over, 0)?;
-            hops += 1;
+        let Some(head) = start.checked_add(local).and_then(|end| page.get(start..end)) else { return Ok(None) };
+        let first_over = if local < len {
+            match start.checked_add(local).and_then(|p| be32(page, p)) {
+                Some(p) if p != 0 => p,
+                _ => return Ok(None),
+            }
+        } else {
+            0
+        };
+        let total_pages = self.bytes.len() / self.page_size;
+        if local < len {
+            let max_over_bytes = total_pages.saturating_sub(1).saturating_mul(u - 4);
+            if len - local > max_over_bytes { return Ok(None); }
+            let (mut rem, mut cur, mut hops) = (len - local, first_over, 0usize);
+            while rem > 0 {
+                if hops & 63 == 0 && poll() { return Err(SqliteReadError::Cancelled); }
+                if cur == 0 || hops >= total_pages { return Ok(None); }
+                let Some(over) = self.page(cur) else { return Ok(None) };
+                let take = rem.min(u - 4);
+                if over.get(4..4 + take).is_none() { return Ok(None); }
+                rem -= take;
+                cur = match be32(over, 0) { Some(p) => p, None => return Ok(None) };
+                hops += 1;
+            }
         }
-        if payload.len() < len { return None; }
-        Some((id, self.record(&payload, value_budget)?))
+        allowance.live = allowance.live.checked_sub(len).ok_or(SqliteReadError::LimitExceeded)?;
+        *payload_budget = payload_budget.saturating_sub(len.max(1));
+        let parsed = self.payload(head, first_over, len, poll).and_then(|payload| match payload {
+            Some(payload) => self.record(&payload, allowance),
+            None => Ok(None),
+        });
+        allowance.live = allowance.live.saturating_add(len);
+        Ok(parsed?.map(|values| (id, values)))
     }
 
-    fn record(&self, payload: &[u8], budget: &mut usize) -> Option<Vec<Value>> {
-        let (header, mut at) = varint(payload, 0)?;
-        let header = usize::try_from(header).ok()?;
-        if header < at || header > payload.len() { return None; }
-        let mut body = header;
-        let mut values = Vec::new();
+    fn payload(&self, head: &[u8], first_over: u32, len: usize, poll: &mut dyn FnMut() -> bool) -> Result<Option<Vec<u8>>, SqliteReadError> {
+        let mut payload = Vec::new();
+        payload.try_reserve_exact(len).map_err(|_| SqliteReadError::LimitExceeded)?;
+        payload.extend_from_slice(head);
+        let (mut next, mut hops, total_pages) = (first_over, 0usize, self.bytes.len() / self.page_size);
+        while payload.len() < len && next != 0 && hops < total_pages {
+            if hops & 63 == 0 && poll() { return Err(SqliteReadError::Cancelled); }
+            let Some(over) = self.page(next) else { return Ok(None) };
+            let take = (len - payload.len()).min(self.usable - 4);
+            let Some(chunk) = over.get(4..4 + take) else { return Ok(None) };
+            payload.extend_from_slice(chunk);
+            let Some(next_page) = be32(over, 0) else { return Ok(None) };
+            next = next_page;
+            hops += 1;
+        }
+        Ok((payload.len() == len).then_some(payload))
+    }
+
+    fn record(&self, payload: &[u8], allowance: &mut Allowance) -> Result<Option<Vec<Value>>, SqliteReadError> {
+        let Some((header, mut at)) = varint(payload, 0) else { return Ok(None) };
+        let Ok(header) = usize::try_from(header) else { return Ok(None) };
+        if header < at || header > payload.len() { return Ok(None); }
+        let (mut body, mut values) = (header, Vec::new());
         while at < header {
-            let (kind, n) = varint(payload, at)?;
-            at = at.checked_add(n)?;
-            if at > header { return None; }
-            let (value, used, owned) = match kind {
-                0 => (Value::Null, 0, 0),
+            let Some((kind, n)) = varint(payload, at) else { return Ok(None) };
+            let Some(next_at) = at.checked_add(n) else { return Ok(None) };
+            at = next_at;
+            if at > header { return Ok(None); }
+            let (value, used) = match kind {
+                0 => {
+                    allowance.charge(size_of::<Value>())?;
+                    (Value::Null, 0)
+                }
                 1..=6 => {
                     let size = match kind { 5 => 6, 6 => 8, k => k as usize };
-                    let bytes = payload.get(body..body.checked_add(size)?)?;
+                    let Some(bytes) = body.checked_add(size).and_then(|e| payload.get(body..e)) else { return Ok(None) };
+                    allowance.charge(size_of::<Value>())?;
                     let mut v: i64 = if bytes.first().is_some_and(|b| b & 0x80 != 0) { -1 } else { 0 };
                     for &b in bytes { v = (v << 8) | i64::from(b); }
-                    (Value::Int(v), size, 0)
+                    (Value::Int(v), size)
                 }
                 7 => {
-                    let bytes = payload.get(body..body.checked_add(8)?)?;
-                    (Value::Real(f64::from_be_bytes(bytes.try_into().ok()?)), 8, 0)
+                    let Some(bytes) = body.checked_add(8).and_then(|e| payload.get(body..e)) else { return Ok(None) };
+                    let Ok(arr) = bytes.try_into() else { return Ok(None) };
+                    allowance.charge(size_of::<Value>())?;
+                    (Value::Real(f64::from_be_bytes(arr)), 8)
                 }
-                8 => (Value::Int(0), 0, 0),
-                9 => (Value::Int(1), 0, 0),
+                8 => {
+                    allowance.charge(size_of::<Value>())?;
+                    (Value::Int(0), 0)
+                }
+                9 => {
+                    allowance.charge(size_of::<Value>())?;
+                    (Value::Int(1), 0)
+                }
                 k if k >= 12 && k % 2 == 0 => {
-                    let size = usize::try_from((k - 12) / 2).ok()?;
-                    let bytes = payload.get(body..body.checked_add(size)?)?;
-                    (Value::Blob(bytes.to_vec()), size, size)
+                    let Ok(size) = usize::try_from((k - 12) / 2) else { return Ok(None) };
+                    let Some(bytes) = body.checked_add(size).and_then(|e| payload.get(body..e)) else { return Ok(None) };
+                    let cost = size_of::<Value>().checked_add(size).ok_or(SqliteReadError::LimitExceeded)?;
+                    allowance.charge(cost)?;
+                    let mut owned = Vec::new();
+                    owned.try_reserve_exact(size).map_err(|_| SqliteReadError::LimitExceeded)?;
+                    owned.extend_from_slice(bytes);
+                    (Value::Blob(owned), size)
                 }
                 k if k >= 13 => {
-                    let size = usize::try_from((k - 13) / 2).ok()?;
-                    let text = self.text(payload.get(body..body.checked_add(size)?)?);
-                    let owned = text.len();
-                    (Value::Text(text), size, owned)
+                    let Ok(size) = usize::try_from((k - 13) / 2) else { return Ok(None) };
+                    let Some(bytes) = body.checked_add(size).and_then(|e| payload.get(body..e)) else { return Ok(None) };
+                    let reserved = size_of::<Value>().checked_add(size).ok_or(SqliteReadError::LimitExceeded)?;
+                    if allowance.left() < reserved { return Err(SqliteReadError::LimitExceeded); }
+                    let text = self.text(bytes);
+                    let actual_cost = size_of::<Value>().checked_add(text.len()).ok_or(SqliteReadError::LimitExceeded)?;
+                    allowance.charge(actual_cost)?;
+                    (Value::Text(text), size)
                 }
-                _ => return None,
+                _ => return Ok(None),
             };
-            let cost = size_of::<Value>().checked_add(owned)?;
-            *budget = budget.checked_sub(cost)?;
-            body = body.checked_add(used)?;
+            let Some(next_body) = body.checked_add(used) else { return Ok(None) };
+            body = next_body;
             values.push(value);
         }
-        Some(values)
+        Ok(Some(values))
     }
 
     fn text(&self, bytes: &[u8]) -> String {
@@ -284,8 +377,8 @@ fn varint(b: &[u8], at: usize) -> Option<(i64, usize)> {
     None
 }
 
-#[cfg(test)]
-pub(crate) fn test_database(tables: &[(&str, &str, Vec<Vec<Value>>)]) -> Vec<u8> {
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_database(tables: &[(&str, &str, Vec<Vec<Value>>)]) -> Vec<u8> {
     const PAGE: usize = 16384;
     fn put_varint(out: &mut Vec<u8>, mut v: u64) {
         let mut bytes = vec![(v & 0x7F) as u8];

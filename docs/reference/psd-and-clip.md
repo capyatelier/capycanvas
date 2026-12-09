@@ -1,0 +1,116 @@
+# PSD and Clip Studio interchange
+
+[Implementation references](README.md) · [Open, import and drop](../ui/open-and-import.md) · [Capy package contract](capy-package.md)
+
+Capy Canvas imports layered Photoshop (`.psd`, `.psb`) and Clip Studio Paint
+(`.clip`) files into Drawings and exports layered `.psd` and `.psb` files from
+**Export image**. User-facing open, drop, batch-import, report and layer-note
+rules live in [open and import](../ui/open-and-import.md); persisted report and
+note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
+[package contract](capy-package.md#object-records-and-defaults).
+
+## PSD and PSB import mapping
+
+| Source | Drawing |
+| --- | --- |
+| Pixel layers, groups, Pass Through, opacity, 24 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. |
+| 8- and 16-bit RGB or Gray | Perceptual documents of the same depth. 16-bit samples are stored 0–65535. |
+| 32-bit | Float, Linear light. |
+| Adobe RGB, sRGB, Display P3, ProPhoto, no profile | The same working space; RGB with no profile is sRGB. |
+| Other RGB profiles, CMYK and Lab with a profile | Converted ("colors may shift"). CMYK without a profile is refused per the [color policy](../ui/color-management.md). |
+| Adjustment layers | The Capy filter of the same kind, with converted settings. Curves, Hue/Saturation and legacy Brightness/Contrast are reported as close matches. |
+| An adjustment clipped to a run | Isolated groups: the base and members below it, then the adjustment, with later members clipped to the outer group. |
+| Pass Through with Fill below 100%, styles, Blend If, or as a clip base holding an adjustment | An isolated group. |
+| Fill layer as a clip base | Wrapped in an isolated group. |
+| Text, smart objects, 3D, video, frames | The stored pixels. A smart object's filter mask is mixed in from the file's `FEid` data. |
+| Shapes with solid fill and centered stroke | Vector layers; other shapes become pixels. |
+| Vector mask, density, feather | Painted into the layer mask. |
+| Bitmap, Indexed, Duotone, Multichannel | One layer from the saved image. |
+| Guides, alpha channels, resolution, transparency and full locks, XMP, EXIF | Guides, saved selections and the same metadata values. |
+
+## Clip Studio `.clip` import mapping
+
+Clip Studio files (`CSFCHUNK` header followed by `CHNK` chunks: `Head`, `Exta`,
+`SQLi`, `Foot`) decode into an in-memory `psd_format::PsdFile` and run through
+the same `layer-psd` importer, limits and cancellation path as PSD/PSB. See
+[open and import](../ui/open-and-import.md#layered-import-behaviour) for
+Compare, flattened-preview, report and layer-note behaviour.
+
+- **Shared SQLite reader.** `crates/layer-psd/src/sqlite.rs` is the workspace's
+  single pure-Rust read-only SQLite B-tree reader (also reused for `.sut` brush
+  imports in `layer-host`). It supports overflow pages, cancellation and strict
+  row/payload/value budgets, compiles on `wasm32`, and links no C SQLite.
+- **Layer tree and raster tiles.** Layers are linked by `MainId` from
+  `Canvas.CanvasRootFolder` through `LayerFirstChildIndex` and
+  `LayerNextIndex`. Raster and mask mipmaps resolve `Mipmap.MainId` →
+  `MipmapInfo.MainId` → `Offscreen.MainId` → `Exta` `BlockData` chunks of
+  zlib-compressed 256×256 tiles, decoded band-by-band into PackBits RLE channels
+  with empty-block cropping.
+- **Layer properties and blend modes.** All 28 Clip Studio blend modes map to
+  `BlendMode` (Glow Dodge `10` and Add (Glow) `12` map to Color Dodge / Linear
+  Dodge with `TransparencyShapesLayerOff` reported; unknown modes substitute
+  with a report item). Opacity (`0..=256` scaled to `0..=255`), clipping,
+  visibility, Draft (`OutputAttribute != 0` imported hidden), full and alpha
+  locks (`LayerLock`), linked/disabled masks and palette color (`lclr`) carry
+  over.
+- **Correction, fill and effect layers.** `FilterLayerInfo` maps Brightness/Contrast
+  (`1`), Levels (`2`), Tone Curve (`3`, quadratic Bezier LUT), Hue/Saturation
+  (`4`) and Invert (`6`) to live filters; unsupported correction kinds report
+  under Not imported. `DrawColorEnable` and flat `GradationFillInfo` become
+  solid color fills; linear and radial `GradationFillInfo` become live gradient
+  fills, while unsupported shapes, repeats or stop curves fall back to rendered
+  pixels. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not imported` + layer
+  note); Tone (`EffectTone`) reports as unrecognized layer data (`cTon`).
+- **Text, vector, frame and 3D layers.** Kept as rendered pixels and reported
+  under Converted when `RenderMipmap` has pixels; reported under Not imported
+  when no rendered pixels exist.
+- **Preview image.** `CanvasPreview.ImageData` PNG decodes and scales to canvas
+  dimensions as the file's saved composite; when absent, `VersionInfo` marks
+  `has_real_merged_data = false`.
+
+## Import report categories
+
+- **Not imported (picture changes):** layer styles by name, Blend If, knockout,
+  Transparency Shapes Layer off, Fill in the eight special modes, Dissolve,
+  Darker Color and Lighter Color (naming the substituted mode), text without
+  stored pixels, adjustments Capy cannot evaluate, and unrecognized layer data
+  (with or without pixels). A muted footer line counts document-level extras
+  with no layer: layer comps, paths, slices, notes, samplers, timeline, spot
+  channels, labels, pixel and position locks, and linked layers.
+- **Converted (kept in another form):** text, smart objects, unsupported shapes,
+  gradient fills, vector masks, mask density and feather, 3D, video and frames
+  saved as pixels; clipped adjustments, fill clip bases and isolated Pass
+  Through groups; Fill opacity folded into Opacity in normal modes; artboards as
+  groups; color space conversions; and close-match adjustments (Curves,
+  Hue/Saturation, legacy Brightness/Contrast, Posterize, Threshold).
+
+## PSD and PSB export
+
+**Export image** includes Photoshop (PSD) for standard and HDR drawings.
+
+- **Dialog:** the Size, Color and Comparison pages hide for PSD. **Changes in
+  PSD** lists what is merged, saved as pixels or blends differently, or reports
+  "Everything is kept as layers."
+- **Depth and PSB:** 16-bit float writes as 32-bit float. Drawings exceeding
+  30,000 pixels on a side or an estimated 2 GB choose `.psb` before the save
+  dialog opens so the suggested extension matches.
+- **Layer baking:** filters Photoshop lacks, vector layers, image layers
+  (including content beyond the canvas), Paper layers and wet paint bake to
+  pixel layers in place. A baked filter affecting layers below becomes a pixel
+  layer of the composited result while the replaced layers stay hidden inside an
+  editable group so their colors do not double-apply.
+- **Export Again:** compares affected layers against the previous export,
+  surfaces new losses before writing, and replaces the target file atomically so
+  a failed export never overwrites the last good file.
+
+## Code layout
+
+| Path | Responsibility |
+| --- | --- |
+| `crates/psd-format` | PSD/PSB binary reader and writer adapted from `craft-psd` (see [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)). |
+| `crates/layer-psd` | Pure shared Rust (no GPU or UI): `sqlite.rs` shared SQLite reader, `clip/` `.clip`-to-`PsdFile` decoder, PSD/PSB import with `ImportReport`, and PSD/PSB export with `ExportReport`. Checks dimensions, layer count and memory budget before decoding and honours `&AtomicBool` cancellation. |
+| `crates/layer-render-wgpu` | Snapshot baking for PSD export (including off-canvas layer bounds) and gallery previews on worker lanes. |
+| `crates/layer-core` | Registered ancillary, copy-safe `capy.import-report/1` and `capy.import-note/1` package records. |
+| `crates/layer-ui`, `crates/layer-ui-app` | Contents-first import routing (`ImportPolicy`, `classify_import_file_kind`), report and batch summary view models, layer notes, Compare / Use Flattened Image / Clear Notes / Dismiss actions, `ExportFormat::Psd`, and Fluent catalogs. |
+| `crates/layer-ui-owner` | `import_psd_as_capy`, `GallerySaveSchedule::for_pending_import`, worker-lane decoding (native and Web chunked sources) and Drawings batch import. |
+| `apps/*` | Platform Open With / Share registrations for `.psd`, `.psb` and `.clip` (Linux MIME + desktop entries, Apple UTIs + `Info.plist`, Windows NSIS/MSIX, Web manifest, Android manifest). |

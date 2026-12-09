@@ -3,7 +3,7 @@ pub mod capybrushes;
 pub mod classify;
 pub mod plist;
 pub mod procreate;
-pub mod sqlite;
+pub use layer_psd::sqlite;
 pub mod sut;
 #[cfg(test)]
 mod tests;
@@ -30,7 +30,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 pub use abr::{export_abr, read_abr};
 pub use layer_ui::brush_pack::abr_export_loss_notes;
 pub use capybrushes::{ReadBrushArchive, read_capybrushes, write_capybrushes};
-pub use classify::{BrushFileFormat, PrefixClass, WorkspaceFileKind, classify_prefix, detect_brush_format};
+pub use classify::{BrushFileFormat, PrefixClass, WorkspaceFileKind, classify_prefix, detect_brush_format, sqlite_schema_prefix_len};
 pub use procreate::{is_procreate_zip, read_procreate};
 pub use sut::read_sut;
 

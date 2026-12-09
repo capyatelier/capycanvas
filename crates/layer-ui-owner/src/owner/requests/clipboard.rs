@@ -38,6 +38,8 @@ pub(super) async fn read_images_async(
     mut images: layer_ui::ImageImportBatch,
     sources: Vec<ImageSource>,
     psd_worker: Option<WorkerLane>,
+    require_worker_for_layered: bool,
+    localization: Arc<layer_ui::Localizer>,
     cancelled: CaptureControl,
     yielder: TurnYielder,
 ) -> Result<Imported, String> {
@@ -46,9 +48,12 @@ pub(super) async fn read_images_async(
         match source {
             ImageSource::File(file) => {
                 let name = std::path::Path::new(file.name()).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-                if let Some(lane) = psd_worker.as_ref()
+                if (require_worker_for_layered || psd_worker.is_some())
                     && psd_worker::is_psd_file_async(&file).await?
                 {
+                    let Some(lane) = psd_worker.as_ref() else {
+                        return Err(localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string());
+                    };
                     let input_file = psd_worker::worker_input_file(&file);
                     match lane.call_file(psd_worker::psd_place_file_worker_job, Vec::new(), input_file).await {
                         Outcome::Done(output) => {
@@ -122,13 +127,15 @@ impl HostRequests {
         let images = layer_ui::ImageImportBatch::new(session.state().settings.photo_open, session.engine().document().composition().color.space,
             layer_ui::photo_decode_limits());
         let cancelled = self.running.get(&id).cloned().unwrap_or_default();
-        if cfg!(target_arch = "wasm32")
-            && let Some(lane) = self.psd_worker.clone()
-        {
+        if cfg!(target_arch = "wasm32") {
+            let lane = self.psd_worker.clone();
             let yielder = self.worker.turn_yielder();
-            self.psd_worker_job.set(Some(id));
+            let localization = session.localization().clone();
+            if lane.is_some() {
+                self.psd_worker_job.set(Some(id));
+            }
             self.submit_async(id, move || async move {
-                ResultKind::Clip(ClipResult::Imported(read_images_async(images, sources, Some(lane), cancelled, yielder).await, context))
+                ResultKind::Clip(ClipResult::Imported(read_images_async(images, sources, lane, true, localization, cancelled, yielder).await, context))
             });
             return;
         }

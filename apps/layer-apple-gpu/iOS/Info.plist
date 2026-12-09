@@ -29,6 +29,7 @@
 				<string>com.ilm.openexr-image</string>
 				<string>com.adobe.photoshop-image</string>
 				<string>com.adobe.photoshop-large-document</string>
+				<string>jp.co.celsys.clipstudio-paint</string>
 			</array>
 		</dict>
 		<dict>
@@ -373,6 +374,25 @@
 				</array>
 				<key>public.mime-type</key>
 				<string>application/x-procreate-brush</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.image</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Clip Studio Paint Document</string>
+			<key>UTTypeIdentifier</key>
+			<string>jp.co.celsys.clipstudio-paint</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>clip</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-clip-studio-paint</string>
 			</dict>
 		</dict>
 	</array>

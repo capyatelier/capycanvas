@@ -493,7 +493,7 @@ struct ActiveGalleryImport {
 }
 
 struct QueuedGalleryImport {
-    files: Vec<FileHandle>,
+    files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
     stack: Option<String>,
     save_folder: FolderId,
 }
@@ -837,7 +837,7 @@ fn gallery_file_location(path: &std::path::Path, entry: &GalleryRef) -> Document
 }
 
 fn gallery_import_chooser(localization: &Localizer) -> FileChooserRequest {
-    let mut extensions = vec!["capy", "psd", "psb"];
+    let mut extensions = vec!["capy", "psd", "psb", "clip"];
     extensions.extend(layer_color::photo::extensions());
     let title = localization.text(MessageId::GALLERY_IMPORT);
     FileChooserRequest {
@@ -2817,12 +2817,20 @@ impl OwnerRuntime {
     }
 
     pub(super) fn import_gallery_files(&mut self, files: Vec<FileHandle>) {
+        let classified = files.into_iter().map(|file| (file, None)).collect();
+        self.import_gallery_files_classified(classified);
+    }
+
+    pub(super) fn import_gallery_files_classified(
+        &mut self,
+        files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
+    ) {
         if !self.gallery.is_enabled() {
             return;
         }
-        let files: Vec<FileHandle> = files
+        let files: Vec<(FileHandle, Option<GalleryImportFileKind>)> = files
             .into_iter()
-            .filter(|file| !is_system_import_file(file.name()))
+            .filter(|(file, _)| !is_system_import_file(file.name()))
             .collect();
         if files.is_empty() {
             return;
@@ -2905,7 +2913,7 @@ impl OwnerRuntime {
         self.gallery.next_import_batch_id = self.gallery.next_import_batch_id.wrapping_add(1).max(1);
         let cancel = Arc::new(AtomicBool::new(false));
         let total = files.len();
-        let first_name = import_desired_name(files[0].name(), &localization);
+        let first_name = import_desired_name(files[0].0.name(), &localization);
         self.gallery.active_import = Some(ActiveGalleryImport {
             batch_id,
             cancel: Arc::clone(&cancel),
@@ -2922,7 +2930,7 @@ impl OwnerRuntime {
         self.publish_gallery_snapshot();
 
         if total == 1 {
-            let file = files.into_iter().next().unwrap();
+            let (file, preclassified) = files.into_iter().next().unwrap();
             lane.request_async(
                 || false,
                 move || async move {
@@ -2932,9 +2940,10 @@ impl OwnerRuntime {
                         yielder,
                         memory_budget: &memory_budget,
                     };
-                    import_single_gallery_file(
+                    import_single_gallery_file_classified(
                         backend.as_ref(),
                         &file,
+                        preclassified,
                         &save_folder,
                         stack.as_deref(),
                         &device_name,
@@ -2967,7 +2976,7 @@ impl OwnerRuntime {
             return;
         }
 
-        let file_names: Vec<String> = files.iter().map(|file| file.name().to_owned()).collect();
+        let file_names: Vec<String> = files.iter().map(|(file, _)| file.name().to_owned()).collect();
         let recorded = Arc::new(Mutex::new(Vec::<GalleryImportFileOutcome>::with_capacity(total)));
         let recorded_done = Arc::clone(&recorded);
         let step_owner = owner.clone();
@@ -2988,10 +2997,10 @@ impl OwnerRuntime {
                         guard.push(outcome.clone());
                     }
                 };
-                for (index, file) in files.iter().enumerate() {
+                for (index, (file, preclassified)) in files.iter().enumerate() {
                     if cancel.load(Ordering::Relaxed) {
                         was_cancelled = true;
-                        for remaining in &files[index..] {
+                        for (remaining, _) in &files[index..] {
                             let item = GalleryImportFileOutcome::Cancelled {
                                 file_name: remaining.name().to_owned(),
                             };
@@ -3000,9 +3009,10 @@ impl OwnerRuntime {
                         }
                         break;
                     }
-                    let outcome = import_batch_gallery_file(
+                    let outcome = import_batch_gallery_file_classified(
                         backend.as_ref(),
                         file,
+                        *preclassified,
                         &save_folder,
                         stack.as_deref(),
                         &device_name,
@@ -3016,7 +3026,7 @@ impl OwnerRuntime {
                     .await;
                     let next_name = files
                         .get(index + 1)
-                        .map(|next| import_desired_name(next.name(), &localization));
+                        .map(|(next, _)| import_desired_name(next.name(), &localization));
                     match outcome {
                         BatchFileStep::Done {
                             outcome,
@@ -3039,7 +3049,7 @@ impl OwnerRuntime {
                                 },
                             )));
                             if was_cancelled {
-                                for remaining in &files[index + 1..] {
+                                for (remaining, _) in &files[index + 1..] {
                                     let item = GalleryImportFileOutcome::Cancelled {
                                         file_name: remaining.name().to_owned(),
                                     };
@@ -3061,7 +3071,7 @@ impl OwnerRuntime {
                             };
                             record(&first);
                             outcomes.push(first);
-                            for remaining in &files[index + 1..] {
+                            for (remaining, _) in &files[index + 1..] {
                                 let item = GalleryImportFileOutcome::Failed {
                                     file_name: remaining.name().to_owned(),
                                     reason: reason.clone(),
@@ -4809,15 +4819,18 @@ type PrefetchedReader = (Vec<u8>, Box<dyn ctk_runtime::services::ReadSeek>);
 const IMPORT_SNIFF_PREFIX_BYTES: usize = 256;
 
 fn classify_gallery_import_prefix(file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
-    if prefix.starts_with(b"8BPS") {
-        return GalleryImportFileKind::Psd;
-    }
-    match layer_host::brush_files::classify_prefix(prefix, file_name) {
+    gallery_import_kind(layer_host::brush_files::classify_prefix(prefix, file_name), file_name, prefix)
+}
+
+pub(super) fn gallery_import_kind(class: layer_host::brush_files::PrefixClass, file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
+    match class {
         layer_host::brush_files::PrefixClass::BrushArchive
         | layer_host::brush_files::PrefixClass::WorkspacePackage(_) => {
             GalleryImportFileKind::Unsupported
         }
         layer_host::brush_files::PrefixClass::Drawing => GalleryImportFileKind::Capy,
+        layer_host::brush_files::PrefixClass::LayeredDrawing => GalleryImportFileKind::Psd,
+        layer_host::brush_files::PrefixClass::Image => GalleryImportFileKind::Image,
         layer_host::brush_files::PrefixClass::Other => {
             let kind = classify_import_file_kind(file_name, prefix);
             if prefix.starts_with(b"PK\x03\x04") && kind == GalleryImportFileKind::Image {
@@ -5330,10 +5343,32 @@ fn gallery_drawing_from_save(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn import_single_gallery_file(
     backend: &dyn GalleryBackend,
     file: &FileHandle,
+    folder: &FolderId,
+    stack: Option<&str>,
+    device_name: &str,
+    decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: layer_ui::PhotoOpenPolicy,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> SingleGalleryImportResult {
+    import_single_gallery_file_classified(
+        backend, file, None, folder, stack, device_name, decoder, policy, gpu, runtime, localization, cancelled,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_single_gallery_file_classified(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    preclassified: Option<GalleryImportFileKind>,
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
@@ -5349,8 +5384,9 @@ async fn import_single_gallery_file(
     }
     let file_name = file.name().to_owned();
     let desired = import_desired_name(&file_name, localization);
-    let (kind, prefetched) =
-        match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
+    let (kind, prefetched) = match preclassified {
+        Some(kind) => (kind, None),
+        None => match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
             Ok(classified) => classified,
             Err(reason) => {
                 return SingleGalleryImportResult::Failed {
@@ -5358,7 +5394,8 @@ async fn import_single_gallery_file(
                     access_banner: None,
                 };
             }
-        };
+        },
+    };
     match kind {
         GalleryImportFileKind::Unsupported => SingleGalleryImportResult::Failed {
             reason: localization
@@ -5470,6 +5507,7 @@ async fn import_single_gallery_file(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn import_batch_gallery_file(
     backend: &dyn GalleryBackend,
@@ -5484,10 +5522,32 @@ async fn import_batch_gallery_file(
     localization: &Localizer,
     cancelled: &Arc<AtomicBool>,
 ) -> BatchFileStep {
+    import_batch_gallery_file_classified(
+        backend, file, None, folder, stack, device_name, decoder, policy, gpu, runtime, localization, cancelled,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn import_batch_gallery_file_classified(
+    backend: &dyn GalleryBackend,
+    file: &FileHandle,
+    preclassified: Option<GalleryImportFileKind>,
+    folder: &FolderId,
+    stack: Option<&str>,
+    device_name: &str,
+    decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: layer_ui::PhotoOpenPolicy,
+    gpu: Option<&SnapshotGpu>,
+    runtime: &GalleryImportRuntime<'_>,
+    localization: &Localizer,
+    cancelled: &Arc<AtomicBool>,
+) -> BatchFileStep {
     let file_name = file.name().to_owned();
     let desired = import_desired_name(&file_name, localization);
-    let (kind, prefetched) =
-        match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
+    let (kind, prefetched) = match preclassified {
+        Some(kind) => (kind, None),
+        None => match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
             Ok(classified) => classified,
             Err(reason) => {
                 return BatchFileStep::Done {
@@ -5496,7 +5556,8 @@ async fn import_batch_gallery_file(
                     preview_thumb: None,
                 };
             }
-        };
+        },
+    };
     match kind {
         GalleryImportFileKind::Unsupported => BatchFileStep::Done {
             outcome: GalleryImportFileOutcome::Unsupported { file_name },
@@ -6082,7 +6143,7 @@ async fn import_psd_as_capy_with_prefetched(
     {
         let _ = (prefetched, gpu, need_document);
         return Err(ImportFileError::File(
-            localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
+            localization.text(MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string(),
         ));
     }
 
@@ -11445,6 +11506,7 @@ mod tests {
     #[derive(Default)]
     struct GuardedWebMetrics {
         opens: std::sync::atomic::AtomicUsize,
+        prefix_reads: std::sync::atomic::AtomicUsize,
         bytes_read: std::sync::atomic::AtomicUsize,
         ensure_calls: std::sync::atomic::AtomicUsize,
         hit_eof: AtomicBool,
@@ -11539,6 +11601,7 @@ mod tests {
             Ok(Box::new(GuardedWebReader { source: self.source.clone(), pos: 0, metrics: Arc::clone(&self.metrics) }))
         }
         fn read_prefix(&self, max_bytes: usize, done: ctk_runtime::services::Completion<Vec<u8>>) {
+            self.metrics.prefix_reads.fetch_add(1, Ordering::Relaxed);
             let prefix = match &self.source {
                 GuardedWebSource::Bytes(bytes) => bytes[..max_bytes.min(bytes.len())].to_vec(),
                 GuardedWebSource::SyntheticZip(_) => b"PK\x03\x04"[..max_bytes.min(4)].to_vec(),
@@ -11595,7 +11658,7 @@ mod tests {
 
         assert_eq!(
             layer_host::brush_files::classify_prefix(&psd_bytes[..psd_bytes.len().min(256)], "Poster.abr"),
-            layer_host::brush_files::PrefixClass::Other
+            layer_host::brush_files::PrefixClass::LayeredDrawing
         );
 
         let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
@@ -12592,5 +12655,205 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clip_studio_gallery_drop_chooser_and_magic_routing() {
+        let localization = Localizer::shared(layer_ui::UiLanguage::English);
+        let chooser = gallery_import_chooser(&localization);
+        assert!(chooser.filters[0].extensions.contains(&"clip"));
+        assert_eq!(
+            classify_gallery_import_prefix("brushes.sut", b"CSFCHUNK\0\0\0\0\0\0\0\0"),
+            GalleryImportFileKind::Psd,
+        );
+
+        let (dir, roots) = temp_roots("m5-clip-gallery-import");
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: layer_ui::gallery::FolderRole::Primary,
+                    kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                    path: primary.clone(),
+                    access_override: None,
+                },
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: layer_ui::gallery::FolderRole::Fallback,
+                    kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                    path: roots.fallback_gallery(),
+                    access_override: None,
+                },
+            ],
+            layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+        ));
+
+        let clip_path = dir.join("PageOne.clip");
+        std::fs::write(&clip_path, layer_psd::clip::test_clip_sample()).unwrap();
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&clip_path)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_progress.is_none()
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "PageOne")
+        }));
+        assert!(primary.join("PageOne.capy").is_file());
+    }
+
+    #[test]
+    fn clip_studio_content_kind_routes_through_canvas_and_gallery_dispatch() {
+        let (dir, roots) = temp_roots("m5-content-kind-dispatch");
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = Arc::new(layer_host::gallery::NativeGalleryBackend::new(
+            vec![
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::primary(),
+                    role: layer_ui::gallery::FolderRole::Primary,
+                    kind: layer_ui::gallery::GalleryFolderKind::Documents { folder_name: None },
+                    path: primary.clone(),
+                    access_override: None,
+                },
+                layer_host::gallery::GalleryFolderRoot {
+                    id: FolderId::fallback(),
+                    role: layer_ui::gallery::FolderRole::Fallback,
+                    kind: layer_ui::gallery::GalleryFolderKind::OnDevice,
+                    path: roots.fallback_gallery(),
+                    access_override: None,
+                },
+            ],
+            layer_host::gallery::ThumbnailCache::new(roots.thumbnails()),
+        ));
+
+        let clip_bytes = layer_psd::clip::test_clip_sample();
+        let clip_as_sut = dir.join("Poster.sut");
+        let clip_as_png = dir.join("Illustration.png");
+        std::fs::write(&clip_as_sut, &clip_bytes).unwrap();
+        std::fs::write(&clip_as_png, &clip_bytes).unwrap();
+
+        let sut_bytes = layer_psd::sqlite::test_database(&[
+            ("Manager", "CREATE TABLE Manager(RootUuid BLOB)", vec![vec![layer_psd::sqlite::Value::Blob(vec![1, 1, 1, 1])]]),
+            ("Node", "CREATE TABLE Node(NodeUuid BLOB, NodeName TEXT, NodeVariantID INTEGER, NodeFirstChildUuid BLOB, NodeNextUuid BLOB)", vec![
+                vec![layer_psd::sqlite::Value::Blob(vec![1, 1, 1, 1]), layer_psd::sqlite::Value::Text("Root".into()), layer_psd::sqlite::Value::Int(0), layer_psd::sqlite::Value::Blob(vec![2, 2, 2, 2]), layer_psd::sqlite::Value::Blob(vec![0])],
+                vec![layer_psd::sqlite::Value::Blob(vec![2, 2, 2, 2]), layer_psd::sqlite::Value::Text("Ink".into()), layer_psd::sqlite::Value::Int(1), layer_psd::sqlite::Value::Blob(vec![0]), layer_psd::sqlite::Value::Blob(vec![0])],
+            ]),
+            ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL)", vec![
+                vec![layer_psd::sqlite::Value::Int(1), layer_psd::sqlite::Value::Real(24.0)],
+            ]),
+        ]);
+        let sut_as_clip = dir.join("Brush.clip");
+        std::fs::write(&sut_as_clip, &sut_bytes).unwrap();
+
+        let page_size = 16_384usize;
+        let mut multipage_sut = sut_bytes.clone();
+        let leaf_page_num = (multipage_sut.len() / page_size + 1) as u32;
+        let mut moved_schema = vec![0u8; page_size];
+        moved_schema[0] = 0x0D;
+        let cell_count = u16::from_be_bytes([multipage_sut[103], multipage_sut[104]]) as usize;
+        let cell_start = u16::from_be_bytes([multipage_sut[105], multipage_sut[106]]) as usize;
+        moved_schema[3..5].copy_from_slice(&(cell_count as u16).to_be_bytes());
+        moved_schema[5..7].copy_from_slice(&(cell_start as u16).to_be_bytes());
+        moved_schema[8..8 + 2 * cell_count].copy_from_slice(&multipage_sut[108..108 + 2 * cell_count]);
+        moved_schema[cell_start..page_size].copy_from_slice(&multipage_sut[cell_start..page_size]);
+        multipage_sut[100..page_size].fill(0);
+        multipage_sut[100] = 0x05;
+        multipage_sut[108..112].copy_from_slice(&leaf_page_num.to_be_bytes());
+        multipage_sut.extend_from_slice(&moved_schema);
+        assert!(!layer_psd::sqlite::has_csp_schema(&multipage_sut[..page_size]));
+        assert!(layer_psd::sqlite::has_csp_schema(&multipage_sut));
+
+        let web_file = |name: &str, bytes: &[u8]| {
+            let source: Arc<[u8]> = Arc::from(bytes);
+            let len = source.len() as u64;
+            GuardedWebFile::handle(name, GuardedWebSource::Bytes(source), Some(len), None, None)
+        };
+        let (brush_file, brush_m) = web_file("MultiPageBrush.clip", &multipage_sut);
+        let (notes_file, notes_m) = web_file("Notes.txt", b"plain text notes");
+        let (notes_a_file, notes_a_m) = web_file("Notes A.txt", b"plain text notes");
+        let (notes_b_file, notes_b_m) = web_file("Notes B.txt", b"plain text notes");
+
+        let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&FileHandle::local(&sut_as_clip), false)).unwrap();
+        assert_eq!(kind, GalleryImportFileKind::Unsupported);
+
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);
+        assert!(settle_until(&mut owner, |o| matches!(o.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.screen == ScreenMode::Gallery));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![notes_a_file, notes_b_file],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_progress.is_none() && o.runtime().gallery.state.import_summary.is_some()
+        }));
+        for metrics in [&notes_a_m, &notes_b_m] {
+            assert_eq!(metrics.prefix_reads.load(Ordering::Relaxed), 1, "Drawings must reuse the drop classification");
+            assert_eq!(metrics.opens.load(Ordering::Relaxed), 0, "Drawings must not open an unsupported file");
+        }
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportSummaryClose });
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.import_summary.is_none()));
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&clip_as_sut)],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_progress.is_none()
+                && o.runtime().gallery.state.drawings.iter().any(|d| d.name == "Poster")
+        }));
+        assert!(primary.join("Poster.capy").is_file());
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&clip_as_png)],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.session().import_report_view().is_some_and(|v| v.subtitle.contains("Illustration.png"))
+        }));
+        assert_eq!(owner.session().engine().document().composition().size, [16, 16]);
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(&clip_as_sut)],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.session().import_report_view().is_some_and(|v| v.subtitle.contains("Poster.sut"))
+        }));
+
+        let notice_before = owner.session().last_notice_id();
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![brush_file, notes_file],
+            target: layer_ui::FileDropTarget::Gallery,
+            position_logical: [400.0, 400.0],
+        });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().gallery.state.import_progress.is_none()
+                && o.session().last_notice_id() > notice_before
+                && matches!(
+                    o.session().state().brush_settings.as_ref().and_then(|s| s.library.as_ref()?.sheet.as_ref()),
+                    Some(layer_ui::BrushLibrarySheetView::Import { .. })
+                )
+        }), "a multi-page SQLite Brush.clip dropped on Drawings must reach Brushes");
+        assert_eq!(brush_m.prefix_reads.load(Ordering::Relaxed), 1);
+        assert_eq!(brush_m.opens.load(Ordering::Relaxed), 1, "only the brush import reads the brush");
+        assert_eq!(notes_m.prefix_reads.load(Ordering::Relaxed), 1, "Drawings must reuse the drop classification");
+        assert_eq!(notes_m.opens.load(Ordering::Relaxed), 0);
     }
 }

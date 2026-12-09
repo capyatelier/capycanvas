@@ -138,6 +138,10 @@ pub enum ImportReportKind {
     },
     TextWithoutPixels,
     SmartObjectWithoutPixels,
+    ToneEffect,
+    VectorWithoutPixels,
+    FrameWithoutPixels,
+    ThreeDWithoutPixels,
     UnsupportedAdjustment {
         key: String,
     },
@@ -211,6 +215,10 @@ impl ImportReportKind {
             | Self::BlendModeSubstituted { .. }
             | Self::TextWithoutPixels
             | Self::SmartObjectWithoutPixels
+            | Self::ToneEffect
+            | Self::VectorWithoutPixels
+            | Self::FrameWithoutPixels
+            | Self::ThreeDWithoutPixels
             | Self::UnsupportedAdjustment { .. }
             | Self::UnsupportedFillWithoutPixels { .. }
             | Self::UnrecognizedLayerData { .. }
@@ -361,6 +369,18 @@ impl ImportReportKind {
             }
             Self::SmartObjectWithoutPixels => {
                 map.insert("kind".into(), "smart_object_without_pixels".into());
+            }
+            Self::ToneEffect => {
+                map.insert("kind".into(), "tone_effect".into());
+            }
+            Self::VectorWithoutPixels => {
+                map.insert("kind".into(), "vector_without_pixels".into());
+            }
+            Self::FrameWithoutPixels => {
+                map.insert("kind".into(), "frame_without_pixels".into());
+            }
+            Self::ThreeDWithoutPixels => {
+                map.insert("kind".into(), "three_d_without_pixels".into());
             }
             Self::UnsupportedAdjustment { key } => {
                 map.insert("kind".into(), "unsupported_adjustment".into());
@@ -529,6 +549,10 @@ impl ImportReportKind {
             },
             "text_without_pixels" => Self::TextWithoutPixels,
             "smart_object_without_pixels" => Self::SmartObjectWithoutPixels,
+            "tone_effect" => Self::ToneEffect,
+            "vector_without_pixels" => Self::VectorWithoutPixels,
+            "frame_without_pixels" => Self::FrameWithoutPixels,
+            "three_d_without_pixels" => Self::ThreeDWithoutPixels,
             "unsupported_adjustment" => Self::UnsupportedAdjustment {
                 key: req_str("key")?,
             },

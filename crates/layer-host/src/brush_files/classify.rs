@@ -8,7 +8,32 @@ pub enum WorkspaceFileKind { WorkspaceBackup, Toolbar }
 pub enum BrushFileFormat { CapyBrushes, Abr, Sut, Procreate }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrefixClass { BrushArchive, Drawing, WorkspacePackage(WorkspaceFileKind), Other }
+pub enum PrefixClass { BrushArchive, Drawing, LayeredDrawing, Image, WorkspacePackage(WorkspaceFileKind), Other }
+
+pub fn sqlite_schema_prefix_len(prefix: &[u8]) -> Option<usize> {
+    if prefix.len() < 18 || &prefix[..16] != b"SQLite format 3\0" { return None; }
+    let raw = u16::from_be_bytes([prefix[16], prefix[17]]);
+    let page_size = if raw == 1 { 65_536 } else { usize::from(raw) };
+    if page_size < 512 || !page_size.is_power_of_two() || prefix.len() >= page_size {
+        return None;
+    }
+    Some(page_size)
+}
+
+fn has_image_magic(prefix: &[u8]) -> bool {
+    prefix.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
+        || prefix.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (prefix.len() >= 12 && &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WEBP")
+        || prefix.starts_with(b"II*\0")
+        || prefix.starts_with(b"MM\0*")
+        || prefix.starts_with(b"GIF87a")
+        || prefix.starts_with(b"GIF89a")
+        || prefix.starts_with(b"BM")
+        || (prefix.len() >= 12 && &prefix[4..8] == b"ftyp")
+        || prefix.starts_with(&[0x76, 0x2F, 0x31, 0x01])
+        || prefix.starts_with(&[0xFF, 0x0A])
+        || prefix.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
+}
 
 fn is_ext(name: &str, exts: &[&str]) -> bool {
     std::path::Path::new(name).extension().and_then(|e| e.to_str()).is_some_and(|e| exts.iter().any(|x| e.eq_ignore_ascii_case(x)))
@@ -73,12 +98,12 @@ pub fn detect_brush_format(bytes: &[u8], file_name: &str) -> Option<BrushFileFor
         return is_ext(file_name, &["capybrushes"]).then_some(BrushFileFormat::CapyBrushes);
     }
     if bytes.starts_with(b"SQLite format 3\0") {
-        if sqlite::has_csp_schema(bytes) || is_ext(file_name, &["sut", "sutg"]) {
+        if sqlite::has_csp_schema(bytes) || is_ext(file_name, &["sut", "sutg", "clip"]) {
             return Some(BrushFileFormat::Sut);
         }
         return is_ext(file_name, &["capybrushes"]).then_some(BrushFileFormat::CapyBrushes);
     }
-    if bytes.starts_with(b"8BPS") { return None; }
+    if bytes.starts_with(b"8BPS") || bytes.starts_with(b"CSFCHUNK") { return None; }
     if looks_like_abr(bytes) { return Some(BrushFileFormat::Abr); }
     if is_ext(file_name, &["capybrushes"]) { Some(BrushFileFormat::CapyBrushes) }
     else if is_ext(file_name, &["abr"]) { Some(BrushFileFormat::Abr) }
@@ -101,6 +126,9 @@ pub fn classify_prefix(prefix: &[u8], file_name: &str) -> PrefixClass {
             PrefixClass::Other
         };
     }
+    if prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") { return PrefixClass::LayeredDrawing; }
     if let Some(kind) = detect_workspace_header(prefix) { return PrefixClass::WorkspacePackage(kind); }
-    if detect_brush_format(prefix, file_name).is_some() { PrefixClass::BrushArchive } else { PrefixClass::Other }
+    if detect_brush_format(prefix, file_name).is_some() { return PrefixClass::BrushArchive; }
+    if has_image_magic(prefix) { return PrefixClass::Image; }
+    PrefixClass::Other
 }

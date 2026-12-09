@@ -288,6 +288,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(classify_prefix(&drawing_zip, "art.zip"), PrefixClass::Drawing);
-        assert_eq!(classify_prefix(b"\x89PNG\r\n\x1a\nxxxx", "photo.png"), PrefixClass::Other);
+        assert_eq!(classify_prefix(b"\x89PNG\r\n\x1a\nxxxx", "photo.png"), PrefixClass::Image);
     }
 }

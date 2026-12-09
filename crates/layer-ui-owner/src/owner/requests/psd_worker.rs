@@ -535,8 +535,8 @@ async fn decode_saved_composite_async(
 }
 
 pub(in crate::owner) async fn is_psd_file_async(file: &FileHandle) -> Result<bool, String> {
-    let prefix = file.read_prefix(4).await.map_err(|e| e.to_string())?;
-    Ok(prefix.starts_with(b"8BPS"))
+    let prefix = file.read_prefix(8).await.map_err(|e| e.to_string())?;
+    Ok(prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK"))
 }
 
 pub(in crate::owner) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
@@ -1184,6 +1184,8 @@ mod tests {
             batch,
             vec![ImageSource::File(handle)],
             Some(lane.clone()),
+            false,
+            Localizer::shared(layer_ui::UiLanguage::English),
             CaptureControl::default(),
             TurnYielder::immediate(),
         ))
@@ -1232,6 +1234,8 @@ mod tests {
             batch,
             vec![ImageSource::File(cancel_handle)],
             Some(Arc::new(CancelRunner)),
+            false,
+            Localizer::shared(layer_ui::UiLanguage::English),
             CaptureControl::default(),
             TurnYielder::immediate(),
         )) {
@@ -1560,5 +1564,115 @@ mod tests {
             "preflight should stop after header/resources without reading the 4 MiB body, read {}",
             bytes_read.load(Ordering::Relaxed)
         );
+    }
+
+    #[test]
+    fn clip_studio_open_and_place_worker_jobs_route_by_signature() {
+        let clip_bytes = layer_psd::clip::test_clip_sample();
+        let (clip_file, _) = BytesFile::new("misnamed.sut", clip_bytes.clone());
+        let clip_handle = FileHandle::new(clip_file);
+        assert!(pollster::block_on(is_psd_file_async(&clip_handle)).unwrap());
+
+        let (sut_file, _) = BytesFile::new("real.sut", b"SQLite format 3\0".to_vec());
+        let sut_handle = FileHandle::new(sut_file);
+        assert!(!pollster::block_on(is_psd_file_async(&sut_handle)).unwrap());
+
+        let lane = ThreadLoopHost::default().worker_lane("test-clip-open").unwrap();
+        let req = encode_open_request("Comic.clip").unwrap();
+        let out = match pollster::block_on(lane.call_file(
+            psd_open_file_worker_job,
+            req,
+            worker_input_file(&clip_handle),
+        )) {
+            Outcome::Done(output) => output,
+            other => panic!("expected clip worker open success, got {other:?}"),
+        };
+        let opened = pollster::block_on(decode_open_response_async(
+            out,
+            "Comic.clip".into(),
+            CaptureControl::default(),
+            TurnYielder::immediate(),
+        ))
+        .unwrap();
+        assert_eq!(opened.project.composition().size, [16, 16]);
+        let report = opened.project.import_report().expect("clip report preserved");
+        assert_eq!(report.source_name, "Comic.clip");
+        assert!(opened.project.has_import_notes());
+        let composite = opened.psd.unwrap().saved_composite.expect("clip preview preserved");
+        assert_eq!(composite.image.extent, [16, 16]);
+
+        let (place_file, _) = BytesFile::new("panel.clip", clip_bytes);
+        let place_handle = FileHandle::new(place_file);
+        let batch = layer_ui::ImageImportBatch::new(
+            Default::default(),
+            RgbSpace::Srgb,
+            layer_ui::photo_decode_limits(),
+        );
+        let placed = pollster::block_on(read_images_async(
+            batch,
+            vec![ImageSource::File(place_handle)],
+            Some(lane),
+            false,
+            Localizer::shared(layer_ui::UiLanguage::English),
+            CaptureControl::default(),
+            TurnYielder::immediate(),
+        ))
+        .unwrap();
+        let Imported::Ready(prepared) = placed else {
+            panic!("expected ready placed clip preview");
+        };
+        assert_eq!(prepared.len(), 1);
+        assert_eq!(prepared[0].0, "panel");
+        assert_eq!(prepared[0].1.extent, [16, 16]);
+    }
+
+    #[test]
+    fn web_open_and_place_refuse_psd_and_clip_when_worker_unavailable() {
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let expected = loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string();
+
+        for (name, bytes) in [
+            ("Poster.psd", sample_psd(true)),
+            ("Comic.clip", layer_psd::clip::test_clip_sample()),
+        ] {
+            let (open_file, open_reads) = BytesFile::new(name, bytes.clone());
+            let open_err = match pollster::block_on(crate::owner::requests::open_file_async(
+                FileHandle::new(open_file),
+                None,
+                layer_ui::PhotoOpenPolicy::default(),
+                &loc,
+                CaptureControl::default(),
+                false,
+                None,
+                true,
+                TurnYielder::immediate(),
+            )) {
+                Err(err) => err,
+                Ok(_) => panic!("{name}: expected worker-unavailable refusal on Web Open"),
+            };
+            assert_eq!(open_err, expected);
+            assert_eq!(open_reads.load(Ordering::Relaxed), 0, "{name}: must not call sync read()");
+
+            let (place_file, place_reads) = BytesFile::new(name, bytes);
+            let batch = layer_ui::ImageImportBatch::new(
+                Default::default(),
+                RgbSpace::Srgb,
+                layer_ui::photo_decode_limits(),
+            );
+            let place_err = match pollster::block_on(read_images_async(
+                batch,
+                vec![ImageSource::File(FileHandle::new(place_file))],
+                None,
+                true,
+                loc.clone(),
+                CaptureControl::default(),
+                TurnYielder::immediate(),
+            )) {
+                Err(err) => err,
+                Ok(_) => panic!("{name}: expected worker-unavailable refusal on Web Place"),
+            };
+            assert_eq!(place_err, expected);
+            assert_eq!(place_reads.load(Ordering::Relaxed), 0, "{name}: must not call sync read() on Place");
+        }
     }
 }

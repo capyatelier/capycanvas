@@ -66,6 +66,7 @@ $fileTypes=@($application.Extensions.Extension|ForEach-Object {$_.FileTypeAssoci
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.capy' -and $_.ContentType -eq 'application/vnd.capycanvas'})){throw 'MSIX does not associate the Capy drawing identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.psd' -and $_.ContentType -eq 'image/vnd.adobe.photoshop'})){throw 'MSIX does not associate the Photoshop PSD identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.psb' -and $_.ContentType -eq 'image/vnd.adobe.photoshop'})){throw 'MSIX does not associate the Photoshop PSB identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.clip' -and $_.ContentType -eq 'application/x-clip-studio-paint'})){throw 'MSIX does not associate the Clip Studio Paint identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.capybrushes' -and $_.ContentType -eq 'application/vnd.capycanvas.brushes'})){throw 'MSIX does not associate the Capy brushes identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.abr' -and $_.ContentType -eq 'application/x-photoshop-brush'})){throw 'MSIX does not associate the Photoshop brush identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.sut' -and $_.ContentType -eq 'application/x-clip-studio-subtool'})){throw 'MSIX does not associate the Clip Studio brush identity.'}

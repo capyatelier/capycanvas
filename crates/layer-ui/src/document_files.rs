@@ -267,9 +267,9 @@ impl DocumentRequest {
     pub fn file_types(&self, localization: &Localizer) -> (std::sync::Arc<str>, Vec<&'static str>) {
         match self {
             Self::Open => (localization.text(MessageId::DOCUMENTS_OPEN_PHOTOS_FILTER),
-                ["capy", "psd", "psb"].into_iter().chain(layer_color::photo::extensions()).collect()),
+                ["capy", "psd", "psb", "clip"].into_iter().chain(layer_color::photo::extensions()).collect()),
             Self::Place => (localization.text(MessageId::DOCUMENTS_DELIVERY_IMAGES),
-                layer_color::photo::extensions().chain(["psd", "psb"]).collect()),
+                layer_color::photo::extensions().chain(["psd", "psb", "clip"]).collect()),
             _ => {
                 let (name, extension) = self.filter(localization);
                 (name, vec![extension])

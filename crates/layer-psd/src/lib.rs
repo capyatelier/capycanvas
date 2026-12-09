@@ -1,4 +1,5 @@
 pub mod adjustments;
+pub mod clip;
 pub mod color;
 pub mod error;
 pub mod export;
@@ -9,6 +10,7 @@ pub mod limits;
 pub mod pixels;
 pub mod report;
 pub mod smart;
+pub mod sqlite;
 pub mod styles;
 pub mod text;
 pub mod vector;
@@ -28,6 +30,7 @@ pub use export_report::{
     PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeKind, PsdBakeRequest, PsdExportAnalysis, PsdExportError,
     analyze_psd_export,
 };
+pub use clip::sniff_clip;
 pub use import::{
     import_psd_bytes, import_psd_flattened_image, import_psd_flattened_image_from_reader,
     import_psd_reader, import_psd_source, sniff_psd,

@@ -74,7 +74,7 @@ pub use package_view::{PackageView, PackagePresentation, PackageViewSummary, Pac
 mod import_policy;
 mod asset_store;
 pub use asset_store::{AssetWriter,AssetStore,AssetResolver,AssetBinding,AssetResolveFn};
-pub use import_policy::{AssetWriteFuture,AssetWriteFn,FileDropHint, FileDropRefusal, FileDropTarget, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import,read_import_backing,read_import_with_decoder};
+pub use import_policy::{AssetWriteFuture,AssetWriteFn,DropFileKind,FileDropHint, FileDropRefusal, FileDropTarget, ImageImportBatch, PreparedImages, ImportIntent, ImportSource, ImportOutcome, ImportedDocument, photo_decode_limits, photo_name, read_import,read_import_backing,read_import_with_decoder};
 
 pub mod recovery;
 pub use session::layer_gestures::LayerGesture;

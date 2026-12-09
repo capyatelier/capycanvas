@@ -2336,18 +2336,25 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn drop_files(&mut self, files: Vec<ctk_runtime::services::FileHandle>, target: layer_ui::FileDropTarget, center: layer_core::Point,
+    fn drop_files(&mut self, files: Vec<(ctk_runtime::services::FileHandle, layer_host::brush_files::PrefixClass, layer_ui::GalleryImportFileKind)>, target: layer_ui::FileDropTarget, center: layer_core::Point,
     ) -> Result<Option<UiChange>, String> {
+        use layer_host::brush_files::PrefixClass;
+        use layer_ui::DropFileKind;
         if self.close_state != WindowCloseState::Open || self.window_close_queued {
             return Err(layer_ui::DocumentTransportRefusal::CloseOperation.message(&self.localization).to_string());
         }
         let (center, destination) = match target {
             layer_ui::FileDropTarget::Gallery => {
-                self.import_gallery_files(files);
+                let classified = files
+                    .into_iter()
+                    .map(|(file, _, kind)| (file, Some(kind)))
+                    .collect();
+                self.import_gallery_files_classified(classified);
                 return Ok(None);
             }
             layer_ui::FileDropTarget::Tabs => {
-                self.queued_opens.push_back(files);
+                let raw: Vec<_> = files.into_iter().map(|(file, _, _)| file).collect();
+                self.queued_opens.push_back(raw);
                 self.drain_queued_requests();
                 return Ok(None);
             }
@@ -2360,10 +2367,20 @@ impl OwnerRuntime {
                 return Err(self.localization.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT_UNREADABLE).to_string());
             }
         };
-        let names: Vec<_> = files.iter().map(|file| file.name()).collect();
-        let intent = target.intent(Some(&names)).map_err(|refusal| refusal.message(&self.localization).to_string())?;
+        let kinds: Vec<_> = files
+            .iter()
+            .map(|(file, class, _)| match class {
+                PrefixClass::Drawing | PrefixClass::LayeredDrawing => DropFileKind::Drawing,
+                PrefixClass::Image => DropFileKind::Image,
+                PrefixClass::BrushArchive => DropFileKind::Brush,
+                PrefixClass::WorkspacePackage(_) => DropFileKind::Workspace,
+                PrefixClass::Other => DropFileKind::from_path(std::path::Path::new(file.name())),
+            })
+            .collect();
+        let intent = target.intent_for_kinds(&kinds).map_err(|refusal| refusal.message(&self.localization).to_string())?;
+        let raw_files: Vec<_> = files.into_iter().map(|(file, _, _)| file).collect();
         let (request, change) = self.session.request_file_drop(intent)?;
-        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (files, center, destination));
+        self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (raw_files, center, destination));
         Ok(Some(change))
     }
 
@@ -3891,11 +3908,13 @@ impl OwnerLoopState {
             OwnerMsg::ClassifiedFiles { files, drop } => {
                 use layer_host::brush_files::{PrefixClass, WorkspaceFileKind};
                 let (mut brushes, mut workspaces_in, mut others) = (Vec::new(), Vec::new(), Vec::new());
-                for (file, class) in files {
+                for (file, class, gallery_kind) in files {
                     match class {
                         PrefixClass::BrushArchive => brushes.push(file),
                         PrefixClass::WorkspacePackage(kind) => workspaces_in.push((file, kind)),
-                        PrefixClass::Drawing | PrefixClass::Other => others.push(file),
+                        PrefixClass::Drawing | PrefixClass::LayeredDrawing | PrefixClass::Image | PrefixClass::Other => {
+                            others.push((file, class, gallery_kind));
+                        }
                     }
                 }
                 let ppi = self.rt.session.engine().document().composition().resolution.map(|r| r.pixels_per_inch()[0]);
@@ -3938,7 +3957,7 @@ impl OwnerLoopState {
                             Err(error) => self.rt.surface_host_error(error),
                         },
                         None => {
-                            self.rt.queued_opens.push_back(others);
+                            self.rt.queued_opens.push_back(others.into_iter().map(|(file, _, _)| file).collect());
                             self.rt.drain_queued_requests();
                         }
                     }

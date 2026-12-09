@@ -909,16 +909,47 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
 
-### Pure-Rust SQLite, binary plist, Clip Studio `.sut`/`.sutg` and Procreate `.brush`/`.brushset` import (`crates/layer-host/src/brush_files/sqlite.rs`, `sut.rs`, `plist.rs`, `procreate.rs`) — MIT OR Apache-2.0
+### Pure-Rust SQLite, binary plist, Clip Studio `.sut`/`.sutg` and Procreate `.brush`/`.brushset` import (`crates/layer-psd/src/sqlite.rs`, `crates/layer-host/src/brush_files/sut.rs`, `plist.rs`, `procreate.rs`) — MIT OR Apache-2.0
 
-`crates/layer-host/src/brush_files/sqlite.rs`, `sut.rs`, `plist.rs` and
-`procreate.rs` adapt ProCraft's `crates/engine/src/sqlite.rs`, `csp.rs`,
-`plist.rs`, `keyed.rs`, `brushfile.rs`, `native.rs`, and
+`crates/layer-psd/src/sqlite.rs` and `crates/layer-host/src/brush_files/sut.rs`,
+`plist.rs` and `procreate.rs` adapt ProCraft's `crates/engine/src/sqlite.rs`,
+`csp.rs`, `plist.rs`, `keyed.rs`, `brushfile.rs`, `native.rs`, and
 `crates/core/src/brush_files.rs` at revision
 `bb301494a92532fb7f6aed46c752ffb844a42d4a`. Their MIT license option follows.
 
 ```text
 Copyright (c) 2026 ArtCraft Team and the ProCraft contributors
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
+### Clip Studio `.clip` format mapping (`crates/layer-psd/src/clip/`) — MIT
+
+`crates/layer-psd/src/clip/` adapts the container, tile, layer, filter, effect,
+and gradient format parsing from `dobrokot/clip_to_psd`
+(<https://github.com/dobrokot/clip_to_psd>) at revision
+`e8db68c768f52ec91ba7530820f52537261cbad0`. Its original MIT notice follows.
+
+```text
+MIT License
+
+Copyright (c) 2024
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

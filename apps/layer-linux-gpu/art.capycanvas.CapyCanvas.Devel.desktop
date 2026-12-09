@@ -8,4 +8,4 @@ Terminal=false
 Categories=Graphics;2DGraphics;RasterGraphics;
 StartupNotify=true
 StartupWMClass=art.capycanvas.CapyCanvas.Devel
-MimeType=application/vnd.capycanvas;application/vnd.capycanvas.brushes;application/x-photoshop-brush;application/x-clip-studio-subtool;application/x-procreate-brush;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;image/vnd.adobe.photoshop;
+MimeType=application/vnd.capycanvas;application/vnd.capycanvas.brushes;application/x-photoshop-brush;application/x-clip-studio-subtool;application/x-procreate-brush;image/jpeg;image/png;image/tiff;image/webp;image/bmp;image/gif;image/heif;image/heic;image/avif;image/x-exr;image/vnd.adobe.photoshop;application/x-clip-studio-paint;

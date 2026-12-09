@@ -1,0 +1,270 @@
+use crate::{
+    clip::container::BinReader,
+    error::PsdImportError,
+    limits::{check_cancelled, try_alloc_zeroed},
+};
+use psd_format::{
+    ChannelData, Compression, PsdError, Version,
+    compression::{packbits, zip_decompress},
+    layer::{CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK},
+};
+use std::sync::atomic::AtomicBool;
+
+const TILE_SIDE: usize = 256;
+const TILE_PIXELS: usize = TILE_SIDE * TILE_SIDE;
+
+pub struct ClipAdmission {
+    pub budget: u64,
+    pub retained: u64,
+    pub cumulative_decoded: u64,
+}
+
+impl ClipAdmission {
+    pub fn new(budget: u64) -> Self {
+        Self { budget, retained: 0, cumulative_decoded: 0 }
+    }
+
+    pub fn remaining(&self) -> u64 {
+        self.budget.saturating_sub(self.retained)
+    }
+
+    pub fn check_working(&self, transient: u64) -> Result<(), PsdImportError> {
+        let total = self.retained.saturating_add(transient);
+        if total > self.budget {
+            return Err(PsdImportError::MemoryLimitExceeded { estimated_bytes: total, budget_bytes: self.budget });
+        }
+        Ok(())
+    }
+
+    pub fn charge_retained(&mut self, bytes: u64) -> Result<(), PsdImportError> {
+        let next = self.retained.saturating_add(bytes);
+        if next > self.budget {
+            return Err(PsdImportError::MemoryLimitExceeded { estimated_bytes: next, budget_bytes: self.budget });
+        }
+        self.retained = next;
+        Ok(())
+    }
+
+    pub fn release_retained(&mut self, bytes: u64) {
+        self.retained = self.retained.saturating_sub(bytes);
+    }
+
+    pub fn charge_decoded(&mut self, bytes: u64) -> Result<(), PsdImportError> {
+        let next = self.cumulative_decoded.saturating_add(bytes);
+        let total = self.retained.saturating_add(next);
+        if total > self.budget {
+            return Err(PsdImportError::MemoryLimitExceeded { estimated_bytes: total, budget_bytes: self.budget });
+        }
+        self.cumulative_decoded = next;
+        Ok(())
+    }
+}
+
+pub struct OffscreenAttr {
+    pub width: u32,
+    pub height: u32,
+    pub grid_w: u32,
+    pub grid_h: u32,
+    pub default_fill: u8,
+    pub first_channels: u32,
+    pub second_channels: u32,
+    pub bit_packed: bool,
+}
+
+pub struct DecodedClipBitmap {
+    pub offset_x: i32,
+    pub offset_y: i32,
+    pub width: u32,
+    pub height: u32,
+    pub default_color: u8,
+    pub channels: Vec<ChannelData>,
+}
+
+pub fn parse_offscreen_attribute(attr: &[u8]) -> Option<OffscreenAttr> {
+    let mut r = BinReader::new(attr);
+    let (hdr, info, extra, _) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    if hdr != 16 || info != 102 || !matches!(extra, 42 | 58) || r.utf16be()? != "Parameter" {
+        return None;
+    }
+    let (width, height, grid_w, grid_h) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
+    let mut params = [0u32; 16];
+    for slot in &mut params { *slot = r.u32()?; }
+    if r.utf16be()? != "InitColor" { return None; }
+    let _ = r.u32()?;
+    let default_flag = r.u32()?;
+    Some(OffscreenAttr {
+        width, height, grid_w, grid_h,
+        default_fill: if default_flag != 0 { 255 } else { 0 },
+        first_channels: params[1], second_channels: params[2], bit_packed: params[8] == 32,
+    })
+}
+
+fn empty_channels(is_mask: bool) -> Vec<ChannelData> {
+    let ids: &[i16] = if is_mask { &[CHANNEL_USER_MASK] } else { &[CHANNEL_TRANSPARENCY, 0, 1, 2] };
+    ids.iter().map(|&id| ChannelData::new(id, Some(Compression::Raw), Vec::new())).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn decode_clip_bitmap(
+    attr: &OffscreenAttr,
+    blocks: &[Option<&[u8]>],
+    raw_exta_bytes: u64,
+    is_mask: bool,
+    version: Version,
+    max_dim: u32,
+    admission: &mut ClipAdmission,
+    cancelled: &AtomicBool,
+) -> Result<DecodedClipBitmap, PsdImportError> {
+    check_cancelled(cancelled)?;
+    if attr.bit_packed {
+        return Err(PsdImportError::Parse(PsdError::Unsupported("1-bit Clip Studio tile packing".into())));
+    }
+    let valid_packing = if is_mask { attr.first_channels.saturating_add(attr.second_channels) == 1 }
+        else { (attr.first_channels, attr.second_channels) == (1, 4) };
+    if !valid_packing {
+        return Err(PsdImportError::Parse(PsdError::Unsupported("Unsupported Clip Studio channel packing".into())));
+    }
+    let (grid_w, grid_h) = (usize::try_from(attr.grid_w).unwrap_or(usize::MAX), usize::try_from(attr.grid_h).unwrap_or(usize::MAX));
+    if grid_w.checked_mul(grid_h) != Some(blocks.len()) {
+        return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile count does not match grid".into())));
+    }
+
+    let (img_w, img_h) = (attr.width as usize, attr.height as usize);
+    let (mut j_start, mut j_end, mut i_start, mut i_end) = (usize::MAX, 0usize, usize::MAX, 0usize);
+    for bi in 0..grid_h {
+        for bj in 0..grid_w {
+            if blocks[bi * grid_w + bj].is_some() {
+                let x_valid = bj.checked_mul(TILE_SIDE).is_some_and(|x| x < img_w);
+                let y_valid = bi.checked_mul(TILE_SIDE).is_some_and(|y| y < img_h);
+                if !x_valid || !y_valid {
+                    return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile exceeds declared image bounds".into())));
+                }
+                j_start = j_start.min(bj); j_end = j_end.max(bj + 1);
+                i_start = i_start.min(bi); i_end = i_end.max(bi + 1);
+            }
+        }
+    }
+    if !is_mask && attr.default_fill != 0 {
+        (j_start, j_end, i_start, i_end) = (0, img_w.div_ceil(TILE_SIDE), 0, img_h.div_ceil(TILE_SIDE));
+    }
+    if j_start >= j_end || i_start >= i_end {
+        return Ok(DecodedClipBitmap { offset_x: 0, offset_y: 0, width: 0, height: 0, default_color: attr.default_fill, channels: empty_channels(is_mask) });
+    }
+
+    let offset_x = j_start.checked_mul(TILE_SIDE).ok_or(PsdImportError::Parse(PsdError::LimitExceeded("Clip Studio tile offset overflow")))?;
+    let offset_y = i_start.checked_mul(TILE_SIDE).ok_or(PsdImportError::Parse(PsdError::LimitExceeded("Clip Studio tile offset overflow")))?;
+    let out_w = j_end.saturating_mul(TILE_SIDE).min(img_w).saturating_sub(offset_x);
+    let out_h = i_end.saturating_mul(TILE_SIDE).min(img_h).saturating_sub(offset_y);
+    if out_w == 0 || out_h == 0 {
+        return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile bounds are empty".into())));
+    }
+    if out_w > max_dim as usize || out_h > max_dim as usize {
+        return Err(PsdImportError::UnsupportedDimension {
+            width: u32::try_from(out_w).unwrap_or(u32::MAX),
+            height: u32::try_from(out_h).unwrap_or(u32::MAX),
+            max: max_dim,
+        });
+    }
+
+    let channel_ids: &[i16] = if is_mask { &[CHANNEL_USER_MASK] } else { &[CHANNEL_TRANSPARENCY, 0, 1, 2] };
+    let ch_count = channel_ids.len();
+    let expected_tile = if is_mask { TILE_PIXELS } else { 5 * TILE_PIXELS };
+    let decoded_bytes = (out_w as u64)
+        .checked_mul(out_h as u64)
+        .and_then(|px| px.checked_mul(ch_count as u64))
+        .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget })?;
+    admission.charge_decoded(decoded_bytes)?;
+
+    let count_width = if version.is_psb() { 4usize } else { 2usize };
+    let count_table_bytes = out_h.checked_mul(count_width).ok_or(PsdImportError::Parse(PsdError::LimitExceeded("RLE count table overflow")))?;
+    let band_plane_bytes = out_w.checked_mul(out_h.min(TILE_SIDE))
+        .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget })?;
+    let bands_total = (band_plane_bytes as u64).saturating_mul(ch_count as u64);
+    let count_tables_total = (count_table_bytes as u64).saturating_mul(ch_count as u64);
+    let inflate_scratch = (expected_tile as u64).saturating_add((expected_tile.min(1 << 20)) as u64);
+    let transient_work = raw_exta_bytes.saturating_add(bands_total).saturating_add(inflate_scratch);
+    admission.check_working(transient_work.saturating_add(count_tables_total))?;
+    admission.charge_retained(count_tables_total)?;
+
+    let mut bands = Vec::with_capacity(ch_count);
+    for _ in 0..ch_count { bands.push(try_alloc_zeroed::<u8>(band_plane_bytes, admission.budget)?); }
+    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(ch_count);
+    for _ in 0..ch_count { encoded.push(try_alloc_zeroed::<u8>(count_table_bytes, admission.budget)?); }
+
+    let fill_byte = attr.default_fill;
+
+    for bi in i_start..i_end {
+        check_cancelled(cancelled)?;
+        let band_y0 = (bi - i_start) * TILE_SIDE;
+        let band_h = (out_h - band_y0).min(TILE_SIDE);
+        for band in &mut bands { band[..band_h * out_w].fill(fill_byte); }
+
+        for bj in j_start..j_end {
+            let Some(compressed) = (bi < grid_h && bj < grid_w).then(|| blocks[bi * grid_w + bj]).flatten() else { continue };
+            check_cancelled(cancelled)?;
+            let tile = zip_decompress(compressed, expected_tile).map_err(PsdImportError::Parse)?;
+            if tile.len() < expected_tile {
+                return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile payload truncated".into())));
+            }
+            let tile_x0 = (bj - j_start) * TILE_SIDE;
+            let tile_w = (out_w - tile_x0).min(TILE_SIDE);
+            if is_mask {
+                for y in 0..band_h {
+                    bands[0][y * out_w + tile_x0..y * out_w + tile_x0 + tile_w]
+                        .copy_from_slice(&tile[y * TILE_SIDE..y * TILE_SIDE + tile_w]);
+                }
+            } else {
+                let bgrx = &tile[TILE_PIXELS..];
+                for y in 0..band_h {
+                    let (src_row, dst_row) = (y * TILE_SIDE, y * out_w + tile_x0);
+                    bands[0][dst_row..dst_row + tile_w].copy_from_slice(&tile[src_row..src_row + tile_w]);
+                    for x in 0..tile_w {
+                        let (s, d) = ((src_row + x) * 4, dst_row + x);
+                        bands[3][d] = bgrx[s];
+                        bands[2][d] = bgrx[s + 1];
+                        bands[1][d] = bgrx[s + 2];
+                    }
+                }
+            }
+        }
+
+        for ch in 0..ch_count {
+            for y in 0..band_h {
+                let row = &bands[ch][y * out_w..(y + 1) * out_w];
+                let exact = packbits::encoded_len(row);
+                admission.check_working(transient_work.saturating_add(exact as u64))?;
+                encoded[ch].try_reserve(exact).map_err(|_| PsdImportError::MemoryLimitExceeded {
+                    estimated_bytes: admission.retained.saturating_add(exact as u64),
+                    budget_bytes: admission.budget,
+                })?;
+                let start = encoded[ch].len();
+                packbits::encode(row, &mut encoded[ch]);
+                let encoded_len = encoded[ch].len() - start;
+                admission.charge_retained(encoded_len as u64)?;
+                let row_idx = band_y0 + y;
+                let off = row_idx * count_width;
+                if count_width == 4 {
+                    encoded[ch][off..off + 4].copy_from_slice(&(encoded_len as u32).to_be_bytes());
+                } else {
+                    let len16 = u16::try_from(encoded_len).map_err(|_| PsdImportError::Parse(PsdError::LimitExceeded("RLE row exceeds 65535")))?;
+                    encoded[ch][off..off + 2].copy_from_slice(&len16.to_be_bytes());
+                }
+            }
+        }
+    }
+
+    let channels = channel_ids
+        .iter()
+        .zip(encoded)
+        .map(|(&id, data)| ChannelData::new(id, Some(Compression::Rle), data))
+        .collect();
+
+    Ok(DecodedClipBitmap {
+        offset_x: i32::try_from(offset_x).unwrap_or(i32::MAX),
+        offset_y: i32::try_from(offset_y).unwrap_or(i32::MAX),
+        width: out_w as u32,
+        height: out_h as u32,
+        default_color: attr.default_fill,
+        channels,
+    })
+}

@@ -290,9 +290,11 @@ mod tests {
             assert_eq!(plist.matches("<key>UTImportedTypeDeclarations</key>").count(), 1);
             assert!(plist.contains("<string>com.adobe.photoshop-image</string>"));
             assert!(plist.contains("<string>com.adobe.photoshop-large-document</string>"));
+            assert!(plist.contains("<string>jp.co.celsys.clipstudio-paint</string>"));
             assert!(plist.contains("<string>com.adobe.photoshop-brush</string>"));
             assert!(plist.contains("<string>jp.co.celsys.clipstudio-subtool</string>"));
             assert!(plist.contains("<string>psb</string>"));
+            assert!(plist.contains("<string>clip</string>"));
             assert!(values(plist, "CFBundleLocalizations").contains("<string>ja</string>"));
         }
     }

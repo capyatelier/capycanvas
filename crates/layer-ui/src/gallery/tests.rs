@@ -1004,10 +1004,15 @@ fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
 
     assert_eq!(classify_import_file_kind("art.psd", b""), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("big.PSB", b""), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("comic.clip", b""), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("comic.CLIP", b""), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("sketch.capy", b""), GalleryImportFileKind::Capy);
     assert_eq!(classify_import_file_kind("photo.png", b""), GalleryImportFileKind::Image);
     assert_eq!(classify_import_file_kind("mystery", b"8BPS\x00\x01"), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("mystery", b"CSFCHUNK\x00\x00"), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("brushes.abr", b"8BPS\x00\x01"), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("brushes.sut", b"CSFCHUNK\x00\x00"), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("brushes.clip", b"SQLite format 3\0"), GalleryImportFileKind::Unsupported);
     assert_eq!(classify_import_file_kind("future.png", b"8BPS\x00\x09"), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("brushes.abr", b"\x00\x06\x00\x018BIMsamp"), GalleryImportFileKind::Unsupported);
     assert_eq!(classify_import_file_kind("notes.txt", b"hello"), GalleryImportFileKind::Unsupported);

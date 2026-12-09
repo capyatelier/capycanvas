@@ -81,8 +81,6 @@ replaced.
   to the view instead of the document: one process-wide memory budget with a
   Memory limit setting, a disk-backed session store, edit-ready residency, a
   per-frame work arbiter and composition pivoted on the edit target.
-- [PSD import and export](psd-import.md) plans PSD and PSB import into Drawings,
-  the import report and layer notes, PSD export and the reuse of PhotoCraft's code.
 - [Vector editing roadmap](vector-roadmap.md) lists what remains of vector
   drawing for painters and the production SVG editing milestone.
 - [Text format](text-format-spec.md) fixes how Drawings will save text before

@@ -31,4 +31,11 @@
     <glob pattern="*.brush"/>
     <glob pattern="*.brushset"/>
   </mime-type>
+  <mime-type type="application/x-clip-studio-paint">
+    <comment>Clip Studio Paint document</comment>
+    <glob pattern="*.clip"/>
+    <magic priority="60">
+      <match type="string" value="CSFCHUNK" offset="0"/>
+    </magic>
+  </mime-type>
 </mime-info>

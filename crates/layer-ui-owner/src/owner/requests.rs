@@ -544,19 +544,27 @@ impl HostRequests {
     pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
         let owner = self.owner.clone();
         self.worker.request_async(|| false, move || async move {
+            use layer_host::brush_files::PrefixClass;
             let mut out = Vec::with_capacity(files.len());
             for file in files {
-                let prefix = file.read_prefix(8192).await.unwrap_or_default();
+                let mut prefix = file.read_prefix(8192).await.unwrap_or_default();
                 let mut class = classify_prefix(&prefix, file.name());
-                if class == layer_host::brush_files::PrefixClass::Other
+                if class == PrefixClass::Other
+                    && let Some(page_size) = layer_host::brush_files::sqlite_schema_prefix_len(&prefix)
+                {
+                    prefix = file.read_prefix(page_size).await.unwrap_or(prefix);
+                    class = classify_prefix(&prefix, file.name());
+                }
+                if class == PrefixClass::Other
                     && prefix.starts_with(b"PK\x03\x04")
                     && file.byte_len().is_none_or(|len| len <= BrushJobBudget::for_process().max_bytes)
                     && file.ensure_readable().await.is_ok()
                     && file.read().ok().is_some_and(|mut r| is_procreate_zip(&mut r))
                 {
-                    class = layer_host::brush_files::PrefixClass::BrushArchive;
+                    class = PrefixClass::BrushArchive;
                 }
-                out.push((file, class));
+                let gallery_kind = super::gallery::gallery_import_kind(class, file.name(), &prefix);
+                out.push((file, class, gallery_kind));
             }
             out
         }, move |outcome| { if let Outcome::Done(files) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
@@ -655,34 +663,25 @@ impl HostRequests {
             OpenOrigin::External(_) => CaptureControl::default(),
         };
         let psd_worker = if cfg!(target_arch = "wasm32") { self.psd_worker.clone() } else { None };
+        let require_worker_for_layered = cfg!(target_arch = "wasm32");
         let yielder = self.worker.turn_yielder();
         let cancel_check = control.clone();
         self.opening += 1;
         self.worker.request_async(
             move || cancel_check.is_cancelled(),
             move || async move {
-                if let Some(lane) = psd_worker
-                    && psd_worker::is_psd_file_async(&file).await?
-                {
-                    let source_name = if file.name().is_empty() {
-                        "Drawing.psd".to_owned()
-                    } else {
-                        file.name().to_owned()
-                    };
-                    let req = psd_worker::encode_open_request(&source_name)?;
-                    let input_file = psd_worker::worker_input_file(&file);
-                    return match lane.call_file(psd_worker::psd_open_file_worker_job, req, input_file).await {
-                        Outcome::Done(output) => {
-                            psd_worker::decode_open_response_async(output, source_name, control, yielder)
-                                .await
-                                .map(|drawing| Opened::Drawing(Box::new(drawing)))
-                        }
-                        Outcome::Cancelled => Err("The file was not opened".into()),
-                        Outcome::Failed(error) => Err(error),
-                    };
-                }
-                let _ = file.ensure_readable().await;
-                read_open(file, services.photo_decoder(), policy, &localization, control.cancellation_flag(), ask)
+                open_file_async(
+                    file,
+                    services.photo_decoder(),
+                    policy,
+                    &localization,
+                    control,
+                    ask,
+                    psd_worker,
+                    require_worker_for_layered,
+                    yielder,
+                )
+                .await
             },
             move |outcome| {
                 let result = match outcome {
@@ -774,14 +773,16 @@ impl HostRequests {
             (Some(Parked::Images { mut images, rest, context, job }), D::Interpret(profile)) => {
                 self.running.insert(id, job.clone());
                 self.track(id, session);
-                if cfg!(target_arch = "wasm32")
-                    && let Some(lane) = self.psd_worker.clone()
-                {
+                if cfg!(target_arch = "wasm32") {
+                    let lane = self.psd_worker.clone();
                     let yielder = self.worker.turn_yielder();
-                    self.psd_worker_job.set(Some(id));
+                    let localization = session.localization().clone();
+                    if lane.is_some() {
+                        self.psd_worker_job.set(Some(id));
+                    }
                     self.submit_async(id, move || async move {
                         let images = match images.interpret(profile, job.is_cancelled()) {
-                            Ok(()) => clipboard::read_images_async(*images, rest, Some(lane), job, yielder).await,
+                            Ok(()) => clipboard::read_images_async(*images, rest, lane, true, localization, job, yielder).await,
                             Err(err) => Err(err),
                         };
                         ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
@@ -2022,6 +2023,45 @@ fn finish_export(session: &mut Session, id: u32, result: Result<Option<String>, 
         Err(_) if job.is_cancelled() => session.complete_document_request(id, Ok(false)),
         Err(error) => session.complete_document_request(id, Err(error)),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) async fn open_file_async(
+    file: FileHandle,
+    decoder: Option<layer_host::photo_reader::Decoder>,
+    policy: PhotoOpenPolicy,
+    localization: &Localizer,
+    control: CaptureControl,
+    ask: bool,
+    psd_worker: Option<WorkerLane>,
+    require_worker_for_layered: bool,
+    yielder: ctk_runtime::platform::TurnYielder,
+) -> Result<Opened, String> {
+    if (require_worker_for_layered || psd_worker.is_some())
+        && psd_worker::is_psd_file_async(&file).await?
+    {
+        let Some(lane) = psd_worker else {
+            return Err(localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string());
+        };
+        let source_name = if file.name().is_empty() {
+            "Drawing.psd".to_owned()
+        } else {
+            file.name().to_owned()
+        };
+        let req = psd_worker::encode_open_request(&source_name)?;
+        let input_file = psd_worker::worker_input_file(&file);
+        return match lane.call_file(psd_worker::psd_open_file_worker_job, req, input_file).await {
+            Outcome::Done(output) => {
+                psd_worker::decode_open_response_async(output, source_name, control, yielder)
+                    .await
+                    .map(|drawing| Opened::Drawing(Box::new(drawing)))
+            }
+            Outcome::Cancelled => Err("The file was not opened".into()),
+            Outcome::Failed(error) => Err(error),
+        };
+    }
+    let _ = file.ensure_readable().await;
+    read_open(file, decoder, policy, localization, control.cancellation_flag(), ask)
 }
 
 pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_reader::Decoder>, policy: PhotoOpenPolicy, localization: &Localizer,

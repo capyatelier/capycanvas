@@ -40,5 +40,6 @@ layer-workspace = { path = "../layer-workspace", features = ["native"] }
 ctk-headless = { path = "../ctk-headless" }
 ctk-runtime = { path = "../ctk-runtime", features = ["test-support"] }
 layer-core = { path = "../layer-core", features = ["test-support"] }
+layer-psd = { path = "../layer-psd", features = ["test-support"] }
 layer-canvas-host = { path = "../layer-canvas-host", features = ["test-support"] }
 psd-format = { path = "../psd-format" }

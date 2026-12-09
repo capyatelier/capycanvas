@@ -39,15 +39,24 @@ fn has_image_magic(prefix: &[u8]) -> bool {
 }
 
 pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
-    if prefix.starts_with(b"8BPS") {
+    if prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
         return GalleryImportFileKind::Psd;
+    }
+    if prefix.starts_with(b"SQLite format 3\0") {
+        return GalleryImportFileKind::Unsupported;
+    }
+    if has_image_magic(prefix) {
+        return GalleryImportFileKind::Image;
     }
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);
     let ext = base.rsplit_once('.').map(|(_, ext)| ext).unwrap_or("");
     if ext.eq_ignore_ascii_case("capy") {
         return GalleryImportFileKind::Capy;
     }
-    if ext.eq_ignore_ascii_case("psd") || ext.eq_ignore_ascii_case("psb") {
+    if ext.eq_ignore_ascii_case("psd")
+        || ext.eq_ignore_ascii_case("psb")
+        || ext.eq_ignore_ascii_case("clip")
+    {
         return GalleryImportFileKind::Psd;
     }
     if !ext.is_empty()
@@ -55,13 +64,8 @@ pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImpor
     {
         return GalleryImportFileKind::Image;
     }
-    if ext.is_empty() || ext.eq_ignore_ascii_case("bin") {
-        if prefix.starts_with(b"PK\x03\x04") {
-            return GalleryImportFileKind::Capy;
-        }
-        if has_image_magic(prefix) {
-            return GalleryImportFileKind::Image;
-        }
+    if (ext.is_empty() || ext.eq_ignore_ascii_case("bin")) && prefix.starts_with(b"PK\x03\x04") {
+        return GalleryImportFileKind::Capy;
     }
     GalleryImportFileKind::Unsupported
 }

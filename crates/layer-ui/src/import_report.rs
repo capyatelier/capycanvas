@@ -19,6 +19,7 @@ pub const PSD_ERROR_PLACE_NO_IMAGE: &str = "capy:psd:place-no-image";
 pub const PSD_ERROR_TOO_LARGE: &str = "capy:psd:too-large";
 pub const PSD_ERROR_DAMAGED: &str = "capy:psd:damaged";
 pub const PSD_ERROR_CMYK_UNTAGGED: &str = "capy:psd:cmyk-untagged";
+pub const PSD_ERROR_WORKER_UNAVAILABLE: &str = "capy:psd:worker-unavailable";
 
 pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> String {
     match err {
@@ -48,6 +49,7 @@ pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
         PSD_ERROR_TOO_LARGE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE),
         PSD_ERROR_DAMAGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_DAMAGED),
         PSD_ERROR_CMYK_UNTAGGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_CMYK_UNTAGGED),
+        PSD_ERROR_WORKER_UNAVAILABLE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE),
         _ => None,
     }
 }
@@ -247,15 +249,53 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_SMART_OBJECT_WITHOUT_PIXELS),
             String::new(),
         ),
+        ImportReportKind::ToneEffect => (
+            "tone_effect".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TONE_EFFECT),
+            String::new(),
+        ),
+        ImportReportKind::VectorWithoutPixels => (
+            "vector_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_VECTOR_WITHOUT_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::FrameWithoutPixels => (
+            "frame_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_FRAME_WITHOUT_PIXELS),
+            String::new(),
+        ),
+        ImportReportKind::ThreeDWithoutPixels => (
+            "three_d_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_3D_WITHOUT_PIXELS),
+            String::new(),
+        ),
         ImportReportKind::UnsupportedAdjustment { key } => (
             "unsupported_adjustment".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_UNSUPPORTED_ADJUSTMENT),
-            key.clone(),
+            match key.as_str() {
+                "brit" | "CgEd" => t(MessageId::RESOURCES_FILTER_BRIGHTNESS_CONTRAST),
+                "levl" => t(MessageId::RESOURCES_FILTER_LEVELS),
+                "curv" => t(MessageId::RESOURCES_FILTER_CURVES),
+                "hue2" | "hue " => t(MessageId::RESOURCES_FILTER_HUE_SATURATION),
+                "blnc" => t(MessageId::RESOURCES_FILTER_COLOR_BALANCE),
+                "post" => t(MessageId::RESOURCES_FILTER_POSTERIZE),
+                "thrs" => t(MessageId::RESOURCES_FILTER_THRESHOLD),
+                "grdm" => t(MessageId::RESOURCES_FILTER_GRADIENT_MAP),
+                "expA" => t(MessageId::RESOURCES_FILTER_EXPOSURE),
+                "vibA" => t(MessageId::RESOURCES_FILTER_VIBRANCE),
+                "blwh" => t(MessageId::RESOURCES_FILTER_BLACK_WHITE),
+                other => other.to_owned(),
+            },
         ),
         ImportReportKind::UnsupportedFillWithoutPixels { key } => (
             "unsupported_fill_without_pixels".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_UNSUPPORTED_FILL),
-            key.clone(),
+            match key.as_str() {
+                "GdFl" => t(MessageId::COMMAND_GRADIENT),
+                "PtFl" => t(MessageId::DOCUMENTS_IMPORT_REPORT_FILL_PATTERN),
+                "SoCo" => t(MessageId::RESOURCES_FILTER_SOLID_COLOR),
+                other => other.to_owned(),
+            },
         ),
         ImportReportKind::UnrecognizedLayerData { key } => (
             "unrecognized_layer_data".into(),
@@ -1109,5 +1149,132 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("PSD place with saved image failed: {e}"));
         assert!(matches!(placed, ImportOutcome::Editable(_)));
+    }
+
+    #[test]
+    fn clip_report_shows_painter_facing_rows_without_internal_tags_and_localizes_worker_error() {
+        let en = Localizer::shared(UiLanguage::English);
+        assert_eq!(
+            localize_psd_error(PSD_ERROR_WORKER_UNAVAILABLE.into(), &en),
+            "Background import is unavailable in this browser",
+        );
+
+        let doc = Document::new(
+            layer_core::PortableId::random(),
+            32,
+            32,
+            layer_core::DocumentNames { paint: "Layer".into(), paper: "Paper".into() },
+        );
+        let occ_id = layer_core::PortableId::random();
+        let report = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "Comic.clip".into(),
+            items: vec![
+                ImportReportItem {
+                    kind: ImportReportKind::ToneEffect,
+                    occurrence_id: Some(occ_id),
+                    layer_name: Some("Screentone".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::VectorWithoutPixels,
+                    occurrence_id: None,
+                    layer_name: Some("Ink Vector".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::FrameWithoutPixels,
+                    occurrence_id: None,
+                    layer_name: Some("Panel Border".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::ThreeDWithoutPixels,
+                    occurrence_id: None,
+                    layer_name: Some("Pose Doll".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::UnsupportedAdjustment { key: "blnc".into() },
+                    occurrence_id: None,
+                    layer_name: Some("Balance".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::UnsupportedFillWithoutPixels { key: "GdFl".into() },
+                    occurrence_id: None,
+                    layer_name: Some("Empty Grad".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::UnsupportedFillWithoutPixels { key: "PtFl".into() },
+                    occurrence_id: None,
+                    layer_name: Some("Empty Pattern".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
+                    kind: ImportReportKind::UnsupportedFillWithoutPixels { key: "SoCo".into() },
+                    occurrence_id: None,
+                    layer_name: Some("Empty Solid".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+            ],
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        let state = ImportReportState::default();
+        let view = build_import_report_view(&doc, &report, &state, false, &en);
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(view.sections[0].group, ImportReportGroup::NotImported);
+        let titles: Vec<&str> = view.sections[0].rows.iter().map(|r| r.title.as_str()).collect();
+        assert!(titles.contains(&"Tone effect"));
+        assert!(titles.contains(&"Vector layer without stored pixels"));
+        assert!(titles.contains(&"Frame layer without stored pixels"));
+        assert!(titles.contains(&"3D layer without stored pixels"));
+        assert!(titles.contains(&"Unsupported adjustment"));
+        assert!(titles.contains(&"Unsupported fill layer"));
+        for row in &view.sections[0].rows {
+            assert!(!row.title.contains("Photoshop"), "row leaked Photoshop copy: {}", row.title);
+            for layer in &row.layers {
+                for forbidden in ["cTon", "cVec", "cFrm", "c3d", "cFlt", "blnc", "GdFl", "PtFl", "SoCo"] {
+                    assert!(!layer.detail.contains(forbidden), "detail leaked tag {forbidden}: {}", layer.detail);
+                }
+            }
+        }
+        let fr = Localizer::shared(UiLanguage::French);
+        let fr_view = build_import_report_view(&doc, &report, &state, false, &fr);
+        let fr_detail = |layer_name: &str| {
+            fr_view.sections[0]
+                .rows
+                .iter()
+                .flat_map(|r| r.layers.iter())
+                .find(|l| l.name == layer_name)
+                .map(|l| l.detail.clone())
+                .unwrap_or_default()
+        };
+        assert_eq!(fr_detail("Balance"), fr.text(MessageId::RESOURCES_FILTER_COLOR_BALANCE).as_ref());
+        assert_ne!(fr_detail("Balance"), "Color Balance");
+        assert_eq!(fr_detail("Empty Grad"), fr.text(MessageId::COMMAND_GRADIENT).as_ref());
+        assert_ne!(fr_detail("Empty Grad"), "Gradient");
+        assert_eq!(fr_detail("Empty Solid"), fr.text(MessageId::RESOURCES_FILTER_SOLID_COLOR).as_ref());
+        assert_ne!(fr_detail("Empty Solid"), "Solid Color");
+        assert_eq!(fr_detail("Empty Pattern"), fr.text(MessageId::DOCUMENTS_IMPORT_REPORT_FILL_PATTERN).as_ref());
+        assert_ne!(fr_detail("Empty Pattern"), "Pattern");
+        assert_ne!(fr_detail("Empty Pattern"), "PtFl");
+
+        let note = ImportNoteRecord {
+            occurrence: doc.scene().order()[0],
+            items: vec![ImportReportKind::ToneEffect],
+        };
+        let note_view = format_layer_import_note(1, &note, &en).unwrap();
+        assert_eq!(note_view.summary, "Tone effect wasn’t imported.");
     }
 }

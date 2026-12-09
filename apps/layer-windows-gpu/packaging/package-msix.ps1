@@ -50,6 +50,8 @@ $xml=@"
    <uap:DisplayName>Capy Canvas drawing</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/vnd.capycanvas">.capy</uap:FileType></uap:SupportedFileTypes>
   </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="photoshop">
    <uap:DisplayName>Adobe Photoshop document</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="image/vnd.adobe.photoshop">.psd</uap:FileType><uap:FileType ContentType="image/vnd.adobe.photoshop">.psb</uap:FileType></uap:SupportedFileTypes>
+  </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="clipstudiopaint">
+   <uap:DisplayName>Clip Studio Paint document</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/x-clip-studio-paint">.clip</uap:FileType></uap:SupportedFileTypes>
   </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="capybrushes">
    <uap:DisplayName>Capy Canvas brushes</uap:DisplayName><uap:SupportedFileTypes><uap:FileType ContentType="application/vnd.capycanvas.brushes">.capybrushes</uap:FileType></uap:SupportedFileTypes>
   </uap:FileTypeAssociation></uap:Extension><uap:Extension Category="windows.fileTypeAssociation"><uap:FileTypeAssociation Name="photoshopbrushes">

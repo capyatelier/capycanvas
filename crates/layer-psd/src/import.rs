@@ -269,6 +269,9 @@ pub fn import_psd_bytes(
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     check_cancelled(cancelled)?;
+    if crate::clip::sniff_clip(bytes) {
+        return crate::clip::import_clip_bytes(bytes, source_name, limits, cancelled);
+    }
     if !sniff_psd(bytes) {
         return Err(PsdImportError::NotPsd);
     }
@@ -359,12 +362,16 @@ pub fn import_psd_source(
     if source_len < 6 {
         return Err(PsdImportError::NotPsd);
     }
-    let mut magic = [0u8; 6];
+    let probe_len = source_len.min(8) as usize;
+    let mut magic = [0u8; 8];
     source
         .get()
-        .read_at(0, &mut magic)
+        .read_at(0, &mut magic[..probe_len])
         .map_err(PsdImportError::Parse)?;
-    if !sniff_psd(&magic) {
+    if crate::clip::sniff_clip(&magic[..probe_len]) {
+        return crate::clip::import_clip_source(source, source_name, limits, cancelled);
+    }
+    if !sniff_psd(&magic[..probe_len]) {
         return Err(PsdImportError::NotPsd);
     }
     if source_len > limits.max_file_bytes {
@@ -556,10 +563,11 @@ fn import_psd_seekable_reader<R: std::io::Read + std::io::Seek>(
             PsdImportError::Parse(psd_format::PsdError::Read(err.to_string()))
         }
     })?;
-    if !sniff_psd(&probe[..probe_len]) {
+    let is_clip = crate::clip::sniff_clip(&probe[..probe_len]);
+    if !is_clip && !sniff_psd(&probe[..probe_len]) {
         return Err(PsdImportError::NotPsd);
     }
-    if probe_len >= 26 {
+    if !is_clip && probe_len >= 26 {
         let header = Header::from_bytes(&probe).map_err(PsdImportError::Parse)?;
         preflight_header(&header, limits)?;
     }
@@ -692,11 +700,14 @@ pub(crate) fn import_psd_non_seekable_in<R: std::io::Read, E: std::fmt::Display>
             PsdImportError::Io(err.to_string())
         }
     })?;
-    if !sniff_psd(&header_bytes) {
+    let is_clip = crate::clip::sniff_clip(&header_bytes);
+    if !is_clip && !sniff_psd(&header_bytes) {
         return Err(PsdImportError::NotPsd);
     }
-    let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
-    preflight_header(&header, limits)?;
+    if !is_clip {
+        let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
+        preflight_header(&header, limits)?;
+    }
     let spool = layer_core::package::spool::BoundedSpool::new(
         layer_core::package::spool::SpoolDestination::Temporary {
             directory: spool_dir,
@@ -767,6 +778,9 @@ pub fn import_psd_flattened_image(
     cancelled: &AtomicBool,
 ) -> Result<SavedComposite, PsdImportError> {
     check_cancelled(cancelled)?;
+    if crate::clip::sniff_clip(bytes) {
+        return crate::clip::import_clip_flattened_image_bytes(bytes, limits, cancelled);
+    }
     if !sniff_psd(bytes) {
         return Err(PsdImportError::NotPsd);
     }
@@ -1089,11 +1103,14 @@ pub fn import_psd_flattened_image_from_reader<R: std::io::Read + std::io::Seek>(
                         PsdImportError::Io(err.to_string())
                     }
                 })?;
-                if !sniff_psd(&header_bytes) {
+                let is_clip = crate::clip::sniff_clip(&header_bytes);
+                if !is_clip && !sniff_psd(&header_bytes) {
                     return Err(PsdImportError::NotPsd);
                 }
-                let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
-                preflight_flattened_bytes(0, &header, limits)?;
+                if !is_clip {
+                    let header = Header::from_bytes(&header_bytes).map_err(PsdImportError::Parse)?;
+                    preflight_flattened_bytes(0, &header, limits)?;
+                }
                 let dir = psd_spool_directory();
                 let spool = layer_core::package::spool::BoundedSpool::new(
                     layer_core::package::spool::SpoolDestination::Temporary {
@@ -1141,6 +1158,11 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
     }
     let mut header_bytes = [0u8; 26];
     read_exact_checked(reader, &mut header_bytes)?;
+    if crate::clip::sniff_clip(&header_bytes) {
+        return crate::clip::import_clip_flattened_image_from_seekable(
+            reader, start, total_end, limits, cancelled,
+        );
+    }
     if !sniff_psd(&header_bytes) {
         return Err(PsdImportError::NotPsd);
     }
@@ -1246,8 +1268,62 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
     import_psd_flattened_image(&compact, limits, cancelled)
 }
 
+pub(crate) fn import_built_psd_file(
+    file: &PsdFile,
+    source_name: &str,
+    limits: &PsdImportLimits,
+    decoded_merged: Option<&[u8]>,
+    clip_extras: &[Vec<crate::clip::map::ClipLayerExtra>],
+    cancelled: &AtomicBool,
+) -> Result<PsdImportOutcome, PsdImportError> {
+    preflight_header(&file.header, limits)?;
+    preflight_file(file, limits, cancelled)?;
+    let icc = file
+        .resource(res_ids::ICC_PROFILE)
+        .map(|r| r.data.as_slice());
+    let color_plan = PsdColorPlan::from_header_and_icc(&file.header, icc)?;
+    import_parsed_file_with_clip_extras(
+        file,
+        source_name,
+        &color_plan,
+        limits,
+        false,
+        decoded_merged,
+        false,
+        &SkippedResourceExtras::default(),
+        clip_extras,
+        cancelled,
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn import_parsed_file(
+    file: &PsdFile,
+    source_name: &str,
+    color_plan: &PsdColorPlan,
+    limits: &PsdImportLimits,
+    salvaged: bool,
+    decoded_merged: Option<&[u8]>,
+    merged_damaged: bool,
+    skipped_extras: &SkippedResourceExtras,
+    cancelled: &AtomicBool,
+) -> Result<PsdImportOutcome, PsdImportError> {
+    import_parsed_file_with_clip_extras(
+        file,
+        source_name,
+        color_plan,
+        limits,
+        salvaged,
+        decoded_merged,
+        merged_damaged,
+        skipped_extras,
+        &[],
+        cancelled,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn import_parsed_file_with_clip_extras(
     file: &PsdFile,
     source_name: &str,
     color_plan: &PsdColorPlan,
@@ -1256,6 +1332,7 @@ fn import_parsed_file(
     decoded_merged: Option<&[u8]>,
     merged_damaged: bool,
     skipped_extras: &SkippedResourceExtras,
+    clip_extras: &[Vec<crate::clip::map::ClipLayerExtra>],
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     check_cancelled(cancelled)?;
@@ -1391,6 +1468,7 @@ fn import_parsed_file(
             smart_cache: &smart_cache,
             artwork: &mut artwork,
             report: &mut report,
+            clip_extras,
             max_depth: limits.max_nesting_depth.saturating_sub(4).max(1),
             budget_bytes,
             max_dim,
@@ -1489,6 +1567,7 @@ struct TreeBuildContext<'a> {
     smart_cache: &'a SmartFilterCache,
     artwork: &'a mut Artwork,
     report: &'a mut ImportReport,
+    clip_extras: &'a [Vec<crate::clip::map::ClipLayerExtra>],
     max_depth: usize,
     budget_bytes: u64,
     max_dim: u32,
@@ -1528,7 +1607,7 @@ impl TreeBuildContext<'_> {
                         }
                         continue;
                     }
-                    let group_node = self.build_group_node(rec, children, is_artboard)?;
+                    let group_node = self.build_group_node(rec, layer_idx, children, is_artboard)?;
                     if let Some(parent) = frame_stack.last_mut() {
                         parent.push(group_node);
                     }
@@ -1557,6 +1636,7 @@ impl TreeBuildContext<'_> {
     fn build_group_node(
         &mut self,
         rec: &LayerRecord,
+        layer_idx: usize,
         children_bottom_to_top: Vec<BuiltNode>,
         is_artboard: bool,
     ) -> Result<BuiltNode, PsdImportError> {
@@ -1671,6 +1751,7 @@ impl TreeBuildContext<'_> {
         }
 
         self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
 
         let handle = self
             .artwork
@@ -1697,6 +1778,25 @@ impl TreeBuildContext<'_> {
     ) -> Result<Option<BuiltNode>, PsdImportError> {
         let name = rec.name();
         let hidden = !rec.is_visible();
+        if let Some(extras) = self.clip_extras.get(layer_idx) {
+            use crate::clip::map::ClipLayerExtra;
+            for extra in extras {
+                let skip_kind = match extra {
+                    ClipLayerExtra::DamagedLayer => Some(ReportKind::DamagedLayerSkipped),
+                    ClipLayerExtra::VectorWithoutPixels => Some(ReportKind::VectorWithoutPixels),
+                    ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
+                    ClipLayerExtra::ThreeDWithoutPixels => Some(ReportKind::ThreeDWithoutPixels),
+                    ClipLayerExtra::UnsupportedAdjustment(label) => {
+                        Some(ReportKind::UnsupportedAdjustment { key: (*label).into() })
+                    }
+                    ClipLayerExtra::ToneEffect | ClipLayerExtra::DamagedMask => None,
+                };
+                if let Some(kind) = skip_kind {
+                    self.report.push_layer(kind, None, name, hidden);
+                    return Ok(None);
+                }
+            }
+        }
         let occ_id = PortableId::random();
         let canvas_size = [self.file.header.width, self.file.header.height];
         let has_pixels = layer_has_stored_pixels(rec);
@@ -1847,6 +1947,7 @@ impl TreeBuildContext<'_> {
                     .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
                 self.report_effects_and_blending(&effects_info, occ_id, &name, hidden);
                 self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
                 let mut occ =
                     Occurrence::new(OccurrenceContent::Vector(vec_handle), truncate_name(&name));
                 occ.visible = !hidden;
@@ -1920,6 +2021,7 @@ impl TreeBuildContext<'_> {
                     }
                     self.report_effects_and_blending(&effects_info, occ_id, &name, hidden);
                     self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
                     let eff_handle = self
                         .artwork
                         .effects
@@ -2120,6 +2222,7 @@ impl TreeBuildContext<'_> {
 
         self.report_effects_and_blending(effects_info, occ_id, &name, hidden);
         self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
 
         let mut occ = Occurrence::new(OccurrenceContent::Paint(paint_handle), truncate_name(&name));
         occ.visible = !hidden;
@@ -2196,6 +2299,30 @@ impl TreeBuildContext<'_> {
                     name.to_string(),
                     hidden,
                 );
+            }
+        }
+    }
+
+    fn report_clip_extras_on_kept_layer(
+        &mut self,
+        layer_idx: usize,
+        occ_id: PortableId,
+        name: &str,
+        hidden: bool,
+    ) {
+        use crate::clip::map::ClipLayerExtra;
+        let Some(extras) = self.clip_extras.get(layer_idx) else {
+            return;
+        };
+        for extra in extras {
+            let kind = match extra {
+                ClipLayerExtra::ToneEffect => Some(ReportKind::ToneEffect),
+                ClipLayerExtra::DamagedMask => Some(ReportKind::DamagedMaskSkipped),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                self.report
+                    .push_layer(kind, Some(occ_id), name.to_string(), hidden);
             }
         }
     }

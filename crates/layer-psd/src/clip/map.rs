@@ -1,0 +1,973 @@
+use crate::{
+    clip::{
+        container::{BinReader, ClipIndex, parse_exta_blocks, read_source_bounded},
+        tiles::{ClipAdmission, DecodedClipBitmap, decode_clip_bitmap, parse_offscreen_attribute},
+    },
+    error::PsdImportError,
+    limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header, try_alloc_zeroed},
+    report::SavedComposite,
+    sqlite::{Database, SqliteLimits, SqliteReadError, Table, Value},
+};
+use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
+use layer_core::{
+    BlendSpace,
+    raster::TILE_SIZE,
+    color::{
+        ColorProfile, DocumentColor, RgbSpace, SampleDepth,
+        source::{SourceBuilder, SourceChannels, SourceInterpretation},
+    },
+};
+use psd_format::{
+    BlendMode, BlendingRanges, ChannelData, ColorMode, Compression, Descriptor, Header, ImageData,
+    ImageResource, LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData,
+    PsdError, PsdFile, ReadAt, Rect, ResolutionInfo, SectionType, TaggedBlock, Version,
+    VersionedDescriptor,
+    descriptor::{Id, UnicodeString, Value as DescValue},
+    layer::CHANNEL_TRANSPARENCY,
+    resources::{VersionInfo, ids as res_ids},
+};
+use std::{
+    collections::{HashMap, HashSet},
+    io::Cursor,
+    sync::{Arc, atomic::{AtomicBool, Ordering}},
+};
+
+const PSD_SHEET_COLORS: [[f64; 3]; 7] = [
+    [255.0, 0.0, 0.0], [255.0, 128.0, 0.0], [255.0, 255.0, 0.0], [128.0, 255.0, 64.0],
+    [128.0, 128.0, 255.0], [200.0, 128.0, 255.0], [100.0, 100.0, 100.0],
+];
+
+const DEFAULT_HUE2_RANGES: [u8; 84] = [
+    0x01, 0x3b, 0x01, 0x59, 0x00, 0x0f, 0x00, 0x2d, 0, 0, 0, 0, 0, 0,
+    0x00, 0x0f, 0x00, 0x2d, 0x00, 0x4b, 0x00, 0x69, 0, 0, 0, 0, 0, 0,
+    0x00, 0x4b, 0x00, 0x69, 0x00, 0x87, 0x00, 0xa5, 0, 0, 0, 0, 0, 0,
+    0x00, 0x87, 0x00, 0xa5, 0x00, 0xc3, 0x00, 0xe1, 0, 0, 0, 0, 0, 0,
+    0x00, 0xc3, 0x00, 0xe1, 0x00, 0xff, 0x01, 0x1d, 0, 0, 0, 0, 0, 0,
+    0x00, 0xff, 0x01, 0x1d, 0x01, 0x3b, 0x01, 0x59, 0, 0, 0, 0, 0, 0,
+];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClipLayerExtra {
+    ToneEffect,
+    DamagedMask,
+    DamagedLayer,
+    VectorWithoutPixels,
+    FrameWithoutPixels,
+    ThreeDWithoutPixels,
+    UnsupportedAdjustment(&'static str),
+}
+
+pub struct BuiltClipPsd {
+    pub file: PsdFile,
+    pub decoded_merged: Option<Vec<u8>>,
+    pub layer_extras: Vec<Vec<ClipLayerExtra>>,
+}
+
+struct ClipCanvas { width: u32, height: u32, dpi: Option<f64>, root_folder: i64 }
+
+struct ClipLayer {
+    main_id: i64, name: String, layer_folder: i64, first_child: i64, next_index: i64,
+    composite: i64, opacity: i64, clip: i64, visibility: i64, lock: i64, select: i64,
+    output_attribute: i64, offset_x: i64, offset_y: i64, render_offscr_x: i64, render_offscr_y: i64,
+    mask_offset_x: i64, mask_offset_y: i64, mask_offscr_x: i64, mask_offscr_y: i64,
+    render_mipmap: i64, mask_mipmap: i64, use_palette_color: i64, palette_rgb: Option<[i64; 3]>,
+    draw_color_enable: i64, draw_color_rgb: [i64; 3],
+    filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
+    has_text: bool, has_vector_fields: bool, has_frame: bool, has_3d: bool,
+}
+
+struct ClipMetadata {
+    canvas: ClipCanvas,
+    preview_png: Option<Vec<u8>>,
+    layers: HashMap<i64, ClipLayer>,
+    mipmap_base: HashMap<i64, i64>,
+    mipmap_offscreen: HashMap<i64, i64>,
+    offscreen: HashMap<i64, (Vec<u8>, Vec<u8>)>,
+    vector_layers: HashSet<i64>,
+    retained_bytes: u64,
+}
+
+enum OrderedEntry { FolderStart, FolderEnd(i64), Leaf(i64) }
+struct GradientStop { rgb: [f64; 3], opacity_pct: f64, position: u32, has_curve: bool }
+struct GradientGeometry { repeat_mode: u32, shape: u32, start_x: f64, start_y: f64, end_x: f64, end_y: f64 }
+enum ParsedGradation { FlatColor([f64; 3]), Gradient(Vec<GradientStop>, GradientGeometry) }
+
+fn untf(unit: &[u8; 4], value: f64) -> DescValue { DescValue::UnitFloat { unit: *unit, value } }
+fn en(type_id: &str, value: &str) -> DescValue { DescValue::Enumerated { type_id: Id::new(type_id), value: Id::new(value) } }
+fn rgb_desc(rgb: [f64; 3]) -> DescValue {
+    DescValue::Descriptor(Descriptor::new("RGBC").with("Rd  ", DescValue::Double(rgb[0])).with("Grn ", DescValue::Double(rgb[1])).with("Bl  ", DescValue::Double(rgb[2])))
+}
+
+fn map_sqlite_error(err: SqliteReadError, budget: u64) -> PsdImportError {
+    match err {
+        SqliteReadError::Cancelled => PsdImportError::Cancelled,
+        SqliteReadError::LimitExceeded => PsdImportError::MemoryLimitExceeded { estimated_bytes: budget.saturating_add(1), budget_bytes: budget },
+    }
+}
+
+fn col_i(t: &Table, r: &[Value], k: &str) -> Option<i64> { t.get(r, k).and_then(Value::as_int) }
+fn col_f(t: &Table, r: &[Value], k: &str) -> Option<f64> { t.get(r, k).and_then(Value::as_real) }
+fn col_on(t: &Table, r: &[Value], k: &str) -> bool { t.get(r, k).is_some_and(|v| !matches!(v, Value::Null)) }
+
+fn take_s(t: &Table, r: &mut [Value], k: &str) -> Option<String> { match r.get_mut(t.col(k)?)? { Value::Text(s) => Some(std::mem::take(s)), _ => None } }
+fn take_b(t: &Table, r: &mut [Value], k: &str) -> Option<Vec<u8>> { match r.get_mut(t.col(k)?)? { Value::Blob(b) => Some(std::mem::take(b)), _ => None } }
+
+fn rgb_header(width: u32, height: u32, channels: u16) -> Header {
+    Header { version: Version::Psb, reserved: [0; 6], channels, height, width, depth: 8, color_mode: ColorMode::Rgb }
+}
+
+fn parse_canvas_from_db(db: &Database<'_>, admission: &mut ClipAdmission, cancelled: &AtomicBool) -> Result<(ClipCanvas, Option<Vec<u8>>), PsdImportError> {
+    let budget = admission.budget;
+    let tbl = db.table_limited("Canvas", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
+        .ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio file has no Canvas table".into())))?;
+    let row = tbl.rows.first().ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio Canvas table is empty".into())))?;
+    let (raw_w, raw_h) = (col_f(&tbl, row, "CanvasWidth").unwrap_or(0.0), col_f(&tbl, row, "CanvasHeight").unwrap_or(0.0));
+    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
+        return Err(PsdImportError::Parse(PsdError::Invalid("Invalid Clip Studio canvas dimensions".into())));
+    }
+    let to_u32 = |v: f64| if v.round() > f64::from(u32::MAX) { u32::MAX } else { v.round() as u32 };
+    let canvas = ClipCanvas {
+        width: to_u32(raw_w),
+        height: to_u32(raw_h),
+        dpi: col_f(&tbl, row, "CanvasResolution").filter(|v| v.is_finite() && *v > 0.0),
+        root_folder: col_i(&tbl, row, "CanvasRootFolder").unwrap_or(0),
+    };
+    drop(tbl);
+    let preview_png = db.table_limited("CanvasPreview", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
+        .and_then(|mut pt| std::mem::take(&mut pt.rows).iter_mut().find_map(|r| take_b(&pt, r, "ImageData").filter(|b| !b.is_empty())));
+    if let Some(png) = &preview_png { admission.charge_retained(png.len() as u64)?; }
+    Ok((canvas, preview_png))
+}
+
+fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdmission, cancelled: &AtomicBool) -> Result<ClipMetadata, PsdImportError> {
+    let budget = admission.budget;
+    let db = crate::sqlite::open(sqli).ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio SQLite chunk is invalid".into())))?;
+    let (canvas, preview_png) = parse_canvas_from_db(&db, admission, cancelled)?;
+    preflight_header(&rgb_header(canvas.width, canvas.height, 3), limits)?;
+
+    let mut lt = db.table_limited("Layer", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
+        .ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio file has no Layer table".into())))?;
+    let mut layers = HashMap::with_capacity(lt.rows.len());
+    let mut retained_bytes = 0u64;
+    for mut row in std::mem::take(&mut lt.rows) {
+        let r = &mut row;
+        let Some(main_id) = col_i(&lt, r, "MainId").or_else(|| col_i(&lt, r, "_PW_ID")) else { continue };
+        let palette_rgb = match (col_i(&lt, r, "LayerPaletteRed"), col_i(&lt, r, "LayerPaletteGreen"), col_i(&lt, r, "LayerPaletteBlue")) {
+            (Some(rv), Some(gv), Some(bv)) => Some([rv, gv, bv]),
+            _ => None,
+        };
+        let layer = ClipLayer {
+            main_id,
+            name: take_s(&lt, r, "LayerName").unwrap_or_default(),
+            layer_folder: col_i(&lt, r, "LayerFolder").unwrap_or(0),
+            first_child: col_i(&lt, r, "LayerFirstChildIndex").unwrap_or(0),
+            next_index: col_i(&lt, r, "LayerNextIndex").unwrap_or(0),
+            composite: col_i(&lt, r, "LayerComposite").unwrap_or(0),
+            opacity: col_i(&lt, r, "LayerOpacity").unwrap_or(256),
+            clip: col_i(&lt, r, "LayerClip").unwrap_or(0),
+            visibility: col_i(&lt, r, "LayerVisibility").unwrap_or(1),
+            lock: col_i(&lt, r, "LayerLock").unwrap_or(0),
+            select: col_i(&lt, r, "LayerSelect").unwrap_or(0),
+            output_attribute: col_i(&lt, r, "OutputAttribute").unwrap_or(0),
+            offset_x: col_i(&lt, r, "LayerOffsetX").unwrap_or(0),
+            offset_y: col_i(&lt, r, "LayerOffsetY").unwrap_or(0),
+            render_offscr_x: col_i(&lt, r, "LayerRenderOffscrOffsetX").unwrap_or(0),
+            render_offscr_y: col_i(&lt, r, "LayerRenderOffscrOffsetY").unwrap_or(0),
+            mask_offset_x: col_i(&lt, r, "LayerMaskOffsetX").unwrap_or(0),
+            mask_offset_y: col_i(&lt, r, "LayerMaskOffsetY").unwrap_or(0),
+            mask_offscr_x: col_i(&lt, r, "LayerMaskOffscrOffsetX").unwrap_or(0),
+            mask_offscr_y: col_i(&lt, r, "LayerMaskOffscrOffsetY").unwrap_or(0),
+            render_mipmap: col_i(&lt, r, "LayerRenderMipmap").unwrap_or(0),
+            mask_mipmap: col_i(&lt, r, "LayerLayerMaskMipmap").unwrap_or(0),
+            use_palette_color: col_i(&lt, r, "LayerUsePaletteColor").unwrap_or(0),
+            palette_rgb,
+            draw_color_enable: col_i(&lt, r, "DrawColorEnable").unwrap_or(0),
+            draw_color_rgb: [col_i(&lt, r, "DrawColorMainRed").unwrap_or(0), col_i(&lt, r, "DrawColorMainGreen").unwrap_or(0), col_i(&lt, r, "DrawColorMainBlue").unwrap_or(0)],
+            filter_info: take_b(&lt, r, "FilterLayerInfo").filter(|b| !b.is_empty()),
+            gradation_info: take_b(&lt, r, "GradationFillInfo").filter(|b| !b.is_empty()),
+            effect_info: take_b(&lt, r, "LayerEffectInfo").filter(|b| !b.is_empty()),
+            has_text: col_on(&lt, r, "TextLayerString") || col_on(&lt, r, "TextLayerAttributes") || col_on(&lt, r, "TextLayerStringArray"),
+            has_vector_fields: col_i(&lt, r, "VectorNormalStrokeIndex").unwrap_or(0) > 0
+                || col_i(&lt, r, "VectorNormalFillIndex").unwrap_or(0) > 0
+                || col_i(&lt, r, "VectorNormalBalloonIndex").unwrap_or(0) > 0,
+            has_frame: col_i(&lt, r, "ComicFrameLineMipmap").unwrap_or(0) > 0 || col_on(&lt, r, "FrameBorderInfo"),
+            has_3d: col_on(&lt, r, "Layer3DObjectInfo") || col_on(&lt, r, "Layer3DModelData") || col_on(&lt, r, "Layer3DLayerInfo"),
+        };
+        let kept = [&layer.filter_info, &layer.gradation_info, &layer.effect_info].into_iter().flatten().map(Vec::len).sum::<usize>() + layer.name.len();
+        admission.charge_retained(kept as u64)?;
+        retained_bytes += kept as u64;
+        layers.insert(main_id, layer);
+    }
+
+    let load_pair = |name: &str, val_col: &str| -> Result<HashMap<i64, i64>, PsdImportError> {
+        let mut map = HashMap::new();
+        if let Some(tbl) = db.table_limited(name, SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
+            for r in &tbl.rows {
+                if let (Some(id), Some(v)) = (col_i(&tbl, r, "MainId").or_else(|| col_i(&tbl, r, "_PW_ID")), col_i(&tbl, r, val_col)) {
+                    map.insert(id, v);
+                }
+            }
+        }
+        Ok(map)
+    };
+    let mipmap_base = load_pair("Mipmap", "BaseMipmapInfo")?;
+    let mipmap_offscreen = load_pair("MipmapInfo", "Offscreen")?;
+
+    let mut offscreen = HashMap::new();
+    if let Some(mut tbl) = db.table_limited("Offscreen", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
+        for mut row in std::mem::take(&mut tbl.rows) {
+            let r = &mut row;
+            if let (Some(id), Some(key), Some(attr)) = (
+                col_i(&tbl, r, "MainId").or_else(|| col_i(&tbl, r, "_PW_ID")),
+                take_b(&tbl, r, "BlockData").or_else(|| take_s(&tbl, r, "BlockData").map(String::into_bytes)),
+                take_b(&tbl, r, "Attribute"),
+            ) {
+                admission.charge_retained((key.len() + attr.len()) as u64)?;
+                retained_bytes += (key.len() + attr.len()) as u64;
+                offscreen.insert(id, (key, attr));
+            }
+        }
+    }
+    let mut vector_layers = HashSet::new();
+    if let Some(tbl) = db.table_limited("VectorObjectList", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
+        for r in &tbl.rows { if let Some(id) = col_i(&tbl, r, "LayerId") { vector_layers.insert(id); } }
+    }
+    Ok(ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_layers, retained_bytes })
+}
+
+fn collect_ordered_layers(meta: &ClipMetadata, max_layers: usize, max_depth: usize) -> Result<Vec<OrderedEntry>, PsdImportError> {
+    #[allow(clippy::too_many_arguments)]
+    fn walk(meta: &ClipMetadata, folder_id: i64, depth: usize, max_layers: usize, max_depth: usize, visited: &mut HashSet<i64>, count: &mut usize, out: &mut Vec<OrderedEntry>) -> Result<(), PsdImportError> {
+        if depth > max_depth || !visited.insert(folder_id) { return Ok(()); }
+        let Some(folder) = meta.layers.get(&folder_id) else { return Ok(()); };
+        let (mut cur, mut sib) = (folder.first_child, HashSet::new());
+        while cur != 0 && sib.insert(cur) {
+            let Some(layer) = meta.layers.get(&cur) else { break };
+            *count += 1;
+            if *count > max_layers { return Err(PsdImportError::UnsupportedLayerCount { count: *count, max: max_layers }); }
+            if layer.layer_folder != 0 {
+                out.push(OrderedEntry::FolderStart);
+                walk(meta, cur, depth + 1, max_layers, max_depth, visited, count, out)?;
+                out.push(OrderedEntry::FolderEnd(cur));
+            } else {
+                out.push(OrderedEntry::Leaf(cur));
+            }
+            cur = layer.next_index;
+        }
+        Ok(())
+    }
+    let (mut out, mut visited, mut count) = (Vec::new(), HashSet::new(), 0usize);
+    walk(meta, meta.canvas.root_folder, 0, max_layers, max_depth, &mut visited, &mut count, &mut out)?;
+    Ok(out)
+}
+
+fn map_blend_mode(composite: i64) -> (BlendMode, bool) {
+    let mode = match composite {
+        0 => BlendMode::Normal, 1 => BlendMode::Darken, 2 => BlendMode::Multiply, 3 => BlendMode::ColorBurn,
+        4 => BlendMode::LinearBurn, 5 => BlendMode::Subtract, 6 => BlendMode::DarkerColor, 7 => BlendMode::Lighten,
+        8 => BlendMode::Screen, 9 | 10 => BlendMode::ColorDodge, 11 | 12 => BlendMode::LinearDodge,
+        13 => BlendMode::LighterColor, 14 => BlendMode::Overlay, 15 => BlendMode::SoftLight, 16 => BlendMode::HardLight,
+        17 => BlendMode::VividLight, 18 => BlendMode::LinearLight, 19 => BlendMode::PinLight, 20 => BlendMode::HardMix,
+        21 => BlendMode::Difference, 22 => BlendMode::Exclusion, 23 => BlendMode::Hue, 24 => BlendMode::Saturation,
+        25 => BlendMode::Color, 26 => BlendMode::Luminosity, 30 => BlendMode::PassThrough, 36 => BlendMode::Divide,
+        _ => BlendMode::Unknown(*b"csp?"),
+    };
+    (mode, matches!(composite, 10 | 12))
+}
+
+fn utf16be_prefixed(name: &str) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let mut out = Vec::with_capacity(4 + units.len() * 2);
+    out.extend_from_slice(&(units.len() as u32).to_be_bytes());
+    for u in units { out.extend_from_slice(&u.to_be_bytes()); }
+    out
+}
+
+fn solid_color_block(rgb: [f64; 3]) -> TaggedBlock {
+    TaggedBlock::new(*b"SoCo", VersionedDescriptor::new(Descriptor::new("null").with("Clr ", rgb_desc(rgb))).to_bytes())
+}
+
+fn palette_color_block(rgb: [i64; 3]) -> TaggedBlock {
+    let s = 255.0 / f64::from(u32::MAX);
+    let c = [rgb[0].max(0) as f64 * s, rgb[1].max(0) as f64 * s, rgb[2].max(0) as f64 * s];
+    let best = PSD_SHEET_COLORS.iter().enumerate()
+        .min_by(|(_, a), (_, b)| {
+            let d = |p: &[f64; 3]| (c[0] - p[0]).powi(2) + (c[1] - p[1]).powi(2) + (c[2] - p[2]).powi(2);
+            d(a).total_cmp(&d(b))
+        })
+        .map_or(1u16, |(i, _)| (i + 1) as u16);
+    let mut data = [0u8; 8];
+    data[0..2].copy_from_slice(&best.to_be_bytes());
+    TaggedBlock::new(*b"lclr", data.to_vec())
+}
+
+fn find_effect_payload<'a>(effect_info: &'a [u8], name: &str) -> Option<BinReader<'a>> {
+    let needle = utf16be_prefixed(name);
+    let idx = effect_info.windows(needle.len()).position(|w| w == needle.as_slice())?;
+    Some(BinReader::new(&effect_info[idx + needle.len()..]))
+}
+
+fn parse_border_effect_block(effect_info: &[u8]) -> Option<TaggedBlock> {
+    let mut r = find_effect_payload(effect_info, "EffectEdge")?;
+    if r.u32()? == 0 { return None; }
+    let thickness = r.f64()?;
+    let rgb = [f64::from(r.u32()? >> 24), f64::from(r.u32()? >> 24), f64::from(r.u32()? >> 24)];
+    let stroke = Descriptor::new("FrFX")
+        .with("enab", DescValue::Boolean(true))
+        .with("Styl", en("FStl", "OutF"))
+        .with("PntT", en("FrFl", "SClr"))
+        .with("Md  ", en("BlnM", "Nrml"))
+        .with("Opct", untf(b"#Prc", 100.0))
+        .with("Sz  ", untf(b"#Pxl", if thickness.is_finite() { thickness + 0.5 } else { 1.0 }))
+        .with("Clr ", rgb_desc(rgb));
+    let root = Descriptor::new("null")
+        .with("Scl ", untf(b"#Prc", 100.0))
+        .with("masterFXSwitch", DescValue::Boolean(true))
+        .with("FrFX", DescValue::Descriptor(stroke));
+    let mut data = 0u32.to_be_bytes().to_vec();
+    data.extend_from_slice(&VersionedDescriptor::new(root).to_bytes());
+    Some(TaggedBlock::new(*b"lfx2", data))
+}
+
+fn has_enabled_tone_effect(effect_info: &[u8]) -> bool {
+    find_effect_payload(effect_info, "EffectTone").and_then(|mut r| r.u32()).is_some_and(|v| v != 0)
+}
+
+fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerExtra>, info: &[u8]) {
+    let mut r = BinReader::new(info);
+    let Some(filter_index) = r.u32() else { extras.push(ClipLayerExtra::UnsupportedAdjustment("")); return; };
+    let _ = r.u32();
+    let payload = &info[r.pos..];
+    match filter_index {
+        1 => {
+            let mut pr = BinReader::new(payload);
+            if let (Some(b), Some(c)) = (pr.i32(), pr.i32()) {
+                blocks.push(TaggedBlock::new(*b"brit", vec![0u8; 8]));
+                let desc = Descriptor::new("null")
+                    .with("Vrsn", DescValue::Integer(1)).with("Brgh", DescValue::Integer(b))
+                    .with("Cntr", DescValue::Integer(c)).with("means", DescValue::Integer(127))
+                    .with("Lab ", DescValue::Boolean(false)).with("useLegacy", DescValue::Boolean(true))
+                    .with("Auto", DescValue::Boolean(false));
+                blocks.push(TaggedBlock::new(*b"CgEd", VersionedDescriptor::new(desc).to_bytes()));
+            } else {
+                extras.push(ClipLayerExtra::UnsupportedAdjustment("brit"));
+            }
+        }
+        2 => {
+            let mut entries = [[0u16, 255, 0, 255, 100]; 29];
+            let mut pr = BinReader::new(payload);
+            for entry in entries.iter_mut().take(4) {
+                let (Some(bot), Some(mid), Some(top), Some(blk), Some(wht)) = (pr.u16(), pr.u16(), pr.u16(), pr.u16(), pr.u16()) else { break };
+                let ratio = (f64::from(mid) - f64::from(bot)) / f64::from(top.saturating_sub(bot).max(1));
+                let inv_gamma = if ratio > 0.0 { (-ratio.log2()).clamp(0.1, 10.26) } else { 1.0 };
+                *entry = [bot / 256, top / 256, blk / 256, wht / 256, (inv_gamma * 100.0 + 0.5).clamp(1.0, 999.0) as u16];
+            }
+            let mut data = Vec::with_capacity(2 + 29 * 10);
+            data.extend_from_slice(&2u16.to_be_bytes());
+            for e in entries { for v in e { data.extend_from_slice(&v.to_be_bytes()); } }
+            blocks.push(TaggedBlock::new(*b"levl", data));
+        }
+        3 => {
+            if let Some(block) = encode_curve_block(payload) {
+                blocks.push(block);
+            } else {
+                extras.push(ClipLayerExtra::UnsupportedAdjustment("curv"));
+            }
+        }
+        4 => {
+            let mut pr = BinReader::new(payload);
+            if let (Some(h), Some(s), Some(l)) = (pr.i32(), pr.i32(), pr.i32()) {
+                let mut data = Vec::with_capacity(16 + DEFAULT_HUE2_RANGES.len());
+                data.extend_from_slice(&[0x00, 0x02, 0x00, 0x00, 0xff, 0xce, 0x00, 0x19, 0x00, 0x00]);
+                for v in [h, s, l] { data.extend_from_slice(&(v.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_be_bytes()); }
+                data.extend_from_slice(&DEFAULT_HUE2_RANGES);
+                blocks.push(TaggedBlock::new(*b"hue2", data));
+            } else {
+                extras.push(ClipLayerExtra::UnsupportedAdjustment("hue2"));
+            }
+        }
+        5 => extras.push(ClipLayerExtra::UnsupportedAdjustment("blnc")),
+        6 => blocks.push(TaggedBlock::new(*b"nvrt", vec![0u8; 4])),
+        7 => extras.push(ClipLayerExtra::UnsupportedAdjustment("post")),
+        8 => extras.push(ClipLayerExtra::UnsupportedAdjustment("thrs")),
+        9 => extras.push(ClipLayerExtra::UnsupportedAdjustment("grdm")),
+        _ => extras.push(ClipLayerExtra::UnsupportedAdjustment("")),
+    }
+}
+
+fn quad_bezier_y_for_x(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), x: f64) -> f64 {
+    let (a, b, c) = (p0.0 - 2.0 * p1.0 + p2.0, p1.0 - p0.0, p0.0);
+    let denom = -b - (b * b - a * (c - x)).max(0.0).sqrt();
+    let t = if denom.abs() > 1e-12 { ((c - x) / denom).clamp(0.0, 1.0) }
+        else if (p2.0 - p0.0).abs() > 1e-12 { ((x - p0.0) / (p2.0 - p0.0)).clamp(0.0, 1.0) }
+        else { 0.0 };
+    let u = 1.0 - t;
+    u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1
+}
+
+fn eval_csp_curve_lut(pts: &[(u16, u16)]) -> [u8; 256] {
+    let mut out = [0u8; 256];
+    if pts.len() <= 2 {
+        let (y0, y1) = (f64::from(pts.first().map_or(0, |p| p.1)), f64::from(pts.last().map_or(65535, |p| p.1)));
+        for (xi, slot) in out.iter_mut().enumerate() {
+            let y = y0 + f64::from((xi * 257) as u16) * (y1 - y0) / 65535.0;
+            *slot = ((y + 0.5).clamp(0.0, 65535.0) as u32 / 256).min(255) as u8;
+        }
+        return out;
+    }
+    let mut ends = Vec::with_capacity(pts.len() - 1);
+    ends.push((f64::from(pts[0].0), f64::from(pts[0].1)));
+    for w in pts[1..pts.len() - 1].windows(2) {
+        ends.push((0.5 * (f64::from(w[0].0) + f64::from(w[1].0)), 0.5 * (f64::from(w[0].1) + f64::from(w[1].1))));
+    }
+    ends.push((f64::from(pts[pts.len() - 1].0), f64::from(pts[pts.len() - 1].1)));
+    let mut seg = 0usize;
+    for (xi, slot) in out.iter_mut().enumerate() {
+        let x = f64::from((xi * 257) as u16);
+        while seg + 1 < ends.len() - 1 && x >= ends[seg + 1].0 { seg += 1; }
+        let (s, m, e) = (ends[seg], (f64::from(pts[seg + 1].0), f64::from(pts[seg + 1].1)), ends[seg + 1]);
+        let y = if (x - s.0).abs() < 1e-9 { s.1 } else if (x - e.0).abs() < 1e-9 { e.1 } else { quad_bezier_y_for_x(s, m, e, x) };
+        *slot = ((y + 0.5).clamp(0.0, 65535.0) as u32 / 256).min(255) as u8;
+    }
+    out
+}
+
+fn encode_curve_block(payload: &[u8]) -> Option<TaggedBlock> {
+    let mut channels = Vec::with_capacity(4);
+    for ch in 0..4usize {
+        let mut r = BinReader::new(payload.get(ch * 130..)?);
+        let count = usize::from(r.u16()?).min(32);
+        let mut pts = Vec::with_capacity(count);
+        for _ in 0..count { pts.push((r.u16()?, r.u16()?)); }
+        pts.sort_by_key(|p| p.0);
+        if pts.is_empty() { pts.extend([(0, 0), (65535, 65535)]); }
+        if pts[0].0 != 0 { pts.insert(0, (0, 0)); }
+        if pts[pts.len() - 1].0 != 65535 { pts.push((65535, 65535)); }
+        channels.push(pts);
+    }
+    let is_map = channels.iter().any(|c| c.len() > 2);
+    let mut encoded: Vec<(u16, Vec<u8>)> = Vec::new();
+    for (ch, pts) in channels.iter().enumerate() {
+        if is_map {
+            let lut = eval_csp_curve_lut(pts);
+            if lut.iter().enumerate().any(|(i, &v)| v != i as u8) { encoded.push((ch as u16, lut.to_vec())); }
+        } else {
+            let pairs: Vec<(u16, u16)> = pts.iter().map(|&(x, y)| (y / 256, x / 256)).collect();
+            if pairs != [(0, 0), (255, 255)] {
+                let mut buf = Vec::with_capacity(2 + pairs.len() * 4);
+                buf.extend_from_slice(&(pairs.len() as u16).to_be_bytes());
+                for (y, x) in pairs { buf.extend_from_slice(&y.to_be_bytes()); buf.extend_from_slice(&x.to_be_bytes()); }
+                encoded.push((ch as u16, buf));
+            }
+        }
+    }
+    let mut data = vec![u8::from(is_map)];
+    data.extend_from_slice(&4u16.to_be_bytes());
+    data.extend_from_slice(&(encoded.len() as u32).to_be_bytes());
+    for (ch, body) in encoded { data.extend_from_slice(&ch.to_be_bytes()); data.extend_from_slice(&body); }
+    Some(TaggedBlock::new(*b"curv", data))
+}
+
+fn parse_gradation_info(blob: &[u8]) -> Option<ParsedGradation> {
+    let mut r = BinReader::new(blob);
+    let (_, _) = (r.u32()?, r.u32()?);
+    let (mut stops, mut geom, mut flat) = (None, None, None);
+    while r.remaining() > 0 {
+        let Some(name) = r.utf16be() else { break };
+        match name.as_str() {
+            "GradationData" => {
+                let mut sr = BinReader::new(r.slice_prefixed()?);
+                let (_, _, n, _) = (sr.u32()?, sr.u32()?, (sr.u32()? as usize).min(1024), sr.u32()?);
+                let mut list = Vec::with_capacity(n);
+                for _ in 0..n {
+                    let rgb = [f64::from(sr.u32()? >> 24), f64::from(sr.u32()? >> 24), f64::from(sr.u32()? >> 24)];
+                    let (op, _, position, curves) = (sr.u32()?, sr.u32()?, sr.u32()?, sr.u32()? as usize);
+                    sr.slice(curves.checked_mul(16)?)?;
+                    list.push(GradientStop { rgb, opacity_pct: (f64::from(op) / f64::from(u32::MAX) * 100.0).clamp(0.0, 100.0), position, has_curve: curves > 0 });
+                }
+                stops = Some(list);
+            }
+            "GradationSettingAdd0001" => {
+                let mut sr = BinReader::new(r.slice_prefixed()?);
+                if sr.u32()? != 0 {
+                    flat = Some([f64::from(sr.u32()? >> 24), f64::from(sr.u32()? >> 24), f64::from(sr.u32()? >> 24)]);
+                }
+            }
+            "GradationSetting" => {
+                let (repeat_mode, shape, _) = (r.u32()?, r.u32()?, r.u32()?);
+                let (_, _, _) = (r.f64()?, r.f64()?, r.f64()?);
+                geom = Some(GradientGeometry { repeat_mode, shape, start_x: r.f64()?, start_y: r.f64()?, end_x: r.f64()?, end_y: r.f64()? });
+            }
+            _ => {
+                if flat.is_some() || (stops.is_some() && geom.is_some()) { break; }
+                let len = r.u32()? as usize;
+                if r.slice(len).is_none() { break; }
+            }
+        }
+    }
+    if let Some(rgb) = flat { return Some(ParsedGradation::FlatColor(rgb)); }
+    Some(ParsedGradation::Gradient(stops?, geom?))
+}
+
+fn build_gradient_block(stops: &[GradientStop], geom: &GradientGeometry, layer: &ClipLayer, canvas: &ClipCanvas) -> TaggedBlock {
+    if stops.len() < 2 || geom.repeat_mode != 0 || !matches!(geom.shape, 0 | 1) || stops.iter().any(|s| s.has_curve) {
+        return TaggedBlock::new(*b"GdFl", Vec::new());
+    }
+    let (sx, sy) = (geom.start_x + layer.offset_x as f64, geom.start_y + layer.offset_y as f64);
+    let (ex, ey) = (geom.end_x + layer.offset_x as f64, geom.end_y + layer.offset_y as f64);
+    let (dx, dy) = (ex - sx, ey - sy);
+    if !dx.is_finite() || !dy.is_finite() || (dx == 0.0 && dy == 0.0) { return TaggedBlock::new(*b"GdFl", Vec::new()); }
+    let (w, h) = (f64::from(canvas.width.max(1)), f64::from(canvas.height.max(1)));
+    let mut scale_pct = if (dx * h).abs() < (dy * w).abs() { dy.abs() / h } else { dx.abs() / w } * 100.0;
+    let (psd_type, ox_px, oy_px) = if geom.shape == 0 {
+        ("Lnr ", (ex + sx) * 0.5 - w * 0.5, (ey + sy) * 0.5 - h * 0.5)
+    } else {
+        scale_pct *= 2.0;
+        ("Rdl ", sx - w * 0.5, sy - h * 0.5)
+    };
+    let (mut clrs, mut trns) = (Vec::with_capacity(stops.len()), Vec::with_capacity(stops.len()));
+    for stop in stops {
+        let lctn = ((f64::from(stop.position) / 32768.0) * 4096.0).round().clamp(0.0, 4096.0) as i32;
+        clrs.push(DescValue::Descriptor(
+            Descriptor::new("Clrt").with("Clr ", rgb_desc(stop.rgb)).with("Type", en("Clry", "UsrS"))
+                .with("Lctn", DescValue::Integer(lctn)).with("Mdpn", DescValue::Integer(50)),
+        ));
+        trns.push(DescValue::Descriptor(
+            Descriptor::new("TrnS").with("Opct", untf(b"#Prc", stop.opacity_pct))
+                .with("Lctn", DescValue::Integer(lctn)).with("Mdpn", DescValue::Integer(50)),
+        ));
+    }
+    let grad = Descriptor::new("Grdn").with("Nm  ", DescValue::Text(UnicodeString::new_nul("Gradient")))
+        .with("GrdF", en("GrdF", "CstS")).with("Intr", DescValue::Double(4096.0))
+        .with("Clrs", DescValue::List(clrs)).with("Trns", DescValue::List(trns));
+    let ofst = Descriptor::new("Pnt ").with("Hrzn", untf(b"#Prc", ox_px * 100.0 / w)).with("Vrtc", untf(b"#Prc", oy_px * 100.0 / h));
+    let root = Descriptor::new("null").with("Angl", untf(b"#Ang", -dy.atan2(dx).to_degrees()))
+        .with("Type", en("GrdT", psd_type)).with("Algn", DescValue::Boolean(false))
+        .with("Scl ", untf(b"#Prc", scale_pct)).with("Ofst", DescValue::Descriptor(ofst)).with("Grad", DescValue::Descriptor(grad));
+    TaggedBlock::new(*b"GdFl", VersionedDescriptor::new(root).to_bytes())
+}
+
+enum BitmapLookup {
+    Absent,
+    Decoded(DecodedClipBitmap),
+    Damaged,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_and_decode_bitmap(
+    meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt, mipmap_id: i64, is_mask: bool,
+    version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<BitmapLookup, PsdImportError> {
+    if mipmap_id == 0 { return Ok(BitmapLookup::Absent); }
+    let Some(&base_id) = meta.mipmap_base.get(&mipmap_id) else { return Ok(BitmapLookup::Damaged) };
+    let Some(&offscr_id) = meta.mipmap_offscreen.get(&base_id) else { return Ok(BitmapLookup::Damaged) };
+    let Some((block_key, attr_bytes)) = meta.offscreen.get(&offscr_id) else { return Ok(BitmapLookup::Damaged) };
+    let Some(&(offset, len)) = index.exta.get(block_key) else { return Ok(BitmapLookup::Damaged) };
+    let Some(attr) = parse_offscreen_attribute(attr_bytes) else { return Ok(BitmapLookup::Damaged) };
+    admission.check_working(len)?;
+    let raw = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
+    let Some(blocks) = parse_exta_blocks(&raw, cancelled)? else { return Ok(BitmapLookup::Damaged) };
+    decode_clip_bitmap(&attr, &blocks, raw.len() as u64, is_mask, version, max_dim, admission, cancelled).map(BitmapLookup::Decoded)
+}
+
+fn decode_preview_source_rgba(png: &[u8], limits: &PsdImportLimits, available_budget: u64, cancelled: &AtomicBool) -> Result<Option<(u32, u32, Vec<u8>)>, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let cap = usize::try_from(limits.project.asset_bytes.min(available_budget)).unwrap_or(usize::MAX);
+    let decode_limits = DecodeLimits { source_bytes: cap, codec_bytes: cap, dimension: limits.project.dimension.min(layer_core::MAX_EXTENT) };
+    let Ok(decoded) = read_photo_detailed_with_cancel(Cursor::new(png), decode_limits, cancelled) else {
+        check_cancelled(cancelled)?;
+        return Ok(None);
+    };
+    let source = decoded.source;
+    let [sw, sh] = source.extent;
+    if sw == 0 || sh == 0 || source.interpretation.channels == SourceChannels::Cmyk { return Ok(None); }
+    let src_bytes = (sw as usize).checked_mul(sh as usize).and_then(|n| n.checked_mul(4))
+        .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: available_budget })?;
+    let row_band_bytes = u64::from(sw.div_ceil(TILE_SIZE) * TILE_SIZE) * u64::from(TILE_SIZE) * source.interpretation.pixel_bytes() as u64;
+    let working = (source.resident_bytes() as u64).saturating_add(row_band_bytes).saturating_add(src_bytes as u64);
+    if working > available_budget {
+        return Err(PsdImportError::MemoryLimitExceeded { estimated_bytes: working, budget_bytes: available_budget });
+    }
+    let mut rgba = try_alloc_zeroed::<u8>(src_bytes, available_budget)?;
+    let (channels, ch_count, depth) = (source.interpretation.channels, source.interpretation.channels.count(), source.interpretation.depth);
+    let (mut rows, mut row_buf) = (source.rows(), vec![0u8; source.row_bytes()]);
+    for y in 0..sh {
+        if y & 63 == 0 { check_cancelled(cancelled)?; }
+        if rows.read(y, &mut row_buf).is_err() { return Ok(None); }
+        let sample = |idx: usize| -> u8 {
+            match depth {
+                SampleDepth::U8 => row_buf.get(idx).copied().unwrap_or(0),
+                SampleDepth::U16 => row_buf.get(idx * 2..idx * 2 + 2).map_or(0, |b| (u16::from_le_bytes([b[0], b[1]]) >> 8) as u8),
+                SampleDepth::F32 => row_buf.get(idx * 4..idx * 4 + 4).map_or(0, |b| (f32::from_le_bytes([b[0], b[1], b[2], b[3]]).clamp(0.0, 1.0) * 255.0).round() as u8),
+                SampleDepth::F16 => 0,
+            }
+        };
+        let row_dst = (y as usize) * (sw as usize) * 4;
+        for x in 0..sw as usize {
+            let (base, dst) = (x * ch_count, row_dst + x * 4);
+            let px = match channels {
+                SourceChannels::Gray => { let v = sample(base); [v, v, v, 255] }
+                SourceChannels::GrayAlpha => { let v = sample(base); [v, v, v, sample(base + 1)] }
+                SourceChannels::Rgb => [sample(base), sample(base + 1), sample(base + 2), 255],
+                SourceChannels::Rgba => [sample(base), sample(base + 1), sample(base + 2), sample(base + 3)],
+                SourceChannels::Cmyk => [0, 0, 0, 255],
+            };
+            rgba[dst..dst + 4].copy_from_slice(&px);
+        }
+    }
+    Ok(Some((sw, sh, rgba)))
+}
+
+fn sample_bilinear(rgba: &[u8], sw: usize, y_tap: (usize, usize, f64), x: usize, tw_f: f64) -> [u8; 4] {
+    let (y0, y1, wy) = y_tap;
+    let max_sx = sw - 1;
+    let fx = ((x as f64 + 0.5) * (sw as f64) / tw_f - 0.5).clamp(0.0, max_sx as f64);
+    let (x0, x1, wx) = (fx.floor() as usize, (fx.floor() as usize + 1).min(max_sx), fx - fx.floor());
+    let (i00, i10, i01, i11) = ((y0 * sw + x0) * 4, (y0 * sw + x1) * 4, (y1 * sw + x0) * 4, (y1 * sw + x1) * 4);
+    let mut px = [0u8; 4];
+    for c in 0..4 {
+        let top = f64::from(rgba[i00 + c]) * (1.0 - wx) + f64::from(rgba[i10 + c]) * wx;
+        let bot = f64::from(rgba[i01 + c]) * (1.0 - wx) + f64::from(rgba[i11 + c]) * wx;
+        px[c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+    }
+    px
+}
+
+fn decode_preview_to_planes(
+    png: Vec<u8>, target_w: u32, target_h: u32, limits: &PsdImportLimits,
+    admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<Option<(Vec<u8>, bool)>, PsdImportError> {
+    let png_len = png.len() as u64;
+    let decoded = decode_preview_source_rgba(&png, limits, admission.remaining(), cancelled);
+    drop(png);
+    admission.release_retained(png_len);
+    let Some((sw, sh, src_rgba)) = decoded? else {
+        return Ok(None);
+    };
+    preview_rgba_to_planes_with(sw, sh, src_rgba, target_w, target_h, admission, &mut || cancelled.load(Ordering::Relaxed)).map(Some)
+}
+
+pub(crate) fn preview_rgba_to_planes_with(
+    sw: u32, sh: u32, src_rgba: Vec<u8>, target_w: u32, target_h: u32,
+    admission: &mut ClipAdmission, poll: &mut dyn FnMut() -> bool,
+) -> Result<(Vec<u8>, bool), PsdImportError> {
+    const ALPHA_SCAN_CHUNK_PIXELS: usize = 16_384;
+    let mut has_alpha = false;
+    for chunk in src_rgba.chunks(ALPHA_SCAN_CHUNK_PIXELS * 4) {
+        if poll() { return Err(PsdImportError::Cancelled); }
+        if chunk.as_chunks::<4>().0.iter().any(|px| px[3] < 255) {
+            has_alpha = true;
+            break;
+        }
+    }
+    let pixels = (target_w as usize).checked_mul(target_h as usize)
+        .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget })?;
+    let total = pixels.checked_mul(if has_alpha { 4 } else { 3 })
+        .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget })?;
+    let combined = (src_rgba.len() as u64).saturating_add(total as u64);
+    admission.check_working(combined)?;
+    let decoded_rgba = (pixels as u64).saturating_mul(4);
+    admission.charge_decoded(decoded_rgba)?;
+    let mut planes = try_alloc_zeroed::<u8>(total, admission.budget)?;
+    let (r_p, rest) = planes.split_at_mut(pixels);
+    let (g_p, rest) = rest.split_at_mut(pixels);
+    let (same_size, tw, th) = (sw == target_w && sh == target_h, target_w as usize, target_h as usize);
+    let (sw_u, max_sy) = (sw as usize, (sh - 1) as usize);
+    let (sh_f, tw_f, th_f) = (f64::from(sh), f64::from(target_w), f64::from(target_h));
+    if has_alpha {
+        let (b_p, a_p) = rest.split_at_mut(pixels);
+        for y in 0..th {
+            if y & 63 == 0 && poll() { return Err(PsdImportError::Cancelled); }
+            let fy = ((y as f64 + 0.5) * sh_f / th_f - 0.5).clamp(0.0, max_sy as f64);
+            let y_tap = (fy.floor() as usize, (fy.floor() as usize + 1).min(max_sy), fy - fy.floor());
+            for x in 0..tw {
+                let i = y * tw + x;
+                let px = if same_size {
+                    let s = i * 4;
+                    [src_rgba[s], src_rgba[s + 1], src_rgba[s + 2], src_rgba[s + 3]]
+                } else {
+                    sample_bilinear(&src_rgba, sw_u, y_tap, x, tw_f)
+                };
+                let (a, inv) = (u32::from(px[3]), 255 - u32::from(px[3]));
+                r_p[i] = ((u32::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
+                g_p[i] = ((u32::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
+                b_p[i] = ((u32::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+                a_p[i] = px[3];
+            }
+        }
+    } else {
+        for y in 0..th {
+            if y & 63 == 0 && poll() { return Err(PsdImportError::Cancelled); }
+            let fy = ((y as f64 + 0.5) * sh_f / th_f - 0.5).clamp(0.0, max_sy as f64);
+            let y_tap = (fy.floor() as usize, (fy.floor() as usize + 1).min(max_sy), fy - fy.floor());
+            for x in 0..tw {
+                let i = y * tw + x;
+                let px = if same_size {
+                    let s = i * 4;
+                    [src_rgba[s], src_rgba[s + 1], src_rgba[s + 2], 255]
+                } else {
+                    sample_bilinear(&src_rgba, sw_u, y_tap, x, tw_f)
+                };
+                r_p[i] = px[0];
+                g_p[i] = px[1];
+                rest[i] = px[2];
+            }
+        }
+    }
+    drop(src_rgba);
+    admission.charge_retained(total as u64)?;
+    Ok((planes, has_alpha))
+}
+
+fn blank_channels() -> Vec<ChannelData> {
+    [CHANNEL_TRANSPARENCY, 0, 1, 2].into_iter().map(|id| ChannelData::new(id, Some(Compression::Raw), Vec::new())).collect()
+}
+
+pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<BuiltClipPsd, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let mut admission = ClipAdmission::new(budget);
+    admission.charge_retained(index.sqli.1)?;
+    let sqli = read_source_bounded(source, index.sqli.0, index.sqli.1, index.sqli.1, cancelled)?;
+    let sqli_len = sqli.len() as u64;
+    let mut meta = parse_metadata(&sqli, limits, &mut admission, cancelled)?;
+    drop(sqli);
+    admission.release_retained(sqli_len);
+
+    let ordered = collect_ordered_layers(&meta, limits.project.layers, limits.max_nesting_depth)?;
+    let max_dim = limits.project.dimension.min(layer_core::MAX_EXTENT);
+    let mut records = Vec::with_capacity(ordered.len());
+    let mut layer_extras = Vec::with_capacity(ordered.len());
+
+    for entry in ordered {
+        check_cancelled(cancelled)?;
+        match entry {
+            OrderedEntry::FolderStart => {
+                let mut lsct = SectionType::BoundingDivider.as_u32().to_be_bytes().to_vec();
+                lsct.extend_from_slice(b"8BIM");
+                lsct.extend_from_slice(&BlendMode::Normal.key());
+                records.push(LayerRecord {
+                    rect: Rect::default(), channels: blank_channels(), blend_mode: BlendMode::Normal, opacity: 0,
+                    clipping: 0, flags: LayerFlags(LayerFlags::HIDDEN), filler: 0, mask: MaskData::None,
+                    blending_ranges: BlendingRanges::full(4), name: b"</Layer set>".to_vec(),
+                    blocks: vec![TaggedBlock::new(*b"lsct", lsct), TaggedBlock::new(*b"luni", utf16be_prefixed("</Layer set>"))],
+                    extra_trailing: Vec::new(),
+                });
+                layer_extras.push(Vec::new());
+            }
+            OrderedEntry::FolderEnd(id) | OrderedEntry::Leaf(id) => {
+                let is_folder = matches!(entry, OrderedEntry::FolderEnd(_));
+                if let Some(layer) = meta.layers.get(&id) {
+                    let (rec, extras) = build_layer_record(layer, is_folder, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)?;
+                    records.push(rec);
+                    layer_extras.push(extras);
+                }
+            }
+        }
+    }
+
+    let mut resources = Vec::new();
+    if let Some(dpi) = meta.canvas.dpi {
+        let fixed = (dpi * 65536.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+        resources.push(ImageResource {
+            signature: *b"8BIM", id: res_ids::RESOLUTION_INFO, name: Vec::new(),
+            data: ResolutionInfo { h_res_fixed: fixed, h_res_unit: 1, width_unit: 2, v_res_fixed: fixed, v_res_unit: 1, height_unit: 2 }.to_bytes(),
+        });
+    }
+
+    let (canvas_w, canvas_h, preview_png, meta_retained) = (meta.canvas.width, meta.canvas.height, meta.preview_png.take(), meta.retained_bytes);
+    drop(meta);
+    admission.release_retained(meta_retained);
+    let preview_planes = match preview_png {
+        Some(png) => decode_preview_to_planes(png, canvas_w, canvas_h, limits, &mut admission, cancelled)?,
+        None => None,
+    };
+    let (channels, merged_alpha, decoded_merged) = match preview_planes {
+        Some((planes, has_alpha)) => (if has_alpha { 4u16 } else { 3u16 }, has_alpha, Some(planes)),
+        None => {
+            resources.push(ImageResource {
+                signature: *b"8BIM", id: res_ids::VERSION_INFO, name: Vec::new(),
+                data: VersionInfo {
+                    version: 1, has_real_merged_data: false,
+                    writer: UnicodeString::new("Clip Studio"), reader: UnicodeString::new("Clip Studio"), file_version: 1,
+                }.to_bytes(),
+            });
+            (3u16, false, None)
+        }
+    };
+
+    let file = PsdFile {
+        header: rgb_header(canvas_w, canvas_h, channels),
+        color_mode_data: Vec::new(), resources,
+        layer_info: Some(LayerInfo { layers: records, merged_alpha, padding: None }),
+        layer_info_placement: LayerInfoPlacement::Section,
+        global_layer_mask: None, global_blocks: Vec::new(), layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, Vec::new()), write_as_psb: false,
+    };
+    Ok(BuiltClipPsd { file, decoded_merged, layer_extras })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_layer_record(
+    layer: &ClipLayer, is_folder: bool, meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt,
+    version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<(LayerRecord, Vec<ClipLayerExtra>), PsdImportError> {
+    let parsed_grad = layer.gradation_info.as_deref().and_then(parse_gradation_info);
+    let need_pixels = !is_folder && layer.filter_info.is_none() && layer.draw_color_enable == 0 && !matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
+    let mut extras = Vec::new();
+
+    let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
+    if need_pixels {
+        match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, version, max_dim, admission, cancelled)? {
+            BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => {
+                let left = i64::from(bmp.offset_x).saturating_add(layer.offset_x).saturating_add(layer.render_offscr_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                let top = i64::from(bmp.offset_y).saturating_add(layer.offset_y).saturating_add(layer.render_offscr_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+                rect = Rect::from_xywh(left, top, bmp.width, bmp.height);
+                channels = bmp.channels;
+                has_pixels = true;
+            }
+            BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
+            BitmapLookup::Absent | BitmapLookup::Decoded(_) => {}
+        }
+    }
+
+    let mut mask = MaskData::None;
+    match resolve_and_decode_bitmap(meta, index, source, layer.mask_mipmap, true, version, max_dim, admission, cancelled)? {
+        BitmapLookup::Decoded(mbmp) => {
+            let left = i64::from(mbmp.offset_x).saturating_add(layer.mask_offset_x).saturating_add(layer.offset_x).saturating_add(layer.mask_offscr_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let top = i64::from(mbmp.offset_y).saturating_add(layer.mask_offset_y).saturating_add(layer.offset_y).saturating_add(layer.mask_offscr_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let mask_flags = (u8::from((layer.visibility & 2) == 0) << 1) | u8::from((layer.select & 256) == 0);
+            mask = MaskData::Mask(LayerMask::new(Rect::from_xywh(left, top, mbmp.width, mbmp.height), mbmp.default_color, mask_flags));
+            channels.extend(mbmp.channels);
+        }
+        BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedMask),
+        BitmapLookup::Absent => {}
+    }
+
+    let (blend_mode, tsly_off) = map_blend_mode(layer.composite);
+    let opacity = ((layer.opacity.clamp(0, 256) * 255 + 128) / 256).clamp(0, 255) as u8;
+    let (visible, locked_edit, locked_alpha) = ((layer.visibility & 1) != 0 && layer.output_attribute == 0, (layer.lock & 1) != 0, (layer.lock & 16) != 0);
+    let mut flags = LayerFlags(0);
+    flags.set_hidden(!visible);
+    flags.set_transparency_protected(locked_alpha);
+
+    let mut blocks = Vec::new();
+    if is_folder {
+        let kind = if (layer.layer_folder & 16) != 0 { SectionType::ClosedFolder } else { SectionType::OpenFolder };
+        let mut lsct = kind.as_u32().to_be_bytes().to_vec();
+        lsct.extend_from_slice(b"8BIM");
+        lsct.extend_from_slice(&blend_mode.key());
+        blocks.push(TaggedBlock::new(*b"lsct", lsct));
+    }
+    let lspf = (u32::from(locked_edit) << 31) | u32::from(locked_alpha);
+    blocks.push(TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec()));
+    blocks.push(TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)));
+    if tsly_off { blocks.push(TaggedBlock::new(*b"tsly", vec![0, 0, 0, 0])); }
+    if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
+    if let Some(ei) = layer.effect_info.as_deref() {
+        if let Some(stroke) = parse_border_effect_block(ei) { blocks.push(stroke); }
+        if has_enabled_tone_effect(ei) { extras.push(ClipLayerExtra::ToneEffect); }
+    }
+
+    if !is_folder {
+        if layer.draw_color_enable != 0 {
+            let s = 255.0 / f64::from(u32::MAX);
+            blocks.push(solid_color_block([layer.draw_color_rgb[0].max(0) as f64 * s, layer.draw_color_rgb[1].max(0) as f64 * s, layer.draw_color_rgb[2].max(0) as f64 * s]));
+        } else if let Some(fi) = layer.filter_info.as_deref() {
+            add_filter_blocks(&mut blocks, &mut extras, fi);
+        } else if layer.gradation_info.is_some() {
+            match parsed_grad {
+                Some(ParsedGradation::FlatColor(rgb)) => blocks.push(solid_color_block(rgb)),
+                Some(ParsedGradation::Gradient(stops, geom)) => blocks.push(build_gradient_block(&stops, &geom, layer, &meta.canvas)),
+                None => blocks.push(TaggedBlock::new(*b"GdFl", Vec::new())),
+            }
+        } else if layer.has_text {
+            blocks.push(TaggedBlock::new(*b"TySh", Vec::new()));
+        } else if layer.has_3d {
+            if has_pixels {
+                blocks.push(TaggedBlock::new(*b"l3d ", Vec::new()));
+            } else {
+                extras.push(ClipLayerExtra::ThreeDWithoutPixels);
+            }
+        } else if layer.has_frame {
+            if has_pixels {
+                blocks.push(TaggedBlock::new(*b"frgb", Vec::new()));
+            } else {
+                extras.push(ClipLayerExtra::FrameWithoutPixels);
+            }
+        } else if meta.vector_layers.contains(&layer.main_id) || layer.has_vector_fields {
+            if has_pixels {
+                blocks.push(TaggedBlock::new(*b"vmsk", Vec::new()));
+                blocks.push(TaggedBlock::new(*b"vstk", Vec::new()));
+            } else {
+                extras.push(ClipLayerExtra::VectorWithoutPixels);
+            }
+        }
+    }
+
+    Ok((
+        LayerRecord {
+            rect, channels, blend_mode, opacity, clipping: u8::from(layer.clip != 0), flags, filler: 0, mask,
+            blending_ranges: BlendingRanges::full(4), name: psd_format::resources::encode_legacy_name(&layer.name),
+            blocks, extra_trailing: Vec::new(),
+        },
+        extras,
+    ))
+}
+
+pub fn decode_flattened_preview_from_sqli(sqli: Vec<u8>, limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let mut admission = ClipAdmission::new(budget);
+    let sqli_len = sqli.len() as u64;
+    admission.charge_retained(sqli_len)?;
+    let (canvas, preview_png) = {
+        let db = crate::sqlite::open(&sqli).ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio SQLite chunk is invalid".into())))?;
+        parse_canvas_from_db(&db, &mut admission, cancelled)?
+    };
+    drop(sqli);
+    admission.release_retained(sqli_len);
+    preflight_header(&rgb_header(canvas.width, canvas.height, 4), limits)?;
+    let png = preview_png.ok_or(PsdImportError::NoMergedImage)?;
+    let png_len = png.len() as u64;
+    let decoded = decode_preview_source_rgba(&png, limits, admission.remaining(), cancelled);
+    drop(png);
+    admission.release_retained(png_len);
+    let (sw, sh, src_rgba) = decoded?.ok_or(PsdImportError::NoMergedImage)?;
+
+    let out_bytes = (canvas.width as u64).checked_mul(canvas.height as u64).and_then(|n| n.checked_mul(4))
+        .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: budget })?;
+    let same_size = sw == canvas.width && sh == canvas.height;
+    let row_bytes = u64::from(canvas.width) * 4;
+    let band_and_tile = (row_bytes + u64::from(TILE_SIZE) * 4) * u64::from(TILE_SIZE);
+    let resampled_row = if same_size { 0 } else { row_bytes };
+    admission.check_working((src_rgba.len() as u64).saturating_add(out_bytes).saturating_add(band_and_tile).saturating_add(resampled_row))?;
+    let max_bytes = usize::try_from(limits.project.asset_bytes.min(budget)).unwrap_or(usize::MAX);
+    let interpretation = SourceInterpretation {
+        channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false,
+    };
+    let mut builder = SourceBuilder::new([canvas.width, canvas.height], interpretation, max_bytes).map_err(PsdImportError::DocumentValidation)?;
+    let (tw, th) = (canvas.width as usize, canvas.height as usize);
+    if same_size {
+        for (y, row) in src_rgba.chunks_exact(tw * 4).enumerate() {
+            if y & 63 == 0 { check_cancelled(cancelled)?; }
+            builder.push_row(row).map_err(PsdImportError::DocumentValidation)?;
+        }
+    } else {
+        let mut row_buf = try_alloc_zeroed::<u8>(tw * 4, budget)?;
+        let (sw_u, max_sy) = (sw as usize, (sh - 1) as usize);
+        let (sh_f, tw_f, th_f) = (f64::from(sh), f64::from(canvas.width), f64::from(canvas.height));
+        for y in 0..th {
+            if y & 63 == 0 { check_cancelled(cancelled)?; }
+            let fy = ((y as f64 + 0.5) * sh_f / th_f - 0.5).clamp(0.0, max_sy as f64);
+            let y_tap = (fy.floor() as usize, (fy.floor() as usize + 1).min(max_sy), fy - fy.floor());
+            for x in 0..tw {
+                let px = sample_bilinear(&src_rgba, sw_u, y_tap, x, tw_f);
+                row_buf[x * 4..x * 4 + 4].copy_from_slice(&px);
+            }
+            builder.push_row(&row_buf).map_err(PsdImportError::DocumentValidation)?;
+        }
+    }
+    let image = builder.finish().map_err(PsdImportError::DocumentValidation)?;
+    Ok(SavedComposite { image: Arc::new(image), color: DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }, blend: BlendSpace::Linear })
+}
