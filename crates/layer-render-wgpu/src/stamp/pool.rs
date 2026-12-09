@@ -238,7 +238,7 @@ impl SlotPool {
             return false;
         }
         let growth = self.growth_bytes(count);
-        growth == 0 || tier.headroom(residency::Class::Refinement) >= growth
+        growth == 0 || tier.headroom(residency::Class::Visible) >= growth
     }
 
     pub fn retire(&mut self, submission: Option<submission::Submission>, slots: Vec<u32>) {

@@ -8511,6 +8511,25 @@ fn real_pool_growth_releases_idle_prediction_scratch_within_budget() {
 }
 
 #[test]
+fn prediction_scratch_allocates_under_display_floor_when_visible_headroom_suffices() {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let slot_bytes = StorageMode::Scalar.slot_bytes();
+    let needed = 64 * slot_bytes;
+    let display_used = r.scene_tiers.display.used();
+    r.scene_tiers.display.set_limit(display_used + 2 * needed, display_used + 2 * needed);
+    assert_eq!(r.stamp.preview_tier.headroom(residency::Class::Refinement), 0);
+    assert!(r.stamp.preview_tier.headroom(residency::Class::Visible) >= needed);
+    let mut enc = submission::CommandEncoder::new(&r.device, &Default::default());
+    let slots = r
+        .stamp
+        .try_alloc_preview_slots(&r.device, &mut enc, StorageMode::Scalar, 1)
+        .expect("live prediction scratch uses visible headroom when display floor zeroes refinement headroom");
+    assert_eq!(slots.len(), 1);
+    assert_eq!(r.stamp.preview_tier.used(), needed);
+}
+
+#[test]
 fn pack2x16float_matches_core_f16_subnormal_rounding() {
     let subnormal_mid = 2.0_f32.powi(-25) * 1.5;
     let subnormal_half = 2.0_f32.powi(-25);

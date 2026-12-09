@@ -931,9 +931,9 @@ impl StampEngine {
                 .next_power_of_two()
                 .min(max_slots);
             let needed_bytes = u64::from(initial_cap) * mode.slot_bytes();
-            if self.preview_tier.headroom(residency::Class::Refinement) < needed_bytes {
+            if self.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
                 self.release_idle_preview_pools();
-                if self.preview_tier.headroom(residency::Class::Refinement) < needed_bytes {
+                if self.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
                     return None;
                 }
             }
