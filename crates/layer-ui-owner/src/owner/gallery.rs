@@ -1680,7 +1680,8 @@ impl OwnerRuntime {
                 self.gallery.state.cancel_rename();
                 self.publish_gallery_snapshot();
             }
-            GalleryAction::CommitRename => self.commit_gallery_rename(),
+            GalleryAction::CommitRename => self.commit_gallery_rename(false),
+            GalleryAction::CommitRenameOnBlur => self.commit_gallery_rename(true),
             GalleryAction::Duplicate { targets } => self.duplicate_gallery_targets(targets),
             GalleryAction::Stack { targets, into_stack } => {
                 self.stack_gallery_targets(targets, into_stack);
@@ -3395,7 +3396,7 @@ impl OwnerRuntime {
         );
     }
 
-    fn commit_gallery_rename(&mut self) {
+    fn commit_gallery_rename(&mut self, focus_left: bool) {
         let Some(draft) = self.gallery.state.rename.clone() else {
             return;
         };
@@ -3404,7 +3405,18 @@ impl OwnerRuntime {
             .state
             .validate_rename(&draft.target, &draft.text, &self.localization)
         {
+            Ok(name) if name == self.gallery.state.current_name(&draft.target) => {
+                self.gallery.state.rename = None;
+                self.publish_gallery_snapshot();
+                return;
+            }
             Ok(name) => name,
+            Err(error) if focus_left => {
+                self.gallery.state.rename = None;
+                self.session.notify_window(error);
+                self.publish_gallery_snapshot();
+                return;
+            }
             Err(error) => {
                 if let Some(rename) = self.gallery.state.rename.as_mut() {
                     rename.error = Some(error);
@@ -12310,6 +12322,81 @@ mod tests {
         }));
 
         assert_eq!(owner.runtime().gallery.state.route, GalleryRoute::Stack { name: "Studies".into() });
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn write_blank_capy(path: &std::path::Path) {
+        let document = layer_core::Document::new(
+            PortableId::random(),
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(document).capture(1, Default::default()).unwrap();
+        let cancelled = AtomicBool::new(false);
+        let prepared = PreparedPackage::prepare(&capture, None, &cancelled).unwrap();
+        let mut bytes = Vec::new();
+        prepared.write(&mut bytes, &cancelled).unwrap();
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn rename_saves_when_focus_leaves_and_reverts_with_a_notice_when_the_name_is_taken() {
+        let (dir, roots) = temp_roots("owner-rename-blur");
+        let gallery_dir = roots.fallback_gallery();
+        std::fs::create_dir_all(&gallery_dir).unwrap();
+        write_blank_capy(&gallery_dir.join("Alpha.capy"));
+        write_blank_capy(&gallery_dir.join("Beta.capy"));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), crate::capy_app::default_gallery_backend(&roots).unwrap());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.drawings.len() == 2
+        }));
+        owner.settle(64);
+        owner.report_launch_presented();
+        owner.settle(64);
+        owner.report_launch_presented();
+        owner.settle(64);
+        let drawing = |owner: &OwnerFixture, name: &str| {
+            owner.runtime().gallery.state.drawings.iter().find(|d| d.name == name).map(|d| d.id.clone())
+        };
+        let rename_with = |owner: &mut OwnerFixture, from: &str, text: &str, action: GalleryAction| {
+            let target = RenameTarget::Drawing(drawing(owner, from).unwrap());
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::BeginRename { target } });
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: text.into() } });
+            assert!(settle_until(owner, |owner| {
+                owner.runtime().gallery.state.rename.as_ref().is_some_and(|draft| draft.text == text)
+            }));
+            owner.dispatch(UiAction::Gallery { action });
+            assert!(settle_until(owner, |owner| {
+                owner.runtime().gallery.state.rename.is_none() && owner.runtime().gallery.mutations_in_flight == 0
+            }));
+        };
+
+        rename_with(&mut owner, "Alpha", "Gamma", GalleryAction::CommitRenameOnBlur);
+        assert!(settle_until(&mut owner, |owner| drawing(owner, "Gamma").is_some()));
+        assert!(gallery_dir.join("Gamma.capy").is_file() && !gallery_dir.join("Alpha.capy").exists());
+
+        rename_with(&mut owner, "Gamma", "Beta", GalleryAction::CommitRenameOnBlur);
+        assert!(gallery_dir.join("Gamma.capy").is_file());
+        let notice = owner.session().state().notice.as_ref().map(|notice| notice.text.clone());
+        assert!(notice.is_some_and(|text| !text.is_empty()), "the taken name is reported as a notice");
+
+        let notice_id = owner.session().state().notice.as_ref().map(|notice| notice.id);
+        rename_with(&mut owner, "Gamma", "Gamma", GalleryAction::CommitRenameOnBlur);
+        assert_eq!(owner.session().state().notice.as_ref().map(|notice| notice.id), notice_id, "an unchanged name does nothing");
+
+        rename_with(&mut owner, "Gamma", "Delta", GalleryAction::CancelRename);
+        assert!(gallery_dir.join("Gamma.capy").is_file() && !gallery_dir.join("Delta.capy").exists());
+
+        let target = RenameTarget::Drawing(drawing(&owner, "Gamma").unwrap());
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::BeginRename { target } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: "Beta".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.rename.as_ref().is_some_and(|draft| draft.error.is_some())
+        }));
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

@@ -466,6 +466,7 @@ pub enum GalleryAction {
     BeginRename { target: RenameTarget },
     EditRename { text: String },
     CommitRename,
+    CommitRenameOnBlur,
     CancelRename,
     Duplicate { targets: Vec<GalleryRef> },
     Stack { targets: Vec<GalleryRef>, into_stack: Option<String> },
@@ -1257,15 +1258,19 @@ impl GalleryState {
         }
     }
 
-    pub fn begin_rename(&mut self, target: RenameTarget) {
-        let text = match &target {
+    pub fn current_name(&self, target: &RenameTarget) -> String {
+        match target {
             RenameTarget::Drawing(id) => self
                 .effective_drawings()
                 .find(|d| &d.id == id)
                 .map(|d| d.name.clone())
                 .unwrap_or_default(),
             RenameTarget::Stack { name } => name.clone(),
-        };
+        }
+    }
+
+    pub fn begin_rename(&mut self, target: RenameTarget) {
+        let text = self.current_name(&target);
         self.rename = Some(GalleryRenameDraft {
             target,
             text,

@@ -83,7 +83,7 @@ pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
     match part {
         GalleryPart::Item(_) => Some(Pickup::Hold.offers()),
         GalleryPart::DragRegion => Some(GestureOffers::DRAG),
-        GalleryPart::Background => Some(GestureOffers::scroll(GestureAxis::Vertical)),
+        GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::Scrollbar => None,
         GalleryPart::RenameField => Some(GestureOffers::TAP),
         _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
@@ -1241,9 +1241,8 @@ impl GalleryScreenComponent {
     fn translate_rename_update(&mut self, update: Update<TextFieldEvent>) -> Update<AppIntent> {
         update.flat_map(|event| match event {
             TextFieldEvent::Edited(text) => action_update(GalleryAction::EditRename { text }),
-            TextFieldEvent::Submitted(_) | TextFieldEvent::Blurred(_) => {
-                action_update(GalleryAction::CommitRename)
-            }
+            TextFieldEvent::Submitted(_) => action_update(GalleryAction::CommitRename),
+            TextFieldEvent::Blurred(_) => action_update(GalleryAction::CommitRenameOnBlur),
             TextFieldEvent::Cancelled => action_update(GalleryAction::CancelRename),
         })
     }
@@ -2632,5 +2631,47 @@ mod tests {
                 && (landing.y + landing.height * 0.5 - (painted.y + painted.height * 0.5)).abs() < 8.0,
             "the closed drawing must land on its tile {painted:?}; got {landing:?}"
         );
+    }
+
+    fn rename_host() -> (WorkspaceHost, [f32; 2]) {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        ctk::with_shared_measurer(|m| {
+            m.fonts().wait_until_ready();
+            m.sync_fonts();
+        });
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            rename: Some(layer_ui::gallery::GalleryRenameDraft {
+                target: RenameTarget::Drawing(sample_ref("Alpha")),
+                text: "Alpha".into(),
+                error: None,
+            }),
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        (host, viewport)
+    }
+
+    #[test]
+    fn inline_rename_commits_on_an_outside_press_and_cancels_on_escape() {
+        let (mut host, viewport) = rename_host();
+        let outside = [viewport[0] - 40.0, viewport[1] - 40.0];
+        let click = host.pointer_click(outside, viewport, 2_000_000_000);
+        assert_eq!(gallery_actions(&click.ops), vec![GalleryAction::CommitRenameOnBlur]);
+
+        let (mut host, _) = rename_host();
+        let enter = host.key_event(&key(KEYSYM_RETURN), 2_000_000_000);
+        assert_eq!(gallery_actions(&enter.ops), vec![GalleryAction::CommitRename]);
+
+        let (mut host, _) = rename_host();
+        let escape = host.key_event(&key(KEYSYM_ESCAPE), 2_000_000_000);
+        assert_eq!(gallery_actions(&escape.ops), vec![GalleryAction::CancelRename]);
     }
 }
