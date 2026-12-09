@@ -1315,6 +1315,20 @@ impl App {
             .prepare_canvas_frame(now, now, true)
             .unwrap();
     }
+    fn draw_input_at(&self, time: u64) {
+        let now = self.frame_time(time);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            let mut native = self.borrow();
+            native.host.prepare_canvas_frame(now, now + 8_000_000, true).unwrap();
+            let engine = native.host.session.engine();
+            if !engine.has_pending_input() && !engine.has_pending_document_edits() {
+                return;
+            }
+            assert!(std::time::Instant::now() < deadline, "Input did not reach the canvas");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
     fn draw_until_transform(&self) {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while !self.state()["tool_settings"].as_array().unwrap().iter().any(|setting| setting["id"] == "transform_x") {

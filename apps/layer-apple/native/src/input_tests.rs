@@ -515,14 +515,10 @@ fn mac_manual_prediction_adds_lead_only_for_the_pen() {
             let width = app.document().composition().size[0] as usize;
             let offset = (ahead.y as usize * width + ahead.x as usize) * 4;
             let mut record = [500., 450., 0.8, 0., 0., 0., 0., 0., 1.];
-            let handle = app.0;
-            let owner = &app;
-            let send = move |record: &[f64]| {
-                assert_eq!(unsafe { capy_apple_pointer(handle, 1, tool, 0,
-                    record.as_ptr(), record.len(), 0, capy_apple_camera_revision(handle), 0) }, 0);
-                let now = owner.frame_time(record[7] as u64);
-                handles::app(handle).unwrap().host.prepare_canvas_frame(
-                    now, now + 8_000_000, true).unwrap();
+            let send = |record: &[f64]| {
+                assert_eq!(unsafe { capy_apple_pointer(app.0, 1, tool, 0,
+                    record.as_ptr(), record.len(), 0, capy_apple_camera_revision(app.0), 0) }, 0);
+                app.draw_input_at(record[7] as u64);
             };
             for index in 0..101 {
                 record[0] = 500. + f64::from(index) * 2.;
@@ -608,13 +604,6 @@ fn project_adoption_preserves_native_prediction_and_manual_lookahead() {
                     0
                 );
             };
-            let frame = |time: f64| {
-                let now = app.frame_time(time as u64);
-                app.borrow()
-                    .host
-                    .prepare_canvas_frame(now, now + 8_000_000, true)
-                    .unwrap()
-            };
             let mut record = [500., 450., 0.8, 0., 0., 0., 0., 0., 1.];
             for index in 0..101 {
                 record[0] = 500. + f64::from(index) * 2.;
@@ -627,7 +616,7 @@ fn project_adoption_preserves_native_prediction_and_manual_lookahead() {
                 predicted[7] += 8_000_000.;
                 predicted[8] = 2.;
                 send(&predicted, 1);
-                frame(record[7]);
+                app.draw_input_at(record[7] as u64);
             }
             let metrics = app.borrow().host.session.engine().metrics();
             assert_eq!(metrics.platform_prediction_frames > 0, platform == 0);
@@ -645,7 +634,7 @@ fn project_adoption_preserves_native_prediction_and_manual_lookahead() {
             record[7] += 1_000_000.;
             record[8] = 3.;
             send(&record, 0);
-            frame(record[7]);
+            app.draw_input_at(record[7] as u64);
             let committed = app.pixels();
             assert_eq!(
                 &committed[offset..offset + 4],
