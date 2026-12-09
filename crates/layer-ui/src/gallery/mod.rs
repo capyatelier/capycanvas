@@ -20,7 +20,7 @@ pub use import_batch::{
     SeenImportReports, classify_import_file_kind, is_system_import_file,
 };
 pub use naming::{
-    MAX_NAME_BYTES, NameError, conflict_copy_name, default_stack_name, is_forbidden_char,
+    MAX_NAME_BYTES, NameError, capy_file_stem, conflict_copy_name, default_stack_name, is_forbidden_char,
     is_reserved_windows_name, next_untitled_name, next_untitled_number, sanitize_name, unique_name,
     validate_drawing_name, validate_name, validate_stack_name,
 };

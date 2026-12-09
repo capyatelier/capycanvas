@@ -1396,7 +1396,7 @@ fn file_chooser_cancels_cleanly_saves_an_untitled_drawing_and_opens_each_chosen_
     assert_eq!(roots.remembered_folder(layer_ui::ChooserFolder::Artwork), Some(directory.clone()));
     assert_eq!(headless.wait_idle(Duration::from_secs(10)).unwrap().layer_labels.len(), initial_layers + 1);
     let tabs = app.shared.model.snapshot.load().as_ref().as_ref().unwrap().document.tabs.clone();
-    assert_eq!(tabs.iter().map(|tab| tab.title.as_str()).collect::<Vec<_>>(), ["Untitled 1.capy", "app-preview.capy", "Saved copy.capy"]);
+    assert_eq!(tabs.iter().map(|tab| tab.title.as_str()).collect::<Vec<_>>(), ["Untitled 1", "app-preview.capy", "Saved copy.capy"]);
     headless.close();
     std::fs::remove_dir_all(directory).unwrap();
 }

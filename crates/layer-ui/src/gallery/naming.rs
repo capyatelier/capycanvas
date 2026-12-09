@@ -54,6 +54,14 @@ pub fn is_reserved_windows_name(name: &str) -> bool {
     RESERVED_WINDOWS_NAMES.iter().any(|reserved| stem.eq_ignore_ascii_case(reserved))
 }
 
+pub fn capy_file_stem(name: &str) -> &str {
+    if name.len() > 5 && name.is_char_boundary(name.len() - 5) && name[name.len() - 5..].eq_ignore_ascii_case(".capy") {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
+}
+
 pub fn validate_name(raw: &str) -> Result<String, NameError> {
     let trimmed = raw.trim_start();
     if trimmed.trim().is_empty() {

@@ -148,7 +148,7 @@ impl DocumentFileState {
     pub fn title(&self) -> &str {
         self.location.as_ref().map_or_else(
             || self.unsaved_name.as_deref().unwrap_or(&self.untitled),
-            |location| location.name.as_str(),
+            |location| if self.origin.is_gallery() { crate::gallery::capy_file_stem(&location.name) } else { location.name.as_str() },
         )
     }
 }
@@ -2294,6 +2294,21 @@ mod export_again_tests {
         let (id,owner)=request(session,false);
         prepare(session,id,owner,destination);
         session.complete_document_request(id,Ok(true)).unwrap();
+    }
+
+    #[test]
+    fn a_gallery_drawing_is_titled_by_its_name_and_an_opened_file_keeps_its_file_name() {
+        let mut file = session().state.document_file.clone();
+        file.location = Some(location("Untitled 1.capy"));
+        file.origin = DocumentOrigin::Gallery {
+            folder: crate::gallery::FolderId::primary(),
+            entry: crate::gallery::GalleryEntryId::new("Untitled 1.capy").unwrap(),
+        };
+        assert_eq!(file.title(), "Untitled 1");
+        file.location = Some(location("Harbour.CAPY"));
+        assert_eq!(file.title(), "Harbour");
+        file.origin = DocumentOrigin::External;
+        assert_eq!(file.title(), "Harbour.CAPY");
     }
 
     #[test]

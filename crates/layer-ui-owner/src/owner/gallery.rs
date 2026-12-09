@@ -799,14 +799,6 @@ pub(super) fn active_document_paper_color(doc: &layer_core::Document) -> Option<
     Some(rgba.map(|c| c.clamp(0.0, 1.0)))
 }
 
-fn capy_file_stem(name: &str) -> &str {
-    if name.len() > 5 && name.is_char_boundary(name.len() - 5) && name[name.len() - 5..].eq_ignore_ascii_case(".capy") {
-        &name[..name.len() - 5]
-    } else {
-        name
-    }
-}
-
 fn pending_tab_id_from_ref(target: &GalleryRef) -> Option<u64> {
     target
         .entry
@@ -1054,12 +1046,7 @@ impl OwnerRuntime {
                 if let Some(name) = &session.state().document_file.unsaved_name {
                     taken.push(name.clone());
                 } else if let Some(loc) = &session.state().document_file.location {
-                    let stem = loc
-                        .name
-                        .strip_suffix(".capy")
-                        .or_else(|| loc.name.strip_suffix(".CAPY"))
-                        .unwrap_or(&loc.name);
-                    taken.push(stem.to_owned());
+                    taken.push(layer_ui::gallery::capy_file_stem(&loc.name).to_owned());
                 } else if let Some(tab) = session
                     .state()
                     .tabs
@@ -2345,7 +2332,7 @@ impl OwnerRuntime {
         let cp = token.edit_checkpoint();
         let original_name = existing_ref
             .as_ref()
-            .map(|r| capy_file_stem(r.entry.file_name()).to_owned())
+            .map(|r| layer_ui::gallery::capy_file_stem(r.entry.file_name()).to_owned())
             .unwrap_or_else(|| desired_name.clone());
         if let Some(tab) = self
             .gallery
@@ -6659,7 +6646,7 @@ mod tests {
             .unwrap()
             .id
             .clone();
-        assert_eq!(owner.session().state().document_file.title(), "Sunset.capy");
+        assert_eq!(owner.session().state().document_file.title(), "Sunset");
 
         owner.dispatch(UiAction::Gallery {
             action: GalleryAction::Duplicate { targets: vec![sunset_ref.clone()] },
