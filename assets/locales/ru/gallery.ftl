@@ -8,7 +8,7 @@ gallery-select-done = Готово
 gallery-selected-count = Выбрано: { $count }
 gallery-import = Импорт…
 gallery-new-drawing = Создать
-gallery-stack-default-name = Стопка
+gallery-stack-default-name = Новая папка
 gallery-stack-count = { $count ->
     [one] { $count } рисунок
     [few] { $count } рисунка
@@ -23,8 +23,8 @@ gallery-badge-downloading = Загрузка…
 gallery-action-open = Открыть
 gallery-action-rename = Переименовать
 gallery-action-duplicate = Дублировать
-gallery-action-stack = Собрать в стопку
-gallery-action-unstack = Убрать из стопки
+gallery-action-stack = Переместить в папку…
+gallery-action-unstack = Убрать из папки
 gallery-action-share = Поделиться…
 gallery-action-export = Экспорт…
 gallery-action-save-copy = Сохранить копию…
@@ -61,7 +61,7 @@ gallery-error-name-trailing = Название не может заканчив�
 gallery-error-name-reserved = Это имя нельзя использовать для файла.
 gallery-error-name-too-long = Слишком длинное название.
 gallery-error-name-exists = Рисунок с названием «{ $name }» уже есть здесь.
-gallery-error-stack-exists = Стопка с названием «{ $name }» уже есть.
+gallery-error-stack-exists = Папка с названием «{ $name }» уже есть.
 gallery-confirm-empty-deleted = { $count ->
     [one] Удалить навсегда { $count } рисунок? Это действие нельзя отменить.
     [few] Удалить навсегда { $count } рисунка? Это действие нельзя отменить.

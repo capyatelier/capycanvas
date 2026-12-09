@@ -8,7 +8,7 @@ gallery-select-done = Done
 gallery-selected-count = { $count } selected
 gallery-import = Import…
 gallery-new-drawing = New
-gallery-stack-default-name = Stack
+gallery-stack-default-name = New folder
 gallery-stack-count = { $count ->
     [one] { $count } drawing
    *[other] { $count } drawings
@@ -22,8 +22,8 @@ gallery-badge-downloading = Downloading…
 gallery-action-open = Open
 gallery-action-rename = Rename
 gallery-action-duplicate = Duplicate
-gallery-action-stack = Stack
-gallery-action-unstack = Remove from stack
+gallery-action-stack = Move to folder…
+gallery-action-unstack = Remove from folder
 gallery-action-share = Share…
 gallery-action-export = Export…
 gallery-action-save-copy = Save a Copy…
@@ -60,7 +60,7 @@ gallery-error-name-trailing = Names can’t end with a space or dot.
 gallery-error-name-reserved = That name can’t be used for a file.
 gallery-error-name-too-long = That name is too long.
 gallery-error-name-exists = A drawing named “{ $name }” already exists here.
-gallery-error-stack-exists = A stack named “{ $name }” already exists.
+gallery-error-stack-exists = A folder named “{ $name }” already exists.
 gallery-confirm-empty-deleted = { $count ->
     [one] Permanently delete { $count } drawing? This can’t be undone.
    *[other] Permanently delete { $count } drawings? This can’t be undone.

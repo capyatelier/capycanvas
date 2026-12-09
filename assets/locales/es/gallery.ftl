@@ -11,7 +11,7 @@ gallery-selected-count = { $count ->
 }
 gallery-import = Importar…
 gallery-new-drawing = Nuevo
-gallery-stack-default-name = Pila
+gallery-stack-default-name = Nueva carpeta
 gallery-stack-count = { $count ->
     [one] { $count } dibujo
    *[other] { $count } dibujos
@@ -25,8 +25,8 @@ gallery-badge-downloading = Descargando…
 gallery-action-open = Abrir
 gallery-action-rename = Renombrar
 gallery-action-duplicate = Duplicar
-gallery-action-stack = Apilar
-gallery-action-unstack = Sacar de la pila
+gallery-action-stack = Mover a carpeta…
+gallery-action-unstack = Sacar de la carpeta
 gallery-action-share = Compartir…
 gallery-action-export = Exportar…
 gallery-action-save-copy = Guardar una copia…
@@ -63,7 +63,7 @@ gallery-error-name-trailing = Los nombres no pueden terminar con un espacio ni c
 gallery-error-name-reserved = Ese nombre no puede usarse para un archivo.
 gallery-error-name-too-long = Ese nombre es demasiado largo.
 gallery-error-name-exists = Ya existe un dibujo llamado «{ $name }» aquí.
-gallery-error-stack-exists = Ya existe una pila llamada «{ $name }».
+gallery-error-stack-exists = Ya existe una carpeta llamada «{ $name }».
 gallery-confirm-empty-deleted = { $count ->
     [one] ¿Eliminar permanentemente { $count } dibujo? Esta acción no se puede deshacer.
    *[other] ¿Eliminar permanentemente { $count } dibujos? Esta acción no se puede deshacer.

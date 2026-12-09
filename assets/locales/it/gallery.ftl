@@ -11,7 +11,7 @@ gallery-selected-count = { $count ->
 }
 gallery-import = Importa…
 gallery-new-drawing = Nuovo
-gallery-stack-default-name = Pila
+gallery-stack-default-name = Nuova cartella
 gallery-stack-count = { $count ->
     [one] { $count } disegno
    *[other] { $count } disegni
@@ -25,8 +25,8 @@ gallery-badge-downloading = Download…
 gallery-action-open = Apri
 gallery-action-rename = Rinomina
 gallery-action-duplicate = Duplica
-gallery-action-stack = Raggruppa in pila
-gallery-action-unstack = Rimuovi dalla pila
+gallery-action-stack = Sposta nella cartella…
+gallery-action-unstack = Rimuovi dalla cartella
 gallery-action-share = Condividi…
 gallery-action-export = Esporta…
 gallery-action-save-copy = Salva una copia…
@@ -63,7 +63,7 @@ gallery-error-name-trailing = I nomi non possono terminare con uno spazio o un p
 gallery-error-name-reserved = Questo nome non può essere usato per un file.
 gallery-error-name-too-long = Questo nome è troppo lungo.
 gallery-error-name-exists = Qui esiste già un disegno chiamato «{ $name }».
-gallery-error-stack-exists = Esiste già una pila chiamata «{ $name }».
+gallery-error-stack-exists = Esiste già una cartella chiamata «{ $name }».
 gallery-confirm-empty-deleted = { $count ->
     [one] Eliminare definitivamente { $count } disegno? Questa azione non può essere annullata.
    *[other] Eliminare definitivamente { $count } disegni? Questa azione non può essere annullata.

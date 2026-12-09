@@ -11,7 +11,7 @@ gallery-selected-count = { $count ->
 }
 gallery-import = Importar…
 gallery-new-drawing = Novo
-gallery-stack-default-name = Pilha
+gallery-stack-default-name = Nova pasta
 gallery-stack-count = { $count ->
     [one] { $count } desenho
    *[other] { $count } desenhos
@@ -25,8 +25,8 @@ gallery-badge-downloading = Baixando…
 gallery-action-open = Abrir
 gallery-action-rename = Renomear
 gallery-action-duplicate = Duplicar
-gallery-action-stack = Empilhar
-gallery-action-unstack = Remover da pilha
+gallery-action-stack = Mover para pasta…
+gallery-action-unstack = Remover da pasta
 gallery-action-share = Compartilhar…
 gallery-action-export = Exportar…
 gallery-action-save-copy = Salvar uma cópia…
@@ -63,7 +63,7 @@ gallery-error-name-trailing = Os nomes não podem terminar com espaço ou ponto.
 gallery-error-name-reserved = Esse nome não pode ser usado para um arquivo.
 gallery-error-name-too-long = Esse nome é muito longo.
 gallery-error-name-exists = Já existe um desenho chamado “{ $name }” aqui.
-gallery-error-stack-exists = Já existe uma pilha chamada “{ $name }”.
+gallery-error-stack-exists = Já existe uma pasta chamada “{ $name }”.
 gallery-confirm-empty-deleted = { $count ->
     [one] Excluir permanentemente { $count } desenho? Isso não pode ser desfeito.
    *[other] Excluir permanentemente { $count } desenhos? Isso não pode ser desfeito.

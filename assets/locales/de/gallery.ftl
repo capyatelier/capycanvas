@@ -8,7 +8,7 @@ gallery-select-done = Fertig
 gallery-selected-count = { $count } ausgewählt
 gallery-import = Importieren…
 gallery-new-drawing = Neu
-gallery-stack-default-name = Stapel
+gallery-stack-default-name = Neuer Ordner
 gallery-stack-count = { $count ->
     [one] { $count } Zeichnung
    *[other] { $count } Zeichnungen
@@ -22,8 +22,8 @@ gallery-badge-downloading = Wird geladen…
 gallery-action-open = Öffnen
 gallery-action-rename = Umbenennen
 gallery-action-duplicate = Duplizieren
-gallery-action-stack = Stapeln
-gallery-action-unstack = Aus Stapel entfernen
+gallery-action-stack = In Ordner verschieben…
+gallery-action-unstack = Aus Ordner entfernen
 gallery-action-share = Teilen…
 gallery-action-export = Exportieren…
 gallery-action-save-copy = Kopie speichern…
@@ -60,7 +60,7 @@ gallery-error-name-trailing = Namen dürfen nicht mit einem Leerzeichen oder Pun
 gallery-error-name-reserved = Dieser Name kann nicht für eine Datei verwendet werden.
 gallery-error-name-too-long = Dieser Name ist zu lang.
 gallery-error-name-exists = Hier gibt es bereits eine Zeichnung namens „{ $name }“.
-gallery-error-stack-exists = Es gibt bereits einen Stapel namens „{ $name }“.
+gallery-error-stack-exists = Es gibt bereits einen Ordner namens „{ $name }“.
 gallery-confirm-empty-deleted = { $count ->
     [one] { $count } Zeichnung endgültig löschen? Dies kann nicht rückgängig gemacht werden.
    *[other] { $count } Zeichnungen endgültig löschen? Dies kann nicht rückgängig gemacht werden.
