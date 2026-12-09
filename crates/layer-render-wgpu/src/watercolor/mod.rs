@@ -556,17 +556,21 @@ pub(crate) struct Pipelines {
 }
 impl Pipelines {
     pub(crate) fn for_pitch(device: &PipelineDevice, queue: &wgpu::Queue, pitch: CellPitch) -> Self {
-        Self::with_sources(device, queue, include_str!("sim.wgsl"), pitch, device.watercolor_carry())
+        Self::with_sources(device, queue, include_str!("sim.wgsl"), include_str!("coarse.wgsl"), pitch, device.watercolor_carry())
     }
     #[cfg(test)]
     fn with_sim(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, pitch: CellPitch) -> Self {
-        Self::with_sources(device, queue, sim, pitch, device.watercolor_carry())
+        Self::with_sources(device, queue, sim, include_str!("coarse.wgsl"), pitch, device.watercolor_carry())
     }
     #[cfg(test)]
     fn with_carry(device: &PipelineDevice, queue: &wgpu::Queue, pitch: CellPitch, carry: CarryVariant) -> Self {
-        Self::with_sources(device, queue, include_str!("sim.wgsl"), pitch, carry)
+        Self::with_sources(device, queue, include_str!("sim.wgsl"), include_str!("coarse.wgsl"), pitch, carry)
     }
-    fn with_sources(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, pitch: CellPitch, carry: CarryVariant) -> Self {
+    #[cfg(test)]
+    fn with_coarse(device: &PipelineDevice, queue: &wgpu::Queue, coarse: &str, pitch: CellPitch) -> Self {
+        Self::with_sources(device, queue, include_str!("sim.wgsl"), coarse, pitch, CarryVariant::Standard)
+    }
+    fn with_sources(device: &PipelineDevice, queue: &wgpu::Queue, sim: &str, coarse_src: &str, pitch: CellPitch, carry: CarryVariant) -> Self {
         let header = pitch.shader_header();
         let source = crate::compose_wgsl(&[&header, include_str!("../paper_sample.wgsl"), include_str!("../selection_clip.wgsl"),
             include_str!("../native_tiles/color_mode.wgsl"), sim, include_str!("ribbon.wgsl")]);
@@ -584,7 +588,7 @@ impl Pipelines {
                 bind_group_layouts: &groups[..1 + usize::from(second.is_some())], immediate_size: 0 });
             (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, Vec::new()))
         }).unzip();
-        let coarse = coarse::CoarsePipelines::new(device, pitch, carry);
+        let coarse = coarse::CoarsePipelines::with_source(device, pitch, coarse_src, carry);
         let required_kernels: Vec<_> = REQUIRED_ORDER.iter().filter(|&&k| {
             pitch != CellPitch::Fine || !matches!(k, KernelRef::Sim(e) if COARSE_ONLY_ENTRIES.contains(&e))
         }).map(|&k| match k {

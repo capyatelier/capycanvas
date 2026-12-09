@@ -9690,14 +9690,13 @@ fn compact_carry_adapter_selection() {
     }
 }
 
-#[test]
-fn compact_carry_is_bit_exact_across_seams_absent_tiles_and_selection() {
-    let h = Harness::new(true);
-    let compile_variant = |pitch: CellPitch, carry: CarryVariant| {
-        let p = Arc::new(Pipelines::with_carry(&h.r.device, &h.r.queue, pitch, carry));
-        crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
-        p
-    };
+fn assert_carry_pipelines_bit_exact(
+    h: &Harness,
+    pitch: CellPitch,
+    reference: Arc<Pipelines>,
+    candidate: Arc<Pipelines>,
+    label: &str,
+) {
     let bake_tiles = |layer: &mut WetLayer, tiles: &[[u32; 2]]| -> Vec<Vec<[f32; 4]>> {
         let rect = crate::PixelRect::full([PAGE_SIZE; 2]);
         tiles.iter().map(|&tile| {
@@ -9710,87 +9709,204 @@ fn compact_carry_is_bit_exact_across_seams_absent_tiles_and_selection() {
         }).collect()
     };
 
+    let scale = pitch.scale();
+    let s = pitch.scale_f32();
+    let slot = pitch.slot_cells();
+
+    let seam_extent = [768, 512];
+    let seam_tiles = [[0, 0], [1, 0], [0, 1], [2, 0]];
+    let seam_forces = [
+        CoarseForce::from_velocity([slot as f32 - 3.0, 20.0 / s], 14.0 / s, [3.2 / s, 1.1 / s], 1.0),
+        CoarseForce::from_velocity([4.0 / s, 6.0 / s], 12.0 / s, [-2.8 / s, -2.1 / s], 1.0),
+        CoarseForce::from_velocity([slot as f32 * 2.0 + 3.0, 18.0 / s], 14.0 / s, [-3.5 / s, 1.7 / s], 1.0),
+        CoarseForce::from_velocity([24.0 / s, slot as f32 - 2.0], 16.0 / s, [2.4 / s, 2.9 / s], 1.0),
+    ];
+    let run_seam = |pipelines: Arc<Pipelines>| {
+        let mut layer = h.layer_with(pipelines, &seam_tiles, seam_extent);
+        for &tile in &seam_tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let w = if ((x + y) % 7) == 0 { 0.45 } else { 1.65 + 0.25 * ((x * 3 + y * 5) % 4) as f32 };
+                let r = (((x * 11 + y * 3) % 17) as f32) / 16.0;
+                let g = (((x * 5 + y * 13) % 19) as f32) / 18.0;
+                let b = (((x * 7 + y * 7) % 13) as f32) / 12.0;
+                Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.0, 0.0, 0.0, w], word: u32::MAX }
+            });
+        }
+        let before = h.tile_field(&layer, 0, [0, 0]);
+        layer.push_coarse_forces(&seam_forces);
+        h.steps(&mut layer, 0..8, TRANSPORT);
+        assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: {label} seam carry must move state");
+        let fields: Vec<Vec<Vec<u8>>> = seam_tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect()).collect();
+        let baked = bake_tiles(&mut layer, &seam_tiles);
+        (fields, baked)
+    };
+    let (ref_fields, ref_baked) = run_seam(reference.clone());
+    let (cand_fields, cand_baked) = run_seam(candidate.clone());
+    assert_eq!(ref_fields, cand_fields, "{pitch:?}: {label} seam/absent-tile fields diverged");
+    assert_eq!(ref_baked, cand_baked, "{pitch:?}: {label} seam/absent-tile baked output diverged");
+
+    let sel_extent = [512, 512];
+    let sel_tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
+    let selection = make_selection_buffer(h, sel_extent, |gx, gy| {
+        let cx = gx / scale;
+        let cy = gy / scale;
+        let wall = cx == slot - 1 && cy < slot + 12;
+        let hole = cx >= 12 / scale && cx <= 18 / scale && cy >= 14 / scale && cy <= 20 / scale;
+        let checker_corner = (cx == 28 / scale && cy == 28 / scale) || (cx == 29 / scale && cy == 29 / scale);
+        let slit = cy == slot && (cx < slot - 6 || cx > slot + 6);
+        !(wall || hole || checker_corner || slit)
+    });
+    let sel_forces = [
+        CoarseForce::from_velocity([slot as f32 - 3.0, 24.0 / s], 18.0 / s, [3.6 / s, 1.4 / s], 1.0),
+        CoarseForce::from_velocity([16.0 / s, 18.0 / s], 14.0 / s, [2.7 / s, -2.5 / s], 1.0),
+        CoarseForce::from_velocity([28.0 / s, 28.0 / s], 12.0 / s, [-3.1 / s, 2.2 / s], 1.0),
+        CoarseForce::from_velocity([slot as f32, slot as f32], 16.0 / s, [1.8 / s, 3.4 / s], 1.0),
+    ];
+    let run_selected = |pipelines: Arc<Pipelines>| {
+        let mut layer = h.layer_with(pipelines, &sel_tiles, sel_extent);
+        layer.select(Some(&selection));
+        for &tile in &sel_tiles {
+            h.set_tile(&layer, tile, |[x, y]| {
+                let left = x < slot - 1;
+                let w = 1.75;
+                let r = if left { 0.85 } else { 0.0 };
+                let g = if left { 0.0 } else { 0.75 };
+                let b = (((x + y) % 9) as f32) / 8.0;
+                Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.0, 0.0, 0.0, w], word: u32::MAX }
+            });
+        }
+        let before = h.tile_field(&layer, 0, [0, 0]);
+        layer.push_coarse_forces(&sel_forces);
+        h.steps(&mut layer, 0..8, TRANSPORT);
+        assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: {label} selected carry must move state");
+        let fields: Vec<Vec<Vec<u8>>> = sel_tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect()).collect();
+        let baked = bake_tiles(&mut layer, &sel_tiles);
+        (fields, baked)
+    };
+    let (ref_sel_fields, ref_sel_baked) = run_selected(reference);
+    let (cand_sel_fields, cand_sel_baked) = run_selected(candidate);
+    assert_eq!(ref_sel_fields, cand_sel_fields, "{pitch:?}: {label} selected fields diverged");
+    assert_eq!(ref_sel_baked, cand_sel_baked, "{pitch:?}: {label} selected baked output diverged");
+}
+
+#[test]
+fn compact_carry_is_bit_exact_across_seams_absent_tiles_and_selection() {
+    let h = Harness::new(true);
+    let compile_variant = |pitch: CellPitch, carry: CarryVariant| {
+        let p = Arc::new(Pipelines::with_carry(&h.r.device, &h.r.queue, pitch, carry));
+        crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        p
+    };
     for pitch in [CellPitch::Fine, CellPitch::Coarse] {
         let standard = compile_variant(pitch, CarryVariant::Standard);
         let compact = compile_variant(pitch, CarryVariant::Compact);
-        let scale = pitch.scale();
-        let s = pitch.scale_f32();
-        let slot = pitch.slot_cells();
+        assert_carry_pipelines_bit_exact(&h, pitch, standard, compact, "compact carry");
+    }
+}
 
-        let seam_extent = [768, 512];
-        let seam_tiles = [[0, 0], [1, 0], [0, 1], [2, 0]];
-        let seam_forces = [
-            CoarseForce::from_velocity([slot as f32 - 3.0, 20.0 / s], 14.0 / s, [3.2 / s, 1.1 / s], 1.0),
-            CoarseForce::from_velocity([4.0 / s, 6.0 / s], 12.0 / s, [-2.8 / s, -2.1 / s], 1.0),
-            CoarseForce::from_velocity([slot as f32 * 2.0 + 3.0, 18.0 / s], 14.0 / s, [-3.5 / s, 1.7 / s], 1.0),
-            CoarseForce::from_velocity([24.0 / s, slot as f32 - 2.0], 16.0 / s, [2.4 / s, 2.9 / s], 1.0),
-        ];
-        let run_seam = |pipelines: Arc<Pipelines>| {
-            let mut layer = h.layer_with(pipelines, &seam_tiles, seam_extent);
-            for &tile in &seam_tiles {
-                h.set_tile(&layer, tile, |[x, y]| {
-                    let w = if ((x + y) % 7) == 0 { 0.45 } else { 1.65 + 0.25 * ((x * 3 + y * 5) % 4) as f32 };
-                    let r = (((x * 11 + y * 3) % 17) as f32) / 16.0;
-                    let g = (((x * 5 + y * 13) % 19) as f32) / 18.0;
-                    let b = (((x * 7 + y * 7) % 13) as f32) / 12.0;
-                    Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.0, 0.0, 0.0, w], word: u32::MAX }
-                });
-            }
-            let before = h.tile_field(&layer, 0, [0, 0]);
-            layer.push_coarse_forces(&seam_forces);
-            h.steps(&mut layer, 0..8, TRANSPORT);
-            assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: seam carry must move state");
-            let fields: Vec<Vec<Vec<u8>>> = seam_tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect()).collect();
-            let baked = bake_tiles(&mut layer, &seam_tiles);
-            (fields, baked)
-        };
-        let (std_fields, std_baked) = run_seam(standard.clone());
-        let (cmp_fields, cmp_baked) = run_seam(compact.clone());
-        assert_eq!(std_fields, cmp_fields, "{pitch:?}: compact carry seam/absent-tile fields diverged");
-        assert_eq!(std_baked, cmp_baked, "{pitch:?}: compact carry seam/absent-tile baked output diverged");
+#[test]
+fn compacted_carry_helpers_match_uncompacted_form_bit_for_bit() {
+    let h = Harness::new(true);
+    let coarse = include_str!("coarse.wgsl");
+    let uncompacted_quad = r#"fn quad_mask(i0: vec2<i32>, i1: vec2<i32>, anchor: vec2<i32>) -> u32 {
+    if cparams.selected == 0u && ray_box_resident(i0, i1) { return 15u; }
+    let g00 = i0;
+    let g10 = vec2<i32>(i1.x, i0.y);
+    let g01 = vec2<i32>(i0.x, i1.y);
+    let g11 = i1;
+    var mask = 0u;
+    if all(g00 == anchor) { mask |= 1u; }
+    if all(g10 == anchor) { mask |= 2u; }
+    if all(g01 == anchor) { mask |= 4u; }
+    if all(g11 == anchor) { mask |= 8u; }
+    let e_top = i0.x != i1.x && face_open(g00, 0u);
+    let e_bot = i0.x != i1.x && face_open(g01, 0u);
+    let e_lft = i0.y != i1.y && face_open(g00, 1u);
+    let e_rgt = i0.y != i1.y && face_open(g10, 1u);
+    for (var iter = 0; iter < 2; iter += 1) {
+        var next = mask;
+        if e_top && (mask & 3u) != 0u { next |= 3u; }
+        if e_bot && (mask & 12u) != 0u { next |= 12u; }
+        if e_lft && (mask & 5u) != 0u { next |= 5u; }
+        if e_rgt && (mask & 10u) != 0u { next |= 10u; }
+        mask = next;
+    }
+    return mask;
+}
 
-        let sel_extent = [512, 512];
-        let sel_tiles = [[0, 0], [1, 0], [0, 1], [1, 1]];
-        let selection = make_selection_buffer(&h, sel_extent, |gx, gy| {
-            let cx = gx / scale;
-            let cy = gy / scale;
-            let wall = cx == slot - 1 && cy < slot + 12;
-            let hole = cx >= 12 / scale && cx <= 18 / scale && cy >= 14 / scale && cy <= 20 / scale;
-            let checker_corner = (cx == 28 / scale && cy == 28 / scale) || (cx == 29 / scale && cy == 29 / scale);
-            let slit = cy == slot && (cx < slot - 6 || cx > slot + 6);
-            !(wall || hole || checker_corner || slit)
-        });
-        let sel_forces = [
-            CoarseForce::from_velocity([slot as f32 - 3.0, 24.0 / s], 18.0 / s, [3.6 / s, 1.4 / s], 1.0),
-            CoarseForce::from_velocity([16.0 / s, 18.0 / s], 14.0 / s, [2.7 / s, -2.5 / s], 1.0),
-            CoarseForce::from_velocity([28.0 / s, 28.0 / s], 12.0 / s, [-3.1 / s, 2.2 / s], 1.0),
-            CoarseForce::from_velocity([slot as f32, slot as f32], 16.0 / s, [1.8 / s, 3.4 / s], 1.0),
-        ];
-        let run_selected = |pipelines: Arc<Pipelines>| {
-            let mut layer = h.layer_with(pipelines, &sel_tiles, sel_extent);
-            layer.select(Some(&selection));
-            for &tile in &sel_tiles {
-                h.set_tile(&layer, tile, |[x, y]| {
-                    let left = x < slot - 1;
-                    let w = 1.75;
-                    let r = if left { 0.85 } else { 0.0 };
-                    let g = if left { 0.0 } else { 0.75 };
-                    let b = (((x + y) % 9) as f32) / 8.0;
-                    Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.0, 0.0, 0.0, w], word: u32::MAX }
-                });
-            }
-            let before = h.tile_field(&layer, 0, [0, 0]);
-            layer.push_coarse_forces(&sel_forces);
-            h.steps(&mut layer, 0..8, TRANSPORT);
-            assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: selected carry must move state");
-            let fields: Vec<Vec<Vec<u8>>> = sel_tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect()).collect();
-            let baked = bake_tiles(&mut layer, &sel_tiles);
-            (fields, baked)
-        };
-        let (std_sel_fields, std_sel_baked) = run_selected(standard);
-        let (cmp_sel_fields, cmp_sel_baked) = run_selected(compact);
-        assert_eq!(std_sel_fields, cmp_sel_fields, "{pitch:?}: compact carry selected fields diverged");
-        assert_eq!(std_sel_baked, cmp_sel_baked, "{pitch:?}: compact carry selected baked output diverged");
+fn box_is_open(i0: vec2<i32>) -> vec2<u32> {
+    if any(i0 < vec2<i32>(0)) || any(i0 + vec2<i32>(1) >= cparams.doc_cells) {
+        return vec2<u32>(0u, 0u);
+    }
+    let ft = i0 / SLOT;
+    if any(ft >= cparams.fine_grid) { return vec2<u32>(0u, 0u); }
+    let entry = fine_grid[ft.y * cparams.fine_grid.x + ft.x];
+    if entry == 0u { return vec2<u32>(0u, 0u); }
+    let loc = i0 - ft * SLOT;
+    if loc.x == SLOT - 1 && !fine_tile_resident(ft + vec2<i32>(1, 0)) { return vec2<u32>(0u, 0u); }
+    if loc.y == SLOT - 1 && !fine_tile_resident(ft + vec2<i32>(0, 1)) { return vec2<u32>(0u, 0u); }
+    if loc.x == SLOT - 1 && loc.y == SLOT - 1 && !fine_tile_resident(ft + vec2<i32>(1, 1)) { return vec2<u32>(0u, 0u); }
+    if cparams.selected != 0u {
+        if !face_open(i0, 0u) || !face_open(i0, 1u) || !face_open(i0 + vec2<i32>(0, 1), 0u) || !face_open(i0 + vec2<i32>(1, 0), 1u) {
+            return vec2<u32>(0u, 0u);
+        }
+        if !fine_admitted(i0) || !fine_admitted(i0 + vec2<i32>(1, 0)) || !fine_admitted(i0 + vec2<i32>(0, 1)) || !fine_admitted(i0 + vec2<i32>(1, 1)) {
+            return vec2<u32>(0u, 0u);
+        }
+    }
+    return vec2<u32>(1u, entry - 1u);
+}"#;
+    let quad_start = coarse.find("fn quad_mask(").expect("coarse.wgsl must define quad_mask");
+    let quad_end = coarse[quad_start..].find("\nfn fine_film(").expect("coarse.wgsl must define fine_film after box_is_open") + quad_start;
+    let mut uncompacted = format!("{}{uncompacted_quad}{}", &coarse[..quad_start], &coarse[quad_end..]);
+    for tex in ["f16_a_in", "f16_state_in", "f16_b_in"] {
+        let looped = format!(
+r#"    var sum = vec4<f32>(0.0);
+    var wt = 0.0;
+    for (var k = 0u; k < 4u; k += 1u) {{
+        if (mask & (1u << k)) != 0u {{
+            let sx = (k & 1u) != 0u;
+            let sy = (k & 2u) != 0u;
+            let l = lookup_carry(select(c0, c1, vec2<bool>(sx, sy)));
+            if l.inside {{
+                let w = select(1.0 - f.x, f.x, sx) * select(1.0 - f.y, f.y, sy);
+                sum += textureLoad({tex}, l.at, 0) * w;
+                wt += w;
+            }}
+        }}
+    }}
+    if wt > 1e-6 {{ return sum / wt; }}
+    let la = lookup_carry(anchor);
+    if !la.inside {{ return vec4<f32>(0.0); }}
+    return textureLoad({tex}, la.at, 0);"#
+        );
+        let unrolled = format!(
+r#"    let w00 = (1.0 - f.x) * (1.0 - f.y);
+    let w10 = f.x * (1.0 - f.y);
+    let w01 = (1.0 - f.x) * f.y;
+    let w11 = f.x * f.y;
+    var sum = vec4<f32>(0.0);
+    var wt = 0.0;
+    if (mask & 1u) != 0u {{ let l = lookup_carry(c0); if l.inside {{ sum += textureLoad({tex}, l.at, 0) * w00; wt += w00; }} }}
+    if (mask & 2u) != 0u {{ let l = lookup_carry(vec2<i32>(c1.x, c0.y)); if l.inside {{ sum += textureLoad({tex}, l.at, 0) * w10; wt += w10; }} }}
+    if (mask & 4u) != 0u {{ let l = lookup_carry(vec2<i32>(c0.x, c1.y)); if l.inside {{ sum += textureLoad({tex}, l.at, 0) * w01; wt += w01; }} }}
+    if (mask & 8u) != 0u {{ let l = lookup_carry(c1); if l.inside {{ sum += textureLoad({tex}, l.at, 0) * w11; wt += w11; }} }}
+    if wt > 1e-6 {{ return sum / wt; }}
+    let la = lookup_carry(anchor);
+    return select(vec4<f32>(0.0), textureLoad({tex}, la.at, 0), la.inside);"#
+        );
+        let next = uncompacted.replacen(&looped, &unrolled, 1);
+        assert_ne!(next, uncompacted, "uncompacted bilerp replacement missed {tex}");
+        uncompacted = next;
+    }
+
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let current = Arc::new(Pipelines::with_carry(&h.r.device, &h.r.queue, pitch, CarryVariant::Standard));
+        let reference = Arc::new(Pipelines::with_coarse(&h.r.device, &h.r.queue, &uncompacted, pitch));
+        for p in [&current, &reference] {
+            crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        }
+        assert_carry_pipelines_bit_exact(&h, pitch, reference, current, "compacted carry helpers");
     }
 }
 

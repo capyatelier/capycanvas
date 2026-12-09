@@ -394,25 +394,28 @@ fn ray_clamp_from(start_cell: vec2<i32>, start_pos: vec2<f32>, goal: vec2<f32>) 
 
 fn quad_mask(i0: vec2<i32>, i1: vec2<i32>, anchor: vec2<i32>) -> u32 {
     if cparams.selected == 0u && ray_box_resident(i0, i1) { return 15u; }
-    let g00 = i0;
-    let g10 = vec2<i32>(i1.x, i0.y);
-    let g01 = vec2<i32>(i0.x, i1.y);
-    let g11 = i1;
     var mask = 0u;
-    if all(g00 == anchor) { mask |= 1u; }
-    if all(g10 == anchor) { mask |= 2u; }
-    if all(g01 == anchor) { mask |= 4u; }
-    if all(g11 == anchor) { mask |= 8u; }
-    let e_top = i0.x != i1.x && face_open(g00, 0u);
-    let e_bot = i0.x != i1.x && face_open(g01, 0u);
-    let e_lft = i0.y != i1.y && face_open(g00, 1u);
-    let e_rgt = i0.y != i1.y && face_open(g10, 1u);
+    for (var c = 0u; c < 4u; c += 1u) {
+        let g = select(i0, i1, vec2<bool>((c & 1u) != 0u, (c & 2u) != 0u));
+        if all(g == anchor) { mask |= 1u << c; }
+    }
+    var edges = 0u;
+    for (var e = 0u; e < 4u; e += 1u) {
+        let horiz = (e & 2u) == 0u;
+        let has_edge = select(i0.y != i1.y, i0.x != i1.x, horiz);
+        if has_edge {
+            var g = i0;
+            if e == 1u { g = vec2<i32>(i0.x, i1.y); }
+            if e == 3u { g = vec2<i32>(i1.x, i0.y); }
+            if face_open(g, select(1u, 0u, horiz)) { edges |= 1u << e; }
+        }
+    }
     for (var iter = 0; iter < 2; iter += 1) {
         var next = mask;
-        if e_top && (mask & 3u) != 0u { next |= 3u; }
-        if e_bot && (mask & 12u) != 0u { next |= 12u; }
-        if e_lft && (mask & 5u) != 0u { next |= 5u; }
-        if e_rgt && (mask & 10u) != 0u { next |= 10u; }
+        if (edges & 1u) != 0u && (mask & 3u) != 0u { next |= 3u; }
+        if (edges & 2u) != 0u && (mask & 12u) != 0u { next |= 12u; }
+        if (edges & 4u) != 0u && (mask & 5u) != 0u { next |= 5u; }
+        if (edges & 8u) != 0u && (mask & 10u) != 0u { next |= 10u; }
         mask = next;
     }
     return mask;
@@ -427,15 +430,25 @@ fn box_is_open(i0: vec2<i32>) -> vec2<u32> {
     let entry = fine_grid[ft.y * cparams.fine_grid.x + ft.x];
     if entry == 0u { return vec2<u32>(0u, 0u); }
     let loc = i0 - ft * SLOT;
-    if loc.x == SLOT - 1 && !fine_tile_resident(ft + vec2<i32>(1, 0)) { return vec2<u32>(0u, 0u); }
-    if loc.y == SLOT - 1 && !fine_tile_resident(ft + vec2<i32>(0, 1)) { return vec2<u32>(0u, 0u); }
-    if loc.x == SLOT - 1 && loc.y == SLOT - 1 && !fine_tile_resident(ft + vec2<i32>(1, 1)) { return vec2<u32>(0u, 0u); }
-    if cparams.selected != 0u {
-        if !face_open(i0, 0u) || !face_open(i0, 1u) || !face_open(i0 + vec2<i32>(0, 1), 0u) || !face_open(i0 + vec2<i32>(1, 0), 1u) {
+    let cx = loc.x == SLOT - 1;
+    let cy = loc.y == SLOT - 1;
+    for (var i = 1u; i < 4u; i += 1u) {
+        let ox = i32(i & 1u);
+        let oy = i32((i >> 1u) & 1u);
+        if (ox == 0 || cx) && (oy == 0 || cy) && !fine_tile_resident(ft + vec2<i32>(ox, oy)) {
             return vec2<u32>(0u, 0u);
         }
-        if !fine_admitted(i0) || !fine_admitted(i0 + vec2<i32>(1, 0)) || !fine_admitted(i0 + vec2<i32>(0, 1)) || !fine_admitted(i0 + vec2<i32>(1, 1)) {
-            return vec2<u32>(0u, 0u);
+    }
+    if cparams.selected != 0u {
+        for (var i = 0u; i < 4u; i += 1u) {
+            let g = i0 + vec2<i32>(i32(i & 1u), i32((i >> 1u) & 1u));
+            let l = lookup_fine(g);
+            if !l.inside { return vec2<u32>(0u, 0u); }
+            let word = textureLoad(link_in, l.at, 0).x;
+            var need = LINK_ADMITTED;
+            if (i & 1u) == 0u { need |= 1u << LINK_OPEN_SHIFT; }
+            if (i & 2u) == 0u { need |= 1u << (LINK_OPEN_SHIFT + 1u); }
+            if (word & need) != need { return vec2<u32>(0u, 0u); }
         }
     }
     return vec2<u32>(1u, entry - 1u);
@@ -551,19 +564,24 @@ fn bilerp_f16_a_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> v
     let c1 = min(c0 + vec2<i32>(1), max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
     let f = sp - vec2<f32>(c0);
     let mask = quad_mask(c0, c1, anchor);
-    let w00 = (1.0 - f.x) * (1.0 - f.y);
-    let w10 = f.x * (1.0 - f.y);
-    let w01 = (1.0 - f.x) * f.y;
-    let w11 = f.x * f.y;
     var sum = vec4<f32>(0.0);
     var wt = 0.0;
-    if (mask & 1u) != 0u { let l = lookup_carry(c0); if l.inside { sum += textureLoad(f16_a_in, l.at, 0) * w00; wt += w00; } }
-    if (mask & 2u) != 0u { let l = lookup_carry(vec2<i32>(c1.x, c0.y)); if l.inside { sum += textureLoad(f16_a_in, l.at, 0) * w10; wt += w10; } }
-    if (mask & 4u) != 0u { let l = lookup_carry(vec2<i32>(c0.x, c1.y)); if l.inside { sum += textureLoad(f16_a_in, l.at, 0) * w01; wt += w01; } }
-    if (mask & 8u) != 0u { let l = lookup_carry(c1); if l.inside { sum += textureLoad(f16_a_in, l.at, 0) * w11; wt += w11; } }
+    for (var k = 0u; k < 4u; k += 1u) {
+        if (mask & (1u << k)) != 0u {
+            let sx = (k & 1u) != 0u;
+            let sy = (k & 2u) != 0u;
+            let l = lookup_carry(select(c0, c1, vec2<bool>(sx, sy)));
+            if l.inside {
+                let w = select(1.0 - f.x, f.x, sx) * select(1.0 - f.y, f.y, sy);
+                sum += textureLoad(f16_a_in, l.at, 0) * w;
+                wt += w;
+            }
+        }
+    }
     if wt > 1e-6 { return sum / wt; }
     let la = lookup_carry(anchor);
-    return select(vec4<f32>(0.0), textureLoad(f16_a_in, la.at, 0), la.inside);
+    if !la.inside { return vec4<f32>(0.0); }
+    return textureLoad(f16_a_in, la.at, 0);
 }
 
 fn bilerp_f16_state_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> vec4<f32> {
@@ -581,19 +599,24 @@ fn bilerp_f16_state_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) 
     let c1 = min(c0 + vec2<i32>(1), max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
     let f = sp - vec2<f32>(c0);
     let mask = quad_mask(c0, c1, anchor);
-    let w00 = (1.0 - f.x) * (1.0 - f.y);
-    let w10 = f.x * (1.0 - f.y);
-    let w01 = (1.0 - f.x) * f.y;
-    let w11 = f.x * f.y;
     var sum = vec4<f32>(0.0);
     var wt = 0.0;
-    if (mask & 1u) != 0u { let l = lookup_carry(c0); if l.inside { sum += textureLoad(f16_state_in, l.at, 0) * w00; wt += w00; } }
-    if (mask & 2u) != 0u { let l = lookup_carry(vec2<i32>(c1.x, c0.y)); if l.inside { sum += textureLoad(f16_state_in, l.at, 0) * w10; wt += w10; } }
-    if (mask & 4u) != 0u { let l = lookup_carry(vec2<i32>(c0.x, c1.y)); if l.inside { sum += textureLoad(f16_state_in, l.at, 0) * w01; wt += w01; } }
-    if (mask & 8u) != 0u { let l = lookup_carry(c1); if l.inside { sum += textureLoad(f16_state_in, l.at, 0) * w11; wt += w11; } }
+    for (var k = 0u; k < 4u; k += 1u) {
+        if (mask & (1u << k)) != 0u {
+            let sx = (k & 1u) != 0u;
+            let sy = (k & 2u) != 0u;
+            let l = lookup_carry(select(c0, c1, vec2<bool>(sx, sy)));
+            if l.inside {
+                let w = select(1.0 - f.x, f.x, sx) * select(1.0 - f.y, f.y, sy);
+                sum += textureLoad(f16_state_in, l.at, 0) * w;
+                wt += w;
+            }
+        }
+    }
     if wt > 1e-6 { return sum / wt; }
     let la = lookup_carry(anchor);
-    return select(vec4<f32>(0.0), textureLoad(f16_state_in, la.at, 0), la.inside);
+    if !la.inside { return vec4<f32>(0.0); }
+    return textureLoad(f16_state_in, la.at, 0);
 }
 
 fn bilerp_f16_b_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> vec4<f32> {
@@ -611,19 +634,24 @@ fn bilerp_f16_b_open(pos: vec2<f32>, anchor: vec2<i32>, inv_dim: vec2<f32>) -> v
     let c1 = min(c0 + vec2<i32>(1), max(cparams.doc_cells - vec2<i32>(1), vec2<i32>(0)));
     let f = sp - vec2<f32>(c0);
     let mask = quad_mask(c0, c1, anchor);
-    let w00 = (1.0 - f.x) * (1.0 - f.y);
-    let w10 = f.x * (1.0 - f.y);
-    let w01 = (1.0 - f.x) * f.y;
-    let w11 = f.x * f.y;
     var sum = vec4<f32>(0.0);
     var wt = 0.0;
-    if (mask & 1u) != 0u { let l = lookup_carry(c0); if l.inside { sum += textureLoad(f16_b_in, l.at, 0) * w00; wt += w00; } }
-    if (mask & 2u) != 0u { let l = lookup_carry(vec2<i32>(c1.x, c0.y)); if l.inside { sum += textureLoad(f16_b_in, l.at, 0) * w10; wt += w10; } }
-    if (mask & 4u) != 0u { let l = lookup_carry(vec2<i32>(c0.x, c1.y)); if l.inside { sum += textureLoad(f16_b_in, l.at, 0) * w01; wt += w01; } }
-    if (mask & 8u) != 0u { let l = lookup_carry(c1); if l.inside { sum += textureLoad(f16_b_in, l.at, 0) * w11; wt += w11; } }
+    for (var k = 0u; k < 4u; k += 1u) {
+        if (mask & (1u << k)) != 0u {
+            let sx = (k & 1u) != 0u;
+            let sy = (k & 2u) != 0u;
+            let l = lookup_carry(select(c0, c1, vec2<bool>(sx, sy)));
+            if l.inside {
+                let w = select(1.0 - f.x, f.x, sx) * select(1.0 - f.y, f.y, sy);
+                sum += textureLoad(f16_b_in, l.at, 0) * w;
+                wt += w;
+            }
+        }
+    }
     if wt > 1e-6 { return sum / wt; }
     let la = lookup_carry(anchor);
-    return select(vec4<f32>(0.0), textureLoad(f16_b_in, la.at, 0), la.inside);
+    if !la.inside { return vec4<f32>(0.0); }
+    return textureLoad(f16_b_in, la.at, 0);
 }
 
 struct Extrema { lo: vec4<f32>, hi: vec4<f32> }

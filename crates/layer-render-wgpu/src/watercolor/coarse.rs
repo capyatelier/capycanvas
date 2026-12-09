@@ -420,13 +420,13 @@ pub(crate) struct CoarsePipelines {
 }
 
 impl CoarsePipelines {
-    pub(crate) fn new(device: &PipelineDevice, pitch: CellPitch, carry: super::CarryVariant) -> Self {
+    pub(super) fn with_source(device: &PipelineDevice, pitch: CellPitch, coarse: &str, carry: super::CarryVariant) -> Self {
         let header = pitch.shader_header();
         let compact = matches!(carry, super::CarryVariant::Compact);
         let source = if compact {
-            format!("{header}\n{}\n{}", include_str!("coarse.wgsl"), include_str!("coarse_carry_compact.wgsl"))
+            format!("{header}\n{coarse}\n{}", include_str!("coarse_carry_compact.wgsl"))
         } else {
-            format!("{header}\n{}", include_str!("coarse.wgsl"))
+            format!("{header}\n{coarse}")
         };
         let module = Deferred::wgsl(device, "Watercolor coarse simulation", source);
         let (layouts, pipelines) = COARSE_ENTRIES
@@ -450,6 +450,7 @@ impl CoarsePipelines {
         Self { layouts, pipelines }
     }
 
+    #[cfg(test)]
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] {
         &self.pipelines
     }
