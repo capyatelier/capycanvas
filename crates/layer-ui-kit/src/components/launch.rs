@@ -235,4 +235,22 @@ mod tests {
             assert_eq!(pixels[..3], colors.background.0, "{theme:?} first pixel");
         }
     }
+
+    #[test]
+    fn android_starting_window_has_the_gallery_launch_cover_background() {
+        let main = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-android/gpu/src/main");
+        let read = |path: &str| std::fs::read_to_string(main.join(path)).unwrap();
+        let settings = layer_ui::Settings::default();
+        for (theme, folder) in [(layer_ui::Theme::Light, "values"), (layer_ui::Theme::Dark, "values-night")] {
+            let colors = read(&format!("res/{folder}/colors.xml"));
+            let declared = colors.split(r#"<color name="capy_launch_background">"#).nth(1).and_then(|rest| rest.split('<').next());
+            let cover = CapyTheme::for_theme(&settings, theme, layer_ui::Platform::Android).launch_background(layer_ui::gallery::ScreenMode::Gallery);
+            assert_eq!(declared, Some(crate::hex_from_color(cover).to_string().as_str()), "{folder}");
+        }
+        let style = read("res/values/themes.xml");
+        for item in ["android:windowBackground", "android:windowSplashScreenBackground"] {
+            assert!(style.contains(&format!(r#"<item name="{item}">@color/capy_launch_background</item>"#)), "{item}");
+        }
+        assert!(read("AndroidManifest.xml").contains(r#"android:theme="@style/CapyLaunch""#));
+    }
 }
