@@ -437,11 +437,114 @@ impl Binding {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KernelRef {
+    Sim(Entry),
+    Coarse(coarse::CoarseEntry),
+}
+
+const REQUIRED_ORDER: &[KernelRef] = {
+    use coarse::CoarseEntry as C;
+    use Entry as S;
+    &[
+        KernelRef::Coarse(C::CarryMcHw),
+        KernelRef::Sim(S::Inject),
+        KernelRef::Coarse(C::CarryFwdHw),
+        KernelRef::Sim(S::MidpointInject),
+        KernelRef::Sim(S::Settle),
+        KernelRef::Sim(S::ShearMc),
+        KernelRef::Coarse(C::CarryDisp),
+        KernelRef::Sim(S::Links),
+        KernelRef::Sim(S::DabTip),
+        KernelRef::Sim(S::DabRelMax),
+        KernelRef::Sim(S::DabRidge),
+        KernelRef::Sim(S::ShearFwd),
+        KernelRef::Sim(S::DabFields),
+        KernelRef::Sim(S::DabBellyDemand),
+        KernelRef::Sim(S::FluxLbm),
+        KernelRef::Sim(S::ReachH),
+        KernelRef::Sim(S::MidpointRelMax),
+        KernelRef::Sim(S::DabSync),
+        KernelRef::Sim(S::SelectDabGroups),
+        KernelRef::Sim(S::Grow),
+        KernelRef::Sim(S::ReduceActivity),
+        KernelRef::Coarse(C::CarrySumTiles),
+        KernelRef::Sim(S::BeadApply),
+        KernelRef::Sim(S::TopoUpdate),
+        KernelRef::Coarse(C::BlurForce),
+        KernelRef::Sim(S::ShearSumTiles),
+        KernelRef::Coarse(C::Jacobi),
+        KernelRef::Sim(S::BakeSample),
+        KernelRef::Coarse(C::CarryApplyFull),
+        KernelRef::Coarse(C::CarryReduceAct),
+        KernelRef::Sim(S::DabBellyBudget),
+        KernelRef::Sim(S::DabCommitBrush),
+        KernelRef::Sim(S::BakePrepCoarse),
+        KernelRef::Coarse(C::CarryFwdFast),
+        KernelRef::Sim(S::DabTipBudget),
+        KernelRef::Sim(S::BakeSamplePacked),
+        KernelRef::Sim(S::BakePrep),
+        KernelRef::Coarse(C::CarryMfB1),
+        KernelRef::Sim(S::SettleBrush),
+        KernelRef::Sim(S::BakeSubcells),
+        KernelRef::Coarse(C::CarryMcFast),
+        KernelRef::Sim(S::BeadSamples),
+        KernelRef::Sim(S::BeadDebit),
+        KernelRef::Sim(S::BeadSolve),
+        KernelRef::Sim(S::ShearScales),
+        KernelRef::Sim(S::CompactDispChunk),
+        KernelRef::Sim(S::ReachV),
+        KernelRef::Coarse(C::Restrict),
+        KernelRef::Sim(S::BeadBisect),
+        KernelRef::Sim(S::BeadWeights),
+        KernelRef::Sim(S::PublishContact),
+        KernelRef::Coarse(C::Project),
+        KernelRef::Sim(S::ShearApply),
+        KernelRef::Coarse(C::ApplyForces),
+        KernelRef::Sim(S::PublishRidge),
+        KernelRef::Coarse(C::CarryScales),
+        KernelRef::Sim(S::FillPaper),
+        KernelRef::Coarse(C::Confine),
+        KernelRef::Coarse(C::AdvectFriction),
+        KernelRef::Sim(S::BorderValues),
+        KernelRef::Sim(S::BorderWords),
+        KernelRef::Coarse(C::Div),
+        KernelRef::Coarse(C::CarryPrep),
+        KernelRef::Coarse(C::Visc),
+        KernelRef::Coarse(C::TeaGrad),
+        KernelRef::Sim(S::BorderLinks),
+        KernelRef::Sim(S::BorderScalar),
+        KernelRef::Coarse(C::Vort),
+        KernelRef::Sim(S::HaloValues),
+        KernelRef::Sim(S::HaloLinks),
+        KernelRef::Sim(S::SampleStartWet),
+        KernelRef::Sim(S::HaloWords),
+        KernelRef::Sim(S::ClearHold),
+        KernelRef::Sim(S::DabPatchRelMax),
+        KernelRef::Sim(S::ClearTopoDirty),
+        KernelRef::Sim(S::ClearReachDirty),
+        KernelRef::Sim(S::HaloScalar),
+        KernelRef::Coarse(C::ZeroStats),
+    ]
+};
+
+const RIBBON_ENTRIES: [Entry; 6] = [
+    Entry::RibbonCausalWithShear,
+    Entry::RibbonCausalPlain,
+    Entry::RibbonPrecomputeContact,
+    Entry::RibbonGather,
+    Entry::RibbonScatterAux,
+    Entry::RibbonScatterFields,
+];
+
 pub(crate) struct Pipelines {
     pitch: CellPitch,
     layouts: Vec<wgpu::BindGroupLayout>,
     pipelines: Vec<Deferred<wgpu::ComputePipeline>>,
     coarse: coarse::CoarsePipelines,
+    required_kernels: Vec<Deferred<wgpu::ComputePipeline>>,
+    deferred_kernels: Vec<Deferred<wgpu::ComputePipeline>>,
+    #[cfg(test)]
     all_kernels: Vec<Deferred<wgpu::ComputePipeline>>,
     sampler: wgpu::Sampler,
     linear_clamp: wgpu::Sampler,
@@ -488,7 +591,15 @@ impl Pipelines {
             (layout, Deferred::specialized(device, name, &pipeline_layout, &module, name, constants))
         }).unzip();
         let coarse = coarse::CoarsePipelines::new(device, pitch, carry);
-        let all_kernels = pipelines.iter().chain(coarse.kernels()).cloned().collect();
+        let required_kernels: Vec<_> = REQUIRED_ORDER.iter().map(|&k| match k {
+            KernelRef::Sim(entry) => pipelines[entry as usize].clone(),
+            KernelRef::Coarse(entry) => coarse.pipeline(entry).clone(),
+        }).collect();
+        let deferred_kernels: Vec<_> = RIBBON_ENTRIES.iter()
+            .map(|&entry| pipelines[entry as usize].clone())
+            .collect();
+        #[cfg(test)]
+        let all_kernels = required_kernels.iter().chain(&deferred_kernels).cloned().collect();
         let unselected = device.create_buffer(&wgpu::BufferDescriptor { label: Some("Watercolor without selection"),
             size: 48, usage: wgpu::BufferUsages::STORAGE, mapped_at_creation: false });
         let parity = [0u32, 1u32].map(|_| device.create_buffer(&wgpu::BufferDescriptor {
@@ -521,9 +632,19 @@ impl Pipelines {
             ..Default::default()
         });
         let gather = device.create_sampler(&wgpu::SamplerDescriptor { label: Some("Watercolor gather"), ..Default::default() });
-        Self { pitch, layouts, pipelines, coarse, all_kernels, sampler, linear_clamp, gather, selection, page, unselected, parity, batch_indices }
+        Self {
+            pitch, layouts, pipelines, coarse, required_kernels, deferred_kernels,
+            #[cfg(test)] all_kernels,
+            sampler, linear_clamp, gather, selection, page, unselected, parity, batch_indices,
+        }
     }
     pub(crate) fn pitch(&self) -> CellPitch { self.pitch }
+    pub(crate) fn required_kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.required_kernels }
+    pub(crate) fn deferred_kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.deferred_kernels }
+    pub(crate) fn ribbon_ready(&self) -> bool {
+        RIBBON_ENTRIES.iter().all(|&entry| self.pipelines[entry as usize].ready())
+    }
+    #[cfg(test)]
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] { &self.all_kernels }
 }
 
@@ -1713,7 +1834,7 @@ impl WetLayer {
             self.dryness.mirrored[tile_slot as usize] = false;
         }
         self.hold_dirty = true;
-        if dabs.len() < RIBBON_MIN_SPANS {
+        if dabs.len() < RIBBON_MIN_SPANS || !self.pipelines.ribbon_ready() {
             self.inject_ordered_slice(encoder, uploads, OrderedSlice {
                 slot,
                 dabs,

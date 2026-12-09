@@ -23,12 +23,16 @@ pub(crate) use web::Coordinator;
 pub(crate) enum Class {
     Required,
     Validation,
+    Ordered,
     Visible,
     Anticipated,
     Background,
 }
 impl Class {
     fn required(self) -> bool {
+        self < Self::Ordered
+    }
+    fn immediate(self) -> bool {
         self < Self::Visible
     }
 }
@@ -460,7 +464,7 @@ impl<W> Queue<W> {
         self.owners.iter().filter_map(|(&id, owner)| owner.wake.clone().map(|wake| (id, wake))).collect()
     }
     fn allows(&self, class: Class, now: Instant) -> bool {
-        class.required()
+        class.immediate()
             || self.idle()
                 && (class == Class::Visible
                     || self.owners.values().all(|owner| owner.speculative_idle))
@@ -680,7 +684,7 @@ impl<W> Queue<W> {
         self.entries
             .values()
             .filter(|e| {
-                e.work.is_some() && !e.class.required() && e.demands.iter().any(|d| self.live(d))
+                e.work.is_some() && !e.class.immediate() && e.demands.iter().any(|d| self.live(d))
             })
             .map(|e| self.remaining(e.class, now))
             .min()
@@ -698,7 +702,7 @@ impl<W> Queue<W> {
             .values()
             .filter(|e| {
                 e.work.is_some()
-                    && !e.class.required()
+                    && !e.class.immediate()
                     && (e.class == Class::Visible || speculative)
                     && e.demands.iter().any(|d| self.live(d))
             })

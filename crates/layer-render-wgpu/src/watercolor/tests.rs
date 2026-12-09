@@ -9934,3 +9934,87 @@ fn dried_neutral_grey_wash_bakes_achromatic_at_both_pitches() {
         }
     }
 }
+
+#[test]
+fn required_set_excludes_ribbon_and_interleaves_longest_first() {
+    let h = Harness::new(false);
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let p = Pipelines::for_pitch(&h.r.device, &h.r.queue, pitch);
+        let req_ids: BTreeSet<usize> = p.required_kernels().iter().map(Deferred::identity).collect();
+        let def_ids: BTreeSet<usize> = p.deferred_kernels().iter().map(Deferred::identity).collect();
+        assert_eq!(req_ids.len(), p.required_kernels().len(), "required_kernels must have no duplicates");
+        assert_eq!(def_ids.len(), p.deferred_kernels().len(), "deferred_kernels must have no duplicates");
+        assert!(req_ids.is_disjoint(&def_ids), "required and deferred sets must be disjoint");
+        for &entry in &RIBBON_ENTRIES {
+            let id = p.pipelines[entry as usize].identity();
+            assert!(!req_ids.contains(&id), "required set must exclude ribbon entry {}", ENTRIES[entry as usize].0);
+            assert!(def_ids.contains(&id), "deferred set must include ribbon entry {}", ENTRIES[entry as usize].0);
+        }
+        for entry in [Entry::BeadSamples, Entry::BeadSolve, Entry::BeadWeights, Entry::BeadBisect, Entry::BeadApply, Entry::BeadDebit] {
+            let id = p.pipelines[entry as usize].identity();
+            assert!(req_ids.contains(&id), "required set must include bead entry {}", ENTRIES[entry as usize].0);
+            assert!(!def_ids.contains(&id));
+        }
+        assert_eq!(p.required_kernels()[0].identity(), p.coarse.pipeline(coarse::CoarseEntry::CarryMcHw).identity());
+        assert_eq!(p.required_kernels()[1].identity(), p.pipelines[Entry::Inject as usize].identity());
+        assert_eq!(p.required_kernels()[2].identity(), p.coarse.pipeline(coarse::CoarseEntry::CarryFwdHw).identity());
+        for (idx, &entry) in RIBBON_ENTRIES.iter().enumerate() {
+            assert_eq!(p.deferred_kernels()[idx].identity(), p.pipelines[entry as usize].identity());
+        }
+        assert_eq!(req_ids.len() + def_ids.len(), ENTRIES.len() + p.coarse.kernels().len());
+    }
+}
+
+#[test]
+fn small_stroke_before_ribbon_is_ready_matches_ordered_bit_for_bit() {
+    use layer_core::{DefaultBrushPreset, StrokeTool};
+    use layer_render::DabStyle;
+
+    let h = Harness::new(false);
+    let pitch = CellPitch::Fine;
+    let unready_p = Arc::new(Pipelines::for_pitch(&h.r.device, &h.r.queue, pitch));
+    crate::compile::execute(|| for kernel in unready_p.required_kernels() { let _ = kernel.compile(); });
+    assert!(!unready_p.ribbon_ready(), "ribbon must stay unready after required-only compilation");
+
+    let ready_p = Arc::new(Pipelines::for_pitch(&h.r.device, &h.r.queue, pitch));
+    crate::compile::execute(|| for kernel in ready_p.kernels() { let _ = kernel.compile(); });
+    assert!(ready_p.ribbon_ready());
+
+    let extent = [256, 256];
+    let tiles = [[0, 0]];
+    let mut unready = h.layer_with(unready_p.clone(), &tiles, extent);
+    let mut ready = h.layer_with(ready_p, &tiles, extent);
+
+    let mut brush = layer_core::default_brush(DefaultBrushPreset::WatercolorDetail);
+    brush.diameter = 20.0;
+    brush.transport.as_mut().unwrap().water_load = 0.6;
+    let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let mut first = crate::tests::test_dab([80.0, 128.0], [0.2, 0.4, 0.85, 1.0], 0.9);
+    first.radii = [10.0, 10.0];
+    first.contact = [0.9, 0.0, 1.0, 0.0];
+    first.previous_contact = [1.0 / 120.0, 0.9, 0.0, 0.0];
+    let (mut rec, init, tip) = super::wet::StrokeRecord::open(0, &first, &style, pitch);
+    let mut dabs = Vec::new();
+    for step in 0..8 {
+        let mut d = first;
+        d.center.x = 80.0 + step as f32 * 8.0;
+        d.center.y = 128.0 + (step % 2) as f32 * 3.0;
+        d.motion = [8.0, 0.0];
+        if let Some((mut gd, _)) = rec.advance(&d, &style) {
+            gd.speed = 0.6;
+            gd.exposure = 0.25;
+            gd.release_exposure = 0.25;
+            dabs.push(gd);
+        }
+    }
+    assert!(dabs.len() >= RIBBON_MIN_SPANS);
+
+    h.run_with_uploads(|enc, u| {
+        unready.open_brush(enc, u, 0, &init, tip).unwrap();
+        ready.open_brush(enc, u, 0, &init, tip).unwrap();
+        unready.inject_stroke(enc, u, 0, &dabs, true, true).unwrap();
+        ready.inject_stroke(enc, u, 0, &dabs, true, true).unwrap();
+    });
+    assert!(!unready_p.ribbon_ready(), "small stroke fallback must not compile ribbon synchronously");
+    assert_all_eight_outputs_bit_exact(&h, &unready, &ready, &tiles, 0, "small stroke before ribbon ready");
+}

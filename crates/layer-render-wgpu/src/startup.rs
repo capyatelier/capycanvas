@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 
 pub(super) use crate::compile::{Class, Needs};
-pub(super) use Class::{Required as DOCUMENT, Required as BRUSH, Validation as VALIDATION, Visible as OTHER, Anticipated as ANTICIPATED, Background as BACKGROUND};
+pub(super) use Class::{Required as DOCUMENT, Required as BRUSH, Validation as VALIDATION, Ordered as ORDERED, Visible as OTHER, Anticipated as ANTICIPATED, Background as BACKGROUND};
 pub use crate::compile::Activity as ShaderActivity;
 #[cfg(not(target_arch = "wasm32"))]
 pub use crate::compile::{finish_shader_compiler_shutdown, stop_shader_compilers};
@@ -321,7 +321,7 @@ impl Needs {
             return;
         }
         if watercolor::simulates(style) {
-            self.compute.extend(watercolor::pipelines(r).kernels().iter().cloned());
+            self.compute.extend(watercolor::pipelines(r).required_kernels().iter().cloned());
             self.compute.extend(crate::frame_timing::MarkerPipeline::of(&r.device).map(|marker| marker.pipeline.clone()));
             return;
         }
@@ -626,6 +626,11 @@ impl WgpuRasterizer {
             for far in self.pipelines.destination_material.far(style, BrushPassPlan::for_style(style)).filter(|_| !mask && !watercolor::simulates(style)) { startup.compiler.warm(far, OTHER, generation); }
         }
         strokes.require(&startup.compiler, BRUSH);
+        if !mask && watercolor::simulates(painting) {
+            for deferred in watercolor::pipelines(self).deferred_kernels() {
+                startup.compiler.warm(deferred, ORDERED, generation);
+            }
+        }
         eraser.warm(&startup.compiler, OTHER, generation);
         startup.papers.clear();
         for style in &styles {

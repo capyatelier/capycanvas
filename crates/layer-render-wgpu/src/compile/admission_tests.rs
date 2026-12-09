@@ -20,7 +20,7 @@ fn quiet_intervals_and_every_active_owner_control_optional_admission() {
     let second = queue.owner();
     let now = Instant::now();
     queue.last_activity = Some(now);
-    for class in [Class::Required, Class::Validation] {
+    for class in [Class::Required, Class::Validation, Class::Ordered] {
         assert!(queue.allows(class, now));
     }
     for class in [Class::Visible, Class::Anticipated, Class::Background] {
@@ -34,6 +34,35 @@ fn quiet_intervals_and_every_active_owner_control_optional_admission() {
     queue.owners.get_mut(&first).unwrap().idle = false;
     assert!(!queue.allows(Class::Visible, now + BACKGROUND_QUIET));
     assert!(queue.allows(Class::Required, now));
+    assert!(queue.allows(Class::Ordered, now));
+}
+
+#[test]
+fn ordered_runs_immediately_after_required_without_idle_or_blocking_required() {
+    let mut queue = Queue::<()>::new(2);
+    let owner = queue.owner();
+    let now = Instant::now();
+    queue.last_activity = Some(now);
+    queue.owners.get_mut(&owner).unwrap().idle = false;
+    queue.owners.get_mut(&owner).unwrap().speculative_idle = false;
+    declare(&mut queue, owner, 1, Class::Visible);
+    declare(&mut queue, owner, 2, Class::Ordered);
+    declare(&mut queue, owner, 3, Class::Required);
+    assert_eq!(queue.pending(owner), 1);
+    let req = queue.take(now, true).unwrap();
+    assert_eq!(req.key, Key::Recipe(3));
+    assert!(queue.take(now, true).is_none());
+    queue.finish(req.key, req.class, true, Ok(()));
+    assert_eq!(queue.pending(owner), 0);
+    let ord = queue.take(now, true).unwrap();
+    assert_eq!(ord.key, Key::Recipe(2));
+    assert_eq!(ord.class, Class::Ordered);
+    declare(&mut queue, owner, 4, Class::Required);
+    let urgent = queue.take(now, true).unwrap();
+    assert_eq!(urgent.key, Key::Recipe(4));
+    queue.finish(urgent.key, urgent.class, true, Ok(()));
+    queue.finish(ord.key, ord.class, true, Ok(()));
+    assert!(queue.take(now, true).is_none());
 }
 
 #[test]

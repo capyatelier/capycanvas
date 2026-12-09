@@ -1,6 +1,6 @@
 use super::*;
 
-const CLASSES:[Class;5]=[Class::Required,Class::Validation,Class::Visible,Class::Anticipated,Class::Background];
+const CLASSES:[Class;6]=[Class::Required,Class::Validation,Class::Ordered,Class::Visible,Class::Anticipated,Class::Background];
 
 #[test]
 fn every_compile_class_completes_but_wakes_only_real_waiters_and_required_failures() {

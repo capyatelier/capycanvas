@@ -430,7 +430,12 @@ impl WgpuRasterizer {
         let painting: Vec<_> = painting(packet).collect();
         if painting.is_empty() { return None; }
         let mut compiling = crate::compile::Needs::default();
-        self.require_brush(super::pipelines(self).kernels(), &mut compiling.compute);
+        let pipelines = super::pipelines(self).clone();
+        self.require_brush(pipelines.required_kernels(), &mut compiling.compute);
+        let generation = self.compilation.generation();
+        for deferred in pipelines.deferred_kernels() {
+            self.compilation.warm(deferred, crate::startup::ORDERED, generation);
+        }
         if self.wet_plan.ops.iter().any(|(_, op)| matches!(op, Op::Settle(_))) {
             self.require_brush([&self.pipelines.watercolor_compute.1], &mut compiling.compute);
         }

@@ -453,6 +453,10 @@ impl CoarsePipelines {
     pub(crate) fn kernels(&self) -> &[Deferred<wgpu::ComputePipeline>] {
         &self.pipelines
     }
+
+    pub(super) fn pipeline(&self, entry: CoarseEntry) -> &Deferred<wgpu::ComputePipeline> {
+        &self.pipelines[entry as usize]
+    }
 }
 
 #[derive(Clone)]

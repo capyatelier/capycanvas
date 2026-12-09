@@ -40,8 +40,9 @@ Material recipes use the captured contact flags, accumulation and blend mode, wi
 separate entries for destination targets, gathering and reservoir exchange.
 Smudge and wet brushes prepare their committed page and prediction kernels.
 Wet brushes also prepare reservoir exchange. Distant taps require gathered
-pages and their kernels. Watercolor prepares its wash simulation, brush
-exchange and layer writes together. A selected stroke also needs its selection
+pages and their kernels. Watercolor prepares its required wash simulation, brush exchange and layer writes
+longest-first with its simulation and coarse modules interleaved, and schedules
+ribbon kernels at Ordered priority right behind them. A selected stroke also needs its selection
 clip. A stroke over saved wetness prepares the kernel that bakes those older
 pages into the layer. Predicted Watercolor contacts draw no paint.
 Liquify prepares the selected mode's map kernel, its shared original-image
