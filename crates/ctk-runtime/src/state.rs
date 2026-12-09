@@ -797,9 +797,31 @@ pub struct UiOwned {
     pub(crate) presented_hits: ArcSwap<PresentedHitSnapshot>,
     pub(crate) input_pins: Mutex<Vec<(u64, u32)>>,
     pub(crate) direct_scrolls: Mutex<DirectScrollState>,
+    caption_band: Mutex<CaptionBandWatch>,
+}
+
+#[derive(Default)]
+struct CaptionBandWatch {
+    band: Option<f32>,
+    listener: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl UiOwned {
+    pub fn on_caption_band_change(&self, listener: Arc<dyn Fn() + Send + Sync>) {
+        self.caption_band.lock().unwrap().listener = Some(listener);
+    }
+
+    fn notify_caption_band(&self, regions: &HitTestRegions) {
+        let mut watch = self.caption_band.lock().unwrap();
+        let Some(listener) = watch.listener.clone() else { return };
+        let band = regions.caption_band();
+        if std::mem::replace(&mut watch.band, band) == band {
+            return;
+        }
+        drop(watch);
+        listener();
+    }
+
     pub fn set_hit_regions(&self, regions: HitTestRegions) {
         self.publish_presented_hits(0, regions);
     }
@@ -809,9 +831,11 @@ impl UiOwned {
     }
 
     pub fn publish_presented_hits_arc(&self, scene_seq: u64, regions: Arc<HitTestRegions>) {
-        let _guard = self.input_pins.lock().unwrap();
+        let guard = self.input_pins.lock().unwrap();
         self.presented_hits
-            .store(Arc::new(PresentedHitSnapshot { scene_seq, regions, ..PresentedHitSnapshot::default() }));
+            .store(Arc::new(PresentedHitSnapshot { scene_seq, regions: Arc::clone(&regions), ..PresentedHitSnapshot::default() }));
+        drop(guard);
+        self.notify_caption_band(&regions);
     }
 
     pub fn present_frame(&self, frame: &Frame) {
@@ -825,7 +849,7 @@ impl UiOwned {
         let unchanged = |prev: &PresentedHitSnapshot| prev.scene_seq > frame.scene_seq
             || (prev.scene_seq == frame.scene_seq && sampled().eq(prev.scroll_offsets.iter().copied()));
         if unchanged(&self.presented_hits.load()) { return false; }
-        let _pins = self.input_pins.lock().unwrap();
+        let pins = self.input_pins.lock().unwrap();
         let prev = self.presented_hits.load_full();
         if unchanged(&prev) { return false; }
         let offsets = sampled().collect::<Arc<[_]>>();
@@ -833,19 +857,22 @@ impl UiOwned {
             let mut next = (*prev).clone();
             next.scroll_offsets = offsets;
             self.presented_hits.store(Arc::new(next));
-        } else {
-            let mut targets = frame.direct_scroll_targets.clone();
-            for (target, (_, offset_y)) in targets.iter_mut().zip(offsets.iter()) { target.offset_y = *offset_y; }
-            self.direct_scrolls.lock().unwrap().update(frame.scene_seq, targets);
-            self.presented_hits.store(Arc::new(PresentedHitSnapshot {
-                scene_seq: frame.scene_seq,
-                regions: Arc::new(frame.scene.hit_regions.clone()),
-                content_gesture: frame.content_gesture.clone(),
-                viewport: Some(frame.scene.display_list.viewport),
-                scroll_offsets: offsets,
-                platform: Some(Arc::clone(&frame.platform)),
-            }));
+            return true;
         }
+        let mut targets = frame.direct_scroll_targets.clone();
+        for (target, (_, offset_y)) in targets.iter_mut().zip(offsets.iter()) { target.offset_y = *offset_y; }
+        self.direct_scrolls.lock().unwrap().update(frame.scene_seq, targets);
+        let regions = Arc::new(frame.scene.hit_regions.clone());
+        self.presented_hits.store(Arc::new(PresentedHitSnapshot {
+            scene_seq: frame.scene_seq,
+            regions: Arc::clone(&regions),
+            content_gesture: frame.content_gesture.clone(),
+            viewport: Some(frame.scene.display_list.viewport),
+            scroll_offsets: offsets,
+            platform: Some(Arc::clone(&frame.platform)),
+        }));
+        drop(pins);
+        self.notify_caption_band(&regions);
         true
     }
 
@@ -956,6 +983,7 @@ impl RuntimeCore {
                 presented_hits: ArcSwap::from_pointee(PresentedHitSnapshot::default()),
                 input_pins: Mutex::new(Vec::new()),
                 direct_scrolls: Mutex::new(DirectScrollState::default()),
+                caption_band: Mutex::default(),
             },
             compositor: CompositorOwned {
                 ui_clock,

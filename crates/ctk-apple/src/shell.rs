@@ -85,6 +85,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
         let (cmd_tx, cmd_rx) = mpsc::channel();
         let (content_bind_tx, content_bind_rx) = mpsc::channel();
         let (exit_notice, exit) = ShellExit::pair();
+        shared.ui.on_caption_band_change(Arc::new(|| DispatchQueue::main().exec_async(titlebar_band_changed)));
         let vsync = Vsync::new(Arc::clone(&shared), comp_tx.clone());
         let router = InputRouter::new(Arc::clone(&shared), comp_tx.clone(), ui_tx.clone());
         let display = Arc::new(DisplayColor::default());
@@ -216,6 +217,10 @@ pub(crate) fn layout_changed() {
     with_state(|state| state.publish_layout(uptime_ns()));
 }
 
+fn titlebar_band_changed() {
+    with_state(ShellState::sync_titlebar_band);
+}
+
 pub(crate) fn lifecycle_changed(lifecycle: Lifecycle) {
     with_state(|state| state.publish_lifecycle(lifecycle));
 }
@@ -324,7 +329,6 @@ fn drain_commands() {
             }
         }
     }
-    with_state(ShellState::sync_titlebar_band);
 }
 
 struct AppleShellHandle {

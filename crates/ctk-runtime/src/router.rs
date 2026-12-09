@@ -412,10 +412,7 @@ impl InputRouter {
     }
 
     pub fn caption_band(&self) -> Option<f32> {
-        self.shared.ui.presented_hits.load().regions.0.iter()
-            .filter(|region| region.window_part == Some(ctk_scene::WindowPart::Caption) && region.rect.y <= 0.5)
-            .map(|region| region.rect.y + region.rect.height)
-            .reduce(f32::max)
+        self.shared.ui.presented_hits.load().regions.caption_band()
     }
 
     fn hit_ui_scene(&self, pos: [f32; 2]) -> Option<Arc<crate::state::PresentedHitSnapshot>> {
@@ -2061,6 +2058,39 @@ mod tests {
         f.send(RouterInput::PointerButton { button: MouseButton::Primary, pressed: false, scale: 1.0, modifiers, press_grant: None, time: InputTimestamp::same(40) });
         assert!(!f.ui_rx.try_iter().any(|msg| matches!(msg, ShellUiMsg::Pointer { position_logical: [5.0, 5.0], .. })),
             "the window capture ended at the leave, so the release over the popup never reaches the chrome in popup coordinates");
+    }
+
+    fn present_header(shared: &RuntimeCore, scene_seq: u64, height: f32) {
+        let mut scene = ctk_scene::SceneTransaction::empty(ctk_scene::Size::new(800.0, 600.0), 1.0);
+        let mut regions = HitRegionBuilder::new();
+        let header = regions.push(Rect::new(0.0, 0.0, 800.0, height), true, None);
+        regions.set_window_part(header, ctk_scene::WindowPart::Caption);
+        scene.hit_regions = regions.build();
+        shared.ui.present_frame(&crate::state::Frame {
+            content_gesture: None,
+            platform: Arc::default(),
+            scene_seq,
+            configure_generation: 1,
+            canvas_epoch: crate::state::CanvasEpoch::default(),
+            scene,
+            direct_scroll_targets: Vec::new(),
+        });
+    }
+
+    #[test]
+    fn a_presented_header_of_a_new_height_reports_its_caption_band_once() {
+        let f = RouterFixture::new();
+        let reports = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&reports);
+        f.shared.ui.on_caption_band_change(Arc::new(move || { counted.fetch_add(1, Ordering::SeqCst); }));
+        let reported = || reports.load(Ordering::SeqCst);
+        assert_eq!((f.router.caption_band(), reported()), (None, 0));
+        present_header(&f.shared, 1, 32.0);
+        assert_eq!((f.router.caption_band(), reported()), (Some(32.0), 1));
+        present_header(&f.shared, 2, 32.0);
+        assert_eq!(reported(), 1, "a new scene with the same header costs nothing");
+        present_header(&f.shared, 3, 52.0);
+        assert_eq!((f.router.caption_band(), reported()), (Some(52.0), 2));
     }
 
     #[test]

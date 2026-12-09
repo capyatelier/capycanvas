@@ -1040,6 +1040,12 @@ impl HitTestRegions {
     pub fn window_part_at(&self, point: [f32; 2]) -> Option<WindowPart> {
         self.0.iter().rev().find(|r| r.opaque && r.contains(point)).and_then(|r| r.window_part)
     }
+    pub fn caption_band(&self) -> Option<f32> {
+        self.0.iter()
+            .filter(|region| region.window_part == Some(WindowPart::Caption) && region.rect.y <= 0.5)
+            .map(|region| region.rect.y + region.rect.height)
+            .reduce(f32::max)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
