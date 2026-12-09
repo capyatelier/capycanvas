@@ -983,6 +983,7 @@ struct FrameReport {
     filter_refusals: std::sync::atomic::AtomicU64,
     paper_drawn: std::sync::atomic::AtomicU64,
     showing_drawing: AtomicBool,
+    presented_drawing: AtomicBool,
     showing_navigator: AtomicBool,
     region_cache_prepared: AtomicBool,
     compiling_shaders: AtomicBool,
@@ -1649,6 +1650,9 @@ impl RenderWorker {
     pub fn frames_drawn(&self) -> bool {
         self.in_flight.load(Ordering::Acquire) == 0
     }
+    pub fn drawing_presented(&self) -> bool {
+        self.report.presented_drawing.load(Ordering::Acquire)
+    }
     pub fn frames_idle(&self) -> bool {
         self.report.handled.load(Ordering::Acquire) == self.report.sent.load(Ordering::Acquire)
             && self.frames_drawn()
@@ -2284,6 +2288,10 @@ impl DetachedWorker {
     }
     pub fn show_drawing(&self) {
         self.report.showing_drawing.store(true, Ordering::Release);
+        self.report.presented_drawing.store(true, Ordering::Release);
+    }
+    pub fn set_drawing_presented(&self, presented: bool) {
+        self.report.presented_drawing.store(presented, Ordering::Release);
     }
     pub fn hold_picture_until(&self, due: web_time::Instant) {
         publish_host_demand(&self.report, FrameDemand::WaitUntil(due), &self.wake, &Arc::new(ChromeStatus::new(0)));
@@ -2419,6 +2427,8 @@ struct Worker {
     last_canvas_epoch: Option<[u64; 2]>,
     launch_frame: LaunchFrame,
     last_owner: Option<u64>,
+    last_document: Option<(u64, layer_core::PortableId)>,
+    presented_document: Option<(u64, layer_core::PortableId)>,
     backing_publications: Vec<layer_core::raster::RasterRevision>,
     hidden: bool,
     carried: PendingRasters,
@@ -2585,8 +2595,10 @@ impl Worker {
                 let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
                 if canvas_present || chrome_present {
                     self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                    self.sync_presented_drawing(report);
                 } else {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
+                    self.sync_presented_drawing(report);
                 }
             }
             let sample_due = std::mem::take(&mut unsampled_frame) || queued.is_none();
@@ -2946,6 +2958,7 @@ impl Worker {
                 Command::Present(_) => {
                     self.apply_presentation()?;
                     self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
+                    self.sync_presented_drawing(report);
                 }
                 Command::Frame(frame, _) => {
                     self.chrome_requests.considered(frame.input_order);
@@ -3183,6 +3196,8 @@ impl Worker {
             last_canvas_epoch: None,
             launch_frame: LaunchFrame::default(),
             last_owner: None,
+            last_document: None,
+            presented_document: None,
             backing_publications: Vec::new(),
             hidden: false,
             carried: PendingRasters::default(),
@@ -3212,12 +3227,27 @@ impl Worker {
             else { None };
         screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp)).min()
     }
+    fn sync_presented_drawing(&mut self, report: &FrameReport) {
+        let showing = self.renderer.showing_drawing();
+        if !showing {
+            self.presented_document = None;
+        }
+        let presented = showing && self.last_document.is_some() && self.presented_document == self.last_document;
+        if report.presented_drawing.swap(presented, Ordering::AcqRel) != presented {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
+    }
     fn report_frame(&mut self, report: &FrameReport) -> Outlook {
         let showing = self.renderer.showing_drawing();
+        if !showing {
+            self.presented_document = None;
+        }
+        let presented = showing && self.last_document.is_some() && self.presented_document == self.last_document;
         let navigator = self.renderer.showing_navigator();
         let drawing_changed = report.showing_drawing.swap(showing, Ordering::AcqRel) != showing;
+        let presented_changed = report.presented_drawing.swap(presented, Ordering::AcqRel) != presented;
         let navigator_changed = report.showing_navigator.swap(navigator, Ordering::AcqRel) != navigator;
-        if drawing_changed || navigator_changed {
+        if drawing_changed || presented_changed || navigator_changed {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
         if let Ok(mut key)=report.fill_preview.try_write(){*key=self.renderer.fill_preview_ready();}
@@ -3582,6 +3612,7 @@ impl Worker {
         }
         frame.restore_rasters.clear();
         self.last_owner = Some(frame.scene.view().owner());
+        self.last_document = Some((frame.scene.view().owner(), frame.scene.view().artwork().id));
         if self.renderer.has_pending_submission() { frame.pending_rasters.0.clear(); }
         #[cfg(any(test, feature = "test-support"))]
         timing.photo_frame(frame.scene.view());
@@ -4046,6 +4077,9 @@ impl Worker {
                 true
             }
         };
+        if presented && self.renderer.showing_drawing() {
+            self.presented_document = self.last_document;
+        }
         let presented_ns = (self.platform.monotonic_ns)();
         self.latency_trace.record_present(presented_ns);
         self.clock.submitted(presented_ns);

@@ -2265,8 +2265,11 @@ impl OwnerRuntime {
                     return;
                 }
                 self.decide_launch_screen(Some(ScreenMode::Canvas));
+                self.publish_gallery_transition_now();
                 self.publish_gallery_snapshot();
-                let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                if self.awaiting_document_frame.is_none() {
+                    let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                }
             }
             return;
         }
@@ -2335,8 +2338,11 @@ impl OwnerRuntime {
                     return;
                 }
                 self.decide_launch_screen(Some(ScreenMode::Canvas));
+                self.publish_gallery_transition_now();
                 self.publish_gallery_snapshot();
-                let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                if self.awaiting_document_frame.is_none() {
+                    let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                }
                 return;
             }
             if let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) {
@@ -3237,8 +3243,11 @@ impl OwnerRuntime {
                         return;
                     }
                     self.decide_launch_screen(Some(ScreenMode::Canvas));
+                    self.publish_gallery_transition_now();
                     self.publish_gallery_snapshot();
-                    let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                    if self.awaiting_document_frame.is_none() {
+                        let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                    }
                 }
                 OpenConflictAction::ReloadRemoteDropUndo => {
                     self.spawn_gallery_open(target, Some(tab_id));
@@ -5740,6 +5749,84 @@ mod tests {
         assert_eq!(owner.runtime().snapshot.gallery.screen, ScreenMode::Gallery);
         assert!(owner.runtime().is_canvas_idle());
         assert_eq!(owner.frame_demand(), ctk_runtime::model::Demand::Wait);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canvas_ready_waits_until_drawing_is_presented() {
+        let (dir, roots) = temp_roots("canvas-ready-presented");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &fallback, &cache, true);
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            400,
+            300,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let prepared = PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+        let target = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Existing")).unwrap();
+        pollster::block_on(backend.write_package(
+            &target,
+            None,
+            "Android",
+            Box::new(move |mut w| prepared.write(&mut w, &AtomicBool::new(false))),
+        ))
+        .unwrap();
+
+        let mut owner = OwnerFixture::with_gallery([800, 600], roots, backend);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.screen == ScreenMode::Gallery
+        }));
+        owner.worker.complete_launch_frame();
+        owner.settle(16);
+        let _ = owner.ui_messages();
+
+        owner.set_hold_presented(true);
+        owner.dispatch(UiAction::Gallery {
+            action: layer_ui::gallery::GalleryAction::OpenDrawing { target: target.clone() },
+        });
+        assert!(
+            settle_until(&mut owner, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && owner.runtime().awaiting_document_frame.is_some()
+            }),
+            "screen={:?} awaiting={:?} configured={} drawings={} host_error={:?}",
+            owner.runtime().gallery.state.screen,
+            owner.runtime().awaiting_document_frame,
+            owner.runtime().configured_geometry,
+            owner.runtime().gallery.state.drawings.len(),
+            owner.session().state().host_error,
+        );
+        for _ in 0..8 {
+            owner.turn();
+        }
+        let before = owner.ui_messages();
+        assert!(
+            !before.iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
+            "CanvasReady must wait while drawing_presented is false"
+        );
+        assert!(owner.runtime().awaiting_document_frame.is_some());
+
+        owner.set_hold_presented(false);
+        for _ in 0..4 {
+            owner.turn();
+        }
+        let after = owner.ui_messages();
+        assert!(
+            after.iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
+            "CanvasReady must fire once drawing_presented becomes true"
+        );
+        assert!(owner.runtime().awaiting_document_frame.is_none());
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

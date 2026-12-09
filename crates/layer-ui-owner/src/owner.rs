@@ -1600,6 +1600,7 @@ impl OwnerRuntime {
         if engine.metrics().frames <= baseline
             || !backend.startup.canvas_ready
             || !backend.frames_drawn()
+            || !backend.drawing_presented()
         {
             return;
         }

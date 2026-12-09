@@ -88,6 +88,7 @@ impl<'a> PresentedPage<'a> {
         if self.holes && self.stand_in.is_none_or(|image|floor.image.plan.level<image.image.plan.level && image.authored.is_some() && image.authored==floor.authored) {self.stand_in=Some(floor);}
         self
     }
+    pub(crate) fn covers_view(&self)->bool {!self.holes || self.stand_in.is_some()}
     pub(super) fn images(&self)->impl Iterator<Item=&'a CommittedImage> {self.detail.into_iter().flatten().chain(self.stand_in)}
     pub fn views(&self,empty:&'a wgpu::TextureView)->[&'a wgpu::TextureView;3] {
         let [root,next]=self.detail.map_or([empty;2],|images|images.map(CommittedImage::view));

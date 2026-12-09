@@ -1022,6 +1022,7 @@ enum Initialization {
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct DrawingPresentation {
     document: Option<(u64, layer_core::PortableId)>,
+    published: bool,
     showing: bool,
     navigator: bool,
 }
@@ -1786,6 +1787,7 @@ impl WgpuRasterizer {
         let document = (scene.owner(), scene.artwork().id);
         if self.presentation.document != Some(document) {
             self.presentation.document = Some(document);
+            self.presentation.published = false;
             self.presentation.showing = false;
             self.presentation.navigator = false;
             self.floor = None;
@@ -4625,9 +4627,18 @@ impl WgpuRasterizer {
         self.release_presentation(Self::frame_preparation_pending);
         if matches!(packet.scene.scope(), None | Some(layer_core::SceneScope::All)) {
             let scene = Some((packet.scene.owner(), packet.scene.revision()));
-            if !self.presentation.showing && (self.composite_revision != revision && self.has_presentable_frame()
-                || self.scale_display.as_ref().and_then(scene::scale::Cache::content_revision) == scene) {
+            let published_picture = self.composite_revision != revision && self.has_presentable_frame()
+                || self.scale_display.as_ref().and_then(scene::scale::Cache::content_revision) == scene;
+            let covers_view = self.presentation_page(Some(packet.view)).is_some_and(|page| page.covers_view());
+            let settled = !self.scale_display.as_ref().is_some_and(|cache| cache.has_pending_work(self));
+            if !self.presentation.showing
+                && (published_picture && (covers_view || settled)
+                    || self.presentation.published && settled && self.has_presentable_frame())
+            {
                 self.presentation.showing = true;
+            }
+            if published_picture {
+                self.presentation.published = true;
             }
             if self.presentation.showing && !self.presentation.navigator
                 && (self.navigator.revision != navigator_revision || self.navigator.content_revision() == scene) {

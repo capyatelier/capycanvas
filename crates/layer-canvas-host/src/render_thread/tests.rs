@@ -3496,3 +3496,78 @@ fn a_composed_canvas_presents_matching_geometry_ui_and_pending_canvas_presents_i
     assert!(harness.presented_rx.recv_timeout(Duration::from_millis(400)).is_ok(), "a UI-only frame presents once the canvas goes quiet");
     harness.stop();
 }
+
+#[test]
+fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_switch() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    ))
+    .unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT,
+        usage: COMPOSED_USAGE,
+        view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&texture, 0);
+    let mut harness = QuietWorker::start_with_first_present(
+        [128, 128],
+        [128, 128],
+        false,
+        CanvasPlatform::test(),
+        0,
+        Some(chrome.clone()),
+        |_| {},
+    );
+    assert!(harness.worker.showing_drawing());
+    assert!(harness.worker.drawing_presented());
+
+    let mut second = layer_core::Document::new(
+        layer_core::PortableId::random(),
+        128,
+        128,
+        layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+    );
+    let paint_node = second.scene().order()[0];
+    let layer_core::SourceTarget::Paint(paint) = second.scene().source_target(paint_node).unwrap() else {
+        panic!("expected paint layer");
+    };
+    let source = layer_core::color::source::rgba8_source([128, 128], |_, _| [200, 60, 40, 255]);
+    second.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(source.into()));
+    harness.document = second;
+    harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    harness.submit_doc(&[], true);
+
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while harness.worker.drawing_presented() {
+        assert!(std::time::Instant::now() < deadline, "new document before matching chrome must clear drawing_presented");
+        let _ = harness.worker.ready().unwrap();
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+    assert!(!harness.worker.drawing_presented());
+
+    chrome.publish(&texture, 2);
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !harness.worker.drawing_presented() {
+        assert!(std::time::Instant::now() < deadline, "new document must present once chrome matches geometry");
+        let _ = harness.worker.ready().unwrap();
+        if harness.worker.in_flight.load(Ordering::Acquire) == 0
+            && harness.worker.can_submit()
+            && harness.worker.next_frame() == FrameDemand::Work
+        {
+            harness.submit_doc(&[], false);
+        }
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
+    assert!(harness.worker.showing_drawing());
+    assert!(harness.presented_rx.try_recv().is_ok());
+    harness.stop();
+}

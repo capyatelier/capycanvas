@@ -1536,3 +1536,72 @@ fn zooming_in_after_a_large_stroke_at_fit_shows_no_surround_inside_the_document(
         document_to_surface: [zoom, 0., 0., zoom, 320. - 1100. * zoom, 200. - 800. * zoom] });
     walk_without_surround(&mut r, FramePacket { blend_space: doc.composition().blend, ..packet(doc.scene(), extent) }, &views, "zoom in after a stroke at Fit");
 }
+
+#[test]
+fn cold_fit_open_holds_showing_until_view_is_covered() {
+    let extent = [3508, 2480];
+    let mut doc = Document::new(
+        PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+    );
+    let paint_node = doc.scene().order()[0];
+    let SourceTarget::Paint(paint) = doc.scene().source_target(paint_node).unwrap() else {
+        panic!("expected paint layer");
+    };
+    let source = rgba8_source(extent, |x, y| {
+        if ((x / 64) + (y / 64)) % 2 == 0 { [20, 40, 180, 255] } else { [245, 240, 230, 255] }
+    });
+    doc.artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(source.into()));
+    let view = ViewState {
+        width_px: 2200,
+        height_px: 1440,
+        document_to_surface: [0.478, 0.0, 0.0, 0.478, 314.0, 178.0],
+    };
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        total_bytes: Some(5648u64 << 20),
+        available_bytes: Some(2183u64 << 20),
+        tablet: true,
+        ..Default::default()
+    });
+    let mut r = crate::memory::memory_tests::renderer_in_budget(
+        doc.composition().color,
+        layer_core::DeviceMemoryFacts { unified: true, ..Default::default() },
+        budget,
+    )
+    .unwrap();
+    r.set_navigator_visible(false);
+    let mut frame = FramePacket {
+        view,
+        composite_all: true,
+        blend_space: doc.composition().blend,
+        ..packet(doc.scene(), extent)
+    };
+    let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+    let mut saw_partial_while_hidden = false;
+    loop {
+        crate::test_support::submit_ready(&mut r, frame).unwrap();
+        r.wait_idle().unwrap();
+        let cache = r.scale_display.as_ref().unwrap();
+        let written = cache.window_coverage_snapshot().written.iter().count();
+        let covers = r.presentation_page(Some(view)).is_some_and(|page| page.covers_view());
+        let pending = cache.has_pending_work(&r);
+        if r.showing_drawing() {
+            assert!(
+                covers || !pending,
+                "drawing must not show with uncovered holes while display work is pending (written={written})"
+            );
+        } else if written > 0 && !covers {
+            saw_partial_while_hidden = true;
+        }
+        if r.showing_drawing() && covers && r.next_frame() != layer_render::FrameDemand::Work {
+            break;
+        }
+        assert!(std::time::Instant::now() < deadline, "cold fit open must settle");
+        frame.composite_all = false;
+    }
+    assert!(saw_partial_while_hidden, "test must exercise partial cold coverage before showing");
+    assert!(r.showing_drawing());
+    assert!(r.scale_display.as_ref().unwrap().coverage_complete());
+}

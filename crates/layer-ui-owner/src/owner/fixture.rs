@@ -15,11 +15,19 @@ impl LoopWaker for ManualWaker {
 
 pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
+    hold_presented: AtomicBool,
 }
 
 impl DetachedWorkerPool {
     pub(super) fn new() -> Self {
-        Self { workers: Mutex::new(Vec::new()) }
+        Self { workers: Mutex::new(Vec::new()), hold_presented: AtomicBool::new(false) }
+    }
+
+    pub(super) fn set_hold_presented(&self, held: bool) {
+        self.hold_presented.store(held, Ordering::Release);
+        for worker in self.workers.lock().unwrap().iter() {
+            worker.set_drawing_presented(!held);
+        }
     }
 
     pub(super) fn spawn(
@@ -31,11 +39,15 @@ impl DetachedWorkerPool {
         worker.hold_contexts();
         worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
         worker.show_drawing();
+        if self.hold_presented.load(Ordering::Acquire) {
+            worker.set_drawing_presented(false);
+        }
         self.workers.lock().unwrap().push(worker);
         renderer
     }
 
     pub(super) fn handle_commands(&self) {
+        let held = self.hold_presented.load(Ordering::Acquire);
         let mut workers = self.workers.lock().unwrap();
         for worker in workers.iter_mut() {
             worker.handle_commands();
@@ -43,6 +55,9 @@ impl DetachedWorkerPool {
             worker.hold_contexts();
             worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
             worker.show_drawing();
+            if held {
+                worker.set_drawing_presented(false);
+            }
         }
     }
 
@@ -273,6 +288,13 @@ impl OwnerFixture {
 
     pub(super) fn with_clock(initial_logical: [u32; 2], runtime_clock: Arc<dyn ctk_runtime::platform::RuntimeClock>) -> Self {
         Self::start_with(initial_logical, None, Arc::new(ctk_runtime::services::UnsupportedServices::default()), None, None, StartOptions { runtime_clock: Some(runtime_clock), ..Default::default() })
+    }
+
+    pub(super) fn set_hold_presented(&self, held: bool) {
+        self.worker.set_drawing_presented(!held);
+        if let Some(pool) = &self.detached_pool {
+            pool.set_hold_presented(held);
+        }
     }
 
     fn start(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform_services: Arc<dyn PlatformServices>,
