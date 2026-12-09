@@ -1957,4 +1957,78 @@ mod tests {
             assert!(late_whole, "whole drawing must land cleanly into the tile");
         }
     }
+
+    #[test]
+    fn tile_click_against_stale_closing_scene_seq_after_settle_opens_drawing() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1280.0_f32, 860.0_f32];
+        let mut session = test_session_with_preset(Platform::Mac, [1280, 860], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut view = GalleryView {
+            screen: ScreenMode::Canvas,
+            title: "Drawings".into(),
+            items: vec![sample_drawing("Alpha", true, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+
+        let mut host = WorkspaceHost::with_platform(Platform::Mac);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let close_start = 2_000_000_000u64;
+        view.screen = ScreenMode::Gallery;
+        host.update_snapshot(gallery_snapshot(&base, view), close_start);
+
+        let _ = host.build_scene(viewport, 1.0, Some(true), close_start + 120_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        assert!(host.has_active_transitions());
+
+        let settled = host.build_scene(viewport, 1.0, Some(true), close_start + 400_000_000);
+        assert!(!settled.animating);
+        assert!(host.is_gallery_settled());
+
+        let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_from(
+            viewport,
+            ctk::EdgeInsets::default(),
+            0.0,
+            false,
+            false,
+            false,
+            false,
+            1,
+        );
+        let tile0 = spec.cell_rect_in_viewport(0, 0.0);
+        let tile0_center = [tile0.x + tile0.width * 0.5, tile0.y + tile0.height * 0.5];
+
+        let down = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Down,
+            tile0_center,
+            viewport,
+            close_start + 410_000_000,
+        );
+        let out_down = host.dispatch_pointer_for_scene(down, 2, None);
+        assert!(out_down.consumed);
+
+        let up = ctk::PointerEvent::mouse(
+            ctk::MouseButton::Primary,
+            ctk::PointerPhase::Up,
+            tile0_center,
+            viewport,
+            close_start + 420_000_000,
+        );
+        let out_up = host.dispatch_pointer_for_scene(up, 2, None);
+        assert_eq!(
+            gallery_actions(&out_up.ops),
+            vec![GalleryAction::OpenDrawing { target: alpha }],
+            "pointer click arriving with a stale closing scene seq after settle must open the tile"
+        );
+    }
 }

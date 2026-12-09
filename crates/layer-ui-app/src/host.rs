@@ -1124,6 +1124,7 @@ impl WorkspaceHost {
         changed
     }
     pub fn has_animating_drawers(&self) -> bool { !self.state.drawer_transitions.is_empty() }
+    pub fn request_full_redraw(&mut self) { self.state.pending_full_redraw = true; }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
@@ -1730,16 +1731,35 @@ impl WorkspaceHost {
         };
         let (event_pos, event_viewport) = (event.pos, event.viewport);
         let had_capture = self.components.has_capture();
-        let geometry_seq = if snapped.is_some() || reversed_press || (!down && self.snapped_pointer_capture) {
+        let mut use_current_layout = snapped.is_some() || reversed_press;
+        let geometry_seq = if use_current_layout || (!down && self.snapped_pointer_capture) {
             0
         } else if down || scene_seq != 0 {
             scene_seq
         } else {
             self.inputs.presented_seq()
         };
-        let Some(layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
+        let Some(mut layout) = self.input_layout_at(geometry_seq, if geometry_seq == 0 { None } else { captured }) else {
             return snapped.unwrap_or_default();
         };
+        if down
+            && !use_current_layout
+            && geometry_seq != 0
+            && !self.state.screen_switch.is_animating()
+            && layout
+                .hits
+                .routed_hit_scrolled(event.pos, &self.scroll_offsets)
+                .is_some_and(|(routed, _)| {
+                    self.components.mounts().key_of(routed.target.mount)
+                        == Some(&ComponentKey::TransitionBackdrop)
+                })
+        {
+            use_current_layout = true;
+            let Some(current) = self.input_layout_at(0, None) else {
+                return snapped.unwrap_or_default();
+            };
+            layout = current;
+        }
         let scrollbar_changed = self.state.shell.observe_input_device(event.source);
         let origin = if down {
             self.pending_layer_context = None;
@@ -1772,7 +1792,7 @@ impl WorkspaceHost {
         if win.has_intents() { win.needs_rebuild = true; }
         let mut out = self.finish_outcome(win, now_ns);
         if down && self.components.has_capture() && !had_capture {
-            if snapped.is_some() || reversed_press {
+            if use_current_layout {
                 self.snapped_pointer_capture = true;
                 self.inputs.capture(0, layout.clone());
             } else {

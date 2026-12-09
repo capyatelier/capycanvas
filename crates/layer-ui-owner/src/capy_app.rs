@@ -1454,14 +1454,22 @@ impl CtkApp for CapyCtkApp {
                     }
                     #[cfg(any(test, feature = "test-support"))]
                     CapyUiEvent::QueryInventory(reply) => {
-                        let (_built, inv) = self.host.build_scene_with_inventory(
+                        let was_animating = self.host.has_active_transitions();
+                        let (built, inv) = self.host.build_scene_with_inventory(
                             viewport,
                             scale,
                             self.env_dark_override,
                             now_ns,
                         );
+                        let settled_transition = was_animating && !built.animating;
+                        if built.scene.full_redraw || was_animating {
+                            self.host.request_full_redraw();
+                        }
                         let _ = reply.send(inv);
-                        AppDirty::default()
+                        AppDirty {
+                            rebuild: settled_transition || built.a11y_changed,
+                            a11y: built.a11y_changed,
+                        }
                     }
                     #[cfg(any(test, feature = "test-support"))]
                     CapyUiEvent::QueryRenameText(reply) => {
@@ -3982,5 +3990,77 @@ mod tests {
             let idle = app.build_scene(viewport, 1.0, 30 + tick);
             assert!(tile_requests(&idle.actions).is_empty(), "settled frame {tick} after eviction must stay idle");
         }
+    }
+
+    #[test]
+    fn query_inventory_crossing_screen_switch_settle_requests_rebuild() {
+        let viewport = [1280.0_f32, 860.0_f32];
+        let (_session, mut snap, _seq) = measured_presentation_session(viewport);
+        let folder = layer_ui::gallery::FolderId::primary();
+        let entry = layer_ui::gallery::GalleryRef {
+            folder,
+            entry: layer_ui::gallery::GalleryEntryId::new("Untitled 1.capy").unwrap(),
+        };
+        let item = layer_ui::gallery::GalleryItem::Drawing(layer_ui::gallery::GalleryDrawing {
+            id: entry.clone(),
+            name: "Untitled 1".into(),
+            stack: None,
+            canvas_size: Some([1920, 1080]),
+            modified_ms: 1,
+            bytes: 1024,
+            cloud: layer_ui::gallery::CloudState::Local,
+            on_this_device: false,
+            open_tab: Some(1),
+            deleted_ms: None,
+            original_stack: None,
+        });
+        let mut gallery = layer_ui::gallery::GalleryView {
+            screen: layer_ui::gallery::ScreenMode::Canvas,
+            title: "Drawings".into(),
+            items: vec![item],
+            active_drawing: Some(entry),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..Default::default()
+        };
+        snap.gallery = Arc::new(gallery.clone());
+
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000_000_000 });
+        let _ = app.build_scene(viewport, 1.0, 1_000_000_000);
+
+        let close_start = 2_000_000_000u64;
+        gallery.screen = layer_ui::gallery::ScreenMode::Gallery;
+        snap.gallery = Arc::new(gallery);
+        let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: close_start });
+        let mid = app.build_scene(viewport, 1.0, close_start + 120_000_000);
+        assert!(mid.animating);
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let settled_query = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::QueryInventory(tx),
+            viewport,
+            scale: 1.0,
+            now_ns: close_start + 400_000_000,
+        });
+        let _inv = rx.recv().expect("inventory reply");
+        assert!(
+            settled_query.dirty.rebuild,
+            "QueryInventory that settles a screen switch must schedule a rebuild so the compositor receives the settled frame"
+        );
+        let settled = app.build_scene(viewport, 1.0, close_start + 401_000_000);
+        assert!(!settled.animating);
+        assert!(settled.scene.full_redraw);
+
+        let (tx2, rx2) = std::sync::mpsc::channel();
+        let steady_query = app.notify(AppEvent::Custom {
+            query: CapyUiEvent::QueryInventory(tx2),
+            viewport,
+            scale: 1.0,
+            now_ns: close_start + 500_000_000,
+        });
+        let _inv2 = rx2.recv().expect("steady inventory reply");
+        assert!(!steady_query.dirty.rebuild);
     }
 }
