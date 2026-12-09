@@ -761,12 +761,17 @@ fn selection_standby_waits_for_cold_samples_without_deferring_the_ready_frame() 
     crate::test_support::evict_sources(&mut r);
     assert!(page_coordinates(PixelRect::full(extent)).all(|coordinate|r.source_tiles.borrow().prepared_view(&source,coordinate).is_none()));
     r.prepare_moving_pixels(vec![(id,part)]);frame.composite_all=false;
-    let submitted=r.submitted_updates();let result=r.submit_when_ready(frame,None);
-    assert!(!matches!(result,std::task::Poll::Pending),"the committed picture must not require the optional standby samples");
+    r.shader_idle(true,false);
+    crate::test_support::wait_until("standby decode gate",|| {
+        r.poll_startup().unwrap();
+        let submitted=r.submitted_updates();let result=r.submit_when_ready(frame,None);
+        assert!(!matches!(result,std::task::Poll::Pending),"the committed picture must not require the optional standby samples");
+        assert!(matches!(result,std::task::Poll::Ready(Ok(()))),"cold optional standby escaped readiness: {result:?}");
+        assert_eq!(r.submitted_updates(),submitted+1);
+        assert_eq!(r.artwork_revision,revision);assert_eq!(display_pixels(&r),original);
+        if store.gate.reads.load(std::sync::atomic::Ordering::Acquire)>0 {Ok(())}else {Err(())}
+    });
     store.gate.entered();
-    assert!(matches!(result,std::task::Poll::Ready(Ok(()))),"cold optional standby escaped readiness: {result:?}");
-    assert_eq!(r.submitted_updates(),submitted+1);
-    assert_eq!(r.artwork_revision,revision);assert_eq!(display_pixels(&r),original);
     store.gate.release();crate::test_support::submit_settled(&mut r,frame);
     let captures=r.test.source_captures.get();let reduced=r.test.reduced_pages.get();assert_eq!(captures,1);assert!(reduced>0);
     crate::test_support::submit_ready(&mut r,frame).unwrap();

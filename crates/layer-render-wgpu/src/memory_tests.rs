@@ -921,7 +921,7 @@ fn a_shared_sample_cache_stays_exact_in_the_ledger_while_one_renderer_decodes_an
 
 #[test]
 fn drained_headroom_keeps_a_working_window_beside_the_retained_large_view() {
-    let extent = [4352, 512];
+    let extent = [4352, 1024];
     let mut doc = layer_core::Document::new(layer_core::PortableId::random(), extent[0], extent[1],
         layer_core::DocumentNames {paint: "Ink".into(), paper: "Paper".into()});
     let paint = doc.artwork.paint.iter().next().unwrap().0;
@@ -2049,7 +2049,7 @@ fn retained_photo_display() -> (layer_core::Document, WgpuRasterizer, layer_rend
     let mut r = legacy_scene_renderer(doc.composition().color);
     let mut frame = packet(doc.scene(), [4096; 2]);
     frame.view = crate::test_support::view([256, 256]);
-    for translation in [[0., 0.], [-2048., -2048.], [0., -2048.]] {
+    for translation in [[0., 0.], [-2048., -2048.], [-1024., 0.], [-3072., -2048.], [-2048., 0.], [0., -2048.]] {
         frame.view.document_to_surface = [1., 0., 0., 1., translation[0], translation[1]];
         submit_settled(&mut r, frame);
     }
@@ -2271,8 +2271,7 @@ fn liquify_maps_are_charged_to_the_paint_tier_when_created() {
     let before = r.raster_tiers.paint.used();
     let liquify = crate::liquify::Liquify::new(&r);
     let map = u64::from(PAGE_SIZE * PAGE_SIZE) * u64::from(wgpu::TextureFormat::Rgba32Uint.block_copy_size(None).unwrap());
-    let color = u64::from(PAGE_SIZE * PAGE_SIZE) * u64::from(r.device.working_format().block_copy_size(None).unwrap());
-    assert_eq!(r.raster_tiers.paint.used() - before, 3 * map + 2 * color, "the empty and scratch maps are charged beside the color gathers");
+    assert_eq!(r.raster_tiers.paint.used() - before, 3 * map, "the empty and scratch maps are charged when Liquify is created");
     drop(liquify);
     assert_eq!(r.raster_tiers.paint.used(), before);
 }

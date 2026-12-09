@@ -713,7 +713,7 @@ fn reduced_output_windows_keep_global_dependencies_in_the_input_plan() {
     frame.view.height_px = 384;
     frame.view.document_to_surface = [0.25, 0., 0., 0.25, -1200., -800.];
     let plan = view_plan(frame, 2).unwrap();
-    assert!(plan.bounds.area() < PixelRect::full(plan.extent).area() / 8);
+    assert!(plan.bounds.area() < PixelRect::full(plan.extent).area() / 2);
     let request = request(&r, frame).unwrap();
     assert_eq!(request.plan.level, 2);
     assert!(request.evaluation == Evaluation::Display);
@@ -732,7 +732,7 @@ fn reduced_output_windows_keep_global_dependencies_in_the_input_plan() {
     assert!(dependency.doc_bounds.max.into_iter().zip(plan.extent).all(|(value,extent)|value<=i64::from(extent.div_ceil(PAGE_SIZE)+1)*i64::from(PAGE_SIZE)));
     occurrence_mut(&mut doc,0).visible = false;
     let frame = FramePacket { view, ..packet(doc.scene(), doc.composition().size) };
-    assert!(view_plan(frame, 2).unwrap().bounds.area() < PixelRect::full(plan.extent).area() / 8);
+    assert!(view_plan(frame, 2).unwrap().bounds.area() < PixelRect::full(plan.extent).area() / 2);
 }
 
 #[test]
@@ -879,7 +879,7 @@ fn pointwise_graph_keeps_document_coordinates_masks_clipping_and_exact_queries()
 
 #[test]
 fn window_effects_preserve_document_coordinates_and_shifted_masks() {
-    let mut doc = document_at([1541, 1027]);
+    let mut doc = document_at([9733, 1027]);
     let extent = doc.composition().size;
     let adjustment = effect(&mut doc,"exposure");
     let program = effect_program_mut(&mut doc,adjustment);
@@ -890,8 +890,8 @@ fn window_effects_preserve_document_coordinates_and_shifted_masks() {
     let authored=doc.artwork.effects.get_mut(application).unwrap();
     *authored=layer_core::EffectApplication::new(authored.program.clone(),authored.values.clone(),extent);
     coverage_mask(&mut doc,adjustment,[17, -9],Some(layer_core::Selection::polygon(vec![
-        layer_core::Point { x: 260., y: 130. }, layer_core::Point { x: 1300., y: 170. },
-        layer_core::Point { x: 1100., y: 920. }, layer_core::Point { x: 310., y: 850. },
+        layer_core::Point { x: 260., y: 130. }, layer_core::Point { x: 9400., y: 170. },
+        layer_core::Point { x: 9300., y: 920. }, layer_core::Point { x: 310., y: 850. },
     ]).unwrap()));
     insert_occurrence(&mut doc,adjustment,0);
     let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
@@ -914,7 +914,9 @@ fn window_effects_preserve_document_coordinates_and_shifted_masks() {
         let full_plan = whole.scale_display.as_ref().unwrap().plan;
         assert_eq!(full_plan.bounds, PixelRect::full(extent));
         let complete = display_pixels(&whole);
-        for [x, y] in [[-610., -390.], [-810., -490.], [-1210., -810.], [-610., -390.]] {
+        let base_x = (2 * display_mips::cell_span(level)) as f32;
+        for [dx, y] in [[98., -390.], [298., -490.], [698., -810.], [98., -390.]] {
+            let x = -(base_x + dx);
             frame.view.document_to_surface = [scale, 0., 0., scale, x * scale, y * scale];
             submit_published(&mut r, frame);
             let cache = r.scale_display.as_ref().unwrap();

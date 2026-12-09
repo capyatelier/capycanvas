@@ -143,6 +143,15 @@ fn tolerance(depth: SampleDepth, value: f64) -> f64 {
     }
 }
 
+fn display_tolerance(depth: SampleDepth, precision: crate::display_precision::DisplayPrecision, value: f64) -> f64 {
+    let base = tolerance(depth, value);
+    if precision == crate::display_precision::DisplayPrecision::Half {
+        base.max(value.abs() / 2048. + 2f64.powi(-24))
+    } else {
+        base
+    }
+}
+
 /// A layer from straight RGBA, quantized to the document's depth.
 fn source(depth: SampleDepth, pixel: impl Fn(u32, u32) -> [f32; 4]) -> Arc<SourceImage> {
     crate::test_support::depth_source(EXTENT, depth, RgbSpace::Srgb, 16 * 1024 * 1024, pixel)
@@ -363,6 +372,7 @@ fn every_blend_mode_matches_the_reference_on_every_path_and_depth() {
             for mode in LayerBlend::ALL.into_iter().filter(|m| *m != LayerBlend::PassThrough) {
                 let owner = document.scene().order()[blended];
                 document.artwork.occurrences.get_mut(owner).unwrap().blend = mode;
+                let precision = crate::display_precision::DisplayPrecision::for_scene(document.scene(), false);
                 let composite = crate::test_support::settled_pixels(&mut r, &document);
                 let export = exported(&r, &document);
                 for (i, (actual, export)) in composite.iter().zip(&export).enumerate() {
@@ -386,18 +396,30 @@ fn every_blend_mode_matches_the_reference_on_every_path_and_depth() {
                             expected(Form::Composite, probe(xy), a * opacity, inputs[2][i], mode, float, w, space)
                         }
                     };
-                    let linear = linear(*actual, space);
+                    let linear_actual = linear(*actual, space);
+                    let [linear_low, linear_high] = [linear(low, space), linear(high, space)];
                     for c in 0..4 {
-                        let tol = tolerance(depth, high[c]);
+                        let exp_tol = tolerance(depth, linear_high[c]);
+                        let live_tol = display_tolerance(depth, precision, high[c]);
                         assert!(
-                            actual[c] >= low[c] - tol && actual[c] <= high[c] + tol,
+                            actual[c] >= low[c] - live_tol && actual[c] <= high[c] + live_tol,
                             "{depth:?} {space:?} {path:?} {mode:?} at {xy:?} channel {c}: {} outside [{}, {}]",
                             actual[c], low[c], high[c]
                         );
                         assert!(
-                            (export[c] - linear[c]).abs() <= tol,
+                            export[c] >= linear_low[c] - exp_tol && export[c] <= linear_high[c] + exp_tol,
+                            "{depth:?} {space:?} {path:?} {mode:?} at {xy:?} channel {c}: export {} outside [{}, {}]",
+                            export[c], linear_low[c], linear_high[c]
+                        );
+                        let diff_tol = if precision == crate::display_precision::DisplayPrecision::Half {
+                            display_tolerance(depth, precision, actual[c].abs().max(actual[3].abs())) * 3.
+                        } else {
+                            exp_tol
+                        };
+                        assert!(
+                            (export[c] - linear_actual[c]).abs() <= diff_tol,
                             "{depth:?} {space:?} {path:?} {mode:?} at {xy:?} channel {c}: export {} != live {}",
-                            export[c], linear[c]
+                            export[c], linear_actual[c]
                         );
                     }
                 }
@@ -424,7 +446,8 @@ fn reduced_blend_modes_match_the_reference_at_every_depth() {
                 let [top, bottom] = inputs.each_ref().map(|input| reduced(input));
                 for mode in LayerBlend::ALL.into_iter().filter(|m| *m != LayerBlend::PassThrough) {
                     let owner = document.scene().order()[blended];
-                document.artwork.occurrences.get_mut(owner).unwrap().blend = mode;
+                    document.artwork.occurrences.get_mut(owner).unwrap().blend = mode;
+                    let precision = crate::display_precision::DisplayPrecision::for_scene(document.scene(), false);
                     let form = if matches!(path, Path::Clip) { Form::Clip } else { Form::Composite };
                     for settled in [false, true] {
                         let actual = live_at(&mut r, document.scene(), level, document.composition().blend, (!settled).then(|| *document.scene().order().last().unwrap()));
@@ -433,7 +456,7 @@ fn reduced_blend_modes_match_the_reference_at_every_depth() {
                             let (x, y) = (i as u32 % extent[0], i as u32 / extent[0]);
                             let [low, high] = expected(form, straight(top[i]), top[i][3] * f64::from(OPACITY), bottom[i], mode, depth.is_float(), weights, space);
                             for c in 0..4 {
-                                let tol = tolerance(depth, high[c]);
+                                let tol = display_tolerance(depth, precision, high[c]);
                                 assert!(actual[c] >= low[c] - tol && actual[c] <= high[c] + tol,
                                     "{depth:?} {space:?} {path:?} {mode:?} level={level} settled={settled} at ({x}, {y}) channel {c}: {} outside [{}, {}]",
                                     actual[c], low[c], high[c]);

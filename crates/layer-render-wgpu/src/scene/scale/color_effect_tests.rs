@@ -19,7 +19,7 @@ fn p21_hue_nondefault_ranges_and_colorize_meet_existing_reduced_graph_quality_or
         &[("reds_hue", 180.), ("reds_width", 0.), ("reds_feather", 30.)],
         &[("reds_hue", 180.), ("reds_width", 180.), ("reds_feather", 90.)],
     ];
-    let extent = [1033, 517];
+    let extent = [4617, 517];
     let mut doc = document_at(extent);
     let paint = primary_target(&doc);
     let mut adjustment_handle = None;
@@ -32,8 +32,8 @@ fn p21_hue_nondefault_ranges_and_colorize_meet_existing_reduced_graph_quality_or
         let resolution = adjustment.program.resolution;
         let handle = effect_occurrence(&mut doc, adjustment, "Hue qualification");
         coverage_mask(&mut doc, handle, [0, 0], Some(layer_core::Selection::polygon(vec![
-            layer_core::Point { x: 573., y: 237. }, layer_core::Point { x: 1001., y: 257. },
-            layer_core::Point { x: 987., y: 507. }, layer_core::Point { x: 587., y: 479. },
+            layer_core::Point { x: 900., y: 237. }, layer_core::Point { x: 4550., y: 257. },
+            layer_core::Point { x: 4530., y: 507. }, layer_core::Point { x: 920., y: 479. },
         ]).unwrap()));
         let occurrence = doc.artwork.occurrences.get_mut(handle).unwrap();
         occurrence.opacity = 0.7; set_attachment(occurrence, state % 2 == 0);
@@ -41,9 +41,10 @@ fn p21_hue_nondefault_ranges_and_colorize_meet_existing_reduced_graph_quality_or
         adjustment_handle = Some(handle);
         for level in [1, 2, 3] {
             let scale = 1. / (1 << level) as f32;
+            let origin_x = (2 * (PAGE_SIZE << level)) as f32 + 100.;
             let mut frame = packet(doc.scene(), extent);
             frame.view.width_px = 43; frame.view.height_px = 25;
-            frame.view.document_to_surface = [scale, 0., 0., scale, -610. * scale, -270. * scale];
+            frame.view.document_to_surface = [scale, 0., 0., scale, -origin_x * scale, -270. * scale];
             submit_published(&mut window, frame); submit_published(&mut exact, frame);
             let cache = window.scale_display.as_ref().unwrap();
             assert_eq!(cache.plan.level, level);

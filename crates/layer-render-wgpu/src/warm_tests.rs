@@ -256,6 +256,11 @@ fn a_parked_drawing_keeps_the_next_level_only_where_its_display_samples_it() {
         let mut r = crate::memory::memory_tests::renderer(doc.composition().color,
             layer_core::DeviceMemoryFacts { budget_bytes: Some(4 << 30), ..Default::default() }).unwrap();
         let mut frame = reduced(&doc);
+        if !sampled {
+            frame.view.document_to_surface = [0.14, 0., 0., 0.14, 0., 0.];
+            submit_settled(&mut r, frame);
+            frame.composite_all = false;
+        }
         frame.view.document_to_surface = [zoom, 0., 0., zoom, 0., 0.];
         submit_settled(&mut r, frame);
         let views = r.presentation_views().unwrap();

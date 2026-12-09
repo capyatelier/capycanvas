@@ -1016,7 +1016,10 @@ pub(crate) fn isolated(r:&mut WgpuRasterizer,document:&layer_core::Document,owne
             if let Some(mask)=&mut occurrence.mask {mask.enabled=false;}
         }
     }
-    settled_pixels(r,&layer_core::Document::from_artwork(artwork).unwrap())
+    let reference=std::mem::replace(&mut r.test.reference,true);
+    let pixels=settled_pixels(r,&layer_core::Document::from_artwork(artwork).unwrap());
+    r.test.reference=reference;
+    pixels
 }
 
 fn mask_coverage(r:&mut WgpuRasterizer,document:&layer_core::Document,owner:OccurrenceHandle)->Vec<[f64;4]> {
@@ -1033,7 +1036,10 @@ fn mask_coverage(r:&mut WgpuRasterizer,document:&layer_core::Document,owner:Occu
     opaque.mask=Some(MaskUse {source,enabled:true,linked:false,inverted:mask.inverted,offset:scene.mask_origin(owner).unwrap()});
     let opaque=artwork.occurrences.insert(PortableId::random(),opaque).unwrap();
     artwork.stacks.get_mut(composition.result).unwrap().entries.insert(0,opaque);
-    settled_pixels(r,&layer_core::Document::from_artwork(artwork).unwrap())
+    let reference=std::mem::replace(&mut r.test.reference,true);
+    let pixels=settled_pixels(r,&layer_core::Document::from_artwork(artwork).unwrap());
+    r.test.reference=reference;
+    pixels
 }
 
 fn straight_linear(premultiplied:[f64;4],space:layer_core::BlendSpace,rgb:layer_core::color::RgbSpace)->[f32;4] {

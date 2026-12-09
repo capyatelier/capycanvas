@@ -6,7 +6,7 @@ fn state(r:&WgpuRasterizer,id:SourceTarget)->(u64,u64,u64,Vec<[u32;2]>) {
         r.paint_layers.iter().filter(|layer|layer.id==id).flat_map(|layer|layer.pages.iter().map(|page|page.coordinate)).collect())
 }
 
-struct Pixels {plan:display_mips::Plan,size:[u32;2],bytes:Vec<u8>}
+struct Pixels {plan:display_mips::Plan,size:[u32;2],samples:Vec<[f32;4]>}
 
 fn capture(live:&mut CanvasEngine<WgpuRasterizer>)->Pixels {
     let snapshot=live.document().snapshot();let view=live.view();
@@ -17,8 +17,7 @@ fn capture(live:&mut CanvasEngine<WgpuRasterizer>)->Pixels {
     crate::test_support::submit_settled(r,FramePacket {view,blend_space,composite_all:false,
         ..crate::test_support::packet(snapshot.view(),extent)});
     let cache=r.scale_display.as_ref().unwrap();let texture=cache.texture();
-    assert_eq!(texture.format(),wgpu::TextureFormat::Rgba32Float);
-    let pixels=Pixels {plan:cache.plan,size:[texture.width(),texture.height()],bytes:crate::layer_tests::page_bytes(r,texture)};
+    let pixels=Pixels {plan:cache.plan,size:[texture.width(),texture.height()],samples:crate::test_support::float_pixels(r,texture)};
     r.after_present();crate::test_support::complete(r);
     pixels
 }
@@ -30,8 +29,7 @@ fn patch(pixels:&Pixels,center:[u32;2])->Vec<[f32;4]> {
                 && (pixels.plan.bounds.min_y()..pixels.plan.bounds.max_y()).contains(&y));
             let x=(x-pixels.plan.bounds.min_x())>>pixels.plan.level;
             let y=(y-pixels.plan.bounds.min_y())>>pixels.plan.level;
-            let offset=((y*pixels.size[0]+x)*16) as usize;
-            std::array::from_fn(|channel|f32::from_le_bytes(pixels.bytes[offset+channel*4..offset+channel*4+4].try_into().unwrap()))
+            pixels.samples[(y*pixels.size[0]+x) as usize]
         })).collect()
 }
 
@@ -100,7 +98,7 @@ fn cancelling_a_persistent_rectangle_transform_preserves_unselected_ink_across_r
     assert!(patch(&cancelled,[1374,832])==destination,"Cancel must clear the moved destination: {cancelled_state:?}");
     assert!(patch(&cancelled,[1156,832])==unselected,"Cancel must preserve unselected ink: {cancelled_state:?}");
     assert_eq!(cancelled.plan,baseline.plan);assert_eq!(cancelled.size,baseline.size);
-    let first=baseline.bytes.iter().zip(&cancelled.bytes).position(|(before,after)|before!=after);
+    let first=baseline.samples.iter().zip(&cancelled.samples).position(|(before,after)|before!=after);
     assert!(first.is_none(),"Cancel must restore all artwork pixels; first={first:?}, before={before:?}, preview={preview_state:?}, cancelled={cancelled_state:?}");
     assert_eq!(live.document().scene().revision(),revision);
     assert!(live.document().artwork==artwork && live.document().working==working,"Cancel changed authored state");

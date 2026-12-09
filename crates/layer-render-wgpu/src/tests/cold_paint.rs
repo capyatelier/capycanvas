@@ -329,11 +329,11 @@ fn cold_native_paint_rehydrates_only_damage_and_keeps_other_tiles_in_saved_revis
     let id = target(&p);
     let mut r = renderer(&p, 0);
     let before = image(&r);
-    let dabs = [test_dab([275., 275.], [0.13, 0.72, 0.41, 0.37], 0.5)];
+    let dabs = [test_dab([277., 277.], [0.13, 0.72, 0.41, 0.37], 0.5)];
     let batches = [crate::test_support::dab_batch(
         id,
         test_style(BrushExecution::Dry),
-        Rect { min: Point { x: 257., y: 257. }, max: Point { x: 295., y: 295. } },
+        dabs[0].bounds(),
     )];
     paint_mut(&mut p).raster = RasterRevision::pending();
     crate::test_support::submit_ready(&mut r, FramePacket {

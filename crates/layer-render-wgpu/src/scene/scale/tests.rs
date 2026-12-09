@@ -295,7 +295,11 @@ fn retained_level_pixels(r: &WgpuRasterizer, cache: &Cache, level: u32) -> Vec<[
 }
 
 fn assert_settled(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference: &[[f32; 4]]) {
-    assert_settled_with(r, frame, reference, |fresh| crate::test_support::submit_settled(fresh, frame));
+    let preview = r.transform_preview.clone();
+    assert_settled_with(r, frame, reference, |fresh| {
+        if let Some(preview) = &preview { fresh.set_transform_preview(Some(preview)).unwrap(); }
+        crate::test_support::submit_settled(fresh, frame);
+    });
 }
 
 fn assert_settled_with(r: &mut WgpuRasterizer, frame: FramePacket<'_>, reference: &[[f32; 4]], prepare_fresh: impl FnOnce(&mut WgpuRasterizer)) {
