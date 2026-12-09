@@ -286,6 +286,13 @@ struct IdleGates {
 }
 /// A host-owned session: call inline or put the entire owner behind a host
 /// worker's message boundary. It never creates threads or calls UI callbacks.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StrokeLifecycle {
+    Idle,
+    ContactHeld,
+    Committing,
+}
+
 pub struct UiSession<R: CanvasRenderer> {
     asset_writer:std::sync::Mutex<crate::asset_store::DrawingAssets>,
     pressure_calibration: pressure_calibration::Calibration,
@@ -5307,9 +5314,21 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn paints_selection(&self) -> bool {
         self.selection_stroke_active() || (self.selection_masks.target().is_some() && self.layer_interaction.tool == LayerCanvasTool::Paint)
     }
+    fn retire_paint_contact_if_held(&mut self, event: &PenEvent) {
+        if self.pen_contact
+            && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
+            && !event.flags.contains(layer_engine::SampleFlags::CORRECTION)
+            && matches!(event.phase, PenPhase::Up | PenPhase::Cancel)
+        {
+            self.pen_contact = false;
+            if self.engine.has_active_stroke() || self.engine.has_pending_input() {
+                let _ = self.pen.push(PenEvent { phase: PenPhase::Cancel, ..*event });
+                self.input_pending = true;
+            }
+        }
+    }
+
     fn pen_inner(&mut self, event: PenEvent) -> Result<(), PenEvent> {
-        // Future points belong only to the engine's replaceable brush tail.
-        // They must not pick colors or enter selection/shape gesture paths.
         if event.flags.contains(layer_engine::SampleFlags::PREDICTED)
             && self.layer_interaction.tool != LayerCanvasTool::Paint
         {
@@ -5320,25 +5339,29 @@ impl<R: CanvasRenderer> UiSession<R> {
             || self.workspace_transition
             || (self.workspace_read_only && event.phase == PenPhase::Down)
         {
+            self.retire_paint_contact_if_held(&event);
             return Ok(());
         }
         if self.paints_selection() {
+            self.retire_paint_contact_if_held(&event);
             if let Err(error) = self.selection_brush_pen(event) { self.notify(error); }
             return Ok(());
         }
         if self.selection_masks.target().is_some() && !self.tonal_active()
             && !matches!(self.layer_interaction.tool, LayerCanvasTool::Hand | LayerCanvasTool::Zoom | LayerCanvasTool::RotateView | LayerCanvasTool::Region { fill: true, .. } | LayerCanvasTool::Gradient { .. }) {
+            self.retire_paint_contact_if_held(&event);
             if event.phase == PenPhase::Down { self.notify("Choose a dry brush, eraser, fill, gradient, or Hand for selection mask editing"); }
             return Ok(());
         }
         if self.layer_interaction.tool.region().is_some()
             && !matches!(self.layer_interaction.tool, LayerCanvasTool::EncloseFill { .. }) {
+            self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
             self.region_pen(event);
             return Ok(());
         }
         if self.layer_interaction.tool.navigation().is_some() {
-            // Hand input is routed through UiInput::Pointer's pan gesture.
+            self.retire_paint_contact_if_held(&event);
             return Ok(());
         }
         let kind = match event.tool {
@@ -5348,6 +5371,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         if self.eyedropper.picking.previous.is_some()
             || self.eyedropper.picking.consumed.contains(&(kind, event.device_id)) {
+            self.retire_paint_contact_if_held(&event);
             if event.phase == PenPhase::Hover {
                 self.cursor_input(Some(event));
             } else {
@@ -5371,6 +5395,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let drawing = !layer_tool && !erasing && (self.vector_lines.active()
             || (event.phase == PenPhase::Down && self.vector_drawing_layer().is_some()));
         if layer_tool || erasing || drawing {
+            self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
             let result = if layer_tool { self.layer_pen(event) } else if erasing { self.vector_erase_pen(event) } else { self.vector_line_pen(event) };
             if let Err(error) = result {
@@ -7520,6 +7545,26 @@ impl<R: CanvasRenderer> UiSession<R> {
             && (self.pen_contact || self.engine.has_active_stroke()
                 || (self.deferred_contact()==Some(true) && !self.active_brush_assets_pending())
                 || self.vector_lines.active() || self.vector_lines.erasing()))
+    }
+    pub fn stroke_lifecycle(&self) -> StrokeLifecycle {
+        if self.finger.withdrawn {
+            return StrokeLifecycle::Idle;
+        }
+        if self.deferred_contact().unwrap_or(self.pen_contact)
+            || self.painted_selections.has_contact()
+            || self.vector_contact()
+        {
+            return StrokeLifecycle::ContactHeld;
+        }
+        if self.engine.has_pending_input()
+            || self.engine.has_active_stroke()
+            || self.engine.raster_backing_pending()
+            || self.painted_selections.busy()
+            || self.region_tools.publishing_edit()
+        {
+            return StrokeLifecycle::Committing;
+        }
+        StrokeLifecycle::Idle
     }
     fn paint_contact_busy(&self) -> bool {
         if self.finger.withdrawn { return false; }

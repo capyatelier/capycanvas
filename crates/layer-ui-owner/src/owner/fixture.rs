@@ -279,6 +279,10 @@ impl OwnerFixture {
         Self::start([1200, 800], Some(storage), services, Some(platform), None)
     }
 
+    pub(super) fn released_detached(platform: layer_ui::Platform, storage: layer_host::StorageRoots) -> Self {
+        Self::start_with([1194, 834], Some(storage), Arc::new(ctk_runtime::services::UnsupportedServices::default()), Some(platform), None, StartOptions { detached_spawns: true, ..Default::default() })
+    }
+
     pub(super) fn with_platform(initial_logical: [u32; 2], storage: Option<layer_host::StorageRoots>, platform: Arc<dyn PlatformServices>) -> Self {
         Self::start(initial_logical, storage, platform, None, None)
     }

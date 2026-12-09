@@ -968,3 +968,73 @@ fn filter_insertions_match_active_and_canonical_labels_with_stable_targets() {
     }
 }
 
+#[test]
+fn workspace_switch_defers_while_completed_stroke_commits_and_early_pen_up_retires_contact() {
+    use layer_engine::SampleFlags;
+    let mut s = managed_session(Platform::Ios);
+    s.frame(1, 1).unwrap();
+    let estimated = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+    let samples: Vec<_> = (1..=4).map(|sequence| PenEvent {
+        flags: estimated,
+        ..event(
+            &s,
+            sequence,
+            if sequence == 1 { PenPhase::Down } else if sequence == 4 { PenPhase::Up } else { PenPhase::Move },
+            0.35,
+        )
+    }).collect();
+    let lift = samples[3].timestamp_ns;
+    for sample in &samples[..3] {
+        s.pen(*sample);
+        s.frame(sample.timestamp_ns, sample.timestamp_ns).unwrap();
+    }
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::ContactHeld);
+    let switch = UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: "w1".into() } };
+    assert!(s.dispatch(switch.clone()).is_err());
+
+    s.pen(samples[3]);
+    s.frame(lift, lift).unwrap();
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Committing);
+    assert!(s.engine.has_active_stroke());
+
+    let deferred = s.dispatch(switch.clone()).unwrap();
+    assert!(deferred.canvas_wake);
+    assert!(!s.state.requests.iter().any(|r| matches!(r.kind, HostRequestKind::Workspace { .. })));
+
+    for ms in [10, 25, 45, 70, 100] {
+        s.frame(lift + ms * 1_000_000, lift + ms * 1_000_000).unwrap();
+    }
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Idle);
+    assert_eq!(s.engine.metrics().committed_strokes, 1);
+    assert!(s.state.requests.iter().any(|r| matches!(
+        &r.kind,
+        HostRequestKind::Workspace { command: WorkspaceCommand::Switch { id } } if id == "w1"
+    )));
+
+    s.state.requests.clear();
+    let late_correction = PenEvent {
+        pressure: 0.7,
+        flags: SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::CORRECTION.0),
+        ..samples[3]
+    };
+    s.pen(late_correction);
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Committing);
+    assert!(s.dispatch(switch.clone()).is_ok());
+    s.frame(lift + 120 * 1_000_000, lift + 120 * 1_000_000).unwrap();
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Idle);
+    assert!(s.state.requests.iter().any(|r| matches!(
+        &r.kind,
+        HostRequestKind::Workspace { command: WorkspaceCommand::Switch { id } } if id == "w1"
+    )));
+
+    s.state.requests.clear();
+    s.pen(event(&s, 20, PenPhase::Down, 0.5));
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::ContactHeld);
+    s.rendering_suspended = true;
+    s.pen(event(&s, 21, PenPhase::Up, 0.0));
+    s.rendering_suspended = false;
+    s.frame(lift + 200 * 1_000_000, lift + 200 * 1_000_000).unwrap();
+    assert_eq!(s.stroke_lifecycle(), StrokeLifecycle::Idle);
+    assert!(s.dispatch(switch).is_ok());
+}
+

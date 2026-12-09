@@ -559,13 +559,18 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn deferrable(&self, action: &UiAction) -> bool {
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
         let configures_brush = configures_brush(action);
+        let waits_workspace = matches!(
+            action,
+            UiAction::WorkspaceManager { command }
+                if self.managed_workspace.as_ref().is_some_and(|w| w.waits_for_idle(command))
+        );
         !(self.rendering_suspended || self.workspace_read_only || self.workspace_transition
             || (self.deferred_contact().unwrap_or(self.pen_contact) && !configures_brush
                 && !(self.deferred_contact() == Some(true) && held_actions::selects_tool(action))
                 && !edits_layers(action))
             || self.state.document_file.close_ready
             || matches!(action, UiAction::Invoke { command } if Self::command_without_document(*command) || NAVIGATOR_COMMANDS.contains(command) || matches!(command, CommandId::FitCanvas | CommandId::ActualPixels))
-            || !(configures_brush || held_actions::selects_tool(action) || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
+            || !(configures_brush || held_actions::selects_tool(action) || waits_workspace || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
                 | UiAction::Layer { .. } | UiAction::SelectLayer { .. }
                 | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. }
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
@@ -666,13 +671,16 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn edits_pending(&self, action: &UiAction) -> bool {
         let history = matches!(action, UiAction::Invoke { command: CommandId::Undo | CommandId::Redo });
+        let workspace = matches!(action, UiAction::WorkspaceManager { .. });
         let applying = self.applying_mode() && self.applies_open_mode(action);
         applying || self.fill_waits_for_commit() || !self.deferred_edits.is_empty() || self.painted_selections.busy()
             || (self.pen_contact && edits_layers(action))
-            || (history && (self.region_tools.publishing_edit() || self.files.pending.is_some()))
+            || ((history || workspace) && (self.region_tools.publishing_edit() || self.files.pending.is_some()))
+            || (workspace && self.stroke_lifecycle() == StrokeLifecycle::Committing)
             || (self.engine.raster_backing_pending() && !held_actions::selects_tool(action) && !configures_brush(action)
                 && !(configures_transform(action) && self.files.pending.is_none() && !self.region_tools.publishing_edit()))
-            || (self.engine.has_pending_input() && !held_actions::selects_tool(action) && !configures_brush(action))
+            || ((self.engine.has_pending_input() || self.engine.has_active_stroke())
+                && !self.finger.withdrawn && !held_actions::selects_tool(action) && !configures_brush(action))
             || (history && self.engine.history_waits_for_wet())
             || (self.file_boundary_pending() && !held_actions::selects_tool(action) && !configures_brush(action))
     }

@@ -2656,6 +2656,9 @@ impl OwnerRuntime {
         self.needs_present =
             post_frame_needs_present(&changed, self.session.frame_demand(), launch_wake);
         self.observe_workspace_regions(changed.regions);
+        if (changed.regions & layer_ui::regions::HOST) != 0 {
+            self.tick_workspaces();
+        }
         self.sync_chrome_status();
         self.poll_brush_swatches();
         self.poll_layer_thumbnails();
@@ -2687,8 +2690,37 @@ impl OwnerRuntime {
     }
 
     fn apply_input(&mut self, input: layer_ui::UiInput) {
-        if let Ok(reply) = self.session.input(input) && (reply.change.regions != 0 || reply.change.needs_present()) {
-            self.publish_snapshot(reply.change, SnapshotSource::Action);
+        let blur = matches!(input, layer_ui::UiInput::Blur);
+        let pen_cancel = blur.then(|| self.painting_pen.take()).flatten().map(|device_id| {
+            self.session.take_pen_cancel(device_id, ToolKind::Pen).unwrap_or_else(|| PenEvent {
+                device_id,
+                sequence: 0,
+                timestamp_ns: self.now_ns(),
+                view_revision: self.session.state().camera.revision,
+                surface_position: layer_core::Point { x: 0.0, y: 0.0 },
+                pressure: 0.0,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase: PenPhase::Cancel,
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            })
+        });
+        if let Ok(reply) = self.session.input(input) {
+            if reply.cancel_paint {
+                if let Some(cancel) = pen_cancel {
+                    self.paint_contact(cancel);
+                }
+                let now_ns = self.now_ns();
+                let points: Vec<_> = self.touch_points.drain().map(|(_, pos)| pos).collect();
+                for pos in points {
+                    self.emit_pointer_pen(ContactPhase::Cancel, pos, now_ns, ToolKind::Finger);
+                }
+            }
+            if reply.change.regions != 0 || reply.change.needs_present() {
+                self.publish_snapshot(reply.change, SnapshotSource::Action);
+            }
         }
     }
 
@@ -3525,6 +3557,7 @@ impl OwnerLoopState {
         }
         if self.rt.painting_pen == Some(event.device_id) && matches!(event.phase, PenPhase::Up | PenPhase::Cancel) {
             self.rt.painting_pen = None;
+            self.rt.paint_contact(PenEvent { phase: PenPhase::Cancel, ..event });
         }
         self.rt.update_cursor();
     }
@@ -8937,6 +8970,313 @@ mod tests {
         }));
 
         assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan_id).is_err(), "startup sweep must remove unreferenced orphan brush asset");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sketch_pencil_stroke_with_resting_palm_switches_to_paint_without_canvas_busy_refusal() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        use ctk::{KeyModifiers, PointerPhase};
+        use ctk_runtime::router::{ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, TouchInput};
+        use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
+        use layer_ui::WorkspaceCommand;
+        use std::num::NonZeroU64;
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-taps-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = super::fixture::OwnerFixture::released_detached(Platform::Ios, roots);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only()
+            && o.runtime().workspaces.as_ref().is_some_and(|w| w.view.ready)));
+        owner.dispatch(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |o| o.runtime().shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas)));
+
+        let initial_ws = owner.runtime().workspaces.as_ref().unwrap().manager.active_id().unwrap().to_owned();
+        let target_item = owner.runtime().workspaces.as_ref().unwrap().manager.items().into_iter()
+            .find(|item| item.id != initial_ws)
+            .expect("second workspace to switch to");
+        let target_ws = target_item.id.clone();
+        let target_name = target_item.metadata.name.clone();
+
+        let viewport = [1194.0f32, 834.0];
+        let scale = 2.0f32;
+        owner.send(OwnerMsg::CanvasGeometry {
+            layout: Arc::new(ctk_runtime::state::ShellLayout {
+                geometry_epoch: 1,
+                size: ctk_runtime::state::SurfaceSize::Logical([1194, 834]),
+                scale: f64::from(scale),
+                configured: true,
+                activated: true,
+                ..Default::default()
+            }),
+        });
+        owner.turn();
+
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(Platform::Ios);
+        host.set_gesture_policy(ctk::GesturePolicy::logical(1.0));
+        host.set_reduced_motion(true);
+        let mut snap = (**owner.runtime().shared.model.snapshot.load().as_ref().as_ref().expect("initial snapshot")).clone();
+        snap.launch = layer_ui::LaunchView {
+            visible: false,
+            finished: true,
+            revealing: false,
+            frame: None,
+            progress: 1.0,
+        };
+        let target_choice = snap.layout.workspace_switcher.iter()
+            .find(|choice| choice.id != initial_ws)
+            .cloned()
+            .unwrap_or(layer_ui::WorkspaceChoice { id: target_ws.clone(), name: target_name.clone() });
+        let target_ws = target_choice.id;
+        let target_name = target_choice.name;
+        host.update_snapshot(Arc::new(snap), 0);
+        let (built, inventory) = host.build_scene_with_inventory(viewport, scale, Some(true), 2_000_000_000);
+        let header_rect = inventory.header.rect;
+        let paint_pos = inventory.text_runs.iter().find_map(|run| {
+            let in_header = run.rect[1] >= header_rect[1] - 2.0 && run.rect[1] + run.rect[3] <= header_rect[1] + header_rect[3] + 2.0;
+            (in_header && run.text == target_name)
+                .then_some([run.rect[0] + run.rect[2] * 0.5, run.rect[1] + run.rect[3] * 0.5])
+        }).expect("target workspace tab rect");
+
+        let shared = Arc::new(RuntimeCore::default());
+        shared.ui.set_hit_regions(built.scene.hit_regions);
+        let (comp_tx, _comp_rx) = mpsc::channel();
+        let (ui_tx, ui_rx) = mpsc::channel();
+        struct TestWaker;
+        impl ctk_runtime::platform::LoopWaker for TestWaker {
+            fn wake(&self) {}
+            fn wait_until(&self, _deadline_ns: Option<u64>) {}
+        }
+        let mut router = InputRouter::new(
+            shared,
+            CompSender::new(comp_tx, Arc::new(TestWaker)),
+            ShellUiSender::from_channel(ui_tx),
+        );
+
+        let device = Arc::new(InputDevice::pen(
+            1,
+            Axes(Axes::PRESSURE.0 | Axes::TILT.0),
+            DeviceFeatures(DeviceFeatures::HISTORY.0 | DeviceFeatures::ESTIMATES.0 | DeviceFeatures::HOVER.0),
+            0,
+        ));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let mut normalizer = ContactNormalizer::new();
+        let make_sample = |phase, logical: [f32; 2], pressure, time_ns, est_token: Option<u64>| Sample {
+            position: [logical[0] * scale, logical[1] * scale],
+            pressure,
+            tilt: [0.0, 0.0],
+            twist: 0.0,
+            distance: 0.0,
+            time_ns,
+            phase,
+            estimate: est_token.map(|token| Estimate { token: NonZeroU64::new(token).unwrap(), more_expected: true }),
+        };
+        let route_owner = |owner: &mut super::fixture::OwnerFixture, router: &mut InputRouter, input: RouterInput| {
+            let mut actions = Vec::new();
+            router.handle(input, |action| actions.push(action));
+            for action in actions {
+                match action {
+                    RouterAction::ContentContact { batch, .. } => {
+                        owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) });
+                    }
+                    RouterAction::ContentTouch(touches) => {
+                        owner.send(OwnerMsg::Touch(touches.into_iter().map(|t| crate::owner_state::CanvasTouch {
+                            route: t.route,
+                            id: t.id,
+                            phase: match t.phase {
+                                PointerPhase::Down => ContactPhase::Down,
+                                PointerPhase::Move => ContactPhase::Move,
+                                PointerPhase::Up => ContactPhase::Up,
+                                PointerPhase::Cancel | PointerPhase::Leave => ContactPhase::Cancel,
+                            },
+                            position_physical: t.position_physical,
+                            time: t.time,
+                        }).collect()));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        let t0 = owner.clock.now_ns();
+        route_owner(&mut owner, &mut router, RouterInput::Touch {
+            scale,
+            contacts: vec![TouchInput {
+                slot: 1,
+                surface: None,
+                phase: PointerPhase::Down,
+                position_logical: Some([600.0, 500.0]),
+                press_grant: None,
+                time: InputTimestamp::same(t0),
+            }],
+        });
+        owner.turn();
+
+        let t1 = owner.clock.now_ns();
+        let stroke_samples = [
+            make_sample(PenPhase::Down, [400.0, 350.0], 0.2, t1 + 2_000_000, Some(1)),
+            make_sample(PenPhase::Move, [450.0, 360.0], 0.5, t1 + 18_000_000, Some(2)),
+            make_sample(PenPhase::Move, [475.0, 365.0], 0.45, t1 + 34_000_000, Some(3)),
+            make_sample(PenPhase::Up, [490.0, 370.0], 0.1, t1 + 50_000_000, Some(4)),
+        ];
+        for sample in stroke_samples {
+            let flags = SampleFlags(SampleFlags::PRIMARY.0 | SampleFlags::ESTIMATED.0);
+            let meta = BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, flags, sample.time_ns);
+            for batch in normalizer.normalize_real(meta, &[sample]) {
+                route_owner(&mut owner, &mut router, RouterInput::Contact(ContactInput {
+                    surface: None,
+                    batch,
+                    scale,
+                    modifiers: KeyModifiers::default(),
+                    press_grant: None,
+                }));
+            }
+            owner.turn();
+            if sample.phase != PenPhase::Up {
+                assert_eq!(owner.runtime().session.stroke_lifecycle(), layer_ui::StrokeLifecycle::ContactHeld);
+            }
+        }
+        assert_eq!(owner.runtime().session.stroke_lifecycle(), layer_ui::StrokeLifecycle::Committing);
+
+        let t2 = owner.clock.now_ns();
+        let tap_samples = [
+            make_sample(PenPhase::Hover, [paint_pos[0] - 2.0, paint_pos[1] + 2.0], 0.0, t2 + 2_000_000, None),
+            make_sample(PenPhase::Down, paint_pos, 0.05, t2 + 4_000_000, None),
+            make_sample(PenPhase::Move, [paint_pos[0] + 3.0, paint_pos[1] + 2.0], 0.3, t2 + 8_000_000, None),
+            make_sample(PenPhase::Up, [paint_pos[0] + 3.5, paint_pos[1] + 1.5], 0.02, t2 + 14_000_000, None),
+        ];
+        for sample in tap_samples {
+            let meta = BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, sample.time_ns);
+            for batch in normalizer.normalize_real(meta, &[sample]) {
+                route_owner(&mut owner, &mut router, RouterInput::Contact(ContactInput {
+                    surface: None,
+                    batch,
+                    scale,
+                    modifiers: KeyModifiers::default(),
+                    press_grant: None,
+                }));
+            }
+        }
+
+        let mut switch_actions = Vec::new();
+        for msg in ui_rx.try_iter() {
+            match msg {
+                ShellUiMsg::PointerHover { position_logical, source, modifiers, input_ns } => {
+                    let _ = host.pointer_hover_with(position_logical, source, modifiers, input_ns);
+                }
+                ShellUiMsg::Pointer { phase, source, position_logical, modifiers, input_ns, .. } => {
+                    let ev = ctk::PointerEvent::from_source(source, phase, position_logical, viewport, input_ns)
+                        .with_modifiers(modifiers)
+                        .with_device_ns(input_ns);
+                    let out = host.dispatch_pointer(ev);
+                    for op in out.ops {
+                        if let layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(
+                            action @ UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { .. } },
+                        )) = op
+                        {
+                            switch_actions.push(action);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(
+            switch_actions,
+            vec![UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: target_ws.clone() } }]
+        );
+
+        for action in switch_actions {
+            owner.dispatch(action);
+        }
+        for _ in 0..8 {
+            owner.clock.advance_ms(20);
+            owner.turn();
+        }
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().workspaces.as_ref().and_then(|w| w.manager.active_id()).is_some_and(|id| id == target_ws)
+        }));
+        assert!(owner.runtime().session.state().notice.is_none());
+        assert_eq!(owner.runtime().session.engine().metrics().committed_strokes, 1);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn blur_during_pen_stroke_retires_contact_so_workspace_switch_succeeds() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        use layer_ui::WorkspaceCommand;
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-blur-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = layer_host::StorageRoots::within(&dir);
+        let mut owner = super::fixture::OwnerFixture::released_detached(Platform::Ios, roots);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| !o.runtime().session.workspace_read_only()
+            && o.runtime().workspaces.as_ref().is_some_and(|w| w.view.ready)));
+        owner.dispatch(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |o| o.runtime().shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| s.gallery.screen == layer_ui::gallery::ScreenMode::Canvas)));
+
+        let initial_ws = owner.runtime().workspaces.as_ref().unwrap().manager.active_id().unwrap().to_owned();
+        let target_ws = owner.runtime().workspaces.as_ref().unwrap().manager.items().iter()
+            .find(|item| item.id != initial_ws)
+            .expect("second workspace")
+            .id
+            .clone();
+
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let mut normalizer = ContactNormalizer::new();
+        let down = normalizer.normalize_real(
+            BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, 10_000_000),
+            &[Sample {
+                position: [200.0, 200.0],
+                pressure: 0.5,
+                tilt: [0.0, 0.0],
+                twist: 0.0,
+                distance: 0.0,
+                time_ns: 10_000_000,
+                phase: PenPhase::Down,
+                estimate: None,
+            }],
+        );
+        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        owner.turn();
+        assert_eq!(owner.runtime().session.stroke_lifecycle(), layer_ui::StrokeLifecycle::ContactHeld);
+
+        owner.send(OwnerMsg::Blur);
+        owner.turn();
+
+        let up = normalizer.normalize_real(
+            BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, 30_000_000),
+            &[Sample {
+                position: [220.0, 200.0],
+                pressure: 0.0,
+                tilt: [0.0, 0.0],
+                twist: 0.0,
+                distance: 0.0,
+                time_ns: 30_000_000,
+                phase: PenPhase::Up,
+                estimate: None,
+            }],
+        );
+        for batch in up { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        owner.turn();
+        assert_eq!(owner.runtime().session.stroke_lifecycle(), layer_ui::StrokeLifecycle::Idle);
+
+        owner.dispatch(UiAction::WorkspaceManager { command: WorkspaceCommand::Switch { id: target_ws.clone() } });
+        assert!(settle_until(&mut owner, |o| {
+            o.runtime().workspaces.as_ref().and_then(|w| w.manager.active_id()).is_some_and(|id| id == target_ws)
+        }));
+        assert!(owner.runtime().session.state().notice.is_none());
+
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
