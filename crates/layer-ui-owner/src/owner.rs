@@ -1830,6 +1830,7 @@ impl OwnerRuntime {
             && revision > self.composed_chrome_shown
         {
             self.composed_chrome_shown = revision;
+            self.comp_tx.waker().wake();
             let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(revision), ctk_runtime::state::Delivery::Inline));
         }
     }
@@ -3612,6 +3613,7 @@ impl OwnerLoopState {
                 let renderer = self.rt.session.renderer_mut();
                 if renderer.chrome_status().owner() == owner {
                     renderer.release_canvas_epoch(epoch.geometry, epoch.chrome);
+                    self.rt.comp_tx.waker().wake();
                     let _ = self.rt.ui_tx.send(UiMsg::App(CapyUiEvent::ChromePresented(epoch.chrome), Delivery::Inline));
                 }
             }

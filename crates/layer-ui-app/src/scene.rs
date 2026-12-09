@@ -826,6 +826,9 @@ pub(crate) fn build_scene_inner(
         motion_settled |= settle_drawer_transitions(state, now_ns);
         motion_settled |= state.expansion.settle(now_ns);
         state.motion.settle_elapsed_tweens(now_ns);
+        if let Some(group) = state.workspace.active_drag_group(snap) {
+            state.shell.glass.mark_moving(GlassSurfaceId::Group(group));
+        }
         let keys = scene_component_keys(state, snap, &resolved);
         optimistic_sdr = state.panels.optimistic_sdr();
         resolved_owned = Some(Arc::new(resolved));

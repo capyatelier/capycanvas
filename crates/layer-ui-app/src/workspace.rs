@@ -250,6 +250,12 @@ impl WorkspaceController {
             _ => None,
         }
     }
+    pub(crate) fn active_drag_group(&self, snap: &UiSnapshot) -> Option<u32> {
+        if self.drag.as_ref().is_some_and(OptimisticDrag::is_released) {
+            return None;
+        }
+        self.drag_presentation(snap).and_then(|d| d.group.as_ref()).map(|g| g.id)
+    }
     pub(crate) fn tab_strip_dragging(&self, group: u32, drag_pres: Option<&WorkspaceDragPresentation>) -> bool {
         drag_pres.and_then(|d| d.tab.as_ref()).is_some_and(|tab| tab.group == group)
             || is_group_dragged(group, drag_pres, self.drag.as_ref()) || self.is_dragging_tab_in(group)
@@ -451,6 +457,7 @@ impl WorkspaceController {
                     { return Update::consumed(); }
                     if ev.gesture == Some(ctk::GestureIntent::Hold) {
                         let (Some(original), Some(container)) = (presented_resolver(), ev.container_drag()) else { return Update::consumed() };
+                        state.shell.glass.mark_moving(GlassSurfaceId::Group(group));
                         let kind = D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), move_group: container.handle() != ctk::ContainerHandle::Tab,
                             pending_tab: None, origin_bounds: Bounds::default(), started_seq: state.shell.next_action_seq() };
                         return Update::intent(start_drag(state, kind, original, pos)).with_capture();
@@ -487,7 +494,10 @@ impl WorkspaceController {
                     && let D::WorkspaceItem { pending_tab, .. } = &mut drag.kind.contact
                 {
                     if let Some((tabs, clip)) = pending_tab.take() {
-                        if let D::WorkspaceItem { item, .. } = drag.kind.contact {
+                        if let D::WorkspaceItem { item, group_id, .. } = drag.kind.contact {
+                            if let Some(group) = group_id {
+                                state.shell.glass.mark_moving(GlassSurfaceId::Group(group));
+                            }
                             update.push_intent(AppIntent::from(UiAction::DragWorkspace { item, phase: C::Down, position: drag.origin, viewport: vp, tabs: tabs.clone() }));
                         }
                         update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
@@ -2368,5 +2378,59 @@ mod tests {
         let _ = host.build_scene(vp, 1.0, Some(true), 30_000_000);
         let idle = host.build_scene(vp, 1.0, Some(true), 40_000_000);
         assert!(!idle.scene.full_redraw && idle.scene.dirty_rects.is_empty());
+    }
+
+    #[test]
+    fn tearing_off_a_tab_requests_full_backdrop_cache_and_settles_on_release() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut seq = 1u64;
+        let mut cur_snap = snap(&mut session, None, seq);
+        host.update_snapshot(cur_snap.clone(), 0);
+        let rest = host.build_scene(vp, 1.0, Some(true), 0);
+        assert!(!rest.need_full_cache);
+
+        let mut dispatch = |actions: Vec<UiAction>, t: u64, host: &mut WorkspaceHost| {
+            for action in actions {
+                let _ = session.dispatch(action);
+            }
+            seq += 1;
+            cur_snap = snap(&mut session, Some(&cur_snap), seq);
+            host.update_snapshot(cur_snap.clone(), t);
+        };
+
+        let tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).expect("Palettes tab");
+        let start = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 10_000_000);
+        dispatch(down.into_ui_actions().collect(), 10_000_000, &mut host);
+
+        let mid = [720.0, 360.0];
+        let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, mid, vp, 20_000_000);
+        dispatch(mv.into_ui_actions().collect(), 20_000_000, &mut host);
+        let dragging = host.build_scene(vp, 1.0, Some(true), 20_000_000);
+        assert!(dragging.need_full_cache, "tearing off a tab must request full backdrop blur cache");
+        assert!(dragging.scene.display_list.commands.iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
+        )));
+
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, mid, vp, 30_000_000);
+        dispatch(up.into_ui_actions().collect(), 30_000_000, &mut host);
+        let _ = host.build_scene(vp, 1.0, Some(true), 30_000_000);
+        host.bind_glass_receipt(40);
+        host.ack_chrome_presented(40);
+        let settled = host.build_scene(vp, 1.0, Some(true), 40_000_000);
+        assert!(!settled.need_full_cache, "released torn tab must settle back to still backdrops");
+
+        let floating_tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).expect("floating Palettes tab");
+        let start2 = [floating_tab.x + floating_tab.width * 0.5, floating_tab.y + floating_tab.height * 0.5];
+        let down2 = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start2, vp, 50_000_000);
+        dispatch(down2.into_ui_actions().collect(), 50_000_000, &mut host);
+        let mv2 = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [880.0, 420.0], vp, 60_000_000);
+        dispatch(mv2.into_ui_actions().collect(), 60_000_000, &mut host);
+        let redrag = host.build_scene(vp, 1.0, Some(true), 60_000_000);
+        assert!(redrag.need_full_cache, "re-dragging a floating panel by its tab must request full backdrop blur cache");
     }
 }
