@@ -77,11 +77,16 @@ pub fn validate_name(raw: &str) -> Result<String, NameError> {
     Ok(trimmed.to_owned())
 }
 
+pub fn names_collide(a: &str, b: &str) -> bool {
+    a.chars().flat_map(char::to_lowercase).eq(b.chars().flat_map(char::to_lowercase))
+        || a.chars().flat_map(char::to_uppercase).eq(b.chars().flat_map(char::to_uppercase))
+}
+
 pub fn validate_drawing_name(raw: &str, existing: &[&str], current: Option<&str>) -> Result<String, NameError> {
     let name = validate_name(raw)?;
     if existing
         .iter()
-        .any(|other| Some(*other) != current && other.eq_ignore_ascii_case(&name))
+        .any(|other| Some(*other) != current && names_collide(other, &name))
     {
         return Err(NameError::AlreadyExists { name });
     }
@@ -92,7 +97,7 @@ pub fn validate_stack_name(raw: &str, existing: &[&str], current: Option<&str>) 
     let name = validate_name(raw)?;
     if existing
         .iter()
-        .any(|other| Some(*other) != current && other.eq_ignore_ascii_case(&name))
+        .any(|other| Some(*other) != current && names_collide(other, &name))
     {
         return Err(NameError::StackExists { name });
     }
@@ -127,7 +132,7 @@ pub fn sanitize_name(raw: &str, fallback: &str) -> String {
 
 pub fn unique_name(base: &str, existing: &[&str]) -> String {
     let base = truncate_utf8(base.trim_end_matches(['.', ' ']), MAX_NAME_BYTES);
-    let taken = |candidate: &str| existing.iter().any(|other| other.eq_ignore_ascii_case(candidate));
+    let taken = |candidate: &str| existing.iter().any(|other| names_collide(other, candidate));
     if !base.is_empty() && !taken(base) {
         return base.to_owned();
     }
@@ -143,7 +148,7 @@ pub fn unique_name(base: &str, existing: &[&str]) -> String {
 }
 
 pub fn next_untitled_number(existing: &[&str], localization: &Localizer) -> u64 {
-    let taken = |candidate: &str| existing.iter().any(|other| other.eq_ignore_ascii_case(candidate));
+    let taken = |candidate: &str| existing.iter().any(|other| names_collide(other, candidate));
     for number in 1u64.. {
         let mut args = FluentArgs::new();
         args.set("number", number);

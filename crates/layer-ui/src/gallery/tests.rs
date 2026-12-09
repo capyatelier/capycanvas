@@ -63,7 +63,21 @@ fn naming_validates_cross_platform_rules_and_collisions() {
         NameError::StackExists { name: "Studies".into() }
     );
 
+    assert_eq!(
+        validate_drawing_name("CAFÉ", &["café"], None).unwrap_err(),
+        NameError::AlreadyExists { name: "CAFÉ".into() }
+    );
+    assert_eq!(validate_drawing_name("CAFÉ", &["café"], Some("café")).unwrap(), "CAFÉ");
+    assert_eq!(
+        validate_drawing_name("STRASSE", &["Straße"], None).unwrap_err(),
+        NameError::AlreadyExists { name: "STRASSE".into() }
+    );
+    assert_eq!(
+        validate_stack_name("CAFÉ", &["café"], None).unwrap_err(),
+        NameError::StackExists { name: "CAFÉ".into() }
+    );
     assert_eq!(unique_name("Harbour", &["Harbour", "harbour 2"]), "Harbour 3");
+    assert_eq!(unique_name("CAFÉ", &["café", "Café 2"]), "CAFÉ 3");
     assert_eq!(next_untitled_number(&[], &en), 1);
     assert_eq!(next_untitled_number(&["Untitled 1", "untitled 2"], &en), 3);
     assert_eq!(next_untitled_name(&["Untitled 1", "untitled 2"], &en), "Untitled 3");

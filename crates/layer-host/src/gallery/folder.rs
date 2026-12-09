@@ -399,7 +399,12 @@ impl<S: GalleryStore> FolderGallery<S> {
             if !target_dir.is_empty() {
                 self.store.mkdir(&id.folder, target_dir).await?;
             }
-            if old_dir == target_dir {
+            if old_dir == target_dir
+                || (self.store.case_insensitive()
+                    && !old_dir.is_empty()
+                    && !target_dir.is_empty()
+                    && layer_ui::gallery::naming::names_collide(old_dir, target_dir))
+            {
                 moved.push((id.clone(), id.clone()));
                 continue;
             }

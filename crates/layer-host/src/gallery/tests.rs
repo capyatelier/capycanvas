@@ -112,12 +112,12 @@ impl MemoryStore {
 
     fn find_file(&self, fd: &MemFolderData, rel: &str) -> Option<String> {
         if fd.files.contains_key(rel) { return Some(rel.to_owned()); }
-        self.case_insensitive.then(|| fd.files.keys().find(|k| k.eq_ignore_ascii_case(rel)).cloned()).flatten()
+        self.case_insensitive.then(|| fd.files.keys().find(|k| layer_ui::gallery::naming::names_collide(k, rel)).cloned()).flatten()
     }
 
     fn find_dir(&self, fd: &MemFolderData, rel: &str) -> Option<String> {
         if fd.dirs.contains(rel) { return Some(rel.to_owned()); }
-        self.case_insensitive.then(|| fd.dirs.iter().find(|k| k.eq_ignore_ascii_case(rel)).cloned()).flatten()
+        self.case_insensitive.then(|| fd.dirs.iter().find(|k| layer_ui::gallery::naming::names_collide(k, rel)).cloned()).flatten()
     }
 }
 
@@ -201,7 +201,7 @@ impl GalleryStore for MemoryStore {
         self.fire_before_commit(&mut guard);
         let Some(fd) = guard.get_mut(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
         if let Some(src_dir) = self.find_dir(fd, from) {
-            let same_ci = self.case_insensitive && src_dir.eq_ignore_ascii_case(to);
+            let same_ci = self.case_insensitive && layer_ui::gallery::naming::names_collide(&src_dir, to);
             if !same_ci && (self.find_dir(fd, to).is_some() || self.find_file(fd, to).is_some()) {
                 return ready(Err(GalleryBackendError::AlreadyExists(to.to_owned())));
             }
@@ -213,7 +213,7 @@ impl GalleryStore for MemoryStore {
             return ready(Ok(()));
         }
         let Some(src_key) = self.find_file(fd, from) else { return ready(Err(GalleryBackendError::NotFound(from.to_owned()))) };
-        let same_ci = self.case_insensitive && src_key.eq_ignore_ascii_case(to);
+        let same_ci = self.case_insensitive && layer_ui::gallery::naming::names_collide(&src_key, to);
         if !same_ci && (self.find_file(fd, to).is_some() || self.find_dir(fd, to).is_some()) {
             return ready(Err(GalleryBackendError::AlreadyExists(to.to_owned())));
         }
@@ -610,13 +610,34 @@ fn fs_store_smoke_atomic_write_rename_no_replace_empty_list_and_readonly() {
     assert!(write_pkg(&b, &id, None, "Linux", pkg.clone()).unwrap().local_path.unwrap().is_file());
 
     let (lower, upper) = (primary.join("cat.capy"), primary.join("Cat.capy"));
+    let other_pkg = sample_package_bytes([400, 300], [200, 100, 50, 255]);
     fs::write(&lower, &pkg).unwrap();
-    fs::write(&upper, b"distinct").unwrap();
-    if !layer_core::atomic_file::is_same_file(&lower, &upper).unwrap() {
-        let lower_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("cat.capy").unwrap() };
+    let case_sensitive = match fs::OpenOptions::new().write(true).create_new(true).open(&upper) {
+        Ok(mut file) => {
+            file.write_all(&other_pkg).unwrap();
+            true
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => false,
+        Err(err) => panic!("case-sensitivity probe failed: {err}"),
+    };
+    let lower_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("cat.capy").unwrap() };
+    if case_sensitive {
         assert!(matches!(block(b.rename_drawing(&lower_ref, "Cat")), Err(GalleryBackendError::AlreadyExists(_))));
-        assert_eq!(fs::read(&upper).unwrap(), b"distinct");
+        assert_eq!(fs::read(&lower).unwrap(), pkg);
+        assert_eq!(fs::read(&upper).unwrap(), other_pkg);
+        fs::remove_file(&upper).unwrap();
+    } else {
+        let other = primary.join("other.capy");
+        fs::write(&other, &other_pkg).unwrap();
+        let other_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("other.capy").unwrap() };
+        assert!(matches!(block(b.rename_drawing(&other_ref, "Cat")), Err(GalleryBackendError::AlreadyExists(_))));
+        assert_eq!(fs::read(&lower).unwrap(), pkg);
+        assert_eq!(fs::read(&other).unwrap(), other_pkg);
+        fs::remove_file(&other).unwrap();
     }
+    let renamed = block(b.rename_drawing(&lower_ref, "Cat")).unwrap();
+    assert_eq!(renamed.entry.0, "Cat.capy");
+    assert_eq!(fs::read(&upper).unwrap(), pkg);
 
     #[cfg(unix)]
     if Path::new("/usr").is_dir() && !layer_core::atomic_file::can_write_dir(Path::new("/usr")) {
@@ -702,6 +723,55 @@ fn nested_uncreated_root_is_ready_before_first_import_and_after_creation() {
         ThumbnailCache::new(cache),
     );
     assert_eq!(block(blocked.list(4_000)).unwrap().folders[0].access, GalleryAccessState::Unreachable);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn policy_unicode_case_collisions_never_overwrite_across_save_duplicate_import_move_and_stack() {
+    let dir = temp_dir("unicode-case");
+    let external = dir.join("CAFÉ.capy");
+    let bytes_a = sample_package_bytes([300, 200], [15, 30, 45, 255]);
+    let bytes_b = sample_package_bytes([400, 300], [210, 120, 30, 255]);
+    let bytes_c = sample_package_bytes([256, 256], [40, 180, 90, 255]);
+    fs::write(&external, &bytes_b).unwrap();
+
+    for case_insensitive in [false, true] {
+        let b = FolderGallery::with_memory_cache(MemoryStore::new(false, case_insensitive));
+        b.store().put_file(&FolderId::primary(), "café.capy", bytes_a.clone(), 1_000);
+        let cafe_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("café.capy").unwrap() };
+
+        let created = block(b.create_unique_entry(&FolderId::primary(), None, "CAFÉ")).unwrap();
+        assert_eq!(created.entry.0, "CAFÉ 2.capy");
+        write_pkg(&b, &created, None, "Desktop", bytes_c.clone()).unwrap();
+        assert_eq!(b.store().read_bytes(&FolderId::primary(), "café.capy"), Some(bytes_a.clone()));
+
+        let imported = block(b.import_file(&FolderId::primary(), &external, "CAFÉ", None)).unwrap();
+        assert_eq!(imported.entry.0, "CAFÉ 3.capy");
+        assert_eq!(b.store().read_bytes(&FolderId::primary(), "café.capy"), Some(bytes_a.clone()));
+
+        let dup = block(b.duplicate_drawing(&cafe_ref, &FolderId::primary())).unwrap();
+        assert_eq!(dup.entry.0, "café 4.capy");
+
+        let renamed = block(b.rename_drawing(&cafe_ref, "CAFÉ")).unwrap();
+        assert_eq!(renamed.entry.0, "CAFÉ.capy");
+        assert_eq!(b.store().read_bytes(&FolderId::primary(), "CAFÉ.capy"), Some(bytes_a.clone()));
+
+        b.store().put_file(&FolderId::primary(), "Straße.capy", bytes_b.clone(), 1_500);
+        let strasse_dup = block(b.create_unique_entry(&FolderId::primary(), None, "STRASSE")).unwrap();
+        assert_eq!(strasse_dup.entry.0, "STRASSE 2.capy");
+
+        b.store().put_file(&FolderId::primary(), "studies/One.capy", bytes_a.clone(), 1_000);
+        b.store().put_file(&FolderId::primary(), "portraits/Two.capy", bytes_b.clone(), 1_000);
+        assert!(matches!(block(b.rename_stack("portraits", "Studies")), Err(GalleryBackendError::AlreadyExists(_))));
+        let one_ref = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("studies/One.capy").unwrap() };
+        let same_dir = block(b.move_to_stack(std::slice::from_ref(&one_ref), "Studies")).unwrap();
+        if case_insensitive {
+            assert_eq!(same_dir, vec![(one_ref.clone(), one_ref)]);
+        } else {
+            assert_eq!(same_dir[0].1.entry.0, "Studies/One.capy");
+        }
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
