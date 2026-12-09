@@ -309,12 +309,21 @@ fn output_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -
 }
 
 fn encode_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
+    let output_8bit = matches!(
+        format,
+        wgpu::TextureFormat::Rgba8Unorm
+            | wgpu::TextureFormat::Bgra8Unorm
+            | wgpu::TextureFormat::Rgba8UnormSrgb
+            | wgpu::TextureFormat::Bgra8UnormSrgb
+    );
+    let output_srgb = format.is_srgb();
+    let dither = format!("const OUTPUT_8BIT: bool = {output_8bit};\nconst OUTPUT_SRGB: bool = {output_srgb};\n{GLASS_DITHER_WGSL}");
     let output_linear = format.is_srgb()
         || matches!(color_space, SurfaceColorSpace::ExtendedLinearSrgb | SurfaceColorSpace::WindowsScrgb);
     let output_pq = color_space == SurfaceColorSpace::Bt2100Pq;
     let output_p3 = color_space == SurfaceColorSpace::DisplayP3;
     if !output_linear && !output_pq && !output_p3 {
-        return format!("{TRANSFER_WGSL}\n{SDR_PASSTHROUGH_WGSL}");
+        return format!("{TRANSFER_WGSL}\n{SDR_PASSTHROUGH_WGSL}\n{dither}");
     }
     let white_scale = if color_space == SurfaceColorSpace::WindowsScrgb { 2.5375_f32 } else { 1.0_f32 };
     format!(
@@ -323,11 +332,33 @@ const OUTPUT_LINEAR: bool = {output_linear};\n\
 const OUTPUT_PQ: bool = {output_pq};\n\
 const OUTPUT_P3: bool = {output_p3};\n\
 const OUTPUT_WHITE_SCALE: f32 = {white_scale:.6};\n\
-{}{}{COLOR_TRANSFORM_WGSL}",
+{}{}{COLOR_TRANSFORM_WGSL}\n{dither}",
         format_matrix("srgb_to_p3", SRGB_TO_DISPLAY_P3),
         format_matrix("srgb_to_bt2020", SRGB_TO_BT2020),
     )
 }
+
+const GLASS_DITHER_WGSL: &str = r#"
+fn ign_dither(p: vec2<f32>) -> f32 {
+    let s = fract(52.9829189 * fract(dot(floor(p), vec2<f32>(0.06711056, 0.00583715)))) * 2.0 - 1.0;
+    return sign(s) * (1.0 - sqrt(max(1.0 - abs(s), 0.0)));
+}
+
+fn dither_8bit_rgb(rgb: vec3<f32>, p: vec2<f32>) -> vec3<f32> {
+    if !OUTPUT_8BIT { return rgb; }
+    let noise = ign_dither(p) / 255.0;
+    var encoded = rgb;
+    if OUTPUT_SRGB { encoded = sdr_encode(max(rgb, vec3<f32>(0.0))); }
+    let interior = vec3<bool>(
+        (encoded.r > 0.0 && encoded.r < 1.0),
+        (encoded.g > 0.0 && encoded.g < 1.0),
+        (encoded.b > 0.0 && encoded.b < 1.0),
+    );
+    let dithered = clamp(encoded + noise, vec3<f32>(0.0), vec3<f32>(1.0));
+    if OUTPUT_SRGB { return select(rgb, sdr_decode(dithered), interior); }
+    return select(rgb, dithered, interior);
+}
+"#;
 
 const DISPLAY_P3_TO_SRGB: [[f64; 3]; 3] = [
     [1.2249401763, -0.2249401763, 0.0],
@@ -693,7 +724,7 @@ fn fs_interior(in: GlassInteriorOut) -> @location(0) vec4<f32> {
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, in.backdrop_uv, 0.0);
         let blur_rgb = backdrop_to_output(blurred, flags);
-        body = vec4<f32>(tint_out.rgb + blur_rgb * (1.0 - tint_out.a), 1.0);
+        body = vec4<f32>(dither_8bit_rgb(tint_out.rgb + blur_rgb * (1.0 - tint_out.a), in.position.xy), 1.0);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
     return body * opacity;
@@ -1048,7 +1079,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     var body = tint_out;
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        body = vec4<f32>(tint_out.rgb + backdrop_to_output(blurred, flags) * (1.0 - tint_out.a), 1.0);
+        body = vec4<f32>(dither_8bit_rgb(tint_out.rgb + backdrop_to_output(blurred, flags) * (1.0 - tint_out.a), in.position.xy), 1.0);
     }
     if (flags & 4u) != 0u {
         let border_w = f32((flags >> 16u) & 0xfffu) * 0.0625;
@@ -1497,7 +1528,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
         let uv = clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0));
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, uv, 0.0);
         let blur_rgb = backdrop_to_output(blurred, flags);
-        body = vec4<f32>(in.tint_out.rgb + blur_rgb * (1.0 - in.tint_out.a), 1.0);
+        body = vec4<f32>(dither_8bit_rgb(in.tint_out.rgb + blur_rgb * (1.0 - in.tint_out.a), in.position.xy), 1.0);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
     return body * (cov * opacity);

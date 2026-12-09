@@ -6,3 +6,7 @@ fn quantization_noise(position:vec2<f32>,salt:u32)->f32 {
     b=(b^(b>>16u))*0x7feb352du;b=(b^(b>>15u))*0x846ca68bu;b=b^(b>>16u);
     return (f32(a&65535u)+f32(b&65535u)+1.)/65536.-1.;
 }
+fn ign_dither(position:vec2<f32>)->f32 {
+    let s=fract(52.9829189*fract(dot(floor(position),vec2<f32>(0.06711056,0.00583715))))*2.-1.;
+    return sign(s)*(1.-sqrt(max(1.-abs(s),0.)));
+}

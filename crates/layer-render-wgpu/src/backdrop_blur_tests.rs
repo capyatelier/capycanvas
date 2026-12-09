@@ -7,7 +7,7 @@ use layer_render::{FramePacket, ViewState};
 
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl BackdropBlur {
-    pub(crate) fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self { Self::from_recipes(device, format, &Recipes::new(device, format)) }
+    pub(crate) fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self { Self::from_recipes(device, format, &Recipes::new(device, format, crate::SdrSurfaceColor::Srgb)) }
 }
 
 fn texture(r: &WgpuRasterizer, size: [u32; 2]) -> wgpu::Texture {
@@ -541,5 +541,98 @@ fn glass_at_fit_filters_repeating_stripes_without_allocating_next_mip() {
     let mean = sum as f64 / count as f64;
     assert!(max_diff <= 2, "Fit glass without next mip must match real level-2 mip: max_diff={max_diff}, mean={mean:.1}");
     assert!((180.0..=196.0).contains(&mean), "glass over 0,1,1,0 stripes must average near sRGB 188 (linear 0.5), got {mean:.1}");
+}
+
+#[test]
+fn fused_chrome_glass_interiors_dither_shallow_gradients_on_eight_bit_targets() {
+    let extent = [512, 128];
+    let mut artwork = Artwork::new(extent).unwrap();
+    let (layer, _) = crate::test_support::add_paint(&mut artwork, "Gradient", extent);
+    let ramp = layer_core::color::source::rgba8_source(extent, |x, _| {
+        let v = (40 + (x * 80) / extent[0]) as u8;
+        [v, v, v, 255]
+    });
+    let OccurrenceContent::Paint(paint) = artwork.occurrences.get(layer).unwrap().content else { unreachable!() };
+    artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(ramp.into()));
+    let index = Arc::new(SceneIndex::build(&artwork).unwrap());
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket {
+        view: view(extent, 0.),
+        reset_layers: true,
+        ..packet(SceneView::new(&artwork, &index), extent)
+    });
+
+    let chrome_tex = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test chrome overlay"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let tint = [34u8, 34, 34, 215];
+    let chrome_data: Vec<u8> = std::iter::repeat_n(tint, (extent[0] * extent[1]) as usize).flatten().collect();
+    r.queue().write_texture(
+        chrome_tex.as_image_copy(),
+        &chrome_data,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent[0] * 4), rows_per_image: None },
+        wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+    );
+    let dummy_shader = r.device().create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("dummy overlay"),
+        source: wgpu::ShaderSource::Wgsl(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { let c = array(vec2(-1.,-1.), vec2(3.,-1.), vec2(-1.,3.)); return vec4(c[i], 0., 1.); }\n\
+             @fragment fn fs() -> @location(0) vec4<f32> { return vec4(34./255., 34./255., 34./255., 215./255.); }".into(),
+        ),
+    });
+    let dummy_layout = r.device().create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let dummy_group = r.device().create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &dummy_layout, entries: &[] });
+    let dummy_pl = r.device().create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&dummy_layout)], immediate_size: 0 });
+
+    for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        let dummy_pipeline = r.device().create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("dummy overlay"),
+            layout: Some(&dummy_pl),
+            vertex: wgpu::VertexState { module: &dummy_shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+            fragment: Some(wgpu::FragmentState {
+                module: &dummy_shader,
+                entry_point: Some("fs"),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+                compilation_options: Default::default(),
+            }),
+            primitive: Default::default(),
+            depth_stencil: None,
+            multisample: Default::default(),
+            multiview_mask: None,
+            cache: None,
+        });
+        let (target, target_view) = crate::create_target(r.device(), extent, format, "fused glass test");
+        let mut presenter = ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+        presenter.set_backdrop(&r, &[region([0., 0., extent[0] as f32, extent[1] as f32], [12.; 4])], Default::default(), false);
+        presenter.overlay(Some((dummy_pipeline, dummy_group.clone(), chrome_tex.clone(), vec![[0, 0, extent[0], extent[1]]])), [[0, 0, extent[0], extent[1]]]);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &target_view, view(extent, 0.), [0., 0., 0., 1.]).unwrap();
+        let bytes = crate::layer_tests::page_bytes(&r, &target);
+
+        let mut max_run = 0u32;
+        for y in 24..extent[1] - 24 {
+            let mut run = 1u32;
+            let mut prev = bytes[((y * extent[0] + 48) * 4) as usize];
+            for x in 49..extent[0] - 48 {
+                let cur = bytes[((y * extent[0] + x) * 4) as usize];
+                if cur == prev {
+                    run += 1;
+                } else {
+                    max_run = max_run.max(run);
+                    prev = cur;
+                    run = 1;
+                }
+            }
+            max_run = max_run.max(run);
+        }
+        assert!(max_run < 16, "{format:?}: fused glass interior still shows wide posterization bands: max_run={max_run}");
+    }
 }
 

@@ -374,7 +374,7 @@ pub struct ViewportPresenter {
     camera_data: Option<[f32; 164]>,
     quarter_turns: u32,
     retention: TargetRetention,
-    overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, Vec<crate::pixel_rect::PixelRect>)>,
+    overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<crate::pixel_rect::PixelRect>)>,
     overlay_damage: Vec<crate::pixel_rect::PixelRect>,
     retained_image: Option<RetainedImage>,
     history: crate::present_damage::Retained,
@@ -1228,7 +1228,7 @@ impl ViewportPresenter {
         }
         let backdrop = self
             .backdrop
-            .get_or_insert_with(|| crate::backdrop_blur::BackdropBlur::from_recipes(&renderer.device, self.format, self.recipes.backdrop.get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format))));
+            .get_or_insert_with(|| crate::backdrop_blur::BackdropBlur::from_recipes(&renderer.device, self.format, self.recipes.backdrop.get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format, self.color))));
         self.overlays_changed |= backdrop.regions() != regions || backdrop.style() != style;
         backdrop.set_style(style);
         backdrop.set_regions(regions);
@@ -1246,7 +1246,7 @@ impl ViewportPresenter {
                 self.format,
                 self.recipes
                     .backdrop
-                    .get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format)),
+                    .get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format, self.color)),
             )
         });
         self.overlays_changed |= backdrop.full_cache() != full;
@@ -1270,7 +1270,7 @@ impl ViewportPresenter {
 
     pub fn prepare_chrome(&mut self, renderer: &WgpuRasterizer) -> bool {
         self.prepare_overviews(renderer);
-        self.backdrop.get_or_insert_with(||crate::backdrop_blur::BackdropBlur::from_recipes(&renderer.device,self.format,self.recipes.backdrop.get_or_init(||crate::backdrop_blur::Recipes::new(&renderer.device,self.format))));
+        self.backdrop.get_or_insert_with(||crate::backdrop_blur::BackdropBlur::from_recipes(&renderer.device,self.format,self.recipes.backdrop.get_or_init(||crate::backdrop_blur::Recipes::new(&renderer.device,self.format,self.color))));
         self.panels.get_or_insert_with(||crate::panel_surface::PanelSurfaces::from_recipes(&renderer.device,&self.uniform,self.recipes.panels.get_or_init(|| crate::panel_surface::Recipes::new(&renderer.device,&self.shader,self.format))));
         if !self.pipelines_ready(renderer) {return false;}
         self.chrome_ready()
@@ -1314,9 +1314,9 @@ impl ViewportPresenter {
     /// Pixels of the last presentation that ran the artwork shader.
     pub fn shaded_area_pixels(&self) -> u64 { self.shaded_area }
 
-    pub fn overlay(&mut self, overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, Vec<[u32; 4]>)>, damage: impl IntoIterator<Item = [u32; 4]>) {
+    pub fn overlay(&mut self, overlay: Option<(wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<[u32; 4]>)>, damage: impl IntoIterator<Item = [u32; 4]>) {
         let rect = |[x, y, width, height]: [u32; 4]| crate::pixel_rect::PixelRect::new(x, y, x + width, y + height);
-        self.overlay = overlay.map(|(pipeline, group, coverage)| (pipeline, group, coverage.into_iter().map(rect).collect()));
+        self.overlay = overlay.map(|(pipeline, group, texture, coverage)| (pipeline, group, texture, coverage.into_iter().map(rect).collect()));
         self.overlay_damage.extend(damage.into_iter().map(rect));
     }
 
@@ -2338,6 +2338,9 @@ impl ViewportPresenter {
                     crate::present_damage::add_region(&mut regions, area);
                 }
             }
+            if let Some((_, _, chrome_tex, _)) = &self.overlay {
+                backdrop.bind_chrome(renderer.device(), chrome_tex);
+            }
         }
         if !overview_only && let Some(panels)=self.panels.as_mut() {
             panels.prepare(&renderer.device,&mut self.uploads,encoder,self.backdrop.as_ref().and_then(|b|b.cached()),[view.width_px,view.height_px],self.quarter_turns)?;
@@ -2418,6 +2421,7 @@ impl ViewportPresenter {
                 repaint.height(),
             );
             pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
+            let mut fused_interiors = Vec::new();
             if !overview_only {
                 let mut visible = vec![*repaint];
                 for hole in self.backdrop.iter().flat_map(|b| b.interiors()) {
@@ -2447,8 +2451,39 @@ impl ViewportPresenter {
                     pass.set_vertex_buffer(0, self.cursor_buffer.slice(..));
                     pass.draw(0..6, 0..self.cursor_vertices.len() as u32);
                 }
+                if let (Some(backdrop), Some((_, _, _, coverage))) = (self.backdrop.as_ref(), self.overlay.as_ref())
+                    && self.panels.is_none()
+                    && backdrop.chrome_ready()
+                {
+                    fused_interiors = backdrop.interiors().iter()
+                        .map(|interior| interior.intersect(*repaint))
+                        .filter(|rect| !rect.is_empty())
+                        .flat_map(|interior| coverage.iter().map(move |covered| interior.intersect(*covered)))
+                        .filter(|rect| !rect.is_empty())
+                        .collect();
+                    for o in &self.overviews {
+                        let pad = o[16] * 3. + 2.;
+                        let cutout = crate::present_damage::surface_bounds(
+                            [o[0] - pad, o[1] - pad, o[2] + 2. * pad, o[3] + 2. * pad],
+                            view,
+                            self.quarter_turns,
+                        );
+                        fused_interiors = fused_interiors.into_iter().flat_map(|r| r.subtract(cutout)).filter(|r| !r.is_empty()).collect();
+                    }
+                    if self.corner_radius > 0.0 {
+                        let r = (self.corner_radius.ceil() as u32 + 2).min(extent[0]).min(extent[1]);
+                        for cutout in [
+                            crate::pixel_rect::PixelRect::new(0, 0, r, r),
+                            crate::pixel_rect::PixelRect::new(extent[0] - r, 0, extent[0], r),
+                            crate::pixel_rect::PixelRect::new(0, extent[1] - r, r, extent[1]),
+                            crate::pixel_rect::PixelRect::new(extent[0] - r, extent[1] - r, extent[0], extent[1]),
+                        ] {
+                            fused_interiors = fused_interiors.into_iter().flat_map(|rect| rect.subtract(cutout)).filter(|rect| !rect.is_empty()).collect();
+                        }
+                    }
+                }
                 if let Some(backdrop) = &self.backdrop {
-                    backdrop.draw(&mut pass, *repaint);
+                    backdrop.draw_excluding(&mut pass, *repaint, &fused_interiors);
                     pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
                 }
                 if let Some(panels)=&self.panels {
@@ -2471,12 +2506,21 @@ impl ViewportPresenter {
                     }
                 }
             }
-            if let Some((pipeline, group, coverage)) = self.overlay.as_ref().filter(|_| !overview_only) {
-                pass.set_pipeline(pipeline);
-                pass.set_bind_group(0, group, &[]);
-                for area in coverage.iter().map(|covered| covered.intersect(*repaint)).filter(|area| !area.is_empty()) {
-                    pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
-                    pass.draw(0..3, 0..1);
+            if let Some((pipeline, group, _, coverage)) = self.overlay.as_ref().filter(|_| !overview_only) {
+                let mut overlay_areas: Vec<_> = coverage.iter().map(|covered| covered.intersect(*repaint)).filter(|area| !area.is_empty()).collect();
+                for hole in &fused_interiors {
+                    overlay_areas = overlay_areas.into_iter().flat_map(|area| area.subtract(*hole)).filter(|area| !area.is_empty()).collect();
+                }
+                if !overlay_areas.is_empty() {
+                    pass.set_pipeline(pipeline);
+                    pass.set_bind_group(0, group, &[]);
+                    for area in overlay_areas {
+                        pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
+                        pass.draw(0..3, 0..1);
+                    }
+                }
+                if !fused_interiors.is_empty() && let Some(backdrop) = &self.backdrop {
+                    backdrop.draw_chrome_interiors(&mut pass, &fused_interiors);
                 }
             }
         }

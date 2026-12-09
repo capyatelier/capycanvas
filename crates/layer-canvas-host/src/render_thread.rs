@@ -96,7 +96,7 @@ pub struct SurfaceProbeInfo {
 
 const UNTAKEN_BACKDROP_RECTS: usize = 8;
 
-type ComposedDraw = (wgpu::RenderPipeline, wgpu::BindGroup, Vec<[u32; 4]>, Vec<[u32; 4]>);
+type ComposedDraw = (wgpu::RenderPipeline, wgpu::BindGroup, wgpu::Texture, Vec<[u32; 4]>, Vec<[u32; 4]>);
 
 fn with_untaken_damage(mut damage: Vec<[u32; 4]>, untaken: &mut Vec<[u32; 4]>) -> Vec<[u32; 4]> {
     damage.append(untaken);
@@ -3686,7 +3686,7 @@ impl Worker {
         let to_buffer = |rects: Vec<[u32; 4]>| rects.into_iter().map(|rect| overlay.to_buffer(rect, &frame.texture)).collect::<Vec<_>>();
         let (damage, coverage) = (to_buffer(chrome.take_damage()), to_buffer(frame.coverage.clone()));
         let (pipeline, group) = overlay.bind(self.renderer.device(), &frame.texture)?;
-        Some((pipeline, group, coverage, damage))
+        Some((pipeline, group, frame.texture.clone(), coverage, damage))
     }
 
     fn configure_surface(&mut self) {
@@ -3826,7 +3826,7 @@ impl Worker {
             })],
             ..Default::default()
         });
-        if let Some((pipeline, group, _, _)) = &overlay {
+        if let Some((pipeline, group, _, _, _)) = &overlay {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0, group, &[]);
             pass.draw(0..3, 0..1);
@@ -3967,7 +3967,7 @@ impl Worker {
             .device()
             .create_command_encoder(&Default::default());
         match composed.as_ref().and_then(|(chrome, frame)| self.chrome_overlay(chrome, frame)) {
-            Some((pipeline, group, coverage, damage)) => self.presenter.overlay(Some((pipeline, group, coverage)), damage),
+            Some((pipeline, group, texture, coverage, damage)) => self.presenter.overlay(Some((pipeline, group, texture, coverage)), damage),
             None => self.presenter.overlay(None, []),
         }
         self.presenter

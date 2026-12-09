@@ -1902,8 +1902,28 @@ impl UiRenderer {
         let cutoff = shadow_cutoff(self.pipelines.format);
 
         let mut pending_blits = blits.iter().peekable();
+        let own_shadow = |prev: &DrawCmd, cmd: &DrawCmd| -> bool {
+            matches!(
+                (prev, cmd),
+                (
+                    DrawCmd::ShadowSdf { rect: sr, radii: srad, shape: ss, transform: st, .. },
+                    DrawCmd::GlassPanel { rect: gr, radii: grad, shape: gs, transform: gt, .. },
+                ) if sr == gr && srad == grad && ss == gs && st == gt && !srad.has_negative()
+            )
+        };
+        let has_underlay = |cmd_idx: usize, cmd: &DrawCmd| -> bool {
+            let bounds = cmd.world_bounds(&tx.transforms);
+            if bounds.is_empty() {
+                return false;
+            }
+            tx.display_list.commands[..cmd_idx]
+                .iter()
+                .any(|prev| !own_shadow(prev, cmd) && !prev.world_bounds(&tx.transforms).intersect(bounds).is_empty())
+        };
         let commands = tx.display_list.commands.iter().enumerate();
-        let backdrops = commands.clone().filter(|(_, cmd)| has_backdrop && owns_its_blur(cmd, &tx.transforms));
+        let backdrops = commands
+            .clone()
+            .filter(|&(idx, cmd)| has_backdrop && owns_its_blur(cmd, &tx.transforms) && has_underlay(idx, cmd));
         for (backdrop_pass, (cmd_idx, cmd)) in backdrops.map(|c| (true, c)).chain(commands.map(|c| (false, c))) {
             while let Some(blit) = pending_blits.next_if(|blit| !backdrop_pass && blit.end <= cmd_idx) {
                 self.emit_layer_blit(blit, tx, target_extent, damage_cull);
@@ -1911,6 +1931,7 @@ impl UiRenderer {
             if !backdrop_pass && blit_covers(blits, cmd_idx) {
                 continue;
             }
+            let fused = !backdrop_pass && has_backdrop && owns_its_blur(cmd, &tx.transforms) && !has_underlay(cmd_idx, cmd);
             match cmd {
                 DrawCmd::QuadSdf {
                     rect,
@@ -2155,7 +2176,8 @@ impl UiRenderer {
                     let spans = self.path_masks.spans(path, crop, [origin.x,origin.y], factors);
                     let start = self.glasses.len() as u32;
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let (blur, tint) = if backdrop_pass { (1.0, [0.; 4]) } else { (0.0, *tint) };
+                    let blur = if backdrop_pass || fused { 1.0 } else { 0.0 };
+                    let tint = if backdrop_pass { [0.; 4] } else { *tint };
                     for &(bounds, coverage) in spans.iter() {
                         self.glasses.push(GlassInstance { bounds: bounds.translate(crop.x,crop.y).to_array(),
                             radii: [0.; 4], tint, border_color: [0.; 4], clip_rect, clip_radii,
@@ -2190,7 +2212,8 @@ impl UiRenderer {
                     let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
-                    let sample_backdrop = backdrop_pass;
+                    let sample_backdrop = backdrop_pass || fused;
+                    let blur_mode = if sample_backdrop { 1.0 } else { 0.0 };
                     let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) } else { (tint, border_color) };
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
                         let fill_rgba = scale_alpha(*tint, opacity);
@@ -2272,7 +2295,7 @@ impl UiRenderer {
                         clip_radii,
                         params: [
                             bw_px,
-                            if sample_backdrop { 1.0 } else { 0.0 },
+                            blur_mode,
                             opacity,
                             circle_flag,
                         ],
@@ -2309,7 +2332,7 @@ impl UiRenderer {
                                     clip_radii: *piece,
                                     params: [
                                         bw_px,
-                                        if sample_backdrop { 1.0 } else { 0.0 },
+                                        blur_mode,
                                         opacity,
                                         circle_flag,
                                     ],
@@ -2429,15 +2452,17 @@ impl UiRenderer {
                     effect,
                     ..
                 } => {
-                    let sample_backdrop = backdrop_pass;
+                    let sample_backdrop = backdrop_pass || fused;
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let color_rgba = if sample_backdrop {
+                    let color_rgba = if backdrop_pass {
                         [0.0; 4]
+                    } else if fused {
+                        *color
                     } else {
                         scale_alpha(*color, opacity)
                     };
                     if opacity <= 0.0
-                        || (!sample_backdrop && color_rgba[3] <= 0.0)
+                        || (!sample_backdrop && color[3] * opacity <= 0.0)
                         || *thickness <= 0.0
                         || sweep_angle.abs() <= 1e-6
                     {

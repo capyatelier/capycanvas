@@ -2,6 +2,7 @@ struct Pass {
     inverse_target: vec2<f32>,
     half_texel: vec2<f32>,
     offset: f32,
+    turns: f32,
     surface_uv: vec2<f32>,
     reprojection: mat3x2<f32>,
 };
@@ -9,6 +10,7 @@ struct Pass {
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linear: sampler;
 @group(0) @binding(2) var<uniform> pass_data: Pass;
+@group(1) @binding(0) var chrome_tex: texture_2d<f32>;
 
 @vertex
 fn fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
@@ -50,10 +52,57 @@ fn up(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     return upsample(position.xy * pass_data.inverse_target);
 }
 
+fn dither_backdrop(rgb: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
+    if !OUTPUT_8BIT { return rgb; }
+    let noise = ign_dither(position) / 255.;
+    var encoded = rgb;
+    if OUTPUT_SRGB { encoded = sdr_encode(max(rgb, vec3<f32>(0.)), 0u); }
+    let interior = vec3<bool>((encoded.r > 0. && encoded.r < 1.), (encoded.g > 0. && encoded.g < 1.), (encoded.b > 0. && encoded.b < 1.));
+    let dithered = clamp(encoded + noise, vec3<f32>(0.), vec3<f32>(1.));
+    if OUTPUT_SRGB { return select(rgb, sdr_decode(dithered, 0u), interior); }
+    return select(rgb, dithered, interior);
+}
+
+fn chrome_rgb(srgb: vec3<f32>) -> vec3<f32> {
+    if !OUTPUT_SRGB && !OUTPUT_P3 { return srgb; }
+    let linear_rgb = view_ui_rgb(sdr_decode(srgb, 0u));
+    if OUTPUT_SRGB { return linear_rgb; }
+    return sdr_encode(clamp(linear_rgb, vec3<f32>(0.), vec3<f32>(1.)), 0u);
+}
+
+fn chrome_texel(p: vec2<i32>, size: vec2<i32>) -> vec2<i32> {
+    switch u32(pass_data.turns) % 4u {
+        case 1u: { return vec2<i32>(p.y, size.y - 1 - p.x); }
+        case 2u: { return vec2<i32>(size.x - 1 - p.x, size.y - 1 - p.y); }
+        case 3u: { return vec2<i32>(size.x - 1 - p.y, p.x); }
+        default: { return p; }
+    }
+}
+
 @fragment
 fn fill(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     let blurred = tap(pass_data.reprojection * vec3<f32>(position.xy, 1.) * pass_data.surface_uv);
-    return vec4<f32>(blurred.rgb / max(blurred.a, 1e-4), 1.);
+    return vec4<f32>(dither_backdrop(blurred.rgb / max(blurred.a, 1e-4), position.xy), 1.);
+}
+
+@fragment
+fn fill_chrome(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let size = vec2<i32>(textureDimensions(chrome_tex));
+    let texel = chrome_texel(vec2<i32>(position.xy), size);
+    var sample = vec4<f32>(0.);
+    if all(texel >= vec2<i32>(0)) && all(texel < size) {
+        sample = textureLoad(chrome_tex, texel, 0);
+    }
+    if sample.a >= 1. {
+        return vec4<f32>(chrome_rgb(sample.rgb), 1.);
+    }
+    let blurred = tap(pass_data.reprojection * vec3<f32>(position.xy, 1.) * pass_data.surface_uv);
+    var rgb = blurred.rgb / max(blurred.a, 1e-4);
+    if sample.a > 0. {
+        let fg = chrome_rgb(sample.rgb / sample.a) * sample.a;
+        rgb = fg + rgb * (1. - sample.a);
+    }
+    return vec4<f32>(dither_backdrop(rgb, vec2<f32>(texel)), 1.);
 }
 
 struct Region {
@@ -162,6 +211,6 @@ fn region_fragment(in: Region) -> @location(0) vec4<f32> {
         coverage *= concave_coverage(p, b.xy + vec2<f32>(0., b.w), in.radii.w, n);
     }
     let blurred = tap(pass_data.reprojection * vec3<f32>(p, 1.) * pass_data.surface_uv);
-    let color = blurred.rgb / max(blurred.a, 1e-4);
+    let color = dither_backdrop(blurred.rgb / max(blurred.a, 1e-4), p);
     return vec4<f32>(color, 1.) * coverage * in.shape.y;
 }

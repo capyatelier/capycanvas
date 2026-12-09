@@ -149,25 +149,31 @@ fn surface_rotation(turns: u32, [width, height]: [f32; 2]) -> Affine {
 
 pub(crate) struct Recipes {
     layout: wgpu::BindGroupLayout,
+    chrome_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     down: crate::Deferred<wgpu::RenderPipeline>,
     up: crate::Deferred<wgpu::RenderPipeline>,
     fill: crate::Deferred<wgpu::RenderPipeline>,
+    fill_chrome: Option<crate::Deferred<wgpu::RenderPipeline>>,
     region: crate::Deferred<wgpu::RenderPipeline>,
 }
 pub(crate) struct BackdropBlur {
     style: BackdropBlurStyle,
     format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
+    chrome_layout: wgpu::BindGroupLayout,
     sampler: wgpu::Sampler,
     down: crate::Deferred<wgpu::RenderPipeline>,
     up: crate::Deferred<wgpu::RenderPipeline>,
     fill: crate::Deferred<wgpu::RenderPipeline>,
+    fill_chrome: Option<crate::Deferred<wgpu::RenderPipeline>>,
     region: crate::Deferred<wgpu::RenderPipeline>,
     uniforms: wgpu::Buffer,
     cache: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    chrome_group: Option<(wgpu::Texture, wgpu::BindGroup)>,
     levels: Vec<(wgpu::Texture, wgpu::BindGroup)>,
     extent: [u32; 2],
+    turns: u32,
     regions: Vec<BackdropRegion>,
     placed: Vec<BackdropRegion>,
     drawn: Vec<(BackdropRegion, PixelRect)>,
@@ -188,10 +194,28 @@ pub(crate) struct BackdropBlur {
 }
 
 impl Recipes {
-    pub fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self {
+    pub fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat, color: crate::SdrSurfaceColor) -> Self {
+        let output_8bit = matches!(
+            format,
+            wgpu::TextureFormat::Rgba8Unorm
+                | wgpu::TextureFormat::Bgra8Unorm
+                | wgpu::TextureFormat::Rgba8UnormSrgb
+                | wgpu::TextureFormat::Bgra8UnormSrgb
+        );
+        let output_p3 = color == crate::SdrSurfaceColor::DisplayP3;
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
             label: Some("backdrop blur"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("backdrop_blur.wgsl").into()),
+            source: wgpu::ShaderSource::Wgsl(
+                format!(
+                    "const OUTPUT_8BIT:bool={output_8bit};\nconst OUTPUT_SRGB:bool={};\nconst OUTPUT_P3:bool={output_p3};\n{}\n{}\n{}\n{}",
+                    format.is_srgb(),
+                    crate::view_color::transform("view_ui_rgb", layer_core::color::RgbSpace::Srgb, color.primaries()),
+                    include_str!("sdr_color.wgsl"),
+                    include_str!("dither.wgsl"),
+                    include_str!("backdrop_blur.wgsl"),
+                )
+                .into(),
+            ),
         });
         let layout = crate::bindings::layout(device, "backdrop blur", &[
             crate::bindings::texture(0, wgpu::ShaderStages::FRAGMENT, true),
@@ -208,9 +232,17 @@ impl Recipes {
                 wgpu::BufferSize::new(PASS_SIZE),
             ),
         ]);
+        let chrome_layout = crate::bindings::layout(device, "backdrop chrome", &[
+            crate::bindings::texture(0, wgpu::ShaderStages::FRAGMENT, false),
+        ]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("backdrop blur"),
             bind_group_layouts: &[Some(&layout)],
+            immediate_size: 0,
+        });
+        let chrome_pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("backdrop glass chrome interiors"),
+            bind_group_layouts: &[Some(&layout), Some(&chrome_layout)],
             immediate_size: 0,
         });
         let pipeline = |label, vertex, fragment, buffers: &[Option<wgpu::VertexBufferLayout<'_>>], blend| {
@@ -220,6 +252,18 @@ impl Recipes {
         let down = pipeline("backdrop blur down", "fullscreen", "down", &[], None);
         let up = pipeline("backdrop blur up", "fullscreen", "up", &[], None);
         let fill = pipeline("backdrop glass interiors", "fullscreen", "fill", &[], None);
+        let fill_chrome = output_8bit.then(|| {
+            crate::present::surface_pipeline(
+                device,
+                "backdrop glass chrome interiors",
+                &chrome_pipeline_layout,
+                &shader,
+                ["fullscreen", "fill_chrome"],
+                None,
+                format,
+                None,
+            )
+        });
         let region = pipeline(
             "backdrop blur regions",
             "region_vertex",
@@ -238,20 +282,29 @@ impl Recipes {
                 },
             }),
         );
-        Self { layout, down, up, fill, region, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
+        Self { layout, chrome_layout, down, up, fill, fill_chrome, region, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("backdrop blur"), mag_filter: wgpu::FilterMode::Linear, min_filter: wgpu::FilterMode::Linear, ..Default::default()
         }) }
     }
 }
 
 impl BackdropBlur {
-    pub fn pipelines(&self) -> [&crate::Deferred<wgpu::RenderPipeline>; 4] { [&self.down, &self.up, &self.fill, &self.region] }
+    pub fn pipelines(&self) -> impl Iterator<Item = &crate::Deferred<wgpu::RenderPipeline>> {
+        [&self.down, &self.up, &self.fill, &self.region].into_iter().chain(self.fill_chrome.as_ref())
+    }
     pub fn from_recipes(device: &crate::PipelineDevice, format: wgpu::TextureFormat, recipes: &Recipes) -> Self {
-        let Recipes { layout, sampler, down, up, fill, region } = recipes;
+        let Recipes { layout, chrome_layout, sampler, down, up, fill, fill_chrome, region } = recipes;
         Self {
             style: BackdropBlurStyle::default(),
             format,
-            layout: layout.clone(), sampler: sampler.clone(), down: down.clone(), up: up.clone(), fill: fill.clone(), region: region.clone(),
+            layout: layout.clone(),
+            chrome_layout: chrome_layout.clone(),
+            sampler: sampler.clone(),
+            down: down.clone(),
+            up: up.clone(),
+            fill: fill.clone(),
+            fill_chrome: fill_chrome.clone(),
+            region: region.clone(),
             uniforms: device.create_buffer(&wgpu::BufferDescriptor {
                 label: Some("backdrop blur passes"),
                 size: PASS_STRIDE * 16,
@@ -259,8 +312,10 @@ impl BackdropBlur {
                 mapped_at_creation: false,
             }),
             cache: None,
+            chrome_group: None,
             levels: Vec::new(),
             extent: [0; 2],
+            turns: 0,
             regions: Vec::new(),
             placed: Vec::new(),
             drawn: Vec::new(),
@@ -446,7 +501,7 @@ impl BackdropBlur {
                 0.5 / source[0] as f32,
                 0.5 / source[1] as f32,
                 self.style.offset,
-                0.,
+                self.turns as f32,
                 0.25 / quarter[0] as f32,
                 0.25 / quarter[1] as f32,
             ]
@@ -531,6 +586,11 @@ impl BackdropBlur {
         timestamps: Option<wgpu::RenderPassTimestampWrites>,
         repaint: &mut Vec<PixelRect>,
     ) -> Result<bool, crate::GpuRasterError> {
+        let turns = turns % 4;
+        if self.turns != turns {
+            self.turns = turns;
+            self.uploaded.store(false, Ordering::Release);
+        }
         let extent = if turns.is_multiple_of(2) { logical } else { [logical[1], logical[0]] };
         let size = logical.map(|v| v as f32);
         let placed: Vec<BackdropRegion> = self.regions.iter().map(|r| r.rotated(turns, size)).collect();
@@ -747,21 +807,61 @@ impl BackdropBlur {
         pass(encoder, cache, &finished, 2, wgpu::LoadOp::Load, None, &|p| filter(&self.up, &level(3).1, levels - 1, p));
     }
 
-    pub fn draw(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect) {
+    pub fn bind_chrome(&mut self, device: &wgpu::Device, chrome: &wgpu::Texture) {
+        if self.fill_chrome.is_none() {
+            return;
+        }
+        if self.chrome_group.as_ref().is_none_or(|(texture, _)| texture != chrome) {
+            let group = crate::bindings::group(device, "backdrop chrome", &self.chrome_layout, [
+                wgpu::BindingResource::TextureView(&chrome.create_view(&Default::default())),
+            ]);
+            self.chrome_group = Some((chrome.clone(), group));
+        }
+    }
+
+    pub fn chrome_ready(&self) -> bool {
+        !self.drawn.is_empty()
+            && self.cache.is_some()
+            && self.chrome_group.is_some()
+            && self.fill_chrome.as_ref().is_some_and(crate::Deferred::ready)
+    }
+
+    pub fn draw_excluding(&self, pass: &mut wgpu::RenderPass, repaint: PixelRect, excluded: &[PixelRect]) {
         if self.drawn.is_empty() {
             return;
         }
         pass.set_bind_group(0, &self.cache.as_ref().unwrap().1, &[0]);
-        pass.set_pipeline(&self.fill);
-        for area in self.interiors.iter().map(|i| i.intersect(repaint)).filter(|a| !a.is_empty()) {
-            pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
-            pass.draw(0..3, 0..1);
+        let mut areas: Vec<_> = self.interiors.iter().map(|i| i.intersect(repaint)).filter(|a| !a.is_empty()).collect();
+        for hole in excluded {
+            areas = areas.into_iter().flat_map(|area| area.subtract(*hole)).filter(|a| !a.is_empty()).collect();
+        }
+        if !areas.is_empty() {
+            pass.set_pipeline(&self.fill);
+            for area in areas {
+                pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
+                pass.draw(0..3, 0..1);
+            }
         }
         pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
         if let Some(buffer) = self.region_buffer.as_ref().filter(|_| self.edges > 0) {
             pass.set_pipeline(&self.region);
             pass.set_vertex_buffer(0, buffer.slice(..));
             pass.draw(0..6, 0..self.edges);
+        }
+    }
+
+    pub fn draw_chrome_interiors(&self, pass: &mut wgpu::RenderPass, areas: &[PixelRect]) {
+        let (Some((_, cache_group)), Some((_, chrome_group)), Some(pipeline)) =
+            (&self.cache, &self.chrome_group, &self.fill_chrome)
+        else {
+            return;
+        };
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, cache_group, &[0]);
+        pass.set_bind_group(1, chrome_group, &[]);
+        for area in areas {
+            pass.set_scissor_rect(area.min_x(), area.min_y(), area.width(), area.height());
+            pass.draw(0..3, 0..1);
         }
     }
 }

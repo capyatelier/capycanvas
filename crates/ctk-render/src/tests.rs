@@ -3350,7 +3350,15 @@ fn moving_glass_shows_the_chrome_beneath_it_over_the_blurred_canvas() {
     let (canvas_px, chrome_px) = (px_at(&over_canvas, extent[0], 52, 52), px_at(&over_chrome, extent[0], 52, 52));
     assert_eq!((canvas_px[3], chrome_px[3]), (255, 255), "moving glass covers the canvas with its blurred backdrop");
     assert!(chrome_px[1] > canvas_px[1] + 40, "chrome beneath moving glass must show through its tint: {chrome_px:?} vs {canvas_px:?}");
-    assert_eq!(px_at(&over_chrome, extent[0], 110, 90), px_at(&over_canvas, extent[0], 110, 90));
+    assert!(
+        px_at(&over_chrome, extent[0], 110, 90)
+            .into_iter()
+            .zip(px_at(&over_canvas, extent[0], 110, 90))
+            .all(|(a, b)| a.abs_diff(b) <= 1),
+        "pixels outside underlay chrome stay within 1 LSB: {:?} vs {:?}",
+        px_at(&over_chrome, extent[0], 110, 90),
+        px_at(&over_canvas, extent[0], 110, 90),
+    );
 }
 
 #[test]
@@ -4039,4 +4047,100 @@ fn composed_chrome_configure_commits_only_for_matching_generation_and_physical_s
     assert!(chrome.commit_configure(3, [2880, 1620]), "matching generation and size commits preserving non-zero serial");
     assert_eq!(*committed.lock().unwrap(), vec![(11, [1920, 1080])]);
     assert!(!chrome.commit_configure(3, [2880, 1620]), "committed configure fires only once");
+}
+
+#[test]
+fn moving_glass_dithering_breaks_up_posterization_bands() {
+    let (device, queue) = headless_device();
+    let extent = [512u32, 64];
+    let max_run = |pixels: &[u8], x0: u32, x1: u32, y0: u32, y1: u32| -> u32 {
+        let mut best = 0u32;
+        for y in y0..y1 {
+            let mut run = 1u32;
+            let mut prev = px_at(pixels, extent[0], x0, y)[0];
+            for x in (x0 + 1)..x1 {
+                let cur = px_at(pixels, extent[0], x, y)[0];
+                if cur == prev {
+                    run += 1;
+                } else {
+                    best = best.max(run);
+                    prev = cur;
+                    run = 1;
+                }
+            }
+            best = best.max(run);
+        }
+        best
+    };
+
+    let blur_size = [extent[0] / 4, extent[1] / 4];
+    let blur_tex = filled_texture(
+        &device,
+        &queue,
+        blur_size,
+        wgpu::TextureFormat::Rgba8Unorm,
+        wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        |x, _| {
+            let v = (40 + (x * 80) / blur_size[0]) as u8;
+            [v, v, v, 255]
+        },
+    );
+    let blur_view = blur_tex.create_view(&Default::default());
+    let backdrop = BackdropBinding::new(
+        &blur_view,
+        blur_size,
+        BackdropBinding::IDENTITY_REPROJECTION,
+        crate::BackdropSampleSpace::Srgb,
+    );
+    let (moving_tex, moving_view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(&device, &queue, crate::CHROME_FORMAT, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+    let alpha = 215.0 / 255.0;
+    let rgb = (34.0 / 255.0) / alpha;
+    let panel = Rect::new(8.0, 4.0, extent[0] as f32 - 16.0, extent[1] as f32 - 8.0);
+    let radii = Radii::uniform(8.0);
+    list.push(DrawCmd::ShadowSdf {
+        rect: panel,
+        radii,
+        shape: ShapeKind::Squircle,
+        color: [0.0, 0.0, 0.0, 0.24],
+        offset: [0.0, 2.0],
+        blur_radius: 8.0,
+        spread: 0.0,
+        cutout: None,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    list.push(DrawCmd::GlassPanel {
+        rect: panel,
+        radii,
+        shape: ShapeKind::Squircle,
+        tint: [rgb, rgb, rgb, alpha],
+        border_color: [0.0; 4],
+        border_width: 0.0,
+        mode: GlassMode::MovingOwnsBlur,
+        transform: TransformId::ROOT,
+        clip: None,
+        effect: EffectId::ROOT,
+    });
+    let tx = empty_tx(list, ClipTree::new());
+    driver.render(&device, &queue, &moving_view, extent, 0, Some(backdrop), Some(&tx));
+    let moving_px = readback_rgba8(&device, &queue, &moving_tex, extent);
+    let moving_run = max_run(&moving_px, 16, extent[0] - 16, 8, extent[1] - 8);
+    let moving_ref = &moving_px;
+    let moving_mean: f64 = (8..extent[1] - 8)
+        .flat_map(|y| (16..extent[0] - 16).map(move |x| f64::from(px_at(moving_ref, extent[0], x, y)[0])))
+        .sum::<f64>()
+        / f64::from((extent[0] - 32) * (extent[1] - 16));
+    let expected_mean = 34.0 + 79.5 * (1.0 - f64::from(alpha));
+    assert!(
+        moving_run < 16,
+        "moving glass panel still shows wide posterization bands: max_run={moving_run}"
+    );
+    assert!(
+        (moving_mean - expected_mean).abs() < 0.75,
+        "moving glass dither biased mean: got {moving_mean:.3} expected {expected_mean:.3}"
+    );
 }

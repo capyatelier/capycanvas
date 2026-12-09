@@ -259,6 +259,18 @@ fn pnl_coverage(point: vec2<f32>,header: u32) -> vec2<f32> {
         } else {
             tint=vec4(tint.rgb+blurred.rgb/max(blurred.a,1e-4)*(1.-tint.a),1.);
         }
+        if VIEW_8BIT {
+            let noise=ign_dither(point)/255.;
+            var encoded=tint.rgb;
+            if VIEW_SRGB_ATTACHMENT { encoded=sdr_encode(max(tint.rgb,vec3(0.)),0u); }
+            let interior=vec3<bool>((encoded.r>0. && encoded.r<1.),(encoded.g>0. && encoded.g<1.),(encoded.b>0. && encoded.b<1.));
+            let dithered=clamp(encoded+noise,vec3(0.),vec3(1.));
+            if VIEW_SRGB_ATTACHMENT {
+                tint=vec4(select(tint.rgb,sdr_decode(dithered,0u),interior),1.);
+            } else {
+                tint=vec4(select(tint.rgb,dithered,interior),1.);
+            }
+        }
     }
     let alpha=tint.a*coverage+shadow*(1.-coverage);
     return vec4(tint.rgb*coverage,alpha)*pnl_fade(point,in.header)*window_coverage(point);
