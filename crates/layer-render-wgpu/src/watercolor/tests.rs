@@ -10196,3 +10196,213 @@ fn small_stroke_before_ribbon_is_ready_matches_ordered_bit_for_bit() {
     assert!(!unready_p.ribbon_ready(), "small stroke fallback must not compile ribbon synchronously");
     assert_all_eight_outputs_bit_exact(&h, &unready, &ready, &tiles, 0, "small stroke before ribbon ready");
 }
+
+#[test]
+fn branchless_unpack_and_settle_match_branching_form_bit_for_bit() {
+    let h = Harness::new(true);
+    let sim = include_str!("sim.wgsl");
+
+    let shader = format!(
+        "{}\n{}\n{}\n{}\n{}\n{}",
+        CellPitch::Fine.shader_header(),
+        include_str!("../paper_sample.wgsl"),
+        include_str!("../selection_clip.wgsl"),
+        include_str!("../native_tiles/color_mode.wgsl"),
+        sim,
+        r#"
+fn old_pack_uf16_up(v: f32) -> u32 {
+    if v <= 0.0 { return 0u; }
+    let b = bitcast<u32>(v);
+    let e = b >> 23u;
+    if e < 97u { return 0x0400u; }
+    let q = ((e - 96u) << 10u) | ((b >> 13u) & 0x3FFu);
+    return min(q + select(0u, 1u, (b & 0x1FFFu) != 0u), 0xFFFFu);
+}
+fn old_unpack_uf16(u: u32) -> f32 {
+    if u == 0u { return 0.0; }
+    return bitcast<f32>((((u >> 10u) + 96u) << 23u) | ((u & 0x3FFu) << 13u));
+}
+fn old_pack_uf11_up(v: f32) -> u32 {
+    if v <= 0.0 { return 0u; }
+    let b = bitcast<u32>(v);
+    let e = b >> 23u;
+    if e < 108u { return 64u; }
+    let q = ((e - 107u) << 6u) | ((b >> 17u) & 63u);
+    return min(q + select(0u, 1u, (b & 0x1FFFFu) != 0u), 0x7FFu);
+}
+fn old_unpack_uf11(u: u32) -> f32 {
+    if u == 0u { return 0.0; }
+    return bitcast<f32>((((u >> 6u) + 107u) << 23u) | ((u & 63u) << 17u));
+}
+@group(0) @binding(98) var<storage, read> f32_cases: array<u32>;
+@group(0) @binding(99) var<storage, read_write> mismatches: array<atomic<u32>, 4>;
+@compute @workgroup_size(64)
+fn check_unpack(@builtin(global_invocation_id) id: vec3<u32>) {
+    let u = id.x;
+    if u < 65536u {
+        if bitcast<u32>(unpack_uf16(u)) != bitcast<u32>(old_unpack_uf16(u)) {
+            atomicAdd(&mismatches[0], 1u);
+        }
+    }
+    if u < 2048u {
+        if bitcast<u32>(unpack_uf11(u)) != bitcast<u32>(old_unpack_uf11(u)) {
+            atomicAdd(&mismatches[1], 1u);
+        }
+    }
+    if u < arrayLength(&f32_cases) {
+        let v = bitcast<f32>(f32_cases[u]);
+        if pack_uf16_up(v) != old_pack_uf16_up(v) {
+            atomicAdd(&mismatches[2], 1u);
+        }
+        if pack_uf11_up(v) != old_pack_uf11_up(v) {
+            atomicAdd(&mismatches[3], 1u);
+        }
+    }
+}"#,
+    );
+    let f32_cases: Vec<u32> = vec![
+        0x0000_0000, 0x8000_0000, 0xBF80_0000, 0x8000_0001,
+        0x0000_0001, 0x0000_00FF, 0x0040_0000, 0x007F_FFFF,
+        0x0080_0000, (96u32 << 23), (96u32 << 23) | 0x007F_FFFF,
+        (97u32 << 23), (97u32 << 23) | 1, (97u32 << 23) | 0x1FFF, (97u32 << 23) | 0x2000,
+        (107u32 << 23) | 0x007F_FFFF, (108u32 << 23), (108u32 << 23) | 1,
+        (108u32 << 23) | 0x1FFFF, (108u32 << 23) | 0x20000,
+        0.0001f32.to_bits(), 0.5f32.to_bits(), 1.0f32.to_bits(), 2.5f32.to_bits(),
+        (159u32 << 23) | 0x007F_FFFF, (160u32 << 23), 1e20f32.to_bits(),
+        f32::INFINITY.to_bits(), f32::NEG_INFINITY.to_bits(), f32::NAN.to_bits(),
+    ];
+    let module = h.r.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: None, source: wgpu::ShaderSource::Wgsl(shader.into()),
+    });
+    let pipeline = h.r.device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+        label: None, layout: None, module: &module, entry_point: Some("check_unpack"),
+        compilation_options: Default::default(), cache: None,
+    });
+    let cases_buf = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, usage: wgpu::BufferUsages::STORAGE,
+        contents: &f32_cases.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>(),
+    });
+    let out_buf = h.r.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: None, usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+        contents: &[0u8; 16],
+    });
+    let read_buf = h.r.device.create_buffer(&wgpu::BufferDescriptor {
+        label: None, size: 16, usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false,
+    });
+    let bind = h.r.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: None, layout: &pipeline.get_bind_group_layout(0),
+        entries: &[
+            wgpu::BindGroupEntry { binding: 98, resource: cases_buf.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 99, resource: out_buf.as_entire_binding() },
+        ],
+    });
+    let mut encoder = h.r.device.create_command_encoder(&Default::default());
+    {
+        let mut pass = encoder.begin_compute_pass(&Default::default());
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bind, &[]);
+        pass.dispatch_workgroups(65536 / 64, 1, 1);
+    }
+    encoder.copy_buffer_to_buffer(&out_buf, 0, &read_buf, 0, 16);
+    h.r.queue.submit([encoder.finish()]);
+    let raw = h.mapped(&read_buf);
+    let counts: [u32; 4] = std::array::from_fn(|i| u32::from_le_bytes(raw[i * 4..i * 4 + 4].try_into().unwrap()));
+    assert_eq!(counts, [0, 0, 0, 0], "branchless pack/unpack mismatches [uf16, uf11, p16u, p11u]: {counts:?}");
+
+    let old_pack = r#"fn pack_uf16_up(v: f32) -> u32 {
+    if v <= 0.0 { return 0u; }
+    let b = bitcast<u32>(v);
+    let e = b >> 23u;
+    if e < 97u { return 0x0400u; }
+    let q = ((e - 96u) << 10u) | ((b >> 13u) & 0x3FFu);
+    return min(q + select(0u, 1u, (b & 0x1FFFu) != 0u), 0xFFFFu);
+}
+fn unpack_uf16(u: u32) -> f32 {
+    if u == 0u { return 0.0; }
+    return bitcast<f32>((((u >> 10u) + 96u) << 23u) | ((u & 0x3FFu) << 13u));
+}
+fn pack_uf16x2(a: f32, b: f32) -> u32 { return pack_uf16(a) | (pack_uf16(b) << 16u); }
+fn unpack_uf16x2(u: u32) -> vec2<f32> { return vec2<f32>(unpack_uf16(u & 0xFFFFu), unpack_uf16(u >> 16u)); }
+
+fn pack_uf11_up(v: f32) -> u32 {
+    if v <= 0.0 { return 0u; }
+    let b = bitcast<u32>(v);
+    let e = b >> 23u;
+    if e < 108u { return 64u; }
+    let q = ((e - 107u) << 6u) | ((b >> 17u) & 63u);
+    return min(q + select(0u, 1u, (b & 0x1FFFFu) != 0u), 0x7FFu);
+}
+fn unpack_uf11(u: u32) -> f32 {
+    if u == 0u { return 0.0; }
+    return bitcast<f32>((((u >> 6u) + 107u) << 23u) | ((u & 63u) << 17u));
+}"#;
+    let old_faces = r#"    let og = (word >> LINK_OPEN_SHIFT) & (word >> LINK_GATE_SHIFT) & 15u;
+    var in_e = vec3<f32>(0.0);
+    if (og & 1u) != 0u && (local.x < SLOT - 1 || (slots[index].axis.x != MISSING && !tile_is_dry_culled_ro(slots[index].axis.x))) {
+        let fa_e = textureLoad(flux_a_in, at + vec2<i32>(1, 0), 0);
+        in_e = vec3<f32>(unpack_uf16(fa_e.y >> 16u), unpack_uf16x2(fa_e.z));
+    }
+    var in_s = vec3<f32>(0.0);
+    if (og & 2u) != 0u && (local.y < SLOT - 1 || (slots[index].axis.y != MISSING && !tile_is_dry_culled_ro(slots[index].axis.y))) {
+        let fb_s = textureLoad(flux_b_in, at + vec2<i32>(0, 1), 0);
+        in_s = vec3<f32>(unpack_uf16(fb_s.y >> 16u), unpack_uf16x2(fb_s.z));
+    }
+    var in_w = vec3<f32>(0.0);
+    if (og & 4u) != 0u && (local.x > 0 || (slots[index].axis.z != MISSING && !tile_is_dry_culled_ro(slots[index].axis.z))) {
+        let fa_w = textureLoad(flux_a_in, at + vec2<i32>(-1, 0), 0);
+        in_w = vec3<f32>(unpack_uf16x2(fa_w.x), unpack_uf16(fa_w.y & 0xFFFFu));
+    }
+    var in_n = vec3<f32>(0.0);
+    if (og & 8u) != 0u && (local.y > 0 || (slots[index].axis.w != MISSING && !tile_is_dry_culled_ro(slots[index].axis.w))) {
+        let fb_n = textureLoad(flux_b_in, at + vec2<i32>(0, -1), 0);
+        in_n = vec3<f32>(unpack_uf16x2(fb_n.x), unpack_uf16(fb_n.y & 0xFFFFu));
+    }
+    let w2 = bitcast<f32>(fb_me.w);
+    let pigment = max((c0.yzw - (out_e + out_w + out_s + out_n)) + (in_w + in_e + in_n + in_s), vec3<f32>(0.0));"#;
+    let pack_start = sim.find("fn pack_uf16_up(").expect("sim.wgsl must define pack_uf16_up");
+    let pack_end = sim[pack_start..].find("\n\nfn pin_from_link(").expect("sim.wgsl must define pin_from_link") + pack_start;
+    let faces_start = sim.find("    let remain = c0.yzw - (out_e + out_w + out_s + out_n);").expect("sim.wgsl must define settle remain");
+    let faces_end = sim[faces_start..].find("\n    let film2 = max(w2 - cap, 0.0);").expect("sim.wgsl must define settle film2") + faces_start;
+    let old_sim = format!("{}{old_pack}{}{old_faces}{}", &sim[..pack_start], &sim[pack_end..faces_start], &sim[faces_end..]);
+    assert_ne!(old_sim, sim);
+
+    let extent = [768, 512];
+    let tiles = [[0, 0], [1, 0], [0, 1], [1, 1], [2, 0]];
+    for pitch in [CellPitch::Fine, CellPitch::Coarse] {
+        let current_p = Arc::new(Pipelines::for_pitch(&h.r.device, &h.r.queue, pitch));
+        let old_p = Arc::new(Pipelines::with_sim(&h.r.device, &h.r.queue, &old_sim, pitch));
+        for p in [&current_p, &old_p] {
+            crate::compile::execute(|| for kernel in p.kernels() { let _ = kernel.compile(); });
+        }
+        let scale = pitch.scale();
+        let slot = pitch.slot_cells();
+        let selection = make_selection_buffer(&h, extent, |gx, gy| {
+            let cx = gx / scale;
+            let cy = gy / scale;
+            !(cx == slot - 1 && cy < slot / 2)
+        });
+        let run_settle = |pipelines: Arc<Pipelines>| {
+            let mut layer = h.layer_with(pipelines, &tiles, extent);
+            layer.select(Some(&selection));
+            for &tile in &tiles {
+                h.set_tile(&layer, tile, |[x, y]| {
+                    if tile == [2, 0] {
+                        return Cell { state: [0.0; 4], pops: [0.0; 4], deposit: [0.0; 4], word: u32::MAX };
+                    }
+                    let w = if ((x + y) % 5) == 0 { 0.0 } else if ((x * 3 + y) % 7) == 0 { 0.04 } else { 1.4 };
+                    let r = if w > 0.0 { (((x * 7 + y * 5) % 13) as f32) / 12.0 } else { 0.0 };
+                    let g = if w > 0.0 { (((x * 3 + y * 11) % 11) as f32) / 10.0 } else { 0.0 };
+                    let b = if w > 0.0 { (((x + y * 2) % 9) as f32) / 8.0 } else { 0.0 };
+                    Cell { state: [w, r, g, b], pops: [w / 6.0; 4], deposit: [0.1 * r, 0.1 * g, 0.1 * b, w], word: u32::MAX }
+                });
+            }
+            let before = h.tile_field(&layer, 0, [0, 0]);
+            h.steps(&mut layer, 0..12, Look { drying: 1.0, rewet_lift: 0.4, pin: 0.7 });
+            assert_ne!(h.tile_field(&layer, 0, [0, 0]), before, "{pitch:?}: settle must advance state");
+            tiles.iter().map(|&t| (0..4).map(|f| h.tile_field(&layer, f, t)).collect::<Vec<_>>()).collect::<Vec<_>>()
+        };
+        let cur_fields = run_settle(current_p);
+        let old_fields = run_settle(old_p);
+        assert_eq!(cur_fields, old_fields, "{pitch:?}: branchless settle diverged from branching settle");
+    }
+}

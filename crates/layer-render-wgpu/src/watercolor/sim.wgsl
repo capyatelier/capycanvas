@@ -673,31 +673,27 @@ fn pack_uf16(v: f32) -> u32 {
     return min(q, 0xFFFFu);
 }
 fn pack_uf16_up(v: f32) -> u32 {
-    if v <= 0.0 { return 0u; }
     let b = bitcast<u32>(v);
     let e = b >> 23u;
-    if e < 97u { return 0x0400u; }
     let q = ((e - 96u) << 10u) | ((b >> 13u) & 0x3FFu);
-    return min(q + select(0u, 1u, (b & 0x1FFFu) != 0u), 0xFFFFu);
+    let hi = min(q + select(0u, 1u, (b & 0x1FFFu) != 0u), 0xFFFFu);
+    return select(select(hi, 0x0400u, e < 97u), 0u, v <= 0.0);
 }
 fn unpack_uf16(u: u32) -> f32 {
-    if u == 0u { return 0.0; }
-    return bitcast<f32>((((u >> 10u) + 96u) << 23u) | ((u & 0x3FFu) << 13u));
+    return select(bitcast<f32>((((u >> 10u) + 96u) << 23u) | ((u & 0x3FFu) << 13u)), 0.0, u == 0u);
 }
 fn pack_uf16x2(a: f32, b: f32) -> u32 { return pack_uf16(a) | (pack_uf16(b) << 16u); }
 fn unpack_uf16x2(u: u32) -> vec2<f32> { return vec2<f32>(unpack_uf16(u & 0xFFFFu), unpack_uf16(u >> 16u)); }
 
 fn pack_uf11_up(v: f32) -> u32 {
-    if v <= 0.0 { return 0u; }
     let b = bitcast<u32>(v);
     let e = b >> 23u;
-    if e < 108u { return 64u; }
     let q = ((e - 107u) << 6u) | ((b >> 17u) & 63u);
-    return min(q + select(0u, 1u, (b & 0x1FFFFu) != 0u), 0x7FFu);
+    let hi = min(q + select(0u, 1u, (b & 0x1FFFFu) != 0u), 0x7FFu);
+    return select(select(hi, 64u, e < 108u), 0u, v <= 0.0);
 }
 fn unpack_uf11(u: u32) -> f32 {
-    if u == 0u { return 0.0; }
-    return bitcast<f32>((((u >> 6u) + 107u) << 23u) | ((u & 63u) << 17u));
+    return select(bitcast<f32>((((u >> 6u) + 107u) << 23u) | ((u & 63u) << 17u)), 0.0, u == 0u);
 }
 
 fn pin_from_link(word: u32, paper_height: f32) -> f32 {
@@ -1068,29 +1064,43 @@ fn settle(@builtin(global_invocation_id) id: vec3<u32>, @builtin(workgroup_id) g
     let out_w = vec3<f32>(unpack_uf16(fa_me.y >> 16u), unpack_uf16x2(fa_me.z));
     let out_s = vec3<f32>(unpack_uf16x2(fb_me.x), unpack_uf16(fb_me.y & 0xFFFFu));
     let out_n = vec3<f32>(unpack_uf16(fb_me.y >> 16u), unpack_uf16x2(fb_me.z));
+    let remain = c0.yzw - (out_e + out_w + out_s + out_n);
     let og = (word >> LINK_OPEN_SHIFT) & (word >> LINK_GATE_SHIFT) & 15u;
+    let interior = u32(local.x < SLOT - 1)
+        | (u32(local.y < SLOT - 1) << 1u)
+        | (u32(local.x > 0) << 2u)
+        | (u32(local.y > 0) << 3u);
+    var nb_live = 0u;
+    if interior != 15u {
+        let ax = slots[index].axis;
+        for (var d = 0u; d < 4u; d += 1u) {
+            let nb = ax[d];
+            if nb != MISSING && !tile_is_dry_culled_ro(nb) { nb_live |= 1u << d; }
+        }
+    }
+    let live_faces = og & (interior | nb_live);
     var in_e = vec3<f32>(0.0);
-    if (og & 1u) != 0u && (local.x < SLOT - 1 || (slots[index].axis.x != MISSING && !tile_is_dry_culled_ro(slots[index].axis.x))) {
+    if (live_faces & 1u) != 0u {
         let fa_e = textureLoad(flux_a_in, at + vec2<i32>(1, 0), 0);
         in_e = vec3<f32>(unpack_uf16(fa_e.y >> 16u), unpack_uf16x2(fa_e.z));
     }
     var in_s = vec3<f32>(0.0);
-    if (og & 2u) != 0u && (local.y < SLOT - 1 || (slots[index].axis.y != MISSING && !tile_is_dry_culled_ro(slots[index].axis.y))) {
+    if (live_faces & 2u) != 0u {
         let fb_s = textureLoad(flux_b_in, at + vec2<i32>(0, 1), 0);
         in_s = vec3<f32>(unpack_uf16(fb_s.y >> 16u), unpack_uf16x2(fb_s.z));
     }
     var in_w = vec3<f32>(0.0);
-    if (og & 4u) != 0u && (local.x > 0 || (slots[index].axis.z != MISSING && !tile_is_dry_culled_ro(slots[index].axis.z))) {
+    if (live_faces & 4u) != 0u {
         let fa_w = textureLoad(flux_a_in, at + vec2<i32>(-1, 0), 0);
         in_w = vec3<f32>(unpack_uf16x2(fa_w.x), unpack_uf16(fa_w.y & 0xFFFFu));
     }
     var in_n = vec3<f32>(0.0);
-    if (og & 8u) != 0u && (local.y > 0 || (slots[index].axis.w != MISSING && !tile_is_dry_culled_ro(slots[index].axis.w))) {
+    if (live_faces & 8u) != 0u {
         let fb_n = textureLoad(flux_b_in, at + vec2<i32>(0, -1), 0);
         in_n = vec3<f32>(unpack_uf16x2(fb_n.x), unpack_uf16(fb_n.y & 0xFFFFu));
     }
     let w2 = bitcast<f32>(fb_me.w);
-    let pigment = max((c0.yzw - (out_e + out_w + out_s + out_n)) + (in_w + in_e + in_n + in_s), vec3<f32>(0.0));
+    let pigment = max(remain + (in_w + in_e + in_n + in_s), vec3<f32>(0.0));
     let film2 = max(w2 - cap, 0.0);
     let lifted = deposit.xyz * clamp(params.relift * clamp(film2 / 0.6, 0.0, 1.0), 0.0, 1.0);
     let m_pre = pigment + lifted;
