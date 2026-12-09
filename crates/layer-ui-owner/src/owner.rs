@@ -1355,7 +1355,7 @@ impl OwnerRuntime {
 
     fn launch_readiness(&self) -> layer_ui::LaunchReadiness {
         layer_ui::LaunchReadiness {
-            canvas: self.session.engine().backend().startup.canvas_ready,
+            canvas: self.session.engine().backend().startup.canvas_ready && !self.gallery.awaits_launch_drawing(),
             brush: self.session.paint_ready(),
             chrome: true,
             failed: self.session.rendering_suspended() || self.session.state().host_error.is_some(),

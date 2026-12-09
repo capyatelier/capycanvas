@@ -606,6 +606,10 @@ impl OwnerGallery {
         matches!(self.launch, Launch::Waiting)
     }
 
+    pub(super) fn awaits_launch_drawing(&self) -> bool {
+        self.is_enabled() && self.launch_pending() && self.state.screen == ScreenMode::Canvas
+    }
+
     pub(super) fn settle_launch(&mut self) {
         self.launch = Launch::Decided;
     }
@@ -972,6 +976,15 @@ impl OwnerRuntime {
         } else {
             self.spawn_apply_added_folders(saved_added);
         }
+    }
+
+    pub(super) fn open_gallery_without_launch_drawing(&mut self) {
+        if !self.gallery.awaits_launch_drawing() {
+            return;
+        }
+        self.gallery.state.open_last_view(&layer_ui::gallery::LastView::default());
+        self.gallery.canvas_idle = self.drawing_tabs.startup_replaceable && !self.session.state().document_file.modified;
+        self.publish_gallery_snapshot();
     }
 
     fn show_screen(&mut self, screen: ScreenMode) {
@@ -9093,8 +9106,19 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn drive_launch(owner: &mut OwnerFixture, turns: usize) {
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        for _ in 0..turns {
+            owner.deliver();
+            owner.turn();
+            owner.report_launch_presented();
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     #[test]
-    fn launch_reveals_the_last_drawing_first_when_the_painter_left_from_the_canvas() {
+    fn canvas_launch_keeps_the_cover_until_recovery_restores_the_painters_drawing() {
         let (dir, roots) = temp_roots("launch-last-drawing");
         let primary = dir.join("documents");
         std::fs::create_dir_all(&primary).unwrap();
@@ -9112,15 +9136,49 @@ mod tests {
             assert!(settle_until(&mut first, |owner| owner.runtime().close_state == WindowCloseState::Closed));
         }
 
-        let mut owner = launch_with_recovery(&roots, &primary, false);
-        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
+        let mut owner = OwnerFixture::with_gallery_holding(
+            [1200, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true),
+            &["capy-recovery"],
+        );
+        drive_launch(&mut owner, 200);
+        assert!(revealed_snapshots(&owner).is_empty(), "the cover stays up while the painter's drawing is being restored");
+        owner.hold_lane("capy-recovery", false);
         reveal_launch(&mut owner);
         let revealed = revealed_snapshots(&owner);
         let first = revealed.first().expect("a revealed snapshot");
         assert_eq!(first.gallery.screen, ScreenMode::Canvas);
-        assert!(active_tab_title(first).is_some_and(|title| title.starts_with("Fern")), "{:?}", active_tab_title(first));
+        assert!(
+            revealed.iter().all(|snapshot| active_tab_title(snapshot).is_some_and(|title| title.starts_with("Fern"))),
+            "{:?}",
+            revealed.iter().map(|snapshot| active_tab_title(snapshot)).collect::<Vec<_>>()
+        );
         assert!(revealed.iter().all(|snapshot| snapshot.gallery.screen == ScreenMode::Canvas));
         assert_eq!(owner.session().engine().document().artwork.paint.iter().count(), 2);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canvas_launch_with_no_drawing_to_restore_reveals_the_gallery_root() {
+        let (dir, roots) = temp_roots("launch-canvas-nothing");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(roots.settings().parent().unwrap()).unwrap();
+        let saved = r#"{"last_view":{"screen":"canvas"}}"#;
+        std::fs::write(roots.settings(), saved).unwrap();
+        let mut owner = launch_with_recovery(&roots, &primary, false);
+        reveal_launch(&mut owner);
+        let revealed = revealed_snapshots(&owner);
+        assert!(!revealed.is_empty());
+        assert!(
+            revealed.iter().all(|snapshot| (snapshot.gallery.screen, &snapshot.gallery.route) == (ScreenMode::Gallery, &GalleryRoute::Root)),
+            "{:?}",
+            revealed.iter().map(|snapshot| snapshot.gallery.screen).collect::<Vec<_>>()
+        );
+        assert!(owner.runtime().is_canvas_idle());
+        assert_eq!(std::fs::read_to_string(roots.settings()).unwrap(), saved, "falling back to the gallery never writes the last view");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

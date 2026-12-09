@@ -346,6 +346,9 @@ impl OwnerRuntime {
         {
             eprintln!("capy-owner recovery: {error}");
         }
+        if target_tab.is_none() {
+            self.open_gallery_without_launch_drawing();
+        }
         self.gallery.settle_launch();
     }
 

@@ -54,7 +54,9 @@ const press = async ([x, y]) => {
   await new Promise(resolve => setTimeout(resolve, 60));
   await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
 };
-const canvasShown = `[...document.querySelectorAll('.ctk-a11y [aria-label]')].some(element => element.getAttribute('aria-label') === 'Drawing canvas')`;
+const labels = `[...document.querySelectorAll('.ctk-a11y [aria-label]')].map(element => element.getAttribute('aria-label'))`;
+const canvasShown = `${labels}.includes('Drawing canvas')`;
+const drawingName = `document.title.split(/ [—–-] /)[0].replace(/^[*•] ?/, '')`;
 const lastView = `(() => { const saved = localStorage.getItem('layer.preferences.v1'); return saved === null ? null : JSON.parse(saved).last_view?.screen ?? 'gallery'; })()`;
 const sampler = `(() => {
   const frames = window.__launchFrames = [];
@@ -66,7 +68,9 @@ const sampler = `(() => {
       document.activeElement.blur();
       reading = true;
     }
-    frames.push({canvas: ${canvasShown}, gallery: !!${control(/^New(?:…|$)/)}, splash: document.documentElement.dataset.launchView ?? 'canvas'});
+    const name = sessionStorage.getItem('launch-view-drawing');
+    frames.push({canvas: ${canvasShown}, gallery: !!${control(/^New(?:…|$)/)}, splash: document.documentElement.dataset.launchView ?? 'canvas',
+      named: !!name && ${labels}.some(label => label.replace(/^[*•] ?/, '').split(/ [—–-] |, /)[0] === name)});
     requestAnimationFrame(tick);
   };
   requestAnimationFrame(tick);
@@ -87,6 +91,8 @@ try {
   await press(newDrawing);
   await until(canvasShown, 'New opens a canvas');
   await until(`${lastView} === 'canvas'`, 'the canvas is saved as the last view');
+  const name = await until(drawingName, 'the new drawing has a name');
+  await until(`${labels}.some(label => label.includes(${JSON.stringify(name)}))`, `the canvas names ${name}`);
   await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas offers Gallery'));
   await until(`${lastView} === 'gallery'`, 'leaving for the gallery saves it as the last view');
 
@@ -99,8 +105,40 @@ try {
   const canvasFrames = recorded.filter(frame => frame.canvas).length;
   assert.equal(canvasFrames, 0, `reloading from the gallery showed the canvas in ${canvasFrames} of ${recorded.length} frames`);
   assert.ok(recorded.every(frame => frame.splash === 'gallery'), 'the splash takes the gallery colours from its first frame');
+
+  await cdp.evaluate(`sessionStorage.setItem('launch-view-drawing', ${JSON.stringify(name)})`);
+  const tile = `(() => {
+    const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => element.getAttribute('aria-label').includes(${JSON.stringify(name)}) && element.getBoundingClientRect().width > 0 && element.getBoundingClientRect().y > 65);
+    if (!found) return null;
+    const box = found.getBoundingClientRect();
+    return [box.x + box.width / 2, box.y + box.height / 2];
+  })()`;
+  await press(await until(tile, `the gallery shows ${name}`));
+  await until(`${canvasShown} && ${lastView} === 'canvas'`, `${name} opens on the canvas`);
+  await new Promise(resolve => setTimeout(resolve, 1000));
+  const [x, y] = [700, 450];
+  await mouse({type: 'mouseMoved', x, y});
+  await mouse({type: 'mousePressed', x, y, button: 'left', buttons: 1, clickCount: 1});
+  for (let step = 1; step <= 20; step++) {
+    await mouse({type: 'mouseMoved', x: x + step * 10, y: y + step * 4, button: 'left', buttons: 1});
+    await new Promise(resolve => setTimeout(resolve, 16));
+  }
+  await mouse({type: 'mouseReleased', x: x + 200, y: y + 80, button: 'left', buttons: 0, clickCount: 1});
+  await new Promise(resolve => setTimeout(resolve, 6000));
+
+  const restored = cdp.once('Page.loadEventFired', 60000);
+  await cdp.call('Page.reload', {ignoreCache: false});
+  await restored;
+  await until(`!document.getElementById('launch') && window.__launchFrames.some(frame => frame.canvas && frame.named)`, `the reload shows ${name}`);
+  await new Promise(resolve => setTimeout(resolve, 3000));
+  const drawingFrames = await cdp.evaluate('window.__launchFrames');
+  const named = drawingFrames.findIndex(frame => frame.canvas && frame.named);
+  const after = drawingFrames.slice(named);
+  const other = after.filter(frame => !frame.canvas || !frame.named).length;
+  assert.equal(other, 0, `after reloading, ${name} gave way to another view in ${other} of ${after.length} frames`);
+  assert.ok(drawingFrames.every(frame => frame.splash === 'canvas'), 'the splash keeps the canvas colours for a canvas launch');
   assert.deepEqual(cdp.errors, []);
-  console.log(`Launch view smoke: none of ${recorded.length} frames after reloading from the gallery showed the canvas`);
+  console.log(`Launch view smoke: none of ${recorded.length} frames after reloading from the gallery showed the canvas; reloading from ${name} reopened it and kept it for all ${after.length} frames after it appeared`);
 } finally {
   await cdp.close();
   server.close();
