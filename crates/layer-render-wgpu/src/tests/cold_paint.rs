@@ -985,14 +985,20 @@ fn tier_renderer(document: &Document, limit: u64) -> ColdRenderer {
 }
 fn polls_until_ready(r: &mut WgpuRasterizer, id: SourceTarget) -> (usize, u64) {
     pollster::block_on(crate::thumbnails::prepare_pipelines(r));
-    let (mut polls, before) = (0, r.metrics.thumbnail_pages);
+    let (mut polls, mut attempts, before) = (0, 0, r.metrics.thumbnail_pages);
     loop {
         let pages = r.metrics.thumbnail_pages;
-        polls += 1;
-        let ready = r.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap().is_ready();
-        assert!(r.metrics.thumbnail_pages - pages <= crate::thumbnails::BATCH_PAGES as u64, "one poll reduces at most a batch of pages");
-        if ready { return (polls, r.metrics.thumbnail_pages - before); }
-        assert!(polls < 1000);
+        attempts += 1;
+        let batch = r.prepare_thumbnail_batch(ThumbnailTarget::Source(id)).unwrap();
+        let delta = r.metrics.thumbnail_pages - pages;
+        if batch == crate::ThumbnailBatch::Waiting {
+            assert_eq!(delta, 0, "a poll waiting on async source decode reduces no pages");
+        } else {
+            polls += 1;
+            assert!(delta <= crate::thumbnails::BATCH_PAGES as u64, "one poll reduces at most a batch of pages");
+            if batch.is_ready() { return (polls, r.metrics.thumbnail_pages - before); }
+        }
+        assert!(attempts < 1000);
         complete(r);
         pollster::block_on(r.await_image_decode()).unwrap();
     }

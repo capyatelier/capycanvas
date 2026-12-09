@@ -2716,6 +2716,7 @@ mod tests {
         let red=crate::layer_tests::page_bytes(&renderer,&texture);
         renderer.set_canvas_transition(layer_render::CanvasFade::WAITING);
         let mut b=paint_document(extent,"blue");
+        b.artwork.id=a.artwork.id;
         set_source(&mut b,layer_core::color::source::rgba8_source(extent,|_,_|[0,0,255,255]));
         renderer.prepare_startup(&b,&layer_core::default_brush(layer_core::DefaultBrushPreset::GPen),false).unwrap();
         pollster::block_on(presenter.prepare(&renderer)).unwrap();
