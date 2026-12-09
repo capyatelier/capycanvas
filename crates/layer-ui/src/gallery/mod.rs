@@ -316,6 +316,43 @@ pub enum GalleryRoute {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "screen", rename_all = "snake_case")]
+pub enum LastView {
+    Gallery {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        location: Option<FolderId>,
+        #[serde(default)]
+        route: GalleryRoute,
+    },
+    Canvas,
+}
+
+impl Default for LastView {
+    fn default() -> Self {
+        Self::Gallery { location: None, route: GalleryRoute::Root }
+    }
+}
+
+impl LastView {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let Self::Gallery { location, route } = self else { return Ok(()) };
+        if let Some(folder) = location {
+            folder.validate()?;
+        }
+        match route {
+            GalleryRoute::Stack { name } if validate_stack_name(name, &[], None).ok().as_ref() != Some(name) => {
+                Err("Invalid gallery folder name".into())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryDrawing {
     pub id: GalleryRef,
     pub name: String,
@@ -826,14 +863,6 @@ pub fn new_drawing_menu(
     }
 }
 
-pub fn launch_screen(recovered_unsaved_work: bool) -> ScreenMode {
-    if recovered_unsaved_work {
-        ScreenMode::Canvas
-    } else {
-        ScreenMode::Gallery
-    }
-}
-
 pub fn show_in_files_label(platform: Platform, localization: &Localizer) -> std::sync::Arc<str> {
     localization.text(match platform {
         Platform::Mac => MessageId::GALLERY_ACTION_SHOW_IN_FINDER,
@@ -889,6 +918,27 @@ pub fn gallery_item_a11y_label(item: &GalleryItem, localization: &Localizer) -> 
 }
 
 impl GalleryState {
+    pub fn last_view(&self) -> LastView {
+        match self.screen {
+            ScreenMode::Canvas => LastView::Canvas,
+            ScreenMode::Gallery => LastView::Gallery {
+                location: self.active_location.clone(),
+                route: self.route.clone(),
+            },
+        }
+    }
+
+    pub fn open_last_view(&mut self, view: &LastView) {
+        match view {
+            LastView::Canvas => self.screen = ScreenMode::Canvas,
+            LastView::Gallery { location, route } => {
+                self.screen = ScreenMode::Gallery;
+                self.active_location = location.clone();
+                self.route = route.clone();
+            }
+        }
+    }
+
     pub fn primary_folder(&self) -> Option<&GalleryFolder> {
         self.folders.iter().find(|folder| folder.role == FolderRole::Primary).or_else(|| self.folders.first())
     }
@@ -1338,6 +1388,10 @@ impl GalleryState {
     pub fn prune_selection(&mut self) {
         let live: BTreeSet<GalleryRef> = self.effective_drawings().map(|d| d.id.clone()).collect();
         self.selected.retain(|id| live.contains(id));
+        if self.active_location.as_ref().is_some_and(|id| !self.folders.iter().any(|folder| &folder.id == id)) {
+            self.active_location = None;
+            self.route = GalleryRoute::Root;
+        }
         if matches!(self.route, GalleryRoute::Trash) && self.trash_count() == 0 {
             self.route = GalleryRoute::Root;
             self.select_mode = false;

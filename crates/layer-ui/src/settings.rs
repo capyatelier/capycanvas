@@ -155,6 +155,8 @@ pub struct Settings {
     pub gallery_sidebar_hidden: bool,
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::lenient::vec")]
     pub gallery_added_folders: Vec<SavedAddedFolder>,
+    #[serde(skip_serializing_if = "crate::gallery::LastView::is_default")]
+    pub last_view: crate::gallery::LastView,
     #[serde(skip_serializing_if = "WatercolorDrying::is_default")]
     pub watercolor_drying: WatercolorDrying,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -296,6 +298,7 @@ impl Default for Settings {
             keep_outline_widths: false,
             gallery_sidebar_hidden: false,
             gallery_added_folders: Vec::new(),
+            last_view: crate::gallery::LastView::default(),
             watercolor_drying: WatercolorDrying::default(),
             keymap: None,
             slider_bookmarks: BTreeMap::new(),
@@ -394,6 +397,7 @@ impl Settings {
             .validate(self.watercolor_drying.seconds(), MessageId::TOOL_SETTING_DRYING_TIME)
             .map_err(|reason| reason.message(localization))?;
         self.feedback_config().validate().map_err(|e| e.to_string())?;
+        self.last_view.validate()?;
         self.validate_shortcuts()
     }
     pub(crate) fn feedback_config(&self) -> layer_engine::InstantFeedbackConfig {

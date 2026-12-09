@@ -250,6 +250,7 @@ struct StartOptions {
     gallery: Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
     detached_spawns: bool,
     runtime_clock: Option<Arc<dyn ctk_runtime::platform::RuntimeClock>>,
+    held_lanes: Vec<String>,
 }
 
 impl OwnerFixture {
@@ -292,9 +293,19 @@ impl OwnerFixture {
         storage: layer_host::StorageRoots,
         gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
     ) -> Self {
+        Self::with_gallery_holding(initial_logical, storage, gallery, &[])
+    }
+
+    pub(super) fn with_gallery_holding(
+        initial_logical: [u32; 2],
+        storage: layer_host::StorageRoots,
+        gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
+        held_lanes: &[&str],
+    ) -> Self {
         let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
         platform.system_settings().publish(SystemSettings::default());
-        Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, ..Default::default() })
+        let held_lanes = held_lanes.iter().map(|name| (*name).to_owned()).collect();
+        Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, held_lanes, ..Default::default() })
     }
 
     pub(super) fn with_gallery_and_platform(
@@ -339,7 +350,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -362,6 +373,9 @@ impl OwnerFixture {
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });
+        for name in &held_lanes {
+            lanes.gate(name).set(true);
+        }
         let startup_doc = layer_ui::startup_drawing(None, &localization).unwrap();
         let (renderer, mut worker) = RenderWorker::detached(startup_doc.composition().color, wake.clone(), waker.clone());
         let keys_handled = Arc::new(std::sync::atomic::AtomicU64::new(0));

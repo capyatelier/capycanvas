@@ -3560,6 +3560,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                 save_settings = true;
                 (SETTINGS, false)
             }
+            UiAction::SetGalleryLastView { view } => {
+                if self.state.settings.last_view == view {
+                    return Ok(UiChange::default());
+                }
+                view.validate()?;
+                self.state.settings.last_view = view;
+                save_settings = true;
+                (SETTINGS, false)
+            }
             UiAction::Phone { action } => {
                 let mut cancelled = 0;
                 match action {

@@ -1852,6 +1852,7 @@ pub enum UiAction {
     Gallery { action: GalleryAction },
     GallerySidebar { open: bool },
     SetGalleryAddedFolders { folders: Vec<SavedAddedFolder> },
+    SetGalleryLastView { view: gallery::LastView },
     TextEdit { action: TextEditAction },
     DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },
@@ -2228,6 +2229,7 @@ impl UiAction {
                 | Self::RestoreSettings { .. }
                 | Self::RestoreSavedSettings { .. }
                 | Self::SetGalleryAddedFolders { .. }
+                | Self::SetGalleryLastView { .. }
                 | Self::MeasureColumnDrawers { .. }
                 | Self::MeasureDrawerTiles { .. }
                 | Self::MeasureColumnScroll { .. }

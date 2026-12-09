@@ -72,9 +72,7 @@ pub(super) struct OwnerRecovery {
     closing: bool,
     last_error: Option<String>,
     active_key: Option<String>,
-    recovered_unsaved: bool,
     active_recovered_tab: Option<u64>,
-    first_recovered_dirty_tab: Option<u64>,
     launch_notified: bool,
 }
 
@@ -170,7 +168,7 @@ impl OwnerRecovery {
         Ok(Self {
             lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
             closed: BTreeSet::new(), held: BTreeMap::new(), next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
-            active_key: None, recovered_unsaved: false, active_recovered_tab: None, first_recovered_dirty_tab: None, launch_notified: false,
+            active_key: None, active_recovered_tab: None, launch_notified: false,
         })
     }
 
@@ -333,26 +331,22 @@ impl OwnerRuntime {
     }
 
     fn finish_gallery_recovery_launch(&mut self) {
-        let (recovered_unsaved, target_tab) = {
+        let target_tab = {
             let Some(recovery) = self.recovery.as_mut() else { return };
             if recovery.launch_notified {
                 return;
             }
             recovery.launch_notified = true;
-            (
-                recovery.recovered_unsaved,
-                recovery.active_recovered_tab.or(recovery.first_recovered_dirty_tab),
-            )
+            recovery.active_recovered_tab
         };
-        if recovered_unsaved
-            && self.gallery.launch_pending()
+        if self.gallery.launch_pending()
             && let Some(target) = target_tab
             && target != self.drawing_tabs.selected()
             && let Err(error) = self.select_drawing_tab_without_flush(&target.to_string())
         {
             eprintln!("capy-owner recovery: {error}");
         }
-        self.on_gallery_recovery_finished(recovered_unsaved);
+        self.gallery.settle_launch();
     }
 
     fn show_next_set_aside(&mut self) {
@@ -398,14 +392,9 @@ impl OwnerRuntime {
         self.finish_active_session_swap()?;
         let live = self.drawing_tabs.selected();
         self.register_adopted_gallery_tab(live);
-        let recovered_unsaved = self.session.state().document_file.recovered && self.session.state().document_file.modified;
         let recovery = self.recovery.as_mut().ok_or("Session recovery stopped")?;
-        if recovered_unsaved {
-            recovery.recovered_unsaved = true;
-            if recovery.active_key.as_deref() == Some(drawing.key.as_str()) {
-                recovery.active_recovered_tab = Some(live);
-            }
-            recovery.first_recovered_dirty_tab.get_or_insert(live);
+        if recovery.active_key.as_deref() == Some(drawing.key.as_str()) {
+            recovery.active_recovered_tab = Some(live);
         }
         recovery.stores.as_ref().ok_or("Session recovery stopped")?.install_storage(live, &self.session)?;
         recovery.installed.insert(live);

@@ -239,17 +239,47 @@ fn trash_retention_is_30_days_lenient_and_clock_safe() {
 }
 
 #[test]
-fn launch_screen_starts_in_gallery_unless_recovered_work_exists() {
-    let first_launch_empty = false;
-    let first_launch_with_drawings = false;
-    let clean_close = false;
-    let unclean_stop_nothing_unsaved = false;
-    let recovered_work = true;
-    assert_eq!(launch_screen(first_launch_empty), ScreenMode::Gallery);
-    assert_eq!(launch_screen(first_launch_with_drawings), ScreenMode::Gallery);
-    assert_eq!(launch_screen(clean_close), ScreenMode::Gallery);
-    assert_eq!(launch_screen(unclean_stop_nothing_unsaved), ScreenMode::Gallery);
-    assert_eq!(launch_screen(recovered_work), ScreenMode::Canvas);
+fn last_view_reopens_the_gallery_place_or_the_canvas_and_starts_fresh_installs_at_the_gallery_root() {
+    let art = FolderId("added-art".into());
+    let folder = |id: FolderId, role| GalleryFolder { id, role, kind: GalleryFolderKind::OnDevice, access: GalleryAccessState::Ready };
+    let studies = GalleryRoute::Stack { name: "Studies".into() };
+    let mut left = GalleryState {
+        screen: ScreenMode::Gallery,
+        active_location: Some(art.clone()),
+        route: studies.clone(),
+        ..Default::default()
+    };
+    let saved = left.last_view();
+    assert_eq!(saved, LastView::Gallery { location: Some(art.clone()), route: studies.clone() });
+    let mut reopened = GalleryState::default();
+    reopened.open_last_view(&saved);
+    assert_eq!((reopened.screen, reopened.active_location.clone(), reopened.route.clone()), (ScreenMode::Gallery, Some(art.clone()), studies.clone()));
+
+    left.screen = ScreenMode::Canvas;
+    assert_eq!(left.last_view(), LastView::Canvas);
+    reopened.open_last_view(&LastView::Canvas);
+    assert_eq!(reopened.screen, ScreenMode::Canvas);
+
+    let mut fresh = GalleryState::default();
+    fresh.open_last_view(&LastView::default());
+    assert_eq!((fresh.screen, fresh.active_location, fresh.route), (ScreenMode::Gallery, None, GalleryRoute::Root));
+
+    assert!(saved.validate().is_ok());
+    assert!(LastView::Gallery { location: Some(FolderId("a/b".into())), route: GalleryRoute::Root }.validate().is_err());
+    assert!(LastView::Gallery { location: None, route: GalleryRoute::Stack { name: " ".into() } }.validate().is_err());
+
+    let mut listed = GalleryState {
+        screen: ScreenMode::Gallery,
+        folders: vec![folder(FolderId::primary(), FolderRole::Primary), folder(art.clone(), FolderRole::Custom)],
+        drawings: vec![drawing(art.clone(), "Studies/Fern.capy", "Fern", Some("Studies"), 10)],
+        ..Default::default()
+    };
+    listed.open_last_view(&saved);
+    listed.prune_selection();
+    assert_eq!((listed.active_location.clone(), listed.route.clone()), (Some(art.clone()), studies.clone()));
+    listed.folders.retain(|folder| folder.id != art);
+    listed.prune_selection();
+    assert_eq!((listed.active_location, listed.route), (None, GalleryRoute::Root));
 }
 
 #[test]
