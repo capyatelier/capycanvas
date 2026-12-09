@@ -9,7 +9,7 @@ use layer_ui::{Bounds, WorkspaceInput, CanvasBarContext, CanvasBarMenuId, Comman
     DialogPresentation, DialogRole, NoticePlacement, UiAction, UiSnapshot, dialog_escape, pending_close_confirm};
 use layer_ui_kit::components::form::{FormEvent, FormPart, FormPress, FormTarget};
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
-use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, PageDialog, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
+use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, NoticeToast, PageDialog, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::{bounds_to_rect, components::form::FormSwatch};
 use layer_ui_kit::components::surface::GlassState;
 use crate::{
@@ -159,6 +159,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
+            || (!ctx.frame().canvas_chrome_visible && s.host.notice.is_some())
     })
 }
 
@@ -180,6 +181,18 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
     let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
+    let screen_notice = inputs.read_ref(|ctx| (!ctx.frame().canvas_chrome_visible).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
+    let notice_placement = inputs.read(|ctx| {
+        let f = ctx.frame();
+        let safe = f.chrome.insets.safe_area;
+        NoticePlacement::within(Bounds {
+            x: safe.left,
+            y: safe.top,
+            width: (f.viewport[0] - safe.left - safe.right).max(0.0),
+            height: (f.viewport[1] - safe.top - safe.bottom).max(0.0),
+        })
+    });
+    let notice_transform = inputs.read(|ctx| ctx.state().allocator.id_for(PropertyTarget::Surface(a11y::CANVAS_NOTICE_NODE_ID)));
     let active_editor = search.as_deref().and_then(Option::as_ref)
         .and_then(|search| Some((search, inputs.current_frame().state().command_search.field())).filter(|(_, field)| field.is_open()));
     let ctx = inputs.current_frame();
@@ -193,7 +206,8 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let progress = frame.snapshot.and_then(|snap| snap.progress.as_deref()).map(|job| ProgressDialog::for_job(job, &cancel, frame.now_ns));
     let prompt = AlertPrompt::top(pending, recovery, session_recovery);
     let transforms = |node| state.allocator.id_for(PropertyTarget::Surface(node));
-    let view = DialogView { area: wa, viewport, presentation: alert, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
+    let notice = screen_notice.as_ref().map(|notice| NoticeToast { notice, placement: notice_placement, transform: notice_transform });
+    let view = DialogView { area: wa, viewport, presentation: alert, notice, search: active_editor, alert: prompt, pages, progress, transforms: &transforms };
     let overlay = out.begin_overlay();
     let mut missing = Vec::new();
     let parts = mount_dialogs(out, ComponentKey::Popups, mount, loc, theme, view, &mut missing);
@@ -413,6 +427,9 @@ fn popup_part_update(ctx: &CapyEventCtx<'_>, part: &OverlayPart, hit: LocalHit) 
         return Update::intent(AppIntent::from(action));
     }
     if state.snapshot.as_deref().is_some_and(modal_open) { return Update::consumed(); }
+    if matches!(part, P::NoticeAction { .. }) {
+        return canvas_part_intent(state, ctx.hits(), part, hit).map_or_else(Update::consumed, Update::intent);
+    }
     let Some(search) = state.snapshot.as_deref().and_then(|s| s.command_search.as_ref().as_ref()) else { return Update::ignored() };
     match part {
         P::DialogScrim | P::CommandSearchClose => Update::intent(AppIntent::from(UiAction::CommandSearch { action: CommandSearchAction::Close })),
@@ -1161,5 +1178,104 @@ mod tests {
                 }));
             }
         }
+    }
+
+    #[test]
+    fn gallery_screen_renders_and_exposes_host_notice_without_blocking_tiles() {
+        use layer_ui::gallery::{CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem, GalleryRef, GalleryRoute, GalleryView, ScreenMode};
+        use layer_ui::{NoticeAction, NoticeActionId};
+
+        let mut session = make_session();
+        let mut snap = snapshot_of(&mut session);
+        let drawing_id = GalleryRef {
+            folder: FolderId::primary(),
+            entry: GalleryEntryId::new("Harbour.capy").unwrap(),
+        };
+        let notice_text = "Kept both copies of \u{201c}Harbour\u{201d}. Your copy was saved as \u{201c}Harbour (iPad)\u{201d}.";
+        snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![GalleryItem::Drawing(GalleryDrawing {
+                id: drawing_id.clone(),
+                name: "Harbour".into(),
+                stack: None,
+                canvas_size: Some([1200, 900]),
+                modified_ms: 1_700_000_000_000,
+                bytes: 4096,
+                cloud: CloudState::Local,
+                on_this_device: false,
+                open_tab: None,
+                deleted_ms: None,
+                original_stack: None,
+                has_import_report: false,
+                has_import_notes: false,
+                importing: false,
+            })],
+            ..GalleryView::default()
+        });
+        Arc::make_mut(&mut snap.host).notice = Some(Notice {
+            id: 42,
+            name: "Notice".into(),
+            text: notice_text.into(),
+            actions: vec![NoticeAction {
+                id: NoticeActionId::Undo,
+                label: "Undo".into(),
+                accent: false,
+                enabled: true,
+                reason: None,
+            }],
+        });
+
+        let viewport = [390.0, 844.0];
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.set_window_chrome(ctk::WindowChromeState {
+            insets: ctk::WindowInsets {
+                safe_area: ctk::EdgeInsets { left: 0.0, top: 47.0, right: 0.0, bottom: 34.0 },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        host.update_snapshot(Arc::new(snap), 0);
+
+        for (step, dark) in [false, true].into_iter().enumerate() {
+            let now = 1_000 + step as u64 * 1_000;
+            let built = host.build_scene(viewport, 1.0, Some(dark), now);
+            assert!(
+                built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref().contains("Kept both copies"))),
+                "gallery display list must paint host notice (dark={dark})"
+            );
+            let tree = host.build_accessibility_tree();
+            let (_, status) = tree.nodes.iter().find(|(id, _)| *id == a11y::CANVAS_NOTICE_NODE_ID)
+                .expect("canvas-notice node must survive gallery hide_beneath");
+            assert_eq!(status.author_id(), Some("canvas-notice"));
+            assert_eq!(status.description(), Some(notice_text));
+            let bounds = status.bounds().expect("notice bounds");
+            assert!(bounds.width() > 0.0 && bounds.height() > 0.0);
+            assert!(bounds.y1 <= f64::from(viewport[1] - 34.0));
+            let (_, text_node) = tree.nodes.iter().find(|(id, _)| *id == a11y::CANVAS_NOTICE_TEXT_NODE_ID)
+                .expect("canvas-notice-text node");
+            assert_eq!(text_node.label(), Some(notice_text));
+        }
+
+        let tree = host.build_accessibility_tree();
+        let tile_bounds = tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("gallery-item-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("gallery tile bounds");
+        let tile_pt = [(tile_bounds.x0 + tile_bounds.x1) as f32 * 0.5, (tile_bounds.y0 + tile_bounds.y1) as f32 * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, tile_pt, viewport, 5_000));
+        let tile_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, tile_pt, viewport, 5_100));
+        assert!(tile_up.ui_actions().any(|a| matches!(a, UiAction::Gallery { action: GalleryAction::OpenDrawing { target } } if *target == drawing_id)));
+
+        let action_bounds = tree.nodes.iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-notice-action-0"))
+            .and_then(|(_, n)| n.bounds())
+            .expect("notice action bounds");
+        let act_pt = [(action_bounds.x0 + action_bounds.x1) as f32 * 0.5, (action_bounds.y0 + action_bounds.y1) as f32 * 0.5];
+        host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, act_pt, viewport, 6_000));
+        let act_up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, act_pt, viewport, 6_100));
+        assert!(act_up.ui_actions().any(|a| matches!(a, UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::Undo) })));
+        assert!(host.tick_timers(NOTICE_TIMEOUT_NS).ui_actions().next().is_none());
     }
 }

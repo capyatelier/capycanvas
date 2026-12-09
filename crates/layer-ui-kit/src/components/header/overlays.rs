@@ -200,6 +200,50 @@ impl ColorStrip<'_> {
     }
 }
 
+pub struct NoticeToast<'a> {
+    pub notice: &'a layer_ui::Notice,
+    pub placement: NoticePlacement,
+    pub transform: TransformId,
+}
+
+fn paint_notice_toast<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    theme: &CapyTheme,
+    glass: GlassState,
+    toast: NoticeToast<'_>,
+    parent: NodeId,
+) -> Rect {
+    let owner = controls.owner;
+    let notice = toast.notice;
+    let mut children = Vec::new();
+    if out.declares_a11y() { children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID); }
+    let specs: Vec<_> = notice.actions.iter().map(|action| NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }).collect();
+    let motion = theme.metrics.motion.toast([0.0, 1.0]);
+    let nr = out.surface(("notice", notice.id), motion, toast.transform, [0.0, 0.0], |out| {
+        let glass = if out.in_motion() { GlassState::new(ctk_scene::GlassMode::MovingOwnsBlur, false) } else { glass };
+        paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, toast.placement, glass, |out, idx, btn_rect| {
+            let act = &notice.actions[idx];
+            let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
+            controls.button(part, act.enabled)
+                .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
+                    let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
+                    if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
+                    node
+                })
+        })
+    });
+    out.a11y_owned(None, a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
+        ctk::a11y::label_node("canvas-notice-text", notice.text.as_str(), nr)
+    });
+    out.a11y_owned(Some(parent), a11y::CANVAS_NOTICE_NODE_ID, owner, || {
+        let mut node = container_node(Role::Status, "canvas-notice", notice.name.as_str(), ak_rect(nr), children);
+        node.set_description(notice.text.as_str());
+        node
+    });
+    nr
+}
+
 pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
 ) -> (ctk::PartTable<OverlayPart<A, I>>, Option<layer_ui::ColorStripCorner>) {
@@ -214,32 +258,15 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 
     let base_notice = view.placement.above(bar_rect.map(rect_to_bounds));
     let notice_rect = view.notice.map(|notice| {
-        let mut children = Vec::new();
-        if out.declares_a11y() { children.push(a11y::CANVAS_NOTICE_TEXT_NODE_ID); }
-        let specs: Vec<_> = notice.actions.iter().map(|action| NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }).collect();
-        let motion = theme.metrics.motion.toast([0.0, 1.0]);
-        let nr = out.surface(("notice", notice.id), motion, view.notice_transform, [0.0, 0.0], |out| {
-            let glass = if out.in_motion() { GlassState::new(ctk_scene::GlassMode::MovingOwnsBlur, false) } else { glass };
-            paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, base_notice, glass, |out, idx, btn_rect| {
-                let act = &notice.actions[idx];
-                let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
-                controls.button(part, act.enabled)
-                    .bind(out, owner, btn_rect, ButtonParent::Children(&mut children), || {
-                        let mut node = labeled_node(Role::Button, format!("canvas-notice-action-{idx}"), act.label.as_str(), Some(btn_rect));
-                        if let Some(reason) = &act.reason { node.set_description(reason.as_str()); }
-                        node
-                    })
-            })
-        });
+        let nr = paint_notice_toast(
+            out,
+            &mut controls,
+            theme,
+            glass,
+            NoticeToast { notice, placement: base_notice, transform: view.notice_transform },
+            a11y::WORKSPACE_CONTAINER_NODE_ID,
+        );
         bounds = bounds.union(nr);
-        out.a11y_owned(None, a11y::CANVAS_NOTICE_TEXT_NODE_ID, owner, || {
-            ctk::a11y::label_node("canvas-notice-text", notice.text.as_str(), nr)
-        });
-        out.a11y_owned(Some(a11y::WORKSPACE_CONTAINER_NODE_ID), a11y::CANVAS_NOTICE_NODE_ID, owner, || {
-            let mut node = container_node(Role::Status, "canvas-notice", notice.name.as_str(), ak_rect(nr), children);
-            node.set_description(notice.text.as_str());
-            node
-        });
         nr
     });
 
@@ -651,6 +678,7 @@ pub struct DialogView<'a, I = (), K = ()> {
     pub area: Bounds,
     pub viewport: [f32; 2],
     pub presentation: DialogPresentation,
+    pub notice: Option<NoticeToast<'a>>,
     pub search: Option<(&'a CommandSearchView, &'a ctk::TextField)>,
     pub alert: Option<AlertPrompt>,
     pub pages: Vec<PageDialog<'a, I, K>>,
@@ -674,6 +702,9 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
 ) -> ctk::PartTable<OverlayPart<A, I>> {
     let mut controls = ChromeMount::new(owner, mount);
     let mut view = view;
+    let notice_rect = view.notice.take().map(|toast| {
+        paint_notice_toast(out, &mut controls, theme, GlassState::STILL, toast, a11y::DRAWING_WORKSPACE_ROOT_NODE_ID)
+    });
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
     for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme, missing_images); }
     if let Some(search) = view.search { paint_command_search(out, &mut controls, search, &view, loc, theme); }
@@ -681,6 +712,8 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     if let Some(prompt) = &view.alert { paint_alert(out, &mut controls, prompt, &view, loc, theme); }
     if view.search.is_some() || view.alert.is_some() || !view.pages.is_empty() || view.progress.is_some() {
         out.set_base_rect(Rect::new(0.0, 0.0, view.viewport[0], view.viewport[1]), false);
+    } else if let Some(nr) = notice_rect {
+        out.set_base_rect(nr, false);
     }
     controls.parts
 }

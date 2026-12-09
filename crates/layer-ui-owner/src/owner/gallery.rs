@@ -352,6 +352,7 @@ struct LeavingTile {
 
 struct InFlightWrite {
     identity: DocumentIdentity,
+    original_name: String,
     checkpoint: u64,
     revision: u64,
     waits_for_flush: bool,
@@ -793,6 +794,14 @@ pub(super) fn active_document_paper_color(doc: &layer_core::Document) -> Option<
         .encoded_in(layer_core::color::RgbSpace::Srgb)
         .ok()?;
     Some(rgba.map(|c| c.clamp(0.0, 1.0)))
+}
+
+fn capy_file_stem(name: &str) -> &str {
+    if name.len() > 5 && name.is_char_boundary(name.len() - 5) && name[name.len() - 5..].eq_ignore_ascii_case(".capy") {
+        &name[..name.len() - 5]
+    } else {
+        name
+    }
 }
 
 fn pending_tab_id_from_ref(target: &GalleryRef) -> Option<u64> {
@@ -2326,6 +2335,10 @@ impl OwnerRuntime {
             device_name,
         } = captured;
         let cp = token.edit_checkpoint();
+        let original_name = existing_ref
+            .as_ref()
+            .map(|r| capy_file_stem(r.entry.file_name()).to_owned())
+            .unwrap_or_else(|| desired_name.clone());
         if let Some(tab) = self
             .gallery
             .tabs
@@ -2338,6 +2351,7 @@ impl OwnerRuntime {
             write_id,
             InFlightWrite {
                 identity,
+                original_name,
                 checkpoint: cp,
                 revision,
                 waits_for_flush,
@@ -3833,9 +3847,9 @@ impl OwnerRuntime {
                 preview_thumb,
             } => {
                 let in_flight = self.gallery.in_flight_writes.remove(&write_id);
-                let (leaving_tile, held_recovery, mut pending_closing) = match in_flight {
-                    Some(w) => (w.leaving_tile, w.held_recovery, w.pending_closing),
-                    None => (None, None, None),
+                let (original_name, leaving_tile, held_recovery, mut pending_closing) = match in_flight {
+                    Some(w) => (Some(w.original_name), w.leaving_tile, w.held_recovery, w.pending_closing),
+                    None => (None, None, None, None),
                 };
                 let saved_cp = token.edit_checkpoint();
                 let succeeded = result.is_ok();
@@ -4036,7 +4050,7 @@ impl OwnerRuntime {
                         }
                         if let Some(copy_name) = saved.conflict_copy {
                             let mut args = FluentArgs::new();
-                            args.set("name", saved.name.as_str());
+                            args.set("name", original_name.as_deref().unwrap_or(saved.name.as_str()));
                             args.set("copy", copy_name.as_str());
                             let message = self
                                 .localization
@@ -12446,6 +12460,135 @@ mod tests {
             owner.session().state().settings.gallery_added_folders.is_empty()
         }));
         assert_eq!(released.lock().unwrap().as_slice(), &["content://saf/other"]);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn conflict_copy_on_return_to_gallery_publishes_notice_naming_original_and_copy() {
+        let (dir, roots) = temp_roots("conflict-notice-gallery");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+        let saved_path = primary.join("Harbour.capy");
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1200, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &cache, true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.deliver();
+        owner.turn();
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(16);
+        assert!(owner.runtime().snapshot.launch.finished);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+        assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+        owner.dispatch(UiAction::NewDrawing {
+            action: layer_ui::NewDrawingAction::Name { text: "Harbour".into() },
+        });
+        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().state().document_file.unsaved_name.as_deref() == Some("Harbour")
+        }));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+                && owner.runtime().gallery.state.drawings.len() == 1
+        }));
+
+        let target = owner_drawing_ref(&owner, "Harbour");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Canvas
+        }));
+        let same_doc_id = owner.session().engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.session().engine().document().artwork.paint.iter().count() == 3
+        }));
+
+        let external_doc = layer_core::Document::new(
+            same_doc_id,
+            64,
+            64,
+            layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+        );
+        let external_editor = layer_core::Editor::new(external_doc);
+        let external_capture = external_editor
+            .capture_from(0, Default::default(), external_editor.document(), external_editor.checkpoint())
+            .unwrap();
+        let cancelled = AtomicBool::new(false);
+        let prepared = PreparedPackage::prepare(&external_capture, None, &cancelled).unwrap();
+        let mut external_bytes = Vec::new();
+        prepared.write(&mut external_bytes, &cancelled).unwrap();
+        std::fs::write(&saved_path, &external_bytes).unwrap();
+
+        let device_name = owner.runtime().gallery.device_name.clone();
+        let expected_copy = layer_ui::gallery::conflict_copy_name("Harbour", &device_name, &["Harbour"]);
+        let mut args = FluentArgs::new();
+        args.set("name", "Harbour");
+        args.set("copy", expected_copy.as_str());
+        let expected_message = owner
+            .runtime()
+            .localization
+            .format(MessageId::GALLERY_NOTICE_CONFLICT, &args);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+                && owner
+                    .runtime()
+                    .shared
+                    .model
+                    .snapshot
+                    .load_full()
+                    .as_ref()
+                    .as_ref()
+                    .is_some_and(|s| s.host.notice.is_some())
+        }));
+
+        let copy_path = primary.join(format!("{expected_copy}.capy"));
+        assert!(saved_path.exists() && copy_path.exists());
+        let snap = owner
+            .runtime()
+            .shared
+            .model
+            .snapshot
+            .load_full()
+            .as_ref()
+            .as_ref()
+            .expect("published snapshot")
+            .clone();
+        assert_eq!(snap.gallery.screen, ScreenMode::Gallery);
+        let notice = snap.host.notice.as_ref().expect("published conflict notice");
+        assert_eq!(notice.text, expected_message);
+
+        let mut host = layer_ui_app::WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        host.update_snapshot(snap, 0);
+        let built = host.build_scene([1200.0, 800.0], 1.0, Some(false), 1_000);
+        assert!(built.scene.display_list.commands.iter().any(|c| {
+            matches!(c, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == expected_message)
+        }));
+        let tree = host.build_accessibility_tree();
+        let (_, node) = tree
+            .nodes
+            .iter()
+            .find(|(_, n)| n.author_id() == Some("canvas-notice-text"))
+            .expect("canvas-notice-text in gallery AX tree");
+        assert_eq!(node.label(), Some(expected_message.as_str()));
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
