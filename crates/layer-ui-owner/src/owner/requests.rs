@@ -467,6 +467,72 @@ pub(super) struct HostRequests {
     staged_brushes: Option<(u64, Vec<StagedBrushFile>)>,
 }
 
+fn png_pixel_bytes(png: &[u8]) -> Option<u64> {
+    if png.get(..8) != Some(b"\x89PNG\r\n\x1a\n") || png.get(12..16) != Some(b"IHDR") {
+        return None;
+    }
+    let w = u32::from_be_bytes(png.get(16..20)?.try_into().ok()?);
+    let h = u32::from_be_bytes(png.get(20..24)?.try_into().ok()?);
+    Some(u64::from(w).saturating_mul(u64::from(h)))
+}
+
+async fn stage_brush_handles(
+    files: Vec<FileHandle>,
+    document_ppi: Option<f64>,
+    budget: &mut BrushJobBudget,
+    cancelled: &AtomicBool,
+) -> (Vec<(String, Result<StagedBrushFile, BrushImportRefusal>)>, Vec<StagedPreviewAsset>) {
+    let mut results = Vec::with_capacity(files.len());
+    for file in files {
+        let name = file.name().to_owned();
+        let remaining = budget.max_bytes.saturating_sub(budget.used_bytes);
+        let res = if cancelled.load(Ordering::Relaxed) {
+            Err(BrushImportRefusal::Cancelled)
+        } else if budget.used_files >= budget.max_files {
+            Err(BrushImportRefusal::TooManyFiles)
+        } else if file.byte_len().is_some_and(|len| len > remaining) {
+            Err(BrushImportRefusal::MemoryBudget)
+        } else {
+            file.ensure_readable()
+                .await
+                .map_err(|_| BrushImportRefusal::Unreadable)
+                .and_then(|()| file.read().map_err(|_| BrushImportRefusal::Unreadable))
+                .and_then(|mut r| {
+                    read_brush_file(&mut r, &name, document_ppi, budget, cancelled).map(|a| StagedBrushFile {
+                        source_name: name.clone(),
+                        manifest: a.manifest,
+                        assets: a.assets,
+                        notes: a.notes,
+                    })
+                })
+        };
+        results.push((name, res));
+    }
+    let (mut preview_assets, mut seen) = (Vec::new(), HashSet::new());
+    'previews: for (_, res) in &results {
+        let Ok(file) = res else { continue };
+        if file.manifest.kind != BrushArchiveKind::Pack { continue; }
+        for ((kind, id), png) in &file.assets {
+            if !seen.insert((*kind, id.clone())) { continue; }
+            let remaining = budget.max_bytes.saturating_sub(budget.used_bytes);
+            if png_pixel_bytes(png).is_some_and(|px| px > remaining) { break 'previews; }
+            let decoded = match kind {
+                BrushAssetKind::Tip => layer_ui::paper_library::stored_tip(id, png)
+                    .ok()
+                    .map(|(w, h, p)| (w, h, Arc::<[u8]>::from(p))),
+                BrushAssetKind::Texture => layer_ui::paper_library::stored_paper(id, png)
+                    .ok()
+                    .and_then(|img| layer_ui::paper_library::texture_mask(&img)),
+            };
+            if let Some((w, h, px)) = decoded {
+                if budget.charge_bytes(px.len() as u64).is_err() { break 'previews; }
+                preview_assets.push((*kind, id.clone(), w, h, px));
+            }
+        }
+    }
+    (results, preview_assets)
+}
+
 impl HostRequests {
     pub(super) fn new(host: &dyn LoopHost, files: JobLane, owner: OwnerSender, comp: CompSender, services: Arc<dyn HostServices>,
         platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
@@ -492,26 +558,8 @@ impl HostRequests {
         self.submit_async(id, move || async move {
             let default_cap = BrushAssetCapacity { used_entries: 0, max_entries: BRUSH_ASSET_ENTRIES, used_bytes: 0, max_bytes: BRUSH_ASSET_BYTES };
             let capacity = match services.paper_store().ok().flatten() { Some(s) => s.brush_asset_capacity().await.unwrap_or(default_cap), None => default_cap };
-            let (mut budget, mut results, mut preview_assets, mut seen) = (BrushJobBudget::for_process(), Vec::with_capacity(files.len()), Vec::new(), HashSet::new());
-            for file in files {
-                let name = file.name().to_owned();
-                let res = file.ensure_readable().await.map_err(|_| BrushImportRefusal::Unreadable).and_then(|()| file.read().map_err(|_| BrushImportRefusal::Unreadable)).and_then(|mut r| {
-                    read_brush_file(&mut r, &name, document_ppi, &mut budget, control.cancellation_flag()).map(|a| {
-                        if a.manifest.kind == BrushArchiveKind::Pack {
-                            for ((kind, id), png) in &a.assets {
-                                if !seen.insert((*kind, id.clone())) { continue; }
-                                let decoded = match kind {
-                                    BrushAssetKind::Tip => layer_ui::paper_library::stored_tip(id, png).ok().map(|(w, h, p)| (w, h, Arc::<[u8]>::from(p))),
-                                    BrushAssetKind::Texture => layer_ui::paper_library::stored_paper(id, png).ok().and_then(|img| layer_ui::paper_library::texture_mask(&img)),
-                                };
-                                if let Some((w, h, px)) = decoded { preview_assets.push((*kind, id.clone(), w, h, px)); }
-                            }
-                        }
-                        StagedBrushFile { source_name: name.clone(), manifest: a.manifest, assets: a.assets, notes: a.notes }
-                    })
-                });
-                results.push((name, res));
-            }
+            let mut budget = BrushJobBudget::for_process();
+            let (results, preview_assets) = stage_brush_handles(files, document_ppi, &mut budget, control.cancellation_flag()).await;
             ResultKind::BrushStaged { destination, mixed_other_files, capacity, results, preview_assets }
         });
     }
@@ -2307,5 +2355,109 @@ mod tests {
             uri: "web-file:9/Art.capy".into(),
             name: "Art.capy".into(),
         }));
+    }
+
+    #[test]
+    fn stage_brush_handles_refuses_oversized_file_before_ensure_readable() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct OversizedFile {
+            declared_len: u64,
+            ensure_calls: Arc<AtomicUsize>,
+            read_calls: Arc<AtomicUsize>,
+        }
+
+        impl PlatformFile for OversizedFile {
+            fn name(&self) -> &str { "huge.abr" }
+            fn uri(&self) -> &str { "web-file:1/huge.abr" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn byte_len(&self) -> Option<u64> { Some(self.declared_len) }
+            fn ensure_readable(&self, done: Completion<()>) {
+                self.ensure_calls.fetch_add(1, Ordering::SeqCst);
+                done(Ok(()));
+            }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.read_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(Box::new(Cursor::new(Vec::<u8>::new())))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::other("read-only"))
+            }
+        }
+
+        let ensure_calls = Arc::new(AtomicUsize::new(0));
+        let read_calls = Arc::new(AtomicUsize::new(0));
+        let handle = FileHandle::new(OversizedFile {
+            declared_len: 2048,
+            ensure_calls: Arc::clone(&ensure_calls),
+            read_calls: Arc::clone(&read_calls),
+        });
+        let mut budget = BrushJobBudget::for_process().with_max_bytes(1024);
+        let cancel = AtomicBool::new(false);
+        let (results, previews) = pollster::block_on(stage_brush_handles(vec![handle], None, &mut budget, &cancel));
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].0, "huge.abr");
+        assert!(matches!(results[0].1, Err(BrushImportRefusal::MemoryBudget)));
+        assert!(previews.is_empty());
+        assert_eq!(ensure_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(read_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn stage_brush_handles_charges_preview_pixels_and_drops_textures_when_budget_fills() {
+        use layer_core::authored::PortableId;
+        use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_identity};
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::brush_pack::{BrushArchiveManifest, PackBrush, PortableBrushRef};
+        use layer_ui::SavedBrushTip;
+        use std::collections::BTreeMap;
+
+        let side = 128u32;
+        let tip_pixels = u64::from(side) * u64::from(side);
+        let mut pngs = HashMap::new();
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        for fill in [40u8, 120u8, 210u8] {
+            let pixels = vec![fill; tip_pixels as usize];
+            let id = tip_identity(side, side, &pixels);
+            let png = encode_tip_png(side, side, &pixels).unwrap();
+            pngs.insert((BrushAssetKind::Tip, id.clone()), png);
+            manifest.brushes.push(PackBrush {
+                uid: PortableId::random(),
+                base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+                name: format!("Tip {fill}"),
+                set: None,
+                settings: BTreeMap::new(),
+                colors: BTreeMap::new(),
+                curves: BTreeMap::new(),
+                tip: Some(SavedBrushTip::Image { asset: tip_asset_id(&id) }),
+                texture: None,
+                brush_type: None,
+                meta: None,
+            });
+        }
+        let mut archive = Vec::new();
+        write_capybrushes(&mut archive, &manifest, |kind, id| {
+            pngs.get(&(kind, id.to_owned())).cloned().ok_or(BrushImportRefusal::MissingAsset)
+        })
+        .unwrap();
+
+        let file_len = archive.len() as u64;
+        let handle = FileHandle::new(MemoryFile {
+            uri: "memory:three-tips.capybrushes".into(),
+            name: "three-tips.capybrushes".into(),
+            bytes: Arc::from(archive),
+        });
+        let budget_limit = file_len + tip_pixels + tip_pixels / 2;
+        let mut budget = BrushJobBudget::for_process().with_max_bytes(budget_limit);
+        let cancel = AtomicBool::new(false);
+        let (results, previews) = pollster::block_on(stage_brush_handles(vec![handle], None, &mut budget, &cancel));
+
+        assert_eq!(results.len(), 1);
+        let staged = results[0].1.as_ref().expect("pack should still stage cleanly");
+        assert_eq!(staged.manifest.brushes.len(), 3);
+        assert_eq!(staged.assets.len(), 3);
+        assert_eq!(previews.len(), 1);
+        assert!(budget.used_bytes >= tip_pixels);
+        assert!(budget.used_bytes <= budget.max_bytes);
     }
 }
