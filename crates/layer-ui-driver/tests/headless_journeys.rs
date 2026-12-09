@@ -5665,9 +5665,12 @@ fn sketch_mouse_pullout_bubble_follows_every_frame_and_glides_on_release() {
     headless.presentation().set_mode(PresentationMode::Manual);
     headless.sync_shell();
     app.sync_ui();
+    let presentation = headless.presentation();
+    let awaiting_vblank = || presentation.main_frame_callback_pending() && presentation.main_presents() == app.ui_presents();
+    assert!(headless.wait_until(timeout, || awaiting_vblank() || app.ui_settled()), "the frame in flight when presentation turned manual never finished");
     let wait_step = |before: u64| {
         let tick = || {
-            if headless.presentation().main_frame_callback_pending() {
+            if awaiting_vblank() {
                 headless.tick_vblank_at(headless.controller().clock().now_ns());
             }
         };
