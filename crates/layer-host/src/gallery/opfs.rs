@@ -935,6 +935,22 @@ mod tests {
     }
 
     #[test]
+    fn opfs_delete_empty_folder_drops_it_from_the_listing_and_refuses_a_folder_with_a_file() {
+        let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
+        let primary = FolderId::primary();
+        pollster::block_on(backend.create_folder(&primary, "Empty")).unwrap();
+        pollster::block_on(backend.create_folder(&primary, "Holds")).unwrap();
+        backend.store().state.lock().unwrap().files.insert("Holds/notes.txt".to_owned(), (b"keep".to_vec(), 9));
+
+        pollster::block_on(backend.delete_empty_folder(&primary, "Empty")).unwrap();
+        assert!(pollster::block_on(backend.delete_empty_folder(&primary, "Holds")).is_err());
+
+        let listing = pollster::block_on(backend.list(1_000)).unwrap();
+        assert_eq!(listing.subfolders, vec![(primary, "Holds".to_owned())]);
+        assert!(backend.store().state.lock().unwrap().files.contains_key("Holds/notes.txt"));
+    }
+
+    #[test]
     fn opfs_staged_publish_reuses_staged_bytes_on_collision_and_cancels_before_write() {
         use super::super::{GalleryBackend, StagedGalleryFile};
         use layer_core::authored::{

@@ -166,6 +166,7 @@ enum GalleryMutation {
     EmptyTrash,
     MoveToPrimary { targets: Vec<GalleryRef> },
     CreateFolder { folder: FolderId, name: String },
+    DeleteFolder { folders: Vec<FolderId>, name: String, targets: Vec<GalleryRef>, now_ms: u64 },
     MoveToLocation { targets: Vec<GalleryRef>, dest_folder: FolderId, dest_stack: Option<String> },
     ReconnectFolder { uri: String, name: String },
 }
@@ -1696,9 +1697,13 @@ impl OwnerRuntime {
                     .into_iter()
                     .map(|drawing| drawing.id.clone())
                     .collect();
-                if !targets.is_empty() {
-                    self.delete_gallery_targets(targets);
-                }
+                let folders = self.gallery.state.stack_folders(&name);
+                self.run_gallery_mutation(
+                    targets.clone(),
+                    None,
+                    true,
+                    GalleryMutation::DeleteFolder { folders, name, targets, now_ms: wall_now_ms() },
+                );
             }
             GalleryAction::Restore { targets } => self.restore_gallery_targets(targets),
             GalleryAction::DeletePermanently { targets } => {
@@ -3369,6 +3374,20 @@ impl OwnerRuntime {
                     }
                     GalleryMutation::CreateFolder { folder, name } => {
                         backend.create_folder(&folder, &name).await.map(|_| Vec::new())
+                    }
+                    GalleryMutation::DeleteFolder { folders, name, targets, now_ms } => {
+                        if targets.is_empty() {
+                            for folder in &folders {
+                                backend.delete_empty_folder(folder, &name).await?;
+                            }
+                            Ok(Vec::new())
+                        } else {
+                            let remaps = backend.move_to_trash(&targets, now_ms).await?;
+                            for folder in &folders {
+                                let _ = backend.delete_empty_folder(folder, &name).await;
+                            }
+                            Ok(remaps)
+                        }
                     }
                     GalleryMutation::MoveToLocation { targets, dest_folder, dest_stack } => {
                         backend
@@ -12340,6 +12359,43 @@ mod tests {
         let mut bytes = Vec::new();
         prepared.write(&mut bytes, &cancelled).unwrap();
         std::fs::write(path, bytes).unwrap();
+    }
+
+    fn folder_names(owner: &OwnerFixture) -> Vec<String> {
+        let mut names: Vec<String> = owner.runtime().gallery.state.subdirectories.iter().map(|(_, name)| name.clone()).collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn deleting_a_folder_removes_an_empty_one_and_one_with_drawings_but_keeps_one_holding_other_files() {
+        let (dir, roots) = temp_roots("owner-delete-folder");
+        let gallery_dir = roots.fallback_gallery();
+        std::fs::create_dir_all(gallery_dir.join("Empty")).unwrap();
+        std::fs::create_dir_all(gallery_dir.join("Full")).unwrap();
+        std::fs::create_dir_all(gallery_dir.join("Holds")).unwrap();
+        write_blank_capy(&gallery_dir.join("Full").join("Page.capy"));
+        std::fs::write(gallery_dir.join("Holds").join("notes.txt"), b"keep").unwrap();
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Empty", "Full", "Holds"]));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Empty".into() } });
+        assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Full", "Holds"]));
+        assert!(!gallery_dir.join("Empty").exists());
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Full".into() } });
+        assert!(settle_until(&mut owner, |owner| folder_names(owner) == ["Holds"]));
+        assert!(!gallery_dir.join("Full").exists());
+        assert_eq!(owner.runtime().gallery.state.trash_count(), 1);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Holds".into() } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.mutations_in_flight == 0));
+        owner.settle(64);
+        assert_eq!(folder_names(&owner), ["Holds"]);
+        assert_eq!(std::fs::read(gallery_dir.join("Holds").join("notes.txt")).unwrap(), b"keep");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

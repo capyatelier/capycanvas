@@ -556,6 +556,9 @@ pub trait GalleryBackend: GalleryThread {
     fn create_folder<'a>(&'a self, _folder: &'a FolderId, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
     }
+    fn delete_empty_folder<'a>(&'a self, _folder: &'a FolderId, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
+    }
     fn move_to_location<'a>(&'a self, _ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder move is unavailable".into())))
     }

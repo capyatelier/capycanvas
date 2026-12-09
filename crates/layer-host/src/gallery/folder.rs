@@ -1036,6 +1036,23 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
+    fn delete_empty_folder<'a>(&'a self, folder: &'a FolderId, name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        Box::pin(async move {
+            self.ensure_writable(folder).await?;
+            let validated = validate_stack_name(name, &[], Some(name)).map_err(map_name_error)?;
+            match self.store.list(folder, &validated).await {
+                Ok(children) if children.is_empty() => {}
+                Ok(_) => return Err(GalleryBackendError::Invalid(format!("{validated} still has files in it"))),
+                Err(GalleryBackendError::NotFound(_)) => return Ok(()),
+                Err(err) => return Err(err),
+            }
+            match self.store.remove(folder, &validated, false).await {
+                Err(GalleryBackendError::NotFound(_)) => Ok(()),
+                other => other,
+            }
+        })
+    }
+
     fn move_to_location<'a>(&'a self, ids: &'a [GalleryRef], dest_folder: &'a FolderId, dest_stack: Option<&'a str>) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
         Box::pin(async move {
             self.ensure_writable(dest_folder).await?;

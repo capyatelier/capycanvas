@@ -1117,6 +1117,14 @@ impl GalleryState {
             .collect()
     }
 
+    pub fn stack_folders(&self, name: &str) -> Vec<FolderId> {
+        self.subdirectories
+            .iter()
+            .filter(|(folder_id, stack)| stack == name && self.folder_in_location(folder_id, self.active_location.as_ref()))
+            .map(|(folder_id, _)| folder_id.clone())
+            .collect()
+    }
+
     pub fn existing_stack_names(&self) -> Vec<&str> {
         let mut names: BTreeSet<&str> = BTreeSet::new();
         for (folder_id, name) in &self.subdirectories {

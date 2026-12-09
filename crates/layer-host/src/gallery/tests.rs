@@ -294,6 +294,42 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
 }
 
 #[test]
+fn delete_empty_folder_removes_an_empty_folder_and_refuses_one_that_holds_a_file() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let primary = FolderId::primary();
+    block(b.create_folder(&primary, "Empty")).unwrap();
+    block(b.create_folder(&primary, "Holds")).unwrap();
+    b.store().put_file(&primary, "Holds/notes.txt", b"keep".to_vec(), 10);
+
+    block(b.delete_empty_folder(&primary, "Empty")).unwrap();
+    assert!(!b.store().has_dir(&primary, "Empty"));
+
+    assert!(block(b.delete_empty_folder(&primary, "Holds")).is_err());
+    assert!(b.store().has_dir(&primary, "Holds"));
+    assert_eq!(b.store().read_bytes(&primary, "Holds/notes.txt"), Some(b"keep".to_vec()));
+
+    assert!(block(b.delete_empty_folder(&primary, "../escape")).is_err());
+    block(b.delete_empty_folder(&primary, "Missing")).unwrap();
+}
+
+#[test]
+fn delete_empty_folder_on_disk_refuses_a_folder_with_a_file_and_removes_an_empty_one() {
+    let dir = temp_dir("delete-empty-folder");
+    let (primary, cache) = (dir.join("primary"), dir.join("cache"));
+    fs::create_dir_all(&primary).unwrap();
+    let b = make_backend(&primary, None, &cache);
+    block(b.create_folder(&FolderId::primary(), "Empty")).unwrap();
+    block(b.create_folder(&FolderId::primary(), "Holds")).unwrap();
+    fs::write(primary.join("Holds").join("notes.txt"), b"keep").unwrap();
+
+    block(b.delete_empty_folder(&FolderId::primary(), "Empty")).unwrap();
+    assert!(!primary.join("Empty").exists());
+    assert!(block(b.delete_empty_folder(&FolderId::primary(), "Holds")).is_err());
+    assert_eq!(fs::read(primary.join("Holds").join("notes.txt")).unwrap(), b"keep");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn duplicate_is_a_new_drawing_with_the_same_layers_and_pixels() {
     let cancel = AtomicBool::new(false);
     let open_bytes = |bytes: Vec<u8>| {

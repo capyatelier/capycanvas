@@ -919,6 +919,27 @@ mod tests {
     }
 
     #[test]
+    fn saf_delete_empty_folder_removes_an_empty_folder_and_refuses_one_that_holds_a_file() {
+        let root = std::env::temp_dir().join(format!("capy-android-delete-folder-{}", PortableId::random()));
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        bridge.saf_granted.store(true, Ordering::Release);
+        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
+        pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
+        pollster::block_on(backend.create_folder(&FolderId::primary(), "Empty")).unwrap();
+        pollster::block_on(backend.create_folder(&FolderId::primary(), "Holds")).unwrap();
+        fs::write(bridge.saf_dir.join("Holds").join("notes.txt"), b"keep").unwrap();
+
+        pollster::block_on(backend.delete_empty_folder(&FolderId::primary(), "Empty")).unwrap();
+        assert!(!bridge.saf_dir.join("Empty").exists());
+        assert!(pollster::block_on(backend.delete_empty_folder(&FolderId::primary(), "Holds")).is_err());
+        assert_eq!(fs::read(bridge.saf_dir.join("Holds").join("notes.txt")).unwrap(), b"keep");
+        let listed = pollster::block_on(backend.list(1_000)).unwrap();
+        assert_eq!(listed.subfolders, vec![(FolderId::primary(), "Holds".to_owned())]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
     fn saf_store_checks_expected_fingerprint_after_staging_so_mid_save_race_creates_conflict_copy() {
         let root = std::env::temp_dir().join(format!("capy-android-race-{}", PortableId::random()));
         fs::create_dir_all(&root).unwrap();
