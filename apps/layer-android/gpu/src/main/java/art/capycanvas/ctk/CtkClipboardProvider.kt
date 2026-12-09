@@ -54,6 +54,7 @@ class CtkClipboardProvider : ContentProvider() {
         "capybrushes" -> "application/vnd.capycanvas.brushes"
         "abr" -> "application/x-photoshop-brush"
         "sut", "sutg" -> "application/x-clip-studio-subtool"
+        "brush", "brushset" -> "application/x-procreate-brush"
         "capy" -> "application/vnd.capycanvas"
         "capyworkspace", "capytoolbar", "json" -> "application/json"
         "png" -> "image/png"

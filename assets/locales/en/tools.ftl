@@ -719,6 +719,25 @@ brush-library-import-note-sut-missing-materials = Some Clip Studio tips or textu
 brush-library-import-note-sut-mm-ppi = Millimeter brush sizes were converted at 350 PPI.
 brush-library-import-note-sut-preview-tips = Brush tips use preview images from the Clip Studio file.
 brush-library-import-note-sut-brush-limit = Only the first { $limit } brushes in this Clip Studio file were imported.
+brush-library-import-note-procreate-damaged-brushes = { $count ->
+    [one] One brush was damaged and skipped.
+   *[other] { $count } brushes were damaged and skipped.
+}
+brush-library-import-note-procreate-unsupported-versions = { $count ->
+    [one] One brush uses an unsupported Procreate format and was skipped.
+   *[other] { $count } brushes use an unsupported Procreate format and were skipped.
+}
+brush-library-import-note-procreate-stock-assets = Procreate's built-in tips and textures aren't included, so similar ones were used.
+brush-library-import-note-procreate-damaged-images = Some tip or texture images couldn't be read, so round tips or plain strokes were used.
+brush-library-import-note-procreate-dual-brush = Procreate dual brushes import with their first brush only.
+brush-library-import-note-procreate-materials = Metallic and roughness settings for 3D painting were left out.
+brush-library-import-note-procreate-wet-mix = Some Wet Mix settings, such as Grade, are approximate.
+brush-library-import-note-procreate-edges = Wet and burnt edges were left out.
+brush-library-import-note-procreate-brush-limit = Only the first { $limit } brushes in this Procreate set were imported.
+brush-library-import-note-procreate-memory-partial = { $count ->
+    [one] Only the first brush fit in available memory and was imported.
+   *[other] Only the first { $count } brushes fit in available memory and were imported.
+}
 brush-library-import-refusal-cancelled = Brush import was cancelled.
 brush-library-import-refusal-memory-budget = This brush file is too large for available memory.
 brush-library-import-refusal-too-many-files = Too many brush files were selected at once.

@@ -246,6 +246,23 @@ fn collect_assets(tip: Option<&SavedBrushTip>, texture: Option<&SavedBrushTextur
     }
 }
 
+impl PackBrush {
+    pub fn validate_authored(&self) -> Result<(), String> {
+        let PortableBrushRef::Builtin(base) = self.base else {
+            return Err("Brush must be based on a built-in preset".into());
+        };
+        validate_authored(
+            base,
+            &self.settings,
+            &self.colors,
+            &self.curves,
+            self.tip.as_ref(),
+            self.texture.as_ref(),
+            self.brush_type,
+        )
+    }
+}
+
 fn validate_authored(
     base: DefaultBrushPreset, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
     curves: &BTreeMap<PenInput, Vec<[f32; 2]>>, tip: Option<&SavedBrushTip>, texture: Option<&SavedBrushTexture>, brush_type: Option<BrushType>,
@@ -563,6 +580,16 @@ pub enum BrushImportNote {
     SutPhysicalSizeDefaultPpi,
     SutPreviewTips,
     SutBrushLimit { limit: usize },
+    ProcreateDamagedBrushes { count: usize },
+    ProcreateUnsupportedVersions { count: usize },
+    ProcreateStockAssetsReplaced,
+    ProcreateDamagedImages,
+    ProcreateDualBrushFirstOnly,
+    ProcreateMaterialsLeftOut,
+    ProcreateWetMixApproximate,
+    ProcreateEdgesLeftOut,
+    ProcreateBrushLimit { limit: usize },
+    ProcreateMemoryBudgetPartial { count: usize },
 }
 
 impl BrushImportNote {
@@ -597,6 +624,20 @@ impl BrushImportNote {
                 a.set("limit", *limit as i64);
                 l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_SUT_BRUSH_LIMIT, &a)
             }
+            Self::ProcreateDamagedBrushes { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DAMAGED_BRUSHES, &count_arg(*count)),
+            Self::ProcreateUnsupportedVersions { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_UNSUPPORTED_VERSIONS, &count_arg(*count)),
+            Self::ProcreateStockAssetsReplaced => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_STOCK_ASSETS).to_string(),
+            Self::ProcreateDamagedImages => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DAMAGED_IMAGES).to_string(),
+            Self::ProcreateDualBrushFirstOnly => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_DUAL_BRUSH).to_string(),
+            Self::ProcreateMaterialsLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MATERIALS).to_string(),
+            Self::ProcreateWetMixApproximate => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_WET_MIX).to_string(),
+            Self::ProcreateEdgesLeftOut => l.text(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_EDGES).to_string(),
+            Self::ProcreateBrushLimit { limit } => {
+                let mut a = fluent_bundle::FluentArgs::new();
+                a.set("limit", *limit as i64);
+                l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_BRUSH_LIMIT, &a)
+            }
+            Self::ProcreateMemoryBudgetPartial { count } => l.format(MessageId::BRUSH_LIBRARY_IMPORT_NOTE_PROCREATE_MEMORY_PARTIAL, &count_arg(*count)),
         }
     }
 }

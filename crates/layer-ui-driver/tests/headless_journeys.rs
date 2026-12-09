@@ -5368,3 +5368,228 @@ fn psd_gallery_import_summary_tile_marks_first_open_and_first_save_in_light_and_
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn synthetic_procreate_archive(
+    name: &str,
+    author: &str,
+    stock_shape: Option<&str>,
+    stock_grain: Option<&str>,
+    wet_mix: bool,
+) -> Vec<u8> {
+    let mut objs: Vec<Vec<u8>> = Vec::new();
+    let add_str = |objs: &mut Vec<Vec<u8>>, s: &str| -> u8 {
+        let idx = objs.len() as u8;
+        let b = s.as_bytes();
+        let mut o = if b.len() < 15 {
+            vec![0x50 | (b.len() as u8)]
+        } else {
+            vec![0x5F, 0x10, b.len() as u8]
+        };
+        o.extend_from_slice(b);
+        objs.push(o);
+        idx
+    };
+    let add_f64 = |objs: &mut Vec<Vec<u8>>, v: f64| -> u8 {
+        let idx = objs.len() as u8;
+        let mut o = vec![0x23];
+        o.extend_from_slice(&v.to_be_bytes());
+        objs.push(o);
+        idx
+    };
+    let add_uid = |objs: &mut Vec<Vec<u8>>, u: u8| -> u8 {
+        let idx = objs.len() as u8;
+        objs.push(vec![0x80, u]);
+        idx
+    };
+    let add_dict = |objs: &mut Vec<Vec<u8>>, pairs: &[(u8, u8)]| -> u8 {
+        let idx = objs.len() as u8;
+        let mut o = if pairs.len() < 15 {
+            vec![0xD0 | (pairs.len() as u8)]
+        } else {
+            vec![0xDF, 0x10, pairs.len() as u8]
+        };
+        for &(k, _) in pairs { o.push(k); }
+        for &(_, v) in pairs { o.push(v); }
+        objs.push(o);
+        idx
+    };
+    let add_arr = |objs: &mut Vec<Vec<u8>>, items: &[u8]| -> u8 {
+        let idx = objs.len() as u8;
+        let mut o = if items.len() < 15 {
+            vec![0xA0 | (items.len() as u8)]
+        } else {
+            vec![0xAF, 0x10, items.len() as u8]
+        };
+        o.extend_from_slice(items);
+        objs.push(o);
+        idx
+    };
+
+    let k_ver = add_str(&mut objs, "$version");
+    let v_ver = { let i = objs.len() as u8; let mut o = vec![0x12]; o.extend_from_slice(&100_000u32.to_be_bytes()); objs.push(o); i };
+    let k_arch = add_str(&mut objs, "$archiver");
+    let v_arch = add_str(&mut objs, "NSKeyedArchiver");
+    let k_top = add_str(&mut objs, "$top");
+    let k_root = add_str(&mut objs, "root");
+    let v_root_uid = add_uid(&mut objs, 1);
+    let v_top = add_dict(&mut objs, &[(k_root, v_root_uid)]);
+    let k_objs = add_str(&mut objs, "$objects");
+
+    let o_null = add_str(&mut objs, "$null");
+    let o_name = add_str(&mut objs, name);
+    let o_author = add_str(&mut objs, author);
+    let mut k_items: Vec<u8> = vec![o_null, 0, o_name, o_author];
+    let mut fields: Vec<(u8, u8)> = vec![
+        (add_str(&mut objs, "name"), add_uid(&mut objs, 2)),
+        (add_str(&mut objs, "authorName"), add_uid(&mut objs, 3)),
+        (add_str(&mut objs, "maxSize"), add_f64(&mut objs, 0.5)),
+        (add_str(&mut objs, "paintSize"), add_f64(&mut objs, 0.4)),
+        (add_str(&mut objs, "plotSpacing"), add_f64(&mut objs, 0.14)),
+        (add_str(&mut objs, "dynamicsPressureSize"), add_f64(&mut objs, 0.7)),
+    ];
+    if let Some(s) = stock_shape {
+        let uid = k_items.len() as u8;
+        k_items.push(add_str(&mut objs, s));
+        fields.push((add_str(&mut objs, "bundledShapePath"), add_uid(&mut objs, uid)));
+    }
+    if let Some(g) = stock_grain {
+        let uid = k_items.len() as u8;
+        k_items.push(add_str(&mut objs, g));
+        fields.push((add_str(&mut objs, "bundledGrainPath"), add_uid(&mut objs, uid)));
+        fields.push((add_str(&mut objs, "grainDepth"), add_f64(&mut objs, 0.65)));
+    }
+    if wet_mix {
+        fields.push((add_str(&mut objs, "dynamicsMix"), add_f64(&mut objs, 0.55)));
+        fields.push((add_str(&mut objs, "dynamicsLoad"), add_f64(&mut objs, 0.75)));
+        fields.push((add_str(&mut objs, "dynamicsWetAccumulation"), add_f64(&mut objs, 0.65)));
+        fields.push((add_str(&mut objs, "dynamicsMixSoftening"), add_f64(&mut objs, 0.2)));
+    }
+    let root_obj = add_dict(&mut objs, &fields);
+    k_items[1] = root_obj;
+    let v_objs = add_arr(&mut objs, &k_items);
+    let top_idx = add_dict(&mut objs, &[(k_ver, v_ver), (k_arch, v_arch), (k_top, v_top), (k_objs, v_objs)]);
+
+    let mut out = b"bplist00".to_vec();
+    let mut offsets = Vec::with_capacity(objs.len());
+    for o in &objs {
+        offsets.push(out.len() as u16);
+        out.extend_from_slice(o);
+    }
+    let table = out.len() as u64;
+    for off in &offsets {
+        out.extend_from_slice(&off.to_be_bytes());
+    }
+    out.extend_from_slice(&[0; 6]);
+    out.extend_from_slice(&[2, 1]);
+    out.extend_from_slice(&(objs.len() as u64).to_be_bytes());
+    out.extend_from_slice(&(top_idx as u64).to_be_bytes());
+    out.extend_from_slice(&table.to_be_bytes());
+    out
+}
+
+fn write_test_procreate_brushset(path: &std::path::Path) -> String {
+    use layer_core::package::archive::{InputMember, crc32, write_archive};
+    let mut tip_pixels = vec![0u8; 32 * 32];
+    for y in 0..32usize {
+        for x in 0..32usize {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let d = (dx * dx + dy * dy).sqrt();
+            tip_pixels[y * 32 + x] = ((1.0 - (d / 14.0)).clamp(0.0, 1.0) * 255.0) as u8;
+        }
+    }
+    let tip_id = layer_core::tip_masks::tip_identity(32, 32, &tip_pixels);
+    let tip_png = layer_core::tip_masks::encode_tip_png(32, 32, &tip_pixels).unwrap();
+    let oil_archive = synthetic_procreate_archive("Oil Wash", "Studio Capy", None, Some("Stock/Canvas-Weave.png"), true);
+    let bristle_archive = synthetic_procreate_archive("Bristle Dry", "Studio Capy", Some("Stock/Bristle-Fan.png"), None, false);
+    let plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<plist version=\"1.0\"><dict>\
+<key>name</key><string>Studio Procreate</string>\
+<key>brushes</key><array><string>oil</string><string>broken</string><string>bristle</string></array>\
+</dict></plist>";
+    let entries: Vec<(&str, &[u8])> = vec![
+        ("brushset.plist", plist),
+        ("oil/Brush.archive", &oil_archive),
+        ("oil/Shape.png", &tip_png),
+        ("oil/Sub01/Brush.archive", &bristle_archive),
+        ("broken/Brush.archive", b"bplist00corrupt"),
+        ("bristle/Brush.archive", &bristle_archive),
+    ];
+    let mut cursors: Vec<(&str, std::io::Cursor<&[u8]>, u64, u32)> = entries
+        .into_iter()
+        .map(|(n, b)| (n, std::io::Cursor::new(b), b.len() as u64, crc32(b)))
+        .collect();
+    let mut members: Vec<InputMember<'_>> = cursors
+        .iter_mut()
+        .map(|(n, c, l, crc)| InputMember { name: n, length: *l, crc32: *crc, input: c })
+        .collect();
+    let mut bytes = Vec::new();
+    write_archive(&mut bytes, &mut members, 1 << 20).unwrap();
+    std::fs::write(path, bytes).unwrap();
+    tip_id
+}
+
+#[test]
+fn procreate_brushset_drop_import_sheet_and_library_journey() {
+    use layer_ui::brush_library::{BrushLibraryAction, BrushLibrarySheetView};
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("p7f-procreate-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&dir);
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(roots.workspaces())
+                .with_storage_roots(roots.clone()),
+        )
+        .expect("launch headless app");
+        headless.open_new_drawing_from_gallery(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        assert!(headless.wait_until(Duration::from_secs(15), || {
+            headless.advance_frame();
+            app.query_owner().is_ok_and(|q| q.workspace_ready && !q.workspace_busy)
+        }));
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        let sheet_of = |s: &layer_ui::UiSnapshot| s.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.clone());
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+
+        let brushset_path = dir.join("studio-procreate.brushset");
+        let tip_id = write_test_procreate_brushset(&brushset_path);
+
+        drop_files_on_canvas(&headless, vec![brushset_path]);
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            matches!(
+                sheet_of(&snap()),
+                Some(BrushLibrarySheetView::Import { can_confirm: true, files, .. })
+                    if files.len() == 1
+                        && files[0].source_name == "studio-procreate.brushset"
+                        && files[0].brushes.len() == 2
+                        && !files[0].notes.is_empty()
+            )
+        }), "{theme:?}: Procreate .brushset drop did not open Import sheet with 2 brushes and notes");
+
+        app.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::ConfirmImportSheet }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            sheet_of(&s).is_none()
+                && app.query_owner().is_ok_and(|q| !q.workspace_busy)
+                && s.brush_settings.as_deref().and_then(|v| v.library.as_ref()).is_some_and(|l| {
+                    l.sets.iter().any(|set| set.label.as_ref() == "Studio Procreate")
+                        && l.brushes.iter().any(|b| b.label.as_ref() == "Oil Wash")
+                        && l.brushes.iter().any(|b| b.label.as_ref() == "Bristle Dry")
+                })
+        }), "{theme:?}: Procreate .brushset did not commit into Library");
+        assert!(roots.papers().join("brush-assets").join(format!("tip-{tip_id}.png")).is_file());
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

@@ -393,3 +393,65 @@ fn a_delayed_cursor_stops_mid_member_until_its_read_is_ready() {
     let mut ready=Cursor::new(&bytes);let mut expected=Vec::new();write_archive(&mut expected,&mut [InputMember {name:"data/tiles-1.bin",length:bytes.len() as u64,crc32:crc,input:&mut ready}],1024).unwrap();
     assert_eq!(*complete,expected);
 }
+
+#[test]
+fn loose_zip_reads_stored_deflated_and_rejects_bombs_traversal_and_oversized_directories() {
+    use zip::write::SimpleFileOptions;
+    let mut raw = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(Cursor::new(&mut raw));
+        w.set_comment("procreate export").unwrap();
+        w.start_file("brushset.plist", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        w.write_all(b"<plist><dict/></plist>").unwrap();
+        w.start_file("b1/Brush.archive", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        w.write_all(b"bplist00payload").unwrap();
+        w.start_file("../escape.txt", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        w.write_all(b"nope").unwrap();
+        w.start_file("bomb.bin", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated)).unwrap();
+        w.write_all(&vec![0u8; 256 * 1024]).unwrap();
+        w.finish().unwrap();
+    }
+    let mut cur = Cursor::new(&raw);
+    let lz = LooseZip::read(&mut cur, 32, 64 * 1024).unwrap();
+    assert!(lz.entry_index("../escape.txt").is_none());
+    let plist_idx = lz.entry_index("brushset.plist").unwrap();
+    assert_eq!(lz.read_entry(&mut cur, plist_idx, 4096).unwrap(), b"<plist><dict/></plist>");
+    let arch_idx = lz.entry_index("b1/Brush.archive").unwrap();
+    assert_eq!(lz.read_entry(&mut cur, arch_idx, 4096).unwrap(), b"bplist00payload");
+    let bomb_idx = lz.entry_index("bomb.bin").unwrap();
+    assert!(lz.read_entry(&mut cur, bomb_idx, 8192).is_err());
+    assert!(LooseZip::read(&mut Cursor::new(&raw), 2, 64 * 1024).is_err());
+    assert!(LooseZip::read(&mut Cursor::new(&raw), 32, 32).is_err());
+
+    let mut fake_len = raw.clone();
+    let cd_sig = fake_len.windows(4).position(|w| w == b"PK\x01\x02").unwrap();
+    fake_len[cd_sig + 24..cd_sig + 28].copy_from_slice(&(16u32 << 20).to_le_bytes());
+    let mut fcur = Cursor::new(&fake_len);
+    let flz = LooseZip::read(&mut fcur, 32, 64 * 1024).unwrap();
+    let fidx = flz.entry_index("brushset.plist").unwrap();
+    assert!(flz.read_entry(&mut fcur, fidx, 32 << 20).is_err());
+
+    let mut bad_zip64 = Vec::new();
+    {
+        let mut w = zip::ZipWriter::new(Cursor::new(&mut bad_zip64));
+        w.start_file("a/Brush.archive", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        w.write_all(b"first").unwrap();
+        w.start_file("broken/Brush.archive", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        w.write_all(b"middle").unwrap();
+        w.start_file("b/Brush.archive", SimpleFileOptions::default().compression_method(zip::CompressionMethod::Stored)).unwrap();
+        w.write_all(b"third").unwrap();
+        w.finish().unwrap();
+    }
+    let broken_cd = bad_zip64
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i))
+        .nth(1)
+        .unwrap();
+    bad_zip64[broken_cd + 24..broken_cd + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+    let mut zcur = Cursor::new(&bad_zip64);
+    let partial = LooseZip::read(&mut zcur, 32, 64 * 1024).unwrap();
+    assert!(partial.entry_index("broken/Brush.archive").is_none());
+    assert_eq!(partial.read_entry(&mut zcur, partial.entry_index("a/Brush.archive").unwrap(), 1024).unwrap(), b"first");
+    assert_eq!(partial.read_entry(&mut zcur, partial.entry_index("b/Brush.archive").unwrap(), 1024).unwrap(), b"third");
+}

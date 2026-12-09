@@ -1,6 +1,8 @@
 pub mod abr;
 pub mod capybrushes;
 pub mod classify;
+pub mod plist;
+pub mod procreate;
 pub mod sqlite;
 pub mod sut;
 #[cfg(test)]
@@ -29,6 +31,7 @@ pub use abr::{export_abr, read_abr};
 pub use layer_ui::brush_pack::abr_export_loss_notes;
 pub use capybrushes::{ReadBrushArchive, read_capybrushes, write_capybrushes};
 pub use classify::{BrushFileFormat, PrefixClass, WorkspaceFileKind, classify_prefix, detect_brush_format};
+pub use procreate::{is_procreate_zip, read_procreate};
 pub use sut::read_sut;
 
 pub const MAX_BRUSH_JOB_FILES: usize = 64;
@@ -114,6 +117,10 @@ pub fn read_brush_file<R: Read + Seek>(
             input.read_to_end(&mut bytes).map_err(|_| BrushImportRefusal::Unreadable)?;
             read_sut(&bytes, source_name, document_ppi, budget, cancelled)
         }
+        Some(BrushFileFormat::Procreate) => read_procreate(input, source_name, budget, cancelled),
+        None if prefix.starts_with(b"PK\x03\x04") && is_procreate_zip(input) => {
+            read_procreate(input, source_name, budget, cancelled)
+        }
         _ => read_capybrushes(input, budget, cancelled),
     }
 }
@@ -136,6 +143,28 @@ pub(super) fn normalize_angle_radians(mut rad: f32) -> f32 {
     let pi = std::f32::consts::PI;
     rad = (rad + pi).rem_euclid(tau) - pi;
     rad.clamp(-pi, pi)
+}
+
+pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]>> {
+    if points.len() < 2 { return None; }
+    let mut out: Vec<[f32; 2]> = points.iter().map(|&(x, y)| [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]).collect();
+    out.sort_by(|a, b| a[0].total_cmp(&b[0]));
+    if out.first().is_some_and(|p| p[0] > 0.0) { out.insert(0, [0.0, out[0][1]]); }
+    if out.last().is_some_and(|p| p[0] < 1.0) { let y = out[out.len() - 1][1]; out.push([1.0, y]); }
+    out.dedup_by(|later, earlier| (later[0] - earlier[0]).abs() < 1e-4);
+    if out.len() > 32 {
+        let last = *out.last()?;
+        let step = (out.len() - 1) as f32 / 31.0;
+        let mut sampled: Vec<[f32; 2]> = (0..31).map(|i| out[(i as f32 * step).round() as usize]).collect();
+        sampled.push(last);
+        out = sampled;
+    }
+    if out.len() < 2 { return None; }
+    out[0][0] = 0.0;
+    let last_idx = out.len() - 1;
+    out[last_idx][0] = 1.0;
+    let is_linear = out.iter().all(|p| (p[0] - p[1]).abs() < 1e-3);
+    (!is_linear && out.windows(2).all(|w| w[0][0] < w[1][0])).then_some(out)
 }
 
 pub(super) fn push_note(notes: &mut Vec<BrushImportNote>, note: BrushImportNote) {

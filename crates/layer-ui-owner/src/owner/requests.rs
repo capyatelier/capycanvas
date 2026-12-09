@@ -6,7 +6,7 @@ use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_host::ExportPresetStore;
-use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, classify_prefix, export_abr, read_brush_file, write_capybrushes};
+use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, classify_prefix, export_abr, is_procreate_zip, read_brush_file, write_capybrushes};
 use layer_host::delivery::{Comparison, Pixels};
 use layer_host::papers::{AdmittedBrushAsset, PaperTask};
 use layer_ui::brush_library::{BrushLibraryAction, ResolvedLibrary, SetKey};
@@ -546,7 +546,16 @@ impl HostRequests {
         self.worker.request_async(|| false, move || async move {
             let mut out = Vec::with_capacity(files.len());
             for file in files {
-                let class = classify_prefix(&file.read_prefix(8192).await.unwrap_or_default(), file.name());
+                let prefix = file.read_prefix(8192).await.unwrap_or_default();
+                let mut class = classify_prefix(&prefix, file.name());
+                if class == layer_host::brush_files::PrefixClass::Other
+                    && prefix.starts_with(b"PK\x03\x04")
+                    && file.byte_len().is_none_or(|len| len <= BrushJobBudget::for_process().max_bytes)
+                    && file.ensure_readable().await.is_ok()
+                    && file.read().ok().is_some_and(|mut r| is_procreate_zip(&mut r))
+                {
+                    class = layer_host::brush_files::PrefixClass::BrushArchive;
+                }
                 out.push((file, class));
             }
             out
@@ -1341,7 +1350,7 @@ impl HostRequests {
                         let chooser = Chooser { folder: Some(ChooserFolder::Artwork), request: FileChooserRequest {
                             mode: FileChooserMode::Open { multiple: true }, title: title.clone(),
                             accept_label: loc.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ACCEPT),
-                            filters: vec![FileFilter { name: title, extensions: vec!["capybrushes", "abr", "sut", "sutg"] }], folder: None,
+                            filters: vec![FileFilter { name: title, extensions: vec!["capybrushes", "abr", "sut", "sutg", "brush", "brushset"] }], folder: None,
                         } };
                         self.choose_into(id, chooser, move |choice| ResultKind::BrushPicked { destination, choice });
                     }

@@ -729,6 +729,28 @@ brush-library-import-note-sut-missing-materials = Часть отпечатко�
 brush-library-import-note-sut-mm-ppi = Размеры кистей в миллиметрах пересчитаны при 350 PPI.
 brush-library-import-note-sut-preview-tips = В качестве отпечатков кистей использованы изображения предпросмотра из файла Clip Studio.
 brush-library-import-note-sut-brush-limit = Импортированы только первые { $limit } кистей из этого файла Clip Studio.
+brush-library-import-note-procreate-damaged-brushes = { $count ->
+    [one] { $count } кисть повреждена и пропущена.
+    [few] { $count } кисти повреждены и пропущены.
+   *[other] { $count } кистей повреждены и пропущены.
+}
+brush-library-import-note-procreate-unsupported-versions = { $count ->
+    [one] { $count } кисть использует неподдерживаемый формат Procreate и пропущена.
+    [few] { $count } кисти используют неподдерживаемый формат Procreate и пропущены.
+   *[other] { $count } кистей используют неподдерживаемый формат Procreate и пропущены.
+}
+brush-library-import-note-procreate-stock-assets = Встроенные кончики и текстуры Procreate не включены, поэтому использованы похожие.
+brush-library-import-note-procreate-damaged-images = Некоторые изображения кончиков или текстур не удалось прочитать, поэтому использованы круглые кончики или ровные штрихи.
+brush-library-import-note-procreate-dual-brush = Двойные кисти Procreate импортируются только с первой кистью.
+brush-library-import-note-procreate-materials = Параметры металличности и шероховатости для 3D-рисования не импортированы.
+brush-library-import-note-procreate-wet-mix = Некоторые параметры влажного смешивания, такие как Grade, перенесены приблизительно.
+brush-library-import-note-procreate-edges = Влажные и обгоревшие края не импортированы.
+brush-library-import-note-procreate-brush-limit = Импортированы только первые { $limit } кистей из этого набора Procreate.
+brush-library-import-note-procreate-memory-partial = { $count ->
+    [one] В доступную память поместилась и импортирована только { $count } первая кисть.
+    [few] В доступную память поместились и импортированы только первые { $count } кисти.
+   *[other] В доступную память поместились и импортированы только первые { $count } кистей.
+}
 brush-library-import-refusal-cancelled = Импорт кистей отменён.
 brush-library-import-refusal-memory-budget = Этот файл кистей слишком велик для доступной памяти.
 brush-library-import-refusal-too-many-files = Выбрано слишком много файлов кистей сразу.

@@ -19,6 +19,7 @@
                 <data android:mimeType="application/vnd.capycanvas.brushes" />
                 <data android:mimeType="application/x-photoshop-brush" />
                 <data android:mimeType="application/x-clip-studio-subtool" />
+                <data android:mimeType="application/x-procreate-brush" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -30,6 +31,7 @@
                 <data android:mimeType="application/vnd.capycanvas.brushes" />
                 <data android:mimeType="application/x-photoshop-brush" />
                 <data android:mimeType="application/x-clip-studio-subtool" />
+                <data android:mimeType="application/x-procreate-brush" />
             </intent-filter>
         </activity>
         <activity-alias android:name="art.capycanvas.LauncherZenLookingUp" android:targetActivity=".GpuActivity" android:exported="true"

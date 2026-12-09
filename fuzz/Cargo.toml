@@ -75,3 +75,9 @@ name = "sut"
 path = "fuzz_targets/sut.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "procreate"
+path = "fuzz_targets/procreate.rs"
+test = false
+doc = false

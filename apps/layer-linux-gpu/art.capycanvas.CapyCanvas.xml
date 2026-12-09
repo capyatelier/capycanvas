@@ -25,4 +25,10 @@
   <mime-type type="image/vnd.adobe.photoshop">
     <glob pattern="*.psb"/>
   </mime-type>
+  <mime-type type="application/x-procreate-brush">
+    <comment>Procreate brushes</comment>
+    <sub-class-of type="application/zip"/>
+    <glob pattern="*.brush"/>
+    <glob pattern="*.brushset"/>
+  </mime-type>
 </mime-info>

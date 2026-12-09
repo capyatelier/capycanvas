@@ -1,8 +1,8 @@
 use super::sqlite::{self, Table, Value};
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack_assets,
-    manifest_refusal, normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset,
-    store_tip_asset,
+    manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
+    store_texture_asset, store_tip_asset,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -101,27 +101,6 @@ fn parse_curve(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f32, f32)>> 
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
     pts.dedup_by(|later, earlier| (later.0 - earlier.0).abs() < 1e-5);
     (pts.len() >= 2).then_some(pts)
-}
-
-fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]>> {
-    if points.len() < 2 { return None; }
-    let mut out: Vec<[f32; 2]> = points.iter().map(|&(x, y)| [x.clamp(0.0, 1.0), y.clamp(0.0, 1.0)]).collect();
-    if out.first().is_some_and(|p| p[0] > 0.0) { out.insert(0, [0.0, out[0][1]]); }
-    if out.last().is_some_and(|p| p[0] < 1.0) { let y = out[out.len() - 1][1]; out.push([1.0, y]); }
-    out.dedup_by(|later, earlier| (later[0] - earlier[0]).abs() < 1e-4);
-    if out.len() > 32 {
-        let last = *out.last()?;
-        let step = (out.len() - 1) as f32 / 31.0;
-        let mut sampled: Vec<[f32; 2]> = (0..31).map(|i| out[(i as f32 * step).round() as usize]).collect();
-        sampled.push(last);
-        out = sampled;
-    }
-    if out.len() < 2 { return None; }
-    out[0][0] = 0.0;
-    let last_idx = out.len() - 1;
-    out[last_idx][0] = 1.0;
-    let is_linear = out.len() == 2 && out[0] == [0.0, 0.0] && out[1] == [1.0, 1.0];
-    (!is_linear && out.windows(2).all(|w| w[0][0] < w[1][0])).then_some(out)
 }
 
 fn parse_taper_targets(blob: &[u8]) -> Option<(f32, f32)> {

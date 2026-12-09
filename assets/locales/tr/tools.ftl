@@ -717,6 +717,25 @@ brush-library-import-note-sut-missing-materials = Bazı Clip Studio uçları vey
 brush-library-import-note-sut-mm-ppi = Milimetre cinsinden fırça boyutları 350 PPI ile dönüştürüldü.
 brush-library-import-note-sut-preview-tips = Fırça uçları Clip Studio dosyasındaki önizleme görsellerini kullanır.
 brush-library-import-note-sut-brush-limit = Bu Clip Studio dosyasındaki yalnızca ilk { $limit } fırça içe aktarıldı.
+brush-library-import-note-procreate-damaged-brushes = { $count ->
+    [one] Bir fırça hasarlı olduğu için atlandı.
+   *[other] { $count } fırça hasarlı olduğu için atlandı.
+}
+brush-library-import-note-procreate-unsupported-versions = { $count ->
+    [one] Bir fırça desteklenmeyen bir Procreate biçimi kullandığı için atlandı.
+   *[other] { $count } fırça desteklenmeyen bir Procreate biçimi kullandığı için atlandı.
+}
+brush-library-import-note-procreate-stock-assets = Procreate'in yerleşik uçları ve dokuları dahil olmadığı için benzerleri kullanıldı.
+brush-library-import-note-procreate-damaged-images = Bazı uç veya doku görselleri okunamadığı için yuvarlak uçlar veya düz çizgiler kullanıldı.
+brush-library-import-note-procreate-dual-brush = Procreate çift fırçaları yalnızca ilk fırçalarıyla içe aktarılır.
+brush-library-import-note-procreate-materials = 3B boyama için metalik ve pürüzlülük ayarları dışarıda bırakıldı.
+brush-library-import-note-procreate-wet-mix = Grade gibi bazı ıslak karışım ayarları yaklaşık olarak aktarıldı.
+brush-library-import-note-procreate-edges = Islak ve yanık kenar efektleri dışarıda bırakıldı.
+brush-library-import-note-procreate-brush-limit = Bu Procreate setindeki yalnızca ilk { $limit } fırça içe aktarıldı.
+brush-library-import-note-procreate-memory-partial = { $count ->
+    [one] Yalnızca ilk fırça kullanılabilir belleğe sığdı ve içe aktarıldı.
+   *[other] Yalnızca ilk { $count } fırça kullanılabilir belleğe sığdı ve içe aktarıldı.
+}
 brush-library-import-refusal-cancelled = Fırça içe aktarma iptal edildi.
 brush-library-import-refusal-memory-budget = Bu fırça dosyası kullanılabilir bellek için çok büyük.
 brush-library-import-refusal-too-many-files = Aynı anda çok fazla fırça dosyası seçildi.

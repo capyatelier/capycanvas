@@ -734,6 +734,19 @@ fn brush_import_notes_and_refusals_localize_on_sheet() {
         BrushImportNote::SutPhysicalSizeDefaultPpi,
         BrushImportNote::SutPreviewTips,
         BrushImportNote::SutBrushLimit { limit: 256 },
+        BrushImportNote::ProcreateDamagedBrushes { count: 1 },
+        BrushImportNote::ProcreateDamagedBrushes { count: 3 },
+        BrushImportNote::ProcreateUnsupportedVersions { count: 1 },
+        BrushImportNote::ProcreateUnsupportedVersions { count: 2 },
+        BrushImportNote::ProcreateStockAssetsReplaced,
+        BrushImportNote::ProcreateDamagedImages,
+        BrushImportNote::ProcreateDualBrushFirstOnly,
+        BrushImportNote::ProcreateMaterialsLeftOut,
+        BrushImportNote::ProcreateWetMixApproximate,
+        BrushImportNote::ProcreateEdgesLeftOut,
+        BrushImportNote::ProcreateBrushLimit { limit: 256 },
+        BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 },
+        BrushImportNote::ProcreateMemoryBudgetPartial { count: 4 },
     ];
     for note in &all_notes {
         let ja_text = note.message(&ja);
@@ -760,5 +773,514 @@ fn brush_import_notes_and_refusals_localize_on_sheet() {
         let en_text = refusal.message(&en);
         assert!(!ja_text.is_empty());
         assert_ne!(ja_text, en_text, "refusal {refusal:?} stayed English in Japanese");
+    }
+}
+
+fn build_zip(entries: &[(&str, &[u8], u16, u64)]) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut cd = Vec::new();
+    for &(name, data, method, uncomp) in entries {
+        let off = out.len() as u32;
+        let crc = if method == 0 { layer_core::package::archive::crc32(data) } else { 0 };
+        out.extend_from_slice(&0x04034b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(&method.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(uncomp as u32).to_le_bytes());
+        out.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes());
+        out.extend_from_slice(name.as_bytes());
+        out.extend_from_slice(data);
+
+        cd.extend_from_slice(&0x02014b50u32.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&20u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&method.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&crc.to_le_bytes());
+        cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
+        cd.extend_from_slice(&(uncomp as u32).to_le_bytes());
+        cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u16.to_le_bytes());
+        cd.extend_from_slice(&0u32.to_le_bytes());
+        cd.extend_from_slice(&off.to_le_bytes());
+        cd.extend_from_slice(name.as_bytes());
+    }
+    let cd_off = out.len() as u32;
+    let cd_len = cd.len() as u32;
+    out.extend_from_slice(&cd);
+    out.extend_from_slice(&0x06054b50u32.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&(entries.len() as u16).to_le_bytes());
+    out.extend_from_slice(&cd_len.to_le_bytes());
+    out.extend_from_slice(&cd_off.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out
+}
+
+fn deflate_zeros_stream(len: usize) -> Vec<u8> {
+    let mut bits = 0u64;
+    let mut nbits = 0u32;
+    let mut out = Vec::new();
+    let mut push = |val: u32, count: u32| {
+        bits |= u64::from(val) << nbits;
+        nbits += count;
+        while nbits >= 8 {
+            out.push((bits & 0xFF) as u8);
+            bits >>= 8;
+            nbits -= 8;
+        }
+    };
+    let push_rev = |val: u32, count: u32, push: &mut dyn FnMut(u32, u32)| {
+        let mut r = 0u32;
+        for i in 0..count {
+            if (val & (1 << (count - 1 - i))) != 0 {
+                r |= 1 << i;
+            }
+        }
+        push(r, count);
+    };
+    push(1, 1);
+    push(1, 2);
+    if len > 0 {
+        push_rev(0x30, 8, &mut push);
+        let mut rem = len - 1;
+        while rem >= 258 {
+            push_rev(0xC5, 8, &mut push);
+            push_rev(0, 5, &mut push);
+            rem -= 258;
+        }
+        for _ in 0..rem {
+            push_rev(0x30, 8, &mut push);
+        }
+    }
+    push_rev(0, 7, &mut push);
+    if nbits > 0 {
+        out.push((bits & 0xFF) as u8);
+    }
+    out
+}
+
+fn build_procreate_archive(
+    fields: impl FnOnce(&mut super::plist::writer::ArchiveBuilder) -> Vec<(&'static str, super::plist::Value)>,
+    version: i64,
+) -> Vec<u8> {
+    let mut b = super::plist::writer::ArchiveBuilder::new();
+    let entries = fields(&mut b);
+    let root = b.object(&["SilicaBrush", "NSObject"], entries);
+    b.finish_version(root, version)
+}
+
+#[test]
+fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips_and_grains() {
+    use super::plist::Value as PVal;
+    use layer_core::{BRISTLE_LINES_TIP_ASSET, BrushAccumulation, paper::paper_asset_id};
+    let cancel = AtomicBool::new(false);
+
+    let shape_pixels: Vec<u8> = (0..16 * 16).map(|i| if i % 2 == 0 { 220 } else { 40 }).collect();
+    let shape_png = layer_core::tip_masks::encode_tip_png(16, 16, &shape_pixels).unwrap();
+    let grain_pixels: Vec<u8> = (0..8 * 8).map(|i| ((i * 17) % 256) as u8).collect();
+    let grain_png = layer_core::tip_masks::encode_tip_png(8, 8, &grain_pixels).unwrap();
+
+    let wet_archive = build_procreate_archive(|b| {
+        let name = b.string("Oil Mix");
+        let author = b.string("Atelier Pro");
+        let p0 = b.string("{0.0, 0.0}");
+        let p1 = b.string("{0.4, 0.8}");
+        let p2 = b.string("{1.0, 1.0}");
+        let pts = b.array(vec![p0, p1, p2]);
+        let curve = b.object(&["SilicaCurve", "NSObject"], vec![("points", pts)]);
+        vec![
+            ("name", name),
+            ("authorName", author),
+            ("maxSize", PVal::Real(1.0)),
+            ("paintSize", PVal::Real(0.25)),
+            ("paintOpacity", PVal::Real(0.9)),
+            ("dynamicsGlazedFlow", PVal::Real(0.75)),
+            ("plotSpacing", PVal::Real(0.18)),
+            ("plotJitter", PVal::Real(0.4)),
+            ("shapeInverted", PVal::Bool(true)),
+            ("shapeRoundness", PVal::Real(0.65)),
+            ("shapeOrientation", PVal::Int(3)),
+            ("shapeAngle", PVal::Real(0.2)),
+            ("shapeFlipXJitter", PVal::Bool(true)),
+            ("shapeAzimuth", PVal::Bool(true)),
+            ("extendedBlend2", PVal::Int(18)),
+            ("renderingRecursiveMixing", PVal::Bool(true)),
+            ("renderingModulatedTransfer", PVal::Bool(true)),
+            ("alphaThreshold", PVal::Bool(true)),
+            ("alphaThresholdAmount", PVal::Real(0.35)),
+            ("dynamicsMix", PVal::Real(0.55)),
+            ("dynamicsLoad", PVal::Real(0.8)),
+            ("dynamicsPressureMix", PVal::Real(0.6)),
+            ("dynamicsWetAccumulation", PVal::Real(0.7)),
+            ("dynamicsMixSoftening", PVal::Real(0.25)),
+            ("dynamicsBlur", PVal::Real(0.3)),
+            ("dynamicsWetnessJitter", PVal::Real(0.15)),
+            ("dynamicsPressureSize", PVal::Real(0.85)),
+            ("dynamicsPressureOverall", curve),
+            ("dynamicsJitterHue", PVal::Real(0.12)),
+            ("pencilTaperStartLength", PVal::Real(0.2)),
+            ("pencilTaperEndLength", PVal::Real(0.3)),
+            ("pencilTaperSize", PVal::Real(0.8)),
+            ("textureApplication", PVal::Int(1)),
+            ("textureScale", PVal::Real(2.0)),
+            ("grainDepth", PVal::Real(0.7)),
+            ("textureInverted", PVal::Bool(true)),
+            ("grainBlendModeExtended", PVal::Int(30)),
+            ("wetEdgesAmount", PVal::Real(0.4)),
+        ]
+    }, 100_000);
+
+    let stock_archive = build_procreate_archive(|b| {
+        let name = b.string("Bristle Stand-In");
+        let shape = b.string("Stock/Bristle-Fan.png");
+        let grain = b.string("Stock/Canvas-Rough.png");
+        vec![
+            ("name", name),
+            ("bundledShapePath", shape),
+            ("bundledGrainPath", grain),
+            ("dynamicsGlaze", PVal::Bool(true)),
+            ("dynamicsMix", PVal::Real(0.9)),
+            ("extendedBlend2", PVal::Int(34)),
+            ("maxSize", PVal::Real(0.5)),
+            ("metallicAmount", PVal::Real(0.5)),
+        ]
+    }, 100_000);
+
+    let xml_plist = b"<?xml version=\"1.0\" encoding=\"UTF-8\"?>\
+<plist version=\"1.0\"><dict>\
+<key>name</key><string>Studio &amp; Oils</string>\
+<key>brushes</key><array><string>folder-b</string><string>folder-a</string></array>\
+</dict></plist>";
+
+    let big_thumb = vec![0xABu8; 16 * 1024];
+    let brushset = build_zip(&[
+        ("QuickLook/Thumbnail.png", &big_thumb, 0, big_thumb.len() as u64),
+        ("brushset.plist", xml_plist, 0, xml_plist.len() as u64),
+        ("folder-a/Brush.archive", &wet_archive, 0, wet_archive.len() as u64),
+        ("folder-a/Shape.png", &shape_png, 0, shape_png.len() as u64),
+        ("folder-a/Grain.png", &grain_png, 0, grain_png.len() as u64),
+        ("folder-a/Sub01/Brush.archive", &stock_archive, 0, stock_archive.len() as u64),
+        ("folder-a/Engine/Key.txt", b"custom.engine", 0, 13),
+        ("folder-b/Brush.archive", &stock_archive, 0, stock_archive.len() as u64),
+    ]);
+
+    assert_eq!(detect_brush_format(&brushset[..8192], "oils.brushset"), Some(BrushFileFormat::Procreate));
+    assert_eq!(classify_prefix(&brushset[..8192], "oils.brushset"), PrefixClass::BrushArchive);
+    assert!(is_procreate_zip(&mut Cursor::new(&brushset)));
+
+    let res = read_brush_file(&mut Cursor::new(&brushset), "renamed.zip", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert_eq!(res.manifest.name.as_deref(), Some("Studio & Oils"));
+    assert_eq!(res.manifest.sets.len(), 1);
+    assert_eq!(res.manifest.sets[0].name, "Studio & Oils");
+    assert_eq!(res.manifest.brushes.len(), 2);
+    assert_eq!(res.manifest.brushes[0].name, "Bristle Stand-In");
+    assert_eq!(res.manifest.brushes[1].name, "Oil Mix");
+
+    let sb = &res.manifest.brushes[0];
+    assert_eq!(sb.tip, Some(SavedBrushTip::Image { asset: BRISTLE_LINES_TIP_ASSET.into() }));
+    assert_eq!(sb.texture, Some(SavedBrushTexture::Image { asset: paper_asset_id("canvas") }));
+    assert_eq!(sb.settings.get("dilution"), None);
+    assert_eq!(sb.settings.get("blend_mode"), Some(&(BrushBlendMode::Darken as u8 as f32)));
+    assert_eq!(sb.settings.get("overlap"), Some(&(BrushAccumulation::Uniform as u8 as f32)));
+
+    let wb = &res.manifest.brushes[1];
+    assert!((wb.settings["size"] - 64.0).abs() < 1e-4);
+    assert_eq!(wb.settings.get("dilution"), Some(&0.55));
+    assert_eq!(wb.settings.get("charge"), Some(&0.8));
+    assert_eq!(wb.settings.get("attack"), Some(&0.6));
+    assert_eq!(wb.settings.get("pull"), Some(&0.7));
+    assert_eq!(wb.settings.get("charge_depletion"), Some(&0.25));
+    assert_eq!(wb.settings.get("blur"), Some(&0.3));
+    assert_eq!(wb.settings.get("wetness_jitter"), Some(&0.15));
+    assert_eq!(wb.settings.get("blend_mode"), Some(&(BrushBlendMode::Behind as u8 as f32)));
+    assert_eq!(wb.settings.get("overlap"), Some(&(BrushAccumulation::Gradual as u8 as f32)));
+    assert_eq!(wb.settings.get("alpha_threshold"), Some(&0.35));
+    assert_eq!(wb.settings.get("grain_placement"), Some(&(GrainPlacement::CanvasFixed as u8 as f32)));
+    assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
+    assert_eq!(wb.settings.get("grain_invert"), Some(&1.0));
+    assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Proportional as u8 as f32)));
+    assert!(wb.curves.contains_key(&PenInput::Pressure));
+    assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
+    let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };
+    let tip_id = tip_id_from_asset(tip_asset).unwrap();
+    let (_, _, decoded_tip) = decode_tip_png(res.assets.get(&(BrushAssetKind::Tip, tip_id.to_string())).unwrap()).unwrap();
+    assert_eq!(decoded_tip[0], 35);
+    assert_eq!(decoded_tip[1], 215);
+
+    assert!(res.notes.contains(&BrushImportNote::ProcreateStockAssetsReplaced));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateDualBrushFirstOnly));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateMaterialsLeftOut));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateWetMixApproximate));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateEdgesLeftOut));
+
+    let single = build_zip(&[("Brush.archive", &stock_archive, 0, stock_archive.len() as u64)]);
+    assert_eq!(classify_prefix(&single, "single.zip"), PrefixClass::BrushArchive);
+    let one = read_brush_file(&mut Cursor::new(&single), "single.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert_eq!(one.manifest.brushes.len(), 1);
+    assert!(one.manifest.sets.is_empty());
+
+    let plain_zip = build_zip(&[("readme.txt", b"hello", 0, 5)]);
+    assert!(!is_procreate_zip(&mut Cursor::new(&plain_zip)));
+    assert_eq!(classify_prefix(&plain_zip, "plain.zip"), PrefixClass::Other);
+}
+
+#[test]
+fn procreate_partial_import_hostile_plist_zip_bomb_nested_zip_and_unsupported_version() {
+    use super::plist::{ArchiveError, KeyedArchive, Value as PVal, read_plist};
+    let cancel = AtomicBool::new(false);
+
+    let ok_a = build_procreate_archive(|b| vec![("name", b.string("Valid A"))], 100_000);
+    let ok_b = build_procreate_archive(|b| vec![("name", b.string("Valid B"))], 100_000);
+    let future = build_procreate_archive(|b| vec![("name", b.string("Future"))], 200_000);
+    let nested_inner = build_zip(&[("Brush.archive", &ok_b, 0, ok_b.len() as u64)]);
+
+    let plist_bin = super::plist::writer::write_plist(&PVal::Dict(std::collections::HashMap::from([
+        ("name".into(), PVal::String("Mixed Set".into())),
+        ("brushes".into(), PVal::Array(vec![
+            PVal::String("a".into()),
+            PVal::String("corrupt".into()),
+            PVal::String("future".into()),
+            PVal::String("b".into()),
+            PVal::String("b".into()),
+            PVal::String("../escape".into()),
+        ])),
+    ])));
+    let mixed = build_zip(&[
+        ("brushset.plist", &plist_bin, 0, plist_bin.len() as u64),
+        ("a/Brush.archive", &ok_a, 0, ok_a.len() as u64),
+        ("corrupt/Brush.archive", b"bplist00broken", 0, 14),
+        ("future/Brush.archive", &future, 0, future.len() as u64),
+        ("b/Brush.archive", &ok_b, 0, ok_b.len() as u64),
+        ("b/Nested.brush", &nested_inner, 0, nested_inner.len() as u64),
+    ]);
+    let res = read_procreate(&mut Cursor::new(&mixed), "mixed.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let names: Vec<&str> = res.manifest.brushes.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["Valid A", "Valid B"]);
+    assert!(res.notes.contains(&BrushImportNote::ProcreateDamagedBrushes { count: 1 }));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateUnsupportedVersions { count: 1 }));
+    assert!(res.notes.len() <= 32);
+
+    let future_only = build_zip(&[("Brush.archive", &future, 0, future.len() as u64)]);
+    let err = read_procreate(&mut Cursor::new(&future_only), "future.brush", &mut BrushJobBudget::for_process(), &cancel).unwrap_err();
+    assert_eq!(err, BrushImportRefusal::UnsupportedVersion);
+
+    let mut dag = b"bplist00".to_vec();
+    let mut offsets = Vec::new();
+    let layers = 30usize;
+    for i in 0..layers {
+        offsets.push(dag.len() as u16);
+        dag.extend_from_slice(&[0xA2, (i + 1) as u8, (i + 1) as u8]);
+    }
+    offsets.push(dag.len() as u16);
+    dag.push(0x00);
+    let table = dag.len() as u64;
+    for off in &offsets { dag.extend_from_slice(&off.to_be_bytes()); }
+    dag.extend_from_slice(&[0; 6]);
+    dag.extend_from_slice(&[2, 1]);
+    dag.extend_from_slice(&(offsets.len() as u64).to_be_bytes());
+    dag.extend_from_slice(&0u64.to_be_bytes());
+    dag.extend_from_slice(&table.to_be_bytes());
+    assert_eq!(read_plist(&dag, 4 << 20), Err(ArchiveError::LimitExceeded));
+
+    let mut cycle = b"bplist00".to_vec();
+    cycle.extend_from_slice(&[0xA1, 0x00]);
+    let ctable = cycle.len() as u64;
+    cycle.push(8);
+    cycle.extend_from_slice(&[0; 6]);
+    cycle.extend_from_slice(&[1, 1]);
+    cycle.extend_from_slice(&1u64.to_be_bytes());
+    cycle.extend_from_slice(&0u64.to_be_bytes());
+    cycle.extend_from_slice(&ctable.to_be_bytes());
+    assert_eq!(read_plist(&cycle, 4 << 20), Err(ArchiveError::Malformed));
+    assert_eq!(KeyedArchive::read(&future, 4 << 20).err(), Some(ArchiveError::UnsupportedVersion));
+
+    let bomb_len = 8 * 1024 * 1024usize;
+    let bomb_deflate = deflate_zeros_stream(bomb_len);
+    let bomb_zip = build_zip(&[("Brush.archive", &bomb_deflate, 8, bomb_len as u64)]);
+    let mut tight = BrushJobBudget::for_process().with_max_bytes(1 << 20);
+    assert!(read_procreate(&mut Cursor::new(&bomb_zip), "bomb.brush", &mut tight, &cancel).is_err());
+
+    let many_folders: Vec<PVal> = (0..270).map(|i| PVal::String(format!("f{i}"))).collect();
+    let many_plist = super::plist::writer::write_plist(&PVal::Dict(std::collections::HashMap::from([
+        ("name".into(), PVal::String("Huge".into())),
+        ("brushes".into(), PVal::Array(many_folders)),
+    ])));
+    let mut entries: Vec<(String, Vec<u8>)> = vec![("brushset.plist".into(), many_plist)];
+    for i in 0..270 {
+        entries.push((format!("f{i}/Brush.archive"), ok_a.clone()));
+    }
+    let refs: Vec<(&str, &[u8], u16, u64)> = entries.iter().map(|(n, d)| (n.as_str(), d.as_slice(), 0, d.len() as u64)).collect();
+    let huge = build_zip(&refs);
+    let capped = read_procreate(&mut Cursor::new(&huge), "huge.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert_eq!(capped.manifest.brushes.len(), 256);
+    assert!(capped.notes.contains(&BrushImportNote::ProcreateBrushLimit { limit: 256 }));
+}
+
+#[test]
+fn procreate_crc_failed_members_charge_cumulative_budget() {
+    let cancel = AtomicBool::new(false);
+    let ok = build_procreate_archive(|b| vec![("name", b.string("Keeper"))], 100_000);
+    let bad_len = 128 * 1024usize;
+    let bad_deflate = deflate_zeros_stream(bad_len);
+    assert_ne!(layer_core::package::archive::crc32(&vec![0u8; bad_len]), 0);
+    let plist = b"<plist><dict><key>name</key><string>CRC Set</string><key>brushes</key><array>\
+        <string>good</string><string>b1</string><string>b2</string><string>b3</string><string>b4</string>\
+        </array></dict></plist>";
+    let archive = build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("good/Brush.archive", &ok, 0, ok.len() as u64),
+        ("b1/Brush.archive", &bad_deflate, 8, bad_len as u64),
+        ("b2/Brush.archive", &bad_deflate, 8, bad_len as u64),
+        ("b3/Brush.archive", &bad_deflate, 8, bad_len as u64),
+        ("b4/Brush.archive", &bad_deflate, 8, bad_len as u64),
+    ]);
+    let mut budget = BrushJobBudget::for_process().with_max_bytes(320 * 1024);
+    let res = read_procreate(&mut Cursor::new(&archive), "crc.brushset", &mut budget, &cancel).unwrap();
+    assert_eq!(res.manifest.brushes.len(), 1);
+    assert_eq!(res.manifest.brushes[0].name, "Keeper");
+    assert!(budget.used_bytes >= 2 * (bad_len as u64));
+    assert!(budget.used_bytes <= budget.max_bytes);
+    assert!(res.notes.contains(&BrushImportNote::ProcreateDamagedBrushes { count: 2 }));
+    assert!(res.notes.contains(&BrushImportNote::ProcreateMemoryBudgetPartial { count: 1 }));
+}
+
+#[test]
+fn procreate_damaged_zip64_directory_entry_skips_only_that_brush() {
+    let cancel = AtomicBool::new(false);
+    let first = build_procreate_archive(|b| vec![("name", b.string("First"))], 100_000);
+    let middle = build_procreate_archive(|b| vec![("name", b.string("Middle"))], 100_000);
+    let third = build_procreate_archive(|b| vec![("name", b.string("Third"))], 100_000);
+    let plist = b"<plist><dict><key>name</key><string>Z64 Set</string><key>brushes</key><array>\
+        <string>f1</string><string>f2</string><string>f3</string>\
+        </array></dict></plist>";
+    let mut archive = build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("f1/Brush.archive", &first, 0, first.len() as u64),
+        ("f2/Brush.archive", &middle, 0, middle.len() as u64),
+        ("f3/Brush.archive", &third, 0, third.len() as u64),
+    ]);
+    let broken_cd = archive
+        .windows(4)
+        .enumerate()
+        .filter_map(|(i, w)| (w == b"PK\x01\x02").then_some(i))
+        .nth(2)
+        .unwrap();
+    archive[broken_cd + 24..broken_cd + 28].copy_from_slice(&u32::MAX.to_le_bytes());
+
+    let res = read_procreate(&mut Cursor::new(&archive), "z64.brushset", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let names: Vec<&str> = res.manifest.brushes.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["First", "Third"]);
+    assert!(res.notes.contains(&BrushImportNote::ProcreateDamagedBrushes { count: 1 }));
+}
+
+#[test]
+fn procreate_budget_exhausted_mid_brushset_keeps_accepted_brushes_with_note() {
+    let cancel = AtomicBool::new(false);
+    let b1 = build_procreate_archive(|b| vec![("name", b.string("One"))], 100_000);
+    let b2 = build_procreate_archive(|b| vec![("name", b.string("Two"))], 100_000);
+    let b3 = build_procreate_archive(|b| vec![("name", b.string("Three"))], 100_000);
+    let mk_tip = |seed: u8| {
+        let px: Vec<u8> = (0..64 * 64).map(|i| seed.wrapping_add(((i * 37) ^ (i >> 3)) as u8)).collect();
+        layer_core::tip_masks::encode_tip_png(64, 64, &px).unwrap()
+    };
+    let (t1, t2, t3) = (mk_tip(11), mk_tip(73), mk_tip(199));
+    let plist = b"<plist><dict><key>name</key><string>Tight Set</string><key>brushes</key><array>\
+        <string>a</string><string>b</string><string>c</string>\
+        </array></dict></plist>";
+    let archive = build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("a/Brush.archive", &b1, 0, b1.len() as u64),
+        ("a/Shape.png", &t1, 0, t1.len() as u64),
+        ("b/Brush.archive", &b2, 0, b2.len() as u64),
+        ("b/Shape.png", &t2, 0, t2.len() as u64),
+        ("c/Brush.archive", &b3, 0, b3.len() as u64),
+        ("c/Shape.png", &t3, 0, t3.len() as u64),
+    ]);
+    let mut full = BrushJobBudget::for_process();
+    let _ = read_procreate(&mut Cursor::new(&archive), "tight.brushset", &mut full, &cancel).unwrap();
+    let two_only = build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("a/Brush.archive", &b1, 0, b1.len() as u64),
+        ("a/Shape.png", &t1, 0, t1.len() as u64),
+        ("b/Brush.archive", &b2, 0, b2.len() as u64),
+        ("b/Shape.png", &t2, 0, t2.len() as u64),
+    ]);
+    let mut probe = BrushJobBudget::for_process();
+    let _ = read_procreate(&mut Cursor::new(&two_only), "two.brushset", &mut probe, &cancel).unwrap();
+    assert!(full.used_bytes > probe.used_bytes);
+    let mid_cap = probe.used_bytes.max(archive.len() as u64) + (full.used_bytes - probe.used_bytes) / 2;
+    assert!(mid_cap < full.used_bytes);
+
+    let mut tight = BrushJobBudget::for_process().with_max_bytes(mid_cap);
+    let partial = read_procreate(&mut Cursor::new(&archive), "tight.brushset", &mut tight, &cancel).unwrap();
+    let names: Vec<&str> = partial.manifest.brushes.iter().map(|b| b.name.as_str()).collect();
+    assert_eq!(names, ["One", "Two"]);
+    assert!(partial.notes.contains(&BrushImportNote::ProcreateMemoryBudgetPartial { count: 2 }));
+    assert_eq!(partial.assets.len(), partial.manifest.required_assets().len());
+}
+
+#[test]
+fn procreate_fuzz_smoke_handles_damaged_plist_nested_zip_bad_lengths_and_excess_expansion() {
+    let cancel = AtomicBool::new(false);
+    let ok = build_procreate_archive(|b| vec![("name", b.string("Seed"))], 100_000);
+    let seed_brush = build_zip(&[("Brush.archive", &ok, 0, ok.len() as u64)]);
+    let plist = b"<plist><dict><key>name</key><string>S</string><key>brushes</key><array><string>b1</string></array></dict></plist>";
+    let seed_set = build_zip(&[
+        ("brushset.plist", plist, 0, plist.len() as u64),
+        ("b1/Brush.archive", &ok, 0, ok.len() as u64),
+    ]);
+    let mut state = 0x5EED_CAFE_1234_5678u64;
+    let mut next = || {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        state
+    };
+    for i in 0..400usize {
+        let mut data = match i % 4 {
+            0 => seed_brush.clone(),
+            1 => seed_set.clone(),
+            2 => ok.clone(),
+            _ => (0..(next() % 512) as usize).map(|_| next() as u8).collect(),
+        };
+        let mutations = 1 + (next() % 8) as usize;
+        for _ in 0..mutations {
+            if !data.is_empty() {
+                match next() % 4 {
+                    0 => {
+                        let idx = (next() as usize) % data.len();
+                        data[idx] ^= (next() & 0xFF) as u8;
+                    }
+                    1 => {
+                        let cut = (next() as usize) % data.len();
+                        data.truncate(cut);
+                    }
+                    2 => {
+                        let idx = (next() as usize) % data.len();
+                        let bad = [0xFFu8; 4];
+                        let end = (idx + 4).min(data.len());
+                        data[idx..end].copy_from_slice(&bad[..end - idx]);
+                    }
+                    _ => data.push((next() & 0xFF) as u8),
+                }
+            }
+        }
+        let prefix = &data[..data.len().min(8192)];
+        let _ = classify_prefix(prefix, "fuzz.brushset");
+        let _ = detect_brush_format(prefix, "fuzz.brush");
+        let _ = super::plist::read_plist(&data, 256 * 1024);
+        let mut budget = BrushJobBudget::for_process().with_max_bytes(2 << 20);
+        let _ = read_procreate(&mut Cursor::new(&data), "fuzz.brushset", &mut budget, &cancel);
     }
 }

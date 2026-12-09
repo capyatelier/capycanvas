@@ -718,6 +718,25 @@ brush-library-import-note-sut-missing-materials = Certaines pointes ou textures 
 brush-library-import-note-sut-mm-ppi = Les tailles de pinceau en millimètres ont été converties à 350 PPI.
 brush-library-import-note-sut-preview-tips = Les pointes utilisent les images d'aperçu du fichier Clip Studio.
 brush-library-import-note-sut-brush-limit = Seuls les { $limit } premiers pinceaux de ce fichier Clip Studio ont été importés.
+brush-library-import-note-procreate-damaged-brushes = { $count ->
+    [one] Un pinceau était endommagé et a été ignoré.
+   *[other] { $count } pinceaux étaient endommagés et ont été ignorés.
+}
+brush-library-import-note-procreate-unsupported-versions = { $count ->
+    [one] Un pinceau utilise un format Procreate non pris en charge et a été ignoré.
+   *[other] { $count } pinceaux utilisent un format Procreate non pris en charge et ont été ignorés.
+}
+brush-library-import-note-procreate-stock-assets = Les pointes et textures intégrées de Procreate ne sont pas incluses ; des équivalents proches ont été utilisés.
+brush-library-import-note-procreate-damaged-images = Certaines images de pointe ou de texture n'ont pas pu être lues ; des pointes rondes ou des traits simples ont été utilisés.
+brush-library-import-note-procreate-dual-brush = Les doubles pinceaux Procreate sont importés avec leur premier pinceau uniquement.
+brush-library-import-note-procreate-materials = Les réglages métalliques et de rugosité pour la peinture 3D ont été omis.
+brush-library-import-note-procreate-wet-mix = Certains réglages de mélange humide, comme Grade, sont approximatifs.
+brush-library-import-note-procreate-edges = Les bords humides et brûlés ont été omis.
+brush-library-import-note-procreate-brush-limit = Seuls les { $limit } premiers pinceaux de cet ensemble Procreate ont été importés.
+brush-library-import-note-procreate-memory-partial = { $count ->
+    [one] Seul le premier pinceau tenait dans la mémoire disponible et a été importé.
+   *[other] Seuls les { $count } premiers pinceaux tenaient dans la mémoire disponible et ont été importés.
+}
 brush-library-import-refusal-cancelled = L'importation des pinceaux a été annulée.
 brush-library-import-refusal-memory-budget = Ce fichier de pinceaux est trop volumineux pour la mémoire disponible.
 brush-library-import-refusal-too-many-files = Trop de fichiers de pinceaux ont été sélectionnés à la fois.

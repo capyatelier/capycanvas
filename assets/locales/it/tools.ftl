@@ -718,6 +718,25 @@ brush-library-import-note-sut-missing-materials = Alcune punte o texture di Clip
 brush-library-import-note-sut-mm-ppi = Le dimensioni in millimetri dei pennelli sono state convertite a 350 PPI.
 brush-library-import-note-sut-preview-tips = Le punte usano le immagini di anteprima del file Clip Studio.
 brush-library-import-note-sut-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo file Clip Studio.
+brush-library-import-note-procreate-damaged-brushes = { $count ->
+    [one] Un pennello era danneggiato ed è stato saltato.
+   *[other] { $count } pennelli erano danneggiati e sono stati saltati.
+}
+brush-library-import-note-procreate-unsupported-versions = { $count ->
+    [one] Un pennello usa un formato Procreate non supportato ed è stato saltato.
+   *[other] { $count } pennelli usano un formato Procreate non supportato e sono stati saltati.
+}
+brush-library-import-note-procreate-stock-assets = Le punte e le texture integrate di Procreate non sono incluse, quindi ne sono state usate di simili.
+brush-library-import-note-procreate-damaged-images = Alcune immagini di punta o texture non sono leggibili, quindi sono state usate punte tonde o tratti lisci.
+brush-library-import-note-procreate-dual-brush = I doppi pennelli Procreate vengono importati solo con il loro primo pennello.
+brush-library-import-note-procreate-materials = Le impostazioni metalliche e di rugosità per la pittura 3D sono state omesse.
+brush-library-import-note-procreate-wet-mix = Alcune impostazioni di miscelazione umida, come Grade, sono approssimate.
+brush-library-import-note-procreate-edges = I bordi umidi e bruciati sono stati omessi.
+brush-library-import-note-procreate-brush-limit = Sono stati importati solo i primi { $limit } pennelli di questo set Procreate.
+brush-library-import-note-procreate-memory-partial = { $count ->
+    [one] Solo il primo pennello rientrava nella memoria disponibile ed è stato importato.
+   *[other] Solo i primi { $count } pennelli rientravano nella memoria disponibile e sono stati importati.
+}
 brush-library-import-refusal-cancelled = Importazione dei pennelli annullata.
 brush-library-import-refusal-memory-budget = Questo file di pennelli è troppo grande per la memoria disponibile.
 brush-library-import-refusal-too-many-files = Sono stati selezionati troppi file di pennelli insieme.

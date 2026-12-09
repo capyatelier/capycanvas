@@ -1,11 +1,11 @@
-use super::sqlite;
+use super::{procreate, sqlite};
 use layer_core::package::archive::{BRUSHES_MIMETYPE, MIMETYPE};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WorkspaceFileKind { WorkspaceBackup, Toolbar }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BrushFileFormat { CapyBrushes, Abr, Sut }
+pub enum BrushFileFormat { CapyBrushes, Abr, Sut, Procreate }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrefixClass { BrushArchive, Drawing, WorkspacePackage(WorkspaceFileKind), Other }
@@ -67,6 +67,9 @@ pub fn detect_brush_format(bytes: &[u8], file_name: &str) -> Option<BrushFileFor
             if mime == BRUSHES_MIMETYPE { return Some(BrushFileFormat::CapyBrushes); }
             if mime == MIMETYPE { return None; }
         }
+        if procreate::looks_like_procreate_zip_prefix(bytes) || is_ext(file_name, &["brush", "brushset"]) {
+            return Some(BrushFileFormat::Procreate);
+        }
         return is_ext(file_name, &["capybrushes"]).then_some(BrushFileFormat::CapyBrushes);
     }
     if bytes.starts_with(b"SQLite format 3\0") {
@@ -80,6 +83,7 @@ pub fn detect_brush_format(bytes: &[u8], file_name: &str) -> Option<BrushFileFor
     if is_ext(file_name, &["capybrushes"]) { Some(BrushFileFormat::CapyBrushes) }
     else if is_ext(file_name, &["abr"]) { Some(BrushFileFormat::Abr) }
     else if is_ext(file_name, &["sut", "sutg"]) { Some(BrushFileFormat::Sut) }
+    else if is_ext(file_name, &["brush", "brushset"]) { Some(BrushFileFormat::Procreate) }
     else { None }
 }
 
@@ -89,7 +93,13 @@ pub fn classify_prefix(prefix: &[u8], file_name: &str) -> PrefixClass {
             if mime == BRUSHES_MIMETYPE { return PrefixClass::BrushArchive; }
             if mime == MIMETYPE { return PrefixClass::Drawing; }
         }
-        return if is_ext(file_name, &["capybrushes"]) { PrefixClass::BrushArchive } else { PrefixClass::Other };
+        return if procreate::looks_like_procreate_zip_prefix(prefix)
+            || is_ext(file_name, &["capybrushes", "brush", "brushset"])
+        {
+            PrefixClass::BrushArchive
+        } else {
+            PrefixClass::Other
+        };
     }
     if let Some(kind) = detect_workspace_header(prefix) { return PrefixClass::WorkspacePackage(kind); }
     if detect_brush_format(prefix, file_name).is_some() { PrefixClass::BrushArchive } else { PrefixClass::Other }

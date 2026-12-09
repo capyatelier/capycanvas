@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, io::{Read, Seek, SeekFrom, Write}};
+use std::{collections::{BTreeSet, HashMap}, io::{Read, Seek, SeekFrom, Write}};
 use super::values::{DecodeError, DecodeResult};
 
 pub const MIMETYPE: &[u8] = b"application/vnd.capycanvas";
@@ -219,6 +219,273 @@ pub(crate) fn inflate(bytes: &[u8], length: usize, zlib: bool) -> Result<Vec<u8>
     }
     decoded.truncate(length);
     Ok(decoded)
+}
+
+fn inflate_bounded(bytes: &[u8], expected: usize, limit: usize) -> Result<Vec<u8>, String> {
+    if expected > limit {
+        return Err("ZIP member exceeds read bound".into());
+    }
+    let mut decoder = flate2::Decompress::new(false);
+    let mut out = Vec::with_capacity(expected.min(64 * 1024));
+    let mut scratch = [0u8; 16 * 1024];
+    let mut offset = 0usize;
+    loop {
+        let before_in = decoder.total_in();
+        let before_out = decoder.total_out();
+        let status = decoder
+            .decompress(&bytes[offset..], &mut scratch, flate2::FlushDecompress::None)
+            .map_err(|e| e.to_string())?;
+        let consumed = (decoder.total_in() - before_in) as usize;
+        let produced = (decoder.total_out() - before_out) as usize;
+        offset += consumed;
+        if out.len().checked_add(produced).is_none_or(|n| n > expected) {
+            return Err("ZIP member exceeds declared length".into());
+        }
+        out.extend_from_slice(&scratch[..produced]);
+        if status == flate2::Status::StreamEnd {
+            break;
+        }
+        if consumed == 0 && produced == 0 {
+            return Err("Truncated or invalid deflate stream".into());
+        }
+    }
+    if out.len() != expected {
+        return Err("Invalid compressed length or stream".into());
+    }
+    Ok(out)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LooseEntry {
+    pub name: String,
+    pub local_header_offset: u64,
+    pub length: u64,
+    pub compressed_length: u64,
+    pub method: u16,
+    pub crc32: u32,
+    pub encrypted: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct LooseZip {
+    entries: Vec<LooseEntry>,
+    by_name: HashMap<String, usize>,
+    length: u64,
+}
+
+fn loose_name_valid(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 512
+        && !name.starts_with('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && name.split('/').all(|part| !matches!(part, "." | ".."))
+}
+
+fn parse_zip64_extra(extra: &[u8], uncomp: &mut u64, comp: &mut u64, local: &mut u64) -> Result<(), String> {
+    let mut at = 0usize;
+    while at + 4 <= extra.len() {
+        let id = u16_at(extra, at);
+        let size = usize::from(u16_at(extra, at + 2));
+        let end = at.checked_add(4).and_then(|p| p.checked_add(size)).ok_or("ZIP extra overflow")?;
+        if end > extra.len() {
+            return Err("Truncated ZIP extra field".into());
+        }
+        if id == 0x0001 {
+            let block = &extra[at + 4..end];
+            let mut pos = 0usize;
+            for slot in [uncomp, comp, local] {
+                if *slot == LIMIT32 {
+                    if pos + 8 > block.len() {
+                        return Err("Truncated ZIP64 extra field".into());
+                    }
+                    *slot = u64_at(block, pos);
+                    pos += 8;
+                }
+            }
+            return Ok(());
+        }
+        at = end;
+    }
+    Err("Missing ZIP64 extra field".into())
+}
+
+impl LooseZip {
+    pub fn read(input: &mut (impl Read + Seek), max_entries: usize, max_directory_bytes: u64) -> DecodeResult<Self> {
+        let length = input.seek(SeekFrom::End(0))?;
+        if length < 22 {
+            return Err("Incomplete ZIP end record".into());
+        }
+        let tail_len = length.min(65_557) as usize;
+        let tail_start = length - tail_len as u64;
+        input.seek(SeekFrom::Start(tail_start))?;
+        let mut tail = vec![0u8; tail_len];
+        input.read_exact(&mut tail)?;
+        let eocd_rel = (0..=tail_len - 22)
+            .rev()
+            .find(|&i| {
+                u32_at(&tail, i) == 0x06054b50
+                    && i + 22 + usize::from(u16_at(&tail, i + 20)) == tail_len
+            })
+            .ok_or("Missing ZIP end record")?;
+        let eocd_offset = tail_start + eocd_rel as u64;
+        let eocd = &tail[eocd_rel..eocd_rel + 22];
+        let (disk, cd_disk) = (u16_at(eocd, 4), u16_at(eocd, 6));
+        let (disk_count, mut total_count) = (u16_at(eocd, 8) as u64, u16_at(eocd, 10) as u64);
+        let (mut cd_size, mut cd_offset) = (u32_at(eocd, 12) as u64, u32_at(eocd, 16) as u64);
+        let need_zip64 = disk == LIMIT16 as u16
+            || cd_disk == LIMIT16 as u16
+            || disk_count == LIMIT16
+            || total_count == LIMIT16
+            || cd_size == LIMIT32
+            || cd_offset == LIMIT32;
+        if !need_zip64 && (disk != 0 || cd_disk != 0 || disk_count != total_count) {
+            return Err("Multipart ZIP directory".into());
+        }
+        if eocd_offset >= 20 {
+            let mut loc = [0u8; 20];
+            input.seek(SeekFrom::Start(eocd_offset - 20))?;
+            input.read_exact(&mut loc)?;
+            if u32_at(&loc, 0) == 0x07064b50 {
+                if u32_at(&loc, 4) != 0 || u32_at(&loc, 16) != 1 {
+                    return Err("Multipart ZIP64 directory".into());
+                }
+                let z64_off = u64_at(&loc, 8);
+                if add(z64_off, 56)? > eocd_offset - 20 {
+                    return Err("Invalid ZIP64 end record offset".into());
+                }
+                let mut z64 = [0u8; 56];
+                input.seek(SeekFrom::Start(z64_off))?;
+                input.read_exact(&mut z64)?;
+                if u32_at(&z64, 0) != 0x06064b50
+                    || u32_at(&z64, 16) != 0
+                    || u32_at(&z64, 20) != 0
+                    || u64_at(&z64, 24) != u64_at(&z64, 32)
+                {
+                    return Err("Invalid ZIP64 end records".into());
+                }
+                total_count = u64_at(&z64, 32);
+                cd_size = u64_at(&z64, 40);
+                cd_offset = u64_at(&z64, 48);
+            } else if need_zip64 {
+                return Err("Missing ZIP64 end records".into());
+            }
+        } else if need_zip64 {
+            return Err("Missing ZIP64 end records".into());
+        }
+        if total_count > max_entries as u64 || cd_size > max_directory_bytes {
+            return Err(DecodeError::Unsupported("ZIP directory exceeds admission".into()));
+        }
+        let cd_end = add(cd_offset, cd_size)?;
+        if cd_end > length {
+            return Err("Invalid ZIP directory".into());
+        }
+        input.seek(SeekFrom::Start(cd_offset))?;
+        let mut cd = vec![0u8; cd_size as usize];
+        input.read_exact(&mut cd)?;
+        let mut entries = Vec::with_capacity((total_count as usize).min(1024));
+        let mut by_name = HashMap::with_capacity((total_count as usize).min(1024));
+        let mut at = 0usize;
+        for _ in 0..total_count {
+            if at.checked_add(46).is_none_or(|e| e > cd.len()) || u32_at(&cd, at) != 0x02014b50 {
+                return Err("Invalid ZIP member directory".into());
+            }
+            let flags = u16_at(&cd, at + 8);
+            let method = u16_at(&cd, at + 10);
+            let crc32 = u32_at(&cd, at + 16);
+            let mut comp = u32_at(&cd, at + 20) as u64;
+            let mut uncomp = u32_at(&cd, at + 24) as u64;
+            let name_len = usize::from(u16_at(&cd, at + 28));
+            let extra_len = usize::from(u16_at(&cd, at + 30));
+            let comment_len = usize::from(u16_at(&cd, at + 32));
+            let mut local_offset = u32_at(&cd, at + 42) as u64;
+            let name_start = at + 46;
+            let name_end = name_start.checked_add(name_len).ok_or("ZIP member overflow")?;
+            let extra_end = name_end.checked_add(extra_len).ok_or("ZIP member overflow")?;
+            let next = extra_end.checked_add(comment_len).ok_or("ZIP member overflow")?;
+            if next > cd.len() {
+                return Err("ZIP member exceeds directory".into());
+            }
+            if (uncomp == LIMIT32 || comp == LIMIT32 || local_offset == LIMIT32)
+                && parse_zip64_extra(&cd[name_end..extra_end], &mut uncomp, &mut comp, &mut local_offset).is_err()
+            {
+                at = next;
+                continue;
+            }
+            if let Ok(name) = std::str::from_utf8(&cd[name_start..name_end])
+                && !name.ends_with('/')
+                && loose_name_valid(name)
+            {
+                let idx = entries.len();
+                entries.push(LooseEntry {
+                    name: name.to_owned(),
+                    local_header_offset: local_offset,
+                    length: uncomp,
+                    compressed_length: comp,
+                    method,
+                    crc32,
+                    encrypted: (flags & 1) != 0,
+                });
+                by_name.entry(name.to_owned()).or_insert(idx);
+            }
+            at = next;
+        }
+        Ok(Self { entries, by_name, length })
+    }
+
+    pub fn entries(&self) -> &[LooseEntry] {
+        &self.entries
+    }
+
+    pub fn entry_index(&self, name: &str) -> Option<usize> {
+        self.by_name.get(name).copied()
+    }
+
+    pub fn entry(&self, index: usize) -> Option<&LooseEntry> {
+        self.entries.get(index)
+    }
+
+    pub fn read_entry(&self, input: &mut (impl Read + Seek), index: usize, limit: usize) -> DecodeResult<Vec<u8>> {
+        let entry = self.entries.get(index).ok_or("Missing ZIP member")?;
+        if entry.encrypted {
+            return Err("Encrypted ZIP members are not supported".into());
+        }
+        if !matches!(entry.method, 0 | 8) {
+            return Err("Unsupported ZIP compression method".into());
+        }
+        if entry.method == 0 && entry.compressed_length != entry.length {
+            return Err("Invalid stored ZIP member length".into());
+        }
+        if entry.length > limit as u64 || entry.compressed_length > limit as u64 {
+            return Err("ZIP member exceeds read bound".into());
+        }
+        if add(entry.local_header_offset, 30)? > self.length {
+            return Err("Invalid ZIP local header offset".into());
+        }
+        input.seek(SeekFrom::Start(entry.local_header_offset))?;
+        let mut local = [0u8; 30];
+        input.read_exact(&mut local)?;
+        if u32_at(&local, 0) != 0x04034b50 {
+            return Err("Invalid ZIP local header".into());
+        }
+        let header_skip = 30u64 + u64::from(u16_at(&local, 26)) + u64::from(u16_at(&local, 28));
+        let data_offset = add(entry.local_header_offset, header_skip)?;
+        if add(data_offset, entry.compressed_length)? > self.length {
+            return Err("ZIP member exceeds archive bounds".into());
+        }
+        input.seek(SeekFrom::Start(data_offset))?;
+        let mut raw = vec![0u8; entry.compressed_length as usize];
+        input.read_exact(&mut raw)?;
+        let decoded = if entry.method == 8 {
+            inflate_bounded(&raw, entry.length as usize, limit)?
+        } else {
+            raw
+        };
+        if crc32fast::hash(&decoded) != entry.crc32 {
+            return Err("ZIP member checksum failed".into());
+        }
+        Ok(decoded)
+    }
 }
 pub fn crc32(bytes: &[u8]) -> u32 { crc32fast::hash(bytes) }
 fn verify(member: &Member, crc: u32) -> Result<(), String> {

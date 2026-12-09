@@ -101,6 +101,18 @@
 				<string>jp.co.celsys.clipstudio-subtool</string>
 			</array>
 		</dict>
+		<dict>
+			<key>CFBundleTypeName</key>
+			<string>Procreate Brushes</string>
+			<key>CFBundleTypeRole</key>
+			<string>Viewer</string>
+			<key>LSHandlerRank</key>
+			<string>Alternate</string>
+			<key>LSItemContentTypes</key>
+			<array>
+				<string>si.savage.procreate.brush</string>
+			</array>
+		</dict>
 	</array>
 	<key>CFBundleExecutable</key>
 	<string>$(EXECUTABLE_NAME)</string>
@@ -293,6 +305,26 @@
 				</array>
 				<key>public.mime-type</key>
 				<string>image/vnd.adobe.photoshop</string>
+			</dict>
+		</dict>
+		<dict>
+			<key>UTTypeConformsTo</key>
+			<array>
+				<string>public.zip-archive</string>
+			</array>
+			<key>UTTypeDescription</key>
+			<string>Procreate Brushes</string>
+			<key>UTTypeIdentifier</key>
+			<string>si.savage.procreate.brush</string>
+			<key>UTTypeTagSpecification</key>
+			<dict>
+				<key>public.filename-extension</key>
+				<array>
+					<string>brush</string>
+					<string>brushset</string>
+				</array>
+				<key>public.mime-type</key>
+				<string>application/x-procreate-brush</string>
 			</dict>
 		</dict>
 	</array>

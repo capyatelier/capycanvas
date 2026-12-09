@@ -70,6 +70,8 @@ if(!($fileTypes|Where-Object {$_.InnerText -eq '.capybrushes' -and $_.ContentTyp
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.abr' -and $_.ContentType -eq 'application/x-photoshop-brush'})){throw 'MSIX does not associate the Photoshop brush identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.sut' -and $_.ContentType -eq 'application/x-clip-studio-subtool'})){throw 'MSIX does not associate the Clip Studio brush identity.'}
 if(!($fileTypes|Where-Object {$_.InnerText -eq '.sutg' -and $_.ContentType -eq 'application/x-clip-studio-subtool'})){throw 'MSIX does not associate the Clip Studio brush group identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.brush' -and $_.ContentType -eq 'application/x-procreate-brush'})){throw 'MSIX does not associate the Procreate brush identity.'}
+if(!($fileTypes|Where-Object {$_.InnerText -eq '.brushset' -and $_.ContentType -eq 'application/x-procreate-brush'})){throw 'MSIX does not associate the Procreate brushset identity.'}
 $oid='OID.2.25.311729368913984317654407730594956997722=1'
 if($identity.Publisher.Contains($oid) -ne [bool]$result.unsigned_test_identity){throw 'Unsigned test publisher isolation is incorrect.'}
 $logos=Join-Path $run 'repeat logos'
