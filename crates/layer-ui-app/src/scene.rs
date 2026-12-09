@@ -915,7 +915,7 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
-        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_open, gallery_sidebar_progress, canvas_chrome_visible, canvas_chrome_effect,
+        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, canvas_chrome_visible, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
         transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_paper_color,

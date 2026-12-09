@@ -10,8 +10,6 @@ use crate::components::breadcrumb::{
     BREADCRUMB_ELLIPSIS, BreadcrumbTokens, CrumbPlace, crumb_target, layout_breadcrumb, measure_crumbs,
     measure_ellipsis, paint_crumb, paint_separator,
 };
-use crate::components::header::paint_zen_button;
-use crate::components::surface::GlassState;
 use crate::metrics::gallery as gm;
 use crate::{CapyButton, CapyTheme, CapyWindowControl, GalleryTokens};
 
@@ -448,7 +446,7 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
 
     let capy_size = HeaderSize::Small.tile();
     let capy = row.take_lead(capy_size, capy_size, gm::BAR_GAP);
-    paint_capy(ctx, controls, theme, capy, capy, content.zen_icon, content.sidebar_open, content.a11y_root_label, children);
+    paint_capy(ctx, controls, theme, capy, capy, content, children);
     parts.push((GalleryPart::Capy, capy));
 
     for chip in bar_actions(content).iter().rev() {
@@ -484,25 +482,24 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     parts
 }
 
-#[allow(clippy::too_many_arguments)]
 fn paint_capy<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut GalleryMount<O>,
     theme: &CapyTheme,
     hit_rect: Rect,
     visual: Rect,
-    icon: &'static str,
-    sidebar_open: bool,
-    label: &str,
+    content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
 ) {
-    let mut state = controls.bind_button(ctx, GalleryPart::Capy, hit_rect, true, children, || {
-        button_node("gallery-capy", label, hit_rect)
+    let state = controls.bind_button(ctx, GalleryPart::Capy, hit_rect, true, children, || {
+        button_node("gallery-capy", content.a11y_root_label, hit_rect)
     });
-    if sidebar_open {
-        state |= Interaction::PRESSED;
-    }
-    paint_zen_button(ctx, theme, visual, icon, HeaderSize::Small.capy_icon() as f32, state, GlassState::STILL);
+    Button::new(CapyButton::Header, visual)
+        .icon(content.zen_icon)
+        .icon_size(HeaderSize::Small.capy_icon() as f32)
+        .circle()
+        .state(state)
+        .paint(ctx, theme);
 }
 
 fn paint_heading<T, O>(ctx: &mut PaintCtx<'_, T, O>, tokens: &GalleryTokens, row: &BarRow, start: f32, width: f32, heading: &str) {
@@ -594,7 +591,7 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
     } else {
         let size = HeaderSize::Small.tile();
         let visual = Rect::new(lead.x + (lead.width - size) * 0.5, row.at(size), size, size);
-        paint_capy(ctx, controls, theme, lead, visual, content.zen_icon, content.sidebar_open, content.a11y_root_label, children);
+        paint_capy(ctx, controls, theme, lead, visual, content, children);
         parts.push((GalleryPart::Capy, lead));
     }
 

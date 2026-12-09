@@ -211,7 +211,6 @@ pub struct GalleryScreenContent<'a> {
     pub empty: GalleryEmptySpec<'a>,
     pub show_empty: bool,
     pub hidden_hero_index: Option<usize>,
-    pub sidebar_open: bool,
     pub sidebar_progress: f32,
     pub sidebar_items: &'a [GallerySidebarItemSpec<'a>],
     pub sidebar_drop_target: Option<usize>,

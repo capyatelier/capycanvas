@@ -375,7 +375,6 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) gallery_visible: bool,
     pub(crate) gallery_interactive: bool,
     pub(crate) gallery_effect: EffectId,
-    pub(crate) gallery_sidebar_open: bool,
     pub(crate) gallery_sidebar_progress: f32,
     pub(crate) canvas_chrome_visible: bool,
     pub(crate) canvas_chrome_effect: EffectId,

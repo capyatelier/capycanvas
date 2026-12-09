@@ -478,7 +478,6 @@ impl GalleryScreenComponent {
             empty,
             show_empty: gallery.empty,
             hidden_hero_index: f.gallery_hidden_hero_index,
-            sidebar_open: f.gallery_sidebar_open,
             sidebar_progress: f.gallery_sidebar_progress,
             sidebar_items: &sidebar_items,
             sidebar_drop_target: self.sidebar_drop_target,

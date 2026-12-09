@@ -48,6 +48,10 @@ impl Bar {
         Self { viewport: [width, 780.0], phone: true, order: WindowControlOrder::RIGHT, capabilities: WindowCapabilities::default(), path: path.to_vec(), select_mode: false, sidebar_progress: 0.0 }
     }
 
+    fn clone_shape(&self) -> Self {
+        Self { path: self.path.clone(), ..*self }
+    }
+
     fn mount(&self, theme: &CapyTheme) -> GalleryMountedLayout {
         self.mount_scene(theme).0
     }
@@ -134,7 +138,6 @@ impl Bar {
             empty,
             show_empty: false,
             hidden_hero_index: None,
-            sidebar_open: self.sidebar_progress > 0.0,
             sidebar_progress: self.sidebar_progress,
             sidebar_items: &[
                 GallerySidebarItemSpec {
@@ -585,7 +588,6 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     },
                     show_empty: false,
                     hidden_hero_index: None,
-                    sidebar_open: false,
                     sidebar_progress: 0.0,
                     sidebar_items: &[],
                     sidebar_drop_target: None,
@@ -661,5 +663,27 @@ fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window()
         assert!(!mounted.bar_parts.iter().any(|(p, _)| matches!(p, GalleryPart::WindowControl(_))), "{:?}", mounted.bar_parts);
         let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("New button");
         assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - gm::BAR_PAD_X);
+    }
+}
+
+#[test]
+fn gallery_capy_button_is_flat_at_rest_whether_the_sidebar_is_open_or_closed() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
+            for progress in [0.0_f32, 1.0] {
+                let (mounted, assembly) = Bar { sidebar_progress: progress, ..bar.clone_shape() }.mount_scene(&theme);
+                let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).expect("Capy button");
+                let inside = |r: &Rect| r.x >= capy.x - 0.01 && r.y >= capy.y - 0.01 && r.max_x() <= capy.max_x() + 0.01 && r.max_y() <= capy.max_y() + 0.01;
+                for cmd in &assembly.list.commands {
+                    match cmd {
+                        DrawCmd::GlassPanel { rect, .. } => assert!(!inside(rect), "glass chip behind the Capy at rest: {cmd:?}"),
+                        DrawCmd::QuadSdf { rect, fill, border_width, .. } if inside(rect) => {
+                            assert!(fill[3] <= 0.001 && *border_width <= 0.001, "Capy shaded at rest with sidebar {progress}: {cmd:?}");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
     }
 }
