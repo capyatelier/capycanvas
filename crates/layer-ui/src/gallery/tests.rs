@@ -568,6 +568,28 @@ fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
 }
 
 #[test]
+fn an_empty_folder_shows_its_empty_state_while_a_drawing_is_open_and_the_root_keeps_hiding_it() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities::default();
+    let mut state = GalleryState { listed: true, ..Default::default() };
+    state.subdirectories.push((FolderId::primary(), "Studies".into()));
+    let mut open = drawing(FolderId::primary(), "Open.capy", "Open", None, 600);
+    open.open_tab = Some(3);
+    state.drawings.push(open);
+
+    state.route = GalleryRoute::Stack { name: "Studies".into() };
+    let in_folder = state.view(caps, false, &en);
+    assert!(in_folder.items.is_empty());
+    assert!(in_folder.empty, "an empty folder shows its empty state although a drawing is open elsewhere");
+
+    state.route = GalleryRoute::Root;
+    state.active_location = Some(FolderId::fallback());
+    let root = state.view(caps, false, &en);
+    assert!(root.items.is_empty());
+    assert!(!root.empty, "the root view hides the empty state while a drawing is open");
+}
+
+#[test]
 fn gallery_command_and_bar_tiles_hide_when_host_has_no_gallery_backend() {
     use crate::{
         ApplicationMenu, CommandId, HeaderItem, HostRequestKind, Modifiers, ToolbarControl,

@@ -1517,12 +1517,13 @@ impl GalleryState {
         let has_open_tab = self
             .effective_drawings()
             .any(|d| d.deleted_ms.is_none() && d.open_tab.is_some());
+        let open_drawing_hides_empty_state = matches!(self.route, GalleryRoute::Root) && has_open_tab;
         let empty = self.listed
             && items.is_empty()
             && self.saving_count == 0
             && !self.creating_new
             && self.import_progress.is_none()
-            && !has_open_tab;
+            && !open_drawing_hides_empty_state;
         let import_progress = self
             .import_progress
             .as_ref()
