@@ -572,12 +572,24 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub fn from_project_localized(
         renderer: R,
-        mut document: Document,
+        document: Document,
         location: Option<DocumentLocation>,
         viewport: [u32; 2],
         platform: Platform,
         localization: std::sync::Arc<Localizer>,
     ) -> Result<Self, String> {
+        Self::from_project_localized_boxed(renderer, document, location, viewport, platform, localization)
+            .map(|session| *session)
+    }
+
+    pub fn from_project_localized_boxed(
+        renderer: R,
+        mut document: Document,
+        location: Option<DocumentLocation>,
+        viewport: [u32; 2],
+        platform: Platform,
+        localization: std::sync::Arc<Localizer>,
+    ) -> Result<Box<Self>, String> {
         if let Some(location) = &location {
             location.validate().map_err(|error| error.message(&localization))?;
         }
@@ -601,7 +613,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             })
         }).flatten();
         let unpublished = location.is_none() && (document.revision != 0 || photo_name.is_some());
-        let mut session = Self::new_localized(renderer, document, viewport, platform, localization)?;
+        let mut session = Self::new_localized_boxed(renderer, document, viewport, platform, localization)?;
         session.state.document_file.location = location;
         session.files.unpublished = unpublished;
         if let Some(name) = photo_name {

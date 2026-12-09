@@ -300,8 +300,8 @@ pub struct UiSession<R: CanvasRenderer> {
     panel_copy: Vec<(Panel, std::sync::Arc<customization::PanelCopy>)>,
     customization_copy: std::cell::RefCell<CustomizationCopy>,
     command_search: command_catalog::CommandSearch,
-    engine: CanvasEngine<R>,
-    pub(crate) state: UiState,
+    engine: Box<CanvasEngine<R>>,
+    pub(crate) state: Box<UiState>,
     last_toolbar_context: Option<ToolbarContext>,
     frame_commands_pending: bool,
     published_idle: IdleGates,
@@ -342,12 +342,12 @@ pub struct UiSession<R: CanvasRenderer> {
     proof_setup_pending: bool,
     filter_previews: filter_previews::Previews,
     eyedropper: crate::eyedropper::Eyedropper,
-    region_tools: region_tools::RegionTools,
+    region_tools: Box<region_tools::RegionTools>,
     canvas_transition: CanvasTransition,
     selection_tools: selection_tools::SelectionTools,
     tonal_tools: tonal_selection::TonalTools,
     painted_selections: painted_selections::PaintedSelections,
-    vector_lines: vector_lines::VectorLines,
+    vector_lines: Box<vector_lines::VectorLines>,
     vector_moves: vector_moves::VectorMoves,
     vector_paths: vector_paths::VectorPaths,
     vector_points: vector_points::VectorPoints,
@@ -570,19 +570,23 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn new_localized(renderer: R, document: Document, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>) -> Result<Self, String> {
+        Self::new_localized_boxed(renderer, document, viewport, platform, localization).map(|session| *session)
+    }
+
+    pub fn new_localized_boxed(renderer: R, document: Document, viewport: [u32; 2], platform: Platform, localization: std::sync::Arc<Localizer>) -> Result<Box<Self>, String> {
         if (!document.artwork.objects.is_empty() || document.artwork.paint.iter().any(|(_, _, source)| source.base.is_some())) && !renderer.supports_tiled_sources() {
             return Err("This renderer does not support tiled photo documents".into());
         }
         let camera = Camera::new([document.composition().size[0], document.composition().size[1]], viewport);
         let (pen, input) = input_queue(8192);
-        let mut engine = CanvasEngine::new(
+        let mut engine = Box::new(CanvasEngine::new(
             renderer,
             document,
             input,
             camera.view(),
             camera.input_transform(),
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())?);
         let mut colors = ColorState::default();
         colors.set_rgb_space(engine.document().composition().color.space)?;
         colors.set_document_depth(engine.document().composition().color.depth)?;
@@ -594,7 +598,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         engine.set_pressure_curve(Settings::default().pressure_curve.into());
         let (tools, tool_slots, workspace, workspace_history, brush_op_queue) =
             crate::session_gate::initial_gated_state(platform);
-        let mut session = Self {
+        let mut session = Box::new(Self {
             asset_writer:Default::default(),
             pressure_calibration: Default::default(),
             tilt_calibration: Default::default(),
@@ -720,7 +724,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             pending_tool_drawer: None,
             tool_origin: None,
             files: document_files::DocumentFiles::default(),
-            state: UiState {
+            state: Box::new(UiState {
                 fill_gesture:None,
                 pressure_calibration: None,
                 tilt_calibration: None,
@@ -787,7 +791,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 host_error: None,
                 notice: None,
                 camera,
-            },
+            }),
             effect_catalog,
             last_toolbar_context: None,
             frame_commands_pending: false,
@@ -795,7 +799,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             brush_stamps: Default::default(),
             canvas_bar: Default::default(),
             notices: Default::default(),
-        };
+        });
         session.state.color_library.ensure_starters_localized(&session.state.localization);
         session.files.saved_rasters = document_files::SavedRasters::of(&session.engine.document().artwork);
         session.refresh_feedback_config();

@@ -900,7 +900,7 @@ impl OwnerRuntime {
         }
         let now_ms = self.monotonic_ms();
         let session = if tab_id == self.drawing_tabs.selected() {
-            Some(&mut self.session)
+            Some(self.session.as_mut())
         } else {
             self.drawing_tabs
                 .entries
@@ -5830,5 +5830,39 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn owner_fixture_and_gallery_lifecycle_fit_in_one_mib_stack() {
+        std::thread::Builder::new()
+            .name("owner-stack-budget".into())
+            .stack_size(1024 * 1024)
+            .spawn(|| {
+                let (dir, roots) = temp_roots("stack-budget");
+                let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+                assert!(settle_until(&mut owner, |owner| {
+                    matches!(owner.runtime().gallery.launch, Launch::Decided)
+                }));
+                owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+                assert!(settle_until(&mut owner, |owner| {
+                    owner.session().state().document_file.modified
+                }));
+                owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+                assert!(settle_until(&mut owner, |owner| {
+                    owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                        && owner.runtime().gallery.in_flight_writes.is_empty()
+                        && owner.runtime().gallery.state.drawings.len() == 1
+                }));
+                create_named_drawing(&mut owner, "Second", Some([512, 512]));
+                owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+                assert!(settle_until(&mut owner, |owner| {
+                    owner.runtime().drawing_tabs.order().len() == 1
+                }));
+                drop(owner);
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 }

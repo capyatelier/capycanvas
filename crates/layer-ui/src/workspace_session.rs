@@ -392,7 +392,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.layer_interaction.gradient = state.gradient;
         self.layer_interaction.figure = state.figure;
         self.selection_tools.options = state.selection;
-        self.region_tools = region;
+        *self.region_tools = region;
         self.engine.set_tool(tool);
         self.refresh_tools();
         self.refresh_commands();

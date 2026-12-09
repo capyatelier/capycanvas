@@ -80,7 +80,7 @@ pub(crate) fn identities(state:&UiState)->Vec<PanelMeasurementIdentity> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    fn state()->UiState {crate::session::test_support::session(Platform::Windows).state}
+    fn state()->UiState {*crate::session::test_support::session(Platform::Windows).state}
     fn identity(state:&UiState,panel:Panel)->PanelMeasurementIdentity {identities(state).into_iter().find(|identity|identity.panel==panel).unwrap()}
     #[test]
     fn color_and_numeric_edits_preserve_every_panel_measurement_identity() {

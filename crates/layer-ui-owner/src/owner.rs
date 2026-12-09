@@ -677,7 +677,7 @@ struct OwnerRuntime {
     status: crate::system_status::StatusSampler,
     pending_system_status: Option<layer_ui_kit::components::header::SystemStatus>,
     pending_window_control_order: Option<ctk::WindowControlOrder>,
-    session: UiSession<RenderWorker>,
+    session: Box<UiSession<RenderWorker>>,
     workspaces: Option<WorkspaceController<HostStore>>,
     signals: Arc<OwnerSignals>,
     close_state: WindowCloseState,
@@ -860,8 +860,8 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
 
     fn adopt_session(
         &mut self,
-        active: &mut UiSession<R>,
-        incoming: UiSession<R>,
+        active: &mut Box<UiSession<R>>,
+        incoming: Box<UiSession<R>>,
         startup_drawing: bool,
     ) {
         let replace_current = startup_drawing
@@ -880,7 +880,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             let _ = outgoing.park_document();
             let old_selected = self.tabs.selected();
             if let Some(tab) = self.entries.get_mut(&old_selected) {
-                tab.parked = Some(Box::new(outgoing));
+                tab.parked = Some(outgoing);
             }
             let new_id = self.tabs.add();
             self.entries.insert(
@@ -919,7 +919,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
 
     fn select_tab(
         &mut self,
-        active: &mut UiSession<R>,
+        active: &mut Box<UiSession<R>>,
         target_id: &str,
         make_renderer: impl FnOnce(&mut UiSession<R>, layer_core::color::DocumentColor) -> Result<R, String>,
         configure: impl FnOnce(&mut UiSession<R>, &UiSession<R>) -> Result<(), String>,
@@ -936,11 +936,11 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         let Some(incoming) = self.prepare_incoming(active, target, make_renderer, configure)? else {
             return Ok(false);
         };
-        let mut outgoing = std::mem::replace(active, *incoming);
+        let mut outgoing = std::mem::replace(active, incoming);
         let _ = outgoing.park_document();
         let old_selected = self.tabs.selected();
         if let Some(tab) = self.entries.get_mut(&old_selected) {
-            tab.parked = Some(Box::new(outgoing));
+            tab.parked = Some(outgoing);
         }
         let _ = self.tabs.select(target);
         self.startup_replaceable = false;
@@ -949,7 +949,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
 
     fn close_active_tab(
         &mut self,
-        active: &mut UiSession<R>,
+        active: &mut Box<UiSession<R>>,
         make_renderer: impl FnOnce(&mut UiSession<R>, layer_core::color::DocumentColor) -> Result<R, String>,
         configure: impl FnOnce(&mut UiSession<R>, &UiSession<R>) -> Result<(), String>,
     ) -> Result<bool, String> {
@@ -963,7 +963,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         let Some(incoming) = self.prepare_incoming(active, next_id, make_renderer, configure)? else {
             return Err("Next drawing tab is unavailable".into());
         };
-        *active = *incoming;
+        *active = incoming;
         self.tabs.close(old_id);
         self.entries.remove(&old_id);
         self.startup_replaceable = false;
@@ -1101,10 +1101,10 @@ fn has_pending_document_request_in<R: CanvasRenderer>(session: &UiSession<R>) ->
 
 fn close_drawing_tab_with<R: CanvasRenderer>(
     tabs: &mut DrawingTabStore<R>,
-    session: &mut UiSession<R>,
+    session: &mut Box<UiSession<R>>,
     target_id: &str,
     close_open: bool,
-    select: impl FnOnce(&mut DrawingTabStore<R>, &mut UiSession<R>, &str) -> Result<bool, String>,
+    select: impl FnOnce(&mut DrawingTabStore<R>, &mut Box<UiSession<R>>, &str) -> Result<bool, String>,
 ) -> Result<Option<(bool, UiChange)>, String> {
     let Some(id) = parse_tab_id(target_id) else {
         return Ok(None);
@@ -2809,7 +2809,7 @@ impl OwnerRuntime {
         let retired = self.retire_for_switch();
         let renderer = self.spawn_worker_for_color(color, retired)?;
 
-        let mut session = UiSession::from_project_localized(
+        let mut session = UiSession::from_project_localized_boxed(
             renderer,
             project,
             location,
@@ -3156,7 +3156,7 @@ impl OwnerRuntime {
         signals: Arc<OwnerSignals>,
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let (saved_settings, localization) = saved_launch_settings(init.services.as_ref(), init.platform.as_ref());
         let startup_doc = layer_ui::startup_drawing(init.screen, &localization)?;
         let renderer = RenderWorker::new_with_host(
@@ -3184,7 +3184,7 @@ impl OwnerRuntime {
         ui_tx: CapyUiSender,
         comp_tx: CompSender,
         (renderer, startup_doc, localization, saved_settings): (RenderWorker, layer_core::Document, Arc<Localizer>, Option<String>),
-    ) -> Result<Self, String> {
+    ) -> Result<Box<Self>, String> {
         let platform = init.services.platform();
         let latency_trace = init
             .services
@@ -3202,7 +3202,7 @@ impl OwnerRuntime {
 
         let scale = OutputScale::new(init.initial_scale);
         let physical = scale.physical_extent(init.initial_logical);
-        let mut session = UiSession::from_project_localized(
+        let mut session = UiSession::from_project_localized_boxed(
             renderer, startup_doc, None, physical, platform, localization.clone(),
         )?;
         session.mark_startup_drawing();
@@ -3266,7 +3266,7 @@ impl OwnerRuntime {
         status_lane.request(|| false, move || order_services.window_control_order(), move |order| {
             if let Outcome::Done(Some(order)) = order { order_owner.send(OwnerMsg::WindowControlOrder(order)); }
         });
-        let mut rt = Self {
+        let mut rt = Box::new(Self {
             loop_host: init.loop_host.clone(),
             parent: init.parent,
             surface_lease: init.surface_lease,
@@ -3360,7 +3360,7 @@ impl OwnerRuntime {
             pen_side_button: None,
             #[cfg(any(test, feature = "test-support"))]
             all_stats,
-        };
+        });
         rt.start_recovery(owner_tx.clone());
         rt.start_gallery(owner_tx.clone());
         let _ = rt.tick_workspaces();
@@ -3383,7 +3383,7 @@ struct TickFlags {
 }
 
 struct OwnerLoopState {
-    rt: OwnerRuntime,
+    rt: Box<OwnerRuntime>,
     pace: FramePaceState,
     last_workspace_tick: web_time::Instant,
     next_stats_sample_ns: u64,
@@ -7902,7 +7902,7 @@ mod tests {
                 uri: format!("file://{}", p.display()),
                 name: title.to_owned(),
             });
-            UiSession::from_project_localized(
+            UiSession::from_project_localized_boxed(
                 DummyRenderer,
                 doc,
                 loc,
@@ -8057,7 +8057,7 @@ mod tests {
         );
 
         let select_dummy = |tabs: &mut DrawingTabStore<DummyRenderer>,
-                            session: &mut UiSession<DummyRenderer>,
+                            session: &mut Box<UiSession<DummyRenderer>>,
                             tid: &str| {
             tabs.select_tab(
                 session,
@@ -8071,7 +8071,7 @@ mod tests {
         };
 
         let request_close = |tabs: &mut DrawingTabStore<DummyRenderer>,
-                             session: &mut UiSession<DummyRenderer>,
+                             session: &mut Box<UiSession<DummyRenderer>>,
                              tid: &str| {
             close_drawing_tab_with(tabs, session, tid, true, select_dummy).unwrap()
         };
@@ -8203,7 +8203,7 @@ mod tests {
         let _ = active.respond_document_close(confirm_id, CloseDecision::Discard).unwrap();
         assert!(active.state().document_file.close_ready);
         let fresh_doc = layer_ui::startup_drawing(None, &localization).unwrap();
-        let mut fresh_session = UiSession::from_project_localized(
+        let mut fresh_session = UiSession::from_project_localized_boxed(
             DummyRenderer,
             fresh_doc,
             None,

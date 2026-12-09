@@ -122,7 +122,7 @@ impl PenInput {
 pub struct PressureCurve(Arc<PressureMapping>);
 
 #[derive(Debug, PartialEq)]
-struct PressureMapping { source: layer_core::PressureResponse, samples: [f32; 1025] }
+struct PressureMapping { source: layer_core::PressureResponse, samples: Box<[f32]> }
 
 impl Default for PressureCurve {
     fn default() -> Self {
@@ -141,7 +141,7 @@ impl PressureCurve {
 
 impl From<layer_core::PressureResponse> for PressureCurve {
     fn from(source: layer_core::PressureResponse) -> Self {
-        let samples = std::array::from_fn(|i| source.map(i as f32 / 1024.));
+        let samples = (0..=1024).map(|i| source.map(i as f32 / 1024.)).collect();
         Self(Arc::new(PressureMapping { source, samples }))
     }
 }
