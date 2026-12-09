@@ -52,7 +52,7 @@ so a painter can learn it one step at a time.
 | Paint | Dashes, arrowheads, the Width tool, linear and radial gradients with on-canvas handles, item and group opacity and blend, clips and masks, images inside vector layers | Properties for paint and stroke; Make and Release clip or mask on the canvas bar; File › Place |
 | Deliver | Export presets (Web, Icon, Print and cut) with size, viewBox, text, image, precision and ID options; page units and viewBox; Trace image | The export dialog; Document properties; Trace image in the layer and image menus |
 
-Text is its own epic. It joins Phase 2 at point text, text on a path and Type
+Text is its own epic, saved as the [text format](text-format-spec.md) sets out. It joins Phase 2 at point text, text on a path and Type
 to outlines, which production SVG needs.
 
 **Kept but not editable in Phase 2.** Symbols and `use`, markers beyond the

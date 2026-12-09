@@ -85,6 +85,8 @@ replaced.
   the import report and layer notes, PSD export and the reuse of PhotoCraft's code.
 - [Vector editing roadmap](vector-roadmap.md) lists what remains of vector
   drawing for painters and the production SVG editing milestone.
+- [Text format](text-format-spec.md) fixes how Drawings will save text before
+  text ships.
 - [Photo editing roadmap](photo-editing-roadmap.md) collects deferred inspection,
   presets, export, masking, retouching and host qualification work. Current
   measurements and remaining targets belong in the
