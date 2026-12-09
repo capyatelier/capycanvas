@@ -549,7 +549,7 @@ pub(super) struct OwnerGallery {
     in_flight_thumbs: HashSet<(u64, u64)>,
     uploaded_thumbs: HashMap<u64, u64>,
     image_thumbs_in_flight: usize,
-    failed_image_thumbs: HashSet<(u64, u64)>,
+    failed_thumbs: HashSet<(u64, u64)>,
     listing_in_flight: bool,
     listing_queued: bool,
     mutations_in_flight: usize,
@@ -607,7 +607,7 @@ impl OwnerGallery {
             in_flight_thumbs: HashSet::new(),
             uploaded_thumbs: HashMap::new(),
             image_thumbs_in_flight: 0,
-            failed_image_thumbs: HashSet::new(),
+            failed_thumbs: HashSet::new(),
             listing_in_flight: false,
             listing_queued: false,
             mutations_in_flight: 0,
@@ -2684,7 +2684,7 @@ impl OwnerRuntime {
                 });
             }
             None => {
-                self.gallery.failed_image_thumbs.insert((key, stamp));
+                self.gallery.failed_thumbs.insert((key, stamp));
             }
         }
         self.publish_gallery_snapshot();
@@ -2699,7 +2699,7 @@ impl OwnerRuntime {
             let stamp = ctk::hash_key((modified_ms, bytes));
             let image = self.gallery.state.importables.iter().find(|file| file.id == reference && !file.layered()).map(|file| (file.modified_ms, file.bytes));
             if self.gallery.uploaded_thumbs.get(&key) == Some(&stamp)
-                || self.gallery.failed_image_thumbs.contains(&(key, stamp))
+                || self.gallery.failed_thumbs.contains(&(key, stamp))
                 || (image.is_some() && self.gallery.image_thumbs_in_flight >= IMAGE_THUMB_DECODES)
                 || !self.gallery.in_flight_thumbs.insert((key, stamp))
             {
@@ -4056,6 +4056,8 @@ impl OwnerRuntime {
                         height: decoded.height,
                         rgba: decoded.rgba,
                     });
+                } else {
+                    self.gallery.failed_thumbs.insert((key, stamp));
                 }
             }
             GalleryDone::Saved {
@@ -8181,6 +8183,7 @@ mod tests {
 
     struct ControlledGalleryBackend {
         inner: Arc<layer_host::gallery::NativeGalleryBackend>,
+        thumbnail_reads: std::sync::atomic::AtomicUsize,
         state: std::sync::Mutex<ControlledWriteState>,
         released: std::sync::Condvar,
     }
@@ -8189,6 +8192,7 @@ mod tests {
         fn new(inner: Arc<layer_host::gallery::NativeGalleryBackend>) -> Arc<Self> {
             Arc::new(Self {
                 inner,
+                thumbnail_reads: std::sync::atomic::AtomicUsize::new(0),
                 state: std::sync::Mutex::new(ControlledWriteState {
                     hold_writes: false,
                     writes_started: 0,
@@ -8273,6 +8277,7 @@ mod tests {
             modified_ms: u64,
             bytes: u64,
         ) -> layer_host::gallery::GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
+            self.thumbnail_reads.fetch_add(1, Ordering::Relaxed);
             self.inner.read_thumbnail(id, modified_ms, bytes)
         }
 
@@ -9960,6 +9965,35 @@ mod tests {
     }
 
     #[test]
+    fn a_drawing_without_a_preview_is_read_once_until_it_changes() {
+        let (dir, roots) = temp_roots("no-preview-thumbnail");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        write_blank_capy(&primary.join("Plain.capy"));
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        let plain = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Plain.capy").unwrap() };
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.iter().any(|drawing| drawing.id == plain)));
+        let drawing = owner.runtime().gallery.state.drawings.iter().find(|drawing| drawing.id == plain).unwrap().clone();
+        let reads = || backend.thumbnail_reads.load(Ordering::Relaxed);
+        let before = reads();
+        for _ in 0..30 {
+            owner.send(OwnerMsg::RequestGalleryThumbs(vec![(plain.clone(), drawing.modified_ms, drawing.bytes)]));
+            owner.turn();
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
+        }
+        assert_eq!(reads() - before, 1);
+        assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&layer_ui_app::gallery_thumb_key(&plain)));
+        owner.send(OwnerMsg::RequestGalleryThumbs(vec![(plain.clone(), drawing.modified_ms + 1, drawing.bytes)]));
+        owner.turn();
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
+        assert_eq!(reads() - before, 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn listed_image_gets_a_thumbnail_and_imports_with_the_shared_decoder_and_a_corrupt_one_keeps_the_glyph() {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots("listed-image-thumbnail");
@@ -9985,7 +10019,7 @@ mod tests {
         owner.send(OwnerMsg::RequestGalleryThumbs(vec![(reference("Sky.png"), sky, 1), (reference("Broken.png"), broken, 1)]));
         assert!(settle_until(&mut owner, |owner| {
             let gallery = &owner.runtime().gallery;
-            gallery.uploaded_thumbs.contains_key(&sky) && gallery.failed_image_thumbs.iter().any(|(key, _)| *key == broken)
+            gallery.uploaded_thumbs.contains_key(&sky) && gallery.failed_thumbs.iter().any(|(key, _)| *key == broken)
         }));
         let preview_size = |owner: &OwnerFixture, name: &str| {
             owner.runtime().gallery.state.importables.iter().find(|file| file.id == reference(name)).and_then(|file| file.preview_size)
