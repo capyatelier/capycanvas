@@ -114,7 +114,12 @@ fn apple_header_keeps_capy_separate_from_adjacent_icon_bars() {
             let header = app.with(|native|native.host.session.state().workspace.layout.header.clone());
             bar["items"].as_array().unwrap().iter().map(|id| {
                 let entry = header.entry(id.as_u64().unwrap() as u32).unwrap();
-                serde_json::to_value(entry.item).unwrap()["kind"].as_str().unwrap().to_owned()
+                if entry.item == (layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command {
+                    command: layer_ui::CommandId::Gallery } }) {
+                    "gallery".to_owned()
+                } else {
+                    serde_json::to_value(entry.item).unwrap()["kind"].as_str().unwrap().to_owned()
+                }
             }).collect()
         };
         let bars = view["bars"].as_array().unwrap();
@@ -125,8 +130,8 @@ fn apple_header_keeps_capy_separate_from_adjacent_icon_bars() {
         assert_eq!(view["zen_button"], item["bounds"]);
         assert_eq!(groups.len(), 2);
         assert_eq!(groups.last().unwrap(), &["tool"; 6]);
-        let menu = if platform == 0 { vec!["menu"] } else { vec![] };
-        assert_eq!(groups[0], [menu, vec!["tool"; 3]].concat());
+        let lead = if platform == 0 { vec!["gallery", "menu"] } else { vec!["gallery"] };
+        assert_eq!(groups[0], [lead, vec!["tool"; 3]].concat());
         assert!(app.with(|native| native.host.session.state().workspace.layout.header.entries().all(|entry|
             entry.item != (layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command {
                 command: layer_ui::CommandId::OneFingerDrag } }))));

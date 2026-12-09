@@ -235,12 +235,17 @@ fn apple_phone_one_finger_choices_keep_the_static_icon_and_open_touch_settings()
             app.action(json!({"type":"preferences","action":{"type":"edit","id":"finger_drawing","value":mode}}));
             let snapshot = app.full_snapshot();
             let commands = snapshot["panels"].as_array().unwrap().iter().find(|panel| panel["id"] == "commands").unwrap();
-            assert_eq!(commands["tiles"][0]["icon"], "finger-draw");
+            let finger_tile = commands["tiles"].as_array().unwrap().iter().find(|tile|
+                tile["control"] == json!({"kind":"command","command":"one_finger_drag"})).unwrap();
+            assert_eq!(finger_tile["icon"], "finger-draw");
             assert_eq!(unsafe { capy_apple_resize(app.0, 412, 891, 1.) }, 0);
             assert_eq!(unsafe { capy_apple_device_class(app.0, true) }, 0);
             app.action(json!({"type":"phone","action":{"kind":"capy"}}));
             let menu = app.request(2, json!({"type":"document_tabs","op":"phone_menu"})).unwrap();
-            assert_eq!(menu["strip"][2]["icon"], "layer-finger-draw-symbolic");
+            let finger_action = json!(layer_ui::UiAction::Phone { action: layer_ui::PhoneAction::MenuOpen {
+                page: layer_ui::MenuPageId::OneFingerDrag } });
+            let finger_strip = menu["strip"].as_array().unwrap().iter().find(|item| item["action"] == finger_action).unwrap();
+            assert_eq!(finger_strip["icon"], "layer-finger-draw-symbolic");
             let finger = menu["pages"].as_array().unwrap().iter().find(|page| page["id"]["page"]["kind"] == "one_finger_drag").unwrap();
             assert_eq!(finger["sections"].as_array().unwrap().len(), 2);
             let choices = finger["sections"][0].as_array().unwrap();

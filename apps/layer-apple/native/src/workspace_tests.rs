@@ -85,8 +85,10 @@ fn config(app: &App, id: &str) -> Value {
 }
 
 #[test]
-fn apple_only_ipad_paint_commands_start_with_one_finger_drag_and_divider() {
+fn apple_only_ipad_paint_commands_keep_one_finger_drag_between_gallery_and_divider() {
     let finger = json!({"kind":"command","command":"one_finger_drag"});
+    let gallery = json!({"kind":"command","command":"gallery"});
+    let divider = json!({"kind":"divider"});
     for platform in [0, 1] {
         let app = App::new(platform);
         let policy = app.borrow().host.session.state().platform;
@@ -109,17 +111,20 @@ fn apple_only_ipad_paint_commands_start_with_one_finger_drag_and_divider() {
             let commands = snapshot["panels"].as_array().unwrap().iter().find(|panel| panel["id"] == "commands").unwrap();
             let tiles = commands["tiles"].as_array().unwrap();
             let controls = tiles.iter().map(|tile| tile["control"].clone()).collect::<Vec<_>>();
-            assert_eq!(controls.len(), if platform == 0 { 14 } else { 12 });
+            assert_eq!(controls.len(), if platform == 0 { 15 } else { 14 });
             assert_eq!(controls, config(&app, "commands")["content"]["tiles"].as_array().unwrap().iter()
                 .map(|tile| tile["control"].clone()).collect::<Vec<_>>());
             assert!(layout["bands"].as_array().unwrap().iter().any(|band| band["edge"] == "top"
                 && band["root"]["panels"].as_array().is_some_and(|panels| panels.contains(&json!("commands")))));
             if platform == 0 {
-                assert_eq!(&controls[..2], &[finger.clone(), json!({"kind":"divider"})]);
+                assert_eq!(&controls[..3], &[gallery.clone(), finger.clone(), divider.clone()]);
                 assert_eq!(controls.iter().filter(|control| **control == finger).count(), 1);
-                assert_eq!(tiles.first().unwrap()["menu"], true);
-                assert_eq!(tiles.first().unwrap()["has_variants"], false);
-                assert_eq!(tiles.first().unwrap()["icon"], "finger-draw");
+                let finger_tile = tiles.iter().find(|tile| tile["control"] == finger).unwrap();
+                assert_eq!(finger_tile["menu"], true);
+                assert_eq!(finger_tile["has_variants"], false);
+                assert_eq!(finger_tile["icon"], "finger-draw");
+            } else {
+                assert_eq!(&controls[..2], &[gallery.clone(), divider.clone()]);
             }
             assert_eq!(controls.last().unwrap(), &json!({"kind":"command","command":"flip_horizontal"}));
         }
