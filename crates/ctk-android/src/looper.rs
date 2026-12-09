@@ -169,5 +169,7 @@ unsafe extern "C" fn on_frame(frame_time_ns: i64, data: *mut c_void) {
 
 unsafe extern "C" fn on_refresh_rate(period_ns: i64, data: *mut c_void) {
     let clock = unsafe { &*data.cast::<FrameClock>() };
-    clock.timeline.set_period(period_ns);
+    if clock.timeline.set_period(period_ns) {
+        clock.post();
+    }
 }
