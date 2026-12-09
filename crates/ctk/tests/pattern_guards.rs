@@ -523,3 +523,55 @@ fn g18_only_circles_pills_and_bubbles_use_circle_corners() {
     assert_eq!(count("ctx.declare(card).radius(15.0).fill(bg).finish()", &["ShapeKind::Circle"]), 0);
     assert_eq!(count("ctx.declare(dot).circle().fill(accent).finish()", &["ShapeKind::Circle"]), 0);
 }
+
+#[test]
+fn g19_apple_ipad_controller_hides_system_overlays_and_defers_top_edge() {
+    let overrides = scan_in(&["ctk-apple"], |line| {
+        count(
+            line,
+            &[
+                "method(prefersStatusBarHidden)",
+                "method(prefersHomeIndicatorAutoHidden)",
+                "method(preferredScreenEdgesDeferringSystemGestures)",
+                "method(viewDidAppear:)",
+            ],
+        )
+    });
+    assert_eq!(
+        overrides,
+        BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 4)]),
+        "G19 ctk-apple view controller must override status bar, home indicator, deferred screen edges, and viewDidAppear:"
+    );
+    let updates = scan_in(&["ctk-apple"], |line| {
+        count(
+            line,
+            &[
+                "setNeedsStatusBarAppearanceUpdate(",
+                "setNeedsUpdateOfHomeIndicatorAutoHidden(",
+                "setNeedsUpdateOfScreenEdgesDeferringSystemGestures(",
+            ],
+        )
+    });
+    assert_eq!(
+        updates,
+        BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 3)]),
+        "G19 ctk-apple must invalidate status bar, home indicator, and deferred screen edges on lifecycle changes"
+    );
+    let policy_uses = scan_in(&["ctk-apple"], |line| count(line, &["SystemOverlayPolicy::for_idiom("]));
+    assert_eq!(
+        policy_uses,
+        BTreeMap::from([("ctk-apple/src/uikit.rs".into(), 1)]),
+        "G19 ctk-apple controller must derive overlay preferences from SystemOverlayPolicy::for_idiom"
+    );
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap().parent().unwrap();
+    let plist = std::fs::read_to_string(root.join("apps/layer-apple-gpu/iOS/Info.plist")).unwrap();
+    for (key, expected) in [("<key>UIStatusBarHidden</key>", "<true/>"), ("<key>UIRequiresFullScreen</key>", "<false/>")] {
+        let value = plist
+            .lines()
+            .skip_while(|line| line.trim() != key)
+            .nth(1)
+            .map(str::trim)
+            .unwrap_or_else(|| panic!("G19 missing {key} in apps/layer-apple-gpu/iOS/Info.plist"));
+        assert_eq!(value, expected, "G19 apps/layer-apple-gpu/iOS/Info.plist {key} must be {expected}");
+    }
+}

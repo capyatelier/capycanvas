@@ -7,6 +7,7 @@ use crate::gestures::{GesturePart, GestureStage, GestureStep, TrackpadGesture};
 use ctk_runtime::router::{ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource};
 use crate::pencil::{self, PencilInput, PencilTouch};
 use crate::shell::{self, NATIVE_FRAME, WindowState, with_state};
+use crate::system_overlays::{DeferredEdges, DeviceIdiom, SystemOverlayPolicy};
 use crate::pacing::FALLBACK_PERIOD_NS;
 use crate::text_input::{self, KeyCode};
 use ctk::{KeyModifiers, TextFieldKind};
@@ -34,10 +35,10 @@ use block2::RcBlock;
 use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, ServiceError};
 use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
-    UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
+    UIDevice, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
     UIApplication, UIApplicationDelegate, UICoordinateSpace, UIEvent, UIGestureRecognizerState,
-    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
-    UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIView, UIViewAutoresizing,
+    UIHoverGestureRecognizer, UIGestureRecognizer, UIPanGestureRecognizer, UIPinchGestureRecognizer, UIRectEdge, UIRotationGestureRecognizer, UIResponder, UIScene, UISceneConnectionOptions, UISceneDelegate,
+    UISceneSession, UITouch, UITouchType, UITraitEnvironment, UIUpdateActionPhase, UIUpdateLink, UIUserInterfaceIdiom, UIView, UIViewAutoresizing,
     UIViewController, UIWindow, UIWindowScene, UIWindowSceneDelegate,
     NSWritingDirection, UIKeyInput, UIKeyModifierFlags, UIKeyboardType, UIPress, UIPressesEvent, UIReturnKeyType,
     UITextAutocapitalizationType, UITextAutocorrectionType, UITextInput, UITextInputDelegate, UITextInputStringTokenizer,
@@ -917,6 +918,23 @@ fn location(interaction: &UIDropInteraction, session: &ProtocolObject<dyn UIDrop
     })
 }
 
+fn device_idiom(idiom: UIUserInterfaceIdiom) -> DeviceIdiom {
+    match idiom {
+        UIUserInterfaceIdiom::Unspecified => DeviceIdiom::Unspecified,
+        UIUserInterfaceIdiom::Pad => DeviceIdiom::Pad,
+        _ => DeviceIdiom::Other,
+    }
+}
+
+fn ui_rect_edge(edges: DeferredEdges) -> UIRectEdge {
+    let mut rect_edge = UIRectEdge::None;
+    if edges.contains(DeferredEdges::TOP) { rect_edge |= UIRectEdge::Top; }
+    if edges.contains(DeferredEdges::LEFT) { rect_edge |= UIRectEdge::Left; }
+    if edges.contains(DeferredEdges::BOTTOM) { rect_edge |= UIRectEdge::Bottom; }
+    if edges.contains(DeferredEdges::RIGHT) { rect_edge |= UIRectEdge::Right; }
+    rect_edge
+}
+
 define_class!(
     #[unsafe(super(UIViewController, UIResponder, NSObject))]
     #[thread_kind = MainThreadOnly]
@@ -926,12 +944,23 @@ define_class!(
     impl ImmersiveController {
         #[unsafe(method(prefersStatusBarHidden))]
         fn prefers_status_bar_hidden(&self) -> bool {
-            true
+            self.overlay_policy().prefers_status_bar_hidden
         }
 
         #[unsafe(method(prefersHomeIndicatorAutoHidden))]
         fn prefers_home_indicator_auto_hidden(&self) -> bool {
-            true
+            self.overlay_policy().prefers_home_indicator_auto_hidden
+        }
+
+        #[unsafe(method(preferredScreenEdgesDeferringSystemGestures))]
+        fn preferred_screen_edges_deferring_system_gestures(&self) -> UIRectEdge {
+            ui_rect_edge(self.overlay_policy().deferred_screen_edges)
+        }
+
+        #[unsafe(method(viewDidAppear:))]
+        fn view_did_appear(&self, animated: bool) {
+            let _: () = unsafe { msg_send![super(self), viewDidAppear: animated] };
+            self.refresh_system_overlays();
         }
 
         #[unsafe(method(canBecomeFirstResponder))]
@@ -965,6 +994,28 @@ define_class!(
 impl ImmersiveController {
     fn new(mtm: MainThreadMarker) -> Retained<Self> {
         unsafe { msg_send![Self::alloc(mtm), init] }
+    }
+
+    fn overlay_policy(&self) -> SystemOverlayPolicy {
+        let trait_idiom = device_idiom(unsafe { self.traitCollection().userInterfaceIdiom() });
+        let fallback = device_idiom(UIDevice::currentDevice(self.mtm()).userInterfaceIdiom());
+        SystemOverlayPolicy::for_idiom(DeviceIdiom::resolve(trait_idiom, fallback))
+    }
+
+    fn refresh_system_overlays(&self) {
+        self.setNeedsStatusBarAppearanceUpdate();
+        self.setNeedsUpdateOfHomeIndicatorAutoHidden();
+        self.setNeedsUpdateOfScreenEdgesDeferringSystemGestures();
+    }
+}
+
+fn refresh_window_scene_overlays(scene: &UIWindowScene) {
+    for window in scene.windows().iter() {
+        if let Some(controller) = window.rootViewController()
+            && let Ok(controller) = controller.downcast::<ImmersiveController>()
+        {
+            controller.refresh_system_overlays();
+        }
     }
 }
 
@@ -1262,6 +1313,11 @@ impl DocumentPicker {
         if let Some(done) = self.ivars().done.take() {
             done(Ok(choice));
         }
+        SCENE.with(|slot| {
+            if let Some(scene) = slot.borrow().as_ref() {
+                refresh_window_scene_overlays(scene);
+            }
+        });
     }
 }
 
@@ -1315,6 +1371,7 @@ pub(crate) fn open_window(mtm: MainThreadMarker, _config: &ShellLaunchConfig, vs
     let input = Rc::new(NativeInput { controller, text, presentation: Rc::clone(&view.ivars().presentation) });
     let layers = crate::layers::LayerTree::new(mtm, &view.layer(), unsafe { view.traitCollection().displayScale() }.max(1.0));
     window.makeKeyAndVisible();
+    input.controller.refresh_system_overlays();
     input.controller.becomeFirstResponder();
     let screen = scene.screen();
     let maximum = screen.maximumFramesPerSecond() as f32;
@@ -1374,7 +1431,10 @@ define_class!(
 
     unsafe impl UISceneDelegate for SceneDelegate {
         #[unsafe(method(sceneDidBecomeActive:))]
-        fn scene_did_become_active(&self, _scene: &UIScene) {
+        fn scene_did_become_active(&self, scene: &UIScene) {
+            if let Ok(scene) = scene.retain().downcast::<UIWindowScene>() {
+                refresh_window_scene_overlays(&scene);
+            }
             shell::lifecycle_changed(Lifecycle::Active);
         }
 
@@ -1426,3 +1486,34 @@ pub fn run_app(launch: impl FnOnce() + Send + 'static) -> Result<(), String> {
 }
 
 pub fn terminate_app() {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn immersive_controller_overrides_match_system_overlay_policy() {
+        let mtm = MainThreadMarker::new().expect("run UIKit controller tests on the main thread (--test-threads=1)");
+        let controller = ImmersiveController::new(mtm);
+        let vc: &UIViewController = &controller;
+        let expected = SystemOverlayPolicy::for_idiom(device_idiom(UIDevice::currentDevice(mtm).userInterfaceIdiom()));
+        #[allow(deprecated)]
+        let hides_status_bar = vc.prefersStatusBarHidden();
+        assert_eq!(hides_status_bar, expected.prefers_status_bar_hidden);
+        assert!(hides_status_bar);
+        assert_eq!(vc.prefersHomeIndicatorAutoHidden(), expected.prefers_home_indicator_auto_hidden);
+        assert!(vc.prefersHomeIndicatorAutoHidden());
+        let deferred = vc.preferredScreenEdgesDeferringSystemGestures();
+        assert_eq!(deferred, ui_rect_edge(expected.deferred_screen_edges));
+        assert!(!deferred.contains(UIRectEdge::Bottom));
+        assert!(vc.respondsToSelector(sel!(viewDidAppear:)));
+        controller.refresh_system_overlays();
+    }
+
+    #[test]
+    fn ui_rect_edge_maps_ipad_and_phone_policies() {
+        assert_eq!(ui_rect_edge(SystemOverlayPolicy::for_idiom(DeviceIdiom::Pad).deferred_screen_edges), UIRectEdge::Top);
+        assert_eq!(ui_rect_edge(SystemOverlayPolicy::for_idiom(DeviceIdiom::Other).deferred_screen_edges), UIRectEdge::None);
+        assert_eq!(ui_rect_edge(DeferredEdges::TOP.union(DeferredEdges::LEFT)), UIRectEdge::Top | UIRectEdge::Left);
+    }
+}
