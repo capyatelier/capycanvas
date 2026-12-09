@@ -764,3 +764,15 @@ fn sidebar_list_scrolls_while_add_folder_and_recently_deleted_stay_pinned() {
         assert!(listed.clone().all(|(_, r)| r.y >= panel.y && r.max_y() < add.y), "a row scrolled out of view keeps no target");
     }
 }
+
+#[test]
+fn gallery_background_sits_just_below_the_bars_and_above_loading_previews_in_both_themes() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let tokens = theme.gallery_tokens();
+        let [ground, bars, loading] = [tokens.background, tokens.bar_fill, tokens.preview_placeholder].map(|c| luminance(c.0));
+        assert!(loading < ground && ground < bars, "dark={} placeholder {loading} < ground {ground} < bars {bars}", theme.palette.dark);
+        if !theme.palette.dark {
+            assert!(contrast(tokens.preview_paper.0, tokens.background.0) >= 1.2, "white paper keeps its edge");
+        }
+    }
+}

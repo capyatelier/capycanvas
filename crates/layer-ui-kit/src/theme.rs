@@ -1434,13 +1434,14 @@ impl CapyTheme {
     pub fn gallery_tokens(&self) -> GalleryTokens {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;
+        let background = alpha_over(c.view, c.panel_opaque, 0.5);
         GalleryTokens {
-            background: c.surround,
+            background,
             bar_fill: c.panel_opaque,
             bar_border: c.divider,
             card_selected_border: Border::new(c.accent, m.border.thumb),
-            stack_back_fill: alpha_over(c.surround, c.card, 0.55),
-            stack_mid_fill: alpha_over(c.surround, c.card, 0.78),
+            stack_back_fill: alpha_over(background, c.card, 0.55),
+            stack_mid_fill: alpha_over(background, c.card, 0.78),
             preview_overlay: Color::TRANSPARENT,
             preview_placeholder: c.view,
             preview_paper: c.paper_tile_fill,
