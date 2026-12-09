@@ -85,6 +85,8 @@ pub struct OpenedGalleryFile {
     pub bytes_data: Option<Vec<u8>>,
     #[cfg(not(target_arch = "wasm32"))]
     pub open_native: Option<NativeFileOpener>,
+    #[cfg(target_arch = "wasm32")]
+    pub blob: Option<web_sys::File>,
     pub modified_ms: u64,
     pub bytes: u64,
 }
@@ -495,6 +497,9 @@ pub trait GalleryStore: GalleryThread {
     fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>>;
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>>;
     fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;
+    fn open_import_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+        self.open_gallery_file(folder, rel_path)
+    }
     fn write_new<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
     fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>>;
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
@@ -563,6 +568,9 @@ pub trait GalleryBackend: GalleryThread {
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
     fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;
+    fn open_import_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+        self.open_file(id)
+    }
     fn observe_file<'a>(&'a self, id: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation>;
     fn write_package<'a>(&'a self, target: &'a GalleryRef, expected: Option<&'a DestinationFingerprint>, device_name: &'a str, write: PackageWriter) -> GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>>;
     fn create_unique_entry<'a>(&'a self, folder: &'a FolderId, stack: Option<&'a str>, desired_name: &'a str) -> GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>>;

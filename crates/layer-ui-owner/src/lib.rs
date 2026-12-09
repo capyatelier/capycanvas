@@ -24,7 +24,7 @@ pub use layer_host::gallery::{GalleryFolderRoot, NativeGalleryBackend, Thumbnail
 pub use layer_workspace::HostStore;
 pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
-    CapyUiEvent, CapyUiMsg, FrameClockAdapter, GalleryWatchGuard, GalleryWatchWake, HostServices,
+    CapyUiEvent, CapyUiMsg, FrameClockAdapter, GalleryFileHandle, GalleryWatchGuard, GalleryWatchWake, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, headless_pen_device_info, screen_info,
     to_backdrop_regions, wayland_pen_device_info, win32_pen_device_info,
 };

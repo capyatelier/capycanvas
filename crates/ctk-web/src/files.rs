@@ -205,6 +205,10 @@ pub(crate) async fn file_bytes(file: &web_sys::File) -> Result<Arc<[u8]>, JsValu
     Ok(js_sys::Uint8Array::new(&buffer).to_vec().into())
 }
 
+pub fn blob_file(file: web_sys::File) -> FileHandle {
+    from_file(file, None)
+}
+
 pub(crate) fn from_file(file: web_sys::File, handle: Option<JsValue>) -> FileHandle {
     let name = file.name();
     let size = file.size().max(0.0) as u64;

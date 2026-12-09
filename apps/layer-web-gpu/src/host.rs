@@ -83,6 +83,10 @@ impl HostServices for WebHostServices {
         }
     }
 
+    fn gallery_file_handle(&self) -> layer_ui_owner::GalleryFileHandle {
+        |file| file.blob.take().map(ctk_web::blob_file)
+    }
+
     fn gallery_backend(
         &self,
         _roots: Option<&layer_host::StorageRoots>,

@@ -330,7 +330,34 @@ mod wasm {
                 Ok(OpenedGalleryFile {
                     name: split_rel(rel_path).1.to_owned(),
                     uri,
-                    local_path: None, bytes_data: Some(bytes), modified_ms, bytes: len,
+                    local_path: None, bytes_data: Some(bytes), blob: None, modified_ms, bytes: len,
+                })
+            })
+        }
+
+        fn open_import_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+            Box::pin(async move {
+                let dir_key = self.resolve_dir_key(folder)?;
+                let mut meta = json!({ "path": rel_path });
+                if let Some(key) = &dir_key {
+                    meta["dir_key"] = json!(key);
+                }
+                let value = layer_web_store::call("gallery-file", meta, None).await
+                    .map_err(|e| map_opfs_error(e.name.as_deref(), e.message, rel_path))?;
+                let file: web_sys::File = js_sys::Reflect::get(&value, &JsValue::from_str("file")).ok()
+                    .and_then(|file| file.dyn_into().ok())
+                    .ok_or_else(|| GalleryBackendError::Io("Missing gallery file".into()))?;
+                let modified_ms = js_sys::Reflect::get(&value, &JsValue::from_str("modified_ms")).ok()
+                    .and_then(|v| v.as_f64()).map_or(0, |v| v.max(0.0) as u64);
+                let bytes = file.size().max(0.0) as u64;
+                let uri = match dir_key {
+                    Some(key) => format!("{key}/{rel_path}"),
+                    None => format!("opfs://capy-gallery/{rel_path}"),
+                };
+                Ok(OpenedGalleryFile {
+                    name: split_rel(rel_path).1.to_owned(),
+                    uri,
+                    local_path: None, bytes_data: None, blob: Some(file), modified_ms, bytes,
                 })
             })
         }

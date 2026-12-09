@@ -191,6 +191,15 @@ impl<S: GalleryStore> FolderGallery<S> {
             .ok_or_else(|| GalleryBackendError::Unreachable("Drawings folder is unavailable".into()))
     }
 
+    async fn ensure_entry_readable(&self, id: &GalleryRef) -> Result<(), GalleryBackendError> {
+        id.validate().map_err(GalleryBackendError::Invalid)?;
+        self.ensure_readable(&id.folder).await?;
+        if !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
+            return Err(GalleryBackendError::Unreachable("Drawing is not downloaded".into()));
+        }
+        Ok(())
+    }
+
     async fn ensure_readable(&self, folder: &FolderId) -> Result<StoreFolder, GalleryBackendError> {
         let info = self.find_folder(folder)?;
         if !self.store.probe_readable(folder).await {
@@ -730,12 +739,15 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
 
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
         Box::pin(async move {
-            id.validate().map_err(GalleryBackendError::Invalid)?;
-            self.ensure_readable(&id.folder).await?;
-            if !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
-                return Err(GalleryBackendError::Unreachable("Drawing is not downloaded".into()));
-            }
+            self.ensure_entry_readable(id).await?;
             self.store.open_gallery_file(&id.folder, &id.entry.0).await
+        })
+    }
+
+    fn open_import_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+        Box::pin(async move {
+            self.ensure_entry_readable(id).await?;
+            self.store.open_import_file(&id.folder, &id.entry.0).await
         })
     }
 

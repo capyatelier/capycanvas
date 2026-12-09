@@ -291,6 +291,11 @@ async function execute(request,owner,accepted) {
       const bytes=new Uint8Array(await info.arrayBuffer());
       return {buffers:[bytes],size:bytes.byteLength,modified_ms:Math.max(0,Math.trunc(info.lastModified||0))};
     }
+    case 'gallery-file': {
+      const [dir,leaf]=await galleryParent(meta.path,false,meta.dir_key??null);
+      const file=await (await dir.getFileHandle(leaf)).getFile();
+      return {file,modified_ms:Math.max(0,Math.trunc(file.lastModified||0))};
+    }
     case 'gallery-write': {
       const bytes=buffers[0]??new Uint8Array(0);
       return galleryWriteAtomic(meta.path,bytes,Boolean(meta.no_replace),meta.expected??null,meta.dir_key??null);
@@ -354,7 +359,7 @@ async function drain() {
 function enqueue(data,port,owner) {
   try {
     const operation=data.request?.operation,accepted=sources.accept(data.request,owner);
-    const priority=operation==='read_source'||operation==='read_at'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
+    const priority=operation==='read_source'||operation==='read_at'||operation==='len'||operation==='gallery-list'||operation==='gallery-read'||operation==='gallery-file'||operation?.startsWith('legacy-')||(operation==='open'&&data.request.metadata?.access==='read');
     (priority?reads:writes).push({...data,port,owner,accepted});schedule();
   }catch(error){reply({...data,port},undefined,error);}
 }

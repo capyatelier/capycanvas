@@ -34,7 +34,7 @@ pub use browser::{KeyboardPlatform, browser_keyboard_platform};
 #[cfg(target_arch = "wasm32")]
 pub use clock::{WebClock, event_ns, now_ns};
 #[cfg(target_arch = "wasm32")]
-pub use files::{configure_dir_handle_transport, on_launch_files, web_file};
+pub use files::{blob_file, configure_dir_handle_transport, on_launch_files, web_file};
 #[cfg(target_arch = "wasm32")]
 pub use gpu::WebGpu;
 #[cfg(target_arch = "wasm32")]

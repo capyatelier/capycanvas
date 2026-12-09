@@ -2999,11 +2999,12 @@ impl OwnerRuntime {
         let backend = Arc::clone(backend);
         let owner = self.gallery.owner.clone();
         let failed = self.localization.text(MessageId::COMMON_ACTION_FAILED).to_string();
+        let platform_handle = self.services.gallery_file_handle();
         lane.request_async(
             || false,
             move || async move {
-                let opened = backend.open_file(&target).await.map_err(|error| error.to_string())?;
-                opened_gallery_handle(opened).ok_or(failed)
+                let mut opened = backend.open_import_file(&target).await.map_err(|error| error.to_string())?;
+                platform_handle(&mut opened).or_else(|| opened_gallery_handle(opened)).ok_or(failed)
             },
             move |outcome| {
                 let result = match outcome {

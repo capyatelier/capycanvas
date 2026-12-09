@@ -419,6 +419,8 @@ test('OPFS gallery worker supports atomic write, no-replace, list, read, rename,
 
   const read=await run('gallery-read',{path:'Portraits/Sketch Copy.capy'});
   assert.equal(new TextDecoder().decode(read.result.buffers[0]),'capy-drawing-v1');
+  const opened=await run('gallery-file',{path:'Portraits/Sketch Copy.capy'});
+  assert.equal(new TextDecoder().decode(await opened.result.file.arrayBuffer()),'capy-drawing-v1');
 
   const removed=await run('gallery-remove',{path:'Portraits',recursive:true});
   assert.equal(removed.error,undefined);
@@ -604,6 +606,9 @@ test('added directory handle supports probe permission states, write, rename, mk
   ]);
   const readBack=await run('gallery-read',{dir_key:'dir:comics',path:'Chapter 1/Cover.capy'});
   assert.equal(new TextDecoder().decode(readBack.result.buffers[0]),'comic-page-1-v2');
+  const opened=await run('gallery-file',{dir_key:'dir:comics',path:'Chapter 1/Cover.capy'});
+  assert.equal(opened.result.buffers,undefined);
+  assert.equal(new TextDecoder().decode(await opened.result.file.arrayBuffer()),'comic-page-1-v2');
   const chapterDir=await extraDir.getDirectoryHandle('Chapter 1');
   const coverHandle=await chapterDir.getFileHandle('Cover.capy');
   assert.ok(coverHandle._entry.writableCloses>=1);
