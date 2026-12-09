@@ -173,7 +173,7 @@ impl GalleryStore for MemoryStore {
         }
         let bytes = buf.len() as u64;
         Self::put_file_in(&mut guard, folder, rel, buf, 1_000);
-        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 1_000, bytes, local_path: None }))
+        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 1_000, bytes, local_path: None, actual_rel_path: None }))
     }
 
     fn replace_checked<'a>(&'a self, folder: &'a FolderId, rel: &'a str, expected: Option<&'a DestinationFingerprint>, write: WriteFn<'a>) -> GalleryFuture<'a, Result<StoreWriteMeta, GalleryBackendError>> {
@@ -193,7 +193,7 @@ impl GalleryStore for MemoryStore {
         let bytes = buf.len() as u64;
         if let Some(old) = self.find_file(fd, rel) && old != rel { fd.files.remove(&old); }
         Self::put_file_in(&mut guard, folder, rel, buf, 2_000);
-        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 2_000, bytes, local_path: None }))
+        ready(Ok(StoreWriteMeta { fingerprint, modified_ms: 2_000, bytes, local_path: None, actual_rel_path: None }))
     }
 
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from: &'a str, to: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {

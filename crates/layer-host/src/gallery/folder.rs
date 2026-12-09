@@ -432,7 +432,13 @@ impl<S: GalleryStore> FolderGallery<S> {
             let chosen = pick(&refs);
             let rel = join_rel(target_dir, &format!("{chosen}.{CAPY_EXT}"));
             match self.store.write_new(folder, &rel, &mut *write).await {
-                Ok(meta) => return Ok((chosen, rel, meta)),
+                Ok(meta) => {
+                    let final_rel = meta.actual_rel_path.clone().unwrap_or(rel);
+                    let final_name = capy_stem(split_rel(&final_rel).1)
+                        .map(str::to_owned)
+                        .unwrap_or(chosen);
+                    return Ok((final_name, final_rel, meta));
+                }
                 Err(GalleryBackendError::AlreadyExists(_)) => tried.push(chosen),
                 Err(err) => return Err(err),
             }
@@ -440,7 +446,14 @@ impl<S: GalleryStore> FolderGallery<S> {
         Err(GalleryBackendError::AlreadyExists("Could not choose a unique file name".into()))
     }
 
-    async fn write_conflict_copy(&self, original: &GalleryRef, parent_dir: &str, stem: &str, device_name: &str, write: WriteFn<'_>) -> Result<GallerySaveResult, GalleryBackendError> {
+    async fn write_conflict_copy(
+        &self,
+        original: &GalleryRef,
+        parent_dir: &str,
+        stem: &str,
+        device_name: &str,
+        write: WriteFn<'_>,
+    ) -> Result<GallerySaveResult, GalleryBackendError> {
         let (chosen, rel, meta) = self.write_unique_new(
             &original.folder,
             parent_dir,
@@ -720,9 +733,23 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                     };
                     match result {
                         Ok(meta) => {
+                            let (final_id, final_name) = match meta.actual_rel_path {
+                                Some(actual_rel) if actual_rel != target.entry.0 => {
+                                    let entry = GalleryEntryId::new(actual_rel.clone())
+                                        .map_err(GalleryBackendError::Invalid)?;
+                                    let real_name = capy_stem(split_rel(&actual_rel).1)
+                                        .map(str::to_owned)
+                                        .unwrap_or(stem);
+                                    (GalleryRef { folder: target.folder.clone(), entry }, real_name)
+                                }
+                                _ => (target.clone(), stem),
+                            };
                             self.thumbs.invalidate(target);
+                            if final_id != *target {
+                                self.thumbs.invalidate(&final_id);
+                            }
                             Ok(GallerySaveResult {
-                                id: target.clone(), name: stem, local_path: meta.local_path,
+                                id: final_id, name: final_name, local_path: meta.local_path,
                                 fingerprint: meta.fingerprint, modified_ms: meta.modified_ms, bytes: meta.bytes,
                                 conflict_copy: None,
                             })
@@ -1197,14 +1224,17 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             if moved {
                 staged.mark_committed();
             }
+            let final_rel = meta.actual_rel_path.unwrap_or(rel);
+            let final_name = capy_stem(split_rel(&final_rel).1)
+                .map_or(chosen, str::to_owned);
             let id = GalleryRef {
                 folder,
-                entry: GalleryEntryId::new(rel).map_err(GalleryBackendError::Invalid)?,
+                entry: GalleryEntryId::new(final_rel).map_err(GalleryBackendError::Invalid)?,
             };
             self.thumbs.invalidate(&id);
             Ok(GallerySaveResult {
                 id,
-                name: chosen,
+                name: final_name,
                 local_path: meta.local_path,
                 fingerprint: meta.fingerprint,
                 modified_ms: meta.modified_ms,

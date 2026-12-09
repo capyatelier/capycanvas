@@ -370,6 +370,7 @@ pub struct StoreWriteMeta {
     pub modified_ms: u64,
     pub bytes: u64,
     pub local_path: Option<PathBuf>,
+    pub actual_rel_path: Option<String>,
 }
 
 pub enum StoreRead {

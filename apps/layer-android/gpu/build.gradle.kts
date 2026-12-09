@@ -161,3 +161,7 @@ val copyNotices by tasks.registering(Sync::class) {
     into(layout.buildDirectory.dir("generated/capy/assets/licenses"))
 }
 tasks.named("preBuild") { dependsOn(copyNotices) }
+
+dependencies {
+    testImplementation("junit:junit:4.13.2")
+}

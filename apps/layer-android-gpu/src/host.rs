@@ -109,14 +109,20 @@ impl AndroidGalleryBridge for JniAndroidGalleryBridge {
         let Some(rest) = reply.strip_prefix("OK\t") else {
             return Err(parse_bridge_error(&reply, rel_path));
         };
-        let mut parts = rest.splitn(3, '\t');
+        let mut parts = rest.splitn(4, '\t');
         let size = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let modified_ms = parts.next().and_then(|s| s.parse::<u64>().ok()).unwrap_or(0);
         let uri = parts.next().unwrap_or_default().to_owned();
+        let actual_name = parts
+            .next()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .map(str::to_owned);
         Ok(AndroidWriteReply {
             size,
             modified_ms,
             uri,
+            actual_name,
         })
     }
 

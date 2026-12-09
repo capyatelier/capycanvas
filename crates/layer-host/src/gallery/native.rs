@@ -177,7 +177,13 @@ impl FsStore {
         Ok(out)
     }
 
-    fn write_path(path: &Path, name: &str, replace: bool, expected: Option<&DestinationFingerprint>, write: WriteFn<'_>) -> Result<StoreWriteMeta, GalleryBackendError> {
+    fn write_path(
+        path: &Path,
+        name: &str,
+        replace: bool,
+        expected: Option<&DestinationFingerprint>,
+        write: WriteFn<'_>,
+    ) -> Result<StoreWriteMeta, GalleryBackendError> {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent).map_err(|err| map_io_error(err, name))?;
         }
@@ -193,11 +199,13 @@ impl FsStore {
                         produced = Some(w.finish());
                         Ok(())
                     },
-                    || match observe_local_path(path, Some(expected_fp)) {
-                        FileObservation::Present(actual) if actual == *expected_fp => Ok(()),
-                        FileObservation::Missing => Ok(()),
-                        FileObservation::Present(_) => Err("CONFLICT".into()),
-                        FileObservation::Unreadable => Err("UNREACHABLE".into()),
+                    || {
+                        match observe_local_path(path, Some(expected_fp)) {
+                            FileObservation::Present(actual) if actual == *expected_fp => Ok(()),
+                            FileObservation::Missing => Ok(()),
+                            FileObservation::Present(_) => Err("CONFLICT".into()),
+                            FileObservation::Unreadable => Err("UNREACHABLE".into()),
+                        }
                     },
                 ).map_err(|msg| match msg.as_str() {
                     "CONFLICT" => GalleryBackendError::AlreadyExists("Conflict".into()),
@@ -227,7 +235,13 @@ impl FsStore {
         }
         let fingerprint = produced.ok_or_else(|| GalleryBackendError::Io("Package writer produced no output".into()))?;
         let meta = fs::metadata(path).map_err(|e| map_io_error(e, name))?;
-        Ok(StoreWriteMeta { fingerprint, modified_ms: metadata_modified_ms(&meta), bytes: meta.len(), local_path: Some(path.to_path_buf()) })
+        Ok(StoreWriteMeta {
+            fingerprint,
+            modified_ms: metadata_modified_ms(&meta),
+            bytes: meta.len(),
+            local_path: Some(path.to_path_buf()),
+            actual_rel_path: None,
+        })
     }
 
     fn copy_path_no_replace(source: &Path, dest: &Path, name: &str) -> Result<(), GalleryBackendError> {
@@ -398,6 +412,7 @@ impl GalleryStore for FsStore {
                     modified_ms: metadata_modified_ms(&meta),
                     bytes: meta.len(),
                     local_path: Some(dst),
+                    actual_rel_path: None,
                 },
                 true,
             ))

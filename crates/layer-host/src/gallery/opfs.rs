@@ -341,7 +341,7 @@ mod wasm {
                 let dir_key = self.resolve_dir_key(folder)?;
                 let (bytes, fingerprint) = encoded?;
                 let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, &bytes, true, None).await?;
-                Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None })
+                Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path: None })
             })
         }
 
@@ -351,7 +351,7 @@ mod wasm {
                 let dir_key = self.resolve_dir_key(folder)?;
                 let (bytes, fingerprint) = encoded?;
                 let reply = self.write_raw(folder, dir_key.as_deref(), rel_path, &bytes, false, expected).await?;
-                Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None })
+                Ok(StoreWriteMeta { fingerprint, modified_ms: reply.modified_ms, bytes: reply.size, local_path: None, actual_rel_path: None })
             })
         }
 
@@ -637,7 +637,7 @@ mod tests {
                 let len = bytes.len() as u64;
                 guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
                 guard.scan_cache = None;
-                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None })
+                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None, actual_rel_path: None })
             })
         }
 
@@ -659,7 +659,7 @@ mod tests {
                 let len = bytes.len() as u64;
                 guard.files.insert(rel_path.to_owned(), (bytes, modified_ms));
                 guard.scan_cache = None;
-                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None })
+                Ok(StoreWriteMeta { fingerprint, modified_ms, bytes: len, local_path: None, actual_rel_path: None })
             })
         }
 

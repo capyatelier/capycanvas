@@ -519,8 +519,9 @@ object CtkShell {
 
     @JvmStatic
     fun galleryWriteFromFile(folderName: String, treeUri: String?, relPath: String, tempPath: String, noReplace: Boolean): String =
-        activity?.let { CtkGalleryStorage.writeFromFile(it, folderName, treeUri, relPath, tempPath, noReplace) }
-            ?: "E:UNREACHABLE:Activity unavailable"
+        activity?.let {
+            CtkGalleryStorage.writeFromFile(it, folderName, treeUri, relPath, tempPath, noReplace)
+        } ?: "E:UNREACHABLE:Activity unavailable"
 
     @JvmStatic
     fun galleryRename(folderName: String, treeUri: String?, fromRel: String, toRel: String, noReplace: Boolean): String =

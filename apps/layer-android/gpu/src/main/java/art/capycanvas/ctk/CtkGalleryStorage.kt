@@ -11,15 +11,81 @@ import android.os.Handler
 import android.os.Looper
 import android.provider.DocumentsContract
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import java.io.File
 import java.io.FileInputStream
+import java.io.FileOutputStream
 import java.io.IOException
+import java.io.OutputStream
+import java.util.concurrent.atomic.AtomicLong
+
+internal const val SAF_TEMP_PREFIX = ".tmp-"
+internal const val SAF_BACKUP_PREFIX = ".tmp-bak-"
+internal const val STALE_TEMP_AGE_MS = 24L * 60L * 60L * 1000L
+
+internal data class SafRecoveryEntry(
+    val docId: String,
+    val name: String,
+    val isDir: Boolean,
+    val modifiedMs: Long
+)
+
+internal sealed interface SafRecoveryAction {
+    data class Restore(val docId: String, val targetName: String) : SafRecoveryAction
+    data class Delete(val docId: String) : SafRecoveryAction
+}
+
+internal fun isManagedBackupTarget(target: String): Boolean =
+    !target.startsWith(SAF_TEMP_PREFIX) && (
+        target == ".meta.json"
+            || (target.length > ".capy".length && target.endsWith(".capy", ignoreCase = true))
+    )
+
+internal fun isManagedTempName(name: String): Boolean {
+    if (!name.startsWith(SAF_TEMP_PREFIX) || !name.endsWith(".capy")) return false
+    val body = name.substring(SAF_TEMP_PREFIX.length, name.length - ".capy".length)
+    val dash = body.indexOf('-')
+    if (dash <= 0 || dash >= body.length - 1 || body.indexOf('-', dash + 1) >= 0) return false
+    return body.substring(0, dash).all { it in '0'..'9' }
+        && body.substring(dash + 1).all { it in '0'..'9' }
+}
+
+internal fun planSafDirRecovery(
+    entries: List<SafRecoveryEntry>,
+    nowMs: Long
+): List<SafRecoveryAction> {
+    val presentNames = entries.mapTo(HashSet()) { it.name }
+    val actions = ArrayList<SafRecoveryAction>()
+    for (entry in entries) {
+        if (entry.isDir) continue
+        if (entry.name.startsWith(SAF_BACKUP_PREFIX)) {
+            val target = entry.name.removePrefix(SAF_BACKUP_PREFIX)
+            if (!isManagedBackupTarget(target)) continue
+            if (presentNames.contains(target)) {
+                actions += SafRecoveryAction.Delete(entry.docId)
+            } else {
+                actions += SafRecoveryAction.Restore(entry.docId, target)
+                presentNames.add(target)
+            }
+        } else if (
+            isManagedTempName(entry.name)
+            && entry.modifiedMs > 0L
+            && nowMs > entry.modifiedMs
+            && (nowMs - entry.modifiedMs) >= STALE_TEMP_AGE_MS
+        ) {
+            actions += SafRecoveryAction.Delete(entry.docId)
+        }
+    }
+    return actions
+}
 
 object CtkGalleryStorage {
     private const val MIME_CAPY = "application/octet-stream"
     private const val MIME_DIR = DocumentsContract.Document.MIME_TYPE_DIR
     private const val EXTERNAL_AUTHORITY = "com.android.externalstorage.documents"
 
+    private val tempSeq = AtomicLong(1L)
+    private val safWriteLock = Any()
     private var observer: ContentObserver? = null
 
     fun initialTreeUri(folderName: String): String =
@@ -227,6 +293,41 @@ object CtkGalleryStorage {
         }
     }
 
+    private fun copyStream(source: File, out: OutputStream) {
+        val buf = ByteArray(65536)
+        FileInputStream(source).use { input ->
+            while (true) {
+                val read = input.read(buf)
+                if (read < 0) break
+                out.write(buf, 0, read)
+            }
+        }
+        out.flush()
+    }
+
+    private fun writeUriFully(resolver: ContentResolver, uri: Uri, source: File) {
+        val pfd = runCatching { resolver.openFileDescriptor(uri, "wt") }.getOrNull()
+        if (pfd != null) {
+            pfd.use { descriptor ->
+                FileOutputStream(descriptor.fileDescriptor).use { out ->
+                    copyStream(source, out)
+                    descriptor.fileDescriptor.sync()
+                }
+            }
+            return
+        }
+        resolver.openOutputStream(uri, "wt")?.use { out ->
+            copyStream(source, out)
+        } ?: throw IOException("Could not open output stream")
+    }
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? =
+        runCatching {
+            context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
+                if (cursor.moveToFirst() && !cursor.isNull(0)) cursor.getString(0)?.takeIf { it.isNotBlank() } else null
+            }
+        }.getOrNull()
+
     private fun writeMediaStore(
         context: Context,
         folderName: String,
@@ -238,13 +339,13 @@ object CtkGalleryStorage {
         val existing = findMediaStoreUri(context, folderName, relPath)
         if (noReplace && existing != null) return "E:ALREADY_EXISTS:$relPath"
         val collection = MediaStore.Files.getContentUri("external")
+        val (dir, leaf) = mediaStoreDirAndLeaf(folderName, relPath)
         val targetUri: Uri
         val createdNew: Boolean
         if (existing != null) {
             targetUri = existing
             createdNew = false
         } else {
-            val (dir, leaf) = mediaStoreDirAndLeaf(folderName, relPath)
             val values = ContentValues().apply {
                 put(MediaStore.Files.FileColumns.DISPLAY_NAME, leaf)
                 put(MediaStore.Files.FileColumns.MIME_TYPE, MIME_CAPY)
@@ -256,10 +357,7 @@ object CtkGalleryStorage {
             createdNew = true
         }
         try {
-            resolver.openOutputStream(targetUri, "wt")?.use { out ->
-                FileInputStream(source).use { input -> input.copyTo(out, 65536) }
-                out.flush()
-            } ?: throw IOException("Could not open output stream for $relPath")
+            writeUriFully(resolver, targetUri, source)
             if (createdNew) {
                 val publish = ContentValues().apply { put(MediaStore.Files.FileColumns.IS_PENDING, 0) }
                 resolver.update(targetUri, publish, null, null)
@@ -268,9 +366,10 @@ object CtkGalleryStorage {
             if (createdNew) runCatching { resolver.delete(targetUri, null, null) }
             throw error
         }
+        val actualName = queryDisplayName(context, targetUri) ?: leaf
         val size = source.length()
         val modifiedMs = System.currentTimeMillis()
-        return "OK\t$size\t$modifiedMs\t$targetUri"
+        return "OK\t$size\t$modifiedMs\t$targetUri\t$actualName"
     }
 
     private fun renameMediaStore(
@@ -377,17 +476,42 @@ object CtkGalleryStorage {
         return out
     }
 
+    private fun recoverSafDir(context: Context, treeUri: Uri, dirId: String) {
+        synchronized(safWriteLock) {
+            val resolver = context.contentResolver
+            val children = querySafChildren(context, treeUri, dirId)
+            val plan = planSafDirRecovery(
+                children.map { SafRecoveryEntry(it.docId, it.name, it.mime == MIME_DIR, it.modifiedMs) },
+                System.currentTimeMillis()
+            )
+            for (action in plan) {
+                when (action) {
+                    is SafRecoveryAction.Delete -> {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, action.docId)
+                        runCatching { DocumentsContract.deleteDocument(resolver, uri) }
+                    }
+                    is SafRecoveryAction.Restore -> {
+                        val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, action.docId)
+                        runCatching { DocumentsContract.renameDocument(resolver, uri, action.targetName) }
+                    }
+                }
+            }
+        }
+    }
+
     private fun listSaf(context: Context, treeUri: Uri): List<String> {
         val rootId = DocumentsContract.getTreeDocumentId(treeUri)
+        recoverSafDir(context, treeUri, rootId)
         val out = ArrayList<String>()
         for (child in querySafChildren(context, treeUri, rootId)) {
-            if (child.name.startsWith(".tmp-")) continue
+            if (child.name.startsWith(SAF_TEMP_PREFIX)) continue
             val isDir = child.mime == MIME_DIR
             val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId).toString()
             if (isDir) {
+                recoverSafDir(context, treeUri, child.docId)
                 out += "D\t${child.name}\t0\t0\t$docUri"
                 for (grand in querySafChildren(context, treeUri, child.docId)) {
-                    if (grand.name.startsWith(".tmp-")) continue
+                    if (grand.name.startsWith(SAF_TEMP_PREFIX)) continue
                     val grandUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, grand.docId).toString()
                     if (grand.mime == MIME_DIR) {
                         out += "D\t${child.name}/${grand.name}\t0\t0\t$grandUri"
@@ -452,24 +576,58 @@ object CtkGalleryStorage {
         source: File,
         noReplace: Boolean
     ): String {
+        val resolver = context.contentResolver
         val (parentId, leaf) = resolveSafParentAndLeaf(context, treeUri, relPath, true)
             ?: return "E:INVALID:$relPath"
-        val existing = findSafChild(context, treeUri, parentId, leaf)
-        if (noReplace && existing != null) return "E:ALREADY_EXISTS:$relPath"
-        val targetUri = if (existing != null) {
-            DocumentsContract.buildDocumentUriUsingTree(treeUri, existing.docId)
-        } else {
-            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
-            DocumentsContract.createDocument(context.contentResolver, parentUri, MIME_CAPY, leaf)
-                ?: return "E:UNREACHABLE:Could not create $relPath"
+        recoverSafDir(context, treeUri, parentId)
+        val initialExisting = findSafChild(context, treeUri, parentId, leaf)
+        if (noReplace && initialExisting != null) return "E:ALREADY_EXISTS:$relPath"
+        val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentId)
+        val tempName = "$SAF_TEMP_PREFIX${System.nanoTime()}-${tempSeq.incrementAndGet()}.capy"
+        val tempUri = DocumentsContract.createDocument(resolver, parentUri, MIME_CAPY, tempName)
+            ?: return "E:UNREACHABLE:Could not create $relPath"
+        var published = false
+        val finalUri = try {
+            writeUriFully(resolver, tempUri, source)
+            synchronized(safWriteLock) {
+                val currentExisting = findSafChild(context, treeUri, parentId, leaf)
+                if (noReplace && currentExisting != null) {
+                    throw AlreadyExistsException(relPath)
+                }
+                if (currentExisting != null) {
+                    val backupName = "$SAF_BACKUP_PREFIX$leaf"
+                    findSafChild(context, treeUri, parentId, backupName)?.let { stale ->
+                        val staleUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, stale.docId)
+                        runCatching { DocumentsContract.deleteDocument(resolver, staleUri) }
+                    }
+                    val existingUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, currentExisting.docId)
+                    val backupUri = DocumentsContract.renameDocument(resolver, existingUri, backupName)
+                        ?: throw IOException("Could not prepare replacement for $relPath")
+                    val committed = try {
+                        DocumentsContract.renameDocument(resolver, tempUri, leaf)
+                            ?: throw IOException("Could not publish $relPath")
+                    } catch (error: Exception) {
+                        runCatching { DocumentsContract.renameDocument(resolver, backupUri, leaf) }
+                        throw error
+                    }
+                    published = true
+                    runCatching { DocumentsContract.deleteDocument(resolver, backupUri) }
+                    committed
+                } else {
+                    val committed = DocumentsContract.renameDocument(resolver, tempUri, leaf)
+                        ?: throw IOException("Could not publish $relPath")
+                    published = true
+                    committed
+                }
+            }
+        } catch (error: Exception) {
+            if (!published) runCatching { DocumentsContract.deleteDocument(resolver, tempUri) }
+            throw error
         }
-        context.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-            FileInputStream(source).use { input -> input.copyTo(out, 65536) }
-            out.flush()
-        } ?: throw IOException("Could not write $relPath")
+        val actualName = queryDisplayName(context, finalUri) ?: leaf
         val size = source.length()
         val modifiedMs = System.currentTimeMillis()
-        return "OK\t$size\t$modifiedMs\t$targetUri"
+        return "OK\t$size\t$modifiedMs\t$finalUri\t$actualName"
     }
 
     private fun renameSaf(
@@ -506,8 +664,11 @@ object CtkGalleryStorage {
     private fun removeSaf(context: Context, treeUri: Uri, relPath: String, recursive: Boolean) {
         val (parentId, leaf) = resolveSafParentAndLeaf(context, treeUri, relPath, false) ?: return
         val found = findSafChild(context, treeUri, parentId, leaf) ?: return
-        if (found.mime == MIME_DIR && !recursive && querySafChildren(context, treeUri, found.docId).isNotEmpty()) {
-            throw IOException("Directory is not empty: $relPath")
+        if (found.mime == MIME_DIR && !recursive) {
+            recoverSafDir(context, treeUri, found.docId)
+            if (querySafChildren(context, treeUri, found.docId).isNotEmpty()) {
+                throw IOException("Directory is not empty: $relPath")
+            }
         }
         val uri = DocumentsContract.buildDocumentUriUsingTree(treeUri, found.docId)
         DocumentsContract.deleteDocument(context.contentResolver, uri)
