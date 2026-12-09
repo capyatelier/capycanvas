@@ -195,7 +195,7 @@ struct FixtureServices(
     Arc<StorageGate>,
     Option<layer_ui::Platform>,
     Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
-    Option<layer_host::photo_reader::Decoder>,
+    layer_host::photo_reader::Decoder,
 );
 
 impl HostServices for FixtureServices {
@@ -229,7 +229,7 @@ impl HostServices for FixtureServices {
         self.3.clone().or_else(|| roots.and_then(crate::capy_app::default_gallery_backend))
     }
 
-    fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> {
+    fn photo_decoder(&self) -> layer_host::photo_reader::Decoder {
         self.4
     }
 }
@@ -387,7 +387,7 @@ impl OwnerFixture {
         let signals = Arc::new(OwnerSignals { waker: waker.clone(), queued: Mutex::default(), workspace: AtomicBool::new(false) });
         let wake: Arc<dyn WakeHost> = Arc::new(OwnerWakeHost { signals: signals.clone(), geometry_gate: Arc::clone(&shared.canvas_geometry) });
         let gate = Arc::new(StorageGate::new());
-        let services = FixtureServices(storage, Arc::clone(&gate), platform, gallery, photo_decoder);
+        let services = FixtureServices(storage, Arc::clone(&gate), platform, gallery, photo_decoder.unwrap_or(layer_host::photo_reader::local));
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
         let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });

@@ -115,8 +115,8 @@ mod host {
             }
         }
 
-        fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> {
-            Some(photo_reader::read)
+        fn photo_decoder(&self) -> layer_host::photo_reader::Decoder {
+            photo_reader::read
         }
 
         fn downloads_dir(&self) -> Option<PathBuf> {

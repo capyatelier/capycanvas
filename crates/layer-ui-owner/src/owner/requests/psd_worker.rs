@@ -1638,7 +1638,7 @@ mod tests {
             let (open_file, open_reads) = BytesFile::new(name, bytes.clone());
             let open_err = match pollster::block_on(crate::owner::requests::open_file_async(
                 FileHandle::new(open_file),
-                None,
+                layer_host::photo_reader::local,
                 layer_ui::PhotoOpenPolicy::default(),
                 &loc,
                 CaptureControl::default(),

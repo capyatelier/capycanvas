@@ -2631,7 +2631,7 @@ impl OwnerRuntime {
         let reply = move |image, result| owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImageThumbnailDecoded { image, result })));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(lane) = &self.gallery.import_lane {
-            let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
+            let decode = self.services.photo_decoder();
             lane.request_async(
                 || false,
                 move || async move {
@@ -5568,7 +5568,7 @@ async fn import_single_gallery_file(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -5589,7 +5589,7 @@ async fn import_single_gallery_file_classified(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -5732,7 +5732,7 @@ async fn import_batch_gallery_file(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -5753,7 +5753,7 @@ async fn import_batch_gallery_file_classified(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -6509,7 +6509,7 @@ async fn import_image_as_capy(
     stack: Option<&str>,
     desired_name: &str,
     _device_name: &str,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -9953,7 +9953,7 @@ mod tests {
     }
 
     #[test]
-    fn listed_image_gets_a_thumbnail_through_the_gallery_lane_and_a_corrupt_one_keeps_the_glyph() {
+    fn listed_image_gets_a_thumbnail_and_imports_with_the_shared_decoder_and_a_corrupt_one_keeps_the_glyph() {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots("listed-image-thumbnail");
         let primary = dir.join("documents");
@@ -9990,6 +9990,16 @@ mod tests {
 
         owner.send(OwnerMsg::RequestGalleryThumbs(vec![(reference("Broken.png"), broken, 1)]));
         assert!(owner.runtime().gallery.in_flight_thumbs.is_empty());
+
+        let source_bytes = std::fs::read(primary.join("Sky.png")).unwrap();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: reference("Sky.png") } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: reference("Sky.png") } });
+        assert!(settle_until(&mut owner, |owner| {
+            let state = &owner.runtime().gallery.state;
+            state.import_progress.is_none() && state.drawings.iter().any(|d| d.id.entry.0 == "Sky.capy" && !d.importing)
+        }));
+        assert_eq!(capy_files_in(&primary), vec![primary.join("Sky.capy")]);
+        assert_eq!(std::fs::read(primary.join("Sky.png")).unwrap(), source_bytes);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -10946,7 +10956,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            None,
+            layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -10985,7 +10995,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            None,
+            layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -11031,7 +11041,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            Some(layer_host::photo_reader::local),
+            layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -11053,7 +11063,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            Some(layer_host::photo_reader::local),
+            layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -12154,7 +12164,7 @@ mod tests {
         en: &Localizer,
     ) -> SingleGalleryImportResult {
         pollster::block_on(import_single_gallery_file(
-            backend, file, &FolderId::primary(), None, "Browser", None,
+            backend, file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(), None, runtime, en, &Arc::new(AtomicBool::new(false)),
         ))
     }
@@ -12204,7 +12214,7 @@ mod tests {
         assert!(bad_ver_m.opens.load(Ordering::Relaxed) >= 1);
 
         let batch = pollster::block_on(import_batch_gallery_file(
-            &backend, &psd, &FolderId::primary(), None, "Browser", None,
+            &backend, &psd, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &Arc::new(AtomicBool::new(false)),
         ));
         assert!(matches!(batch, BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedWithChanges { .. }, .. }));
@@ -12218,7 +12228,7 @@ mod tests {
             .with_on_estimate(move || flag_hook.store(true, Ordering::Release));
         let (cancelled_psd, cancelled_m) = GuardedWebFile::handle("Cancelled.psd", GuardedWebSource::Bytes(psd_bytes), None, frame, None);
         let cancelled_res = pollster::block_on(import_single_gallery_file(
-            &cancelling_backend, &cancelled_psd, &FolderId::primary(), None, "Browser", None,
+            &cancelling_backend, &cancelled_psd, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel_on_est,
         ));
         assert!(matches!(cancelled_res, SingleGalleryImportResult::Cancelled));
@@ -12471,7 +12481,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            Some(decode_against_tight_budget),
+            decode_against_tight_budget,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -12520,7 +12530,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            Some(layer_host::photo_reader::local),
+            layer_host::photo_reader::local,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,

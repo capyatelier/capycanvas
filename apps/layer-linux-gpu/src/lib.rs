@@ -99,8 +99,8 @@ impl HostServices for LinuxHostServices {
         layer_linux_common::storage::workspaces().and_then(|dir| layer_ui_owner::HostStore::shared(dir).ok())
     }
 
-    fn photo_decoder(&self) -> Option<layer_ui_owner::PhotoDecoder> {
-        Some(|input, limits, cancelled| layer_linux_common::photo_reader::read(input, limits, cancelled))
+    fn photo_decoder(&self) -> layer_ui_owner::PhotoDecoder {
+        |input, limits, cancelled| layer_linux_common::photo_reader::read(input, limits, cancelled)
     }
 
     fn downloads_dir(&self) -> Option<PathBuf> {

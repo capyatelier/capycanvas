@@ -407,10 +407,6 @@ impl HostServices for HeadlessHostServices {
     fn downloads_dir(&self) -> Option<PathBuf> {
         self.downloads_dir.clone()
     }
-
-    fn photo_decoder(&self) -> Option<layer_ui_owner::PhotoDecoder> {
-        Some(|input, limits, cancelled| layer_color::photo::read_photo_reserved(std::io::BufReader::new(input), limits, cancelled, &layer_core::MemoryBudget::process()))
-    }
 }
 
 pub struct HeadlessController {

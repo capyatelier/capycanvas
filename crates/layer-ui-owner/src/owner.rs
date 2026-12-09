@@ -6680,9 +6680,9 @@ mod tests {
         let png_path = dir.join("not-a-package.png");
         std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
 
-        assert!(read_open(FileHandle::local(png_path), None, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
+        assert!(read_open(FileHandle::local(png_path), layer_host::photo_reader::local, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
         let Ok(Opened::Drawing(drawing)) =
-            read_open(FileHandle::local(capy_path), None, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
+            read_open(FileHandle::local(capy_path), layer_host::photo_reader::local, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
         let requests::OpenedDrawing { project: opened, location, fingerprint, .. } = *drawing;
         assert_eq!(opened.composition().size, [320, 240]);
         assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));

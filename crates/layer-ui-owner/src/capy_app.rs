@@ -366,7 +366,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn on_launch_probe(&self, _probe: LaunchProbeInfo) {}
     fn remember_theme(&self, _theme: layer_ui::Theme) {}
     fn on_latency_trace(&self, _trace: &layer_canvas_host::latency_trace::LatencyTrace) {}
-    fn photo_decoder(&self) -> Option<layer_host::photo_reader::Decoder> { None }
+    fn photo_decoder(&self) -> layer_host::photo_reader::Decoder { layer_host::photo_reader::local }
     fn downloads_dir(&self) -> Option<PathBuf> { None }
     fn gallery_backend(&self, roots: Option<&layer_host::StorageRoots>) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
         roots.and_then(default_gallery_backend)

@@ -1332,7 +1332,7 @@ impl HostRequests {
                     let unavailable = || localization.text(layer_ui::MessageId::DOCUMENTS_ERROR_CANVAS_UNAVAILABLE).to_string();
                     let task = self.services.paper_store().ok().flatten().ok_or_else(unavailable)
                         .and_then(|store| PaperTask::with_store(session, Some(req.id), store));
-                    let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
+                    let decode = self.services.photo_decoder();
                     match task {
                         Ok(task) if task.imports() => self.choose_into(id, paper_chooser(&localization, request), move |choice| {
                             ResultKind::PaperPicked(Box::new(task), choice, decode)
@@ -2028,7 +2028,7 @@ fn finish_export(session: &mut Session, id: u32, result: Result<Option<String>, 
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn open_file_async(
     file: FileHandle,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: PhotoOpenPolicy,
     localization: &Localizer,
     control: CaptureControl,
@@ -2064,14 +2064,14 @@ pub(super) async fn open_file_async(
     read_open(file, decoder, policy, localization, control.cancellation_flag(), ask)
 }
 
-pub(super) fn read_open(file: FileHandle, decoder: Option<layer_host::photo_reader::Decoder>, policy: PhotoOpenPolicy, localization: &Localizer,
+pub(super) fn read_open(file: FileHandle, decoder: layer_host::photo_reader::Decoder, policy: PhotoOpenPolicy, localization: &Localizer,
     cancelled: &AtomicBool, ask: bool,
 ) -> Result<Opened, String> {
     let reader = file.read().map_err(|e| e.to_string())?;
     read_open_from_reader(file, reader, decoder, policy, localization, cancelled, ask)
 }
 
-pub(super) fn read_open_from_reader(file: FileHandle, reader: Box<dyn ctk_runtime::services::ReadSeek>, decoder: Option<layer_host::photo_reader::Decoder>,
+pub(super) fn read_open_from_reader(file: FileHandle, reader: Box<dyn ctk_runtime::services::ReadSeek>, decoder: layer_host::photo_reader::Decoder,
     policy: PhotoOpenPolicy, localization: &Localizer, cancelled: &AtomicBool, ask: bool,
 ) -> Result<Opened, String> {
     read_open_from_reader_with_limits(file, reader, decoder, policy, layer_ui::photo_decode_limits(), localization, cancelled, ask)
@@ -2081,7 +2081,7 @@ pub(super) fn read_open_from_reader(file: FileHandle, reader: Box<dyn ctk_runtim
 pub(super) fn read_open_from_reader_with_limits(
     file: FileHandle,
     reader: Box<dyn ctk_runtime::services::ReadSeek>,
-    decoder: Option<layer_host::photo_reader::Decoder>,
+    decoder: layer_host::photo_reader::Decoder,
     policy: PhotoOpenPolicy,
     photo_limits: layer_color::photo::DecodeLimits,
     localization: &Localizer,
@@ -2089,10 +2089,9 @@ pub(super) fn read_open_from_reader_with_limits(
     ask: bool,
 ) -> Result<Opened, String> {
     let name = if file.name().is_empty() { "Drawing.capy" } else { file.name() };
-    let unavailable = || layer_ui::file_open_failure(localization, file.name());
     let outcome = layer_ui::read_import_with_decoder(reader, layer_ui::ImportIntent::Open, policy,
         layer_ui::photo_name(name, localization), Default::default(), photo_limits, cancelled,
-        |mut input, limits, cancelled| decoder.ok_or_else(unavailable)?(&mut input, limits, cancelled))?;
+        |mut input, limits, cancelled| decoder(&mut input, limits, cancelled))?;
     match outcome {
         layer_ui::ImportOutcome::Package(outcome) => {
             let view = layer_ui::PackageView::new(outcome)?;
@@ -2304,7 +2303,7 @@ mod tests {
 
             let reopened = read_open(
                 handle,
-                None,
+                layer_host::photo_reader::local,
                 PhotoOpenPolicy::default(),
                 &localization,
                 &cancelled,
