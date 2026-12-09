@@ -195,12 +195,17 @@ fn trash_retention_is_30_days_lenient_and_clock_safe() {
 }
 
 #[test]
-fn launch_screen_follows_first_launch_and_last_screen_rules() {
-    assert_eq!(launch_screen(None, false, false), ScreenMode::Canvas);
-    assert_eq!(launch_screen(None, false, true), ScreenMode::Gallery);
-    assert_eq!(launch_screen(Some(ScreenMode::Gallery), true, false), ScreenMode::Gallery);
-    assert_eq!(launch_screen(Some(ScreenMode::Canvas), true, true), ScreenMode::Canvas);
-    assert_eq!(launch_screen(None, true, true), ScreenMode::Canvas);
+fn launch_screen_starts_in_gallery_unless_recovered_work_exists() {
+    let first_launch_empty = false;
+    let first_launch_with_drawings = false;
+    let clean_close = false;
+    let unclean_stop_nothing_unsaved = false;
+    let recovered_work = true;
+    assert_eq!(launch_screen(first_launch_empty), ScreenMode::Gallery);
+    assert_eq!(launch_screen(first_launch_with_drawings), ScreenMode::Gallery);
+    assert_eq!(launch_screen(clean_close), ScreenMode::Gallery);
+    assert_eq!(launch_screen(unclean_stop_nothing_unsaved), ScreenMode::Gallery);
+    assert_eq!(launch_screen(recovered_work), ScreenMode::Canvas);
 }
 
 #[test]
@@ -381,10 +386,11 @@ fn gallery_drawings_close_without_prompt_while_external_drawings_still_ask() {
 
     let untitled_state = external_session.capture_session().unwrap().state;
     assert!(untitled_state.upgrades_to_gallery());
-    let manifest = crate::SessionManifest::default().with_last_screen(ScreenMode::Gallery).unwrap();
-    assert_eq!(manifest.last_screen, Some(ScreenMode::Gallery));
-    let round_trip = crate::SessionManifest::parse(&serde_json::to_vec(&manifest).unwrap()).unwrap();
-    assert_eq!(round_trip.last_screen, Some(ScreenMode::Gallery));
+    let legacy_manifest = br#"{"generation":1,"drawings":[],"active":0,"clean_exit":true,"restoring":[],"blocked":[],"last_screen":"gallery"}"#;
+    let parsed = crate::SessionManifest::parse(legacy_manifest).unwrap();
+    assert!(parsed.clean_exit);
+    let serialized = serde_json::to_string(&parsed).unwrap();
+    assert!(!serialized.contains("last_screen"));
 }
 
 #[test]

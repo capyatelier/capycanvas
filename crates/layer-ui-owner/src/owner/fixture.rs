@@ -69,6 +69,15 @@ impl DetachedWorkerPool {
             .map(DetachedWorker::artwork_captures)
             .sum()
     }
+
+    pub(super) fn take_frames(&self) -> usize {
+        self.workers
+            .lock()
+            .unwrap()
+            .iter_mut()
+            .map(DetachedWorker::take_frames)
+            .sum()
+    }
 }
 
 struct DetachedShell(Arc<std::sync::atomic::AtomicU64>);
@@ -475,6 +484,14 @@ impl OwnerFixture {
                 .detached_pool
                 .as_ref()
                 .map_or(0, |pool| pool.artwork_captures())
+    }
+
+    pub(super) fn take_frames(&mut self) -> usize {
+        self.worker.take_frames()
+            + self
+                .detached_pool
+                .as_ref()
+                .map_or(0, |pool| pool.take_frames())
     }
 
     pub(super) fn runtime(&self) -> &OwnerRuntime {

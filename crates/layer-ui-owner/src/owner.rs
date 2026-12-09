@@ -2839,6 +2839,14 @@ impl OwnerRuntime {
     }
 
     fn select_drawing_tab(&mut self, target_id: &str) -> Result<(), String> {
+        self.select_drawing_tab_inner(target_id, true)
+    }
+
+    pub(super) fn select_drawing_tab_without_flush(&mut self, target_id: &str) -> Result<(), String> {
+        self.select_drawing_tab_inner(target_id, false)
+    }
+
+    fn select_drawing_tab_inner(&mut self, target_id: &str, flush_outgoing: bool) -> Result<(), String> {
         let outgoing = self.drawing_tabs.selected();
         let geom = self.geometry();
         let geometry = self.shared.canvas_geometry.clone();
@@ -2866,7 +2874,9 @@ impl OwnerRuntime {
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
         )?;
         if switched {
-            self.flush_outgoing_gallery_tab(outgoing);
+            if flush_outgoing {
+                self.flush_outgoing_gallery_tab(outgoing);
+            }
             self.finish_active_session_swap()?;
         }
         Ok(())

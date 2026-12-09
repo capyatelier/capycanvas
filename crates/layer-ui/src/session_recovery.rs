@@ -313,8 +313,6 @@ pub struct SessionManifest {
     pub clean_exit:bool,
     pub restoring:Vec<SessionRestoreAttempt>,
     pub blocked:Vec<u64>,
-    #[serde(default,skip_serializing_if="Option::is_none")]
-    pub last_screen:Option<crate::ScreenMode>,
 }
 impl SessionManifest {
     pub async fn read_index(store:&layer_core::package::session_store::MetadataStore)->Result<Option<Self>,String> {
@@ -341,16 +339,6 @@ impl SessionManifest {
             return Err("Invalid saved session".into());
         }
         Ok(())
-    }
-    pub fn with_last_screen(&self, screen: crate::ScreenMode) -> Result<Self, String> {
-        if self.last_screen == Some(screen) {
-            self.validate()?;
-            return Ok(self.clone());
-        }
-        let mut next = self.next()?;
-        next.last_screen = Some(screen);
-        next.validate()?;
-        Ok(next)
     }
     pub fn parse(bytes:&[u8])->Result<Self,String> {
         if bytes.len()>MAX_MANIFEST_BYTES {return Err("Saved session is too large".into());}
@@ -518,16 +506,13 @@ pub struct SessionRecovery {
     later:BTreeSet<String>,
     armed:Option<u64>,
     taken:BTreeSet<u64>,
-    desired_last_screen:Option<crate::gallery::ScreenMode>,
-    had_saved_session:bool,
 }
 impl SessionRecovery {
     pub fn claim(saved:SessionManifest,previous:BTreeMap<String,String>,placeholder:Option<u64>)->Result<Self,String> {
-        let had_saved_session=saved.generation>0 || !saved.drawings.is_empty() || saved.last_screen.is_some();
         let manifest=saved.recover_interrupted()?;
         let mut plan:Vec<_>=manifest.drawings.iter().filter(|drawing|drawing.id==manifest.active).map(|drawing|drawing.key.clone()).collect();
         plan.extend(manifest.drawings.iter().filter(|drawing|drawing.id!=manifest.active).map(|drawing|drawing.key.clone()));
-        Ok(Self {claim:CLAIMS.fetch_add(1,Ordering::Relaxed),manifest,plan,placeholder,previous,taken:placeholder.into_iter().collect(),had_saved_session,..Default::default()})
+        Ok(Self {claim:CLAIMS.fetch_add(1,Ordering::Relaxed),manifest,plan,placeholder,previous,taken:placeholder.into_iter().collect(),..Default::default()})
     }
     pub fn manifest(&self)->&SessionManifest {&self.manifest}
     pub fn replaceable(&self,id:u64)->bool {self.placeholder==Some(id)}
@@ -607,21 +592,14 @@ impl SessionRecovery {
         let active=self.admit(&live,active)?;
         self.manifest=self.manifest.stage(live,active)?;Ok(self.manifest.clone())
     }
-    pub fn last_screen(&self)->Option<crate::gallery::ScreenMode> {self.manifest.last_screen}
-    pub fn had_saved_session(&self)->bool { self.had_saved_session }
-    pub fn set_last_screen(&mut self,screen:Option<crate::gallery::ScreenMode>) {
-        self.desired_last_screen=screen;
+    pub fn active_key(&self)->Option<&str> {
+        self.manifest.drawings.iter().find(|drawing|drawing.id==self.manifest.active).map(|drawing|drawing.key.as_str())
     }
     pub fn checkpoint(&mut self,live:Vec<SessionDrawing>,active:u64,clean_exit:bool)->Result<SessionManifest,String> {
         let active=self.admit(&live,active)?;
         let staged=self.manifest.stage(live.clone(),active)?;
         let active=if active==0 {staged.active} else {active};
-        let mut next=staged.checkpoint(live,active,clean_exit)?;
-        if let Some(screen)=self.desired_last_screen && next.last_screen!=Some(screen) {
-            if next.generation==self.manifest.generation { next=next.next()?; }
-            next.last_screen=Some(screen);
-        }
-        self.manifest=next;
+        self.manifest=staged.checkpoint(live,active,clean_exit)?;
         Ok(self.manifest.clone())
     }
     pub fn close(&mut self,key:&str)->Result<SessionManifest,String> {
@@ -1329,20 +1307,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn had_saved_session_is_false_for_empty_manifest_and_true_for_prior_session() {
+    fn active_key_tracks_manifest_active_drawing_and_ignores_legacy_last_screen() {
         let fresh = SessionRecovery::claim(SessionManifest::default(), BTreeMap::new(), Some(1)).unwrap();
-        assert!(!fresh.had_saved_session());
-        let with_screen = SessionRecovery::claim(
-            SessionManifest { last_screen: Some(crate::gallery::ScreenMode::Gallery), ..Default::default() },
-            BTreeMap::new(),
-            Some(1),
-        ).unwrap();
-        assert!(with_screen.had_saved_session());
-        let with_generation = SessionRecovery::claim(
-            SessionManifest { generation: 1, ..Default::default() },
-            BTreeMap::new(),
-            Some(1),
-        ).unwrap();
-        assert!(with_generation.had_saved_session());
+        assert_eq!(fresh.active_key(), None);
+        let parsed = SessionManifest::parse(
+            br#"{"generation":2,"drawings":[{"id":1,"key":"a"},{"id":2,"key":"b"}],"active":2,"clean_exit":false,"restoring":[],"blocked":[],"last_screen":"canvas"}"#,
+        )
+        .unwrap();
+        let claimed = SessionRecovery::claim(parsed, BTreeMap::new(), Some(1)).unwrap();
+        assert_eq!(claimed.active_key(), Some("b"));
     }
 }

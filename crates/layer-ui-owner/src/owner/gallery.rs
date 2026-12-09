@@ -371,7 +371,7 @@ impl GalleryTab {
 
 enum Launch {
     Waiting {
-        recovery: Option<(Option<ScreenMode>, bool)>,
+        recovery: Option<bool>,
         listed: bool,
     },
     Decided,
@@ -460,8 +460,8 @@ impl OwnerGallery {
         self.is_enabled() && self.canvas_idle && self.state.screen == ScreenMode::Gallery
     }
 
-    pub(super) fn persisted_screen(&self) -> Option<ScreenMode> {
-        self.is_enabled().then_some(self.state.screen)
+    pub(super) fn launch_pending(&self) -> bool {
+        matches!(self.launch, Launch::Waiting { .. })
     }
 
     fn live_texture_id(&mut self, document_id: PortableId) -> u64 {
@@ -763,7 +763,7 @@ impl OwnerRuntime {
         if self.recovery.is_none()
             && let Launch::Waiting { recovery, .. } = &mut self.gallery.launch
         {
-            *recovery = Some((None, false));
+            *recovery = Some(false);
         }
         let startup_tab = self.drawing_tabs.selected();
         if let Ok(change) = self.session.set_document_origin(DocumentOrigin::GalleryPending) {
@@ -785,16 +785,12 @@ impl OwnerRuntime {
         self.gallery.refresh_list();
     }
 
-    pub(super) fn on_gallery_recovery_opened(
-        &mut self,
-        last_screen: Option<ScreenMode>,
-        had_saved_session: bool,
-    ) {
+    pub(super) fn on_gallery_recovery_finished(&mut self, recovered_unsaved: bool) {
         if !self.gallery.is_enabled() {
             return;
         }
         if let Launch::Waiting { recovery, .. } = &mut self.gallery.launch {
-            *recovery = Some((last_screen, had_saved_session));
+            *recovery = Some(recovered_unsaved);
         }
         self.decide_launch_screen(None);
     }
@@ -810,18 +806,14 @@ impl OwnerRuntime {
             }
             None => {
                 let Launch::Waiting {
-                    recovery: Some((restored, had_saved_session)),
+                    recovery: Some(recovered_unsaved),
                     listed: true,
                 } = self.gallery.launch
                 else {
                     return;
                 };
                 self.gallery.launch = Launch::Decided;
-                let screen = launch_screen(
-                    restored,
-                    had_saved_session,
-                    self.gallery.state.has_non_trashed_drawings(),
-                );
+                let screen = launch_screen(recovered_unsaved);
                 if screen == ScreenMode::Gallery
                     && self.drawing_tabs.startup_replaceable
                     && !self.session.state().document_file.modified
@@ -3516,32 +3508,29 @@ mod tests {
         let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.listed
         }));
-        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Canvas);
-
-        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
-        assert!(settle_until(&mut owner, |owner| {
-            owner.runtime().gallery.state.screen == ScreenMode::Gallery
-                && !owner.runtime().gallery_has_pending_flush_writes()
-        }));
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery);
+        assert!(owner.runtime().gallery.is_canvas_idle());
         assert!(
             capy_files_in(&gallery_dir).is_empty(),
-            "leaving an untouched blank canvas must write zero files"
+            "first launch into empty gallery must write zero files"
         );
         assert!(
             !owner.runtime().snapshot.gallery.can_return_to_canvas,
-            "discarded blank tab does not offer return to canvas"
+            "idle startup blank tab does not offer return to canvas"
         );
         assert!(owner.runtime().snapshot.gallery.empty);
         drop(owner);
 
-        let mut owner2 = OwnerFixture::with_storage([1200, 800], Some(roots));
+        let mut owner2 = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
         assert!(settle_until(&mut owner2, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
         }));
+        create_named_drawing(&mut owner2, "Blank", None);
         owner2.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
         assert!(settle_until(&mut owner2, |_| !capy_files_in(&gallery_dir).is_empty()));
-        assert_eq!(capy_files_in(&gallery_dir).len(), 1, "Ctrl+S on untouched blank writes a file");
+        assert_eq!(capy_files_in(&gallery_dir).len(), 1, "Ctrl+S on created blank writes a file");
         drop(owner2);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -3603,11 +3592,12 @@ mod tests {
     #[test]
     fn gallery_end_to_end_save_reopen_rename_stack_trash_restore_and_close_last_tab() {
         let (dir, roots) = temp_roots("lifecycle");
-        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
         }));
 
+        create_named_drawing(&mut owner, "First", None);
         owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified
@@ -3773,6 +3763,7 @@ mod tests {
                 && owner.runtime().gallery.state.folders.len() == 2
         }));
 
+        create_named_drawing(&mut owner, "FallbackDraft", None);
         owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified
@@ -3892,12 +3883,13 @@ mod tests {
     fn leaving_dirty_unsaved_drawing_holds_real_tile_immediately_without_empty_flash() {
         let (dir, roots) = temp_roots("pending-leave-tile");
         let gallery_dir = roots.fallback_gallery();
-        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
                 && owner.runtime().gallery.state.listed
         }));
 
+        create_named_drawing(&mut owner, "Pending", None);
         owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified
@@ -4487,10 +4479,11 @@ mod tests {
     #[test]
     fn leaving_modified_drawing_sends_screen_switch_before_save_or_capture_reply() {
         let (dir, roots) = temp_roots("leave-immediate-switch");
-        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots.clone()));
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
         }));
+        create_named_drawing(&mut owner, "Immediate", None);
         owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified
@@ -4534,14 +4527,14 @@ mod tests {
     fn settled_stroke_does_no_document_capture_until_gallery_leave() {
         let (dir, roots) = temp_roots("no-capture-after-stroke");
         let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots.clone()));
-        owner.turn();
-        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
-        owner.worker.show_drawing();
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
-                && owner.frame_demand() == Demand::Wait
         }));
-        let _ = owner.worker.take_frames();
+        create_named_drawing(&mut owner, "Stroke", None);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.frame_demand() == Demand::Wait
+        }));
+        let _ = owner.take_frames();
         let t0 = owner.clock.now_ns();
         owner.send(OwnerMsg::Pointer {
             id: 1,
@@ -4569,7 +4562,7 @@ mod tests {
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified && owner.frame_demand() == Demand::Wait
         }));
-        assert!(owner.worker.take_frames() > 0, "stroke must submit canvas frames");
+        assert!(owner.take_frames() > 0, "stroke must submit canvas frames");
         for _ in 0..4 {
             owner.turn();
         }
@@ -5172,6 +5165,7 @@ mod tests {
             matches!(owner.runtime().gallery.launch, Launch::Decided)
         }));
 
+        create_named_drawing(&mut owner, "Idle", None);
         owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
         assert!(settle_until(&mut owner, |owner| {
             owner.session().state().document_file.modified
@@ -5843,6 +5837,7 @@ mod tests {
                 assert!(settle_until(&mut owner, |owner| {
                     matches!(owner.runtime().gallery.launch, Launch::Decided)
                 }));
+                create_named_drawing(&mut owner, "First", None);
                 owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
                 assert!(settle_until(&mut owner, |owner| {
                     owner.session().state().document_file.modified
@@ -5864,5 +5859,135 @@ mod tests {
             .unwrap()
             .join()
             .unwrap();
+    }
+
+    #[test]
+    fn launch_screen_opens_gallery_after_clean_close_or_saved_stop_and_canvas_on_recovered_unsaved_work() {
+        let (dir, roots) = temp_roots("launch-screen-rule");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        let cache = roots.thumbnails();
+        std::fs::create_dir_all(&primary).unwrap();
+
+        {
+            let mut clean_run = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut clean_run, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+            }));
+            assert_eq!(clean_run.runtime().gallery.state.screen, ScreenMode::Gallery);
+            assert!(clean_run.runtime().gallery.is_canvas_idle());
+            create_named_drawing(&mut clean_run, "SavedPiece", None);
+            clean_run.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut clean_run, |owner| {
+                owner.session().engine().document().artwork.paint.iter().count() == 2
+            }));
+            clean_run.send(OwnerMsg::RequestClose);
+            assert!(settle_until(&mut clean_run, |owner| {
+                owner.runtime().close_state == WindowCloseState::Closed
+            }));
+            drop(clean_run);
+        }
+
+        {
+            let mut after_clean = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut after_clean, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+            }));
+            assert_eq!(
+                after_clean.runtime().gallery.state.screen,
+                ScreenMode::Gallery,
+                "relaunch after clean close must start in Gallery"
+            );
+            let saved_ref = owner_drawing_ref(&after_clean, "SavedPiece");
+            after_clean.dispatch(UiAction::Gallery {
+                action: GalleryAction::OpenDrawing { target: saved_ref },
+            });
+            assert!(settle_until(&mut after_clean, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && !owner.session().state().document_file.modified
+            }));
+            wait_recovery_current(&mut after_clean, &roots, 1);
+            drop(after_clean);
+        }
+
+        {
+            let mut after_saved_unclean = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut after_saved_unclean, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+            }));
+            assert_eq!(
+                after_saved_unclean.runtime().gallery.state.screen,
+                ScreenMode::Gallery,
+                "unclean stop with everything already saved must start in Gallery"
+            );
+
+            create_named_drawing(&mut after_saved_unclean, "ActiveDraft", None);
+            after_saved_unclean.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut after_saved_unclean, |owner| {
+                owner.session().state().document_file.unsaved_name.as_deref() == Some("ActiveDraft")
+                    && owner.session().engine().document().artwork.paint.iter().count() == 2
+            }));
+            let active_tab_id = after_saved_unclean.runtime().drawing_tabs.selected();
+
+            create_named_drawing(&mut after_saved_unclean, "OtherDraft", None);
+            after_saved_unclean.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut after_saved_unclean, |owner| {
+                owner.session().state().document_file.unsaved_name.as_deref() == Some("OtherDraft")
+                    && owner.session().engine().document().artwork.paint.iter().count() == 2
+            }));
+
+            after_saved_unclean.send(OwnerMsg::SelectDrawingTab(active_tab_id.to_string()));
+            assert!(settle_until(&mut after_saved_unclean, |owner| {
+                owner.runtime().drawing_tabs.selected() == active_tab_id
+            }));
+            after_saved_unclean.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut after_saved_unclean, |owner| {
+                owner.session().engine().document().artwork.paint.iter().count() == 3
+                    && owner.session().state().document_file.modified
+            }));
+            wait_recovery_current(&mut after_saved_unclean, &roots, 3);
+            drop(after_saved_unclean);
+        }
+
+        {
+            let mut recovered = OwnerFixture::with_gallery(
+                [1200, 800],
+                roots.clone(),
+                make_recovery_backend(&primary, &fallback, &cache, true),
+            );
+            assert!(settle_until(&mut recovered, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided)
+                    && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_idle())
+            }));
+            assert_eq!(
+                recovered.runtime().gallery.state.screen,
+                ScreenMode::Canvas,
+                "relaunch with recovered unsaved work must open straight to Canvas"
+            );
+            assert_eq!(
+                recovered.session().state().document_file.unsaved_name.as_deref(),
+                Some("ActiveDraft"),
+                "relaunch with several recovered drawings must select the previously active drawing"
+            );
+            assert_eq!(recovered.session().engine().document().artwork.paint.iter().count(), 3);
+            drop(recovered);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

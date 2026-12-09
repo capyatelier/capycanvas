@@ -461,18 +461,11 @@ impl GalleryView {
     }
 }
 
-pub fn launch_screen(
-    restored_screen: Option<ScreenMode>,
-    has_saved_session: bool,
-    gallery_has_drawings: bool,
-) -> ScreenMode {
-    if has_saved_session {
-        return restored_screen.unwrap_or(ScreenMode::Canvas);
-    }
-    if gallery_has_drawings {
-        ScreenMode::Gallery
-    } else {
+pub fn launch_screen(recovered_unsaved_work: bool) -> ScreenMode {
+    if recovered_unsaved_work {
         ScreenMode::Canvas
+    } else {
+        ScreenMode::Gallery
     }
 }
 
