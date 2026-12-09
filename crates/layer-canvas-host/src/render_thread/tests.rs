@@ -3349,3 +3349,44 @@ fn frame_requests_ink_tracks_dabs_and_new_vector_previews() {
     assert!(frame_requests_ink(&[], Some(&rev1), &rev2));
     assert!(!frame_requests_ink(&[], Some(&rev2), &empty));
 }
+
+#[test]
+fn a_composed_canvas_presents_matching_geometry_ui_and_pending_canvas_presents_immediately() {
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome"), size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&texture, 0);
+    let mut harness = QuietWorker::start_with_first_present([128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    while harness.presented_rx.try_recv().is_ok() {}
+    harness.worker.clock.observe(1_000_000_000, 120_000_000);
+
+    harness.worker.geometry = Some(Geometry { epoch: 2, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(40)).is_err(), "canvas waits for UI laid out for geometry epoch 2");
+    chrome.publish(&texture, 2);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(120)).is_ok(), "matching UI geometry epoch presents before the 2-refresh quiet window");
+
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    while harness.presented_rx.try_recv().is_ok() {}
+    let (proof_tx, proof_rx) = mpsc::channel();
+    harness.worker.set_proof(None, false, false, move |result| { let _ = proof_tx.send(result); });
+    assert_eq!(proof_rx.recv_timeout(Duration::from_secs(5)).unwrap(), Ok(()));
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(120)).is_ok(), "a pending canvas present does not wait for the chrome quiet window");
+
+    harness.view.document_to_surface[4] += 1.;
+    harness.submit_doc(&[], false);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    while harness.presented_rx.try_recv().is_ok() {}
+    chrome.publish(&texture, 2);
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(80)).is_err(), "a UI-only frame waits through the canvas quiet window");
+    assert!(harness.presented_rx.recv_timeout(Duration::from_millis(400)).is_ok(), "a UI-only frame presents once the canvas goes quiet");
+    harness.stop();
+}

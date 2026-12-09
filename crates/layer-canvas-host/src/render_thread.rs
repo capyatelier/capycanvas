@@ -1293,7 +1293,7 @@ impl RenderWorker {
         renderer.transition = transition.clone();
         if let Some(chrome) = &chrome {
             let (commands, report) = (renderer.commands.clone(), renderer.report.clone());
-            chrome.present_with(Arc::new(move || if commands.send(Command::CanvasFrameOffered).is_ok() { report.sent.fetch_add(1, Ordering::AcqRel); }));
+            chrome.present_with(Arc::new(move || if commands.send(Command::Wake).is_ok() { report.sent.fetch_add(1, Ordering::AcqRel); }));
         }
         #[cfg(any(test, feature = "test-support"))]
         { renderer.startup_pause = NEXT_STARTUP_PAUSE.lock().unwrap().take(); }
@@ -2395,7 +2395,7 @@ struct Worker {
     hdr_attempted: bool,
     hdr_rendition: Option<layer_core::color::hdr::SdrRendition>,
     screen_reported: Option<u64>,
-    last_canvas_draw: web_time::Instant,
+    last_canvas_draw: Option<web_time::Instant>,
     chrome: ChromeHandoff,
     chrome_requests: ChromeRequests,
     presented_chrome: Arc<ChromeStatus>,
@@ -2566,10 +2566,10 @@ impl Worker {
                 }
             };
             if queued.is_none() {
-                if self.pending_present && self.renderer.has_presentable_frame() || self.chrome_unshown() {
-                    if self.presents_chrome_alone() {
-                        self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
-                    }
+                let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
+                let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
+                if canvas_present || chrome_present {
+                    self.present(FrameAim::default(), #[cfg(any(test, feature = "test-support"))] None, #[cfg(any(test, feature = "test-support"))] None)?;
                 } else {
                     self.publish_chrome(#[cfg(any(test, feature = "test-support"))] count.load(Ordering::Acquire))?;
                 }
@@ -3159,7 +3159,7 @@ impl Worker {
             hdr_attempted: color.depth.is_float(),
             hdr_rendition: color.depth.is_float().then_some(Default::default()),
             screen_reported: None,
-            last_canvas_draw: web_time::Instant::now(),
+            last_canvas_draw: None,
             chrome: ChromeHandoff::default(),
             chrome_requests: ChromeRequests::default(),
             presented_chrome,
@@ -3235,7 +3235,7 @@ impl Worker {
         let settled = demand != FrameDemand::Work
             && !settling
             && self.renderer.settled()
-            && (self.hidden || !self.pending_present && !self.chrome.changed() && self.geometry_hold.is_none());
+            && (self.hidden || !self.pending_present && !self.chrome_unshown() && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
         report.region_cache_prepared.store(self.renderer.region_cache_prepared(), Ordering::Release);
         report.compiling_shaders.store(self.renderer.compiling_shaders(), Ordering::Release);
@@ -3576,7 +3576,7 @@ impl Worker {
         if ink_draw {
             self.presentation.request_ink();
         }
-        self.last_canvas_draw = web_time::Instant::now();
+        self.last_canvas_draw = Some(web_time::Instant::now());
         self.pending_present = presentation_needed(self.last_view, requested_present || self.chrome.changed() || self.geometry_changed,
             |view| self.presenter.needs_present(&self.renderer, view, self.surround));
         if self.pending_present {
@@ -3596,17 +3596,31 @@ impl Worker {
         Duration::from_nanos(2 * self.clock.period())
     }
 
+    fn canvas_ready_for_composed(&self) -> bool {
+        self.last_view.is_some()
+            && self.chrome.can_present()
+            && self.presenter.pipelines_ready(&self.renderer)
+            && self.presenter.chrome_ready()
+            && self.renderer.has_presentable_frame()
+    }
+
     fn chrome_quiet_deadline(&self, stamp: Stamp) -> Option<u64> {
-        let quiet_at = stamp.ns(self.last_canvas_draw + self.canvas_quiet_after());
-        (self.chrome_unshown() && quiet_at > stamp.ns).then_some(quiet_at)
+        if self.hidden || !self.chrome_unshown() || !self.child.attached() {
+            return None;
+        }
+        self.last_canvas_draw.map(|draw| stamp.ns(draw + self.canvas_quiet_after()))
     }
 
     fn chrome_unshown(&self) -> bool {
-        self.composed_chrome().and_then(|chrome| chrome.latest()).is_some_and(|frame| frame.revision != self.shown_chrome)
+        let Some(frame) = self.composed_chrome().and_then(|chrome| chrome.latest()) else { return false; };
+        frame.revision != self.shown_chrome
+            && (!self.canvas_ready_for_composed()
+                || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch)))
     }
 
     fn presents_chrome_alone(&self) -> bool {
-        self.composed_chrome().is_none() || self.last_canvas_draw.elapsed() >= self.canvas_quiet_after()
+        self.composed_chrome().is_none()
+            || self.last_canvas_draw.is_none_or(|draw| draw.elapsed() >= self.canvas_quiet_after())
     }
 
     fn composed_chrome(&self) -> Option<Arc<dyn ComposedLayer>> {
@@ -3711,8 +3725,7 @@ impl Worker {
                 self.pending_present = false;
                 return Ok(());
             };
-            let canvas_ready = self.chrome.can_present() && self.presenter.pipelines_ready(&self.renderer) && self.presenter.chrome_ready();
-            match self.last_view.filter(|_| canvas_ready && self.renderer.has_presentable_frame()) {
+            match self.last_view.filter(|_| self.canvas_ready_for_composed()) {
                 Some(view) if frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch)) => {
                     self.present_to_surface(view, None, aim, #[cfg(any(test, feature = "test-support"))] timing, #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission)?;
                 }
@@ -3785,7 +3798,10 @@ impl Worker {
                 true
             }
         };
-        if !presented { self.shown_chrome = 0; }
+        if !presented {
+            self.shown_chrome = 0;
+            self.surface_configured = false;
+        }
         Ok(())
     }
 
@@ -3992,6 +4008,7 @@ impl Worker {
                     }
                 } else {
                     self.surface_configured = false;
+                    self.shown_chrome = 0;
                 }
                 presented
             }
@@ -4017,7 +4034,7 @@ impl Worker {
             timing.end(&self.renderer);
         }
         self.pending_present = !presented || (self.launch_frame.waiting() && self.last_view.is_some());
-        self.geometry_changed = false;
+        if presented { self.geometry_changed = false; }
         self.renderer.after_present();
         Ok(())
     }
