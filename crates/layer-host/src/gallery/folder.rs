@@ -3,7 +3,7 @@ use super::thumb_cache::ThumbnailCache;
 use super::{
     BeforePublishFn, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
-    OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreWriteMeta,
+    OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreRead, StoreWriteMeta,
     WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
@@ -12,7 +12,7 @@ use layer_core::package::preview::Preview;
 use layer_ui::DestinationFingerprint;
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
-    GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryImportable, GalleryRef, NameError,
+    GalleryAccessState, GalleryDrawing, GalleryEntryId, GalleryFolder, GalleryImportFileKind, GalleryImportable, GalleryRef, NameError,
     SaveConflictAction, TrashIndex, TrashRecord, conflict_copy_name, expired_trash_files,
     listed_import_kind, resolve_save_conflict, restore_target, sanitize_name, unique_name,
     validate_drawing_name, validate_stack_name,
@@ -256,6 +256,24 @@ impl<S: GalleryStore> FolderGallery<S> {
             .map_err(GalleryBackendError::Invalid)
     }
 
+    fn listed_importable(&self, folder: &StoreFolder, rel: String, stack: Option<&str>, child: &StoreEntry, stamp: &mut u64) -> Option<GalleryImportable> {
+        let kind = listed_import_kind(&child.name)?;
+        let entry = GalleryEntryId::new(rel).ok()?;
+        mix_entry_stamp(stamp, &entry.0, child.modified_ms, child.len);
+        let id = GalleryRef { folder: folder.id.clone(), entry };
+        let preview_size = (kind == GalleryImportFileKind::Image)
+            .then(|| self.thumbs.get_exact(&id, child.modified_ms, child.len).and_then(|cached| cached.canvas_size))
+            .flatten();
+        Some(GalleryImportable {
+            id,
+            stack: stack.map(str::to_owned),
+            modified_ms: child.modified_ms,
+            bytes: child.len,
+            cloud: child.cloud,
+            preview_size,
+        })
+    }
+
     async fn resolve_entry_meta(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, cloud: CloudState) -> (Option<[u32; 2]>, bool, bool) {
         if !cloud_state_allows_read(cloud) {
             return self.thumbs.get_any(id).map_or((None, false, false), |c| (c.canvas_size, c.has_import_report, c.has_import_notes));
@@ -399,7 +417,7 @@ impl<S: GalleryStore> FolderGallery<S> {
             count += 1;
             if child.is_dir || child.name.starts_with('.') { continue; }
             let Some(stem) = capy_stem(&child.name).map(str::to_owned) else {
-                importables.extend(listed_importable(folder, join_rel(stack_name, &child.name), Some(stack_name), &child, stamp));
+                importables.extend(self.listed_importable(folder, join_rel(stack_name, &child.name), Some(stack_name), &child, stamp));
                 continue;
             };
             let rel = join_rel(stack_name, &child.name);
@@ -576,7 +594,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                             drawings += 1;
                         }
                     } else {
-                        importables.extend(listed_importable(folder, item.name.clone(), None, &item, &mut stamp));
+                        importables.extend(self.listed_importable(folder, item.name.clone(), None, &item, &mut stamp));
                     }
                 }
                 mix_u64(&mut stamp, root_items);
@@ -675,6 +693,35 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 Some(preview.encoded()),
             );
             let [width, height] = preview.size();
+            Ok(Some(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }))
+        })
+    }
+
+    fn read_image_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64, decode: crate::photo_reader::Decoder) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
+        Box::pin(async move {
+            if let Some(CachedThumbData { png: Some(png), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
+                && let Ok(decoded) = decode_png_rgba(&png)
+            {
+                return Ok(Some(decoded));
+            }
+            id.validate().map_err(GalleryBackendError::Invalid)?;
+            self.ensure_readable(&id.folder).await?;
+            if bytes > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES || !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
+                return Ok(None);
+            }
+            let read = self.store.open_read(&id.folder, &id.entry.0).await?;
+            if read.len() > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES {
+                return Ok(None);
+            }
+            let (limits, cancelled) = (layer_ui::photo_decode_limits(), AtomicBool::new(false));
+            let preview = match read {
+                #[cfg(not(target_arch = "wasm32"))]
+                StoreRead::File { mut file, .. } => crate::photo_reader::thumbnail(&mut file, decode, limits, &cancelled),
+                StoreRead::Bytes(encoded) => crate::photo_reader::thumbnail(&mut std::io::Cursor::new(encoded), decode, limits, &cancelled),
+            };
+            let Ok(preview) = preview else { return Ok(None) };
+            let [width, height] = preview.size();
+            self.thumbs.put(id, modified_ms, bytes, Some([width, height]), false, false, Some(preview.encoded()));
             Ok(Some(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }))
         })
     }
@@ -1290,18 +1337,6 @@ fn mix_str(hash: &mut u64, text: &str) {
     }
 }
 
-fn listed_importable(folder: &StoreFolder, rel: String, stack: Option<&str>, child: &StoreEntry, stamp: &mut u64) -> Option<GalleryImportable> {
-    listed_import_kind(&child.name)?;
-    let entry = GalleryEntryId::new(rel).ok()?;
-    mix_entry_stamp(stamp, &entry.0, child.modified_ms, child.len);
-    Some(GalleryImportable {
-        id: GalleryRef { folder: folder.id.clone(), entry },
-        stack: stack.map(str::to_owned),
-        modified_ms: child.modified_ms,
-        bytes: child.len,
-        cloud: child.cloud,
-    })
-}
 
 fn mix_entry_stamp(hash: &mut u64, name: &str, modified_ms: u64, bytes: u64) {
     mix_str(hash, name);

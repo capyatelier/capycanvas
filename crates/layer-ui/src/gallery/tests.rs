@@ -724,6 +724,7 @@ fn importable(path: &str, stack: Option<&str>, modified_ms: u64) -> GalleryImpor
         modified_ms,
         bytes: 2048,
         cloud: CloudState::Local,
+        preview_size: None,
     }
 }
 

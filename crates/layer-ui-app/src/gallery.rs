@@ -335,6 +335,8 @@ impl GalleryScreenComponent {
                     badge: detail,
                     a11y_label: a11y,
                     icon: if file.layered() { "layer-layers-symbolic" } else { "layer-image-symbolic" },
+                    preview_texture: (!file.layered()).then(|| resolve_drawing_texture(state, &file.id)).flatten(),
+                    aspect_ratio: file.preview_size.and_then(aspect_of),
                 }),
             })
             .collect();
@@ -578,6 +580,12 @@ impl GalleryScreenComponent {
                     let stamp = drawing_stamp(d.modified_ms, d.bytes);
                     if needs_thumb_request(state, &d.id, stamp) {
                         requested.push((d.id.clone(), gallery_thumb_key(&d.id), stamp));
+                    }
+                }
+                Some(GalleryItem::Importable(file)) if !file.layered() => {
+                    let stamp = drawing_stamp(file.modified_ms, file.bytes);
+                    if needs_thumb_request(state, &file.id, stamp) {
+                        requested.push((file.id.clone(), gallery_thumb_key(&file.id), stamp));
                     }
                 }
                 Some(GalleryItem::Drawing(_) | GalleryItem::Importable(_)) => {}
@@ -1562,6 +1570,7 @@ mod tests {
                     modified_ms: 1_700_000_000_000,
                     bytes: 4096,
                     cloud: CloudState::Local,
+                    preview_size: None,
                 }),
             ],
             can_return_to_canvas: true,

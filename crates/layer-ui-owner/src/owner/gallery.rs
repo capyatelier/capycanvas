@@ -41,6 +41,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 const GALLERY_POLL_INTERVAL_NS: u64 = 2_000_000_000;
 const MS_TO_NS: u64 = 1_000_000;
+const IMAGE_THUMB_DECODES: usize = 2;
 
 pub(crate) struct OpenedGalleryDrawing {
     pub(crate) document: layer_core::Document,
@@ -77,6 +78,11 @@ pub(crate) enum GalleryDone {
     SeenReportsLoaded(SeenImportReports),
     StampChecked(u64),
     ThumbnailDecoded {
+        key: u64,
+        stamp: u64,
+        result: Option<GalleryDecodedThumb>,
+    },
+    ImageThumbnailDecoded {
         key: u64,
         stamp: u64,
         result: Option<GalleryDecodedThumb>,
@@ -517,6 +523,8 @@ pub(super) struct OwnerGallery {
     next_write_id: u64,
     in_flight_thumbs: HashSet<(u64, u64)>,
     uploaded_thumbs: HashMap<u64, u64>,
+    image_thumbs_in_flight: usize,
+    failed_image_thumbs: HashSet<(u64, u64)>,
     listing_in_flight: bool,
     listing_queued: bool,
     mutations_in_flight: usize,
@@ -573,6 +581,8 @@ impl OwnerGallery {
             next_write_id: 1,
             in_flight_thumbs: HashSet::new(),
             uploaded_thumbs: HashMap::new(),
+            image_thumbs_in_flight: 0,
+            failed_image_thumbs: HashSet::new(),
             listing_in_flight: false,
             listing_queued: false,
             mutations_in_flight: 0,
@@ -2590,16 +2600,37 @@ impl OwnerRuntime {
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
         };
+        let decode = self.services.photo_decoder().unwrap_or(layer_host::photo_reader::local);
         for (reference, modified_ms, bytes) in requests {
             let key = layer_ui_app::gallery_thumb_key(&reference);
             let stamp = ctk::hash_key((modified_ms, bytes));
+            let image = self.gallery.state.importables.iter().find(|file| file.id == reference && !file.layered()).map(|file| (file.modified_ms, file.bytes));
             if self.gallery.uploaded_thumbs.get(&key) == Some(&stamp)
+                || self.gallery.failed_image_thumbs.contains(&(key, stamp))
+                || (image.is_some() && self.gallery.image_thumbs_in_flight >= IMAGE_THUMB_DECODES)
                 || !self.gallery.in_flight_thumbs.insert((key, stamp))
             {
                 continue;
             }
             let backend = Arc::clone(backend);
             let owner = self.gallery.owner.clone();
+            if let Some((file_modified_ms, file_bytes)) = image {
+                self.gallery.image_thumbs_in_flight += 1;
+                lane.request_async(
+                    || false,
+                    move || async move {
+                        backend.read_image_thumbnail(&reference, file_modified_ms, file_bytes, decode).await.ok().flatten()
+                    },
+                    move |outcome| {
+                        let result = match outcome {
+                            Outcome::Done(result) => result,
+                            Outcome::Cancelled | Outcome::Failed(_) => None,
+                        };
+                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImageThumbnailDecoded { key, stamp, result })));
+                    },
+                );
+                continue;
+            }
             lane.request_async(
                 || false,
                 move || async move {
@@ -3900,6 +3931,31 @@ impl OwnerRuntime {
                 if stamp != self.gallery.last_dir_stamp {
                     self.gallery.refresh_list();
                 }
+            }
+            GalleryDone::ImageThumbnailDecoded { key, stamp, result } => {
+                self.gallery.in_flight_thumbs.remove(&(key, stamp));
+                self.gallery.image_thumbs_in_flight = self.gallery.image_thumbs_in_flight.saturating_sub(1);
+                match result {
+                    Some(decoded) => {
+                        for file in &mut self.gallery.state.importables {
+                            if layer_ui_app::gallery_thumb_key(&file.id) == key {
+                                file.preview_size = Some([decoded.width, decoded.height]);
+                            }
+                        }
+                        self.gallery.uploaded_thumbs.insert(key, stamp);
+                        let _ = self.comp_tx.send(CompMsg::UploadTexture {
+                            key: gallery_thumb_key(key, stamp),
+                            pool: gallery_thumb_pool(),
+                            width: decoded.width,
+                            height: decoded.height,
+                            rgba: decoded.rgba,
+                        });
+                    }
+                    None => {
+                        self.gallery.failed_image_thumbs.insert((key, stamp));
+                    }
+                }
+                self.publish_gallery_snapshot();
             }
             GalleryDone::ThumbnailDecoded { key, stamp, result } => {
                 self.gallery.in_flight_thumbs.remove(&(key, stamp));
@@ -9727,6 +9783,47 @@ mod tests {
     }
 
     #[test]
+    fn listed_image_gets_a_thumbnail_through_the_gallery_lane_and_a_corrupt_one_keeps_the_glyph() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("listed-image-thumbnail");
+        let primary = dir.join("documents");
+        let fallback = roots.fallback_gallery();
+        std::fs::create_dir_all(&primary).unwrap();
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        std::fs::write(primary.join("Sky.png"), Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+        std::fs::write(primary.join("Broken.png"), b"\x89PNG\r\n\x1a\nnot a picture").unwrap();
+
+        let mut owner = OwnerFixture::with_gallery(
+            [1280, 800],
+            roots.clone(),
+            make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true),
+        );
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+        }));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.importables.len() == 2));
+        let reference = |name: &str| GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(name).unwrap() };
+        let (sky, broken) = (layer_ui_app::gallery_thumb_key(&reference("Sky.png")), layer_ui_app::gallery_thumb_key(&reference("Broken.png")));
+        owner.send(OwnerMsg::RequestGalleryThumbs(vec![(reference("Sky.png"), sky, 1), (reference("Broken.png"), broken, 1)]));
+        assert!(settle_until(&mut owner, |owner| {
+            let gallery = &owner.runtime().gallery;
+            gallery.uploaded_thumbs.contains_key(&sky) && gallery.failed_image_thumbs.iter().any(|(key, _)| *key == broken)
+        }));
+        let preview_size = |owner: &OwnerFixture, name: &str| {
+            owner.runtime().gallery.state.importables.iter().find(|file| file.id == reference(name)).and_then(|file| file.preview_size)
+        };
+        assert_eq!(preview_size(&owner, "Sky.png"), Some([40, 20]));
+        assert_eq!(preview_size(&owner, "Broken.png"), None);
+        assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&broken));
+        assert_eq!(owner.runtime().gallery.image_thumbs_in_flight, 0);
+
+        owner.send(OwnerMsg::RequestGalleryThumbs(vec![(reference("Broken.png"), broken, 1)]));
+        assert!(owner.runtime().gallery.in_flight_thumbs.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn listed_importable_file_imports_beside_its_source_only_after_confirming_and_cancel_does_nothing() {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots("listed-importable");
@@ -9761,6 +9858,7 @@ mod tests {
             modified_ms: 0,
             bytes: 0,
             cloud: CloudState::Local,
+            preview_size: None,
         });
         let visible = |owner: &OwnerFixture| -> Vec<String> {
             owner.runtime().gallery.state.visible_items(owner.session().localization()).iter().map(|item| item.name().to_owned()).collect()

@@ -538,6 +538,9 @@ pub trait GalleryBackend: GalleryThread {
     fn directory_stamp(&self) -> GalleryFuture<'_, u64>;
     fn read_summary<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<PackageSummary, GalleryBackendError>>;
     fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>>;
+    fn read_image_thumbnail<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64, _decode: crate::photo_reader::Decoder) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
+        ready(Ok(None))
+    }
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
     fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;

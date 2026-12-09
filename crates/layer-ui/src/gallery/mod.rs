@@ -392,6 +392,8 @@ pub struct GalleryImportable {
     pub modified_ms: u64,
     pub bytes: u64,
     pub cloud: CloudState,
+    #[serde(default)]
+    pub preview_size: Option<[u32; 2]>,
 }
 
 impl GalleryImportable {

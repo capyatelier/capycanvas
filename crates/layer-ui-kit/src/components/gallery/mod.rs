@@ -164,6 +164,8 @@ pub struct GalleryImportableSpec<'a> {
     pub badge: &'a str,
     pub a11y_label: &'a str,
     pub icon: &'static str,
+    pub preview_texture: Option<u64>,
+    pub aspect_ratio: Option<f32>,
 }
 
 pub enum GalleryItemSpec<'a> {
@@ -614,7 +616,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             let viewport_preview = match &content.items[index] {
                 GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
                 GalleryItemSpec::Stack(stack) => stack_tile::stack_front_rect(&spec, viewport_cell, stack.cover_aspect),
-                GalleryItemSpec::Importable(_) => tile::importable_rect(&spec, viewport_cell),
+                GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
             };
             item_rects.push((index, viewport_cell, viewport_preview));
             if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index) {

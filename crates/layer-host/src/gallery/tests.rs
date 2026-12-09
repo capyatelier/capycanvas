@@ -1255,6 +1255,32 @@ fn listed_importables(listing: &GalleryListing) -> Vec<(&str, Option<&str>)> {
 }
 
 #[test]
+fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have_none() {
+    let primary = temp_dir("image-thumbs-primary");
+    let cache = temp_dir("image-thumbs-cache");
+    let backend = make_backend(&primary, None, &cache);
+    let pixels: Vec<u8> = (0..512 * 256).flat_map(|i| [(i % 512 / 2) as u8, 90, 40, 255]).collect();
+    fs::write(primary.join("Sky.png"), Preview::from_rgba([512, 256], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+    fs::write(primary.join("Broken.png"), b"\x89PNG\r\n\x1a\nnot a picture").unwrap();
+    let listing = block(backend.list(1_000)).unwrap();
+    let listed = |listing: &GalleryListing, name: &str| listing.importables.iter().find(|file| file.file_name() == name).cloned().unwrap();
+    let (sky, broken) = (listed(&listing, "Sky.png"), listed(&listing, "Broken.png"));
+    assert_eq!(sky.preview_size, None);
+
+    let thumb = block(backend.read_image_thumbnail(&sky.id, sky.modified_ms, sky.bytes, crate::photo_reader::local)).unwrap().unwrap();
+    assert_eq!([thumb.width, thumb.height], [512, 256]);
+    assert!(thumb.rgba[1].abs_diff(90) <= 1 && thumb.rgba[3] == 255);
+    assert!(block(backend.read_image_thumbnail(&broken.id, broken.modified_ms, broken.bytes, crate::photo_reader::local)).unwrap().is_none());
+
+    assert_eq!(listed(&block(backend.list(2_000)).unwrap(), "Sky.png").preview_size, Some([512, 256]));
+    let failing: crate::photo_reader::Decoder = |_, _, _| Err("decoded again".into());
+    assert!(block(backend.read_image_thumbnail(&sky.id, sky.modified_ms, sky.bytes, failing)).unwrap().is_some());
+    assert_eq!(fs::read(primary.join("Broken.png")).unwrap(), b"\x89PNG\r\n\x1a\nnot a picture");
+    let _ = fs::remove_dir_all(&primary);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
 fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files() {
     let primary = temp_dir("importables-primary");
     let cache = temp_dir("importables-cache");

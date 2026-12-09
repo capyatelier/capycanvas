@@ -313,8 +313,9 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
     None
 }
 
-pub(crate) fn importable_rect(spec: &GalleryLayoutSpec, cell: Rect) -> Rect {
-    spec.drawing_rect_for_cell(cell, Some(gm::IMPORTABLE_ASPECT))
+pub(crate) fn importable_rect(spec: &GalleryLayoutSpec, cell: Rect, file: &GalleryImportableSpec<'_>) -> Rect {
+    let aspect = file.preview_texture.and(file.aspect_ratio).unwrap_or(gm::IMPORTABLE_ASPECT);
+    spec.drawing_rect_for_cell(cell, Some(aspect))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -335,7 +336,7 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
     let hit = controls.hit(part);
     let state = ctx.interaction_for_owned(&controls.owner, &hit, Some(node_id));
     let area = spec.preview_rect_for_cell(cell);
-    let preview = importable_rect(spec, cell);
+    let preview = importable_rect(spec, cell, file);
     let caption = Rect::new(
         cell.x,
         area.max_y() + gm::CAPTION_GAP,
@@ -345,14 +346,16 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
 
     if !preview.is_empty() {
         let radii = Radii::uniform(tokens.card_radius);
-        ctx.declare(preview)
-            .shape(tokens.corner_shape)
-            .radii(radii)
-            .fill(tokens.stack_mid_fill)
-            .finish();
-        ctx.declare(preview)
-            .icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE))
-            .finish();
+        match file.preview_texture {
+            Some(tex) => ctx.with_clip(preview, radii, |ctx| {
+                ctx.declare(preview).fill(tokens.preview_placeholder).finish();
+                ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+            }),
+            None => {
+                ctx.declare(preview).shape(tokens.corner_shape).radii(radii).fill(tokens.stack_mid_fill).finish();
+                ctx.declare(preview).icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE)).finish();
+            }
+        }
         ctx.declare(preview)
             .shape(tokens.corner_shape)
             .radii(radii)

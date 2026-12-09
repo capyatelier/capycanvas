@@ -15,6 +15,30 @@ pub fn local(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool
     layer_color::photo::read_photo_reserved(BufReader::new(input), limits, cancelled, &layer_core::MemoryBudget::process())
 }
 
+pub const THUMBNAIL_MAX_FILE_BYTES: u64 = 64 << 20;
+const THUMBNAIL_MAX_SOURCE_BYTES: usize = 256 << 20;
+const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
+
+pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
+    use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceChannels, SourceInterpretation}};
+    let limits = DecodeLimits {
+        source_bytes: import_limits.source_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
+        codec_bytes: import_limits.codec_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
+        dimension: import_limits.dimension.min(THUMBNAIL_MAX_DIMENSION),
+    };
+    let source = decode(input, limits, cancelled)?.source;
+    let mut rows = source.rows();
+    let bound = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
+    let (extent, pixels) = layer_color::preview_encoded_rows(source.extent, [bound; 2], RgbSpace::Srgb, &source.interpretation, |y, row| {
+        active(cancelled)?;
+        rows.read(y, row)
+    })?;
+    let target = SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false };
+    let mut rgba = vec![0; pixels.len() * 4];
+    layer_color::WorkingEncoder::new(RgbSpace::Srgb, &target, Default::default())?.encode_premultiplied(&pixels, &mut rgba, None, [0, 0])?;
+    layer_core::package::preview::Preview::from_rgba(extent, rgba.into())
+}
+
 pub struct PhotoJob { pub input: File, pub output: File, pub errors: File, pub limits: DecodeLimits }
 
 pub fn active(cancelled: &AtomicBool) -> Result<(), String> {
