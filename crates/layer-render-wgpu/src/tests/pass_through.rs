@@ -258,9 +258,9 @@ fn coverage(r: &mut WgpuRasterizer, mask: &CoverageSnapshot) -> Vec<f32> {
     b.layer(paper).visible = false;
     let view = crate::test_support::view(EXTENT);
     crate::test_support::submit_settled(r, FramePacket { view, reset_layers: true, ..packet(b.0.scene(), EXTENT) });
-    crate::layer_tests::page_bytes(r, crate::test_support::document_texture(r))
-        .as_chunks::<16>().0.iter()
-        .map(|p| f32::from_le_bytes(p[12..16].try_into().unwrap()))
+    crate::test_support::float_pixels(r, crate::test_support::document_texture(r))
+        .into_iter()
+        .map(|p| p[3])
         .collect()
 }
 

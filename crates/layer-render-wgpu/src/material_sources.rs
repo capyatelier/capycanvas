@@ -290,7 +290,7 @@ mod tests {
         let document=paint_document(extent,"brush neighborhood reuse");
         let target=target(&document);
         let mut r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-        let style=preset_style(layer_core::DefaultBrushPreset::Paintbrush);
+        let style=preset_style(layer_core::DefaultBrushPreset::Pencil);
         let mut contact=dab([0.8,0.2,0.1,1.]);
         contact.center=Point {x:64.,y:64.};contact.radii=[20.;2];
         if let Some(dry)=style.contact.and_then(|contact|contact.dry) {

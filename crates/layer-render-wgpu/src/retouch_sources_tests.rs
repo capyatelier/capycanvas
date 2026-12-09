@@ -277,8 +277,9 @@ fn clone_reads_over_the_strokes_own_dabs_see_the_pixels_it_started_on() {
     for (i, x) in [120., 180., 240., 300., 360.].into_iter().enumerate() {
         draw(&mut engine, &mut input, pen(2 + i as u64, PenPhase::Move, [x, 64.], SampleFlags::PRIMARY));
     }
-    let painted = layer_page(engine.backend_mut(), TARGET, [0, 0]);
-    assert!(close(painted[64 * 256 + 150], blue), "the stroke painted its page: {:?}", painted[64 * 256 + 150]);
+    let displayed = engine.backend_mut().readback_srgb_rgba8().unwrap();
+    let offset = (64 * SIZE[0] + 150) as usize * 4;
+    assert_eq!(&displayed[offset..offset + 4], &[0, 0, 255, 255], "the stroke painted the live canvas");
     for page in [[0, 0], [1, 0]] {
         let (source, complete) = sample(engine.backend_mut(), page, [0.; 2]);
         assert!(complete);
@@ -290,6 +291,8 @@ fn clone_reads_over_the_strokes_own_dabs_see_the_pixels_it_started_on() {
 
     draw(&mut engine, &mut input, pen(9, PenPhase::Up, [360., 64.], SampleFlags::PRIMARY));
     flush(&mut engine);
+    let painted = layer_page(engine.backend_mut(), TARGET, [0, 0]);
+    assert!(close(painted[64 * 256 + 150], blue), "the finished stroke painted its page: {:?}", painted[64 * 256 + 150]);
     let (after, _) = sample(engine.backend_mut(), [0, 0], [0.; 2]);
     assert!(after.iter().all(|p| close(*p, start)), "the finished stroke keeps its start");
 

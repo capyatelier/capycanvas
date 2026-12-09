@@ -1594,9 +1594,13 @@ pub(super) mod tests {
         PreviewDeclaration::from_scene(FramePacket {dab_batches:batches,dabs,..packet(document.scene(),document.composition().size)},IdMap::default(),IdMap::default(),PreviewQuality::default(),fill,stamps).unwrap().unwrap()
     }
 
+    fn dry_preview_style() -> layer_render::DabStyle {
+        layer_render::DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil), layer_core::StrokeTool::Brush)
+    }
+
     #[test]
     fn a_stamped_final_ticket_finishes_only_with_its_producers_bound_inputs() {
-        let (document,target)=document();let style=layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);
+        let (document,target)=document();let style=dry_preview_style();
         let mut batch=dab_batch(target,style,layer_core::Rect::from_extent([64;2]));batch.kind=DabBatchKind::Preview;
         let stamps=Arc::new(PreviewStamps::default());
         let first=Arc::new(contact_declaration(&document,std::slice::from_ref(&batch),&[preview_dab(32.)],None,Some(stamps.clone())));
@@ -1610,7 +1614,7 @@ pub(super) mod tests {
 
     #[test]
     fn producer_indices_distinguish_duplicate_batches_and_ignore_unrelated_damage_hints() {
-        let (document,target)=document();let style=layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);
+        let (document,target)=document();let style=dry_preview_style();
         let mut first=dab_batch(target,style,layer_core::Rect::from_extent([64;2]));first.kind=DabBatchKind::Preview;
         let second=DabBatch {first_dab:1,damage:PixelRect::new(680,0,730,64).to_rect(),..first.clone()};let dabs=[preview_dab(32.),preview_dab(700.)];
         let program=declaration(&document,&[first.clone(),second],&dabs,None);
@@ -1626,7 +1630,7 @@ pub(super) mod tests {
 
     #[test]
     fn authored_preview_names_use_declared_history_and_never_gather_progress() {
-        let (document,target)=document();let mut style=layer_render::DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);
+        let (document,target)=document();let mut style=dry_preview_style();
         style.rendering.accumulation=layer_core::BrushAccumulation::Uniform;
         let mut batch=dab_batch(target,style,layer_core::Rect::from_extent([64;2]));batch.kind=DabBatchKind::Preview;
         let program=declaration(&document,&[batch],&[preview_dab(32.)],None);
@@ -1691,8 +1695,8 @@ pub(super) mod tests {
 
     #[test]
     fn identical_preview_keeps_its_name_across_packet_offsets_and_camera_changes() {
-        let (document,target)=document();let brush=layer_core::BrushSnapshot::default();
-        let mut batch=dab_batch(target,layer_render::DabStyle::for_brush(&brush,layer_core::StrokeTool::Brush),layer_core::Rect::from_extent([256;2]));
+        let (document,target)=document();
+        let mut batch=dab_batch(target,dry_preview_style(),layer_core::Rect::from_extent([256;2]));
         batch.kind=DabBatchKind::Preview;
         let dab=Dab {center:Default::default(),radii:[1.;2],rotation:[1.,0.],motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,
             texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};

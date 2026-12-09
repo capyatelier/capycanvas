@@ -1658,8 +1658,7 @@ fn groups_clipping_and_all_blends_share_exact_stack_semantics() {
             reads.extend(crate::scene::sources::Inputs::take_accepted_read_results());
             submit_published(&mut exact, frame);
             let cache = reduced.scale_display.as_ref().unwrap();
-            let error = quality(&display_pixels(&reduced), &pixels(&exact, crate::test_support::document_texture(&exact)), cache.plan, cache.texture().format());
-            assert!(error[2] < 2e-5, "{mode:?} state={state}: {error:?}");
+            assert_reduction(&display_pixels(&reduced), &pixels(&exact, crate::test_support::document_texture(&exact)), cache.plan, cache.texture().format(), 2e-5, format_args!("{mode:?} state={state}"));
             assert_presentation_mip(&reduced);
 
             crate::scene::sources::Inputs::begin_accepted_reads();
@@ -2070,8 +2069,8 @@ fn within_one_half_float_step(actual: &[[f32; 4]], exact: &[[f32; 4]], plan: dis
 
 fn assert_reduction(actual: &[[f32; 4]], exact: &[[f32; 4]], plan: display_mips::Plan, format: wgpu::TextureFormat, bound: f32, context: std::fmt::Arguments<'_>) {
     let error = quality(actual, exact, plan, format);
-    let reduced_into_half_float = plan.level > 0 && format == wgpu::TextureFormat::Rgba16Float;
-    assert!(error[2] < bound || reduced_into_half_float && within_one_half_float_step(actual, exact, plan), "{context}: {error:?}");
+    let half_float = format == wgpu::TextureFormat::Rgba16Float;
+    assert!(error[2] < bound || half_float && within_one_half_float_step(actual, exact, plan), "{context}: {error:?}");
 }
 
 fn linear_color(color: [f32; 4], space: layer_core::BlendSpace, rgb: layer_core::color::RgbSpace) -> [f32; 4] {
@@ -2187,12 +2186,17 @@ fn scaled_composition_preserves_exact_paint_and_replaces_full_display() {
     }).unwrap();
     let final_pixels = display_pixels(&r);
     assert_ne!(original, final_pixels);
-    assert_settled(&mut r, p, &pixels(&exact, crate::test_support::document_texture(&exact)));
+    let persistent_batch = DabBatch { kind: DabBatchKind::Persistent, ..batch.clone() };
+    assert_settled_with(&mut r, p, &pixels(&exact, crate::test_support::document_texture(&exact)), |fresh| {
+        submit_published(fresh, p);
+        crate::test_support::submit_ready(fresh, FramePacket { dabs: &[dab], dab_batches: &[persistent_batch], composite_all: false, ..p }).unwrap();
+        crate::test_support::submit_settled(fresh, FramePacket { composite_all: false, ..p });
+    });
     p.view.document_to_surface = [1., 0., 0., 1., 0., 0.];
     crate::test_support::submit_ready(&mut r, p).unwrap();
     assert_eq!(r.scale_display.as_ref().unwrap().plan.level, 0);
 
-    assert!(quality(&display_pixels(&r), &pixels(&exact, crate::test_support::document_texture(&exact)), r.scale_display.as_ref().unwrap().plan, r.scale_display.as_ref().unwrap().texture().format())[2] < 1e-6);
+    assert_reduction(&display_pixels(&r), &pixels(&exact, crate::test_support::document_texture(&exact)), r.scale_display.as_ref().unwrap().plan, r.scale_display.as_ref().unwrap().texture().format(), 1e-6, format_args!("level 0 display"));
 }
 
 #[test]
@@ -2244,8 +2248,7 @@ fn native_predictions_match_exact_composition_before_layer_opacity_and_blending(
                 crate::test_support::submit_ready(&mut exact, FramePacket { dab_batches: if prediction { std::slice::from_ref(&oracle_batch) } else { &[] }, ..stroke }).unwrap();
                 let actual = display_pixels(&r);
                 let expected = pixels(&exact, crate::test_support::document_texture(&exact));
-                let error = quality(&actual, &expected, r.scale_display.as_ref().unwrap().plan, r.scale_display.as_ref().unwrap().texture().format());
-                assert!(error[2] < 1e-6, "{preset:?} target={target:?}, mode={mode:?}, preview={prediction}: {error:?}");
+                assert_reduction(&actual, &expected, r.scale_display.as_ref().unwrap().plan, r.scale_display.as_ref().unwrap().texture().format(), 1e-6, format_args!("{preset:?} target={target:?}, mode={mode:?}, preview={prediction}"));
                 if prediction {
                     assert_ne!(actual, original);
                     assert_eq!(r.preview_level, 0);

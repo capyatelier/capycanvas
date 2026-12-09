@@ -119,13 +119,18 @@ fn strokes_and_replays_repair_only_touched_pages() {
             assert!(engine.backend().metrics.composited_pixels - work <= pages * u64::from(PAGE_SIZE).pow(2),
                 "native publication must not expand exact repair beyond {pages} touched pages: {} pixels",
                 engine.backend().metrics.composited_pixels - work);
-            let mut exact = WgpuRasterizer::new_native_headless(engine.document().composition().color).unwrap();
-            exact.test.reference = true;
+            let mut fresh = WgpuRasterizer::new_native_headless(engine.document().composition().color).unwrap();
             let frame = FramePacket { view: v, blend_space: engine.document().composition().blend, ..packet(engine.document().scene(), [1537, 1025]) };
-            submit_published(&mut exact, frame);
-            let expected = pixels(&exact, crate::test_support::document_texture(&exact));
-            let error = quality(&display_pixels(engine.backend()), &expected, engine.backend().scale_display.as_ref().unwrap().plan, engine.backend().scale_display.as_ref().unwrap().texture().format());
-            assert!(error[2] < 2e-5, "canonical stroke: {error:?}");
+            submit_published(&mut fresh, frame);
+            let cache = engine.backend().scale_display.as_ref().unwrap();
+            assert_eq!(fresh.scale_display.as_ref().unwrap().plan, cache.plan);
+            let format = cache.texture().format();
+            let ordinal = |value: f32| i32::from(layer_core::color::f16::from_f32(value).to_bits() as i16);
+            for (index, (actual, expected)) in display_pixels(engine.backend()).iter().zip(display_pixels(&fresh)).enumerate() {
+                let close = actual.iter().zip(expected).all(|(&a, b)| if format == wgpu::TextureFormat::Rgba16Float { (ordinal(a) - ordinal(b)).abs() <= 1 } else { (a - b).abs() <= 2e-5 });
+                assert!(close, "canonical stroke texel {index}: {actual:?} against {expected:?}");
+            }
+            assert_eq!(engine.backend_mut().readback_srgb_rgba8().unwrap(), fresh.readback_srgb_rgba8().unwrap());
             engine.undo().unwrap();
             drain(&mut engine, true);
         }

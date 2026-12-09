@@ -299,11 +299,15 @@ fn exact_preview_after_mask_upload(execution: BrushExecution) {
     let view = layer_render::ViewState { width_px: 32, height_px: 32,
         document_to_surface: [0.125, 0., 0., 0.125, 0., 0.] };
     crate::test_support::submit_ready(&mut r, FramePacket { view, ..packet(doc.scene(), extent) }).unwrap();
-    let style = if execution == BrushExecution::Liquify {
-        let mut style = preset_style(layer_core::DefaultBrushPreset::LiquifyPush);
-        style.liquify = Some(Arc::new(layer_core::liquify::Context::for_source(placement::paint(&doc), false)));
-        style
-    } else { crate::tests::test_style(execution) };
+    let style = match execution {
+        BrushExecution::Liquify => {
+            let mut style = preset_style(layer_core::DefaultBrushPreset::LiquifyPush);
+            style.liquify = Some(Arc::new(layer_core::liquify::Context::for_source(placement::paint(&doc), false)));
+            style
+        }
+        BrushExecution::Dry => preset_style(layer_core::DefaultBrushPreset::Pencil),
+        _ => crate::tests::test_style(execution),
+    };
     placement::paint_mut(&mut doc).raster = RasterRevision::pending();
     let mut real = dab([0.8, 0.2, 0.1, 1.]);
     real.center = Point { x: 128., y: 128. };

@@ -227,7 +227,7 @@ fn healing_pen_up_refreshes_every_painted_display_page() {
         let r = engine.backend();
         let cache = r.scale_display.as_ref().unwrap();
         assert_eq!(cache.plan.level, 2);
-        let (output, width) = (floats(&crate::layer_tests::page_bytes(r, cache.texture())), cache.plan.size[0]);
+        let (output, width) = (crate::test_support::float_pixels(r, cache.texture()), cache.plan.size[0]);
         let healed = pixels(engine.backend_mut(), TARGET);
         for y in 62..66 {
             for x in 152..180 {

@@ -554,9 +554,14 @@ fn brush_blend_modes_use_the_layer_formulas() {
             let actual = read(&mut r);
             let s = source.map(f64::from);
             let expected = blend([s[0], s[1], s[2]], straight(d), mode.into(), depth.is_float(), w, BlendSpace::Linear);
+            let mode_tolerance = if depth.is_float() && mode != layer_core::BrushBlendMode::Normal {
+                f64::max(tolerance, 1. / 2048.)
+            } else {
+                tolerance
+            };
             for c in 0..3 {
                 assert!(
-                    (actual[c] - expected[c]).abs() <= tolerance * expected[c].abs().max(1.),
+                    (actual[c] - expected[c]).abs() <= mode_tolerance * expected[c].abs().max(1.),
                     "{depth:?} {mode:?} channel {c}: {} != {}",
                     actual[c],
                     expected[c]

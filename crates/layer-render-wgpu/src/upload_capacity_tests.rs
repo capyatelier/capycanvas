@@ -66,7 +66,7 @@ fn reordered_duplicate_dabs_refuse_before_cpu_staging_or_gpu_growth() {
     let (mut r, document) = fixture();
     let target = document.active_target().unwrap();
     let dabs = [test_dab([24.; 2], [0.2, 0.4, 0.6, 1.], 1.)];
-    let mut style = test_style(BrushExecution::Dry);
+    let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil);
     style.rendering.blend_mode = BrushBlendMode::Multiply;
     let batches = [dab_batch(target, style, dabs[0].bounds())];
     assert!(r.reorders_dabs(&batches[0]));
@@ -132,7 +132,7 @@ fn mismatched_batch_tile_slices_refuse_before_upload_or_tile_changes() {
 fn invalid_reordered_indices_refuse_before_growth_or_prior_tile_rewrites() {
     let (mut r, document) = fixture();
     let dabs = [test_dab([24.; 2], [0.2, 0.4, 0.6, 1.], 1.)];
-    let mut style = test_style(BrushExecution::Dry);
+    let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil);
     style.rendering.blend_mode = BrushBlendMode::Multiply;
     let batches = [dab_batch(document.active_target().unwrap(), style, dabs[0].bounds())];
     assert!(r.reorders_dabs(&batches[0]));

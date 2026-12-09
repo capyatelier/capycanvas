@@ -857,7 +857,7 @@ fn a_contact_on_an_empty_layer_matches_a_twin_without_contact_while_its_graph_in
 #[test]
 fn a_tile_entering_the_footprint_mid_contact_is_accepted_once() {
     let xs=[400.,410.,420.,430.,440.,450.,460.,470.,480.,490.];
-    let counts=predicted_stroke(DefaultBrushPreset::Paintbrush,&xs);
+    let counts=predicted_stroke(DefaultBrushPreset::TexturedFlat,&xs);
     let entering=xs.windows(2).position(|pair|pair[1]+40.>=512.).unwrap();
     assert!(in_contact(&counts[entering-1]) && in_contact(&counts[entering]),"the stroke is in contact before and when the tile enters");
     assert_eq!(counts[entering].brush_acceptances,1,"only the entering tile is accepted: {:?}",counts[entering]);
@@ -1779,7 +1779,7 @@ fn batched_frame(r:&mut WgpuRasterizer,frame:FramePacket<'_>,target:SourceTarget
 }
 fn clone_stamp()->layer_render::DabStyle {retouching(DefaultBrushPreset::CloneStamp)}
 fn wet_edged_brush()->layer_render::DabStyle {
-    let mut style=crate::tests::test_style(layer_core::BrushExecution::Dry);style.rendering.wet_edge=0.6;style
+    let mut style=crate::layer_tests::preset_style(DefaultBrushPreset::Pencil);style.rendering.wet_edge=0.6;style
 }
 fn select_retouch(r:&mut WgpuRasterizer,target:SourceTarget,style:&layer_render::DabStyle) {
     let Some(retouch)=style.retouch.clone() else {return;};
@@ -1908,8 +1908,11 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
     let doc=stroked_over_a_layer([768,512],true);
     let style=crate::layer_tests::preset_style;
     let locked=layer_render::DabStyle {alpha_locked:true,..style(Pencil)};
+    let erasing=layer_render::DabStyle {mode:layer_render::DabMode::Erase,..style(Pencil)};
+    let mut multiply=style(Pencil);
+    multiply.rendering.blend_mode=layer_core::BrushBlendMode::Multiply;
     let colored=[("a Pencil",style(Pencil),true,1),("an alpha-locked Pencil",locked,true,1),("an ink pen",style(GPen),true,1),
-        ("an eraser",style(Eraser),true,1),("a paintbrush",style(Paintbrush),true,1),("a multiply glaze",style(MultiplyGlaze),true,1),
+        ("an eraser",erasing,true,1),("a textured flat",style(TexturedFlat),true,1),("a multiply pencil",multiply,true,1),
         ("a Pencil stored write-only",style(Pencil),false,1),("an ink pen stored write-only",style(GPen),false,1),("a smudge",style(Smudge),true,0),("wet paint",style(WetRound),true,0),
         ("a wet-edged brush",wet_edged_brush(),true,0)];
     let grayed=[("a Dither blender",style(DitherBlender),true,0),("a Dither blender without cells",celled(DitherBlender,1),true,0),("a Scatter blender",style(ScatterBlender),true,0),
@@ -2236,7 +2239,7 @@ impl<'a> Zoomed<'a> {
             stroke_frame(&mut r,frame,target,&self.style,&dabs[..=self.tips],true,step);
             tips=dabs[1..=self.tips].to_vec();
         }
-        let compact=r.preview_level>0 || r.preview_contribution;
+        let compact=r.preview_level>0 || r.preview_contribution || self.style.is_stamp();
         let held=r.scale_display.as_ref().unwrap().gesture.as_ref()?.pages.iter().filter(|(key,_)|key.source==Some(target) && key.level==level as i32)
             .map(|(key,page)|(key.clone(),page.clone())).collect::<Vec<_>>();
         let texels=|r:&WgpuRasterizer,page:&pages::Held|pixels(r,&page.texture).into_iter().map(|texel|texel.map(f32::to_bits)).collect::<Vec<_>>();
@@ -2477,9 +2480,26 @@ fn keeps_its_ink_outside_the_canvas(label:&str,doc:&Document,mut r:WgpuRasterize
     let target=doc.active_target().unwrap();
     let canvas=DocRect::from(PixelRect::full(doc.composition().size)).translated(doc.scene().target_offset(target).map(|side|-side)).in_frame(doc.scene().target_extent(target));
     let mut first=None;
-    for (step,dabs) in frames.enumerate() {
-        stroke_frame(&mut r,frame,target,style,&dabs,true,step);
-        first.get_or_insert_with(||page_reads(&r,target,false));
+    let frames:Vec<_>=frames.collect();
+    if style.is_stamp() {
+        for (step,dabs) in frames.iter().enumerate() {
+            let stroke_id=layer_core::StrokeId(if step==0 {1} else {2});
+            let batches=dabs.iter().enumerate().map(|(index,dab)|layer_render::DabBatch {
+                kind:if index==0 {layer_render::DabBatchKind::Persistent} else {layer_render::DabBatchKind::Preview},
+                stroke_id,first_dab:index as u32,
+                stroke_start:index==0 && (step==0 || step==1),
+                stroke_end:index==0 && (step==0 || step+1==frames.len()),
+                ..crate::test_support::dab_batch(target,style.clone(),dab.bounds())}).collect::<Vec<_>>();
+            let packet=FramePacket {dabs,dab_batches:&batches,time_seconds:0.1*(step+1) as f32,..frame};
+            if step==0 || step+1==frames.len() {crate::test_support::submit_settled(&mut r,packet);}
+            else {crate::test_support::submit_ready(&mut r,packet).unwrap();}
+            if step==0 {first=Some(page_reads(&r,target,false));}
+        }
+    } else {
+        for (step,dabs) in frames.into_iter().enumerate() {
+            stroke_frame(&mut r,frame,target,style,&dabs,true,step);
+            first.get_or_insert_with(||page_reads(&r,target,false));
+        }
     }
     let inked:usize=page_reads(&r,target,false).iter().filter_map(|(coordinate,(_,now))|Some((coordinate,now,first.as_ref()?.get(coordinate)?)))
         .map(|(coordinate,now,(_,then))|differing_outside(canvas.window_local(page_rect(*coordinate)),now,then)).sum();

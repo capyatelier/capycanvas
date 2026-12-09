@@ -375,7 +375,7 @@ fn preview_expected_and_producer_share_write_once_captured_contact_inputs() {
     use crate::scene::{PreviewDeclaration,PreviewQuality,PreviewStage,PreviewPass};
     use layer_render::{Dab,DabBatchKind,DabStyle};
     let mut artwork=layer_core::Artwork::new([256;2]).unwrap();let (_,target)=crate::test_support::add_paint(&mut artwork,"Paint",[256;2]);let document=layer_core::Document::from_artwork(artwork).unwrap();
-    let mut style=DabStyle::for_brush(&layer_core::BrushSnapshot::default(),layer_core::StrokeTool::Brush);style.rendering.accumulation=layer_core::BrushAccumulation::Uniform;
+    let mut style=DabStyle::for_brush(&layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil),layer_core::StrokeTool::Brush);style.rendering.accumulation=layer_core::BrushAccumulation::Uniform;
     let mut batch=crate::test_support::dab_batch(target,style,layer_core::Rect::from_extent([64;2]));batch.kind=DabBatchKind::Preview;
     let dab=Dab {center:layer_core::Point {x:32.,y:32.},radii:[8.;2],rotation:[1.,0.],motion:[0.;2],color_rgba_linear:[1.;4],flow:1.,hardness:1.,texture_sign:[1.;2],material:[0.;4],previous:[0.;4],contact:[0.;4],previous_contact:[0.;4]};
     let packet=layer_render::FramePacket {dab_batches:&[batch],dabs:&[dab],..crate::test_support::packet(document.scene(),[256;2])};

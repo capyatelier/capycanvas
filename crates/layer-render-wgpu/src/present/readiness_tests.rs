@@ -231,8 +231,10 @@ fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
     assert!(renderer.poll_startup().unwrap().complete, "unused warming must not reopen startup readiness");
     assert!(!crate::compile::tests::ordered_demands(&renderer.compilation, crate::startup::OTHER).is_empty());
     renderer.queue.submit([encoder.finish()]);
-    drop(batch);
     renderer.shader_idle(true, true);
+    assert_eq!(wakes.load(Ordering::Relaxed), 2, "turning idle wakes both compile scopes once");
+    wakes.store(0, Ordering::Relaxed);
+    drop(batch);
     crate::test_support::wait_until("every idle family must finish warming", || {
         let queued = crate::compile::tests::queued_recipes(&renderer.compilation)
             + crate::compile::tests::queued_recipes(&renderer.context_compilation);

@@ -147,6 +147,7 @@ fn native_fill_generators_match_color_and_gradient_oracles_at_every_depth() {
     for space in [RgbSpace::Srgb, RgbSpace::ProPhoto] {
         for depth in DEPTHS {
             let mut r = WgpuRasterizer::new_native_headless(DocumentColor { space, depth }).unwrap();
+            r.test.reference = true;
             let mut solid = effect(2, "solid_color", false);
             set(&mut solid, "color", EffectValue::Color(color));
             let pixels = composite(&mut r, &[solid]);

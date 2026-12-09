@@ -234,7 +234,7 @@ fn a_color_cache_grant_keeps_unpinned_pages_beside_pinned_stroke_pages() {
     let target = doc.active_target().unwrap();
     let layer_core::SourceTarget::Paint(paint) = target else { unreachable!() };
     let dab = crate::tests::test_dab([64.; 2], [0.7, 0.2, 0.1, 1.], 1.);
-    let mut style = crate::tests::test_style(BrushExecution::Dry);
+    let mut style = crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil);
     style.opacity = 0.5;
     let batch = layer_render::DabBatch { stroke_start: true, stroke_end: false,
         ..dab_batch(target, style, dab.bounds()) };
@@ -286,7 +286,7 @@ fn lowered_budget_mid_stroke_keeps_authored_tiles_and_every_presentable_frame() 
         }
         let dab = crate::tests::test_dab([x, 256.], [0.8, 0.1, 0.3, 1.], 1.);
         let batch = layer_render::DabBatch { stroke_start: phase == 0, stroke_end: phase == 2,
-            ..dab_batch(target, crate::tests::test_style(BrushExecution::Dry), dab.bounds()) };
+            ..dab_batch(target, crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil), dab.bounds()) };
         for (r, doc) in [(&mut reference, &mut a), (&mut bounded, &mut b)] {
             r.shader_input();
             doc.artwork.paint.get_mut(paint).unwrap().raster = layer_core::raster::RasterRevision::pending();
@@ -1435,7 +1435,7 @@ fn preview_outputs_the_raster_cannot_hold_keep_the_frame_unready_instead_of_defe
     r.ensure_document_metadata(extent,doc.scene()).unwrap();
     let preview=|dabs:&[Dab]| {
         let damage=dabs.iter().copied().map(Dab::bounds).fold(layer_core::Rect::EMPTY,layer_core::Rect::union);
-        DabBatch {dab_count:dabs.len() as u32,kind:DabBatchKind::Preview,..dab_batch(target,crate::tests::test_style(BrushExecution::Dry),damage)}
+        DabBatch {dab_count:dabs.len() as u32,kind:DabBatchKind::Preview,..dab_batch(target,crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::Pencil),damage)}
     };
     let frame=|dabs,batches| {let mut frame=FramePacket {dabs,dab_batches:batches,..packet(doc.scene(),extent)};frame.view.width_px=512;frame.view.height_px=512;frame};
     let first=[crate::tests::test_dab([128.;2],[1.,0.,1.,1.],1.)];
