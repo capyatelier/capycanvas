@@ -118,6 +118,16 @@ pub struct ScreenMetrics {
     pub ppi: Option<f32>,
 }
 
+impl ScreenMetrics {
+    pub fn from_logical(size: [f64; 2], scale: f64) -> Option<Self> {
+        let extent = size.map(|side| (side * scale).round());
+        extent
+            .iter()
+            .all(|side| side.is_finite() && *side >= 1.0)
+            .then(|| Self { extent: extent.map(|side| side as u32), ppi: None })
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ShellLayout {
     pub geometry_epoch: u64,
@@ -1526,6 +1536,14 @@ pub(crate) fn offer_test_pair(gate: &CanvasGeometryGate, epoch: CanvasEpoch, cfg
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_logical_screen_size_becomes_the_device_pixel_extent_the_new_drawing_fits() {
+        assert_eq!(ScreenMetrics::from_logical([390.0, 844.0], 3.0), Some(ScreenMetrics { extent: [1170, 2532], ppi: None }));
+        assert_eq!(ScreenMetrics::from_logical([1440.0, 900.0], 1.25), Some(ScreenMetrics { extent: [1800, 1125], ppi: None }));
+        assert_eq!(ScreenMetrics::from_logical([0.0, 900.0], 2.0), None);
+        assert_eq!(ScreenMetrics::from_logical([f64::NAN, 900.0], 2.0), None);
+    }
 
     #[test]
     fn canvas_epoch_barrier_commits_only_the_matching_native_pair() {

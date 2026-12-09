@@ -478,6 +478,7 @@ impl WebShell {
             capabilities: WindowCapabilities { window_menu: false, maximize: false, minimize: false },
             activated: document.as_ref().is_some_and(|document| document.has_focus().unwrap_or(true)),
             configured: true,
+            screen: crate::browser::screen_metrics(self.scale),
             ..ShellLayout::default()
         };
         self.input.link.publish_layout(layout, self.serial, false, now_ns());

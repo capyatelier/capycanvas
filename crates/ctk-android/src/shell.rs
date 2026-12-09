@@ -18,8 +18,8 @@ use ctk_runtime::router::{
     ContactInput, InputRouter, InputTimestamp, RouterAction, RouterInput, ScrollMotion, TouchInput,
 };
 use ctk_runtime::state::{
-    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ShellCmd, ShellLayout, ShellUiMsg,
-    ShellUiSender, SurfaceConfigure, SurfaceSize,
+    CompMsg, CompSender, DisplayRotation, PopupOpenSpec, PopupSlot, PopupSurface, RuntimeCore, ScreenMetrics, ShellCmd, ShellLayout,
+    ShellUiMsg, ShellUiSender, SurfaceConfigure, SurfaceSize,
 };
 use ctk_scene::{HitTestRegions, Rect};
 use std::collections::HashMap;
@@ -269,6 +269,7 @@ impl ShellState {
             configured: true,
             buffer_transform: DisplayRotation::from_quarter_turns(self.view.buffer_quarter_turns),
             insets: crate::insets::window_insets(self.view.keyboard_px, self.view.corners_px, self.scale()),
+            screen: Some(ScreenMetrics { extent: physical, ppi: None }),
             ..ShellLayout::default()
         };
         let configure = SurfaceConfigure::from_layout(&layout, self.configure_serial, false, input_ns);

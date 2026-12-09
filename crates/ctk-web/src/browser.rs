@@ -85,6 +85,13 @@ fn read_browser_facts<R>(read: impl FnOnce(&BrowserFacts) -> R) -> Option<R> {
 }
 
 #[cfg(target_arch = "wasm32")]
+pub(crate) fn screen_metrics(scale: f64) -> Option<ctk_runtime::state::ScreenMetrics> {
+    let screen = js_sys::Reflect::get(&web_sys::window()?.into(), &"screen".into()).ok()?;
+    let side = |name: &str| js_sys::Reflect::get(&screen, &name.into()).ok()?.as_f64();
+    ctk_runtime::state::ScreenMetrics::from_logical([side("width")?, side("height")?], scale)
+}
+
+#[cfg(target_arch = "wasm32")]
 pub(crate) fn browser_form_factor() -> FormFactor {
     read_browser_facts(classify).unwrap_or(FormFactor::Desktop)
 }
