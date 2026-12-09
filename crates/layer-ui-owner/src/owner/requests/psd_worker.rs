@@ -555,7 +555,7 @@ pub(in crate::owner) fn encode_open_request(source_name: &str) -> Result<Vec<u8>
     Ok(out)
 }
 
-fn saved_composite_preview(capture: &layer_core::ArtworkCapture, composite: &SavedComposite, cancel: &AtomicBool) -> Option<CapturedPreview> {
+pub(in crate::owner) fn saved_composite_preview(capture: &layer_core::ArtworkCapture, composite: &SavedComposite, cancel: &AtomicBool) -> Option<CapturedPreview> {
     let output = capture.artwork.outputs.get(capture.artwork.default_output)?;
     let preview = layer_host::photo_reader::preview(&composite.image, cancel).ok()?;
     Some(CapturedPreview { checkpoint: capture.checkpoint, context: output.context.clone(), preview })

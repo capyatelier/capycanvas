@@ -6483,7 +6483,9 @@ async fn import_psd_as_capy_with_prefetched(
                 edit_checkpoint: 0,
             })
             .map_err(|err| ImportFileError::File(err.to_string()))?;
-        let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref()));
+        let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref())).or_else(|| {
+            outcome.saved_composite.as_ref().and_then(|composite| psd_worker::saved_composite_preview(&capture, composite, cancelled.as_ref()))
+        });
         if cancelled.load(Ordering::Acquire) {
             return Err(ImportFileError::Cancelled);
         }
@@ -10371,7 +10373,10 @@ mod tests {
             &AtomicBool::new(false),
         )
         .unwrap();
-        assert!(pkg_summary.preview.is_none(), "without SnapshotGpu, batch import leaves preview empty for placeholder instead of using PSD saved composite");
+        let preview = pkg_summary.preview.expect("without SnapshotGpu, batch import keeps the PSD saved composite as the preview");
+        assert_eq!(preview.size(), [16, 16]);
+        assert_eq!(&preview.pixels()[..4], &[0, 220, 230, 255]);
+        assert!(owner.runtime().gallery.uploaded_thumbs.contains_key(&layer_ui_app::gallery_thumb_key(&changed_entry.id)));
 
         owner.dispatch(UiAction::Gallery {
             action: GalleryAction::OpenDrawing { target: changed_entry.id.clone() },
