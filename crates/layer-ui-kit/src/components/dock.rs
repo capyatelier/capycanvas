@@ -135,7 +135,7 @@ fn beside_rail(bounds: Bounds, rail: Bounds) -> Bounds {
 }
 
 #[derive(Clone, Debug, Default)]
-pub struct DockLayoutMotion { tweens: StyleTweens<DockMotionId, DockBounds>, retiring: Vec<GroupPlacement>, give: GiveMotion, contents: HashMap<u32, Bounds> }
+pub struct DockLayoutMotion { tweens: StyleTweens<DockMotionId, DockBounds>, retiring: Vec<GroupPlacement>, give: GiveMotion }
 impl DockLayoutMotion {
     pub fn is_active(&self) -> bool { !self.tweens.is_empty() || self.give.settle.is_moving() }
     pub fn contains(&self, id: DockMotionId) -> bool {
@@ -145,8 +145,7 @@ impl DockLayoutMotion {
         let given = self.give.groups.iter().filter(|_| self.give.settle.is_moving()).map(|group| DockMotionId::Group(*group));
         self.tweens.keys().copied().chain(given.filter(|id| !self.tweens.contains_key(id)))
     }
-    pub fn clear(&mut self) { self.tweens.clear(); self.retiring.clear(); self.give = GiveMotion::default(); self.contents.clear(); }
-    pub fn content(&self, group: u32) -> Option<Bounds> { self.contents.get(&group).copied() }
+    pub fn clear(&mut self) { self.tweens.clear(); self.retiring.clear(); self.give = GiveMotion::default(); }
 
     pub fn follow_give(&mut self, give: Option<ColumnGive>, now_ns: u64, reduced: bool) {
         let spec = column_give_spec();
@@ -166,8 +165,8 @@ impl DockLayoutMotion {
         self.give.edge.filter(|_| given > 0.).map(|edge| (given, edge))
     }
 
-    fn give_way(&mut self, resolved: &mut ResolvedLayout, groups: &[u32], by: f32, edge: Edge) {
-        let given: Vec<_> = resolved.groups.iter().filter(|g| groups.contains(&g.id) && !self.contents.contains_key(&g.id)).map(|g| g.bounds).collect();
+    fn give_way(&self, resolved: &mut ResolvedLayout, groups: &[u32], by: f32, edge: Edge) {
+        let given: Vec<_> = resolved.groups.iter().filter(|g| groups.contains(&g.id)).map(|g| g.bounds).collect();
         let Some(moving) = given.iter().map(|b| if edge == Edge::Left { b.x } else { -(b.x + b.width) }).reduce(f32::min) else { return };
         let (moving, shift) = if edge == Edge::Left { (moving, by) } else { (-moving, -by) };
         let beside = if edge == Edge::Left { moving - WORKSPACE_SPACING } else { moving + WORKSPACE_SPACING };
@@ -175,7 +174,7 @@ impl DockLayoutMotion {
             else if edge == Edge::Right && (b.x - beside).abs() < 0.5 { b.x -= by; b.width += by };
         for group in &mut resolved.groups {
             if groups.contains(&group.id) {
-                if self.contents.insert(group.id, group.bounds).is_none() { group.interpolate_from(trimmed(group.bounds, edge, by), 0.0); }
+                group.interpolate_from(trimmed(group.bounds, edge, by), 0.0);
             } else {
                 let mut bounds = group.bounds;
                 follow(&mut bounds);
@@ -204,7 +203,6 @@ impl DockLayoutMotion {
                 None => Bounds { x: from.x, width: from.width, ..group.bounds },
             }).or_else(|| resize.filter(|(id, _)| *id == group.id).map(|(_, from)| from))
         }).collect();
-        let laid_out = std::mem::take(&mut self.contents);
         let transition = if previous.groups.iter().any(|g| give_groups.contains(&g.id) && !shown(resolved, g.id)) {
             Transition::spring(AnimProp::Scale, COLUMN_SPRING.curve())
         } else { DOCK_TRANSITION };
@@ -246,9 +244,8 @@ impl DockLayoutMotion {
         for (id, area, before) in [(M::WorkArea, &mut resolved.work_area, previous.work_area), (M::Status, &mut resolved.status, previous.status)] {
             if let Some(bounds) = advance(id, *area, None, Some(before)) { *area = bounds; }
         }
-        for (mut group, closed) in closing {
+        for (group, closed) in closing {
             advance(M::Group(group.id), closed, Some(group.bounds), None);
-            if let Some(content) = laid_out.get(&group.id) { group.bounds = *content; }
             self.retiring.push(group);
         }
         self.tweens.step_retaining(now_ns, |id| match *id {
@@ -258,14 +255,12 @@ impl DockLayoutMotion {
             M::WorkArea | M::Status => true,
         });
         self.retiring.retain(|group| !shown(resolved, group.id) && self.tweens.contains_key(&M::Group(group.id)));
-        self.contents.clear();
+        if let Some((by, edge)) = given { self.give_way(resolved, &give_groups, by, edge); }
         for group in &self.retiring {
             let mut placement = group.clone();
             placement.interpolate_from(self.tweens.sample(&M::Group(group.id), DockBounds(group.bounds), now_ns).0, 0.0);
-            self.contents.insert(group.id, group.bounds);
             resolved.groups.push(placement);
         }
-        if let Some((by, edge)) = given { self.give_way(resolved, &give_groups, by, edge); }
         if self.give.settle.is_held() || self.give.settle.is_moving() { self.give.groups = give_groups; }
     }
 }

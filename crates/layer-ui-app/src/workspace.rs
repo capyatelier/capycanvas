@@ -863,7 +863,6 @@ impl MountedDockSurface {
         let glass = GlassState::new(mode, bd);
         let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
         let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
-        let content = s.workspace.size_transitions.content(g.id).filter(|_| configuration.is_none()).map_or(rect, bounds_to_rect);
         let presented = rect.translate(translation[0], translation[1]);
         let radii = f.drawers.iter().filter_map(|d| match d.anchor {
             layer_ui::DrawerAnchor::Tile { panel, .. } if panel == g.active => d.source(), _ => None,
@@ -889,7 +888,6 @@ impl MountedDockSurface {
                 dock_panel_shell(out, theme, cls, (config, config_radii), glass, false, &[]);
                 if expansion.concave_join { layer_ui_kit::components::panel_configuration::paint_join(out, theme, rect, config); }
             }
-            let body = Rect::new(content.x, body.y, content.width, body.height);
             let body_hit = surface.bind_body(out, outer, if joined.is_some() { Radii::ZERO } else { radii }, interactive.then_some(P::GroupBody { group: gid, panel: active, transform_id: surface.tx }), PanelShellNode {
                 parent: a11y::WORKSPACE_CONTAINER_NODE_ID, node: group_node_id, author: format!("workspace-group-{gid}"), label: active.localized_label(loc).as_ref(),
             });
@@ -903,7 +901,7 @@ impl MountedDockSurface {
                         group: gid, parent: group_node_id, drag, grip, grip_node: true, accessible: true,
                     }, DockTabFrame {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
-                        rect: content, radii, glass: glass.mode, layout, localizer: loc,
+                        rect, radii, glass: glass.mode, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,
                         drag: tab_drag, translation,
                         dragging: s.workspace.tab_strip_dragging(gid, drag_pres),
@@ -1715,7 +1713,7 @@ mod tests {
     }
 
     #[test]
-    fn a_column_dragged_below_its_minimum_gives_up_to_sixteen_pixels_over_its_laid_out_content_then_springs_closed() {
+    fn a_column_dragged_below_its_minimum_resizes_its_content_with_resistance_then_springs_closed() {
         let vp = [1440., 1200.];
         let mut session = make_session();
         adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
@@ -1726,42 +1724,94 @@ mod tests {
         let snapshot = snap(&mut session, Some(&initial), 2);
         let mut host = WorkspaceHost::new();
         host.update_snapshot(snapshot, 0);
-        host.build_scene(vp, 1., Some(false), 0);
+        let initial_scene = host.build_scene(vp, 1., Some(false), 0).scene;
         let group = host.resolved_layout().unwrap().groups.iter().find(|g| g.panels.contains(&Panel::Color)).unwrap().clone();
         let divider = host.resolved_layout().unwrap().dividers.iter().find(|d| d.band && d.bounds.x == group.bounds.x + group.bounds.width).unwrap().clone();
         let start = [divider.bounds.x + divider.bounds.width * 0.5, group.bounds.y + group.bounds.height * 0.5];
         let bounds = |host: &WorkspaceHost| host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group.id).map(|g| g.bounds);
+        let session_bounds = |session: &UiSession<StubRenderer>| session.layout(vp).groups.iter().find(|g| g.id == group.id).map(|g| g.bounds);
         let mut time = 10_000_000;
         let mut drag = |host: &mut WorkspaceHost, session: &mut UiSession<StubRenderer>, phase, inward: f32| {
             time += 8_000_000;
             let update = host.pointer_event(phase, PointerButton::Primary, [start[0] - inward, start[1]], vp, time);
             for action in update.into_ui_actions() { session.dispatch(action).unwrap(); }
-            host.build_scene(vp, 1., Some(false), time + 1);
-            time + 1
+            let scene = host.build_scene(vp, 1., Some(false), time + 1);
+            (time + 1, scene.scene)
         };
+        let group_clips = |scene: &ctk_scene::SceneTransaction, shown: layer_ui::Bounds| -> Vec<ctk_scene::ClipId> {
+            let mut ids = Vec::new();
+            for cmd in &scene.display_list.commands {
+                let Some(clip) = cmd.clip() else { continue };
+                if let Some((rect, _)) = scene.clips.resolved(clip, &scene.transforms)
+                    && (rect.x - shown.x).abs() < 1. && (rect.y - shown.y).abs() < 1.
+                    && (rect.height - shown.height).abs() < 1. && !ids.contains(&clip)
+                {
+                    ids.push(clip);
+                }
+            }
+            ids
+        };
+        let mut clips_at_min = group_clips(&initial_scene, group.bounds).len();
         drag(&mut host, &mut session, ContactPhase::Down, 0.);
         let mut inward = 0.;
+        let mut min_bounds = group.bounds;
+        let mut wheel_at_min = host.target_rect(TargetQuery::ColorWheel).expect("color wheel");
+        let mut grip_inset_at_min = {
+            let grip = host.target_rect(TargetQuery::GroupGrip(Panel::Color)).expect("color group grip");
+            (group.bounds.x + group.bounds.width) - (grip.x + grip.width)
+        };
         let minimum = loop {
             inward += 4.;
-            drag(&mut host, &mut session, ContactPhase::Move, inward);
-            if let Some(content) = host.workspace().size_transitions.content(group.id) { break content.width; }
+            let (_, scene) = drag(&mut host, &mut session, ContactPhase::Move, inward);
+            let shown = bounds(&host).expect("group shown");
+            let clamped = session_bounds(&session).expect("session group");
+            if shown.width < clamped.width - 0.01 {
+                break clamped.width;
+            }
+            min_bounds = shown;
+            wheel_at_min = host.target_rect(TargetQuery::ColorWheel).expect("color wheel at min");
+            let grip = host.target_rect(TargetQuery::GroupGrip(Panel::Color)).expect("color group grip at min");
+            grip_inset_at_min = (shown.x + shown.width) - (grip.x + grip.width);
+            clips_at_min = group_clips(&scene, shown).len();
             assert!(inward < group.bounds.width, "the column reaches its minimum");
         };
         let mut gives = Vec::new();
         let closed_at = loop {
             inward += 6.;
-            let now = drag(&mut host, &mut session, ContactPhase::Move, inward);
-            let Some(shown) = bounds(&host).filter(|_| session.layout(vp).groups.iter().any(|g| g.id == group.id)) else { break now };
-            let content = host.workspace().size_transitions.content(group.id).unwrap();
-            assert_eq!(content.width, minimum, "the content stays laid out at the minimum width");
-            assert_eq!((shown.x, shown.y, shown.height), (content.x, content.y, content.height), "the give trims only the dragged edge");
-            gives.push(minimum - shown.width);
+            let (now, scene) = drag(&mut host, &mut session, ContactPhase::Move, inward);
+            let Some(shown) = bounds(&host).filter(|_| session_bounds(&session).is_some()) else { break now };
+            assert_eq!((shown.x, shown.y, shown.height), (min_bounds.x, min_bounds.y, min_bounds.height), "the give trims only the dragged edge");
+            let give = minimum - shown.width;
+            let wheel = host.target_rect(TargetQuery::ColorWheel).expect("color wheel during give");
+            assert!(wheel.width < wheel_at_min.width - 0.5,
+                "color wheel must resize at dragged width {:.1} (give {:.1}), got wheel width {:.1} vs min {:.1}",
+                shown.width, give, wheel.width, wheel_at_min.width);
+            let wheel_center = wheel.x + wheel.width * 0.5;
+            let shown_center = shown.x + shown.width * 0.5;
+            assert!((wheel_center - shown_center).abs() <= 1.0,
+                "color wheel center {wheel_center:.1} must track dragged width center {shown_center:.1}");
+            let grip = host.target_rect(TargetQuery::GroupGrip(Panel::Color)).expect("color group grip during give");
+            let grip_inset = (shown.x + shown.width) - (grip.x + grip.width);
+            assert!((grip_inset - grip_inset_at_min).abs() <= 1.0,
+                "tab-bar grip must move with the dragged edge instead of clipping: right {:.1} vs shown right {:.1}",
+                grip.x + grip.width, shown.x + shown.width);
+            let clips = group_clips(&scene, shown);
+            assert_eq!(clips.len(), clips_at_min, "dragging below minimum adds no extra clip rect");
+            for cmd in &scene.display_list.commands {
+                if !matches!(cmd, ctk_scene::DrawCmd::ShadowSdf { .. })
+                    && cmd.clip().is_some_and(|c| clips.contains(&c))
+                {
+                    let wb = cmd.world_bounds(&scene.transforms);
+                    assert!(wb.x >= shown.x - 1.0 && wb.x + wb.width <= shown.x + shown.width + 1.0,
+                        "interior command {wb:?} must fit inside dragged width {shown:?} without clipping overhang");
+                }
+            }
+            gives.push(give);
         };
         assert!(gives.len() > 2 && gives.windows(2).all(|pair| pair[1] >= pair[0]) && gives[0] < gives[gives.len() - 1] && gives.iter().all(|give| *give > 0. && *give <= COLUMN_GIVE),
             "a heavy give of at most {COLUMN_GIVE} px: {gives:?}");
         let rail = |host: &WorkspaceHost| host.resolved_layout().unwrap().collapsed.iter().find(|c| c.groups.iter().any(|g| g.group == group.id)).map(|c| c.bounds);
         let closing = rail(&host).expect("the column closes into its rail");
-        assert!(host.workspace().size_transitions.content(group.id).is_none_or(|b| b.width == minimum), "closing never lays the panel out below its minimum");
         assert!((closing.width - (minimum - gives.last().unwrap())).abs() < 6., "it closes from where the give left it: {closing:?}");
         assert!(host.workspace().has_size_transition());
         let settled = closed_at + 400_000_000;
