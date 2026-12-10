@@ -6490,9 +6490,9 @@ async fn import_psd_as_capy_with_prefetched(
     #[cfg(target_arch = "wasm32")]
     {
         let _ = (prefetched, gpu, need_document);
-        return Err(ImportFileError::File(
+        Err(ImportFileError::File(
             localization.text(MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string(),
-        ));
+        ))
     }
 
     #[cfg(not(target_arch = "wasm32"))]
