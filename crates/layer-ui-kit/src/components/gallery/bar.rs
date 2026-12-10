@@ -270,18 +270,6 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             menu: false,
         });
     }
-    if content.can_create {
-        actions.push(ActionChip {
-            part: GalleryPart::NewDrawing,
-            author_id: "gallery-new",
-            label: content.new_label,
-            a11y_label: content.new_label,
-            icon: Some("list-add-symbolic"),
-            class: CapyButton::Suggested,
-            enabled: true,
-            menu: false,
-        });
-    }
     actions
 }
 
@@ -405,10 +393,13 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     children: &mut Vec<NodeId>,
 ) -> Vec<(GalleryPart, Rect)> {
     let bar = spec.top_bar;
-    ctx.declare(bar).fill(tokens.bar_fill).finish();
-    ctx.declare(Rect::new(bar.x, bar.max_y() - 1.0, bar.width, 1.0))
-        .fill(tokens.bar_border)
-        .finish();
+    let bare = content.chrome_hidden && !content.select_mode;
+    if !bare {
+        ctx.declare(bar).fill(tokens.bar_fill).finish();
+        ctx.declare(Rect::new(bar.x, bar.max_y() - 1.0, bar.width, 1.0))
+            .fill(tokens.bar_border)
+            .finish();
+    }
     let inner_top = content.safe_area.top;
     let center_y = inner_top + (bar.height - inner_top).max(0.0) * 0.5;
     if spec.phone {
@@ -444,24 +435,31 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     };
     let mut parts = Vec::new();
 
-    let capy_size = HeaderSize::Small.tile();
-    let capy = row.take_lead(capy_size, capy_size, gm::BAR_GAP);
+    let tile = HeaderSize::Small.tile();
+    let capy = row.take_lead(tile, tile, gm::BAR_GAP);
     paint_capy(ctx, controls, theme, capy, capy, content, children);
     parts.push((GalleryPart::Capy, capy));
-
-    for chip in bar_actions(content).iter().rev() {
-        let w = measure_chip_width(ctx, theme, chip, gm::BAR_BUTTON_MIN_WIDTH);
-        let rect = row.take_trail(w, gm::BAR_BUTTON_HEIGHT, gm::BAR_GAP);
-        paint_chip(ctx, controls, theme, rect, chip, children);
-        parts.push((chip.part, rect));
+    if content.can_create && !content.select_mode {
+        let new = row.take_trail(tile, tile, gm::BAR_GAP);
+        paint_new(ctx, controls, theme, new, new, content, children);
+        parts.push((GalleryPart::NewDrawing, new));
     }
 
-    let (start, available) = row.free(gm::BAR_GAP);
-    let available = (available - gm::BAR_GAP).max(0.0);
-    if let Some(heading) = content.selection_count_label {
-        paint_heading(ctx, tokens, &row, start, available, heading);
-    } else {
-        parts.extend(paint_breadcrumb(ctx, controls, theme, content, &row, start, available, children));
+    if !bare {
+        for chip in bar_actions(content).iter().rev() {
+            let w = measure_chip_width(ctx, theme, chip, gm::BAR_BUTTON_MIN_WIDTH);
+            let rect = row.take_trail(w, gm::BAR_BUTTON_HEIGHT, gm::BAR_GAP);
+            paint_chip(ctx, controls, theme, rect, chip, children);
+            parts.push((chip.part, rect));
+        }
+
+        let (start, available) = row.free(gm::BAR_GAP);
+        let available = (available - gm::BAR_GAP).max(0.0);
+        if let Some(heading) = content.selection_count_label {
+            paint_heading(ctx, tokens, &row, start, available, heading);
+        } else {
+            parts.extend(paint_breadcrumb(ctx, controls, theme, content, &row, start, available, children));
+        }
     }
 
     let wc = WindowControls {
@@ -497,7 +495,25 @@ fn paint_capy<O: Copy + Eq + std::hash::Hash>(
     Button::new(CapyButton::Header, visual)
         .icon(content.zen_icon)
         .icon_size(HeaderSize::Small.capy_icon() as f32)
-        .circle()
+        .state(state)
+        .paint(ctx, theme);
+}
+
+fn paint_new<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut GalleryMount<O>,
+    theme: &CapyTheme,
+    hit_rect: Rect,
+    visual: Rect,
+    content: &GalleryScreenContent<'_>,
+    children: &mut Vec<NodeId>,
+) {
+    let state = controls.bind_button(ctx, GalleryPart::NewDrawing, hit_rect, true, children, || {
+        button_node("gallery-new", content.new_drawing_label, hit_rect)
+    });
+    Button::new(CapyButton::Header, visual)
+        .icon("list-add-symbolic")
+        .icon_size(theme.metrics.icon.lg)
         .state(state)
         .paint(ctx, theme);
 }
@@ -606,17 +622,16 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 continue;
             }
             let rect = row.take_trail(target, target, gm::PHONE_BAR_GAP);
+            parts.push((part, rect));
+            if part == GalleryPart::NewDrawing {
+                let size = HeaderSize::Small.tile();
+                paint_new(ctx, controls, theme, rect, Rect::new(rect.x + (rect.width - size) * 0.5, row.at(size), size, size), content, children);
+                continue;
+            }
             let state = controls.bind_button(ctx, part, rect, true, children, || {
                 if part == GalleryPart::More { menu_button_node(author_id, label, rect) } else { button_node(author_id, label, rect) }
             });
-            if part == GalleryPart::NewDrawing {
-                let d = gm::PHONE_NEW_DISC.min(target);
-                let disc = Rect::new(rect.x + (rect.width - d) * 0.5, row.at(d), d, d);
-                Button::new(CapyButton::Suggested, disc).icon(icon).circle().state(state).paint(ctx, theme);
-            } else {
-                Button::new(CapyButton::Ghost, rect).icon(icon).circle().state(state).paint(ctx, theme);
-            }
-            parts.push((part, rect));
+            Button::new(CapyButton::Ghost, rect).icon(icon).circle().state(state).paint(ctx, theme);
         }
     }
     if !spec.phone_portrait && (content.select_mode || content.is_trash) {
@@ -986,7 +1001,7 @@ pub(crate) fn paint_import_progress<O: Copy + Eq + std::hash::Hash>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ctk::{ButtonCatalog, Component, Components, Interaction, PaintCtx, SceneAssembly};
+    use ctk::{Component, Components, PaintCtx, SceneAssembly};
     use ctk_scene::TransformTree;
 
     struct Probe<F>(Option<F>);
@@ -1019,32 +1034,6 @@ mod tests {
         let mut target = assembly.splice_target();
         comps.build_scene(&(), size, 1.0, &mut target);
         out.unwrap()
-    }
-
-    #[test]
-    fn desktop_new_drawing_chip_fits_full_button_label_and_icon() {
-        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            with_ctx([1440.0, 900.0], |ctx| {
-                let chip = ActionChip {
-                    part: GalleryPart::NewDrawing,
-                    author_id: "gallery-new",
-                    label: "New",
-                    a11y_label: "New",
-                    icon: Some("list-add-symbolic"),
-                    class: CapyButton::Suggested,
-                    enabled: true,
-                    menu: false,
-                };
-                let width = measure_chip_width(ctx, &theme, &chip, gm::BAR_BUTTON_MIN_WIDTH);
-                let style = theme.button_style(chip.class, ctx.tone, Interaction::NONE);
-                let text_w = ctx.measure_text(chip.label, style.text, None).width;
-                let inner_text_space = width - style.pad_x * 2.0 - style.icon_size - style.gap;
-                assert!(
-                    inner_text_space >= text_w,
-                    "chip width {width} leaves {inner_text_space}px for label needing {text_w}px"
-                );
-            });
-        }
     }
 
     #[test]

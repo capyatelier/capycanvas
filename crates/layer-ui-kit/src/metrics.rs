@@ -296,7 +296,6 @@ pub mod gallery {
     pub const WINDOW_DIVIDER_HEIGHT: f32 = 20.0;
     pub const WINDOW_DIVIDER_GAP: f32 = 16.0;
     pub const PHONE_BAR_GAP: f32 = 2.0;
-    pub const PHONE_NEW_DISC: f32 = 34.0;
     pub const PHONE_TITLE_PAD_X: f32 = 6.0;
     pub const SIDEBAR_MIN_VIEWPORT_WIDTH: f32 = 720.0;
     pub const PHONE_TOP_PAD_X: f32 = 4.0;

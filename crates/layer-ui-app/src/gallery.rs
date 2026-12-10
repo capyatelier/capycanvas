@@ -511,7 +511,7 @@ impl GalleryScreenComponent {
             select_all_label: select_all_label.as_ref(),
             selection_count_label: selection_count_label.as_deref(),
             has_selection: gallery.selected_count > 0,
-            new_label: new_label.as_ref(),
+            chrome_hidden: !phone && snap.settings.settings.gallery_sidebar_hidden,
             import_label: import_label.as_ref(),
             share_label,
             duplicate_label: duplicate_label.as_ref(),
@@ -832,8 +832,8 @@ impl GalleryScreenComponent {
                     ctx.state_mut().gallery_phone_sidebar_open = !ctx.state().gallery_phone_sidebar_open;
                     Update::consumed().with_rebuild()
                 } else {
-                    let next = !ctx.state().gallery_sidebar_open;
-                    Update::intent(AppIntent::from(UiAction::GallerySidebar { open: next }))
+                    let open = snap.settings.settings.gallery_sidebar_hidden;
+                    Update::intent(AppIntent::from(UiAction::GallerySidebar { open }))
                         .with_consumed(true)
                         .with_rebuild()
                 }
@@ -3143,6 +3143,63 @@ mod tests {
                 let label = menu_label(&menu, action.clone());
                 assert!(label.ends_with('…'), "{language:?}: the {action:?} menu item opens a dialog: {label:?}");
             }
+        }
+    }
+
+    #[test]
+    fn the_capy_hides_and_shows_every_bar_control_but_itself_and_new_at_any_window_width() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        for viewport in [[1440.0_f32, 900.0_f32], [700.0, 900.0]] {
+            let size = [viewport[0] as u32, viewport[1] as u32];
+            let mut session = test_session_with_preset(Platform::Gtk, size, WorkspacePreset::Illustrator);
+            let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                items: vec![sample_drawing("Alpha", false, false)],
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            let mut now = 1_000_000_000;
+            let mut shown = |host: &mut WorkspaceHost, hidden: bool| {
+                let mut snap = (*gallery_snapshot(&base, view.clone())).clone();
+                Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_hidden = hidden;
+                host.update_snapshot(Arc::new(snap), 0);
+                let mut tree = None;
+                for _ in 0..2 {
+                    now += 1_000_000_000;
+                    let _ = host.build_scene(viewport, 1.0, Some(false), now);
+                    tree = Some(host.build_accessibility_tree());
+                }
+                let tree = tree.unwrap();
+                let ids: BTreeSet<String> = tree.nodes.iter().filter_map(|(_, n)| n.author_id().filter(|id| id.starts_with("gallery-")).map(str::to_owned)).collect();
+                (tree, ids)
+            };
+            let (tree, ids) = shown(&mut host, false);
+            for id in ["gallery-capy", "gallery-new", "gallery-select", "gallery-import"] {
+                assert!(ids.contains(id), "{viewport:?}: {id} with the chrome shown: {ids:?}");
+            }
+            let (capy, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("gallery-capy")).unwrap();
+            let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *capy, data: None };
+            let out = host.apply_accessibility_action(request, 3);
+            assert!(
+                out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebar { open: false })))),
+                "{viewport:?}: the Capy hides the chrome"
+            );
+            let (tree, ids) = shown(&mut host, true);
+            assert!(ids.contains("gallery-capy") && ids.contains("gallery-new"), "{viewport:?}: {ids:?}");
+            for id in ["gallery-select", "gallery-import"] {
+                assert!(!ids.contains(id), "{viewport:?}: {id} hides with the chrome: {ids:?}");
+            }
+            assert!(!ids.iter().any(|id| id.starts_with("gallery-crumb") || id.starts_with("gallery-sidebar")), "{viewport:?}: {ids:?}");
+            let (capy, _) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("gallery-capy")).unwrap();
+            let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: *capy, data: None };
+            let out = host.apply_accessibility_action(request, 3);
+            assert!(
+                out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebar { open: true })))),
+                "{viewport:?}: the Capy shows the chrome again"
+            );
         }
     }
 }

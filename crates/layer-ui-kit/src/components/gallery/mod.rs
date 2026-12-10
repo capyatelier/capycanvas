@@ -205,7 +205,7 @@ pub struct GalleryScreenContent<'a> {
     pub select_all_label: &'a str,
     pub selection_count_label: Option<&'a str>,
     pub has_selection: bool,
-    pub new_label: &'a str,
+    pub chrome_hidden: bool,
     pub import_label: &'a str,
     pub share_label: Option<&'a str>,
     pub duplicate_label: &'a str,

@@ -13,7 +13,7 @@ use crate::components::breadcrumb::Crumb;
 
 struct Probe<F>(Option<F>);
 
-impl<F: FnOnce(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
+impl<F: FnMut(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
     type Key = u8;
     type BuildCtx<'a> = ();
     type EventCtx<'a> = ();
@@ -23,7 +23,7 @@ impl<F: FnOnce(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
         0
     }
     fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, LocalHit, u8>) {
-        if let Some(f) = self.0.take() {
+        if let Some(f) = self.0.as_mut() {
             f(out);
         }
     }
@@ -51,6 +51,8 @@ struct Bar {
     sidebar_expanded: bool,
     sidebar_folders: usize,
     sidebar_scroll_y: f32,
+    chrome_hidden: bool,
+    hover: Option<GalleryPart>,
 }
 
 impl Bar {
@@ -67,6 +69,8 @@ impl Bar {
             sidebar_expanded: true,
             sidebar_folders: 1,
             sidebar_scroll_y: 0.0,
+            chrome_hidden: false,
+            hover: None,
         }
     }
 
@@ -208,7 +212,7 @@ impl Bar {
             select_all_label: "Select All",
             selection_count_label: self.select_mode.then_some("2 selected"),
             has_selection: self.select_mode,
-            new_label: "New",
+            chrome_hidden: self.chrome_hidden,
             import_label: "Import",
             share_label: Some("Share…"),
             duplicate_label: "Duplicate",
@@ -245,16 +249,34 @@ impl Bar {
             downloading_badge: "Downloading…",
             import_notes_badge: "Import notes",
         };
-        let mut out = None;
-        let mut comps = Components::new();
-        comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
-            let mount = ctx.mount_id(&0).expect("probe mount");
-            out = Some(mount_gallery_screen(ctx, 0u8, mount, theme, &content).1);
-        })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0);
-        let mut target = assembly.splice_target();
-        comps.build_scene(&(), self.viewport, 1.0, &mut target);
-        (out.expect("gallery mounted"), assembly)
+        let build = |hover: Option<GalleryPart>, mount_hint: Option<ctk::MountId>| {
+            let mut out = None;
+            let mut mounted_at = None;
+            let mut comps = Components::new();
+            if let (Some(part), Some(mount)) = (hover, mount_hint) {
+                comps.set_hover(Some((0u8, LocalHit { mount, local: ctk::LocalHitId(0), part_key: part.key() })));
+            }
+            comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+                let mount = ctx.mount_id(&0).expect("probe mount");
+                mounted_at = Some(mount);
+                out = Some(mount_gallery_screen(ctx, 0u8, mount, theme, &content).1);
+            })));
+            let mut assembly = SceneAssembly::new(TransformTree::new(), self.viewport, 1.0, 0.0);
+            let mut target = assembly.splice_target();
+            comps.build_scene(&(), self.viewport, 1.0, &mut target);
+            drop(comps);
+            (out.expect("gallery mounted"), assembly, mounted_at)
+        };
+        let (out, assembly, mount) = build(None, None);
+        let (out, assembly) = match self.hover {
+            Some(part) => {
+                let (hovered, assembly, again) = build(Some(part), mount);
+                assert_eq!(again, mount, "a fresh probe mounts at the same id");
+                (hovered, assembly)
+            }
+            None => (out, assembly),
+        };
+        (out, assembly)
     }
 }
 
@@ -309,7 +331,7 @@ fn gallery_window_controls_sit_behind_a_divider_after_even_action_gaps() {
     let (select, import, new) = (rect(GalleryPart::SelectToggle), rect(GalleryPart::Import), rect(GalleryPart::NewDrawing));
     assert_eq!(import.x - select.max_x(), gm::BAR_GAP);
     assert_eq!(new.x - import.max_x(), gm::BAR_GAP);
-    for button in [select, import, new] {
+    for button in [select, import] {
         assert_eq!(button.height, gm::BAR_BUTTON_HEIGHT);
     }
     let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
@@ -596,7 +618,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     select_all_label: "Select All",
                     selection_count_label: None,
                     has_selection: false,
-                    new_label: "New",
+                    chrome_hidden: false,
                     import_label: "Import",
                     share_label: None,
                     duplicate_label: "Duplicate",
@@ -1030,5 +1052,56 @@ fn an_empty_folder_or_recently_deleted_shows_one_muted_centred_line_and_nothing_
             assert!((run.rect.x + run.rect.width * 0.5 - (grid.x + grid.width * 0.5)).abs() < 1.0);
             assert_eq!(run.align, ctk_scene::TextAlign::Center);
         }
+    }
+}
+
+#[test]
+fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
+    let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
+    let tile = layer_ui::HeaderSize::Small.tile();
+    let zone = |hit: Rect| Rect::new(hit.x + (hit.width - tile) * 0.5, hit.y + (hit.height - tile) * 0.5, tile, tile);
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for bar in [Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }, Bar::phone(390.0, ROOT)] {
+            for chrome_hidden in [false, true] {
+                let mounted = Bar { chrome_hidden, ..bar.clone_shape() }.mount(&theme);
+                let top = mounted.spec.top_bar;
+                let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).expect("Capy");
+                let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("+ New");
+                assert_eq!((capy.width, capy.height), (new.width, new.height), "phone={} {capy:?} {new:?}", bar.phone);
+                assert!(((capy.x - top.x) - (top.max_x() - new.max_x())).abs() < 0.01, "phone={} {capy:?} {new:?} in {top:?}", bar.phone);
+                for (part, hit) in [(GalleryPart::Capy, capy), (GalleryPart::NewDrawing, new)] {
+                    let (_, hovered) = Bar { chrome_hidden, hover: Some(part), ..bar.clone_shape() }.mount_scene(&theme);
+                    let shaded = hovered.list.commands.iter().find_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect, shape, radii, fill, .. } if same_rect(*rect, zone(hit)) && fill[3] > 0.0 => Some((*shape, *radii)),
+                        _ => None,
+                    });
+                    assert_eq!(
+                        shaded,
+                        Some((theme.metrics.radius.corner_shape, ctk_scene::Radii::uniform(theme.metrics.radius.control))),
+                        "phone={} dark={}: hovering {part:?} shades a squircle",
+                        bar.phone,
+                        theme.palette.dark
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn hiding_the_chrome_leaves_a_bare_bar_with_only_the_capy_new_and_window_controls() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let (mounted, assembly) = Bar { chrome_hidden: true, ..Bar::desktop(1440.0, STACK) }.mount_scene(&theme);
+        let kept = |p: &GalleryPart| matches!(p, GalleryPart::Capy | GalleryPart::NewDrawing | GalleryPart::WindowControl(_));
+        assert!(mounted.bar_parts.iter().all(|(p, _)| kept(p)), "{:?}", mounted.bar_parts);
+        assert_eq!(mounted.bar_parts.iter().filter(|(p, _)| matches!(p, GalleryPart::WindowControl(_))).count(), 3);
+        let bar_fill = theme.gallery_tokens().bar_fill.0;
+        assert!(
+            !assembly.list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if same_rect(*rect, mounted.spec.top_bar) && *fill == bar_fill)),
+            "dark={}: the hidden chrome leaves no bar behind the Capy and +",
+            theme.palette.dark
+        );
+        let selecting = Bar { chrome_hidden: true, select_mode: true, ..Bar::desktop(1440.0, STACK) }.mount(&theme);
+        assert!(selecting.bar_parts.iter().any(|(p, _)| *p == GalleryPart::SelectToggle), "Done stays reachable while selecting");
     }
 }
