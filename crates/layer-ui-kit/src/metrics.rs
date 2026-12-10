@@ -333,6 +333,8 @@ pub mod gallery {
     pub const CLOUD_ICON_SIZE: f32 = 18.0;
     pub const STACK_SHEET_RISE: f32 = 6.0;
     pub const STACK_SHEET_INSET: f32 = 8.0;
+    pub const DRAG_GHOST_SCALE: f32 = 0.9;
+    pub const DRAG_GHOST_OPACITY: f32 = 0.85;
     pub const BANNER_HEIGHT: f32 = 44.0;
     pub const BANNER_PAD_X: f32 = 16.0;
     pub const BANNER_GAP: f32 = 10.0;

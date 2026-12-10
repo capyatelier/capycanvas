@@ -755,45 +755,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     if let Some(ghost) = content.drag_ghost
         && let Some(item) = content.items.get(ghost.index)
     {
-        let scope = ctk::PickupGhost { rect: ghost.rect, removing: false }.begin(ctx, theme);
-        match item {
-            GalleryItemSpec::Drawing(drawing) => {
-                tile::paint_drawing_tile(
-                    ctx,
-                    &mut controls,
-                    theme,
-                    &tokens,
-                    &spec,
-                    ghost.index,
-                    ghost.rect,
-                    drawing,
-                    None,
-                    content,
-                    false,
-                    &mut grid_children,
-                );
-            }
-            GalleryItemSpec::Stack(stack) => {
-                stack_tile::paint_stack_tile(
-                    ctx,
-                    &mut controls,
-                    theme,
-                    &tokens,
-                    &spec,
-                    ghost.index,
-                    ghost.rect,
-                    stack,
-                    None,
-                    content,
-                    false,
-                    &mut grid_children,
-                );
-            }
-            GalleryItemSpec::Importable(file) => {
-                tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, ghost.index, ghost.rect, file, content, &mut grid_children);
-            }
-        }
-        scope.end(ctx);
+        paint_drag_ghost(ctx, theme, &tokens, &spec, ghost.rect, item);
     }
 
     if ctx.declares_a11y() {
@@ -891,6 +853,36 @@ pub(crate) fn paint_pill<T, O>(
         .max_lines(Some(1))
         .text_truncate(ctk_scene::TextTruncate::Ellipsis)
         .finish();
+}
+
+fn paint_drag_ghost<O: Copy + Eq + std::hash::Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    theme: &CapyTheme,
+    tokens: &GalleryTokens,
+    spec: &GalleryLayoutSpec,
+    cell: Rect,
+    item: &GalleryItemSpec<'_>,
+) {
+    let (picture, texture) = match item {
+        GalleryItemSpec::Drawing(drawing) => (spec.drawing_rect_for_cell(cell, drawing.aspect_ratio), drawing.preview_texture),
+        GalleryItemSpec::Stack(stack) => (stack_tile::stack_layers(spec, cell, stack.cover_aspect).cover, stack.cover),
+        GalleryItemSpec::Importable(file) => (tile::importable_rect(spec, cell, file), file.preview_texture),
+    };
+    let width = picture.width * gm::DRAG_GHOST_SCALE;
+    let height = picture.height * gm::DRAG_GHOST_SCALE;
+    let rect = Rect::new(picture.x + (picture.width - width) * 0.5, picture.y + (picture.height - height) * 0.5, width, height);
+    let radii = Radii::uniform(tokens.card_radius);
+    let shadow = ctk::ReorderCatalog::reorder_style(theme, ctx.tone).ghost_shadow;
+    let overlay = ctx.begin_overlay();
+    ctx.with_opacity(gm::DRAG_GHOST_OPACITY, |ctx| {
+        ctx.declare(rect).shape(tokens.corner_shape).radii(radii).fill(tokens.preview_paper).shadow(shadow).finish();
+        if let Some(texture) = texture {
+            ctx.with_clip(rect, radii, |ctx| {
+                ctx.declare(rect).image(texture, [0.0, 0.0, 1.0, 1.0], ctk_scene::Color::WHITE).finish();
+            });
+        }
+    });
+    ctx.end_overlay(overlay);
 }
 
 pub(crate) fn paint_select_check<T, O>(
