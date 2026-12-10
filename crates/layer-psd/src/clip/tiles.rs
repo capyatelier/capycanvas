@@ -79,7 +79,7 @@ pub enum Packing {
     Ink,
 }
 
-pub fn packing(attr: &OffscreenAttr, is_mask: bool) -> Option<Packing> {
+pub fn packing(attr: &OffscreenAttr, is_mask: bool, shows_black_only: bool) -> Option<Packing> {
     if attr.bit_packed {
         return None;
     }
@@ -87,7 +87,7 @@ pub fn packing(attr: &OffscreenAttr, is_mask: bool) -> Option<Packing> {
         (true, 1, 0) | (true, 0, 1) => Some(Packing::Mask),
         (false, 1, 4) => Some(Packing::Color),
         (false, 1, 1) => Some(Packing::Gray),
-        (false, 1, 0) => Some(Packing::Ink),
+        (false, 1, 0) if shows_black_only => Some(Packing::Ink),
         _ => None,
     }
 }

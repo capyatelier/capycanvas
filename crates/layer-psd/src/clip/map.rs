@@ -74,7 +74,7 @@ struct ClipLayer {
     render_mipmap: i64, mask_mipmap: i64, use_palette_color: i64, palette_rgb: Option<[i64; 3]>,
     draw_color_enable: i64, draw_color_rgb: [i64; 3],
     filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
-    has_text: bool, has_vector_fields: bool, has_frame: bool, has_3d: bool,
+    has_text: bool, has_vector_fields: bool, has_frame: bool, has_3d: bool, shows_black_only: bool,
 }
 
 struct ClipMetadata {
@@ -193,6 +193,7 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
                 || col_i(&lt, r, "VectorNormalBalloonIndex").unwrap_or(0) > 0,
             has_frame: col_i(&lt, r, "ComicFrameLineMipmap").unwrap_or(0) > 0 || col_on(&lt, r, "FrameBorderInfo"),
             has_3d: col_on(&lt, r, "Layer3DObjectInfo") || col_on(&lt, r, "Layer3DModelData") || col_on(&lt, r, "Layer3DLayerInfo"),
+            shows_black_only: [col_i(&lt, r, "LayerColorTypeIndex"), col_i(&lt, r, "LayerColorTypeBlackChecked"), col_i(&lt, r, "LayerColorTypeWhiteChecked")] == [Some(1), Some(1), Some(0)],
         };
         let kept = [&layer.filter_info, &layer.gradation_info, &layer.effect_info].into_iter().flatten().map(Vec::len).sum::<usize>() + layer.name.len();
         admission.charge_retained(kept as u64)?;
@@ -557,7 +558,7 @@ enum BitmapLookup {
 
 #[allow(clippy::too_many_arguments)]
 fn resolve_and_decode_bitmap(
-    meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt, mipmap_id: i64, is_mask: bool,
+    meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt, mipmap_id: i64, is_mask: bool, shows_black_only: bool,
     version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<BitmapLookup, PsdImportError> {
     if mipmap_id == 0 { return Ok(BitmapLookup::Absent); }
@@ -566,7 +567,7 @@ fn resolve_and_decode_bitmap(
     let Some((block_key, attr_bytes)) = meta.offscreen.get(&offscr_id) else { return Ok(BitmapLookup::Damaged) };
     let Some(&(offset, len)) = index.exta.get(block_key) else { return Ok(BitmapLookup::Damaged) };
     let Some(attr) = parse_offscreen_attribute(attr_bytes) else { return Ok(BitmapLookup::Damaged) };
-    let Some(packing) = packing(&attr, is_mask) else { return Ok(BitmapLookup::Unreadable) };
+    let Some(packing) = packing(&attr, is_mask, shows_black_only) else { return Ok(BitmapLookup::Unreadable) };
     admission.check_working(len)?;
     let raw = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
     let Some(blocks) = parse_exta_blocks(&raw, cancelled)? else { return Ok(BitmapLookup::Damaged) };
@@ -821,7 +822,7 @@ fn build_layer_record(
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
     if need_pixels {
-        match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, version, max_dim, admission, cancelled)? {
+        match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, version, max_dim, admission, cancelled)? {
             BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => {
                 let left = i64::from(bmp.offset_x).saturating_add(layer.offset_x).saturating_add(layer.render_offscr_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
                 let top = i64::from(bmp.offset_y).saturating_add(layer.offset_y).saturating_add(layer.render_offscr_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
@@ -836,7 +837,7 @@ fn build_layer_record(
     }
 
     let mut mask = MaskData::None;
-    match resolve_and_decode_bitmap(meta, index, source, layer.mask_mipmap, true, version, max_dim, admission, cancelled)? {
+    match resolve_and_decode_bitmap(meta, index, source, layer.mask_mipmap, true, false, version, max_dim, admission, cancelled)? {
         BitmapLookup::Decoded(mbmp) => {
             let left = i64::from(mbmp.offset_x).saturating_add(layer.mask_offset_x).saturating_add(layer.offset_x).saturating_add(layer.mask_offscr_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
             let top = i64::from(mbmp.offset_y).saturating_add(layer.mask_offset_y).saturating_add(layer.offset_y).saturating_add(layer.mask_offscr_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;

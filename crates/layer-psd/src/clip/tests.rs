@@ -316,6 +316,7 @@ struct TestLayer {
     has_text: bool,
     has_frame: bool,
     has_3d: bool,
+    expression_color: Option<[i64; 3]>,
 }
 
 impl TestLayer {
@@ -347,6 +348,7 @@ impl TestLayer {
             has_text: false,
             has_frame: false,
             has_3d: false,
+            expression_color: None,
         }
     }
 
@@ -383,10 +385,13 @@ impl TestLayer {
             SqlValue::Int(i64::from(self.has_frame)),
             if self.has_3d { SqlValue::Blob(vec![1, 2]) } else { SqlValue::Null },
         ]
+        .into_iter()
+        .chain((0..3).map(|i| self.expression_color.map_or(SqlValue::Null, |color| SqlValue::Int(color[i]))))
+        .collect()
     }
 }
 
-const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB)";
+const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER)";
 
 struct ClipBuilder {
     width: f64,
@@ -1337,6 +1342,7 @@ fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
     let gray_tile: Vec<u8> = std::iter::repeat_n(255u8, 256 * 256).chain(std::iter::repeat_n(90u8, 256 * 256)).collect();
     b.add_packed(10, 256, 256, &[Some(zip_compress(&gray_tile))], 1, false);
     b.add_packed(11, 256, 256, &[Some(compress_mask_tile(128))], 0, false);
+    b.add_packed(12, 256, 256, &[Some(compress_mask_tile(128))], 0, false);
     let mut root = TestLayer::base(1, "Root");
     root.folder = 1;
     root.first_child = 2;
@@ -1345,12 +1351,20 @@ fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
     gray.next = 3;
     let mut ink = TestLayer::base(3, "Ink");
     ink.render_mipmap = 11;
-    b.layers = vec![root, gray, ink];
+    ink.expression_color = Some([1, 1, 0]);
+    ink.next = 4;
+    let mut both = TestLayer::base(4, "Black and white");
+    both.render_mipmap = 12;
+    both.expression_color = Some([1, 1, 1]);
+    b.layers = vec![root, gray, ink, both];
 
     let outcome = import_psd_bytes(&b.build(), "gray.clip", &PsdImportLimits::default(), &cancel).unwrap();
-    let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
-    assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Gray"), 10, 10), [90, 90, 90, 255]);
-    assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Ink"), 10, 10), [0, 0, 0, 128]);
+    let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o));
+    assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Gray").unwrap(), 10, 10), [90, 90, 90, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Ink").unwrap(), 10, 10), [0, 0, 0, 128]);
+    assert!(occurrence("Black and white").is_none());
+    let unsupported: Vec<_> = outcome.report.items.iter().filter(|i| i.kind == ReportKind::UnsupportedLayerPixels).map(|i| i.layer_name.as_deref()).collect();
+    assert_eq!(unsupported, [Some("Black and white")]);
 }
 
 #[test]
