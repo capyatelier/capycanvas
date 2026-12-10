@@ -253,4 +253,45 @@ mod tests {
         }
         assert!(read("AndroidManifest.xml").contains(r#"android:theme="@style/CapyLaunch""#));
     }
+
+    #[test]
+    fn web_page_declares_the_launch_cover_of_each_theme_and_view_before_its_scripts_load() {
+        use layer_ui::gallery::ScreenMode;
+        use layer_ui::{BROWSER_SETTINGS_KEY, LAUNCH_DOWNLOAD_END, LAUNCH_WASM_END, THEME_HINT_KEY, Theme};
+        let settings = layer_ui::Settings::default();
+        let variables = |theme: Theme, screen: ScreenMode| {
+            let background = CapyTheme::for_theme(&settings, theme, layer_ui::Platform::Web).launch_background(screen);
+            let colors = layer_ui::LaunchColors::over(&settings.palette(theme, layer_ui::Platform::Web, None), crate::hex_from_color(background));
+            format!(
+                "--launch-background: {}; --launch-mark: {}; --launch-notice: {}; --launch-track: {}; --launch-fill: {};",
+                colors.background, colors.mark, colors.notice, colors.track, colors.fill
+            )
+        };
+        let geometry = format!("--launch-bar-ratio: {LAUNCH_BAR_WIDTH_RATIO}; --launch-bar-height: {LAUNCH_BAR_HEIGHT}px; --launch-gap: {LAUNCH_CAPTION_GAP}px; --launch-download-end: {LAUNCH_DOWNLOAD_END}; --launch-wasm-end: {LAUNCH_WASM_END};");
+        let expected = format!(
+            r#"<script>
+try {{
+  const hint = localStorage.getItem("{THEME_HINT_KEY}");
+  if (hint === "light" || hint === "dark") document.documentElement.dataset.theme = hint;
+  if ((JSON.parse(localStorage.getItem("{BROWSER_SETTINGS_KEY}") ?? "{{}}").last_view?.screen ?? "gallery") === "gallery")
+    document.documentElement.dataset.launchView = "gallery";
+}} catch {{}}
+</script>
+<style>
+:root {{ color-scheme: dark light; {geometry} {dark} }}
+:root[data-launch-view="gallery"] {{ {dark_gallery} }}
+@media (prefers-color-scheme: light) {{ :root:not([data-theme]) {{ {light} }} :root:not([data-theme])[data-launch-view="gallery"] {{ {light_gallery} }} }}
+:root[data-theme="dark"] {{ color-scheme: dark; {dark} }}
+:root[data-theme="dark"][data-launch-view="gallery"] {{ {dark_gallery} }}
+:root[data-theme="light"] {{ color-scheme: light; {light} }}
+:root[data-theme="light"][data-launch-view="gallery"] {{ {light_gallery} }}
+</style>"#,
+            dark = variables(Theme::Dark, ScreenMode::Canvas),
+            light = variables(Theme::Light, ScreenMode::Canvas),
+            dark_gallery = variables(Theme::Dark, ScreenMode::Gallery),
+            light_gallery = variables(Theme::Light, ScreenMode::Gallery),
+        );
+        let page = std::fs::read_to_string(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-web-gpu/index.html")).unwrap();
+        assert!(page.contains(&expected), "apps/layer-web-gpu/index.html must declare\n{expected}");
+    }
 }

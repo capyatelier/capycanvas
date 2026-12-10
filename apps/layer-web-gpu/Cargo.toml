@@ -8,10 +8,6 @@ license.workspace = true
 [lib]
 crate-type = ["cdylib", "rlib"]
 
-[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-layer-ui = { path = "../../crates/layer-ui" }
-layer-ui-kit = { path = "../../crates/layer-ui-kit" }
-
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 ctk-loop = { path = "../../crates/ctk-loop" }
 ctk-runtime = { path = "../../crates/ctk-runtime" }

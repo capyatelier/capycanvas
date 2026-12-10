@@ -73,7 +73,7 @@ launch cover's colours, that it hands over to the app with no frame showing neit
 throttled network with an identity and a gzip Wasm, and again from the browser
 cache, and checks that the splash bar appears, rises monotonically through the
 download and compile segments, and that the page hands off only after the app has
-presented a frame; `node --test apps/layer-web-gpu/launch-progress.test.mjs` covers its progress model;
+presented a frame; `node --test apps/layer-web-gpu/launch-progress.test.mjs` covers its progress model and the launch cover colours of the page's first frame;
 `node crates/ctk-web/smoke/teardown.mjs` checks that a ctk web app launches in
 Chromium and with Safari's resize observer, which lacks device-pixel boxes, and
 that closing it detaches its canvases and listeners before teardown finishes;

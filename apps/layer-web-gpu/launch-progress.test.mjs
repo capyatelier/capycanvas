@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import {readFileSync} from "node:fs";
 import test from "node:test";
+import {runInNewContext} from "node:vm";
 import {compileFraction, countedWasm, createLaunchProgress, launchSegments, wasmTotal} from "./launch-progress.js";
 
 const segments = {download: 0.5, wasm: 0.75};
@@ -107,4 +109,41 @@ test("the counting stream passes every byte through and reports the end once", a
   assert.equal((await wrapped.arrayBuffer()).byteLength, 8);
   assert.deepEqual(counts, [3, 8]);
   assert.equal(ended, 1);
+});
+
+function firstPaintCover(system, saved) {
+  const page = readFileSync(new URL("./index.html", import.meta.url), "utf8");
+  const script = page.match(/<script>([^<]*localStorage[^<]*)<\/script>/)?.[1];
+  const style = page.match(/<style>([^<]*--launch-background:[^<]*)<\/style>/)?.[1];
+  assert.ok(script && style, "index.html declares the launch cover before its scripts load");
+  const dataset = {};
+  runInNewContext(script, {document: {documentElement: {dataset}}, localStorage: {getItem: (key) => saved[key] ?? null}});
+  const attribute = (name) => dataset[name.replace(/-(\w)/g, (_, letter) => letter.toUpperCase())];
+  const matches = (selector) => [...selector.matchAll(/(:not\()?\[data-([\w-]+)(?:="(\w+)")?\]/g)]
+    .every(([, not, name, value]) => !not === (value === undefined ? attribute(name) !== undefined : attribute(name) === value));
+  const rules = [];
+  let media = null;
+  for (const [token, scheme, selector, body] of style.matchAll(/@media \(prefers-color-scheme: (\w+)\) \{|(:root[^{}]*)\{([^}]*)\}|\}/g)) {
+    if (scheme) media = scheme;
+    else if (token === "}") media = null;
+    else if ((media ?? system) === system && matches(selector)) rules.push({specificity: selector.split("[").length, body});
+  }
+  const variables = Object.fromEntries(rules.sort((a, b) => a.specificity - b.specificity)
+    .flatMap(({body}) => [...body.matchAll(/--launch-(\w+): ([^;]+);/g)].map(([, name, value]) => [name, value])));
+  return {background: variables.background, mark: variables.mark};
+}
+
+test("the first frame paints the launch cover of the saved theme, else the system's, and of the last view", () => {
+  const covers = new Map();
+  const light = (hex) => parseInt(hex.slice(1, 3), 16) > 127;
+  for (const system of ["light", "dark"]) for (const hint of [null, "light", "dark"]) for (const screen of [null, "gallery", "canvas"]) {
+    const saved = {"capy-theme-hint": hint, "layer.preferences.v1": screen && JSON.stringify({last_view: {screen}})};
+    const key = `${hint ?? system} ${screen ?? "gallery"}`, cover = firstPaintCover(system, saved);
+    assert.match(`${cover.background} ${cover.mark}`, /^#[0-9a-f]{6} #[0-9a-f]{6}$/, key);
+    assert.equal(light(cover.background), (hint ?? system) === "light", `${key} background ${cover.background}`);
+    assert.equal(light(cover.mark), (hint ?? system) === "dark", `${key} mark ${cover.mark}`);
+    if (!covers.has(key)) covers.set(key, cover);
+    assert.deepEqual(cover, covers.get(key), `${key} under the system ${system}`);
+  }
+  assert.equal(new Set([...covers.values()].map((cover) => cover.background)).size, 4, "gallery and drawing covers differ in each theme");
 });

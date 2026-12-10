@@ -54,7 +54,7 @@ for (const [platform, profile, explicit, expected] of [
     const bin = mkdtempSync(join(tmpdir(), "capy-profile-"));
     t.after(() => rmSync(bin, { recursive: true, force: true }));
     const log = join(bin, "commands.jsonl");
-    for (const tool of ["bash", "cargo", "wasm-bindgen", "python3", "cp", "awk"]) {
+    for (const tool of ["bash", "cargo", "wasm-bindgen", "python3", "cp"]) {
       writeFileSync(join(bin, tool), `#!${process.execPath}
 require("node:fs").appendFileSync(process.env.COMMAND_LOG,
   JSON.stringify([${JSON.stringify(tool)}, ...process.argv.slice(2)]) + "\\n");

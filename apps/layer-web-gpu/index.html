@@ -18,7 +18,23 @@
 <meta name="twitter:card" content="summary_large_image">
 <script type="application/ld+json">{"@context":"https://schema.org","@type":"WebSite","name":"Capy Canvas Editor","alternateName":"CapyCanvas Editor","url":"https://editor.capycanvas.art/"}</script>
 <link rel="manifest" href="manifest.webmanifest">
-@@launch-theme@@
+<script>
+try {
+  const hint = localStorage.getItem("capy-theme-hint");
+  if (hint === "light" || hint === "dark") document.documentElement.dataset.theme = hint;
+  if ((JSON.parse(localStorage.getItem("layer.preferences.v1") ?? "{}").last_view?.screen ?? "gallery") === "gallery")
+    document.documentElement.dataset.launchView = "gallery";
+} catch {}
+</script>
+<style>
+:root { color-scheme: dark light; --launch-bar-ratio: 0.5; --launch-bar-height: 4px; --launch-gap: 18px; --launch-download-end: 0.5; --launch-wasm-end: 0.75; --launch-background: #333333; --launch-mark: #fafafb; --launch-notice: #bcbcbc; --launch-track: #4b4b4b; --launch-fill: #9a9a9a; }
+:root[data-launch-view="gallery"] { --launch-background: #363636; --launch-mark: #fafafb; --launch-notice: #bcbcbc; --launch-track: #4e4e4e; --launch-fill: #9b9b9c; }
+@media (prefers-color-scheme: light) { :root:not([data-theme]) { --launch-background: #b8b8b8; --launch-mark: #2e2e32; --launch-notice: #666666; --launch-track: #a7a7a8; --launch-fill: #717173; } :root:not([data-theme])[data-launch-view="gallery"] { --launch-background: #e9e9e9; --launch-mark: #2e2e32; --launch-notice: #666666; --launch-track: #d3d3d3; --launch-fill: #89898b; } }
+:root[data-theme="dark"] { color-scheme: dark; --launch-background: #333333; --launch-mark: #fafafb; --launch-notice: #bcbcbc; --launch-track: #4b4b4b; --launch-fill: #9a9a9a; }
+:root[data-theme="dark"][data-launch-view="gallery"] { --launch-background: #363636; --launch-mark: #fafafb; --launch-notice: #bcbcbc; --launch-track: #4e4e4e; --launch-fill: #9b9b9c; }
+:root[data-theme="light"] { color-scheme: light; --launch-background: #b8b8b8; --launch-mark: #2e2e32; --launch-notice: #666666; --launch-track: #a7a7a8; --launch-fill: #717173; }
+:root[data-theme="light"][data-launch-view="gallery"] { --launch-background: #e9e9e9; --launch-mark: #2e2e32; --launch-notice: #666666; --launch-track: #d3d3d3; --launch-fill: #89898b; }
+</style>
 <style>
 :root { --launch-mark-size: min(252px, calc(0.4 * min(100vw, 100dvh))); --launch-bar-width: calc(var(--launch-mark-size) * var(--launch-bar-ratio)); }
 html, body { margin: 0; height: 100%; overflow: hidden; background: var(--launch-background); user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; touch-action: none; }
