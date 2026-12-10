@@ -258,8 +258,9 @@ impl WorkspaceController {
         let drag = self.drag.as_ref().filter(|d| d.is_held())?;
         let WorkspaceDragKind::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(gid), move_group: false, pending_tab: None, origin_bounds } = drag.payload.contact else { return None };
         if gid != group { return None; }
-        match drag_pres.and_then(|p| p.tab.as_ref().filter(|t| t.group == group && t.panel == panel).map(|t| (p.position[0], t))) {
-            Some((px, tab)) => Some((panel, tab.preview.bounds.x + drag.current()[0] - px, tab.preview.bounds.width)),
+        match drag_pres {
+            Some(p) => p.tab.as_ref().filter(|t| t.group == group && t.panel == panel)
+                .map(|tab| (panel, tab.preview.bounds.x + drag.current()[0] - p.position[0], tab.preview.bounds.width)),
             None => Some((panel, origin_bounds.x + drag.delta()[0], origin_bounds.width)),
         }
     }
@@ -2738,6 +2739,35 @@ mod tests {
             let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0] + 140.0 * 0.37, start[1]], vp, t);
             for action in up.into_ui_actions() { session.dispatch(action).unwrap(); }
         }
+    }
+
+    #[test]
+    fn tearing_a_tab_out_leaves_the_remaining_tab_active() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let group = session.state().workspace.layout.panel_group(Panel::Palettes).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut cur_snap = snap(&mut session, None, 1);
+        host.update_snapshot(cur_snap.clone(), 0);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        let tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).expect("Palettes tab");
+        let start = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
+        let mut drag_to = |host: &mut WorkspaceHost, phase, point: [f32; 2], seq: u64, t: u64| {
+            for action in host.pointer_event(phase, PointerButton::Primary, point, vp, t).into_ui_actions() {
+                let _ = session.dispatch(action);
+            }
+            cur_snap = snap(&mut session, Some(&cur_snap), seq);
+            host.update_snapshot(cur_snap.clone(), t);
+            let _ = host.build_scene(vp, 1.0, Some(true), t);
+        };
+        drag_to(&mut host, ContactPhase::Down, start, 2, 10_000_000);
+        drag_to(&mut host, ContactPhase::Move, [start[0] + 4.0, start[1] + 30.0], 3, 15_000_000);
+        assert_eq!(host.dragged_tab(group), Some(Panel::Palettes), "a tab dragged along its strip is drawn as the active tab");
+        drag_to(&mut host, ContactPhase::Move, [720.0, 360.0], 4, 20_000_000);
+        let remaining = host.resolved_layout().and_then(|layout| layout.groups.iter().find(|g| g.id == group)).expect("the group keeps its other tab");
+        assert!(!remaining.panels.contains(&Panel::Palettes), "the torn-out tab left its group");
+        assert_eq!(host.dragged_tab(group), None, "once torn out, the group draws its remaining tab {:?} as active", remaining.active);
     }
 
     #[test]

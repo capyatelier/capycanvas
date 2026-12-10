@@ -2121,6 +2121,10 @@ impl WorkspaceHost {
         let active = self.state.snapshot.as_ref().is_some_and(|snap| snap.layout.workspace.layout.active_panel(panel) == Some(panel));
         (pressed, drag_pres.is_some() || self.state.workspace.tab_strip_dragging(group, drag_pres), active)
     }
+    #[cfg(test)] pub(crate) fn dragged_tab(&self, group: u32) -> Option<Panel> {
+        let drag_pres = self.state.snapshot.as_deref().and_then(|snap| self.state.workspace.drag_presentation(snap));
+        self.state.workspace.dragged_tab(group, drag_pres).map(|(panel, _, _)| panel)
+    }
     #[cfg(test)] pub(crate) fn popups_len(&self) -> usize {
         self.components.mounts().get(&ComponentKey::Popups).map_or(0, |mount| self.state.layout.parts.overlay_len(mount))
     }
