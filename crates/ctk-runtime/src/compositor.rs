@@ -950,6 +950,8 @@ struct CompositorLoop<App: CtkApp> {
     outgoing_scene: Option<SceneTransaction>,
     latest_frame: Option<Arc<crate::state::Frame>>,
     backdrop_source: Option<Arc<dyn BackdropSource>>,
+    backdrop_revision: u64,
+    last_backdrop_texture: Option<wgpu::Texture>,
     host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
     motion: CompositorMotionState,
     scroll_order: ScrollInputOrder,
@@ -1177,6 +1179,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             outgoing_scene: None,
             latest_frame: None,
             backdrop_source: None,
+            backdrop_revision: 1,
+            last_backdrop_texture: None,
             host_texture_revisions: HashMap::new(),
             motion: CompositorMotionState::new(),
             scroll_order: ScrollInputOrder::default(),
@@ -1492,6 +1496,13 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
 
         let backdrop_opt = self.backdrop_source.as_ref().and_then(|src| src.latest());
+        let backdrop_texture = backdrop_opt.as_ref().map(|b| &b.texture);
+        if self.last_backdrop_texture.as_ref() != backdrop_texture
+            || backdrop_opt.as_ref().is_some_and(|b| !b.damage.is_empty())
+        {
+            self.backdrop_revision += 1;
+            self.last_backdrop_texture = backdrop_texture.cloned();
+        }
         if let (Some(backdrop), Some(frame)) = (backdrop_opt.as_ref(), self.latest_frame.as_ref()) {
             let glass = ctk_render::glass_damage(&frame.scene, &backdrop.damage);
             if !glass.is_empty() {
@@ -1763,7 +1774,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             .as_ref()
             .zip(backdrop_view.as_ref())
             .map(|(b, v)| BackdropBinding::new(v, b.extent, b.reprojection,
-                ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format())));
+                ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format()))
+                .with_revision(self.backdrop_revision));
         if let Some(outgoing) = self.outgoing_scene.take()
             && outgoing.display_list.viewport == base_scene.display_list.viewport
             && outgoing.display_list.scale == base_scene.display_list.scale

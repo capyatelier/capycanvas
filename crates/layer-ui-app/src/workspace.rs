@@ -287,6 +287,10 @@ impl WorkspaceController {
                 )
         })
     }
+    pub(crate) fn dragged_group_id(&self, resolved: &ResolvedLayout, snap: &UiSnapshot) -> Option<u32> {
+        let drag_pres = self.drag_presentation(snap);
+        resolved.groups.iter().find(|g| is_group_dragged(g.id, drag_pres, self.drag.as_ref())).map(|g| g.id)
+    }
     pub(crate) fn ordered_group_ids<'a>(
         &'a self, resolved: &'a ResolvedLayout, drag_pres: Option<&'a WorkspaceDragPresentation>,
     ) -> impl Iterator<Item = u32> + 'a {
@@ -896,6 +900,11 @@ impl MountedDockSurface {
         let moving = base_moving || resize_drag.is_some();
         let content_moving = base_moving || resize_drag.is_some_and(|d| !d.is_released());
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
+        let mode = match (elevated, mode) {
+            (true, ctk_scene::GlassMode::StillContentBlur) => ctk_scene::GlassMode::ElevatedBlur,
+            (true, ctk_scene::GlassMode::MovingOwnsBlur) => ctk_scene::GlassMode::ElevatedMovingBlur,
+            (_, mode) => mode,
+        };
         let glass = GlassState::new(mode, bd);
         let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
         let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
@@ -2729,5 +2738,96 @@ mod tests {
             let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0] + 140.0 * 0.37, start[1]], vp, t);
             for action in up.into_ui_actions() { session.dispatch(action).unwrap(); }
         }
+    }
+
+    #[test]
+    fn floating_panel_uses_elevated_blur_at_rest_and_sits_in_front_while_dragged() {
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        session.set_viewport(vp, [1600, 1000]).unwrap();
+        let mut host = WorkspaceHost::new();
+        let mut seq = 1u64;
+        let mut cur_snap = snap(&mut session, None, seq);
+        host.update_snapshot(cur_snap.clone(), 0);
+        let initial = host.build_scene(vp, 1.0, Some(true), 0);
+        assert_eq!(initial.scene.display_list.blur_levels, cur_snap.settings.palette_for(layer_ui::Theme::Dark).glass.blur.levels);
+        assert_eq!(initial.scene.display_list.blur_offset, cur_snap.settings.palette_for(layer_ui::Theme::Dark).glass.blur.offset);
+
+        let mut dispatch = |actions: Vec<UiAction>, t: u64, host: &mut WorkspaceHost| {
+            for action in actions {
+                let _ = session.dispatch(action);
+            }
+            seq += 1;
+            cur_snap = snap(&mut session, Some(&cur_snap), seq);
+            host.update_snapshot(cur_snap.clone(), t);
+        };
+
+        let tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).expect("Palettes tab");
+        let start = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 10_000_000);
+        dispatch(down.into_ui_actions().collect(), 10_000_000, &mut host);
+        let mid = [720.0, 360.0];
+        let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, mid, vp, 20_000_000);
+        dispatch(mv.into_ui_actions().collect(), 20_000_000, &mut host);
+        let dragging = host.build_scene(vp, 1.0, Some(true), 20_000_000);
+        let next = [mid[0] + 6.0, mid[1] + 4.0];
+        let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, next, vp, 36_000_000);
+        dispatch(mv.into_ui_actions().collect(), 36_000_000, &mut host);
+        let dragged_further = host.build_scene(vp, 1.0, Some(true), 36_000_000);
+
+        let surface_root = |t: &ctk_scene::TransformTree, mut id: ctk_scene::TransformId| {
+            while let Some(parent) = t.get(id).and_then(|n| n.parent).filter(|&p| p != ctk_scene::TransformId::ROOT && p != id) {
+                id = parent;
+            }
+            id
+        };
+        let beneath_dragged = |scene: &ctk_scene::SceneTransaction| {
+            let commands = &scene.display_list.commands;
+            let first = commands
+                .iter()
+                .position(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedMovingBlur, .. }))
+                .expect("dragged floating panel must emit ElevatedMovingBlur");
+            let root = surface_root(&scene.transforms, commands[first].transform());
+            let split = commands[..first].iter().rposition(|cmd| surface_root(&scene.transforms, cmd.transform()) != root).map_or(0, |i| i + 1);
+            let last_still = commands
+                .iter()
+                .rposition(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::StillContentBlur, .. }))
+                .expect("workspace must have still glass beneath dragged panel");
+            assert!(first > last_still, "dragged panel ({first}) must sit in front of base UI ({last_still})");
+            assert!(
+                !commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedMovingBlur, .. }) && surface_root(&scene.transforms, cmd.transform()) != root),
+                "only the dragged floating panel is elevated while it moves",
+            );
+            let placed: Vec<_> = commands[..split].iter().map(|cmd| (cmd.clone(), scene.transforms.world_offset(cmd.transform()))).collect();
+            placed
+        };
+        assert_eq!(
+            beneath_dragged(&dragging.scene),
+            beneath_dragged(&dragged_further.scene),
+            "dragging a floating panel over still UI must leave everything beneath it unchanged so its blurred backdrop stays cached",
+        );
+
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, next, vp, 40_000_000);
+        dispatch(up.into_ui_actions().collect(), 40_000_000, &mut host);
+        let _ = host.build_scene(vp, 1.0, Some(true), 40_000_000);
+        host.bind_glass_receipt(40);
+        host.ack_chrome_presented(40);
+        let settled = host.build_scene(vp, 1.0, Some(true), 50_000_000);
+        let elevated_bounds = settled
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .find_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. } => {
+                    Some(cmd.world_bounds(&settled.scene.transforms))
+                }
+                _ => None,
+            })
+            .expect("resting floating panel must emit ElevatedBlur");
+        assert!(
+            settled.still_backdrops.iter().any(|b| !b.rect.intersect(elevated_bounds).is_empty()),
+            "resting floating panel must remain registered in still_backdrops"
+        );
     }
 }

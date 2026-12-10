@@ -56,6 +56,8 @@ pub enum ShapeKind {
 pub enum GlassMode {
     #[default]
     StillContentBlur,
+    ElevatedBlur,
+    ElevatedMovingBlur,
     MovingOwnsBlur,
 }
 
@@ -736,21 +738,53 @@ impl RetainedLayer {
     pub fn commands(&self) -> std::ops::Range<usize> { self.start..self.end }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+pub const DEFAULT_BACKDROP_BLUR_LEVELS: u32 = 3;
+pub const DEFAULT_BACKDROP_BLUR_OFFSET: f32 = 3.4;
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct DisplayList {
     pub commands: Vec<DrawCmd>,
     pub layers: Vec<RetainedLayer>,
     pub viewport: Size,
     pub scale: f32,
     pub corner_radius: f32,
+    pub blur_levels: u32,
+    pub blur_offset: f32,
+}
+
+impl Default for DisplayList {
+    fn default() -> Self {
+        Self {
+            commands: Vec::new(),
+            layers: Vec::new(),
+            viewport: Size::default(),
+            scale: 0.0,
+            corner_radius: 0.0,
+            blur_levels: DEFAULT_BACKDROP_BLUR_LEVELS,
+            blur_offset: DEFAULT_BACKDROP_BLUR_OFFSET,
+        }
+    }
 }
 
 impl DisplayList {
     pub fn new(viewport: Size, scale: f32) -> Self {
-        Self { commands: Vec::new(), layers: Vec::new(), viewport, scale, corner_radius: 0.0 }
+        Self {
+            commands: Vec::new(),
+            layers: Vec::new(),
+            viewport,
+            scale,
+            corner_radius: 0.0,
+            blur_levels: DEFAULT_BACKDROP_BLUR_LEVELS,
+            blur_offset: DEFAULT_BACKDROP_BLUR_OFFSET,
+        }
     }
     pub fn with_corner_radius(mut self, corner_radius: f32) -> Self {
         self.corner_radius = corner_radius.max(0.0);
+        self
+    }
+    pub fn with_backdrop_blur(mut self, levels: u32, offset: f32) -> Self {
+        self.blur_levels = levels.clamp(3, 6);
+        self.blur_offset = offset.max(0.0);
         self
     }
     pub fn push(&mut self, cmd: DrawCmd) { self.commands.push(cmd); }

@@ -297,6 +297,8 @@ pub struct CapyPalette {
     pub card_shadow: Color,
     pub card_far_shadow: Color,
     pub dialog_highlight: Color,
+    pub blur_levels: u32,
+    pub blur_offset: f32,
 }
 
 const WARNING_LIGHT: Color = Color::rgba(144.0 / 255.0, 84.0 / 255.0, 0.0, 1.0);
@@ -402,6 +404,8 @@ impl CapyPalette {
             card_shadow: color_from_glass(palette.lines.settings.card_shadow),
             card_far_shadow: color_from_glass(palette.lines.settings.card_far_shadow),
             dialog_highlight: color_from_glass(palette.lines.settings.highlight),
+            blur_levels: palette.glass.blur.levels,
+            blur_offset: palette.glass.blur.offset,
         }
     }
 
@@ -488,6 +492,8 @@ impl CapyPalette {
             card_shadow: c.shadow,
             card_far_shadow: c.shadow,
             dialog_highlight: Color::TRANSPARENT,
+            blur_levels: ctk_scene::DEFAULT_BACKDROP_BLUR_LEVELS,
+            blur_offset: ctk_scene::DEFAULT_BACKDROP_BLUR_OFFSET,
         }
     }
 

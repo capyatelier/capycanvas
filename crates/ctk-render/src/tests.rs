@@ -3378,6 +3378,132 @@ fn moving_glass_shows_the_chrome_beneath_it_over_the_blurred_canvas() {
 }
 
 #[test]
+fn floating_ui_backdrop_caches_during_drag_and_updates_on_base_or_canvas_change() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 192];
+    let (_bd_tex, bd_view, blur_size) = create_backdrop(&device, &queue, extent);
+    let backdrop_v1 = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb).with_revision(1);
+    let backdrop_v2 = BackdropBinding::new(&bd_view, blur_size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb).with_revision(2);
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let build_scene = |underlay_fill: [f32; 4], far_fill: [f32; 4], panel_offset: [f32; 2], mode: GlassMode, moving: bool, full: bool| {
+        let mut transforms = TransformTree::new();
+        let panel_tx = transforms.push(Some(TransformId::ROOT), panel_offset, [1.0, 1.0]);
+        transforms.set_moving(panel_tx, moving);
+        transforms.resolve();
+        let mut list = DisplayList::new(Size::new(256.0, 192.0), 1.0);
+        for (rect, fill) in [(Rect::new(24.0, 24.0, 80.0, 80.0), underlay_fill), (Rect::new(220.0, 4.0, 30.0, 10.0), far_fill)] {
+            list.push(DrawCmd::QuadSdf {
+                rect,
+                radii: Radii::ZERO,
+                shape: ShapeKind::Squircle,
+                fill,
+                border_color: [0.0; 4],
+                border_width: 0.0,
+                transform: TransformId::ROOT,
+                clip: None,
+                effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::ShadowSdf {
+            rect: Rect::new(0.0, 0.0, 110.0, 90.0),
+            radii: Radii::uniform(12.0),
+            shape: ShapeKind::Squircle,
+            color: [0.0, 0.0, 0.0, 0.25],
+            offset: [0.0, 4.0],
+            blur_radius: 8.0,
+            spread: 0.0,
+            cutout: None,
+            transform: panel_tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(0.0, 24.0, 110.0, 66.0),
+            radii: Radii::new(0.0, 0.0, 12.0, 12.0),
+            shape: ShapeKind::Squircle,
+            tint: [0.15, 0.20, 0.30, 0.45],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            mode,
+            transform: panel_tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(0.0, 0.0, 110.0, 24.0),
+            radii: Radii::new(12.0, 12.0, 0.0, 0.0),
+            shape: ShapeKind::Squircle,
+            tint: [0.18, 0.22, 0.32, 0.50],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            mode,
+            transform: panel_tx,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        let mut tx = SceneTransaction { transforms, ..empty_tx(list, ClipTree::new()) };
+        tx.full_redraw = full;
+        tx
+    };
+
+    let green = [0.0, 1.0, 0.0, 1.0];
+    let red = [1.0, 0.0, 0.0, 1.0];
+    let blue = [0.0, 0.0, 1.0, 1.0];
+    let docked = build_scene(green, blue, [30.0, 20.0], GlassMode::MovingOwnsBlur, true, true);
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v1), Some(&docked));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 0, "moving glass that is not elevated keeps the canvas-only blur");
+
+    let s0 = build_scene(green, blue, [30.0, 20.0], GlassMode::ElevatedMovingBlur, true, true);
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v1), Some(&s0));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 1);
+    assert_eq!(driver.renderer.ui_backdrop_combine_count(), 1);
+
+    for step in 1..=5 {
+        let mut s = build_scene(green, blue, [30.0 + step as f32 * 4.0, 20.0 + step as f32 * 2.0], GlassMode::ElevatedMovingBlur, true, false);
+        s.dirty_rects = vec![Rect::new(0.0, 0.0, 200.0, 160.0)];
+        let prof = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v1), Some(&s));
+        assert_eq!(prof.alloc_count, 0, "drag frame {step} must allocate nothing");
+        assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 1, "drag frame {step} must reuse cached UI blur");
+        assert_eq!(driver.renderer.ui_backdrop_combine_count(), 1, "drag frame {step} must reuse cached combined backdrop");
+    }
+
+    let mut s_canvas = build_scene(green, blue, [50.0, 30.0], GlassMode::ElevatedMovingBlur, true, false);
+    s_canvas.dirty_rects = vec![Rect::new(40.0, 20.0, 130.0, 110.0)];
+    let prof_canvas = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v2), Some(&s_canvas));
+    assert_eq!(prof_canvas.alloc_count, 0);
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), 1);
+    assert_eq!(driver.renderer.ui_backdrop_combine_count(), 2);
+
+    let s_rest_green = build_scene(green, blue, [30.0, 20.0], GlassMode::ElevatedBlur, false, true);
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v2), Some(&s_rest_green));
+    let px_green = readback_rgba8(&device, &queue, &tex, extent);
+    let g_sample = px_at(&px_green, extent[0], 64, 64);
+
+    let s_rest_red = build_scene(red, blue, [30.0, 20.0], GlassMode::ElevatedBlur, false, false);
+    let prof_red = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v2), Some(&s_rest_red));
+    assert_eq!(prof_red.alloc_count, 0);
+    let rebuilds_at_rest = driver.renderer.ui_backdrop_rebuild_count();
+    let px_red = readback_rgba8(&device, &queue, &tex, extent);
+    let r_sample = px_at(&px_red, extent[0], 64, 64);
+    assert!(g_sample[1] > g_sample[0] + 30 && g_sample[3] == 255, "resting ElevatedBlur must show green underlay: {g_sample:?}");
+    assert!(r_sample[0] > r_sample[1] + 30 && r_sample[3] == 255, "resting ElevatedBlur must repaint when underlay changes: {r_sample:?}");
+
+    let s_far_change = build_scene(red, green, [30.0, 20.0], GlassMode::ElevatedBlur, false, false);
+    let _ = driver.render(&device, &queue, &view, extent, 1, Some(backdrop_v2), Some(&s_far_change));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), rebuilds_at_rest, "UI beyond a resting panel's blur reach must not rebuild its backdrop");
+
+    let s_bare_canvas = build_scene(red, green, [180.0, 120.0], GlassMode::ElevatedBlur, false, true);
+    let _ = driver.render(&device, &queue, &view, extent, 0, Some(backdrop_v2), Some(&s_bare_canvas));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), rebuilds_at_rest);
+    let px_bare = readback_rgba8(&device, &queue, &tex, extent);
+    let bare_sample = px_at(&px_bare, extent[0], 210, 160);
+    assert!(bare_sample[3] > 80 && bare_sample[3] < 160, "ElevatedBlur over bare canvas stays translucent: {bare_sample:?}");
+}
+
+#[test]
 fn glass_arc_renders_backdrop_in_sweep_and_fallback_stroke() {
     let (device, queue) = headless_device();
     let extent = [192u32, 128];

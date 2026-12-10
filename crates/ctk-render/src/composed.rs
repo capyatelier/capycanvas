@@ -1,4 +1,4 @@
-use crate::compositor::owns_its_blur;
+use crate::compositor::blur_owners;
 use crate::pipeline_host::{CompiledPipeline, PipelineCompiler, PipelineHost};
 use crate::presentation::TexelPipeline;
 use crate::SurfaceColorSpace;
@@ -279,8 +279,7 @@ pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> 
     let damage: Vec<Rect> = backdrop_damage.iter()
         .map(|r| Rect::new(r.x as f32 / scale, r.y as f32 / scale, r.width as f32 / scale, r.height as f32 / scale))
         .collect();
-    scene.display_list.commands.iter()
-        .filter(|cmd| owns_its_blur(cmd, &scene.transforms))
+    blur_owners(scene)
         .flat_map(|cmd| {
             let bounds = cmd.world_bounds(&scene.transforms);
             damage.iter().map(move |d| d.intersect(bounds))

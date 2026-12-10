@@ -18,9 +18,13 @@ pub struct SceneExtract<'a> {
 
 impl<'a> SceneExtract<'a> {
     pub fn new(source: &'a SceneTransaction, origin: [f32; 2], size: Size) -> Self {
+        let mut scene = SceneTransaction::empty(size, source.display_list.scale);
+        let list = Arc::make_mut(&mut scene.display_list);
+        list.blur_levels = source.display_list.blur_levels;
+        list.blur_offset = source.display_list.blur_offset;
         Self {
             source, origin, base_clip: None, base_opacity: 1.0,
-            scene: SceneTransaction::empty(size, source.display_list.scale),
+            scene,
             transforms: HashMap::new(), clips: HashMap::new(), effects: HashMap::new(),
         }
     }

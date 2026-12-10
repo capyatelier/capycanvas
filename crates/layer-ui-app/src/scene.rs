@@ -1014,7 +1014,9 @@ pub(crate) fn build_scene_inner(
 
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
     let surface_hash = hash_key((
-        viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp, chrome, zen_opacity.to_bits(),
+        viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp,
+        (theme.palette.blur_levels, theme.palette.blur_offset.to_bits()),
+        chrome, zen_opacity.to_bits(),
         launch.map(|(_, frame)| frame.opacity.to_bits()),
         (
             switch_sample.primary_chrome_opacity.to_bits(),
@@ -1043,6 +1045,11 @@ pub(crate) fn build_scene_inner(
     let (mut scene, hits, still_backdrops) = assembly.finalize(
         viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
     );
+    {
+        let list = Arc::make_mut(&mut scene.display_list);
+        list.blur_levels = theme.palette.blur_levels;
+        list.blur_offset = theme.palette.blur_offset;
+    }
     if let Some(inv) = inventory { inv.record_text_runs(&scene); }
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
     components.publish_input_receipts(&mut scene.hit_regions);
@@ -1214,9 +1221,10 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     let mut keys = vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
     let raised = state.expansion.panel().and_then(|panel| snap.layout.workspace.layout.panel_group(panel)).filter(|id| res.groups.iter().any(|g| g.id == *id));
+    let dragged = state.workspace.dragged_group_id(res, snap).filter(|id| Some(*id) != raised);
     let ordered = state.workspace.ordered_group_ids(res, state.workspace.drag_presentation(snap));
-    keys.extend(ordered.filter(|id| Some(*id) != raised).map(ComponentKey::Group));
-    keys.extend([ComponentKey::Workspace, ComponentKey::DropHint]);
+    keys.extend(ordered.filter(|id| Some(*id) != raised && Some(*id) != dragged).map(ComponentKey::Group));
+    keys.push(ComponentKey::Workspace);
     keys.extend(raised.map(ComponentKey::Group));
     let retiring = state.drawer_transitions.iter().filter_map(|(&id, t)| {
         crate::drawers::find_drawer(t.retiring.as_deref()?, id)
@@ -1225,7 +1233,9 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
     keys.push(ComponentKey::PhoneMenu);
     keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
-    keys.extend([ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups]);
+    keys.push(ComponentKey::Canvas);
+    keys.extend(dragged.map(ComponentKey::Group));
+    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
     for drawer in drawers {
         let did = DrawerId::from_anchor(drawer.anchor);

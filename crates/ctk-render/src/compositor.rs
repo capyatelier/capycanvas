@@ -6,7 +6,7 @@ use std::sync::{
 
 use etagere::{AtlasAllocator, size2};
 use ctk_scene::{
-    CustomDraw, CustomNodeId, CustomParams, DamageTracker, DrawCmd, FillStyle, GlassMode,
+    CustomDraw, CustomNodeId, CustomParams, DamageTracker, DrawCmd, FillStyle,
     PixelRect, Radii, Rect, SceneTransaction, ShapeKind, StrokeAlign, f32_key,
 };
 
@@ -25,7 +25,10 @@ use crate::shaders::{
 use crate::text::GlyphAtlas;
 
 mod retained_layers;
+mod ui_backdrop;
 use retained_layers::{LayerBlit, RetainedLayerState, blit_covers};
+pub(crate) use ui_backdrop::blur_owners;
+use ui_backdrop::{UiBackdropCache, own_shadow, owns_blur_without_plane, plane_id_in};
 
 const INITIAL_INSTANCE_BYTES: u64 = 16 * 1024;
 const SHADOW_ATLAS_SIZE: u32 = 512;
@@ -112,13 +115,19 @@ pub struct BackdropBinding<'a> {
     pub color_space: BackdropSampleSpace,
     blur_size: [u32; 2],
     reprojection: [f32; 6],
+    pub(crate) revision: u64,
 }
 
 impl<'a> BackdropBinding<'a> {
     pub const IDENTITY_REPROJECTION: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
     pub fn new(view: &'a wgpu::TextureView, blur_size: [u32; 2], reprojection: [f32; 6], color_space: BackdropSampleSpace) -> Self {
-        Self { view, blur_size, reprojection, color_space }
+        Self { view, blur_size, reprojection, color_space, revision: 0 }
+    }
+
+    pub fn with_revision(mut self, revision: u64) -> Self {
+        self.revision = revision;
+        self
     }
 }
 
@@ -562,6 +571,9 @@ pub struct UiRenderer {
     pub(crate) layer_cache: LayerCache,
     retained_layers: HashMap<u64, RetainedLayerState>,
     layer_blits: Vec<LayerBlit>,
+    ui_backdrops: UiBackdropCache,
+    frame_begun: bool,
+    ui_backdrops_prepared: bool,
     texture_generation: u64,
     window_clip_px: [f32; 3],
     total_allocs: u64,
@@ -731,6 +743,9 @@ impl UiRenderer {
             layer_cache,
             retained_layers: HashMap::new(),
             layer_blits: Vec::new(),
+            ui_backdrops: UiBackdropCache::default(),
+            frame_begun: false,
+            ui_backdrops_prepared: false,
             texture_generation: 0,
             window_clip_px: [0.0; 3],
             total_allocs: 0,
@@ -754,6 +769,7 @@ impl UiRenderer {
         self.glyph_atlas.estimated_bytes()
             + self.icon_atlas.estimated_bytes()
             + self.layer_cache.total_bytes()
+            + self.ui_backdrops.estimated_bytes()
             + self.quads.capacity()
             + self.shadows.capacity()
             + self.glasses.capacity()
@@ -849,6 +865,16 @@ impl UiRenderer {
     #[cfg(test)]
     pub(crate) fn icon_raster_count(&self) -> u64 {
         self.icon_atlas.raster_count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ui_backdrop_rebuild_count(&self) -> u64 {
+        self.ui_backdrops.rebuild_count
+    }
+
+    #[cfg(test)]
+    pub(crate) fn ui_backdrop_combine_count(&self) -> u64 {
+        self.ui_backdrops.combine_count
     }
 
     pub fn register_texture(&mut self, device: &wgpu::Device, id: u64, view: &wgpu::TextureView) {
@@ -1732,16 +1758,11 @@ impl UiRenderer {
         }
     }
 
-    pub fn prepare_scene(
-        &mut self,
-        device: &wgpu::Device,
-        queue: &wgpu::Queue,
-        tx: &SceneTransaction,
-        target_extent: [u32; 2],
-        backdrop: Option<BackdropBinding<'_>>,
-        damage_cull: Option<PixelRect>,
-    ) -> u64 {
-        let mut frame_allocs = 0u64;
+    pub(super) fn ensure_frame_begun(&mut self) {
+        if self.frame_begun {
+            return;
+        }
+        self.frame_begun = true;
         self.layer_cache.begin_frame();
         self.icon_atlas.begin_frame();
         if self.shadow_atlas_full {
@@ -1757,9 +1778,52 @@ impl UiRenderer {
                 self.shadow_atlas_needs_clear = true;
             }
         }
+    }
+
+    fn finish_skipped_frame(&mut self) {
+        self.frame_begun = false;
+        self.ui_backdrops_prepared = false;
+    }
+
+    pub fn prepare_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tx: &SceneTransaction,
+        target_extent: [u32; 2],
+        backdrop: Option<BackdropBinding<'_>>,
+        damage_cull: Option<PixelRect>,
+    ) -> u64 {
+        let mut frame_allocs = 0u64;
+        self.ensure_frame_begun();
+        if !self.ui_backdrops_prepared {
+            let mut unused_damage = Vec::new();
+            self.prepare_ui_backdrops(
+                device,
+                queue,
+                tx,
+                target_extent,
+                backdrop,
+                &mut unused_damage,
+                &mut frame_allocs,
+            );
+        }
+        self.ui_backdrops_prepared = false;
+        self.frame_begun = false;
         self.plan_retained_layers(device, queue, tx, &mut frame_allocs);
         let blits = std::mem::take(&mut self.layer_blits);
-        self.emit_scene(device, queue, tx, target_extent, (backdrop, damage_cull), &blits, &mut frame_allocs);
+        self.emit_scene_range(
+            device,
+            queue,
+            tx,
+            target_extent,
+            target_extent,
+            0..tx.display_list.commands.len(),
+            (backdrop, damage_cull),
+            &blits,
+            true,
+            &mut frame_allocs,
+        );
         self.layer_blits = blits;
         self.release_stale_custom_cache();
         self.upload_scene(device, queue, &mut frame_allocs);
@@ -1776,6 +1840,34 @@ impl UiRenderer {
         target_extent: [u32; 2],
         (backdrop, damage_cull): (Option<BackdropBinding<'_>>, Option<PixelRect>),
         blits: &[LayerBlit],
+        frame_allocs: &mut u64,
+    ) {
+        self.emit_scene_range(
+            device,
+            queue,
+            tx,
+            target_extent,
+            target_extent,
+            0..tx.display_list.commands.len(),
+            (backdrop, damage_cull),
+            blits,
+            false,
+            frame_allocs,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_scene_range(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        tx: &SceneTransaction,
+        target_extent: [u32; 2],
+        coord_extent: [u32; 2],
+        cmd_range: std::ops::Range<usize>,
+        (backdrop, damage_cull): (Option<BackdropBinding<'_>>, Option<PixelRect>),
+        blits: &[LayerBlit],
+        allow_ui_backdrops: bool,
         frame_allocs: &mut u64,
     ) {
         self.quads.clear();
@@ -1839,13 +1931,13 @@ impl UiRenderer {
 
         let win_w = tx.display_list.viewport.width * scale;
         let win_h = tx.display_list.viewport.height * scale;
-        let win_r = tx.display_list.corner_radius.max(0.0) * scale;
+        let win_r = if allow_ui_backdrops { tx.display_list.corner_radius.max(0.0) * scale } else { 0.0 };
         self.window_clip_px = [win_w, win_h, win_r];
 
         let globals = GlobalsUniform {
             viewport_and_blur: [
-                1.0 / target_extent[0].max(1) as f32,
-                1.0 / target_extent[1].max(1) as f32,
+                1.0 / coord_extent[0].max(1) as f32,
+                1.0 / coord_extent[1].max(1) as f32,
                 blur_uv_scale[0],
                 blur_uv_scale[1],
             ],
@@ -1855,7 +1947,10 @@ impl UiRenderer {
         };
         queue.write_buffer(&self.globals_buffer, 0, slice_as_bytes(&[globals]));
 
-        for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
+        let slice_end = cmd_range.end.min(tx.display_list.commands.len());
+        let slice_start = cmd_range.start.min(slice_end);
+        for (offset_idx, cmd) in tx.display_list.commands[slice_start..slice_end].iter().enumerate() {
+            let cmd_idx = slice_start + offset_idx;
             if blit_covers(blits, cmd_idx) {
                 continue;
             }
@@ -1902,14 +1997,9 @@ impl UiRenderer {
         let cutoff = shadow_cutoff(self.pipelines.format);
 
         let mut pending_blits = blits.iter().peekable();
-        let own_shadow = |prev: &DrawCmd, cmd: &DrawCmd| -> bool {
-            matches!(
-                (prev, cmd),
-                (
-                    DrawCmd::ShadowSdf { rect: sr, radii: srad, shape: ss, transform: st, .. },
-                    DrawCmd::GlassPanel { rect: gr, radii: grad, shape: gs, transform: gt, .. },
-                ) if sr == gr && srad == grad && ss == gs && st == gt && !srad.has_negative()
-            )
+        let cmd_planes = if allow_ui_backdrops { std::mem::take(&mut self.ui_backdrops.cmd_planes) } else { Vec::new() };
+        let owns_canvas_blur = |cmd_idx: usize, cmd: &DrawCmd| {
+            has_backdrop && plane_id_in(&cmd_planes, cmd_idx) == 0 && owns_blur_without_plane(tx, cmd)
         };
         let has_underlay = |cmd_idx: usize, cmd: &DrawCmd| -> bool {
             let bounds = cmd.world_bounds(&tx.transforms);
@@ -1920,10 +2010,8 @@ impl UiRenderer {
                 .iter()
                 .any(|prev| !own_shadow(prev, cmd) && !prev.world_bounds(&tx.transforms).intersect(bounds).is_empty())
         };
-        let commands = tx.display_list.commands.iter().enumerate();
-        let backdrops = commands
-            .clone()
-            .filter(|&(idx, cmd)| has_backdrop && owns_its_blur(cmd, &tx.transforms) && has_underlay(idx, cmd));
+        let commands = tx.display_list.commands[slice_start..slice_end].iter().enumerate().map(|(i, cmd)| (slice_start + i, cmd));
+        let backdrops = commands.clone().filter(|&(idx, cmd)| owns_canvas_blur(idx, cmd) && has_underlay(idx, cmd));
         for (backdrop_pass, (cmd_idx, cmd)) in backdrops.map(|c| (true, c)).chain(commands.map(|c| (false, c))) {
             while let Some(blit) = pending_blits.next_if(|blit| !backdrop_pass && blit.end <= cmd_idx) {
                 self.emit_layer_blit(blit, tx, target_extent, damage_cull);
@@ -1931,7 +2019,9 @@ impl UiRenderer {
             if !backdrop_pass && blit_covers(blits, cmd_idx) {
                 continue;
             }
-            let fused = !backdrop_pass && has_backdrop && owns_its_blur(cmd, &tx.transforms) && !has_underlay(cmd_idx, cmd);
+            let ui_plane_id = if backdrop_pass { 0 } else { plane_id_in(&cmd_planes, cmd_idx) };
+            let fused = !backdrop_pass && owns_canvas_blur(cmd_idx, cmd) && !has_underlay(cmd_idx, cmd);
+            let sample_glass_backdrop = backdrop_pass || fused || ui_plane_id != 0;
             match cmd {
                 DrawCmd::QuadSdf {
                     rect,
@@ -2176,14 +2266,14 @@ impl UiRenderer {
                     let spans = self.path_masks.spans(path, crop, [origin.x,origin.y], factors);
                     let start = self.glasses.len() as u32;
                     let opacity = tx.effects.effective_opacity(*effect);
-                    let blur = if backdrop_pass || fused { 1.0 } else { 0.0 };
+                    let blur = if sample_glass_backdrop { 1.0 } else { 0.0 };
                     let tint = if backdrop_pass { [0.; 4] } else { *tint };
                     for &(bounds, coverage) in spans.iter() {
                         self.glasses.push(GlassInstance { bounds: bounds.translate(crop.x,crop.y).to_array(),
                             radii: [0.; 4], tint, border_color: [0.; 4], clip_rect, clip_radii,
                             params: [0., blur, opacity * coverage, 0.] });
                     }
-                    if !spans.is_empty() { self.push_batch(PipelineKind::Glass, 0, start, spans.len() as u32, visible); }
+                    if !spans.is_empty() { self.push_batch(PipelineKind::Glass, ui_plane_id, start, spans.len() as u32, visible); }
                 }
                 DrawCmd::GlassPanel {
                     rect,
@@ -2212,7 +2302,7 @@ impl UiRenderer {
                     let bw_px = scaled_thickness(&tx.transforms, *transform, *border_width, scale);
                     let is_circle = *shape == ShapeKind::Circle;
                     let has_neg = radii.has_negative();
-                    let sample_backdrop = backdrop_pass || fused;
+                    let sample_backdrop = sample_glass_backdrop;
                     let blur_mode = if sample_backdrop { 1.0 } else { 0.0 };
                     let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) } else { (tint, border_color) };
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
@@ -2301,7 +2391,7 @@ impl UiRenderer {
                         ],
                     });
                     if let Some(inner) = hollow {
-                        self.push_batch(PipelineKind::GlassHollow, 0, start, 1, px_rect);
+                        self.push_batch(PipelineKind::GlassHollow, ui_plane_id, start, 1, px_rect);
                         let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
                         for piece in pieces.iter().take(count) {
                             let inner_px = Rect::new(
@@ -2339,10 +2429,10 @@ impl UiRenderer {
                                 });
                                 idx
                             };
-                            self.push_batch(PipelineKind::GlassInterior, 0, piece_start, 1, inner_px);
+                            self.push_batch(PipelineKind::GlassInterior, ui_plane_id, piece_start, 1, inner_px);
                         }
                     } else {
-                        self.push_batch(PipelineKind::Glass, 0, start, 1, px_rect);
+                        self.push_batch(PipelineKind::Glass, ui_plane_id, start, 1, px_rect);
                     }
                 }
 
@@ -2452,11 +2542,11 @@ impl UiRenderer {
                     effect,
                     ..
                 } => {
-                    let sample_backdrop = backdrop_pass || fused;
+                    let sample_backdrop = sample_glass_backdrop;
                     let opacity = tx.effects.effective_opacity(*effect);
                     let color_rgba = if backdrop_pass {
                         [0.0; 4]
-                    } else if fused {
+                    } else if sample_backdrop {
                         *color
                     } else {
                         scale_alpha(*color, opacity)
@@ -2519,7 +2609,7 @@ impl UiRenderer {
                             1.0,
                         ],
                     });
-                    self.push_batch(pipe_kind, 0, start, 1, px_rect);
+                    self.push_batch(pipe_kind, ui_plane_id, start, 1, px_rect);
                 }
 
                 DrawCmd::ConcaveFillet { rect, radii, shape, fill, border_color, border_width, transform, clip, effect } => {
@@ -2934,6 +3024,9 @@ impl UiRenderer {
         for blit in pending_blits {
             self.emit_layer_blit(blit, tx, target_extent, damage_cull);
         }
+        if allow_ui_backdrops {
+            self.ui_backdrops.cmd_planes = cmd_planes;
+        }
     }
 
     fn upload_scene(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, frame_allocs: &mut u64) {
@@ -3089,7 +3182,8 @@ impl UiRenderer {
             }
 
             let mut active_pipeline: Option<u8> = None;
-            let mut active_texture: Option<(bool, u64)> = None;
+            let mut active_globals: u64 = u64::MAX;
+            let mut active_texture: Option<(u8, u64)> = None;
 
             for batch in &self.batches {
                 if !is_full && batch.bounds.intersect(*rect).is_empty() {
@@ -3097,10 +3191,13 @@ impl UiRenderer {
                 }
                 if let PipelineKind::CustomDirect(node_id) = batch.pipeline {
                     if let Some(node) = self.custom_nodes.get(&node_id) {
-                        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                        if active_globals != 0 {
+                            pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                        }
                         node.draw_direct(&mut pass, batch.start, batch.count);
                         active_pipeline = None;
                         active_texture = None;
+                        active_globals = u64::MAX;
                         draw_calls += 1;
                     }
                     continue;
@@ -3122,6 +3219,17 @@ impl UiRenderer {
                     PipelineKind::GlassArc => 14,
                     PipelineKind::CustomDirect(_) => unreachable!(),
                 };
+                let is_glass = matches!(
+                    batch.pipeline,
+                    PipelineKind::Glass
+                        | PipelineKind::GlassHollow
+                        | PipelineKind::GlassInterior
+                        | PipelineKind::GlassArc
+                );
+                let glass_plane = (is_glass && batch.texture_id > 0)
+                    .then(|| self.ui_backdrops.plane_for_id(batch.texture_id))
+                    .flatten();
+                let desired_globals = if glass_plane.is_some() { batch.texture_id } else { 0 };
                 if active_pipeline != Some(pipe_id) {
                     let Some((pipeline, inst_bg, extra_bg)) = (match pipe_id {
                         0 => Some((&eager.quad_sdf, self.quads.bind_group(), None)),
@@ -3129,8 +3237,8 @@ impl UiRenderer {
                         2 => Some((&eager.quad_solid_opaque, self.quads.bind_group(), None)),
                         3 => self.pipelines.lazy(LazyKind::ShadowSdf).map(|p| (p, self.shadows.bind_group(), None)),
                         4 => Some((&eager.glyph, self.glyphs.bind_group(), Some(&self.shadow_atlas_bind_group))),
-                        5 => Some((&eager.glass, self.glasses.bind_group(), Some(glass_tex_group))),
-                        6 => Some((&eager.glass_interior, self.glasses.bind_group(), Some(glass_tex_group))),
+                        5 => Some((&eager.glass, self.glasses.bind_group(), None)),
+                        6 => Some((&eager.glass_interior, self.glasses.bind_group(), None)),
                         7 => Some((&eager.glyph, self.glyphs.bind_group(), Some(&self.glyph_bind_group))),
                         8 => Some((&eager.image, self.images.bind_group(), None)),
                         10 => self.pipelines.lazy(LazyKind::Fill).map(|p| (p, self.fills.bind_group(), None)),
@@ -3141,7 +3249,7 @@ impl UiRenderer {
                             .lazy(LazyKind::Polyline)
                             .map(|p| (p, self.capsules.bind_group(), None)),
                         _ => self.pipelines.lazy(LazyKind::GlassArc).map(|p| {
-                            (p, self.strokes.bind_group(), Some(glass_tex_group))
+                            (p, self.strokes.bind_group(), None)
                         }),
                     }) else {
                         continue;
@@ -3149,16 +3257,27 @@ impl UiRenderer {
                     active_pipeline = Some(pipe_id);
                     active_texture = None;
                     pass.set_pipeline(pipeline);
-                    pass.set_bind_group(0, &self.globals_bind_group, &[]);
                     pass.set_bind_group(1, inst_bg, &[]);
                     if let Some(bg2) = extra_bg {
                         pass.set_bind_group(2, bg2, &[]);
                     }
                 }
+                if active_globals != desired_globals {
+                    let globals_bg = glass_plane.map_or(&self.globals_bind_group, |p| &p.globals_bg);
+                    pass.set_bind_group(0, globals_bg, &[]);
+                    active_globals = desired_globals;
+                }
 
-                if matches!(batch.pipeline, PipelineKind::Image | PipelineKind::CachedLayer) {
+                if is_glass {
+                    let tex_key = (2u8, desired_globals);
+                    if active_texture != Some(tex_key) {
+                        let bg2 = glass_plane.map_or(glass_tex_group, |p| p.combined_bind_group());
+                        pass.set_bind_group(2, bg2, &[]);
+                        active_texture = Some(tex_key);
+                    }
+                } else if matches!(batch.pipeline, PipelineKind::Image | PipelineKind::CachedLayer) {
                     let is_cached = batch.pipeline == PipelineKind::CachedLayer;
-                    let tex_key = (is_cached, batch.texture_id);
+                    let tex_key = (u8::from(is_cached), batch.texture_id);
                     if active_texture != Some(tex_key) {
                         let group = if is_cached {
                             self.layer_bind_groups
@@ -3197,14 +3316,6 @@ impl UiRenderer {
 
         draw_calls
     }
-}
-
-pub(crate) fn owns_its_blur(cmd: &DrawCmd, transforms: &ctk_scene::TransformTree) -> bool {
-    let mode = match cmd {
-        DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } => mode,
-        _ => return false,
-    };
-    *mode == GlassMode::MovingOwnsBlur || transforms.is_moving(cmd.transform())
 }
 
 fn scale_alpha(c: [f32; 4], opacity: f32) -> [f32; 4] {
@@ -3646,7 +3757,8 @@ impl CompositorDriver {
         let gpu_pass_ns = self.timestamps.harvest(device);
         let prep_clock = Clock::start();
 
-        let (scene, explicit_full, present_damage) = match tx {
+        let mut alloc_count = 0u64;
+        let (scene, explicit_full, mut present_damage) = match tx {
             Some(scene) => {
                 let scale = scene.display_list.scale.max(0.1);
                 let mut present = Vec::with_capacity(scene.dirty_rects.len());
@@ -3667,6 +3779,19 @@ impl CompositorDriver {
             None => (None, false, Vec::new()),
         };
 
+        if let Some(active_scene) = scene {
+            self.renderer.prepare_ui_backdrops(
+                device,
+                queue,
+                active_scene,
+                target_extent,
+                backdrop,
+                &mut present_damage,
+                &mut alloc_count,
+            );
+            self.renderer.ui_backdrops_prepared = true;
+        }
+
         let (redraw_rects, is_full) = if explicit_full {
             (vec![PixelRect::full(target_extent)], true)
         } else {
@@ -3684,16 +3809,19 @@ impl CompositorDriver {
             (!u.is_empty()).then_some(u)
         };
 
-        let mut alloc_count = 0u64;
-        if let Some(active_scene) = scene && !redraw_rects.is_empty() {
-            alloc_count = self.renderer.prepare_scene(
-                device,
-                queue,
-                active_scene,
-                target_extent,
-                backdrop,
-                damage_cull,
-            );
+        if let Some(active_scene) = scene {
+            if !redraw_rects.is_empty() {
+                alloc_count = alloc_count.saturating_add(self.renderer.prepare_scene(
+                    device,
+                    queue,
+                    active_scene,
+                    target_extent,
+                    backdrop,
+                    damage_cull,
+                ));
+            } else {
+                self.renderer.finish_skipped_frame();
+            }
         }
         let cpu_prepare_ns = prep_clock.elapsed_ns();
 

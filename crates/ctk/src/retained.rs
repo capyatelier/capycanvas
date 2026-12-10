@@ -747,9 +747,8 @@ pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::op
     };
     let paint = list.commands.get(range.clone())?.iter().try_fold(Rect::ZERO, |bounds, cmd| {
         match cmd {
-            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
-            | DrawCmd::GlassPath { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
-            | DrawCmd::GlassArc { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. } => None,
+            DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. }
+                if *mode != ctk_scene::GlassMode::StillContentBlur => None,
             _ => Some(bounds.union(visible(cmd))),
         }
     })?;
