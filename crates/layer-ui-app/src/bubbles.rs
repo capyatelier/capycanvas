@@ -327,6 +327,46 @@ mod tests {
     }
 
     #[test]
+    fn an_open_drawer_covers_the_bubble_beneath_it() {
+        let vp = [1600., 1000.];
+        let mut session = make_session();
+        let grab = color_tile(&mut session);
+        use crate::hit::{ComponentKey, PanelSlot};
+        let anchors: Vec<layer_ui::TileAnchor> = session.state().workspace.layout.panels.iter().flat_map(|cfg| match &cfg.content {
+            layer_ui::PanelContent::Toolbar { tiles, .. } => tiles.iter().map(|t| layer_ui::TileAnchor { panel: cfg.id, tile: t.id }).collect(),
+            _ => Vec::new(),
+        }).collect();
+        let toggle_for = |anchor| UiAction::Customize { action: layer_ui::CustomizationAction::ToggleToolDrawer { anchor } };
+        let anchor = anchors.into_iter().find(|&anchor| session.dispatch(toggle_for(anchor)).is_ok() && session.state().customization.drawer.is_some())
+            .expect("a toolbar tile that opens a drawer");
+        let toggle = toggle_for(anchor);
+        let mut host = WorkspaceHost::new();
+        let mut prev = snap(&mut session, None, 1);
+        let mut seq = 1;
+        let mut settle = |session: &mut UiSession<StubRenderer>, host: &mut WorkspaceHost, prev: &mut Arc<UiSnapshot>, from: u64| {
+            for step in 0..12 {
+                seq += 1;
+                let t = from + step * 50_000_000;
+                *prev = snap(session, Some(prev), seq);
+                host.update_snapshot(prev.clone(), t);
+                for action in host.build_scene(vp, 1., Some(true), t).actions { let _ = session.dispatch(action); }
+            }
+        };
+        settle(&mut session, &mut host, &mut prev, 0);
+        let drawer = host.target_rect(TargetQuery::Drawer).expect("the open drawer");
+        session.dispatch(toggle.clone()).unwrap();
+        settle(&mut session, &mut host, &mut prev, 1_000_000_000);
+        let id = spawn_bubble(&mut session, grab, [drawer.x + drawer.width * 0.5, drawer.y + drawer.height * 0.5]);
+        session.dispatch(toggle).unwrap();
+        settle(&mut session, &mut host, &mut prev, 2_000_000_000);
+        let center = prev.bubble_placements.iter().find(|b| b.id == id).expect("the bubble stays").center;
+        let drawer = host.target_rect(TargetQuery::Drawer).expect("the reopened drawer");
+        assert!(drawer.contains(center), "the bubble at {center:?} lies beneath the drawer {drawer:?}");
+        let (_, owner, _, _) = host.latest_layout().hits.hit_test_owned(center).expect("a hit at the bubble's centre");
+        assert!(matches!(owner, ComponentKey::Drawer(_) | ComponentKey::Panel(PanelSlot::Drawer(_), _)), "the drawer is in front of the bubble, got {owner:?}");
+    }
+
+    #[test]
     fn color_bubble_draws_the_shared_wheel_and_keeps_the_native_part_during_drag() {
         let vp = [1600., 1000.];
         let mut session = make_session();

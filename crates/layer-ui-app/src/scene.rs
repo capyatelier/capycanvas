@@ -1248,14 +1248,14 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     keys.extend(ordered.filter(|id| Some(*id) != raised && Some(*id) != dragged).map(ComponentKey::Group));
     keys.push(ComponentKey::Workspace);
     keys.extend(raised.map(ComponentKey::Group));
+    keys.push(ComponentKey::PhoneMenu);
+    keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
+    keys.push(ComponentKey::Canvas);
     let retiring = state.drawer_transitions.iter().filter_map(|(&id, t)| {
         crate::drawers::find_drawer(t.retiring.as_deref()?, id)
     });
     let drawers = all_drawers(snap).chain(retiring);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
-    keys.push(ComponentKey::PhoneMenu);
-    keys.extend(snap.bubbles.iter().map(|b| ComponentKey::Bubble(b.view.id)));
-    keys.push(ComponentKey::Canvas);
     keys.extend(dragged.map(ComponentKey::Group));
     keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
