@@ -481,6 +481,7 @@ pub enum GalleryBulkActionKind {
     Delete,
     Restore,
     DeletePermanently,
+    Ungroup,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -594,6 +595,8 @@ pub enum GalleryAction {
     RevealInFiles { target: GalleryRef },
     ToggleSelectMode,
     StartSelecting { item: GalleryItemKey },
+    ToggleSelectFolder { name: String },
+    Ungroup { names: Vec<String> },
     Reorder { items: Vec<GalleryItemKey>, before: Option<GalleryItemKey> },
     ToggleSelect { target: GalleryRef },
     SelectAll,
@@ -625,6 +628,8 @@ pub struct GalleryState {
     pub creating_new: bool,
     pub select_mode: bool,
     pub selected: BTreeSet<GalleryRef>,
+    #[serde(default)]
+    pub selected_folders: BTreeSet<String>,
     pub rename: Option<GalleryRenameDraft>,
     pub safari_notice_dismissed: bool,
     pub banner: Option<GalleryAccessState>,
@@ -649,6 +654,7 @@ pub struct GalleryView {
     pub empty: bool,
     pub select_mode: bool,
     pub selected: BTreeSet<GalleryRef>,
+    pub selected_folders: BTreeSet<String>,
     pub selected_count: usize,
     pub bulk_actions: Vec<GalleryBulkAction>,
     pub rename: Option<GalleryRenameDraft>,
@@ -700,6 +706,14 @@ impl GalleryView {
                     UiAction::Gallery { action: GalleryAction::MoveToPrimary { targets } },
                 )
             });
+        }
+        if self.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Ungroup) {
+            primary.push(ContextMenuItem::command(
+                localization.text(MessageId::GALLERY_ACTION_UNGROUP).to_string(),
+                UiAction::Gallery {
+                    action: GalleryAction::Ungroup { names: self.selected_folders.iter().cloned().collect() },
+                },
+            ));
         }
         let select_all = vec![ContextMenuItem {
             enabled: !self.items.is_empty(),
@@ -1332,8 +1346,12 @@ impl GalleryState {
     }
 
     fn order_scope(&self) -> Option<String> {
+        self.order_scope_for(&self.route)
+    }
+
+    fn order_scope_for(&self, route: &GalleryRoute) -> Option<String> {
         let location = self.active_location.as_ref().map_or("", |folder| folder.0.as_str());
-        match &self.route {
+        match route {
             GalleryRoute::Root => Some(format!("{location}/")),
             GalleryRoute::Stack { name } => Some(format!("{location}/{name}")),
             GalleryRoute::Trash => None,
@@ -1341,7 +1359,11 @@ impl GalleryState {
     }
 
     fn arrange(&self, items: Vec<GalleryItem>) -> Vec<GalleryItem> {
-        let Some(saved) = self.order_scope().and_then(|scope| self.order.get(&scope)) else { return items };
+        self.arrange_in(self.order_scope().as_deref(), items)
+    }
+
+    fn arrange_in(&self, scope: Option<&str>, items: Vec<GalleryItem>) -> Vec<GalleryItem> {
+        let Some(saved) = scope.and_then(|scope| self.order.get(scope)) else { return items };
         let rank: BTreeMap<&str, usize> = saved.iter().enumerate().map(|(rank, key)| (key.as_str(), rank)).collect();
         let (mut placed, unplaced): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
             item.key().is_some_and(|key| rank.contains_key(key.order_key().as_str()))
@@ -1554,18 +1576,60 @@ impl GalleryState {
     pub fn toggle_select_mode(&mut self) {
         self.select_mode = !self.select_mode;
         if !self.select_mode {
-            self.selected.clear();
+            self.clear_selection();
         }
         self.rename = None;
     }
 
     pub fn start_selecting(&mut self, item: GalleryItemKey) {
         self.select_mode = true;
-        self.selected.clear();
+        self.clear_selection();
         self.rename = None;
-        if let GalleryItemKey::Drawing { target } = item {
-            self.selected.insert(target);
+        match item {
+            GalleryItemKey::Drawing { target } => {
+                self.selected.insert(target);
+            }
+            GalleryItemKey::Folder { name } => {
+                self.selected_folders.insert(name);
+            }
         }
+    }
+
+    pub fn toggle_select_folder(&mut self, name: String) {
+        if !self.selected_folders.remove(&name) {
+            self.selected_folders.insert(name);
+        }
+    }
+
+    fn selected_refs(&self) -> BTreeSet<GalleryRef> {
+        let mut refs = self.selected.clone();
+        for name in &self.selected_folders {
+            refs.extend(self.drawings_in_stack(name).into_iter().map(|drawing| drawing.id.clone()));
+        }
+        refs
+    }
+
+    fn selected_tiles(&self) -> usize {
+        self.selected.len() + self.selected_folders.len()
+    }
+
+    pub fn ungroup_order(&mut self, name: &str, localization: &Localizer) -> bool {
+        let Some(scope) = self.order_scope().filter(|_| matches!(self.route, GalleryRoute::Root)) else { return false };
+        let folder = GalleryItemKey::Folder { name: name.to_owned() };
+        let mut next: Vec<GalleryItemKey> = self.visible_items(localization).iter().filter_map(GalleryItem::key).collect();
+        let Some(at) = next.iter().position(|key| *key == folder) else { return false };
+        let contents = self.order_scope_for(&GalleryRoute::Stack { name: name.to_owned() });
+        let members: Vec<GalleryItemKey> = self
+            .arrange_in(contents.as_deref(), self.drawings_in_stack(name).into_iter().cloned().map(GalleryItem::Drawing).collect())
+            .iter()
+            .filter_map(GalleryItem::key)
+            .collect();
+        next.splice(at..=at, members);
+        if let Some(contents) = contents {
+            self.order.remove(&contents);
+        }
+        self.order.insert(scope, next.iter().map(GalleryItemKey::order_key).collect());
+        true
     }
 
     pub fn toggle_select(&mut self, target: GalleryRef) {
@@ -1575,15 +1639,14 @@ impl GalleryState {
     }
 
     pub fn select_all_visible(&mut self, localization: &Localizer) {
-        self.selected.clear();
+        self.clear_selection();
         for item in self.visible_items(localization) {
             match item {
                 GalleryItem::Drawing(drawing) => {
                     self.selected.insert(drawing.id);
                 }
                 GalleryItem::Stack(stack) if !stack.is_trash => {
-                    let ids: Vec<GalleryRef> = self.drawings_in_stack(&stack.name).into_iter().map(|d| d.id.clone()).collect();
-                    self.selected.extend(ids);
+                    self.selected_folders.insert(stack.name);
                 }
                 GalleryItem::Stack(_) | GalleryItem::Importable(_) => {}
             }
@@ -1592,11 +1655,14 @@ impl GalleryState {
 
     pub fn clear_selection(&mut self) {
         self.selected.clear();
+        self.selected_folders.clear();
     }
 
     pub fn prune_selection(&mut self) {
         let live: BTreeSet<GalleryRef> = self.effective_drawings().map(|d| d.id.clone()).collect();
         self.selected.retain(|id| live.contains(id));
+        let folders: BTreeSet<String> = self.existing_stack_names().into_iter().map(str::to_owned).collect();
+        self.selected_folders.retain(|name| folders.contains(name));
         if self.active_location.as_ref().is_some_and(|id| !self.folders.iter().any(|folder| &folder.id == id)) {
             self.active_location = None;
             self.route = GalleryRoute::Root;
@@ -1616,7 +1682,7 @@ impl GalleryState {
         capabilities: GalleryCapabilities,
         localization: &Localizer,
     ) -> Vec<GalleryBulkAction> {
-        let count = self.selected.len();
+        let count = self.selected_tiles();
         let any = count > 0;
         if matches!(self.route, GalleryRoute::Trash) {
             return vec![
@@ -1662,13 +1728,20 @@ impl GalleryState {
                 destructive: false,
             });
         }
-        let any_on_device = self
-            .effective_drawings()
-            .any(|d| self.selected.contains(&d.id) && d.on_this_device);
+        let selected = self.selected_refs();
+        let any_on_device = self.effective_drawings().any(|d| selected.contains(&d.id) && d.on_this_device);
         if any_on_device && let Some(label) = self.move_to_primary_label(localization) {
             actions.push(GalleryBulkAction {
                 kind: GalleryBulkActionKind::MoveToPrimary,
                 label,
+                enabled: true,
+                destructive: false,
+            });
+        }
+        if matches!(self.route, GalleryRoute::Root) && !self.selected_folders.is_empty() {
+            actions.push(GalleryBulkAction {
+                kind: GalleryBulkActionKind::Ungroup,
+                label: localization.text(MessageId::GALLERY_ACTION_UNGROUP).to_string(),
                 enabled: true,
                 destructive: false,
             });
@@ -1799,8 +1872,9 @@ impl GalleryState {
             items,
             empty,
             select_mode: self.select_mode,
-            selected: self.selected.clone(),
-            selected_count: self.selected.len(),
+            selected: self.selected_refs(),
+            selected_folders: self.selected_folders.clone(),
+            selected_count: self.selected_tiles(),
             bulk_actions: self.selection_actions(capabilities, localization),
             rename: self.rename.clone(),
             banner: self.banner_view(localization),

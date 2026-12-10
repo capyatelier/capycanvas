@@ -477,7 +477,7 @@ impl GalleryScreenComponent {
                         has_open: s.has_open_tab,
                         in_fallback: s.has_on_this_device,
                         is_trash: s.is_trash,
-                        selected: false,
+                        selected: gallery.selected_folders.contains(&s.name),
                     })
                 }
                 GalleryItem::Importable(file) => GalleryItemSpec::Importable(GalleryImportableSpec {
@@ -547,6 +547,11 @@ impl GalleryScreenComponent {
             .bulk_actions
             .iter()
             .find(|a| a.kind == GalleryBulkActionKind::MoveToPrimary)
+            .map(|a| a.label.as_str());
+        let ungroup_label = gallery
+            .bulk_actions
+            .iter()
+            .find(|a| a.kind == GalleryBulkActionKind::Ungroup)
             .map(|a| a.label.as_str());
 
         let banner = gallery.banner.as_ref().map(|b| {
@@ -682,6 +687,7 @@ impl GalleryScreenComponent {
             duplicate_label: duplicate_label.as_ref(),
             stack_label: stack_label.as_ref(),
             move_to_primary_label,
+            ungroup_label,
             delete_label: delete_label.as_ref(),
             can_stack_selection,
             can_move_selection,
@@ -958,8 +964,10 @@ impl GalleryScreenComponent {
     }
 
     fn moving_with(&self, gallery: &GalleryView, grabbed: usize) -> Vec<usize> {
-        let selected = |index: usize| {
-            matches!(gallery.items.get(index), Some(GalleryItem::Drawing(d)) if gallery.selected.contains(&d.id))
+        let selected = |index: usize| match gallery.items.get(index) {
+            Some(GalleryItem::Drawing(d)) => gallery.selected.contains(&d.id),
+            Some(GalleryItem::Stack(s)) => gallery.selected_folders.contains(&s.name),
+            _ => false,
         };
         if selected(grabbed) {
             (0..gallery.items.len()).filter(|&index| selected(index)).collect()
@@ -1000,7 +1008,7 @@ impl GalleryScreenComponent {
         let (spec, offset) = self.layout?;
         let moving = drag.arrangement.as_ref().map_or_else(|| vec![*drag.reorder.source()], |a| a.moving.clone());
         if !matches!(gallery.route, GalleryRoute::Root)
-            || !moving.iter().any(|&index| matches!(gallery.items.get(index), Some(GalleryItem::Drawing(_))))
+            || !moving.iter().all(|&index| matches!(gallery.items.get(index), Some(GalleryItem::Drawing(_))))
         {
             return None;
         }
@@ -1140,6 +1148,9 @@ impl GalleryScreenComponent {
                 into_stack: None,
             }),
             GalleryPart::BulkMoveToPrimary => action_update(GalleryAction::MoveToPrimary { targets: selected_targets(gallery) }),
+            GalleryPart::BulkUngroup => {
+                action_update(GalleryAction::Ungroup { names: gallery.selected_folders.iter().cloned().collect() })
+            }
             GalleryPart::BulkDelete => {
                 let targets = selected_targets(gallery);
                 if matches!(gallery.route, GalleryRoute::Trash) {
@@ -1242,6 +1253,8 @@ impl GalleryScreenComponent {
             GalleryItem::Stack(s) => {
                 if s.is_trash {
                     action_update(GalleryAction::EnterTrash)
+                } else if gallery.select_mode {
+                    action_update(GalleryAction::ToggleSelectFolder { name: s.name.clone() })
                 } else {
                     action_update(GalleryAction::EnterStack { name: s.name.clone() })
                 }
@@ -1490,6 +1503,7 @@ impl GalleryScreenComponent {
             GalleryPart::BulkDuplicate,
             GalleryPart::BulkStack,
             GalleryPart::BulkMoveToPrimary,
+            GalleryPart::BulkUngroup,
             GalleryPart::BulkDelete,
             GalleryPart::EmptyTrash,
             GalleryPart::BannerPrimary,
@@ -3425,6 +3439,49 @@ mod tests {
         assert!(host.scroll_event(tile, [0.0, -120.0], contact.now + 400_000_000).consumed, "the wheel over a tile scrolls");
         let _ = host.build_scene(viewport, 1.0, Some(false), contact.now + 800_000_000);
         assert!(gallery_part_rect(&host, GalleryPart::Item(0)).y > scrolled.y, "the wheel over a tile scrolls");
+    }
+
+    #[test]
+    fn in_select_mode_a_folder_toggles_moves_with_the_selection_and_ungroups_from_the_bar() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut view = selecting(4);
+        view.items.insert(1, studies_stack(2));
+        view.selected = BTreeSet::from([sample_ref("D0")]);
+        view.selected_folders = BTreeSet::from(["Studies".to_owned()]);
+        view.selected_count = 2;
+        view.bulk_actions = vec![layer_ui::gallery::GalleryBulkAction {
+            kind: layer_ui::gallery::GalleryBulkActionKind::Ungroup,
+            label: "Ungroup".into(),
+            enabled: true,
+            destructive: false,
+        }];
+        let studies = GalleryItemKey::Folder { name: "Studies".into() };
+        for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Touch { id: 1 }] {
+            let mut host = gallery_host(viewport, view.clone());
+            let folder = rect_center(gallery_part_rect(&host, GalleryPart::Item(1)));
+            let mut contact = Contact::new(source, viewport);
+            contact.send(&mut host, ctk::PointerPhase::Down, folder);
+            contact.send(&mut host, ctk::PointerPhase::Up, folder);
+            assert_eq!(contact.actions, vec![GalleryAction::ToggleSelectFolder { name: "Studies".into() }], "{source:?}");
+
+            let ungroup = rect_center(gallery_part_rect(&host, GalleryPart::BulkUngroup));
+            let mut contact = Contact::new(source, viewport);
+            contact.send(&mut host, ctk::PointerPhase::Down, ungroup);
+            contact.send(&mut host, ctk::PointerPhase::Up, ungroup);
+            assert_eq!(contact.actions, vec![GalleryAction::Ungroup { names: vec!["Studies".into()] }], "{source:?}");
+
+            let last = rect_center(gallery_part_rect(&host, GalleryPart::Item(4)));
+            let mut contact = Contact::new(source, viewport);
+            contact.send(&mut host, ctk::PointerPhase::Down, folder);
+            contact.send(&mut host, ctk::PointerPhase::Move, [folder[0] + 16.0, folder[1]]);
+            contact.send(&mut host, ctk::PointerPhase::Move, last);
+            contact.send(&mut host, ctk::PointerPhase::Up, last);
+            assert!(
+                matches!(&contact.actions[..], [GalleryAction::Reorder { items, .. }] if *items == [GalleryItemKey::Drawing { target: sample_ref("D0") }, studies.clone()]),
+                "{source:?}: a folder in the selection moves with it and never nests: {:?}",
+                contact.actions
+            );
+        }
     }
 
     #[test]

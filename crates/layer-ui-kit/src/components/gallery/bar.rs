@@ -213,6 +213,18 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
                 menu: false,
             });
         }
+        if let Some(ungroup_label) = content.ungroup_label {
+            actions.push(ActionChip {
+                part: GalleryPart::BulkUngroup,
+                author_id: "gallery-bulk-ungroup",
+                label: ungroup_label,
+                a11y_label: ungroup_label,
+                icon: None,
+                class: CapyButton::Standard,
+                enabled: true,
+                menu: false,
+            });
+        }
         actions.push(ActionChip {
             part: GalleryPart::BulkDelete,
             author_id: "gallery-bulk-delete",

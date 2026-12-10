@@ -1503,3 +1503,59 @@ fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_rename
     assert_eq!(saved.gallery_order.len(), 1, "an order that can't be read is dropped");
     assert_eq!(saved.gallery_order["/"], ["primary/A.capy", "/Work"]);
 }
+
+#[test]
+fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folders_place() {
+    let en = Localizer::shared(UiLanguage::English);
+    let primary = FolderId::primary();
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        folders: vec![GalleryFolder {
+            id: primary.clone(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            access: GalleryAccessState::Ready,
+        }],
+        drawings: vec![
+            drawing(primary.clone(), "A.capy", "A", None, 400),
+            drawing(primary.clone(), "Work/P.capy", "P", Some("Work"), 300),
+            drawing(primary.clone(), "Work/Q.capy", "Q", Some("Work"), 200),
+            drawing(primary.clone(), "B.capy", "B", None, 100),
+        ],
+        ..Default::default()
+    };
+    let names = |state: &GalleryState| state.visible_items(&en).iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
+    let caps = GalleryCapabilities::default();
+    assert_eq!(names(&state), ["A", "Work", "B"]);
+
+    state.start_selecting(GalleryItemKey::Folder { name: "Work".into() });
+    let view = state.view(caps, false, &en);
+    assert!(view.select_mode);
+    assert_eq!(view.selected_folders, BTreeSet::from(["Work".to_owned()]));
+    assert_eq!(view.selected_count, 1, "a folder counts as one selected tile");
+    assert_eq!(view.selected.len(), 2, "bulk actions act on the folder's drawings");
+    assert!(view.bulk_actions.iter().any(|a| a.kind == GalleryBulkActionKind::Ungroup && a.label == "Ungroup"));
+    assert!(view.bulk_overflow_menu(&en).sections[0].iter().any(|item| item.label == "Ungroup"));
+
+    state.route = GalleryRoute::Stack { name: "Work".into() };
+    assert_eq!(names(&state), ["P", "Q"]);
+    let p = GalleryItemKey::Drawing { target: GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Work/P.capy").unwrap() } };
+    assert!(state.reorder(&[p], None, &en));
+    assert_eq!(names(&state), ["Q", "P"]);
+    assert!(!state.ungroup_order("Work", &en), "ungrouping happens from the folder's parent");
+    state.route = GalleryRoute::Root;
+
+    assert!(state.ungroup_order("Work", &en));
+    for (entry, name) in [("P.capy", "P"), ("Q.capy", "Q")] {
+        let index = state.drawings.iter().position(|d| d.name == name).unwrap();
+        let old = state.drawings[index].id.clone();
+        let new = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new(entry).unwrap() };
+        state.remap_order(&[(old, new)], None);
+        state.drawings[index] = drawing(primary.clone(), entry, name, None, state.drawings[index].modified_ms);
+    }
+    state.prune_selection();
+    assert_eq!(names(&state), ["A", "Q", "P", "B"], "the folder's drawings take its place in its own order");
+    assert!(state.selected_folders.is_empty(), "a folder that is gone leaves the selection");
+    assert!(!state.order.keys().any(|scope| scope.ends_with("Work")), "the gone folder's order is dropped");
+}
