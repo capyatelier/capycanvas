@@ -3443,43 +3443,13 @@ impl OwnerRuntime {
         let decoder = self.services.photo_decoder();
         let policy = self.session.state().settings.photo_open;
         let localization = self.localization.clone();
+        let worker = self.gallery.import_worker.clone();
+        let platform_handle = self.services.gallery_file_handle();
+        let yielder = lane.turn_yielder();
         lane.request_async(
             || false,
             move || async move {
-                let opened_file = backend.open_file(&target).await.map_err(|e| e.to_string())?;
-                let bytes = opened_file.bytes;
-                let modified_ms = opened_file.modified_ms;
-                let fallback_location = opened_file
-                    .local_path
-                    .as_deref()
-                    .map(|path| gallery_file_location(path, &target))
-                    .unwrap_or_else(|| DocumentLocation {
-                        uri: opened_file.uri.clone(),
-                        name: opened_file.name.clone(),
-                    });
-                let local_path = opened_file.local_path.clone();
-                let file = opened_gallery_handle(opened_file)
-                    .ok_or_else(|| localization.text(MessageId::COMMON_ACTION_FAILED).to_string())?;
-                let cancelled = AtomicBool::new(false);
-                let opened = super::requests::read_open(
-                    file,
-                    decoder,
-                    policy,
-                    &localization,
-                    &cancelled,
-                    false,
-                )?;
-                let super::requests::Opened::Drawing(drawing) = opened else {
-                    return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
-                };
-                let super::requests::OpenedDrawing { project: document, location, fingerprint, .. } = *drawing;
-                let fingerprint = fingerprint.or_else(|| {
-                    local_path
-                        .as_deref()
-                        .and_then(|path| DestinationFingerprint::observe_path(path, None))
-                });
-                let location = location.unwrap_or(fallback_location);
-                Ok((target, document, location, fingerprint, modified_ms, bytes))
+                read_gallery_drawing(backend.as_ref(), target, worker.as_ref(), platform_handle, decoder, policy, &localization, yielder).await
             },
             move |outcome| {
                 match outcome {
@@ -6065,6 +6035,68 @@ fn open_zip_stream(
     if cancelled.load(Ordering::Acquire) { return Err(ImportFileError::Cancelled); }
     if got < 4 || &head != b"PK\x03\x04" { return Err(damaged()); }
     Ok((head.to_vec(), reader))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn read_gallery_drawing(
+    backend: &dyn GalleryBackend,
+    target: GalleryRef,
+    worker: Option<&WorkerLane>,
+    platform_handle: crate::capy_app::GalleryFileHandle,
+    decoder: layer_host::photo_reader::Decoder,
+    policy: layer_ui::PhotoOpenPolicy,
+    localization: &Localizer,
+    yielder: TurnYielder,
+) -> Result<(GalleryRef, layer_core::Document, DocumentLocation, Option<DestinationFingerprint>, u64, u64), String> {
+    let mut opened_file = match worker {
+        Some(_) => backend.open_import_file(&target).await,
+        None => backend.open_file(&target).await,
+    }
+    .map_err(|e| e.to_string())?;
+    if let (Some(worker), Some(file)) = (worker, platform_handle(&mut opened_file)) {
+        let location = DocumentLocation { uri: opened_file.uri, name: opened_file.name };
+        let request = psd_worker::encode_drawing_open_request();
+        let output = match worker.call_file(psd_worker::capy_stage_file_worker_job, request, psd_worker::worker_input_file(&file)).await {
+            Outcome::Done(output) => output,
+            Outcome::Cancelled => return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string()),
+            Outcome::Failed(error) => return Err(layer_ui::localize_psd_error(error, localization)),
+        };
+        let (document, fingerprint) = psd_worker::decode_drawing_open_response_async(output, yielder).await?;
+        return Ok((target, document, location, Some(fingerprint), opened_file.modified_ms, opened_file.bytes));
+    }
+    let bytes = opened_file.bytes;
+    let modified_ms = opened_file.modified_ms;
+    let fallback_location = opened_file
+        .local_path
+        .as_deref()
+        .map(|path| gallery_file_location(path, &target))
+        .unwrap_or_else(|| DocumentLocation {
+            uri: opened_file.uri.clone(),
+            name: opened_file.name.clone(),
+        });
+    let local_path = opened_file.local_path.clone();
+    let file = opened_gallery_handle(opened_file)
+        .ok_or_else(|| localization.text(MessageId::COMMON_ACTION_FAILED).to_string())?;
+    let cancelled = AtomicBool::new(false);
+    let opened = super::requests::read_open(
+        file,
+        decoder,
+        policy,
+        localization,
+        &cancelled,
+        false,
+    )?;
+    let super::requests::Opened::Drawing(drawing) = opened else {
+        return Err(localization.text(MessageId::COMMON_ACTION_FAILED).to_string());
+    };
+    let super::requests::OpenedDrawing { project: document, location, fingerprint, .. } = *drawing;
+    let fingerprint = fingerprint.or_else(|| {
+        local_path
+            .as_deref()
+            .and_then(|path| DestinationFingerprint::observe_path(path, None))
+    });
+    let location = location.unwrap_or(fallback_location);
+    Ok((target, document, location, fingerprint, modified_ms, bytes))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -12434,7 +12466,13 @@ mod tests {
         fn read_summary<'a>(&'a self, _: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<layer_core::package::codec::PackageSummary, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::NotFound("unused".into())))) }
         fn read_thumbnail<'a>(&'a self, _: &'a GalleryRef, _: u64, _: u64) -> layer_host::gallery::GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> { Box::pin(std::future::ready(Ok(None))) }
         fn open_path(&self, _: &GalleryRef) -> Option<PathBuf> { None }
-        fn open_file<'a>(&'a self, _: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::NotFound("unused".into())))) }
+        fn open_file<'a>(&'a self, id: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+            let opened = self.published_bytes(&id.entry.0).map(|bytes| OpenedGalleryFile {
+                name: id.entry.0.clone(), uri: format!("opfs://capy-gallery/{}", id.entry.0), local_path: None,
+                bytes: bytes.len() as u64, bytes_data: Some(bytes), open_native: None, modified_ms: 1,
+            });
+            Box::pin(std::future::ready(opened.ok_or_else(|| GalleryBackendError::NotFound(id.entry.0.clone()))))
+        }
         fn observe_file<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>) -> layer_host::gallery::GalleryFuture<'a, layer_ui::gallery::FileObservation> { Box::pin(std::future::ready(layer_ui::gallery::FileObservation::Missing)) }
         fn write_package<'a>(&'a self, _: &'a GalleryRef, _: Option<&'a DestinationFingerprint>, _: &'a str, _: layer_host::gallery::PackageWriter) -> layer_host::gallery::GalleryFuture<'a, Result<GallerySaveResult, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
         fn create_unique_entry<'a>(&'a self, _: &'a FolderId, _: Option<&'a str>, _: &'a str) -> layer_host::gallery::GalleryFuture<'a, Result<GalleryRef, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::Invalid("unused".into())))) }
@@ -12714,6 +12752,33 @@ mod tests {
         };
         assert_eq!(imported.project.composition().size, [40, 20]);
         assert_eq!(open_m.opens.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn web_gallery_open_decodes_the_drawing_on_the_worker() {
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+
+        fn guarded(file: &mut OpenedGalleryFile) -> Option<FileHandle> {
+            let bytes: Arc<[u8]> = file.bytes_data.take()?.into();
+            let len = Some(bytes.len() as u64);
+            Some(GuardedWebFile::handle(&file.name, GuardedWebSource::Bytes(bytes), len, Some(std::thread::current().id()), None).0)
+        }
+        let document = layer_core::Document::new(PortableId::random(), 64, 48, layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+        let capture = layer_core::Editor::new(document).capture(1, Default::default()).unwrap();
+        let mut bytes = Vec::new();
+        PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap().write(&mut bytes, &AtomicBool::new(false)).unwrap();
+        let backend = MockWebOpfsBackend::new(None);
+        backend.published.lock().unwrap().insert("Seed.capy".into(), bytes.clone());
+        let worker = ThreadLoopHost::default().worker_lane("test-web-gallery-open").unwrap();
+        let target = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Seed.capy".into()) };
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+        let (_, opened, location, fingerprint, _, len) = pollster::block_on(read_gallery_drawing(
+            &backend, target, Some(&worker), guarded, layer_host::photo_reader::local, Default::default(), &en, TurnYielder::immediate(),
+        ))
+        .unwrap();
+        assert_eq!(opened.composition().size, [64, 48]);
+        assert_eq!((location.name.as_str(), len), ("Seed.capy", bytes.len() as u64));
+        assert_eq!(fingerprint, Some(DestinationFingerprint::read(bytes.as_slice()).unwrap()));
     }
 
     #[test]

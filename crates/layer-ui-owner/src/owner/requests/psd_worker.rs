@@ -1031,6 +1031,21 @@ pub(super) async fn decode_picture_open_response_async(
     Ok(Opened::Drawing(Box::new(OpenedDrawing::plain(imported.project, None, None))))
 }
 
+pub(in crate::owner) fn encode_drawing_open_request() -> Vec<u8> {
+    let limit = layer_ui::ImportSource::Master.input_bytes_limit(ProjectLimits::default(), layer_ui::photo_decode_limits());
+    encode_capy_stage_request(limit, None)
+}
+
+pub(in crate::owner) async fn decode_drawing_open_response_async(
+    output: WorkerFileOutput,
+    yielder: TurnYielder,
+) -> Result<(Document, DestinationFingerprint), String> {
+    let (chunks, _, fingerprint, _) = parse_staged_package(output)?;
+    let cancel = CancelSource::Control(CaptureControl::default());
+    let document = open_worker_package_async(chunks, cancel, yielder, "The file was not opened").await?;
+    Ok((document, fingerprint))
+}
+
 fn encode_staged_package(
     buffers: Vec<WorkerBuffer>,
     fingerprint: DestinationFingerprint,
