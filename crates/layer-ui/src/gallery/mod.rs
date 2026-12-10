@@ -1481,11 +1481,6 @@ impl GalleryState {
             self.active_location = None;
             self.route = GalleryRoute::Root;
         }
-        if matches!(self.route, GalleryRoute::Trash) && self.trash_count() == 0 {
-            self.route = GalleryRoute::Root;
-            self.select_mode = false;
-            self.selected.clear();
-        }
     }
 
     pub fn leave_missing_stack(&mut self) {

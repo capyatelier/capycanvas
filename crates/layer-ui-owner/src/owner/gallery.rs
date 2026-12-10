@@ -13010,6 +13010,28 @@ mod tests {
     }
 
     #[test]
+    fn empty_recently_deleted_stays_open_across_a_listing() {
+        let (dir, roots) = temp_roots("owner-empty-trash-route");
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
+        assert_eq!(owner.runtime().gallery.state.trash_count(), 0);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterTrash });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.route == GalleryRoute::Trash));
+        owner.hold_lane("capy-gallery", true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.listing_in_flight));
+        owner.hold_lane("capy-gallery", false);
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().gallery.listing_in_flight));
+
+        assert_eq!(owner.runtime().gallery.state.route, GalleryRoute::Trash);
+        assert!(owner.runtime().snapshot.gallery.empty);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn new_folder_stays_open_when_a_listing_that_predates_it_arrives() {
         let (dir, roots) = temp_roots("owner-new-folder-race");
         let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots.clone()));
