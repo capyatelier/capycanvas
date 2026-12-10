@@ -123,7 +123,11 @@ impl Component for CapyComponent {
         })
     }
     fn scroll_area(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ScrollBinding> {
-        ctx.layout().scroll_bindings.get(&ctx.layout().parts.scroll_key(*hit)?).copied()
+        let layout = ctx.layout();
+        if layout.parts.gallery(*hit).is_some_and(|part| crate::gallery::lifts_on_drag(layout.snapshot.as_deref().map(|snap| &*snap.gallery), part)) {
+            return None;
+        }
+        layout.scroll_bindings.get(&layout.parts.scroll_key(*hit)?).copied()
     }
     fn takes_wheel(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         use crate::panels::PanelPart as P;
@@ -148,7 +152,7 @@ impl Component for CapyComponent {
         if !ctx.state().layout.parts.contains(*hit) { return None; }
         if layout.parts.bubble(*hit).is_some() { return bubbles::gesture_offers(layout, *hit, ev.source); }
         if let Some(part) = layout.parts.phone(*hit) { return crate::phone::gesture_offers(part); }
-        if let Some(part) = layout.parts.gallery(*hit) { return crate::gallery::gesture_offers(part); }
+        if let Some(part) = layout.parts.gallery(*hit) { return crate::gallery::gesture_offers(layout.snapshot.as_deref().map(|snap| &*snap.gallery), part); }
         if let Some(part) = layout.parts.phone_menu(*hit) { return (part != layer_ui_kit::components::header::phone_menu::PhoneMenuPart::Outside).then_some(if part == layer_ui_kit::components::header::phone_menu::PhoneMenuPart::Page { G::HORIZONTAL } else { G::TAP_YIELDING_DRAGS }); }
         if let Some(offers) = layout.parts.form_part(*hit).and_then(|part| crate::brush_library::gesture_offers(ctx, part, ev, rect)) {
             return Some(offers);

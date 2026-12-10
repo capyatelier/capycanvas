@@ -1854,6 +1854,7 @@ pub enum UiAction {
     GallerySidebarWidth { width: f32 },
     SetGalleryAddedFolders { folders: Vec<SavedAddedFolder> },
     SetGalleryLastView { view: gallery::LastView },
+    SetGalleryOrder { order: std::collections::BTreeMap<String, Vec<String>> },
     TextEdit { action: TextEditAction },
     DrawingTabOrder { redo: bool },
     FileDrop { id: u32, intent: ImportIntent },
@@ -2231,6 +2232,7 @@ impl UiAction {
                 | Self::RestoreSavedSettings { .. }
                 | Self::SetGalleryAddedFolders { .. }
                 | Self::SetGalleryLastView { .. }
+                | Self::SetGalleryOrder { .. }
                 | Self::MeasureColumnDrawers { .. }
                 | Self::MeasureDrawerTiles { .. }
                 | Self::MeasureColumnScroll { .. }

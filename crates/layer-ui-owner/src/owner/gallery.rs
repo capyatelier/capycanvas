@@ -1026,6 +1026,7 @@ impl OwnerRuntime {
         );
         let last_view = self.session.state().settings.last_view.clone();
         self.gallery.state.open_last_view(&last_view);
+        self.gallery.state.order = self.session.state().settings.gallery_order.clone();
         self.gallery.canvas_idle = self.gallery.state.screen == ScreenMode::Gallery;
         if saved_added.is_empty() {
             self.gallery.refresh_list();
@@ -1050,6 +1051,13 @@ impl OwnerRuntime {
         self.gallery.settle_launch();
         self.gallery.state.screen = screen;
         self.remember_last_view();
+    }
+
+    fn save_gallery_order(&mut self) {
+        let order = self.gallery.state.order.clone();
+        if let Ok(change) = self.session.dispatch(UiAction::SetGalleryOrder { order }) {
+            self.batch_regions |= change.regions;
+        }
     }
 
     fn remember_last_view(&mut self) {
@@ -1784,6 +1792,12 @@ impl OwnerRuntime {
             GalleryAction::ToggleSelectMode => {
                 self.gallery.state.toggle_select_mode();
                 self.publish_gallery_snapshot();
+            }
+            GalleryAction::Reorder { items, before } => {
+                if self.gallery.state.reorder(&items, before.as_ref(), &self.localization) {
+                    self.save_gallery_order();
+                    self.publish_gallery_snapshot();
+                }
             }
             GalleryAction::StartSelecting { item } => {
                 self.gallery.state.start_selecting(item);
@@ -4477,6 +4491,12 @@ impl OwnerRuntime {
                     Ok(remaps) => {
                         self.close_tabs_for_deleted_refs(&close_tabs);
                         self.apply_gallery_remaps(&remaps);
+                        let renamed_folder = renamed_stack
+                            .as_ref()
+                            .map(|(location, old_name, new_name)| (location.as_ref(), old_name.as_str(), new_name.as_str()));
+                        if self.gallery.state.remap_order(&remaps, renamed_folder) {
+                            self.save_gallery_order();
+                        }
                         if let Some((location, old_name, new_name)) = renamed_stack
                             && self.gallery.state.active_location == location
                         {

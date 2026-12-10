@@ -181,6 +181,19 @@ pub struct GalleryDragGhostSpec {
     pub rect: Rect,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct GalleryArrangement<'a> {
+    pub order: &'a [usize],
+    pub lifted: &'a [usize],
+    pub motion: u64,
+}
+
+impl GalleryArrangement<'_> {
+    fn item_at(&self, slot: usize) -> usize {
+        self.order.get(slot).copied().unwrap_or(slot)
+    }
+}
+
 pub struct GalleryScreenContent<'a> {
     pub viewport: [f32; 2],
     pub safe_area: EdgeInsets,
@@ -232,6 +245,7 @@ pub struct GalleryScreenContent<'a> {
     pub rename: Option<GalleryRenameSpec<'a>>,
     pub drop_target: Option<usize>,
     pub drag_ghost: Option<GalleryDragGhostSpec>,
+    pub arrangement: Option<GalleryArrangement<'a>>,
     pub scroll_key: ScrollAreaKey,
     pub scroll_offset_y: f32,
     pub scrollbar_presentation: Option<ScrollbarPresentation>,
@@ -615,8 +629,12 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             &mut root_children,
         );
     } else if !content.items.is_empty() {
-        for index in visible_range.clone() {
-            let cell = spec.cell_rect_in_content(index);
+        for slot in visible_range.clone() {
+            let index = content.arrangement.map_or(slot, |arrangement| arrangement.item_at(slot));
+            let cell = match content.arrangement {
+                Some(arrangement) => reflowed_cell(ctx, arrangement.motion, index, spec.cell_rect_in_content(slot)),
+                None => spec.cell_rect_in_content(slot),
+            };
             let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
             let viewport_preview = match &content.items[index] {
                 GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
@@ -624,7 +642,9 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                 GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
             };
             item_rects.push((index, viewport_cell, viewport_preview));
-            if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index) {
+            if content.drag_ghost.as_ref().is_some_and(|ghost| ghost.index == index)
+                || content.arrangement.is_some_and(|arrangement| arrangement.lifted.contains(&index))
+            {
                 continue;
             }
             let drop_active = content.drop_target == Some(index);
@@ -734,7 +754,6 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         && let Some(item) = content.items.get(ghost.index)
     {
         let scope = ctk::PickupGhost { rect: ghost.rect, removing: false }.begin(ctx, theme);
-        let mut ignored = Vec::new();
         match item {
             GalleryItemSpec::Drawing(drawing) => {
                 tile::paint_drawing_tile(
@@ -749,7 +768,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                     None,
                     content,
                     false,
-                    &mut ignored,
+                    &mut grid_children,
                 );
             }
             GalleryItemSpec::Stack(stack) => {
@@ -765,11 +784,11 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
                     None,
                     content,
                     false,
-                    &mut ignored,
+                    &mut grid_children,
                 );
             }
             GalleryItemSpec::Importable(file) => {
-                tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, ghost.index, ghost.rect, file, content, &mut ignored);
+                tile::paint_importable_tile(ctx, &mut controls, theme, &tokens, &spec, ghost.index, ghost.rect, file, content, &mut grid_children);
             }
         }
         scope.end(ctx);
@@ -811,6 +830,13 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         rename_rect,
     };
     (controls.parts, mounted)
+}
+
+fn reflowed_cell<T, O>(ctx: &mut PaintCtx<'_, T, O>, motion: u64, index: usize, cell: Rect) -> Rect {
+    let shift = Some(crate::CAPY_METRICS.motion.list().shift);
+    let x = ctx.transition_value(("gallery-reflow", motion, index, "x"), cell.x, shift);
+    let y = ctx.transition_value(("gallery-reflow", motion, index, "y"), cell.y, shift);
+    Rect::new(x, y, cell.width, cell.height)
 }
 
 pub(crate) fn item_cell_node(

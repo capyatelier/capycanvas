@@ -429,6 +429,14 @@ pub enum GalleryItem {
 }
 
 impl GalleryItem {
+    pub fn key(&self) -> Option<GalleryItemKey> {
+        match self {
+            Self::Drawing(drawing) => Some(GalleryItemKey::Drawing { target: drawing.id.clone() }),
+            Self::Stack(stack) if !stack.is_trash => Some(GalleryItemKey::Folder { name: stack.name.clone() }),
+            Self::Stack(_) | Self::Importable(_) => None,
+        }
+    }
+
     pub fn modified_ms(&self) -> u64 {
         match self {
             Self::Drawing(drawing) => drawing.modified_ms,
@@ -525,6 +533,15 @@ pub enum GalleryItemKey {
     Folder { name: String },
 }
 
+impl GalleryItemKey {
+    pub fn order_key(&self) -> String {
+        match self {
+            Self::Drawing { target } => format!("{}/{}", target.folder.0, target.entry.0),
+            Self::Folder { name } => format!("/{name}"),
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryAction {
@@ -577,6 +594,7 @@ pub enum GalleryAction {
     RevealInFiles { target: GalleryRef },
     ToggleSelectMode,
     StartSelecting { item: GalleryItemKey },
+    Reorder { items: Vec<GalleryItemKey>, before: Option<GalleryItemKey> },
     ToggleSelect { target: GalleryRef },
     SelectAll,
     ClearSelection,
@@ -616,6 +634,8 @@ pub struct GalleryState {
     pub import_summary: Option<GalleryImportSummaryState>,
     #[serde(skip)]
     pub import_file_prompt: Option<GalleryRef>,
+    #[serde(skip)]
+    pub order: BTreeMap<String, Vec<String>>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
@@ -1311,6 +1331,67 @@ impl GalleryState {
         names.into_iter().collect()
     }
 
+    fn order_scope(&self) -> Option<String> {
+        let location = self.active_location.as_ref().map_or("", |folder| folder.0.as_str());
+        match &self.route {
+            GalleryRoute::Root => Some(format!("{location}/")),
+            GalleryRoute::Stack { name } => Some(format!("{location}/{name}")),
+            GalleryRoute::Trash => None,
+        }
+    }
+
+    fn arrange(&self, items: Vec<GalleryItem>) -> Vec<GalleryItem> {
+        let Some(saved) = self.order_scope().and_then(|scope| self.order.get(&scope)) else { return items };
+        let rank: BTreeMap<&str, usize> = saved.iter().enumerate().map(|(rank, key)| (key.as_str(), rank)).collect();
+        let (mut placed, unplaced): (Vec<_>, Vec<_>) = items.into_iter().partition(|item| {
+            item.key().is_some_and(|key| rank.contains_key(key.order_key().as_str()))
+        });
+        placed.sort_by_key(|item| item.key().map(|key| rank[key.order_key().as_str()]));
+        unplaced.into_iter().chain(placed).collect()
+    }
+
+    pub fn reorder(&mut self, items: &[GalleryItemKey], before: Option<&GalleryItemKey>, localization: &Localizer) -> bool {
+        let Some(scope) = self.order_scope() else { return false };
+        let current: Vec<GalleryItemKey> = self.visible_items(localization).iter().filter_map(GalleryItem::key).collect();
+        let mut next: Vec<GalleryItemKey> = current.iter().filter(|key| !items.contains(key)).cloned().collect();
+        let at = before.and_then(|before| next.iter().position(|key| key == before)).unwrap_or(next.len());
+        let moved = current.iter().filter(|key| items.contains(key)).cloned();
+        next.splice(at..at, moved);
+        if next == current {
+            return false;
+        }
+        self.order.insert(scope, next.iter().map(GalleryItemKey::order_key).collect());
+        true
+    }
+
+    pub fn remap_order(&mut self, remaps: &[(GalleryRef, GalleryRef)], renamed_folder: Option<(Option<&FolderId>, &str, &str)>) -> bool {
+        let drawing_key = |target: &GalleryRef| GalleryItemKey::Drawing { target: target.clone() }.order_key();
+        let renamed: Vec<(String, String)> = remaps.iter().map(|(old, new)| (drawing_key(old), drawing_key(new))).collect();
+        let before = self.order.clone();
+        let folder_scope = renamed_folder.map(|(location, old, new)| {
+            let location = location.map_or("", |folder| folder.0.as_str());
+            (format!("{location}/"), format!("/{old}"), format!("/{new}"), format!("{location}/{old}"), format!("{location}/{new}"))
+        });
+        for (scope, keys) in self.order.iter_mut() {
+            for key in keys.iter_mut() {
+                if let Some((_, new)) = renamed.iter().find(|(old, _)| old == key) {
+                    *key = new.clone();
+                } else if let Some((root, old, new, _, _)) = &folder_scope
+                    && scope == root
+                    && key == old
+                {
+                    *key = new.clone();
+                }
+            }
+        }
+        if let Some((_, _, _, old_scope, new_scope)) = folder_scope
+            && let Some(keys) = self.order.remove(&old_scope)
+        {
+            self.order.insert(new_scope, keys);
+        }
+        self.order != before
+    }
+
     pub fn visible_items(&self, localization: &Localizer) -> Vec<GalleryItem> {
         match &self.route {
             GalleryRoute::Root => {
@@ -1359,6 +1440,7 @@ impl GalleryState {
                         .cmp(&a.modified_ms())
                         .then_with(|| a.name().cmp(b.name()))
                 });
+                let mut items = self.arrange(items);
                 items.extend(self.importables_in(None));
                 if !trashed.is_empty() {
                     trashed.sort_by(|a, b| {
@@ -1384,10 +1466,8 @@ impl GalleryState {
                 items
             }
             GalleryRoute::Stack { name } => self
-                .drawings_in_stack(name)
+                .arrange(self.drawings_in_stack(name).into_iter().cloned().map(GalleryItem::Drawing).collect())
                 .into_iter()
-                .cloned()
-                .map(GalleryItem::Drawing)
                 .chain(self.importables_in(Some(name)))
                 .collect(),
             GalleryRoute::Trash => {

@@ -1448,3 +1448,58 @@ fn psd_first_save_notice_raises_export_psd_action_with_new_suggested_name() {
         .expect("export request from Export PSD notice action");
     assert_eq!(req, ("Poster 2.psd".to_string(), Some(crate::ExportFormat::Psd)));
 }
+
+#[test]
+fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_renames() {
+    let en = Localizer::shared(UiLanguage::English);
+    let primary = FolderId::primary();
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        folders: vec![GalleryFolder {
+            id: primary.clone(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            access: GalleryAccessState::Ready,
+        }],
+        drawings: vec![
+            drawing(primary.clone(), "A.capy", "A", None, 400),
+            drawing(primary.clone(), "B.capy", "B", None, 300),
+            drawing(primary.clone(), "C.capy", "C", None, 200),
+            drawing(primary.clone(), "Work/P.capy", "P", Some("Work"), 100),
+        ],
+        ..Default::default()
+    };
+    let names = |state: &GalleryState| state.visible_items(&en).iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
+    let key = |path: &str| GalleryItemKey::Drawing { target: GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(path).unwrap() } };
+    let work = GalleryItemKey::Folder { name: "Work".into() };
+    assert_eq!(names(&state), ["A", "B", "C", "Work"]);
+
+    assert!(state.reorder(&[key("A.capy")], Some(&work), &en));
+    assert_eq!(names(&state), ["B", "C", "A", "Work"]);
+    assert!(!state.reorder(&[key("A.capy")], Some(&work), &en), "dropping where it already is changes nothing");
+    assert!(state.reorder(&[work.clone(), key("B.capy")], None, &en));
+    assert_eq!(names(&state), ["C", "A", "B", "Work"]);
+
+    state.drawings.push(drawing(primary.clone(), "New.capy", "New", None, 500));
+    assert_eq!(names(&state), ["New", "C", "A", "B", "Work"], "drawings the order has not seen yet come first");
+
+    let a = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("A.capy").unwrap() };
+    let renamed = GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Apple.capy").unwrap() };
+    assert!(state.remap_order(&[(a, renamed.clone())], None));
+    state.drawings[0] = drawing(primary.clone(), "Apple.capy", "Apple", None, 400);
+    assert_eq!(names(&state), ["New", "C", "Apple", "B", "Work"]);
+
+    state.route = GalleryRoute::Stack { name: "Work".into() };
+    state.drawings.push(drawing(primary.clone(), "Work/Q.capy", "Q", Some("Work"), 50));
+    assert!(state.reorder(&[key("Work/P.capy")], None, &en));
+    assert_eq!(names(&state), ["Q", "P"]);
+    assert!(state.remap_order(&[], Some((None, "Work", "Jobs"))));
+    assert!(state.order.contains_key("/Jobs") && !state.order.contains_key("/Work"));
+    assert!(state.order["/"].contains(&"/Jobs".to_owned()));
+
+    let saved: crate::Settings =
+        serde_json::from_value(serde_json::json!({"gallery_order": {"/": ["primary/A.capy", "/Work"], "broken": 5}})).unwrap();
+    assert_eq!(saved.gallery_order.len(), 1, "an order that can't be read is dropped");
+    assert_eq!(saved.gallery_order["/"], ["primary/A.capy", "/Work"]);
+}

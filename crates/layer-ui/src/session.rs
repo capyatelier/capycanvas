@@ -3572,6 +3572,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 save_settings = true;
                 (SETTINGS, false)
             }
+            UiAction::SetGalleryOrder { order } => {
+                if self.state.settings.gallery_order == order {
+                    return Ok(UiChange::default());
+                }
+                self.state.settings.gallery_order = order;
+                save_settings = true;
+                (SETTINGS, false)
+            }
             UiAction::SetGalleryLastView { view } => {
                 if self.state.settings.last_view == view {
                     return Ok(UiChange::default());
