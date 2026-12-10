@@ -38,10 +38,10 @@ const until = async (expression, step, timeout = 90000) => {
   }
   assert.fail(`${step}: ${expression} never held`);
 };
-const control = pattern => `(() => {
+const control = (pattern, barOnly = true) => `(() => {
   const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => {
     const box = element.getBoundingClientRect();
-    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && box.y < 65;
+    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && (${!barOnly} || box.y < 65);
   });
   if (!found) return null;
   const box = found.getBoundingClientRect();
@@ -76,6 +76,7 @@ try {
   await new Promise(resolve => setTimeout(resolve, 2000));
   await cdp.settle();
   await press(newDrawing);
+  await press(await until(control(/^Create$/, false), 'New opens the New drawing dialog'));
   await until(`[...document.querySelectorAll('.ctk-a11y [aria-label]')].some(element => element.getAttribute('aria-label') === 'Drawing canvas')`, 'New opens a canvas');
   await new Promise(resolve => setTimeout(resolve, 1000));
   const [x, y] = [600, 400];

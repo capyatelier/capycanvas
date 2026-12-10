@@ -1195,6 +1195,32 @@ fn closing_right_after_opening_the_gallery_finishes_saving_the_painted_drawing_f
 }
 
 #[test]
+fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints() {
+    use layer_ui::{NewDrawingAction, gallery::ScreenMode};
+    let timeout = Duration::from_secs(10);
+    let directory = unique_workspaces_dir("gallery-new-dialog");
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_storage_roots(roots)).unwrap();
+    headless.wait_gallery_ready(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(timeout, || {
+        headless.advance_frame();
+        app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|s| done(s))
+    });
+    headless.pointer_click(rect_center(app.target_rect(TargetQuery::GalleryNew).unwrap()));
+    assert!(settled(&|s| s.document.new_drawing.is_some() && s.gallery.screen == ScreenMode::Gallery),
+        "+ New opens the New drawing dialog over the gallery");
+    app.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Cancel }).unwrap();
+    assert!(settled(&|s| s.document.new_drawing.is_none()));
+    headless.wait_gallery_ready(timeout).unwrap();
+    assert!(settled(&|s| s.gallery.screen == ScreenMode::Gallery && s.gallery.empty), "Cancel stays in the empty gallery");
+    headless.open_new_drawing_from_gallery(timeout).unwrap();
+    assert!(settled(&|s| s.gallery.screen == ScreenMode::Canvas), "Create opens the canvas");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn opening_a_drawing_from_the_gallery_keeps_the_arrow_until_the_canvas_is_live() {
     use ctk_scene::CursorIcon;
     let timeout = Duration::from_secs(10);

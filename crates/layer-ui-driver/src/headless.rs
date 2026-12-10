@@ -946,6 +946,11 @@ impl HeadlessApp {
         self.wait_gallery_ready(timeout)?;
         let [x, y, width, height] = self.app.target_rect(TargetQuery::GalleryNew).ok_or("The gallery has no + New button")?;
         self.pointer_click([x + width * 0.5, y + height * 0.5]);
+        let dialog_open = || self.app.shared.model.snapshot.load().as_ref().as_ref().is_some_and(|snap| snap.document.new_drawing.is_some());
+        if !self.wait_until(timeout, || { self.advance_frame(); dialog_open() }) {
+            return Err("+ New did not open the New drawing dialog".into());
+        }
+        self.app.dispatch(layer_ui::UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create })?;
         self.wait_ready(timeout)
     }
 

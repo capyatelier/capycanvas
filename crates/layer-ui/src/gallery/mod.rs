@@ -710,7 +710,7 @@ impl GalleryView {
         let mut primary = vec![
             cmd(
                 localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
-                GalleryAction::CreateQuick { preset: None },
+                GalleryAction::CreateNew,
             ),
             cmd(
                 localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
@@ -902,10 +902,6 @@ pub fn new_drawing_menu(
     if !saved.is_empty() {
         sections.push(saved);
     }
-    sections.push(vec![ContextMenuItem::command(
-        localization.text(MessageId::GALLERY_NEW_MORE_SIZES).to_string(),
-        UiAction::Gallery { action: GalleryAction::CreateNew },
-    )]);
     ContextMenu {
         title: localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
         sections,

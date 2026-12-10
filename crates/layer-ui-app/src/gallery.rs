@@ -938,9 +938,7 @@ impl GalleryScreenComponent {
             GalleryPart::BulkMore => {
                 self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(&snap.settings.localization))
             }
-            GalleryPart::NewDrawing | GalleryPart::EmptyNew => {
-                action_update(GalleryAction::CreateQuick { preset: None })
-            }
+            GalleryPart::NewDrawing | GalleryPart::EmptyNew => action_update(GalleryAction::CreateNew),
             GalleryPart::Import | GalleryPart::EmptyImport => action_update(GalleryAction::Import),
             GalleryPart::EmptyReconnect => action_update(GalleryAction::ReconnectFolder),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
@@ -1126,6 +1124,9 @@ impl GalleryScreenComponent {
                     &[],
                     &snap.settings.localization,
                 );
+                if menu.sections.is_empty() {
+                    return Update::ignored();
+                }
                 let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
                 let opener = Some((hit.mount, Some(GalleryPart::NewDrawing.node())));
                 Update::intent(MenuSource::Frozen(AppPopupKey::GalleryNew, Arc::new(menu)).open(anchor, opener))

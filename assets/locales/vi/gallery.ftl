@@ -8,7 +8,6 @@ gallery-select-done = Xong
 gallery-selected-count = Đã chọn { $count }
 gallery-import = Nhập…
 gallery-new-drawing = Tạo mới
-gallery-new-more-sizes = Thêm kích thước…
 gallery-stack-default-name = Thư mục mới
 gallery-stack-count = { $count } bản vẽ
 gallery-recently-deleted = Đã xóa gần đây

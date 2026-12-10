@@ -882,7 +882,7 @@ fn gallery_path_appends_stacks_and_recently_deleted_and_links_only_the_root() {
 }
 
 #[test]
-fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_saved_and_more_sizes() {
+fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_and_saved_sizes() {
     let en = Localizer::shared(UiLanguage::English);
     let screen = Some(crate::ScreenInfo { extent: [2560, 1440], ppi: Some(144) });
 
@@ -937,11 +937,11 @@ fn quick_new_uses_last_size_used_or_startup_sheet_and_menu_offers_recent_saved_a
         }),
         "menu must include saved setup action: {actions:?}"
     );
-    assert_eq!(
-        actions.last(),
-        Some(&&UiAction::Gallery { action: GalleryAction::CreateNew }),
-        "menu must end with More sizes… opening the New drawing dialog"
+    assert!(
+        !actions.contains(&&UiAction::Gallery { action: GalleryAction::CreateNew }),
+        "New itself opens the New drawing dialog, so the quick menu repeats none of it: {actions:?}"
     );
+    assert!(new_drawing_menu(&empty, screen, &[], &en).sections.is_empty());
 }
 
 #[test]

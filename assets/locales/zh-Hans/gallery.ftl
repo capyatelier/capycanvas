@@ -8,7 +8,6 @@ gallery-select-done = 完成
 gallery-selected-count = 已选择 { $count } 项
 gallery-import = 导入…
 gallery-new-drawing = 新建
-gallery-new-more-sizes = 更多尺寸…
 gallery-stack-default-name = 新建文件夹
 gallery-stack-count = { $count } 幅作品
 gallery-recently-deleted = 最近删除

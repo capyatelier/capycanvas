@@ -8,7 +8,6 @@ gallery-select-done = Fertig
 gallery-selected-count = { $count } ausgewählt
 gallery-import = Importieren…
 gallery-new-drawing = Neu
-gallery-new-more-sizes = Weitere Größen…
 gallery-stack-default-name = Neuer Ordner
 gallery-stack-count = { $count ->
     [one] { $count } Zeichnung
