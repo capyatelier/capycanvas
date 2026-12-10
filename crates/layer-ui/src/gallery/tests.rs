@@ -852,6 +852,41 @@ fn a_folders_cover_and_count_follow_the_files_filter() {
 }
 
 #[test]
+fn a_folder_stacks_its_cover_in_front_of_its_next_two_newest_pictures_under_the_files_filter() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut poster = importable("Lion/Poster.psd", Some("Lion"), 400);
+    poster.preview_size = Some([400, 300]);
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        listed: true,
+        drawings: vec![
+            drawing(FolderId::primary(), "Lion/Studies/Mane.capy", "Mane", Some("Lion/Studies"), 500),
+            drawing(FolderId::primary(), "Lion/Roar.capy", "Roar", Some("Lion"), 300),
+            drawing(FolderId::primary(), "Lion/Paw.capy", "Paw", Some("Lion"), 100),
+        ],
+        importables: vec![importable("Lion/Sketch.png", Some("Lion"), 200), poster],
+        ..Default::default()
+    };
+    let stack = |state: &GalleryState| match state.visible_items(&en).into_iter().next() {
+        Some(GalleryItem::Stack(lion)) => {
+            let entry = |reference: &GalleryRef| reference.entry.0.clone();
+            (lion.cover.as_ref().map(entry), lion.behind.iter().map(|(reference, size)| (entry(reference), *size)).collect::<Vec<_>>())
+        }
+        other => panic!("expected the Lion folder: {other:?}"),
+    };
+    let card = |entry: &str, size| (entry.to_owned(), size);
+    assert_eq!(stack(&state), (Some("Lion/Poster.psd".into()), vec![card("Lion/Studies/Mane.capy", Some([4096, 3072])), card("Lion/Roar.capy", Some([4096, 3072]))]));
+    state.files = GalleryFiles::Drawings;
+    assert_eq!(stack(&state), (Some("Lion/Roar.capy".into()), vec![card("Lion/Studies/Mane.capy", Some([4096, 3072])), card("Lion/Paw.capy", Some([4096, 3072]))]));
+    state.drawings.truncate(2);
+    assert_eq!(stack(&state), (Some("Lion/Roar.capy".into()), vec![card("Lion/Studies/Mane.capy", Some([4096, 3072]))]));
+    state.drawings.truncate(1);
+    state.drawings[0].stack = Some("Lion".into());
+    assert_eq!(stack(&state), (Some("Lion/Studies/Mane.capy".into()), Vec::new()));
+}
+
+#[test]
 fn listed_import_kind_matches_the_import_picker_by_name() {
     assert_eq!(listed_import_kind("Harbour.psd"), Some(GalleryImportFileKind::Psd));
     assert_eq!(listed_import_kind("Poster.PSB"), Some(GalleryImportFileKind::Psd));

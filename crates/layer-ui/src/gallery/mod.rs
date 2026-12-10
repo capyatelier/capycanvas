@@ -42,6 +42,7 @@ pub const GALLERY_FOLDER_NAME: &str = "Capy Canvas";
 pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 224.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 400.0;
+pub const STACK_CARDS: usize = 3;
 
 pub fn sidebar_width(saved: Option<f32>) -> f32 {
     saved.filter(|width| width.is_finite()).map_or(SIDEBAR_WIDTH, |width| width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH))
@@ -419,6 +420,8 @@ pub struct GalleryStack {
     pub count: usize,
     pub cover: Option<GalleryRef>,
     pub cover_size: Option<[u32; 2]>,
+    #[serde(default)]
+    pub behind: Vec<(GalleryRef, Option<[u32; 2]>)>,
     pub modified_ms: u64,
     pub is_trash: bool,
     pub has_open_tab: bool,
@@ -1570,6 +1573,7 @@ impl GalleryState {
                         count: trashed.len(),
                         cover: trashed.first().map(|d| d.id.clone()),
                         cover_size: trashed.first().and_then(|d| d.canvas_size),
+                        behind: trashed.iter().skip(1).take(STACK_CARDS - 1).map(|d| (d.id.clone(), d.canvas_size)).collect(),
                         modified_ms,
                         is_trash: true,
                         has_open_tab: false,
@@ -1632,6 +1636,12 @@ impl GalleryState {
             count: members.len(),
             cover: cover.map(|member| member.id().clone()),
             cover_size: cover.and_then(|member| member.size()),
+            behind: members
+                .iter()
+                .filter(|member| cover.is_none_or(|cover| cover.id() != member.id()))
+                .take(STACK_CARDS - 1)
+                .map(|member| (member.id().clone(), member.size()))
+                .collect(),
             modified_ms: members.first().map_or(0, |member| member.modified_ms()),
             is_trash: false,
             has_open_tab: drawings().any(|d| d.open_tab.is_some()),

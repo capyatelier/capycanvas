@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::display::f32_key;
 
-pub(crate) fn fnv1a_bytes(bytes: &[u8]) -> u64 {
+pub fn fnv1a_bytes(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0xcbf29ce484222325;
     for &byte in bytes {
         hash ^= u64::from(byte);

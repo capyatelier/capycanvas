@@ -20,7 +20,7 @@ pub use display::{
 pub use extract::SceneExtract;
 pub use geometry::{
     Edges, FontFamilyKind, PixelRect, Radii, Rect, Rotation, Size, TextMeasureCache, TextMeasureRequest,
-    TextMeasurer, TextStyle, TextWrap,
+    TextMeasurer, TextStyle, TextWrap, fnv1a_bytes,
 };
 pub use property::{
     ClipId, ClipIdAllocator, ClipNode, ClipOffset, ClipTree, EffectId, EffectOffset, EffectTree, NodeId,

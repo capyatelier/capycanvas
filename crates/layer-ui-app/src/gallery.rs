@@ -22,7 +22,7 @@ use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
     GalleryArrangement, GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
     GalleryImportProgressSpec, GalleryImportableSpec, GalleryItemSpec, GalleryLayoutSpec, GalleryPart, GalleryRenameSpec,
-    GalleryScreenContent, GallerySidebarItemSpec, GalleryStackSpec, TransitionHeroImages,
+    GalleryScreenContent, GallerySidebarItemSpec, GalleryStackPicture, GalleryStackSpec, TransitionHeroImages,
     mount_gallery_screen, paint_transition_hero,
 };
 use layer_ui_kit::components::header::window_control_labels;
@@ -491,8 +491,17 @@ impl GalleryScreenComponent {
                         title: &s.name,
                         detail,
                         a11y_label: a11y,
-                        cover: s.cover.as_ref().and_then(|reference| resolve_drawing_texture(state, reference)),
-                        cover_aspect: s.cover_size.and_then(aspect_of),
+                        path: &s.path,
+                        cover: s.cover.as_ref().map(|reference| GalleryStackPicture {
+                            texture: resolve_drawing_texture(state, reference),
+                            aspect: s.cover_size.and_then(aspect_of),
+                        }),
+                        behind: std::array::from_fn(|depth| {
+                            s.behind.get(depth).map(|(reference, size)| GalleryStackPicture {
+                                texture: resolve_drawing_texture(state, reference),
+                                aspect: size.and_then(aspect_of),
+                            })
+                        }),
                         has_open: s.has_open_tab,
                         in_fallback: s.has_on_this_device,
                         is_trash: s.is_trash,
@@ -787,10 +796,10 @@ impl GalleryScreenComponent {
                 Some(GalleryItem::Drawing(_)) => {}
                 Some(GalleryItem::Stack(s)) => {
                     let stamp = drawing_stamp(s.modified_ms, s.count as u64);
-                    if let Some(reference) = s.cover.as_ref()
-                        && needs_thumb_request(state, reference, stamp)
-                    {
-                        requested.push((reference.clone(), gallery_thumb_key(reference), stamp));
+                    for reference in s.cover.iter().chain(s.behind.iter().map(|(reference, _)| reference)) {
+                        if needs_thumb_request(state, reference, stamp) {
+                            requested.push((reference.clone(), gallery_thumb_key(reference), stamp));
+                        }
                     }
                 }
                 None => {}
@@ -1677,6 +1686,7 @@ mod tests {
                     count: 2,
                     cover: None,
                     cover_size: None,
+                    behind: Vec::new(),
                     modified_ms: 1_700_000_000_000,
                     has_open_tab: false,
                     has_on_this_device: false,
@@ -3214,6 +3224,7 @@ mod tests {
             count,
             cover: None,
             cover_size: Some([1920, 1080]),
+            behind: Vec::new(),
             modified_ms: 1_700_000_000_000,
             has_open_tab: false,
             has_on_this_device: false,

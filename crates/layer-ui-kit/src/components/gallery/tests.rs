@@ -39,6 +39,34 @@ enum Grid {
 }
 
 const TRASH_NOTE: &str = "Drawings here are removed after 30 days.";
+const STACK_PATH: &str = "Sketchbook";
+
+fn picture(texture: Option<u64>, aspect: Option<f32>) -> GalleryStackPicture {
+    GalleryStackPicture { texture, aspect }
+}
+
+fn folder(detail: &'static str, path: &'static str, cover: Option<GalleryStackPicture>, behind: [Option<GalleryStackPicture>; 2]) -> GalleryStackSpec<'static> {
+    GalleryStackSpec {
+        title: "Sketchbook",
+        detail,
+        a11y_label: "Sketchbook",
+        path,
+        cover,
+        behind,
+        has_open: false,
+        in_fallback: false,
+        is_trash: false,
+        selected: false,
+    }
+}
+
+fn tiles_folders() -> [GalleryStackSpec<'static>; 3] {
+    [
+        folder("0 drawings", STACK_PATH, None, [None; 2]),
+        folder("1 drawing", STACK_PATH, Some(picture(Some(11), Some(0.75))), [None; 2]),
+        folder("4 drawings", STACK_PATH, Some(picture(Some(12), Some(1.5))), [Some(picture(Some(15), Some(0.75))), Some(picture(None, None))]),
+    ]
+}
 
 struct Bar {
     grid: Grid,
@@ -152,23 +180,9 @@ impl Bar {
             has_import_notes: false,
             importing: false,
         };
-        let folder = |detail, cover, cover_aspect| GalleryStackSpec {
-            title: "Sketchbook",
-            detail,
-            a11y_label: "Sketchbook",
-            cover,
-            cover_aspect,
-            has_open: false,
-            in_fallback: false,
-            is_trash: false,
-            selected: false,
-        };
         let items: Vec<GalleryItemSpec<'_>> = match self.grid {
             Grid::Drawings => (0..4).map(|_| GalleryItemSpec::Drawing(drawing(None))).collect(),
-            Grid::Tiles => vec![
-                GalleryItemSpec::Stack(folder("0 drawings", None, None)),
-                GalleryItemSpec::Stack(folder("1 drawing", Some(11), Some(0.75))),
-                GalleryItemSpec::Stack(folder("4 drawings", Some(12), Some(1.5))),
+            Grid::Tiles => tiles_folders().into_iter().map(GalleryItemSpec::Stack).chain([
                 GalleryItemSpec::Drawing(drawing(Some(13))),
                 GalleryItemSpec::Drawing(drawing(None)),
                 GalleryItemSpec::Importable(GalleryImportableSpec {
@@ -187,7 +201,7 @@ impl Bar {
                     preview_texture: None,
                     aspect_ratio: None,
                 }),
-            ],
+            ]).collect(),
             Grid::EmptyFolder | Grid::EmptyTrash => Vec::new(),
         };
         let content = GalleryScreenContent {
@@ -712,17 +726,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
             has_import_notes: false,
             importing: false,
         }),
-        GalleryItemSpec::Stack(GalleryStackSpec {
-            title: "Sketchbook",
-            detail: "2 drawings",
-            a11y_label: "Sketchbook",
-            cover: None,
-            cover_aspect: Some(1.5),
-            has_open: false,
-            in_fallback: false,
-            is_trash: false,
-            selected: false,
-        }),
+        GalleryItemSpec::Stack(folder("2 drawings", STACK_PATH, Some(picture(None, Some(1.5))), [None; 2])),
     ];
 
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
@@ -1041,7 +1045,6 @@ fn gallery_background_sits_just_below_the_bars_and_above_loading_previews_in_bot
 
 #[derive(Debug)]
 struct Quad {
-    at: usize,
     rect: Rect,
     radii: ctk_scene::Radii,
     shape: ctk_scene::ShapeKind,
@@ -1055,10 +1058,34 @@ fn quads(assembly: &SceneAssembly<LocalHit, u8>) -> Vec<Quad> {
         .list
         .commands
         .iter()
+        .filter_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, shape, fill, border_color, border_width, .. } => {
+                Some(Quad { rect, radii, shape, fill, edge: border_color, edge_width: border_width })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[derive(Debug)]
+struct Picture {
+    at: usize,
+    rect: Rect,
+    degrees: f32,
+    texture: u64,
+    tint: [f32; 4],
+}
+
+fn pictures(assembly: &SceneAssembly<LocalHit, u8>) -> Vec<Picture> {
+    assembly
+        .list
+        .commands
+        .iter()
         .enumerate()
         .filter_map(|(at, cmd)| match *cmd {
-            DrawCmd::QuadSdf { rect, radii, shape, fill, border_color, border_width, .. } => {
-                Some(Quad { at, rect, radii, shape, fill, edge: border_color, edge_width: border_width })
+            DrawCmd::Image { rect, rotation, texture_id, tint, .. } => {
+                let [cos, sin] = rotation.vector([1.0, 0.0]);
+                Some(Picture { at, rect, degrees: sin.atan2(cos).to_degrees(), texture: texture_id, tint })
             }
             _ => None,
         })
@@ -1066,7 +1093,10 @@ fn quads(assembly: &SceneAssembly<LocalHit, u8>) -> Vec<Quad> {
 }
 
 #[test]
-fn a_folder_of_any_size_is_its_cover_with_two_sheets_peeking_behind_it() {
+fn an_empty_folder_shows_two_sheets_and_a_folder_of_pictures_tilts_its_next_two_left_and_right_behind_its_upright_cover() {
+    let tilt = gm::STACK_TILT_DEGREES;
+    assert!(tilt > 0.0 && tilt <= 5.0, "a gentle tilt: {tilt}");
+    let folders = tiles_folders();
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         let tokens = theme.gallery_tokens();
         let corner = ctk_scene::Radii::uniform(theme.metrics.radius.surface);
@@ -1078,42 +1108,86 @@ fn a_folder_of_any_size_is_its_cover_with_two_sheets_peeking_behind_it() {
             "dark={}: sheets are raised above the surface and the front one stands out more: {front_tint} {back_tint} {ground}",
             theme.palette.dark
         );
+        let mut tilts = Vec::new();
         for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
             let (mounted, assembly) = Bar { grid: Grid::Tiles, ..bar.clone_shape() }.mount_scene(&theme);
             let quads = quads(&assembly);
-            for (index, aspect) in [(0, None), (1, Some(0.75)), (2, Some(1.5))] {
+            let pictures = pictures(&assembly);
+            for (index, stack) in folders.iter().enumerate() {
                 let &(_, cell, cover) = mounted.item_rects.iter().find(|(i, _, _)| *i == index).expect("folder tile");
-                let layers = stack_tile::stack_layers(&mounted.spec, cell, aspect);
+                let layers = stack_tile::stack_layers(&mounted.spec, cell, stack.cover_aspect());
                 assert!(same_rect(layers.cover, cover), "folder {index}: {layers:?} vs {cover:?}");
-                let mut order = Vec::new();
-                for (depth, (sheet, fill)) in layers.sheets.into_iter().zip(tokens.stack_sheet_fills).enumerate() {
-                    let step = depth as f32 + 1.0;
-                    assert!((cover.y - sheet.y - gm::STACK_SHEET_RISE * step).abs() < 1e-3, "folder {index} sheet {depth} rises one step more");
-                    assert!((sheet.x - cover.x - gm::STACK_SHEET_INSET * step).abs() < 1e-3, "folder {index} sheet {depth} is inset one step more");
-                    assert!((sheet.x + sheet.width * 0.5 - (cover.x + cover.width * 0.5)).abs() < 1e-3, "folder {index} sheet {depth} is centred");
-                    let drawn: Vec<_> = quads.iter().filter(|q| same_rect(q.rect, sheet)).collect();
-                    assert_eq!(drawn.len(), 1, "folder {index} sheet {depth} drawn once: {drawn:?}");
-                    let q = drawn[0];
-                    assert_eq!((q.radii, q.shape), (corner, shape), "folder {index} sheet {depth} has the panel corners");
-                    assert_eq!(q.fill, fill.0, "folder {index} sheet {depth} fill");
-                    assert_eq!((q.edge, q.edge_width), (tokens.tile_edge.color.0, tokens.tile_edge.width), "folder {index} sheet {depth} hairline");
-                    order.push(q.at);
+                let area = mounted.spec.preview_rect_for_cell(cell);
+                let lift = gm::STACK_SHEET_RISE * 2.0;
+                let full = fit_drawing_rect(Rect::new(area.x, area.y + lift, area.width, area.height - lift), stack.cover_aspect());
+                let inset = |a: f32, b: f32| (a - b * gm::STACK_FRONT_SCALE).abs() < 0.01;
+                assert!(inset(cover.width, full.width) && inset(cover.height, full.height), "folder {index}: the stack is inset inside the preview: {cover:?} {full:?}");
+                let sheets: Vec<_> = quads.iter().filter(|q| q.rect.y < cover.y - 0.01 && q.rect.max_y() <= cover.max_y() + 0.01 && q.rect.intersect(cell).width > 0.0).collect();
+                let tilted: Vec<_> = pictures.iter().filter(|p| p.degrees != 0.0 && p.rect.intersect(cell).width > 0.0).collect();
+                let cards = stack_tile::cards_behind(&mounted.spec, cell, stack);
+                let Some(cover_texture) = stack.cover_texture() else {
+                    assert!(tilted.is_empty() && cards.iter().all(Option::is_none), "an empty folder has no pictures behind it");
+                    assert_eq!(sheets.len(), 2, "an empty folder keeps two sheets");
+                    for (depth, (sheet, fill)) in layers.sheets.into_iter().zip(tokens.stack_sheet_fills).enumerate() {
+                        let q = quads.iter().find(|q| same_rect(q.rect, sheet)).unwrap_or_else(|| panic!("sheet {depth} drawn"));
+                        assert_eq!((q.radii, q.shape, q.fill), (corner, shape, fill.0), "sheet {depth} has the panel corners and its fill");
+                        assert_eq!((q.edge, q.edge_width), (tokens.tile_edge.color.0, tokens.tile_edge.width), "sheet {depth} hairline");
+                    }
+                    continue;
+                };
+                assert!(sheets.is_empty(), "folder {index} shows its pictures instead of empty sheets: {sheets:?}");
+                let front = pictures.iter().find(|p| p.texture == cover_texture).expect("the cover picture");
+                assert!(front.degrees == 0.0 && same_rect(front.rect, cover), "folder {index}: the cover stands upright on the cover rect: {front:?}");
+                let [Some((left, _)), Some((right, _))] = cards else {
+                    assert!(tilted.is_empty() && cards.iter().all(Option::is_none), "one picture is one card");
+                    continue;
+                };
+                assert!(left.degrees < 0.0 && right.degrees > 0.0, "one tilts left, the other right: {cards:?}");
+                let layers_of = |card: stack_tile::StackCard| tilted.iter().filter(move |p| (p.degrees - card.degrees).abs() < 1e-3);
+                for card in [left, right] {
+                    let size = card.degrees.abs();
+                    assert!(size <= tilt && size >= tilt * (1.0 - gm::STACK_TILT_VARIATION), "a gentle tilt: {card:?}");
+                    let reach = ctk_scene::Rotation::degrees(card.degrees).bounds(card.rect);
+                    assert!(same_rect(cell.union(reach), cell), "the tilted card stays inside the cell: {reach:?} {cell:?}");
+                    assert!((card.rect.width - cover.width).abs() < 0.01 && (card.rect.height - cover.height).abs() < 0.01, "cards behind are the cover's size: {card:?}");
+                    assert!(reach.x < cover.x && reach.max_x() > cover.max_x() && reach.y < cover.y, "its corners show left, right and above the cover: {reach:?} {cover:?}");
+                    assert!(layers_of(card).all(|p| p.at < front.at), "the cover is drawn over the cards behind it");
+                    tilts.push(card.degrees);
                 }
-                let cover_edge = quads
-                    .iter()
-                    .find(|q| same_rect(q.rect, cover) && q.edge_width > 0.0)
-                    .unwrap_or_else(|| panic!("folder {index} cover hairline"));
-                assert_eq!((cover_edge.radii, cover_edge.shape), (corner, shape), "folder {index} cover corners");
-                order.push(cover_edge.at);
-                assert!(order[1] < order[0] && order[0] < order[2], "back sheet, front sheet, then cover: {order:?}");
-                let behind = quads
-                    .iter()
-                    .filter(|q| q.rect.max_y() <= cover.max_y() + 0.01 && q.rect.y < cover.y - 0.01 && q.rect.intersect(cell).width > 0.0)
-                    .count();
-                assert_eq!(behind, 2, "folder {index} shows exactly two sheets");
+                assert!(layers_of(right).all(|p| layers_of(left).all(|q| p.at < q.at)), "back to front");
+                let looks = |card| layers_of(card).map(|p| (p.rect.width.round(), p.texture, p.tint)).collect::<Vec<_>>();
+                let edge = tokens.tile_edge.width * 2.0;
+                assert_eq!(
+                    looks(left),
+                    [
+                        (left.rect.width.round(), ctk_scene::WHITE_TEXTURE, tokens.tile_edge.color.0),
+                        ((left.rect.width - edge).round(), ctk_scene::WHITE_TEXTURE, tokens.preview_placeholder.0),
+                        ((left.rect.width - edge).round(), 15, [1.0; 4]),
+                    ],
+                    "the card just behind the cover shows its picture inside a hairline"
+                );
+                assert_eq!(
+                    looks(right),
+                    [
+                        (right.rect.width.round(), ctk_scene::WHITE_TEXTURE, tokens.tile_edge.color.0),
+                        ((right.rect.width - edge).round(), ctk_scene::WHITE_TEXTURE, tokens.blank_card_fill.0),
+                    ],
+                    "a card whose picture is still loading shows the card colour"
+                );
             }
         }
+        assert_eq!(tilts[..2], tilts[2..], "desktop and phone tilt a folder's cards the same way");
     }
+    let mounted = Bar { grid: Grid::Tiles, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&CapyTheme::light_default()).0;
+    let &(_, cell, _) = mounted.item_rects.iter().find(|(i, _, _)| *i == 2).expect("folder tile");
+    let two = [Some(picture(Some(15), Some(0.75))), Some(picture(Some(16), Some(1.0)))];
+    let angles = |path, behind| {
+        stack_tile::cards_behind(&mounted.spec, cell, &folder("", path, Some(picture(Some(12), Some(1.5))), behind)).map(|card| card.map(|(card, _)| card.degrees))
+    };
+    assert_eq!(angles("Sketchbook", two), angles("Sketchbook", two), "the same folder always looks the same");
+    assert_ne!(angles("Sketchbook", two), angles("Holiday/Beach", two), "another folder leans a little differently");
+    let [Some(single), None] = angles("Sketchbook", [two[0], None]) else { panic!("two pictures show one card behind") };
+    assert!(single < 0.0 && single >= -tilt, "the single card behind tilts a bit to one side: {single}");
 }
 
 #[test]
@@ -1128,6 +1202,13 @@ fn every_gallery_tile_and_the_open_flight_share_the_panel_corner() {
             let (mounted, assembly) = Bar { grid: Grid::Tiles, ..bar.clone_shape() }.mount_scene(&theme);
             let mut images = 0;
             for cmd in &assembly.list.commands {
+                if let DrawCmd::Image { rotation, radii, .. } = cmd
+                    && *rotation != ctk_scene::Rotation::IDENTITY
+                {
+                    let inner = corner - tokens.tile_edge.width;
+                    assert!([corner, inner].map(ctk_scene::Radii::uniform).contains(radii), "a card behind a cover has the panel corner: {cmd:?}");
+                    continue;
+                }
                 if let DrawCmd::Image { texture_id, rect, .. } = cmd {
                     let (clip, radii) = cmd
                         .clip()

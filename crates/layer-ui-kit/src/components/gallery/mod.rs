@@ -151,16 +151,28 @@ pub struct GalleryDrawingSpec<'a> {
     pub importing: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct GalleryStackPicture {
+    pub texture: Option<u64>,
+    pub aspect: Option<f32>,
+}
+
 pub struct GalleryStackSpec<'a> {
     pub title: &'a str,
     pub detail: &'a str,
     pub a11y_label: &'a str,
-    pub cover: Option<u64>,
-    pub cover_aspect: Option<f32>,
+    pub path: &'a str,
+    pub cover: Option<GalleryStackPicture>,
+    pub behind: [Option<GalleryStackPicture>; 2],
     pub has_open: bool,
     pub in_fallback: bool,
     pub is_trash: bool,
     pub selected: bool,
+}
+
+impl GalleryStackSpec<'_> {
+    pub fn cover_aspect(&self) -> Option<f32> { self.cover.and_then(|cover| cover.aspect) }
+    pub fn cover_texture(&self) -> Option<u64> { self.cover.and_then(|cover| cover.texture) }
 }
 
 pub struct GalleryImportableSpec<'a> {
@@ -652,7 +664,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
             let viewport_preview = match &content.items[index] {
                 GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
-                GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack.cover_aspect).cover,
+                GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack.cover_aspect()).cover,
                 GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
             };
             item_rects.push((index, viewport_cell, viewport_preview));
@@ -877,7 +889,7 @@ fn paint_drag_ghost<O: Copy + Eq + std::hash::Hash>(
 ) {
     let (picture, texture) = match item {
         GalleryItemSpec::Drawing(drawing) => (spec.drawing_rect_for_cell(cell, drawing.aspect_ratio), drawing.preview_texture),
-        GalleryItemSpec::Stack(stack) => (stack_tile::stack_layers(spec, cell, stack.cover_aspect).cover, stack.cover),
+        GalleryItemSpec::Stack(stack) => (stack_tile::stack_layers(spec, cell, stack.cover_aspect()).cover, stack.cover_texture()),
         GalleryItemSpec::Importable(file) => (tile::importable_rect(spec, cell, file), file.preview_texture),
     };
     let width = picture.width * gm::DRAG_GHOST_SCALE;
