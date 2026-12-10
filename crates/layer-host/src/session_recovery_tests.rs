@@ -208,7 +208,9 @@ fn released_windows_restore_into_a_session_through_every_host_layout() {
                 assert_eq!(serde_json::to_value(&stamp.state.camera).unwrap(), expected["camera"], "{case}");
                 assert_eq!((stamp.checkpoint, stamp.state.saved_checkpoint), (expected["checkpoint"].as_u64().unwrap(), expected["saved"].as_u64().unwrap()), "{case}");
                 assert!(session.engine().can_undo(), "{case}");
-                assert_eq!(session.state().document_file.recovered, !clean_exit || expected["metadata"]["recovered"] == true, "{case}");
+                let changed = expected["metadata"]["unpublished"] == true || expected["checkpoint"] != expected["saved"];
+                assert_eq!(session.state().document_file.modified, changed, "{case}");
+                assert_eq!(session.state().document_file.recovered, changed && (!clean_exit || expected["metadata"]["recovered"] == true), "{case}");
                 assert_eq!(window.next(&["drawing-a"]), RecoveryStep::Done, "{case}");
                 let (published, _, _) = paths(&sessions.join("packed"), "window");
                 let published = SessionManifest::read(&published).unwrap().unwrap();

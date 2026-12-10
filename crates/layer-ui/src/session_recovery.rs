@@ -287,7 +287,7 @@ impl<R:CanvasRenderer> UiSession<R> {
         self.files.import_report.reset();
         self.engine.set_scene_preview(None);
         self.state.document_file.unsaved_name=restore.state.unsaved_name;
-        self.state.document_file.recovered=restore.state.recovered || recovered;
+        self.state.document_file.recovered=(restore.state.recovered || recovered) && self.files_modified();
         self.sync_camera();self.refresh_document();self.refresh_commands();
         let change=self.changed(regions::DOCUMENT|regions::COMMANDS|regions::HOST|regions::CAMERA,true);
         if let Some(adoption)=restore.adoption {adoption.apply(&self.session_stamp());}
@@ -846,7 +846,7 @@ pub(crate) mod tests {
         save(&mut recovered,true);assert!(!recovered.state.document_file.recovered);assert!(!recovered.state.document_file.modified);
         let saved=checkpoint(&recovered);
         let ordinary=restore(&saved,false);assert!(!ordinary.state.document_file.modified);assert!(!ordinary.state.document_file.recovered);
-        let mut clean=restore(&saved,true);assert!(!clean.state.document_file.modified);assert!(clean.state.document_file.recovered);
+        let mut clean=restore(&saved,true);assert!(!clean.state.document_file.modified);assert!(!clean.state.document_file.recovered);
         assert!(clean.state.commands.iter().any(|command|command.id==CommandId::SaveDocument && command.enabled));
         save(&mut clean,true);assert!(!clean.state.document_file.modified);assert!(!clean.state.document_file.recovered);
     }

@@ -668,7 +668,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         self.state.document_file.busy = self.files.pending.is_some();
     }
-    fn files_modified(&mut self) -> bool {
+    pub(super) fn files_modified(&mut self) -> bool {
         self.files.unpublished
             || self.input_pending
             || self.engine.has_active_stroke()

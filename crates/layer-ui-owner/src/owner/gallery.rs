@@ -9526,6 +9526,56 @@ mod tests {
     }
 
     #[test]
+    fn drawings_saved_to_the_gallery_reopen_after_unclean_stops_under_their_gallery_names() {
+        let (dir, roots) = temp_roots("saved-tabs-unclean-stop");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let launch = |roots: &layer_host::StorageRoots| {
+            let mut owner = launch_with_recovery(roots, &primary, false);
+            assert!(settle_until(&mut owner, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed
+            }));
+            owner
+        };
+        {
+            let mut stopped = launch(&roots);
+            for drawings in 1..=2 {
+                stopped.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+                assert!(settle_until(&mut stopped, |owner| {
+                    owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                        && owner.runtime().drawing_tabs.order().len() == drawings
+                }));
+                stopped.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+                assert!(settle_until(&mut stopped, |owner| owner.session().engine().document().artwork.paint.iter().count() == 2));
+                stopped.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+                assert!(settle_until(&mut stopped, |owner| {
+                    owner.runtime().gallery.state.screen == ScreenMode::Gallery
+                        && owner.runtime().gallery.in_flight_writes.is_empty()
+                        && owner.runtime().gallery.state.drawings.len() == drawings
+                }));
+            }
+            wait_recovery_current(&mut stopped, &roots, 2);
+            drop(stopped);
+        }
+        for _ in 0..3 {
+            let mut reloaded = launch(&roots);
+            wait_recovery_current(&mut reloaded, &roots, 2);
+            drop(reloaded);
+        }
+        let mut owner = launch(&roots);
+        let first = owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "Untitled 1").unwrap().id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: first } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Canvas));
+        let labels: Vec<(String, bool, bool)> = owner.runtime().drawing_tabs.order().iter().filter_map(|&id| {
+            let file = &owner.runtime().drawing_tabs.session_for(owner.session(), id)?.state().document_file;
+            Some((file.title().to_owned(), file.modified, file.recovered))
+        }).collect();
+        assert_eq!(labels, [("Untitled 2".to_owned(), false, false), ("Untitled 1".to_owned(), false, false)]);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn reopened_published_recovery_relaunches_to_the_clean_drawing_after_unclean_stop() {
         let (dir, roots) = temp_roots("published-recovery-relaunch");
         let primary = dir.join("documents");
