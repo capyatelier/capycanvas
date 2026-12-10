@@ -6484,7 +6484,7 @@ async fn import_psd_as_capy_with_prefetched(
             })
             .map_err(|err| ImportFileError::File(err.to_string()))?;
         let preview = gpu.and_then(|gpu| gpu.package_preview(&capture, cancelled.as_ref())).or_else(|| {
-            outcome.saved_composite.as_ref().and_then(|composite| psd_worker::saved_composite_preview(&capture, composite, cancelled.as_ref()))
+            outcome.saved_composite.as_ref().and_then(|composite| psd_worker::source_preview(&capture, &composite.image, cancelled.as_ref()))
         });
         if cancelled.load(Ordering::Acquire) {
             return Err(ImportFileError::Cancelled);
@@ -6641,7 +6641,11 @@ async fn import_image_as_capy(
     let preview = match gpu {
         Some(gpu) => gpu.package_preview_async(&capture, cancelled).await,
         None => None,
-    };
+    }
+    .or_else(|| {
+        let photo = capture.artwork.paint.iter().find_map(|(_, _, paint)| paint.base.as_ref())?;
+        psd_worker::source_preview(&capture, photo.image.as_ref(), cancelled)
+    });
     if cancelled.load(Ordering::Acquire) {
         return Err(ImportFileError::Cancelled);
     }
@@ -12335,6 +12339,31 @@ mod tests {
         let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::from(backend.published_bytes("Sky.capy").unwrap()))).unwrap();
         let summary = layer_core::package::codec::read_summary(&backing, Default::default(), &AtomicBool::new(false)).unwrap();
         assert_eq!(summary.preview.map(|preview| preview.size()), Some([40, 20]));
+    }
+
+    #[test]
+    fn imported_picture_without_a_gpu_preview_keeps_a_preview_of_the_picture() {
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        let png = Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().to_vec();
+        let file = FileHandle::new(MemoryGalleryFile { name: "Sky.png".into(), uri: "opfs://capy-gallery/Sky.png".into(), bytes: Arc::from(png) });
+        let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
+        let memory_budget = layer_core::MemoryBudget::process();
+        let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+        let result = pollster::block_on(import_single_gallery_file(
+            &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
+            layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &Arc::new(AtomicBool::new(false)),
+        ));
+        let SingleGalleryImportResult::Drawing { preview_thumb: Some(thumb), .. } = result else { panic!("an imported drawing with a tile thumbnail") };
+        assert_eq!([thumb.width, thumb.height], [40, 20]);
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::from(backend.published_bytes("Sky.capy").unwrap()))).unwrap();
+        let summary = layer_core::package::codec::read_summary(&backing, Default::default(), &AtomicBool::new(false)).unwrap();
+        let preview = summary.preview.expect("the picture becomes the preview");
+        assert_eq!(preview.size(), [40, 20]);
+        let expected = [[0, 120, 200, 255], [6 * 39, 120, 200, 255]];
+        for (pixel, want) in [&preview.pixels()[..4], &preview.pixels()[39 * 4..40 * 4]].into_iter().zip(expected) {
+            assert!(pixel.iter().zip(want).all(|(got, want)| got.abs_diff(want) <= 1), "{pixel:?} vs {want:?}");
+        }
     }
 
     #[test]

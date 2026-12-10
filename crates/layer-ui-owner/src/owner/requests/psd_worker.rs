@@ -555,9 +555,9 @@ pub(in crate::owner) fn encode_open_request(source_name: &str) -> Result<Vec<u8>
     Ok(out)
 }
 
-pub(in crate::owner) fn saved_composite_preview(capture: &layer_core::ArtworkCapture, composite: &SavedComposite, cancel: &AtomicBool) -> Option<CapturedPreview> {
+pub(in crate::owner) fn source_preview(capture: &layer_core::ArtworkCapture, image: &layer_core::color::source::SourceImage, cancel: &AtomicBool) -> Option<CapturedPreview> {
     let output = capture.artwork.outputs.get(capture.artwork.default_output)?;
-    let preview = layer_host::photo_reader::preview(&composite.image, cancel).ok()?;
+    let preview = layer_host::photo_reader::preview(image, cancel).ok()?;
     Some(CapturedPreview { checkpoint: capture.checkpoint, context: output.context.clone(), preview })
 }
 
@@ -578,7 +578,7 @@ pub(in crate::owner) fn psd_open_file_worker_job(
         .map_err(|err| layer_ui::encode_psd_import_error(&err, false))?;
     let editor = Editor::new(outcome.document);
     let capture = editor.capture(1, Default::default()).map_err(|e| e.to_string())?;
-    let preview = outcome.saved_composite.as_ref().and_then(|composite| saved_composite_preview(&capture, composite, &cancel));
+    let preview = outcome.saved_composite.as_ref().and_then(|composite| source_preview(&capture, &composite.image, &cancel));
     let prepared = PreparedPackage::prepare(&capture, preview, &cancel)?;
     let mut package_writer = ChunkedBufferWriter::new();
     let mut fp = FingerprintWriter::new(&mut package_writer);
