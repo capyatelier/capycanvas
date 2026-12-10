@@ -237,19 +237,27 @@ mod tests {
     }
 
     #[test]
-    fn android_starting_window_has_the_gallery_launch_cover_background() {
+    fn android_starting_window_has_the_gallery_launch_cover_background_of_the_system_or_the_painters_theme() {
         let main = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../apps/layer-android/gpu/src/main");
         let read = |path: &str| std::fs::read_to_string(main.join(path)).unwrap();
         let settings = layer_ui::Settings::default();
-        for (theme, folder) in [(layer_ui::Theme::Light, "values"), (layer_ui::Theme::Dark, "values-night")] {
-            let colors = read(&format!("res/{folder}/colors.xml"));
-            let declared = colors.split(r#"<color name="capy_launch_background">"#).nth(1).and_then(|rest| rest.split('<').next());
+        let colors = read("res/values/colors.xml");
+        let themes = read("res/values/themes.xml");
+        let between = |text: &str, start: &str, end: &str| text.split(start).nth(1).and_then(|rest| rest.split(end).next()).map(str::to_owned);
+        for (theme, folder, color, splash) in [
+            (layer_ui::Theme::Light, "values", "capy_launch_light", "CapyLaunch.Light"),
+            (layer_ui::Theme::Dark, "values-night", "capy_launch_dark", "CapyLaunch.Dark"),
+        ] {
             let cover = CapyTheme::for_theme(&settings, theme, layer_ui::Platform::Android).launch_background(layer_ui::gallery::ScreenMode::Gallery);
-            assert_eq!(declared, Some(crate::hex_from_color(cover).to_string().as_str()), "{folder}");
+            assert_eq!(between(&colors, &format!(r#"<color name="{color}">"#), "<"), Some(crate::hex_from_color(cover).to_string()), "{color}");
+            let system = read(&format!("res/{folder}/colors.xml"));
+            assert!(system.contains(&format!(r#"<color name="capy_launch_background">@color/{color}</color>"#)), "{folder}");
+            let style = between(&themes, &format!(r#"<style name="{splash}">"#), "</style>").unwrap_or_default();
+            assert!(style.contains(&format!(r#"<item name="android:windowSplashScreenBackground">@color/{color}</item>"#)), "{splash}");
         }
-        let style = read("res/values/themes.xml");
+        let launch = between(&themes, r#"<style name="CapyLaunch" "#, "</style>").unwrap_or_default();
         for item in ["android:windowBackground", "android:windowSplashScreenBackground"] {
-            assert!(style.contains(&format!(r#"<item name="{item}">@color/capy_launch_background</item>"#)), "{item}");
+            assert!(launch.contains(&format!(r#"<item name="{item}">@color/capy_launch_background</item>"#)), "{item}");
         }
         assert!(read("AndroidManifest.xml").contains(r#"android:theme="@style/CapyLaunch""#));
     }

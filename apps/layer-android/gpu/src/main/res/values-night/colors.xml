@@ -1,4 +1,4 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <color name="capy_launch_background">#363636</color>
+    <color name="capy_launch_background">@color/capy_launch_dark</color>
 </resources>

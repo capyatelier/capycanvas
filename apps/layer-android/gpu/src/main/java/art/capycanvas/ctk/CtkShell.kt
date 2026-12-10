@@ -42,6 +42,7 @@ import android.window.BackEvent
 import android.window.OnBackAnimationCallback
 import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
+import art.capycanvas.gpu.R
 import java.io.File
 
 object CtkShell {
@@ -186,6 +187,14 @@ object CtkShell {
     @JvmStatic
     fun moveToBack() {
         activity?.let { it.runOnUiThread { it.moveTaskToBack(true) } }
+    }
+
+    @JvmStatic
+    fun setStartingWindowDark(dark: Boolean) {
+        if (Build.VERSION.SDK_INT < 33) return
+        val activity = activity ?: return
+        val theme = if (dark) R.style.CapyLaunch_Dark else R.style.CapyLaunch_Light
+        activity.runOnUiThread { activity.splashScreen.setSplashScreenTheme(theme) }
     }
 
     private fun hideSystemBars(activity: Activity) {

@@ -128,6 +128,12 @@ impl Drop for AndroidGalleryWatchGuard {
     }
 }
 
+pub fn set_starting_window_dark(dark: bool) {
+    if let Ok(host) = host() {
+        host.call_static("setStartingWindowDark", "(Z)V", &[JValue::Bool(dark.into())]);
+    }
+}
+
 pub fn watch_gallery(wake: Arc<dyn Fn() + Send + Sync>) -> Option<Box<dyn Send + Sync>> {
     let host = host().ok()?;
     *GALLERY_WATCH.lock().unwrap() = Some(wake);

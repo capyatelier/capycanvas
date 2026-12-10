@@ -1,5 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="capy_brand_background">#767676</color>
-    <color name="capy_launch_background">#e9e9e9</color>
+    <color name="capy_launch_light">#e9e9e9</color>
+    <color name="capy_launch_dark">#363636</color>
+    <color name="capy_launch_background">@color/capy_launch_light</color>
 </resources>

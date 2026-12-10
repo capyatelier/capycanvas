@@ -22,7 +22,7 @@ pub use display::{DisplayColor, current_display_color};
 pub use host::{
     NativeWindow, OpenedFilesSink, forward_opened_files, gallery_has_saf_tree,
     gallery_initial_tree_uri, gallery_list, gallery_mkdir, gallery_open_read, gallery_remove,
-    gallery_rename, gallery_write_from_file, watch_gallery,
+    gallery_rename, gallery_write_from_file, set_starting_window_dark, watch_gallery,
 };
 #[cfg(target_os = "android")]
 pub use pacing::FrameTimeline;

@@ -210,6 +210,10 @@ impl HostServices for AndroidHostServices {
         Ok(Some(layer_ui_owner::SettingsStore::file_or_earlier(self.roots.settings(), self.earlier_settings.clone())))
     }
 
+    fn remember_theme(&self, theme: layer_ui::Theme) {
+        ctk_android::set_starting_window_dark(theme == layer_ui::Theme::Dark);
+    }
+
     fn gallery_backend(
         &self,
         roots: Option<&layer_host::StorageRoots>,
