@@ -362,7 +362,7 @@ impl GalleryScreenComponent {
         let cloud_badge = loc.text(MessageId::GALLERY_BADGE_CLOUD);
         let downloading_badge = loc.text(MessageId::GALLERY_BADGE_DOWNLOADING);
         let import_notes_badge = loc.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL);
-        let trash_empty_label = loc.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE);
+        let no_drawings_label = loc.text(MessageId::GALLERY_NO_DRAWINGS);
         let reconnect_prompt = loc.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID);
         let reconnect_label = loc.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER);
         let wc_labels = window_control_labels(loc);
@@ -424,7 +424,7 @@ impl GalleryScreenComponent {
             import_label: import_label.as_ref(),
             reconnect_prompt: reconnect_offered.then_some(reconnect_prompt.as_ref()),
             reconnect_label: reconnect_offered.then_some(reconnect_label.as_ref()),
-            trash_empty_label: is_trash.then_some(trash_empty_label.as_ref()),
+            note: (!matches!(gallery.route, GalleryRoute::Root)).then_some(no_drawings_label.as_ref()),
             can_create: !is_trash,
             can_import: !is_trash,
         };

@@ -10,6 +10,7 @@ gallery-import = İçe aktar…
 gallery-new-drawing = Yeni
 gallery-stack-default-name = Yeni klasör
 gallery-stack-count = { $count } çizim
+gallery-no-drawings = Çizim yok
 gallery-recently-deleted = Son silinenler
 gallery-recently-deleted-note = Buradaki çizimler 30 gün sonra kaldırılır.
 gallery-badge-open = Açık

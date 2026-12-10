@@ -13,6 +13,7 @@ gallery-stack-count = { $count ->
     [one] { $count } Zeichnung
    *[other] { $count } Zeichnungen
 }
+gallery-no-drawings = Keine Zeichnungen
 gallery-recently-deleted = Zuletzt gelöscht
 gallery-recently-deleted-note = Zeichnungen hier werden nach 30 Tagen entfernt.
 gallery-badge-open = Geöffnet

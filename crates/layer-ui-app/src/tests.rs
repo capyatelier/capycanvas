@@ -751,6 +751,38 @@ fn workspace_and_drawing_switches_cross_fade_the_chrome_into_a_layout_that_takes
 }
 
 #[test]
+fn empty_folders_and_recently_deleted_show_one_no_drawings_line_and_the_note_once() {
+    use layer_ui::MessageId;
+    use layer_ui::gallery::{GalleryRoute, GalleryView, ScreenMode};
+
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let viewport = [1440.0, 900.0];
+    let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let loc = &base.settings.localization;
+    let note = loc.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string();
+    let no_drawings = loc.text(MessageId::GALLERY_NO_DRAWINGS).to_string();
+    for route in [GalleryRoute::Stack { name: "Studies".into() }, GalleryRoute::Trash] {
+        let trash = route == GalleryRoute::Trash;
+        let mut snap = (*base).clone();
+        snap.gallery = Arc::new(GalleryView {
+            screen: ScreenMode::Gallery,
+            trash_note: trash.then(|| note.clone()),
+            route,
+            empty: true,
+            ..GalleryView::default()
+        });
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::new(snap), 1);
+        let built = host.build_scene(viewport, 1.0, Some(true), 1);
+        let count = |text: &str| {
+            built.scene.display_list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::TextRun(run) if run.text.as_ref() == text)).count()
+        };
+        assert_eq!(count(&note), usize::from(trash), "Recently deleted shows its note once, at the top");
+        assert_eq!(count(&no_drawings), 1, "trash={trash}: one muted line in the empty view");
+    }
+}
+
+#[test]
 fn gallery_view_changes_cross_fade_and_respect_reduced_motion() {
     use layer_ui::gallery::{GalleryPathSegment, GalleryRoute, GalleryView, ScreenMode};
 

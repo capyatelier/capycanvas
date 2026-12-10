@@ -16,6 +16,7 @@ gallery-stack-count = { $count ->
     [one] { $count } disegno
    *[other] { $count } disegni
 }
+gallery-no-drawings = Nessun disegno
 gallery-recently-deleted = Eliminati di recente
 gallery-recently-deleted-note = I disegni qui vengono rimossi dopo 30 giorni.
 gallery-badge-open = Aperto

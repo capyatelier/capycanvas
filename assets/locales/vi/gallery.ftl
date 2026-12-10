@@ -10,6 +10,7 @@ gallery-import = Nhập…
 gallery-new-drawing = Tạo mới
 gallery-stack-default-name = Thư mục mới
 gallery-stack-count = { $count } bản vẽ
+gallery-no-drawings = Không có bản vẽ
 gallery-recently-deleted = Đã xóa gần đây
 gallery-recently-deleted-note = Các bản vẽ ở đây sẽ bị xóa sau 30 ngày.
 gallery-badge-open = Đang mở

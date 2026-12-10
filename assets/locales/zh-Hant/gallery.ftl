@@ -10,6 +10,7 @@ gallery-import = 匯入…
 gallery-new-drawing = 新增
 gallery-stack-default-name = 新增資料夾
 gallery-stack-count = { $count } 件作品
+gallery-no-drawings = 沒有作品
 gallery-recently-deleted = 最近刪除
 gallery-recently-deleted-note = 這裡的作品會在 30 天後永久移除。
 gallery-badge-open = 已開啟

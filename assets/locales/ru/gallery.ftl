@@ -14,6 +14,7 @@ gallery-stack-count = { $count ->
     [few] { $count } рисунка
    *[many] { $count } рисунков
 }
+gallery-no-drawings = Нет рисунков
 gallery-recently-deleted = Недавно удалённые
 gallery-recently-deleted-note = Рисунки отсюда удаляются через 30 дней.
 gallery-badge-open = Открыт

@@ -121,7 +121,7 @@ pub struct GalleryEmptySpec<'a> {
     pub import_label: &'a str,
     pub reconnect_prompt: Option<&'a str>,
     pub reconnect_label: Option<&'a str>,
-    pub trash_empty_label: Option<&'a str>,
+    pub note: Option<&'a str>,
     pub can_create: bool,
     pub can_import: bool,
 }
@@ -615,7 +615,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             let viewport_cell = cell.translate(0.0, -scroll_scope.offset_y);
             let viewport_preview = match &content.items[index] {
                 GalleryItemSpec::Drawing(drawing) => spec.drawing_rect_for_cell(viewport_cell, drawing.aspect_ratio),
-                GalleryItemSpec::Stack(stack) => stack_tile::stack_front_rect(&spec, viewport_cell, stack.cover_aspect),
+                GalleryItemSpec::Stack(stack) => stack_tile::stack_layers(&spec, viewport_cell, stack.cover_aspect).cover,
                 GalleryItemSpec::Importable(file) => tile::importable_rect(&spec, viewport_cell, file),
             };
             item_rects.push((index, viewport_cell, viewport_preview));

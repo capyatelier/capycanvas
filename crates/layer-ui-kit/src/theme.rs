@@ -30,10 +30,9 @@ pub struct GalleryTokens {
     pub bar_fill: Color,
     pub bar_border: Color,
     pub tile_edge: Border,
-    pub empty_stack_fill: Color,
+    pub blank_card_fill: Color,
     pub card_selected_border: Border,
-    pub stack_back_fill: Color,
-    pub stack_mid_fill: Color,
+    pub stack_sheet_fills: [Color; 2],
     pub preview_overlay: Color,
     pub preview_placeholder: Color,
     pub preview_paper: Color,
@@ -93,6 +92,7 @@ const BRUSH_SETTINGS_HIGHLIGHT_ALPHA: f32 = 0.45;
 const COMMAND_BAR_SHADOW: [f32; 3] = [8.0, 24.0, 0.20];
 const COLOR_STRIP_SHADOW: [f32; 3] = [2.0, 12.0, 0.25];
 const DIAL_MARKER_RING_ALPHA: f32 = 0.65;
+const STACK_SHEET_TINTS: [f32; 2] = [0.7, 0.4];
 const PROGRESS_TRACK_HEIGHT: f32 = 8.0;
 const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
 const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
@@ -976,7 +976,7 @@ impl CapyMetrics {
                 expanded_blur: m.expanded_shadow_blur,
                 expanded_opacity: m.expanded_shadow_opacity,
             },
-            motion: MotionTokens { emphasized: Duration::from_millis(PANEL_EXPANSION_MS as u64), ..MotionTokens::DEFAULT },
+            motion: MotionTokens { emphasized: Duration::from_millis(PANEL_EXPANSION_MS as u64), shared_element_radius: SURFACE_RADIUS, ..MotionTokens::DEFAULT },
             tab_bar_height: TAB_BAR_HEIGHT,
             tile_size: TILE_SIZE,
             tile_gap: TILE_GAP,
@@ -1452,10 +1452,9 @@ impl CapyTheme {
             bar_fill: c.panel_opaque,
             bar_border: c.divider,
             tile_edge: Border::new(c.text.with_alpha(0.16), m.border.standard),
-            empty_stack_fill: alpha_over(c.card, c.text, 0.06),
+            blank_card_fill: alpha_over(background, c.card, 0.78),
             card_selected_border: Border::new(c.accent, m.border.thumb),
-            stack_back_fill: alpha_over(background, c.card, 0.55),
-            stack_mid_fill: alpha_over(background, c.card, 0.78),
+            stack_sheet_fills: STACK_SHEET_TINTS.map(|tint| alpha_over(background, if c.dark { c.panel_opaque } else { c.card }, tint)),
             preview_overlay: Color::TRANSPARENT,
             preview_placeholder: c.view,
             preview_paper: c.paper_tile_fill,
@@ -1479,7 +1478,7 @@ impl CapyTheme {
             detail_color: c.secondary_text,
             badge_style: TypeStyle { weight: t.label.weight, ..t.xs },
             heading_style: t.title,
-            card_radius: crate::metrics::gallery::CARD_RADIUS,
+            card_radius: m.radius.surface,
             pill_radius: crate::metrics::gallery::PILL_RADIUS,
             corner_shape: m.radius.corner_shape,
             focus_ring_color: c.accent.with_alpha(if self.high_contrast { 0.8 } else { 0.5 }),

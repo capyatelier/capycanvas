@@ -29,7 +29,18 @@ impl<F: FnOnce(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Grid {
+    Drawings,
+    Tiles,
+    EmptyFolder,
+    EmptyTrash,
+}
+
+const TRASH_NOTE: &str = "Drawings here are removed after 30 days.";
+
 struct Bar {
+    grid: Grid,
     viewport: [f32; 2],
     phone: bool,
     order: WindowControlOrder,
@@ -45,6 +56,7 @@ struct Bar {
 impl Bar {
     fn desktop(width: f32, path: &[(&'static str, bool)]) -> Self {
         Self {
+            grid: Grid::Drawings,
             viewport: [width, 900.0],
             phone: false,
             order: WindowControlOrder::RIGHT,
@@ -89,7 +101,7 @@ impl Bar {
             import_label: "Import…",
             reconnect_prompt: None,
             reconnect_label: None,
-            trash_empty_label: None,
+            note: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash).then_some("No drawings"),
             can_create: true,
             can_import: true,
         };
@@ -120,23 +132,57 @@ impl Bar {
             GallerySidebarItemSpec { is_add: true, ..row("Add folder…", None, None, false, false, false) },
             GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, false) },
         ]);
-        let items: Vec<GalleryItemSpec<'_>> = (0..4)
-            .map(|_| {
-                GalleryItemSpec::Drawing(GalleryDrawingSpec {
-                    title: "Harbor study",
-                    detail: "2,400 × 1,600",
-                    a11y_label: "Harbor study",
-                    preview_texture: None,
+        let drawing = |preview_texture| GalleryDrawingSpec {
+            title: "Harbor study",
+            detail: "2,400 × 1,600",
+            a11y_label: "Harbor study",
+            preview_texture,
+            aspect_ratio: Some(1.5),
+            open: false,
+            in_fallback: false,
+            cloud: CloudState::Local,
+            selected: false,
+            has_import_notes: false,
+            importing: false,
+        };
+        let folder = |detail, cover, cover_aspect| GalleryStackSpec {
+            title: "Sketchbook",
+            detail,
+            a11y_label: "Sketchbook",
+            cover,
+            cover_aspect,
+            has_open: false,
+            in_fallback: false,
+            is_trash: false,
+            selected: false,
+        };
+        let items: Vec<GalleryItemSpec<'_>> = match self.grid {
+            Grid::Drawings => (0..4).map(|_| GalleryItemSpec::Drawing(drawing(None))).collect(),
+            Grid::Tiles => vec![
+                GalleryItemSpec::Stack(folder("0 drawings", None, None)),
+                GalleryItemSpec::Stack(folder("1 drawing", Some(11), Some(0.75))),
+                GalleryItemSpec::Stack(folder("4 drawings", Some(12), Some(1.5))),
+                GalleryItemSpec::Drawing(drawing(Some(13))),
+                GalleryItemSpec::Drawing(drawing(None)),
+                GalleryItemSpec::Importable(GalleryImportableSpec {
+                    title: "Harbour at dusk.png",
+                    badge: "PNG",
+                    a11y_label: "Harbour at dusk.png",
+                    icon: "layer-image-symbolic",
+                    preview_texture: Some(14),
                     aspect_ratio: Some(1.5),
-                    open: false,
-                    in_fallback: false,
-                    cloud: CloudState::Local,
-                    selected: false,
-                    has_import_notes: false,
-                    importing: false,
-                })
-            })
-            .collect();
+                }),
+                GalleryItemSpec::Importable(GalleryImportableSpec {
+                    title: "Poster.psd",
+                    badge: "PSD",
+                    a11y_label: "Poster.psd",
+                    icon: "layer-layers-symbolic",
+                    preview_texture: None,
+                    aspect_ratio: None,
+                }),
+            ],
+            Grid::EmptyFolder | Grid::EmptyTrash => Vec::new(),
+        };
         let content = GalleryScreenContent {
             viewport: self.viewport,
             safe_area: EdgeInsets::default(),
@@ -152,8 +198,8 @@ impl Bar {
             back_label: "Back",
             more_label: "More",
             new_drawing_label: "New drawing",
-            is_trash: false,
-            trash_note: None,
+            is_trash: self.grid == Grid::EmptyTrash,
+            trash_note: (self.grid == Grid::EmptyTrash).then_some(TRASH_NOTE),
             empty_trash_label: None,
             empty_trash_enabled: false,
             select_mode: self.select_mode,
@@ -177,7 +223,7 @@ impl Bar {
             banner: None,
             import_progress: None,
             empty,
-            show_empty: false,
+            show_empty: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash),
             hidden_hero_index: None,
             sidebar_progress: self.sidebar_progress,
             sidebar_items: &sidebar_items,
@@ -568,7 +614,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                         import_label: "Import…",
                         reconnect_prompt: None,
                         reconnect_label: None,
-                        trash_empty_label: None,
+                        note: None,
                         can_create: true,
                         can_import: true,
                     },
@@ -789,6 +835,166 @@ fn gallery_background_sits_just_below_the_bars_and_above_loading_previews_in_bot
         assert!(loading < ground && ground < bars, "dark={} placeholder {loading} < ground {ground} < bars {bars}", theme.palette.dark);
         if !theme.palette.dark {
             assert!(contrast(tokens.preview_paper.0, tokens.background.0) >= 1.2, "white paper keeps its edge");
+        }
+    }
+}
+
+#[derive(Debug)]
+struct Quad {
+    at: usize,
+    rect: Rect,
+    radii: ctk_scene::Radii,
+    shape: ctk_scene::ShapeKind,
+    fill: [f32; 4],
+    edge: [f32; 4],
+    edge_width: f32,
+}
+
+fn quads(assembly: &SceneAssembly<LocalHit, u8>) -> Vec<Quad> {
+    assembly
+        .list
+        .commands
+        .iter()
+        .enumerate()
+        .filter_map(|(at, cmd)| match *cmd {
+            DrawCmd::QuadSdf { rect, radii, shape, fill, border_color, border_width, .. } => {
+                Some(Quad { at, rect, radii, shape, fill, edge: border_color, edge_width: border_width })
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_folder_of_any_size_is_its_cover_with_two_sheets_peeking_behind_it() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let tokens = theme.gallery_tokens();
+        let corner = ctk_scene::Radii::uniform(theme.metrics.radius.surface);
+        let shape = theme.metrics.radius.corner_shape;
+        let ground = luminance(tokens.background.0);
+        let [front_tint, back_tint] = tokens.stack_sheet_fills.map(|c| luminance(c.0));
+        assert!(
+            front_tint > back_tint && back_tint > ground,
+            "dark={}: sheets are raised above the surface and the front one stands out more: {front_tint} {back_tint} {ground}",
+            theme.palette.dark
+        );
+        for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
+            let (mounted, assembly) = Bar { grid: Grid::Tiles, ..bar.clone_shape() }.mount_scene(&theme);
+            let quads = quads(&assembly);
+            for (index, aspect) in [(0, None), (1, Some(0.75)), (2, Some(1.5))] {
+                let &(_, cell, cover) = mounted.item_rects.iter().find(|(i, _, _)| *i == index).expect("folder tile");
+                let layers = stack_tile::stack_layers(&mounted.spec, cell, aspect);
+                assert!(same_rect(layers.cover, cover), "folder {index}: {layers:?} vs {cover:?}");
+                let mut order = Vec::new();
+                for (depth, (sheet, fill)) in layers.sheets.into_iter().zip(tokens.stack_sheet_fills).enumerate() {
+                    let step = depth as f32 + 1.0;
+                    assert!((cover.y - sheet.y - gm::STACK_SHEET_RISE * step).abs() < 1e-3, "folder {index} sheet {depth} rises one step more");
+                    assert!((sheet.x - cover.x - gm::STACK_SHEET_INSET * step).abs() < 1e-3, "folder {index} sheet {depth} is inset one step more");
+                    assert!((sheet.x + sheet.width * 0.5 - (cover.x + cover.width * 0.5)).abs() < 1e-3, "folder {index} sheet {depth} is centred");
+                    let drawn: Vec<_> = quads.iter().filter(|q| same_rect(q.rect, sheet)).collect();
+                    assert_eq!(drawn.len(), 1, "folder {index} sheet {depth} drawn once: {drawn:?}");
+                    let q = drawn[0];
+                    assert_eq!((q.radii, q.shape), (corner, shape), "folder {index} sheet {depth} has the panel corners");
+                    assert_eq!(q.fill, fill.0, "folder {index} sheet {depth} fill");
+                    assert_eq!((q.edge, q.edge_width), (tokens.tile_edge.color.0, tokens.tile_edge.width), "folder {index} sheet {depth} hairline");
+                    order.push(q.at);
+                }
+                let cover_edge = quads
+                    .iter()
+                    .find(|q| same_rect(q.rect, cover) && q.edge_width > 0.0)
+                    .unwrap_or_else(|| panic!("folder {index} cover hairline"));
+                assert_eq!((cover_edge.radii, cover_edge.shape), (corner, shape), "folder {index} cover corners");
+                order.push(cover_edge.at);
+                assert!(order[1] < order[0] && order[0] < order[2], "back sheet, front sheet, then cover: {order:?}");
+                let behind = quads
+                    .iter()
+                    .filter(|q| q.rect.max_y() <= cover.max_y() + 0.01 && q.rect.y < cover.y - 0.01 && q.rect.intersect(cell).width > 0.0)
+                    .count();
+                assert_eq!(behind, 2, "folder {index} shows exactly two sheets");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_gallery_tile_and_the_open_flight_share_the_panel_corner() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let tokens = theme.gallery_tokens();
+        let corner = theme.metrics.radius.surface;
+        assert_eq!(tokens.card_radius, corner);
+        assert_eq!(tokens.corner_shape, theme.metrics.radius.corner_shape);
+        assert_eq!(theme.metrics.motion.shared_element().corner_radius, corner, "the open flight starts on the tile's corner");
+        for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
+            let (mounted, assembly) = Bar { grid: Grid::Tiles, ..bar.clone_shape() }.mount_scene(&theme);
+            let mut images = 0;
+            for cmd in &assembly.list.commands {
+                if let DrawCmd::Image { texture_id, rect, .. } = cmd {
+                    let (clip, radii) = cmd
+                        .clip()
+                        .and_then(|id| assembly.clips.resolved(id, &assembly.transforms))
+                        .unwrap_or_else(|| panic!("image {texture_id} is clipped"));
+                    assert!(same_rect(clip, *rect), "image {texture_id} clipped to its tile: {clip:?} {rect:?}");
+                    assert_eq!(radii, ctk_scene::Radii::uniform(corner), "image {texture_id} corners");
+                    images += 1;
+                }
+            }
+            assert_eq!(images, 4, "every preview is drawn");
+            for &(index, _, preview) in &mounted.item_rects {
+                let mut drawn = 0;
+                for cmd in &assembly.list.commands {
+                    let DrawCmd::QuadSdf { rect, radii, shape, .. } = cmd else { continue };
+                    if !same_rect(*rect, preview) {
+                        continue;
+                    }
+                    let clip = cmd.clip().and_then(|id| assembly.clips.resolved(id, &assembly.transforms));
+                    let shown = match clip {
+                        Some((clip, clip_radii)) if same_rect(clip, preview) && *radii == ctk_scene::Radii::uniform(0.0) => clip_radii,
+                        _ => *radii,
+                    };
+                    assert_eq!((shown, *shape), (ctk_scene::Radii::uniform(corner), tokens.corner_shape), "tile {index} corners: {cmd:?}");
+                    drawn += 1;
+                }
+                assert!(drawn > 0, "tile {index} is drawn");
+            }
+        }
+    }
+}
+
+#[test]
+fn an_empty_folder_or_recently_deleted_shows_one_muted_centred_line_and_nothing_else() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let tokens = theme.gallery_tokens();
+        for (bar, grid) in [
+            (Bar::desktop(1440.0, STACK), Grid::EmptyFolder),
+            (Bar::phone(390.0, STACK), Grid::EmptyFolder),
+            (Bar::desktop(1440.0, ROOT), Grid::EmptyTrash),
+            (Bar::phone(390.0, ROOT), Grid::EmptyTrash),
+        ] {
+            let (mounted, assembly) = Bar { grid, ..bar.clone_shape() }.mount_scene(&theme);
+            let notes = assembly.list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::TextRun(run) if &*run.text == TRASH_NOTE)).count();
+            assert_eq!(notes, usize::from(grid == Grid::EmptyTrash), "the Recently deleted note shows once, at the top");
+            let grid = mounted.spec.scroll_viewport;
+            let inside = |r: &Rect| r.intersect(grid).width > 0.01 && r.intersect(grid).height > 0.01;
+            let shown: Vec<_> = assembly
+                .list
+                .commands
+                .iter()
+                .filter(|cmd| match cmd {
+                    DrawCmd::TextRun(run) => inside(&run.rect),
+                    DrawCmd::Icon { rect, .. } | DrawCmd::Image { rect, .. } => inside(rect),
+                    DrawCmd::QuadSdf { rect, fill, border_width, .. } => {
+                        inside(rect) && !same_rect(*rect, grid) && (fill[3] > 0.0 || *border_width > 0.0) && rect.width < grid.width
+                    }
+                    _ => false,
+                })
+                .collect();
+            assert_eq!(shown.len(), 1, "only the note: {shown:?}");
+            let DrawCmd::TextRun(run) = shown[0] else { panic!("{shown:?}") };
+            assert_eq!(&*run.text, "No drawings");
+            assert_eq!(run.color, tokens.detail_color.0);
+            assert!((centre_y(run.rect) - centre_y(grid)).abs() < 1.0, "{:?} centred in {grid:?}", run.rect);
+            assert!((run.rect.x + run.rect.width * 0.5 - (grid.x + grid.width * 0.5)).abs() < 1.0);
+            assert_eq!(run.align, ctk_scene::TextAlign::Center);
         }
     }
 }

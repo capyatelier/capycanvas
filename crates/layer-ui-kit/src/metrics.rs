@@ -321,7 +321,6 @@ pub mod gallery {
     pub const CAPTION_HEIGHT_DESKTOP: f32 = 46.0;
     pub const CAPTION_HEIGHT_PHONE: f32 = 58.0;
     pub const CAPTION_GAP: f32 = 8.0;
-    pub const CARD_RADIUS: f32 = 8.0;
     pub const TILE_HOVER_TINT: f32 = 0.06;
     pub const TILE_PRESS_TINT: f32 = 0.12;
     pub const PILL_RADIUS: f32 = 999.0;
@@ -331,7 +330,8 @@ pub mod gallery {
     pub const PILL_GAP: f32 = 6.0;
     pub const CHECK_SIZE: f32 = 24.0;
     pub const CLOUD_ICON_SIZE: f32 = 18.0;
-    pub const STACK_OFFSET_STEP: f32 = 5.0;
+    pub const STACK_SHEET_RISE: f32 = 6.0;
+    pub const STACK_SHEET_INSET: f32 = 8.0;
     pub const BANNER_HEIGHT: f32 = 44.0;
     pub const BANNER_PAD_X: f32 = 16.0;
     pub const BANNER_GAP: f32 = 10.0;

@@ -10,6 +10,7 @@ gallery-import = 読み込む…
 gallery-new-drawing = 新規
 gallery-stack-default-name = 新しいフォルダ
 gallery-stack-count = { $count } 点の作品
+gallery-no-drawings = 作品はありません
 gallery-recently-deleted = 最近削除した項目
 gallery-recently-deleted-note = ここにある作品は 30 日後に削除されます。
 gallery-badge-open = 開いています

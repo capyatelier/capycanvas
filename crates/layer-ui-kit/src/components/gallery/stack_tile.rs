@@ -12,11 +12,22 @@ use super::{
 };
 use super::tile::{paint_rename_editor, paint_soft_frame};
 
-pub fn stack_front_rect(spec: &GalleryLayoutSpec, cell: Rect, cover_aspect: Option<f32>) -> Rect {
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct StackLayers {
+    pub cover: Rect,
+    pub sheets: [Rect; 2],
+}
+
+pub fn stack_layers(spec: &GalleryLayoutSpec, cell: Rect, cover_aspect: Option<f32>) -> StackLayers {
     let area = spec.preview_rect_for_cell(cell);
-    let lift = gm::STACK_OFFSET_STEP * 2.0;
+    let lift = gm::STACK_SHEET_RISE * 2.0;
     let room = Rect::new(area.x, area.y + lift, area.width, (area.height - lift).max(1.0));
-    super::fit_drawing_rect(room, cover_aspect)
+    let cover = super::fit_drawing_rect(room, cover_aspect);
+    let sheets = [1.0, 2.0].map(|depth: f32| {
+        let inset = gm::STACK_SHEET_INSET * depth;
+        Rect::new(cover.x + inset, cover.y - gm::STACK_SHEET_RISE * depth, (cover.width - inset * 2.0).max(1.0), cover.height)
+    });
+    StackLayers { cover, sheets }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -41,7 +52,8 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         .interaction_for_owned(&controls.owner, &hit, Some(node_id))
         .with(Interaction::SELECTED, stack.selected);
     let area = spec.preview_rect_for_cell(cell);
-    let front = stack_front_rect(spec, cell, stack.cover_aspect);
+    let layers = stack_layers(spec, cell, stack.cover_aspect);
+    let front = layers.cover;
     let caption = Rect::new(
         cell.x,
         area.max_y() + gm::CAPTION_GAP,
@@ -49,28 +61,24 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         (cell.max_y() - area.max_y() - gm::CAPTION_GAP).max(0.0),
     );
     let radii = Radii::uniform(tokens.card_radius);
-    let step = gm::STACK_OFFSET_STEP;
-    for (depth, fill) in [(2.0, tokens.stack_back_fill), (1.0, tokens.stack_mid_fill)] {
-        let inset = step * depth;
-        let card = Rect::new(front.x + inset, front.y - inset, (front.width - inset * 2.0).max(1.0), front.height);
-        ctx.declare(card).shape(tokens.corner_shape).radii(radii).fill(fill).finish();
+    for (sheet, fill) in layers.sheets.into_iter().zip(tokens.stack_sheet_fills).rev() {
+        ctx.declare(sheet).shape(tokens.corner_shape).radii(radii).fill(fill).border(tokens.tile_edge).finish();
     }
-    ctx.with_clip(front, radii, |ctx| {
-        if let Some(tex) = stack.cover {
+    ctx.with_clip(front, radii, |ctx| match stack.cover {
+        Some(tex) => {
             ctx.declare(front).fill(tokens.preview_placeholder).finish();
             ctx.declare(front).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
-        } else if stack.is_trash {
-            ctx.declare(front).fill(tokens.stack_mid_fill).finish();
-            ctx.declare(front)
-                .icon("user-trash-symbolic", tokens.detail_color, Some(gm::CLOUD_ICON_SIZE * 2.0))
-                .finish();
-        } else {
-            ctx.declare(front).fill(tokens.empty_stack_fill).finish();
+        }
+        None => {
+            ctx.declare(front).fill(tokens.blank_card_fill).finish();
+            if stack.is_trash {
+                ctx.declare(front)
+                    .icon("user-trash-symbolic", tokens.detail_color, Some(gm::CLOUD_ICON_SIZE * 2.0))
+                    .finish();
+            }
         }
     });
-    if stack.cover.is_none() && !stack.is_trash {
-        ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
-    }
+    ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
     paint_soft_frame(ctx, theme, tokens, front, state, stack.selected);
 
     let mut badge_x = if content.rtl {

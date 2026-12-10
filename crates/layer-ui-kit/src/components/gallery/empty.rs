@@ -16,20 +16,31 @@ pub(crate) fn paint_empty_state<O: Copy + Eq + std::hash::Hash>(
     empty: &GalleryEmptySpec<'_>,
     children: &mut Vec<NodeId>,
 ) {
+    if let Some(label) = empty.note {
+        let line_h = tokens.title_style.line_height;
+        let label_rect = Rect::new(
+            viewport.x + gm::BANNER_PAD_X,
+            viewport.y + (viewport.height - line_h) * 0.5,
+            (viewport.width - gm::BANNER_PAD_X * 2.0).max(0.0),
+            line_h,
+        );
+        ctx.declare(label_rect)
+            .text(label, tokens.title_style, tokens.detail_color, TextAlign::Center)
+            .max_lines(Some(1))
+            .text_truncate(TextTruncate::Ellipsis)
+            .finish();
+        return;
+    }
     let mark = layer_ui::ZenIcon::LookingUp.launch_mark().icon;
     let mut total_h = gm::EMPTY_MARK_SIZE;
-    if empty.trash_empty_label.is_some() {
-        total_h += gm::EMPTY_GAP + tokens.title_style.line_height;
-    } else {
-        if empty.can_create {
-            total_h += gm::EMPTY_GAP + gm::EMPTY_BUTTON_HEIGHT;
-        }
-        if empty.can_import {
-            total_h += gm::EMPTY_GAP * 0.5 + gm::EMPTY_BUTTON_HEIGHT;
-        }
-        if empty.reconnect_prompt.is_some() && empty.reconnect_label.is_some() {
-            total_h += gm::EMPTY_GAP + tokens.detail_style.line_height + gm::EMPTY_GAP * 0.5 + gm::EMPTY_BUTTON_HEIGHT;
-        }
+    if empty.can_create {
+        total_h += gm::EMPTY_GAP + gm::EMPTY_BUTTON_HEIGHT;
+    }
+    if empty.can_import {
+        total_h += gm::EMPTY_GAP * 0.5 + gm::EMPTY_BUTTON_HEIGHT;
+    }
+    if empty.reconnect_prompt.is_some() && empty.reconnect_label.is_some() {
+        total_h += gm::EMPTY_GAP + tokens.detail_style.line_height + gm::EMPTY_GAP * 0.5 + gm::EMPTY_BUTTON_HEIGHT;
     }
 
     let cx = viewport.x + viewport.width * 0.5;
@@ -40,16 +51,6 @@ pub(crate) fn paint_empty_state<O: Copy + Eq + std::hash::Hash>(
         .icon(mark, tokens.detail_color, Some(gm::EMPTY_MARK_SIZE))
         .finish();
     y = mark_rect.max_y() + gm::EMPTY_GAP;
-
-    if let Some(trash_empty) = empty.trash_empty_label {
-        let label_rect = Rect::new(viewport.x + gm::BANNER_PAD_X, y, (viewport.width - gm::BANNER_PAD_X * 2.0).max(0.0), tokens.title_style.line_height);
-        ctx.declare(label_rect)
-            .text(trash_empty, tokens.title_style, tokens.detail_color, TextAlign::Center)
-            .max_lines(Some(1))
-            .text_truncate(TextTruncate::Ellipsis)
-            .finish();
-        return;
-    }
 
     let mut needed_w = gm::EMPTY_BUTTON_WIDTH;
     if empty.can_create {

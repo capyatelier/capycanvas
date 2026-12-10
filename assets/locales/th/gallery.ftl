@@ -10,6 +10,7 @@ gallery-import = นำเข้า…
 gallery-new-drawing = ใหม่
 gallery-stack-default-name = โฟลเดอร์ใหม่
 gallery-stack-count = { $count } ภาพวาด
+gallery-no-drawings = ไม่มีภาพวาด
 gallery-recently-deleted = เพิ่งลบ
 gallery-recently-deleted-note = ภาพวาดในนี้จะถูกลบออกหลัง 30 วัน
 gallery-badge-open = เปิดอยู่

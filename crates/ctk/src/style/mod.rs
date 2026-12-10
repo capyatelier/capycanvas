@@ -164,7 +164,7 @@ pub struct MotionTokens {
     pub fast: Duration, pub standard: Duration, pub emphasized: Duration, pub slide_sheet: Duration, pub row_shift: Duration, pub tab_slide: Duration, pub reveal: Duration,
     pub ease_out: Curve, pub ease_out_quad: Curve, pub fast_out_slow_in: Curve, pub css_ease_out: Curve, pub css_ease_in_out: Curve,
     pub floating_sheet: SpringParams, pub floating_sheet_scale: f32, pub bottom_sheet: SpringParams, pub menu_switch: SpringParams, pub navigation: SpringParams,
-    pub enter_scale: f32, pub enter_offset: f32,
+    pub enter_scale: f32, pub enter_offset: f32, pub shared_element_radius: f32,
 }
 
 const fn millis(ms: u64) -> Duration { Duration::from_millis(ms) }
@@ -177,7 +177,7 @@ impl MotionTokens {
         css_ease_out: Curve::CSS_EASE_OUT, css_ease_in_out: Curve::CSS_EASE_IN_OUT,
         floating_sheet: SpringParams::new(0.62, 1.0, 500.0), floating_sheet_scale: 0.8, bottom_sheet: SpringParams::new(0.8, 1.0, 400.0),
         menu_switch: SpringParams::new(1.0, 1.0, 2000.0), navigation: SpringParams::new(1.0, 1.0, 1000.0),
-        enter_scale: 0.96, enter_offset: 4.0,
+        enter_scale: 0.96, enter_offset: 4.0, shared_element_radius: 8.0,
     };
 
     pub const fn popup(self) -> PopupMotion {
@@ -210,7 +210,7 @@ impl MotionTokens {
             spring: SpringParams::new(1.0, 1.0, 324.0),
             grid_scale: 0.96,
             chrome_scale: 0.98,
-            corner_radius: 8.0,
+            corner_radius: self.shared_element_radius,
         }
     }
 

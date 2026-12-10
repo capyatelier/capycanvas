@@ -10,6 +10,7 @@ gallery-import = 가져오기…
 gallery-new-drawing = 새로 만들기
 gallery-stack-default-name = 새 폴더
 gallery-stack-count = 작품 { $count }개
+gallery-no-drawings = 작품 없음
 gallery-recently-deleted = 최근 삭제된 항목
 gallery-recently-deleted-note = 여기에 있는 작품은 30일 후 삭제됩니다.
 gallery-badge-open = 열림

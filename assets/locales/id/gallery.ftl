@@ -10,6 +10,7 @@ gallery-import = Impor…
 gallery-new-drawing = Baru
 gallery-stack-default-name = Folder baru
 gallery-stack-count = { $count } gambar
+gallery-no-drawings = Tidak ada gambar
 gallery-recently-deleted = Baru saja dihapus
 gallery-recently-deleted-note = Gambar di sini dihapus setelah 30 hari.
 gallery-badge-open = Terbuka

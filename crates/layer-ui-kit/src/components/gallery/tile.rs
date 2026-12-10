@@ -355,7 +355,7 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
                 ctx.declare(preview).image(tex, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
             }),
             None => {
-                ctx.declare(preview).shape(tokens.corner_shape).radii(radii).fill(tokens.stack_mid_fill).finish();
+                ctx.declare(preview).shape(tokens.corner_shape).radii(radii).fill(tokens.blank_card_fill).finish();
                 ctx.declare(preview).icon(file.icon, tokens.detail_color, Some(gm::IMPORTABLE_ICON_SIZE)).finish();
             }
         }
