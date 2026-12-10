@@ -522,7 +522,6 @@ pub trait GalleryStore: GalleryThread {
 
     fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn end_list(&self, _folder: &FolderId) {}
-    fn access_after_list(&self, _folder: &FolderId, base: GalleryAccessState, _drawing_count: usize) -> GalleryAccessState { base }
     fn root_stamp_ns(&self, _folder: &FolderId) -> u64 { 0 }
     fn directory_stamp_override(&self) -> Option<u64> { None }
     fn probe_cloud<'a>(&'a self, _folder: &'a FolderId, _rel_path: &'a str) -> GalleryFuture<'a, CloudState> { ready(CloudState::Local) }

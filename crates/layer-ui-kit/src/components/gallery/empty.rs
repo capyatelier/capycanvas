@@ -39,9 +39,6 @@ pub(crate) fn paint_empty_state<O: Copy + Eq + std::hash::Hash>(
     if empty.can_import {
         total_h += gm::EMPTY_GAP * 0.5 + gm::EMPTY_BUTTON_HEIGHT;
     }
-    if empty.reconnect_prompt.is_some() && empty.reconnect_label.is_some() {
-        total_h += gm::EMPTY_GAP + tokens.detail_style.line_height + gm::EMPTY_GAP * 0.5 + gm::EMPTY_BUTTON_HEIGHT;
-    }
 
     let cx = viewport.x + viewport.width * 0.5;
     let mut y = (viewport.y + (viewport.height - total_h) * 0.5).max(viewport.y + gm::EMPTY_GAP);
@@ -73,16 +70,6 @@ pub(crate) fn paint_empty_state<O: Copy + Eq + std::hash::Hash>(
             gm::EMPTY_BUTTON_WIDTH,
         ));
     }
-    if let Some(label) = empty.reconnect_label {
-        needed_w = needed_w.max(super::bar::measure_button_width(
-            ctx,
-            theme,
-            CapyButton::Standard,
-            label,
-            false,
-            gm::EMPTY_BUTTON_WIDTH,
-        ));
-    }
     let btn_w = needed_w.min((viewport.width - gm::BANNER_PAD_X * 2.0).max(gm::PHONE_TOUCH_TARGET));
     if empty.can_create {
         let rect = Rect::new(cx - btn_w * 0.5, y, btn_w, gm::EMPTY_BUTTON_HEIGHT);
@@ -104,30 +91,6 @@ pub(crate) fn paint_empty_state<O: Copy + Eq + std::hash::Hash>(
         });
         Button::new(CapyButton::Standard, rect)
             .label(empty.import_label)
-            .state(state)
-            .paint(ctx, theme);
-        y = rect.max_y() + gm::EMPTY_GAP;
-    }
-
-    if let (Some(prompt), Some(label)) = (empty.reconnect_prompt, empty.reconnect_label) {
-        let prompt_rect = Rect::new(
-            viewport.x + gm::BANNER_PAD_X,
-            y,
-            (viewport.width - gm::BANNER_PAD_X * 2.0).max(0.0),
-            tokens.detail_style.line_height,
-        );
-        ctx.declare(prompt_rect)
-            .text(prompt, tokens.detail_style, tokens.detail_color, TextAlign::Center)
-            .max_lines(Some(1))
-            .text_truncate(TextTruncate::Ellipsis)
-            .finish();
-        y = prompt_rect.max_y() + gm::EMPTY_GAP * 0.5;
-        let rect = Rect::new(cx - btn_w * 0.5, y, btn_w, gm::EMPTY_BUTTON_HEIGHT);
-        let state = controls.bind_button(ctx, GalleryPart::EmptyReconnect, rect, true, children, || {
-            button_node("gallery-empty-reconnect", label, rect)
-        });
-        Button::new(CapyButton::Standard, rect)
-            .label(label)
             .state(state)
             .paint(ctx, theme);
     }

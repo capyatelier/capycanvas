@@ -229,7 +229,7 @@ impl<S: GalleryStore> FolderGallery<S> {
             GalleryAccessState::Unreachable => Err(GalleryBackendError::Unreachable("Drawings folder is unavailable".into())),
             GalleryAccessState::ReadOnly => Err(GalleryBackendError::ReadOnly("Drawings folder is read-only".into())),
             GalleryAccessState::DiskFull { name } => Err(GalleryBackendError::DiskFull { name, detail: "Storage is full".into() }),
-            GalleryAccessState::Ready | GalleryAccessState::ReconnectAvailable | GalleryAccessState::SafariEvictionRisk => Ok(info),
+            GalleryAccessState::Ready | GalleryAccessState::SafariEvictionRisk => Ok(info),
         }
     }
 
@@ -475,9 +475,8 @@ impl<S: GalleryStore> FolderGallery<S> {
         }
     }
 
-    async fn scan_stack_dir(&self, folder: &StoreFolder, stack_name: &str, children: Vec<StoreEntry>, stamp: &mut u64, entries: &mut Vec<GalleryListingEntry>, importables: &mut Vec<GalleryImportable>) -> usize {
+    async fn scan_stack_dir(&self, folder: &StoreFolder, stack_name: &str, children: Vec<StoreEntry>, stamp: &mut u64, entries: &mut Vec<GalleryListingEntry>, importables: &mut Vec<GalleryImportable>) {
         let mut count = 0u64;
-        let mut drawings = 0usize;
         for child in children {
             count += 1;
             if child.is_dir || child.name.starts_with('.') { continue; }
@@ -488,11 +487,9 @@ impl<S: GalleryStore> FolderGallery<S> {
             let rel = join_rel(stack_name, &child.name);
             if let Some(item) = self.build_listing_entry(folder, rel, &stem, child, EntryPlacement::Stack(stack_name.to_owned()), stamp).await {
                 entries.push(item);
-                drawings += 1;
             }
         }
         mix_u64(stamp, count);
-        drawings
     }
 
     async fn write_unique_new(
@@ -645,7 +642,6 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 mix_u64(&mut stamp, self.store.root_stamp_ns(&folder.id));
 
                 let mut root_items = 0u64;
-                let mut drawings = 0usize;
                 let walked = self.walk_folders(&folder.id, "", &root_entries, MAX_LISTED_FOLDERS).await;
                 for item in root_entries {
                     root_items += 1;
@@ -662,7 +658,6 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                         let rel = item.name.clone();
                         if let Some(entry) = self.build_listing_entry(folder, rel, &stem, item, EntryPlacement::Root, &mut stamp).await {
                             entries.push(entry);
-                            drawings += 1;
                         }
                     } else {
                         importables.extend(self.listed_importable(folder, item.name.clone(), None, &item, &mut stamp));
@@ -671,12 +666,11 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 for (path, children) in walked {
                     mix_str(&mut stamp, &path);
                     subfolders.push((folder.id.clone(), path.clone()));
-                    drawings += self.scan_stack_dir(folder, &path, children, &mut stamp, &mut entries, &mut importables).await;
+                    self.scan_stack_dir(folder, &path, children, &mut stamp, &mut entries, &mut importables).await;
                 }
                 mix_u64(&mut stamp, root_items);
                 self.store.end_list(&folder.id);
-                let access = self.store.access_after_list(&folder.id, base_access, drawings);
-                folders.push(GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access });
+                folders.push(GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access: base_access });
             }
 
             let dir_stamp = self.store.directory_stamp_override().unwrap_or(stamp);

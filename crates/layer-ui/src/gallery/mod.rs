@@ -154,7 +154,6 @@ pub enum GalleryAccessState {
     Unreachable,
     ReadOnly,
     DiskFull { name: String },
-    ReconnectAvailable,
     SafariEvictionRisk,
 }
 
@@ -162,7 +161,7 @@ impl GalleryAccessState {
     pub fn is_writable(&self) -> bool {
         matches!(
             self,
-            Self::Ready | Self::ReconnectAvailable | Self::SafariEvictionRisk
+            Self::Ready | Self::SafariEvictionRisk
         )
     }
 }
@@ -597,7 +596,6 @@ pub struct GalleryRenameDraft {
 pub enum GalleryBannerActionKind {
     Retry,
     SaveCopy,
-    ChooseFolder,
     Dismiss,
 }
 
@@ -1969,13 +1967,6 @@ impl GalleryState {
                     }],
                 })
             }
-            GalleryAccessState::ReconnectAvailable => Some(GalleryBannerView {
-                text: localization.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID).to_string(),
-                actions: vec![GalleryBannerAction {
-                    kind: GalleryBannerActionKind::ChooseFolder,
-                    label: localization.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER).to_string(),
-                }],
-            }),
             GalleryAccessState::SafariEvictionRisk if !self.safari_notice_dismissed => Some(GalleryBannerView {
                 text: localization.text(MessageId::GALLERY_NOTICE_SAFARI_STORAGE).to_string(),
                 actions: vec![GalleryBannerAction {

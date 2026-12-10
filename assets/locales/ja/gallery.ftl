@@ -60,7 +60,6 @@ gallery-banner-unreachable = { $folder } にアクセスできません。今の
 gallery-banner-unreachable-no-fallback = 作品にアクセスできません。変更を保つには別の場所にコピーを保存してください。
 gallery-banner-read-only = 作品フォルダーは読み取り専用です。変更を保つには別の場所にコピーを保存してください。
 gallery-banner-disk-full = 「{ $name }」を保存するための空き容量が足りません。空き容量を増やすか別の場所にコピーを保存してください。
-gallery-banner-reconnect-android = Documents/Capy Canvas に以前の作品がありますか？そのフォルダーを選ぶとここに表示されます。
 gallery-error-name-empty = 名前を入力してください。
 gallery-error-name-characters = 名前に /、\、:、*、?、"、<、>、| は使えません。
 gallery-error-name-leading-dot = 名前をピリオドで始めることはできません。

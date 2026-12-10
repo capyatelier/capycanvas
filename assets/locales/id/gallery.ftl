@@ -60,7 +60,6 @@ gallery-banner-unreachable = Tidak dapat menjangkau { $folder }. Gambar baru dis
 gallery-banner-unreachable-no-fallback = Tidak dapat menjangkau gambar Anda. Simpan salinan di tempat lain untuk menyimpan perubahan.
 gallery-banner-read-only = Folder gambar Anda hanya baca. Simpan salinan di tempat lain untuk menyimpan perubahan.
 gallery-banner-disk-full = Ruang penyimpanan tidak cukup untuk menyimpan “{ $name }”. Kosongkan ruang atau simpan salinan di tempat lain.
-gallery-banner-reconnect-android = Sudah punya gambar di Documents/Capy Canvas? Pilih folder itu untuk menampilkannya di sini.
 gallery-error-name-empty = Masukkan nama.
 gallery-error-name-characters = Nama tidak boleh memuat /, \, :, *, ?, ", <, >, atau |.
 gallery-error-name-leading-dot = Nama tidak boleh diawali titik.

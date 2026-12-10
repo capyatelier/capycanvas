@@ -66,7 +66,6 @@ gallery-banner-unreachable = { $folder } ist nicht erreichbar. Neue Zeichnungen 
 gallery-banner-unreachable-no-fallback = Deine Zeichnungen sind nicht erreichbar. Speichere eine Kopie an einem anderen Ort, um Änderungen zu behalten.
 gallery-banner-read-only = Dein Zeichnungsordner ist schreibgeschützt. Speichere eine Kopie an einem anderen Ort, um Änderungen zu behalten.
 gallery-banner-disk-full = Nicht genug Speicherplatz zum Speichern von „{ $name }“. Gib Speicherplatz frei oder speichere eine Kopie anderswo.
-gallery-banner-reconnect-android = Hast du bereits Zeichnungen in Documents/Capy Canvas? Wähle diesen Ordner, um sie hier anzuzeigen.
 gallery-error-name-empty = Gib einen Namen ein.
 gallery-error-name-characters = Namen dürfen /, \, :, *, ?, ", <, > und | nicht enthalten.
 gallery-error-name-leading-dot = Namen dürfen nicht mit einem Punkt beginnen.

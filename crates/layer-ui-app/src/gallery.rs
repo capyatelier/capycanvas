@@ -542,8 +542,6 @@ impl GalleryScreenComponent {
         let downloading_badge = loc.text(MessageId::GALLERY_BADGE_DOWNLOADING);
         let import_notes_badge = loc.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOTES_LABEL);
         let no_drawings_label = loc.text(MessageId::GALLERY_NO_DRAWINGS);
-        let reconnect_prompt = loc.text(MessageId::GALLERY_BANNER_RECONNECT_ANDROID);
-        let reconnect_label = loc.text(MessageId::GALLERY_ACTION_CHOOSE_FOLDER);
         let wc_labels = window_control_labels(loc);
         let back_label = loc.text(MessageId::COMMON_BACK);
         let more_label = loc.text(MessageId::COMMON_MORE);
@@ -598,16 +596,9 @@ impl GalleryScreenComponent {
             }
         });
 
-        let reconnect_offered = !is_trash
-            && gallery.banner.as_ref().is_some_and(|b| {
-                b.actions.iter().any(|a| a.kind == GalleryBannerActionKind::ChooseFolder)
-            });
-
         let empty = GalleryEmptySpec {
             new_label: new_label.as_ref(),
             import_label: import_label.as_ref(),
-            reconnect_prompt: reconnect_offered.then_some(reconnect_prompt.as_ref()),
-            reconnect_label: reconnect_offered.then_some(reconnect_label.as_ref()),
             note: (!matches!(gallery.route, GalleryRoute::Root)).then_some(no_drawings_label.as_ref()),
             can_create: !is_trash,
             can_import: !is_trash,
@@ -1153,7 +1144,6 @@ impl GalleryScreenComponent {
             }
             GalleryPart::NewDrawing | GalleryPart::EmptyNew => action_update(GalleryAction::CreateNew),
             GalleryPart::Import | GalleryPart::EmptyImport => action_update(GalleryAction::Import),
-            GalleryPart::EmptyReconnect => action_update(GalleryAction::ReconnectFolder),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
             GalleryPart::SelectAll => action_update(GalleryAction::SelectAll),
             GalleryPart::BulkShare => action_update(GalleryAction::Share { targets: selected_targets(gallery) }),
@@ -1229,7 +1219,6 @@ impl GalleryScreenComponent {
             GalleryBannerActionKind::SaveCopy => {
                 Update::intent(AppIntent::from(UiAction::Invoke { command: CommandId::SaveDocumentAs }))
             }
-            GalleryBannerActionKind::ChooseFolder => action_update(GalleryAction::ReconnectFolder),
             GalleryBannerActionKind::Dismiss => action_update(GalleryAction::DismissNotice),
         }
     }
@@ -1525,7 +1514,6 @@ impl GalleryScreenComponent {
             GalleryPart::EmptyNew,
             GalleryPart::Import,
             GalleryPart::EmptyImport,
-            GalleryPart::EmptyReconnect,
             GalleryPart::SelectToggle,
             GalleryPart::SelectAll,
             GalleryPart::BulkShare,

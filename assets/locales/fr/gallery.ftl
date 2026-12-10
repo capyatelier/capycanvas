@@ -69,7 +69,6 @@ gallery-banner-unreachable = Impossible d’accéder à { $folder }. Pour l’in
 gallery-banner-unreachable-no-fallback = Impossible d’accéder à vos dessins. Enregistrez une copie ailleurs pour conserver vos modifications.
 gallery-banner-read-only = Votre dossier de dessins est en lecture seule. Enregistrez une copie ailleurs pour conserver vos modifications.
 gallery-banner-disk-full = Espace insuffisant pour enregistrer « { $name } ». Libérez de l’espace ou enregistrez une copie ailleurs.
-gallery-banner-reconnect-android = Vous avez déjà des dessins dans Documents/Capy Canvas ? Choisissez ce dossier pour les afficher ici.
 gallery-error-name-empty = Saisissez un nom.
 gallery-error-name-characters = Les noms ne peuvent pas contenir /, \, :, *, ?, ", <, > ni |.
 gallery-error-name-leading-dot = Les noms ne peuvent pas commencer par un point.

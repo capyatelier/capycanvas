@@ -76,7 +76,6 @@ pub enum GalleryPart {
     ImportCancel,
     EmptyNew,
     EmptyImport,
-    EmptyReconnect,
     SidebarScrim,
     SidebarPanel,
     SidebarEntry(usize),
@@ -122,8 +121,6 @@ pub struct GalleryImportProgressSpec<'a> {
 pub struct GalleryEmptySpec<'a> {
     pub new_label: &'a str,
     pub import_label: &'a str,
-    pub reconnect_prompt: Option<&'a str>,
-    pub reconnect_label: Option<&'a str>,
     pub note: Option<&'a str>,
     pub can_create: bool,
     pub can_import: bool,

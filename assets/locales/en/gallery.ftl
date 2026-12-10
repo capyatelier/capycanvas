@@ -66,7 +66,6 @@ gallery-banner-unreachable = Can’t reach { $folder }. New drawings are saved i
 gallery-banner-unreachable-no-fallback = Can’t reach your drawings. Save a copy elsewhere to keep changes.
 gallery-banner-read-only = Your drawings folder is read-only. Save a copy elsewhere to keep changes.
 gallery-banner-disk-full = Not enough storage space to save “{ $name }”. Free space or save a copy elsewhere.
-gallery-banner-reconnect-android = Already have drawings in Documents/Capy Canvas? Choose that folder to show them here.
 gallery-error-name-empty = Enter a name.
 gallery-error-name-characters = Names can’t include /, \, :, *, ?, ", <, > or |.
 gallery-error-name-leading-dot = Names can’t start with a dot.

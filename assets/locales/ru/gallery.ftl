@@ -68,7 +68,6 @@ gallery-banner-unreachable = Не удаётся открыть { $folder }. П�
 gallery-banner-unreachable-no-fallback = Не удаётся открыть ваши рисунки. Сохраните копию в другое место, чтобы не потерять изменения.
 gallery-banner-read-only = Папка с рисунками доступна только для чтения. Сохраните копию в другое место, чтобы не потерять изменения.
 gallery-banner-disk-full = Недостаточно места для сохранения «{ $name }». Освободите место или сохраните копию в другое место.
-gallery-banner-reconnect-android = В Documents/Capy Canvas уже есть рисунки? Выберите эту папку, чтобы показать их здесь.
 gallery-error-name-empty = Введите название.
 gallery-error-name-characters = Название не может содержать /, \, :, *, ?, ", <, > или |.
 gallery-error-name-leading-dot = Название не может начинаться с точки.

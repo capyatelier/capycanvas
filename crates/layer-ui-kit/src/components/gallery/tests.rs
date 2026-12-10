@@ -137,8 +137,6 @@ impl Bar {
         let empty = GalleryEmptySpec {
             new_label: "New drawing",
             import_label: "Import",
-            reconnect_prompt: None,
-            reconnect_label: None,
             note: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash).then_some("No drawings"),
             can_create: true,
             can_import: true,
@@ -780,8 +778,6 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     empty: GalleryEmptySpec {
                         new_label: "New drawing",
                         import_label: "Import",
-                        reconnect_prompt: None,
-                        reconnect_label: None,
                         note: None,
                         can_create: true,
                         can_import: true,

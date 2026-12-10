@@ -60,7 +60,6 @@ gallery-banner-unreachable = { $folder } klasörüne ulaşılamıyor. Yeni çizi
 gallery-banner-unreachable-no-fallback = Çizimlerinize ulaşılamıyor. Değişiklikleri korumak için başka bir yere kopya kaydedin.
 gallery-banner-read-only = Çizim klasörünüz salt okunur. Değişiklikleri korumak için başka bir yere kopya kaydedin.
 gallery-banner-disk-full = “{ $name }” kaydedilemiyor, yeterli depolama alanı yok. Yer açın veya başka bir yere kopya kaydedin.
-gallery-banner-reconnect-android = Documents/Capy Canvas içinde zaten çizimleriniz var mı? Burada göstermek için o klasörü seçin.
 gallery-error-name-empty = Bir ad girin.
 gallery-error-name-characters = Adlar /, \, :, *, ?, ", <, > veya | içeremez.
 gallery-error-name-leading-dot = Adlar noktayla başlayamaz.

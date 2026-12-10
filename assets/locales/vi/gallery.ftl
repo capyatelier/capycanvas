@@ -60,7 +60,6 @@ gallery-banner-unreachable = Không thể truy cập { $folder }. Tạm thời b
 gallery-banner-unreachable-no-fallback = Không thể truy cập bản vẽ của bạn. Hãy lưu bản sao ở nơi khác để giữ thay đổi.
 gallery-banner-read-only = Thư mục bản vẽ của bạn chỉ có thể đọc. Hãy lưu bản sao ở nơi khác để giữ thay đổi.
 gallery-banner-disk-full = Không đủ dung lượng để lưu “{ $name }”. Hãy giải phóng dung lượng hoặc lưu bản sao ở nơi khác.
-gallery-banner-reconnect-android = Đã có bản vẽ trong Documents/Capy Canvas? Chọn thư mục đó để hiện chúng ở đây.
 gallery-error-name-empty = Hãy nhập tên.
 gallery-error-name-characters = Tên không được chứa /, \, :, *, ?, ", <, > hoặc |.
 gallery-error-name-leading-dot = Tên không được bắt đầu bằng dấu chấm.

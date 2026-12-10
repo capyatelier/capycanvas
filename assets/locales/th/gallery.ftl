@@ -60,7 +60,6 @@ gallery-banner-unreachable = ไม่สามารถเข้าถึง { 
 gallery-banner-unreachable-no-fallback = ไม่สามารถเข้าถึงภาพวาดของคุณได้ บันทึกสำเนาไว้ที่อื่นเพื่อเก็บการแก้ไข
 gallery-banner-read-only = โฟลเดอร์ภาพวาดของคุณอ่านได้เท่านั้น บันทึกสำเนาไว้ที่อื่นเพื่อเก็บการแก้ไข
 gallery-banner-disk-full = พื้นที่เก็บข้อมูลไม่พอสำหรับบันทึก “{ $name }” เพิ่มพื้นที่ว่างหรือบันทึกสำเนาไว้ที่อื่น
-gallery-banner-reconnect-android = มีภาพวาดเดิมใน Documents/Capy Canvas แล้วใช่ไหม เลือกโฟลเดอร์นั้นเพื่อแสดงที่นี่
 gallery-error-name-empty = ป้อนชื่อ
 gallery-error-name-characters = ชื่อต้องไม่มี /, \, :, *, ?, ", <, > หรือ |
 gallery-error-name-leading-dot = ชื่อต้องไม่ขึ้นต้นด้วยจุด

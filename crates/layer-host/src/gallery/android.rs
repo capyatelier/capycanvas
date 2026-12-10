@@ -566,14 +566,6 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         if !Self::is_fallback(folder) { self.scan_cache.lock().unwrap().remove(folder); }
     }
 
-    fn access_after_list(&self, folder: &FolderId, base: GalleryAccessState, drawing_count: usize) -> GalleryAccessState {
-        if folder == &FolderId::primary() && base == GalleryAccessState::Ready && self.active_tree_uri().is_none() && drawing_count == 0 {
-            GalleryAccessState::ReconnectAvailable
-        } else {
-            base
-        }
-    }
-
     fn list<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<Vec<StoreEntry>, GalleryBackendError>> {
         if Self::is_fallback(folder) { return self.fallback.list(folder, rel_dir); }
         ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
@@ -934,7 +926,7 @@ mod tests {
         fs::write(bridge.saf_dir.join("PriorInstall.capy"), b"prior-bytes").unwrap();
 
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        assert_eq!(pollster::block_on(backend.list(1_000)).unwrap().folders[0].access, GalleryAccessState::ReconnectAvailable);
+        assert_eq!(pollster::block_on(backend.list(1_000)).unwrap().folders[0].access, GalleryAccessState::Ready, "a fresh install lists its empty primary folder as ready, with no banner");
 
         let created = pollster::block_on(backend.create_unique_entry(&FolderId::primary(), None, "Sketch")).unwrap();
         let pkg_bytes = {
