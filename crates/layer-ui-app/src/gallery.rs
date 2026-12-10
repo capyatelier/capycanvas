@@ -169,19 +169,21 @@ impl Default for GalleryScreenComponent {
     }
 }
 
-fn reorders(gallery: &GalleryView, index: usize) -> bool {
-    gallery.select_mode
-        && !matches!(gallery.route, GalleryRoute::Trash)
-        && gallery.items.get(index).and_then(GalleryItem::key).is_some()
+fn tile_pickup(gallery: &GalleryView, part: GalleryPart) -> Option<Pickup> {
+    let GalleryPart::Item(index) = part else { return None };
+    let moves = !matches!(gallery.route, GalleryRoute::Trash) && gallery.items.get(index).and_then(GalleryItem::key).is_some();
+    moves.then_some(if gallery.select_mode { Pickup::Immediate } else { Pickup::Hold })
 }
 
 pub(crate) fn lifts_on_drag(gallery: Option<&GalleryView>, part: GalleryPart) -> bool {
-    matches!(part, GalleryPart::Item(index) if gallery.is_some_and(|gallery| reorders(gallery, index)))
+    gallery.and_then(|gallery| tile_pickup(gallery, part)) == Some(Pickup::Immediate)
 }
 
 pub(crate) fn gesture_offers(gallery: Option<&GalleryView>, part: GalleryPart) -> Option<GestureOffers> {
+    if let Some(pickup) = gallery.and_then(|gallery| tile_pickup(gallery, part)) {
+        return Some(pickup.offers());
+    }
     match part {
-        GalleryPart::Item(_) if lifts_on_drag(gallery, part) => Some(Pickup::Immediate.offers()),
         GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
         GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
@@ -858,7 +860,7 @@ impl GalleryScreenComponent {
         let gallery = &snap.gallery;
         if Pickup::Immediate.lifts(event) {
             let GalleryPart::Item(index) = part? else { return None };
-            if !reorders(gallery, index) {
+            if !tile_pickup(gallery, GalleryPart::Item(index)).is_some_and(|pickup| pickup.lifts(event)) {
                 return None;
             }
             self.motion += 1;
@@ -1383,6 +1385,9 @@ impl GalleryScreenComponent {
         let Some(snap) = ctx.state().snapshot.clone() else { return Update::ignored() };
         let gallery = &snap.gallery;
         if key.keysym == KEYSYM_ESCAPE {
+            if self.drag.is_some() {
+                return Update::ignored();
+            }
             if gallery.select_mode {
                 return action_update(GalleryAction::ToggleSelectMode);
             }
@@ -3403,6 +3408,13 @@ mod tests {
             Self { source, viewport, now: 2_000_000_000, actions: Vec::new() }
         }
 
+        fn hold(&mut self, host: &mut WorkspaceHost, at: [f32; 2]) {
+            self.send(host, ctk::PointerPhase::Down, at);
+            let due = host.next_timer_ns().expect("a held tile has a hold deadline");
+            self.actions.extend(gallery_actions(&host.tick_timers(due).ops));
+            self.now = due;
+        }
+
         fn send(&mut self, host: &mut WorkspaceHost, phase: ctk::PointerPhase, at: [f32; 2]) {
             self.now += 400_000_000;
             let event = ctk::PointerEvent::from_source(self.source, phase, at, self.viewport, self.now);
@@ -3643,20 +3655,88 @@ mod tests {
                 ctk::PointerSource::Touch { .. } => assert!(moved.y < second.y - 100.0, "touch scrolls the grid"),
                 _ => {}
             }
+        }
+    }
 
+    fn ghost_at(host: &mut WorkspaceHost, viewport: [f32; 2], now: u64, picture: ctk_scene::Rect, at: [f32; 2]) -> bool {
+        let size = [picture.width, picture.height].map(|side| side * layer_ui_kit::metrics::gallery::DRAG_GHOST_SCALE);
+        let near = |a: [f32; 2], b: [f32; 2]| a.iter().zip(b).all(|(a, b)| (a - b).abs() < 0.5);
+        host.build_scene(viewport, 1.0, Some(false), now).scene.display_list.commands.iter().any(|cmd| {
+            matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if near([rect.width, rect.height], size) && near(rect_center(*rect), at))
+        })
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Ending { OnFolder, AtOrigin, Escape }
+
+    #[test]
+    fn holding_a_tile_then_dragging_starts_selecting_it_and_carries_it_like_a_select_mode_drag() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut view = selecting(6);
+        view.select_mode = false;
+        view.items.insert(2, studies_stack(2));
+        let mut selected = view.clone();
+        selected.select_mode = true;
+        selected.selected = BTreeSet::from([sample_ref("D0")]);
+        selected.selected_count = 1;
+        let held = GalleryAction::StartSelecting { item: GalleryItemKey::Drawing { target: sample_ref("D0") } };
+        let into_studies = GalleryAction::Stack { targets: vec![sample_ref("D0")], into_stack: Some("Studies".into()) };
+        let sources = [
+            ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            ctk::PointerSource::Touch { id: 1 },
+            ctk::PointerSource::Pen { tool_id: 0 },
+        ];
+        for source in sources {
+            for published in [false, true] {
+                for ending in [Ending::OnFolder, Ending::AtOrigin, Ending::Escape] {
+                    let mut host = gallery_host(viewport, view.clone());
+                    let picture = gallery_part_rect(&host, GalleryPart::Item(0));
+                    let start = rect_center(picture);
+                    let folder = rect_center(gallery_part_rect(&host, GalleryPart::Item(2)));
+                    let mut contact = Contact::new(source, viewport);
+                    contact.hold(&mut host, start);
+                    assert_eq!(contact.actions, vec![held.clone()], "{source:?}: the hold starts selecting before any movement");
+                    if published {
+                        let mut snap = (**host.snapshot().expect("a gallery snapshot")).clone();
+                        snap.gallery = Arc::new(selected.clone());
+                        host.update_snapshot(Arc::new(snap), contact.now);
+                    }
+                    contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
+                    contact.send(&mut host, ctk::PointerPhase::Move, folder);
+                    assert!(ghost_at(&mut host, viewport, contact.now, picture, folder), "{source:?} {published}: the held tile follows the contact");
+                    match ending {
+                        Ending::OnFolder => contact.send(&mut host, ctk::PointerPhase::Up, folder),
+                        Ending::AtOrigin => {
+                            contact.send(&mut host, ctk::PointerPhase::Move, start);
+                            contact.send(&mut host, ctk::PointerPhase::Up, start);
+                        }
+                        Ending::Escape => {
+                            contact.actions.extend(gallery_actions(&host.key_event(&key(KEYSYM_ESCAPE), contact.now + 1).ops));
+                            assert!(!ghost_at(&mut host, viewport, contact.now + 2, picture, folder), "{source:?} {published}: Escape puts the tile back");
+                            contact.send(&mut host, ctk::PointerPhase::Up, folder);
+                        }
+                    }
+                    let expected = if ending == Ending::OnFolder { vec![held.clone(), into_studies.clone()] } else { vec![held.clone()] };
+                    assert_eq!(contact.actions, expected, "{source:?} published {published} {ending:?}");
+                }
+            }
             let mut host = gallery_host(viewport, view.clone());
+            let first = gallery_part_rect(&host, GalleryPart::Item(0));
+            let folder = rect_center(gallery_part_rect(&host, GalleryPart::Item(2)));
             let mut contact = Contact::new(source, viewport);
-            contact.send(&mut host, ctk::PointerPhase::Down, start);
-            let due = host.next_timer_ns().expect("a held tile has a hold deadline");
-            contact.actions.extend(gallery_actions(&host.tick_timers(due).ops));
-            contact.now = due;
-            contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
-            contact.send(&mut host, ctk::PointerPhase::Move, rect_center(fifth));
-            contact.send(&mut host, ctk::PointerPhase::Up, rect_center(fifth));
+            contact.hold(&mut host, folder);
+            contact.send(&mut host, ctk::PointerPhase::Move, [folder[0] - 16.0, folder[1]]);
+            let slot = [first.x + 3.0, rect_center(first)[1]];
+            contact.send(&mut host, ctk::PointerPhase::Move, slot);
+            contact.send(&mut host, ctk::PointerPhase::Up, slot);
+            let studies = GalleryItemKey::Folder { name: "Studies".into() };
             assert_eq!(
                 contact.actions,
-                vec![GalleryAction::StartSelecting { item: GalleryItemKey::Drawing { target: sample_ref("D0") } }],
-                "{source:?}: a hold selects and no longer lifts the tile"
+                vec![
+                    GalleryAction::StartSelecting { item: studies.clone() },
+                    GalleryAction::Reorder { items: vec![studies], before: Some(GalleryItemKey::Drawing { target: sample_ref("D0") }) },
+                ],
+                "{source:?}: a held folder moves to the slot it is dropped in"
             );
         }
     }
