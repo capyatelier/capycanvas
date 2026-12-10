@@ -9637,6 +9637,44 @@ mod tests {
     }
 
     #[test]
+    fn quitting_while_a_drawing_closes_to_the_gallery_relaunches_to_the_gallery_with_the_saved_drawing() {
+        let (dir, roots) = temp_roots("close-then-quit");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        {
+            let mut owner = launch_with_recovery(&roots, &primary, false);
+            create_named_drawing(&mut owner, "Alpha", None);
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |owner| {
+                owner.session().engine().document().artwork.paint.iter().count() == 2
+                    && !owner.session().state().document_file.modified
+                    && owner.runtime().gallery.in_flight_writes.is_empty()
+            }));
+            wait_recovery_current(&mut owner, &roots, 1);
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |owner| owner.session().engine().document().artwork.paint.iter().count() == 4));
+            owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+            owner.send(OwnerMsg::WindowCloseRequested);
+            assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed));
+        }
+        assert_eq!(capy_layer_count(&primary.join("Alpha.capy")), 4);
+
+        let mut owner = launch_with_recovery(&roots, &primary, false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
+        reveal_launch(&mut owner);
+        let reopened: Vec<String> = owner.runtime().drawing_tabs.order().iter()
+            .filter_map(|&id| owner.runtime().drawing_tabs.session_for(owner.session(), id))
+            .filter(|session| matches!(session.state().document_file.origin, DocumentOrigin::Gallery { .. }))
+            .map(|session| session.state().document_file.title().to_owned())
+            .collect();
+        assert_eq!((owner.runtime().gallery.state.screen, reopened), (ScreenMode::Gallery, Vec::<String>::new()));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn drawings_saved_to_the_gallery_reopen_after_unclean_stops_under_their_gallery_names() {
         let (dir, roots) = temp_roots("saved-tabs-unclean-stop");
         let primary = dir.join("documents");

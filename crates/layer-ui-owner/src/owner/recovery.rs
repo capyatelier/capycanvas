@@ -579,6 +579,7 @@ impl OwnerRuntime {
     pub(super) fn release_held_recovery(&mut self, held_id: u64) {
         let Some(recovery) = self.recovery.as_mut() else { return };
         let Some(held) = recovery.held.remove(&held_id) else { return };
+        drop(held.capture);
         if let Some(stores) = &recovery.stores {
             stores.release_binding(held_id);
         }
