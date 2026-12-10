@@ -6867,6 +6867,22 @@ mod tests {
     }
 
     #[test]
+    fn the_zen_key_and_command_toggle_the_shown_gallery_chrome_instead_of_the_hidden_paint_view() {
+        let (dir, roots) = temp_roots("gallery-zen");
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)
+            && owner.runtime().gallery.state.screen == ScreenMode::Gallery));
+        let shown = |owner: &OwnerFixture| (owner.runtime().session.state().settings.gallery_sidebar_hidden, owner.runtime().session.state().workspace.zen_mode);
+        owner.key(0xff09, "", true);
+        owner.key(0xff09, "", false);
+        assert!(settle_until(&mut owner, |owner| shown(owner) == (true, false)), "Tab hides the gallery chrome");
+        owner.dispatch(UiAction::Invoke { command: CommandId::ZenMode });
+        assert!(settle_until(&mut owner, |owner| shown(owner) == (false, false)), "the Zen mode command shows it again");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn untouched_blank_canvas_left_for_gallery_is_discarded_without_writing_while_ctrl_s_writes() {
         let (dir, roots) = temp_roots("untouched-blank");
         let gallery_dir = roots.fallback_gallery();

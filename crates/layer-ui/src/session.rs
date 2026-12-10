@@ -394,6 +394,7 @@ pub struct UiSession<R: CanvasRenderer> {
     system_theme: Theme,
     system_accent: Option<HexColor>,
     platform_prediction_available: Option<bool>,
+    gallery_shown: bool,
     logical_viewport: Option<[f32; 2]>,
     initial_fit: bool,
     restored_view: Option<(session_recovery::SessionCamera, u64)>,
@@ -706,6 +707,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             system_theme: Theme::Light,
             system_accent: None,
             platform_prediction_available: None,
+            gallery_shown: false,
             logical_viewport: None,
             initial_fit: true,
             restored_view: None,
@@ -912,6 +914,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.refresh_commands();
         self.refresh_chrome();
         self.changed(regions::COMMANDS | regions::LAYOUT | regions::CUSTOMIZATION, false)
+    }
+    pub fn set_gallery_shown(&mut self, shown: bool) {
+        self.gallery_shown = shown;
     }
     /// Transient host capability, independent of the user's saved preference.
     pub fn set_platform_prediction_available(&mut self, available: bool) -> UiChange {
@@ -1791,7 +1796,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             let binding = bindings.into_iter().find(|b| self.binding_enabled(&b.action));
                             if binding.is_none() && !reply.handled
                                 && key == "escape" && !repeat && modifiers == Modifiers::default()
-                                && divider.is_none() && self.canvas_idle()
+                                && divider.is_none() && self.canvas_idle() && !self.gallery_shown
                                 && self.state.workspace.zen_mode && self.command_flags(CommandId::ZenMode).0
                             {
                                 reply.change = reply.change.merged(self.dispatch(UiAction::Invoke { command: CommandId::ZenMode })?);
@@ -6848,6 +6853,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     )
                 })?;
                 Ok((changed, false))
+            }
+            CommandId::ZenMode if self.gallery_shown => {
+                if self.phone_layout().is_some() {
+                    return Ok((0, false));
+                }
+                self.state.settings.gallery_sidebar_hidden = !self.state.settings.gallery_sidebar_hidden;
+                Ok((SETTINGS, false))
             }
             CommandId::ZenMode => {
                 let zen = self.mutate_session(|m| {
@@ -13634,6 +13646,38 @@ mod tests {
             assert!(key(&mut s, "z", true, false, false).handled);
             assert!(s.state.workspace.zen_mode);
         }
+    }
+
+    #[test]
+    fn zen_mode_toggles_the_gallery_capy_mode_while_the_gallery_shows_and_leaves_the_paint_view_alone() {
+        let mut s = session(Platform::Gtk);
+        s.set_gallery_shown(true);
+        invoke(&mut s, CommandId::ZenMode);
+        assert!(s.state.settings.gallery_sidebar_hidden && !s.state.workspace.zen_mode, "the menu item and gesture hide the gallery chrome");
+        assert!(key(&mut s, "Tab", true, false, false).handled);
+        key(&mut s, "Tab", true, false, false);
+        assert!(!s.state.settings.gallery_sidebar_hidden, "Tab shows it again and a repeat cannot retoggle");
+        key(&mut s, "Tab", false, false, false);
+        assert!(!key(&mut s, "Tab", true, false, true).handled, "a text field keeps Tab");
+        key(&mut s, "Tab", false, false, true);
+        s.state.settings.shortcuts.insert(CommandId::ZenMode.shortcut_id(), vec![KeyChord::new("z", Modifiers::default())]);
+        assert!(!key(&mut s, "Tab", true, false, false).handled);
+        key(&mut s, "Tab", false, false, false);
+        assert!(key(&mut s, "z", true, false, false).handled);
+        key(&mut s, "z", false, false, false);
+        assert!(s.state.settings.gallery_sidebar_hidden && !s.state.workspace.zen_mode, "a rebound zen key follows");
+        s.mutate_session(|m| m.workspace.zen_mode = true).unwrap();
+        key(&mut s, "Escape", true, false, false);
+        key(&mut s, "Escape", false, false, false);
+        assert!(s.state.workspace.zen_mode && s.state.settings.gallery_sidebar_hidden, "Escape in the gallery leaves both alone");
+        s.set_gallery_shown(false);
+        invoke(&mut s, CommandId::ZenMode);
+        assert!(!s.state.workspace.zen_mode && s.state.settings.gallery_sidebar_hidden, "the paint view's Zen mode still toggles");
+
+        let mut phone = phone_session([412, 891]);
+        phone.set_gallery_shown(true);
+        invoke(&mut phone, CommandId::ZenMode);
+        assert!(!phone.state.settings.gallery_sidebar_hidden && !phone.state.workspace.zen_mode, "the phone Capy opens the drawer, so Zen mode leaves the phone gallery alone");
     }
 
     #[test]

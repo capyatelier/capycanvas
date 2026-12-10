@@ -324,6 +324,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.recording = previous.engine.recording.clone();
         self.state.platform = previous.state.platform;
         self.platform_prediction_available = previous.platform_prediction_available;
+        self.gallery_shown = previous.gallery_shown;
         self.interaction.touch_policy = previous.interaction.touch_policy;
         self.finger.device = previous.finger.device;
         self.system_theme = previous.system_theme;

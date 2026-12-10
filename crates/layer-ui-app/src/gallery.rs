@@ -4197,6 +4197,31 @@ mod tests {
         (host, base, view)
     }
 
+    #[test]
+    fn the_zen_key_reaches_the_shortcuts_in_the_gallery_unless_a_control_keeps_it_as_in_the_paint_view() {
+        let viewport = [1440.0_f32, 900.0_f32];
+        let (mut host, base, _) = sidebar_gallery(viewport);
+        let tab = key(ctk::text_edit::KEYSYM_TAB);
+        let shift_tab = KeyPress { modifiers: KeyModifiers { shift: true, ..Default::default() }, ..key(ctk::text_edit::KEYSYM_ISO_LEFT_TAB) };
+        let _ = host.build_scene(viewport, 1.0, Some(false), 2_000_000_000);
+        let mut canvas = WorkspaceHost::with_platform(Platform::Gtk);
+        canvas.update_snapshot(base, 0);
+        let _ = canvas.build_scene(viewport, 1.0, Some(false), 2_000_000_000);
+        for (screen, host) in [("gallery", &mut host), ("paint view", &mut canvas)] {
+            for press in [&tab, &shift_tab] {
+                let out = host.key_event(press, 3_000_000_000);
+                assert!(!out.consumed && out.ops.is_empty(), "{screen}: with nothing focused the key goes on to the shortcuts");
+            }
+        }
+        host.set_focused_a11y_node_keyboard(Some(GalleryPart::Capy.node()));
+        assert!(host.key_event(&tab, 3_000_000_000).consumed, "Tab moves keyboard focus once a control has it");
+        assert_ne!(host.focused_a11y_node(), Some(GalleryPart::Capy.node()));
+        assert!(host.key_event(&shift_tab, 3_000_000_000).consumed);
+        assert_eq!(host.focused_a11y_node(), Some(GalleryPart::Capy.node()), "Shift+Tab moves focus back");
+        let (mut host, _) = rename_host();
+        assert!(host.key_event(&tab, 2_000_000_000).consumed, "the rename field keeps Tab");
+    }
+
     fn saved_sidebar_widths(ops: &[AppOutputOp]) -> Vec<f32> {
         ops.iter().filter_map(|op| match op {
             AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebarWidth { width })) => Some(*width),

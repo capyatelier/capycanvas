@@ -1514,6 +1514,7 @@ impl OwnerRuntime {
             active_paper_color,
             &self.localization,
         );
+        self.session.set_gallery_shown(gallery.screen == layer_ui::gallery::ScreenMode::Gallery);
         if *snap.gallery != gallery {
             snap.gallery = Arc::new(gallery);
         }
