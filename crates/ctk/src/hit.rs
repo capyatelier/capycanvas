@@ -579,6 +579,10 @@ impl<T, O> OwnedHits<T, O> {
         })
     }
 
+    pub fn caption_beneath(&self, point: [f32; 2]) -> bool {
+        self.inner.regions.iter().any(|r| r.window_part == Some(ctk_scene::WindowPart::Caption) && r.contains(point))
+    }
+
     pub fn hit_test_owned(&self, point: [f32; 2]) -> Option<(NodeId, O, &T, Rect)>
     where
         O: Clone,

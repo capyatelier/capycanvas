@@ -143,6 +143,27 @@ impl Component for CapyComponent {
         let key = ctx.layout().parts.scroll_key(*hit)?;
         if let Self::PhoneMenu(menu) = self { Some(menu.scroll_mut()) } else { ctx.state_mut().scroll_view_mut(key) }
     }
+    fn drag_claims(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> ctk::GestureOffers {
+        use ctk::GestureOffers as G;
+        let layout = ctx.layout();
+        if let Some(part) = layout.parts.header(*hit) {
+            let editing = ctx.state().snapshot.as_ref().is_some_and(|s| s.customization.header_editing);
+            return match part {
+                header::HeaderPart::DrawingTab { .. } | header::HeaderPart::DrawingTabCompact { .. } => G::HORIZONTAL,
+                header::HeaderPart::Item { item, .. } if !editing => {
+                    let documents = ctx.state().snapshot.as_ref().map_or(0, |s| s.document.tabs.len());
+                    match item.title_bar_role(documents) {
+                        layer_ui::TitleBarRole::Tabs => G::HORIZONTAL,
+                        layer_ui::TitleBarRole::Tear => G::DRAG,
+                        layer_ui::TitleBarRole::Control | layer_ui::TitleBarRole::TitleBar => G::NONE,
+                    }
+                }
+                header::HeaderPart::Item { .. } | header::HeaderPart::EditorChip(_) if editing => G::DRAG,
+                _ => G::NONE,
+            };
+        }
+        if layout.parts.with_panel(*hit, |_, _| ()).is_some() { G::DRAG } else { G::NONE }
+    }
     fn gesture_offers(ctx: &CapyEventCtx<'_>, hit: &LocalHit, ev: &ctk::PointerEvent, rect: Rect) -> Option<ctk::GestureOffers> {
         use ctk::GestureOffers as G;
         use crate::panels::PanelPart as P;

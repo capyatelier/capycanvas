@@ -1,6 +1,12 @@
 use super::*;
 use contact_gestures::{Axis, Contacts, Intent, PairMotion, Phase, Policy};
 
+pub(super) struct CaptionHandle {
+    origin: [f32; 2],
+    grant: Option<crate::PressGrant>,
+    claims: GestureOffers,
+}
+
 pub enum ClaimProgress<T> { Pending, Declined, Accepted(T), Cancelled }
 type DirectionTracker<C> = dyn for<'a> FnMut(&mut <C as Component>::EventCtx<'a>, &PointerEvent, Axis) -> ClaimProgress<ComponentHit<C>> + Send;
 pub struct DirectionalClaim<C: Component> {
@@ -259,12 +265,54 @@ impl<C: Component> Components<C> {
         }
     }
 
+    fn caption_handoff(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, lane: ContactLane,
+        event: &PointerEvent, current: Option<&ComponentHit<C>>,
+    ) -> Option<(Update<C::Msg>, CaptureTransition)> where C::Target: Clone + PartialEq {
+        let slot = lane.index();
+        match event.phase {
+            PointerPhase::Down => {
+                self.captions[slot] = current.filter(|_| !event.source.is_touch() && !self.dispatcher.has_lane_capture(lane) && hits.caption_beneath(event.pos))
+                    .map(|(leaf, rect)| {
+                        let declared = GestureOffers::offered::<C>(ctx, &leaf.target, event, *rect).unwrap_or(GestureOffers::NONE);
+                        let directional = if C::directional_claim(ctx, leaf, *rect, event).is_some() { GestureOffers::DRAG } else { GestureOffers::NONE };
+                        CaptionHandle { origin: event.pos, grant: event.take_press_grant(), claims: declared | directional | C::drag_claims(ctx, &leaf.target) }
+                    });
+                None
+            }
+            PointerPhase::Move => {
+                if !self.captions[slot].as_ref().is_some_and(|handle| event.moved_past(handle.origin)) { return None; }
+                let handle = self.captions[slot].take()?;
+                let delta = [event.pos[0] - handle.origin[0], event.pos[1] - handle.origin[1]];
+                let axis = if delta[0].abs() >= delta[1].abs() { Axis::Horizontal } else { Axis::Vertical };
+                if handle.claims.admits(Intent::Drag(axis), 1) { return None; }
+                let grant = handle.grant?;
+                let mut out = Update::consumed();
+                if let Some(mut group) = self.gestures[slot].take() {
+                    out.merge(group.cancel(ctx, &mut self.entries, &self.index));
+                    self.settle_press(lane, &mut group);
+                }
+                let (cancel, change) = if self.dispatcher.has_lane_capture(lane) {
+                    self.cancel_lane_now(lane, ctx, event.now_ns)
+                } else {
+                    (Update::ignored(), CaptureTransition::Unchanged)
+                };
+                out.merge(cancel);
+                Some((out.with_menu_dismissal().with_window_command(crate::WindowCommand::StartMove(grant)), change))
+            }
+            _ => {
+                self.captions[slot] = None;
+                None
+            }
+        }
+    }
+
     pub(crate) fn route_mounted_pointer(&mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target,C::Key>,
         scrolls: &[crate::ScrollHitOffset], event: PointerEvent, current: Option<ComponentHit<C>>,
     ) -> (Update<C::Msg>, CaptureTransition) where C::Target: Clone + PartialEq {
         let lane = ContactLane::of(event.source);
         let mut event = event.with_slop(self.gesture_policy.slop);
         let current = self.pressed_within_slop(lane, hits, scrolls, &event, current);
+        if let Some(handoff) = self.caption_handoff(ctx, hits, lane, &event, current.as_ref()) { return handoff; }
         if self.gestures[lane.index()].as_ref().is_some_and(|g| g.direct) {
             return self.route_pointer_with_hit_tracked(ctx, event, current);
         }

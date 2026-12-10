@@ -16,7 +16,7 @@ use ctk_scene::{
     Color, Edges, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
     TextStyle, TextTruncate,
 };
-use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement, tab_drag_moves_window};
+use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
 use crate::components::surface::GlassState;
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
@@ -404,7 +404,6 @@ pub struct DocumentTabDragVisual<'a> {
 
 pub enum DocumentTabDragStep {
     Pending,
-    MovedWindow,
     Updated,
 }
 
@@ -454,13 +453,9 @@ impl DocumentTabDragState {
     pub fn pointer_move(&mut self, event: &ctk::PointerEvent) -> DocumentTabDragStep {
         let (pos, now_ns) = (event.pos, event.now_ns);
         let origin = self.motion.origin();
-        let delta = [pos[0] - origin[0], pos[1] - origin[1]];
         if !self.motion.is_dragging() {
             if !event.moved_past(origin) {
                 return DocumentTabDragStep::Pending;
-            }
-            if tab_drag_moves_window(delta) {
-                return DocumentTabDragStep::MovedWindow;
             }
             let count = self.order.len();
             if count > 1 && self.strip_rect.width > 0.0 {

@@ -119,6 +119,7 @@ pub trait Component: Sized {
     fn directional_claim(_ctx: &Self::EventCtx<'_>, _target: &RoutedHit<Self::Target, Self::Key>, _rect: Rect,
         _event: &PointerEvent) -> Option<DirectionalClaim<Self>> { None }
     fn gesture_offers(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _event: &PointerEvent, _rect: Rect) -> Option<GestureOffers> { None }
+    fn drag_claims(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> GestureOffers { GestureOffers::NONE }
     fn holds_for_context(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn holds_for_tooltip(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn additional_contact_reach(_ctx: &Self::EventCtx<'_>, _target: &Self::Target, _rect: Rect) -> Option<Rect> { None }
@@ -341,6 +342,7 @@ pub struct Components<C: Component> {
     dispatcher: InputDispatcher<C::Key>,
     gesture_policy: contact_gestures::Policy,
     gestures: [Option<gestures::MountedContacts<C>>; ContactLane::COUNT],
+    captions: [Option<gestures::CaptionHandle>; ContactLane::COUNT],
     arbiter: ContactArbiter,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
     interaction: InteractionState<C::Key, C::Target>,
@@ -360,7 +362,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }

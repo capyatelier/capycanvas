@@ -1,6 +1,6 @@
 use accesskit::{Action, ActionRequest};
 use ctk::{Interaction, LocalHit, MouseButton, PointerEvent, PointerPhase, PointerSource,
-    PressGrant, Update, WindowCommand, button_pointer_update};
+    Update, button_pointer_update};
 use ctk::{TiledEdges, WindowCapabilities, WindowChromeState};
 use ctk_scene::Rect;
 use layer_ui::{ApplicationMenu, CommandId, DrawerAnchor, HeaderAction, HeaderDragSource, HeaderGeometry, HeaderItem, Localizer, UiAction, UiSnapshot, WorkspaceCommand};
@@ -114,9 +114,9 @@ fn header_tool_state(
 
 enum HeaderPress {
     Edit(Box<HeaderEditDrag>),
-    Tab(Box<DocumentTabDragState>, Option<PressGrant>),
+    Tab(Box<DocumentTabDragState>),
     MiddleClose(String),
-    Zen([f32; 2], Option<PressGrant>),
+    Zen,
     Pull,
 }
 
@@ -129,7 +129,7 @@ pub(crate) struct HeaderComponent {
 impl HeaderComponent {
     fn tab_drag(&self) -> Option<&DocumentTabDragState> {
         match self.press.as_ref() {
-            Some(HeaderPress::Tab(drag, _)) => Some(drag),
+            Some(HeaderPress::Tab(drag)) => Some(drag),
             _ => None,
         }
     }
@@ -296,40 +296,28 @@ impl HeaderComponent {
                     HeaderPart::DrawingTab { id } => {
                         let tabs = &state.snapshot.as_deref()?.document.tabs;
                         let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.painted.tab_strip)?;
-                        HeaderPress::Tab(Box::new(drag), event.take_press_grant())
+                        HeaderPress::Tab(Box::new(drag))
                     }
-                    HeaderPart::ZenButton => HeaderPress::Zen(event.pos, event.take_press_grant()),
+                    HeaderPart::ZenButton => HeaderPress::Zen,
                     _ => return None,
                 });
                 Some(Update::consumed().with_capture())
             }
-            PointerPhase::Move => {
-                let grant = match self.press.as_mut()? {
-                    HeaderPress::Tab(drag, grant) => match drag.pointer_move(event) {
-                        DocumentTabDragStep::MovedWindow => grant.take(),
-                        DocumentTabDragStep::Updated => return Some(Update::consumed().with_rebuild()),
-                        DocumentTabDragStep::Pending => return Some(Update::consumed()),
-                    },
-                    HeaderPress::Zen(origin, grant) => {
-                        if !event.moved_past(*origin) || grant.is_none() {
-                            return Some(Update::consumed());
-                        }
-                        grant.take()
-                    }
-                    HeaderPress::MiddleClose(_) => return Some(Update::consumed()),
-                    HeaderPress::Edit(_) | HeaderPress::Pull => return None,
-                };
-                self.press = None;
-                Some(grant.map_or_else(|| Update::consumed().with_release(),
-                    |grant| Update::consumed().with_window_command(WindowCommand::StartMove(grant)).with_rebuild().with_release()))
-            }
+            PointerPhase::Move => match self.press.as_mut()? {
+                HeaderPress::Tab(drag) => match drag.pointer_move(event) {
+                    DocumentTabDragStep::Updated => Some(Update::consumed().with_rebuild()),
+                    DocumentTabDragStep::Pending => Some(Update::consumed()),
+                },
+                HeaderPress::Zen | HeaderPress::MiddleClose(_) => Some(Update::consumed()),
+                HeaderPress::Edit(_) | HeaderPress::Pull => None,
+            },
             PointerPhase::Up => {
                 let press = self.press.take()?;
                 let intent = match press {
                     press @ (HeaderPress::Edit(_) | HeaderPress::Pull) => { self.press = Some(press); return None }
                     HeaderPress::MiddleClose(id) => hovered.then_some(AppIntent::Session(SessionCommand::CloseDrawingTab(id))),
-                    HeaderPress::Zen(..) => hovered.then_some(AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode })),
-                    HeaderPress::Tab(drag, _) => {
+                    HeaderPress::Zen => hovered.then_some(AppIntent::from(UiAction::Invoke { command: CommandId::ZenMode })),
+                    HeaderPress::Tab(drag) => {
                         let tabs = state.snapshot.as_deref().map_or(&[][..], |s| s.document.tabs.as_slice());
                         match drag.finish(hovered, tabs) {
                             DocumentTabDropOutcome::Reorder { id, before_id } => Some(AppIntent::Session(SessionCommand::ReorderDrawingTab { id, before_id })),
@@ -386,7 +374,7 @@ mod tests {
     use layer_ui_kit::CAPY_METRICS;
     use crate::TargetQuery;
     use crate::host::{AppOutputOp, WorkspaceHost};
-    use ctk::{PressAuthority, PressGrant};
+    use ctk::{PressAuthority, PressGrant, WindowCommand};
     use ctk_scene::DrawCmd;
     use layer_ui::{
         DocumentTab, HeaderZone, Platform, UiSession, ZenIcon,
@@ -503,6 +491,40 @@ mod tests {
         let _ = host.dispatch_pointer(down);
         let out = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [start[0] + 12.0, start[1]], [1400.0, 800.0], 20_000));
         assert!(out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(WindowCommand::StartMove(_)))));
+    }
+
+    #[test]
+    fn dragging_title_bar_buttons_moves_the_window_without_clicking_them() {
+        let (mut host, _snap) = make_host_with_tabs(1);
+        let vp = [1400.0, 800.0];
+        let _ = host.build_scene(vp, 1.0, Some(true), 1_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+        let mut ns = 10_000;
+        let mut serial = 10;
+        let menu = |p: &HeaderPart| matches!(p, HeaderPart::MenuButton(_));
+        let item = |p: &HeaderPart| matches!(p, HeaderPart::Item { item: HeaderItem::Settings | HeaderItem::Capy, .. });
+        for (name, pick) in [("menu button", &menu as &dyn Fn(&HeaderPart) -> bool), ("settings or Capy button", &item)] {
+            let r = host.latest_layout().find_header_rect(pick).unwrap_or_else(|| panic!("{name} is mounted"));
+            let start = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+            for delta in [[0.0, 16.0], [16.0, 0.0]] {
+                let end = [start[0] + delta[0], start[1] + delta[1]];
+                serial += 1;
+                ns += 10_000;
+                let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, start, vp, ns).with_press_grant(Some(grant(serial))));
+                ns += 10_000;
+                let moved = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, end, vp, ns));
+                assert!(moved.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(WindowCommand::StartMove(_)))),
+                    "dragging the {name} by {delta:?} moves the window, got {:?}", moved.ops);
+                ns += 10_000;
+                let up = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, end, vp, ns));
+                let activations: Vec<_> = moved.ops.iter().chain(&up.ops)
+                    .filter(|op| matches!(op, AppOutputOp::Action(command) if !matches!(command, SessionCommand::Chrome { .. })))
+                    .collect();
+                assert!(activations.is_empty(), "a drag that moved the window does not also activate the {name}, got {activations:?}");
+                assert!(host.active_menu_popup().is_none(), "dragging the {name} opens no menu");
+            }
+        }
     }
 
     #[test]
