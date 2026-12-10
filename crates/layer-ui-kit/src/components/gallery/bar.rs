@@ -5,7 +5,7 @@ use ctk::{
 use ctk_scene::{Rect, TextAlign, TextTruncate};
 use layer_ui::HeaderSize;
 
-use crate::components::header::window_control_metrics;
+use crate::components::header::{paint_header_divider, window_control_metrics};
 use crate::components::breadcrumb::{
     BREADCRUMB_ELLIPSIS, BreadcrumbTokens, CrumbPlace, crumb_target, layout_breadcrumb, measure_crumbs,
     measure_ellipsis, paint_crumb, paint_separator,
@@ -306,6 +306,18 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             menu: false,
         });
     }
+    if content.can_create {
+        actions.push(ActionChip {
+            part: GalleryPart::NewDrawing,
+            author_id: "gallery-new",
+            label: content.empty.new_label,
+            a11y_label: content.new_drawing_label,
+            icon: Some("list-add-symbolic"),
+            class: CapyButton::Suggested,
+            enabled: true,
+            menu: false,
+        });
+    }
     actions
 }
 
@@ -441,8 +453,18 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     let insets = metrics.insets_for(content.chrome, content.window_control_order);
     let safe = [content.safe_area.left, content.safe_area.right];
     let lead_side = usize::from(content.rtl);
-    let gap = |side: usize| if side != lead_side && insets[side] > 0.0 { metrics.spacing } else { size.item_gap() };
+    let beside_controls = |side: usize| side != lead_side && insets[side] > 0.0;
+    let separator = theme.metrics.spacing.separator;
+    let gap = |side: usize| match (beside_controls(side), bare) {
+        (true, true) => metrics.spacing,
+        (true, false) => size.item_gap() * 2.0 + separator,
+        (false, _) => size.item_gap(),
+    };
     let reach: [f32; 2] = std::array::from_fn(|side| (insets[side] + gap(side)).max(safe[side] + size.item_gap()));
+    if let Some(side) = (0..2).find(|&side| !bare && beside_controls(side)) {
+        let x = if side == 0 { reach[0] - size.item_gap() - separator } else { bar.max_x() - reach[1] + size.item_gap() };
+        paint_header_divider(ctx, theme, Rect::new(x, center_y - metrics.tile * 0.5, separator, metrics.tile));
+    }
     let left = reach[0];
     let right = bar.max_x() - reach[1];
     let mut row = BarRow {
@@ -457,7 +479,7 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     let capy = row.take_lead(tile, tile, gm::BAR_GAP);
     paint_capy(ctx, controls, theme, capy, capy, size, content, children);
     parts.push((GalleryPart::Capy, capy));
-    if content.can_create && !content.select_mode {
+    if bare && content.can_create {
         let new = row.take_trail(tile, tile, gm::BAR_GAP);
         paint_new(ctx, controls, theme, new, new, size, content, children);
         parts.push((GalleryPart::NewDrawing, new));

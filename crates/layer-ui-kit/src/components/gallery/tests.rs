@@ -475,7 +475,7 @@ fn drawn_button(cmds: &[DrawCmd], rect: Rect) -> DrawnButton<'_> {
 }
 
 #[test]
-fn select_bar_actions_use_the_browsing_bar_button_classes_on_desktop_and_phone() {
+fn bar_actions_share_the_bar_button_classes_and_new_is_primary_until_the_chrome_hides() {
     use ctk::ButtonCatalog;
     const DESKTOP: [GalleryPart; 8] = [
         GalleryPart::BulkShare,
@@ -505,6 +505,23 @@ fn select_bar_actions_use_the_browsing_bar_button_classes_on_desktop_and_phone()
         let line = |run: &ctk_scene::TextRun| (run.rect.y, run.rect.height, run.font_size, run.font_weight, run.baseline);
         let import = drawn_button(&scene.list.commands, part_rect(&browsing.bar_parts, GalleryPart::Import).unwrap());
         assert_eq!((import.face, import.label.map(line)), (Some(face), Some(line(label))));
+        let new_rect = part_rect(&browsing.bar_parts, GalleryPart::NewDrawing).unwrap();
+        let new = drawn_button(&scene.list.commands, new_rect);
+        assert_eq!(
+            (new.face, new.icon_tint, new.label.map(|run| (line(run), run.color)), new_rect.height),
+            (Some((c.accent.0, face.1, face.2)), Some(c.accent_fg.0), Some((line(label), c.accent_fg.0)), select_rect.height),
+            "dark={}: New is the primary bar button with its icon and label",
+            c.dark
+        );
+        let (hidden, scene) = Bar { chrome_hidden: true, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+        let tile = part_rect(&hidden.bar_parts, GalleryPart::NewDrawing).unwrap();
+        let flat = drawn_button(&scene.list.commands, tile);
+        assert_eq!(
+            (flat.face, flat.label.is_some(), flat.icon_tint.is_some(), [tile.width, tile.height]),
+            (None, false, true, [HeaderSize::default().tile(); 2]),
+            "dark={}: with the chrome hidden New is the flat + tile",
+            c.dark
+        );
 
         let even = |rects: &[Rect], case: &str| {
             for pair in rects.windows(2) {
@@ -1190,6 +1207,9 @@ fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for bar in [Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }, Bar::phone(390.0, ROOT)] {
             for chrome_hidden in [false, true] {
+                if !(bar.phone || chrome_hidden) {
+                    continue;
+                }
                 let mounted = Bar { chrome_hidden, ..bar.clone_shape() }.mount(&theme);
                 let top = mounted.spec.top_bar;
                 let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).expect("Capy");
@@ -1213,17 +1233,53 @@ fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
             }
         }
         for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
-            for chrome_hidden in [false, true] {
-                let mounted = Bar { header_size: size, chrome_hidden, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
-                let rect = |part| part_rect(&mounted.bar_parts, part).unwrap();
-                let new = rect(GalleryPart::NewDrawing);
-                let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
-                let maximize = rect(GalleryPart::WindowControl(WindowControlButton::Maximize));
-                assert_eq!(
-                    minimize.x - new.max_x(),
-                    maximize.x - minimize.max_x(),
-                    "{size:?} hidden={chrome_hidden}: + sits one control spacing before {minimize:?}, {new:?}"
-                );
+            let mounted = Bar { header_size: size, chrome_hidden: true, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
+            let rect = |part| part_rect(&mounted.bar_parts, part).unwrap();
+            let new = rect(GalleryPart::NewDrawing);
+            let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
+            let maximize = rect(GalleryPart::WindowControl(WindowControlButton::Maximize));
+            assert_eq!(minimize.x - new.max_x(), maximize.x - minimize.max_x(), "{size:?}: + sits one control spacing before {minimize:?}, {new:?}");
+        }
+    }
+}
+
+#[test]
+fn a_divider_parts_the_bar_actions_from_the_window_controls_only_while_both_show() {
+    let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let (m, c) = (&theme.metrics, &theme.palette);
+        let ink = c.text.with_alpha(c.text.0[3] * m.header_divider_alpha).0;
+        for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
+            for (select_mode, chrome_hidden, capabilities) in [
+                (false, false, WindowCapabilities::default()),
+                (true, false, WindowCapabilities::default()),
+                (true, true, WindowCapabilities::default()),
+                (false, true, WindowCapabilities::default()),
+                (false, false, browser),
+            ] {
+                let bar = Bar { header_size: size, select_mode, chrome_hidden, capabilities, ..Bar::desktop(1440.0, ROOT) };
+                let (mounted, scene) = bar.mount_scene(&theme);
+                let top = mounted.spec.top_bar;
+                let dividers: Vec<Rect> = scene
+                    .list
+                    .commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect, fill, .. } if *fill == ink && rect.width == m.spacing.separator && rect.intersect(top) == *rect => Some(*rect),
+                        _ => None,
+                    })
+                    .collect();
+                let case = format!("dark={} {size:?} select={select_mode} hidden={chrome_hidden} controls={}", c.dark, capabilities.close);
+                let minimize = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Minimize));
+                let Some(minimize) = minimize.filter(|_| !chrome_hidden || select_mode) else {
+                    assert_eq!(dividers, Vec::<Rect>::new(), "{case}: no divider");
+                    continue;
+                };
+                let action = part_rect(&mounted.bar_parts, if select_mode { GalleryPart::SelectToggle } else { GalleryPart::NewDrawing }).unwrap();
+                let [divider] = dividers[..] else { panic!("{case}: one divider, got {dividers:?}") };
+                assert_eq!(divider.x - action.max_x(), minimize.x - divider.max_x(), "{case}: {action:?} {divider:?} {minimize:?}");
+                assert_eq!(divider.height, size.tile() - 2.0 * m.header_divider_inset, "{case}");
+                assert!((centre_y(divider) - centre_y(minimize)).abs() < 0.01, "{case}");
             }
         }
     }
