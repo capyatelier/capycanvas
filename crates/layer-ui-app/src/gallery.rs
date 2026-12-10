@@ -181,10 +181,10 @@ pub(crate) fn gesture_offers(gallery: Option<&GalleryView>, part: GalleryPart) -
     match part {
         GalleryPart::Item(_) if lifts_on_drag(gallery, part) => Some(Pickup::Immediate.offers()),
         GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
-        GalleryPart::DragRegion | GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
+        GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
-        GalleryPart::Scrollbar => None,
+        GalleryPart::DragRegion | GalleryPart::Scrollbar => None,
         GalleryPart::RenameField => Some(GestureOffers::TAP),
         _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
     }
@@ -3253,6 +3253,81 @@ mod tests {
 
     fn rect_center(rect: ctk_scene::Rect) -> [f32; 2] {
         [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+    }
+
+    #[test]
+    fn the_empty_gallery_bar_moves_maximizes_and_opens_the_window_menu_like_the_paint_header() {
+        use ctk::{MouseButton, PointerEvent, PointerPhase, WindowCommand, WindowControlButton};
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let grant = |serial: u32| ctk::PressGrant::from_native_boundary(ctk::PressAuthority::new(1, u64::from(serial)).with_native_serial(0, serial));
+        fn commands(out: &crate::UiEventOutcome) -> Vec<&WindowCommand> {
+            out.ops.iter().filter_map(|op| match op { AppOutputOp::WindowCommand(command) => Some(command), _ => None }).collect()
+        }
+        for (select_mode, chrome_hidden) in [(false, false), (true, false), (false, true)] {
+            let case = format!("select {select_mode} capy {chrome_hidden}");
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                path: ["Drawings", "Studies"].map(|label| layer_ui::gallery::GalleryPathSegment { label: label.into(), link: None }).to_vec(),
+                route: GalleryRoute::Stack { name: "Studies".into() },
+                items: vec![sample_drawing("Alpha", false, false)],
+                select_mode,
+                can_return_to_canvas: true,
+                ..GalleryView::default()
+            };
+            let mut snap = (*gallery_snapshot(&base, view)).clone();
+            Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_hidden = chrome_hidden;
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(Arc::new(snap), 0);
+            let built = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+            let layout = host.latest_layout();
+            let bar = layout.hits.find_rect(|hit| layout.parts.gallery(*hit) == Some(GalleryPart::DragRegion)).expect("the bar declares a drag region");
+            let row = bar.y + bar.height * 0.5;
+            let mut parts = Vec::new();
+            for pt in (0..viewport[0] as u32).step_by(4).flat_map(|x| [[x as f32, row], [x as f32, bar.y + 2.0]]) {
+                let part = layout.hits.hit_test(pt).and_then(|(_, hit, _)| layout.parts.gallery(*hit));
+                let expected = match part {
+                    Some(GalleryPart::DragRegion) => Some(ctk_scene::WindowPart::Caption),
+                    Some(GalleryPart::WindowControl(WindowControlButton::Maximize)) => Some(ctk_scene::WindowPart::Maximize),
+                    _ => None,
+                };
+                assert_eq!(built.scene.hit_regions.window_part_at(pt), expected, "{case}: {pt:?} {part:?}");
+                parts.extend(part.map(|part| (part, pt)));
+            }
+            let plain = !select_mode && !chrome_hidden;
+            for expected in [GalleryPart::DragRegion, GalleryPart::Capy, GalleryPart::WindowControl(WindowControlButton::Maximize)]
+                .into_iter().chain(plain.then_some([GalleryPart::Crumb(0), GalleryPart::Files]).into_iter().flatten()) {
+                assert!(parts.iter().any(|(part, _)| *part == expected), "{case}: {expected:?} in {parts:?}");
+            }
+            let buttons: Vec<[f32; 2]> = parts.iter()
+                .filter(|(part, _)| !matches!(part, GalleryPart::DragRegion | GalleryPart::WindowControl(_)))
+                .map(|(_, pt)| *pt).collect();
+            assert!(buttons.len() > 1, "{case}: {parts:?}");
+            let empty: Vec<[f32; 2]> = parts.iter().filter(|(part, pt)| *part == GalleryPart::DragRegion && pt[1] == row).map(|(_, pt)| *pt).collect();
+            let drag_pt = empty[empty.len() / 2];
+            let event = |phase, at: [f32; 2], now: u64| PointerEvent::mouse(MouseButton::Primary, phase, at, viewport, now);
+
+            let down = host.dispatch_pointer(event(PointerPhase::Down, drag_pt, 2_000_000_000).with_press_grant(Some(grant(7))));
+            assert!(down.consumed && commands(&down).is_empty(), "{case}");
+            let moved = host.dispatch_pointer(event(PointerPhase::Move, [drag_pt[0] - 12.0, drag_pt[1]], 2_010_000_000));
+            assert!(matches!(commands(&moved).as_slice(), [WindowCommand::StartMove(g)] if g.serial() == Some(7)), "{case}: {:?}", moved.ops);
+            let _ = host.dispatch_pointer(event(PointerPhase::Up, [drag_pt[0] - 12.0, drag_pt[1]], 2_020_000_000));
+
+            let first = host.pointer_click(drag_pt, viewport, 3_000_000_000);
+            assert!(commands(&first).is_empty(), "{case}");
+            let second = host.dispatch_pointer(event(PointerPhase::Down, drag_pt, 3_100_000_000));
+            assert_eq!(commands(&second), [&WindowCommand::ToggleMaximize], "{case}: a double-click on the empty bar maximizes");
+            let _ = host.dispatch_pointer(event(PointerPhase::Up, drag_pt, 3_110_000_000));
+
+            let menu = host.secondary_click(drag_pt, 4_000_000_000);
+            assert_eq!(commands(&menu), [&WindowCommand::ShowWindowMenu { position: drag_pt }], "{case}");
+            for (index, at) in buttons.into_iter().enumerate() {
+                let out = host.secondary_click(at, 5_000_000_000 + index as u64 * 1_000_000_000);
+                assert!(commands(&out).is_empty(), "{case}: {at:?} is a control, not the title bar");
+            }
+        }
     }
 
     #[test]

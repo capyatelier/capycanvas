@@ -1326,7 +1326,7 @@ impl WorkspaceHost {
         let scrollbar_changed = self.state.shell.observe_input_device(event.source);
         let mut win = dispatch_secondary_click(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
-            |state, h| matches!(layout.parts.header(*h), Some(HeaderPart::DragRegion { .. })) && !state.snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing),
+            |state| !state.snapshot.as_deref().is_some_and(|snap| snap.customization.header_editing),
             |s, sc| CapyEventCtx::with_layout(s, ctx_layout, sc, focused, now_ns),
         );
         win.needs_rebuild |= scrollbar_changed;
@@ -1883,9 +1883,6 @@ impl WorkspaceHost {
         let mut win = dispatch_pointer_event(
             &mut self.components, &layout.hits, &mut self.state, &self.scroll_offsets, event,
             |_, state, ev, hit, out| {
-                if !matches!(hit.as_ref().and_then(|(r, _)| layout.parts.header(r.target)), Some(HeaderPart::DragRegion { .. })) {
-                    state.window_chrome.clear_drag_click();
-                }
                 if let Some((routed, rect)) = hit && let Some(reset) = crate::workspace::edge_reset(state, &layout, routed.target, *rect, ev) {
                     out.ops.push(ctk::UpdateOp::Intent(AppIntent::from(reset)));
                     out.consumed = true;

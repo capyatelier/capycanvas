@@ -579,6 +579,11 @@ impl<T, O> OwnedHits<T, O> {
         })
     }
 
+    pub fn caption_at(&self, point: [f32; 2], scrolls: &[ScrollHitOffset], source: Option<crate::PointerSource>) -> bool {
+        self.inner.hit_test_scrolled_with(point, scrolls, source, |id, _, _, _, _| self.inner.regions.index_of(id))
+            .is_some_and(|index| self.inner.regions.iter().as_slice()[index].window_part == Some(ctk_scene::WindowPart::Caption))
+    }
+
     pub fn caption_beneath(&self, point: [f32; 2]) -> bool {
         self.inner.regions.iter().any(|r| r.window_part == Some(ctk_scene::WindowPart::Caption) && r.contains(point))
     }

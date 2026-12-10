@@ -903,7 +903,7 @@ pub fn dispatch_secondary_click<C, S, PK, PM, G>(
     state: &mut S,
     scrolls: &[ScrollHitOffset],
     event: SecondaryClickEvent,
-    is_drag_region: impl FnOnce(&S, &C::Target) -> bool,
+    allows_window_menu: impl FnOnce(&S) -> bool,
     make_ctx: impl for<'a> FnOnce(&'a mut S, &'a [ScrollHitOffset]) -> C::EventCtx<'a>,
 ) -> WindowOutcome<C::Msg>
 where
@@ -928,7 +928,7 @@ where
     let Some((routed, rect)) = hit else {
         return out;
     };
-    if is_drag_region(&*state, &routed.target) {
+    if hits.caption_at(event.pos, scrolls, Some(event.source)) && allows_window_menu(&*state) {
         out.consumed = true;
         if let Some(cmd) = state.as_mut().window_chrome.drag_region_secondary_click(event.pos) {
             out.ops.push(UpdateOp::WindowCommand(cmd));
@@ -1007,6 +1007,9 @@ where
     let before_glass = shell.glass.revision();
     let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
     if down && !preserve_pointer_chrome {
+        if !hits.caption_at(event.pos, scrolls, Some(event.source)) {
+            shell.window_chrome.clear_drag_click();
+        }
         if shell.close_tooltip() {
             out.popup_changed = true;
             out.a11y_changed = true;

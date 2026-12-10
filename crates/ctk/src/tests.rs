@@ -3348,7 +3348,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
             modifiers: KeyModifiers { shift: true, ..KeyModifiers::default() },
             now_ns: 4_000,
         },
-        |_, _| false,
+        |_| false,
         |_, _| (),
     );
     assert_eq!(
