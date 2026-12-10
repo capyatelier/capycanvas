@@ -518,6 +518,13 @@ pub struct GalleryBannerView {
     pub actions: Vec<GalleryBannerAction>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum GalleryItemKey {
+    Drawing { target: GalleryRef },
+    Folder { name: String },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum GalleryAction {
@@ -569,6 +576,7 @@ pub enum GalleryAction {
     Share { targets: Vec<GalleryRef> },
     RevealInFiles { target: GalleryRef },
     ToggleSelectMode,
+    StartSelecting { item: GalleryItemKey },
     ToggleSelect { target: GalleryRef },
     SelectAll,
     ClearSelection,
@@ -1469,6 +1477,15 @@ impl GalleryState {
             self.selected.clear();
         }
         self.rename = None;
+    }
+
+    pub fn start_selecting(&mut self, item: GalleryItemKey) {
+        self.select_mode = true;
+        self.selected.clear();
+        self.rename = None;
+        if let GalleryItemKey::Drawing { target } = item {
+            self.selected.insert(target);
+        }
     }
 
     pub fn toggle_select(&mut self, target: GalleryRef) {

@@ -1785,6 +1785,10 @@ impl OwnerRuntime {
                 self.gallery.state.toggle_select_mode();
                 self.publish_gallery_snapshot();
             }
+            GalleryAction::StartSelecting { item } => {
+                self.gallery.state.start_selecting(item);
+                self.publish_gallery_snapshot();
+            }
             GalleryAction::ToggleSelect { target } => {
                 self.gallery.state.toggle_select(target);
                 self.publish_gallery_snapshot();

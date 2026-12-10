@@ -98,7 +98,7 @@ impl Component for CapyComponent {
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::dialogs::OpenDialog::of(snap).is_some_and(|dialog| dialog.context_menu(part).is_some()))
             || layout.snapshot.as_deref().zip(layout.parts.form_part(*hit)).is_some_and(|(snap, part)| crate::brush_settings::holds_row_menu(snap, part))
             || layout.snapshot.as_deref().and_then(|snap| layout.parts.context_target(*hit, snap)).is_some_and(|(_, hold)| hold)
-            || layout.parts.gallery(*hit).is_some_and(crate::gallery::holds_for_context)
+            || layout.parts.gallery(*hit).is_some_and(|part| crate::gallery::holds_for_context(layout.snapshot.as_deref().map(|snap| &*snap.gallery), part))
     }
     fn holds_for_tooltip(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
         let layout = ctx.layout();
@@ -109,7 +109,9 @@ impl Component for CapyComponent {
         bubbles::additional_contact_reach(ctx.layout(), *hit)
     }
     fn holds_from_mouse(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> bool {
-        ctx.layout().parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)
+        let layout = ctx.layout();
+        layout.parts.with_panel(*hit, |_, part| matches!(part, crate::panels::PanelPart::LayerRow { .. })) == Some(true)
+            || layout.snapshot.as_deref().zip(layout.parts.gallery(*hit)).is_some_and(|(snap, part)| crate::gallery::holds_from_mouse(&snap.gallery, part))
     }
     fn container_handle(ctx: &CapyEventCtx<'_>, hit: &LocalHit) -> Option<ctk::ContainerHandle> {
         use workspace::WorkspacePart as W;
@@ -389,7 +391,7 @@ impl CapyComponent {
             (Self::Calibration, I::Key(key, _)) => crate::calibration::key(ctx, key),
             (Self::Gallery(g), I::Pointer(ev, inter)) => g.handle_pointer(ctx, hit_target, hit_rect, ev, inter),
             (Self::Gallery(g), I::SecondaryClick(ev)) => g.handle_context_menu(ctx, hit_target, hit_rect, Some(ev.pos)),
-            (Self::Gallery(g), I::LongPress(ev)) => g.handle_context_menu(ctx, hit_target, hit_rect, Some(ev.pos)),
+            (Self::Gallery(g), I::LongPress(ev)) => g.long_press(ctx, hit_target, hit_rect, ev.pos),
             (Self::Gallery(g), I::Key(key, _)) => g.handle_key(ctx, key),
             (Self::Gallery(g), I::Ime(ime)) => g.handle_ime(ctx, ime),
             (Self::Gallery(g), I::FocusLost(node)) => g.handle_focus_lost(ctx, node),

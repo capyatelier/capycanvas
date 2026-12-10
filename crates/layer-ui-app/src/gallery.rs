@@ -14,7 +14,7 @@ use ctk::{
 };
 use ctk_scene::Rect;
 use layer_ui::gallery::{
-    FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryPathAction,
+    FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryItemKey, GalleryPathAction,
     GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, format_dimensions,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
@@ -82,6 +82,7 @@ impl Default for GalleryScreenComponent {
 pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
     match part {
         GalleryPart::Item(_) => Some(Pickup::Hold.offers()),
+        GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
         GalleryPart::DragRegion | GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
@@ -151,12 +152,30 @@ pub(crate) fn sidebar_disclosures(
         .collect()
 }
 
-pub(crate) fn holds_for_context(part: GalleryPart) -> bool {
+pub(crate) fn holds_from_mouse(gallery: &GalleryView, part: GalleryPart) -> bool {
+    hold_selects(gallery, part).is_some()
+}
+
+fn hold_selects(gallery: &GalleryView, part: GalleryPart) -> Option<GalleryItemKey> {
+    let (GalleryPart::Item(index) | GalleryPart::ItemTitle(index)) = part else { return None };
+    if gallery.select_mode {
+        return None;
+    }
+    match gallery.items.get(index)? {
+        GalleryItem::Drawing(d) => Some(GalleryItemKey::Drawing { target: d.id.clone() }),
+        GalleryItem::Stack(s) if !s.is_trash => Some(GalleryItemKey::Folder { name: s.name.clone() }),
+        GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
+    }
+}
+
+pub(crate) fn holds_for_context(gallery: Option<&GalleryView>, part: GalleryPart) -> bool {
+    let tile = matches!(part, GalleryPart::Item(_) | GalleryPart::ItemTitle(_));
+    if tile {
+        return gallery.is_some_and(|gallery| hold_selects(gallery, part).is_none());
+    }
     matches!(
         part,
-        GalleryPart::Item(_)
-            | GalleryPart::ItemTitle(_)
-            | GalleryPart::NewDrawing
+        GalleryPart::NewDrawing
             | GalleryPart::Capy
             | GalleryPart::SidebarEntry(_)
             | GalleryPart::SidebarTrash
@@ -1100,6 +1119,21 @@ impl GalleryScreenComponent {
         }
     }
 
+    pub(crate) fn long_press(
+        &mut self,
+        ctx: &CapyEventCtx<'_>,
+        hit: Option<LocalHit>,
+        hit_rect: Rect,
+        contact: [f32; 2],
+    ) -> Update<AppIntent> {
+        let held = hit.and_then(|hit| ctx.parts().gallery(hit));
+        let item = ctx.state().snapshot.as_deref().zip(held).and_then(|(snap, part)| hold_selects(&snap.gallery, part));
+        match item {
+            Some(item) => action_update(GalleryAction::StartSelecting { item }).with_consumed(true),
+            None => self.handle_context_menu(ctx, hit, hit_rect, Some(contact)),
+        }
+    }
+
     pub(crate) fn handle_context_menu(
         &mut self,
         ctx: &CapyEventCtx<'_>,
@@ -1372,7 +1406,7 @@ mod tests {
         KEYSYM_RIGHT, KEYSYM_SPACE, KeyModifiers, KeyPress,
     };
     use layer_ui::gallery::{
-        CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem,
+        CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem, GalleryItemKey,
         GalleryRef, GalleryRoute, GalleryStack, GalleryView, RenameTarget, ScreenMode,
     };
     use layer_ui::{Platform, UiAction, UiSnapshot, WorkspacePreset};
@@ -3059,6 +3093,46 @@ mod tests {
         assert!(click(&mut host, size_line).is_empty(), "the size line does nothing");
         let beside_picture = [picture.x + picture.width * 0.5, picture.y - 12.0];
         assert!(click(&mut host, beside_picture).is_empty(), "the cell outside the picture does nothing");
+    }
+
+    fn hold(host: &mut WorkspaceHost, source: ctk::PointerSource, at: [f32; 2], viewport: [f32; 2], now: u64) -> Vec<GalleryAction> {
+        let event = |phase, time| ctk::PointerEvent::from_source(source, phase, at, viewport, time);
+        let mut actions = gallery_actions(&host.dispatch_pointer(event(ctk::PointerPhase::Down, now)).ops);
+        let due = host.next_timer_ns().expect("a held tile has a hold deadline");
+        actions.extend(gallery_actions(&host.tick_timers(due).ops));
+        actions.extend(gallery_actions(&host.dispatch_pointer(event(ctk::PointerPhase::Up, due + 1_000_000)).ops));
+        actions
+    }
+
+    #[test]
+    fn holding_a_tile_with_mouse_touch_or_pen_starts_selecting_it_and_opens_nothing() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false), studies_stack(2)],
+            ..GalleryView::default()
+        };
+        let alpha = GalleryItemKey::Drawing { target: sample_ref("Alpha") };
+        let studies = GalleryItemKey::Folder { name: "Studies".into() };
+        let sources = [
+            ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            ctk::PointerSource::Touch { id: 1 },
+            ctk::PointerSource::Pen { tool_id: 0 },
+        ];
+        for source in sources {
+            for (part, item) in [
+                (GalleryPart::Item(0), &alpha),
+                (GalleryPart::ItemTitle(0), &alpha),
+                (GalleryPart::Item(1), &studies),
+            ] {
+                let mut host = gallery_host(viewport, view.clone());
+                let at = rect_center(gallery_part_rect(&host, part));
+                let actions = hold(&mut host, source, at, viewport, 2_000_000_000);
+                assert_eq!(actions, vec![GalleryAction::StartSelecting { item: item.clone() }], "{source:?} {part:?}");
+                assert!(host.active_menu_popup().is_none(), "{source:?} {part:?}: holding selects instead of opening a menu");
+            }
+        }
     }
 
     #[test]

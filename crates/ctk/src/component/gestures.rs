@@ -100,12 +100,13 @@ pub(super) struct MountedContacts<C: Component> {
     held: bool,
     suppressed: bool,
     pub(super) direct: bool,
+    mouse_hold: bool,
 }
 
 impl<C: Component> MountedContacts<C> {
     fn new(source: PointerSource, policy: Policy) -> Self {
         Self { recognizer: Contacts::default(), policy, source, down: None, paths: Vec::new(),
-            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false }
+            winner: None, press: None, directional: None, hold_drag: false, held: false, suppressed: false, direct: false, mouse_hold: false }
     }
     pub(super) fn hold_after_down(event: PointerEvent, hit: ComponentHit<C>, policy: Policy, context: bool) -> Self {
         let mut group = Self::new(event.source, policy);
@@ -128,7 +129,7 @@ impl<C: Component> MountedContacts<C> {
                     .map(|((hit, _), _)| hit.owner.clone())
             })
     }
-    fn holds(&self) -> bool { crate::allows_long_press(self.source) || self.direct }
+    fn holds(&self) -> bool { crate::allows_long_press(self.source) || self.direct || self.mouse_hold }
     pub(super) fn deadline(&self) -> Option<u64> {
         (!self.suppressed && self.winner.is_none() && (self.holds() || self.paths.first()?.iter().any(|(_, o)| o.0 & GestureOffers::DRAG_AFTER_HOLD != 0)) &&
             self.paths.first()?.iter().any(|(_, offers)| offers.admits(Intent::Hold, self.paths.len())))
@@ -284,6 +285,7 @@ impl<C: Component> Components<C> {
                 return self.route_pointer_with_hit_tracked(ctx, event, current);
             }
             let mut group = MountedContacts::new(event.source, self.gesture_policy);
+            group.mouse_hold = C::holds_from_mouse(ctx, &leaf.target);
             group.directional = directional;
             let scrolls = event.source.is_touch() && path.iter().any(|(_, offers)| offers.0 & (GestureOffers::SCROLL_VIEWPORT | GestureOffers::PREFER_SCROLL) != 0);
             if path.first().is_some_and(|(_, offers)| offers.0 & GestureOffers::NEEDS_COMPETITOR != 0 || (offers.0 & GestureOffers::TAP.0 != 0 && !scrolls)) {
