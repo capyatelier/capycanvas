@@ -2049,9 +2049,21 @@ pub(super) async fn open_file_async(
     require_worker_for_layered: bool,
     yielder: ctk_runtime::platform::TurnYielder,
 ) -> Result<Opened, String> {
-    if (require_worker_for_layered || psd_worker.is_some())
-        && psd_worker::is_psd_file_async(&file).await?
-    {
+    let source = if require_worker_for_layered || psd_worker.is_some() {
+        let prefix = file.read_prefix(8).await.map_err(|e| e.to_string())?;
+        layer_ui::ImportSource::identify(&prefix, layer_ui::ImportIntent::Open).ok()
+    } else {
+        None
+    };
+    if let (Some(layer_ui::ImportSource::Photo), Some(lane)) = (source, &psd_worker) {
+        let req = psd_worker::encode_picture_request(&open_name(&file, localization), policy)?;
+        return match lane.call_file(psd_worker::picture_package_file_worker_job, req, psd_worker::worker_input_file(&file)).await {
+            Outcome::Done(output) => psd_worker::decode_picture_open_response_async(output, policy, ask, control, yielder).await,
+            Outcome::Cancelled => Err("The file was not opened".into()),
+            Outcome::Failed(error) => Err(error),
+        };
+    }
+    if source == Some(layer_ui::ImportSource::Psd) {
         let Some(lane) = psd_worker else {
             return Err(localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string());
         };
@@ -2074,6 +2086,10 @@ pub(super) async fn open_file_async(
     }
     let _ = file.ensure_readable().await;
     read_open(file, decoder, policy, localization, control.cancellation_flag(), ask)
+}
+
+pub(super) fn open_name(file: &FileHandle, localization: &Localizer) -> Arc<str> {
+    layer_ui::photo_name(if file.name().is_empty() { "Drawing.capy" } else { file.name() }, localization)
 }
 
 pub(super) fn read_open(file: FileHandle, decoder: layer_host::photo_reader::Decoder, policy: PhotoOpenPolicy, localization: &Localizer,
@@ -2100,9 +2116,9 @@ pub(super) fn read_open_from_reader_with_limits(
     cancelled: &AtomicBool,
     ask: bool,
 ) -> Result<Opened, String> {
-    let name = if file.name().is_empty() { "Drawing.capy" } else { file.name() };
+    let name = open_name(&file, localization);
     let outcome = layer_ui::read_import_with_decoder(reader, layer_ui::ImportIntent::Open, policy,
-        layer_ui::photo_name(name, localization), Default::default(), photo_limits, cancelled,
+        Arc::clone(&name), Default::default(), photo_limits, cancelled,
         |mut input, limits, cancelled| decoder(&mut input, limits, cancelled))?;
     match outcome {
         layer_ui::ImportOutcome::Package(outcome) => {

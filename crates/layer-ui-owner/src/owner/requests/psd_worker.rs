@@ -1,4 +1,4 @@
-use super::{OpenedDrawing, OpenedPsd};
+use super::{Opened, OpenedDrawing, OpenedPsd};
 use ctk_runtime::platform::{
     TurnYielder, WorkerBlob, WorkerBuffer, WorkerFileOutput, WorkerInputFile, WorkerReadAt,
 };
@@ -635,6 +635,16 @@ async fn decode_open_reply_inner(
         None
     };
 
+    let project = open_worker_package_async(package_chunks, cancel, yielder, cancel_message).await?;
+    Ok((project, saved_composite, retained_chunks, fingerprint))
+}
+
+async fn open_worker_package_async(
+    package_chunks: Vec<WorkerBuffer>,
+    cancel: CancelSource,
+    yielder: TurnYielder,
+    cancel_message: &str,
+) -> Result<Document, String> {
     yielder.yield_turn().await;
     if cancel.is_cancelled() {
         return Err(cancel_message.into());
@@ -678,7 +688,7 @@ async fn decode_open_reply_inner(
     if cancel.is_cancelled() {
         return Err(cancel_message.into());
     }
-    Ok((project, saved_composite, retained_chunks, fingerprint))
+    Ok(project)
 }
 
 pub(super) async fn decode_open_response_async(
@@ -968,8 +978,64 @@ pub(in crate::owner) fn capy_stage_file_worker_job(
         fp.write_all(&read_buf[..step]).map_err(|e| e.to_string())?;
         offset += step as u64;
     }
+    encode_staged_package(chunk_writer.finish(), fp.finish(), validated)
+}
+
+pub(in crate::owner) fn encode_picture_request(name: &str, policy: layer_ui::PhotoOpenPolicy) -> Result<Vec<u8>, String> {
+    let mut out = Vec::new();
+    push_slice(&mut out, name.as_bytes())?;
+    push_slice(&mut out, &serde_json::to_vec(&policy).map_err(|e| e.to_string())?)?;
+    Ok(out)
+}
+
+pub(in crate::owner) fn picture_package_file_worker_job(
+    input: Vec<u8>,
+    file: Box<dyn WorkerReadAt>,
+) -> Result<WorkerFileOutput, String> {
+    let mut slice = input.as_slice();
+    let name = std::str::from_utf8(take_slice(&mut slice)?).map_err(|e| e.to_string())?;
+    let policy = serde_json::from_slice(take_slice(&mut slice)?).map_err(|e| e.to_string())?;
+    let cancel = AtomicBool::new(false);
+    let outcome = layer_ui::read_import_with_decoder(file, layer_ui::ImportIntent::Open, policy, name.into(), ProjectLimits::default(),
+        layer_ui::photo_decode_limits(), &cancel, |mut input, limits, cancelled| layer_host::photo_reader::local(&mut input, limits, cancelled))?;
+    let layer_ui::ImportOutcome::Editable(imported) = outcome else {
+        return Err(layer_ui::import_report::PSD_ERROR_DAMAGED.into());
+    };
+    let canvas_size = imported.project.composition().size;
+    let capture = Editor::new(imported.project).capture(1, Default::default()).map_err(|e| format!("{e:?}"))?;
+    let preview = capture.artwork.paint.iter().find_map(|(_, _, paint)| paint.base.as_ref())
+        .and_then(|photo| source_preview(&capture, photo.image.as_ref(), &cancel));
+    let preview_thumb = preview.as_ref().map(|preview| preview_to_thumb(&preview.preview));
+    let prepared = PreparedPackage::prepare(&capture, preview, &cancel)?;
+    let mut package_writer = ChunkedBufferWriter::new();
+    let mut fp = FingerprintWriter::new(&mut package_writer);
+    prepared.write(&mut fp, &cancel)?;
     let fingerprint = fp.finish();
-    let buffers = chunk_writer.finish();
+    let meta = ValidatedCapyMeta { canvas_size: Some(canvas_size), preview_thumb, has_import_report: false, has_import_notes: false };
+    encode_staged_package(package_writer.finish(), fingerprint, meta)
+}
+
+pub(super) async fn decode_picture_open_response_async(
+    output: WorkerFileOutput,
+    policy: layer_ui::PhotoOpenPolicy,
+    ask: bool,
+    cancel: CaptureControl,
+    yielder: TurnYielder,
+) -> Result<Opened, String> {
+    let (chunks, ..) = parse_staged_package(output)?;
+    let project = open_worker_package_async(chunks, CancelSource::Control(cancel), yielder, "The file was not opened").await?;
+    let imported = layer_ui::ImportedDocument::new(project, layer_ui::ImportSource::Photo);
+    if ask && imported.interpretation_required(policy).is_some() {
+        return Ok(Opened::Interpret(Box::new(imported), None));
+    }
+    Ok(Opened::Drawing(Box::new(OpenedDrawing::plain(imported.project, None, None))))
+}
+
+fn encode_staged_package(
+    buffers: Vec<WorkerBuffer>,
+    fingerprint: DestinationFingerprint,
+    validated: ValidatedCapyMeta,
+) -> Result<WorkerFileOutput, String> {
     let chunk_count = u32::try_from(buffers.len())
         .map_err(|_| "Package output exceeds transfer chunk limit".to_owned())?;
 
@@ -993,6 +1059,31 @@ pub(in crate::owner) fn capy_stage_file_worker_job(
     Ok(WorkerFileOutput { meta, buffers })
 }
 
+fn parse_staged_package(
+    output: WorkerFileOutput,
+) -> Result<(Vec<WorkerBuffer>, u64, DestinationFingerprint, ValidatedCapyMeta), String> {
+    let mut s = output.meta.as_slice();
+    let chunk_count = take_u32(&mut s)? as usize;
+    let bytes = take_u64(&mut s)?;
+    let sha256 = std::str::from_utf8(take_slice(&mut s)?).map_err(|e| e.to_string())?.to_owned();
+    let canvas_size = if take_u8(&mut s)? != 0 { Some([take_u32(&mut s)?, take_u32(&mut s)?]) } else { None };
+    let has_import_report = take_u8(&mut s)? != 0;
+    let has_import_notes = take_u8(&mut s)? != 0;
+    let preview_thumb = if take_u8(&mut s)? != 0 {
+        Some(GalleryDecodedThumb { width: take_u32(&mut s)?, height: take_u32(&mut s)?, rgba: take_slice(&mut s)?.to_vec() })
+    } else {
+        None
+    };
+    let mut buffer_iter = output.buffers.into_iter();
+    let chunks = take_buffers(&mut buffer_iter, chunk_count)?;
+    let len = total_worker_buffer_len(&chunks).map_err(WorkerStageError::into_worker_message)?;
+    if len != bytes {
+        return Err(layer_ui::import_report::PSD_ERROR_DAMAGED.into());
+    }
+    let meta = ValidatedCapyMeta { canvas_size, preview_thumb, has_import_report, has_import_notes };
+    Ok((chunks, len, DestinationFingerprint { bytes, sha256 }, meta))
+}
+
 pub(in crate::owner) struct WorkerStagedCapy {
     pub(in crate::owner) chunks: Vec<WorkerBuffer>,
     pub(in crate::owner) len: u64,
@@ -1012,28 +1103,7 @@ pub(in crate::owner) async fn decode_capy_stage_response_async(
     yielder: TurnYielder,
 ) -> Result<WorkerStagedCapy, WorkerStageError> {
     if cancelled.load(Ordering::Acquire) { return Err(WorkerStageError::Cancelled); }
-    let (chunk_count, fingerprint, meta) = (|| -> Result<_, String> {
-        let mut s = output.meta.as_slice();
-        let chunk_count = take_u32(&mut s)? as usize;
-        let bytes = take_u64(&mut s)?;
-        let sha256 = std::str::from_utf8(take_slice(&mut s)?).map_err(|e| e.to_string())?.to_owned();
-        let canvas_size = if take_u8(&mut s)? != 0 { Some([take_u32(&mut s)?, take_u32(&mut s)?]) } else { None };
-        let has_import_report = take_u8(&mut s)? != 0;
-        let has_import_notes = take_u8(&mut s)? != 0;
-        let preview_thumb = if take_u8(&mut s)? != 0 {
-            Some(GalleryDecodedThumb { width: take_u32(&mut s)?, height: take_u32(&mut s)?, rgba: take_slice(&mut s)?.to_vec() })
-        } else {
-            None
-        };
-        Ok((chunk_count, DestinationFingerprint { bytes, sha256 }, ValidatedCapyMeta { canvas_size, preview_thumb, has_import_report, has_import_notes }))
-    })().map_err(WorkerStageError::Failed)?;
-
-    let mut buffer_iter = output.buffers.into_iter();
-    let chunks = take_buffers(&mut buffer_iter, chunk_count).map_err(WorkerStageError::Failed)?;
-    let len = total_worker_buffer_len(&chunks)?;
-    if len != fingerprint.bytes {
-        return Err(WorkerStageError::Failed(layer_ui::import_report::PSD_ERROR_DAMAGED.into()));
-    }
+    let (chunks, len, fingerprint, meta) = parse_staged_package(output).map_err(WorkerStageError::Failed)?;
     check_stage_limits(len, max_bytes, storage_available)?;
     let _memory_reservation = match pre_reserved {
         Some(reservation) if reservation.reserved_bytes() >= len => reservation,

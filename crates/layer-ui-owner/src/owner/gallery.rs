@@ -6068,6 +6068,44 @@ fn open_zip_stream(
 }
 
 #[allow(clippy::too_many_arguments)]
+async fn import_worker_package(
+    backend: &dyn GalleryBackend,
+    worker: &WorkerLane,
+    job: ctk_runtime::platform::WorkerFileJob,
+    request: Vec<u8>,
+    file: &FileHandle,
+    folder: &FolderId,
+    validated_stack: Option<String>,
+    budget: &WebStageBudget,
+    (pre_memory, pre_storage): (Option<layer_core::MemoryReservation>, Option<(u64, layer_core::package::storage_budget::StorageReservation)>),
+    desired_name: &str,
+    runtime: &GalleryImportRuntime<'_>,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
+) -> Result<ImportedGalleryCapy, ImportFileError> {
+    let output = map_worker_call_outcome(
+        worker.call_file(job, request, psd_worker::worker_input_file(file)).await,
+        desired_name, localization, cancelled,
+    )?;
+    let decoded = psd_worker::decode_capy_stage_response_async(
+        output, budget.package_limit, budget.storage_available, runtime.memory_budget, pre_memory, cancelled, runtime.yielder,
+    ).await.map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
+    let storage_reservation = match pre_storage {
+        Some((reserved, reservation)) if reserved >= decoded.len => Some(reservation),
+        other => { drop(other); budget.reserve(decoded.len, desired_name)? }
+    };
+    let chunks = decoded.chunks;
+    let mut staged = StagedGalleryFile::from_stream(
+        folder.clone(), validated_stack, decoded.len,
+        Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
+    );
+    let saved = publish_staged_import(backend, &mut staged, desired_name, decoded.fingerprint, storage_reservation, cancelled).await?;
+    Ok(ImportedGalleryCapy::from_save(
+        saved, decoded.meta.canvas_size, decoded.meta.preview_thumb, decoded.meta.has_import_report, decoded.meta.has_import_notes,
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn import_capy_file_with_prefetched(
     backend: &dyn GalleryBackend,
     file: &FileHandle,
@@ -6144,26 +6182,11 @@ async fn import_capy_file_with_prefetched(
                 return Err(damaged());
             }
             let req = psd_worker::encode_capy_stage_request(budget.package_limit, budget.storage_available);
-            let output = map_worker_call_outcome(
-                worker.call_file(psd_worker::capy_stage_file_worker_job, req, psd_worker::worker_input_file(file)).await,
-                desired_name, localization, cancelled,
-            )?;
-            let decoded = psd_worker::decode_capy_stage_response_async(
-                output, budget.package_limit, budget.storage_available, runtime.memory_budget, pre_memory, cancelled, runtime.yielder,
-            ).await.map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
-            let storage_reservation = match pre_storage {
-                Some((reserved, reservation)) if reserved >= decoded.len => Some(reservation),
-                other => { drop(other); budget.reserve(decoded.len, desired_name)? }
-            };
-            let chunks = decoded.chunks;
-            let mut staged = StagedGalleryFile::from_stream(
-                folder.clone(), validated_stack, decoded.len,
-                Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
-            );
-            let saved = publish_staged_import(backend, &mut staged, desired_name, decoded.fingerprint, storage_reservation, cancelled).await?;
-            return Ok(ImportedGalleryCapy::from_save(
-                saved, decoded.meta.canvas_size, decoded.meta.preview_thumb, decoded.meta.has_import_report, decoded.meta.has_import_notes,
-            ));
+            return import_worker_package(
+                backend, worker, psd_worker::capy_stage_file_worker_job, req, file, folder, validated_stack, &budget,
+                (pre_memory, pre_storage), desired_name, runtime, localization, cancelled,
+            )
+            .await;
         }
 
         #[cfg(target_arch = "wasm32")]
@@ -6610,6 +6633,22 @@ async fn import_image_as_capy(
                 layer_ui::PSD_ERROR_TOO_LARGE.into(),
                 localization,
             )));
+        }
+    }
+    if let Some(worker) = runtime.worker {
+        let target = backend.stage_dir(folder, stack).await.map_err(ImportFileError::from_backend)?;
+        if target.dir.is_none() {
+            let budget = web_stage_budget(backend, folder, layer_core::ProjectLimits::for_import(), runtime.memory_budget).await;
+            if cancelled.load(Ordering::Acquire) {
+                return Err(ImportFileError::Cancelled);
+            }
+            let request = psd_worker::encode_picture_request(&super::requests::open_name(file, localization), policy)
+                .map_err(ImportFileError::File)?;
+            return import_worker_package(
+                backend, worker, psd_worker::picture_package_file_worker_job, request, file, folder, target.stack, &budget,
+                (None, None), desired_name, runtime, localization, cancelled,
+            )
+            .await;
         }
     }
     let opened = match prefetched {
@@ -12640,6 +12679,41 @@ mod tests {
         for (pixel, want) in [&preview.pixels()[..4], &preview.pixels()[39 * 4..40 * 4]].into_iter().zip(expected) {
             assert!(pixel.iter().zip(want).all(|(got, want)| got.abs_diff(want) <= 1), "{pixel:?} vs {want:?}");
         }
+    }
+
+    #[test]
+    fn web_picture_import_and_open_decode_on_the_worker() {
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        let png: Arc<[u8]> = Arc::from(Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().to_vec());
+        let frame = Some(std::thread::current().id());
+        let worker = ThreadLoopHost::default().worker_lane("test-web-picture").unwrap();
+        let en = Localizer::shared(layer_ui::UiLanguage::English);
+
+        let (import, import_m) = GuardedWebFile::handle("Sky.png", GuardedWebSource::Bytes(Arc::clone(&png)), Some(png.len() as u64), frame, None);
+        let backend = MockWebOpfsBackend::new(Some(web_storage_estimate(64 * 1024 * 1024)));
+        let memory_budget = layer_core::MemoryBudget::process();
+        let runtime = GalleryImportRuntime { worker: Some(&worker), yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
+        let SingleGalleryImportResult::Drawing { drawing, preview_thumb: Some(thumb) } = run_web_single(&backend, &import, &runtime, &en) else {
+            panic!("the picture imports with a tile thumbnail");
+        };
+        assert_eq!((drawing.canvas_size, [thumb.width, thumb.height]), (Some([40, 20]), [40, 20]));
+        assert!(import_m.opens.load(Ordering::Relaxed) >= 1);
+        assert!(backend.published_bytes("Sky.capy").is_some());
+
+        let srgb = png.windows(4).position(|kind| kind == b"sRGB").unwrap() - 4;
+        let untagged: Arc<[u8]> = [&png[..srgb], &png[srgb + 13..]].concat().into();
+        let (open, open_m) = GuardedWebFile::handle("Sky.png", GuardedWebSource::Bytes(untagged), None, frame, None);
+        let ask = layer_ui::PhotoOpenPolicy { missing_profile: layer_ui::MissingProfilePolicy::Ask, ..Default::default() };
+        let opened = pollster::block_on(super::super::requests::open_file_async(
+            open, layer_host::photo_reader::local, ask, &en, Default::default(), true, Some(worker), true, TurnYielder::immediate(),
+        ));
+        let Ok(super::super::requests::Opened::Interpret(imported, None)) = opened else {
+            panic!("Open… of a picture without a profile asks how to read it");
+        };
+        assert_eq!(imported.project.composition().size, [40, 20]);
+        assert_eq!(open_m.opens.load(Ordering::Relaxed), 1);
     }
 
     #[test]
