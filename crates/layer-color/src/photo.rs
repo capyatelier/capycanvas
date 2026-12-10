@@ -38,6 +38,8 @@ mod metadata_tests;
 mod xmp;
 mod orientation;
 mod png_io;
+mod sink;
+pub use sink::PhotoPreview;
 pub(crate) use gainmap::GainMapMetadata;
 pub use gainmap::{GainMapEncodeOptions, GainMapFormat, GainMapPreview, GainMapRender, preview_gainmap_rows, write_gainmap_rows};
 pub use hdr_png::{HdrPreview, preview_hdr_rows, write_hdr_png_rows};
@@ -229,6 +231,34 @@ pub fn read_photo_reserved(
     photo.reservation = Some(working);
     Ok(photo)
 }
+const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
+const JPEG_SIGNATURE: [u8; 2] = [0xff, 0xd8];
+
+pub fn read_photo_preview(
+    mut input: impl BufRead + Seek,
+    limits: DecodeLimits,
+    bound: u32,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<PhotoPreview, String> {
+    check_cancel(cancelled)?;
+    let origin = input.stream_position().map_err(err)?;
+    let mut signature = [0; 8];
+    input.read_exact(&mut signature).map_err(err)?;
+    input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
+    let preview = sink::BoundedPreview { bound, cancelled };
+    if signature == PNG_SIGNATURE {
+        png_io::read(input, limits.per_buffer(), &preview, cancelled).map(|(preview, _)| preview)
+    } else if signature[..2] == JPEG_SIGNATURE {
+        jpeg_io::read(input, limits, &preview, cancelled).map(|(preview, _)| preview)
+    } else {
+        preview.source(&read_photo_impl(input, limits, cancelled)?.source, 1)
+    }
+}
+
+pub fn source_preview(source: &SourceImage, bound: u32, cancelled: &std::sync::atomic::AtomicBool) -> Result<PhotoPreview, String> {
+    sink::BoundedPreview { bound, cancelled }.source(source, 1)
+}
+
 fn read_photo_impl(
     mut input: impl BufRead + Seek,
     limits: DecodeLimits,
@@ -239,12 +269,12 @@ fn read_photo_impl(
     input.read_exact(&mut signature).map_err(err)?;
     input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
     let shared = limits.per_buffer();
-    let (source, metadata) = if signature == *b"\x89PNG\r\n\x1a\n" {
-        png_io::read_with_cancel(input, shared, cancelled)
+    let (source, metadata) = if signature == PNG_SIGNATURE {
+        png_io::read(input, shared, &sink::FullSource, cancelled)
     } else if signature[..4] == [0x76, 0x2f, 0x31, 0x01] {
         exr_io::read_exr(input, shared, cancelled).map(|source| (source, Default::default()))
-    } else if signature[..2] == [0xff, 0xd8] {
-        jpeg_io::read_jpeg_with_cancel(input, limits, cancelled)
+    } else if signature[..2] == JPEG_SIGNATURE {
+        jpeg_io::read(input, limits, &sink::FullSource, cancelled)
     } else if matches!(
         &signature[..4],
         b"II\x2a\x00" | b"MM\x00\x2a" | b"II\x2b\x00" | b"MM\x00\x2b"

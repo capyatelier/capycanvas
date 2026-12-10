@@ -103,6 +103,10 @@ impl HostServices for LinuxHostServices {
         |input, limits, cancelled| layer_linux_common::photo_reader::read(input, limits, cancelled)
     }
 
+    fn photo_preview_decoder(&self) -> layer_ui_owner::PhotoPreviewDecoder {
+        |input, limits, cancelled| layer_linux_common::photo_reader::preview(input, limits, cancelled)
+    }
+
     fn downloads_dir(&self) -> Option<PathBuf> {
         layer_linux_common::storage::downloads()
     }

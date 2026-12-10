@@ -4,65 +4,69 @@ use libjpeg_turbo_rs::PixelFormat;
 
 pub const JPEG_MAX_DIMENSION: u32 = 65535;
 
-pub(super) fn read_jpeg_with_cancel(
+pub(super) fn read<S: super::sink::PhotoSink>(
     input: impl Read + Seek,
     limits: DecodeLimits,
+    sink: &S,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<(SourceImage, layer_core::PhotoMetadata), String> {
+) -> Result<(S::Output, layer_core::PhotoMetadata), String> {
     let bytes = jpeg_codec::read_bounded(input, limits.codec_bytes)?;
     let mut metadata = super::jpeg_markers::read_source(&bytes)?;
     let photo = std::mem::take(&mut metadata.photo);
-    let source = if metadata.gain_map {
-        super::gainmap::read_jpeg(&bytes, bytes.capacity(), limits.per_buffer(), cancelled)?
-    } else {
-        let (mut decoder, budget) = jpeg_codec::decoder(&bytes, bytes.capacity(), limits)?;
-        let extent = [
-            u32::from(decoder.header().width),
-            u32::from(decoder.header().height),
-        ];
-        limits.extent(extent)?;
-        if decoder.header().precision != 8 {
-            return Err("SDR JPEG import requires 8-bit samples".into());
-        }
-        let (channels, format) = jpeg_codec::channels(&decoder, metadata.adobe_transform)?;
-        decoder.set_output_format(format);
-        let row_bytes = extent[0] as usize * channels.count();
-        let budget = budget
-            .checked_sub(row_bytes * layer_core::raster::TILE_SIZE as usize)
-            .ok_or(jpeg_codec::MEMORY_ERROR)?;
-        decoder.set_max_memory(budget);
-        let output = decoder
-            .output_buffer_size()
-            .map_err(|e| format!("{}: {e}", jpeg_codec::MEMORY_ERROR))?;
-        let interpretation = interpretation(channels, SampleDepth::U8, metadata.profile)?;
-        let mut builder = SourceBuilder::new(
-            extent,
-            interpretation,
-            limits.source_bytes.min(budget.saturating_sub(output)),
-        )?;
-        let image = decoder.decode_image().map_err(err)?;
-        let mut row = vec![0; row_bytes];
-        for samples in image.data.chunks_exact(row.len()) {
-            row.copy_from_slice(samples);
-            if channels == SourceChannels::Cmyk {
-                // JPEG's Adobe ink values are inverted; retained source samples use
-                // conventional 0 = no ink, 255 = full ink on every platform.
-                for v in &mut row {
-                    *v = 255 - *v;
-                }
-            }
-            builder.push_row(&row)?;
-        }
-        builder.finish()?
-    };
-    let held = bytes.capacity().saturating_add(source.resident_bytes());
-    let source = super::orientation::normalize(
-        source,
-        metadata.resolution,
-        metadata.orientation.unwrap_or(1),
-        limits.source_bytes.min(limits.codec_bytes.saturating_sub(held)),
+    let orientation = metadata.orientation.unwrap_or(1);
+    if metadata.gain_map {
+        let source = super::gainmap::read_jpeg(&bytes, bytes.capacity(), limits.per_buffer(), cancelled)?;
+        return Ok((sink.whole(source, metadata.resolution, orientation, |resident| retained(limits, bytes.capacity(), resident))?, photo));
+    }
+    let (mut decoder, budget) = jpeg_codec::decoder(&bytes, bytes.capacity(), limits)?;
+    let extent = [
+        u32::from(decoder.header().width),
+        u32::from(decoder.header().height),
+    ];
+    limits.extent(extent)?;
+    if decoder.header().precision != 8 {
+        return Err("SDR JPEG import requires 8-bit samples".into());
+    }
+    let (channels, format) = jpeg_codec::channels(&decoder, metadata.adobe_transform)?;
+    decoder.set_output_format(format);
+    let reduction = sink.reduction(extent);
+    if reduction > 1 {
+        decoder.set_scale(libjpeg_turbo_rs::ScalingFactor::new(1, reduction));
+    }
+    let row_bytes = extent[0].div_ceil(reduction) as usize * channels.count();
+    let budget = budget
+        .checked_sub(row_bytes * layer_core::raster::TILE_SIZE as usize)
+        .ok_or(jpeg_codec::MEMORY_ERROR)?;
+    decoder.set_max_memory(budget);
+    let output = decoder
+        .output_buffer_size()
+        .map_err(|e| format!("{}: {e}", jpeg_codec::MEMORY_ERROR))?;
+    let interpretation = interpretation(channels, SampleDepth::U8, metadata.profile)?;
+    let image = decoder.decode_image().map_err(err)?;
+    let extent = [u32::try_from(image.width).map_err(err)?, u32::try_from(image.height).map_err(err)?];
+    let mut builder = sink.start(
+        extent,
+        interpretation,
+        limits.source_bytes.min(budget.saturating_sub(output)),
     )?;
-    Ok((source, photo))
+    let mut row = vec![0; extent[0] as usize * channels.count()];
+    for samples in image.data.chunks_exact(row.len()) {
+        row.copy_from_slice(samples);
+        if channels == SourceChannels::Cmyk {
+            // JPEG's Adobe ink values are inverted; retained source samples use
+            // conventional 0 = no ink, 255 = full ink on every platform.
+            for v in &mut row {
+                *v = 255 - *v;
+            }
+        }
+        sink.push(&mut builder, &row)?;
+    }
+    drop(image);
+    Ok((sink.finish(builder, metadata.resolution, orientation, |resident| retained(limits, bytes.capacity(), resident))?, photo))
+}
+
+fn retained(limits: DecodeLimits, encoded: usize, resident: usize) -> usize {
+    limits.source_bytes.min(limits.codec_bytes.saturating_sub(encoded.saturating_add(resident)))
 }
 
 /// JPEG output quality and concrete codec working-set limit.

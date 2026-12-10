@@ -16,7 +16,7 @@ pub use app::{CanvasHostInit, ForwardedOpens, GpuApp, LaunchArgs, launch_args};
 pub use layer_ui_kit::components::header::SystemStatus;
 pub use ctk::WindowControlOrder;
 pub use ctk_runtime::services::FileHandle;
-pub use layer_host::{StorageRoots, photo_reader::Decoder as PhotoDecoder};
+pub use layer_host::{StorageRoots, photo_reader::{Decoder as PhotoDecoder, PreviewDecoder as PhotoPreviewDecoder}};
 pub use layer_host::SettingsStore;
 pub use layer_host::gallery::GalleryBackend;
 #[cfg(not(target_arch = "wasm32"))]

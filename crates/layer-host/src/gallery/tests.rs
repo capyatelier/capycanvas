@@ -1291,10 +1291,10 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
     assert_eq!(sky.preview_size, None);
 
     let source = |file: &GalleryImportable| block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap();
-    let preview = source(&sky).decode(crate::photo_reader::local).unwrap();
+    let preview = source(&sky).decode(crate::photo_reader::local_preview).unwrap();
     assert_eq!(preview.size(), [512, 256]);
     assert!(preview.pixels()[1].abs_diff(90) <= 1 && preview.pixels()[3] == 255);
-    assert!(source(&broken).decode(crate::photo_reader::local).is_none());
+    assert!(source(&broken).decode(crate::photo_reader::local_preview).is_none());
     assert_eq!(listed(&block(backend.list(2_000)).unwrap(), "Sky.png").preview_size, None);
 
     backend.put_image_thumbnail(&sky.id, sky.modified_ms, sky.bytes, &preview);
@@ -1302,6 +1302,78 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
     let ImageThumbSource::Cached(cached) = source(&sky) else { panic!("the decoded thumbnail is served from the cache") };
     assert_eq!([cached.width, cached.height], [512, 256]);
     assert_eq!(fs::read(primary.join("Broken.png")).unwrap(), b"\x89PNG\r\n\x1a\nnot a picture");
+    let _ = fs::remove_dir_all(&primary);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
+fn every_openable_image_format_gets_a_tile_preview_even_past_the_thumbnail_pixel_budget() {
+    use layer_color::photo::{DeliveryMetadata, JpegEncodeOptions};
+    use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceChannels, SourceInterpretation}};
+    let primary = temp_dir("image-formats-primary");
+    let cache = temp_dir("image-formats-cache");
+    let backend = make_backend(&primary, None, &cache);
+    let rgba = SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::default(), profile_assumed: false };
+    let rgb = SourceInterpretation { channels: SourceChannels::Rgb, ..rgba.clone() };
+    let metadata = DeliveryMetadata::default();
+    let paint = |channels: usize| move |_: u32, row: &mut [u8]| {
+        row.chunks_exact_mut(channels).for_each(|pixel| pixel.copy_from_slice(&[200, 90, 40, 255][..channels]));
+        Ok(())
+    };
+    let (large, small) = ([3200, 3000], [48, 32]);
+    let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut png = Vec::new();
+    layer_color::photo::write_png_rows(&mut png, large, &rgba, &metadata, |_, row| {
+        for pixel in row.as_chunks_mut::<4>().0 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            *pixel = [seed as u8, (seed >> 8) as u8, (seed >> 16) as u8, 255];
+        }
+        Ok(())
+    }).unwrap();
+    let mut jpeg = Vec::new();
+    layer_color::photo::write_jpeg_rows(&mut jpeg, large, &rgb, &metadata, JpegEncodeOptions { quality: 90, codec_bytes: 256 << 20 }, paint(3)).unwrap();
+    let mut tiff = std::io::Cursor::new(Vec::new());
+    layer_color::photo::write_tiff_rows(&mut tiff, small, &rgba, &metadata, paint(4)).unwrap();
+    let mut webp = Vec::new();
+    layer_color::photo::write_webp_rows(&mut webp, small, &rgba, &metadata, 16 << 20, paint(4)).unwrap();
+    let mut exr = std::io::Cursor::new(Vec::new());
+    layer_color::photo::write_exr_rows(&mut exr, small, RgbSpace::Srgb, None, |_, row| {
+        row.fill([0.58, 0.1, 0.02, 1.0]);
+        Ok(())
+    }).unwrap();
+    let mut bmp = b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x02\0\0\0\x02\0\0\0\x01\0\x18\0\0\0\0\0\x10\0\0\0".to_vec();
+    bmp.extend_from_slice(&[0; 16]);
+    bmp.extend_from_slice(&[[40, 90, 200, 40, 90, 200, 0, 0]; 2].concat());
+    let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\xc8\x5a\x28\0\0\0".to_vec();
+    gif.extend_from_slice(b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;");
+    let files = [
+        ("Noise.png", &png[..], None),
+        ("Large.jpg", &jpeg[..], Some([512, 480])),
+        ("Small.tif", &tiff.get_ref()[..], Some(small)),
+        ("Small.webp", &webp[..], Some(small)),
+        ("Small.exr", &exr.get_ref()[..], Some(small)),
+        ("Small.bmp", &bmp[..], Some([2, 2])),
+        ("Small.gif", &gif[..], Some([1, 1])),
+        ("Small.avif", &include_bytes!("../../../layer-color/tests/fixtures/avif/p3-12bit-icc.avif")[..], None),
+        ("Small.heic", &include_bytes!("../../../layer-color/tests/fixtures/heif/flat-red-8bit.heic")[..], None),
+    ];
+    for (name, bytes, _) in &files {
+        fs::write(primary.join(name), bytes).unwrap();
+    }
+    let listing = block(backend.list(1_000)).unwrap();
+    for (name, _, size) in files {
+        let file = listing.importables.iter().find(|file| file.file_name() == name).unwrap_or_else(|| panic!("{name} is listed"));
+        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap()
+            .decode(crate::photo_reader::local_preview).unwrap_or_else(|| panic!("{name} has a tile preview"));
+        assert!(preview.size().iter().all(|side| (1..=512).contains(side)), "{name}: {:?}", preview.size());
+        assert!(name != "Noise.png" || preview.size() == [512, 480]);
+        if let Some(size) = size {
+            assert_eq!(preview.size(), size, "{name}");
+            assert!(preview.pixels()[..3].iter().zip([200, 90, 40]).all(|(&got, want)| got.abs_diff(want) <= 3), "{name}: {:?}", &preview.pixels()[..4]);
+        }
+    }
     let _ = fs::remove_dir_all(&primary);
     let _ = fs::remove_dir_all(&cache);
 }
@@ -1326,7 +1398,7 @@ fn clip_thumbnails_come_from_the_embedded_preview_of_large_files_and_large_canva
     let listing = block(backend.list(1_000)).unwrap();
     for name in ["Big.clip", "Wide.clip"] {
         let file = listing.importables.iter().find(|file| file.file_name() == name).unwrap();
-        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap().decode(crate::photo_reader::local).expect(name);
+        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap().decode(crate::photo_reader::local_preview).expect(name);
         assert_eq!(preview.size(), [16, 16], "{name}");
         assert!(preview.pixels()[..4].iter().zip([30, 140, 220, 255]).all(|(&got, want)| got.abs_diff(want) <= 1), "{name}: {:?}", &preview.pixels()[..4]);
     }

@@ -119,6 +119,10 @@ mod host {
             photo_reader::read
         }
 
+        fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder {
+            photo_reader::preview
+        }
+
         fn downloads_dir(&self) -> Option<PathBuf> {
             use windows::Win32::UI::Shell::{FOLDERID_Downloads, KF_FLAG_DEFAULT, SHGetKnownFolderPath};
             let path = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT, None) }.ok()?;

@@ -1,4 +1,4 @@
-use layer_color::photo::{DecodeLimits, DecodedPhoto};
+use layer_color::photo::{DecodeLimits, DecodedPhoto, PhotoPreview};
 #[cfg(not(target_arch = "wasm32"))]
 use layer_core::{ProjectLimits, temp_files};
 #[cfg(not(target_arch = "wasm32"))]
@@ -10,20 +10,28 @@ pub const HELPER: &str = if cfg!(windows) { "capy-photo-reader.exe" } else { "ca
 pub trait Input: Read + Seek {}
 impl<T: Read + Seek> Input for T {}
 pub type Decoder = fn(&mut dyn Input, DecodeLimits, &AtomicBool) -> Result<DecodedPhoto, String>;
+pub type PreviewDecoder = fn(&mut dyn Input, DecodeLimits, &AtomicBool) -> Result<PhotoPreview, String>;
 
 pub fn local(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<DecodedPhoto, String> {
     layer_color::photo::read_photo_reserved(BufReader::new(input), limits, cancelled, &layer_core::MemoryBudget::process())
 }
 
+pub fn local_preview(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<PhotoPreview, String> {
+    let mut input = BufReader::new(input);
+    let (limits, _working) = layer_color::photo::admit_decode(&mut input, limits, &layer_core::MemoryBudget::process())?;
+    layer_color::photo::read_photo_preview(input, limits, PREVIEW_BOUND, cancelled)
+}
+
 pub const THUMBNAIL_MAX_FILE_BYTES: u64 = 64 << 20;
 const THUMBNAIL_MAX_SOURCE_BYTES: usize = 256 << 20;
 const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
+const PREVIEW_BOUND: u32 = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
 
 pub fn thumbnail_reads_whole_file(name: &str) -> bool {
     cfg!(target_arch = "wasm32") || !name.rsplit_once('.').is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("clip"))
 }
 
-pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
+pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
     let limits = DecodeLimits {
         source_bytes: import_limits.source_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
         codec_bytes: import_limits.codec_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
@@ -34,7 +42,7 @@ pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLi
     input.rewind().map_err(|e| e.to_string())?;
     if layer_psd::sniff_clip(&magic) {
         let png = layer_psd::clip::read_clip_canvas_preview(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
-        return preview(&decode(&mut std::io::Cursor::new(png), limits, cancelled)?.source, cancelled);
+        return rgba(decode(&mut std::io::Cursor::new(png), limits, cancelled)?);
     }
     if layer_psd::sniff_psd(&magic) {
         let layered_limits = layer_psd::PsdImportLimits {
@@ -46,23 +54,16 @@ pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLi
         let composite = layer_psd::import_psd_flattened_image_from_reader(&mut &mut *input, &layered_limits, cancelled).map_err(|e| e.to_string())?;
         return preview(&composite.image, cancelled);
     }
-    preview(&decode(input, limits, cancelled)?.source, cancelled)
+    rgba(decode(input, limits, cancelled)?)
 }
 pub fn preview(source: &layer_core::color::source::SourceImage, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
-    use layer_core::color::{ColorProfile, RgbSpace, SampleDepth, source::{SourceChannels, SourceInterpretation}};
-    let mut rows = source.rows();
-    let bound = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
-    let (extent, pixels) = layer_color::preview_encoded_rows(source.extent, [bound; 2], RgbSpace::Srgb, &source.interpretation, |y, row| {
-        active(cancelled)?;
-        rows.read(y, row)
-    })?;
-    let target = SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false };
-    let mut rgba = vec![0; pixels.len() * 4];
-    layer_color::WorkingEncoder::new(RgbSpace::Srgb, &target, Default::default())?.encode_premultiplied(&pixels, &mut rgba, None, [0, 0])?;
-    layer_core::package::preview::Preview::from_rgba(extent, rgba.into())
+    rgba(layer_color::photo::source_preview(source, PREVIEW_BOUND, cancelled)?)
+}
+fn rgba(preview: PhotoPreview) -> Result<layer_core::package::preview::Preview, String> {
+    layer_core::package::preview::Preview::from_rgba(preview.extent, preview.rgba.into())
 }
 
-pub struct PhotoJob { pub input: File, pub output: File, pub errors: File, pub limits: DecodeLimits }
+pub struct PhotoJob { pub input: File, pub output: File, pub errors: File, pub limits: DecodeLimits, pub preview: bool }
 
 pub fn active(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) { Err("Image import cancelled".into()) } else { Ok(()) }
@@ -81,23 +82,25 @@ fn helper_for(executable: &std::path::Path) -> Result<std::path::PathBuf, String
         .find(|path| path.is_file()).ok_or_else(|| "Photo decoder is unavailable".into())
 }
 
-pub fn arguments(limits: DecodeLimits) -> [String; 3] {
-    [limits.source_bytes.to_string(), limits.codec_bytes.to_string(), limits.dimension.to_string()]
+pub fn arguments(job: &PhotoJob) -> [String; 4] {
+    let limits = job.limits;
+    [limits.source_bytes.to_string(), limits.codec_bytes.to_string(), limits.dimension.to_string(), u8::from(job.preview).to_string()]
 }
 
-pub fn limits(arguments: &[String]) -> Result<DecodeLimits, String> {
-    let [source_bytes, codec_bytes, dimension] = arguments else { return Err("Invalid photo decoder arguments".into()) };
+pub fn limits(arguments: &[String]) -> Result<(DecodeLimits, bool), String> {
+    let [source_bytes, codec_bytes, dimension, preview] = arguments else { return Err("Invalid photo decoder arguments".into()) };
     let number = |value: &String| value.parse::<usize>().map_err(|e| e.to_string());
-    Ok(DecodeLimits { source_bytes: number(source_bytes)?, codec_bytes: number(codec_bytes)?,
-        dimension: u32::try_from(number(dimension)?).map_err(|e| e.to_string())? })
+    let preview = match preview.as_str() { "0" => false, "1" => true, _ => return Err("Invalid photo decoder arguments".into()) };
+    Ok((DecodeLimits { source_bytes: number(source_bytes)?, codec_bytes: number(codec_bytes)?,
+        dimension: u32::try_from(number(dimension)?).map_err(|e| e.to_string())? }, preview))
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-pub fn decode(mut input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool, run: impl FnOnce(&PhotoJob) -> Result<bool, String>) -> Result<DecodedPhoto, String> {
+fn run_job(mut input: impl Read, limits: DecodeLimits, preview: bool, cancelled: &AtomicBool, run: impl FnOnce(&PhotoJob) -> Result<bool, String>) -> Result<PhotoJob, String> {
     active(cancelled)?;
     let directory = temp_files::directory()?;
     let file = |name| temp_files::anonymous(directory, name).map_err(|e| e.to_string());
-    let mut job = PhotoJob { input: file("photo-input")?, output: file("photo-output")?, errors: file("photo-errors")?, limits };
+    let mut job = PhotoJob { input: file("photo-input")?, output: file("photo-output")?, errors: file("photo-errors")?, limits, preview };
     let mut buffer = [0; 64 * 1024];
     let mut length = 0usize;
     loop {
@@ -120,6 +123,28 @@ pub fn decode(mut input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool
         return Err(if detail.trim().is_empty() { "Photo decoder failed".into() } else { detail });
     }
     job.output.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+    Ok(job)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode_preview(input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool, run: impl FnOnce(&PhotoJob) -> Result<bool, String>) -> Result<PhotoPreview, String> {
+    let job = run_job(input, limits, true, cancelled, run)?;
+    let mut output = BufReader::new(&job.output);
+    let mut header = [0; 8];
+    output.read_exact(&mut header).map_err(|e| e.to_string())?;
+    let extent = [u32::from_le_bytes([header[0], header[1], header[2], header[3]]), u32::from_le_bytes([header[4], header[5], header[6], header[7]])];
+    if extent.contains(&0) || extent.iter().any(|side| *side > PREVIEW_BOUND) { return Err("Invalid photo decoder response".into()); }
+    let mut rgba = vec![0; extent[0] as usize * extent[1] as usize * 4];
+    output.read_exact(&mut rgba).map_err(|e| e.to_string())?;
+    if output.read(&mut [0]).map_err(|e| e.to_string())? != 0 { return Err("Invalid photo decoder response".into()); }
+    Ok(PhotoPreview { extent, rgba })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn decode(input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool, run: impl FnOnce(&PhotoJob) -> Result<bool, String>) -> Result<DecodedPhoto, String> {
+    let job = run_job(input, limits, false, cancelled, run)?;
+    let limits = job.limits;
+    let directory = temp_files::directory()?;
     let mut output = BufReader::new(&job.output);
     let mut flags = [0];
     output.read_exact(&mut flags).map_err(|e| e.to_string())?;
@@ -152,8 +177,14 @@ pub fn decode(mut input: impl Read, limits: DecodeLimits, cancelled: &AtomicBool
     Ok(DecodedPhoto { source: Arc::unwrap_or_clone(source), reservation: memory.take_reservation(), metadata: (*artwork.metadata).clone(), first_frame: flags[0] & 1 != 0, primary_image: flags[0] & 2 != 0 })
 }
 
-pub fn serve(input: File, output: &mut impl Write, limits: DecodeLimits) -> Result<(), String> {
+pub fn serve(input: File, output: &mut impl Write, limits: DecodeLimits, preview: bool) -> Result<(), String> {
     let cancel = AtomicBool::new(false);
+    if preview {
+        let preview = layer_color::photo::read_photo_preview(BufReader::new(input), limits, PREVIEW_BOUND, &cancel)?;
+        output.write_all(&preview.extent[0].to_le_bytes()).map_err(|e| e.to_string())?;
+        output.write_all(&preview.extent[1].to_le_bytes()).map_err(|e| e.to_string())?;
+        return output.write_all(&preview.rgba).map_err(|e| e.to_string());
+    }
     let photo = layer_color::photo::read_photo_detailed_with_cancel(BufReader::new(input), limits, &cancel)?;
     let depth = photo.source.interpretation.depth;
     let document = layer_color::photo_project(photo.source, photo.metadata, "Photo".into(), depth)?;
@@ -196,9 +227,11 @@ mod tests {
         let limits = DecodeLimits { source_bytes: 1 << 20, codec_bytes: 1 << 20, dimension: 64 };
         let cancelled = AtomicBool::new(false);
         let local = local(&mut std::io::Cursor::new(&png), limits, &cancelled).unwrap();
-        let confined = decode(std::io::Cursor::new(&png), limits, &cancelled, |job| {
-            serve(job.input.try_clone().unwrap(), &mut job.output.try_clone().unwrap(), job.limits).map(|()| true)
-        }).unwrap();
+        let run = |job: &PhotoJob| serve(job.input.try_clone().unwrap(), &mut job.output.try_clone().unwrap(), job.limits, job.preview).map(|()| true);
+        let confined = decode(std::io::Cursor::new(&png), limits, &cancelled, run).unwrap();
+        let preview = local_preview(&mut std::io::Cursor::new(&png), limits, &cancelled).unwrap();
+        let confined_preview = decode_preview(std::io::Cursor::new(&png), limits, &cancelled, run).unwrap();
+        assert_eq!((preview.extent, &preview.rgba), (confined_preview.extent, &confined_preview.rgba));
         let pixels = |photo: &DecodedPhoto| photo.source.tiles.iter().map(|(at, tile)| (*at, tile.descriptor, tile.decode_on_worker().unwrap())).collect::<Vec<_>>();
         assert_eq!(pixels(&local), pixels(&confined));
         assert_eq!((local.source.extent, local.source.resolution, &local.source.interpretation, &local.metadata, local.first_frame, local.primary_image),

@@ -2,10 +2,10 @@
 fn run() -> Result<(), String> {
     use std::{fs::File, io::{BufWriter, Write}, os::windows::io::{AsRawHandle, FromRawHandle}};
     let arguments: Vec<String> = std::env::args().skip(1).collect();
-    let limits = layer_host::photo_reader::limits(&arguments)?;
+    let (limits, preview) = layer_host::photo_reader::limits(&arguments)?;
     let input = unsafe { File::from_raw_handle(std::io::stdin().as_raw_handle()) };
     let mut output = BufWriter::new(unsafe { File::from_raw_handle(std::io::stdout().as_raw_handle()) });
-    layer_host::photo_reader::serve(input, &mut output, limits)?;
+    layer_host::photo_reader::serve(input, &mut output, limits, preview)?;
     output.flush().map_err(|e| e.to_string())
 }
 #[cfg(target_os = "windows")]

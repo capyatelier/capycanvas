@@ -1,10 +1,11 @@
 use super::*;
 
-pub(super) fn read_with_cancel(
+pub(super) fn read<S: super::sink::PhotoSink>(
     mut input: impl BufRead + Seek,
     limits: DecodeLimits,
+    sink: &S,
     cancelled: &std::sync::atomic::AtomicBool,
-) -> Result<(SourceImage, layer_core::PhotoMetadata), String> {
+) -> Result<(S::Output, layer_core::PhotoMetadata), String> {
     let has_icc = profile_chunk_present(&mut input, limits)?;
     let mut decoder = png::Decoder::new_with_limits(
         input,
@@ -55,8 +56,7 @@ pub(super) fn read_with_cancel(
     if let Some(cicp) = info.coding_independent_code_points
         && matches!(cicp.transfer_function, 16 | 18) {
         let source = super::hdr_png::read(reader, limits, cancelled)?;
-        let source = super::orientation::normalize(source, resolution, metadata.orientation, limits.source_bytes)?;
-        return Ok((source, photo));
+        return Ok((sink.whole(source, resolution, metadata.orientation, |_| limits.source_bytes)?, photo));
     }
     let (color, depth) = reader.output_color_type();
     let channels = match color {
@@ -80,7 +80,7 @@ pub(super) fn read_with_cancel(
         profile_assumed: assumed,
     };
     let row_bytes = extent[0] as usize * interpretation.pixel_bytes();
-    let mut builder = SourceBuilder::new(extent, interpretation, limits.source_bytes)?;
+    let mut builder = sink.start(extent, interpretation, limits.source_bytes)?;
     if info.interlaced {
         // The pinned decoder's Adam7 convenience path requires a full output.
         // Keep this explicit/bounded until a tiled Adam7 spool is implemented.
@@ -94,7 +94,7 @@ pub(super) fn read_with_cancel(
             if depth == SampleDepth::U16 {
                 swap_u16(row);
             }
-            builder.push_row(row)?;
+            sink.push(&mut builder, row)?;
         }
     } else {
         let mut converted = Vec::new();
@@ -104,15 +104,14 @@ pub(super) fn read_with_cancel(
                 converted.clear();
                 converted.extend_from_slice(row.data());
                 swap_u16(&mut converted);
-                builder.push_row(&converted)?;
+                sink.push(&mut builder, &converted)?;
             } else {
-                builder.push_row(row.data())?;
+                sink.push(&mut builder, row.data())?;
             }
         }
     }
     reader.finish().map_err(err)?;
-    let source = super::orientation::normalize(builder.finish()?, resolution, metadata.orientation, limits.source_bytes)?;
-    Ok((source, photo))
+    Ok((sink.finish(builder, resolution, metadata.orientation, |_| limits.source_bytes)?, photo))
 }
 
 const XMP_KEYWORD: &str = "XML:com.adobe.xmp";

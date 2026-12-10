@@ -52,7 +52,7 @@ fn decoded_thumbnail(preview: Preview) -> (Preview, GalleryDecodedThumb) {
 #[cfg(target_arch = "wasm32")]
 fn image_thumbnail_worker_job(encoded: Vec<u8>) -> Result<Vec<u8>, String> {
     ImageThumbSource::Encoded(layer_host::gallery::StoreRead::Bytes(encoded))
-        .decode(layer_host::photo_reader::local)
+        .decode(layer_host::photo_reader::local_preview)
         .map(|preview| preview.encoded().to_vec())
         .ok_or_else(|| "The image could not be read".to_owned())
 }
@@ -2674,7 +2674,7 @@ impl OwnerRuntime {
         let reply = move |image, result| owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImageThumbnailDecoded { image, result })));
         #[cfg(not(target_arch = "wasm32"))]
         if let Some(lane) = &self.gallery.import_lane {
-            let decode = self.services.photo_decoder();
+            let decode = self.services.photo_preview_decoder();
             lane.request_async(
                 || false,
                 move || async move {
@@ -10384,7 +10384,7 @@ mod tests {
         input: &mut dyn layer_host::photo_reader::Input,
         limits: layer_color::photo::DecodeLimits,
         cancelled: &std::sync::atomic::AtomicBool,
-    ) -> Result<layer_color::photo::DecodedPhoto, String> {
+    ) -> Result<layer_color::photo::PhotoPreview, String> {
         let (state, changed) = &HELD_DECODE;
         let mut held = state.lock().unwrap();
         held.0 = true;
@@ -10393,7 +10393,7 @@ mod tests {
             held = changed.wait(held).unwrap();
         }
         drop(held);
-        layer_host::photo_reader::local(input, limits, cancelled)
+        layer_host::photo_reader::local_preview(input, limits, cancelled)
     }
 
     #[test]
@@ -10407,7 +10407,7 @@ mod tests {
         let png = Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().clone();
         std::fs::write(primary.join("Sky.png"), png.as_ref()).unwrap();
 
-        let mut owner = OwnerFixture::with_gallery_and_decoder(
+        let mut owner = OwnerFixture::with_gallery_and_preview_decoder(
             [1280, 800],
             roots.clone(),
             make_recovery_backend(&primary, &fallback, &roots.thumbnails(), true),

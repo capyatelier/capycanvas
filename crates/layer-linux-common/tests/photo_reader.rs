@@ -89,6 +89,10 @@ fn formats() {
     let expected = layer_color::photo::read_photo_detailed(Cursor::new(&png), limits()).unwrap();
     compare(&expected, &photo_reader::read(Cursor::new(&png), limits(), &AtomicBool::new(false)).unwrap());
     println!("PASS installed helper discovery");
+    let preview = photo_reader::decode_preview(Cursor::new(&jpeg), limits(), &AtomicBool::new(false), Path::new(HELPER), TIMEOUT).unwrap();
+    assert_eq!(preview, layer_color::photo::read_photo_preview(Cursor::new(&jpeg), limits(), 512, &AtomicBool::new(false)).unwrap());
+    assert_eq!(preview.extent, [17, 9]);
+    println!("PASS helper thumbnails");
     for bounded in [DecodeLimits { source_bytes: 1, ..limits() },
         DecodeLimits { codec_bytes: 1, ..limits() }, DecodeLimits { dimension: 8, ..limits() }] {
         assert!(photo_reader::decode(Cursor::new(&png), bounded, &AtomicBool::new(false),
@@ -266,7 +270,7 @@ fn ready_line(pipe: &mut ChildStdout) -> String {
 }
 
 fn parent_death() {
-    let rejected = Command::new(HELPER).args(["1024", "1048576", "64", "134217728", "0"])
+    let rejected = Command::new(HELPER).args(["1024", "1048576", "64", "0", "134217728", "0"])
         .stdin(Stdio::null()).output().unwrap();
     assert!(!rejected.status.success());
     assert!(String::from_utf8_lossy(&rejected.stderr).contains("Photo decoder parent changed"));
@@ -337,7 +341,7 @@ fn main() {
     if args.get(1).is_some_and(|arg| arg == "--sandbox-probe") { sandbox_probe(&args); return; }
     if args.get(1).is_some_and(|arg| arg == "--parent-wrapper") { parent_wrapper(); return; }
     if args.get(1).is_some_and(|arg| arg == "--parent-child") { parent_child(args[2].parse().unwrap()); return; }
-    if args.len() == 6 && args[1..].iter().all(|arg| arg.parse::<usize>().is_ok()) {
+    if args.len() == 7 && args[1..].iter().all(|arg| arg.parse::<usize>().is_ok()) {
         fake_helper(args[1].parse().unwrap()); return;
     }
     let scratch = Scratch::new();

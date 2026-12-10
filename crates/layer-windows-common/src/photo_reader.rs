@@ -1,11 +1,11 @@
 #[cfg(not(target_os = "windows"))]
-pub use layer_host::photo_reader::local as read;
+pub use layer_host::photo_reader::{local as read, local_preview as preview};
 #[cfg(target_os = "windows")]
-pub use confined::read;
+pub use confined::{preview, read};
 
 #[cfg(target_os = "windows")]
 mod confined {
-    use layer_color::photo::{DecodeLimits, DecodedPhoto};
+    use layer_color::photo::{DecodeLimits, DecodedPhoto, PhotoPreview};
     use layer_host::photo_reader::{Input, active, arguments, helper};
     use std::{fs::File, os::windows::io::AsRawHandle, path::Path, sync::atomic::AtomicBool};
     use windows::{
@@ -23,7 +23,12 @@ mod confined {
 
     pub fn read(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<DecodedPhoto, String> {
         let helper = helper()?;
-        layer_host::photo_reader::decode(input, limits, cancelled, |job| run(&helper, &arguments(job.limits).join(" "), [&job.input, &job.output, &job.errors], cancelled))
+        layer_host::photo_reader::decode(input, limits, cancelled, |job| run(&helper, &arguments(job).join(" "), [&job.input, &job.output, &job.errors], cancelled))
+    }
+
+    pub fn preview(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<PhotoPreview, String> {
+        let helper = helper()?;
+        layer_host::photo_reader::decode_preview(input, limits, cancelled, |job| run(&helper, &arguments(job).join(" "), [&job.input, &job.output, &job.errors], cancelled))
     }
 
     struct Sid(PSID);

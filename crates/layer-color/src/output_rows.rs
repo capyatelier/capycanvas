@@ -81,6 +81,36 @@ pub fn encode_working_rows_with_guide(
 /// Decode the actual delivered integer rows before reducing for display. Profile,
 /// matte, resize and dither have already been applied by the output row producer.
 /// This intentionally excludes lossy codec compression artifacts.
+pub struct EncodedPreview {
+    decoder: crate::WorkingDecoder,
+    preview: crate::AreaPreview,
+    pixels: Vec<[f32; 4]>,
+}
+
+impl EncodedPreview {
+    pub fn new(extent: [u32; 2], bounds: [u32; 2], space: RgbSpace, actual: &SourceInterpretation) -> Result<Self, String> {
+        Ok(Self {
+            decoder: crate::WorkingDecoder::new(actual, space, Default::default())?,
+            preview: crate::AreaPreview::new(extent, bounds)?,
+            pixels: vec![[0.; 4]; extent[0] as usize],
+        })
+    }
+
+    pub fn push(&mut self, row: &[u8]) -> Result<(), String> {
+        self.decoder.decode_pixels(row, &mut self.pixels)?;
+        for p in &mut self.pixels {
+            for c in 0..3 {
+                p[c] *= p[3];
+            }
+        }
+        self.preview.push(&self.pixels)
+    }
+
+    pub fn finish(self) -> Result<([u32; 2], Vec<[f32; 4]>), String> {
+        self.preview.finish()
+    }
+}
+
 pub fn preview_encoded_rows(
     extent: [u32; 2],
     bounds: [u32; 2],
@@ -88,19 +118,11 @@ pub fn preview_encoded_rows(
     actual: &SourceInterpretation,
     mut read: impl FnMut(u32, &mut [u8]) -> Result<(), String>,
 ) -> Result<([u32; 2], Vec<[f32; 4]>), String> {
-    let decoder = crate::WorkingDecoder::new(actual, space, Default::default())?;
-    let mut preview = crate::AreaPreview::new(extent, bounds)?;
+    let mut preview = EncodedPreview::new(extent, bounds, space, actual)?;
     let mut bytes = vec![0; extent[0] as usize * actual.pixel_bytes()];
-    let mut pixels = vec![[0.; 4]; extent[0] as usize];
     for y in 0..extent[1] {
         read(y, &mut bytes)?;
-        decoder.decode_pixels(&bytes, &mut pixels)?;
-        for p in &mut pixels {
-            for c in 0..3 {
-                p[c] *= p[3];
-            }
-        }
-        preview.push(&pixels)?;
+        preview.push(&bytes)?;
     }
     preview.finish()
 }

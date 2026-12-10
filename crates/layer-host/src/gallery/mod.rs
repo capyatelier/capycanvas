@@ -383,7 +383,7 @@ pub enum ImageThumbSource {
 }
 
 impl ImageThumbSource {
-    pub fn decode(self, decode: crate::photo_reader::Decoder) -> Option<layer_core::package::preview::Preview> {
+    pub fn decode(self, decode: crate::photo_reader::PreviewDecoder) -> Option<layer_core::package::preview::Preview> {
         let (limits, cancelled) = (layer_ui::photo_decode_limits(), std::sync::atomic::AtomicBool::new(false));
         match self {
             #[cfg(not(target_arch = "wasm32"))]
