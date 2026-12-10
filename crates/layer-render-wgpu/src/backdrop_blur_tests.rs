@@ -610,6 +610,7 @@ fn fused_chrome_glass_interiors_dither_shallow_gradients_on_eight_bit_targets() 
         });
         let (target, target_view) = crate::create_target(r.device(), extent, format, "fused glass test");
         let mut presenter = ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+        presenter.prepare_chrome(&r);
         presenter.set_backdrop(&r, &[region([0., 0., extent[0] as f32, extent[1] as f32], [12.; 4])], Default::default(), false);
         presenter.overlay(Some((dummy_pipeline, dummy_group.clone(), chrome_tex.clone(), vec![[0, 0, extent[0], extent[1]]])), [[0, 0, extent[0], extent[1]]]);
         pollster::block_on(presenter.prepare(&r)).unwrap();

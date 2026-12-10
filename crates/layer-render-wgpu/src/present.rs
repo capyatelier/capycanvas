@@ -2453,7 +2453,7 @@ impl ViewportPresenter {
                     pass.draw(0..6, 0..self.cursor_vertices.len() as u32);
                 }
                 if let (Some(backdrop), Some((_, _, _, coverage))) = (self.backdrop.as_ref(), self.overlay.as_ref())
-                    && self.panels.is_none()
+                    && self.panels.as_ref().is_none_or(|panels| panels.surfaces().is_empty())
                     && backdrop.chrome_ready()
                 {
                     fused_interiors = backdrop.interiors().iter()
