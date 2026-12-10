@@ -19,14 +19,14 @@ use ctk::{
     WindowControlButton, WindowControlLabels, WindowControlOrder, hash_key,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
-use layer_ui::gallery::CloudState;
+use layer_ui::gallery::{CloudState, SIDEBAR_WIDTH};
 
 use crate::components::breadcrumb::Crumb;
 use crate::components::header::{mounted::part_node, mounted::HeaderPart};
 use crate::metrics::gallery as gm;
 use crate::{CapyClass, CapyTheme, GalleryTokens};
 
-pub use sidebar::{GallerySidebarItemSpec, SIDEBAR_WIDTH, gallery_sidebar_scroll_key};
+pub use sidebar::{GallerySidebarItemSpec, gallery_sidebar_scroll_key};
 pub use tile::fit_drawing_rect;
 
 const GALLERY_NODE_BASE: u64 = 92_000;
@@ -81,6 +81,7 @@ pub enum GalleryPart {
     SidebarDisclosure(usize),
     SidebarAddFolder,
     SidebarTrash,
+    SidebarDivider,
     Item(usize),
     ItemTitle(usize),
     RenameField,
@@ -223,6 +224,7 @@ pub struct GalleryScreenContent<'a> {
     pub show_empty: bool,
     pub hidden_hero_index: Option<usize>,
     pub sidebar_progress: f32,
+    pub sidebar_width: f32,
     pub sidebar_items: &'a [GallerySidebarItemSpec<'a>],
     pub sidebar_scroll_offset_y: f32,
     pub sidebar_drop_target: Option<usize>,
@@ -279,6 +281,7 @@ impl GalleryLayoutSpec {
             content.import_progress.is_some(),
             content.items.len(),
             content.sidebar_progress,
+            content.sidebar_width,
         )
     }
 
@@ -307,6 +310,7 @@ impl GalleryLayoutSpec {
             false,
             item_count,
             sidebar_progress,
+            SIDEBAR_WIDTH,
         )
     }
 
@@ -323,6 +327,7 @@ impl GalleryLayoutSpec {
         has_import_progress: bool,
         item_count: usize,
         sidebar_progress: f32,
+        sidebar_width: f32,
     ) -> Self {
         let vp = Rect::from_size(viewport);
         let phone_portrait = phone && viewport[1] >= viewport[0];
@@ -348,7 +353,7 @@ impl GalleryLayoutSpec {
                 (None, None, 0.0, viewport[0])
             }
         } else {
-            let panel_w = (SIDEBAR_WIDTH * t).round().min((viewport[0] - 280.0).max(0.0));
+            let panel_w = (sidebar_width * t).round().min((viewport[0] - gm::SIDEBAR_MIN_GRID_WIDTH).max(0.0));
             if panel_w > 0.5 {
                 let panel_h = (viewport[1] - top_bar.max_y()).max(0.0);
                 let panel_x = if rtl { viewport[0] - panel_w } else { 0.0 };

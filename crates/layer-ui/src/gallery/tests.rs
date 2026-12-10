@@ -1162,6 +1162,27 @@ fn saved_added_folders_settings_ignore_unknown_fields_and_drop_unreadable_entrie
 }
 
 #[test]
+fn a_missing_or_unreadable_gallery_sidebar_width_reads_as_the_default_without_rewriting_the_file() {
+    use crate::gallery::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, sidebar_width};
+    let cases = [
+        (r#"{"version": 1, "gallery_sidebar_hidden": true}"#, SIDEBAR_WIDTH),
+        (r#"{"version": 1, "gallery_sidebar_hidden": true, "gallery_sidebar_width": "wide"}"#, SIDEBAR_WIDTH),
+        (r#"{"version": 1, "gallery_sidebar_hidden": true, "gallery_sidebar_width": {"px": 300}}"#, SIDEBAR_WIDTH),
+        (r#"{"version": 1, "gallery_sidebar_hidden": true, "gallery_sidebar_width": null}"#, SIDEBAR_WIDTH),
+        (r#"{"version": 1, "gallery_sidebar_hidden": true, "gallery_sidebar_width": 12}"#, SIDEBAR_MIN_WIDTH),
+        (r#"{"version": 1, "gallery_sidebar_hidden": true, "gallery_sidebar_width": 1e9}"#, SIDEBAR_MAX_WIDTH),
+        (r#"{"version": 1, "gallery_sidebar_hidden": true, "gallery_sidebar_width": 320}"#, 320.0),
+    ];
+    for (saved, width) in cases {
+        let restored = crate::Settings::restore(saved);
+        assert!(restored.gallery_sidebar_hidden, "{saved}: the other gallery setting survives");
+        assert_eq!(sidebar_width(restored.gallery_sidebar_width), width, "{saved}");
+    }
+    let fresh = serde_json::to_value(crate::Settings::default()).unwrap();
+    assert!(fresh.get("gallery_sidebar_width").is_none(), "a new install saves no width until the painter drags the edge");
+}
+
+#[test]
 fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
     let en = Localizer::shared(UiLanguage::English);
     let make_ref = |name: &str| GalleryRef {

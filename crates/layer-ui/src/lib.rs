@@ -1851,6 +1851,7 @@ pub enum UiAction {
     Phone { action: PhoneAction },
     Gallery { action: GalleryAction },
     GallerySidebar { open: bool },
+    GallerySidebarWidth { width: f32 },
     SetGalleryAddedFolders { folders: Vec<SavedAddedFolder> },
     SetGalleryLastView { view: gallery::LastView },
     TextEdit { action: TextEditAction },

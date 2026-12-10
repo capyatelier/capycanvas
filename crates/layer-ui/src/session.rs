@@ -3552,6 +3552,18 @@ impl<R: CanvasRenderer> UiSession<R> {
                 save_settings = true;
                 (SETTINGS, false)
             }
+            UiAction::GallerySidebarWidth { width } => {
+                if !width.is_finite() {
+                    return Err("Invalid sidebar width".into());
+                }
+                let width = crate::gallery::sidebar_width(Some(width));
+                if self.state.settings.gallery_sidebar_width == Some(width) {
+                    return Ok(UiChange::default());
+                }
+                self.state.settings.gallery_sidebar_width = Some(width);
+                save_settings = true;
+                (SETTINGS, false)
+            }
             UiAction::SetGalleryAddedFolders { folders } => {
                 if self.state.settings.gallery_added_folders == folders {
                     return Ok(UiChange::default());

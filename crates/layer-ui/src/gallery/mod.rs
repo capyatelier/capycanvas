@@ -38,6 +38,13 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub const GALLERY_FOLDER_NAME: &str = "Capy Canvas";
+pub const SIDEBAR_WIDTH: f32 = 248.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 224.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 400.0;
+
+pub fn sidebar_width(saved: Option<f32>) -> f32 {
+    saved.filter(|width| width.is_finite()).map_or(SIDEBAR_WIDTH, |width| width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH))
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct FolderId(pub String);

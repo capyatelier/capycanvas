@@ -230,6 +230,7 @@ impl Bar {
             show_empty: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash),
             hidden_hero_index: None,
             sidebar_progress: self.sidebar_progress,
+            sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
             sidebar_items: &sidebar_items,
             sidebar_scroll_offset_y: self.sidebar_scroll_y,
             sidebar_drop_target: None,
@@ -494,7 +495,7 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
             let open = Bar { sidebar_progress: 1.0, ..Bar::desktop(width, ROOT) }.mount(&theme);
             assert!(closed.spec.sidebar.is_none());
             let panel = open.spec.sidebar.expect("desktop sidebar panel");
-            assert!((panel.width - SIDEBAR_WIDTH).abs() < 0.5);
+            assert!((panel.width - layer_ui::gallery::SIDEBAR_WIDTH).abs() < 0.5);
             assert!(
                 panel.max_x() <= open.spec.scroll_viewport.x + 0.01,
                 "sidebar {panel:?} overlaps grid viewport {:?}",
@@ -527,7 +528,7 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
         let phone_open = Bar { sidebar_progress: 1.0, ..Bar::phone(360.0, ROOT) }.mount(&theme);
         let drawer = phone_open.spec.sidebar.expect("phone sidebar drawer");
         assert!(phone_open.spec.sidebar_scrim.is_some());
-        assert!(drawer.x >= -0.01 && drawer.max_x() <= 360.01 && drawer.width >= SIDEBAR_WIDTH - 0.5);
+        assert!(drawer.x >= -0.01 && drawer.max_x() <= 360.01 && drawer.width >= layer_ui::gallery::SIDEBAR_WIDTH - 0.5);
         let phone_rows: Vec<_> = phone_open
             .sidebar_parts
             .iter()
@@ -643,6 +644,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     show_empty: false,
                     hidden_hero_index: None,
                     sidebar_progress: 0.0,
+                    sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
                     sidebar_items: &[],
                     sidebar_scroll_offset_y: 0.0,
                     sidebar_drop_target: None,

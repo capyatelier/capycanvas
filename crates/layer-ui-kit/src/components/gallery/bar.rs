@@ -1077,6 +1077,7 @@ mod tests {
             true,
             4,
             1.0,
+            layer_ui::gallery::SIDEBAR_WIDTH,
         );
         let d_prog = desktop.import_progress.expect("desktop import progress rect");
         let sidebar = desktop.sidebar.expect("desktop sidebar");
@@ -1097,6 +1098,7 @@ mod tests {
             true,
             4,
             0.0,
+            layer_ui::gallery::SIDEBAR_WIDTH,
         );
         let p_bar = phone.bottom_bar.expect("phone portrait bottom bar");
         let p_prog = phone.import_progress.expect("phone portrait import progress rect");

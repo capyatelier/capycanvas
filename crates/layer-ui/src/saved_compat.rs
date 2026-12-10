@@ -437,6 +437,7 @@ fn complete_settings()->Settings {
     });
     for (key,v) in options.as_object().unwrap() {value[key]=v.clone();}
     value["gallery_sidebar_hidden"]=true.into();
+    value["gallery_sidebar_width"]=320.0.into();
     value["gallery_added_folders"]=json!([{"id":"art","label":"Art","place":"Nextcloud","token":"/home/painter/Nextcloud/Art"}]);
     value["last_view"]=json!({"screen":"gallery","location":"art","route":{"kind":"stack","name":"Studies"}});
     let settings:Settings=serde_json::from_value(value).unwrap();settings.validate().unwrap();settings

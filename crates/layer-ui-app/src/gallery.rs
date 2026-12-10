@@ -82,13 +82,53 @@ impl Default for GalleryScreenComponent {
 pub(crate) fn gesture_offers(part: GalleryPart) -> Option<GestureOffers> {
     match part {
         GalleryPart::Item(_) => Some(Pickup::Hold.offers()),
-        GalleryPart::DragRegion => Some(GestureOffers::DRAG),
+        GalleryPart::DragRegion | GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::Scrollbar => None,
         GalleryPart::RenameField => Some(GestureOffers::TAP),
         _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct SidebarResize {
+    from: f32,
+    min: f32,
+    max: f32,
+    sign: f32,
+}
+
+impl SidebarResize {
+    fn begin(width: f32, rtl: bool, viewport_width: f32) -> Self {
+        let min = layer_ui::gallery::SIDEBAR_MIN_WIDTH;
+        let max = layer_ui::gallery::SIDEBAR_MAX_WIDTH.min(viewport_width - layer_ui_kit::metrics::gallery::SIDEBAR_MIN_GRID_WIDTH).max(min);
+        Self { from: width, min, max, sign: if rtl { -1.0 } else { 1.0 } }
+    }
+
+    pub(crate) fn width(drag: &ctk::DirectDrag<Self>) -> f32 {
+        let resize = drag.payload;
+        (resize.from + resize.sign * drag.delta()[0]).clamp(resize.min, resize.max).round()
+    }
+}
+
+fn handle_sidebar_resize(
+    ctx: &mut CapyEventCtx<'_>,
+    part: Option<GalleryPart>,
+    event: &PointerEvent,
+) -> Option<Update<AppIntent>> {
+    let rtl = ctx.state().window_chrome.chrome().rtl;
+    let state = ctx.state_mut();
+    let width = state.gallery_sidebar_width;
+    let start = || (part == Some(GalleryPart::SidebarDivider)).then(|| (SidebarResize::begin(width, rtl, event.viewport[0]), event.pos));
+    let step = ctk::DirectDrag::track_slot(&mut state.gallery_sidebar_resize, start, event, || state.shell.next_action_seq())?;
+    let width = state.gallery_sidebar_resize.as_ref().map_or(width, SidebarResize::width);
+    Some(match step {
+        ctk::DirectStep::Down => Update::consumed().with_capture().with_rebuild(),
+        ctk::DirectStep::Move => Update::consumed().with_rebuild(),
+        ctk::DirectStep::Up => Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_release().with_rebuild(),
+        ctk::DirectStep::Cancel => Update::consumed().with_release().with_rebuild(),
+    })
 }
 
 pub(crate) fn sidebar_disclosures(
@@ -529,6 +569,7 @@ impl GalleryScreenComponent {
             show_empty: gallery.empty,
             hidden_hero_index: f.gallery_hidden_hero_index,
             sidebar_progress: f.gallery_sidebar_progress,
+            sidebar_width: f.gallery_sidebar_width,
             sidebar_items: &sidebar_items,
             sidebar_scroll_offset_y: state.gallery_sidebar_scroll.offset_y(),
             sidebar_drop_target: self.sidebar_drop_target,
@@ -627,6 +668,9 @@ impl GalleryScreenComponent {
             let over = part == Some(GalleryPart::RenameField);
             let update = ctx.state_mut().gallery_rename.pointer(event, over);
             return self.translate_rename_update(update);
+        }
+        if let Some(update) = handle_sidebar_resize(ctx, part, event) {
+            return update;
         }
         if let Some(update) = self.handle_drag(ctx, part, hit_rect, event) {
             return update;
@@ -3201,5 +3245,74 @@ mod tests {
                 "{viewport:?}: the Capy shows the chrome again"
             );
         }
+    }
+
+    #[test]
+    fn dragging_the_sidebar_edge_resizes_it_between_fixed_bounds_and_saves_the_width_on_release() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH};
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        Arc::make_mut(&mut base).acked_action_seq = 0;
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            items: vec![sample_drawing("Alpha", false, false)],
+            sidebar: vec![GallerySidebarEntry {
+                label: "Capy Canvas".into(),
+                subtitle: None,
+                count: Some(1),
+                active: true,
+                unavailable: false,
+                nested: false,
+                kind: GallerySidebarKind::Location { folder: None, removable: false },
+            }],
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        let mut now = 1_000_000_000;
+        let mut edge = |host: &mut WorkspaceHost| {
+            let mut edges = Vec::new();
+            for _ in 0..2 {
+                now += 1_000_000_000;
+                let built = host.build_scene(viewport, 1.0, Some(false), now);
+                edges = built.scene.display_list.commands.iter().filter_map(|c| match c {
+                    ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.width <= 1.01 && rect.height >= 600.0 => Some(rect.max_x()),
+                    _ => None,
+                }).collect();
+            }
+            assert_eq!(edges.len(), 1, "one sidebar edge: {edges:?}");
+            edges[0]
+        };
+        assert_eq!(edge(&mut host), SIDEBAR_WIDTH);
+        let y = 600.0;
+        let pointer = |host: &mut WorkspaceHost, phase, x: f32, at: u64| {
+            host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, [x, y], viewport, at))
+        };
+        let widths = |ops: &[AppOutputOp]| -> Vec<f32> {
+            ops.iter().filter_map(|op| match op {
+                AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebarWidth { width })) => Some(*width),
+                _ => None,
+            }).collect()
+        };
+        assert!(widths(&pointer(&mut host, ctk::PointerPhase::Down, SIDEBAR_WIDTH, 20_000_000_000).ops).is_empty());
+        for (x, width) in [(330.0, 330.0), (0.0, SIDEBAR_MIN_WIDTH), (2000.0, SIDEBAR_MAX_WIDTH), (300.0, 300.0)] {
+            assert!(widths(&pointer(&mut host, ctk::PointerPhase::Move, x, 20_100_000_000).ops).is_empty(), "nothing is saved mid-drag");
+            assert_eq!(edge(&mut host), width, "the edge follows the pointer to {x} within the fixed bounds");
+        }
+        let released = pointer(&mut host, ctk::PointerPhase::Up, 300.0, 20_200_000_000);
+        assert_eq!(widths(&released.ops), vec![300.0], "the width is saved once, on release");
+        assert_eq!(edge(&mut host), 300.0, "the released width holds until the saved one arrives");
+        let mut snap = (*gallery_snapshot(&base, view)).clone();
+        snap.acked_action_seq = host.peek_action_seq();
+        Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_width = Some(300.0);
+        host.update_snapshot(Arc::new(snap.clone()), 0);
+        assert_eq!(edge(&mut host), 300.0, "the saved width takes over");
+        Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_width = Some(320.0);
+        host.update_snapshot(Arc::new(snap), 0);
+        assert_eq!(edge(&mut host), 320.0, "the finished drag no longer overrides the saved width");
     }
 }

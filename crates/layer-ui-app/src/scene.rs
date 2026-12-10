@@ -819,6 +819,10 @@ pub(crate) fn build_scene_inner(
     }
     let gallery_sidebar_progress = state.gallery_sidebar_tween.sample_at(&(), sidebar_target, now_ns);
     state.gallery_sidebar_progress = gallery_sidebar_progress;
+    let saved_sidebar_width = layer_ui::gallery::sidebar_width(snapshot.as_deref().and_then(|s| s.settings.settings.gallery_sidebar_width));
+    ctk::DirectDrag::reconcile_slot(&mut state.gallery_sidebar_resize, now_ns, snapshot.as_deref().map_or(0, |s| s.acked_action_seq));
+    let gallery_sidebar_width = state.gallery_sidebar_resize.as_ref().map_or(saved_sidebar_width, crate::gallery::SidebarResize::width);
+    state.gallery_sidebar_width = gallery_sidebar_width;
     let zen_effect = assembly.effects.push(Some(EffectId::ROOT), zen_opacity);
     let launch = state.launch.frame(&CAPY_METRICS.motion, now_ns, reduced);
     let launch_effect = assembly.effects.push(Some(EffectId::ROOT), launch.map_or(0.0, |frame| frame.opacity));
@@ -918,7 +922,7 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
-        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, canvas_chrome_visible, canvas_chrome_effect,
+        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, gallery_sidebar_width, canvas_chrome_visible, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
         transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_paper_color,
@@ -1010,6 +1014,7 @@ pub(crate) fn build_scene_inner(
             switch_sample.primary_chrome_opacity.to_bits(),
             switch_sample.secondary_opacity.to_bits(),
             gallery_sidebar_progress.to_bits(),
+            gallery_sidebar_width.to_bits(),
             switch_sample.hero_opacity.to_bits(),
             switch_sample.hide_live_canvas,
             transition_backdrop_fill,
@@ -1185,6 +1190,7 @@ pub(crate) fn gallery_tile_paper_rect(
         snap.gallery.import_progress.is_some(),
         snap.gallery.items.len().max(slot_index + 1),
         state.gallery_sidebar_progress,
+        state.gallery_sidebar_width,
     );
     let slot_size = match snap.gallery.items.get(slot_index) {
         Some(layer_ui::gallery::GalleryItem::Drawing(d)) => d.canvas_size.filter(|&[w, h]| w > 0 && h > 0),

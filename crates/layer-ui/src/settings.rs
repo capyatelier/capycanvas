@@ -153,6 +153,8 @@ pub struct Settings {
     pub keep_outline_widths: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub gallery_sidebar_hidden: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gallery_sidebar_width: Option<f32>,
     #[serde(skip_serializing_if = "Vec::is_empty", deserialize_with = "crate::lenient::vec")]
     pub gallery_added_folders: Vec<SavedAddedFolder>,
     #[serde(skip_serializing_if = "crate::gallery::LastView::is_default")]
@@ -298,6 +300,7 @@ impl Default for Settings {
             vector_eraser: VectorEraser::default(),
             keep_outline_widths: false,
             gallery_sidebar_hidden: false,
+            gallery_sidebar_width: None,
             gallery_added_folders: Vec::new(),
             last_view: crate::gallery::LastView::default(),
             watercolor_drying: WatercolorDrying::default(),

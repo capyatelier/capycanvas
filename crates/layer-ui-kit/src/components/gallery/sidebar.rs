@@ -1,5 +1,5 @@
 use accesskit::NodeId;
-use ctk::{Button, GestureAxis, Interaction, LocalHit, PaintCtx, ScrollAreaKey, ScrollSpec, hash_key};
+use ctk::{Button, CursorRole, GestureAxis, Interaction, LocalHit, PaintCtx, ScrollAreaKey, ScrollSpec, hash_key};
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
 use crate::metrics::gallery as gm;
@@ -8,7 +8,6 @@ use crate::{CAPY_ICONS, CapyButton, CapySeparator, CapyTheme, GalleryTokens};
 
 use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node};
 
-pub const SIDEBAR_WIDTH: f32 = 248.0;
 const SIDEBAR_PAD_X: f32 = 10.0;
 const SIDEBAR_PAD_Y: f32 = 10.0;
 const LOCATION_ROW_H: f32 = 46.0;
@@ -198,6 +197,11 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     let border_x = if content.rtl { panel.x } else { panel.max_x() - line };
     paint_separator(ctx, theme, Rect::new(border_x, panel.y, line, panel.height), CapySeparator::Border);
 
+    if scrim.is_none() && ctx.interactive {
+        let edge = if content.rtl { panel.x } else { panel.max_x() };
+        let grip = Rect::new(edge - gm::SIDEBAR_DIVIDER_REACH, panel.y, gm::SIDEBAR_DIVIDER_REACH * 2.0, panel.height);
+        ctx.hit_unconditional_cursor(grip, CursorRole::Divider { columns: true }.icon(), controls.hit(GalleryPart::SidebarDivider));
+    }
     parts
 }
 
