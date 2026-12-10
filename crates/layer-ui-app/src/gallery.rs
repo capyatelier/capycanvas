@@ -508,7 +508,7 @@ impl GalleryScreenComponent {
         let done_label = loc.text(MessageId::GALLERY_SELECT_DONE);
         let select_all_label = loc.text(MessageId::GALLERY_SELECT_ALL);
         let duplicate_label = loc.text(MessageId::GALLERY_ACTION_DUPLICATE);
-        let stack_label = loc.text(MessageId::GALLERY_ACTION_STACK);
+        let stack_label = loc.text(MessageId::GALLERY_BULK_STACK);
         let delete_label = loc.text(if is_trash {
             MessageId::GALLERY_ACTION_DELETE_PERMANENTLY
         } else {
@@ -543,8 +543,8 @@ impl GalleryScreenComponent {
         let share_label = gallery
             .bulk_actions
             .iter()
-            .find(|a| a.kind == GalleryBulkActionKind::Share)
-            .map(|a| a.label.as_str());
+            .any(|a| a.kind == GalleryBulkActionKind::Share)
+            .then(|| loc.text(if gallery.capabilities.share_files { MessageId::GALLERY_BULK_SHARE } else { MessageId::GALLERY_BULK_EXPORT }));
         let can_stack_selection = gallery
             .bulk_actions
             .iter()
@@ -693,7 +693,7 @@ impl GalleryScreenComponent {
             has_selection: gallery.selected_count > 0,
             chrome_hidden: !phone && snap.settings.settings.gallery_sidebar_hidden,
             import_label: import_label.as_ref(),
-            share_label,
+            share_label: share_label.as_deref(),
             duplicate_label: duplicate_label.as_ref(),
             stack_label: stack_label.as_ref(),
             move_to_primary_label,
@@ -3746,7 +3746,14 @@ mod tests {
     fn gallery_buttons_drop_the_ellipsis_that_dialog_menu_items_keep_in_every_language() {
         for &language in layer_ui::localization::SHIPPED_LANGUAGES {
             let loc = layer_ui::Localizer::shared(language);
-            for id in [layer_ui::MessageId::GALLERY_IMPORT, layer_ui::MessageId::GALLERY_SIDEBAR_ADD_FOLDER, layer_ui::MessageId::GALLERY_EMPTY_NEW] {
+            for id in [
+                layer_ui::MessageId::GALLERY_IMPORT,
+                layer_ui::MessageId::GALLERY_SIDEBAR_ADD_FOLDER,
+                layer_ui::MessageId::GALLERY_EMPTY_NEW,
+                layer_ui::MessageId::GALLERY_BULK_STACK,
+                layer_ui::MessageId::GALLERY_BULK_SHARE,
+                layer_ui::MessageId::GALLERY_BULK_EXPORT,
+            ] {
                 let label = loc.text(id);
                 assert!(!label.contains('…') && !label.ends_with("..."), "{language:?}: the {id:?} button reads {label:?}");
             }
@@ -3767,6 +3774,32 @@ mod tests {
                 assert!(label.ends_with('…'), "{language:?}: the {action:?} menu item opens a dialog: {label:?}");
             }
         }
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut view = selecting(3);
+        view.selected = BTreeSet::from([sample_ref("D0"), sample_ref("D1")]);
+        view.selected_count = 2;
+        let loc = layer_ui::Localizer::shared(layer_ui::localization::SHIPPED_LANGUAGES[0]);
+        use layer_ui::gallery::GalleryBulkActionKind as Kind;
+        view.bulk_actions = [
+            (Kind::Share, layer_ui::MessageId::GALLERY_ACTION_EXPORT),
+            (Kind::Duplicate, layer_ui::MessageId::GALLERY_ACTION_DUPLICATE),
+            (Kind::Stack, layer_ui::MessageId::GALLERY_ACTION_STACK),
+            (Kind::Delete, layer_ui::MessageId::GALLERY_ACTION_DELETE),
+        ]
+        .map(|(kind, id)| layer_ui::gallery::GalleryBulkAction { kind, label: loc.text(id).to_string(), enabled: true, destructive: false })
+        .into();
+        let mut host = gallery_host(viewport, view);
+        host.set_accessibility_active(true);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 2_000_000_000);
+        let tree = host.build_accessibility_tree();
+        let bar: Vec<String> = tree
+            .nodes
+            .iter()
+            .filter(|(_, n)| n.author_id().is_some_and(|id| id.starts_with("gallery-bulk-")))
+            .filter_map(|(_, n)| n.label().map(str::to_owned))
+            .collect();
+        assert!(bar.len() >= 3, "the select bar shows its buttons: {bar:?}");
+        assert!(bar.iter().all(|label| !label.contains('…')), "select bar buttons carry no ellipsis: {bar:?}");
     }
 
     #[test]
