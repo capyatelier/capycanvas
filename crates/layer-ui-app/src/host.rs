@@ -1207,6 +1207,7 @@ impl WorkspaceHost {
     pub fn has_animating_drawers(&self) -> bool { !self.state.drawer_transitions.is_empty() }
     pub fn request_full_redraw(&mut self) { self.state.pending_full_redraw = true; }
     pub fn tick_timers(&mut self, now_ns: u64) -> UiEventOutcome {
+        let held = self.components.take_held_pointer(now_ns).map(|event| self.dispatch_pointer(event));
         let style = self.state.resolved_theme(None).tooltip_style(CapyClass, SurfaceTone::Opaque);
         let focused = self.components.focused_node();
         let layout = self.presented_layout().unwrap_or_else(|| self.state.layout.clone());
@@ -1221,7 +1222,12 @@ impl WorkspaceHost {
             win.merge_changes(&repeat);
             win.ops.extend(repeat.ops);
         }
-        self.finish_outcome(win, now_ns)
+        let mut out = self.finish_outcome(win, now_ns);
+        if let Some(held) = held {
+            out.merge_changes(&held);
+            out.ops.extend(held.ops);
+        }
+        out
     }
     fn popup_takes_keys(&self) -> bool {
         self.active_menu_popup().is_some() || self.state.workspace_close_recovery_open

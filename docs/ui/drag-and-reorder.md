@@ -133,6 +133,9 @@ create tool bubbles.
 ## Scrolling, menus, and cancellation
 
 - Pen drags scroll lists like touch; mouse drags never pan lists.
+- A reorder drag resting at a list's scrolling edge keeps scrolling: its owner
+  returns `Update::with_pointer_tick` with `ReorderDrag::edge_scroll_due`, and
+  ctk redelivers the captured pointer at that time. The gallery grid uses it.
 - Panel scrollbars appear for mouse interaction. Pen and touch hide them and
   leave the panel edge available to grab handles. Switching devices preserves
   the scroll position and viewport size.

@@ -886,6 +886,9 @@ impl GalleryScreenComponent {
                     if next != scroll.offset_y() {
                         scroll.apply_offset(next, binding.max_scroll_y, &mut update);
                     }
+                    if let Some(due) = drag.reorder.edge_scroll_due(binding.viewport_rect, next, binding.max_scroll_y, event.now_ns) {
+                        update = update.with_pointer_tick(due);
+                    }
                 }
                 self.sidebar_drop_target = self.find_sidebar_drop_target(gallery, pos);
                 self.drop_target = None;
@@ -3431,6 +3434,46 @@ mod tests {
             actions,
             vec![GalleryAction::Stack { targets: vec![sample_ref(&format!("D{below}")), sample_ref("D0")], into_stack: None }]
         );
+    }
+
+    #[test]
+    fn a_tile_dragged_to_the_grid_bottom_edge_keeps_scrolling_while_the_pointer_rests_there() {
+        for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Touch { id: 1 }] {
+            rest_at_the_bottom_edge(source);
+        }
+    }
+
+    fn rest_at_the_bottom_edge(source: ctk::PointerSource) {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut host = gallery_host(viewport, selecting(60));
+        let first = gallery_part_rect(&host, GalleryPart::Item(0));
+        let send = |host: &mut WorkspaceHost, phase, at: [f32; 2], now: u64| {
+            let _ = host.dispatch_pointer(ctk::PointerEvent::from_source(source, phase, at, viewport, now));
+            let _ = host.build_scene(viewport, 1.0, Some(false), now);
+        };
+        let start = rect_center(first);
+        send(&mut host, ctk::PointerPhase::Down, start, 2_000_000_000);
+        send(&mut host, ctk::PointerPhase::Move, [start[0], start[1] + 16.0], 2_016_000_000);
+        let edge = [start[0], viewport[1] - 4.0];
+        send(&mut host, ctk::PointerPhase::Move, edge, 2_032_000_000);
+        let rested = gallery_part_rect(&host, GalleryPart::Item(1)).y;
+        let mut now = 2_032_000_000;
+        for _ in 0..30 {
+            let due = host.next_timer_ns().unwrap_or_else(|| panic!("{source:?}: a resting drag at the edge keeps a tick"));
+            assert!(due > now && due - now <= 50_000_000, "{source:?}: the next step is due within a frame or two: {now} -> {due}");
+            now = due;
+            let _ = host.tick_timers(now);
+            let _ = host.build_scene(viewport, 1.0, Some(false), now);
+        }
+        let scrolled = rested - gallery_part_rect(&host, GalleryPart::Item(1)).y;
+        assert!(scrolled > 60.0, "{source:?}: the grid scrolled {scrolled} px while the pointer rested at its bottom edge");
+        send(&mut host, ctk::PointerPhase::Up, edge, now + 1_000_000);
+        let settled = gallery_part_rect(&host, GalleryPart::Item(1)).y;
+        if let Some(due) = host.next_timer_ns() {
+            let _ = host.tick_timers(due);
+            let _ = host.build_scene(viewport, 1.0, Some(false), due);
+        }
+        assert_eq!(gallery_part_rect(&host, GalleryPart::Item(1)).y, settled, "{source:?}: letting go stops the scroll");
     }
 
     #[test]

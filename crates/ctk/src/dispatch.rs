@@ -242,6 +242,10 @@ impl PointerEvent {
         }
     }
 
+    pub(crate) fn held_at(&self, now_ns: u64) -> Self {
+        Self { now_ns, ..self.with_phase(PointerPhase::Move) }
+    }
+
     pub fn with_phase(&self, phase: PointerPhase) -> Self {
         Self {
             source: self.source,

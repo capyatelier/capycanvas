@@ -345,6 +345,7 @@ pub struct Components<C: Component> {
     captions: [Option<gestures::CaptionHandle>; ContactLane::COUNT],
     arbiter: ContactArbiter,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
+    held_pointer: Option<(u64, PointerEvent)>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
     retired: Vec<crate::retained::RetiredSurface<C::Key>>,
@@ -362,7 +363,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
@@ -540,7 +541,20 @@ impl<C: Component> Components<C> {
             .flatten()
             .filter_map(|g| g.deadline())
             .chain(self.deadlines.iter().map(|(_, due, _)| *due))
+            .chain(self.held_pointer.as_ref().map(|(due, _)| *due))
             .min()
+    }
+
+    pub(crate) fn hold_pointer(&mut self, event: PointerEvent, due_ns: Option<u64>) {
+        let lane = ContactLane::of(event.source);
+        if due_ns.is_none() && self.held_pointer.as_ref().is_some_and(|(_, held)| ContactLane::of(held.source) != lane) { return; }
+        self.held_pointer = due_ns.filter(|_| self.has_lane_capture(lane)).map(|due| (due, event));
+    }
+
+    pub fn take_held_pointer(&mut self, now_ns: u64) -> Option<PointerEvent> {
+        if self.held_pointer.as_ref().is_none_or(|(due, _)| *due > now_ns) { return None; }
+        let (_, held) = self.held_pointer.take()?;
+        self.has_lane_capture(ContactLane::of(held.source)).then(|| held.held_at(now_ns))
     }
 
     pub fn schedule(&mut self, key: u64, deadline: Option<(u64, Update<C::Msg>)>) {

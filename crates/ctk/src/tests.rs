@@ -2658,6 +2658,64 @@ fn hover_rebuilds_only_component_that_reads_interaction_and_ignores_empty_space(
 }
 
 #[test]
+fn a_captured_pointer_resting_where_its_owner_asks_for_a_tick_is_redelivered_until_it_moves_away_or_lets_go() {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    enum Key { Edge, Header, Popups }
+    struct Edge { moves: Vec<([f32; 2], u64)> }
+    impl crate::Component for Edge {
+        type Key = Key;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+        fn key(&self) -> Key { Key::Edge }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, Key>) {
+            out.hit(Rect::new(0.0, 0.0, 200.0, 100.0), 1);
+        }
+        fn handle(
+            &mut self, _: &mut (), _: Option<&crate::RoutedHit<u8, Key>>, _: Rect,
+            input: crate::ComponentInput<'_, Self::Target, Self::Key>,
+        ) -> crate::Update<()> {
+            let crate::ComponentInput::Pointer(event, _) = input else { return crate::Update::ignored() };
+            match event.phase {
+                PointerPhase::Down => crate::Update::consumed().with_capture(),
+                PointerPhase::Move => {
+                    self.moves.push((event.pos, event.now_ns));
+                    let update = crate::Update::consumed();
+                    if event.pos[1] > 80.0 { update.with_pointer_tick(event.now_ns + 10) } else { update }
+                }
+                _ => crate::Update::consumed().with_release(),
+            }
+        }
+    }
+    let mut comps = crate::Components::new();
+    comps.push(Edge { moves: Vec::new() });
+    let mut shell: crate::WindowShell<u8, u8, u8, u8, Key> = crate::WindowShell::new(Key::Header, Key::Popups, [0, 0, 0]);
+    let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
+    comps.build_scene(&(), [200.0, 100.0], 1.0, &mut assembly.splice_target());
+    let hits = assembly.hits;
+    let mut send = |comps: &mut crate::Components<Edge>, phase, pos, now| {
+        let event = PointerEvent::mouse(crate::MouseButton::Primary, phase, pos, [200.0, 100.0], now);
+        let _ = crate::dispatch_pointer_event(comps, &hits, &mut shell, &[], event, |_, _, _, _, _| false, |_, _| ());
+    };
+    send(&mut comps, PointerPhase::Down, [20.0, 20.0], 1);
+    send(&mut comps, PointerPhase::Move, [20.0, 90.0], 2);
+    assert_eq!(comps.next_timer_ns(), Some(12));
+    assert!(comps.take_held_pointer(11).is_none());
+    let held = comps.take_held_pointer(12).expect("the resting pointer comes back at its tick");
+    assert_eq!((held.phase, held.pos, held.now_ns), (PointerPhase::Move, [20.0, 90.0], 12));
+    send(&mut comps, held.phase, held.pos, held.now_ns);
+    assert_eq!(comps.next_timer_ns(), Some(22), "each delivery may ask for the next tick");
+    send(&mut comps, PointerPhase::Move, [20.0, 50.0], 15);
+    assert_eq!(comps.next_timer_ns(), None, "moving out of the edge drops the tick");
+    send(&mut comps, PointerPhase::Move, [20.0, 95.0], 16);
+    send(&mut comps, PointerPhase::Up, [20.0, 95.0], 17);
+    assert!(comps.take_held_pointer(u64::MAX).is_none(), "a released pointer is never redelivered");
+    let moves = &comps.get(&Key::Edge).unwrap().moves;
+    assert_eq!(moves.iter().map(|(_, now)| *now).collect::<Vec<_>>(), [2, 12, 15, 16]);
+}
+
+#[test]
 fn pointer_press_rebuilds_only_interactive_component() {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
     enum PressKey { Interactive, Static, Header, Popups }

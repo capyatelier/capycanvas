@@ -99,6 +99,7 @@ pub struct Update<I = ()> {
     pub(crate) capture: CaptureAction,
     pub(crate) long_press: bool,
     pub(crate) dismiss_menu: bool,
+    pub(crate) pointer_tick: Option<u64>,
 }
 
 impl<I> Default for Update<I> {
@@ -118,6 +119,7 @@ impl<I> Update<I> {
             capture: CaptureAction::None,
             long_press: false,
             dismiss_menu: false,
+            pointer_tick: None,
         }
     }
 
@@ -131,6 +133,7 @@ impl<I> Update<I> {
             capture: CaptureAction::None,
             long_press: false,
             dismiss_menu: false,
+            pointer_tick: None,
         }
     }
 
@@ -202,6 +205,11 @@ impl<I> Update<I> {
 
     pub fn with_long_press(mut self) -> Self {
         self.long_press = true;
+        self
+    }
+
+    pub fn with_pointer_tick(mut self, due_ns: u64) -> Self {
+        self.pointer_tick = self.pointer_tick.into_iter().chain([due_ns]).min();
         self
     }
 
@@ -332,6 +340,7 @@ impl<I> Update<I> {
             capture: self.capture,
             long_press: self.long_press,
             dismiss_menu: self.dismiss_menu,
+            pointer_tick: self.pointer_tick,
         }
     }
 
@@ -339,6 +348,7 @@ impl<I> Update<I> {
         let mut out = Update {
             ops: Vec::with_capacity(self.ops.len()), consumed: self.consumed, rebuild: self.rebuild,
             ime_changed: self.ime_changed, a11y_changed: self.a11y_changed, capture: self.capture, long_press: self.long_press, dismiss_menu: self.dismiss_menu,
+            pointer_tick: self.pointer_tick,
         };
         for op in self.ops {
             match op {
@@ -360,6 +370,7 @@ impl<I> Update<I> {
         self.a11y_changed |= other.a11y_changed;
         self.long_press |= other.long_press;
         self.dismiss_menu |= other.dismiss_menu;
+        self.pointer_tick = self.pointer_tick.into_iter().chain(other.pointer_tick).min();
         if other.capture != CaptureAction::None {
             self.capture = other.capture;
         }

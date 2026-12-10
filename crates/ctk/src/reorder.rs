@@ -11,6 +11,7 @@ const EDGE_SCROLL_BAND: f32 = 20.0;
 const EDGE_SCROLL_OUTSIDE: f32 = 12.0;
 const EDGE_SCROLL_SPEED: f32 = 240.0;
 const EDGE_SCROLL_MAX_STEP_NS: u64 = 50_000_000;
+const EDGE_SCROLL_TICK_NS: u64 = 16_000_000;
 const INDICATOR_LINE_MAX_THICKNESS: f32 = 4.0;
 pub const SPRING_LOAD_NS: u64 = 600_000_000;
 pub const SLOT_REST_NS: u64 = 150_000_000;
@@ -166,14 +167,23 @@ impl<S> ReorderDrag<S> {
         (self.drag.is_released() || now_ns >= since.saturating_add(SLOT_REST_NS)).then_some(slot)
     }
 
-    pub fn edge_scroll(&mut self, viewport: Rect, now_ns: u64) -> f32 {
-        let elapsed = now_ns.saturating_sub(std::mem::replace(&mut self.moved_ns, now_ns)).min(EDGE_SCROLL_MAX_STEP_NS);
+    fn edge_direction(&self, viewport: Rect) -> f32 {
         let [x, y] = self.drag.current();
         if self.drag.is_released() || x < viewport.x || x > viewport.max_x() { return 0.0; }
-        let direction = if (viewport.y - EDGE_SCROLL_OUTSIDE..viewport.y + EDGE_SCROLL_BAND).contains(&y) { -1.0 }
-            else if (viewport.max_y() - EDGE_SCROLL_BAND..=viewport.max_y() + EDGE_SCROLL_OUTSIDE).contains(&y) { 1.0 }
-            else { 0.0 };
-        direction * EDGE_SCROLL_SPEED * elapsed as f32 * 1e-9
+        if (viewport.y - EDGE_SCROLL_OUTSIDE..viewport.y + EDGE_SCROLL_BAND).contains(&y) { -1.0 }
+        else if (viewport.max_y() - EDGE_SCROLL_BAND..=viewport.max_y() + EDGE_SCROLL_OUTSIDE).contains(&y) { 1.0 }
+        else { 0.0 }
+    }
+
+    pub fn edge_scroll(&mut self, viewport: Rect, now_ns: u64) -> f32 {
+        let elapsed = now_ns.saturating_sub(std::mem::replace(&mut self.moved_ns, now_ns)).min(EDGE_SCROLL_MAX_STEP_NS);
+        self.edge_direction(viewport) * EDGE_SCROLL_SPEED * elapsed as f32 * 1e-9
+    }
+
+    pub fn edge_scroll_due(&self, viewport: Rect, offset: f32, max_offset: f32, now_ns: u64) -> Option<u64> {
+        let direction = self.edge_direction(viewport);
+        let room = if direction < 0.0 { offset > 0.0 } else { direction > 0.0 && offset < max_offset };
+        room.then(|| now_ns.saturating_add(EDGE_SCROLL_TICK_NS))
     }
 }
 

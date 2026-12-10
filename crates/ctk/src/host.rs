@@ -1021,10 +1021,12 @@ where
     }
     let before = components.interaction_snapshot();
     let (source, phase) = (event.source, event.phase);
+    let held = event.held_at(event.now_ns);
     let (upd, transition) = {
         let mut ctx = make_ctx(state, scrolls);
         components.route_mounted_pointer(&mut ctx, hits, scrolls, event, hit)
     };
+    components.hold_pointer(held, upd.pointer_tick);
     let pressed_cursor = components.pressed_in(lane)
         .filter(|(owner, target)| current.is_none_or(|(hit, _, _)| (&hit.owner, &hit.target) != (owner, target)))
         .and_then(|(owner, target)| hits.declared_cursor(owner, target, source)).or(cursor);
