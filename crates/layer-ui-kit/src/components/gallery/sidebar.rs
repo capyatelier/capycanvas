@@ -15,7 +15,6 @@ const NESTED_ROW_H: f32 = 34.0;
 const ACTION_ROW_H: f32 = 36.0;
 const ROW_GAP: f32 = 4.0;
 const DISCLOSURE_SLOT: f32 = 24.0;
-const DISCLOSURE_DISC: f32 = 20.0;
 const NESTED_INDENT: f32 = 20.0;
 const MAX_INDENT_STEPS: usize = 4;
 const ROW_PAD_END: f32 = 10.0;
@@ -35,7 +34,6 @@ pub struct GallerySidebarItemSpec<'a> {
     pub unavailable: bool,
     pub depth: usize,
     pub expanded: Option<bool>,
-    pub disclosure_label: &'a str,
     pub is_add: bool,
     pub is_trash: bool,
     pub reconnect_label: &'a str,
@@ -90,10 +88,6 @@ fn span_x(row: Rect, rtl: bool, start: f32, width: f32) -> f32 {
 
 fn disclosure_width(phone: bool) -> f32 {
     if phone { gm::PHONE_TOUCH_TARGET } else { DISCLOSURE_SLOT }
-}
-
-fn disclosure_rect(row: Rect, rtl: bool, width: f32, depth: usize) -> Rect {
-    Rect::new(span_x(row, rtl, indent(depth), width), row.y, width, row.height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -242,7 +236,14 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
         GalleryPart::SidebarTrash => format!("gallery-sidebar-trash-{index}"),
         _ => format!("gallery-sidebar-entry-{index}"),
     };
-    let state = controls.bind_button(ctx, part, row, true, children, || button_node(author_id, item.label, row));
+    let state = controls.bind_button(ctx, part, row, true, children, || {
+        let mut node = button_node(author_id, item.label, row);
+        if let Some(expanded) = item.expanded {
+            node.set_expanded(expanded);
+            node.add_action(if expanded { accesskit::Action::Collapse } else { accesskit::Action::Expand });
+        }
+        node
+    });
     let drop_target = content.sidebar_drop_target == Some(index);
     Button::new(CapyButton::ListRow, row)
         .state(state.with(Interaction::SELECTED, item.active || drop_target))
@@ -331,34 +332,10 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     }
 
     if let Some(expanded) = item.expanded {
-        let slot = disclosure_rect(row, rtl, disclosure_width(content.phone), item.depth);
-        let hit = disclosure_rect(row, rtl, disclosure_width(content.phone).max(gm::PHONE_TOUCH_TARGET), item.depth);
-        let part = GalleryPart::SidebarDisclosure(index);
-        let state = controls.bind_button(ctx, part, hit, true, children, || {
-            let mut node = button_node(format!("gallery-sidebar-disclosure-{index}"), item.disclosure_label, hit);
-            node.set_expanded(expanded);
-            node
-        });
-        let chevron = if expanded {
-            CAPY_ICONS.dropdown_arrow
-        } else if rtl {
-            CAPY_ICONS.submenu_back
-        } else {
-            CAPY_ICONS.submenu_arrow
-        };
-        let disc = Rect::new(
-            slot.x + (slot.width - DISCLOSURE_DISC) * 0.5,
-            slot.y + (slot.height - DISCLOSURE_DISC) * 0.5,
-            DISCLOSURE_DISC,
-            DISCLOSURE_DISC,
-        );
-        Button::new(CapyButton::Ghost, disc)
-            .icon(chevron)
-            .icon_size(m.icon.chevron)
-            .circle()
-            .state(state)
-            .paint(ctx, theme);
-        parts.push((part, hit));
+        let width = disclosure_width(content.phone);
+        let slot = Rect::new(span_x(row, rtl, indent(item.depth), width), row.y, width, row.height);
+        let turn = if expanded { 90.0 } else if rtl { 180.0 } else { 0.0 };
+        ctx.declare(slot).icon(CAPY_ICONS.submenu_arrow, tokens.title_color, Some(m.icon.chevron)).atlas_rotation(turn).finish();
     }
     parts
 }

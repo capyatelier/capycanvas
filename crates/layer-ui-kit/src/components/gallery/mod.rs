@@ -81,7 +81,6 @@ pub enum GalleryPart {
     SidebarPanel,
     SidebarEntry(usize),
     SidebarReconnect(usize),
-    SidebarDisclosure(usize),
     SidebarAddFolder,
     SidebarTrash,
     SidebarDivider,

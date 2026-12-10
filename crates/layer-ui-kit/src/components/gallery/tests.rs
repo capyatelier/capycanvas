@@ -73,6 +73,7 @@ struct Bar {
     grid: Grid,
     viewport: [f32; 2],
     phone: bool,
+    rtl: bool,
     order: WindowControlOrder,
     capabilities: WindowCapabilities,
     path: Vec<(&'static str, bool)>,
@@ -92,6 +93,7 @@ impl Bar {
             grid: Grid::Drawings,
             viewport: [width, 900.0],
             phone: false,
+            rtl: false,
             order: WindowControlOrder::RIGHT,
             capabilities: WindowCapabilities::default(),
             path: path.to_vec(),
@@ -152,14 +154,12 @@ impl Bar {
             unavailable,
             depth,
             expanded: None,
-            disclosure_label: "",
             is_add: false,
             is_trash: false,
             reconnect_label: "Reconnect",
         };
         let mut sidebar_items = vec![GallerySidebarItemSpec {
             expanded: Some(self.sidebar_expanded),
-            disclosure_label: if self.sidebar_expanded { "Collapse Capy Canvas" } else { "Expand Capy Canvas" },
             ..row("Capy Canvas", Some("Documents"), Some(24), true, false, 0)
         }];
         sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, 1)));
@@ -210,7 +210,7 @@ impl Bar {
             safe_area: EdgeInsets::default(),
             keyboard_height: 0.0,
             phone: self.phone,
-            rtl: false,
+            rtl: self.rtl,
             chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), self.capabilities),
             window_control_order: self.order,
             window_control_labels: &labels,
@@ -661,7 +661,7 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
             let rows: Vec<_> = open
                 .sidebar_parts
                 .iter()
-                .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_) | GalleryPart::SidebarDisclosure(_)))
+                .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_)))
                 .copied()
                 .collect();
             assert_disjoint(&rows);
@@ -685,7 +685,7 @@ fn gallery_sidebar_layout_has_no_overlap_at_800_1440_and_360_phone_drawer() {
         let phone_rows: Vec<_> = phone_open
             .sidebar_parts
             .iter()
-            .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_) | GalleryPart::SidebarDisclosure(_)))
+            .filter(|(p, _)| !matches!(p, GalleryPart::SidebarReconnect(_)))
             .copied()
             .collect();
         assert_disjoint(&phone_rows);
@@ -878,6 +878,24 @@ fn over(dst: [f32; 4], src: [f32; 4]) -> [f32; 4] {
     [mix(0), mix(1), mix(2), 1.0]
 }
 
+#[derive(Debug)]
+struct Quad {
+    rect: Rect,
+    fill: [f32; 4],
+}
+
+fn quads(assembly: &SceneAssembly<LocalHit, u8>) -> Vec<Quad> {
+    assembly
+        .list
+        .commands
+        .iter()
+        .filter_map(|cmd| match *cmd {
+            DrawCmd::QuadSdf { rect, fill, .. } => Some(Quad { rect, fill }),
+            _ => None,
+        })
+        .collect()
+}
+
 #[test]
 fn gallery_capy_button_is_flat_at_rest_whether_the_sidebar_is_open_or_closed() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
@@ -936,24 +954,117 @@ fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window()
 }
 
 #[test]
-fn collapsing_a_location_hides_its_folders_behind_its_own_chevron() {
+fn collapsing_a_location_hides_its_folders_and_the_whole_row_is_the_caret_target() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
+            let hovered = |expanded| Bar { sidebar_progress: 1.0, sidebar_expanded: expanded, hover: Some(GalleryPart::SidebarEntry(0)), ..bar.clone_shape() };
+            for expanded in [true, false] {
+                let (mounted, scene) = hovered(expanded).mount_scene(&theme);
+                let (location, caret) = sidebar_caret(&mounted, &scene);
+                let centre = [caret.x + caret.width * 0.5, caret.y + caret.height * 0.5];
+                let owners: Vec<_> = mounted.sidebar_parts.iter().filter(|(_, rect)| rect.contains(centre)).map(|(part, _)| *part).collect();
+                assert_eq!(owners, [GalleryPart::SidebarEntry(0)], "the caret belongs to its row");
+                let hit = scene.hits.hit_test(centre).map(|(_, hit, _)| hit.part_key);
+                assert_eq!(hit, Some(GalleryPart::SidebarEntry(0).key()), "a press on the caret is the row's press");
+                let circles: Vec<_> = quads(&scene).into_iter()
+                    .filter(|q| q.rect.contains(centre) && q.rect.intersect(location) == q.rect && !same_rect(q.rect, location))
+                    .collect();
+                assert!(circles.is_empty(), "hovering the caret lights the row, not a circle of its own: {circles:?}");
+                let rest = Bar { hover: None, ..hovered(expanded) }.mount_scene(&theme).1;
+                let lit = |scene: &SceneAssembly<LocalHit, u8>| quads(scene).into_iter().find(|q| same_rect(q.rect, location)).map(|q| q.fill);
+                assert_ne!(lit(&scene), lit(&rest), "hovering over the caret highlights the row");
+            }
             let open = Bar { sidebar_progress: 1.0, sidebar_expanded: true, ..bar.clone_shape() }.mount(&theme);
             let closed = Bar { sidebar_progress: 1.0, sidebar_expanded: false, ..bar.clone_shape() }.mount(&theme);
-            let location = part_rect(&open.sidebar_parts, GalleryPart::SidebarEntry(0)).unwrap();
-            for mounted in [&open, &closed] {
-                let chevron = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarDisclosure(0)).expect("chevron button");
-                assert!(chevron.x >= location.x && chevron.max_x() <= location.max_x() && chevron.y >= location.y && chevron.max_y() <= location.max_y());
-                assert!(chevron.width < location.width * 0.25, "the row itself stays the larger target: {chevron:?}");
-                assert!(!bar.phone || chevron.width >= gm::PHONE_TOUCH_TARGET, "phone chevron is a full touch target: {chevron:?}");
-            }
             assert!(part_rect(&open.sidebar_parts, GalleryPart::SidebarEntry(1)).is_some());
             assert!(part_rect(&closed.sidebar_parts, GalleryPart::SidebarEntry(1)).is_none(), "{:?}", closed.sidebar_parts);
             let next_open = part_rect(&open.sidebar_parts, GalleryPart::SidebarEntry(2)).unwrap();
             let next_closed = part_rect(&closed.sidebar_parts, GalleryPart::SidebarEntry(2)).unwrap();
             assert!(next_closed.y < next_open.y, "the next location moves up when the folders hide");
         }
+    }
+}
+
+fn sidebar_caret(mounted: &GalleryMountedLayout, scene: &SceneAssembly<LocalHit, u8>) -> (Rect, Rect) {
+    let location = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarEntry(0)).expect("location row");
+    let caret = scene.list.commands.iter().rev()
+        .find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, .. } if rect.intersect(location) == *rect => Some(*rect),
+            _ => None,
+        })
+        .expect("location caret");
+    (location, caret)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Points {
+    Left,
+    Right,
+    Down,
+}
+
+#[derive(Debug)]
+struct CaretInk {
+    width: f32,
+    height: f32,
+    offset: [f32; 2],
+    points: Points,
+}
+
+fn sidebar_caret_ink(bar: Bar, theme: &CapyTheme) -> CaretInk {
+    const SUPERSAMPLE: f32 = 8.0;
+    let (mounted, scene) = bar.mount_scene(theme);
+    let (_, caret) = sidebar_caret(&mounted, &scene);
+    let (rect, rotation, icon) = scene.list.commands.iter()
+        .find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, rotation, icon, .. } if same_rect(*rect, caret) => Some((*rect, *rotation, *icon)),
+            _ => None,
+        })
+        .expect("location caret");
+    let svg = crate::capy_icons().svg_for_id(icon).expect("caret glyph").replace("currentColor", "#ffffff");
+    let tree = resvg::usvg::Tree::from_str(&svg, &Default::default()).unwrap();
+    let side = (rect.width * SUPERSAMPLE).round() as u32;
+    let scale = side as f32 / tree.size().width();
+    let pivot = [side as f32 * 0.5; 2];
+    let [cos, sin] = rotation.vector([1.0, 0.0]);
+    let [tx, ty] = rotation.about([0.0, 0.0], pivot);
+    let turn = resvg::tiny_skia::Transform::from_row(scale * cos, scale * sin, -scale * sin, scale * cos, tx, ty);
+    let mut pixels = resvg::tiny_skia::Pixmap::new(side, side).unwrap();
+    resvg::render(&tree, turn, &mut pixels.as_mut());
+    let inked = |x: u32, y: u32| pixels.pixel(x, y).is_some_and(|p| p.alpha() >= 128);
+    let ink: Vec<(u32, u32)> = (0..side).flat_map(|y| (0..side).map(move |x| (x, y))).filter(|&(x, y)| inked(x, y)).collect();
+    let (x0, x1) = (ink.iter().map(|p| p.0).min().unwrap(), ink.iter().map(|p| p.0).max().unwrap() + 1);
+    let (y0, y1) = (ink.iter().map(|p| p.1).min().unwrap(), ink.iter().map(|p| p.1).max().unwrap() + 1);
+    let (mid_x, mid_y) = ((x0 + x1) / 2, (y0 + y1) / 2);
+    let points = match (inked(x0, mid_y), inked(x1 - 1, mid_y), inked(mid_x, y1 - 1)) {
+        (true, false, false) => Points::Left,
+        (false, true, false) => Points::Right,
+        (false, false, true) => Points::Down,
+        edges => panic!("caret has no single tip: {edges:?}"),
+    };
+    let px = |v: u32| v as f32 / SUPERSAMPLE;
+    CaretInk {
+        width: px(x1 - x0),
+        height: px(y1 - y0),
+        offset: [(px(x0) + px(x1) - rect.width) * 0.5, (px(y0) + px(y1) - rect.height) * 0.5],
+        points,
+    }
+}
+
+#[test]
+fn sidebar_caret_keeps_one_size_and_centre_as_it_turns() {
+    let theme = CapyTheme::light_default();
+    let bar = || Bar { sidebar_progress: 1.0, ..Bar::desktop(1440.0, ROOT) };
+    let collapsed = sidebar_caret_ink(Bar { sidebar_expanded: false, ..bar() }, &theme);
+    let expanded = sidebar_caret_ink(Bar { sidebar_expanded: true, ..bar() }, &theme);
+    let mirrored = sidebar_caret_ink(Bar { sidebar_expanded: false, rtl: true, ..bar() }, &theme);
+    assert_eq!([collapsed.points, expanded.points, mirrored.points], [Points::Right, Points::Down, Points::Left]);
+    let near = |a: f32, b: f32| (a - b).abs() <= 0.25;
+    for (turned, across, along) in [(&expanded, expanded.height, expanded.width), (&mirrored, mirrored.width, mirrored.height)] {
+        assert!(near(across, collapsed.width) && near(along, collapsed.height), "{turned:?} differs in size from {collapsed:?}");
+    }
+    for caret in [&collapsed, &expanded, &mirrored] {
+        assert!(near(caret.offset[0], 0.0) && near(caret.offset[1], 0.0), "caret ink is off the disc centre: {caret:?}");
     }
 }
 

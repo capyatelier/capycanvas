@@ -645,26 +645,11 @@ impl GalleryScreenComponent {
 
         let reconnect_sidebar_label = loc.text(MessageId::GALLERY_SIDEBAR_RECONNECT);
         let disclosures = sidebar_disclosures(gallery, &state.gallery_sidebar_expanded);
-        let disclosure_labels: Vec<String> = gallery
-            .sidebar
-            .iter()
-            .zip(&disclosures)
-            .map(|(entry, expanded)| match expanded {
-                Some(open) => {
-                    let mut args = FluentArgs::new();
-                    args.set("name", entry.label.as_str());
-                    let id =
-                        if *open { MessageId::GALLERY_SIDEBAR_COLLAPSE } else { MessageId::GALLERY_SIDEBAR_EXPAND };
-                    loc.format(id, &args)
-                }
-                None => String::new(),
-            })
-            .collect();
         let sidebar_items: Vec<GallerySidebarItemSpec<'_>> = gallery
             .sidebar
             .iter()
-            .zip(disclosures.iter().zip(&disclosure_labels))
-            .map(|(entry, (expanded, disclosure_label))| GallerySidebarItemSpec {
+            .zip(&disclosures)
+            .map(|(entry, expanded)| GallerySidebarItemSpec {
                 label: &entry.label,
                 subtitle: entry.subtitle.as_deref(),
                 count: entry.count,
@@ -672,7 +657,6 @@ impl GalleryScreenComponent {
                 unavailable: entry.unavailable,
                 depth: entry.depth,
                 expanded: *expanded,
-                disclosure_label,
                 is_add: matches!(entry.kind, GallerySidebarKind::AddFolder),
                 is_trash: matches!(entry.kind, GallerySidebarKind::Trash),
                 reconnect_label: reconnect_sidebar_label.as_ref(),
@@ -1070,14 +1054,6 @@ impl GalleryScreenComponent {
             }
             GalleryPart::SidebarScrim => {
                 ctx.state_mut().gallery_phone_sidebar_open = false;
-                Update::consumed().with_rebuild()
-            }
-            GalleryPart::SidebarDisclosure(idx) => {
-                let disclosures = sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded);
-                let key = gallery.sidebar.get(idx).and_then(|entry| sidebar_key(&entry.kind));
-                if let (Some(key), Some(Some(open))) = (key, disclosures.get(idx)) {
-                    ctx.state_mut().gallery_sidebar_expanded.insert(key, !open);
-                }
                 Update::consumed().with_rebuild()
             }
             GalleryPart::SidebarAddFolder => {
@@ -1517,11 +1493,18 @@ impl GalleryScreenComponent {
         ctx: &mut CapyEventCtx<'_>,
         req: &ActionRequest,
     ) -> Option<Update<AppIntent>> {
+        let snap = ctx.state().snapshot.clone()?;
+        let gallery = &snap.gallery;
+        if let open @ (Action::Expand | Action::Collapse) = req.action {
+            let index = (0..gallery.sidebar.len()).find(|&index| GalleryPart::SidebarEntry(index).node() == req.target_node)?;
+            sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded).get(index).copied().flatten()?;
+            let key = sidebar_key(&gallery.sidebar[index].kind)?;
+            ctx.state_mut().gallery_sidebar_expanded.insert(key, open == Action::Expand);
+            return Some(Update::consumed().with_rebuild());
+        }
         if req.action != Action::Click {
             return None;
         }
-        let snap = ctx.state().snapshot.clone()?;
-        let gallery = &snap.gallery;
         for index in 0..gallery.items.len() {
             if GalleryPart::Item(index).node() == req.target_node {
                 self.focused_index = Some(index);
@@ -1530,7 +1513,7 @@ impl GalleryScreenComponent {
         }
         let crumbs = (0..gallery.path.len()).map(GalleryPart::Crumb);
         let sidebar = (0..gallery.sidebar.len()).flat_map(|index| {
-            [GalleryPart::SidebarEntry(index), GalleryPart::SidebarReconnect(index), GalleryPart::SidebarDisclosure(index)]
+            [GalleryPart::SidebarEntry(index), GalleryPart::SidebarReconnect(index)]
         });
         for part in crumbs.chain(sidebar).chain([
             GalleryPart::Capy,
@@ -3730,7 +3713,7 @@ mod tests {
     }
 
     #[test]
-    fn only_the_active_location_starts_expanded_and_its_chevrons_toggle_folders_for_the_session() {
+    fn only_the_active_location_starts_expanded_and_its_row_expands_and_collapses_folders_for_the_session() {
         use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
@@ -3786,33 +3769,31 @@ mod tests {
             host.build_accessibility_tree()
         };
         let find = |tree: &accesskit::TreeUpdate, label: &str| {
-            tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).map(|(id, node)| (*id, node.is_expanded()))
+            tree.nodes.iter().find(|(_, node)| node.label() == Some(label)).map(|(id, node)| (*id, node.is_expanded(), node.supports_action(accesskit::Action::Expand), node.supports_action(accesskit::Action::Collapse)))
         };
-        let click = |host: &mut WorkspaceHost, node| {
-            host.apply_accessibility_action(
-                accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None },
-                3,
-            )
+        let act = |host: &mut WorkspaceHost, action, node| {
+            host.apply_accessibility_action(accesskit::ActionRequest { action, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None }, 3)
         };
 
         rebuild(&mut host);
         let tree = rebuild(&mut host);
-        assert_eq!(find(&tree, "Collapse Capy Canvas").map(|(_, e)| e), Some(Some(true)));
-        assert_eq!(find(&tree, "Expand Comics").map(|(_, e)| e), Some(Some(false)));
+        let (capy, comics) = (find(&tree, "Capy Canvas").unwrap(), find(&tree, "Comics").unwrap());
+        assert_eq!((capy.1, capy.2, capy.3), (Some(true), false, true), "the row itself reports and offers collapsing");
+        assert_eq!((comics.1, comics.2, comics.3), (Some(false), true, false));
         assert!(find(&tree, "Studies").is_some() && find(&tree, "Issue 1").is_none());
+        assert!(!tree.nodes.iter().any(|(_, node)| node.author_id().is_some_and(|id| id.starts_with("gallery-sidebar-disclosure"))));
 
-        let (expand, _) = find(&tree, "Expand Comics").unwrap();
-        let out = click(&mut host, expand);
+        let out = act(&mut host, accesskit::Action::Expand, comics.0);
         assert!(!out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(_))), "expanding is view state, not a saved setting");
         let tree = rebuild(&mut host);
-        assert_eq!(find(&tree, "Collapse Comics").map(|(_, e)| e), Some(Some(true)));
+        assert_eq!(find(&tree, "Comics").map(|found| found.1), Some(Some(true)));
         assert!(find(&tree, "Issue 1").is_some());
 
-        let (collapse, _) = find(&tree, "Collapse Capy Canvas").unwrap();
-        click(&mut host, collapse);
+        act(&mut host, accesskit::Action::Collapse, capy.0);
         let tree = rebuild(&mut host);
-        assert_eq!(find(&tree, "Expand Capy Canvas").map(|(_, e)| e), Some(Some(false)));
+        assert_eq!(find(&tree, "Capy Canvas").map(|found| found.1), Some(Some(false)));
         assert!(find(&tree, "Studies").is_none() && find(&tree, "Issue 1").is_some());
+        assert_eq!(find(&tree, "Recently deleted").map(|found| found.1), Some(None), "a row without folders has no expanded state");
     }
 
     #[test]
@@ -3867,16 +3848,13 @@ mod tests {
             gallery_actions(&host.apply_accessibility_action(request, 3).ops)
         };
         let expanded = |tree: &accesskit::TreeUpdate, index: usize| {
-            node(tree, &format!("gallery-sidebar-disclosure-{index}")).and_then(|(_, node)| node.is_expanded())
+            node(tree, &format!("gallery-sidebar-entry-{index}")).and_then(|(_, node)| node.is_expanded())
         };
         let shows = |tree: &accesskit::TreeUpdate, index: usize| node(tree, &format!("gallery-sidebar-entry-{index}")).is_some();
 
         settle(&mut host);
         let tree = settle(&mut host).0;
         assert_eq!((expanded(&tree, 1), expanded(&tree, 2), shows(&tree, 3)), (Some(true), Some(false), false));
-        let chevron = node(&tree, "gallery-sidebar-disclosure-2").unwrap().1.bounds().unwrap();
-        let faces = node(&tree, "gallery-sidebar-entry-2").unwrap().1.bounds().unwrap();
-        assert!(chevron.height() >= faces.height() && chevron.width() >= f64::from(layer_ui_kit::metrics::gallery::PHONE_TOUCH_TARGET), "{chevron:?}");
 
         assert_eq!(click(&mut host, &tree, 1), [], "the shown row toggles without leaving");
         let tree = settle(&mut host).0;
@@ -3893,15 +3871,28 @@ mod tests {
         let tree = settle(&mut host).0;
         assert_eq!((expanded(&tree, 4), expanded(&tree, 1), expanded(&tree, 2)), (None, Some(true), Some(true)), "a row without folders only opens");
 
-        let chevron = node(&tree, "gallery-sidebar-disclosure-2").unwrap().1.bounds().unwrap();
-        let at = [chevron.x1 as f32 - 2.0, ((chevron.y0 + chevron.y1) * 0.5) as f32];
-        let (_, seq, now) = settle(&mut host);
-        let press = |phase, time| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, at, viewport, time);
-        host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Down, now + 1), seq, None);
-        let pointed = gallery_actions(&host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Up, now + 2), seq, None).ops);
-        assert_eq!(pointed, [], "the far edge of the chevron's target toggles without opening");
-        let tree = settle(&mut host).0;
-        assert_eq!((expanded(&tree, 2), shows(&tree, 3)), (Some(false), false));
+        let studies = node(&tree, "gallery-sidebar-entry-1").unwrap().1.bounds().unwrap();
+        let faces = node(&tree, "gallery-sidebar-entry-2").unwrap().1.bounds().unwrap();
+        let mut press_at = |host: &mut WorkspaceHost, at: [f32; 2]| {
+            let (_, seq, now) = settle(host);
+            let press = |phase, time| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, at, viewport, time);
+            host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Down, now + 1), seq, None);
+            let actions = gallery_actions(&host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Up, now + 2), seq, None).ops);
+            let tree = settle(host).0;
+            (actions, expanded(&tree, 1), expanded(&tree, 2))
+        };
+        let across = |row: accesskit::Rect, x: f64| [(row.x0 + x) as f32, ((row.y0 + row.y1) * 0.5) as f32];
+        let text = press_at(&mut host, across(faces, faces.width() * 0.6));
+        assert_eq!(text, (vec![GalleryAction::EnterStack { name: "Studies/Faces".into() }], Some(true), Some(true)));
+        for x in (2..64).step_by(4) {
+            assert_eq!(press_at(&mut host, across(faces, f64::from(x))), text, "a press {x} px into the row, caret included, is the row's press");
+        }
+        let mut open = text.1;
+        for x in (2..64).step_by(4) {
+            let (actions, now_open, _) = press_at(&mut host, across(studies, f64::from(x)));
+            assert_eq!((actions, now_open), (vec![], open.map(|open| !open)), "a press {x} px into the shown row toggles it");
+            open = now_open;
+        }
     }
 
     #[test]
