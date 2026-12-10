@@ -180,6 +180,7 @@ pub(crate) struct HostState {
     pub(crate) requested_tile_images: RefCell<Vec<crate::TileImageRequest>>,
     pub(crate) requested_brush_swatches: RefCell<Vec<u32>>,
     pub(crate) screen_switch: ctk::ScreenSwitch,
+    pub(crate) canvas_cursor: CursorIcon,
     pub(crate) gallery_screen_last: Option<layer_ui::gallery::ScreenMode>,
     pub(crate) gallery_sidebar_open: bool,
     pub(crate) gallery_phone_sidebar_open: bool,
@@ -253,6 +254,7 @@ impl HostState {
             requested_tile_images: RefCell::new(Vec::new()),
             requested_brush_swatches: RefCell::new(Vec::new()),
             screen_switch: ctk::ScreenSwitch::new(ctk::ScreenTarget::Primary),
+            canvas_cursor: CursorIcon::Default,
             gallery_screen_last: None,
             gallery_sidebar_open: false,
             gallery_phone_sidebar_open: false,
@@ -646,6 +648,13 @@ impl WorkspaceHost {
     pub fn desired_cursor(&self) -> CursorIcon { self.state.desired_cursor() }
     pub fn cursor_decision(&self) -> ctk::CursorDecision { self.state.cursor_decision() }
     pub fn set_canvas_cursor_hint(&mut self, cursor: CursorIcon) -> bool {
+        self.state.canvas_cursor = cursor;
+        self.sync_canvas_cursor()
+    }
+    fn sync_canvas_cursor(&mut self) -> bool {
+        let switch = &self.state.screen_switch;
+        let canvas_live = !switch.is_animating() && switch.target() == ctk::ScreenTarget::Primary;
+        let cursor = if canvas_live { self.state.canvas_cursor } else { CursorIcon::Default };
         self.state.set_canvas_cursor_hint(cursor)
     }
     pub fn next_timer_ns(&self) -> Option<u64> {
@@ -2091,6 +2100,7 @@ impl WorkspaceHost {
     fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
         if self.inputs.presented_seq() == 0 { self.sync_popup_viewport(vp); }
         let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
+        self.sync_canvas_cursor();
         self.capture_layout_semantics();
         built.chrome = self.changed_session_facts();
         built

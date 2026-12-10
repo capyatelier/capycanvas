@@ -1194,6 +1194,38 @@ fn closing_right_after_opening_the_gallery_finishes_saving_the_painted_drawing_f
     std::fs::remove_dir_all(directory).unwrap();
 }
 
+#[test]
+fn opening_a_drawing_from_the_gallery_keeps_the_arrow_until_the_canvas_is_live() {
+    use ctk_scene::CursorIcon;
+    let timeout = Duration::from_secs(10);
+    let directory = unique_workspaces_dir("gallery-open-cursor");
+    let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1200, 900]).with_storage_roots(roots)).unwrap();
+    headless.open_new_drawing_from_gallery(Duration::from_secs(30)).unwrap();
+    let app = headless.app();
+    headless.wait_settled(timeout).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+    headless.wait_gallery_ready(timeout).unwrap();
+    let tile = rect_center(app.target_rect(TargetQuery::GalleryItem(0)).unwrap());
+    headless.pointer_move(tile);
+    assert!(headless.wait_until(timeout, || { headless.advance_ms(16); app.sync_ui(); headless.sync_shell(); app.applied_cursor() == CursorIcon::Pointer }),
+        "gallery hover shows {:?}", app.applied_cursor());
+    headless.pointer_click(tile);
+    let mut cursors = vec![app.applied_cursor()];
+    assert!(headless.wait_until(timeout, || {
+        headless.advance_ms(16);
+        app.sync_ui();
+        headless.sync_shell();
+        cursors.push(app.applied_cursor());
+        app.ui_settled() && app.applied_cursor() == CursorIcon::Hidden
+    }), "the brush cursor returns once the canvas is live: {cursors:?}");
+    cursors.dedup();
+    assert_eq!(cursors, [CursorIcon::Pointer, CursorIcon::Default, CursorIcon::Hidden],
+        "the arrow shows from the click until the canvas is live under it");
+    headless.close();
+    std::fs::remove_dir_all(directory).unwrap();
+}
+
 fn unique_workspaces_dir(tag: &str) -> std::path::PathBuf {
     static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
