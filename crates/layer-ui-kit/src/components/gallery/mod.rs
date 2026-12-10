@@ -74,8 +74,6 @@ pub enum GalleryPart {
     BannerSecondary,
     BannerDismiss,
     ImportCancel,
-    EmptyNew,
-    EmptyImport,
     SidebarScrim,
     SidebarPanel,
     SidebarEntry(usize),
@@ -116,14 +114,6 @@ pub struct GalleryImportProgressSpec<'a> {
     pub label: &'a str,
     pub cancel_label: &'a str,
     pub fraction: f32,
-}
-
-pub struct GalleryEmptySpec<'a> {
-    pub new_label: &'a str,
-    pub import_label: &'a str,
-    pub note: Option<&'a str>,
-    pub can_create: bool,
-    pub can_import: bool,
 }
 
 pub struct GalleryRenameSpec<'a> {
@@ -219,6 +209,7 @@ pub struct GalleryScreenContent<'a> {
     pub zen_icon: &'static str,
     pub back_label: &'a str,
     pub more_label: &'a str,
+    pub new_label: &'a str,
     pub new_drawing_label: &'a str,
     pub is_trash: bool,
     pub trash_note: Option<&'a str>,
@@ -246,8 +237,7 @@ pub struct GalleryScreenContent<'a> {
     pub can_select: bool,
     pub banner: Option<GalleryBannerSpec<'a>>,
     pub import_progress: Option<GalleryImportProgressSpec<'a>>,
-    pub empty: GalleryEmptySpec<'a>,
-    pub show_empty: bool,
+    pub empty_note: Option<&'a str>,
     pub hidden_hero_index: Option<usize>,
     pub sidebar_progress: f32,
     pub sidebar_width: f32,
@@ -640,16 +630,8 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
     let mut grid_children = Vec::new();
     let mut rename_rect = None;
 
-    if content.show_empty {
-        empty::paint_empty_state(
-            ctx,
-            &mut controls,
-            theme,
-            &tokens,
-            spec.scroll_viewport,
-            &content.empty,
-            &mut root_children,
-        );
+    if let Some(note) = content.empty_note {
+        empty::paint_empty_note(ctx, &tokens, spec.scroll_viewport, note);
     } else if !content.items.is_empty() {
         for slot in visible_range.clone() {
             let index = content.arrangement.map_or(slot, |arrangement| arrangement.item_at(slot));

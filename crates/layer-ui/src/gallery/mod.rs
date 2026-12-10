@@ -713,8 +713,6 @@ pub struct GalleryState {
     #[serde(default)]
     pub listed: bool,
     #[serde(default)]
-    pub saving_count: usize,
-    #[serde(default)]
     pub creating_new: bool,
     pub select_mode: bool,
     pub selected: BTreeSet<GalleryRef>,
@@ -1987,16 +1985,7 @@ impl GalleryState {
         let items = self.visible_items(localization);
         let trash_note = matches!(self.route, GalleryRoute::Trash)
             .then(|| localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string());
-        let has_open_tab = self
-            .effective_drawings()
-            .any(|d| d.deleted_ms.is_none() && d.open_tab.is_some());
-        let open_drawing_hides_empty_state = matches!(self.route, GalleryRoute::Root) && has_open_tab;
-        let empty = self.listed
-            && items.is_empty()
-            && self.saving_count == 0
-            && !self.creating_new
-            && self.import_progress.is_none()
-            && !open_drawing_hides_empty_state;
+        let empty = self.listed && items.is_empty() && matches!(self.route, GalleryRoute::Trash);
         let import_progress = self
             .import_progress
             .as_ref()

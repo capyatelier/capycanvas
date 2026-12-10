@@ -310,7 +310,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
         actions.push(ActionChip {
             part: GalleryPart::NewDrawing,
             author_id: "gallery-new",
-            label: content.empty.new_label,
+            label: content.new_label,
             a11y_label: content.new_drawing_label,
             icon: Some("list-add-symbolic"),
             class: CapyButton::Suggested,

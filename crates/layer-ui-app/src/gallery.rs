@@ -20,7 +20,7 @@ use layer_ui::gallery::{
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
-    GalleryArrangement, GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec, GalleryEmptySpec,
+    GalleryArrangement, GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec,
     GalleryImportProgressSpec, GalleryImportableSpec, GalleryItemSpec, GalleryLayoutSpec, GalleryPart, GalleryRenameSpec,
     GalleryScreenContent, GallerySidebarItemSpec, GalleryStackPicture, GalleryStackSpec, TransitionHeroImages,
     mount_gallery_screen, paint_transition_hero,
@@ -596,14 +596,6 @@ impl GalleryScreenComponent {
             }
         });
 
-        let empty = GalleryEmptySpec {
-            new_label: new_label.as_ref(),
-            import_label: import_label.as_ref(),
-            note: (!matches!(gallery.route, GalleryRoute::Root)).then_some(no_drawings_label.as_ref()),
-            can_create: !is_trash,
-            can_import: !is_trash,
-        };
-
         let rename = rename_index_for(gallery).and_then(|index| {
             let draft = gallery.rename.as_ref()?;
             state.gallery_rename.is_open().then_some(GalleryRenameSpec {
@@ -674,6 +666,7 @@ impl GalleryScreenComponent {
             zen_icon: snap.settings.settings.zen_icon.icon(),
             back_label: back_label.as_ref(),
             more_label: more_label.as_ref(),
+            new_label: new_label.as_ref(),
             new_drawing_label: new_drawing_label.as_ref(),
             is_trash,
             trash_note: gallery.trash_note.as_deref(),
@@ -701,8 +694,7 @@ impl GalleryScreenComponent {
             can_select: !is_trash && !gallery.items.is_empty(),
             banner,
             import_progress,
-            empty,
-            show_empty: gallery.empty,
+            empty_note: gallery.empty.then_some(no_drawings_label.as_ref()),
             hidden_hero_index: f.gallery_hidden_hero_index,
             sidebar_progress: f.gallery_sidebar_progress,
             sidebar_width: f.gallery_sidebar_width,
@@ -1142,8 +1134,8 @@ impl GalleryScreenComponent {
             GalleryPart::BulkMore => {
                 self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(&snap.settings.localization))
             }
-            GalleryPart::NewDrawing | GalleryPart::EmptyNew => action_update(GalleryAction::CreateNew),
-            GalleryPart::Import | GalleryPart::EmptyImport => action_update(GalleryAction::Import),
+            GalleryPart::NewDrawing => action_update(GalleryAction::CreateNew),
+            GalleryPart::Import => action_update(GalleryAction::Import),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
             GalleryPart::SelectAll => action_update(GalleryAction::SelectAll),
             GalleryPart::BulkShare => action_update(GalleryAction::Share { targets: selected_targets(gallery) }),
@@ -1511,9 +1503,7 @@ impl GalleryScreenComponent {
             GalleryPart::More,
             GalleryPart::Back,
             GalleryPart::NewDrawing,
-            GalleryPart::EmptyNew,
             GalleryPart::Import,
-            GalleryPart::EmptyImport,
             GalleryPart::SelectToggle,
             GalleryPart::SelectAll,
             GalleryPart::BulkShare,

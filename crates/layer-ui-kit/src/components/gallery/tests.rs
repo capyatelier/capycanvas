@@ -35,7 +35,6 @@ impl<F: FnMut(&mut PaintCtx<'_, LocalHit, u8>)> Component for Probe<F> {
 enum Grid {
     Drawings,
     Tiles,
-    EmptyFolder,
     EmptyTrash,
 }
 
@@ -134,13 +133,6 @@ impl Bar {
         };
         let crumbs: Vec<Crumb<'_>> = self.path.iter().map(|&(label, link)| Crumb { label, link }).collect();
         let pool = StableTransformPool::new();
-        let empty = GalleryEmptySpec {
-            new_label: "New drawing",
-            import_label: "Import",
-            note: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash).then_some("No drawings"),
-            can_create: true,
-            can_import: true,
-        };
         let folder_labels: Vec<String> = (1..=self.sidebar_folders)
             .map(|i| if i == 1 { "Studies".to_owned() } else { format!("Issue {i:02}") })
             .collect();
@@ -201,7 +193,7 @@ impl Bar {
                     aspect_ratio: None,
                 }),
             ]).collect(),
-            Grid::EmptyFolder | Grid::EmptyTrash => Vec::new(),
+            Grid::EmptyTrash => Vec::new(),
         };
         let content = GalleryScreenContent {
             viewport: self.viewport,
@@ -217,6 +209,7 @@ impl Bar {
             zen_icon: "capy-looking-up",
             back_label: "Back",
             more_label: "More",
+            new_label: "New",
             new_drawing_label: "New drawing",
             is_trash: self.grid == Grid::EmptyTrash,
             trash_note: (self.grid == Grid::EmptyTrash).then_some(TRASH_NOTE),
@@ -244,8 +237,7 @@ impl Bar {
             can_select: true,
             banner: None,
             import_progress: None,
-            empty,
-            show_empty: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash),
+            empty_note: (self.grid == Grid::EmptyTrash).then_some("No drawings"),
             hidden_hero_index: None,
             sidebar_progress: self.sidebar_progress,
             sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
@@ -749,6 +741,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     zen_icon: "capy-looking-up",
                     back_label: "Back",
                     more_label: "More",
+                    new_label: "New",
                     new_drawing_label: "New drawing",
                     is_trash: false,
                     trash_note: None,
@@ -775,14 +768,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     can_create: true,
                     can_select: true,
                     banner: None,
-                    empty: GalleryEmptySpec {
-                        new_label: "New drawing",
-                        import_label: "Import",
-                        note: None,
-                        can_create: true,
-                        can_import: true,
-                    },
-                    show_empty: false,
+                    empty_note: None,
                     hidden_hero_index: None,
                     sidebar_progress: 0.0,
                     sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
@@ -1324,18 +1310,13 @@ fn every_gallery_tile_and_the_open_flight_share_the_panel_corner() {
 }
 
 #[test]
-fn an_empty_folder_or_recently_deleted_shows_one_muted_centred_line_and_nothing_else() {
+fn an_empty_recently_deleted_shows_one_muted_centred_line_and_nothing_else() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         let tokens = theme.gallery_tokens();
-        for (bar, grid) in [
-            (Bar::desktop(1440.0, STACK), Grid::EmptyFolder),
-            (Bar::phone(390.0, STACK), Grid::EmptyFolder),
-            (Bar::desktop(1440.0, ROOT), Grid::EmptyTrash),
-            (Bar::phone(390.0, ROOT), Grid::EmptyTrash),
-        ] {
-            let (mounted, assembly) = Bar { grid, ..bar.clone_shape() }.mount_scene(&theme);
+        for bar in [Bar::desktop(1440.0, ROOT), Bar::phone(390.0, ROOT)] {
+            let (mounted, assembly) = Bar { grid: Grid::EmptyTrash, ..bar.clone_shape() }.mount_scene(&theme);
             let notes = assembly.list.commands.iter().filter(|cmd| matches!(cmd, DrawCmd::TextRun(run) if &*run.text == TRASH_NOTE)).count();
-            assert_eq!(notes, usize::from(grid == Grid::EmptyTrash), "the Recently deleted note shows once, at the top");
+            assert_eq!(notes, 1, "the Recently deleted note shows once, at the top");
             let grid = mounted.spec.scroll_viewport;
             let inside = |r: &Rect| r.intersect(grid).width > 0.01 && r.intersect(grid).height > 0.01;
             let shown: Vec<_> = assembly

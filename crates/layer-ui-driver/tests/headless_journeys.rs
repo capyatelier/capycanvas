@@ -1218,7 +1218,7 @@ fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints
     app.dispatch(UiAction::NewDrawing { action: NewDrawingAction::Cancel }).unwrap();
     assert!(settled(&|s| s.document.new_drawing.is_none()));
     headless.wait_gallery_ready(timeout).unwrap();
-    assert!(settled(&|s| s.gallery.screen == ScreenMode::Gallery && s.gallery.empty), "Cancel stays in the empty gallery");
+    assert!(settled(&|s| s.gallery.screen == ScreenMode::Gallery && s.gallery.items.is_empty()), "Cancel stays in the empty gallery");
     headless.open_new_drawing_from_gallery(timeout).unwrap();
     assert!(settled(&|s| s.gallery.screen == ScreenMode::Canvas), "Create opens the canvas");
 

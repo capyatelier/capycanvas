@@ -543,23 +543,10 @@ fn save_folder_policy_and_localized_folder_labels() {
 }
 
 #[test]
-fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
+fn pending_tiles_list_until_their_saved_drawing_supersedes_them() {
     let en = Localizer::shared(UiLanguage::English);
     let caps = GalleryCapabilities::default();
-    let mut state = GalleryState::default();
-
-    assert!(!state.view(caps, false, &en).empty, "unlisted gallery must not flash empty state");
-
-    state.listed = true;
-    assert!(state.view(caps, false, &en).empty, "listed empty gallery with nothing open or saving shows empty state");
-
-    state.saving_count = 1;
-    assert!(!state.view(caps, false, &en).empty);
-    state.saving_count = 0;
-
-    state.creating_new = true;
-    assert!(!state.view(caps, false, &en).empty);
-    state.creating_new = false;
+    let mut state = GalleryState { listed: true, ..Default::default() };
 
     let pending_id = GalleryRef::pending(FolderId::primary(), 7);
     assert!(pending_id.is_pending());
@@ -580,7 +567,6 @@ fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
         importing: false,
     });
     let view = state.view(caps, true, &en);
-    assert!(!view.empty);
     assert_eq!(view.items.len(), 1);
     assert_eq!(view.items[0].name(), "Untitled 1");
     assert_eq!(state.existing_names_in_scope(None), vec!["Untitled 1"]);
@@ -593,25 +579,31 @@ fn gallery_empty_state_waits_for_listing_saves_creation_and_pending_tiles() {
 }
 
 #[test]
-fn an_empty_folder_shows_its_empty_state_while_a_drawing_is_open_and_the_root_keeps_hiding_it() {
+fn only_an_empty_recently_deleted_shows_an_empty_state() {
     let en = Localizer::shared(UiLanguage::English);
     let caps = GalleryCapabilities::default();
-    let mut state = GalleryState { listed: true, ..Default::default() };
-    state.subdirectories.push((FolderId::primary(), "Studies".into()));
-    let mut open = drawing(FolderId::primary(), "Open.capy", "Open", None, 600);
+    let shows_empty_state = |state: &GalleryState, route: &GalleryRoute| {
+        let view = GalleryState { route: route.clone(), ..state.clone() }.view(caps, false, &en);
+        assert!(view.items.is_empty(), "{route:?} has nothing in it");
+        view.empty
+    };
+    let mut nothing_open = GalleryState { listed: true, ..Default::default() };
+    let mut open = drawing(FolderId::fallback(), "Open.capy", "Open", None, 600);
     open.open_tab = Some(3);
-    state.drawings.push(open);
-
-    state.route = GalleryRoute::Stack { name: "Studies".into() };
-    let in_folder = state.view(caps, false, &en);
-    assert!(in_folder.items.is_empty());
-    assert!(in_folder.empty, "an empty folder shows its empty state although a drawing is open elsewhere");
-
-    state.route = GalleryRoute::Root;
-    state.active_location = Some(FolderId::fallback());
-    let root = state.view(caps, false, &en);
-    assert!(root.items.is_empty());
-    assert!(!root.empty, "the root view hides the empty state while a drawing is open");
+    let mut drawing_open = GalleryState { drawings: vec![open], active_location: Some(FolderId::primary()), ..nothing_open.clone() };
+    assert!(!shows_empty_state(&GalleryState::default(), &GalleryRoute::Trash), "an unlisted Recently deleted shows nothing yet");
+    for state in [&nothing_open, &drawing_open] {
+        assert!(!shows_empty_state(state, &GalleryRoute::Root), "the top level shows nothing in the middle");
+        assert!(shows_empty_state(state, &GalleryRoute::Trash), "Recently deleted shows its empty view");
+    }
+    for state in [&mut nothing_open, &mut drawing_open] {
+        state.subdirectories = ["Sketches", "Studies", "Studies/Faces"].map(|path| (FolderId::primary(), path.to_owned())).to_vec();
+    }
+    for folder in ["Sketches", "Studies/Faces"] {
+        let route = GalleryRoute::Stack { name: folder.into() };
+        assert!(!shows_empty_state(&nothing_open, &route), "{folder} shows nothing in the middle");
+        assert!(!shows_empty_state(&drawing_open, &route), "{folder} shows nothing in the middle with a drawing open");
+    }
 }
 
 #[test]

@@ -336,10 +336,6 @@ pub mod gallery {
     pub const BANNER_PAD_X: f32 = 16.0;
     pub const BANNER_GAP: f32 = 10.0;
     pub const TRASH_NOTE_HEIGHT: f32 = 34.0;
-    pub const EMPTY_MARK_SIZE: f32 = 112.0;
-    pub const EMPTY_GAP: f32 = 16.0;
-    pub const EMPTY_BUTTON_HEIGHT: f32 = 40.0;
-    pub const EMPTY_BUTTON_WIDTH: f32 = 184.0;
     pub const RENAME_FIELD_HEIGHT: f32 = 28.0;
     pub const RENAME_ERROR_HEIGHT: f32 = 16.0;
     pub const IMPORT_PROGRESS_HEIGHT: f32 = 46.0;

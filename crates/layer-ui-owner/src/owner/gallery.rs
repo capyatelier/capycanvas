@@ -811,7 +811,6 @@ impl OwnerGallery {
                 .iter()
                 .find_map(|(&tab_id, tab)| (tab.saved_ref() == Some(&drawing.id)).then_some(tab_id));
         }
-        self.state.saving_count = self.in_flight_writes.len();
     }
 
     pub(super) fn view(
@@ -6886,7 +6885,7 @@ mod tests {
             !owner.runtime().snapshot.gallery.can_return_to_canvas,
             "idle startup blank tab does not offer return to canvas"
         );
-        assert!(owner.runtime().snapshot.gallery.empty);
+        assert!(owner.runtime().snapshot.gallery.items.is_empty());
         drop(owner);
 
         let mut owner2 = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
@@ -7515,7 +7514,6 @@ mod tests {
         }));
 
         let mid = &owner.runtime().snapshot.gallery;
-        assert!(!mid.empty, "leaving a dirty drawing must never flash empty state");
         assert_eq!(mid.items.len(), 1, "leaving drawing must appear as a real tile immediately");
         let pending_ref = mid.active_drawing.clone().expect("active_drawing targets pending tile");
         assert!(pending_ref.is_pending());
@@ -7535,7 +7533,6 @@ mod tests {
                 && owner.runtime().gallery.state.pending_drawings.is_empty()
         }));
         assert_eq!(owner.runtime().snapshot.gallery.items.len(), 1);
-        assert!(!owner.runtime().snapshot.gallery.empty);
         assert_eq!(capy_files_in(&gallery_dir).len(), 1);
 
         drop(owner);
@@ -7583,7 +7580,7 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().snapshot.gallery.screen == ScreenMode::Gallery
-                && owner.runtime().snapshot.gallery.empty
+                && owner.runtime().snapshot.gallery.items.is_empty()
         }));
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
@@ -8333,7 +8330,8 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.screen == ScreenMode::Gallery
-                && owner.runtime().snapshot.gallery.empty
+                && owner.runtime().gallery.state.listed
+                && owner.runtime().snapshot.gallery.items.is_empty()
         }));
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
@@ -8356,10 +8354,6 @@ mod tests {
             .collect();
         let after_create = create_snaps.last().expect("Create must publish a snapshot");
         assert!(
-            !after_create.gallery.empty,
-            "empty state must be gone on the same frame as Create"
-        );
-        assert!(
             matches!(after_create.gallery.items.first(), Some(GalleryItem::Drawing(d)) if d.name == "Fresh"),
             "pending tile must appear at slot 0 on Create, got {:?}",
             after_create.gallery.items
@@ -8377,10 +8371,6 @@ mod tests {
             })
             .collect();
         for snap in &adopted_snaps {
-            assert!(
-                !snap.gallery.empty,
-                "empty state must stay gone while transitioning from Create to Canvas"
-            );
             assert!(
                 matches!(snap.gallery.items.first(), Some(GalleryItem::Drawing(d)) if d.name == "Fresh"),
                 "pending tile must stay at slot 0 through transition, got {:?}",
