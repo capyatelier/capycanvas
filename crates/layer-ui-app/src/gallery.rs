@@ -1379,6 +1379,7 @@ mod tests {
 
     use crate::tests::{apply_host_measurements, test_session_with_preset};
     use crate::{AppOutputOp, SessionCommand, WorkspaceHost};
+    use layer_ui_kit::components::gallery::GalleryPart;
 
     fn key(keysym: u32) -> KeyPress {
         KeyPress {
@@ -2986,6 +2987,78 @@ mod tests {
         let (mut host, _) = rename_host();
         let escape = host.key_event(&key(KEYSYM_ESCAPE), 2_000_000_000);
         assert_eq!(gallery_actions(&escape.ops), vec![GalleryAction::CancelRename]);
+    }
+
+    fn studies_stack(count: usize) -> GalleryItem {
+        GalleryItem::Stack(GalleryStack {
+            name: "Studies".into(),
+            count,
+            cover: None,
+            cover_size: Some([1920, 1080]),
+            modified_ms: 1_700_000_000_000,
+            has_open_tab: false,
+            has_on_this_device: false,
+            is_trash: false,
+        })
+    }
+
+    fn gallery_host(viewport: [f32; 2], view: GalleryView) -> WorkspaceHost {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+        host
+    }
+
+    fn gallery_part_rect(host: &WorkspaceHost, part: GalleryPart) -> ctk_scene::Rect {
+        let layout = host.latest_layout();
+        layout
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| (layout.parts.gallery(*hit) == Some(part)).then_some(*rect))
+            .unwrap_or_else(|| panic!("{part:?} has a hit region"))
+    }
+
+    fn rect_center(rect: ctk_scene::Rect) -> [f32; 2] {
+        [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+    }
+
+    #[test]
+    fn only_the_picture_opens_a_tile_its_name_renames_and_its_size_line_does_nothing() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false), studies_stack(2)],
+            ..GalleryView::default()
+        };
+        let mut host = gallery_host(viewport, view);
+        let picture = gallery_part_rect(&host, GalleryPart::Item(0));
+        let name = gallery_part_rect(&host, GalleryPart::ItemTitle(0));
+        let cover = gallery_part_rect(&host, GalleryPart::Item(1));
+        let folder_name = gallery_part_rect(&host, GalleryPart::ItemTitle(1));
+        let mut now = 2_000_000_000;
+        let mut click = |host: &mut WorkspaceHost, at: [f32; 2]| {
+            now += 1_000_000_000;
+            gallery_actions(&host.pointer_click(at, viewport, now).ops)
+        };
+        let alpha = sample_ref("Alpha");
+        assert_eq!(click(&mut host, rect_center(picture)), vec![GalleryAction::OpenDrawing { target: alpha.clone() }]);
+        assert_eq!(click(&mut host, rect_center(cover)), vec![GalleryAction::EnterStack { name: "Studies".into() }]);
+        assert_eq!(
+            click(&mut host, rect_center(name)),
+            vec![GalleryAction::BeginRename { target: RenameTarget::Drawing(alpha) }]
+        );
+        assert_eq!(
+            click(&mut host, rect_center(folder_name)),
+            vec![GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies".into() } }]
+        );
+        let size_line = [name.x + name.width * 0.5, name.max_y() + 8.0];
+        assert!(click(&mut host, size_line).is_empty(), "the size line does nothing");
+        let beside_picture = [picture.x + picture.width * 0.5, picture.y - 12.0];
+        assert!(click(&mut host, beside_picture).is_empty(), "the cell outside the picture does nothing");
     }
 
     #[test]

@@ -30,6 +30,11 @@ pub fn stack_layers(spec: &GalleryLayoutSpec, cell: Rect, cover_aspect: Option<f
     StackLayers { cover, sheets }
 }
 
+pub(crate) fn stack_hit_rect(front: Rect) -> Rect {
+    let lift = gm::STACK_SHEET_RISE * 2.0;
+    Rect::new(front.x, front.y - lift, front.width, front.height + lift)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
@@ -126,7 +131,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
         shape: MountedHitShape::Rect,
     }
-    .bind(ctx, controls.owner, cell, spec.scroll_viewport);
+    .bind(ctx, controls.owner, stack_hit_rect(front), spec.scroll_viewport);
 
     if bound.is_some() && ctx.declares_a11y() {
         let a11y_label = stack.a11y_label.to_owned();
@@ -153,6 +158,10 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         title_el = title_el.text_wrap(TextWrap::Word);
     }
     title_el.finish();
+    if !stack.is_trash {
+        let title_hit = controls.hit(GalleryPart::ItemTitle(index));
+        ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
+    }
 
     let detail_y = title_rect.max_y() + 2.0;
     let detail_h = (caption.max_y() - detail_y).max(0.0);

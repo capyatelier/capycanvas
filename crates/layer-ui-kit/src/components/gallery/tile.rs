@@ -270,7 +270,7 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
         spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
         shape: MountedHitShape::Rect,
     }
-    .bind(ctx, controls.owner, cell, spec.scroll_viewport);
+    .bind(ctx, controls.owner, preview, spec.scroll_viewport);
 
     if bound.is_some() && ctx.declares_a11y() {
         let a11y_label = drawing.a11y_label.to_owned();
@@ -297,10 +297,8 @@ pub(crate) fn paint_drawing_tile<O: Copy + Eq + std::hash::Hash>(
         title_el = title_el.text_wrap(TextWrap::Word);
     }
     title_el.finish();
-    if !content.select_mode && !content.is_trash {
-        let title_hit = controls.hit(GalleryPart::ItemTitle(index));
-        ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
-    }
+    let title_hit = controls.hit(GalleryPart::ItemTitle(index));
+    ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
 
     let detail_y = title_rect.max_y() + 2.0;
     let detail_h = (caption.max_y() - detail_y).max(0.0);
@@ -380,7 +378,7 @@ pub(crate) fn paint_importable_tile<O: Copy + Eq + std::hash::Hash>(
         spec: MountedFocus::Button.control(node_id, CursorIcon::Pointer),
         shape: MountedHitShape::Rect,
     }
-    .bind(ctx, controls.owner, cell, spec.scroll_viewport);
+    .bind(ctx, controls.owner, preview, spec.scroll_viewport);
 
     if bound.is_some() && ctx.declares_a11y() {
         let a11y_label = file.a11y_label.to_owned();
