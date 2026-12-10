@@ -9352,6 +9352,77 @@ mod tests {
     }
 
     #[test]
+    fn closing_the_last_drawing_keeps_its_title_until_the_gallery_is_up() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let (dir, roots) = temp_roots("close-last-title");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots, backend);
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        create_named_drawing(&mut owner, "Alpha", Some([2064, 2752]));
+
+        let mut host = layer_ui_app::WorkspaceHost::with_platform(layer_ui::Platform::Gtk);
+        host.set_accessibility_active(true);
+        let forward = |owner: &mut OwnerFixture, host: &mut layer_ui_app::WorkspaceHost, now_ns: u64| {
+            while let Ok(msg) = owner.ui.try_recv() {
+                match msg {
+                    UiMsg::Snapshot(snap) => {
+                        let mut snap = (*snap).clone();
+                        snap.launch = layer_ui::LaunchView::SETTLED;
+                        host.update_snapshot(Arc::new(snap), now_ns);
+                    }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPending(pending), _) => { host.set_transition_hero_pending(pending, now_ns); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroPresented(presented), _) => { host.set_transition_hero_presented(presented); }
+                    UiMsg::App(CapyUiEvent::TransitionHeroWhole(whole), _) => { host.set_transition_hero_whole(whole); }
+                    _ => {}
+                }
+            }
+        };
+        let window_title = |host: &layer_ui_app::WorkspaceHost| host.build_accessibility_tree().nodes.iter()
+            .find(|(_, node)| node.role() == accesskit::Role::Window).and_then(|(_, node)| node.label().map(str::to_owned));
+        let header_titles = |built: &layer_ui_app::BuiltScene| built.scene.display_list.commands.iter().filter_map(|command| match command {
+            ctk_scene::DrawCmd::TextRun(run) if run.text.contains(" · ") && run.text.contains(" × ") => Some(run.text.to_string()),
+            _ => None,
+        }).collect::<Vec<_>>();
+
+        let mut now_ns = 1_000_000_000u64;
+        let mut canvas = None;
+        while let Ok(msg) = owner.ui.try_recv() {
+            if let UiMsg::Snapshot(snap) = msg { canvas = Some(snap); }
+        }
+        let mut canvas = (*canvas.expect("canvas snapshot")).clone();
+        canvas.launch = layer_ui::LaunchView::SETTLED;
+        host.update_snapshot(Arc::new(canvas), now_ns);
+        let built = host.build_scene([1280.0, 800.0], 1.0, Some(true), now_ns);
+        assert_eq!(header_titles(&built), ["Alpha · 2064 × 2752"]);
+        assert_eq!(window_title(&host).as_deref(), Some("Alpha — Capy Canvas"));
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        let mut shown = Vec::new();
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while std::time::Instant::now() < deadline {
+            now_ns += 16_000_000;
+            owner.turn();
+            forward(&mut owner, &mut host, now_ns);
+            let built = host.build_scene([1280.0, 800.0], 1.0, Some(true), now_ns);
+            if host.is_gallery_settled() {
+                break;
+            }
+            shown.extend(header_titles(&built));
+            shown.extend(window_title(&host));
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(host.is_gallery_settled(), "the close reaches the gallery");
+        assert!(owner.runtime().gallery.canvas_idle, "closing the last drawing leaves the startup blank idle");
+        shown.sort();
+        shown.dedup();
+        assert_eq!(shown, ["Alpha · 2064 × 2752", "Alpha — Capy Canvas"], "every title shown during the close is the closing drawing's");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn zoomed_400_percent_leave_clears_stale_hero_and_keeps_viewport_frame_zero_bounds() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let (dir, roots) = temp_roots("zoomed-leave-owner");

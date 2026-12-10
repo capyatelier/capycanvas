@@ -199,6 +199,7 @@ pub(crate) struct HostState {
     pub(crate) transition_hero_whole: Option<u64>,
     pub(crate) transition_hero_pending: bool,
     pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
+    pub(crate) closing_document: Option<(Arc<layer_ui::snapshot::DocumentSnapshot>, Arc<layer_ui::snapshot::DocumentSnapshot>)>,
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
 }
@@ -275,6 +276,7 @@ impl HostState {
             transition_hero_whole: None,
             transition_hero_pending: false,
             transition_hero_canvas_bounds: None,
+            closing_document: None,
             last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
         }

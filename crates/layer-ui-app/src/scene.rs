@@ -505,10 +505,18 @@ fn reconcile_rename_focus(components: &mut Components<CapyComponent>, old: Optio
 }
 
 pub(crate) fn update_snapshot(
-    state: &mut HostState, components: &mut Components<CapyComponent>, next: Arc<UiSnapshot>, now_ns: u64,
+    state: &mut HostState, components: &mut Components<CapyComponent>, mut next: Arc<UiSnapshot>, now_ns: u64,
 ) -> bool {
     let had_snapshot = state.snapshot.is_some();
     if !had_snapshot { state.pending_full_redraw = true; }
+    if state.gallery_screen_last != Some(next.gallery.screen) {
+        let closes_last = state.gallery_screen_last == Some(layer_ui::gallery::ScreenMode::Canvas) && next.gallery.active_drawing.is_none();
+        state.closing_document = state.snapshot.as_ref().filter(|prev| closes_last && prev.gallery.active_drawing.is_some())
+            .map(|prev| (prev.document.clone(), next.document.clone()));
+    }
+    if let Some((shown, latest)) = state.closing_document.as_mut() {
+        *latest = std::mem::replace(&mut Arc::make_mut(&mut next).document, shown.clone());
+    }
     state.launch.sync(next.launch, now_ns);
     state.platform = next.settings.platform;
     let reduced_motion = state.reduced_motion_override.unwrap_or(next.settings.reduced_motion);
@@ -666,7 +674,7 @@ pub(crate) fn update_snapshot(
                 }
             }
             (Some(layer_ui::gallery::ScreenMode::Canvas), layer_ui::gallery::ScreenMode::Gallery) => {
-                let departing = state.snapshot.clone().filter(|prev| active.is_none() && prev.gallery.active_drawing.is_some());
+                let departing = state.snapshot.clone().filter(|_| state.closing_document.is_some());
                 let source = departing.as_deref().unwrap_or(&next);
                 let active = source.gallery.active_drawing.as_ref();
                 let hero_key = active.map(crate::textures::gallery_thumb_key).unwrap_or(0);
@@ -737,7 +745,7 @@ pub(crate) fn build_scene_inner(
         SceneAssembly::new(state.allocator.build_tree(), viewport, scale, chrome.outer_corner_radius);
     let mut output = PanelRenderOutput::default();
 
-    let snapshot = state.snapshot.clone();
+    let mut snapshot = state.snapshot.clone();
     let (mut motion_settled, snapshot_missing) = (false, snapshot.is_none());
     let motion_tokens = CAPY_METRICS.motion.shared_element();
     if viewport != prev_viewport && state.screen_switch.is_animating() {
@@ -749,6 +757,11 @@ pub(crate) fn build_scene_inner(
         state.screen_switch.retarget(tile_rect, bounds.clip_rect, now_ns, motion_tokens);
     }
     let switch_sample = state.screen_switch.advance(now_ns, motion_tokens);
+    if !switch_sample.active && let Some((_, latest)) = state.closing_document.take() && let Some(presented) = state.snapshot.as_mut() {
+        Arc::make_mut(presented).document = latest;
+        snapshot.clone_from(&state.snapshot);
+        motion_settled = true;
+    }
     let captured_owner = components.pointer_owner();
     let gallery_visible = switch_sample.show_secondary || captured_owner == Some(ComponentKey::Gallery);
     let gallery_interactive = (!switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary)
