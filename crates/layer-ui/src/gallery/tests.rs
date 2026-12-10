@@ -1058,7 +1058,7 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
 
     let empty_linux = desktop.empty_space_menu(Platform::Gtk, &en);
     let empty_labels: Vec<&str> = empty_linux.sections.iter().flatten().map(|i| i.label.as_str()).collect();
-    assert_eq!(empty_labels, vec!["New drawing", "New folder", "Import…", "Show in Files"]);
+    assert_eq!(empty_labels, vec!["New drawing", "Import…", "Show in Files"]);
 
     let empty_mac = desktop.empty_space_menu(Platform::Mac, &en);
     assert!(empty_mac.sections.iter().flatten().any(|i| i.label == "Show in Finder"));
@@ -1092,6 +1092,46 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
     let multi_menu = multi.item_context_menu(0, Platform::Gtk, &en).unwrap();
     let m_labels: Vec<&str> = multi_menu.sections.iter().flatten().map(|i| i.label.as_str()).collect();
     assert_eq!(m_labels, vec!["Move to folder…", "Duplicate", "Export…", "Delete"]);
+}
+
+#[test]
+fn new_folder_is_offered_only_where_the_folder_is_created() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let art = FolderId("art".into());
+    let folder = |id: FolderId, role| GalleryFolder { id, role, kind: GalleryFolderKind::OnDevice, access: GalleryAccessState::Ready };
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        active_location: Some(art.clone()),
+        route: GalleryRoute::Stack { name: "Studies".into() },
+        folders: vec![folder(FolderId::primary(), FolderRole::Primary), folder(art.clone(), FolderRole::Custom)],
+        drawings: vec![drawing(art.clone(), "Studies/One.capy", "One", Some("Studies"), 100)],
+        ..Default::default()
+    };
+    let actions = |menu: &ContextMenu| -> Vec<GalleryAction> {
+        menu.sections.iter().flatten().filter_map(|item| match &item.action {
+            Some(UiAction::Gallery { action }) => Some(action.clone()),
+            _ => None,
+        }).collect()
+    };
+    let creates_or_removes = |menu: &ContextMenu| actions(menu).iter()
+        .any(|action| matches!(action, GalleryAction::CreateFolder { .. } | GalleryAction::RemoveAddedFolder { .. }));
+
+    let inside = state.view(caps, false, &en);
+    for platform in [Platform::Web, Platform::Gtk] {
+        assert!(!creates_or_removes(&inside.empty_space_menu(platform, &en)), "{platform:?}");
+    }
+    let folder_menu = inside.current_folder_menu(Platform::Gtk, &en).unwrap();
+    assert_eq!(actions(&folder_menu), vec![GalleryAction::RevealStack { name: "Studies".into() }]);
+    assert_eq!(folder_menu.title, "Studies");
+    assert!(state.view(GalleryCapabilities { show_in_files: false, ..caps }, false, &en).current_folder_menu(Platform::Web, &en).is_none());
+
+    state.route = GalleryRoute::Root;
+    let root = state.view(caps, false, &en);
+    let create_here = GalleryAction::CreateFolder { folder: Some(art.clone()), name: None };
+    assert!(actions(&root.empty_space_menu(Platform::Web, &en)).contains(&create_here));
+    let location_menu = actions(&root.current_folder_menu(Platform::Gtk, &en).unwrap());
+    assert!(location_menu.contains(&create_here) && location_menu.contains(&GalleryAction::RemoveAddedFolder { folder: art }));
 }
 
 #[test]

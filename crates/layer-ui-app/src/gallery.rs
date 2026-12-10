@@ -919,15 +919,10 @@ impl GalleryScreenComponent {
                         }
                     }
                     Some(GalleryPathAction::OpenFolderMenu) => {
-                        let removable = gallery.active_location.is_some();
-                        let menu = gallery.location_context_menu(
-                            gallery.title().to_owned(),
-                            gallery.active_location.clone(),
-                            removable,
-                            snap.settings.platform,
-                            &snap.settings.localization,
-                        );
-                        self.open_bar_menu(part, AppPopupKey::GalleryPath, menu)
+                        match gallery.current_folder_menu(snap.settings.platform, &snap.settings.localization) {
+                            Some(menu) => self.open_bar_menu(part, AppPopupKey::GalleryPath, menu),
+                            None => Update::consumed(),
+                        }
                     }
                     None => Update::consumed(),
                 }
@@ -1094,18 +1089,17 @@ impl GalleryScreenComponent {
             }
             Some(GalleryPart::SidebarEntry(index)) => {
                 let Some(entry) = snap.gallery.sidebar.get(index) else { return Update::ignored() };
-                let (folder, removable) = match &entry.kind {
-                    GallerySidebarKind::Location { folder, removable } => (folder.clone(), *removable),
-                    GallerySidebarKind::Folder { folder, .. } => (folder.clone(), false),
+                let (platform, localization) = (snap.settings.platform, &snap.settings.localization);
+                let menu = match &entry.kind {
+                    GallerySidebarKind::Location { folder, removable } => {
+                        snap.gallery.location_context_menu(entry.label.clone(), folder.clone(), *removable, platform, localization)
+                    }
+                    GallerySidebarKind::Folder { folder, name } if *folder == snap.gallery.active_location => {
+                        let Some(menu) = snap.gallery.folder_menu(name, platform, localization) else { return Update::ignored() };
+                        menu
+                    }
                     _ => return Update::ignored(),
                 };
-                let menu = snap.gallery.location_context_menu(
-                    entry.label.clone(),
-                    folder,
-                    removable,
-                    snap.settings.platform,
-                    &snap.settings.localization,
-                );
                 let anchor = contact.map_or(hit_rect, ctk::overlay::pointer_anchor);
                 let opener = Some((hit.mount, Some(GalleryPart::SidebarEntry(index).node())));
                 Update::intent(MenuSource::Frozen(AppPopupKey::GallerySidebar { index }, Arc::new(menu)).open(anchor, opener))

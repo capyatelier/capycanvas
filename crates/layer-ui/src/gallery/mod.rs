@@ -707,20 +707,17 @@ impl GalleryView {
         let cmd = |label: String, action: GalleryAction| {
             ContextMenuItem::command(label, UiAction::Gallery { action })
         };
-        let mut primary = vec![
-            cmd(
-                localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
-                GalleryAction::CreateNew,
-            ),
-            cmd(
+        let mut primary = vec![cmd(
+            localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
+            GalleryAction::CreateNew,
+        )];
+        if matches!(self.route, GalleryRoute::Root) {
+            primary.push(cmd(
                 localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
                 GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None },
-            ),
-            cmd(
-                localization.text(MessageId::GALLERY_IMPORT).to_string(),
-                GalleryAction::Import,
-            ),
-        ];
+            ));
+        }
+        primary.push(cmd(localization.text(MessageId::GALLERY_IMPORT).to_string(), GalleryAction::Import));
         if self.capabilities.show_in_files {
             primary.push(cmd(
                 show_in_files_label(platform, localization).to_string(),
@@ -731,6 +728,29 @@ impl GalleryView {
             title: self.title().to_owned(),
             sections: vec![primary],
         }
+    }
+
+    pub fn current_folder_menu(&self, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
+        match &self.route {
+            GalleryRoute::Stack { name } => self.folder_menu(name, platform, localization),
+            _ => Some(self.location_context_menu(
+                self.title().to_owned(),
+                self.active_location.clone(),
+                self.active_location.is_some(),
+                platform,
+                localization,
+            )),
+        }
+    }
+
+    pub fn folder_menu(&self, name: &str, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
+        self.capabilities.show_in_files.then(|| ContextMenu {
+            title: name.to_owned(),
+            sections: vec![vec![ContextMenuItem::command(
+                show_in_files_label(platform, localization).to_string(),
+                UiAction::Gallery { action: GalleryAction::RevealStack { name: name.to_owned() } },
+            )]],
+        })
     }
 
     pub fn location_context_menu(
