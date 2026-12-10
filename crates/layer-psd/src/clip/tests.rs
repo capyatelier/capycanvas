@@ -420,6 +420,10 @@ impl ClipBuilder {
     }
 
     fn add_raster(&mut self, id: i64, width: u32, height: u32, blocks: &[Option<Vec<u8>>], is_mask: bool, default_white: bool) {
+        self.add_packed(id, width, height, blocks, if is_mask { 0 } else { 4 }, default_white);
+    }
+
+    fn add_packed(&mut self, id: i64, width: u32, height: u32, blocks: &[Option<Vec<u8>>], second_channels: u32, default_white: bool) {
         let grid_w = width.div_ceil(256).max(1);
         let grid_h = height.div_ceil(256).max(1);
         let attr = make_offscreen_attr(
@@ -429,7 +433,7 @@ impl ClipBuilder {
             grid_h,
             default_white,
             1,
-            if is_mask { 0 } else { 4 },
+            second_channels,
             false,
         );
         let key = format!("exta_{id}").into_bytes();
@@ -1324,6 +1328,29 @@ fn f4_sparse_white_default_fill_omitted_tile_is_opaque_white() {
     let paper = find_occ("White Paper");
     assert_eq!(sample_paint_rgba(&outcome.document, paper, 10, 10), [255, 255, 255, 255]);
     assert_eq!(sample_paint_rgba(&outcome.document, paper, 600, 10), [255, 255, 255, 255]);
+}
+
+#[test]
+fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    let gray_tile: Vec<u8> = std::iter::repeat_n(255u8, 256 * 256).chain(std::iter::repeat_n(90u8, 256 * 256)).collect();
+    b.add_packed(10, 256, 256, &[Some(zip_compress(&gray_tile))], 1, false);
+    b.add_packed(11, 256, 256, &[Some(compress_mask_tile(128))], 0, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut gray = TestLayer::base(2, "Gray");
+    gray.render_mipmap = 10;
+    gray.next = 3;
+    let mut ink = TestLayer::base(3, "Ink");
+    ink.render_mipmap = 11;
+    b.layers = vec![root, gray, ink];
+
+    let outcome = import_psd_bytes(&b.build(), "gray.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+    assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Gray"), 10, 10), [90, 90, 90, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Ink"), 10, 10), [0, 0, 0, 128]);
 }
 
 #[test]

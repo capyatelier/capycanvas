@@ -71,6 +71,14 @@ pub struct OffscreenAttr {
     pub bit_packed: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Packing {
+    Mask,
+    Color,
+    Gray,
+    Ink,
+}
+
 pub struct DecodedClipBitmap {
     pub offset_x: i32,
     pub offset_y: i32,
@@ -119,11 +127,13 @@ pub fn decode_clip_bitmap(
     if attr.bit_packed {
         return Err(PsdImportError::Parse(PsdError::Unsupported("1-bit Clip Studio tile packing".into())));
     }
-    let valid_packing = if is_mask { attr.first_channels.saturating_add(attr.second_channels) == 1 }
-        else { (attr.first_channels, attr.second_channels) == (1, 4) };
-    if !valid_packing {
-        return Err(PsdImportError::Parse(PsdError::Unsupported("Unsupported Clip Studio channel packing".into())));
-    }
+    let packing = match (is_mask, attr.first_channels, attr.second_channels) {
+        (true, 1, 0) | (true, 0, 1) => Packing::Mask,
+        (false, 1, 4) => Packing::Color,
+        (false, 1, 1) => Packing::Gray,
+        (false, 1, 0) => Packing::Ink,
+        _ => return Err(PsdImportError::Parse(PsdError::Unsupported("Unsupported Clip Studio channel packing".into()))),
+    };
     let (grid_w, grid_h) = (usize::try_from(attr.grid_w).unwrap_or(usize::MAX), usize::try_from(attr.grid_h).unwrap_or(usize::MAX));
     if grid_w.checked_mul(grid_h) != Some(blocks.len()) {
         return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile count does not match grid".into())));
@@ -168,7 +178,11 @@ pub fn decode_clip_bitmap(
 
     let channel_ids: &[i16] = if is_mask { &[CHANNEL_USER_MASK] } else { &[CHANNEL_TRANSPARENCY, 0, 1, 2] };
     let ch_count = channel_ids.len();
-    let expected_tile = if is_mask { TILE_PIXELS } else { 5 * TILE_PIXELS };
+    let expected_tile = match packing {
+        Packing::Mask | Packing::Ink => TILE_PIXELS,
+        Packing::Gray => 2 * TILE_PIXELS,
+        Packing::Color => 5 * TILE_PIXELS,
+    };
     let decoded_bytes = (out_w as u64)
         .checked_mul(out_h as u64)
         .and_then(|px| px.checked_mul(ch_count as u64))
@@ -197,7 +211,9 @@ pub fn decode_clip_bitmap(
         check_cancelled(cancelled)?;
         let band_y0 = (bi - i_start) * TILE_SIDE;
         let band_h = (out_h - band_y0).min(TILE_SIDE);
-        for band in &mut bands { band[..band_h * out_w].fill(fill_byte); }
+        let color_fill = if packing == Packing::Ink { 0 } else { fill_byte };
+        bands[0][..band_h * out_w].fill(fill_byte);
+        for band in &mut bands[1..] { band[..band_h * out_w].fill(color_fill); }
 
         for bj in j_start..j_end {
             let Some(compressed) = (bi < grid_h && bj < grid_w).then(|| blocks[bi * grid_w + bj]).flatten() else { continue };
@@ -208,21 +224,23 @@ pub fn decode_clip_bitmap(
             }
             let tile_x0 = (bj - j_start) * TILE_SIDE;
             let tile_w = (out_w - tile_x0).min(TILE_SIDE);
-            if is_mask {
-                for y in 0..band_h {
-                    bands[0][y * out_w + tile_x0..y * out_w + tile_x0 + tile_w]
-                        .copy_from_slice(&tile[y * TILE_SIDE..y * TILE_SIDE + tile_w]);
-                }
-            } else {
-                let bgrx = &tile[TILE_PIXELS..];
-                for y in 0..band_h {
-                    let (src_row, dst_row) = (y * TILE_SIDE, y * out_w + tile_x0);
-                    bands[0][dst_row..dst_row + tile_w].copy_from_slice(&tile[src_row..src_row + tile_w]);
-                    for x in 0..tile_w {
-                        let (s, d) = ((src_row + x) * 4, dst_row + x);
-                        bands[3][d] = bgrx[s];
-                        bands[2][d] = bgrx[s + 1];
-                        bands[1][d] = bgrx[s + 2];
+            for y in 0..band_h {
+                let (src_row, dst_row) = (y * TILE_SIDE, y * out_w + tile_x0);
+                bands[0][dst_row..dst_row + tile_w].copy_from_slice(&tile[src_row..src_row + tile_w]);
+                match packing {
+                    Packing::Mask | Packing::Ink => {}
+                    Packing::Gray => {
+                        let gray = &tile[TILE_PIXELS + src_row..TILE_PIXELS + src_row + tile_w];
+                        for band in &mut bands[1..] { band[dst_row..dst_row + tile_w].copy_from_slice(gray); }
+                    }
+                    Packing::Color => {
+                        let bgrx = &tile[TILE_PIXELS..];
+                        for x in 0..tile_w {
+                            let (s, d) = ((src_row + x) * 4, dst_row + x);
+                            bands[3][d] = bgrx[s];
+                            bands[2][d] = bgrx[s + 1];
+                            bands[1][d] = bgrx[s + 2];
+                        }
                     }
                 }
             }
