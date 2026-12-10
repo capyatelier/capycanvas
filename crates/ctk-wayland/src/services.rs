@@ -103,7 +103,7 @@ impl PlatformServices for WaylandServices {
             complete_on_worker(done, || Err(ServiceError::Unsupported));
             return;
         };
-        complete_on_worker(done, move || crate::open_uri::open_directory(&parent, &path).map_err(ServiceError::Failed));
+        complete_on_worker(done, move || crate::open_uri::reveal(&parent, &path).map_err(ServiceError::Failed));
     }
 
     fn persist_folder_access(&self, file: &FileHandle, done: Completion<PersistedFolder>) {

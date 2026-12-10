@@ -161,7 +161,7 @@ pub(crate) fn persist_folder(file: &FileHandle) -> PersistedFolder {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use ctk_runtime::services::FileFilter;
 
@@ -206,7 +206,7 @@ mod tests {
         }
     }
 
-    fn run_in_private_dbus(private_env: &str, test_name: &str) -> bool {
+    pub(crate) fn run_in_private_dbus(private_env: &str, test_name: &str) -> bool {
         if std::env::var_os(private_env).is_some() {
             return false;
         }
