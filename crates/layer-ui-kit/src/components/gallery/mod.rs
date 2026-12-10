@@ -81,6 +81,7 @@ pub enum GalleryPart {
     SidebarAddFolder,
     SidebarTrash,
     SidebarDivider,
+    SidebarScrollbar,
     Item(usize),
     ItemTitle(usize),
     RenameField,
@@ -253,6 +254,7 @@ pub struct GalleryScreenContent<'a> {
     pub scroll_key: ScrollAreaKey,
     pub scroll_offset_y: f32,
     pub scrollbar_presentation: Option<ScrollbarPresentation>,
+    pub sidebar_scrollbar_presentation: Option<ScrollbarPresentation>,
     pub scroll_transforms: &'a StableTransformPool<ScrollAreaKey>,
     pub a11y_root_label: &'a str,
     pub a11y_grid_label: &'a str,
@@ -512,6 +514,7 @@ pub struct GalleryMountedLayout {
     pub spec: GalleryLayoutSpec,
     pub scroll_scope: ScrollScope,
     pub scrollbar_track: Option<ScrollbarTrack>,
+    pub sidebar_scrollbar_track: Option<ScrollbarTrack>,
     pub visible_range: Range<usize>,
     pub prefetch_range: Range<usize>,
     pub item_rects: Vec<(usize, Rect, Rect)>,
@@ -739,7 +742,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         Vec::new()
     };
 
-    let sidebar_parts = if let Some(panel) = spec.sidebar {
+    let (sidebar_parts, sidebar_scrollbar_track) = if let Some(panel) = spec.sidebar {
         sidebar::paint_sidebar(
             ctx,
             &mut controls,
@@ -751,7 +754,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
             &mut root_children,
         )
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
 
     if let Some(ghost) = content.drag_ghost
@@ -787,6 +790,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         spec,
         scroll_scope,
         scrollbar_track,
+        sidebar_scrollbar_track,
         visible_range,
         prefetch_range,
         item_rects,

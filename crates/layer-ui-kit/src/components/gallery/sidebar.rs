@@ -1,10 +1,11 @@
 use accesskit::NodeId;
 use ctk::{Button, CursorRole, GestureAxis, Interaction, LocalHit, PaintCtx, ScrollAreaKey, ScrollSpec, hash_key};
+use ctk::widget::ScrollbarTrack;
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
 use crate::metrics::gallery as gm;
 use crate::components::controls::paint_separator;
-use crate::{CAPY_ICONS, CapyButton, CapySeparator, CapyTheme, GalleryTokens};
+use crate::{CAPY_ICONS, CapyButton, CapyClass, CapySeparator, CapyTheme, GalleryTokens};
 
 use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node, sidebar_width_bounds};
 
@@ -100,7 +101,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     scrim: Option<Rect>,
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
-) -> Vec<(GalleryPart, Rect)> {
+) -> (Vec<(GalleryPart, Rect)>, Option<ScrollbarTrack>) {
     let mut parts = Vec::new();
     if let Some(scrim_rect) = scrim {
         let alpha = theme.palette.scrim.0[3] * content.sidebar_progress.clamp(0.0, 1.0);
@@ -110,7 +111,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         }
     }
     if panel.width <= 0.5 || panel.height <= 0.5 {
-        return parts;
+        return (parts, None);
     }
 
     ctx.declare(panel).fill(tokens.bar_fill).finish();
@@ -120,7 +121,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         ctx.hit_unconditional_cursor(panel, CursorIcon::Default, panel_hit);
     }
 
-    ctx.with_clip(panel, Radii::ZERO, |ctx| {
+    let scrollbar_track = ctx.with_clip(panel, Radii::ZERO, |ctx| {
         let trash: Vec<_> = content.sidebar_items.iter().enumerate().filter(|(_, item)| item.is_trash).collect();
         let add = content.sidebar_items.iter().enumerate().find(|(_, item)| item.is_add);
         let trash_h = if trash.is_empty() {
@@ -166,7 +167,23 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
             );
             y = row.max_y() + ROW_GAP;
         }
-        ctx.end_scroll(guard);
+        let scrollbar_hit = controls.hit(GalleryPart::SidebarScrollbar);
+        let scrollbar_state = ctx.interaction_for_owned(&controls.owner, &scrollbar_hit, None);
+        let scrollbar_track = match content.sidebar_scrollbar_presentation.filter(|_| guard.scope.max_scroll_y > 0.5) {
+            Some(presentation) => {
+                let edge = panel.max_x() - if content.rtl || scrim.is_some() { line } else { gm::SIDEBAR_DIVIDER_REACH };
+                let viewport = Rect::new(list.x, list.y, (edge - list.x).max(0.0), list.height);
+                let track = ctx.end_scroll_with_bar(guard, viewport, edge, CapyClass, scrollbar_state, presentation, theme);
+                if let Some(track) = track {
+                    ctx.scrollbar_hit(track, scrollbar_hit);
+                }
+                track
+            }
+            None => {
+                ctx.end_scroll(guard);
+                None
+            }
+        };
 
         if let Some((index, item, row, stuck)) = add_row {
             if stuck {
@@ -187,6 +204,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
                 y = row.max_y() + ROW_GAP;
             }
         }
+        scrollbar_track
     });
     let border_x = if content.rtl { panel.x } else { panel.max_x() - line };
     paint_separator(ctx, theme, Rect::new(border_x, panel.y, line, panel.height), CapySeparator::Border);
@@ -213,7 +231,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
             });
         }
     }
-    parts
+    (parts, scrollbar_track)
 }
 
 #[allow(clippy::too_many_arguments)]

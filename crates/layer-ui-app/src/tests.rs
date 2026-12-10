@@ -780,6 +780,85 @@ fn empty_recently_deleted_shows_one_no_drawings_line_and_the_note_once() {
 }
 
 #[test]
+fn an_overflowing_gallery_sidebar_shows_a_panel_scrollbar_that_reveals_on_hover_and_drags() {
+    use layer_ui::gallery::{FolderId, GallerySidebarEntry, GallerySidebarKind, GalleryView, ScreenMode};
+    use layer_ui_kit::components::gallery::{GalleryPart, gallery_sidebar_scroll_key};
+
+    const SETTLED: u64 = 2_000_000_000;
+    let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+    let viewport = [1440.0_f32, 900.0_f32];
+    let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+    let host_with = |locations: usize| {
+        let mut snap = (*base).clone();
+        let sidebar = (0..locations)
+            .map(|i| GallerySidebarEntry {
+                label: format!("Location {i}"),
+                subtitle: None,
+                count: None,
+                active: i == 0,
+                unavailable: false,
+                depth: 0,
+                kind: GallerySidebarKind::Location { folder: Some(FolderId(format!("location-{i}"))), removable: true },
+            })
+            .collect();
+        snap.gallery = Arc::new(GalleryView { screen: ScreenMode::Gallery, sidebar, ..GalleryView::default() });
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(Arc::new(snap), 0);
+        host.build_scene(viewport, 1.0, Some(true), 0);
+        host
+    };
+    let build = |host: &mut WorkspaceHost, now| {
+        let built = host.build_scene(viewport, 1.0, Some(true), now);
+        let band = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
+            (host.latest_layout().parts.gallery(*hit) == Some(GalleryPart::SidebarScrollbar)).then_some(*rect)
+        });
+        (built, band)
+    };
+    let bar = |built: &crate::BuiltScene, band: ctk_scene::Rect| {
+        let quads: Vec<_> = built.scene.display_list.commands.iter().filter_map(|cmd| {
+            let DrawCmd::QuadSdf { rect, transform, .. } = cmd else { return None };
+            let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+            let edge = band.max_x() - r.max_x();
+            let near = |value: f32, target: f32| (value - target).abs() < 0.05;
+            (((near(r.width, 3.) && near(edge, 2.5)) || (near(r.width, 6.) && near(edge, 1.))) && r.y >= band.y && r.height > r.width * 2. && r.height < band.height)
+                .then_some(r)
+        }).collect();
+        let thumb = quads.iter().copied().min_by(|a, b| a.height.total_cmp(&b.height))?;
+        let trough = quads.iter().copied().max_by(|a, b| a.height.total_cmp(&b.height)).filter(|trough| trough.height > thumb.height).unwrap_or(thumb);
+        Some((thumb, trough))
+    };
+
+    let mut fits = host_with(3);
+    assert!(build(&mut fits, SETTLED).1.is_none(), "rows that fit show no scrollbar");
+
+    let mut host = host_with(60);
+    let (idle, band) = build(&mut host, SETTLED);
+    let band = band.expect("overflowing rows show a scrollbar on the sidebar edge");
+    assert!(bar(&idle, band).is_none(), "the bar waits for the pointer like a panel's");
+    assert!(host.pointer_hover(Some([band.x + band.width * 0.5, band.y + 8.0]), SETTLED + 1_000_000).needs_rebuild);
+    let (shown, _) = build(&mut host, SETTLED + 2_000_000);
+    let (top, trough) = bar(&shown, band).expect("hovering the sidebar reveals its bar");
+    let key = gallery_sidebar_scroll_key();
+    let _ = host.sync_scroll_offset(key, f32::MAX);
+    let max_scroll = host.scroll_offset(key);
+    assert!(max_scroll > 0.0);
+    let expected = trough.height * band.height / (band.height + max_scroll);
+    assert!((top.height - expected).abs() < 1.5, "thumb {} for viewport over content {expected}", top.height);
+    assert!((top.y - trough.y).abs() < 0.5, "the thumb starts at the top");
+    let (scrolled, _) = build(&mut host, SETTLED + 3_000_000);
+    let (bottom, _) = bar(&scrolled, band).expect("bar");
+    assert!((trough.max_y() - bottom.max_y()).abs() < 0.5, "the thumb reaches the bottom at the end");
+
+    let _ = host.sync_scroll_offset(key, 0.0);
+    let _ = build(&mut host, SETTLED + 4_000_000);
+    let grab = [top.x + top.width * 0.5, top.y + top.height * 0.5];
+    assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, grab, viewport, SETTLED + 5_000_000).consumed);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [grab[0], grab[1] + 80.0], viewport, SETTLED + 6_000_000);
+    let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [grab[0], grab[1] + 80.0], viewport, SETTLED + 7_000_000);
+    assert!(host.scroll_offset(key) > 0.0, "dragging the thumb scrolls the sidebar");
+}
+
+#[test]
 fn gallery_view_changes_cross_fade_and_respect_reduced_motion() {
     use layer_ui::gallery::{GalleryPathSegment, GalleryRoute, GalleryView, ScreenMode};
 

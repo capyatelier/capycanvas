@@ -138,6 +138,7 @@ pub(crate) struct GalleryScreenComponent {
     sidebar_parts: Vec<(GalleryPart, Rect)>,
     mount: Option<ctk::MountId>,
     scrollbar_track: Option<ScrollbarTrack>,
+    sidebar_scrollbar_track: Option<ScrollbarTrack>,
     grid_cols: usize,
     viewport_rows: usize,
     pub(crate) output: PanelRenderOutput,
@@ -160,6 +161,7 @@ impl Default for GalleryScreenComponent {
             sidebar_parts: Vec::new(),
             mount: None,
             scrollbar_track: None,
+            sidebar_scrollbar_track: None,
             grid_cols: 2,
             viewport_rows: 1,
             output: PanelRenderOutput::default(),
@@ -184,7 +186,7 @@ pub(crate) fn gesture_offers(gallery: Option<&GalleryView>, part: GalleryPart) -
         GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
-        GalleryPart::DragRegion | GalleryPart::Scrollbar => None,
+        GalleryPart::DragRegion | GalleryPart::Scrollbar | GalleryPart::SidebarScrollbar => None,
         GalleryPart::RenameField => Some(GestureOffers::TAP),
         _ => Some(GestureOffers::TAP_YIELDING_DRAGS),
     }
@@ -712,6 +714,9 @@ impl GalleryScreenComponent {
             scrollbar_presentation: f
                 .scrollbars
                 .presentation(state.gallery_scroll.key(), state.gallery_scroll.has_active_drag()),
+            sidebar_scrollbar_presentation: f
+                .scrollbars
+                .presentation(state.gallery_sidebar_scroll.key(), state.gallery_sidebar_scroll.has_active_drag()),
             scroll_transforms: &self.scroll_transforms,
             a11y_root_label: gallery.title(),
             a11y_grid_label: gallery.title(),
@@ -735,6 +740,7 @@ impl GalleryScreenComponent {
         self.sidebar_parts = mounted.sidebar_parts.clone();
         self.mount = Some(mount);
         self.scrollbar_track = mounted.scrollbar_track;
+        self.sidebar_scrollbar_track = mounted.sidebar_scrollbar_track;
         self.grid_cols = mounted.spec.grid.cols().max(1);
         self.viewport_rows = ((mounted.spec.scroll_viewport.height / mounted.spec.grid.row_stride().max(1.0)).floor() as usize).max(1);
 
@@ -814,6 +820,14 @@ impl GalleryScreenComponent {
         {
             return update;
         }
+        if (part == Some(GalleryPart::SidebarScrollbar) || ctx.state().gallery_sidebar_scroll.has_active_drag())
+            && let Some(update) = ctx
+                .state_mut()
+                .gallery_sidebar_scroll
+                .handle_scrollbar_pointer(event, self.sidebar_scrollbar_track)
+        {
+            return update;
+        }
         let Some(part) = part else {
             return Update::ignored();
         };
@@ -828,7 +842,7 @@ impl GalleryScreenComponent {
                 .window_chrome
                 .handle_pointer(true, None, event, interaction)
                 .unwrap_or_else(Update::ignored),
-            GalleryPart::Background | GalleryPart::Scrollbar | GalleryPart::SidebarPanel => Update::ignored(),
+            GalleryPart::Background | GalleryPart::Scrollbar | GalleryPart::SidebarScrollbar | GalleryPart::SidebarPanel => Update::ignored(),
             part => button_pointer_update(event, || self.activate_part(ctx, part)),
         }
     }
