@@ -328,12 +328,8 @@ pub mod gallery {
     pub const PILL_GAP: f32 = 6.0;
     pub const CHECK_SIZE: f32 = 24.0;
     pub const CLOUD_ICON_SIZE: f32 = 18.0;
-    pub const STACK_SHEET_RISE: f32 = 6.0;
-    pub const STACK_SHEET_INSET: f32 = 8.0;
     pub const STACK_FRONT_SCALE: f32 = 0.9;
-    pub const STACK_TILT_DEGREES: f32 = 5.0;
-    pub const STACK_TILT_VARIATION: f32 = 0.2;
-    pub const STACK_CARD_SHIFT: f32 = 3.0;
+    pub const STACK_TILT_DEGREES: [f32; 2] = [3.0, 5.0];
     pub const DRAG_GHOST_SCALE: f32 = 0.9;
     pub const DRAG_GHOST_OPACITY: f32 = 0.85;
     pub const BANNER_HEIGHT: f32 = 44.0;
