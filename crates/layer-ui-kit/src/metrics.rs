@@ -295,6 +295,7 @@ pub mod gallery {
     pub const PHONE_TITLE_PAD_X: f32 = 6.0;
     pub const SIDEBAR_MIN_VIEWPORT_WIDTH: f32 = 720.0;
     pub const SIDEBAR_MIN_GRID_WIDTH: f32 = 280.0;
+    pub const SIDEBAR_WIDTH_STEP: f32 = 16.0;
     pub const SIDEBAR_DIVIDER_REACH: f32 = layer_ui::WORKSPACE_SPACING * 0.5;
     pub const PHONE_TOP_PAD_X: f32 = 4.0;
     pub const PHONE_BAR_PAD_X: f32 = 12.0;

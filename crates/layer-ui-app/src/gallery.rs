@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest};
 use ctk::text_edit::{
-    ImeEvent, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_KP_ENTER,
-    KEYSYM_RETURN, KEYSYM_SPACE, KeyPress,
+    ImeEvent, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_KP_ENTER, KEYSYM_LEFT,
+    KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KeyPress,
 };
 use ctk::widget::ScrollbarTrack;
 use ctk::{
@@ -200,9 +200,13 @@ pub(crate) struct SidebarResize {
 
 impl SidebarResize {
     fn begin(width: f32, rtl: bool, viewport_width: f32) -> Self {
-        let min = layer_ui::gallery::SIDEBAR_MIN_WIDTH;
-        let max = layer_ui::gallery::SIDEBAR_MAX_WIDTH.min(viewport_width - layer_ui_kit::metrics::gallery::SIDEBAR_MIN_GRID_WIDTH).max(min);
+        let [min, max] = layer_ui_kit::components::gallery::sidebar_width_bounds(viewport_width);
         Self { from: width, min, max, sign: if rtl { -1.0 } else { 1.0 } }
+    }
+
+    fn stepped(width: f32, rtl: bool, viewport_width: f32, toward: f32) -> f32 {
+        let resize = Self::begin(width, rtl, viewport_width);
+        (width + resize.sign * toward * layer_ui_kit::metrics::gallery::SIDEBAR_WIDTH_STEP).clamp(resize.min, resize.max)
     }
 
     pub(crate) fn width(drag: &ctk::DirectDrag<Self>) -> f32 {
@@ -1395,8 +1399,15 @@ impl GalleryScreenComponent {
         {
             return action_update(GalleryAction::SelectAll);
         }
-        let current = self.focused_item_index(ctx, gallery.items.len());
         let rtl = ctx.state().window_chrome.chrome().rtl;
+        if ctx.focused() == Some(GalleryPart::SidebarDivider.node())
+            && let Some(toward) = match key.keysym { KEYSYM_LEFT => Some(-1.0), KEYSYM_RIGHT => Some(1.0), _ => None }
+            && let Some((spec, _)) = self.layout
+        {
+            let width = SidebarResize::stepped(ctx.state().gallery_sidebar_width, rtl, spec.top_bar.width, toward);
+            return Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_rebuild();
+        }
+        let current = self.focused_item_index(ctx, gallery.items.len());
         if let Some(next) = grid_nav(
             current.unwrap_or(0),
             gallery.items.len(),
@@ -3860,12 +3871,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn dragging_the_sidebar_edge_resizes_it_between_fixed_bounds_and_saves_the_width_on_release() {
-        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind, SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH};
+    fn sidebar_gallery(viewport: [f32; 2]) -> (WorkspaceHost, Arc<UiSnapshot>, GalleryView) {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
         layer_ui_kit::CapyTheme::install_ui_font();
-        let viewport = [1440.0_f32, 900.0_f32];
-        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let mut session = test_session_with_preset(Platform::Gtk, [viewport[0] as u32, viewport[1] as u32], WorkspacePreset::Illustrator);
         let mut base = apply_host_measurements(&mut session, viewport, 1.0, 1);
         Arc::make_mut(&mut base).acked_action_seq = 0;
         let view = GalleryView {
@@ -3886,6 +3895,21 @@ mod tests {
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.set_accessibility_active(true);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
+        (host, base, view)
+    }
+
+    fn saved_sidebar_widths(ops: &[AppOutputOp]) -> Vec<f32> {
+        ops.iter().filter_map(|op| match op {
+            AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebarWidth { width })) => Some(*width),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn dragging_the_sidebar_edge_resizes_it_between_fixed_bounds_and_saves_the_width_on_release() {
+        use layer_ui::gallery::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH};
+        let viewport = [1440.0_f32, 900.0_f32];
+        let (mut host, base, view) = sidebar_gallery(viewport);
         let mut now = 1_000_000_000;
         let mut edge = |host: &mut WorkspaceHost| {
             let mut edges = Vec::new();
@@ -3905,12 +3929,7 @@ mod tests {
         let pointer = |host: &mut WorkspaceHost, phase, x: f32, at: u64| {
             host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, [x, y], viewport, at))
         };
-        let widths = |ops: &[AppOutputOp]| -> Vec<f32> {
-            ops.iter().filter_map(|op| match op {
-                AppOutputOp::Action(SessionCommand::Ui(UiAction::GallerySidebarWidth { width })) => Some(*width),
-                _ => None,
-            }).collect()
-        };
+        let widths = saved_sidebar_widths;
         assert!(widths(&pointer(&mut host, ctk::PointerPhase::Down, SIDEBAR_WIDTH, 20_000_000_000).ops).is_empty());
         for (x, width) in [(330.0, 330.0), (0.0, SIDEBAR_MIN_WIDTH), (2000.0, SIDEBAR_MAX_WIDTH), (300.0, 300.0)] {
             assert!(widths(&pointer(&mut host, ctk::PointerPhase::Move, x, 20_100_000_000).ops).is_empty(), "nothing is saved mid-drag");
@@ -3927,5 +3946,38 @@ mod tests {
         Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_width = Some(320.0);
         host.update_snapshot(Arc::new(snap), 0);
         assert_eq!(edge(&mut host), 320.0, "the finished drag no longer overrides the saved width");
+    }
+
+    #[test]
+    fn the_sidebar_edge_is_a_focusable_separator_that_arrow_keys_resize_within_the_drag_bounds() {
+        use layer_ui::gallery::{SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH};
+        use layer_ui_kit::metrics::gallery::SIDEBAR_WIDTH_STEP;
+        let viewport = [1440.0_f32, 900.0_f32];
+        let (mut host, base, view) = sidebar_gallery(viewport);
+        for now in [1_000_000_000, 2_000_000_000] {
+            let _ = host.build_scene(viewport, 1.0, Some(false), now);
+        }
+        let node = GalleryPart::SidebarDivider.node();
+        let tree = host.build_accessibility_tree();
+        let (_, edge) = tree.nodes.iter().find(|(id, _)| *id == node).expect("the sidebar edge is in the accessibility tree");
+        assert_eq!(edge.role(), Role::Splitter);
+        assert_eq!(edge.orientation(), Some(accesskit::Orientation::Vertical));
+        assert!(edge.supports_action(accesskit::Action::Focus));
+        assert_eq!(edge.numeric_value(), Some(f64::from(SIDEBAR_WIDTH)));
+        assert_eq!(edge.min_numeric_value(), Some(f64::from(SIDEBAR_MIN_WIDTH)));
+        assert_eq!(edge.numeric_value_step(), Some(f64::from(SIDEBAR_WIDTH_STEP)));
+        let ring = |host: &mut WorkspaceHost, now| host.build_scene(viewport, 1.0, Some(false), now).scene.display_list.commands.iter().any(|c| matches!(c,
+            ctk_scene::DrawCmd::StrokeQuad { rect, .. } if rect.x < SIDEBAR_WIDTH && rect.max_x() > SIDEBAR_WIDTH && rect.height >= 600.0));
+        assert!(!ring(&mut host, 2_100_000_000));
+        host.set_focused_a11y_node_keyboard(Some(node));
+        assert!(ring(&mut host, 2_200_000_000), "the focused edge shows a focus ring");
+        let press = |host: &mut WorkspaceHost, keysym| saved_sidebar_widths(&host.key_press(&key(keysym), ctk::KeyPhase::Down(None), 2_000_000_000).ops);
+        assert_eq!(press(&mut host, KEYSYM_RIGHT), vec![SIDEBAR_WIDTH + SIDEBAR_WIDTH_STEP]);
+        assert_eq!(press(&mut host, KEYSYM_LEFT), vec![SIDEBAR_WIDTH - SIDEBAR_WIDTH_STEP]);
+        let mut snap = (*gallery_snapshot(&base, view)).clone();
+        Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_width = Some(SIDEBAR_MIN_WIDTH);
+        host.update_snapshot(Arc::new(snap), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 3_000_000_000);
+        assert_eq!(press(&mut host, KEYSYM_LEFT), vec![SIDEBAR_MIN_WIDTH], "the edge stops at the drag's minimum");
     }
 }

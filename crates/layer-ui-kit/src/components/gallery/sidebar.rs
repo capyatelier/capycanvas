@@ -6,7 +6,7 @@ use crate::metrics::gallery as gm;
 use crate::components::controls::paint_separator;
 use crate::{CAPY_ICONS, CapyButton, CapySeparator, CapyTheme, GalleryTokens};
 
-use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node};
+use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node, sidebar_width_bounds};
 
 const SIDEBAR_PAD_X: f32 = 10.0;
 const SIDEBAR_PAD_Y: f32 = 10.0;
@@ -200,7 +200,24 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     if scrim.is_none() && ctx.interactive {
         let edge = if content.rtl { panel.x } else { panel.max_x() };
         let grip = Rect::new(edge - gm::SIDEBAR_DIVIDER_REACH, panel.y, gm::SIDEBAR_DIVIDER_REACH * 2.0, panel.height);
-        ctx.hit_unconditional_cursor(grip, CursorRole::Divider { columns: true }.icon(), controls.hit(GalleryPart::SidebarDivider));
+        let hit = controls.hit(GalleryPart::SidebarDivider);
+        ctx.hit_unconditional_cursor(grip, CursorRole::Divider { columns: true }.icon(), hit);
+        let node = GalleryPart::SidebarDivider.node();
+        ctk::paint::MountedFocus::Numeric.register(ctx, controls.owner, hit, node);
+        let state = ctx.interaction_for_owned(&controls.owner, &hit, Some(node));
+        ctx.declare(grip).focus_ring(tokens.focus_ring(state)).finish();
+        if ctx.declares_a11y() && !children.contains(&node) {
+            children.push(node);
+            let [min, max] = sidebar_width_bounds(content.viewport[0]);
+            ctx.a11y_owned(None, node, controls.owner, || {
+                let mut splitter = ctk::a11y::splitter_node("gallery-sidebar-edge", grip, true);
+                splitter.set_numeric_value(f64::from(content.sidebar_width));
+                splitter.set_min_numeric_value(f64::from(min));
+                splitter.set_max_numeric_value(f64::from(max));
+                splitter.set_numeric_value_step(f64::from(gm::SIDEBAR_WIDTH_STEP));
+                splitter
+            });
+        }
     }
     parts
 }

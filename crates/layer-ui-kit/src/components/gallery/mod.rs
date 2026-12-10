@@ -285,6 +285,11 @@ pub struct GalleryLayoutSpec {
     pub content_height: f32,
 }
 
+pub fn sidebar_width_bounds(viewport_width: f32) -> [f32; 2] {
+    let min = layer_ui::gallery::SIDEBAR_MIN_WIDTH;
+    [min, layer_ui::gallery::SIDEBAR_MAX_WIDTH.min(viewport_width - gm::SIDEBAR_MIN_GRID_WIDTH).max(min)]
+}
+
 impl GalleryLayoutSpec {
     pub fn compute(content: &GalleryScreenContent<'_>) -> Self {
         Self::compute_with_progress(
