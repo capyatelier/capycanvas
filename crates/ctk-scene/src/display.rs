@@ -61,6 +61,16 @@ pub enum GlassMode {
     MovingOwnsBlur,
 }
 
+impl GlassMode {
+    pub fn elevated(self) -> Self {
+        match self {
+            Self::StillContentBlur => Self::ElevatedBlur,
+            Self::MovingOwnsBlur => Self::ElevatedMovingBlur,
+            mode => mode,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CustomNodeId(u32);
 

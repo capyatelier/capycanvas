@@ -213,7 +213,7 @@ impl MountedDockSurface {
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
         let animating = transition.is_some();
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Drawer(id), animating);
-        let glass = GlassState::new(mode, bd);
+        let glass = GlassState::new(mode.elevated(), bd);
         let column_group = match drawer.anchor {
             DrawerAnchor::Column { group, .. } => Some(group),
             _ => None,
@@ -429,6 +429,46 @@ mod tests {
         let full = host.target_rect(TargetQuery::Drawer).unwrap();
         assert!(full.width > closing.width || full.height > closing.height);
         assert!(!host.has_animating_drawers());
+    }
+
+    #[test]
+    fn a_drawer_blurs_the_panels_beneath_it_while_opening_and_at_rest() {
+        use ctk_scene::GlassMode;
+        let vp = [1600.0, 1000.0];
+        let mut session = make_session();
+        let group = session.state().workspace.layout.panel_group(layer_ui::Panel::Layers).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnCollapsed { group, collapsed: true } }).unwrap();
+        let column = session.state().workspace.layout.collapsed_column_for_group(group).unwrap();
+        session.dispatch(UiAction::Customize { action: CustomizationAction::SetColumnDrawers { column, drawers: true } }).unwrap();
+        let initial = snap(&mut session, None, 1);
+        let mut host = WorkspaceHost::new();
+        let mut frame = 0;
+        let mut present = |host: &mut WorkspaceHost, time| {
+            let built = host.build_scene(vp, 1.0, Some(true), time);
+            frame += 1;
+            host.record_submitted_scene(frame);
+            host.ack_scene_presented(frame);
+            host.bind_glass_receipt(frame);
+            host.ack_chrome_presented(frame);
+            let drawer = host.target_rect(TargetQuery::Drawer);
+            let modes: Vec<GlassMode> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. }
+                    if drawer.is_some_and(|d| !cmd.world_bounds(&built.scene.transforms).intersect(d).is_empty()) => Some(*mode),
+                _ => None,
+            }).collect();
+            modes
+        };
+        host.update_snapshot(initial.clone(), 0);
+        assert!(present(&mut host, 0).is_empty(), "no drawer is open");
+        session.dispatch(UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { group, panel: layer_ui::Panel::Layers } }).unwrap();
+        let opened = snap(&mut session, Some(&initial), 2);
+        session.dispatch(super::measure_column_drawers_action(&opened, vp)).unwrap();
+        host.update_snapshot(snap(&mut session, Some(&opened), 3), 10_000_000);
+        present(&mut host, 10_000_000);
+        assert!(present(&mut host, 55_000_000).contains(&GlassMode::ElevatedMovingBlur), "an opening drawer blurs the panels beneath it");
+        present(&mut host, 400_000_000);
+        let resting = present(&mut host, 420_000_000);
+        assert!(resting.contains(&GlassMode::ElevatedBlur), "an open drawer blurs the panels beneath it: {resting:?}");
     }
 
     #[test]

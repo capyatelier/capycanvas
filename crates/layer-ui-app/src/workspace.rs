@@ -901,12 +901,7 @@ impl MountedDockSurface {
         let moving = base_moving || resize_drag.is_some();
         let content_moving = base_moving || resize_drag.is_some_and(|d| !d.is_released());
         let (mode, bd) = s.glass.surface_state(GlassSurfaceId::Group(g.id), moving);
-        let mode = match (elevated, mode) {
-            (true, ctk_scene::GlassMode::StillContentBlur) => ctk_scene::GlassMode::ElevatedBlur,
-            (true, ctk_scene::GlassMode::MovingOwnsBlur) => ctk_scene::GlassMode::ElevatedMovingBlur,
-            (_, mode) => mode,
-        };
-        let glass = GlassState::new(mode, bd);
+        let glass = GlassState::new(if elevated { mode.elevated() } else { mode }, bd);
         let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
         let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
         let presented = rect.translate(translation[0], translation[1]);

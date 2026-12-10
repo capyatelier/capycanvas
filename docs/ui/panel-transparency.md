@@ -39,10 +39,11 @@ artwork beneath them:
   as it is drawn (`BackdropRegion::with_strength`), so fading glass fades its
   blur too. A surface that is moving or settling draws its own blur in the ctk
   compositor (`GlassMode::MovingOwnsBlur`) until it is still again. A floating
-  panel also blurs the panels beneath it: the ctk compositor draws the interface
-  below the panel at half resolution, blurs it to quarter resolution and lays it
-  over the blurred canvas (`GlassMode::ElevatedBlur`, and
-  `GlassMode::ElevatedMovingBlur` while the panel moves).
+  or dragged panel and a drawer also blur the panels beneath them: the ctk
+  compositor draws the interface below the surface at half resolution, blurs it
+  to quarter resolution and lays it over the blurred canvas
+  (`GlassMode::ElevatedBlur`, and `GlassMode::ElevatedMovingBlur` while the
+  surface moves).
 - macOS and iPadOS: `glassSurface` and `GlassRegistration` draw each glass
   fill as a mask-free squircle and register its bounds and design radii in the
   editor-workspace space. One `GlassRegistry` per window sends them, once per
@@ -134,9 +135,9 @@ place; the first frame after release refreshes the glass it reached. A stroke th
 begins just after a gesture keeps the moved blur until it ends. Idle views
 present nothing.
 
-A floating panel over other panels keeps its blurred interface in a cache. At
-rest it redraws it only when something within its blur reach changes; while
-dragged it reuses it until anything beneath the panel changes. A canvas change
+A floating panel or drawer over other panels keeps its blurred interface in a
+cache. At rest it redraws it only when something within its blur reach changes;
+while moving it reuses it until anything beneath it changes. A canvas change
 only recombines the cached interface with the new canvas blur.
 
 Cached and moved glass cost no more than the plain viewport, because their
@@ -150,11 +151,7 @@ tables, such as [low tier](../performance/low-tier.md).
 - Menus, popovers and tooltips stay opaque. The command bar is the exception:
   its blur appears at full strength while the bar's entrance fades in.
 - The command bar blurs only the canvas. Over a panel, as on narrow windows,
-  the panel's content shows faintly through it, as with drawers.
-- Only floating panels blur the panels beneath them. A drawer that opens over
-  another panel, such as the Paint tool drawer over the Tool Set column, is
-  translucent over that panel too, so its content shows faintly through the
-  drawer.
+  the panel's content shows faintly through it.
 - Glass over artwork being painted or transformed refreshes when the contact
   ends.
 - During a pan or pinch the blur is recomputed every fourth frame and moved
