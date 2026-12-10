@@ -161,6 +161,8 @@ pub struct Settings {
     pub last_view: crate::gallery::LastView,
     #[serde(skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "crate::lenient::map")]
     pub gallery_order: BTreeMap<String, Vec<String>>,
+    #[serde(skip_serializing_if = "crate::gallery::GalleryFiles::is_default")]
+    pub gallery_files: crate::gallery::GalleryFiles,
     #[serde(skip_serializing_if = "WatercolorDrying::is_default")]
     pub watercolor_drying: WatercolorDrying,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -306,6 +308,7 @@ impl Default for Settings {
             gallery_added_folders: Vec::new(),
             last_view: crate::gallery::LastView::default(),
             gallery_order: BTreeMap::new(),
+            gallery_files: crate::gallery::GalleryFiles::default(),
             watercolor_drying: WatercolorDrying::default(),
             keymap: None,
             slider_bookmarks: BTreeMap::new(),

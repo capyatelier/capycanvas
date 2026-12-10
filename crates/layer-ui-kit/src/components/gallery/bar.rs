@@ -11,7 +11,7 @@ use crate::components::breadcrumb::{
     measure_ellipsis, paint_crumb, paint_separator,
 };
 use crate::metrics::gallery as gm;
-use crate::{CapyButton, CapyTheme, CapyWindowControl, GalleryTokens};
+use crate::{CapyButton, CapyMenuButton, CapyTheme, CapyWindowControl, GalleryTokens};
 
 use super::{
     GalleryBannerSpec, GalleryImportProgressSpec, GalleryLayoutSpec, GalleryMount, GalleryPart,
@@ -57,7 +57,17 @@ fn measure_chip_width<T, O>(
     chip: &ActionChip<'_>,
     min_width: f32,
 ) -> f32 {
+    if chip.is_choice() {
+        let width = theme.menu_button_natural_width(CapyMenuButton::Secondary, ctx.tone, false, |text| ctx.measure_text(chip.label, text, None).width.ceil());
+        return width.ceil().max(min_width);
+    }
     measure_button_width(ctx, theme, chip.class, chip.label, chip.icon.is_some(), min_width)
+}
+
+impl ActionChip<'_> {
+    fn is_choice(&self) -> bool {
+        self.menu && self.icon.is_none()
+    }
 }
 
 fn allocate_phone_bar_widths(
@@ -137,6 +147,10 @@ fn paint_chip<O: Copy + Eq + std::hash::Hash>(
             }
         },
     );
+    if chip.is_choice() {
+        ctk::MenuButton { class: CapyMenuButton::Secondary, rect, icon: None, label: chip.label, state }.paint(ctx, theme);
+        return;
+    }
     let mut button = Button::new(chip.class, rect).state(state);
     if !chip.label.is_empty() {
         button = button.label(chip.label);
@@ -258,6 +272,18 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
         return actions;
     }
 
+    if let Some(files_label) = content.files_label {
+        actions.push(ActionChip {
+            part: GalleryPart::Files,
+            author_id: "gallery-files",
+            label: files_label,
+            a11y_label: files_label,
+            icon: None,
+            class: CapyButton::Secondary,
+            enabled: true,
+            menu: true,
+        });
+    }
     if content.can_select {
         actions.push(ActionChip {
             part: GalleryPart::SelectToggle,

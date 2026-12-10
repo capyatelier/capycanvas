@@ -1129,6 +1129,7 @@ pub enum CapyMenuButton {
     AlertChoice,
     VerticalChoice,
     Flat,
+    Secondary,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -1951,6 +1952,15 @@ impl MenuButtonCatalog for CapyTheme {
                     s.metrics.text_gap = m.spacing.md;
                 }
             }
+            CapyMenuButton::Secondary => {
+                let button = self.button_style(CapyButton::Secondary, tone, state);
+                (s.fill, s.text, s.text_color, s.radius) = (button.fill, button.text, button.text_color, button.radius);
+                (s.metrics.pad_x, s.metrics.icon_pad_x) = (button.pad_x, button.pad_x);
+                s.dropdown_icon = "layer-chevron-down-symbolic";
+                s.chevron_color = s.text_color;
+                s.metrics.chevron_size = m.icon.chevron;
+                s.metrics.text_gap = m.spacing.sm;
+            }
             CapyMenuButton::Flat => {
                 s.fill = self.flat_tint(state);
                 s.border = Border::NONE;
@@ -2116,7 +2126,7 @@ impl CapyMenuButton {
     pub fn popup(self) -> CapyMenu {
         match self {
             Self::ChoiceField | Self::VerticalChoice => CapyMenu::ChoiceList,
-            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat => CapyMenu::Button,
+            Self::ChoiceMenu | Self::Standard | Self::AlertChoice | Self::PaletteSelector | Self::Flat | Self::Secondary => CapyMenu::Button,
         }
     }
 }

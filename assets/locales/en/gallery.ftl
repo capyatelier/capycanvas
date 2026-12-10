@@ -13,6 +13,12 @@ gallery-stack-count = { $count ->
     [one] { $count } drawing
    *[other] { $count } drawings
 }
+gallery-stack-item-count = { $count ->
+    [one] { $count } item
+   *[other] { $count } items
+}
+gallery-files-all = All files
+gallery-files-drawings = Drawings
 gallery-no-drawings = No drawings
 gallery-recently-deleted = Recently deleted
 gallery-recently-deleted-note = Drawings here are removed after 30 days.

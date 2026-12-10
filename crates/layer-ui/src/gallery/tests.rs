@@ -762,7 +762,7 @@ fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_select
     assert!(!sky.layered());
     assert_eq!(gallery_item_a11y_label(&items[3], &en), "Harbour.psd, file to import");
     let GalleryItem::Stack(work) = &items[1] else { panic!("expected the Work folder") };
-    assert_eq!(work.count, 1);
+    assert_eq!(work.count, 2);
 
     let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
     let menu = state.item_context_menu(&items[3], Platform::Gtk, caps, &en);
@@ -787,6 +787,68 @@ fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_select
     assert_eq!((prompt.confirm_label.as_str(), prompt.cancel_label.as_str()), ("Import", "Cancel"));
     state.importables.retain(|file| file.id != harbour.id);
     assert!(state.view(caps, false, &en).import_file_prompt.is_none());
+}
+
+#[test]
+fn the_drawings_filter_hides_file_tiles_keeps_folders_and_is_saved_as_a_preference() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        listed: true,
+        drawings: vec![drawing(FolderId::primary(), "A.capy", "A", None, 100), drawing(FolderId::primary(), "Work/P1.capy", "P1", Some("Work"), 90)],
+        importables: vec![importable("Sky.png", None, 50), importable("Work/Leaf.png", Some("Work"), 10)],
+        ..Default::default()
+    };
+    let names = |state: &GalleryState| state.visible_items(&en).iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
+    assert_eq!(names(&state), ["A", "Work", "Sky.png"]);
+
+    state.files = GalleryFiles::Drawings;
+    assert_eq!(names(&state), ["A", "Work"]);
+    state.route = GalleryRoute::Stack { name: "Work".into() };
+    assert_eq!(names(&state), ["P1"]);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let menu = state.view(caps, false, &en).files_menu(&en);
+    let entries: Vec<_> = menu.sections.iter().flatten().map(|item| (item.label.as_str(), item.selected, item.action.clone())).collect();
+    let show = |files| Some(UiAction::Gallery { action: GalleryAction::ShowFiles { files } });
+    assert_eq!(entries, vec![("Drawings", Some(true), show(GalleryFiles::Drawings)), ("All files", Some(false), show(GalleryFiles::All))]);
+
+    let mut settings = crate::Settings::default();
+    assert!(!serde_json::to_string(&settings).unwrap().contains("gallery_files"));
+    settings.gallery_files = GalleryFiles::Drawings;
+    let saved = serde_json::to_string(&settings).unwrap();
+    assert!(saved.contains(r#""gallery_files":"drawings""#), "{saved}");
+    assert_eq!(crate::Settings::restore(&saved).gallery_files, GalleryFiles::Drawings);
+    assert_eq!(crate::Settings::restore(&saved.replace(r#""drawings""#, r#""sketches""#)).gallery_files, GalleryFiles::All);
+}
+
+#[test]
+fn a_folders_cover_and_count_follow_the_files_filter() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut poster = importable("Lion/Poster.psd", Some("Lion"), 300);
+    poster.preview_size = Some([400, 300]);
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        route: GalleryRoute::Root,
+        listed: true,
+        importables: vec![importable("Lion/Sketch.png", Some("Lion"), 200), poster.clone(), importable("Lion/Studies/Paw.png", Some("Lion/Studies"), 100)],
+        ..Default::default()
+    };
+    state.subdirectories.push((FolderId::primary(), "Lion".into()));
+    let lion = |state: &GalleryState| match state.visible_items(&en).into_iter().next() {
+        Some(GalleryItem::Stack(lion)) => lion,
+        other => panic!("expected the Lion folder: {other:?}"),
+    };
+
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let counts = |state: &GalleryState| state.sidebar(caps, &en).iter().map(|entry| entry.count).take(2).collect::<Vec<_>>();
+    let all = lion(&state);
+    assert_eq!((all.cover.as_ref(), all.cover_size, state.files.folder_count(&all, &en).as_str()), (Some(&poster.id), Some([400, 300]), "3 items"));
+    assert_eq!(counts(&state), [Some(3), Some(3)]);
+    state.files = GalleryFiles::Drawings;
+    let drawings = lion(&state);
+    assert_eq!((drawings.cover.as_ref(), drawings.cover_size, state.files.folder_count(&drawings, &en).as_str()), (None, None, "0 drawings"));
+    assert_eq!(counts(&state), [Some(0), Some(0)]);
 }
 
 #[test]

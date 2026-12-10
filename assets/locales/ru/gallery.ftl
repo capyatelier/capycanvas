@@ -14,6 +14,13 @@ gallery-stack-count = { $count ->
     [few] { $count } рисунка
    *[many] { $count } рисунков
 }
+gallery-stack-item-count = { $count ->
+    [one] { $count } элемент
+    [few] { $count } элемента
+   *[many] { $count } элементов
+}
+gallery-files-all = Все файлы
+gallery-files-drawings = Рисунки
 gallery-no-drawings = Нет рисунков
 gallery-recently-deleted = Недавно удалённые
 gallery-recently-deleted-note = Рисунки отсюда удаляются через 30 дней.

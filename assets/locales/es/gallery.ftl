@@ -16,6 +16,12 @@ gallery-stack-count = { $count ->
     [one] { $count } dibujo
    *[other] { $count } dibujos
 }
+gallery-stack-item-count = { $count ->
+    [one] { $count } elemento
+   *[other] { $count } elementos
+}
+gallery-files-all = Todos los archivos
+gallery-files-drawings = Dibujos
 gallery-no-drawings = No hay dibujos
 gallery-recently-deleted = Eliminados recientemente
 gallery-recently-deleted-note = Los dibujos aquí se borran después de 30 días.

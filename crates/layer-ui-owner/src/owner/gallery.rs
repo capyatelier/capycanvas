@@ -1030,6 +1030,7 @@ impl OwnerRuntime {
         let last_view = self.session.state().settings.last_view.clone();
         self.gallery.state.open_last_view(&last_view);
         self.gallery.state.order = self.session.state().settings.gallery_order.clone();
+        self.gallery.state.files = self.session.state().settings.gallery_files;
         self.gallery.canvas_idle = self.gallery.state.screen == ScreenMode::Gallery;
         if saved_added.is_empty() {
             self.gallery.refresh_list();
@@ -1791,6 +1792,13 @@ impl OwnerRuntime {
             GalleryAction::RevealInFiles { target } => self.reveal_gallery_target(target),
             GalleryAction::ToggleSelectMode => {
                 self.gallery.state.toggle_select_mode();
+                self.publish_gallery_snapshot();
+            }
+            GalleryAction::ShowFiles { files } => {
+                self.gallery.state.files = files;
+                if let Ok(change) = self.session.dispatch(UiAction::SetGalleryFiles { files }) {
+                    self.batch_regions |= change.regions;
+                }
                 self.publish_gallery_snapshot();
             }
             GalleryAction::Reorder { items, before } => {

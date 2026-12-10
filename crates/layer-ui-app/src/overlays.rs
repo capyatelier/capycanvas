@@ -604,6 +604,7 @@ fn menu_is_live(
             snap.gallery.screen == layer_ui::gallery::ScreenMode::Gallery && *index < snap.gallery.items.len()
         }
         AppPopupKey::GalleryMore
+        | AppPopupKey::GalleryFiles
         | AppPopupKey::GalleryNew
         | AppPopupKey::GalleryBulkMore
         | AppPopupKey::GalleryEmpty

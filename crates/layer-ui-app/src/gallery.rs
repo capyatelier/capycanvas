@@ -460,11 +460,7 @@ impl GalleryScreenComponent {
                         loc.text(MessageId::GALLERY_IMPORT_TILE_PENDING).to_string()
                     }
                     GalleryItem::Drawing(d) => d.canvas_size.map(format_dimensions).unwrap_or_default(),
-                    GalleryItem::Stack(s) => {
-                        let mut args = FluentArgs::new();
-                        args.set("count", s.count);
-                        loc.format(MessageId::GALLERY_STACK_COUNT, &args)
-                    }
+                    GalleryItem::Stack(s) => gallery.files.folder_count(s, loc),
                     GalleryItem::Importable(file) => file.badge(),
                 };
                 let a11y = item_a11y_label(item, &detail, loc);
@@ -518,6 +514,7 @@ impl GalleryScreenComponent {
         let new_label = loc.text(MessageId::GALLERY_NEW_DRAWING);
         let import_label = loc.text(MessageId::GALLERY_IMPORT);
         let select_label = loc.text(MessageId::GALLERY_SELECT);
+        let files_label = gallery.files.label(loc);
         let done_label = loc.text(MessageId::GALLERY_SELECT_DONE);
         let select_all_label = loc.text(MessageId::GALLERY_SELECT_ALL);
         let duplicate_label = loc.text(MessageId::GALLERY_ACTION_DUPLICATE);
@@ -700,6 +697,7 @@ impl GalleryScreenComponent {
             empty_trash_enabled: is_trash && !gallery.items.is_empty(),
             select_mode: gallery.select_mode,
             select_label: select_label.as_ref(),
+            files_label: (!phone).then_some(files_label.as_str()),
             done_label: done_label.as_ref(),
             select_all_label: select_all_label.as_ref(),
             selection_count_label: selection_count_label.as_deref(),
@@ -1161,6 +1159,9 @@ impl GalleryScreenComponent {
             }
             GalleryPart::More => {
                 self.open_bar_menu(part, AppPopupKey::GalleryMore, gallery.more_menu(&snap.settings.localization))
+            }
+            GalleryPart::Files => {
+                self.open_bar_menu(part, AppPopupKey::GalleryFiles, gallery.files_menu(&snap.settings.localization))
             }
             GalleryPart::BulkMore => {
                 self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(&snap.settings.localization))
