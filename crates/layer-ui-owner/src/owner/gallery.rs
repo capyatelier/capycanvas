@@ -9672,6 +9672,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn open_gallery_tabs(owner: &OwnerFixture) -> Vec<(String, bool)> {
+        let selected = owner.runtime().drawing_tabs.selected();
+        owner.runtime().drawing_tabs.order().iter()
+            .filter_map(|&id| Some((id, owner.runtime().drawing_tabs.session_for(owner.session(), id)?)))
+            .filter(|(_, session)| matches!(session.state().document_file.origin, DocumentOrigin::Gallery { .. }))
+            .map(|(id, session)| (session.state().document_file.title().to_owned(), id == selected))
+            .collect()
+    }
+
+    fn close_tab_named(owner: &mut OwnerFixture, name: &str) {
+        let id = *owner.runtime().drawing_tabs.order().iter()
+            .find(|&&id| owner.runtime().drawing_tabs.session_for(owner.session(), id).is_some_and(|session| session.state().document_file.title() == name))
+            .unwrap();
+        owner.send(OwnerMsg::CloseDrawingTab(id.to_string()));
+        assert!(settle_until(owner, |owner| {
+            open_gallery_tabs(owner).iter().all(|(title, _)| title != name)
+                && owner.runtime().gallery.in_flight_writes.is_empty()
+                && owner.runtime().recovery.as_ref().is_some_and(|recovery| recovery.is_idle())
+        }));
+    }
+
+    fn relaunch_and_quit(roots: &layer_host::StorageRoots, primary: &std::path::Path, tabs: &[&str], between: impl FnOnce(&mut OwnerFixture)) {
+        let mut owner = launch_with_recovery(roots, primary, false);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided)
+                && owner.runtime().gallery.state.listed
+                && owner.runtime().recovery.as_ref().is_some_and(|recovery| recovery.is_idle())
+        }));
+        reveal_launch(&mut owner);
+        let mut reopened: Vec<String> = open_gallery_tabs(&owner).into_iter().map(|(title, _)| title).collect();
+        reopened.sort();
+        assert_eq!(reopened, tabs, "the tabs left open reopen, and closed ones stay closed");
+        between(&mut owner);
+        owner.send(OwnerMsg::WindowCloseRequested);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().close_state == WindowCloseState::Closed));
+    }
+
+    #[test]
+    fn tabs_closed_after_a_restart_stay_closed_after_the_next_restart() {
+        let (dir, roots) = temp_roots("closed-restored-tabs");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        relaunch_and_quit(&roots, &primary, &[], |owner| {
+            for name in ["Alpha", "Beta", "Gamma"] {
+                create_named_drawing(owner, name, None);
+                owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+                assert!(settle_until(owner, |owner| {
+                    !owner.session().state().document_file.modified && owner.runtime().gallery.in_flight_writes.is_empty()
+                }));
+            }
+            wait_recovery_current(owner, &roots, 3);
+        });
+        relaunch_and_quit(&roots, &primary, &["Alpha", "Beta", "Gamma"], |owner| {
+            close_tab_named(owner, "Alpha");
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(owner, |owner| {
+                owner.session().state().document_file.title() == "Beta"
+                    && !owner.session().state().document_file.modified
+                    && owner.runtime().gallery.in_flight_writes.is_empty()
+            }));
+            close_tab_named(owner, "Beta");
+        });
+        relaunch_and_quit(&roots, &primary, &["Gamma"], |owner| {
+            assert_eq!(open_gallery_tabs(owner), [("Gamma".to_owned(), true)]);
+            owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+            assert!(settle_until(owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery));
+            close_tab_named(owner, "Gamma");
+        });
+        let owner = launch_with_recovery(&roots, &primary, false);
+        assert_eq!(
+            (owner.runtime().gallery.state.screen, open_gallery_tabs(&owner)),
+            (ScreenMode::Gallery, Vec::new()),
+            "closing every tab relaunches to the gallery"
+        );
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn drawings_saved_to_the_gallery_reopen_after_unclean_stops_under_their_gallery_names() {
         let (dir, roots) = temp_roots("saved-tabs-unclean-stop");

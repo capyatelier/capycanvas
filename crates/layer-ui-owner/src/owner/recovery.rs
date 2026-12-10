@@ -27,7 +27,7 @@ enum Job {
         clean_exit: bool,
         captures: Vec<Capture>,
     },
-    Close(String),
+    Close { binding: u64, key: String },
 }
 
 pub(crate) enum Done {
@@ -127,7 +127,11 @@ async fn work(window: &mut dyn RecoverySession, owner: &OwnerSender, job: Job) {
         Job::Checkpoint { live, active, clean_exit, captures } => {
             send(Done::Checkpointed { clean_exit, result: window.checkpoint(live, active, clean_exit, captures).await });
         }
-        Job::Close(key) => send(Done::Finished(window.close(&key).await)),
+        Job::Close { binding, key } => {
+            let closed = window.close(&key).await;
+            window.stores().release_binding(binding);
+            send(Done::Finished(closed));
+        }
     }
 }
 
@@ -580,10 +584,7 @@ impl OwnerRuntime {
         let Some(recovery) = self.recovery.as_mut() else { return };
         let Some(held) = recovery.held.remove(&held_id) else { return };
         drop(held.capture);
-        if let Some(stores) = &recovery.stores {
-            stores.release_binding(held_id);
-        }
-        recovery.send(Job::Close(held.key));
+        recovery.send(Job::Close { binding: held_id, key: held.key });
     }
 
     #[cfg(test)]
@@ -608,7 +609,10 @@ impl OwnerRuntime {
         let Some(recovery) = self.recovery.as_mut() else { return };
         recovery.installed.remove(&id);
         if keep_out { recovery.closed.insert(id); }
-        if let Some(stores) = &recovery.stores { stores.release_binding(id); }
-        if let Some(key) = key { recovery.send(Job::Close(key)); }
+        let (Some(stores), Some(key)) = (&recovery.stores, key) else { return };
+        let binding = recovery.next_held_id;
+        recovery.next_held_id = recovery.next_held_id.saturating_sub(1).max(1);
+        stores.transfer_binding(id, binding);
+        recovery.send(Job::Close { binding, key });
     }
 }
