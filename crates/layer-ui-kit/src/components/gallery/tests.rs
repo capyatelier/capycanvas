@@ -1,15 +1,16 @@
 use std::sync::Arc;
 
 use ctk::{
-    Component, Components, EdgeInsets, LocalHit, PaintCtx, SceneAssembly, ScrollAreaKey,
-    StableTransformPool, TiledEdges, WindowCapabilities, WindowChromeState, WindowControlButton,
-    WindowControlLabels, WindowControlOrder,
+    Component, Components, EdgeInsets, Interaction, LocalHit, PaintCtx, SceneAssembly, ScrollAreaKey,
+    StableTransformPool, SurfaceTone, TiledEdges, WindowCapabilities, WindowChromeState, WindowControlButton,
+    WindowControlLabels, WindowControlOrder, WindowControlsCatalog,
 };
 use ctk_scene::{DrawCmd, Rect, TransformTree};
 use layer_ui::HeaderSize;
 use layer_ui::gallery::CloudState;
 
 use super::*;
+use crate::CapyWindowControl;
 use crate::components::breadcrumb::Crumb;
 
 struct Probe<F>(Option<F>);
@@ -1357,8 +1358,12 @@ fn a_divider_parts_the_bar_actions_from_the_window_controls_only_while_both_show
                     continue;
                 };
                 let action = part_rect(&mounted.bar_parts, if select_mode { GalleryPart::SelectToggle } else { GalleryPart::NewDrawing }).unwrap();
+                let close = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Close)).unwrap();
+                let style = theme.window_controls_style(CapyWindowControl::Flat, SurfaceTone::Opaque, Interaction::default());
                 let [divider] = dividers[..] else { panic!("{case}: one divider, got {dividers:?}") };
-                assert_eq!(divider.x - action.max_x(), minimize.x - divider.max_x(), "{case}: {action:?} {divider:?} {minimize:?}");
+                let edge_gap = top.max_x() - style.disc(close).max_x();
+                assert_eq!(divider.x - action.max_x(), edge_gap, "{case}: {action:?} {divider:?}");
+                assert_eq!(style.disc(minimize).x - divider.max_x(), edge_gap, "{case}: {divider:?} {minimize:?}");
                 assert_eq!(divider.height, size.tile() - 2.0 * m.header_divider_inset, "{case}");
                 assert!((centre_y(divider) - centre_y(minimize)).abs() < 0.01, "{case}");
             }

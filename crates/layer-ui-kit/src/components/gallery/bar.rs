@@ -1,6 +1,6 @@
 use accesskit::NodeId;
 use ctk::{
-    Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WindowControls,
+    Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WindowControls, WindowControlsCatalog,
 };
 use ctk_scene::{Rect, TextAlign, TextTruncate};
 use layer_ui::HeaderSize;
@@ -455,14 +455,18 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     let lead_side = usize::from(content.rtl);
     let beside_controls = |side: usize| side != lead_side && insets[side] > 0.0;
     let separator = theme.metrics.spacing.separator;
+    let disc = theme
+        .window_controls_style(CapyWindowControl::Flat, ctx.tone, Interaction::default())
+        .disc(Rect::new(0.0, 0.0, metrics.tile, metrics.tile));
+    let divider_gap = metrics.margin + disc.x;
     let gap = |side: usize| match (beside_controls(side), bare) {
         (true, true) => metrics.spacing,
-        (true, false) => size.item_gap() * 2.0 + separator,
+        (true, false) => divider_gap * 2.0 + separator - disc.x,
         (false, _) => size.item_gap(),
     };
     let reach: [f32; 2] = std::array::from_fn(|side| (insets[side] + gap(side)).max(safe[side] + size.item_gap()));
     if let Some(side) = (0..2).find(|&side| !bare && beside_controls(side)) {
-        let x = if side == 0 { reach[0] - size.item_gap() - separator } else { bar.max_x() - reach[1] + size.item_gap() };
+        let x = if side == 0 { reach[0] - divider_gap - separator } else { bar.max_x() - reach[1] + divider_gap };
         paint_header_divider(ctx, theme, Rect::new(x, center_y - metrics.tile * 0.5, separator, metrics.tile));
     }
     let left = reach[0];

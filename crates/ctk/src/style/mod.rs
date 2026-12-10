@@ -572,6 +572,13 @@ pub struct WindowControlsStyle {
     pub restore_icon: &'static str, pub close_icon: &'static str, pub transition: Option<Transition>,
 }
 
+impl WindowControlsStyle {
+    pub fn disc(&self, tile: Rect) -> Rect {
+        let d = (self.icon_size + 2.0 * self.disc_padding).min(tile.width).min(tile.height);
+        Rect::new(tile.x + (tile.width - d) * 0.5, tile.y + (tile.height - d) * 0.5, d, d)
+    }
+}
+
 pub trait WindowControlsCatalog {
     type Class: Copy + Default;
     fn window_controls_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> WindowControlsStyle;

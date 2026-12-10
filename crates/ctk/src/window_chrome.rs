@@ -370,13 +370,7 @@ impl<C: Copy> WindowControls<C> {
         let style = theme.window_controls_style(class, ctx.tone, state);
         ctx.set_transition_key(hash_key((0x5743_u32, button.index())), state);
         let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
-        let disc_d = (style.icon_size + 2.0 * style.disc_padding).min(rect.width).min(rect.height);
-        let disc_rect = Rect::new(
-            rect.x + (rect.width - disc_d) * 0.5,
-            rect.y + (rect.height - disc_d) * 0.5,
-            disc_d,
-            disc_d,
-        );
+        let disc_rect = style.disc(rect);
         let icon_name = match button {
             WindowControlButton::Minimize => style.minimize_icon,
             WindowControlButton::Maximize if self.chrome.maximized => style.restore_icon,
