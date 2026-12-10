@@ -41,6 +41,7 @@ gallery-action-reconnect-folder = 重新连接文件夹…
 gallery-folder-documents = 文稿
 gallery-folder-icloud = iCloud 云盘
 gallery-folder-on-device = 应用存储空间
+gallery-folder-this-device = 在此设备上
 gallery-folder-browser = 浏览器存储空间
 gallery-folder-on-my-ipad = 我的 iPad
 gallery-folder-on-my-iphone = 我的 iPhone

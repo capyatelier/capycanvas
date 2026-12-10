@@ -41,6 +41,7 @@ gallery-action-reconnect-folder = Klasörü yeniden bağla…
 gallery-folder-documents = Belgeler
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = Uygulama depolama alanı
+gallery-folder-this-device = Bu cihazda
 gallery-folder-browser = Tarayıcı depolama alanı
 gallery-folder-on-my-ipad = iPad'imde
 gallery-folder-on-my-iphone = iPhone'umda

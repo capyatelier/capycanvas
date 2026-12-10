@@ -41,6 +41,7 @@ gallery-action-reconnect-folder = Hubungkan ulang folder…
 gallery-folder-documents = Dokumen
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = Penyimpanan aplikasi
+gallery-folder-this-device = Di perangkat ini
 gallery-folder-browser = Penyimpanan browser
 gallery-folder-on-my-ipad = Di iPad Saya
 gallery-folder-on-my-iphone = Di iPhone Saya

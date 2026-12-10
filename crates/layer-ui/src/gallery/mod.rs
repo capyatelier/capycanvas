@@ -199,7 +199,7 @@ impl GalleryFolderKind {
     pub fn place_subtitle(&self, localization: &Localizer) -> String {
         match self {
             Self::Added { place: Some(place), .. } if !place.trim().is_empty() => place.clone(),
-            Self::Added { .. } => localization.text(MessageId::GALLERY_FOLDER_ON_DEVICE).to_string(),
+            Self::Added { .. } => localization.text(MessageId::GALLERY_FOLDER_THIS_DEVICE).to_string(),
             _ => self.label(localization),
         }
     }

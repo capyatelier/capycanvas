@@ -41,6 +41,7 @@ gallery-action-reconnect-folder = 폴더 다시 연결…
 gallery-folder-documents = 문서
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = 앱 저장 공간
+gallery-folder-this-device = 이 기기
 gallery-folder-browser = 브라우저 저장 공간
 gallery-folder-on-my-ipad = 나의 iPad
 gallery-folder-on-my-iphone = 나의 iPhone

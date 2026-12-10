@@ -45,6 +45,7 @@ gallery-action-reconnect-folder = Подключить папку снова…
 gallery-folder-documents = Документы
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = Хранилище приложения
+gallery-folder-this-device = На этом устройстве
 gallery-folder-browser = Хранилище браузера
 gallery-folder-on-my-ipad = На iPad
 gallery-folder-on-my-iphone = На iPhone

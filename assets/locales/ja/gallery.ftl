@@ -41,6 +41,7 @@ gallery-action-reconnect-folder = フォルダーを再接続…
 gallery-folder-documents = 書類
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = アプリのストレージ
+gallery-folder-this-device = このデバイス内
 gallery-folder-browser = ブラウザーのストレージ
 gallery-folder-on-my-ipad = このiPad内
 gallery-folder-on-my-iphone = このiPhone内

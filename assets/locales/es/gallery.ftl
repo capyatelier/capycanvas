@@ -47,6 +47,7 @@ gallery-action-reconnect-folder = Reconectar carpeta…
 gallery-folder-documents = Documentos
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = Almacenamiento de la app
+gallery-folder-this-device = En este dispositivo
 gallery-folder-browser = Almacenamiento del navegador
 gallery-folder-on-my-ipad = En mi iPad
 gallery-folder-on-my-iphone = En mi iPhone

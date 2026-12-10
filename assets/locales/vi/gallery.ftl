@@ -41,6 +41,7 @@ gallery-action-reconnect-folder = Kết nối lại thư mục…
 gallery-folder-documents = Tài liệu
 gallery-folder-icloud = iCloud Drive
 gallery-folder-on-device = Bộ nhớ ứng dụng
+gallery-folder-this-device = Trên thiết bị này
 gallery-folder-browser = Bộ nhớ trình duyệt
 gallery-folder-on-my-ipad = Trên iPad
 gallery-folder-on-my-iphone = Trên iPhone

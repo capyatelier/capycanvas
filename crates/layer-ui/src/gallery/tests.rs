@@ -1162,6 +1162,26 @@ fn saved_added_folders_settings_ignore_unknown_fields_and_drop_unreadable_entrie
 }
 
 #[test]
+fn an_added_folder_with_no_known_place_is_on_this_device_not_in_app_storage() {
+    for &language in crate::localization::SHIPPED_LANGUAGES {
+        let loc = Localizer::shared(language);
+        let app_storage = loc.text(MessageId::GALLERY_FOLDER_ON_DEVICE).to_string();
+        let this_device = loc.text(MessageId::GALLERY_FOLDER_THIS_DEVICE).to_string();
+        assert_ne!(app_storage, this_device, "{language:?}");
+        for place in [None, Some(String::new()), Some("  ".to_owned())] {
+            let added = GalleryFolderKind::Added { label: "Comics".into(), place };
+            assert_eq!(added.place_subtitle(&loc), this_device, "{language:?}");
+        }
+        let nextcloud = GalleryFolderKind::Added { label: "Art".into(), place: Some("Nextcloud".into()) };
+        assert_eq!(nextcloud.place_subtitle(&loc), "Nextcloud");
+        assert_eq!(GalleryFolderKind::OnDevice.place_subtitle(&loc), app_storage, "{language:?}: the app's own location");
+    }
+    let english = Localizer::shared(UiLanguage::English);
+    assert_eq!(GalleryFolderKind::Added { label: "Comics".into(), place: None }.place_subtitle(&english), "On this device");
+    assert_eq!(GalleryFolderKind::OnDevice.place_subtitle(&english), "App storage");
+}
+
+#[test]
 fn a_missing_or_unreadable_gallery_sidebar_width_reads_as_the_default_without_rewriting_the_file() {
     use crate::gallery::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, sidebar_width};
     let cases = [
