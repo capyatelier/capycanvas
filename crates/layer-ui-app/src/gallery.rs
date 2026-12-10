@@ -112,7 +112,7 @@ fn slot_cell(spec: &GalleryLayoutSpec, scroll_offset_y: f32, slots: usize, pos: 
 
 struct GalleryDrag {
     reorder: ReorderDrag<usize>,
-    arrangement: Option<Arrangement>,
+    arrangement: Arrangement,
 }
 
 pub(crate) struct GalleryScreenComponent {
@@ -172,8 +172,7 @@ pub(crate) fn lifts_on_drag(gallery: Option<&GalleryView>, part: GalleryPart) ->
 pub(crate) fn gesture_offers(gallery: Option<&GalleryView>, part: GalleryPart) -> Option<GestureOffers> {
     match part {
         GalleryPart::Item(_) if lifts_on_drag(gallery, part) => Some(Pickup::Immediate.offers()),
-        GalleryPart::Item(_) => Some(Pickup::Hold.offers()),
-        GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
+        GalleryPart::Item(_) | GalleryPart::ItemTitle(_) => Some(GestureOffers::TAP | GestureOffers::HOLD),
         GalleryPart::DragRegion | GalleryPart::SidebarDivider => Some(GestureOffers::DRAG),
         GalleryPart::Background => Some(GestureOffers::TAP | GestureOffers::scroll(GestureAxis::Vertical)),
         GalleryPart::SidebarPanel => Some(GestureOffers::scroll(GestureAxis::Vertical)),
@@ -604,10 +603,10 @@ impl GalleryScreenComponent {
         let arranged = self
             .drag
             .as_ref()
-            .and_then(|drag| drag.arrangement.as_ref())
+            .map(|drag| &drag.arrangement)
             .or(self.settling.as_ref().map(|(_, arrangement)| arrangement));
         let order = arranged.map(Arrangement::order);
-        let lifted: &[usize] = self.drag.as_ref().and_then(|drag| drag.arrangement.as_ref()).map_or(&[], |a| &a.moving);
+        let lifted: &[usize] = self.drag.as_ref().map_or(&[], |drag| &drag.arrangement.moving);
         let arrangement = arranged.zip(order.as_deref()).map(|(arranged, order)| GalleryArrangement {
             order,
             lifted,
@@ -844,22 +843,13 @@ impl GalleryScreenComponent {
     ) -> Option<Update<AppIntent>> {
         let snap = ctx.state().snapshot.clone()?;
         let gallery = &snap.gallery;
-        if matches!(gallery.route, GalleryRoute::Trash) {
-            self.drag = None;
-            self.drop_target = None;
-            return None;
-        }
-        let pickup = if gallery.select_mode { Pickup::Immediate } else { Pickup::Hold };
-        if pickup.lifts(event) {
+        if Pickup::Immediate.lifts(event) {
             let GalleryPart::Item(index) = part? else { return None };
-            let arrangement = if gallery.select_mode {
-                reorders(gallery, index).then_some(())?;
-                self.motion += 1;
-                Some(Arrangement::lift(gallery, self.moving_with(gallery, index), index, self.motion))
-            } else {
-                find_drawing_ref(gallery, index)?;
-                None
-            };
+            if !reorders(gallery, index) {
+                return None;
+            }
+            self.motion += 1;
+            let arrangement = Arrangement::lift(gallery, self.moving_with(gallery, index), index, self.motion);
             let cell = self.item_rects.iter().find(|(placed, _, _)| *placed == index).map_or(grab, |(_, cell, _)| *cell);
             self.drag = Some(GalleryDrag { reorder: ReorderDrag::pickup(index, event, cell), arrangement });
             self.settling = None;
@@ -872,15 +862,13 @@ impl GalleryScreenComponent {
         let mut update = tracked.flat_map(|_| Update::consumed()).with_rebuild();
         match step {
             Some(ReorderStep::Moved(pos)) => {
-                if drag.arrangement.is_some() {
-                    let scroll_key = ctx.state().gallery_scroll.key();
-                    if let Some(binding) = ctx.layout().scroll_bindings.get(&scroll_key).copied() {
-                        let step = drag.reorder.edge_scroll(binding.viewport_rect, event.now_ns);
-                        let scroll = &mut ctx.state_mut().gallery_scroll;
-                        let next = (scroll.offset_y() + step).clamp(0.0, binding.max_scroll_y);
-                        if next != scroll.offset_y() {
-                            scroll.apply_offset(next, binding.max_scroll_y, &mut update);
-                        }
+                let scroll_key = ctx.state().gallery_scroll.key();
+                if let Some(binding) = ctx.layout().scroll_bindings.get(&scroll_key).copied() {
+                    let step = drag.reorder.edge_scroll(binding.viewport_rect, event.now_ns);
+                    let scroll = &mut ctx.state_mut().gallery_scroll;
+                    let next = (scroll.offset_y() + step).clamp(0.0, binding.max_scroll_y);
+                    if next != scroll.offset_y() {
+                        scroll.apply_offset(next, binding.max_scroll_y, &mut update);
                     }
                 }
                 self.sidebar_drop_target = self.find_sidebar_drop_target(gallery, pos);
@@ -902,9 +890,8 @@ impl GalleryScreenComponent {
                 let drag = self.drag.take()?;
                 self.drop_target = None;
                 self.sidebar_drop_target = None;
-                let moving = drag.arrangement.as_ref().map_or_else(|| vec![*drag.reorder.source()], |a| a.moving.clone());
                 let dragged: Vec<GalleryRef> =
-                    moving.iter().filter_map(|&index| find_drawing_ref(gallery, index).cloned()).collect();
+                    drag.arrangement.moving.iter().filter_map(|&index| find_drawing_ref(gallery, index).cloned()).collect();
                 let action = if let Some(entry_idx) = sidebar_target
                     && let Some(entry) = gallery.sidebar.get(entry_idx)
                 {
@@ -933,14 +920,12 @@ impl GalleryScreenComponent {
                         }
                         _ => None,
                     }
-                } else if let Some(arrangement) = drag.arrangement {
-                    let reorder = arrangement.reorder(gallery);
+                } else {
+                    let reorder = drag.arrangement.reorder(gallery);
                     if reorder.is_some() {
-                        self.settling = Some((Arc::clone(&snap.gallery), arrangement));
+                        self.settling = Some((Arc::clone(&snap.gallery), drag.arrangement));
                     }
                     reorder
-                } else {
-                    None
                 };
                 let moves_nothing = |action: &GalleryAction| match action {
                     GalleryAction::Stack { targets, .. }
@@ -977,10 +962,10 @@ impl GalleryScreenComponent {
     }
 
     fn aim(&mut self, gallery: &GalleryView, pos: [f32; 2]) -> Option<usize> {
-        let target = self.find_stack_drop_target(gallery, self.drag.as_ref()?, pos);
+        let target = self.find_stack_drop_target(gallery, &self.drag.as_ref()?.arrangement, pos);
         if target.is_none()
             && let Some((spec, offset)) = self.layout
-            && let Some(arrangement) = self.drag.as_mut().and_then(|drag| drag.arrangement.as_mut())
+            && let Some(arrangement) = self.drag.as_mut().map(|drag| &mut drag.arrangement)
             && let Some(cell) = slot_cell(&spec, offset, arrangement.slots(), pos)
         {
             arrangement.move_gap_to(cell);
@@ -1004,19 +989,18 @@ impl GalleryScreenComponent {
         None
     }
 
-    fn find_stack_drop_target(&self, gallery: &GalleryView, drag: &GalleryDrag, pos: [f32; 2]) -> Option<usize> {
+    fn find_stack_drop_target(&self, gallery: &GalleryView, arrangement: &Arrangement, pos: [f32; 2]) -> Option<usize> {
         let (spec, offset) = self.layout?;
-        let moving = drag.arrangement.as_ref().map_or_else(|| vec![*drag.reorder.source()], |a| a.moving.clone());
         if !matches!(gallery.route, GalleryRoute::Root)
-            || !moving.iter().all(|&index| matches!(gallery.items.get(index), Some(GalleryItem::Drawing(_))))
+            || !arrangement.moving.iter().all(|&index| matches!(gallery.items.get(index), Some(GalleryItem::Drawing(_))))
         {
             return None;
         }
-        let order = drag.arrangement.as_ref().map_or_else(|| (0..gallery.items.len()).collect(), Arrangement::order);
+        let order = arrangement.order();
         self.item_rects.iter().find_map(|&(index, cell, preview)| {
             let settled = spec.cell_rect_in_viewport(order.iter().position(|&placed| placed == index)?, offset);
             let preview = preview.translate(settled.x - cell.x, settled.y - cell.y);
-            (!moving.contains(&index)
+            (!arrangement.moving.contains(&index)
                 && gallery.items.get(index).and_then(GalleryItem::key).is_some()
                 && StackDropZone::new(preview).contains(pos))
             .then_some(index)
@@ -3439,6 +3423,55 @@ mod tests {
         assert!(host.scroll_event(tile, [0.0, -120.0], contact.now + 400_000_000).consumed, "the wheel over a tile scrolls");
         let _ = host.build_scene(viewport, 1.0, Some(false), contact.now + 800_000_000);
         assert!(gallery_part_rect(&host, GalleryPart::Item(0)).y > scrolled.y, "the wheel over a tile scrolls");
+    }
+
+    #[test]
+    fn outside_select_mode_a_drag_on_a_tile_never_moves_it_and_touch_scrolls_the_grid() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut view = selecting(40);
+        view.select_mode = false;
+        let sources = [
+            ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary },
+            ctk::PointerSource::Pen { tool_id: 0 },
+            ctk::PointerSource::Touch { id: 1 },
+        ];
+        for source in sources {
+            let mut host = gallery_host(viewport, view.clone());
+            let [first, second, fifth] = [0, 1, 4].map(|index| gallery_part_rect(&host, GalleryPart::Item(index)));
+            let start = rect_center(first);
+            let mut contact = Contact::new(source, viewport);
+            contact.send(&mut host, ctk::PointerPhase::Down, start);
+            for step in 1..=6 {
+                contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 30.0 * step as f32, start[1] - 40.0 * step as f32]);
+            }
+            let end = [start[0] + 180.0, start[1] - 240.0];
+            contact.send(&mut host, ctk::PointerPhase::Up, end);
+            assert!(contact.actions.is_empty(), "{source:?}: {:?}", contact.actions);
+            let moved = gallery_part_rect(&host, GalleryPart::Item(1));
+            match source {
+                ctk::PointerSource::Mouse { .. } => {
+                    assert_eq!(moved, second, "the grid stays put under a mouse");
+                    assert_eq!(gallery_part_rect(&host, GalleryPart::Item(4)), fifth, "nothing reflows");
+                }
+                ctk::PointerSource::Touch { .. } => assert!(moved.y < second.y - 100.0, "touch scrolls the grid"),
+                _ => {}
+            }
+
+            let mut host = gallery_host(viewport, view.clone());
+            let mut contact = Contact::new(source, viewport);
+            contact.send(&mut host, ctk::PointerPhase::Down, start);
+            let due = host.next_timer_ns().expect("a held tile has a hold deadline");
+            contact.actions.extend(gallery_actions(&host.tick_timers(due).ops));
+            contact.now = due;
+            contact.send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
+            contact.send(&mut host, ctk::PointerPhase::Move, rect_center(fifth));
+            contact.send(&mut host, ctk::PointerPhase::Up, rect_center(fifth));
+            assert_eq!(
+                contact.actions,
+                vec![GalleryAction::StartSelecting { item: GalleryItemKey::Drawing { target: sample_ref("D0") } }],
+                "{source:?}: a hold selects and no longer lifts the tile"
+            );
+        }
     }
 
     #[test]
