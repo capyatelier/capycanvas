@@ -26,7 +26,7 @@ use layer_ui::gallery::{
     GalleryState, GalleryView, GalleryWriteDisposition, MAX_SEEN_IMPORT_REPORTS_BYTES,
     OpenConflictAction, RenameTarget, ScreenMode, SeenImportReports, classify_import_file_kind,
     default_stack_name, is_system_import_file, next_untitled_number,
-    resolve_open_conflict, unique_name,
+    resolve_open_conflict, stack_join, stack_parent, stack_rebase, unique_name,
 };
 use layer_ui::{
     CommandId, DestinationFingerprint, DocumentLocation, FingerprintWriter, FluentArgs,
@@ -195,14 +195,14 @@ enum GalleryMutation {
     Duplicate { targets: Vec<GalleryRef>, dest_folder: FolderId },
     MoveToStack { targets: Vec<GalleryRef>, stack_name: String },
     Unstack { targets: Vec<GalleryRef> },
-    Ungroup { targets: Vec<GalleryRef>, folders: Vec<(FolderId, String)> },
+    Ungroup { folders: Vec<(FolderId, String)> },
     MoveToTrash { targets: Vec<GalleryRef>, now_ms: u64 },
     RestoreFromTrash { targets: Vec<GalleryRef> },
     DeletePermanently { targets: Vec<GalleryRef> },
     EmptyTrash,
     MoveToPrimary { targets: Vec<GalleryRef> },
-    CreateFolder { folder: FolderId, name: String },
-    DeleteFolder { folders: Vec<FolderId>, name: String, targets: Vec<GalleryRef>, now_ms: u64 },
+    CreateFolder { folder: FolderId, parent: Option<String>, name: String },
+    DeleteFolder { dirs: Vec<(FolderId, String)>, targets: Vec<GalleryRef>, now_ms: u64 },
     MoveToLocation { targets: Vec<GalleryRef>, dest_folder: FolderId, dest_stack: Option<String> },
     ReconnectFolder { uri: String, name: String },
 }
@@ -1512,7 +1512,10 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryAction::LeaveStack => {
-                self.gallery.state.route = GalleryRoute::Root;
+                self.gallery.state.route = match self.gallery.state.shown_stack().and_then(stack_parent) {
+                    Some(parent) => GalleryRoute::Stack { name: parent.to_owned() },
+                    None => GalleryRoute::Root,
+                };
                 self.gallery.state.rename = None;
                 self.gallery.state.select_mode = false;
                 self.gallery.state.clear_selection();
@@ -1526,25 +1529,19 @@ impl OwnerRuntime {
                 self.gallery.state.clear_selection();
                 self.publish_gallery_snapshot();
             }
-            GalleryAction::CreateFolder { folder, name } => {
+            GalleryAction::CreateFolder { folder, name, parent } => {
                 let target_folder = folder
                     .clone()
                     .unwrap_or_else(|| self.gallery.state.save_folder_id());
                 if folder.is_some() {
                     self.gallery.state.active_location = folder;
                 }
-                let existing: Vec<String> = self
-                    .gallery
-                    .state
-                    .existing_stack_names()
-                    .into_iter()
-                    .map(str::to_owned)
-                    .collect();
+                let existing = self.gallery.state.child_stack_names(parent.as_deref());
                 let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
                 let stack_name = name.unwrap_or_else(|| {
                     layer_ui::gallery::default_stack_name(&refs, &self.localization)
                 });
-                self.gallery.state.route = GalleryRoute::Stack { name: stack_name.clone() };
+                self.gallery.state.route = GalleryRoute::Stack { name: stack_join(parent.as_deref(), &stack_name) };
                 self.gallery.state.rename = None;
                 self.gallery.state.select_mode = false;
                 self.gallery.state.clear_selection();
@@ -1553,7 +1550,7 @@ impl OwnerRuntime {
                     Vec::new(),
                     None,
                     false,
-                    GalleryMutation::CreateFolder { folder: target_folder, name: stack_name },
+                    GalleryMutation::CreateFolder { folder: target_folder, parent, name: stack_name },
                 );
             }
             GalleryAction::RemoveAddedFolder { folder } => {
@@ -1649,7 +1646,7 @@ impl OwnerRuntime {
                     .and_then(|backend| backend.folder_path(&active_id, Some(&name)))
                 {
                     self.reveal_gallery_path(path);
-                } else if let Some(first) = self.gallery.state.drawings_in_stack(&name).first().map(|d| d.id.clone()) {
+                } else if let Some(first) = self.gallery.state.drawings_within(&name).first().map(|d| d.id.clone()) {
                     self.reveal_gallery_target(first);
                 }
             }
@@ -1759,16 +1756,16 @@ impl OwnerRuntime {
                 let targets: Vec<GalleryRef> = self
                     .gallery
                     .state
-                    .drawings_in_stack(&name)
+                    .drawings_within(&name)
                     .into_iter()
                     .map(|drawing| drawing.id.clone())
                     .collect();
-                let folders = self.gallery.state.stack_folders(&name);
+                let dirs = self.gallery.state.stack_dirs_within(&name);
                 self.run_gallery_mutation(
                     targets.clone(),
                     None,
                     true,
-                    GalleryMutation::DeleteFolder { folders, name, targets, now_ms: wall_now_ms() },
+                    GalleryMutation::DeleteFolder { dirs, targets, now_ms: wall_now_ms() },
                 );
             }
             GalleryAction::Restore { targets } => self.restore_gallery_targets(targets),
@@ -1781,7 +1778,7 @@ impl OwnerRuntime {
                 let targets: Vec<GalleryRef> = self
                     .gallery
                     .state
-                    .drawings_in_stack(&name)
+                    .drawings_within(&name)
                     .into_iter()
                     .filter(|drawing| drawing.on_this_device)
                     .map(|drawing| drawing.id.clone())
@@ -3528,10 +3525,10 @@ impl OwnerRuntime {
                         backend.move_to_stack(&targets, &stack_name).await
                     }
                     GalleryMutation::Unstack { targets } => backend.unstack(&targets).await,
-                    GalleryMutation::Ungroup { targets, folders } => {
-                        let remaps = backend.unstack(&targets).await?;
-                        for (folder, name) in &folders {
-                            let _ = backend.delete_empty_folder(folder, name).await;
+                    GalleryMutation::Ungroup { folders } => {
+                        let mut remaps = Vec::new();
+                        for (folder, path) in &folders {
+                            remaps.extend(backend.ungroup_folder(folder, path).await?);
                         }
                         Ok(remaps)
                     }
@@ -3548,22 +3545,18 @@ impl OwnerRuntime {
                     GalleryMutation::MoveToPrimary { targets } => {
                         backend.move_to_primary(&targets).await
                     }
-                    GalleryMutation::CreateFolder { folder, name } => {
-                        backend.create_folder(&folder, &name).await.map(|_| Vec::new())
+                    GalleryMutation::CreateFolder { folder, parent, name } => {
+                        backend.create_folder(&folder, parent.as_deref(), &name).await.map(|_| Vec::new())
                     }
-                    GalleryMutation::DeleteFolder { folders, name, targets, now_ms } => {
-                        if targets.is_empty() {
-                            for folder in &folders {
-                                backend.delete_empty_folder(folder, &name).await?;
+                    GalleryMutation::DeleteFolder { dirs, targets, now_ms } => {
+                        let remaps = if targets.is_empty() { Vec::new() } else { backend.move_to_trash(&targets, now_ms).await? };
+                        for (folder, path) in &dirs {
+                            let removed = backend.delete_empty_folder(folder, path).await;
+                            if targets.is_empty() {
+                                removed?;
                             }
-                            Ok(Vec::new())
-                        } else {
-                            let remaps = backend.move_to_trash(&targets, now_ms).await?;
-                            for folder in &folders {
-                                let _ = backend.delete_empty_folder(folder, &name).await;
-                            }
-                            Ok(remaps)
                         }
+                        Ok(remaps)
                     }
                     GalleryMutation::MoveToLocation { targets, dest_folder, dest_stack } => {
                         backend
@@ -3633,7 +3626,7 @@ impl OwnerRuntime {
             }
             RenameTarget::Stack { name: old_name } => {
                 let location = self.gallery.state.active_location.clone();
-                let renamed_stack = Some((location.clone(), old_name.clone(), valid.clone()));
+                let renamed_stack = Some((location.clone(), old_name.clone(), stack_join(stack_parent(&old_name), &valid)));
                 self.run_gallery_mutation(
                     Vec::new(),
                     renamed_stack,
@@ -3659,8 +3652,10 @@ impl OwnerRuntime {
             return;
         }
         let stack_name = into_stack.unwrap_or_else(|| {
-            let existing = self.gallery.state.existing_stack_names();
-            default_stack_name(&existing, &self.localization)
+            let shown = self.gallery.state.shown_stack();
+            let existing = self.gallery.state.child_stack_names(shown);
+            let refs: Vec<&str> = existing.iter().map(String::as_str).collect();
+            stack_join(shown, &default_stack_name(&refs, &self.localization))
         });
         self.run_gallery_mutation(
             Vec::new(),
@@ -3671,12 +3666,10 @@ impl OwnerRuntime {
     }
 
     fn ungroup_gallery_folders(&mut self, names: Vec<String>) {
-        let mut targets = Vec::new();
         let mut folders = Vec::new();
         let mut ordered = false;
         for name in names {
             ordered |= self.gallery.state.ungroup_order(&name, &self.localization);
-            targets.extend(self.gallery.state.drawings_in_stack(&name).into_iter().map(|drawing| drawing.id.clone()));
             folders.extend(self.gallery.state.stack_folders(&name).into_iter().map(|folder| (folder, name.clone())));
         }
         if folders.is_empty() {
@@ -3685,7 +3678,7 @@ impl OwnerRuntime {
         if ordered {
             self.save_gallery_order();
         }
-        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::Ungroup { targets, folders });
+        self.run_gallery_mutation(Vec::new(), None, true, GalleryMutation::Ungroup { folders });
     }
 
     fn unstack_gallery_targets(&mut self, targets: Vec<GalleryRef>) {
@@ -4507,15 +4500,17 @@ impl OwnerRuntime {
                         if let Some((location, old_name, new_name)) = renamed_stack
                             && self.gallery.state.active_location == location
                         {
-                            if matches!(&self.gallery.state.route, GalleryRoute::Stack { name } if *name == old_name) {
-                                self.gallery.state.route = GalleryRoute::Stack { name: new_name.clone() };
+                            if let GalleryRoute::Stack { name } = &self.gallery.state.route
+                                && let Some(name) = stack_rebase(name, &old_name, &new_name)
+                            {
+                                self.gallery.state.route = GalleryRoute::Stack { name };
                                 self.remember_last_view();
                             }
                             for tab in self.gallery.tabs.values_mut() {
                                 if let GalleryTabTarget::Pending { stack: Some(stack) } = &mut tab.target
-                                    && *stack == old_name
+                                    && let Some(rebased) = stack_rebase(stack, &old_name, &new_name)
                                 {
-                                    *stack = new_name.clone();
+                                    *stack = rebased;
                                 }
                             }
                         }
@@ -7155,6 +7150,74 @@ mod tests {
             saved.values().flatten().all(|key| !key.contains("Studies")),
             "the saved order follows the moved drawings: {saved:?}"
         );
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drawing_three_folders_deep_survives_renaming_the_middle_folder_deleting_and_restoring() {
+        let (dir, roots) = temp_roots("nested-folders");
+        let gallery_dir = roots.fallback_gallery();
+        let seed_doc = layer_core::Document::new(
+            PortableId::random(),
+            160,
+            120,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(seed_doc).capture(1, Default::default()).unwrap();
+        let mut raw = Vec::new();
+        PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap().write(&mut raw, &AtomicBool::new(false)).unwrap();
+        std::fs::create_dir_all(&gallery_dir).unwrap();
+        std::fs::write(gallery_dir.join("A.capy"), &raw).unwrap();
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.len() == 1));
+        let shows = |owner: &OwnerFixture, path: &str| owner.runtime().gallery.state.route == GalleryRoute::Stack { name: path.into() };
+        let stack_of_a = |owner: &OwnerFixture| owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "A").and_then(|d| d.stack.clone());
+
+        let mut parent: Option<String> = None;
+        for name in ["Studies", "Faces", "Eyes"] {
+            owner.dispatch(UiAction::Gallery {
+                action: GalleryAction::CreateFolder { folder: None, name: Some(name.into()), parent: parent.clone() },
+            });
+            let path = stack_join(parent.as_deref(), name);
+            assert!(settle_until(&mut owner, |owner| gallery_dir.join(&path).is_dir() && shows(owner, &path)), "{path}");
+            parent = Some(path);
+        }
+        let a = owner.runtime().gallery.state.drawings[0].id.clone();
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::Stack { targets: vec![a], into_stack: Some("Studies/Faces/Eyes".into()) },
+        });
+        assert!(settle_until(&mut owner, |owner| {
+            gallery_dir.join("Studies/Faces/Eyes/A.capy").is_file() && stack_of_a(owner).as_deref() == Some("Studies/Faces/Eyes")
+        }));
+
+        owner.dispatch(UiAction::Gallery {
+            action: GalleryAction::BeginRename { target: RenameTarget::Stack { name: "Studies/Faces".into() } },
+        });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: "Heads".into() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename });
+        assert!(settle_until(&mut owner, |owner| {
+            gallery_dir.join("Studies/Heads/Eyes/A.capy").is_file()
+                && !gallery_dir.join("Studies/Faces").exists()
+                && stack_of_a(owner).as_deref() == Some("Studies/Heads/Eyes")
+                && shows(owner, "Studies/Heads/Eyes")
+        }));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::DeleteStack { name: "Studies/Heads".into() } });
+        assert!(settle_until(&mut owner, |owner| {
+            !gallery_dir.join("Studies/Heads").exists()
+                && gallery_dir.join("Studies").is_dir()
+                && owner.runtime().gallery.state.trash_count() == 1
+                && shows(owner, "Studies")
+        }));
+
+        let trashed = owner.runtime().gallery.state.drawings.iter().find(|d| d.deleted_ms.is_some()).unwrap().id.clone();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Restore { targets: vec![trashed] } });
+        assert!(settle_until(&mut owner, |owner| {
+            gallery_dir.join("Studies/Heads/Eyes/A.capy").is_file()
+                && owner.runtime().gallery.state.trash_count() == 0
+                && stack_of_a(owner).as_deref() == Some("Studies/Heads/Eyes")
+        }));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -13388,7 +13451,7 @@ mod tests {
         assert_eq!(owner.session().state().settings.gallery_added_folders[0].place.as_deref(), Some("Projects"));
 
         owner.dispatch(UiAction::Gallery {
-            action: GalleryAction::CreateFolder { folder: Some(added_id.clone()), name: Some("Chapter 1".into()) },
+            action: GalleryAction::CreateFolder { folder: Some(added_id.clone()), name: Some("Chapter 1".into()), parent: None },
         });
         assert!(settle_until(&mut owner, |_| extra.join("Chapter 1").is_dir()));
 
@@ -13518,7 +13581,7 @@ mod tests {
         owner.hold_lane("capy-gallery", true);
         owner.dispatch(UiAction::Gallery { action: GalleryAction::RetryFolder });
         owner.dispatch(UiAction::Gallery {
-            action: GalleryAction::CreateFolder { folder: None, name: Some("Studies".into()) },
+            action: GalleryAction::CreateFolder { folder: None, name: Some("Studies".into()), parent: None },
         });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.listing_in_flight && owner.runtime().gallery.mutations_in_flight == 1

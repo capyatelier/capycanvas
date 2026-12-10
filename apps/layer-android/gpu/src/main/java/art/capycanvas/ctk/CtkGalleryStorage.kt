@@ -22,6 +22,12 @@ import java.util.concurrent.atomic.AtomicLong
 internal const val SAF_TEMP_PREFIX = ".tmp-"
 internal const val SAF_BACKUP_PREFIX = ".tmp-bak-"
 internal const val STALE_TEMP_AGE_MS = 24L * 60L * 60L * 1000L
+internal const val GALLERY_TRASH_DIR = ".recently-deleted"
+internal const val MAX_FOLDER_DEPTH = 8
+internal const val MAX_LISTED_FOLDERS = 2000
+
+internal fun likePrefix(path: String): String =
+    path.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
 
 internal data class SafRecoveryEntry(
     val docId: String,
@@ -253,8 +259,8 @@ object CtkGalleryStorage {
             MediaStore.Files.FileColumns.SIZE,
             MediaStore.Files.FileColumns.DATE_MODIFIED
         )
-        val selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0"
-        val args = arrayOf("$base%")
+        val selection = "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\' AND ${MediaStore.Files.FileColumns.IS_PENDING} = 0"
+        val args = arrayOf(likePrefix(base))
         val out = ArrayList<String>()
         val stacks = LinkedHashSet<String>()
         resolver.query(collection, projection, selection, args, null)?.use { cursor ->
@@ -269,9 +275,12 @@ object CtkGalleryStorage {
                 val relDir = cursor.getString(relIdx) ?: continue
                 if (!relDir.startsWith(base)) continue
                 val sub = relDir.removePrefix(base).trim('/')
-                if (sub.contains('/')) continue
-                if (sub.isNotEmpty() && stacks.add(sub)) {
-                    out += "D\t$sub\t0\t0\t"
+                val segments = if (sub.isEmpty()) emptyList() else sub.split('/')
+                if (segments.size > MAX_FOLDER_DEPTH || segments.any { it.startsWith('.') }) continue
+                if (sub.isNotEmpty() && sub !in stacks && stacks.size >= MAX_LISTED_FOLDERS) continue
+                for (depth in 1..segments.size) {
+                    val dir = segments.subList(0, depth).joinToString("/")
+                    if (stacks.add(dir)) out += "D\t$dir\t0\t0\t"
                 }
                 val relPath = if (sub.isEmpty()) name else "$sub/$name"
                 val size = cursor.getLong(sizeIdx).coerceAtLeast(0L)
@@ -398,20 +407,23 @@ object CtkGalleryStorage {
         val oldDir = "$base${fromRel.trim('/')}/"
         val newDir = "$base${toRel.trim('/')}/"
         val collection = MediaStore.Files.getContentUri("external")
-        val ids = ArrayList<Long>()
+        val moves = ArrayList<Pair<Long, String>>()
         resolver.query(
             collection,
-            arrayOf(MediaStore.Files.FileColumns._ID),
-            "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?",
-            arrayOf(oldDir),
+            arrayOf(MediaStore.Files.FileColumns._ID, MediaStore.Files.FileColumns.RELATIVE_PATH),
+            "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\'",
+            arrayOf(likePrefix(oldDir)),
             null
         )?.use { cursor ->
-            while (cursor.moveToNext()) ids += cursor.getLong(0)
+            while (cursor.moveToNext()) {
+                val relDir = cursor.getString(1) ?: continue
+                if (relDir.startsWith(oldDir)) moves += cursor.getLong(0) to newDir + relDir.substring(oldDir.length)
+            }
         }
-        for (id in ids) {
+        for ((id, relDir) in moves) {
             val uri = ContentUris.withAppendedId(collection, id)
             val values = ContentValues().apply {
-                put(MediaStore.Files.FileColumns.RELATIVE_PATH, newDir)
+                put(MediaStore.Files.FileColumns.RELATIVE_PATH, relDir)
             }
             resolver.update(uri, values, null, null)
         }
@@ -434,8 +446,8 @@ object CtkGalleryStorage {
             val collection = MediaStore.Files.getContentUri("external")
             resolver.delete(
                 collection,
-                "${MediaStore.Files.FileColumns.RELATIVE_PATH} = ?",
-                arrayOf(dir)
+                "${MediaStore.Files.FileColumns.RELATIVE_PATH} LIKE ? ESCAPE '\\'",
+                arrayOf(likePrefix(dir))
             )
         }
     }
@@ -503,24 +515,26 @@ object CtkGalleryStorage {
         val rootId = DocumentsContract.getTreeDocumentId(treeUri)
         recoverSafDir(context, treeUri, rootId)
         val out = ArrayList<String>()
-        for (child in querySafChildren(context, treeUri, rootId)) {
-            if (child.name.startsWith(SAF_TEMP_PREFIX)) continue
-            val isDir = child.mime == MIME_DIR
-            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId).toString()
-            if (isDir) {
-                recoverSafDir(context, treeUri, child.docId)
-                out += "D\t${child.name}\t0\t0\t$docUri"
-                for (grand in querySafChildren(context, treeUri, child.docId)) {
-                    if (grand.name.startsWith(SAF_TEMP_PREFIX)) continue
-                    val grandUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, grand.docId).toString()
-                    if (grand.mime == MIME_DIR) {
-                        out += "D\t${child.name}/${grand.name}\t0\t0\t$grandUri"
-                    } else {
-                        out += "F\t${child.name}/${grand.name}\t${grand.size}\t${grand.modifiedMs}\t$grandUri"
-                    }
+        val queue = ArrayDeque<Triple<String, String, Int>>()
+        queue.add(Triple("", rootId, 0))
+        var walked = 0
+        while (queue.isNotEmpty()) {
+            val (dir, dirId, depth) = queue.removeFirst()
+            for (child in querySafChildren(context, treeUri, dirId)) {
+                if (child.name.startsWith(SAF_TEMP_PREFIX)) continue
+                val path = if (dir.isEmpty()) child.name else "$dir/${child.name}"
+                val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, child.docId).toString()
+                if (child.mime != MIME_DIR) {
+                    out += "F\t$path\t${child.size}\t${child.modifiedMs}\t$docUri"
+                    continue
                 }
-            } else {
-                out += "F\t${child.name}\t${child.size}\t${child.modifiedMs}\t$docUri"
+                out += "D\t$path\t0\t0\t$docUri"
+                val listed = !child.name.startsWith('.') || (depth == 0 && child.name == GALLERY_TRASH_DIR)
+                if (listed && depth < MAX_FOLDER_DEPTH && walked < MAX_LISTED_FOLDERS) {
+                    walked++
+                    recoverSafDir(context, treeUri, child.docId)
+                    queue.add(Triple(path, child.docId, depth + 1))
+                }
             }
         }
         return out

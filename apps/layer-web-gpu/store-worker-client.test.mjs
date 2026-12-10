@@ -428,6 +428,33 @@ test('OPFS gallery worker supports atomic write, no-replace, list, read, rename,
   assert.deepEqual(Array.from(after.result.entries,e=>e.path),['Sketch.capy']);
 });
 
+test('OPFS gallery list walks folders eight deep, skips hidden folders and renames a folder with its subfolders',async()=>{
+  const tasks=[],replies=[],opfs=memoryOpfsRoot();
+  const scope={navigator:{storage:{async getDirectory(){return opfs;}}},crypto:globalThis.crypto,MessageChannel:channels(tasks),
+    self:{location:{origin:'https://gallery.example'},postMessage:reply=>replies.push(reply)},Uint8Array,Number,Date,Math,Error,Object,Set,Map,
+    createLegacyRestartReader,createFileHandleStore,createSourceRegistry};
+  runInNewContext(readFileSync(new URL('./store-worker.js',import.meta.url),'utf8').replace(/^import .*;\n/gm,''),scope);
+  async function run(operation,metadata={},buffers=[]){
+    scope.self.onmessage({data:{id:replies.length+1,request:request(operation,metadata,buffers)}});
+    await tasks.shift()();
+    return replies.at(-1);
+  }
+  const bytes=new TextEncoder().encode('capy-drawing-v1');
+  const deep=Array.from({length:9},(_,i)=>`L${i+1}`);
+  for(const path of [`${deep.slice(0,8).join('/')}/Eighth.capy`,`${deep.join('/')}/Ninth.capy`,'.cache/inner/Hidden.capy','.recently-deleted/Gone.capy','Studies/Faces/Eyes/Iris.capy']) {
+    assert.equal((await run('gallery-write',{path,no_replace:true},[bytes])).error,undefined);
+  }
+  const paths=Array.from((await run('gallery-list',{})).result.entries,e=>e.path);
+  assert.ok(paths.includes(`${deep.slice(0,8).join('/')}/Eighth.capy`));
+  assert.ok(paths.includes(deep.join('/')));
+  assert.ok(!paths.includes(`${deep.join('/')}/Ninth.capy`));
+  assert.ok(paths.includes('.recently-deleted/Gone.capy'));
+  assert.ok(paths.includes('.cache')&&!paths.some(path=>path.startsWith('.cache/')));
+  assert.equal((await run('gallery-rename',{from:'Studies',to:'Sketches',no_replace:true})).error,undefined);
+  const renamed=Array.from((await run('gallery-list',{})).result.entries,e=>e.path).filter(path=>/^(Studies|Sketches)/.test(path));
+  assert.deepEqual(renamed,['Sketches','Sketches/Faces','Sketches/Faces/Eyes','Sketches/Faces/Eyes/Iris.capy']);
+});
+
 test('gallery mutations serialize under capy-gallery navigator lock and broadcast changes',async()=>{
   const originalWorker=globalThis.Worker,originalNavigator=Object.getOwnPropertyDescriptor(globalThis,'navigator'),originalBc=globalThis.BroadcastChannel;
   const workers=[],lockLog=[],broadcasts=[];

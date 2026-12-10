@@ -321,8 +321,8 @@ fn a_folder_stays_listed_after_its_last_drawing_leaves_and_restore_recreates_a_d
 fn delete_empty_folder_removes_an_empty_folder_and_refuses_one_that_holds_a_file() {
     let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
     let primary = FolderId::primary();
-    block(b.create_folder(&primary, "Empty")).unwrap();
-    block(b.create_folder(&primary, "Holds")).unwrap();
+    block(b.create_folder(&primary, None, "Empty")).unwrap();
+    block(b.create_folder(&primary, None, "Holds")).unwrap();
     b.store().put_file(&primary, "Holds/notes.txt", b"keep".to_vec(), 10);
 
     block(b.delete_empty_folder(&primary, "Empty")).unwrap();
@@ -342,8 +342,8 @@ fn delete_empty_folder_on_disk_refuses_a_folder_with_a_file_and_removes_an_empty
     let (primary, cache) = (dir.join("primary"), dir.join("cache"));
     fs::create_dir_all(&primary).unwrap();
     let b = make_backend(&primary, None, &cache);
-    block(b.create_folder(&FolderId::primary(), "Empty")).unwrap();
-    block(b.create_folder(&FolderId::primary(), "Holds")).unwrap();
+    block(b.create_folder(&FolderId::primary(), None, "Empty")).unwrap();
+    block(b.create_folder(&FolderId::primary(), None, "Holds")).unwrap();
     fs::write(primary.join("Holds").join("notes.txt"), b"keep").unwrap();
 
     block(b.delete_empty_folder(&FolderId::primary(), "Empty")).unwrap();
@@ -458,18 +458,41 @@ fn policy_never_opens_evicted_cloud_files_and_serves_cached_thumbnail() {
 }
 
 #[test]
-fn policy_detects_directory_stamp_changes_and_ignores_nested_subfolders() {
+fn listing_walks_folders_eight_deep_skips_hidden_and_package_folders_and_stamps_deep_changes() {
     let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
-    let pkg = sample_package_bytes([512, 512], [12, 34, 56, 255]);
-    b.store().put_file(&FolderId::primary(), "StackA/TooDeep/Ignored.capy", pkg.clone(), 1_000);
-    b.store().put_file(&FolderId::primary(), "StackA/Visible.capy", pkg.clone(), 1_000);
+    let pkg = sample_package_bytes([64, 64], [12, 34, 56, 255]);
+    let home = FolderId::primary();
+    let levels: Vec<String> = (1..=9).map(|level| format!("L{level}")).collect();
+    let eighth = levels[..8].join("/");
+    let ninth = levels.join("/");
+    for path in [
+        "StackA/Visible.capy".to_owned(),
+        "StackA/Faces/Eyes/Iris.capy".to_owned(),
+        format!("{eighth}/Eighth.capy"),
+        format!("{ninth}/Ninth.capy"),
+        "Photos.photoslibrary/Inside.capy".to_owned(),
+        "StackA/.cache/Hidden.capy".to_owned(),
+    ] {
+        b.store().put_file(&home, &path, pkg.clone(), 1_000);
+    }
     let before = block(b.directory_stamp());
     let listed = block(b.list(1_000)).unwrap();
-    assert_eq!(listed.entries.len(), 1);
-    assert_eq!(listed.entries[0].drawing.name, "Visible");
-    assert!(b.store().read_bytes(&FolderId::primary(), "StackA/TooDeep/Ignored.capy").is_some());
+    let mut drawings: Vec<(String, String)> =
+        listed.entries.iter().map(|e| (e.drawing.stack.clone().unwrap_or_default(), e.drawing.name.clone())).collect();
+    drawings.sort();
+    assert_eq!(
+        drawings,
+        [
+            (eighth.clone(), "Eighth".to_owned()),
+            ("StackA".to_owned(), "Visible".to_owned()),
+            ("StackA/Faces/Eyes".to_owned(), "Iris".to_owned()),
+        ]
+    );
+    let folders: BTreeSet<&str> = listed.subfolders.iter().map(|(_, path)| path.as_str()).collect();
+    assert!(folders.contains("StackA/Faces") && folders.contains(eighth.as_str()), "{folders:?}");
+    assert!(!folders.contains(ninth.as_str()) && !folders.iter().any(|path| path.contains(".photoslibrary") || path.contains(".cache")), "{folders:?}");
 
-    b.store().put_file(&FolderId::primary(), "External.capy", pkg, 2_000);
+    b.store().put_file(&home, "StackA/Faces/Eyes/Pupil.capy", pkg, 2_000);
     assert_ne!(before, block(b.directory_stamp()));
 }
 
@@ -1152,7 +1175,7 @@ fn added_folders_support_create_folder_cross_location_move_trash_restore_and_una
     }]);
     assert!(backend.local_watch_roots().contains(&added_dir));
 
-    let created_name = block(backend.create_folder(&added_id, "Issue 1")).unwrap();
+    let created_name = block(backend.create_folder(&added_id, None, "Issue 1")).unwrap();
     assert_eq!(created_name, "Issue 1");
     assert!(added_dir.join("Issue 1").is_dir());
     let listing = block(backend.list(1_000)).unwrap();

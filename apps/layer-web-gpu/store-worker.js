@@ -133,13 +133,15 @@ async function galleryWriteAtomic(name,bytes,noReplace=false,expected=null,dirKe
   const info=await finalHandle.getFile();
   return {size:info.size,modified_ms:Math.max(0,Math.trunc(info.lastModified||Date.now()))};
 }
-async function galleryListTree(dir,prefix,depth,out) {
+const GALLERY_TRASH_DIR='.recently-deleted',GALLERY_MAX_DEPTH=8,GALLERY_MAX_FOLDERS=2000;
+async function galleryListTree(dir,prefix,depth,out,walked={folders:0}) {
   for await(const [name,entry] of dir.entries()) {
     if(name.startsWith('.tmp-'))continue;
     const path=prefix?`${prefix}/${name}`:name;
     if(entry.kind==='directory') {
       out.push({path,directory:true,size:0,modified_ms:0});
-      if(depth<2)await galleryListTree(entry,path,depth+1,out);
+      const walks=(!name.startsWith('.')||(depth===0&&name===GALLERY_TRASH_DIR))&&depth<GALLERY_MAX_DEPTH&&walked.folders<GALLERY_MAX_FOLDERS;
+      if(walks){walked.folders++;await galleryListTree(entry,path,depth+1,out,walked);}
     } else {
       const info=await entry.getFile();
       out.push({path,directory:false,size:info.size,modified_ms:Math.max(0,Math.trunc(info.lastModified||0))});
@@ -190,14 +192,28 @@ async function galleryMoveFile(fromDir,fromLeaf,toDir,toLeaf,allowSync=true) {
   await fromDir.removeEntry(fromLeaf);
 }
 async function galleryMoveStackDrawings(srcSub,dstSub,allowSync) {
-  const drawingsToMove=[];
+  const drawingsToMove=[],foldersToMove=[];
   let hasOtherEntries=false;
   for await(const [childName,childEntry] of srcSub.entries()) {
     if(childEntry.kind==='file'&&isCapyFile(childName))drawingsToMove.push(childName);
+    else if(childEntry.kind==='directory'&&!childName.startsWith('.'))foldersToMove.push(childName);
     else hasOtherEntries=true;
   }
   for(const childName of drawingsToMove)await galleryMoveFile(srcSub,childName,dstSub,childName,allowSync);
+  for(const childName of foldersToMove) {
+    const dst=await dstSub.getDirectoryHandle(childName,{create:true});
+    if(await galleryMoveStackDrawings(await srcSub.getDirectoryHandle(childName),dst,allowSync)) {
+      await srcSub.removeEntry(childName,{recursive:false});
+    } else {
+      hasOtherEntries=true;
+      if(await galleryDirEmpty(dst))await dstSub.removeEntry(childName,{recursive:false});
+    }
+  }
   return !hasOtherEntries;
+}
+async function galleryDirEmpty(dir) {
+  for await(const _ of dir.entries())return false;
+  return true;
 }
 async function file(name) {
   parts(name);let handle=files.get(name);

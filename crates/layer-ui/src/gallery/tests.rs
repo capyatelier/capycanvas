@@ -994,18 +994,18 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
     let labels: Vec<_> = view
         .sidebar
         .iter()
-        .map(|e| (e.label.as_str(), e.subtitle.as_deref(), e.count, e.nested, e.unavailable))
+        .map(|e| (e.label.as_str(), e.subtitle.as_deref(), e.count, e.depth, e.unavailable))
         .collect();
     assert_eq!(
         labels,
         vec![
-            ("Capy Canvas", Some("Documents"), Some(2), false, false),
-            ("Studies", None, Some(1), true, false),
-            ("Art", Some("Nextcloud"), Some(2), false, false),
-            ("Ink", None, Some(1), true, false),
-            ("Old sketches", Some("USB drive").and(Some("Not connected")), None, false, true),
-            ("Add folder", None, None, false, false),
-            ("Recently deleted", None, Some(2), false, false),
+            ("Capy Canvas", Some("Documents"), Some(2), 0, false),
+            ("Studies", None, Some(1), 1, false),
+            ("Art", Some("Nextcloud"), Some(2), 0, false),
+            ("Ink", None, Some(1), 1, false),
+            ("Old sketches", Some("USB drive").and(Some("Not connected")), None, 0, true),
+            ("Add folder", None, None, 0, false),
+            ("Recently deleted", None, Some(2), 0, false),
         ]
     );
 
@@ -1058,7 +1058,7 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
 
     let empty_linux = desktop.empty_space_menu(Platform::Gtk, &en);
     let empty_labels: Vec<&str> = empty_linux.sections.iter().flatten().map(|i| i.label.as_str()).collect();
-    assert_eq!(empty_labels, vec!["New drawing…", "Import…", "Show in Files"]);
+    assert_eq!(empty_labels, vec!["New drawing…", "New folder", "Import…", "Show in Files"]);
 
     let empty_mac = desktop.empty_space_menu(Platform::Mac, &en);
     assert!(empty_mac.sections.iter().flatten().any(|i| i.label == "Show in Finder"));
@@ -1095,7 +1095,7 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
 }
 
 #[test]
-fn new_folder_is_offered_only_where_the_folder_is_created() {
+fn new_folder_is_made_inside_the_shown_folder() {
     let en = Localizer::shared(UiLanguage::English);
     let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
     let art = FolderId("art".into());
@@ -1118,17 +1118,20 @@ fn new_folder_is_offered_only_where_the_folder_is_created() {
         .any(|action| matches!(action, GalleryAction::CreateFolder { .. } | GalleryAction::RemoveAddedFolder { .. }));
 
     let inside = state.view(caps, false, &en);
+    let create_inside = GalleryAction::CreateFolder { folder: Some(art.clone()), name: None, parent: Some("Studies".into()) };
     for platform in [Platform::Web, Platform::Gtk] {
-        assert!(!creates_or_removes(&inside.empty_space_menu(platform, &en)), "{platform:?}");
+        assert!(actions(&inside.empty_space_menu(platform, &en)).contains(&create_inside), "{platform:?}");
     }
     let folder_menu = inside.current_folder_menu(Platform::Gtk, &en).unwrap();
-    assert_eq!(actions(&folder_menu), vec![GalleryAction::RevealStack { name: "Studies".into() }]);
+    assert_eq!(actions(&folder_menu), vec![create_inside.clone(), GalleryAction::RevealStack { name: "Studies".into() }]);
     assert_eq!(folder_menu.title, "Studies");
-    assert!(state.view(GalleryCapabilities { show_in_files: false, ..caps }, false, &en).current_folder_menu(Platform::Web, &en).is_none());
+    let without_files = state.view(GalleryCapabilities { show_in_files: false, ..caps }, false, &en);
+    assert_eq!(actions(&without_files.current_folder_menu(Platform::Web, &en).unwrap()), vec![create_inside]);
+    assert!(!creates_or_removes(&inside.item_context_menu(0, Platform::Gtk, &en).unwrap()));
 
     state.route = GalleryRoute::Root;
     let root = state.view(caps, false, &en);
-    let create_here = GalleryAction::CreateFolder { folder: Some(art.clone()), name: None };
+    let create_here = GalleryAction::CreateFolder { folder: Some(art.clone()), name: None, parent: None };
     assert!(actions(&root.empty_space_menu(Platform::Web, &en)).contains(&create_here));
     let location_menu = actions(&root.current_folder_menu(Platform::Gtk, &en).unwrap());
     assert!(location_menu.contains(&create_here) && location_menu.contains(&GalleryAction::RemoveAddedFolder { folder: art }));
@@ -1558,4 +1561,90 @@ fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folder
     assert_eq!(names(&state), ["A", "Q", "P", "B"], "the folder's drawings take its place in its own order");
     assert!(state.selected_folders.is_empty(), "a folder that is gone leaves the selection");
     assert!(!state.order.keys().any(|scope| scope.ends_with("Work")), "the gone folder's order is dropped");
+}
+
+#[test]
+fn nested_folders_show_drawings_and_direct_subfolders_with_subtree_counts_and_leave_to_the_parent() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let home = FolderId::primary();
+    let mut state = GalleryState {
+        screen: ScreenMode::Gallery,
+        folders: vec![GalleryFolder {
+            id: home.clone(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::OnDevice,
+            access: GalleryAccessState::Ready,
+        }],
+        subdirectories: ["Studies", "Studies/Faces", "Studies/Faces/Eyes", "Studies/Empty"]
+            .into_iter()
+            .map(|path| (home.clone(), path.to_owned()))
+            .collect(),
+        drawings: vec![
+            drawing(home.clone(), "Studies/Sky.capy", "Sky", Some("Studies"), 300),
+            drawing(home.clone(), "Studies/Faces/Nose.capy", "Nose", Some("Studies/Faces"), 200),
+            drawing(home.clone(), "Studies/Faces/Eyes/Iris.capy", "Iris", Some("Studies/Faces/Eyes"), 100),
+        ],
+        ..Default::default()
+    };
+    let shown = |state: &GalleryState| -> Vec<(String, usize, Option<String>)> {
+        let mut items: Vec<_> = state
+            .view(caps, false, &en)
+            .items
+            .iter()
+            .map(|item| match item {
+                GalleryItem::Stack(stack) => (
+                    stack.path.clone(),
+                    stack.count,
+                    stack.cover.as_ref().map(|cover| cover.entry.0.clone()),
+                ),
+                other => (other.name().to_owned(), 1, None),
+            })
+            .collect();
+        items.sort();
+        items
+    };
+    let tile = |path: &str, count, cover: Option<&str>| (path.to_owned(), count, cover.map(str::to_owned));
+
+    assert_eq!(shown(&state), vec![tile("Studies", 3, Some("Studies/Sky.capy"))]);
+    state.route = GalleryRoute::Stack { name: "Studies".into() };
+    assert_eq!(
+        shown(&state),
+        vec![
+            tile("Sky", 1, None),
+            tile("Studies/Empty", 0, None),
+            tile("Studies/Faces", 2, Some("Studies/Faces/Nose.capy")),
+        ]
+    );
+    state.drawings.retain(|d| d.name != "Nose");
+    assert_eq!(shown(&state)[2], tile("Studies/Faces", 1, Some("Studies/Faces/Eyes/Iris.capy")));
+
+    state.route = GalleryRoute::Stack { name: "Studies/Faces/Eyes".into() };
+    let view = state.view(caps, false, &en);
+    let crumbs: Vec<_> = view.path.iter().rev().take(4).rev().map(|segment| (segment.label.as_str(), segment.link.clone())).collect();
+    assert_eq!(
+        crumbs,
+        vec![
+            ("Capy Canvas", Some(GalleryRoute::Root)),
+            ("Studies", Some(GalleryRoute::Stack { name: "Studies".into() })),
+            ("Faces", Some(GalleryRoute::Stack { name: "Studies/Faces".into() })),
+            ("Eyes", None),
+        ]
+    );
+    let depths: Vec<_> = view
+        .sidebar
+        .iter()
+        .filter_map(|entry| match &entry.kind {
+            GallerySidebarKind::Folder { name, .. } => Some((name.as_str(), entry.label.as_str(), entry.depth)),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        depths,
+        vec![("Studies", "Studies", 1), ("Studies/Empty", "Empty", 2), ("Studies/Faces", "Faces", 2), ("Studies/Faces/Eyes", "Eyes", 3)]
+    );
+
+    state.route = GalleryRoute::Stack { name: "Studies/Faces/Gone/Deeper".into() };
+    state.leave_missing_stack();
+    assert_eq!(state.route, GalleryRoute::Stack { name: "Studies/Faces".into() });
 }

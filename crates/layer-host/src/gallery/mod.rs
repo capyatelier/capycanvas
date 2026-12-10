@@ -584,11 +584,14 @@ pub trait GalleryBackend: GalleryThread {
     fn delete_permanently<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn empty_trash(&self) -> GalleryFuture<'_, Result<(), GalleryBackendError>>;
     fn move_to_primary<'a>(&'a self, ids: &'a [GalleryRef]) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>>;
-    fn create_folder<'a>(&'a self, _folder: &'a FolderId, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
+    fn create_folder<'a>(&'a self, _folder: &'a FolderId, _parent: Option<&'a str>, _name: &'a str) -> GalleryFuture<'a, Result<String, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder creation is unavailable".into())))
     }
     fn delete_empty_folder<'a>(&'a self, _folder: &'a FolderId, _name: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder removal is unavailable".into())))
+    }
+    fn ungroup_folder<'a>(&'a self, _folder: &'a FolderId, _path: &'a str) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+        ready(Err(GalleryBackendError::Invalid("Ungroup is unavailable".into())))
     }
     fn move_to_location<'a>(&'a self, _ids: &'a [GalleryRef], _dest_folder: &'a FolderId, _dest_stack: Option<&'a str>) -> GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
         ready(Err(GalleryBackendError::Invalid("Folder move is unavailable".into())))
@@ -708,33 +711,21 @@ pub(crate) fn capy_stem(file_name: &str) -> Option<&str> {
 
 pub(crate) fn flat_entries_in_dir(flat: &[(&str, bool, u64, u64)], rel_dir: &str) -> Vec<StoreEntry> {
     let mut out = Vec::new();
-    let entry = |name: String, is_dir: bool, modified_ms: u64, len: u64| StoreEntry {
-        name, is_dir, modified_ms, len, cloud: CloudState::Local, local_path: None, dir_stamp_ns: 0,
+    let entry = |name: &str, is_dir: bool, modified_ms: u64, len: u64| StoreEntry {
+        name: name.to_owned(), is_dir, modified_ms, len, cloud: CloudState::Local, local_path: None, dir_stamp_ns: 0,
     };
-    if rel_dir.is_empty() {
-        let mut seen_dirs = std::collections::BTreeSet::new();
-        for &(path, is_dir, modified_ms, len) in flat {
-            if let Some((parent, _)) = path.split_once('/') {
-                if seen_dirs.insert(parent.to_owned()) {
-                    out.push(entry(parent.to_owned(), true, 0, 0));
-                }
-            } else if is_dir {
-                if seen_dirs.insert(path.to_owned()) {
-                    out.push(entry(path.to_owned(), true, modified_ms, 0));
-                }
-            } else {
-                out.push(entry(path.to_owned(), false, modified_ms, len));
+    let mut seen_dirs = std::collections::BTreeSet::new();
+    for &(path, is_dir, modified_ms, len) in flat {
+        let rest = if rel_dir.is_empty() { Some(path) } else { path.strip_prefix(rel_dir).and_then(|rest| rest.strip_prefix('/')) };
+        let Some(rest) = rest.filter(|rest| !rest.is_empty()) else { continue };
+        if let Some((child, _)) = rest.split_once('/') {
+            if seen_dirs.insert(child) {
+                out.push(entry(child, true, 0, 0));
             }
-        }
-    } else {
-        let prefix = format!("{rel_dir}/");
-        for &(path, is_dir, modified_ms, len) in flat {
-            if let Some(rest) = path.strip_prefix(&prefix)
-                && !rest.is_empty()
-                && !rest.contains('/')
-            {
-                out.push(entry(rest.to_owned(), is_dir, modified_ms, len));
-            }
+        } else if !is_dir {
+            out.push(entry(rest, false, modified_ms, len));
+        } else if seen_dirs.insert(rest) {
+            out.push(entry(rest, true, modified_ms, 0));
         }
     }
     out

@@ -190,7 +190,7 @@ pub(crate) struct HostState {
     pub(crate) gallery_sidebar_tween: ctk::style::RetainedTweens<(), f32>,
     pub(crate) gallery_scroll: ScrollView,
     pub(crate) gallery_sidebar_scroll: ScrollView,
-    pub(crate) gallery_sidebar_expanded: HashMap<Option<layer_ui::gallery::FolderId>, bool>,
+    pub(crate) gallery_sidebar_expanded: crate::gallery::SidebarExpansion,
     pub(crate) gallery_rename: TextField,
     pub(crate) gallery_rename_target: Option<layer_ui::gallery::RenameTarget>,
     pub(crate) gallery_thumbs: HashMap<u64, (u64, u64)>,

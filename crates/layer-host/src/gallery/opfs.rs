@@ -952,7 +952,7 @@ mod tests {
         let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
         let primary = FolderId::primary();
 
-        pollster::block_on(backend.create_folder(&primary, "Studies")).unwrap();
+        pollster::block_on(backend.create_folder(&primary, None, "Studies")).unwrap();
         let listing = pollster::block_on(backend.list(1_000)).unwrap();
         assert_eq!(listing.subfolders, vec![(primary.clone(), "Studies".to_owned())]);
         assert!(listing.entries.is_empty());
@@ -965,8 +965,8 @@ mod tests {
     fn opfs_delete_empty_folder_drops_it_from_the_listing_and_refuses_a_folder_with_a_file() {
         let backend = FolderGallery::with_memory_cache(AsyncMockOpfsStore::new());
         let primary = FolderId::primary();
-        pollster::block_on(backend.create_folder(&primary, "Empty")).unwrap();
-        pollster::block_on(backend.create_folder(&primary, "Holds")).unwrap();
+        pollster::block_on(backend.create_folder(&primary, None, "Empty")).unwrap();
+        pollster::block_on(backend.create_folder(&primary, None, "Holds")).unwrap();
         backend.store().state.lock().unwrap().files.insert("Holds/notes.txt".to_owned(), (b"keep".to_vec(), 9));
 
         pollster::block_on(backend.delete_empty_folder(&primary, "Empty")).unwrap();

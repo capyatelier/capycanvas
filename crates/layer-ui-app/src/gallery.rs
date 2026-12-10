@@ -15,7 +15,7 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::gallery::{
     FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryItemKey, GalleryPathAction,
-    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, format_dimensions,
+    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, format_dimensions, stack_within,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
@@ -234,22 +234,31 @@ fn handle_sidebar_resize(
     })
 }
 
-pub(crate) fn sidebar_disclosures(
-    gallery: &GalleryView,
-    expanded: &HashMap<Option<FolderId>, bool>,
-) -> Vec<Option<bool>> {
+pub(crate) type SidebarExpansion = HashMap<(Option<FolderId>, String), bool>;
+
+fn sidebar_key(kind: &GallerySidebarKind) -> Option<(Option<FolderId>, String)> {
+    match kind {
+        GallerySidebarKind::Location { folder, .. } => Some((folder.clone(), String::new())),
+        GallerySidebarKind::Folder { folder, name } => Some((folder.clone(), name.clone())),
+        GallerySidebarKind::AddFolder | GallerySidebarKind::Trash => None,
+    }
+}
+
+pub(crate) fn sidebar_disclosures(gallery: &GalleryView, expanded: &SidebarExpansion) -> Vec<Option<bool>> {
+    let shown = match &gallery.route {
+        GalleryRoute::Stack { name } => Some(name.as_str()),
+        GalleryRoute::Root | GalleryRoute::Trash => None,
+    };
     gallery
         .sidebar
         .iter()
         .enumerate()
         .map(|(index, entry)| {
-            let has_folders = gallery.sidebar.get(index + 1).is_some_and(|next| next.nested);
-            match &entry.kind {
-                GallerySidebarKind::Location { folder, .. } if has_folders => {
-                    Some(expanded.get(folder).copied().unwrap_or(*folder == gallery.active_location))
-                }
-                _ => None,
-            }
+            let has_children = gallery.sidebar.get(index + 1).is_some_and(|next| next.depth > entry.depth);
+            let key = sidebar_key(&entry.kind).filter(|_| has_children)?;
+            let holds_shown = key.0 == gallery.active_location
+                && (key.1.is_empty() || shown.is_some_and(|shown| stack_within(shown, &key.1)));
+            Some(expanded.get(&key).copied().unwrap_or(holds_shown))
         })
         .collect()
 }
@@ -265,7 +274,7 @@ fn hold_selects(gallery: &GalleryView, part: GalleryPart) -> Option<GalleryItemK
     }
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(GalleryItemKey::Drawing { target: d.id.clone() }),
-        GalleryItem::Stack(s) if !s.is_trash => Some(GalleryItemKey::Folder { name: s.name.clone() }),
+        GalleryItem::Stack(s) if !s.is_trash => Some(GalleryItemKey::Folder { name: s.path.clone() }),
         GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
     }
 }
@@ -403,7 +412,7 @@ fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
     let draft = gallery.rename.as_ref()?;
     gallery.items.iter().position(|item| match (&draft.target, item) {
         (RenameTarget::Drawing(target), GalleryItem::Drawing(d)) => &d.id == target,
-        (RenameTarget::Stack { name }, GalleryItem::Stack(s)) => !s.is_trash && &s.name == name,
+        (RenameTarget::Stack { name }, GalleryItem::Stack(s)) => !s.is_trash && &s.path == name,
         _ => false,
     })
 }
@@ -491,7 +500,7 @@ impl GalleryScreenComponent {
                         has_open: s.has_open_tab,
                         in_fallback: s.has_on_this_device,
                         is_trash: s.is_trash,
-                        selected: gallery.selected_folders.contains(&s.name),
+                        selected: gallery.selected_folders.contains(&s.path),
                     })
                 }
                 GalleryItem::Importable(file) => GalleryItemSpec::Importable(GalleryImportableSpec {
@@ -655,7 +664,7 @@ impl GalleryScreenComponent {
                 count: entry.count,
                 active: entry.active,
                 unavailable: entry.unavailable,
-                nested: entry.nested,
+                depth: entry.depth,
                 expanded: *expanded,
                 disclosure_label,
                 is_add: matches!(entry.kind, GallerySidebarKind::AddFolder),
@@ -929,7 +938,7 @@ impl GalleryScreenComponent {
                             Some(GalleryAction::MoveToLocation { targets: dragged, folder: folder_id.clone() })
                         }
                         GallerySidebarKind::Location { folder: None, .. } => {
-                            Some(GalleryAction::Unstack { targets: dragged })
+                            Some(GalleryAction::Stack { targets: dragged, into_stack: Some(String::new()) })
                         }
                         _ => None,
                     }
@@ -942,7 +951,7 @@ impl GalleryScreenComponent {
                             into_stack: None,
                         }),
                         Some(GalleryItem::Stack(stack)) if !stack.is_trash => {
-                            Some(GalleryAction::Stack { targets: dragged, into_stack: Some(stack.name.clone()) })
+                            Some(GalleryAction::Stack { targets: dragged, into_stack: Some(stack.path.clone()) })
                         }
                         _ => None,
                     }
@@ -977,7 +986,7 @@ impl GalleryScreenComponent {
     fn moving_with(&self, gallery: &GalleryView, grabbed: usize) -> Vec<usize> {
         let selected = |index: usize| match gallery.items.get(index) {
             Some(GalleryItem::Drawing(d)) => gallery.selected.contains(&d.id),
-            Some(GalleryItem::Stack(s)) => gallery.selected_folders.contains(&s.name),
+            Some(GalleryItem::Stack(s)) => gallery.selected_folders.contains(&s.path),
             _ => false,
         };
         if selected(grabbed) {
@@ -1018,7 +1027,7 @@ impl GalleryScreenComponent {
 
     fn find_stack_drop_target(&self, gallery: &GalleryView, arrangement: &Arrangement, pos: [f32; 2]) -> Option<usize> {
         let (spec, offset) = self.layout?;
-        if !matches!(gallery.route, GalleryRoute::Root)
+        if matches!(gallery.route, GalleryRoute::Trash)
             || !arrangement.moving.iter().all(|&index| matches!(gallery.items.get(index), Some(GalleryItem::Drawing(_))))
         {
             return None;
@@ -1058,9 +1067,9 @@ impl GalleryScreenComponent {
             }
             GalleryPart::SidebarDisclosure(idx) => {
                 let disclosures = sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded);
-                let kind = gallery.sidebar.get(idx).map(|entry| &entry.kind);
-                if let (Some(GallerySidebarKind::Location { folder, .. }), Some(Some(open))) = (kind, disclosures.get(idx)) {
-                    ctx.state_mut().gallery_sidebar_expanded.insert(folder.clone(), !open);
+                let key = gallery.sidebar.get(idx).and_then(|entry| sidebar_key(&entry.kind));
+                if let (Some(key), Some(Some(open))) = (key, disclosures.get(idx)) {
+                    ctx.state_mut().gallery_sidebar_expanded.insert(key, !open);
                 }
                 Update::consumed().with_rebuild()
             }
@@ -1083,6 +1092,15 @@ impl GalleryScreenComponent {
                 }
             }
             GalleryPart::SidebarEntry(idx) => {
+                let disclosure = sidebar_disclosures(gallery, &ctx.state().gallery_sidebar_expanded).get(idx).copied().flatten();
+                if let (Some(entry), Some(open)) = (gallery.sidebar.get(idx), disclosure)
+                    && let Some(key) = sidebar_key(&entry.kind)
+                {
+                    ctx.state_mut().gallery_sidebar_expanded.insert(key, !(entry.active && open));
+                    if entry.active {
+                        return Update::consumed().with_rebuild();
+                    }
+                }
                 ctx.state_mut().gallery_phone_sidebar_open = false;
                 match gallery.sidebar.get(idx).map(|e| (&e.kind, e.unavailable)) {
                     Some((GallerySidebarKind::Location { folder: Some(folder), .. }, true)) => {
@@ -1111,8 +1129,8 @@ impl GalleryScreenComponent {
                 let desktop = !snap.settings.platform.touch_primary()
                     && ctx.state().layout.resolved.as_ref().is_none_or(|r| r.phone.is_none());
                 match gallery.path_action(index, desktop) {
-                    Some(GalleryPathAction::Navigate { route: GalleryRoute::Root, .. }) => {
-                        action_update(GalleryAction::LeaveStack)
+                    Some(GalleryPathAction::Navigate { route: GalleryRoute::Root, folder }) => {
+                        action_update(GalleryAction::SelectLocation { folder })
                     }
                     Some(GalleryPathAction::Navigate { route: GalleryRoute::Stack { name }, .. }) => {
                         action_update(GalleryAction::EnterStack { name })
@@ -1184,7 +1202,7 @@ impl GalleryScreenComponent {
                         target: RenameTarget::Drawing(d.id.clone()),
                     }),
                     Some(GalleryItem::Stack(s)) if !s.is_trash => action_update(GalleryAction::BeginRename {
-                        target: RenameTarget::Stack { name: s.name.clone() },
+                        target: RenameTarget::Stack { name: s.path.clone() },
                     }),
                     _ => Update::consumed(),
                 }
@@ -1265,9 +1283,9 @@ impl GalleryScreenComponent {
                 if s.is_trash {
                     action_update(GalleryAction::EnterTrash)
                 } else if gallery.select_mode {
-                    action_update(GalleryAction::ToggleSelectFolder { name: s.name.clone() })
+                    action_update(GalleryAction::ToggleSelectFolder { name: s.path.clone() })
                 } else {
-                    action_update(GalleryAction::EnterStack { name: s.name.clone() })
+                    action_update(GalleryAction::EnterStack { name: s.path.clone() })
                 }
             }
             GalleryItem::Importable(_) if gallery.select_mode => Update::consumed(),
@@ -1447,7 +1465,7 @@ impl GalleryScreenComponent {
                     target: RenameTarget::Drawing(d.id.clone()),
                 }),
                 Some(GalleryItem::Stack(s)) if !s.is_trash => action_update(GalleryAction::BeginRename {
-                    target: RenameTarget::Stack { name: s.name.clone() },
+                    target: RenameTarget::Stack { name: s.path.clone() },
                 }),
                 _ => Update::ignored(),
             },
@@ -1460,7 +1478,7 @@ impl GalleryScreenComponent {
                     }
                 }
                 Some(GalleryItem::Stack(s)) if !s.is_trash => {
-                    action_update(GalleryAction::DeleteStack { name: s.name.clone() })
+                    action_update(GalleryAction::DeleteStack { name: s.path.clone() })
                 }
                 _ => Update::ignored(),
             },
@@ -1654,6 +1672,7 @@ mod tests {
                 sample_drawing("Epsilon", false, false),
                 GalleryItem::Stack(GalleryStack {
                     name: "Studies".into(),
+                    path: "Studies".into(),
                     count: 2,
                     cover: None,
                     cover_size: None,
@@ -2605,7 +2624,7 @@ mod tests {
                 count: None,
                 active: true,
                 unavailable: false,
-                nested: false,
+                depth: 0,
                 kind: layer_ui::gallery::GallerySidebarKind::Location { folder: Some(FolderId::primary()), removable: false },
             }],
             active_drawing: Some(alpha.clone()),
@@ -2668,7 +2687,7 @@ mod tests {
             count: None,
             active: true,
             unavailable: false,
-            nested: false,
+            depth: 0,
             kind: layer_ui::gallery::GallerySidebarKind::Location { folder: Some(FolderId::primary()), removable: false },
         }];
         let snapshot = |screen: ScreenMode, active: &GalleryRef| {
@@ -3190,6 +3209,7 @@ mod tests {
     fn studies_stack(count: usize) -> GalleryItem {
         GalleryItem::Stack(GalleryStack {
             name: "Studies".into(),
+            path: "Studies".into(),
             count,
             cover: None,
             cover_size: Some([1920, 1080]),
@@ -3636,7 +3656,7 @@ mod tests {
             count: Some(1),
             active,
             unavailable: false,
-            nested: false,
+            depth: 0,
             kind: GallerySidebarKind::Location { folder, removable: false },
         };
         let folder = |name: &str, folder: Option<FolderId>| GallerySidebarEntry {
@@ -3645,7 +3665,7 @@ mod tests {
             count: Some(1),
             active: false,
             unavailable: false,
-            nested: true,
+            depth: 1,
             kind: GallerySidebarKind::Folder { folder, name: name.into() },
         };
         let view = GalleryView {
@@ -3662,7 +3682,7 @@ mod tests {
                     count: Some(0),
                     active: false,
                     unavailable: false,
-                    nested: false,
+                    depth: 0,
                     kind: GallerySidebarKind::Trash,
                 },
             ],
@@ -3709,19 +3729,108 @@ mod tests {
     }
 
     #[test]
+    fn a_sidebar_row_with_folders_opens_and_expands_or_toggles_when_shown_and_a_row_without_only_opens() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let row = |label: &str, depth, active, kind| GallerySidebarEntry {
+            label: label.into(),
+            subtitle: None,
+            count: Some(1),
+            active,
+            unavailable: false,
+            depth,
+            kind,
+        };
+        let folder = |path: &str| GallerySidebarKind::Folder { folder: None, name: path.into() };
+        let view = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Stack { name: "Studies".into() },
+            items: vec![sample_drawing("Alpha", false, false)],
+            sidebar: vec![
+                row("Capy Canvas", 0, false, GallerySidebarKind::Location { folder: None, removable: false }),
+                row("Studies", 1, true, folder("Studies")),
+                row("Faces", 2, false, folder("Studies/Faces")),
+                row("Eyes", 3, false, folder("Studies/Faces/Eyes")),
+                row("Sketchbook", 1, false, folder("Sketchbook")),
+            ],
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.set_accessibility_active(true);
+        host.update_snapshot(gallery_snapshot(&base, view), 0);
+        let (mut now, mut seq) = (1_000_000_000, 0);
+        let mut settle = |host: &mut WorkspaceHost| {
+            now += 1_000_000_000;
+            seq += 1;
+            let _ = host.build_scene(viewport, 1.0, Some(false), now);
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            (host.build_accessibility_tree(), seq, now)
+        };
+        let node = |tree: &accesskit::TreeUpdate, id: &str| {
+            tree.nodes.iter().find(|(_, node)| node.author_id() == Some(id)).map(|(id, node)| (*id, node.clone()))
+        };
+        let click = |host: &mut WorkspaceHost, tree: &accesskit::TreeUpdate, index: usize| {
+            let (target, _) = node(tree, &format!("gallery-sidebar-entry-{index}")).expect("sidebar row");
+            let request = accesskit::ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: target, data: None };
+            gallery_actions(&host.apply_accessibility_action(request, 3).ops)
+        };
+        let expanded = |tree: &accesskit::TreeUpdate, index: usize| {
+            node(tree, &format!("gallery-sidebar-disclosure-{index}")).and_then(|(_, node)| node.is_expanded())
+        };
+        let shows = |tree: &accesskit::TreeUpdate, index: usize| node(tree, &format!("gallery-sidebar-entry-{index}")).is_some();
+
+        settle(&mut host);
+        let tree = settle(&mut host).0;
+        assert_eq!((expanded(&tree, 1), expanded(&tree, 2), shows(&tree, 3)), (Some(true), Some(false), false));
+        let chevron = node(&tree, "gallery-sidebar-disclosure-2").unwrap().1.bounds().unwrap();
+        let faces = node(&tree, "gallery-sidebar-entry-2").unwrap().1.bounds().unwrap();
+        assert!(chevron.height() >= faces.height() && chevron.width() >= f64::from(layer_ui_kit::metrics::gallery::PHONE_TOUCH_TARGET), "{chevron:?}");
+
+        assert_eq!(click(&mut host, &tree, 1), [], "the shown row toggles without leaving");
+        let tree = settle(&mut host).0;
+        assert_eq!((expanded(&tree, 1), shows(&tree, 2)), (Some(false), false));
+        assert_eq!(click(&mut host, &tree, 1), []);
+        let tree = settle(&mut host).0;
+        assert_eq!((expanded(&tree, 1), shows(&tree, 2)), (Some(true), true));
+
+        assert_eq!(click(&mut host, &tree, 2), [GalleryAction::EnterStack { name: "Studies/Faces".into() }]);
+        let tree = settle(&mut host).0;
+        assert_eq!((expanded(&tree, 2), shows(&tree, 3)), (Some(true), true), "another row with folders opens and expands");
+
+        assert_eq!(click(&mut host, &tree, 4), [GalleryAction::EnterStack { name: "Sketchbook".into() }]);
+        let tree = settle(&mut host).0;
+        assert_eq!((expanded(&tree, 4), expanded(&tree, 1), expanded(&tree, 2)), (None, Some(true), Some(true)), "a row without folders only opens");
+
+        let chevron = node(&tree, "gallery-sidebar-disclosure-2").unwrap().1.bounds().unwrap();
+        let at = [chevron.x1 as f32 - 2.0, ((chevron.y0 + chevron.y1) * 0.5) as f32];
+        let (_, seq, now) = settle(&mut host);
+        let press = |phase, time| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, at, viewport, time);
+        host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Down, now + 1), seq, None);
+        let pointed = gallery_actions(&host.dispatch_pointer_for_scene(press(ctk::PointerPhase::Up, now + 2), seq, None).ops);
+        assert_eq!(pointed, [], "the far edge of the chevron's target toggles without opening");
+        let tree = settle(&mut host).0;
+        assert_eq!((expanded(&tree, 2), shows(&tree, 3)), (Some(false), false));
+    }
+
+    #[test]
     fn a_screen_reader_click_on_the_capy_and_every_sidebar_button_does_what_a_pointer_click_does() {
         use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
         let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
-        let entry = |label: &str, nested, unavailable, kind| GallerySidebarEntry {
+        let entry = |label: &str, depth, unavailable, kind| GallerySidebarEntry {
             label: label.into(),
             subtitle: None,
             count: None,
             active: false,
             unavailable,
-            nested,
+            depth,
             kind,
         };
         let comics = Some(FolderId("added-comics".into()));
@@ -3729,20 +3838,17 @@ mod tests {
             screen: ScreenMode::Gallery,
             items: vec![sample_drawing("Alpha", false, false)],
             sidebar: vec![
-                GallerySidebarEntry {
-                    active: true,
-                    ..entry("Capy Canvas", false, false, GallerySidebarKind::Location { folder: None, removable: false })
-                },
-                entry("Studies", true, false, GallerySidebarKind::Folder { folder: None, name: "Studies".into() }),
-                entry("Inks", false, false, GallerySidebarKind::Location { folder: comics, removable: true }),
+                entry("Capy Canvas", 0, false, GallerySidebarKind::Location { folder: None, removable: false }),
+                entry("Studies", 1, false, GallerySidebarKind::Folder { folder: None, name: "Studies".into() }),
+                entry("Inks", 0, false, GallerySidebarKind::Location { folder: comics, removable: true }),
                 entry(
                     "Old sketches",
-                    false,
+                    0,
                     true,
                     GallerySidebarKind::Location { folder: Some(FolderId("added-old".into())), removable: true },
                 ),
-                entry("Add folder", false, false, GallerySidebarKind::AddFolder),
-                entry("Recently deleted", false, false, GallerySidebarKind::Trash),
+                entry("Add folder", 0, false, GallerySidebarKind::AddFolder),
+                entry("Recently deleted", 0, false, GallerySidebarKind::Trash),
             ],
             can_return_to_canvas: true,
             ..GalleryView::default()
@@ -3929,7 +4035,7 @@ mod tests {
                 count: Some(1),
                 active: true,
                 unavailable: false,
-                nested: false,
+                depth: 0,
                 kind: GallerySidebarKind::Location { folder: None, removable: false },
             }],
             can_return_to_canvas: true,

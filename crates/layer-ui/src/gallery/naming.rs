@@ -112,6 +112,47 @@ pub fn validate_stack_name(raw: &str, existing: &[&str], current: Option<&str>) 
     Ok(name)
 }
 
+pub const MAX_FOLDER_DEPTH: usize = 8;
+pub const MAX_LISTED_FOLDERS: usize = 2_000;
+
+const PACKAGE_EXTENSIONS: &[&str] = &[
+    "app", "appex", "bundle", "framework", "plugin", "kext", "pkg", "photoslibrary", "photolibrary",
+    "musiclibrary", "tvlibrary", "imovielibrary", "fcpbundle", "lrlibrary", "lrdata", "xcodeproj",
+    "xcworkspace", "xcassets", "rtfd", "pages", "numbers", "key", "logicx", "band",
+];
+
+pub fn is_listed_folder(name: &str) -> bool {
+    !name.starts_with('.')
+        && name.rsplit_once('.').is_none_or(|(_, ext)| !PACKAGE_EXTENSIONS.iter().any(|package| ext.eq_ignore_ascii_case(package)))
+}
+
+pub fn validate_stack_path(path: &str) -> Result<String, NameError> {
+    path.split('/')
+        .map(|segment| validate_stack_name(segment, &[], None).and_then(|clean| if clean == segment { Ok(clean) } else { Err(NameError::InvalidCharacters) }))
+        .collect::<Result<Vec<_>, _>>()
+        .map(|segments| segments.join("/"))
+}
+
+pub fn stack_parent(path: &str) -> Option<&str> {
+    path.rsplit_once('/').map(|(parent, _)| parent)
+}
+
+pub fn stack_leaf(path: &str) -> &str {
+    path.rsplit_once('/').map_or(path, |(_, leaf)| leaf)
+}
+
+pub fn stack_join(parent: Option<&str>, name: &str) -> String {
+    parent.filter(|parent| !parent.is_empty()).map_or_else(|| name.to_owned(), |parent| format!("{parent}/{name}"))
+}
+
+pub fn stack_within(path: &str, ancestor: &str) -> bool {
+    path.strip_prefix(ancestor).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+pub fn stack_rebase(path: &str, from: &str, to: &str) -> Option<String> {
+    stack_within(path, from).then(|| format!("{to}{}", &path[from.len()..]))
+}
+
 pub fn sanitize_name(raw: &str, fallback: &str) -> String {
     let trimmed = raw.trim_matches(['.', ' ']);
     let stripped = trimmed.strip_suffix(".capy").or_else(|| trimmed.strip_suffix(".CAPY")).unwrap_or(trimmed);

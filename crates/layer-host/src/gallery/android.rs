@@ -27,15 +27,24 @@ const SAF_TEMP_PREFIX: &str = ".tmp-";
 const MEDIASTORE_FOLDERS_FILE: &str = "gallery-mediastore-folders.json";
 const MEDIASTORE_TRASH_DIR: &str = "_.recently-deleted";
 
-fn is_valid_mediastore_folder_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.trim() == name
-        && !name.starts_with('.')
-        && !name.contains('/')
-        && !name.contains('\\')
-        && name != GALLERY_TRASH_DIR
-        && name != MEDIASTORE_TRASH_DIR
-        && capy_stem(name).is_none()
+fn is_valid_mediastore_folder_name(path: &str) -> bool {
+    path.split('/').all(|name| {
+        !name.is_empty()
+            && name.trim() == name
+            && !name.starts_with('.')
+            && !name.contains('\\')
+            && name != GALLERY_TRASH_DIR
+            && name != MEDIASTORE_TRASH_DIR
+            && capy_stem(name).is_none()
+    })
+}
+
+fn mediastore_rebase(path: &str, from: &str, to: &str) -> Option<String> {
+    if names_collide(path, from) {
+        return Some(to.to_owned());
+    }
+    let rest = path.get(from.len()..)?.strip_prefix('/')?;
+    names_collide(&path[..from.len()], from).then(|| format!("{to}/{rest}"))
 }
 
 fn load_mediastore_folders(path: &Path) -> Vec<String> {
@@ -226,8 +235,14 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         }
         let mut guard = self.mediastore_folders.lock().unwrap();
         let list = guard.get_or_insert_with(|| load_mediastore_folders(&self.mediastore_folders_file));
-        if let Some(slot) = list.iter_mut().find(|existing| names_collide(existing, from)) {
-            *slot = to.to_owned();
+        let mut changed = false;
+        for slot in list.iter_mut() {
+            if let Some(rebased) = mediastore_rebase(slot, from, to) {
+                *slot = rebased;
+                changed = true;
+            }
+        }
+        if changed {
             save_mediastore_folders(&self.mediastore_folders_file, list)?;
         }
         Ok(())
@@ -240,7 +255,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         let mut guard = self.mediastore_folders.lock().unwrap();
         let list = guard.get_or_insert_with(|| load_mediastore_folders(&self.mediastore_folders_file));
         let before = list.len();
-        list.retain(|existing| !names_collide(existing, name));
+        list.retain(|existing| mediastore_rebase(existing, name, name).is_none());
         if list.len() != before {
             save_mediastore_folders(&self.mediastore_folders_file, list)?;
         }
@@ -342,7 +357,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
         drop(guard);
         if folder == &FolderId::primary() && tree_uri.is_none() {
             for name in self.persisted_mediastore_folders() {
-                if !out.iter().any(|e| e.directory && !e.rel_path.contains('/') && names_collide(&e.rel_path, &name)) {
+                if !out.iter().any(|e| e.directory && names_collide(&e.rel_path, &name)) {
                     out.push(AndroidRawEntry {
                         rel_path: name,
                         directory: true,
@@ -598,7 +613,7 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
                 && is_valid_mediastore_folder_name(to_rel);
             if mediastore_folder_rename && !names_collide(from_rel, to_rel) {
                 let existing = self.list_bridge_entries(folder, &folder_name, None)?;
-                if existing.iter().any(|e| e.directory && !e.rel_path.contains('/') && names_collide(&e.rel_path, to_rel)) {
+                if existing.iter().any(|e| e.directory && names_collide(&e.rel_path, to_rel)) {
                     return Err(GalleryBackendError::AlreadyExists(to_rel.to_owned()));
                 }
             }
@@ -969,8 +984,8 @@ mod tests {
         bridge.saf_granted.store(true, Ordering::Release);
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
         pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
-        pollster::block_on(backend.create_folder(&FolderId::primary(), "Empty")).unwrap();
-        pollster::block_on(backend.create_folder(&FolderId::primary(), "Holds")).unwrap();
+        pollster::block_on(backend.create_folder(&FolderId::primary(), None, "Empty")).unwrap();
+        pollster::block_on(backend.create_folder(&FolderId::primary(), None, "Holds")).unwrap();
         fs::write(bridge.saf_dir.join("Holds").join("notes.txt"), b"keep").unwrap();
 
         pollster::block_on(backend.delete_empty_folder(&FolderId::primary(), "Empty")).unwrap();
@@ -1112,7 +1127,7 @@ mod tests {
             token: "content://saf/tree".into(),
         }]);
 
-        let folder_name = pollster::block_on(backend.create_folder(&added_id, "Portraits")).unwrap();
+        let folder_name = pollster::block_on(backend.create_folder(&added_id, None, "Portraits")).unwrap();
         assert_eq!(folder_name, "Portraits");
         let entry = pollster::block_on(backend.create_unique_entry(&added_id, Some("Portraits"), "Head")).unwrap();
         pollster::block_on(backend.write_package(
@@ -1558,12 +1573,12 @@ mod tests {
         });
         let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
 
-        let created = pollster::block_on(backend.create_folder(&FolderId::primary(), "New folder")).unwrap();
+        let created = pollster::block_on(backend.create_folder(&FolderId::primary(), None, "New folder")).unwrap();
         assert_eq!(created, "New folder");
         let listed = pollster::block_on(backend.list(1_000)).unwrap();
         assert_eq!(listed.subfolders, vec![(FolderId::primary(), "New folder".to_owned())]);
 
-        let dup_err = pollster::block_on(backend.create_folder(&FolderId::primary(), "new folder")).unwrap_err();
+        let dup_err = pollster::block_on(backend.create_folder(&FolderId::primary(), None, "new folder")).unwrap_err();
         assert!(matches!(dup_err, GalleryBackendError::AlreadyExists(_)));
 
         let restarted = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);

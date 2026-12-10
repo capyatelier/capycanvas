@@ -115,13 +115,13 @@ impl Bar {
         let folder_labels: Vec<String> = (1..=self.sidebar_folders)
             .map(|i| if i == 1 { "Studies".to_owned() } else { format!("Issue {i:02}") })
             .collect();
-        let row = |label, subtitle, count, active, unavailable, nested| GallerySidebarItemSpec {
+        let row = |label, subtitle, count, active, unavailable, depth| GallerySidebarItemSpec {
             label,
             subtitle,
             count,
             active,
             unavailable,
-            nested,
+            depth,
             expanded: None,
             disclosure_label: "",
             is_add: false,
@@ -131,13 +131,13 @@ impl Bar {
         let mut sidebar_items = vec![GallerySidebarItemSpec {
             expanded: Some(self.sidebar_expanded),
             disclosure_label: if self.sidebar_expanded { "Collapse Capy Canvas" } else { "Expand Capy Canvas" },
-            ..row("Capy Canvas", Some("Documents"), Some(24), true, false, false)
+            ..row("Capy Canvas", Some("Documents"), Some(24), true, false, 0)
         }];
-        sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, true)));
+        sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, 1)));
         sidebar_items.extend([
-            row("Old sketches", Some("Not connected"), None, false, true, false),
-            GallerySidebarItemSpec { is_add: true, ..row("Add folder", None, None, false, false, false) },
-            GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, false) },
+            row("Old sketches", Some("Not connected"), None, false, true, 0),
+            GallerySidebarItemSpec { is_add: true, ..row("Add folder", None, None, false, false, 0) },
+            GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, 0) },
         ]);
         let drawing = |preview_texture| GalleryDrawingSpec {
             title: "Harbor study",

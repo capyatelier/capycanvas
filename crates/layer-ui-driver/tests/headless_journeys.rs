@@ -1195,12 +1195,17 @@ fn closing_right_after_opening_the_gallery_finishes_saving_the_painted_drawing_f
 }
 
 #[test]
-fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints() {
-    use layer_ui::{NewDrawingAction, gallery::ScreenMode};
+fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints_and_folders_reopen_three_deep() {
+    use layer_ui::{NewDrawingAction, gallery::{GalleryItem, GalleryRoute, ScreenMode}};
     let timeout = Duration::from_secs(10);
     let directory = unique_workspaces_dir("gallery-new-dialog");
     let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
-    let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_storage_roots(roots)).unwrap();
+    let gallery_dir = roots.test_gallery_override().unwrap_or_else(|| roots.fallback_gallery());
+    let config = || HeadlessAppConfig::default()
+        .with_workspaces_dir(roots.workspaces())
+        .with_settings_path(roots.settings())
+        .with_storage_roots(roots.clone());
+    let headless = HeadlessApp::launch(config()).unwrap();
     headless.wait_gallery_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let settled = |done: &dyn Fn(&layer_ui::UiSnapshot) -> bool| headless.wait_until(timeout, || {
@@ -1216,7 +1221,35 @@ fn gallery_new_opens_the_new_drawing_dialog_where_cancel_stays_and_create_paints
     assert!(settled(&|s| s.gallery.screen == ScreenMode::Gallery && s.gallery.empty), "Cancel stays in the empty gallery");
     headless.open_new_drawing_from_gallery(timeout).unwrap();
     assert!(settled(&|s| s.gallery.screen == ScreenMode::Canvas), "Create opens the canvas");
+
+    std::fs::create_dir_all(gallery_dir.join("Studies/Faces/Eyes")).unwrap();
+    app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+    headless.wait_gallery_ready(timeout).unwrap();
+    let shows = |path: &str| GalleryRoute::Stack { name: path.into() };
+    for (folder, path) in [("Studies", "Studies"), ("Faces", "Studies/Faces"), ("Eyes", "Studies/Faces/Eyes")] {
+        let tile = |s: &layer_ui::UiSnapshot| {
+            s.gallery.items.iter().position(|item| matches!(item, GalleryItem::Stack(stack) if stack.name == folder))
+        };
+        let target = || tile(&snapshot(&headless)).and_then(|index| app.target_rect(TargetQuery::GalleryItem(index)));
+        assert!(headless.wait_until(timeout, || { headless.advance_frame(); target().is_some() }), "{folder} shows as a folder tile");
+        headless.pointer_click(rect_center(target().unwrap()));
+        assert!(settled(&|s| s.gallery.route == shows(path)), "clicking {folder} opens {path}");
+    }
+    headless.key_press(KeyEvent { keysym: KEYSYM_ESCAPE, utf8: String::new(), modifiers: KeyModifiers::default() });
+    assert!(settled(&|s| s.gallery.route == shows("Studies/Faces")), "Escape goes up one level");
     headless.close();
+
+    let reopened = HeadlessApp::launch(config()).unwrap();
+    reopened.wait_gallery_ready(Duration::from_secs(30)).unwrap();
+    assert!(
+        reopened.wait_until(timeout, || {
+            reopened.advance_frame();
+            let s = snapshot(&reopened);
+            s.gallery.screen == ScreenMode::Gallery && s.gallery.route == shows("Studies/Faces")
+        }),
+        "relaunch opens the folder the painter left, two deep"
+    );
+    reopened.close();
     std::fs::remove_dir_all(directory).unwrap();
 }
 

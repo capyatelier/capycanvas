@@ -17,6 +17,7 @@ const ROW_GAP: f32 = 4.0;
 const DISCLOSURE_SLOT: f32 = 24.0;
 const DISCLOSURE_DISC: f32 = 20.0;
 const NESTED_INDENT: f32 = 20.0;
+const MAX_INDENT_STEPS: usize = 4;
 const ROW_PAD_END: f32 = 10.0;
 const ICON_SIZE: f32 = 16.0;
 const ICON_GAP: f32 = 10.0;
@@ -32,7 +33,7 @@ pub struct GallerySidebarItemSpec<'a> {
     pub count: Option<usize>,
     pub active: bool,
     pub unavailable: bool,
-    pub nested: bool,
+    pub depth: usize,
     pub expanded: Option<bool>,
     pub disclosure_label: &'a str,
     pub is_add: bool,
@@ -48,7 +49,7 @@ impl GallerySidebarItemSpec<'_> {
     fn height(&self) -> f32 {
         if self.pinned() {
             ACTION_ROW_H
-        } else if self.nested {
+        } else if self.depth > 0 {
             NESTED_ROW_H
         } else {
             LOCATION_ROW_H
@@ -67,20 +68,20 @@ impl GallerySidebarItemSpec<'_> {
 }
 
 fn tree_rows<'s, 'a>(items: &'s [GallerySidebarItemSpec<'a>]) -> Vec<(usize, &'s GallerySidebarItemSpec<'a>)> {
-    let mut parent_open = true;
+    let mut collapsed_at: Option<usize> = None;
     let mut rows = Vec::with_capacity(items.len());
     for (index, item) in items.iter().enumerate() {
-        if item.pinned() {
+        if item.pinned() || collapsed_at.is_some_and(|depth| item.depth > depth) {
             continue;
         }
-        if !item.nested {
-            parent_open = item.expanded != Some(false);
-        } else if !parent_open {
-            continue;
-        }
+        collapsed_at = (item.expanded == Some(false)).then_some(item.depth);
         rows.push((index, item));
     }
     rows
+}
+
+fn indent(depth: usize) -> f32 {
+    depth.min(MAX_INDENT_STEPS) as f32 * NESTED_INDENT
 }
 
 fn span_x(row: Rect, rtl: bool, start: f32, width: f32) -> f32 {
@@ -91,9 +92,8 @@ fn disclosure_width(phone: bool) -> f32 {
     if phone { gm::PHONE_TOUCH_TARGET } else { DISCLOSURE_SLOT }
 }
 
-fn disclosure_rect(row: Rect, rtl: bool, phone: bool) -> Rect {
-    let width = disclosure_width(phone);
-    Rect::new(span_x(row, rtl, 0.0, width), row.y, width, row.height)
+fn disclosure_rect(row: Rect, rtl: bool, width: f32, depth: usize) -> Rect {
+    Rect::new(span_x(row, rtl, indent(depth), width), row.y, width, row.height)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -255,7 +255,7 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
             .finish();
     }
 
-    let icon_start = disclosure_width(content.phone) + if item.nested { NESTED_INDENT } else { 0.0 };
+    let icon_start = disclosure_width(content.phone) + indent(item.depth);
     let icon_y = row.y + (row.height - ICON_SIZE) * 0.5;
     let icon_rect = Rect::new(span_x(row, rtl, icon_start, ICON_SIZE), icon_y, ICON_SIZE, ICON_SIZE);
     let accent = tokens.card_selected_border.color;
@@ -266,7 +266,7 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     } else {
         let name = if item.is_trash {
             "user-trash-symbolic"
-        } else if item.nested {
+        } else if item.depth > 0 {
             "folder-symbolic"
         } else {
             "folder-open-symbolic"
@@ -331,10 +331,11 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     }
 
     if let Some(expanded) = item.expanded {
-        let slot = disclosure_rect(row, rtl, content.phone);
+        let slot = disclosure_rect(row, rtl, disclosure_width(content.phone), item.depth);
+        let hit = disclosure_rect(row, rtl, disclosure_width(content.phone).max(gm::PHONE_TOUCH_TARGET), item.depth);
         let part = GalleryPart::SidebarDisclosure(index);
-        let state = controls.bind_button(ctx, part, slot, true, children, || {
-            let mut node = button_node(format!("gallery-sidebar-disclosure-{index}"), item.disclosure_label, slot);
+        let state = controls.bind_button(ctx, part, hit, true, children, || {
+            let mut node = button_node(format!("gallery-sidebar-disclosure-{index}"), item.disclosure_label, hit);
             node.set_expanded(expanded);
             node
         });
@@ -357,7 +358,7 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
             .circle()
             .state(state)
             .paint(ctx, theme);
-        parts.push((part, slot));
+        parts.push((part, hit));
     }
     parts
 }

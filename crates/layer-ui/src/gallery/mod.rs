@@ -20,9 +20,10 @@ pub use import_batch::{
     SeenImportReports, classify_import_file_kind, is_system_import_file, listed_import_kind,
 };
 pub use naming::{
-    MAX_NAME_BYTES, NameError, capy_file_stem, conflict_copy_name, default_stack_name, is_forbidden_char,
-    is_reserved_windows_name, next_untitled_name, next_untitled_number, sanitize_name, unique_name,
-    validate_drawing_name, validate_name, validate_stack_name,
+    MAX_FOLDER_DEPTH, MAX_LISTED_FOLDERS, MAX_NAME_BYTES, NameError, capy_file_stem, conflict_copy_name,
+    default_stack_name, is_forbidden_char, is_listed_folder, is_reserved_windows_name, next_untitled_name,
+    next_untitled_number, sanitize_name, stack_join, stack_leaf, stack_parent, stack_rebase, stack_within,
+    unique_name, validate_drawing_name, validate_name, validate_stack_name, validate_stack_path,
 };
 pub use schedule::{
     GALLERY_IDLE_SAVE_MS, GalleryLeaveAction, GallerySaveSchedule, GallerySaveTrigger,
@@ -252,7 +253,7 @@ pub struct GallerySidebarEntry {
     pub count: Option<usize>,
     pub active: bool,
     pub unavailable: bool,
-    pub nested: bool,
+    pub depth: usize,
     pub kind: GallerySidebarKind,
 }
 
@@ -351,7 +352,7 @@ impl LastView {
             folder.validate()?;
         }
         match route {
-            GalleryRoute::Stack { name } if validate_stack_name(name, &[], None).ok().as_ref() != Some(name) => {
+            GalleryRoute::Stack { name } if validate_stack_path(name).ok().as_ref() != Some(name) => {
                 Err("Invalid gallery folder name".into())
             }
             _ => Ok(()),
@@ -383,6 +384,8 @@ pub struct GalleryDrawing {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryStack {
     pub name: String,
+    #[serde(default)]
+    pub path: String,
     pub count: usize,
     pub cover: Option<GalleryRef>,
     pub cover_size: Option<[u32; 2]>,
@@ -432,7 +435,7 @@ impl GalleryItem {
     pub fn key(&self) -> Option<GalleryItemKey> {
         match self {
             Self::Drawing(drawing) => Some(GalleryItemKey::Drawing { target: drawing.id.clone() }),
-            Self::Stack(stack) if !stack.is_trash => Some(GalleryItemKey::Folder { name: stack.name.clone() }),
+            Self::Stack(stack) if !stack.is_trash => Some(GalleryItemKey::Folder { name: stack.path.clone() }),
             Self::Stack(_) | Self::Importable(_) => None,
         }
     }
@@ -538,7 +541,7 @@ impl GalleryItemKey {
     pub fn order_key(&self) -> String {
         match self {
             Self::Drawing { target } => format!("{}/{}", target.folder.0, target.entry.0),
-            Self::Folder { name } => format!("/{name}"),
+            Self::Folder { name } => format!("/{}", stack_leaf(name)),
         }
     }
 }
@@ -554,7 +557,12 @@ pub enum GalleryAction {
     EnterTrash,
     LeaveStack,
     SelectLocation { folder: Option<FolderId> },
-    CreateFolder { folder: Option<FolderId>, name: Option<String> },
+    CreateFolder {
+        folder: Option<FolderId>,
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        parent: Option<String>,
+    },
     AddFolder,
     ReconnectAddedFolder { folder: FolderId },
     RemoveAddedFolder { folder: FolderId },
@@ -760,10 +768,14 @@ impl GalleryView {
             localization.text(MessageId::GALLERY_ACTION_NEW_DRAWING).to_string(),
             GalleryAction::CreateNew,
         )];
-        if matches!(self.route, GalleryRoute::Root) {
+        let parent = match &self.route {
+            GalleryRoute::Stack { name } => Some(name.clone()),
+            GalleryRoute::Root | GalleryRoute::Trash => None,
+        };
+        if parent.as_deref().is_none_or(|parent| parent.split('/').count() < MAX_FOLDER_DEPTH) {
             primary.push(cmd(
                 localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
-                GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None },
+                GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None, parent },
             ));
         }
         primary.push(cmd(localization.text(MessageId::GALLERY_ACTION_IMPORT).to_string(), GalleryAction::Import));
@@ -793,13 +805,26 @@ impl GalleryView {
     }
 
     pub fn folder_menu(&self, name: &str, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
-        self.capabilities.show_in_files.then(|| ContextMenu {
-            title: name.to_owned(),
-            sections: vec![vec![ContextMenuItem::command(
+        let mut items = Vec::new();
+        if name.split('/').count() < MAX_FOLDER_DEPTH {
+            items.push(ContextMenuItem::command(
+                localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
+                UiAction::Gallery {
+                    action: GalleryAction::CreateFolder {
+                        folder: self.active_location.clone(),
+                        name: None,
+                        parent: Some(name.to_owned()),
+                    },
+                },
+            ));
+        }
+        if self.capabilities.show_in_files {
+            items.push(ContextMenuItem::command(
                 show_in_files_label(platform, localization).to_string(),
                 UiAction::Gallery { action: GalleryAction::RevealStack { name: name.to_owned() } },
-            )]],
-        })
+            ));
+        }
+        (!items.is_empty()).then(|| ContextMenu { title: stack_leaf(name).to_owned(), sections: vec![items] })
     }
 
     pub fn location_context_menu(
@@ -815,7 +840,7 @@ impl GalleryView {
         };
         let mut primary = vec![cmd(
             localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
-            GalleryAction::CreateFolder { folder: folder.clone(), name: None },
+            GalleryAction::CreateFolder { folder: folder.clone(), name: None, parent: None },
         )];
         if self.capabilities.show_in_files {
             primary.push(cmd(
@@ -1094,12 +1119,23 @@ impl GalleryState {
 
     pub fn path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
         let mut path = self.root_path(localization);
-        let leaf = match &self.route {
-            GalleryRoute::Root => None,
-            GalleryRoute::Stack { name } => Some(name.clone()),
-            GalleryRoute::Trash => Some(localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string()),
-        };
-        path.extend(leaf.map(|label| GalleryPathSegment { label, link: None }));
+        match &self.route {
+            GalleryRoute::Root => {}
+            GalleryRoute::Stack { name } => {
+                let mut prefix = String::new();
+                for segment in name.split('/') {
+                    prefix = stack_join(Some(&prefix), segment);
+                    path.push(GalleryPathSegment {
+                        label: segment.to_owned(),
+                        link: Some(GalleryRoute::Stack { name: prefix.clone() }),
+                    });
+                }
+            }
+            GalleryRoute::Trash => path.push(GalleryPathSegment {
+                label: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
+                link: None,
+            }),
+        }
         if let Some(last) = path.last_mut() {
             last.link = None;
         }
@@ -1139,21 +1175,10 @@ impl GalleryState {
             count: Some(home_count),
             active: self.active_location.is_none() && matches!(self.route, GalleryRoute::Root),
             unavailable: false,
-            nested: false,
+            depth: 0,
             kind: GallerySidebarKind::Location { folder: None, removable: false },
         });
-        for (name, count) in self.stack_counts_for(None) {
-            entries.push(GallerySidebarEntry {
-                label: name.clone(),
-                subtitle: None,
-                count: Some(count),
-                active: self.active_location.is_none()
-                    && matches!(&self.route, GalleryRoute::Stack { name: cur } if cur == &name),
-                unavailable: false,
-                nested: true,
-                kind: GallerySidebarKind::Folder { folder: None, name },
-            });
-        }
+        entries.extend(self.folder_rows(None));
         for folder in self.folders.iter().filter(|folder| folder.role == FolderRole::Custom) {
             let unavailable = folder.access == GalleryAccessState::Unreachable;
             let subtitle = if unavailable {
@@ -1176,25 +1201,11 @@ impl GalleryState {
                 count,
                 active: self.active_location.as_ref() == Some(&folder.id) && matches!(self.route, GalleryRoute::Root),
                 unavailable,
-                nested: false,
+                depth: 0,
                 kind: GallerySidebarKind::Location { folder: Some(folder.id.clone()), removable: true },
             });
             if !unavailable {
-                for (name, stack_count) in self.stack_counts_for(Some(&folder.id)) {
-                    entries.push(GallerySidebarEntry {
-                        label: name.clone(),
-                        subtitle: None,
-                        count: Some(stack_count),
-                        active: self.active_location.as_ref() == Some(&folder.id)
-                            && matches!(&self.route, GalleryRoute::Stack { name: cur } if cur == &name),
-                        unavailable: false,
-                        nested: true,
-                        kind: GallerySidebarKind::Folder {
-                            folder: Some(folder.id.clone()),
-                            name,
-                        },
-                    });
-                }
+                entries.extend(self.folder_rows(Some(&folder.id)));
             }
         }
         if capabilities.folder_picker {
@@ -1204,7 +1215,7 @@ impl GalleryState {
                 count: None,
                 active: false,
                 unavailable: false,
-                nested: false,
+                depth: 0,
                 kind: GallerySidebarKind::AddFolder,
             });
         }
@@ -1214,28 +1225,68 @@ impl GalleryState {
             count: Some(self.trash_count()),
             active: matches!(self.route, GalleryRoute::Trash),
             unavailable: false,
-            nested: false,
+            depth: 0,
             kind: GallerySidebarKind::Trash,
         });
         entries
     }
 
-    fn stack_counts_for(&self, location: Option<&FolderId>) -> Vec<(String, usize)> {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for (folder_id, name) in &self.subdirectories {
-            if self.folder_in_location(folder_id, location) {
-                counts.entry(name.clone()).or_insert(0);
+    fn folder_rows(&self, location: Option<&FolderId>) -> Vec<GallerySidebarEntry> {
+        let members = self.folder_members(location);
+        self.folder_paths_in(location)
+            .into_iter()
+            .map(|path| GallerySidebarEntry {
+                label: stack_leaf(&path).to_owned(),
+                subtitle: None,
+                count: Some(members.get(path.as_str()).map_or(0, Vec::len)),
+                active: self.active_location.as_ref() == location
+                    && matches!(&self.route, GalleryRoute::Stack { name } if *name == path),
+                unavailable: false,
+                depth: path.split('/').count(),
+                kind: GallerySidebarKind::Folder { folder: location.cloned(), name: path },
+            })
+            .collect()
+    }
+
+    fn folder_paths_in(&self, location: Option<&FolderId>) -> Vec<String> {
+        let listed = self
+            .subdirectories
+            .iter()
+            .filter(|(folder_id, _)| self.folder_in_location(folder_id, location))
+            .map(|(_, path)| path.as_str());
+        let holding = self.tile_drawings(location).filter_map(|d| d.stack.as_deref());
+        let mut paths: BTreeSet<String> = BTreeSet::new();
+        for path in listed.chain(holding) {
+            let mut current = Some(path);
+            while let Some(at) = current.filter(|at| paths.insert((*at).to_owned())) {
+                current = stack_parent(at);
             }
         }
-        for drawing in self
-            .effective_drawings()
-            .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, location))
-        {
-            if let Some(stack) = &drawing.stack {
-                *counts.entry(stack.clone()).or_insert(0) += 1;
+        let mut paths: Vec<String> = paths.into_iter().collect();
+        paths.sort_by(|a, b| a.split('/').cmp(b.split('/')));
+        paths
+    }
+
+    fn tile_drawings<'a>(&'a self, location: Option<&'a FolderId>) -> impl Iterator<Item = &'a GalleryDrawing> {
+        self.effective_drawings().filter(move |d| d.deleted_ms.is_none() && self.drawing_in_location(d, location))
+    }
+
+    fn folder_members<'a>(&'a self, location: Option<&'a FolderId>) -> BTreeMap<&'a str, Vec<&'a GalleryDrawing>> {
+        let mut members: BTreeMap<&str, Vec<&GalleryDrawing>> = BTreeMap::new();
+        for drawing in self.tile_drawings(location) {
+            let mut current = drawing.stack.as_deref();
+            while let Some(path) = current {
+                members.entry(path).or_default().push(drawing);
+                current = stack_parent(path);
             }
         }
-        counts.into_iter().collect()
+        members
+    }
+
+    pub fn drawings_within<'a>(&'a self, path: &'a str) -> Vec<&'a GalleryDrawing> {
+        self.tile_drawings(self.active_location.as_ref())
+            .filter(|d| d.stack.as_deref().is_some_and(|stack| stack_within(stack, path)))
+            .collect()
     }
 
     fn effective_drawings(&self) -> impl Iterator<Item = &GalleryDrawing> {
@@ -1255,24 +1306,6 @@ impl GalleryState {
 
     pub fn trash_count(&self) -> usize {
         self.drawings.iter().filter(|drawing| drawing.deleted_ms.is_some()).count()
-    }
-
-    pub fn drawings_in_stack(&self, stack_name: &str) -> Vec<&GalleryDrawing> {
-        let mut items: Vec<_> = self
-            .effective_drawings()
-            .filter(|d| {
-                d.deleted_ms.is_none()
-                    && self.drawing_in_location(d, self.active_location.as_ref())
-                    && d.stack.as_deref() == Some(stack_name)
-            })
-            .collect();
-        items.sort_by(|a, b| {
-            b.modified_ms
-                .cmp(&a.modified_ms)
-                .then_with(|| a.name.cmp(&b.name))
-                .then_with(|| a.id.cmp(&b.id))
-        });
-        items
     }
 
     fn importables_in(&self, stack: Option<&str>) -> Vec<GalleryItem> {
@@ -1327,39 +1360,43 @@ impl GalleryState {
             .collect()
     }
 
-    pub fn existing_stack_names(&self) -> Vec<&str> {
-        let mut names: BTreeSet<&str> = BTreeSet::new();
-        for (folder_id, name) in &self.subdirectories {
-            if self.folder_in_location(folder_id, self.active_location.as_ref()) {
-                names.insert(name.as_str());
-            }
+    pub fn stack_dirs_within(&self, path: &str) -> Vec<(FolderId, String)> {
+        let mut dirs: Vec<(FolderId, String)> = self
+            .subdirectories
+            .iter()
+            .filter(|(folder_id, dir)| stack_within(dir, path) && self.folder_in_location(folder_id, self.active_location.as_ref()))
+            .cloned()
+            .collect();
+        dirs.sort_by_key(|(_, dir)| std::cmp::Reverse(dir.split('/').count()));
+        dirs
+    }
+
+    pub fn existing_stack_names(&self) -> Vec<String> {
+        self.folder_paths_in(self.active_location.as_ref())
+    }
+
+    pub fn child_stack_names(&self, parent: Option<&str>) -> Vec<String> {
+        self.existing_stack_names()
+            .into_iter()
+            .filter(|path| stack_parent(path) == parent)
+            .map(|path| stack_leaf(&path).to_owned())
+            .collect()
+    }
+
+    pub fn shown_stack(&self) -> Option<&str> {
+        match &self.route {
+            GalleryRoute::Stack { name } => Some(name),
+            GalleryRoute::Root | GalleryRoute::Trash => None,
         }
-        for drawing in self
-            .effective_drawings()
-            .filter(|d| d.deleted_ms.is_none() && self.drawing_in_location(d, self.active_location.as_ref()))
-        {
-            if let Some(stack) = drawing.stack.as_deref() {
-                names.insert(stack);
-            }
-        }
-        names.into_iter().collect()
     }
 
     fn order_scope(&self) -> Option<String> {
-        self.order_scope_for(&self.route)
+        (!matches!(self.route, GalleryRoute::Trash)).then(|| self.order_scope_at(self.shown_stack()))
     }
 
-    fn order_scope_for(&self, route: &GalleryRoute) -> Option<String> {
+    fn order_scope_at(&self, at: Option<&str>) -> String {
         let location = self.active_location.as_ref().map_or("", |folder| folder.0.as_str());
-        match route {
-            GalleryRoute::Root => Some(format!("{location}/")),
-            GalleryRoute::Stack { name } => Some(format!("{location}/{name}")),
-            GalleryRoute::Trash => None,
-        }
-    }
-
-    fn arrange(&self, items: Vec<GalleryItem>) -> Vec<GalleryItem> {
-        self.arrange_in(self.order_scope().as_deref(), items)
+        format!("{location}/{}", at.unwrap_or(""))
     }
 
     fn arrange_in(&self, scope: Option<&str>, items: Vec<GalleryItem>) -> Vec<GalleryItem> {
@@ -1392,24 +1429,26 @@ impl GalleryState {
         let before = self.order.clone();
         let folder_scope = renamed_folder.map(|(location, old, new)| {
             let location = location.map_or("", |folder| folder.0.as_str());
-            (format!("{location}/"), format!("/{old}"), format!("/{new}"), format!("{location}/{old}"), format!("{location}/{new}"))
+            let parent = format!("{location}/{}", stack_parent(old).unwrap_or(""));
+            (parent, format!("/{}", stack_leaf(old)), format!("/{}", stack_leaf(new)), format!("{location}/{old}"), format!("{location}/{new}"))
         });
         for (scope, keys) in self.order.iter_mut() {
             for key in keys.iter_mut() {
                 if let Some((_, new)) = renamed.iter().find(|(old, _)| old == key) {
                     *key = new.clone();
-                } else if let Some((root, old, new, _, _)) = &folder_scope
-                    && scope == root
+                } else if let Some((parent, old, new, _, _)) = &folder_scope
+                    && scope == parent
                     && key == old
                 {
                     *key = new.clone();
                 }
             }
         }
-        if let Some((_, _, _, old_scope, new_scope)) = folder_scope
-            && let Some(keys) = self.order.remove(&old_scope)
-        {
-            self.order.insert(new_scope, keys);
+        if let Some((_, _, _, old_scope, new_scope)) = folder_scope {
+            self.order = std::mem::take(&mut self.order)
+                .into_iter()
+                .map(|(scope, keys)| (stack_rebase(&scope, &old_scope, &new_scope).unwrap_or(scope), keys))
+                .collect();
         }
         self.order != before
     }
@@ -1417,53 +1456,8 @@ impl GalleryState {
     pub fn visible_items(&self, localization: &Localizer) -> Vec<GalleryItem> {
         match &self.route {
             GalleryRoute::Root => {
-                let mut items = Vec::new();
-                let mut stacks: BTreeMap<String, Vec<&GalleryDrawing>> = BTreeMap::new();
-                let mut trashed: Vec<&GalleryDrawing> = Vec::new();
-                for (folder_id, name) in &self.subdirectories {
-                    if self.folder_in_location(folder_id, self.active_location.as_ref()) {
-                        stacks.entry(name.clone()).or_default();
-                    }
-                }
-                for drawing in self.effective_drawings() {
-                    if drawing.deleted_ms.is_some() {
-                        trashed.push(drawing);
-                    } else if !self.drawing_in_location(drawing, self.active_location.as_ref()) {
-                        continue;
-                    } else if let Some(stack) = &drawing.stack {
-                        stacks.entry(stack.clone()).or_default().push(drawing);
-                    } else {
-                        items.push(GalleryItem::Drawing(drawing.clone()));
-                    }
-                }
-                for (name, mut members) in stacks {
-                    members.sort_by(|a, b| {
-                        b.modified_ms
-                            .cmp(&a.modified_ms)
-                            .then_with(|| a.name.cmp(&b.name))
-                            .then_with(|| a.id.cmp(&b.id))
-                    });
-                    let modified_ms = members.first().map_or(0, |d| d.modified_ms);
-                    let has_open_tab = members.iter().any(|d| d.open_tab.is_some());
-                    let has_on_this_device = members.iter().any(|d| d.on_this_device);
-                    items.push(GalleryItem::Stack(GalleryStack {
-                        name,
-                        count: members.len(),
-                        cover: members.first().map(|d| d.id.clone()),
-                        cover_size: members.first().and_then(|d| d.canvas_size),
-                        modified_ms,
-                        is_trash: false,
-                        has_open_tab,
-                        has_on_this_device,
-                    }));
-                }
-                items.sort_by(|a, b| {
-                    b.modified_ms()
-                        .cmp(&a.modified_ms())
-                        .then_with(|| a.name().cmp(b.name()))
-                });
-                let mut items = self.arrange(items);
-                items.extend(self.importables_in(None));
+                let mut items = self.items_at(None);
+                let mut trashed: Vec<&GalleryDrawing> = self.drawings.iter().filter(|d| d.deleted_ms.is_some()).collect();
                 if !trashed.is_empty() {
                     trashed.sort_by(|a, b| {
                         b.deleted_ms
@@ -1476,6 +1470,7 @@ impl GalleryState {
                         .map_or(0, |d| d.deleted_ms.unwrap_or(d.modified_ms));
                     items.push(GalleryItem::Stack(GalleryStack {
                         name: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
+                        path: String::new(),
                         count: trashed.len(),
                         cover: trashed.first().map(|d| d.id.clone()),
                         cover_size: trashed.first().and_then(|d| d.canvas_size),
@@ -1487,11 +1482,7 @@ impl GalleryState {
                 }
                 items
             }
-            GalleryRoute::Stack { name } => self
-                .arrange(self.drawings_in_stack(name).into_iter().cloned().map(GalleryItem::Drawing).collect())
-                .into_iter()
-                .chain(self.importables_in(Some(name)))
-                .collect(),
+            GalleryRoute::Stack { name } => self.items_at(Some(name)),
             GalleryRoute::Trash => {
                 let mut trashed: Vec<_> = self
                     .drawings
@@ -1508,6 +1499,47 @@ impl GalleryState {
                 });
                 trashed.into_iter().map(GalleryItem::Drawing).collect()
             }
+        }
+    }
+
+    fn items_at(&self, at: Option<&str>) -> Vec<GalleryItem> {
+        let location = self.active_location.as_ref();
+        let mut members = self.folder_members(location);
+        let mut items: Vec<GalleryItem> =
+            self.tile_drawings(location).filter(|d| d.stack.as_deref() == at).cloned().map(GalleryItem::Drawing).collect();
+        items.extend(self.folder_paths_in(location).into_iter().filter(|path| stack_parent(path) == at).map(|path| {
+            let inside = members.remove(path.as_str()).unwrap_or_default();
+            GalleryItem::Stack(Self::folder_tile(path, inside))
+        }));
+        items.sort_by(|a, b| {
+            b.modified_ms()
+                .cmp(&a.modified_ms())
+                .then_with(|| a.name().cmp(b.name()))
+                .then_with(|| a.key().cmp(&b.key()))
+        });
+        let mut items = self.arrange_in(Some(&self.order_scope_at(at)), items);
+        items.extend(self.importables_in(at));
+        items
+    }
+
+    fn folder_tile(path: String, mut members: Vec<&GalleryDrawing>) -> GalleryStack {
+        members.sort_by(|a, b| {
+            b.modified_ms
+                .cmp(&a.modified_ms)
+                .then_with(|| a.name.cmp(&b.name))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        let cover = members.iter().find(|d| d.stack.as_deref() == Some(path.as_str())).or(members.first());
+        GalleryStack {
+            name: stack_leaf(&path).to_owned(),
+            count: members.len(),
+            cover: cover.map(|d| d.id.clone()),
+            cover_size: cover.and_then(|d| d.canvas_size),
+            modified_ms: members.first().map_or(0, |d| d.modified_ms),
+            is_trash: false,
+            has_open_tab: members.iter().any(|d| d.open_tab.is_some()),
+            has_on_this_device: members.iter().any(|d| d.on_this_device),
+            path,
         }
     }
 
@@ -1532,8 +1564,9 @@ impl GalleryState {
                 validate_drawing_name(text, &existing, current_name).map_err(|error| error.message(localization))
             }
             RenameTarget::Stack { name } => {
-                let existing = self.existing_stack_names();
-                validate_stack_name(text, &existing, Some(name.as_str())).map_err(|error| error.message(localization))
+                let siblings = self.child_stack_names(stack_parent(name));
+                let existing: Vec<&str> = siblings.iter().map(String::as_str).collect();
+                validate_stack_name(text, &existing, Some(stack_leaf(name))).map_err(|error| error.message(localization))
             }
         }
     }
@@ -1545,7 +1578,7 @@ impl GalleryState {
                 .find(|d| &d.id == id)
                 .map(|d| d.name.clone())
                 .unwrap_or_default(),
-            RenameTarget::Stack { name } => name.clone(),
+            RenameTarget::Stack { name } => stack_leaf(name).to_owned(),
         }
     }
 
@@ -1604,7 +1637,7 @@ impl GalleryState {
     fn selected_refs(&self) -> BTreeSet<GalleryRef> {
         let mut refs = self.selected.clone();
         for name in &self.selected_folders {
-            refs.extend(self.drawings_in_stack(name).into_iter().map(|drawing| drawing.id.clone()));
+            refs.extend(self.drawings_within(name).into_iter().map(|drawing| drawing.id.clone()));
         }
         refs
     }
@@ -1614,20 +1647,18 @@ impl GalleryState {
     }
 
     pub fn ungroup_order(&mut self, name: &str, localization: &Localizer) -> bool {
-        let Some(scope) = self.order_scope().filter(|_| matches!(self.route, GalleryRoute::Root)) else { return false };
+        let Some(scope) = self.order_scope().filter(|_| stack_parent(name) == self.shown_stack()) else { return false };
         let folder = GalleryItemKey::Folder { name: name.to_owned() };
         let mut next: Vec<GalleryItemKey> = self.visible_items(localization).iter().filter_map(GalleryItem::key).collect();
         let Some(at) = next.iter().position(|key| *key == folder) else { return false };
-        let contents = self.order_scope_for(&GalleryRoute::Stack { name: name.to_owned() });
-        let members: Vec<GalleryItemKey> = self
-            .arrange_in(contents.as_deref(), self.drawings_in_stack(name).into_iter().cloned().map(GalleryItem::Drawing).collect())
-            .iter()
-            .filter_map(GalleryItem::key)
-            .collect();
+        let contents = self.order_scope_at(Some(name));
+        let members: Vec<GalleryItemKey> = self.items_at(Some(name)).iter().filter_map(GalleryItem::key).collect();
         next.splice(at..=at, members);
-        if let Some(contents) = contents {
-            self.order.remove(&contents);
-        }
+        self.order.remove(&contents);
+        self.order = std::mem::take(&mut self.order)
+            .into_iter()
+            .map(|(key, keys)| (stack_rebase(&key, &contents, scope.trim_end_matches('/')).unwrap_or(key), keys))
+            .collect();
         self.order.insert(scope, next.iter().map(GalleryItemKey::order_key).collect());
         true
     }
@@ -1646,7 +1677,7 @@ impl GalleryState {
                     self.selected.insert(drawing.id);
                 }
                 GalleryItem::Stack(stack) if !stack.is_trash => {
-                    self.selected_folders.insert(stack.name);
+                    self.selected_folders.insert(stack.path);
                 }
                 GalleryItem::Stack(_) | GalleryItem::Importable(_) => {}
             }
@@ -1661,7 +1692,7 @@ impl GalleryState {
     pub fn prune_selection(&mut self) {
         let live: BTreeSet<GalleryRef> = self.effective_drawings().map(|d| d.id.clone()).collect();
         self.selected.retain(|id| live.contains(id));
-        let folders: BTreeSet<String> = self.existing_stack_names().into_iter().map(str::to_owned).collect();
+        let folders: BTreeSet<String> = self.existing_stack_names().into_iter().collect();
         self.selected_folders.retain(|name| folders.contains(name));
         if self.active_location.as_ref().is_some_and(|id| !self.folders.iter().any(|folder| &folder.id == id)) {
             self.active_location = None;
@@ -1670,11 +1701,13 @@ impl GalleryState {
     }
 
     pub fn leave_missing_stack(&mut self) {
-        if let GalleryRoute::Stack { name } = &self.route
-            && !self.existing_stack_names().contains(&name.as_str())
-        {
-            self.route = GalleryRoute::Root;
+        let GalleryRoute::Stack { name } = &self.route else { return };
+        let existing = self.existing_stack_names();
+        let mut kept = Some(name.as_str());
+        while let Some(path) = kept.filter(|path| !existing.iter().any(|known| known == path)) {
+            kept = stack_parent(path);
         }
+        self.route = kept.map_or(GalleryRoute::Root, |path| GalleryRoute::Stack { name: path.to_owned() });
     }
 
     pub fn selection_actions(
@@ -1738,7 +1771,7 @@ impl GalleryState {
                 destructive: false,
             });
         }
-        if matches!(self.route, GalleryRoute::Root) && !self.selected_folders.is_empty() {
+        if !matches!(self.route, GalleryRoute::Trash) && !self.selected_folders.is_empty() {
             actions.push(GalleryBulkAction {
                 kind: GalleryBulkActionKind::Ungroup,
                 label: localization.text(MessageId::GALLERY_ACTION_UNGROUP).to_string(),
@@ -1763,7 +1796,7 @@ impl GalleryState {
         localization: &Localizer,
     ) -> ContextMenu {
         let move_label = self.move_to_primary_label(localization);
-        let folders: Vec<String> = self.existing_stack_names().into_iter().map(str::to_owned).collect();
+        let folders = self.existing_stack_names();
         build_item_context_menu(item, platform, capabilities, move_label.as_deref(), &folders, localization)
     }
 
@@ -1913,7 +1946,7 @@ fn move_to_folder_menu_item(
         .iter()
         .map(|name| {
             ContextMenuItem::command(
-                name.clone(),
+                name.replace('/', " / "),
                 UiAction::Gallery {
                     action: GalleryAction::Stack {
                         targets: targets.to_vec(),
@@ -2046,23 +2079,23 @@ fn build_item_context_menu(
             let mut actions = vec![
                 cmd(
                     localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
-                    GalleryAction::EnterStack { name: stack.name.clone() },
+                    GalleryAction::EnterStack { name: stack.path.clone() },
                 ),
                 cmd(
                     localization.text(MessageId::GALLERY_ACTION_RENAME).to_string(),
-                    GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.name.clone() } },
+                    GalleryAction::BeginRename { target: RenameTarget::Stack { name: stack.path.clone() } },
                 ),
             ];
             if capabilities.show_in_files {
                 actions.push(cmd(
                     show_in_files_label(platform, localization).to_string(),
-                    GalleryAction::RevealStack { name: stack.name.clone() },
+                    GalleryAction::RevealStack { name: stack.path.clone() },
                 ));
             }
             if stack.has_on_this_device && let Some(label) = move_to_primary_label {
                 actions.push(cmd(
                     label.to_owned(),
-                    GalleryAction::MoveStackToPrimary { name: stack.name.clone() },
+                    GalleryAction::MoveStackToPrimary { name: stack.path.clone() },
                 ));
             }
             ContextMenu {
@@ -2071,7 +2104,7 @@ fn build_item_context_menu(
                     actions,
                     vec![cmd(
                         localization.text(MessageId::GALLERY_ACTION_DELETE).to_string(),
-                        GalleryAction::DeleteStack { name: stack.name.clone() },
+                        GalleryAction::DeleteStack { name: stack.path.clone() },
                     )],
                 ],
             }
