@@ -776,6 +776,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 tool_settings: Vec::new(),
                 key_settings: None,
                 brush_changed: false,
+                changed_choices: Vec::new(),
                 brush_settings: None,
                 tool_extra: Vec::new(),
                 toolbar_context_generation: 0,
@@ -7299,6 +7300,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(self.engine.document().working.target, Some(SourceTarget::Coverage(_)))
     }
 
+    fn changed_choices(&self) -> Vec<(&'static str, std::sync::Arc<str>, UiAction)> {
+        if self.layer_interaction.tool != LayerCanvasTool::Paint { return Vec::new(); }
+        let Ok(defaults) = self.tools.type_defaults_in(self.state.brush.preset, self.engine.document().composition().color.space) else { return Vec::new() };
+        let brush = self.engine.configured_brush();
+        let mixing = tool_settings::color_mixing_visible_for(self.state.brush.base, brush).then(|| self.color_mixing_choice());
+        self.state.tool_extra.iter().chain(&mixing)
+            .filter_map(|option| {
+                let (id, changed, tooltip) = crate::brush_settings::choice_default(option, brush, &defaults, &self.state.localization)?;
+                let default = crate::brush_settings::default_item(option, &defaults)?;
+                changed.then(|| (id, tooltip, default.action.clone()))
+            })
+            .collect()
+    }
+
     fn paint_setting_applies(&self, id: &str) -> bool {
         (id != "smoothing_strength" || self.smoothing_available())
             && (self.state.brush.tool != Tool::Eraser || !tool_settings::is_color_setting(id))
@@ -7514,6 +7529,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.tool_actions.push(ToolSettingAction { command: CommandId::StopAtColors, checkable: true });
         }
         self.state.tool_extra = if self.layer_interaction.tool == LayerCanvasTool::Zoom { self.state.settings.zoom_tool.controls(self.localization()) } else if self.operation.transforming() { self.transform_extra() } else { self.tonal_extra() };
+        self.state.changed_choices = self.changed_choices();
         self.state.layer_tools.mask_editing = self.mask_editing_view();
         self.state.layer_tools.selection_resize = self.selection_masks.refine_view();
         self.state.layer_tools.canvas_size = self.canvas_size_view();

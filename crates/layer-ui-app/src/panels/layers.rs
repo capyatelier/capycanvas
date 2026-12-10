@@ -720,7 +720,7 @@ fn paint_layers_content(ctx: &mut PanelContentContext<'_>, body: Rect, state: &L
             let label = snapshot.settings.localization.text(MessageId::RESOURCES_OPACITY);
             state.numbers.paint_number(ctx, popup.content, super::tool_settings::BoundNumber {
                 id: SliderId::LayerOpacity(layer.id), label: &label, tooltip: &label, numeric: &NumericControl::layer_opacity(), value: layer.opacity,
-                style: layer_ui_kit::components::controls::ToolNumberStyle::Panel, dynamics: None, enabled: tools.controls.opacity,
+                style: layer_ui_kit::components::controls::ToolNumberStyle::Panel, dynamics: None, reset: None, enabled: tools.controls.opacity,
             });
         });
     }
@@ -750,7 +750,7 @@ fn paint_layers_header(ctx: &mut PanelContentContext<'_>, rect: Rect, doc_id: Op
     let opacity_label = loc.text(MessageId::RESOURCES_OPACITY);
     numbers.paint_number_bound(ctx, hs.slider, super::tool_settings::BoundNumber {
         id: SliderId::LayerOpacity(layer_id), label: "", tooltip: &opacity_label, numeric: &NumericControl::layer_opacity(), value: opacity,
-        style: layer_ui_kit::components::controls::ToolNumberStyle::Inline, dynamics: None, enabled: controls.opacity && ed.is_some(),
+        style: layer_ui_kit::components::controls::ToolNumberStyle::Inline, dynamics: None, reset: None, enabled: controls.opacity && ed.is_some(),
     }, bind_opacity);
 
     let att = &tools.attachment;

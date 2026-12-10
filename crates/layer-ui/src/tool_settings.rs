@@ -175,6 +175,10 @@ pub struct ToolSettingDetails {
     pub pen_tooltip: Arc<str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dynamics: Vec<crate::BrushSettingDynamic>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub changed: bool,
+    #[serde(skip_serializing_if = "str::is_empty")]
+    pub default_tooltip: Arc<str>,
 }
 
 impl ToolSetting {
@@ -184,7 +188,7 @@ impl ToolSetting {
         self
     }
     pub(crate) fn with_details(mut self, brush: &BrushSnapshot, defaults: &BrushSnapshot, localizer: &Localizer) -> Self {
-        self.details = crate::brush_settings::setting_details(brush, defaults, self.id, localizer);
+        self.details = crate::brush_settings::setting_details(brush, defaults, &self, localizer);
         self
     }
     pub fn tooltip_localized(&self, localizer: &Localizer) -> Arc<str> {

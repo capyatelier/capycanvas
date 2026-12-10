@@ -805,6 +805,18 @@ pub fn paint_tool_set_row_styled<T, O>(
     res
 }
 
+pub fn reset_dot_target(theme: &CapyTheme, label: Rect, after: f32) -> Rect {
+    let side = theme.metrics.form.change_button;
+    Rect::new(after.min(label.max_x() - side), label.y + (label.height - side) * 0.5, side, side)
+}
+
+pub fn paint_reset_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, target: Rect, state: Interaction) {
+    let dot = BRUSH_SETTING_DOT_SIZE;
+    let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
+    ctx.declare(Rect::new(target.x + (target.width - dot) * 0.5, target.y + (target.height - dot) * 0.5, dot, dot))
+        .circle().fill(fill).finish();
+}
+
 fn paint_changed_dot<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, [x, y]: [f32; 2]) -> Rect {
     let dot = Rect::new(x, y, BRUSH_SETTING_DOT_SIZE, BRUSH_SETTING_DOT_SIZE);
     ctx.declare(dot).shape(theme.metrics.radius.corner_shape).radius(BRUSH_SETTING_DOT_SIZE * 0.5).fill(theme.palette.standalone_accent).finish();
@@ -1337,7 +1349,8 @@ pub enum ToolNumberStyle {
 
 pub enum ToolField<'a> {
     Text(&'a str, TextRole),
-    Number(&'a ToolSetting, ToolNumberStyle),
+    Caption(&'a str, &'a layer_ui::ToolPanelReset),
+    Number(&'a ToolSetting, ToolNumberStyle, Option<&'a layer_ui::ToolPanelReset>),
     Range(&'a str, [&'a ToolSetting; 2], bool),
     Gradient(&'a PropertyControl),
     Buttons(ToolChoices<'a>, ToolControlStyle, u8),
@@ -1405,7 +1418,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, gap: f32) -> f32 {
             let set_h = stacked(numbers.len(), NUMBER_ROW_HEIGHT, gap);
             if width < MIN_BESIDE_WIDTH { grid_h + gap + set_h } else { grid_h.max(set_h) }
         }
-        R::Grid { choice, .. } | R::Option(choice) => match choice {
+        R::Grid { choice, .. } | R::Option(choice, _) => match choice {
             ToolOption::Choice { labeled: true, segmented: true, .. } | ToolOption::Choice { segmented: true, columns: None, .. } => tsm::SEGMENTED_HEIGHT,
             ToolOption::Choice { columns: Some(cols), items, .. } =>
                 tsm::HEADING_HEIGHT + stacked(items.len().div_ceil((*cols).max(1) as usize).max(1), tsm::SEG_BTN_SIZE, gap),
@@ -1428,24 +1441,25 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, gap: f32) -> f32 {
 pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mut field: impl FnMut(Rect, ToolField<'a>)) {
     use ToolField as F;
     use ToolPanelRow as R;
-    let titled = |field: &mut dyn FnMut(Rect, ToolField<'a>), label: &'a str, height| {
+    let titled = |field: &mut dyn FnMut(Rect, ToolField<'a>), label: &'a str, height, reset: Option<&'a layer_ui::ToolPanelReset>| {
         if label.is_empty() { return rect; }
         let caption = place(rect, Span::FILL, Span::start(0.0, m.typography.sm.line_height));
-        field(caption, F::Text(label, TextRole::CaptionSecondary));
+        field(caption, reset.map_or(F::Text(label, TextRole::CaptionSecondary), |reset| F::Caption(label, reset)));
         Rect::new(rect.x, rect.y + m.typography.label.line_height, rect.width, height)
     };
     let segmented = ToolControlStyle::Segmented { vertical: false };
     match row {
         R::Heading { text, .. } => field(place(rect, Span::FILL, Span::start(tsm::HEADING_TOP_OFFSET, m.typography.sm.line_height)), F::Text(text, TextRole::SectionHeading)),
-        R::Number(n) => field(rect, F::Number(&n.setting, number_style(n.entry))),
+        R::Number(n) => field(rect, F::Number(&n.setting, number_style(n.entry), n.reset.as_ref())),
         R::Range { label, bounds, .. } => field(rect, F::Range(label, [&bounds[0].setting, &bounds[1].setting], false)),
         R::Grid { choice: ToolOption::Choice { items, columns: Some(columns), .. }, numbers } => {
             let (grid, slots) = beside_row_rects(rect, (*columns).max(1) as usize, items.len(), numbers.len(), m.spacing.sm, m.spacing.lg);
             field(grid, F::Buttons(ToolChoices::Items(items), ToolControlStyle::Grid { columns: *columns as usize }, 8));
-            for (n, r) in numbers.iter().zip(slots) { field(r, F::Number(&n.setting, number_style(n.entry))); }
+            for (n, r) in numbers.iter().zip(slots) { field(r, F::Number(&n.setting, number_style(n.entry), n.reset.as_ref())); }
         }
-        R::Grid { choice, .. } | R::Option(choice) => match choice {
+        R::Grid { choice, .. } | R::Option(choice, _) => match choice {
             ToolOption::Choice { label, labeled, segmented: is_segmented, columns, items, .. } => {
+                let reset = match row { R::Option(_, reset) => reset.as_ref(), _ => None };
                 let choices = ToolChoices::Items(items);
                 let (r, control) = if *is_segmented && columns.is_none() {
                     let r = if *labeled {
@@ -1456,9 +1470,9 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
                     (r, F::Buttons(choices, segmented, 4))
                 } else if let Some(columns) = columns {
                     let height = (rect.height - m.typography.label.line_height).max(tsm::SEG_BTN_SIZE);
-                    (titled(&mut field, label, height), F::Buttons(choices, ToolControlStyle::Grid { columns: *columns as usize }, 8))
+                    (titled(&mut field, label, height, reset), F::Buttons(choices, ToolControlStyle::Grid { columns: *columns as usize }, 8))
                 } else {
-                    (titled(&mut field, label, tsm::SEG_BTN_SIZE), F::Menu(label, choices, 5, CapyMenuButton::ChoiceField))
+                    (titled(&mut field, label, tsm::SEG_BTN_SIZE, reset), F::Menu(label, choices, 5, CapyMenuButton::ChoiceField))
                 };
                 field(r, control);
             }
@@ -1478,8 +1492,8 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
         R::Sampler { source, size } => field(rect, F::Choices(source.iter().chain([size]).collect())),
         R::Modes { items, .. } => field(rect, F::Buttons(ToolChoices::Panel(items), segmented, 7)),
         R::SelectMenu { label } => field(rect, F::SelectMenu(label)),
-        R::Dropdown { label, items, .. } => {
-            let r = titled(&mut field, label, tsm::SEG_BTN_SIZE);
+        R::Dropdown { label, items, reset, .. } => {
+            let r = titled(&mut field, label, tsm::SEG_BTN_SIZE, reset.as_ref());
             field(r, F::Menu(label, ToolChoices::Panel(items), 6, CapyMenuButton::ChoiceField));
         }
         R::Check(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Panel(item)), ToolControlStyle::Check { compact: false }, 2)),
@@ -1503,7 +1517,7 @@ pub fn place_tool_options<'a>(
         let r = ctk::place(slot, Span::inset(tool_option_margin(option, axis), 0.), Span::FILL);
         let inset = |min| Rect::new(r.x, r.y + m.spacing.sm, r.width, (r.height - m.spacing.lg).max(min));
         let (r, field) = match option {
-            ToolOption::Numeric(s) => (r, F::Number(s, if vertical || !style.sliders { ToolNumberStyle::Compact { vertical, icon: layer_ui::tool_setting_icon(s.id) } } else { ToolNumberStyle::Toolbar { icon: (!style.text).then(|| layer_ui::tool_setting_icon(s.id)) } })),
+            ToolOption::Numeric(s) => (r, F::Number(s, if vertical || !style.sliders { ToolNumberStyle::Compact { vertical, icon: layer_ui::tool_setting_icon(s.id) } } else { ToolNumberStyle::Toolbar { icon: (!style.text).then(|| layer_ui::tool_setting_icon(s.id)) } }, None)),
             ToolOption::Range { label, bounds: [lo, hi], .. } => (r, F::Range(label, [lo, hi], vertical)),
             ToolOption::Choice { segmented: true, items, .. } => {
                 let seg = if vertical { r } else { inset(tbm::OPTION_SEG_MIN_SIZE) };

@@ -1801,6 +1801,8 @@ pub struct UiState {
     pub key_settings: Option<Vec<&'static str>>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub brush_changed: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub changed_choices: Vec<(&'static str, std::sync::Arc<str>, UiAction)>,
     pub brush_settings: Option<BrushSettingsView>,
     pub tool_extra: Vec<ToolOption>,
     pub toolbar_context_generation: u64,

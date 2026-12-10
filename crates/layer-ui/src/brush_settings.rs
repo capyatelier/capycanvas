@@ -939,9 +939,10 @@ fn pen_inputs(brush: &BrushSnapshot, id: &str) -> Vec<PenInput> {
 pub(crate) fn setting_details(
     brush: &BrushSnapshot,
     defaults: &BrushSnapshot,
-    id: &str,
+    setting: &ToolSetting,
     localizer: &Localizer,
 ) -> crate::ToolSettingDetails {
+    let id = setting.id;
     let inputs = pen_inputs(brush, id);
     let dynamics = if tool_settings::supports_dynamic(brush, id) {
         tool_settings::dynamics_of(id).filter_map(|(dynamic, sensor)| {
@@ -964,11 +965,18 @@ pub(crate) fn setting_details(
     } else {
         localizer.text(MessageId::BRUSH_SETTINGS_PEN_DYNAMICS)
     };
+    let default = tool_settings::value(defaults, tool_settings::stored(id, brush));
+    let changed = !tool_settings::is_working_setting(id) && default.is_some_and(|default| default != setting.value)
+        || dynamics.iter().any(|dynamic| dynamic.changed);
+    let mut args = FluentArgs::new();
+    args.set("value", setting.numeric.resolve(f64::from(default.unwrap_or(setting.value)), NumericOperation::Format).map_or_else(|_| String::new(), |value| value.text));
     crate::ToolSettingDetails {
         description: tool_settings::about(id).map_or_else(|| Arc::from(""), |about| localizer.text(about)),
         inputs,
         pen_tooltip,
         dynamics,
+        changed,
+        default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
     }
 }
 
@@ -992,14 +1000,27 @@ fn choice_value(action: &crate::UiAction) -> Option<f32> {
     }
 }
 
+pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, defaults: &BrushSnapshot, localizer: &Localizer) -> Option<(&'static str, bool, Arc<str>)> {
+    let (ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. }) = option else { return None };
+    let changed = tool_settings::value(brush, id) != tool_settings::value(defaults, id);
+    let tooltip = default_choice(option, defaults, localizer).map_or_else(|| Arc::from(""), |value| {
+        let mut args = FluentArgs::new();
+        args.set("value", value.to_string());
+        localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into()
+    });
+    Some((id, changed, tooltip))
+}
+
+pub(crate) fn default_item<'a>(option: &'a ToolOption, defaults: &BrushSnapshot) -> Option<&'a crate::ToolSetItem> {
+    let ToolOption::Choice { id, items, .. } = option else { return None };
+    let default = tool_settings::value(defaults, id)?;
+    items.iter().find(|item| choice_value(&item.action) == Some(default))
+}
+
 fn default_choice(option: &ToolOption, defaults: &BrushSnapshot, localizer: &Localizer) -> Option<Arc<str>> {
     match option {
         ToolOption::Checklist { id, .. } => Some(localizer.text(if tool_settings::value(defaults, id)? == 1. { MessageId::SETTINGS_ON } else { MessageId::SETTINGS_OFF })),
-        ToolOption::Choice { id, items, .. } => {
-            let default = tool_settings::value(defaults, id)?;
-            items.iter().find(|item| choice_value(&item.action) == Some(default)).map(|item| item.label.clone())
-        }
-        _ => None,
+        _ => default_item(option, defaults).map(|item| item.label.clone()),
     }
 }
 
@@ -1310,7 +1331,6 @@ pub(crate) fn view(
     history: &crate::brush_library::BrushWindowHistory,
     localizer: &Localizer,
 ) -> BrushSettingsView {
-    let changed = |id: &str| tool_settings::value(input.brush, id) != tool_settings::value(input.defaults, id);
     let about = |id: &str| tool_settings::about(id).map_or_else(|| Arc::from(""), |about| localizer.text(about));
     let scoped = |action: crate::UiAction| crate::UiAction::ToolbarEdit { context: input.toolbar_context, action: Box::new(action) };
     let command = |label: MessageId, action| BrushRowMenuItem::Action { label: localizer.text(label), action: scoped(action) };
@@ -1324,30 +1344,19 @@ pub(crate) fn view(
         &mut sections[index]
     }
     for option in input.choices {
-        let (ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. }) = option else { continue };
-        let changed = changed(id);
+        let Some((id, changed, default_tooltip)) = choice_default(option, input.brush, input.defaults, localizer) else { continue };
         let target = group(&mut sections, BrushSettingsSection::of_setting(id, ""), localizer);
         target.changed |= changed;
-        let menu = changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: (*id).into() })).into_iter().collect();
-        let default_tooltip = default_choice(option, input.defaults, localizer).map_or_else(|| Arc::from(""), |value| {
-            let mut args = FluentArgs::new();
-            args.set("value", value.to_string());
-            localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into()
-        });
+        let menu = changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: id.into() })).into_iter().collect();
         let basic = tool_settings::choice_basic(id);
         let in_use = tool_settings::choice_in_use(id, input.brush);
         target.choices.push(BrushSettingsChoice { option: option.clone(), description: about(id), changed, basic, in_use, default_tooltip, menu });
     }
     for setting in input.controls {
         if setting.id == "drying_time" { continue; }
-        let stored = tool_settings::stored(setting.id, input.brush);
-        let default = tool_settings::value(input.defaults, stored);
-        let changed = !tool_settings::is_working_setting(setting.id) && default != Some(setting.value);
-        let default = default.unwrap_or(setting.value);
-        let mut args = FluentArgs::new();
-        args.set("value", setting.numeric.resolve(f64::from(default), NumericOperation::Format).map_or_else(|_| String::new(), |value| value.text));
-        let details = setting_details(input.brush, input.defaults, setting.id, localizer);
-        let changed = changed || details.dynamics.iter().any(|dynamic| dynamic.changed);
+        let default = tool_settings::value(input.defaults, tool_settings::stored(setting.id, input.brush)).unwrap_or(setting.value);
+        let details = setting_details(input.brush, input.defaults, setting, localizer);
+        let (changed, default_tooltip) = (details.changed, details.default_tooltip.clone());
         let in_tool_panel = (!tool_settings::always_in_panel(setting.id)).then(|| input.panel.contains(&setting.id));
         let panel_label = match in_tool_panel {
             None => MessageId::BRUSH_SETTINGS_ALWAYS_IN_TOOL_PANEL,
@@ -1365,7 +1374,7 @@ pub(crate) fn view(
         let row = BrushSettingRow {
             setting: ToolSetting { details, ..setting.clone().ungrouped() },
             default,
-            default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
+            default_tooltip,
             changed,
             basic,
             in_use,

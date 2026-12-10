@@ -980,10 +980,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                         let target = Rect::new(dx, top + (m.heading.line_height - side) * 0.5, side, side);
                         let state = bind_tipped_control(ctx, binding, FormPart { item: *id, target: FormTarget::Reset }, target, true, MountedFocus::Button, reset_tip,
                             |r| labeled_node(Role::Button, "", *reset_tip, Some(r)));
-                        let dot = BRUSH_SETTING_DOT_SIZE;
-                        let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
-                        ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                            .circle().fill(fill).finish();
+                        super::controls::paint_reset_dot(ctx, theme, target, state);
                     }
                 }
                 FormBlock::Lead(text) => {
@@ -1481,10 +1478,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
             let target = Rect::new(x, y, side, side);
             let state = bind_tipped_control(ctx, binding, FormPart { item: row.id, target: FormTarget::Reset }, target, row.enabled, MountedFocus::Button, tooltip,
                 |r| labeled_node(Role::Button, "", tooltip, Some(r)));
-            let dot = BRUSH_SETTING_DOT_SIZE;
-            let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
-            ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-                .circle().fill(fill).finish();
+            super::controls::paint_reset_dot(ctx, theme, target, state);
         }
     }
 
@@ -2221,10 +2215,7 @@ fn paint_number_row<O: Copy + Eq + Hash, I: Copy + Eq + Hash>(
         let target = Rect::new(x, layout.label_rect.y + (layout.label_rect.height - side) * 0.5, side, side);
         let state = bind_tipped_control(ctx, binding, part(FormTarget::Reset), target, num.enabled, MountedFocus::Button, tooltip,
             |r| labeled_node(Role::Button, "", tooltip, Some(r)));
-        let dot = BRUSH_SETTING_DOT_SIZE;
-        let fill = theme.state_tint(theme.palette.accent, state, 0.16, 0.32);
-        ctx.declare(Rect::new(target.x + (side - dot) * 0.5, target.y + (side - dot) * 0.5, dot, dot))
-            .circle().fill(fill).finish();
+        super::controls::paint_reset_dot(ctx, theme, target, state);
     }
     if let Some(eye) = &num.eye {
         let eye_h = m.control;

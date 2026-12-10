@@ -177,7 +177,7 @@ impl PanelModule for PropertiesPanel {
                     PropertyKind::Number { numeric } => {
                         let value = match control.value { EffectValue::Number(v) => v, _ => 0.0 };
                         let id = if control.key == "opacity" { SliderId::LayerOpacity(layer_id) } else { SliderId::LayerProperty { layer: layer_id, key: control.key.clone() } };
-                        self.numbers.paint_number(ctx, rects.primary, BoundNumber { id, label, tooltip: label, numeric, value, style: ToolNumberStyle::Panel, dynamics: None, enabled: row_enabled });
+                        self.numbers.paint_number(ctx, rects.primary, BoundNumber { id, label, tooltip: label, numeric, value, style: ToolNumberStyle::Panel, dynamics: None, reset: None, enabled: row_enabled });
                     }
                     PropertyKind::Toggle => {
                         let on = matches!(control.value, EffectValue::Toggle(true));

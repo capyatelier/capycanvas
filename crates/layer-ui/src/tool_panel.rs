@@ -17,7 +17,13 @@ pub enum ToolPanelEntry { Slider, Inline, Spin }
 pub struct ToolPanelNumber {
     pub setting: ToolSetting,
     pub entry: ToolPanelEntry,
-    pub reset: UiAction,
+    pub reset: Option<ToolPanelReset>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ToolPanelReset {
+    pub tooltip: Arc<str>,
+    pub action: UiAction,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -46,12 +52,12 @@ pub enum ToolPanelRow {
     Modes { label: Arc<str>, items: Vec<ToolPanelCommand> },
     SelectMenu { label: Arc<str> },
     Sampler { source: Option<ToolPanelChoice>, size: ToolPanelChoice },
-    Option(ToolOption),
+    Option(ToolOption, Option<ToolPanelReset>),
     Heading { id: &'static str, text: Arc<str> },
     Number(ToolPanelNumber),
     Range { id: &'static str, label: Arc<str>, bounds: Box<[ToolPanelNumber; 2]> },
     Grid { choice: ToolOption, numbers: Vec<ToolPanelNumber> },
-    Dropdown { id: &'static str, label: Arc<str>, items: Vec<ToolPanelCommand> },
+    Dropdown { id: &'static str, label: Arc<str>, items: Vec<ToolPanelCommand>, reset: Option<ToolPanelReset> },
     Check(ToolPanelCommand),
     Button(ToolPanelCommand),
     Buttons { row: ToolActionRow, items: Vec<ToolPanelCommand> },
@@ -98,7 +104,7 @@ impl ToolPanelRow {
             (R::SelectMenu { .. }, R::SelectMenu { .. }) => true,
             (R::Sampler { source: a, size: x }, R::Sampler { source: b, size: y }) =>
                 a.as_ref().map(|c| c.items.len()) == b.as_ref().map(|c| c.items.len()) && x.items.len() == y.items.len(),
-            (R::Option(a), R::Option(b)) => a.same_schema(b),
+            (R::Option(a, _), R::Option(b, _)) => a.same_schema(b),
             (R::Heading { id: a, .. }, R::Heading { id: b, .. }) => a == b,
             (R::Number(a), R::Number(b)) => a.same_schema(b),
             (R::Range { id: a, bounds: x, .. }, R::Range { id: b, bounds: y, .. }) =>
@@ -118,12 +124,16 @@ impl UiState {
         let context = self.toolbar_context();
         let edit = |action: UiAction| UiAction::ToolbarEdit { context, action: Box::new(action) };
         let items = |items: Vec<ToolSetItem>| items.into_iter().map(|mut item| { item.action = edit(item.action); item }).collect::<Vec<_>>();
+        let choice_reset = |id: &str| self.changed_choices.iter().find(|(choice, ..)| *choice == id)
+            .map(|(_, tooltip, action)| ToolPanelReset { tooltip: tooltip.clone(), action: edit(action.clone()) });
         let option = |option: &ToolOption| {
             let mut option = option.clone();
-            if let ToolOption::Choice { items: list, .. } | ToolOption::Checklist { items: list, .. } = &mut option {
+            let mut reset = None;
+            if let ToolOption::Choice { id, items: list, .. } | ToolOption::Checklist { id, items: list, .. } = &mut option {
                 *list = items(std::mem::take(list));
+                reset = choice_reset(id);
             }
-            ToolPanelRow::Option(option)
+            ToolPanelRow::Option(option, reset)
         };
         let l = &self.localization;
         if self.layer_tools.tool.picks_color() {
@@ -155,7 +165,11 @@ impl UiState {
         }
         rows.extend(self.tool_extra.iter().filter(|o| o.anchor().is_none()).map(option));
         let number = |setting: &ToolSetting, entry| ToolPanelNumber {
-            setting: setting.clone(), entry, reset: edit(UiAction::ResetToolSetting { id: setting.id.into() }),
+            setting: setting.clone(), entry,
+            reset: (setting.details.changed && !crate::tool_settings::is_working_setting(setting.id)).then(|| ToolPanelReset {
+                tooltip: setting.details.default_tooltip.clone(),
+                action: edit(UiAction::BrushSettings { action: crate::BrushSettingsAction::ResetSetting { id: setting.id.into() } }),
+            }),
         };
         let controls: Vec<_> = self.tool_panel_settings().collect();
         let mut group = "";
@@ -182,7 +196,7 @@ impl UiState {
                 if !group.is_empty() { rows.push(ToolPanelRow::Heading { id: control.id, text: control.group.clone() }); }
                 rows.extend(opening(false).map(option));
                 match beside.map(option) {
-                    Some(ToolPanelRow::Option(choice @ ToolOption::Choice { columns: Some(_), .. })) => {
+                    Some(ToolPanelRow::Option(choice @ ToolOption::Choice { columns: Some(_), .. }, _)) => {
                         rows.push(ToolPanelRow::Grid { choice, numbers: Vec::new() });
                         grid = Some(rows.len() - 1);
                     }
@@ -206,7 +220,8 @@ impl UiState {
                         dropdowns.push(group);
                         let items = self.tool_actions.iter().filter(|a| a.checkable && a.group() == Some(group))
                             .filter_map(|a| find(a.command).map(|c| command(a, c, c.label.clone()))).collect();
-                        rows.push(ToolPanelRow::Dropdown { id: group.id(), label: group.localized_label(l), items });
+                        let reset = (group == ToolActionGroup::ColorMixing).then(|| choice_reset(crate::tool_settings::COLOR_MIXING)).flatten();
+                        rows.push(ToolPanelRow::Dropdown { id: group.id(), label: group.localized_label(l), items, reset });
                     }
                     continue;
                 }

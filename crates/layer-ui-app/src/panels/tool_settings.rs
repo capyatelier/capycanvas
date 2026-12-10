@@ -126,7 +126,7 @@ impl PanelModule for ToolSettingsPanel {
                     let rect = popup.row(i);
                     if rect.is_empty() { continue; }
                     self.controls.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(amount.id), label: &amount.label, tooltip: &amount.details.description,
-                        numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, enabled: true });
+                        numeric: &amount.numeric, value: amount.value, style: ToolNumberStyle::Inline, dynamics: None, reset: None, enabled: true });
                 }
             });
         }
@@ -203,7 +203,15 @@ pub(crate) struct BoundNumber<'a> {
     pub value: f32,
     pub style: ToolNumberStyle,
     pub dynamics: Option<&'a layer_ui::ToolSettingDetails>,
+    pub reset: Option<&'a layer_ui::ToolPanelReset>,
     pub enabled: bool,
+}
+
+fn paint_reset_dot(ctx: &mut PanelContentContext<'_>, label: Rect, after: f32, reset: &layer_ui::ToolPanelReset, key: u64, enabled: bool) {
+    let target = layer_ui_kit::components::controls::reset_dot_target(ctx.theme, label, after);
+    let state = ctx.interaction_for_action(key, None);
+    layer_ui_kit::components::controls::paint_reset_dot(&mut ctx.paint, ctx.theme, target, state);
+    super::bind_panel_button(ctx, target, key, reset.action.clone(), &reset.tooltip, super::PanelButtonOptions { enabled, ..Default::default() });
 }
 
 impl NumericPanelControls {
@@ -217,13 +225,19 @@ impl NumericPanelControls {
         };
         match field {
             ToolField::Text(label, role) => ctx.text(rect, label, role, TextAlign::Start),
-            ToolField::Number(setting, style) => {
+            ToolField::Caption(label, reset) => {
+                ctx.text(rect, label, TextRole::CaptionSecondary, TextAlign::Start);
+                let (style, _) = TextRole::CaptionSecondary.resolve(ctx.theme);
+                let after = rect.x + ctx.paint.measure_text(label, style, Some(rect.width)).width.ceil();
+                paint_reset_dot(ctx, rect, after, reset, key(11, None), true);
+            }
+            ToolField::Number(setting, style, reset) => {
                 let tooltip = match style {
                     ToolNumberStyle::Panel if !setting.details.description.is_empty() => setting.details.description.clone(),
                     _ => setting.tooltip_localized(&ctx.snapshot.settings.localization),
                 };
                 let anchor = self.paint_number(ctx, rect, BoundNumber { id: SliderId::ToolSetting(setting.id), label: &setting.label, tooltip: &tooltip,
-                    numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), enabled: true });
+                    numeric: &setting.numeric, value: setting.value, style, dynamics: matches!(style, ToolNumberStyle::Panel).then_some(&setting.details), reset, enabled: true });
                 return anchor.map(|rect| (setting.id, rect));
             }
             ToolField::Range(label, bounds, vertical) => self.paint_range(ctx, label, bounds, rect, vertical),
@@ -261,7 +275,7 @@ impl NumericPanelControls {
     }
 
     pub(super) fn paint_number_bound(&self, ctx: &mut PanelContentContext<'_>, rect: Rect, control: BoundNumber<'_>, bind: bool) -> Option<Rect> {
-        let BoundNumber { id, label, tooltip, numeric, value, style, dynamics, enabled } = control;
+        let BoundNumber { id, label, tooltip, numeric, value, style, dynamics, reset, enabled } = control;
         let (value, fill, mut text, mut state) = ctx.slider_eval(&id, numeric, value);
         let compact = matches!(style, ToolNumberStyle::Compact { .. });
         if compact || matches!(style, ToolNumberStyle::Toolbar { .. }) { text = numeric.compact_text(f64::from(value)); }
@@ -274,11 +288,14 @@ impl NumericPanelControls {
             if editor.is_none() && self.state.focused_control() == Some(&id) { field_state = field_state.with(Interaction::FOCUS_VISIBLE, false); }
         }
         let mut layout = NumberRowLayout::for_control(&ctx.paint, ctx.theme, style, rect, numeric, (label, editor.is_none().then_some(text.as_str())), state);
+        let dot_reserve = reset.map_or(0.0, |_| ctx.theme.metrics.form.change_button + 2.0);
+        let mut caption = Rect { width: (layout.label_rect.width - dot_reserve).max(0.0), ..layout.label_rect };
         let suffix = dynamics.and_then(|details| {
             let button = layer_ui_kit::components::number_row::PenDynamicsButton::place(
-                &ctx.paint, ctx.theme, &mut layout.label_rect, label, details)?;
+                &ctx.paint, ctx.theme, &mut caption, label, details)?;
             Some((button, details))
         });
+        layout.label_rect = caption;
         let track = layout.track_rect.unwrap_or(rect);
         let vertical = matches!(style, ToolNumberStyle::Compact { vertical: true, .. });
         let offset = ctk::slider_thumb_offset(track, vertical, fill);
@@ -292,6 +309,13 @@ impl NumericPanelControls {
         row.paint(&mut ctx.paint, ctx.theme);
         row.inventory(rect, |kind, bounds, text| ctx.record(kind, bounds, text));
         let anchor = suffix.as_ref().map(|(button, _)| button.rect);
+        if let Some(reset) = reset.filter(|_| bind) {
+            let after = anchor.map_or_else(|| layout.label_rect.x
+                + ctx.paint.measure_text(label, ctx.theme.metrics.typography.body, None).width.ceil().min(layout.label_rect.width)
+                + ctx.theme.metrics.spacing.xs, |pen| pen.max_x());
+            let row_label = Rect { width: layout.readout_rect.x - layout.label_rect.x, ..layout.label_rect };
+            paint_reset_dot(ctx, row_label, after, reset, hash_key(("tool-setting-reset", &id)), enabled);
+        }
         if let Some((button, details)) = suffix {
             let key = hash_key(("tool-setting-inputs", &id));
             let state = ctx.interaction_for_part(&PanelPartKey::Local(key), None);
@@ -454,9 +478,9 @@ mod tests {
                     R::Number(n) => assert!(number(n.setting.id), "{command:?}: {}", n.setting.id),
                     R::Range { bounds, .. } => assert!(bounds.iter().all(|n| number(n.setting.id)), "{command:?}: range"),
                     R::Grid { numbers, .. } => assert!(numbers.iter().all(|n| number(n.setting.id)), "{command:?}: grid"),
-                    R::Option(ToolOption::Choice { items, segmented, .. }) => assert!(items.iter().filter(|i| i.enabled).all(|i|
+                    R::Option(ToolOption::Choice { items, segmented, .. }, _) => assert!(items.iter().filter(|i| i.enabled).all(|i|
                         if *segmented { bound(&i.action).is_some() } else { menu(&i.action) }), "{command:?}: {row:?}"),
-                    R::Option(_) | R::Heading { .. } => {}
+                    R::Option(..) | R::Heading { .. } => {}
                 }
             }
             if let Some(rect) = clicks.first() {
@@ -465,6 +489,29 @@ mod tests {
                 assert!(click_center(&mut host, *rect, revision * 10).ui_actions().eq([&action]), "{command:?}: {action:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_changed_setting_paints_a_reset_dot_that_size_and_strength_never_get() {
+        let (mut s, mut host) = build_host();
+        let mut snapshot = Arc::new(snapshot_of(&s));
+        for (revision, action) in [UiAction::Invoke { command: CommandId::Pen },
+            UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 },
+            UiAction::SetToolSetting { id: "size".into(), value: 40. },
+            UiAction::SetToolSetting { id: "flow".into(), value: 0.3 }].into_iter().enumerate() {
+            let change = s.dispatch(action).unwrap();
+            snapshot = Arc::new(snapshot.publish_session(&mut s, change, 10 + revision as u64));
+        }
+        host.update_snapshot(snapshot.clone(), 20);
+        host.build_scene([1440.0, 2400.0], 1.0, Some(true), 20);
+        let resets: Vec<_> = snapshot.tool_panel.numbers().filter_map(|n| n.reset.as_ref().map(|reset| (n.setting.id, reset))).collect();
+        assert_eq!(resets.iter().map(|(id, _)| *id).collect::<Vec<_>>(), ["hardness"]);
+        let reset = &resets[0].1.action;
+        let dot = host.latest_layout().hits.iter().find_map(|(r, hit)| host.latest_layout().parts
+            .with_panel(*hit, |p, part| (p == Panel::ToolSettings && part.button_action() == Some(reset)).then_some(*r)).flatten())
+            .expect("the changed dot is painted as a button");
+        assert!(dot.width <= 24.0 && dot.height <= 24.0, "{dot:?}");
+        assert!(click_center(&mut host, dot, 300).ui_actions().eq([reset]));
     }
 
     #[test]

@@ -11,7 +11,7 @@ fn tool_panel_signature(view: &ToolPanelView) -> Vec<String> {
         ToolPanelRow::Modes { items, .. } => format!("Modes {}", commands(items)),
         ToolPanelRow::SelectMenu { .. } => "SelectMenu".into(),
         ToolPanelRow::Sampler { source, size } => format!("Sampler {}/{}", source.as_ref().map_or(0, |c| c.items.len()), size.items.len()),
-        ToolPanelRow::Option(o) => format!("Option {}", option(o)),
+        ToolPanelRow::Option(o, _) => format!("Option {}", option(o)),
         ToolPanelRow::Heading { id, .. } => format!("Heading {id}"),
         ToolPanelRow::Number(n) => format!("Number {}", entry(n)),
         ToolPanelRow::Range { id, bounds, .. } => format!("Range {id} {}", bounds.iter().map(entry).collect::<Vec<_>>().join(",")),
@@ -34,15 +34,18 @@ fn assert_tool_panel_actions_are_scoped(view: &ToolPanelView) {
             ToolPanelRow::Modes { items, .. } | ToolPanelRow::Dropdown { items, .. } | ToolPanelRow::Buttons { items, .. } => items.iter().all(|i| scoped(&i.action)),
             ToolPanelRow::Check(c) | ToolPanelRow::Button(c) => scoped(&c.action),
             ToolPanelRow::Sampler { source, size } => source.iter().chain([size]).all(|c| c.items.iter().all(|i| scoped(&i.action))),
-            ToolPanelRow::Option(o) => items(o),
+            ToolPanelRow::Option(o, _) => items(o),
             ToolPanelRow::Grid { choice, .. } => items(choice),
             _ => true,
         };
         assert!(ok, "{row:?}");
     }
-    for number in view.numbers() {
-        assert!(matches!(&number.reset, UiAction::ToolbarEdit { context, action } if *context == view.context
-            && matches!(&**action, UiAction::ResetToolSetting { id } if id == number.setting.id)), "{number:?}");
+    let resets = view.numbers().map(|number| &number.reset).chain(view.rows.iter().map(|row| match row {
+        ToolPanelRow::Option(_, reset) | ToolPanelRow::Dropdown { reset, .. } => reset,
+        _ => &None,
+    }));
+    for reset in resets.flatten() {
+        assert!(scoped(&reset.action), "{reset:?}");
     }
 }
 
@@ -87,4 +90,35 @@ fn tool_panel_marks_edit_brush_changed_except_for_working_settings() {
     assert_eq!(edit(&s), Some(false));
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.2 }).unwrap();
     assert_eq!(edit(&s), Some(true));
+}
+
+#[test]
+fn tool_panel_dots_settings_changed_from_the_brush_default_except_working_settings() {
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::NaturalBlender as u32).unwrap();
+    let number = |s: &UiSession<Recorder>, id: &str| s.state.tool_settings_panel().numbers().find(|n| n.setting.id == id).map(|n| n.reset.clone());
+    let mixing = |s: &UiSession<Recorder>| s.state.tool_settings_panel().rows.into_iter().find_map(|row| match row {
+        ToolPanelRow::Dropdown { id: "color-mixing", reset, .. } => Some(reset),
+        _ => None,
+    });
+    let panel = s.state.tool_settings_panel();
+    let setting = panel.numbers().map(|n| n.setting.clone()).find(|f| !crate::tool_settings::is_working_setting(f.id)).unwrap();
+    assert_eq!(number(&s, setting.id), Some(None));
+    assert_eq!(mixing(&s), Some(None));
+    for working in panel.numbers().filter(|n| crate::tool_settings::is_working_setting(n.setting.id)) {
+        let id = working.setting.id;
+        s.dispatch(UiAction::SetToolSetting { id: id.into(), value: (working.setting.value + working.setting.numeric.min as f32) * 0.5 }).unwrap();
+        assert_eq!(number(&s, id), Some(None), "{id} never shows a changed dot");
+    }
+    let value = if setting.value > setting.numeric.min as f32 { (setting.value + setting.numeric.min as f32) * 0.5 } else { setting.numeric.soft_max as f32 };
+    s.dispatch(UiAction::SetToolSetting { id: setting.id.into(), value }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
+    let changed = number(&s, setting.id).flatten().expect("a changed setting shows a dot");
+    assert!(changed.tooltip.starts_with("Default: "), "{}", changed.tooltip);
+    let mix = mixing(&s).flatten().expect("changed Color mixing shows a dot");
+    assert_eq!(mix.tooltip.as_ref(), "Default: Oklab mixing. Click to reset.");
+    s.dispatch(changed.action).unwrap();
+    s.dispatch(mixing(&s).flatten().unwrap().action).unwrap();
+    assert_eq!(number(&s, setting.id), Some(None), "the dot resets the setting");
+    assert_eq!(mixing(&s), Some(None), "the dot resets the choice");
 }

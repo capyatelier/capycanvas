@@ -344,6 +344,7 @@ impl UiState {
                 let available = self.brush_settings.as_ref().is_some_and(|view| view.available);
                 match action {
                     B::SetTipOrder { .. } => self.brush_settings.as_ref().and_then(|view| view.tip_well.as_ref()).is_some_and(|tip| tip.order.is_some()),
+                    B::ResetSetting { id } if crate::tool_settings::shown(&self.tool_settings, id).is_some() => true,
                     B::Undo | B::Redo | B::Duplicate | B::SaveAsNew | B::BeginRename | B::Rename { .. } | B::UpdateDefault | B::Delete | B::ResetAll
                     | B::ResetSetting { .. } | B::ShowInToolPanel { .. } | B::SetColor { .. }
                     | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::OpenPenInput { .. }

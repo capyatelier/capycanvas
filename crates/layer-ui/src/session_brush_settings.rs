@@ -1249,6 +1249,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         (placed, narrow, false)
     }
 
+    pub(super) fn color_mixing_choice(&self) -> ToolOption {
+        let items = tool_settings::COLOR_MIXING_COMMANDS.into_iter().map(|command| {
+            let state = self.command(command);
+            state.choice_item(state.label.clone())
+        }).collect();
+        ToolOption::Choice {
+            id: tool_settings::COLOR_MIXING, label: self.state.localization.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING),
+            segmented: false, labeled: true, columns: None, beside: None, before: None, heading: None, items,
+        }
+    }
+
     pub(super) fn refresh_brush_settings(&mut self) {
         let Some((last_viewport, dragging, collapsed_height, page)) = self
             .brush_settings
@@ -1363,11 +1374,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             });
         }
         if tool_settings::color_mixing_in_settings_for(self.state.brush.base, brush) {
-            let items = tool_settings::COLOR_MIXING_COMMANDS.into_iter().map(|command| {
-                let state = self.command(command);
-                state.choice_item(state.label.clone())
-            }).collect();
-            choices.push(dropdown(tool_settings::COLOR_MIXING, localization.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING), items));
+            choices.push(self.color_mixing_choice());
         }
         let empty_curves = std::collections::BTreeMap::new();
         let mut live_curves;
