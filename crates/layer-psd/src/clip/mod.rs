@@ -12,7 +12,7 @@ use crate::{
     report::{PsdImportOutcome, SavedComposite},
 };
 use psd_format::{ReadAt, Source};
-use std::{io::{Read, Seek}, sync::atomic::AtomicBool};
+use std::{io::{Read, Seek, SeekFrom}, sync::atomic::AtomicBool};
 
 pub fn sniff_clip(bytes: &[u8]) -> bool {
     bytes.len() >= container::CLIP_MAGIC.len() && &bytes[..container::CLIP_MAGIC.len()] == container::CLIP_MAGIC
@@ -52,8 +52,21 @@ pub fn import_clip_flattened_image_from_seekable<R: Read + Seek>(
     map::decode_flattened_preview_from_sqli(sqli, limits, cancelled)
 }
 
+pub fn read_clip_canvas_preview<R: Read + Seek>(reader: &mut R, budget: u64, cancelled: &AtomicBool) -> Result<Vec<u8>, PsdImportError> {
+    let io = |err: std::io::Error| PsdImportError::Io(err.to_string());
+    let start = reader.stream_position().map_err(io)?;
+    let total_end = reader.seek(SeekFrom::End(0)).map_err(io)?;
+    let sqli = container::scan_sqli_from_seekable(reader, start, total_end, u64::MAX, budget, cancelled)?;
+    map::canvas_preview_from_sqli(&sqli, budget, cancelled)
+}
+
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_clip_sample() -> Vec<u8> {
+    test_clip_sample_with_canvas(16, 16)
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub fn test_clip_sample_with_canvas(width: u32, height: u32) -> Vec<u8> {
     use crate::sqlite::{Value as SqlValue, test_database};
     use psd_format::compression::zip_compress;
 
@@ -89,7 +102,7 @@ pub fn test_clip_sample() -> Vec<u8> {
 
     let sqli = test_database(&[
         ("Canvas", "CREATE TABLE Canvas(CanvasWidth REAL, CanvasHeight REAL, CanvasResolution REAL, CanvasRootFolder INTEGER)", vec![
-            vec![SqlValue::Real(16.0), SqlValue::Real(16.0), SqlValue::Real(72.0), SqlValue::Int(1)],
+            vec![SqlValue::Real(f64::from(width)), SqlValue::Real(f64::from(height)), SqlValue::Real(72.0), SqlValue::Int(1)],
         ]),
         ("CanvasPreview", "CREATE TABLE CanvasPreview(ImageData BLOB)", vec![vec![SqlValue::Blob(preview)]]),
         ("Layer", "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerVisibility INTEGER)", vec![

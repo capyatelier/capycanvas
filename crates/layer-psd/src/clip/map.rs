@@ -915,6 +915,11 @@ fn build_layer_record(
     ))
 }
 
+pub fn canvas_preview_from_sqli(sqli: &[u8], budget: u64, cancelled: &AtomicBool) -> Result<Vec<u8>, PsdImportError> {
+    let db = crate::sqlite::open(sqli).ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio SQLite chunk is invalid".into())))?;
+    parse_canvas_from_db(&db, &mut ClipAdmission::new(budget), cancelled)?.1.ok_or(PsdImportError::NoMergedImage)
+}
+
 pub fn decode_flattened_preview_from_sqli(sqli: Vec<u8>, limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {
     check_cancelled(cancelled)?;
     let budget = effective_memory_budget(limits).min(limits.max_file_bytes);

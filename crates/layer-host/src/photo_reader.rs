@@ -19,6 +19,10 @@ pub const THUMBNAIL_MAX_FILE_BYTES: u64 = 64 << 20;
 const THUMBNAIL_MAX_SOURCE_BYTES: usize = 256 << 20;
 const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
 
+pub fn thumbnail_reads_whole_file(name: &str) -> bool {
+    cfg!(target_arch = "wasm32") || !name.rsplit_once('.').is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("clip"))
+}
+
 pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
     let limits = DecodeLimits {
         source_bytes: import_limits.source_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
@@ -28,7 +32,11 @@ pub fn thumbnail(input: &mut dyn Input, decode: Decoder, import_limits: DecodeLi
     let mut magic = Vec::with_capacity(8);
     Read::take(&mut *input, 8).read_to_end(&mut magic).map_err(|e| e.to_string())?;
     input.rewind().map_err(|e| e.to_string())?;
-    if layer_psd::sniff_psd(&magic) || layer_psd::sniff_clip(&magic) {
+    if layer_psd::sniff_clip(&magic) {
+        let png = layer_psd::clip::read_clip_canvas_preview(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
+        return preview(&decode(&mut std::io::Cursor::new(png), limits, cancelled)?.source, cancelled);
+    }
+    if layer_psd::sniff_psd(&magic) {
         let layered_limits = layer_psd::PsdImportLimits {
             project: layer_core::ProjectLimits { dimension: limits.dimension, raster_bytes: limits.source_bytes as u64, ..layer_core::ProjectLimits::for_import() },
             memory_budget: Some(layer_core::MemoryBudget::process()),

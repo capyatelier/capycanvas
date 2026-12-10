@@ -1284,6 +1284,35 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
 }
 
 #[test]
+fn clip_thumbnails_come_from_the_embedded_preview_of_large_files_and_large_canvases() {
+    use std::io::{Seek, SeekFrom, Write};
+    let primary = temp_dir("clip-thumbs-primary");
+    let cache = temp_dir("clip-thumbs-cache");
+    let backend = make_backend(&primary, None, &cache);
+    let sample = layer_psd::clip::test_clip_sample();
+    let head_end = 40 + u64::from_be_bytes(sample[32..40].try_into().unwrap()) as usize;
+    let padding = crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES;
+    let mut big = fs::File::create(primary.join("Big.clip")).unwrap();
+    big.write_all(&sample[..head_end]).unwrap();
+    big.write_all(b"CHNKExta").unwrap();
+    big.write_all(&padding.to_be_bytes()).unwrap();
+    big.seek(SeekFrom::Current(padding as i64)).unwrap();
+    big.write_all(&sample[head_end..]).unwrap();
+    drop(big);
+    fs::write(primary.join("Wide.clip"), layer_psd::clip::test_clip_sample_with_canvas(12_000, 12_000)).unwrap();
+    let listing = block(backend.list(1_000)).unwrap();
+    for name in ["Big.clip", "Wide.clip"] {
+        let file = listing.importables.iter().find(|file| file.file_name() == name).unwrap();
+        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap().decode(crate::photo_reader::local).expect(name);
+        assert_eq!(preview.size(), [16, 16], "{name}");
+        assert!(preview.pixels()[..4].iter().zip([30, 140, 220, 255]).all(|(&got, want)| got.abs_diff(want) <= 1), "{name}: {:?}", &preview.pixels()[..4]);
+    }
+    assert!(fs::metadata(primary.join("Big.clip")).unwrap().len() > padding);
+    let _ = fs::remove_dir_all(&primary);
+    let _ = fs::remove_dir_all(&cache);
+}
+
+#[test]
 fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files() {
     let primary = temp_dir("importables-primary");
     let cache = temp_dir("importables-cache");

@@ -713,11 +713,12 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             }
             id.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_readable(&id.folder).await?;
-            if bytes > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES || !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
+            let too_large = |len: u64| len > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES && crate::photo_reader::thumbnail_reads_whole_file(&id.entry.0);
+            if too_large(bytes) || !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
                 return Ok(ImageThumbSource::Unavailable);
             }
             let read = self.store.open_read(&id.folder, &id.entry.0).await?;
-            Ok(if read.len() > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES { ImageThumbSource::Unavailable } else { ImageThumbSource::Encoded(read) })
+            Ok(if too_large(read.len()) { ImageThumbSource::Unavailable } else { ImageThumbSource::Encoded(read) })
         })
     }
 
