@@ -371,19 +371,19 @@ documents-import-report-clear-notes = Очистить заметки
 documents-import-report-dismiss = Скрыть
 documents-import-report-notes-label = Заметки импорта
 documents-import-report-hidden = скрытый
-documents-import-report-not-imported-heading = Не импортировано
-documents-import-report-not-imported-sub = изображение меняется
+documents-import-report-not-imported-heading = Не преобразовано
+documents-import-report-not-imported-sub = поэтому изображение выглядит иначе
 documents-import-report-converted-heading = Изменено
-documents-import-report-converted-sub = сохранено в другом виде
+documents-import-report-converted-sub = сохранено в самом близком виде
 documents-import-report-layer-count = { $count ->
     [one] { $count } слой
     [few] { $count } слоя
    *[other] { $count } слоёв
     }
-documents-import-report-also-not-imported = Также не импортировано: { $items }
-documents-import-report-note-single = Не импортировано: { $item }.
-documents-import-report-note-two = Не импортировано: { $first } и { $second }.
-documents-import-report-note-multiple = Не импортировано: { $items }.
+documents-import-report-also-not-imported = Также не преобразовано: { $items }
+documents-import-report-note-single = Не преобразовано: { $item }.
+documents-import-report-note-two = Не преобразовано: { $first } и { $second }.
+documents-import-report-note-multiple = Не преобразовано: { $items }.
 documents-import-report-layer-styles = Стили слоя
 documents-import-report-style-drop-shadow = Тень
 documents-import-report-style-inner-shadow = Внутренняя тень
@@ -399,10 +399,10 @@ documents-import-report-blend-if = Наложение если
 documents-import-report-knockout = Выбивка
 documents-import-report-transparency-shapes-layer = «Прозрачность как фигура слоя» выкл.
 documents-import-report-fill-opacity-special = Непрозрачность заливки в особом режиме
-documents-import-report-blend-dissolve = Растворение (импортировано как Обычный)
-documents-import-report-blend-darker-color = Темнее (импортировано как Замена тёмным)
-documents-import-report-blend-lighter-color = Светлее (импортировано как Замена светлым)
-documents-import-report-blend-unknown = Неподдерживаемый режим наложения (импортировано как Обычный)
+documents-import-report-blend-dissolve = Растворение (преобразовано в режим Обычный)
+documents-import-report-blend-darker-color = Темнее (преобразовано в режим Замена тёмным)
+documents-import-report-blend-lighter-color = Светлее (преобразовано в режим Замена светлым)
+documents-import-report-blend-unknown = Неподдерживаемый режим наложения (преобразовано в режим Обычный)
 documents-import-report-text-without-pixels = Текст без сохранённых пикселей
 documents-import-report-smart-object-without-pixels = Смарт-объект без сохранённых пикселей
 documents-import-report-unsupported-adjustment = Неподдерживаемая коррекция

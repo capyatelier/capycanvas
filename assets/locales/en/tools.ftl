@@ -606,7 +606,7 @@ brush-library-copy-selected = { $count ->
    *[other] Copy { $count } Brushes
 }
 brush-library-selected-count = { $count } selected
-brush-library-restore-layout-body = Built-in sets and brushes return to their default order and visibility. Your own sets, brushes and settings stay as they are.
+brush-library-restore-layout-body = Built-in sets and brushes return to their default order and visibility. Your own sets, brushes and settings won’t change.
 brush-library-restore-layout-confirm = Restore Layout
 brush-library-no-matches = No brushes match
 brush-library-recent-empty = Brushes you paint with appear here

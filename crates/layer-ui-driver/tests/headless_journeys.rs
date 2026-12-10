@@ -4894,7 +4894,7 @@ fn psd_import_report_compare_flattened_and_layer_notes_in_light_and_dark() {
         sync_present();
         assert_eq!(
             snapshot(&headless).document.layer_properties.import_note.as_ref().unwrap().summary,
-            "Knockout wasn’t imported."
+            "Knockout wasn’t converted."
         );
         save_shot(&headless, &format!("desktop-{tag}-3-props-knockout"));
 

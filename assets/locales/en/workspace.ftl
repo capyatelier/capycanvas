@@ -43,7 +43,7 @@ workspace-included-description = { $description }
     Included with { common-app-name }.
 workspace-delete-confirm = Delete “{ $name }”? This is permanent.
 workspace-delete-active-confirm = Delete “{ $name }”? This is permanent. This window will switch to an available default workspace.
-workspace-update-toolbar-confirm = Choose a toolbar from { $workspace } to replace the saved { $toolbar }. Existing workspace copies stay as they are.
+workspace-update-toolbar-confirm = Choose a toolbar from { $workspace } to replace the saved { $toolbar }. Existing workspace copies won’t change.
 workspace-reset-default-confirm = Restore the latest default layout for this workspace. The arrangement shown behind this dialog is a preview. You can undo restoring it with { $menu } → { $undo }.
 workspace-reset-saved-confirm = Restore this workspace’s saved starting layout. The arrangement shown behind this dialog is a preview. You can undo restoring it with { $menu } → { $undo }.
 workspace-history-added = Added { $panels }
@@ -82,7 +82,7 @@ workspace-hidden = Hidden
 workspace-current-workspace = Current workspace
 workspace-open-in-another-window = Open in another window
 workspace-included-with-capycanvas = Included with { common-app-name }
-workspace-recover-confirm = Recover the selected changes into independent copies with unique names. Existing items stay as they are.
+workspace-recover-confirm = Recover the selected changes into independent copies with unique names. Existing items won’t change.
 workspace-recover-copies = Recover Copies
 workspace-interrupted-changes = Interrupted changes
 workspace-empty-toolbar = Empty toolbar

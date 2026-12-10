@@ -1280,6 +1280,6 @@ mod tests {
             items: vec![ImportReportKind::ToneEffect],
         };
         let note_view = format_layer_import_note(1, &note, &en).unwrap();
-        assert_eq!(note_view.summary, "Tone effect wasn’t imported.");
+        assert_eq!(note_view.summary, "Tone effect wasn’t converted.");
     }
 }

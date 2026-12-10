@@ -41,7 +41,7 @@ color-features-profile-add-profile-dialog = Add Profile…
 color-features-profile-manage = Manage Profiles…
 color-features-profile-manage-title = Manage Color Profiles
 color-features-profile-library-title = Color Profile Library
-color-features-profile-library-help = Imported profiles are stored as exact copies. Removing an entry leaves original files and profiles embedded in drawings or export presets intact.
+color-features-profile-library-help = Imported profiles are stored as exact copies. Removing an entry doesn’t change the original files or the profiles embedded in drawings or export presets.
 color-features-profile-menu-help = Choose which profiles appear in profile menus.
 color-features-profile-empty = No imported profiles
 color-features-profile-search = Search
@@ -191,8 +191,8 @@ color-features-color-redo-title = Redo Color Change
 color-features-color-assign-help = Keep document RGB numbers and reinterpret their color. Retained original photos keep their source profile.
 color-features-color-depth-help = Change stored precision. Effects and the blending domain remain the same.
 color-features-color-convert-help = Convert editable layers. Compare the complete composition before applying; original photo samples stay retained.
-color-features-color-rasterize-help = Convert the original to the document color space and bit depth at its full size. Existing paint, position, masks and adjustments stay intact. Undo restores the original profile and precision.
-color-features-color-repair-help = Change how original image numbers are interpreted, keeping their samples and depth. A layer with pixel edits receives a separate corrected original at the same position; existing edits remain intact.
+color-features-color-rasterize-help = Convert the original to the document color space and bit depth at its full size. Existing paint, position, masks and adjustments don’t change. Undo restores the original profile and precision.
+color-features-color-repair-help = Change how original image numbers are interpreted, keeping their samples and depth. A layer with pixel edits receives a separate corrected original at the same position; existing edits aren’t changed.
 color-features-color-correct-profile = Correct source profile
 color-features-color-space = Color space
 color-features-color-depth = Bit depth
@@ -278,7 +278,7 @@ color-features-color-preparing-title = Preparing color change
 color-features-color-preparing-help = Preparing the complete canvas. Your current drawing is unchanged until this finishes.
 color-features-color-current-source = Current source profile
 color-features-color-source-baked-help = This layer has pixel edits. Add a corrected original as a new layer at the same position. The existing layer keeps its edits, masks and adjustments.
-color-features-color-source-native-help = Change how the original image’s color numbers are interpreted. Original samples and depth stay intact. You can undo the change.
+color-features-color-source-native-help = Change how the original image’s color numbers are interpreted. Original samples and depth don’t change. You can undo the change.
 color-features-color-choose-valid-profile = Choose a valid profile to preview the complete canvas.
 color-features-color-rasterizing = Converting the retained original…
 color-features-color-rasterize-comparison = Preparing the comparison…
@@ -290,7 +290,7 @@ color-features-color-source-name = { $assumed ->
     [yes] { $name } (assumed)
    *[no] { $name }
     }
-color-features-color-rasterize-details = Convert the original image to { $space } · { $bits }-bit pixels. Its full size and position, existing paint edits and masks stay intact. The original profile and precision remain available through Undo.
+color-features-color-rasterize-details = Convert the original image to { $space } · { $bits }-bit pixels. Its full size and position, existing paint edits and masks don’t change. The original profile and precision remain available through Undo.
 color-features-export-physical-resolution = { $width } × { $height } cm · { $x_ppi } × { $y_ppi } ppi
 
 color-defined-srgb = Defined in sRGB.
