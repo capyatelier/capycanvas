@@ -112,6 +112,9 @@ impl StorageRoots {
     pub fn fallback_gallery(&self) -> PathBuf {
         self.data.join("gallery")
     }
+    pub fn gallery_trash(&self) -> PathBuf {
+        self.data.join("recently-deleted")
+    }
     pub fn test_gallery_override(&self) -> Option<PathBuf> {
         self.gallery_override.clone()
     }

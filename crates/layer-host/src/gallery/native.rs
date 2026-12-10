@@ -9,7 +9,7 @@ use layer_core::atomic_file::{
 };
 use layer_core::package::session_store::{atomic_publish, atomic_replace};
 use layer_ui::gallery::{
-    CloudState, FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryFolderKind,
+    CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GalleryAccessState, GalleryFolderKind,
 };
 use layer_ui::{DestinationFingerprint, FingerprintWriter};
 use std::fs::{self, File};
@@ -44,8 +44,11 @@ struct MountedAddedRoot {
     _guard: Option<AddedFolderGuard>,
 }
 
+const TRASH_FOLDER_PREFIX: &str = "recently-deleted:";
+
 pub struct FsStore {
     roots: RwLock<Vec<GalleryFolderRoot>>,
+    trash_root: Option<PathBuf>,
     added_roots: RwLock<Vec<MountedAddedRoot>>,
     added_resolver: Option<AddedFolderResolver>,
     cloud_probe: Option<CloudStateProbe>,
@@ -56,6 +59,7 @@ impl FsStore {
     pub fn new(roots: Vec<GalleryFolderRoot>) -> Self {
         Self {
             roots: RwLock::new(roots),
+            trash_root: None,
             added_roots: RwLock::new(Vec::new()),
             added_resolver: None,
             cloud_probe: None,
@@ -65,6 +69,19 @@ impl FsStore {
 
     pub fn set_roots(&self, roots: Vec<GalleryFolderRoot>) {
         if let Ok(mut guard) = self.roots.write() { *guard = roots; }
+    }
+
+    pub fn with_trash_root(mut self, root: PathBuf) -> Self {
+        self.trash_root = Some(root);
+        self
+    }
+
+    pub(crate) fn is_trash_id(folder: &FolderId) -> bool {
+        folder.0.starts_with(TRASH_FOLDER_PREFIX)
+    }
+
+    pub(crate) fn trash_id(&self, home: &FolderId) -> Option<FolderId> {
+        self.trash_root.as_ref().filter(|_| !Self::is_trash_id(home)).map(|_| FolderId(format!("{TRASH_FOLDER_PREFIX}{}", home.0)))
     }
 
     pub fn roots(&self) -> Vec<GalleryFolderRoot> {
@@ -90,8 +107,32 @@ impl FsStore {
     }
 
     fn root_for(&self, folder: &FolderId) -> Result<GalleryFolderRoot, GalleryBackendError> {
+        if let (Some(home), Some(trash_root)) = (folder.0.strip_prefix(TRASH_FOLDER_PREFIX), &self.trash_root) {
+            let role = if FolderId(home.to_owned()) == FolderId::fallback() { FolderRole::Fallback } else { FolderRole::Primary };
+            return Ok(GalleryFolderRoot {
+                id: folder.clone(),
+                role,
+                kind: GalleryFolderKind::OnDevice,
+                path: trash_root.join(home),
+                access_override: None,
+            });
+        }
         self.roots().into_iter().find(|r| &r.id == folder)
             .ok_or_else(|| GalleryBackendError::Unreachable("Drawings folder is unavailable".into()))
+    }
+
+    fn move_path(src: &Path, dst: &Path, to_rel: &str) -> Result<(), GalleryBackendError> {
+        if src == dst { return Ok(()); }
+        if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| map_io_error(e, to_rel))?; }
+        if src.is_dir() { return rename_no_replace(src, dst).map_err(|e| map_io_error(e, to_rel)); }
+        match rename_no_replace(src, dst) {
+            Ok(()) => Ok(()),
+            Err(err) if is_cross_device(&err) => {
+                Self::copy_path_no_replace(src, dst, to_rel)?;
+                fs::remove_file(src).map_err(|e| map_io_error(e, to_rel))
+            }
+            Err(err) => Err(map_io_error(err, to_rel)),
+        }
     }
 
     fn resolve_path(&self, folder: &FolderId, rel: &str) -> Result<PathBuf, GalleryBackendError> {
@@ -314,20 +355,7 @@ impl GalleryStore for FsStore {
     }
 
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
-        ready((|| {
-            let (src, dst) = (self.resolve_path(folder, from_rel)?, self.resolve_path(folder, to_rel)?);
-            if src == dst { return Ok(()); }
-            if let Some(parent) = dst.parent() { fs::create_dir_all(parent).map_err(|e| map_io_error(e, to_rel))?; }
-            if src.is_dir() { return rename_no_replace(&src, &dst).map_err(|e| map_io_error(e, to_rel)); }
-            match rename_no_replace(&src, &dst) {
-                Ok(()) => Ok(()),
-                Err(err) if is_cross_device(&err) => {
-                    Self::copy_path_no_replace(&src, &dst, to_rel)?;
-                    fs::remove_file(&src).map_err(|e| map_io_error(e, to_rel))
-                }
-                Err(err) => Err(map_io_error(err, to_rel)),
-            }
-        })())
+        ready(self.resolve_path(folder, from_rel).and_then(|src| Self::move_path(&src, &self.resolve_path(folder, to_rel)?, to_rel)))
     }
 
     fn remove<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
@@ -342,7 +370,21 @@ impl GalleryStore for FsStore {
     }
 
     fn mkdir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
-        ready(self.resolve_path(folder, rel_dir).and_then(|p| fs::create_dir_all(&p).map_err(|e| map_io_error(e, rel_dir))))
+        ready(self.resolve_path(folder, rel_dir).and_then(|p| {
+            fs::create_dir_all(&p).map_err(|e| map_io_error(e, rel_dir))?;
+            if rel_dir == GALLERY_TRASH_DIR {
+                hide_folder(&p);
+            }
+            Ok(())
+        }))
+    }
+
+    fn trash_folder(&self, folder: &FolderId) -> Option<FolderId> {
+        self.root_for(folder).ok().filter(|root| root.role != FolderRole::Custom).and_then(|_| self.trash_id(folder))
+    }
+
+    fn move_between<'a>(&'a self, from: &'a FolderId, from_rel: &'a str, to: &'a FolderId, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        ready(self.resolve_path(from, from_rel).and_then(|src| Self::move_path(&src, &self.resolve_path(to, to_rel)?, to_rel)))
     }
 
     fn root_stamp_ns(&self, folder: &FolderId) -> u64 {
@@ -479,6 +521,26 @@ impl GalleryStore for FsStore {
     }
 }
 
+#[cfg(windows)]
+fn hide_folder(path: &Path) {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileAttributesW(path: *const u16) -> u32;
+        fn SetFileAttributesW(path: *const u16, attrs: u32) -> i32;
+    }
+    const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
+    const FILE_ATTRIBUTE_HIDDEN: u32 = 0x0000_0002;
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let attrs = unsafe { GetFileAttributesW(wide.as_ptr()) };
+    if attrs != INVALID_FILE_ATTRIBUTES && attrs & FILE_ATTRIBUTE_HIDDEN == 0 {
+        unsafe { SetFileAttributesW(wide.as_ptr(), attrs | FILE_ATTRIBUTE_HIDDEN) };
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_folder(_path: &Path) {}
+
 pub type NativeGalleryBackend = FolderGallery<FsStore>;
 
 impl NativeGalleryBackend {
@@ -491,6 +553,7 @@ impl NativeGalleryBackend {
     }
     pub fn with_cloud_probe(mut self, probe: CloudStateProbe) -> Self { self.store_mut().cloud_probe = Some(probe); self }
     pub fn with_download_starter(mut self, starter: DownloadStarter) -> Self { self.store_mut().download_starter = Some(starter); self }
+    pub fn with_trash_root(mut self, root: PathBuf) -> Self { self.store_mut().trash_root = Some(root); self }
     pub fn set_roots(&self, roots: Vec<GalleryFolderRoot>) { self.store().set_roots(roots); }
     pub fn roots(&self) -> Vec<GalleryFolderRoot> { self.store().roots() }
 }

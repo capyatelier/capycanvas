@@ -419,7 +419,7 @@ pub(crate) fn default_gallery_backend(
             });
         }
         let cache = layer_host::gallery::ThumbnailCache::new(roots.thumbnails());
-        Some(Arc::new(layer_host::gallery::NativeGalleryBackend::new(folders, cache)))
+        Some(Arc::new(layer_host::gallery::NativeGalleryBackend::new(folders, cache).with_trash_root(roots.gallery_trash())))
     }
     #[cfg(target_arch = "wasm32")]
     {

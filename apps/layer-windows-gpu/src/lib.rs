@@ -135,6 +135,7 @@ mod host {
             let folders = layer_windows_common::storage::gallery_roots(roots);
             let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
             let backend = layer_ui_owner::NativeGalleryBackend::new(folders, cache)
+                .with_trash_root(roots.gallery_trash())
                 .with_cloud_probe(Arc::new(layer_windows_common::storage::probe_cloud_state))
                 .with_download_starter(Arc::new(layer_windows_common::storage::start_cloud_download));
             Some(Arc::new(backend))

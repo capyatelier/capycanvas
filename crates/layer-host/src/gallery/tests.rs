@@ -1372,3 +1372,61 @@ fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files()
     let _ = fs::remove_dir_all(&primary);
     let _ = fs::remove_dir_all(&cache);
 }
+
+fn home_with_private_trash(label: &str) -> (PathBuf, PathBuf, PathBuf, NativeGalleryBackend) {
+    let dir = temp_dir(label);
+    let (home, private) = (dir.join("Capy Canvas"), dir.join("data").join("recently-deleted"));
+    let backend = NativeGalleryBackend::new(
+        vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: GalleryFolderKind::Documents { folder_name: None },
+            path: home.clone(),
+            access_override: None,
+        }],
+        ThumbnailCache::new(dir.join("cache")),
+    )
+    .with_trash_root(private.clone());
+    (dir, home, private, backend)
+}
+
+#[test]
+fn a_home_deletion_goes_to_the_private_trash_and_restores_to_its_folder() {
+    let (dir, home, private, b) = home_with_private_trash("private-trash");
+    let pkg = sample_package_bytes([64, 64], [10, 20, 30, 255]);
+    let id = block(b.create_unique_entry(&FolderId::primary(), Some("Studies/Faces"), "Nose")).unwrap();
+    write_pkg(&b, &id, None, "Linux", pkg).unwrap();
+
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&id), 5_000)).unwrap()[0].1.clone();
+    assert!(!home.join(GALLERY_TRASH_DIR).exists(), "nothing deleted is kept in the painter's folder");
+    assert!(!home.join("Studies/Faces/Nose.capy").exists());
+    let kept: Vec<PathBuf> = fs::read_dir(private.join("primary").join(GALLERY_TRASH_DIR)).unwrap().map(|e| e.unwrap().path()).collect();
+    assert!(kept.iter().any(|path| path.file_name().is_some_and(|name| name == "Nose.capy")), "{kept:?}");
+    let listed = block(b.list(6_000)).unwrap();
+    let entry = listed.entries.iter().find(|e| e.drawing.id == trashed).expect("listed in Recently deleted");
+    assert_eq!((entry.drawing.deleted_ms, entry.drawing.original_stack.as_deref()), (Some(5_000), Some("Studies/Faces")));
+
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).unwrap()[0].1.clone();
+    assert_eq!(restored, GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Faces/Nose.capy".to_owned()).unwrap() });
+    assert!(home.join("Studies/Faces/Nose.capy").is_file());
+    assert!(block(b.list(7_000)).unwrap().entries.iter().all(|e| e.drawing.deleted_ms.is_none()));
+    fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_drawing_already_in_the_old_home_trash_still_lists_restores_and_its_folder_goes_when_empty() {
+    let (dir, home, private, b) = home_with_private_trash("legacy-trash");
+    fs::create_dir_all(home.join(GALLERY_TRASH_DIR)).unwrap();
+    fs::write(home.join(GALLERY_TRASH_DIR).join("Old.capy"), sample_package_bytes([64, 64], [40, 50, 60, 255])).unwrap();
+
+    let listed = block(b.list(1_000)).unwrap();
+    let old = listed.entries.iter().find(|e| e.drawing.name == "Old").expect("the old trash still lists");
+    assert!(old.drawing.deleted_ms.is_some());
+    assert!(home.join(GALLERY_TRASH_DIR).join("Old.capy").is_file() && !private.exists(), "listing moves nothing");
+
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&old.drawing.id))).unwrap()[0].1.clone();
+    assert_eq!(restored.entry.0, "Old.capy");
+    assert!(home.join("Old.capy").is_file());
+    assert!(!home.join(GALLERY_TRASH_DIR).exists(), "the emptied old trash folder is removed");
+    fs::remove_dir_all(dir).unwrap();
+}

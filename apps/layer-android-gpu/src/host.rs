@@ -242,7 +242,7 @@ impl HostServices for AndroidHostServices {
                 });
             }
             let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
-            return Some(Arc::new(layer_ui_owner::NativeGalleryBackend::new(folders, cache)));
+            return Some(Arc::new(layer_ui_owner::NativeGalleryBackend::new(folders, cache).with_trash_root(roots.gallery_trash())));
         }
         Some(Arc::new(AndroidGalleryBackend::new(
             Arc::new(JniAndroidGalleryBridge),

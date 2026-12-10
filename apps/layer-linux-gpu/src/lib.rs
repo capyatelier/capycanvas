@@ -111,7 +111,7 @@ impl HostServices for LinuxHostServices {
         let roots = roots?;
         let folders = layer_linux_common::storage::gallery_roots(roots);
         let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
-        Some(Arc::new(layer_ui_owner::NativeGalleryBackend::new(folders, cache)))
+        Some(Arc::new(layer_ui_owner::NativeGalleryBackend::new(folders, cache).with_trash_root(roots.gallery_trash())))
     }
 
     fn watch_gallery(

@@ -166,6 +166,7 @@ mod host {
             let folders = apple_gallery_roots(roots);
             let cache = layer_ui_owner::ThumbnailCache::new(roots.thumbnails());
             let backend = layer_ui_owner::NativeGalleryBackend::new(folders, cache)
+                .with_trash_root(roots.gallery_trash())
                 .with_added_resolver(Arc::new(|token| {
                     let (path, guard, refreshed_token) = ctk_apple::resolve_folder_bookmark(token)
                         .map_err(GalleryBackendError::Unreachable)?;

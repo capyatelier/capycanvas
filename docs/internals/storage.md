@@ -133,6 +133,12 @@ rebuilt from its PNG. Drawings embed the papers they use, so deleting a paper
 changes no drawing. Paper images and the index use the shared native atomic
 publisher, which flushes a private sibling before replacing the destination.
 
+Drawings deleted from the app's own drawings folder move to
+`recently-deleted/<folder id>/.recently-deleted` in data, outside the folder the
+painter sees. Added folders keep theirs in their own `.recently-deleted`, hidden
+on Windows. Older items in a home folder's `.recently-deleted` still list there,
+and that folder is removed once it is empty.
+
 ## Folders on each platform
 
 | Kind | Linux | Windows installer | Windows Store | Android | macOS and iPadOS | Web |

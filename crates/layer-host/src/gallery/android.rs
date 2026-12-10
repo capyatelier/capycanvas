@@ -200,7 +200,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
             trash_meta_file: roots.state.join(LOCAL_TRASH_META_FILE),
             mediastore_folders_file: roots.state.join(MEDIASTORE_FOLDERS_FILE),
             temp_dir: roots.temp.join("gallery-stage"),
-            fallback: FsStore::new(vec![fallback_root]),
+            fallback: FsStore::new(vec![fallback_root]).with_trash_root(roots.gallery_trash()),
             added: RwLock::new(Vec::new()),
             mediastore_folders: Mutex::new(None),
             index: Mutex::new(HashMap::new()),
@@ -271,7 +271,7 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
     }
 
     pub fn notify_external_change(&self) { self.stamp.fetch_add(1, Ordering::Relaxed); }
-    fn is_fallback(folder: &FolderId) -> bool { folder == &FolderId::fallback() }
+    fn is_fallback(folder: &FolderId) -> bool { folder == &FolderId::fallback() || FsStore::is_trash_id(folder) }
     fn is_trash_meta(rel_path: &str) -> bool {
         let (dir, name) = split_rel(rel_path);
         dir == GALLERY_TRASH_DIR && name == GALLERY_TRASH_META_FILE
@@ -509,6 +509,16 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     }
 
     fn case_insensitive(&self) -> bool { true }
+    fn trash_folder(&self, folder: &FolderId) -> Option<FolderId> {
+        (folder == &FolderId::primary() || folder == &FolderId::fallback()).then(|| self.fallback.trash_id(folder)).flatten()
+    }
+    fn move_between<'a>(&'a self, from: &'a FolderId, from_rel: &'a str, to: &'a FolderId, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        if Self::is_fallback(from) && Self::is_fallback(to) {
+            self.notify_external_change();
+            return self.fallback.move_between(from, from_rel, to, to_rel);
+        }
+        Box::pin(super::copy_then_remove(self, from, from_rel, to, to_rel))
+    }
     fn directory_stamp_override(&self) -> Option<u64> { Some(self.stamp.load(Ordering::Relaxed)) }
     fn reconnect_initial_uri(&self) -> Option<String> { self.bridge.initial_tree_uri(&self.folder_name) }
     fn local_watch_roots(&self) -> Vec<PathBuf> { self.fallback.local_watch_roots() }

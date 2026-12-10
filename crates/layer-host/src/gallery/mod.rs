@@ -394,6 +394,16 @@ impl ImageThumbSource {
     }
 }
 
+async fn copy_then_remove<S: GalleryStore + ?Sized>(store: &S, from: &FolderId, from_rel: &str, to: &FolderId, to_rel: &str) -> Result<(), GalleryBackendError> {
+    if from == to {
+        return store.rename_no_replace(from, from_rel, to_rel).await;
+    }
+    let mut source = store.open_read(from, from_rel).await?;
+    let mut writer = |out: &mut dyn Write| source.copy_bytes(out);
+    store.write_new(to, to_rel, &mut writer).await?;
+    store.remove(from, from_rel, false).await
+}
+
 pub enum StoreRead {
     #[cfg(not(target_arch = "wasm32"))]
     File { file: std::fs::File, len: u64 },
@@ -505,6 +515,10 @@ pub trait GalleryStore: GalleryThread {
     fn rename_no_replace<'a>(&'a self, folder: &'a FolderId, from_rel: &'a str, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn remove<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, recursive: bool) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
     fn mkdir<'a>(&'a self, folder: &'a FolderId, rel_dir: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>>;
+    fn trash_folder(&self, _folder: &FolderId) -> Option<FolderId> { None }
+    fn move_between<'a>(&'a self, from: &'a FolderId, from_rel: &'a str, to: &'a FolderId, to_rel: &'a str) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        Box::pin(copy_then_remove(self, from, from_rel, to, to_rel))
+    }
 
     fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
     fn end_list(&self, _folder: &FolderId) {}
