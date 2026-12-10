@@ -301,6 +301,7 @@ impl ScreenSwitch {
     }
 
     pub fn note_close_hero_ready(&mut self, now_ns: u64) {
+        let now_ns = self.clock.at(now_ns);
         if let SwitchState::Closing { start_ns, awaiting_hero, .. } = &mut self.state
             && *awaiting_hero
         {
@@ -950,6 +951,26 @@ mod tests {
         reversing.begin_close(11, canvas, Some(tile), false, 50_000_000, motion);
         reversing.await_close_hero();
         assert!(reversing.sample(50_000_000, motion).hero_rect.is_some(), "a reversal mid-flight keeps flying");
+    }
+
+    #[test]
+    fn a_close_awaiting_its_hero_after_a_long_idle_flies_home_on_the_presented_clock() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
+        let mut sw = reporting_switch(ScreenTarget::Primary, 0, motion);
+        let close_ns = 60_000_000_000;
+        sw.begin_close(11, canvas, Some(tile), false, close_ns, motion);
+        sw.await_close_hero();
+        for step in 0..3 {
+            frame(&mut sw, close_ns + step * FRAME_NS, motion);
+        }
+        let ready_ns = close_ns + 3 * FRAME_NS;
+        sw.note_close_hero_ready(ready_ns);
+        let frames = dur_ns(motion.close) / FRAME_NS + 2;
+        let progress: Vec<f32> = (0..frames).map(|step| frame(&mut sw, ready_ns + step * FRAME_NS, motion).hero_progress).collect();
+        assert!(progress[1] > progress[0], "the flight leaves the canvas on the first frame after its hero is ready: {progress:?}");
+        assert!(!sw.is_animating() && sw.target() == ScreenTarget::Secondary, "the close lands within its duration: {progress:?}");
     }
 
     #[test]
