@@ -556,6 +556,7 @@ pub(super) struct OwnerGallery {
     listing_queued: bool,
     mutations_in_flight: usize,
     added_folders_generation: u64,
+    folder_picker_in_flight: bool,
     stamp_check_in_flight: bool,
     last_dir_stamp: u64,
     next_poll_ns: u64,
@@ -615,6 +616,7 @@ impl OwnerGallery {
             listing_queued: false,
             mutations_in_flight: 0,
             added_folders_generation: 0,
+            folder_picker_in_flight: false,
             stamp_check_in_flight: false,
             last_dir_stamp: 0,
             next_poll_ns: 0,
@@ -1836,15 +1838,7 @@ impl OwnerRuntime {
                         filters: Vec::new(),
                         folder: initial_folder,
                     };
-                    let owner = self.gallery.owner.clone();
-                    let _ = self.gallery.platform.choose_files(
-                        request,
-                        Box::new(move |result| {
-                            owner.send(OwnerMsg::Gallery(GalleryReply(
-                                GalleryDone::ReconnectChosen(result),
-                            )));
-                        }),
-                    );
+                    self.choose_folder(request, GalleryDone::ReconnectChosen);
                 } else {
                     self.gallery.state.banner = None;
                     self.gallery.refresh_list();
@@ -3904,16 +3898,28 @@ impl OwnerRuntime {
             filters: Vec::new(),
             folder: None,
         };
+        self.choose_folder(request, move |result| GalleryDone::AddFolderChosen { reconnect, result });
+    }
+
+    fn choose_folder(
+        &mut self,
+        request: FileChooserRequest,
+        reply: impl FnOnce(Result<FileChoice, ServiceError>) -> GalleryDone + Send + 'static,
+    ) {
+        if std::mem::replace(&mut self.gallery.folder_picker_in_flight, true) {
+            return;
+        }
         let owner = self.gallery.owner.clone();
         let _ = self.gallery.platform.choose_files(
             request,
-            Box::new(move |result| {
-                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::AddFolderChosen {
-                    reconnect,
-                    result,
-                })));
-            }),
+            Box::new(move |result| owner.send(OwnerMsg::Gallery(GalleryReply(reply(result))))),
         );
+    }
+
+    fn notify_service_failure(&mut self, message: MessageId, error: impl std::fmt::Display) {
+        eprintln!("gallery: {error}");
+        self.session.notify_window(self.localization.text(message).to_string());
+        self.publish_gallery_snapshot();
     }
 
     fn close_tabs_for_deleted_refs(&mut self, deleted: &[GalleryRef]) {
@@ -4560,12 +4566,12 @@ impl OwnerRuntime {
             }
             GalleryDone::ListedFileOpened { file, result } => match result {
                 Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack),
-                Err(error) => self.session.notify_window(error),
+                Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_IMPORT, error),
             },
             GalleryDone::ImportChosen(choice) => match choice {
                 Ok(FileChoice::Selected(files)) => self.import_gallery_files(files),
                 Ok(FileChoice::Cancelled) => {}
-                Err(error) => self.session.notify_window(String::from(error)),
+                Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_CHOOSER, error),
             },
             GalleryDone::ImportStep {
                 batch_id,
@@ -4816,26 +4822,26 @@ impl OwnerRuntime {
                     }),
                 );
             }
-            GalleryDone::ReconnectChosen(result) => match result {
-                Ok(FileChoice::Selected(files)) => {
-                    if let Some(folder) = files.into_iter().next() {
-                        let uri = folder.uri().to_owned();
-                        let name = folder.name().to_owned();
-                        self.gallery.state.banner = None;
-                        self.run_gallery_mutation(
-                            Vec::new(),
-                            None,
-                            false,
-                            GalleryMutation::ReconnectFolder { uri, name },
-                        );
+            GalleryDone::ReconnectChosen(result) => {
+                self.gallery.folder_picker_in_flight = false;
+                match result {
+                    Ok(FileChoice::Selected(files)) => {
+                        if let Some(folder) = files.into_iter().next() {
+                            let uri = folder.uri().to_owned();
+                            let name = folder.name().to_owned();
+                            self.gallery.state.banner = None;
+                            self.run_gallery_mutation(
+                                Vec::new(),
+                                None,
+                                false,
+                                GalleryMutation::ReconnectFolder { uri, name },
+                            );
+                        }
                     }
+                    Ok(FileChoice::Cancelled) => {}
+                    Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_CHOOSER, error),
                 }
-                Ok(FileChoice::Cancelled) => {}
-                Err(error) => {
-                    self.session.notify_window(String::from(error));
-                    self.publish_gallery_snapshot();
-                }
-            },
+            }
             GalleryDone::AddedFolderTokenReconnected { folder, granted } => {
                 if granted {
                     let saved = self.session.state().settings.gallery_added_folders.clone();
@@ -4889,26 +4895,26 @@ impl OwnerRuntime {
                 }
                 self.gallery.refresh_list();
             }
-            GalleryDone::AddFolderChosen { reconnect, result } => match result {
-                Ok(FileChoice::Selected(files)) => {
-                    if let Some(handle) = files.into_iter().next() {
-                        let owner = self.gallery.owner.clone();
-                        self.gallery.platform.persist_folder_access(
-                            &handle,
-                            Box::new(move |persisted| {
-                                owner.send(OwnerMsg::Gallery(GalleryReply(
-                                    GalleryDone::AddedFolderPersisted { reconnect, result: persisted },
-                                )));
-                            }),
-                        );
+            GalleryDone::AddFolderChosen { reconnect, result } => {
+                self.gallery.folder_picker_in_flight = false;
+                match result {
+                    Ok(FileChoice::Selected(files)) => {
+                        if let Some(handle) = files.into_iter().next() {
+                            let owner = self.gallery.owner.clone();
+                            self.gallery.platform.persist_folder_access(
+                                &handle,
+                                Box::new(move |persisted| {
+                                    owner.send(OwnerMsg::Gallery(GalleryReply(
+                                        GalleryDone::AddedFolderPersisted { reconnect, result: persisted },
+                                    )));
+                                }),
+                            );
+                        }
                     }
+                    Ok(FileChoice::Cancelled) => {}
+                    Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_CHOOSER, error),
                 }
-                Ok(FileChoice::Cancelled) => {}
-                Err(error) => {
-                    self.session.notify_window(String::from(error));
-                    self.publish_gallery_snapshot();
-                }
-            },
+            }
             GalleryDone::AddedFolderPersisted { reconnect, result } => match result {
                 Ok(persisted) => {
                     if self
@@ -4935,8 +4941,7 @@ impl OwnerRuntime {
                         ) {
                             Ok(entry) => entry,
                             Err(error) => {
-                                self.session.notify_window(error);
-                                self.publish_gallery_snapshot();
+                                self.notify_service_failure(MessageId::GALLERY_ERROR_ADD_FOLDER, error);
                                 return;
                             }
                         };
@@ -4958,8 +4963,7 @@ impl OwnerRuntime {
                         ) {
                             Ok(entry) => entry,
                             Err(error) => {
-                                self.session.notify_window(error);
-                                self.publish_gallery_snapshot();
+                                self.notify_service_failure(MessageId::GALLERY_ERROR_ADD_FOLDER, error);
                                 return;
                             }
                         };
@@ -4975,15 +4979,9 @@ impl OwnerRuntime {
                     self.gallery.state.clear_selection();
                     self.publish_gallery_snapshot();
                 }
-                Err(error) => {
-                    self.session.notify_window(String::from(error));
-                    self.publish_gallery_snapshot();
-                }
+                Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_ADD_FOLDER, error),
             },
-            GalleryDone::PlatformOp(Err(error)) => {
-                self.session.notify_window(error);
-                self.publish_gallery_snapshot();
-            }
+            GalleryDone::PlatformOp(Err(error)) => self.notify_service_failure(MessageId::COMMON_ACTION_FAILED, error),
             GalleryDone::PlatformOp(Ok(())) => {}
         }
     }
@@ -13016,6 +13014,69 @@ mod tests {
 
         assert!(added.join("ClientPoster.capy").is_file());
         assert!(!primary.join("ClientPoster.capy").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct HeldFolderPicker {
+        settings: ctk_runtime::services::SystemSettingsSource,
+        open: std::sync::Mutex<Vec<ctk_runtime::services::Completion<FileChoice>>>,
+    }
+
+    impl PlatformServices for HeldFolderPicker {
+        fn choose_files(&self, _: FileChooserRequest, done: ctk_runtime::services::Completion<FileChoice>) -> ctk_runtime::services::Pending {
+            self.open.lock().unwrap().push(done);
+            ctk_runtime::services::Pending::done()
+        }
+        fn clipboard_kinds(&self, _: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
+            ctk_runtime::services::DataKinds::empty()
+        }
+        fn read_clipboard(
+            &self,
+            _: ctk_runtime::services::ClipboardSource,
+            _: ctk_runtime::services::DataKinds,
+            done: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>,
+        ) -> ctk_runtime::services::Pending {
+            done(Ok(None));
+            ctk_runtime::services::Pending::done()
+        }
+        fn write_clipboard(&self, _: ctk_runtime::services::ClipboardSource, _: ctk_runtime::services::DataPayload, done: ctk_runtime::services::Completion<()>) {
+            done(Ok(()));
+        }
+        fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
+            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true }
+        }
+        fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { &self.settings }
+    }
+
+    fn held_folder_picker_owner(label: &str) -> (PathBuf, Arc<HeldFolderPicker>, OwnerFixture) {
+        let (dir, roots) = temp_roots(label);
+        let picker = Arc::new(HeldFolderPicker {
+            settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
+            open: std::sync::Mutex::new(Vec::new()),
+        });
+        let mut owner = OwnerFixture::with_platform([1200, 800], Some(roots), Arc::clone(&picker) as Arc<dyn PlatformServices>);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
+        (dir, picker, owner)
+    }
+
+    #[test]
+    fn add_folder_clicks_while_the_folder_picker_is_open_do_not_queue_more_pickers() {
+        let (dir, picker, mut owner) = held_folder_picker_owner("owner-one-folder-picker");
+        for _ in 0..3 {
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
+        }
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ReconnectFolder });
+        for _ in 0..100 {
+            owner.turn();
+        }
+        assert_eq!(picker.open.lock().unwrap().len(), 1, "one folder picker at a time");
+        let done = picker.open.lock().unwrap().pop().unwrap();
+        done(Ok(FileChoice::Cancelled));
+        for _ in 0..100 {
+            owner.turn();
+        }
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::AddFolder });
+        assert!(settle_until(&mut owner, |_| picker.open.lock().unwrap().len() == 1), "the next click opens a picker once the last one closed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

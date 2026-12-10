@@ -69,6 +69,9 @@ gallery-error-name-reserved = That name can’t be used for a file.
 gallery-error-name-too-long = That name is too long.
 gallery-error-name-exists = A drawing named “{ $name }” already exists here.
 gallery-error-stack-exists = A folder named “{ $name }” already exists.
+gallery-error-chooser = Couldn’t open the file chooser.
+gallery-error-add-folder = Couldn’t add this folder.
+gallery-error-import = Couldn’t open this file.
 gallery-confirm-empty-deleted = { $count ->
     [one] Permanently delete { $count } drawing? This can’t be undone.
    *[other] Permanently delete { $count } drawings? This can’t be undone.

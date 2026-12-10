@@ -69,6 +69,9 @@ gallery-error-name-reserved = Dieser Name kann nicht für eine Datei verwendet w
 gallery-error-name-too-long = Dieser Name ist zu lang.
 gallery-error-name-exists = Hier gibt es bereits eine Zeichnung namens „{ $name }“.
 gallery-error-stack-exists = Es gibt bereits einen Ordner namens „{ $name }“.
+gallery-error-chooser = Die Dateiauswahl konnte nicht geöffnet werden.
+gallery-error-add-folder = Dieser Ordner konnte nicht hinzugefügt werden.
+gallery-error-import = Diese Datei konnte nicht geöffnet werden.
 gallery-confirm-empty-deleted = { $count ->
     [one] { $count } Zeichnung endgültig löschen? Dies kann nicht rückgängig gemacht werden.
    *[other] { $count } Zeichnungen endgültig löschen? Dies kann nicht rückgängig gemacht werden.

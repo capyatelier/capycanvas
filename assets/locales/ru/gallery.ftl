@@ -70,6 +70,9 @@ gallery-error-name-reserved = Это имя нельзя использоват�
 gallery-error-name-too-long = Слишком длинное название.
 gallery-error-name-exists = Рисунок с названием «{ $name }» уже есть здесь.
 gallery-error-stack-exists = Папка с названием «{ $name }» уже есть.
+gallery-error-chooser = Не удалось открыть окно выбора файлов.
+gallery-error-add-folder = Не удалось добавить эту папку.
+gallery-error-import = Не удалось открыть этот файл.
 gallery-confirm-empty-deleted = { $count ->
     [one] Удалить навсегда { $count } рисунок? Это действие нельзя отменить.
     [few] Удалить навсегда { $count } рисунка? Это действие нельзя отменить.

@@ -72,6 +72,9 @@ gallery-error-name-reserved = Ce nom ne peut pas être utilisé pour un fichier.
 gallery-error-name-too-long = Ce nom est trop long.
 gallery-error-name-exists = Un dessin nommé « { $name } » existe déjà ici.
 gallery-error-stack-exists = Un dossier nommé « { $name } » existe déjà.
+gallery-error-chooser = Impossible d’ouvrir le sélecteur de fichiers.
+gallery-error-add-folder = Impossible d’ajouter ce dossier.
+gallery-error-import = Impossible d’ouvrir ce fichier.
 gallery-confirm-empty-deleted = { $count ->
     [one] Supprimer définitivement { $count } dessin ? Cette action est irréversible.
    *[other] Supprimer définitivement { $count } dessins ? Cette action est irréversible.
