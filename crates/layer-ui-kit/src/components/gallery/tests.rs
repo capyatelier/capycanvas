@@ -98,7 +98,7 @@ impl Bar {
         let pool = StableTransformPool::new();
         let empty = GalleryEmptySpec {
             new_label: "New drawing",
-            import_label: "Import…",
+            import_label: "Import",
             reconnect_prompt: None,
             reconnect_label: None,
             note: matches!(self.grid, Grid::EmptyFolder | Grid::EmptyTrash).then_some("No drawings"),
@@ -129,7 +129,7 @@ impl Bar {
         sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, true)));
         sidebar_items.extend([
             row("Old sketches", Some("Not connected"), None, false, true, false),
-            GallerySidebarItemSpec { is_add: true, ..row("Add folder…", None, None, false, false, false) },
+            GallerySidebarItemSpec { is_add: true, ..row("Add folder", None, None, false, false, false) },
             GallerySidebarItemSpec { is_trash: true, ..row("Recently deleted", None, Some(3), false, false, false) },
         ]);
         let drawing = |preview_texture| GalleryDrawingSpec {
@@ -209,7 +209,7 @@ impl Bar {
             selection_count_label: self.select_mode.then_some("2 selected"),
             has_selection: self.select_mode,
             new_label: "New",
-            import_label: "Import…",
+            import_label: "Import",
             share_label: Some("Share…"),
             duplicate_label: "Duplicate",
             stack_label: "Stack",
@@ -341,7 +341,7 @@ fn long_gallery_path_collapses_without_overlapping_the_actions_at_800() {
 
 #[test]
 fn sidebar_labels_are_clipped_to_the_panel_while_it_slides() {
-    const SIDEBAR_LABELS: [&str; 4] = ["Studies", "Old sketches", "Add folder…", "Recently deleted"];
+    const SIDEBAR_LABELS: [&str; 4] = ["Studies", "Old sketches", "Add folder", "Recently deleted"];
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for progress in [0.02_f32, 0.06, 0.3, 0.7] {
             let (mounted, assembly) = Bar { sidebar_progress: progress, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
@@ -421,7 +421,7 @@ fn secondary_bar_buttons_stand_out_from_the_gallery_bar_in_both_themes() {
         let fill = theme.button_style(crate::CapyButton::Secondary, ctk::SurfaceTone::Opaque, ctk::Interaction::NONE).fill;
         let alpha = fill.0[3];
         let lift = (0..3).map(|i| (fill.0[i] - bar.0[i]).abs() * alpha * 255.0).fold(0.0, f32::max);
-        assert!(lift >= 10.0, "Select and Import… show their fill on the bar (dark: {}, lift {lift:.1})", theme.palette.dark);
+        assert!(lift >= 10.0, "Select and Import show their fill on the bar (dark: {}, lift {lift:.1})", theme.palette.dark);
     }
 }
 
@@ -597,7 +597,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     selection_count_label: None,
                     has_selection: false,
                     new_label: "New",
-                    import_label: "Import…",
+                    import_label: "Import",
                     share_label: None,
                     duplicate_label: "Duplicate",
                     stack_label: "Stack",
@@ -611,7 +611,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     banner: None,
                     empty: GalleryEmptySpec {
                         new_label: "New drawing",
-                        import_label: "Import…",
+                        import_label: "Import",
                         reconnect_prompt: None,
                         reconnect_label: None,
                         note: None,

@@ -639,7 +639,7 @@ impl GalleryView {
         ContextMenu {
             title: localization.text(MessageId::COMMON_MORE).to_string(),
             sections: vec![vec![ContextMenuItem::command(
-                localization.text(MessageId::GALLERY_IMPORT).to_string(),
+                localization.text(MessageId::GALLERY_ACTION_IMPORT).to_string(),
                 UiAction::Gallery { action: GalleryAction::Import },
             )]],
         }
@@ -708,7 +708,7 @@ impl GalleryView {
             ContextMenuItem::command(label, UiAction::Gallery { action })
         };
         let mut primary = vec![cmd(
-            localization.text(MessageId::GALLERY_EMPTY_NEW).to_string(),
+            localization.text(MessageId::GALLERY_ACTION_NEW_DRAWING).to_string(),
             GalleryAction::CreateNew,
         )];
         if matches!(self.route, GalleryRoute::Root) {
@@ -717,7 +717,7 @@ impl GalleryView {
                 GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None },
             ));
         }
-        primary.push(cmd(localization.text(MessageId::GALLERY_IMPORT).to_string(), GalleryAction::Import));
+        primary.push(cmd(localization.text(MessageId::GALLERY_ACTION_IMPORT).to_string(), GalleryAction::Import));
         if self.capabilities.show_in_files {
             primary.push(cmd(
                 show_in_files_label(platform, localization).to_string(),

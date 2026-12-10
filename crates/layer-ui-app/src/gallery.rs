@@ -1615,7 +1615,7 @@ mod tests {
         let press = |host: &mut WorkspaceHost, label: &str, now: u64| {
             let tree = host.build_accessibility_tree();
             let bounds = tree.nodes.iter()
-                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label))
+                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label) && node.author_id() != Some("gallery-import"))
                 .and_then(|(_, node)| node.bounds())
                 .unwrap_or_else(|| panic!("{label} button"));
             let point = [(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5];
@@ -3063,7 +3063,7 @@ mod tests {
                     true,
                     GallerySidebarKind::Location { folder: Some(FolderId("added-old".into())), removable: true },
                 ),
-                entry("Add folder…", false, false, GallerySidebarKind::AddFolder),
+                entry("Add folder", false, false, GallerySidebarKind::AddFolder),
                 entry("Recently deleted", false, false, GallerySidebarKind::Trash),
             ],
             can_return_to_canvas: true,
@@ -3116,6 +3116,33 @@ mod tests {
 
             assert!(!pointed.is_empty(), "{label}: a pointer click does something");
             assert_eq!(spoken, pointed, "{label}");
+        }
+    }
+
+    #[test]
+    fn gallery_buttons_drop_the_ellipsis_that_dialog_menu_items_keep_in_every_language() {
+        for &language in layer_ui::localization::SHIPPED_LANGUAGES {
+            let loc = layer_ui::Localizer::shared(language);
+            for id in [layer_ui::MessageId::GALLERY_IMPORT, layer_ui::MessageId::GALLERY_SIDEBAR_ADD_FOLDER, layer_ui::MessageId::GALLERY_EMPTY_NEW] {
+                let label = loc.text(id);
+                assert!(!label.contains('…') && !label.ends_with("..."), "{language:?}: the {id:?} button reads {label:?}");
+            }
+            let view = GalleryView::default();
+            let menu_label = |menu: &layer_ui::ContextMenu, action: GalleryAction| {
+                menu.sections.iter().flatten()
+                    .find(|item| item.action == Some(UiAction::Gallery { action: action.clone() }))
+                    .map(|item| item.label.clone())
+                    .unwrap_or_else(|| panic!("{language:?}: a {action:?} menu item"))
+            };
+            let background = view.empty_space_menu(Platform::Gtk, &loc);
+            for (menu, action) in [
+                (view.more_menu(&loc), GalleryAction::Import),
+                (background.clone(), GalleryAction::Import),
+                (background, GalleryAction::CreateNew),
+            ] {
+                let label = menu_label(&menu, action.clone());
+                assert!(label.ends_with('…'), "{language:?}: the {action:?} menu item opens a dialog: {label:?}");
+            }
         }
     }
 }

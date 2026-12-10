@@ -1,12 +1,12 @@
 gallery-title = Рисунки
 gallery-description = Просмотр и открытие рисунков
 gallery-empty-new = Новый рисунок
-gallery-empty-import = Импорт…
+gallery-empty-import = Импорт
 gallery-select = Выбрать
 gallery-select-all = Выбрать все
 gallery-select-done = Готово
 gallery-selected-count = Выбрано: { $count }
-gallery-import = Импорт…
+gallery-import = Импорт
 gallery-new-drawing = Создать
 gallery-stack-default-name = Новая папка
 gallery-stack-count = { $count ->
@@ -24,6 +24,8 @@ gallery-badge-downloading = Загрузка…
 gallery-action-open = Открыть
 gallery-action-rename = Переименовать
 gallery-action-duplicate = Дублировать
+gallery-action-new-drawing = Новый рисунок…
+gallery-action-import = Импорт…
 gallery-action-stack = Переместить в папку…
 gallery-action-unstack = Убрать из папки
 gallery-action-share = Поделиться…
@@ -76,7 +78,7 @@ gallery-a11y-stack = { $count ->
     [few] { $name }, { $count } рисунка
    *[many] { $name }, { $count } рисунков
 }
-gallery-sidebar-add-folder = Добавить папку…
+gallery-sidebar-add-folder = Добавить папку
 gallery-sidebar-remove = Убрать с боковой панели
 gallery-sidebar-reconnect = Подключить снова
 gallery-sidebar-not-connected = Нет подключения

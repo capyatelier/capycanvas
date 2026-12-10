@@ -1,12 +1,12 @@
 gallery-title = Zeichnungen
 gallery-description = Zeichnungen durchsuchen und öffnen
 gallery-empty-new = Neue Zeichnung
-gallery-empty-import = Importieren…
+gallery-empty-import = Importieren
 gallery-select = Auswählen
 gallery-select-all = Alle auswählen
 gallery-select-done = Fertig
 gallery-selected-count = { $count } ausgewählt
-gallery-import = Importieren…
+gallery-import = Importieren
 gallery-new-drawing = Neu
 gallery-stack-default-name = Neuer Ordner
 gallery-stack-count = { $count ->
@@ -23,6 +23,8 @@ gallery-badge-downloading = Wird geladen…
 gallery-action-open = Öffnen
 gallery-action-rename = Umbenennen
 gallery-action-duplicate = Duplizieren
+gallery-action-new-drawing = Neue Zeichnung…
+gallery-action-import = Importieren…
 gallery-action-stack = In Ordner verschieben…
 gallery-action-unstack = Aus Ordner entfernen
 gallery-action-share = Teilen…
@@ -73,7 +75,7 @@ gallery-a11y-stack = { $count ->
     [one] { $name }, { $count } Zeichnung
    *[other] { $name }, { $count } Zeichnungen
 }
-gallery-sidebar-add-folder = Ordner hinzufügen…
+gallery-sidebar-add-folder = Ordner hinzufügen
 gallery-sidebar-remove = Aus Seitenleiste entfernen
 gallery-sidebar-reconnect = Erneut verbinden
 gallery-sidebar-not-connected = Nicht verbunden

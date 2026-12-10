@@ -1,7 +1,7 @@
 gallery-title = Dessins
 gallery-description = Parcourir et ouvrir les dessins
 gallery-empty-new = Nouveau dessin
-gallery-empty-import = Importer…
+gallery-empty-import = Importer
 gallery-select = Sélectionner
 gallery-select-all = Tout sélectionner
 gallery-select-done = Terminé
@@ -9,7 +9,7 @@ gallery-selected-count = { $count ->
     [one] { $count } sélectionné
    *[other] { $count } sélectionnés
 }
-gallery-import = Importer…
+gallery-import = Importer
 gallery-new-drawing = Nouveau
 gallery-stack-default-name = Nouveau dossier
 gallery-stack-count = { $count ->
@@ -26,6 +26,8 @@ gallery-badge-downloading = Téléchargement…
 gallery-action-open = Ouvrir
 gallery-action-rename = Renommer
 gallery-action-duplicate = Dupliquer
+gallery-action-new-drawing = Nouveau dessin…
+gallery-action-import = Importer…
 gallery-action-stack = Déplacer dans un dossier…
 gallery-action-unstack = Retirer du dossier
 gallery-action-share = Partager…
@@ -76,7 +78,7 @@ gallery-a11y-stack = { $count ->
     [one] { $name }, { $count } dessin
    *[other] { $name }, { $count } dessins
 }
-gallery-sidebar-add-folder = Ajouter un dossier…
+gallery-sidebar-add-folder = Ajouter un dossier
 gallery-sidebar-remove = Retirer de la barre latérale
 gallery-sidebar-reconnect = Reconnecter
 gallery-sidebar-not-connected = Non connecté

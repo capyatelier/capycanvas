@@ -1004,7 +1004,7 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
             ("Art", Some("Nextcloud"), Some(2), false, false),
             ("Ink", None, Some(1), true, false),
             ("Old sketches", Some("USB drive").and(Some("Not connected")), None, false, true),
-            ("Add folder…", None, None, false, false),
+            ("Add folder", None, None, false, false),
             ("Recently deleted", None, Some(2), false, false),
         ]
     );
@@ -1013,7 +1013,7 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
     let firefox_view = state.view(firefox_caps, false, &en);
     assert!(
         !firefox_view.sidebar.iter().any(|e| matches!(e.kind, GallerySidebarKind::AddFolder)),
-        "Add folder… must be hidden when folder_picker is unavailable"
+        "Add folder must be hidden when folder_picker is unavailable"
     );
 
     let mut trash_state = state.clone();
@@ -1058,7 +1058,7 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
 
     let empty_linux = desktop.empty_space_menu(Platform::Gtk, &en);
     let empty_labels: Vec<&str> = empty_linux.sections.iter().flatten().map(|i| i.label.as_str()).collect();
-    assert_eq!(empty_labels, vec!["New drawing", "Import…", "Show in Files"]);
+    assert_eq!(empty_labels, vec!["New drawing…", "Import…", "Show in Files"]);
 
     let empty_mac = desktop.empty_space_menu(Platform::Mac, &en);
     assert!(empty_mac.sections.iter().flatten().any(|i| i.label == "Show in Finder"));

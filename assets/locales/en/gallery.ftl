@@ -1,12 +1,12 @@
 gallery-title = Drawings
 gallery-description = Browse and open drawings
 gallery-empty-new = New drawing
-gallery-empty-import = Import…
+gallery-empty-import = Import
 gallery-select = Select
 gallery-select-all = Select All
 gallery-select-done = Done
 gallery-selected-count = { $count } selected
-gallery-import = Import…
+gallery-import = Import
 gallery-new-drawing = New
 gallery-stack-default-name = New folder
 gallery-stack-count = { $count ->
@@ -23,6 +23,8 @@ gallery-badge-downloading = Downloading…
 gallery-action-open = Open
 gallery-action-rename = Rename
 gallery-action-duplicate = Duplicate
+gallery-action-new-drawing = New drawing…
+gallery-action-import = Import…
 gallery-action-stack = Move to folder…
 gallery-action-unstack = Remove from folder
 gallery-action-share = Share…
@@ -73,7 +75,7 @@ gallery-a11y-stack = { $count ->
     [one] { $name }, { $count } drawing
    *[other] { $name }, { $count } drawings
 }
-gallery-sidebar-add-folder = Add folder…
+gallery-sidebar-add-folder = Add folder
 gallery-sidebar-remove = Remove from sidebar
 gallery-sidebar-reconnect = Reconnect
 gallery-sidebar-not-connected = Not connected
