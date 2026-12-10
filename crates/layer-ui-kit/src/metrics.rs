@@ -289,12 +289,8 @@ pub mod breadcrumb {
 }
 
 pub mod gallery {
-    pub const TOP_BAR_HEIGHT: f32 = 52.0;
     pub const PHONE_TOP_BAR_HEIGHT: f32 = 48.0;
     pub const PHONE_BOTTOM_BAR_HEIGHT: f32 = 56.0;
-    pub const BAR_PAD_X: f32 = 12.0;
-    pub const WINDOW_DIVIDER_HEIGHT: f32 = 20.0;
-    pub const WINDOW_DIVIDER_GAP: f32 = 16.0;
     pub const PHONE_BAR_GAP: f32 = 2.0;
     pub const PHONE_TITLE_PAD_X: f32 = 6.0;
     pub const SIDEBAR_MIN_VIEWPORT_WIDTH: f32 = 720.0;

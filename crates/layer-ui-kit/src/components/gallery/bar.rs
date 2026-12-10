@@ -1,11 +1,11 @@
 use accesskit::NodeId;
 use ctk::{
-    Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WINDOW_CONTROL_SPACING,
-    WindowControlMetrics, WindowControls, WindowControlsCatalog,
+    Button, ButtonCatalog, EdgeInsets, Interaction, LocalHit, PaintCtx, WindowControls,
 };
 use ctk_scene::{Rect, TextAlign, TextTruncate};
 use layer_ui::HeaderSize;
 
+use crate::components::header::window_control_metrics;
 use crate::components::breadcrumb::{
     BREADCRUMB_ELLIPSIS, BreadcrumbTokens, CrumbPlace, crumb_target, layout_breadcrumb, measure_crumbs,
     measure_ellipsis, paint_crumb, paint_separator,
@@ -344,19 +344,6 @@ fn phone_selection_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<Act
     actions
 }
 
-fn gallery_window_control_metrics() -> WindowControlMetrics {
-    WindowControlMetrics {
-        tile: gm::BAR_BUTTON_HEIGHT,
-        margin: (gm::TOP_BAR_HEIGHT - gm::BAR_BUTTON_HEIGHT) * 0.5,
-        spacing: WINDOW_CONTROL_SPACING,
-    }
-}
-
-pub(super) fn window_control_disc(theme: &CapyTheme, tone: ctk::SurfaceTone, tile: f32) -> f32 {
-    let style = theme.window_controls_style(CapyWindowControl::Standard, tone, Interaction::NONE);
-    (style.icon_size + 2.0 * style.disc_padding).min(tile)
-}
-
 struct BarRow {
     center_y: f32,
     lead: f32,
@@ -421,24 +408,15 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
         ctx.window_drag_hit(bar, controls.hit(GalleryPart::DragRegion));
     }
 
-    let metrics = gallery_window_control_metrics();
+    let size = content.header_size;
+    let metrics = window_control_metrics(size);
     let insets = metrics.insets_for(content.chrome, content.window_control_order);
-    let slack = (metrics.tile - window_control_disc(theme, ctx.tone, metrics.tile)) * 0.5;
-    let divider_reach = |inset: f32| inset - slack + gm::WINDOW_DIVIDER_GAP;
-    let content_reach = |inset: f32, safe: f32| {
-        if inset > 0.0 { safe.max(divider_reach(inset) + 1.0 + gm::WINDOW_DIVIDER_GAP) } else { safe + gm::BAR_PAD_X }
-    };
-    for (side, inset) in insets.into_iter().enumerate() {
-        if inset <= 0.0 {
-            continue;
-        }
-        let x = if side == 0 { divider_reach(inset) } else { bar.max_x() - divider_reach(inset) - 1.0 };
-        ctx.declare(Rect::new(x, center_y - gm::WINDOW_DIVIDER_HEIGHT * 0.5, 1.0, gm::WINDOW_DIVIDER_HEIGHT))
-            .fill(tokens.bar_border)
-            .finish();
-    }
-    let left = content_reach(insets[0], content.safe_area.left);
-    let right = bar.max_x() - content_reach(insets[1], content.safe_area.right);
+    let safe = [content.safe_area.left, content.safe_area.right];
+    let lead_side = usize::from(content.rtl);
+    let gap = |side: usize| if side != lead_side && insets[side] > 0.0 { metrics.spacing } else { size.item_gap() };
+    let reach: [f32; 2] = std::array::from_fn(|side| (insets[side] + gap(side)).max(safe[side] + size.item_gap()));
+    let left = reach[0];
+    let right = bar.max_x() - reach[1];
     let mut row = BarRow {
         center_y,
         lead: if content.rtl { right } else { left },
@@ -447,13 +425,13 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     };
     let mut parts = Vec::new();
 
-    let tile = HeaderSize::Small.tile();
+    let tile = size.tile();
     let capy = row.take_lead(tile, tile, gm::BAR_GAP);
-    paint_capy(ctx, controls, theme, capy, capy, content, children);
+    paint_capy(ctx, controls, theme, capy, capy, size, content, children);
     parts.push((GalleryPart::Capy, capy));
     if content.can_create && !content.select_mode {
         let new = row.take_trail(tile, tile, gm::BAR_GAP);
-        paint_new(ctx, controls, theme, new, new, content, children);
+        paint_new(ctx, controls, theme, new, new, size, content, children);
         parts.push((GalleryPart::NewDrawing, new));
     }
 
@@ -475,8 +453,8 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     }
 
     let wc = WindowControls {
-        class_standard: CapyWindowControl::Standard,
-        class_close: CapyWindowControl::Close,
+        class_standard: CapyWindowControl::Flat,
+        class_close: CapyWindowControl::Flat,
         metrics,
         viewport_width: bar.width,
         chrome: content.chrome,
@@ -492,12 +470,14 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     parts
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_capy<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut GalleryMount<O>,
     theme: &CapyTheme,
     hit_rect: Rect,
     visual: Rect,
+    size: HeaderSize,
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
 ) {
@@ -506,17 +486,19 @@ fn paint_capy<O: Copy + Eq + std::hash::Hash>(
     });
     Button::new(CapyButton::Header, visual)
         .icon(content.zen_icon)
-        .icon_size(HeaderSize::Small.capy_icon() as f32)
+        .icon_size(size.capy_icon() as f32)
         .state(state)
         .paint(ctx, theme);
 }
 
+#[allow(clippy::too_many_arguments)]
 fn paint_new<O: Copy + Eq + std::hash::Hash>(
     ctx: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut GalleryMount<O>,
     theme: &CapyTheme,
     hit_rect: Rect,
     visual: Rect,
+    size: HeaderSize,
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
 ) {
@@ -525,7 +507,7 @@ fn paint_new<O: Copy + Eq + std::hash::Hash>(
     });
     Button::new(CapyButton::Header, visual)
         .icon("list-add-symbolic")
-        .icon_size(theme.metrics.icon.lg)
+        .icon_size(theme.metrics.icon.lg * size.tile() / HeaderSize::Small.tile())
         .state(state)
         .paint(ctx, theme);
 }
@@ -619,7 +601,7 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
     } else {
         let size = HeaderSize::Small.tile();
         let visual = Rect::new(lead.x + (lead.width - size) * 0.5, row.at(size), size, size);
-        paint_capy(ctx, controls, theme, lead, visual, content, children);
+        paint_capy(ctx, controls, theme, lead, visual, HeaderSize::Small, content, children);
         parts.push((GalleryPart::Capy, lead));
     }
 
@@ -637,7 +619,7 @@ fn paint_phone_bar<O: Copy + Eq + std::hash::Hash>(
             parts.push((part, rect));
             if part == GalleryPart::NewDrawing {
                 let size = HeaderSize::Small.tile();
-                paint_new(ctx, controls, theme, rect, Rect::new(rect.x + (rect.width - size) * 0.5, row.at(size), size, size), content, children);
+                paint_new(ctx, controls, theme, rect, Rect::new(rect.x + (rect.width - size) * 0.5, row.at(size), size, size), HeaderSize::Small, content, children);
                 continue;
             }
             let state = controls.bind_button(ctx, part, rect, true, children, || {
@@ -1090,6 +1072,7 @@ mod tests {
             4,
             1.0,
             layer_ui::gallery::SIDEBAR_WIDTH,
+            HeaderSize::default(),
         );
         let d_prog = desktop.import_progress.expect("desktop import progress rect");
         let sidebar = desktop.sidebar.expect("desktop sidebar");
@@ -1111,6 +1094,7 @@ mod tests {
             4,
             0.0,
             layer_ui::gallery::SIDEBAR_WIDTH,
+            HeaderSize::default(),
         );
         let p_bar = phone.bottom_bar.expect("phone portrait bottom bar");
         let p_prog = phone.import_progress.expect("phone portrait import progress rect");

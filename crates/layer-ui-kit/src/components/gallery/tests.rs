@@ -6,6 +6,7 @@ use ctk::{
     WindowControlLabels, WindowControlOrder,
 };
 use ctk_scene::{DrawCmd, Rect, TransformTree};
+use layer_ui::HeaderSize;
 use layer_ui::gallery::CloudState;
 
 use super::*;
@@ -53,6 +54,7 @@ struct Bar {
     sidebar_scroll_y: f32,
     chrome_hidden: bool,
     hover: Option<GalleryPart>,
+    header_size: HeaderSize,
 }
 
 impl Bar {
@@ -71,6 +73,7 @@ impl Bar {
             sidebar_scroll_y: 0.0,
             chrome_hidden: false,
             hover: None,
+            header_size: HeaderSize::default(),
         }
     }
 
@@ -232,6 +235,7 @@ impl Bar {
             hidden_hero_index: None,
             sidebar_progress: self.sidebar_progress,
             sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
+            header_size: self.header_size,
             sidebar_items: &sidebar_items,
             sidebar_scroll_offset_y: self.sidebar_scroll_y,
             sidebar_drop_target: None,
@@ -327,20 +331,15 @@ fn every_gallery_bar_control_shares_the_bar_centre_with_the_window_controls() {
 }
 
 #[test]
-fn gallery_window_controls_sit_behind_a_divider_after_even_action_gaps() {
-    let theme = CapyTheme::dark_default();
-    let mounted = Bar::desktop(1440.0, ROOT).mount(&theme);
-    let rect = |part| mounted.bar_parts.iter().find(|(p, _)| *p == part).map(|(_, r)| *r).unwrap();
+fn gallery_bar_actions_keep_even_gaps() {
+    let mounted = Bar::desktop(1440.0, ROOT).mount(&CapyTheme::dark_default());
+    let rect = |part| part_rect(&mounted.bar_parts, part).unwrap();
     let (select, import, new) = (rect(GalleryPart::SelectToggle), rect(GalleryPart::Import), rect(GalleryPart::NewDrawing));
     assert_eq!(import.x - select.max_x(), gm::BAR_GAP);
     assert_eq!(new.x - import.max_x(), gm::BAR_GAP);
     for button in [select, import] {
         assert_eq!(button.height, gm::BAR_BUTTON_HEIGHT);
     }
-    let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
-    let disc = bar::window_control_disc(&theme, ctk::SurfaceTone::Opaque, minimize.width);
-    let visible_gap = minimize.x + (minimize.width - disc) * 0.5 - new.max_x();
-    assert_eq!(visible_gap, gm::WINDOW_DIVIDER_GAP * 2.0 + 1.0, "{new:?} {minimize:?}");
 }
 
 #[test]
@@ -648,6 +647,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     hidden_hero_index: None,
                     sidebar_progress: 0.0,
                     sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
+                    header_size: HeaderSize::default(),
                     sidebar_items: &[],
                     sidebar_scroll_offset_y: 0.0,
                     sidebar_drop_target: None,
@@ -788,7 +788,7 @@ fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window()
         let mounted = Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
         assert!(!mounted.bar_parts.iter().any(|(p, _)| matches!(p, GalleryPart::WindowControl(_))), "{:?}", mounted.bar_parts);
         let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("New button");
-        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - gm::BAR_PAD_X);
+        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - HeaderSize::default().item_gap());
     }
 }
 
@@ -1064,7 +1064,7 @@ fn an_empty_folder_or_recently_deleted_shows_one_muted_centred_line_and_nothing_
 #[test]
 fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
     let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
-    let tile = layer_ui::HeaderSize::Small.tile();
+    let tile = HeaderSize::Small.tile();
     let zone = |hit: Rect| Rect::new(hit.x + (hit.width - tile) * 0.5, hit.y + (hit.height - tile) * 0.5, tile, tile);
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for bar in [Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }, Bar::phone(390.0, ROOT)] {
@@ -1091,6 +1091,20 @@ fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
                 }
             }
         }
+        for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
+            for chrome_hidden in [false, true] {
+                let mounted = Bar { header_size: size, chrome_hidden, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
+                let rect = |part| part_rect(&mounted.bar_parts, part).unwrap();
+                let new = rect(GalleryPart::NewDrawing);
+                let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
+                let maximize = rect(GalleryPart::WindowControl(WindowControlButton::Maximize));
+                assert_eq!(
+                    minimize.x - new.max_x(),
+                    maximize.x - minimize.max_x(),
+                    "{size:?} hidden={chrome_hidden}: + sits one control spacing before {minimize:?}, {new:?}"
+                );
+            }
+        }
     }
 }
 
@@ -1109,5 +1123,104 @@ fn hiding_the_chrome_leaves_a_bare_bar_with_only_the_capy_new_and_window_control
         );
         let selecting = Bar { chrome_hidden: true, select_mode: true, ..Bar::desktop(1440.0, STACK) }.mount(&theme);
         assert!(selecting.bar_parts.iter().any(|(p, _)| *p == GalleryPart::SelectToggle), "Done stays reachable while selecting");
+    }
+}
+
+fn paint_view_header(size: HeaderSize, theme: &CapyTheme, chrome: WindowChromeState, viewport: [f32; 2], hover: Option<WindowControlButton>,
+) -> SceneAssembly<LocalHit, u8> {
+    use crate::components::header::{HeaderModel, mounted};
+    let mut header = layer_ui::HeaderLayout::for_platform(layer_ui::Platform::Gtk);
+    header.size = size;
+    let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let model = || HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[], platform: layer_ui::Platform::Gtk,
+        insets: [0.0; 3], fullscreen: false, gallery_available: true, editing: false, has_options: false };
+    let frame = mounted::HeaderPaintFrame { viewport, theme: *theme, chrome, zen_effect: ctk_scene::EffectId::ROOT,
+        want_inventory: false, system_status: Default::default(), window_control_order: WindowControlOrder::RIGHT };
+    let geometry = model().resolve(viewport[0], chrome, &theme.metrics, None, frame.window_control_order);
+    let build = |hover: Option<LocalHit>| {
+        let content = mounted::HeaderContent { geometry: &geometry, model: model(), drag: None, edit_drag: None, canvas_info: true, tools: &[],
+            color_pair: None, active_workspace: None, workspace_fallback: layer_ui::MessageId::WORKSPACE_WORKSPACES, workspace_ready: true,
+            settings_open: false, zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
+        let mut content = Some(content);
+        let mut mounted_at = None;
+        let mut comps = Components::new();
+        comps.set_hover(hover.map(|hit| (0u8, hit)));
+        comps.push(Probe(Some(|ctx: &mut PaintCtx<'_, LocalHit, u8>| {
+            let mount = ctx.mount_id(&0).expect("probe mount");
+            mounted_at = Some(mount);
+            if let Some(content) = content.take() {
+                mounted::mount_header(ctx, 0u8, mount, &frame, Some(content), crate::components::surface::GlassState::STILL);
+            }
+        })));
+        let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);
+        let mut target = assembly.splice_target();
+        comps.build_scene(&(), viewport, 1.0, &mut target);
+        drop(comps);
+        (assembly, mounted_at.expect("header mounted"))
+    };
+    let (assembly, mount) = build(None);
+    match hover {
+        Some(button) => build(Some(LocalHit { mount, local: ctk::LocalHitId(0), part_key: mounted::HeaderPart::WindowControl(button).part_key() })).0,
+        None => assembly,
+    }
+}
+
+fn drawn_within(cmds: &[DrawCmd], area: Rect) -> Vec<String> {
+    let inside = |rect: Rect| rect.intersect(area) == rect;
+    cmds.iter()
+        .filter_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, radii, shape, .. } if inside(*rect) => Some(format!("disc {rect:?} {radii:?} {shape:?}")),
+            DrawCmd::StrokeQuad { rect, .. } if inside(*rect) => Some(format!("ring {rect:?}")),
+            DrawCmd::Icon { rect, icon, tint, .. } if inside(*rect) => Some(format!("glyph {rect:?} {icon:?} {tint:?}")),
+            _ => None,
+        })
+        .collect()
+}
+
+fn icon_within(cmds: &[DrawCmd], area: Rect) -> Option<(Rect, ctk_scene::IconId)> {
+    cmds.iter().find_map(|cmd| match cmd {
+        DrawCmd::Icon { rect, icon, .. } if rect.intersect(area) == *rect => Some((*rect, *icon)),
+        _ => None,
+    })
+}
+
+#[test]
+fn gallery_and_paint_view_put_the_capy_and_window_controls_at_the_same_rects_with_the_same_glyphs() {
+    use crate::components::header::mounted::HeaderPart;
+    for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for hover in [None, Some(WindowControlButton::Minimize), Some(WindowControlButton::Maximize), Some(WindowControlButton::Close)] {
+                let bar = Bar { header_size: size, hover: hover.map(GalleryPart::WindowControl), ..Bar::desktop(1440.0, ROOT) };
+                let (gallery, gallery_scene) = bar.mount_scene(&theme);
+                let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities);
+                let paint = paint_view_header(size, &theme, chrome, bar.viewport, hover);
+                let case = format!("{size:?} dark={} hover={hover:?}", theme.palette.dark);
+                let mut controls = 0;
+                for (part, rect) in &gallery.bar_parts {
+                    let expected = match part {
+                        GalleryPart::WindowControl(button) => HeaderPart::WindowControl(*button),
+                        GalleryPart::Capy => HeaderPart::ZenButton,
+                        _ => continue,
+                    };
+                    let centre = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                    let (_, hit, paint_rect) = paint.hits.hit_test(centre).unwrap_or_else(|| panic!("{case}: nothing at {part:?} {rect:?}"));
+                    assert_eq!(hit.part_key, expected.part_key(), "{case}: {part:?} {rect:?} lands on another paint view part");
+                    assert!(same_rect(paint_rect, *rect), "{case}: {part:?} gallery {rect:?} paint view {paint_rect:?}");
+                    if *part == GalleryPart::Capy {
+                        assert_eq!(icon_within(&gallery_scene.list.commands, *rect), icon_within(&paint.list.commands, paint_rect), "{case}: Capy glyph");
+                        continue;
+                    }
+                    controls += 1;
+                    let (ours, theirs) = (drawn_within(&gallery_scene.list.commands, *rect), drawn_within(&paint.list.commands, paint_rect));
+                    let theirs = match hover {
+                        Some(button) if *part == GalleryPart::WindowControl(button) => theirs,
+                        _ => theirs.into_iter().filter(|cmd| !cmd.starts_with("disc")).collect(),
+                    };
+                    assert!(!ours.is_empty(), "{case}: {part:?} draws nothing");
+                    assert_eq!(ours, theirs, "{case}: {part:?}");
+                }
+                assert_eq!(controls, 3, "{case}");
+            }
+        }
     }
 }

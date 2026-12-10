@@ -1225,6 +1225,7 @@ pub(crate) fn gallery_tile_paper_rect(
         snap.gallery.items.len().max(slot_index + 1),
         state.gallery_sidebar_progress,
         state.gallery_sidebar_width,
+        snap.layout.workspace.layout.header.size,
     );
     let slot_size = match snap.gallery.items.get(slot_index) {
         Some(layer_ui::gallery::GalleryItem::Drawing(d)) => d.canvas_size.filter(|&[w, h]| w > 0 && h > 0),

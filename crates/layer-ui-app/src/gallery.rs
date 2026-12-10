@@ -711,6 +711,7 @@ impl GalleryScreenComponent {
             hidden_hero_index: f.gallery_hidden_hero_index,
             sidebar_progress: f.gallery_sidebar_progress,
             sidebar_width: f.gallery_sidebar_width,
+            header_size: snap.layout.workspace.layout.header.size,
             sidebar_items: &sidebar_items,
             sidebar_scroll_offset_y: state.gallery_sidebar_scroll.offset_y(),
             sidebar_drop_target: self.sidebar_drop_target,
