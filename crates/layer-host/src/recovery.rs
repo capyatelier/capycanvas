@@ -63,6 +63,7 @@ impl<T> SessionThread for T {}
 pub trait RecoverySession: SessionThread {
     fn stores(&self) -> &SessionStores;
     fn active_key(&self) -> Option<String> { None }
+    fn saved_keys(&self) -> Vec<String> { Vec::new() }
     fn next(&self, live: &[&str]) -> RecoveryStep;
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>>;
     fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>>;

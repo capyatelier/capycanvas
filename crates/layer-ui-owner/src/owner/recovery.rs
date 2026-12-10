@@ -36,6 +36,7 @@ pub(crate) enum Done {
         set_aside: Vec<Notice>,
         unreadable: Vec<Notice>,
         active_key: Option<String>,
+        saved_keys: Vec<String>,
     },
     Step(RecoveryStep, Vec<String>),
     Restored(RestoreTicket, RestoreOutcome),
@@ -72,6 +73,7 @@ pub(super) struct OwnerRecovery {
     closing: bool,
     last_error: Option<String>,
     active_key: Option<String>,
+    saved_keys: Vec<String>,
     active_recovered_tab: Option<u64>,
     launch_notified: bool,
 }
@@ -150,13 +152,14 @@ impl OwnerRecovery {
             let done = match opening {
                 Ok((window, opening)) => {
                     let stores = window.stores().clone();
-                    let active_key = window.active_key();
+                    let (active_key, saved_keys) = (window.active_key(), window.saved_keys());
                     returned(&opened, window);
                     Done::Opened {
                         stores: Ok(stores),
                         set_aside: opening.set_aside,
                         unreadable: opening.unreadable,
                         active_key,
+                        saved_keys,
                     }
                 }
                 Err(failure) => Done::Opened {
@@ -164,6 +167,7 @@ impl OwnerRecovery {
                     set_aside: failure.opening.set_aside,
                     unreadable: failure.opening.unreadable,
                     active_key: None,
+                    saved_keys: Vec::new(),
                 },
             };
             sender.send(OwnerMsg::Recovery(RecoveryReply(done)));
@@ -172,7 +176,7 @@ impl OwnerRecovery {
         Ok(Self {
             lane, window, owner, stores: None, busy: true, restoring: true, prompt: None, serial: 0, set_aside: VecDeque::new(), installed: BTreeSet::new(),
             closed: BTreeSet::new(), held: BTreeMap::new(), next_held_id: layer_ui::session_recovery::MAX_SESSION_DRAWING_ID, next_checkpoint: web_time::Instant::now() + interval(), closing: false, last_error: None,
-            active_key: None, active_recovered_tab: None, launch_notified: false,
+            active_key: None, saved_keys: Vec::new(), active_recovered_tab: None, launch_notified: false,
         })
     }
 
@@ -226,6 +230,13 @@ impl OwnerRuntime {
         stores.bindings().into_iter().find(|(bound, _)| *bound == id).map(|(_, store)| store.key().to_owned())
     }
 
+    fn restored_tab_after(&self, key: &str) -> Option<u64> {
+        let saved = &self.recovery.as_ref()?.saved_keys;
+        let index = |key: &str| saved.iter().position(|saved| saved == key);
+        let position = index(key);
+        self.drawing_tabs.order().iter().copied().find(|&id| self.recovery_key(id).and_then(|key| index(&key)) > position)
+    }
+
     pub(super) fn recovery_live_keys(&self) -> Vec<String> {
         self.drawing_tabs
             .order()
@@ -262,9 +273,10 @@ impl OwnerRuntime {
         let Some(recovery) = self.recovery.as_mut() else { return };
         recovery.busy = false;
         match done {
-            Done::Opened { stores, set_aside, unreadable, active_key } => {
+            Done::Opened { stores, set_aside, unreadable, active_key, saved_keys } => {
                 recovery.set_aside.extend(set_aside);
                 recovery.active_key = active_key;
+                recovery.saved_keys = saved_keys;
                 match stores {
                     Ok(stores) => {
                         recovery.stores = Some(stores);
@@ -395,7 +407,8 @@ impl OwnerRuntime {
         session.defer_publication(inherited);
         session.renderer_mut().geometry = Some(self.geometry());
         session.renderer_mut().present_frames = true;
-        self.drawing_tabs.adopt_session(&mut self.session, session, false);
+        let before = self.restored_tab_after(&drawing.key);
+        self.drawing_tabs.adopt_session(&mut self.session, session, false, before);
         self.finish_active_session_swap()?;
         let live = self.drawing_tabs.selected();
         self.register_adopted_gallery_tab(live);

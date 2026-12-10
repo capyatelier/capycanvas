@@ -235,6 +235,7 @@ impl BrowserRecovery {
 impl RecoverySession for BrowserRecovery {
     fn stores(&self) -> &SessionStores { &self.stores }
     fn active_key(&self) -> Option<String> { self.recovery.active_key().map(str::to_owned) }
+    fn saved_keys(&self) -> Vec<String> { self.recovery.manifest().drawings.iter().map(|drawing| drawing.key.clone()).collect() }
     fn next(&self, live: &[&str]) -> RecoveryStep { self.recovery.next(live) }
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { Box::pin(self.begin_drawing(key)) }
     fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { Box::pin(self.restore_drawing(ticket)) }

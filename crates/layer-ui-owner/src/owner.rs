@@ -868,6 +868,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
         active: &mut Box<UiSession<R>>,
         incoming: Box<UiSession<R>>,
         startup_drawing: bool,
+        before: Option<u64>,
     ) {
         let replace_current = startup_drawing
             || (self.startup_replaceable
@@ -887,7 +888,7 @@ impl<R: CanvasRenderer> DrawingTabStore<R> {
             if let Some(tab) = self.entries.get_mut(&old_selected) {
                 tab.parked = Some(outgoing);
             }
-            let new_id = self.tabs.add();
+            let new_id = self.tabs.insert(before);
             self.entries.insert(
                 new_id,
                 OwnerTab { parked: None },
@@ -2893,7 +2894,7 @@ impl OwnerRuntime {
         let previous_identity = gallery::DocumentIdentity::of_session(&self.session);
         let incoming_identity = gallery::DocumentIdentity::of_session(&session);
         self.drawing_tabs
-            .adopt_session(&mut self.session, session, startup_drawing);
+            .adopt_session(&mut self.session, session, startup_drawing, None);
         if self.drawing_tabs.selected() == previous_selected && previous_identity != incoming_identity {
             self.clear_gallery_tab_state(previous_selected);
         }
@@ -8061,7 +8062,7 @@ mod tests {
         assert!(active.state().document_file.modified);
 
         let tab2_session = make_session(None, "tab2.capy");
-        store.adopt_session(&mut active, tab2_session, false);
+        store.adopt_session(&mut active, tab2_session, false, None);
         assert_eq!(store.order(), &[1, 2]);
         assert_eq!(store.selected(), 2);
         let tab2_checkpoint = active.engine().checkpoint();
@@ -8301,7 +8302,7 @@ mod tests {
             .dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer })
             .unwrap();
         let tab3 = make_session(None, "tab3.capy");
-        store.adopt_session(&mut active, tab3, false);
+        store.adopt_session(&mut active, tab3, false, None);
         assert_eq!(store.order(), &[2, 3]);
         assert_eq!(store.selected(), 3);
 
@@ -8348,7 +8349,7 @@ mod tests {
         )
         .unwrap();
         fresh_session.mark_startup_drawing();
-        store.adopt_session(&mut active, fresh_session, true);
+        store.adopt_session(&mut active, fresh_session, true, None);
         assert_eq!(store.order(), &[3]);
         assert!(!active.state().document_file.modified);
 

@@ -675,6 +675,7 @@ impl<S: SessionStorage> RecoveryWindow<S> {
 impl<S: SessionStorage + Send> RecoverySession for RecoveryWindow<S> where S::Lease: Send {
     fn stores(&self) -> &SessionStores { RecoveryWindow::stores(self) }
     fn active_key(&self) -> Option<String> { self.recovery.active_key().map(str::to_owned) }
+    fn saved_keys(&self) -> Vec<String> { self.recovery.manifest().drawings.iter().map(|drawing| drawing.key.clone()).collect() }
     fn next(&self, live: &[&str]) -> RecoveryStep { RecoveryWindow::next(self, live) }
     fn begin<'a>(&'a mut self, key: &'a str) -> Pending<'a, Result<RestoreTicket, String>> { ready(RecoveryWindow::begin(self, key)) }
     fn restore<'a>(&'a mut self, ticket: &'a RestoreTicket) -> Pending<'a, Result<Option<Restored>, String>> { ready(RecoveryWindow::restore(self, ticket)) }

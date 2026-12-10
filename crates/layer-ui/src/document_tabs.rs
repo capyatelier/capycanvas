@@ -80,9 +80,13 @@ impl DocumentTabs {
         id
     }
     pub fn add(&mut self) -> u64 {
+        self.insert(None)
+    }
+    pub fn insert(&mut self, before: Option<u64>) -> u64 {
         let id = self.upcoming();
         self.next = if id == crate::session_recovery::MAX_SESSION_DRAWING_ID { 1 } else { id + 1 };
-        self.order.push(id);
+        let index = before.and_then(|before| self.order.iter().position(|v| *v == before)).unwrap_or(self.order.len());
+        self.order.insert(index, id);
         self.selected = id;
         self.undo.clear();
         self.redo.clear();
