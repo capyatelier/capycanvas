@@ -7478,6 +7478,34 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_changed_while_a_new_drawings_first_frame_is_pending_reaches_the_next_layout_publish() {
+        let (dir, roots) = temp_roots("held-settings");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed
+        }));
+        owner.set_hold_presented(true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+        assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()));
+        owner.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().awaiting_document_frame.is_some()));
+
+        let view = LastView::Gallery { location: None, route: GalleryRoute::Trash };
+        owner.dispatch(UiAction::SetGalleryLastView { view: view.clone() });
+        assert!(settle_until(&mut owner, |owner| owner.session().state().settings.last_view == view));
+        let height = owner.session().state().workspace.layout.header_presentation.height + 7.0;
+        owner.dispatch(UiAction::MeasureHeader { height, items: Vec::new() });
+        for _ in 0..8 {
+            owner.turn();
+        }
+        assert!(owner.runtime().awaiting_document_frame.is_some(), "the new drawing's first frame is still pending");
+        assert_eq!(owner.runtime().snapshot.settings.settings.last_view, view, "the layout publish carries the setting changed during the wait");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn new_drawing_dialog_placeholder_matches_saved_filename_across_listing_and_tabs() {
         let (dir, roots) = temp_roots("untitled-name-parity");
         let gallery_dir = roots.fallback_gallery();

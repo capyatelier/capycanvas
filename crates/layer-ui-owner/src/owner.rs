@@ -1695,7 +1695,7 @@ impl OwnerRuntime {
         if change.regions & layer_ui::regions::SETTINGS != 0 { self.request_language(); }
         self.dispatch_host_requests(&mut change);
         if self.awaiting_document_frame.is_some() {
-            self.pending_regions |= change.regions;
+            self.batch_regions |= change.regions;
             self.batch_force_notify |= batched;
             return;
         }
