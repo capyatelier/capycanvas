@@ -1807,6 +1807,17 @@ impl GalleryState {
         }
     }
 
+    pub fn return_to_drawing_folder(&mut self, drawing: &GalleryRef) {
+        if self.screen != ScreenMode::Canvas || !self.folders.iter().any(|folder| folder.id == drawing.folder) {
+            return;
+        }
+        if !self.folder_in_location(&drawing.folder, self.active_location.as_ref()) {
+            self.active_location = (!self.folder_in_location(&drawing.folder, None)).then(|| drawing.folder.clone());
+        }
+        self.route = stack_parent(&drawing.entry.0).map_or(GalleryRoute::Root, |stack| GalleryRoute::Stack { name: stack.to_owned() });
+        self.leave_missing_stack();
+    }
+
     pub fn leave_missing_stack(&mut self) {
         let GalleryRoute::Stack { name } = &self.route else { return };
         let existing = self.existing_stack_names();

@@ -1745,3 +1745,27 @@ fn nested_folders_show_drawings_and_direct_subfolders_with_subtree_counts_and_le
     state.leave_missing_stack();
     assert_eq!(state.route, GalleryRoute::Stack { name: "Studies/Faces".into() });
 }
+
+#[test]
+fn returning_from_a_drawing_shows_its_folder_or_the_nearest_one_left() {
+    let home = FolderId::primary();
+    let mut state = GalleryState {
+        screen: ScreenMode::Canvas,
+        folders: vec![GalleryFolder { id: home.clone(), role: FolderRole::Primary, kind: GalleryFolderKind::OnDevice, access: GalleryAccessState::Ready }],
+        subdirectories: vec![(home.clone(), "Studies".to_owned())],
+        drawings: vec![drawing(home.clone(), "Studies/Sky.capy", "Sky", Some("Studies"), 300)],
+        ..Default::default()
+    };
+    let at = |path: &str| GalleryRef { folder: home.clone(), entry: GalleryEntryId::new(path).unwrap() };
+    state.return_to_drawing_folder(&at("Studies/Sky.capy"));
+    assert_eq!(state.route, GalleryRoute::Stack { name: "Studies".into() });
+    state.route = GalleryRoute::Root;
+    state.return_to_drawing_folder(&at("Studies/Faces/Gone.capy"));
+    assert_eq!(state.route, GalleryRoute::Stack { name: "Studies".into() }, "a deleted folder falls back to its nearest parent");
+    state.route = GalleryRoute::Root;
+    state.return_to_drawing_folder(&GalleryRef { folder: FolderId("removed".into()), entry: GalleryEntryId::new("Studies/Sky.capy").unwrap() });
+    assert_eq!(state.route, GalleryRoute::Root, "a removed location keeps the last view");
+    state.screen = ScreenMode::Gallery;
+    state.return_to_drawing_folder(&at("Studies/Sky.capy"));
+    assert_eq!(state.route, GalleryRoute::Root, "entering the gallery any other way keeps the last view");
+}

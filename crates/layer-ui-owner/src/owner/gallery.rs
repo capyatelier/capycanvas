@@ -1962,7 +1962,14 @@ impl OwnerRuntime {
         }
     }
 
+    fn return_to_drawing_folder(&mut self) {
+        if let Some(drawing) = self.session.state().document_file.origin.gallery_ref() {
+            self.gallery.state.return_to_drawing_folder(&drawing);
+        }
+    }
+
     fn open_gallery_screen(&mut self) {
+        self.return_to_drawing_folder();
         self.gallery.state.rename = None;
         self.gallery.state.select_mode = false;
         self.gallery.state.clear_selection();
@@ -2628,6 +2635,7 @@ impl OwnerRuntime {
         if !self.gallery.is_enabled() || !self.session.state().document_file.origin.is_gallery() {
             return false;
         }
+        self.return_to_drawing_folder();
         let keep_recovery = self.begin_closing_gallery_tab(closing_tab);
         self.clear_gallery_tab_state(closing_tab);
         self.retire_last_gallery_tab_to_idle(closing_tab, keep_recovery);
@@ -7102,6 +7110,63 @@ mod tests {
                 && owner.runtime().gallery.state.drawings.len() == 2
         }));
 
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn returning_to_the_gallery_from_a_drawing_shows_the_drawing_folder() {
+        let (dir, roots) = temp_roots("return-to-folder");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        let a_ref = |owner: &OwnerFixture| owner.runtime().gallery.state.drawings.iter().find(|d| d.name == "A").map(|d| (d.id.clone(), d.stack.clone()));
+        create_named_drawing(&mut owner, "A", None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_writes.is_empty() && a_ref(owner).is_some()));
+        let mut parent: Option<String> = None;
+        for name in ["Studies", "Faces"] {
+            owner.dispatch(UiAction::Gallery {
+                action: GalleryAction::CreateFolder { folder: None, name: Some(name.into()), parent: parent.clone() },
+            });
+            let path = stack_join(parent.as_deref(), name);
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.route == GalleryRoute::Stack { name: path.clone() }));
+            parent = Some(path);
+        }
+        let (a, _) = a_ref(&owner).unwrap();
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Stack { targets: vec![a], into_stack: Some("Studies/Faces".into()) } });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.in_flight_writes.is_empty() && a_ref(owner).and_then(|(_, stack)| stack).as_deref() == Some("Studies/Faces")
+        }));
+        let faces = GalleryRoute::Stack { name: "Studies/Faces".into() };
+        let open_a_from_root = |owner: &mut OwnerFixture| {
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::SelectLocation { folder: None } });
+            let (a, _) = a_ref(owner).unwrap();
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: a.clone() } });
+            assert!(settle_until(owner, |owner| {
+                owner.runtime().gallery.state.screen == ScreenMode::Canvas
+                    && owner.session().state().document_file.origin.gallery_ref().as_ref() == Some(&a)
+            }));
+            assert_eq!(owner.runtime().gallery.state.route, GalleryRoute::Root);
+        };
+        let shown_after = |owner: &mut OwnerFixture, path: &str| {
+            assert!(settle_until(owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery), "{path}");
+            owner.runtime().gallery.state.route.clone()
+        };
+        open_a_from_root(&mut owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert_eq!(shown_after(&mut owner, "Gallery button"), faces);
+        open_a_from_root(&mut owner);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert_eq!(shown_after(&mut owner, "switch to the gallery"), faces);
+        open_a_from_root(&mut owner);
+        let tab = owner.runtime().drawing_tabs.selected();
+        owner.send(OwnerMsg::CloseDrawingTab(tab.to_string()));
+        assert_eq!(shown_after(&mut owner, "close the tab"), faces);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::SelectLocation { folder: None } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Canvas));
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert_eq!(shown_after(&mut owner, "new drawing"), GalleryRoute::Root);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
