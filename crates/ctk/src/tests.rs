@@ -2980,6 +2980,33 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
 }
 
 #[test]
+fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() {
+    use crate::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
+    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+        ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
+    );
+    let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
+    let mut comps = crate::Components::<ToyComponent>::new();
+    comps.push(ToyComponent::Button(ToyButton {
+        tx: TransformId::ROOT, rect, node_id: accesskit::NodeId(2), builds: 0, a11y_calls: 0, pointer_calls: 0,
+    }));
+    let mouse = PointerSource::Mouse { button: MouseButton::Primary };
+    let style = DefaultTheme::dark().tooltip_style(DefaultClass, SurfaceTone::Opaque);
+    let mut hits = crate::OwnedHits::new();
+    hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Pointer, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
+    shell.set_canvas_cursor_hint(CursorIcon::Hidden);
+    let mut hover = |shell: &mut crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey>, held: bool, pos: [f32; 2], now: u64| {
+        shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &hits, held, Some(pos), Some(mouse),
+            crate::KeyModifiers::default(), &[], 1, now, &style, |_| None);
+        shell.desired_cursor()
+    };
+    assert_eq!(hover(&mut shell, false, [20.0, 20.0], 10), CursorIcon::Pointer);
+    assert_eq!(hover(&mut shell, true, [20.0, 20.0], 20), CursorIcon::Pointer, "a presented frame during the press keeps the pressed part's cursor");
+    assert_eq!(hover(&mut shell, true, [150.0, 80.0], 30), CursorIcon::Pointer, "the press owns the cursor until it ends");
+    assert_eq!(hover(&mut shell, false, [150.0, 80.0], 40), CursorIcon::Hidden, "after the press, hover resolves the canvas cursor again");
+}
+
+#[test]
 fn each_pointer_device_keeps_its_own_cursor_decision() {
     use crate::{CursorDevice, DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
     let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(

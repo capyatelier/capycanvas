@@ -593,6 +593,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 Some(CaptureCursor::UnderPointer(owner)) if source.is_none_or(|s| owner.matches_continuation(s)) =>
                     { self.set_hovered_cursor(effective_pos.and_then(|p| hits.hit_and_cursor(p, scrolls, source)).map(|(_, _, cursor)| cursor)); }
                 Some(CaptureCursor::UnderPointer(_)) => {}
+                _ if has_active_drag && effective_pos.is_some() => {}
                 _ => { self.set_hovered_cursor(next.map(|(_, _, cursor)| cursor)); }
             }
             components.route_hover(next.map(|(hit, _, _)| (hit.owner.clone(), hit.target.clone())));
