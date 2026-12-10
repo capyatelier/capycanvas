@@ -81,6 +81,7 @@ struct Bar {
     sidebar_expanded: bool,
     sidebar_folders: usize,
     sidebar_scroll_y: f32,
+    scroll_y: f32,
     chrome_hidden: bool,
     hover: Option<GalleryPart>,
     header_size: HeaderSize,
@@ -101,6 +102,7 @@ impl Bar {
             sidebar_expanded: true,
             sidebar_folders: 1,
             sidebar_scroll_y: 0.0,
+            scroll_y: 0.0,
             chrome_hidden: false,
             hover: None,
             header_size: HeaderSize::default(),
@@ -251,7 +253,7 @@ impl Bar {
             drag_ghost: None,
             arrangement: None,
             scroll_key: ScrollAreaKey(1),
-            scroll_offset_y: 0.0,
+            scroll_offset_y: self.scroll_y,
             scrollbar_presentation: None,
             sidebar_scrollbar_presentation: None,
             scroll_transforms: &pool,
@@ -1083,31 +1085,72 @@ fn add_folder_follows_the_last_row_and_sticks_to_the_list_bottom_only_on_overflo
 }
 
 #[test]
-fn sidebar_edge_uses_the_toolbar_separator_token_and_thickness_in_both_themes() {
+fn the_desktop_sidebar_is_a_full_height_nav_column_beside_a_drawings_side_bar_with_no_lines_until_the_grid_scrolls() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let dark = theme.palette.dark;
+        let tokens = theme.gallery_tokens();
+        let gray_below = |levels: f32| luminance(tokens.background.0.map(|v| v - levels / 255.0));
+        assert!(luminance(tokens.sidebar_fill.0) <= gray_below(7.5), "dark={dark}: the sidebar sits a clear step below the drawings' ground");
+        assert!(tokens.sidebar_fill.0[2] - tokens.sidebar_fill.0[0] > tokens.background.0[2] - tokens.background.0[0], "dark={dark}: the sidebar is cooler");
         let separator = ctk::SeparatorCatalog::separator_style(&theme, crate::CapySeparator::Border, ctk::SurfaceTone::Opaque);
-        for folders in [1, 40] {
-            let (mounted, assembly) = Bar { sidebar_progress: 1.0, sidebar_folders: folders, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
-            let panel = mounted.spec.sidebar.unwrap();
-            let edge = Rect::new(panel.max_x() - separator.thickness, panel.y, separator.thickness, panel.height);
-            let drawn = assembly.list.commands.iter().position(|cmd| matches!(cmd,
-                DrawCmd::QuadSdf { rect, fill, .. } if same_rect(*rect, edge) && *fill == separator.color.0));
-            let drawn = drawn.unwrap_or_else(|| panic!("dark={}: the sidebar edge is drawn like a toolbar divider", theme.palette.dark));
-            let covering: Vec<_> = assembly.list.commands[drawn + 1..].iter().filter_map(|cmd| match cmd {
-                DrawCmd::QuadSdf { rect, .. } if !rect.intersect(edge).is_empty() => Some(*rect),
-                _ => None,
-            }).collect();
-            assert!(covering.is_empty(), "dark={} folders={folders}: nothing covers the sidebar edge: {covering:?}", theme.palette.dark);
+        let thin = |q: &&Quad| q.rect.width.min(q.rect.height) <= separator.thickness + 0.01 && [tokens.bar_border.0, separator.color.0].contains(&q.fill);
+        for rtl in [false, true] {
+            for order in [WindowControlOrder::RIGHT, WindowControlOrder::LEFT] {
+                for (sidebar_progress, select_mode) in [(1.0, false), (1.0, true), (0.0, false)] {
+                    let shape = Bar { grid: Grid::Tiles, viewport: [1440.0, 420.0], rtl, order, sidebar_progress, select_mode, ..Bar::desktop(1440.0, ROOT) };
+                    let case = format!("dark={dark} rtl={rtl} order={order:?} sidebar={sidebar_progress} select={select_mode}");
+                    let (mounted, assembly) = shape.mount_scene(&theme);
+                    let spec = mounted.spec;
+                    let bar = spec.top_bar;
+                    let band = Rect::new(0.0, 0.0, 1440.0, bar.height);
+                    let strip = spec.sidebar.map(|column| Rect::new(column.x, 0.0, column.width, bar.height));
+                    match spec.sidebar {
+                        Some(column) => {
+                            assert!(column.y == 0.0 && column.height == 420.0 && (column.x == 0.0) != rtl, "{case}: a full-height column on the leading side: {column:?}");
+                            let edge = if rtl { column.x } else { column.max_x() };
+                            assert!(bar.y == 0.0 && (if rtl { bar.x == 0.0 && bar.max_x() == edge } else { bar.x == edge && bar.max_x() == 1440.0 }), "{case}: the bar starts at the sidebar's edge: {bar:?} {column:?}");
+                            let nav = |rect: Rect| quads(&assembly).iter().any(|q| same_rect(q.rect, rect) && q.fill == tokens.sidebar_fill.0);
+                            assert!(nav(strip.unwrap()) && nav(Rect::new(column.x, bar.height, column.width, column.height - bar.height)), "{case}: the column has the sidebar tone");
+                        }
+                        None => assert!(same_rect(bar, band) && strip.is_none(), "{case}: the bar spans the window: {bar:?}"),
+                    }
+                    let drawn = quads(&assembly);
+                    assert!(drawn.iter().any(|q| same_rect(q.rect, Rect::new(0.0, 0.0, 1440.0, 420.0)) && q.fill == tokens.background.0), "{case}: the drawings' ground");
+                    assert!(!drawn.iter().any(|q| same_rect(q.rect.union(bar), q.rect) && q.fill != tokens.background.0 && q.rect.height < 420.0), "{case}: the bar shows the drawings' ground");
+                    let in_strip = |r: Rect| strip.is_some_and(|s| same_rect(s.union(r), s));
+                    let in_bar = |r: Rect| same_rect(bar.union(r), bar);
+                    let capy = part_rect(&mounted.bar_parts, GalleryPart::Capy).unwrap();
+                    assert!(if strip.is_some() { in_strip(capy) } else { in_bar(capy) }, "{case}: Capy {capy:?}");
+                    for (part, rect) in &mounted.bar_parts {
+                        let leading = (rect.x + rect.width * 0.5 < 720.0) != rtl;
+                        let expected_strip = strip.is_some() && (*part == GalleryPart::Capy || matches!(part, GalleryPart::WindowControl(_)) && leading);
+                        assert!(if expected_strip { in_strip(*rect) } else { in_bar(*rect) }, "{case}: {part:?} {rect:?} strip={strip:?} bar={bar:?}");
+                    }
+                    assert!(mounted.bar_parts.iter().any(|(part, _)| *part == if select_mode { GalleryPart::SelectToggle } else { GalleryPart::NewDrawing }), "{case}");
+                    let mid_y = bar.height * 0.5;
+                    let free = |x: &f32| mounted.bar_parts.iter().all(|(_, rect)| !rect.contains([*x, mid_y]));
+                    let gap_x = (0..).map(|i| bar.x + bar.width * 0.5 + i as f32 * 8.0).take_while(|x| *x < bar.max_x()).find(free).expect("an empty stretch of bar");
+                    let mut empty = vec![[gap_x, mid_y]];
+                    if let Some(strip) = strip {
+                        empty.push([if rtl { strip.x + 4.0 } else { strip.max_x() - 4.0 }, mid_y]);
+                    }
+                    for point in empty {
+                        assert!(mounted.bar_parts.iter().all(|(_, rect)| !rect.contains(point)), "{case}: {point:?} is empty");
+                        assert!(assembly.hits.caption_at(point, &[], None), "{case}: the empty band at {point:?} moves the window");
+                    }
+                    assert!(!assembly.hits.caption_at([capy.x + capy.width * 0.5, capy.y + capy.height * 0.5], &[], None), "{case}: Capy is not caption");
+                    let reach = strip.map_or(band, |s| s.union(band));
+                    let column = spec.sidebar.unwrap_or(band);
+                    let lines: Vec<_> = quads(&assembly).into_iter().filter(|q| thin(&q) && !(q.rect.intersect(reach).is_empty() && q.rect.intersect(column).is_empty())).collect();
+                    assert!(lines.is_empty(), "{case}: no lines at rest: {:?}", lines.iter().map(|q| q.rect).collect::<Vec<_>>());
+                    let scrolled = Bar { scroll_y: 120.0, ..shape.clone_shape() }.mount_scene(&theme).1;
+                    let hairline = Rect::new(bar.x, bar.max_y() - separator.thickness, bar.width, separator.thickness);
+                    let under: Vec<_> = quads(&scrolled).into_iter().filter(|q| thin(&q) && !q.rect.intersect(reach).is_empty()).map(|q| q.rect).collect();
+                    assert_eq!(under.len(), 1, "{case}: one hairline under the bar while scrolled: {under:?}");
+                    assert!(same_rect(under[0], hairline), "{case}: {under:?} {hairline:?}");
+                }
+            }
         }
-        let (mounted, assembly) = Bar { sidebar_progress: 1.0, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
-        let bar = mounted.spec.top_bar;
-        let underline = Rect::new(bar.x, bar.max_y() - separator.thickness, bar.width, separator.thickness);
-        assert!(
-            assembly.list.commands.iter().any(|cmd| matches!(cmd,
-                DrawCmd::QuadSdf { rect, fill, .. } if same_rect(*rect, underline) && *fill == separator.color.0)),
-            "dark={}: the top bar edge matches the sidebar edge",
-            theme.palette.dark
-        );
     }
 }
 

@@ -114,8 +114,10 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         return (parts, None);
     }
 
-    ctx.declare(panel).fill(tokens.bar_fill).finish();
+    let fill = if content.phone { tokens.bar_fill } else { tokens.sidebar_fill };
+    ctx.declare(panel).fill(fill).finish();
     let line = theme.metrics.spacing.separator;
+    let rule = if content.phone { line } else { 0.0 };
     let panel_hit = controls.hit(GalleryPart::SidebarPanel);
     if ctx.interactive {
         ctx.hit_unconditional_cursor(panel, CursorIcon::Default, panel_hit);
@@ -127,7 +129,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         let trash_h = if trash.is_empty() {
             0.0
         } else {
-            line + SIDEBAR_PAD_Y * 2.0 + trash.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
+            rule + SIDEBAR_PAD_Y * 2.0 + trash.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
         };
         let list = Rect::new(panel.x, panel.y, panel.width, (panel.height - trash_h).max(0.0));
         let inner_x = panel.x + SIDEBAR_PAD_X;
@@ -188,7 +190,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         if let Some((index, item, row, stuck)) = add_row {
             if stuck {
                 ctx.declare(Rect::new(list.x, shown.max_y(), list.width, list.max_y() - shown.max_y()))
-                    .fill(tokens.bar_fill)
+                    .fill(fill)
                     .finish();
                 paint_separator(ctx, theme, Rect::new(inner_x, shown.max_y(), inner_w, line), CapySeparator::Border);
             }
@@ -196,8 +198,10 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         }
 
         if !trash.is_empty() {
-            paint_separator(ctx, theme, Rect::new(inner_x, list.max_y(), inner_w, line), CapySeparator::Border);
-            let mut y = list.max_y() + line + SIDEBAR_PAD_Y;
+            if content.phone {
+                paint_separator(ctx, theme, Rect::new(inner_x, list.max_y(), inner_w, rule), CapySeparator::Border);
+            }
+            let mut y = list.max_y() + rule + SIDEBAR_PAD_Y;
             for (index, item) in trash {
                 let row = Rect::new(inner_x, y, inner_w, item.height());
                 parts.extend(paint_row(ctx, controls, theme, tokens, content, index, item, row, children));
@@ -206,8 +210,10 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         }
         scrollbar_track
     });
-    let border_x = if content.rtl { panel.x } else { panel.max_x() - line };
-    paint_separator(ctx, theme, Rect::new(border_x, panel.y, line, panel.height), CapySeparator::Border);
+    if content.phone {
+        let border_x = if content.rtl { panel.x } else { panel.max_x() - line };
+        paint_separator(ctx, theme, Rect::new(border_x, panel.y, line, panel.height), CapySeparator::Border);
+    }
 
     if scrim.is_none() && ctx.interactive {
         let edge = if content.rtl { panel.x } else { panel.max_x() };

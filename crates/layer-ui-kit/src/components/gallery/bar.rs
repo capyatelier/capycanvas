@@ -412,6 +412,10 @@ impl BarRow {
         rect
     }
 
+    fn lead_from(&mut self, edge: f32) {
+        self.lead = if self.rtl { self.lead.min(edge) } else { self.lead.max(edge) };
+    }
+
     fn inset_trail(&mut self, inset: f32) {
         self.trail += if self.rtl { inset } else { -inset };
     }
@@ -433,19 +437,23 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
 ) -> Vec<(GalleryPart, Rect)> {
     let bar = spec.top_bar;
     let bare = content.chrome_hidden && !content.select_mode;
-    if !bare {
-        ctx.declare(bar).fill(tokens.bar_fill).finish();
-        ctx.declare(Rect::new(bar.x, bar.max_y() - 1.0, bar.width, 1.0))
-            .fill(tokens.bar_border)
-            .finish();
-    }
     let inner_top = content.safe_area.top;
     let center_y = inner_top + (bar.height - inner_top).max(0.0) * 0.5;
     if spec.phone {
+        if !bare {
+            ctx.declare(bar).fill(tokens.bar_fill).finish();
+            ctx.declare(Rect::new(bar.x, bar.max_y() - 1.0, bar.width, 1.0))
+                .fill(tokens.bar_border)
+                .finish();
+        }
         return paint_phone_bar(ctx, controls, theme, tokens, spec, content, center_y, children);
     }
+    let band = Rect::new(spec.viewport.x, bar.y, spec.viewport.width, bar.height);
+    if let Some(strip) = spec.sidebar_strip() {
+        ctx.declare(strip).fill(tokens.sidebar_fill).finish();
+    }
     if ctx.interactive {
-        ctx.window_drag_hit(bar, controls.hit(GalleryPart::DragRegion));
+        ctx.window_drag_hit(band, controls.hit(GalleryPart::DragRegion));
     }
 
     let size = content.header_size;
@@ -466,11 +474,11 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     };
     let reach: [f32; 2] = std::array::from_fn(|side| (insets[side] + gap(side)).max(safe[side] + size.item_gap()));
     if let Some(side) = (0..2).find(|&side| !bare && beside_controls(side)) {
-        let x = if side == 0 { reach[0] - divider_gap - separator } else { bar.max_x() - reach[1] + divider_gap };
+        let x = if side == 0 { band.x + reach[0] - divider_gap - separator } else { band.max_x() - reach[1] + divider_gap };
         paint_header_divider(ctx, theme, Rect::new(x, center_y - metrics.tile * 0.5, separator, metrics.tile));
     }
-    let left = reach[0];
-    let right = bar.max_x() - reach[1];
+    let left = band.x + reach[0];
+    let right = band.max_x() - reach[1];
     let mut row = BarRow {
         center_y,
         lead: if content.rtl { right } else { left },
@@ -488,6 +496,8 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
         paint_new(ctx, controls, theme, new, new, size, content, children);
         parts.push((GalleryPart::NewDrawing, new));
     }
+
+    row.lead_from(if content.rtl { bar.max_x() - gm::GRID_PAD_DESKTOP } else { bar.x + gm::GRID_PAD_DESKTOP });
 
     if !bare {
         for chip in bar_actions(content).iter().rev() {
@@ -510,7 +520,7 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
         class_standard: CapyWindowControl::Flat,
         class_close: CapyWindowControl::Flat,
         metrics,
-        viewport_width: bar.width,
+        viewport_width: band.width,
         chrome: content.chrome,
     };
     let labels = content.window_control_labels;

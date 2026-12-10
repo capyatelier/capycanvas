@@ -1406,7 +1406,7 @@ impl GalleryScreenComponent {
             && let Some(toward) = match key.keysym { KEYSYM_LEFT => Some(-1.0), KEYSYM_RIGHT => Some(1.0), _ => None }
             && let Some((spec, _)) = self.layout
         {
-            let width = SidebarResize::stepped(ctx.state().gallery_sidebar_width, rtl, spec.top_bar.width, toward);
+            let width = SidebarResize::stepped(ctx.state().gallery_sidebar_width, rtl, spec.viewport.width, toward);
             return Update::intent(AppIntent::from(UiAction::GallerySidebarWidth { width })).with_consumed(true).with_rebuild();
         }
         let current = self.focused_item_index(ctx, gallery.items.len());
@@ -4136,11 +4136,11 @@ mod tests {
                 now += 1_000_000_000;
                 let built = host.build_scene(viewport, 1.0, Some(false), now);
                 edges = built.scene.display_list.commands.iter().filter_map(|c| match c {
-                    ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.width <= 1.01 && rect.height >= 600.0 => Some(rect.max_x()),
+                    ctk_scene::DrawCmd::QuadSdf { rect, .. } if rect.x == 0.0 && rect.height >= 600.0 && rect.width < viewport[0] => Some(rect.max_x()),
                     _ => None,
                 }).collect();
             }
-            assert_eq!(edges.len(), 1, "one sidebar edge: {edges:?}");
+            assert_eq!(edges.len(), 1, "one sidebar column: {edges:?}");
             edges[0]
         };
         assert_eq!(edge(&mut host), SIDEBAR_WIDTH);

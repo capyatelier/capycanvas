@@ -360,20 +360,20 @@ impl GalleryLayoutSpec {
         let vp = Rect::from_size(viewport);
         let phone_portrait = phone && viewport[1] >= viewport[0];
         let top_h = if phone { gm::PHONE_TOP_BAR_HEIGHT } else { header_size.height() };
-        let top_bar = Rect::new(0.0, 0.0, viewport[0], safe_area.top + top_h);
+        let band = Rect::new(0.0, 0.0, viewport[0], safe_area.top + top_h);
         let t = sidebar_progress.clamp(0.0, 1.0);
         let (sidebar, sidebar_scrim, content_x, content_w) = if phone {
             if t > 0.001 {
                 let drawer_w = (viewport[0] * 0.82).clamp(SIDEBAR_WIDTH.min(viewport[0]), 320.0);
-                let drawer_h = (viewport[1] - top_bar.max_y()).max(0.0);
+                let drawer_h = (viewport[1] - band.max_y()).max(0.0);
                 let x = if rtl {
                     viewport[0] - drawer_w * t
                 } else {
                     -drawer_w * (1.0 - t)
                 };
                 (
-                    Some(Rect::new(x, top_bar.max_y(), drawer_w, drawer_h)),
-                    Some(Rect::new(0.0, top_bar.max_y(), viewport[0], drawer_h)),
+                    Some(Rect::new(x, band.max_y(), drawer_w, drawer_h)),
+                    Some(Rect::new(0.0, band.max_y(), viewport[0], drawer_h)),
                     0.0,
                     viewport[0],
                 )
@@ -383,11 +383,10 @@ impl GalleryLayoutSpec {
         } else {
             let panel_w = (sidebar_width * t).round().min((viewport[0] - gm::SIDEBAR_MIN_GRID_WIDTH).max(0.0));
             if panel_w > 0.5 {
-                let panel_h = (viewport[1] - top_bar.max_y()).max(0.0);
                 let panel_x = if rtl { viewport[0] - panel_w } else { 0.0 };
                 let cx = if rtl { 0.0 } else { panel_w };
                 (
-                    Some(Rect::new(panel_x, top_bar.max_y(), panel_w, panel_h)),
+                    Some(Rect::new(panel_x, 0.0, panel_w, viewport[1])),
                     None,
                     cx,
                     (viewport[0] - panel_w).max(1.0),
@@ -396,6 +395,7 @@ impl GalleryLayoutSpec {
                 (None, None, 0.0, viewport[0])
             }
         };
+        let top_bar = if phone { band } else { Rect::new(content_x, band.y, content_w, band.height) };
         let mut cursor_y = top_bar.max_y();
         let banner = has_banner.then(|| {
             let rect = Rect::new(content_x, cursor_y, content_w, gm::BANNER_HEIGHT);
@@ -495,6 +495,16 @@ impl GalleryLayoutSpec {
 
     pub fn cell_rect_in_viewport(&self, index: usize, scroll_offset_y: f32) -> Rect {
         self.cell_rect_in_content(index).translate(0.0, -scroll_offset_y)
+    }
+
+    pub fn sidebar_strip(&self) -> Option<Rect> {
+        self.sidebar.filter(|_| !self.phone).map(|column| Rect::new(column.x, column.y, column.width, self.top_bar.height))
+    }
+
+    pub fn sidebar_body(&self) -> Option<Rect> {
+        let column = self.sidebar?;
+        let top = self.sidebar_strip().map_or(column.y, |strip| strip.max_y());
+        Some(Rect::new(column.x, top, column.width, (column.max_y() - top).max(0.0)))
     }
 
     pub fn preview_rect_for_cell(&self, cell: Rect) -> Rect {
@@ -726,6 +736,12 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         None
     };
 
+    if !spec.phone && !(content.chrome_hidden && !content.select_mode) && scroll_scope.offset_y > 0.0 {
+        let line = theme.metrics.spacing.separator;
+        let bar = spec.top_bar;
+        ctx.declare(Rect::new(bar.x, bar.max_y() - line, bar.width, line)).fill(tokens.bar_border).finish();
+    }
+
     let bottom_bar_parts = if let Some(bottom_bar) = spec.bottom_bar {
         bar::paint_bottom_bar(
             ctx,
@@ -742,7 +758,7 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         Vec::new()
     };
 
-    let (sidebar_parts, sidebar_scrollbar_track) = if let Some(panel) = spec.sidebar {
+    let (sidebar_parts, sidebar_scrollbar_track) = if let Some(panel) = spec.sidebar_body() {
         sidebar::paint_sidebar(
             ctx,
             &mut controls,

@@ -807,11 +807,12 @@ fn an_overflowing_gallery_sidebar_shows_a_panel_scrollbar_that_reveals_on_hover_
         host.build_scene(viewport, 1.0, Some(true), 0);
         host
     };
+    let part = |host: &WorkspaceHost, part: GalleryPart| {
+        host.latest_layout().hits.iter().find_map(|(rect, hit)| (host.latest_layout().parts.gallery(*hit) == Some(part)).then_some(*rect))
+    };
     let build = |host: &mut WorkspaceHost, now| {
         let built = host.build_scene(viewport, 1.0, Some(true), now);
-        let band = host.latest_layout().hits.iter().find_map(|(rect, hit)| {
-            (host.latest_layout().parts.gallery(*hit) == Some(GalleryPart::SidebarScrollbar)).then_some(*rect)
-        });
+        let band = part(host, GalleryPart::SidebarScrollbar);
         (built, band)
     };
     let bar = |built: &crate::BuiltScene, band: ctk_scene::Rect| {
@@ -834,6 +835,12 @@ fn an_overflowing_gallery_sidebar_shows_a_panel_scrollbar_that_reveals_on_hover_
     let mut host = host_with(60);
     let (idle, band) = build(&mut host, SETTLED);
     let band = band.expect("overflowing rows show a scrollbar on the sidebar edge");
+    let column = part(&host, GalleryPart::SidebarPanel).expect("the sidebar column");
+    let capy = part(&host, GalleryPart::Capy).expect("Capy in the sidebar's strip");
+    assert!(
+        column.x == 0.0 && column.y >= capy.max_y() && band.y >= column.y && band.max_x() <= column.max_x() && column.max_x() - band.max_x() <= band.width,
+        "the bar runs down the column's trailing edge below the strip: bar {band:?} column {column:?} capy {capy:?}"
+    );
     assert!(bar(&idle, band).is_none(), "the bar waits for the pointer like a panel's");
     assert!(host.pointer_hover(Some([band.x + band.width * 0.5, band.y + 8.0]), SETTLED + 1_000_000).needs_rebuild);
     let (shown, _) = build(&mut host, SETTLED + 2_000_000);

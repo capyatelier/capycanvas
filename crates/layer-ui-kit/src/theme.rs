@@ -27,6 +27,7 @@ pub struct ProgressStyle {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GalleryTokens {
     pub background: Color,
+    pub sidebar_fill: Color,
     pub bar_fill: Color,
     pub bar_border: Color,
     pub tile_edge: Border,
@@ -93,6 +94,7 @@ const COMMAND_BAR_SHADOW: [f32; 3] = [8.0, 24.0, 0.20];
 const COLOR_STRIP_SHADOW: [f32; 3] = [2.0, 12.0, 0.25];
 const DIAL_MARKER_RING_ALPHA: f32 = 0.65;
 const STACK_SHEET_TINTS: [f32; 2] = [0.7, 0.4];
+const GALLERY_SIDEBAR_SHADE: [f32; 3] = [8.0, 8.0, 4.0];
 const PROGRESS_TRACK_HEIGHT: f32 = 8.0;
 const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
 const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
@@ -1457,8 +1459,11 @@ impl CapyTheme {
         let (m, c) = (&self.metrics, &self.palette);
         let t = &m.typography;
         let background = alpha_over(c.view, c.panel_opaque, 0.5);
+        let [red, green, blue, alpha] = background.0;
+        let [shade_red, shade_green, shade_blue] = GALLERY_SIDEBAR_SHADE.map(|levels| levels / 255.0);
         GalleryTokens {
             background,
+            sidebar_fill: Color::rgba(red - shade_red, green - shade_green, blue - shade_blue, alpha),
             bar_fill: c.panel_opaque,
             bar_border: c.border,
             tile_edge: Border::new(c.text.with_alpha(0.16), m.border.standard),
