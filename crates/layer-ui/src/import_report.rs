@@ -307,6 +307,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_UNRECOGNIZED_DATA_KEPT),
             key.clone(),
         ),
+        ImportReportKind::UnsupportedLayerPixels => (
+            "unsupported_layer_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_UNSUPPORTED_EXPRESSION_COLOR),
+            String::new(),
+        ),
         ImportReportKind::DamagedLayerSkipped => (
             "damaged_layer_skipped".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_LAYERS),

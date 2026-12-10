@@ -399,6 +399,7 @@ documents-import-report-text-without-pixels = Kayıtlı pikseli olmayan metin
 documents-import-report-smart-object-without-pixels = Kayıtlı pikseli olmayan akıllı nesne
 documents-import-report-unsupported-adjustment = Desteklenmeyen ayarlama
 documents-import-report-unsupported-fill = Desteklenmeyen dolgu katmanı
+documents-import-report-unsupported-expression-color = Desteklenmeyen ifade rengi
 documents-import-report-unrecognized-data = Tanınmayan Photoshop verisi
 documents-import-report-unrecognized-data-kept = Tanınmayan Photoshop verisi, pikseller korundu
 documents-import-report-damaged-layers = Hasarlı katmanlar atlandı

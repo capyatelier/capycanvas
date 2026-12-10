@@ -402,6 +402,7 @@ documents-import-report-text-without-pixels = Testo senza pixel salvati
 documents-import-report-smart-object-without-pixels = Oggetto avanzato senza pixel salvati
 documents-import-report-unsupported-adjustment = Regolazione non supportata
 documents-import-report-unsupported-fill = Livello di riempimento non supportato
+documents-import-report-unsupported-expression-color = Colore di espressione non supportato
 documents-import-report-unrecognized-data = Dati Photoshop non riconosciuti
 documents-import-report-unrecognized-data-kept = Dati Photoshop non riconosciuti, pixel mantenuti
 documents-import-report-damaged-layers = Livelli danneggiati saltati

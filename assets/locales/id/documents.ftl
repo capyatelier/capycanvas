@@ -545,6 +545,7 @@ documents-import-report-text-without-pixels = Teks tanpa piksel tersimpan
 documents-import-report-smart-object-without-pixels = Smart object tanpa piksel tersimpan
 documents-import-report-unsupported-adjustment = Penyesuaian tidak didukung
 documents-import-report-unsupported-fill = Lapisan isi tidak didukung
+documents-import-report-unsupported-expression-color = Warna ekspresi tidak didukung
 documents-import-report-unrecognized-data = Data Photoshop tidak dikenal
 documents-import-report-unrecognized-data-kept = Data Photoshop tidak dikenal, piksel dipertahankan
 documents-import-report-damaged-layers = Lapisan rusak dilewati

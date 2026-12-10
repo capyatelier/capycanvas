@@ -72,11 +72,24 @@ pub struct OffscreenAttr {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Packing {
+pub enum Packing {
     Mask,
     Color,
     Gray,
     Ink,
+}
+
+pub fn packing(attr: &OffscreenAttr, is_mask: bool) -> Option<Packing> {
+    if attr.bit_packed {
+        return None;
+    }
+    match (is_mask, attr.first_channels, attr.second_channels) {
+        (true, 1, 0) | (true, 0, 1) => Some(Packing::Mask),
+        (false, 1, 4) => Some(Packing::Color),
+        (false, 1, 1) => Some(Packing::Gray),
+        (false, 1, 0) => Some(Packing::Ink),
+        _ => None,
+    }
 }
 
 pub struct DecodedClipBitmap {
@@ -117,23 +130,14 @@ pub fn decode_clip_bitmap(
     attr: &OffscreenAttr,
     blocks: &[Option<&[u8]>],
     raw_exta_bytes: u64,
-    is_mask: bool,
+    packing: Packing,
     version: Version,
     max_dim: u32,
     admission: &mut ClipAdmission,
     cancelled: &AtomicBool,
 ) -> Result<DecodedClipBitmap, PsdImportError> {
     check_cancelled(cancelled)?;
-    if attr.bit_packed {
-        return Err(PsdImportError::Parse(PsdError::Unsupported("1-bit Clip Studio tile packing".into())));
-    }
-    let packing = match (is_mask, attr.first_channels, attr.second_channels) {
-        (true, 1, 0) | (true, 0, 1) => Packing::Mask,
-        (false, 1, 4) => Packing::Color,
-        (false, 1, 1) => Packing::Gray,
-        (false, 1, 0) => Packing::Ink,
-        _ => return Err(PsdImportError::Parse(PsdError::Unsupported("Unsupported Clip Studio channel packing".into()))),
-    };
+    let is_mask = packing == Packing::Mask;
     let (grid_w, grid_h) = (usize::try_from(attr.grid_w).unwrap_or(usize::MAX), usize::try_from(attr.grid_h).unwrap_or(usize::MAX));
     if grid_w.checked_mul(grid_h) != Some(blocks.len()) {
         return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile count does not match grid".into())));

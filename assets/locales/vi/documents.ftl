@@ -399,6 +399,7 @@ documents-import-report-text-without-pixels = Văn bản không có điểm ản
 documents-import-report-smart-object-without-pixels = Smart Object không có điểm ảnh lưu sẵn
 documents-import-report-unsupported-adjustment = Điều chỉnh không hỗ trợ
 documents-import-report-unsupported-fill = Lớp tô không hỗ trợ
+documents-import-report-unsupported-expression-color = Màu biểu thị không hỗ trợ
 documents-import-report-unrecognized-data = Dữ liệu Photoshop không nhận dạng được
 documents-import-report-unrecognized-data-kept = Dữ liệu Photoshop không nhận dạng được, đã giữ điểm ảnh
 documents-import-report-damaged-layers = Đã bỏ qua lớp hỏng

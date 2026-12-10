@@ -407,6 +407,7 @@ documents-import-report-text-without-pixels = Текст без сохранён
 documents-import-report-smart-object-without-pixels = Смарт-объект без сохранённых пикселей
 documents-import-report-unsupported-adjustment = Неподдерживаемая коррекция
 documents-import-report-unsupported-fill = Неподдерживаемый слой-заливка
+documents-import-report-unsupported-expression-color = Неподдерживаемый цвет выражения
 documents-import-report-unrecognized-data = Нераспознанные данные Photoshop
 documents-import-report-unrecognized-data-kept = Нераспознанные данные Photoshop, пиксели сохранены
 documents-import-report-damaged-layers = Повреждённые слои пропущены

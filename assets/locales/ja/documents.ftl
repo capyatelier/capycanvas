@@ -400,6 +400,7 @@ documents-import-report-text-without-pixels = 保存ピクセルのないテキ�
 documents-import-report-smart-object-without-pixels = 保存ピクセルのないスマートオブジェクト
 documents-import-report-unsupported-adjustment = 未対応の調整レイヤー
 documents-import-report-unsupported-fill = 未対応の塗りつぶしレイヤー
+documents-import-report-unsupported-expression-color = 未対応の表現色
 documents-import-report-unrecognized-data = 未認識の Photoshop データ
 documents-import-report-unrecognized-data-kept = 未認識の Photoshop データ（ピクセルを保持）
 documents-import-report-damaged-layers = 破損したレイヤーをスキップ

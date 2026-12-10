@@ -155,6 +155,7 @@ pub enum ImportReportKind {
         key: String,
     },
     DamagedLayerSkipped,
+    UnsupportedLayerPixels,
     DamagedMaskSkipped,
     DamagedChannelsSkipped {
         count: u32,
@@ -223,6 +224,7 @@ impl ImportReportKind {
             | Self::UnsupportedFillWithoutPixels { .. }
             | Self::UnrecognizedLayerData { .. }
             | Self::DamagedLayerSkipped
+            | Self::UnsupportedLayerPixels
             | Self::DamagedMaskSkipped
             | Self::DamagedChannelsSkipped { .. }
             | Self::SmartFilterMaskNotApplied
@@ -401,6 +403,9 @@ impl ImportReportKind {
             Self::DamagedLayerSkipped => {
                 map.insert("kind".into(), "damaged_layer_skipped".into());
             }
+            Self::UnsupportedLayerPixels => {
+                map.insert("kind".into(), "unsupported_layer_pixels".into());
+            }
             Self::DamagedMaskSkipped => {
                 map.insert("kind".into(), "damaged_mask_skipped".into());
             }
@@ -566,6 +571,7 @@ impl ImportReportKind {
                 key: req_str("key")?,
             },
             "damaged_layer_skipped" => Self::DamagedLayerSkipped,
+            "unsupported_layer_pixels" => Self::UnsupportedLayerPixels,
             "damaged_mask_skipped" => Self::DamagedMaskSkipped,
             "damaged_channels_skipped" => {
                 let count = v::u32_value(v::required(map, "count")?)?;

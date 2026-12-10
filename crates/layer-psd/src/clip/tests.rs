@@ -2,7 +2,7 @@ use super::{
     container::{CLIP_MAGIC, parse_exta_blocks, parse_exta_blocks_with, scan_source},
     map::{build_psd_from_clip, preview_rgba_to_planes_with},
     sniff_clip,
-    tiles::{ClipAdmission, decode_clip_bitmap, parse_offscreen_attribute},
+    tiles::{ClipAdmission, Packing, decode_clip_bitmap, parse_offscreen_attribute},
 };
 use crate::{
     PsdImportError, PsdImportLimits, ReportGroup, ReportKind, StyleKind, SubstitutedBlend,
@@ -1160,7 +1160,7 @@ fn f2_memory_admission_sqlite_missing_overflow_preview_working_set_and_cumulativ
         &attr,
         &[Some(tile_bytes.as_slice())],
         tile_bytes.len() as u64,
-        false,
+        Packing::Color,
         Version::Psb,
         16_384,
         &mut inflate_admission,
@@ -1175,7 +1175,7 @@ fn f2_memory_admission_sqlite_missing_overflow_preview_working_set_and_cumulativ
         &attr,
         &[Some(tile_bytes.as_slice())],
         tile_bytes.len() as u64,
-        false,
+        Packing::Color,
         Version::Psb,
         16_384,
         &mut roomy_tile,
@@ -1354,6 +1354,32 @@ fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
 }
 
 #[test]
+fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_packed(10, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], 4, false);
+    b.add_packed(11, 256, 256, &[Some(compress_mask_tile(200))], 2, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut sketch = TestLayer::base(2, "Sketch");
+    sketch.render_mipmap = 10;
+    sketch.next = 3;
+    let mut screentone = TestLayer::base(3, "Screentone");
+    screentone.render_mipmap = 11;
+    b.layers = vec![root, sketch, screentone];
+
+    let outcome = import_psd_bytes(&b.build(), "tone.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let names: Vec<_> = outcome.document.artwork.occurrences.iter().map(|(_, _, o)| o.name.to_string()).collect();
+    assert_eq!(names, ["Sketch"]);
+    let sketch = outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == "Sketch").then_some(o)).unwrap();
+    assert_eq!(sample_paint_rgba(&outcome.document, sketch, 10, 10), [10, 20, 30, 255]);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(ReportKind::UnsupportedLayerPixels, Some("Screentone"))]);
+    assert_eq!(ReportKind::UnsupportedLayerPixels.group(), ReportGroup::NotImported);
+}
+
+#[test]
 fn f5_mid_run_cancellation_aborts_source_sqlite_overflow_exta_and_preview() {
     struct CancelAfterReads {
         data: Vec<u8>,
@@ -1529,8 +1555,6 @@ fn clip_limits_budget_cancellation_and_bad_tiles() {
     let mut bl = TestLayer::base(2, "Mono");
     bl.render_mipmap = 10;
     bit_packed.layers = vec![br, bl];
-    assert!(matches!(
-        import_psd_bytes(&bit_packed.build(), "mono.clip", &PsdImportLimits::default(), &cancel),
-        Err(PsdImportError::Parse(_))
-    ));
+    let mono = import_psd_bytes(&bit_packed.build(), "mono.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    assert!(mono.report.items.iter().any(|i| i.kind == ReportKind::UnsupportedLayerPixels && i.layer_name.as_deref() == Some("Mono")));
 }

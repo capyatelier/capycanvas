@@ -1,7 +1,7 @@
 use crate::{
     clip::{
         container::{BinReader, ClipIndex, parse_exta_blocks, read_source_bounded},
-        tiles::{ClipAdmission, DecodedClipBitmap, decode_clip_bitmap, parse_offscreen_attribute},
+        tiles::{ClipAdmission, DecodedClipBitmap, decode_clip_bitmap, packing, parse_offscreen_attribute},
     },
     error::PsdImportError,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header, try_alloc_zeroed},
@@ -51,6 +51,7 @@ pub enum ClipLayerExtra {
     ToneEffect,
     DamagedMask,
     DamagedLayer,
+    UnreadableLayer,
     VectorWithoutPixels,
     FrameWithoutPixels,
     ThreeDWithoutPixels,
@@ -551,6 +552,7 @@ enum BitmapLookup {
     Absent,
     Decoded(DecodedClipBitmap),
     Damaged,
+    Unreadable,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -564,10 +566,11 @@ fn resolve_and_decode_bitmap(
     let Some((block_key, attr_bytes)) = meta.offscreen.get(&offscr_id) else { return Ok(BitmapLookup::Damaged) };
     let Some(&(offset, len)) = index.exta.get(block_key) else { return Ok(BitmapLookup::Damaged) };
     let Some(attr) = parse_offscreen_attribute(attr_bytes) else { return Ok(BitmapLookup::Damaged) };
+    let Some(packing) = packing(&attr, is_mask) else { return Ok(BitmapLookup::Unreadable) };
     admission.check_working(len)?;
     let raw = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
     let Some(blocks) = parse_exta_blocks(&raw, cancelled)? else { return Ok(BitmapLookup::Damaged) };
-    decode_clip_bitmap(&attr, &blocks, raw.len() as u64, is_mask, version, max_dim, admission, cancelled).map(BitmapLookup::Decoded)
+    decode_clip_bitmap(&attr, &blocks, raw.len() as u64, packing, version, max_dim, admission, cancelled).map(BitmapLookup::Decoded)
 }
 
 fn decode_preview_source_rgba(png: &[u8], limits: &PsdImportLimits, available_budget: u64, cancelled: &AtomicBool) -> Result<Option<(u32, u32, Vec<u8>)>, PsdImportError> {
@@ -827,6 +830,7 @@ fn build_layer_record(
                 has_pixels = true;
             }
             BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
+            BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
             BitmapLookup::Absent | BitmapLookup::Decoded(_) => {}
         }
     }
@@ -841,6 +845,7 @@ fn build_layer_record(
             channels.extend(mbmp.channels);
         }
         BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedMask),
+        BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
         BitmapLookup::Absent => {}
     }
 

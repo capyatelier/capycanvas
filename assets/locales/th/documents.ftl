@@ -396,6 +396,7 @@ documents-import-report-text-without-pixels = ข้อความที่ไ�
 documents-import-report-smart-object-without-pixels = สมาร์ตอ็อบเจกต์ที่ไม่มีพิกเซลบันทึกไว้
 documents-import-report-unsupported-adjustment = การปรับแต่งที่ไม่รองรับ
 documents-import-report-unsupported-fill = เลเยอร์สีเติมที่ไม่รองรับ
+documents-import-report-unsupported-expression-color = สีการแสดงผลที่ไม่รองรับ
 documents-import-report-unrecognized-data = ข้อมูล Photoshop ที่ไม่รู้จัก
 documents-import-report-unrecognized-data-kept = ข้อมูล Photoshop ที่ไม่รู้จัก (เก็บพิกเซลไว้)
 documents-import-report-damaged-layers = ข้ามเลเยอร์ที่เสียหาย

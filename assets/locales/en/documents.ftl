@@ -405,6 +405,7 @@ documents-import-report-text-without-pixels = Text without stored pixels
 documents-import-report-smart-object-without-pixels = Smart object without stored pixels
 documents-import-report-unsupported-adjustment = Unsupported adjustment
 documents-import-report-unsupported-fill = Unsupported fill layer
+documents-import-report-unsupported-expression-color = Unsupported expression color
 documents-import-report-unrecognized-data = Unrecognized Photoshop data
 documents-import-report-unrecognized-data-kept = Unrecognized Photoshop data, kept pixels
 documents-import-report-damaged-layers = Damaged layers skipped

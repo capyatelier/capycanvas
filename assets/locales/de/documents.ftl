@@ -405,6 +405,7 @@ documents-import-report-text-without-pixels = Text ohne gespeicherte Pixel
 documents-import-report-smart-object-without-pixels = Smartobjekt ohne gespeicherte Pixel
 documents-import-report-unsupported-adjustment = Nicht unterstützte Korrektur
 documents-import-report-unsupported-fill = Nicht unterstützte Füllebene
+documents-import-report-unsupported-expression-color = Nicht unterstützte Ausdrucksfarbe
 documents-import-report-unrecognized-data = Unbekannte Photoshop-Daten
 documents-import-report-unrecognized-data-kept = Unbekannte Photoshop-Daten, Pixel behalten
 documents-import-report-damaged-layers = Beschädigte Ebenen übersprungen

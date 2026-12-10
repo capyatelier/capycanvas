@@ -1783,6 +1783,7 @@ impl TreeBuildContext<'_> {
             for extra in extras {
                 let skip_kind = match extra {
                     ClipLayerExtra::DamagedLayer => Some(ReportKind::DamagedLayerSkipped),
+                    ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                     ClipLayerExtra::VectorWithoutPixels => Some(ReportKind::VectorWithoutPixels),
                     ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
                     ClipLayerExtra::ThreeDWithoutPixels => Some(ReportKind::ThreeDWithoutPixels),
@@ -2318,6 +2319,7 @@ impl TreeBuildContext<'_> {
             let kind = match extra {
                 ClipLayerExtra::ToneEffect => Some(ReportKind::ToneEffect),
                 ClipLayerExtra::DamagedMask => Some(ReportKind::DamagedMaskSkipped),
+                ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 _ => None,
             };
             if let Some(kind) = kind {

@@ -400,6 +400,7 @@ documents-import-report-text-without-pixels = 저장된 픽셀이 없는 텍스�
 documents-import-report-smart-object-without-pixels = 저장된 픽셀이 없는 스마트 오브젝트
 documents-import-report-unsupported-adjustment = 지원되지 않는 조정 레이어
 documents-import-report-unsupported-fill = 지원되지 않는 칠 레이어
+documents-import-report-unsupported-expression-color = 지원되지 않는 표현색
 documents-import-report-unrecognized-data = 인식할 수 없는 Photoshop 데이터
 documents-import-report-unrecognized-data-kept = 인식할 수 없는 Photoshop 데이터(픽셀 유지)
 documents-import-report-damaged-layers = 손상된 레이어 건너뜀

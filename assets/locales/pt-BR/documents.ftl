@@ -405,6 +405,7 @@ documents-import-report-text-without-pixels = Texto sem pixels salvos
 documents-import-report-smart-object-without-pixels = Objeto inteligente sem pixels salvos
 documents-import-report-unsupported-adjustment = Ajuste não suportado
 documents-import-report-unsupported-fill = Camada de preenchimento não suportada
+documents-import-report-unsupported-expression-color = Cor de expressão não suportada
 documents-import-report-unrecognized-data = Dados do Photoshop não reconhecidos
 documents-import-report-unrecognized-data-kept = Dados do Photoshop não reconhecidos, pixels mantidos
 documents-import-report-damaged-layers = Camadas danificadas ignoradas

@@ -399,6 +399,7 @@ documents-import-report-text-without-pixels = 無已儲存像素的文字
 documents-import-report-smart-object-without-pixels = 無已儲存像素的智慧型物件
 documents-import-report-unsupported-adjustment = 不支援的調整圖層
 documents-import-report-unsupported-fill = 不支援的填色圖層
+documents-import-report-unsupported-expression-color = 不支援的表現色
 documents-import-report-unrecognized-data = 未辨識的 Photoshop 資料
 documents-import-report-unrecognized-data-kept = 未辨識的 Photoshop 資料（已保留像素）
 documents-import-report-damaged-layers = 已略過損毀的圖層
