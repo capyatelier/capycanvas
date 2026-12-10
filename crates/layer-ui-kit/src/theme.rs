@@ -1071,6 +1071,7 @@ pub enum CapyButton {
     Destructive,
     Pill,
     Ghost,
+    GhostDestructive,
     Tile,
     ImageChoice,
     CircleIcon,
@@ -1082,6 +1083,7 @@ pub enum CapyButton {
     Chip,
     Raised,
     Secondary,
+    SecondaryDestructive,
     AlertControl,
     Suggested,
     Response,
@@ -1541,12 +1543,17 @@ impl ButtonCatalog for CapyTheme {
                     [s.radius, s.pad_x] = m.form.response_radius_pad;
                 }
             }
-            CapyButton::Destructive => {
+            CapyButton::Destructive | CapyButton::SecondaryDestructive => {
                 let [rest, hover, press] = DESTRUCTIVE_BUTTON_FILL_ALPHA;
                 s.fill = c.destructive.with_alpha(if pre { press } else if hov { hover } else { rest });
                 s.border = if self.high_contrast { self.std_border(c.destructive) } else { Border::NONE };
                 set_fg(&mut s, c.destructive);
-                s.text = t.header;
+                if class == CapyButton::SecondaryDestructive {
+                    s.text = t.label;
+                    s.pad_x = m.form.footer_button_pad;
+                } else {
+                    s.text = t.header;
+                }
             }
             CapyButton::Header | CapyButton::PaneHeader => {
                 s.fill = if sel { c.header_selection } else { Color::TRANSPARENT };
@@ -1567,9 +1574,11 @@ impl ButtonCatalog for CapyTheme {
                 s.text = t.label;
                 s.pad_x = m.spacing.lg;
             }
-            CapyButton::Ghost => {
+            CapyButton::Ghost | CapyButton::GhostDestructive => {
                 s.fill = Color::TRANSPARENT;
-                if sel {
+                if class == CapyButton::GhostDestructive {
+                    set_fg(&mut s, c.destructive);
+                } else if sel {
                     set_fg(&mut s, c.accent);
                 }
                 s.text = t.label;
@@ -1687,7 +1696,7 @@ impl ButtonCatalog for CapyTheme {
             } else if hov {
                 s.fill = alpha_over(s.fill, c.accent_fg, ACCENT_BUTTON_HOVER_ALPHA);
             }
-        } else if class != CapyButton::Destructive && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised | CapyButton::ColorStrip)) {
+        } else if !matches!(class, CapyButton::Destructive | CapyButton::SecondaryDestructive) && (sel || !matches!(class, CapyButton::AlertControl | CapyButton::WindowClose | CapyButton::Response | CapyButton::Raised | CapyButton::ColorStrip)) {
             if pre {
                 s.fill = alpha_over(s.fill, c.text, press_a);
             } else if hov && !(class == CapyButton::Pill && sel) {

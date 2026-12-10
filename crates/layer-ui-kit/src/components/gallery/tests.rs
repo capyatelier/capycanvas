@@ -218,14 +218,14 @@ impl Bar {
             has_selection: self.select_mode,
             chrome_hidden: self.chrome_hidden,
             import_label: "Import",
-            share_label: Some("Share…"),
+            share_label: Some("Export…"),
             duplicate_label: "Duplicate",
             stack_label: "Stack",
-            move_to_primary_label: None,
-            ungroup_label: None,
+            move_to_primary_label: Some("Move to folder…"),
+            ungroup_label: Some("Ungroup"),
             delete_label: "Delete",
             can_stack_selection: true,
-            can_move_selection: false,
+            can_move_selection: true,
             can_import: true,
             can_create: true,
             can_select: true,
@@ -447,6 +447,125 @@ fn secondary_bar_buttons_stand_out_from_the_gallery_bar_in_both_themes() {
         let alpha = fill.0[3];
         let lift = (0..3).map(|i| (fill.0[i] - bar.0[i]).abs() * alpha * 255.0).fold(0.0, f32::max);
         assert!(lift >= 10.0, "Select and Import show their fill on the bar (dark: {}, lift {lift:.1})", theme.palette.dark);
+    }
+}
+
+struct DrawnButton<'a> {
+    face: Option<([f32; 4], ctk_scene::Radii, ctk_scene::ShapeKind)>,
+    label: Option<&'a ctk_scene::TextRun>,
+    icon_tint: Option<[f32; 4]>,
+}
+
+fn drawn_button(cmds: &[DrawCmd], rect: Rect) -> DrawnButton<'_> {
+    let inside = |r: Rect| r.intersect(rect) == r;
+    DrawnButton {
+        face: cmds.iter().find_map(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect: r, radii, shape, fill, .. } if same_rect(*r, rect) && fill[3] > 0.0 => Some((*fill, *radii, *shape)),
+            _ => None,
+        }),
+        label: cmds.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if inside(run.rect) => Some(run),
+            _ => None,
+        }),
+        icon_tint: cmds.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect: r, tint, .. } if inside(*r) => Some(*tint),
+            _ => None,
+        }),
+    }
+}
+
+#[test]
+fn select_bar_actions_use_the_browsing_bar_button_classes_on_desktop_and_phone() {
+    use ctk::ButtonCatalog;
+    const DESKTOP: [GalleryPart; 8] = [
+        GalleryPart::BulkShare,
+        GalleryPart::BulkDuplicate,
+        GalleryPart::BulkStack,
+        GalleryPart::BulkMoveToPrimary,
+        GalleryPart::BulkUngroup,
+        GalleryPart::BulkDelete,
+        GalleryPart::SelectAll,
+        GalleryPart::SelectToggle,
+    ];
+    const PHONE: [GalleryPart; 5] =
+        [GalleryPart::BulkStack, GalleryPart::BulkShare, GalleryPart::BulkDelete, GalleryPart::BulkMore, GalleryPart::SelectToggle];
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let style = |class| theme.button_style(class, ctk::SurfaceTone::Opaque, ctk::Interaction::NONE);
+        let (bar, destructive, c) = (style(crate::CapyButton::Secondary), style(crate::CapyButton::Destructive), &theme.palette);
+        let ink = |part| match part {
+            GalleryPart::BulkDelete => (destructive.fill.0, c.destructive.0),
+            GalleryPart::SelectToggle => (c.accent.0, c.accent_fg.0),
+            _ => (bar.fill.0, bar.text_color.0),
+        };
+        let (browsing, scene) = Bar::desktop(1440.0, ROOT).mount_scene(&theme);
+        let select_rect = part_rect(&browsing.bar_parts, GalleryPart::SelectToggle).unwrap();
+        let select = drawn_button(&scene.list.commands, select_rect);
+        let (face, label) = (select.face.expect("Select has a face"), select.label.expect("Select has a label"));
+        assert_eq!(face.0, bar.fill.0, "Select is a bar button");
+        let line = |run: &ctk_scene::TextRun| (run.rect.y, run.rect.height, run.font_size, run.font_weight, run.baseline);
+        let import = drawn_button(&scene.list.commands, part_rect(&browsing.bar_parts, GalleryPart::Import).unwrap());
+        assert_eq!((import.face, import.label.map(line)), (Some(face), Some(line(label))));
+
+        let even = |rects: &[Rect], case: &str| {
+            for pair in rects.windows(2) {
+                assert_eq!(pair[1].x - pair[0].max_x(), gm::BAR_GAP, "{case}: {pair:?}");
+            }
+        };
+        let (selecting, scene) = Bar { select_mode: true, ..Bar::desktop(1440.0, STACK) }.mount_scene(&theme);
+        let rects: Vec<Rect> = DESKTOP
+            .iter()
+            .map(|&part| part_rect(&selecting.bar_parts, part).unwrap_or_else(|| panic!("{part:?} missing from {:?}", selecting.bar_parts)))
+            .collect();
+        even(&rects, "desktop");
+        for (part, rect) in DESKTOP.into_iter().zip(rects) {
+            let drawn = drawn_button(&scene.list.commands, rect);
+            let case = format!("dark={} desktop {part:?}", c.dark);
+            let (fill, fg) = ink(part);
+            assert_eq!((drawn.face, rect.height), (Some((fill, face.1, face.2)), select_rect.height), "{case}");
+            assert_eq!(drawn.label.map(|run| (line(run), run.color)), Some((line(label), fg)), "{case}");
+            assert_eq!(drawn.icon_tint, None, "{case} has no icon");
+        }
+
+        for (form, viewport) in [("portrait", [360.0, 780.0]), ("landscape", [780.0, 360.0])] {
+            let landscape = viewport[0] > viewport[1];
+            let phone = |select_mode, hover| Bar { select_mode, hover, viewport, ..Bar::phone(viewport[0], ROOT) }.mount_scene(&theme);
+            let actions = |mounted: &GalleryMountedLayout| if landscape { mounted.bar_parts.clone() } else { mounted.bottom_bar_parts.clone() };
+            let (browsing, scene) = phone(false, Some(GalleryPart::More));
+            let more_rect = part_rect(&browsing.bar_parts, GalleryPart::More).unwrap();
+            let more = drawn_button(&scene.list.commands, more_rect);
+            let (more_face, more_tint) = (more.face.expect("a hovered More shows its face"), more.icon_tint.expect("More has an icon"));
+            let (mounted, scene) = phone(true, None);
+            let parts = actions(&mounted);
+            let rects: Vec<Rect> =
+                PHONE.iter().map(|&part| part_rect(&parts, part).unwrap_or_else(|| panic!("{form}: {part:?} missing from {parts:?}"))).collect();
+            even(&rects[..if landscape { PHONE.len() } else { PHONE.len() - 1 }], form);
+            for (part, &rect) in PHONE.into_iter().zip(&rects) {
+                let case = format!("dark={} {form} {part:?}", c.dark);
+                let drawn = drawn_button(&scene.list.commands, rect);
+                assert_eq!((rect.height, centre_y(rect)), (rects[0].height, centre_y(rects[0])), "{case}");
+                if part == GalleryPart::SelectToggle {
+                    assert_eq!((drawn.face.map(|face| face.0), drawn.label.map(|run| run.color)), (Some(c.accent.0), Some(c.accent_fg.0)), "{case}");
+                    continue;
+                }
+                let tint = if part == GalleryPart::BulkDelete { c.destructive.0 } else { more_tint };
+                assert_eq!((drawn.face, drawn.icon_tint, [rect.width, rect.height]), (None, Some(tint), [more_rect.width, more_rect.height]), "{case} is a flat icon button");
+                let (hovered, scene) = phone(true, Some(part));
+                let rect = part_rect(&actions(&hovered), part).unwrap();
+                assert_eq!(drawn_button(&scene.list.commands, rect).face, Some(more_face), "{case} hovers like More");
+            }
+            let (bar, lead) = if landscape {
+                let (hovered, scene) = phone(true, Some(GalleryPart::Capy));
+                let capy = part_rect(&hovered.bar_parts, GalleryPart::Capy).unwrap();
+                let face = scene.list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, fill, .. } if fill[3] > 0.0 && rect.intersect(capy) == *rect => Some(*rect),
+                    _ => None,
+                });
+                (mounted.spec.top_bar, face.expect("a hovered Capy shows its face").x)
+            } else {
+                (mounted.spec.bottom_bar.expect("phone portrait selection bar"), rects[0].x)
+            };
+            assert_eq!(bar.max_x() - rects[PHONE.len() - 1].max_x(), lead - bar.x, "{form}: Done sits as far in as the leading control");
+        }
     }
 }
 
