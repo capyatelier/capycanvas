@@ -13,6 +13,7 @@ const EDGE_SCROLL_SPEED: f32 = 240.0;
 const EDGE_SCROLL_MAX_STEP_NS: u64 = 50_000_000;
 const INDICATOR_LINE_MAX_THICKNESS: f32 = 4.0;
 pub const SPRING_LOAD_NS: u64 = 600_000_000;
+pub const SLOT_REST_NS: u64 = 150_000_000;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct DropSlot {
@@ -115,11 +116,12 @@ pub struct ReorderDrag<S> {
     pub grab: Rect,
     contact: PointerSource,
     moved_ns: u64,
+    rest: Option<(usize, u64)>,
 }
 
 impl<S> ReorderDrag<S> {
     pub fn pickup(source: S, event: &PointerEvent, grab: Rect) -> Self {
-        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, contact: event.source, moved_ns: event.now_ns }
+        Self { drag: DirectDrag::pointer(source, event, [grab.x, grab.y]), grab, contact: event.source, moved_ns: event.now_ns, rest: None }
     }
 
     pub fn source(&self) -> &S { &self.drag.payload }
@@ -151,6 +153,17 @@ impl<S> ReorderDrag<S> {
                 Update::intent(ReorderStep::Cancelled).with_release().with_rebuild()
             }
         }
+    }
+
+    pub fn rest_over(&mut self, slot: Option<usize>, now_ns: u64) -> Option<u64> {
+        if self.rest.map(|(resting, _)| resting) == slot { return None; }
+        self.rest = slot.map(|slot| (slot, now_ns));
+        slot.map(|_| now_ns.saturating_add(SLOT_REST_NS))
+    }
+
+    pub fn rested_slot(&self, now_ns: u64) -> Option<usize> {
+        let (slot, since) = self.rest?;
+        (self.drag.is_released() || now_ns >= since.saturating_add(SLOT_REST_NS)).then_some(slot)
     }
 
     pub fn edge_scroll(&mut self, viewport: Rect, now_ns: u64) -> f32 {
@@ -254,6 +267,23 @@ mod tests {
         assert!(zone.contains([200.0, 275.0]));
         assert!(!zone.contains([110.0, 275.0]));
         assert!(!zone.contains([200.0, 205.0]));
+    }
+
+    #[test]
+    fn a_slot_counts_as_rested_once_the_pointer_stays_over_it_for_the_rest_time_or_drops_there() {
+        let at = |phase, now_ns| PointerEvent::touch(1, phase, [50., 200.], [400., 600.], now_ns);
+        let mut drag = ReorderDrag::pickup(0u8, &at(PointerPhase::Down, 0), Rect::new(0., 150., 100., 100.));
+        assert_eq!(drag.rest_over(Some(3), 1_000), Some(1_000 + SLOT_REST_NS));
+        assert_eq!(drag.rest_over(Some(3), 2_000), None);
+        assert_eq!(drag.rested_slot(SLOT_REST_NS), None);
+        assert_eq!(drag.rested_slot(1_000 + SLOT_REST_NS), Some(3));
+        assert_eq!(drag.rest_over(Some(4), 3_000), Some(3_000 + SLOT_REST_NS));
+        assert_eq!(drag.rested_slot(1_000 + SLOT_REST_NS), None);
+        assert_eq!(drag.rest_over(None, 4_000), None);
+        assert_eq!(drag.rested_slot(u64::MAX), None);
+        assert_eq!(drag.rest_over(Some(5), 5_000), Some(5_000 + SLOT_REST_NS));
+        let _ = drag.track(&at(PointerPhase::Up, 6_000), || 0);
+        assert_eq!(drag.rested_slot(6_000), Some(5));
     }
 
     #[test]

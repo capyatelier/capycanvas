@@ -115,6 +115,14 @@ struct GalleryDrag {
     arrangement: Arrangement,
 }
 
+impl GalleryDrag {
+    fn settle(&mut self, now_ns: u64) {
+        if let Some(cell) = self.reorder.rested_slot(now_ns) {
+            self.arrangement.move_gap_to(cell);
+        }
+    }
+}
+
 pub(crate) struct GalleryScreenComponent {
     scroll_transforms: StableTransformPool<ScrollAreaKey>,
     drag: Option<GalleryDrag>,
@@ -426,6 +434,9 @@ impl GalleryScreenComponent {
         let loc = &snap.settings.localization;
         let phone = f.resolved.is_some_and(|r| r.phone.is_some());
         let rtl = f.chrome.rtl;
+        if let Some(drag) = self.drag.as_mut() {
+            drag.settle(f.now_ns);
+        }
 
         let item_strings: Vec<(String, String)> = gallery
             .items
@@ -872,12 +883,19 @@ impl GalleryScreenComponent {
                     }
                 }
                 self.sidebar_drop_target = self.find_sidebar_drop_target(gallery, pos);
-                self.drop_target = if self.sidebar_drop_target.is_some() { None } else { self.aim(gallery, pos) };
+                self.drop_target = None;
+                if self.sidebar_drop_target.is_none() {
+                    let (target, rested_at) = self.aim(gallery, pos, event.now_ns);
+                    self.drop_target = target;
+                    if let Some(due) = rested_at {
+                        update.push_intent(AppIntent::ScheduleGalleryReflow(due));
+                    }
+                }
                 Some(update.with_consumed(true))
             }
             Some(ReorderStep::Dropped(pos)) => {
                 let sidebar_target = self.find_sidebar_drop_target(gallery, pos);
-                let target = if sidebar_target.is_some() { None } else { self.aim(gallery, pos) };
+                let target = if sidebar_target.is_some() { None } else { self.aim(gallery, pos, event.now_ns).0 };
                 let over_back = matches!(gallery.route, GalleryRoute::Stack { .. })
                     && self.bar_parts.iter().any(|(part, rect)| {
                         let leaves = match part {
@@ -961,16 +979,17 @@ impl GalleryScreenComponent {
         }
     }
 
-    fn aim(&mut self, gallery: &GalleryView, pos: [f32; 2]) -> Option<usize> {
-        let target = self.find_stack_drop_target(gallery, &self.drag.as_ref()?.arrangement, pos);
-        if target.is_none()
-            && let Some((spec, offset)) = self.layout
-            && let Some(arrangement) = self.drag.as_mut().map(|drag| &mut drag.arrangement)
-            && let Some(cell) = slot_cell(&spec, offset, arrangement.slots(), pos)
-        {
-            arrangement.move_gap_to(cell);
-        }
-        target
+    fn aim(&mut self, gallery: &GalleryView, pos: [f32; 2], now_ns: u64) -> (Option<usize>, Option<u64>) {
+        let Some(drag) = self.drag.as_ref() else { return (None, None) };
+        let target = self.find_stack_drop_target(gallery, &drag.arrangement, pos);
+        let cell = self
+            .layout
+            .filter(|_| target.is_none())
+            .and_then(|(spec, offset)| slot_cell(&spec, offset, drag.arrangement.slots(), pos));
+        let Some(drag) = self.drag.as_mut() else { return (target, None) };
+        let rested_at = drag.reorder.rest_over(cell, now_ns);
+        drag.settle(now_ns);
+        (target, rested_at)
     }
 
     fn find_sidebar_drop_target(&self, gallery: &GalleryView, pos: [f32; 2]) -> Option<usize> {
@@ -3291,7 +3310,7 @@ mod tests {
             self.now += 400_000_000;
             let event = ctk::PointerEvent::from_source(self.source, phase, at, self.viewport, self.now);
             self.actions.extend(gallery_actions(&host.dispatch_pointer(event).ops));
-            for settle in [50_000_000, 350_000_000] {
+            for settle in [50_000_000, 200_000_000, 350_000_000] {
                 let _ = host.build_scene(self.viewport, 1.0, Some(false), self.now + settle);
             }
         }
@@ -3374,6 +3393,35 @@ mod tests {
     }
 
     #[test]
+    fn approaching_a_tile_from_its_far_side_reaches_its_centre_and_makes_a_folder() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut host = gallery_host(viewport, selecting(12));
+        let first = gallery_part_rect(&host, GalleryPart::Item(0));
+        let below = (1..12).find(|&index| gallery_part_rect(&host, GalleryPart::Item(index)).y > first.max_y()).expect("a second row");
+        let target = gallery_part_rect(&host, GalleryPart::Item(below));
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let mut actions = Vec::new();
+        let mut now = 2_000_000_000;
+        let mut send = |host: &mut WorkspaceHost, phase, at: [f32; 2]| {
+            now += 16_000_000;
+            let event = ctk::PointerEvent::from_source(mouse, phase, at, viewport, now);
+            actions.extend(gallery_actions(&host.dispatch_pointer(event).ops));
+            let _ = host.build_scene(viewport, 1.0, Some(false), now);
+        };
+        let start = rect_center(first);
+        send(&mut host, ctk::PointerPhase::Down, start);
+        send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]]);
+        send(&mut host, ctk::PointerPhase::Move, [target.x + target.width * 0.5, target.max_y() - 4.0]);
+        assert_eq!(gallery_part_rect(&host, GalleryPart::Item(below)), target, "passing over its far edge leaves the tile in place");
+        send(&mut host, ctk::PointerPhase::Move, rect_center(target));
+        send(&mut host, ctk::PointerPhase::Up, rect_center(target));
+        assert_eq!(
+            actions,
+            vec![GalleryAction::Stack { targets: vec![sample_ref(&format!("D{below}")), sample_ref("D0")], into_stack: None }]
+        );
+    }
+
+    #[test]
     fn a_drop_on_the_gap_a_tile_is_still_sliding_out_of_reorders_instead_of_making_a_folder() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut host = gallery_host(viewport, selecting(8));
@@ -3389,9 +3437,11 @@ mod tests {
         send(&mut host, ctk::PointerPhase::Down, start, 2_000_000_000);
         send(&mut host, ctk::PointerPhase::Move, [start[0] + 16.0, start[1]], 2_016_000_000);
         send(&mut host, ctk::PointerPhase::Move, [third.x + 3.0, rect_center(third)[1]], 2_032_000_000);
+        let rested = 2_032_000_000 + ctk::SLOT_REST_NS;
+        let _ = host.build_scene(viewport, 1.0, Some(false), rested);
         assert_eq!(gallery_part_rect(&host, GalleryPart::Item(1)), second, "the slide has only begun");
-        send(&mut host, ctk::PointerPhase::Move, rect_center(second), 2_033_000_000);
-        send(&mut host, ctk::PointerPhase::Up, rect_center(second), 2_034_000_000);
+        send(&mut host, ctk::PointerPhase::Move, rect_center(second), rested + 1_000_000);
+        send(&mut host, ctk::PointerPhase::Up, rect_center(second), rested + 2_000_000);
         assert_eq!(
             actions,
             vec![GalleryAction::Reorder {

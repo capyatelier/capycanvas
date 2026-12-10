@@ -2058,6 +2058,9 @@ impl WorkspaceHost {
                             )),
                         );
                     }
+                    AppIntent::ScheduleGalleryReflow(due) => {
+                        self.components.schedule(ctk::hash_key("gallery-reflow-dwell"), Some((due, ctk::Update::consumed().with_rebuild())));
+                    }
                     AppIntent::FireLibrarySpringLoad(anchor) => {
                         if let Some((source, opener)) = crate::brush_library::fire_spring_load(&mut self.state) {
                             let mut nested = WindowOutcome::default();
