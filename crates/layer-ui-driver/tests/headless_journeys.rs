@@ -5326,7 +5326,7 @@ fn psd_gallery_import_summary_tile_marks_first_open_and_first_save_in_light_and_
         app.dispatch(UiAction::Gallery { action: GalleryAction::Import }).unwrap();
         assert!(
             settled(&|s| s.gallery.import_progress.as_ref().is_some_and(|p| p.current == 2 && p.total == 4)),
-            "{form} {theme:?}: Import progress row shows Importing 2 of 4"
+            "{form} {theme:?}: Import progress row shows Converting 2 of 4"
         );
         sync_present();
         let progress_tree = headless.accessibility().latest_tree().unwrap();

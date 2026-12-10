@@ -353,12 +353,12 @@ documents-flats-name = Grundfarben
 documents-undo-tab-reorder = Tab-Anordnung rückgängig machen
 documents-redo-tab-reorder = Tab-Anordnung wiederholen
 
-documents-import-report-title = Mit Änderungen importiert
+documents-import-report-title = Teilweise konvertiert
 documents-import-report-subtitle = „{ $name }“ · { $count ->
     [one] { $count } Ebene
    *[other] { $count } Ebenen
     }
-documents-import-report-clean-notice = „{ $name }“ mit allen Ebenen importiert.
+documents-import-report-clean-notice = „{ $name }“ vollständig und fehlerfrei konvertiert.
 documents-import-report-place-no-image = Öffnen Sie Photoshop-Dateien als Zeichnung oder ziehen Sie sie auf Zeichnungen, um sie zu importieren.
 documents-import-report-saved-image = Gespeichertes PSD-Bild
 documents-import-report-no-saved-image = Diese Datei hat kein gespeichertes Bild
@@ -372,7 +372,7 @@ documents-import-report-notes-label = Importhinweise
 documents-import-report-hidden = ausgeblendet
 documents-import-report-not-imported-heading = Nicht importiert
 documents-import-report-not-imported-sub = das Bild ändert sich
-documents-import-report-converted-heading = Konvertiert
+documents-import-report-converted-heading = Geändert
 documents-import-report-converted-sub = erhalten, aber in anderer Form
 documents-import-report-layer-count = { $count ->
     [one] { $count } Ebene

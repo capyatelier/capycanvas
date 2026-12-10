@@ -353,12 +353,12 @@ documents-flats-name = Colores planos
 documents-undo-tab-reorder = Deshacer orden de pestañas
 documents-redo-tab-reorder = Rehacer orden de pestañas
 
-documents-import-report-title = Importado con cambios
+documents-import-report-title = Convertido en parte
 documents-import-report-subtitle = «{ $name }» · { $count ->
     [one] { $count } capa
    *[other] { $count } capas
     }
-documents-import-report-clean-notice = Se importó «{ $name }» con todas las capas.
+documents-import-report-clean-notice = «{ $name }» se convirtió por completo sin errores.
 documents-import-report-place-no-image = Abre los archivos de Photoshop como un dibujo o suéltalos en Dibujos para importarlos.
 documents-import-report-saved-image = Imagen PSD guardada
 documents-import-report-no-saved-image = Este archivo no tiene una imagen guardada
@@ -372,7 +372,7 @@ documents-import-report-notes-label = Notas de importación
 documents-import-report-hidden = oculta
 documents-import-report-not-imported-heading = No importado
 documents-import-report-not-imported-sub = la imagen cambia
-documents-import-report-converted-heading = Convertido
+documents-import-report-converted-heading = Cambiado
 documents-import-report-converted-sub = conservado en otra forma
 documents-import-report-layer-count = { $count ->
     [one] { $count } capa

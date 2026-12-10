@@ -353,12 +353,12 @@ documents-flats-name = Cores chapadas
 documents-undo-tab-reorder = Desfazer reordenação de abas
 documents-redo-tab-reorder = Refazer reordenação de abas
 
-documents-import-report-title = Importado com alterações
+documents-import-report-title = Convertido em parte
 documents-import-report-subtitle = “{ $name }” · { $count ->
     [one] { $count } camada
    *[other] { $count } camadas
     }
-documents-import-report-clean-notice = “{ $name }” importado com todas as camadas.
+documents-import-report-clean-notice = “{ $name }” convertido por completo, sem erros.
 documents-import-report-place-no-image = Abra arquivos do Photoshop como um desenho ou solte-os em Desenhos para importá-los.
 documents-import-report-saved-image = Imagem PSD salva
 documents-import-report-no-saved-image = Este arquivo não tem imagem salva
@@ -372,7 +372,7 @@ documents-import-report-notes-label = Notas de importação
 documents-import-report-hidden = oculta
 documents-import-report-not-imported-heading = Não importado
 documents-import-report-not-imported-sub = a imagem muda
-documents-import-report-converted-heading = Convertido
+documents-import-report-converted-heading = Alterado
 documents-import-report-converted-sub = mantido em outra forma
 documents-import-report-layer-count = { $count ->
     [one] { $count } camada

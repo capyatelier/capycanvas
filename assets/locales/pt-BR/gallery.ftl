@@ -94,8 +94,8 @@ gallery-sidebar-expand = Expandir { $name }
 gallery-sidebar-collapse = Recolher { $name }
 gallery-action-new-folder = Nova pasta
 gallery-action-new-folder-prompt = Nova pasta…
-gallery-import-progress = Importando { $current } de { $total }
-gallery-import-tile-pending = Importando…
+gallery-import-progress = Convertendo { $current } de { $total }
+gallery-import-tile-pending = Convertendo…
 gallery-import-file-title = Importar “{ $name }”?
 gallery-import-file-body = Isso cria um novo desenho do Capy Canvas a partir do arquivo. O arquivo original continua como está.
 gallery-a11y-importable = { $name }, arquivo para importar
@@ -107,9 +107,9 @@ gallery-import-summary-subtitle = { $count ->
     [one] De { $count } arquivo
    *[other] De { $count } arquivos
 }
-gallery-import-summary-with-changes = Com alterações
-gallery-import-summary-with-all-layers = Com todas as camadas
-gallery-import-summary-failed = Não foi possível importar
+gallery-import-summary-with-changes = Convertidos em parte
+gallery-import-summary-with-all-layers = Convertidos por completo
+gallery-import-summary-failed = Não foi possível converter
 gallery-import-summary-unsupported = Não são desenhos nem imagens
 gallery-import-summary-show-all = Mostrar todos os { $count }
 gallery-import-reason-cancelled = Cancelado

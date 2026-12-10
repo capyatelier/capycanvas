@@ -1061,7 +1061,7 @@ mod tests {
             let built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 2_000);
             assert!(built.scene.display_list.commands.iter().any(|c| matches!(
                 c,
-                DrawCmd::TextRun(run) if run.text.as_ref() == "Imported with changes"
+                DrawCmd::TextRun(run) if run.text.as_ref() == "Partly converted"
             )));
             assert!(built.scene.display_list.commands.iter().any(|c| matches!(
                 c,

@@ -350,12 +350,12 @@ documents-flats-name = Tinte piatte
 documents-undo-tab-reorder = Annulla riordino schede
 documents-redo-tab-reorder = Ripeti riordino schede
 
-documents-import-report-title = Importato con modifiche
+documents-import-report-title = Convertito in parte
 documents-import-report-subtitle = «{ $name }» · { $count ->
     [one] { $count } livello
    *[other] { $count } livelli
     }
-documents-import-report-clean-notice = Importato «{ $name }» con tutti i livelli.
+documents-import-report-clean-notice = «{ $name }» convertito completamente senza errori.
 documents-import-report-place-no-image = Apri i file Photoshop come disegno oppure trascinali in Disegni per importarli.
 documents-import-report-saved-image = Immagine PSD salvata
 documents-import-report-no-saved-image = Questo file non ha un’immagine salvata
@@ -369,7 +369,7 @@ documents-import-report-notes-label = Note di importazione
 documents-import-report-hidden = nascosto
 documents-import-report-not-imported-heading = Non importato
 documents-import-report-not-imported-sub = l’immagine cambia
-documents-import-report-converted-heading = Convertito
+documents-import-report-converted-heading = Modificato
 documents-import-report-converted-sub = mantenuto in un’altra forma
 documents-import-report-layer-count = { $count ->
     [one] { $count } livello

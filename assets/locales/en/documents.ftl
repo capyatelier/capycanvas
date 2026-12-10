@@ -353,12 +353,12 @@ documents-flats-name = Flats
 documents-undo-tab-reorder = Undo Tab Reorder
 documents-redo-tab-reorder = Redo Tab Reorder
 
-documents-import-report-title = Imported with changes
+documents-import-report-title = Partly converted
 documents-import-report-subtitle = “{ $name }” · { $count ->
     [one] { $count } layer
    *[other] { $count } layers
     }
-documents-import-report-clean-notice = Imported “{ $name }” with all layers.
+documents-import-report-clean-notice = Fully converted “{ $name }” with no errors.
 documents-import-report-place-no-image = Open Photoshop files as a drawing, or drop them on Drawings to import them.
 documents-import-report-saved-image = Saved PSD image
 documents-import-report-no-saved-image = This file has no saved image
@@ -372,7 +372,7 @@ documents-import-report-notes-label = Import notes
 documents-import-report-hidden = hidden
 documents-import-report-not-imported-heading = Not imported
 documents-import-report-not-imported-sub = the picture changes
-documents-import-report-converted-heading = Converted
+documents-import-report-converted-heading = Changed
 documents-import-report-converted-sub = kept, but not as it was
 documents-import-report-layer-count = { $count ->
     [one] { $count } layer

@@ -1861,7 +1861,7 @@ mod tests {
             dialog: layer_ui::DialogIntent::alert(),
             target: target.clone(),
             title: "Import “Harbour.psd”?".into(),
-            message: "This makes a new Capy Canvas drawing from the file. The original file stays as it is.".into(),
+            message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
             confirm_label: "Import".into(),
             cancel_label: "Cancel".into(),
         });
@@ -1870,7 +1870,7 @@ mod tests {
         for dark in [false, true] {
             let built = host.build_scene(viewport, 1.0, Some(dark), now);
             now += 400_000_000;
-            for text in ["Import “Harbour.psd”?", "This makes a new Capy Canvas drawing from the file. The original file stays as it is."] {
+            for text in ["Import “Harbour.psd”?", "This converts the file to Capy Canvas format. The original file won’t change."] {
                 assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == text)), "{text}");
             }
         }

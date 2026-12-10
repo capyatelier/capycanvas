@@ -353,13 +353,13 @@ documents-flats-name = Заливки
 documents-undo-tab-reorder = Отменить перестановку вкладок
 documents-redo-tab-reorder = Повторить перестановку вкладок
 
-documents-import-report-title = Импортировано с изменениями
+documents-import-report-title = Частично преобразовано
 documents-import-report-subtitle = «{ $name }» · { $count ->
     [one] { $count } слой
     [few] { $count } слоя
    *[other] { $count } слоёв
     }
-documents-import-report-clean-notice = Файл «{ $name }» импортирован со всеми слоями.
+documents-import-report-clean-notice = Файл «{ $name }» полностью преобразован без ошибок.
 documents-import-report-place-no-image = Откройте файлы Photoshop как рисунок или перетащите их в Рисунки для импорта.
 documents-import-report-saved-image = Сохранённое изображение PSD
 documents-import-report-no-saved-image = В этом файле нет сохранённого изображения
@@ -373,7 +373,7 @@ documents-import-report-notes-label = Заметки импорта
 documents-import-report-hidden = скрытый
 documents-import-report-not-imported-heading = Не импортировано
 documents-import-report-not-imported-sub = изображение меняется
-documents-import-report-converted-heading = Преобразовано
+documents-import-report-converted-heading = Изменено
 documents-import-report-converted-sub = сохранено в другом виде
 documents-import-report-layer-count = { $count ->
     [one] { $count } слой

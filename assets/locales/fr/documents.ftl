@@ -353,12 +353,12 @@ documents-flats-name = Aplats
 documents-undo-tab-reorder = Annuler la réorganisation des onglets
 documents-redo-tab-reorder = Rétablir la réorganisation des onglets
 
-documents-import-report-title = Importé avec des modifications
+documents-import-report-title = Partiellement converti
 documents-import-report-subtitle = « { $name } » · { $count ->
     [one] { $count } calque
    *[other] { $count } calques
     }
-documents-import-report-clean-notice = « { $name } » importé avec tous les calques.
+documents-import-report-clean-notice = « { $name } » entièrement converti, sans erreur.
 documents-import-report-place-no-image = Ouvrez les fichiers Photoshop comme un dessin ou déposez-les dans Dessins pour les importer.
 documents-import-report-saved-image = Image PSD enregistrée
 documents-import-report-no-saved-image = Ce fichier n’a pas d’image enregistrée
@@ -372,7 +372,7 @@ documents-import-report-notes-label = Notes d’importation
 documents-import-report-hidden = masqué
 documents-import-report-not-imported-heading = Non importé
 documents-import-report-not-imported-sub = l’image change
-documents-import-report-converted-heading = Converti
+documents-import-report-converted-heading = Modifié
 documents-import-report-converted-sub = conservé sous une autre forme
 documents-import-report-layer-count = { $count ->
     [one] { $count } calque

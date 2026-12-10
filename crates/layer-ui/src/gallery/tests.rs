@@ -783,7 +783,7 @@ fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_select
     state.import_file_prompt = Some(harbour.id.clone());
     let prompt = state.view(caps, false, &en).import_file_prompt.expect("import sheet");
     assert_eq!(prompt.title, "Import “Harbour.psd”?");
-    assert_eq!(prompt.message, "This makes a new Capy Canvas drawing from the file. The original file stays as it is.");
+    assert_eq!(prompt.message, "This converts the file to Capy Canvas format. The original file won’t change.");
     assert_eq!((prompt.confirm_label.as_str(), prompt.cancel_label.as_str()), ("Import", "Cancel"));
     state.importables.retain(|file| file.id != harbour.id);
     assert!(state.view(caps, false, &en).import_file_prompt.is_none());

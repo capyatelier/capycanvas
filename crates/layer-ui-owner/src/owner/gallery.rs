@@ -10612,7 +10612,7 @@ mod tests {
         owner.settle(16);
         let prompt = owner.runtime().gallery.state.import_file_prompt_view(owner.session().localization()).expect("import sheet");
         assert_eq!(prompt.title, "Import “Harbour.psb”?");
-        assert_eq!(prompt.message, "This makes a new Capy Canvas drawing from the file. The original file stays as it is.");
+        assert_eq!(prompt.message, "This converts the file to Capy Canvas format. The original file won’t change.");
         assert_eq!((prompt.confirm_label.as_str(), prompt.cancel_label.as_str()), ("Import", "Cancel"));
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::CancelImportFile });
@@ -10723,7 +10723,7 @@ mod tests {
             .groups
             .iter()
             .find(|g| g.kind == layer_ui::gallery::GalleryImportGroupKind::WithChanges)
-            .expect("With changes group");
+            .expect("Partly converted group");
         assert_eq!(with_changes.count, 1);
         assert_eq!(with_changes.items[0].label, "Changed");
         assert!(with_changes.items[0].open_report);
@@ -10731,7 +10731,7 @@ mod tests {
             .groups
             .iter()
             .find(|g| g.kind == layer_ui::gallery::GalleryImportGroupKind::WithAllLayers)
-            .expect("With all layers group");
+            .expect("Fully converted group");
         assert_eq!(with_all.count, 1);
         assert_eq!(with_all.items[0].label, "Clean");
         let failed = summary_view
