@@ -82,6 +82,7 @@ impl CustomNodeId {
 }
 
 pub const MAX_CUSTOM_PARAM_BYTES: usize = 64;
+pub const WHITE_TEXTURE: u64 = u64::MAX;
 
 pub struct ParamWriter<'a> {
     buf: &'a mut [u8],
@@ -606,6 +607,7 @@ pub enum DrawCmd {
     TextRun(TextRun),
     Image {
         rect: Rect,
+        rotation: crate::Rotation,
         uv: [f32; 4],
         texture_id: u64,
         tint: [f32; 4],
@@ -727,7 +729,7 @@ impl DrawCmd {
         let world = transforms.transform_rect(self.transform(), local);
         match self {
             Self::TextRun(run) => run.rotation.bounds(world),
-            Self::Icon { rotation, .. } => rotation.bounds(world),
+            Self::Image { rotation, .. } | Self::Icon { rotation, .. } => rotation.bounds(world),
             _ => world,
         }
     }

@@ -3113,7 +3113,7 @@ fn rich_text_style_family_tnum_line_height_ellipsis_and_measure_cache() {
 }
 
 #[test]
-fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
+fn atlas_rotation_preserves_asymmetric_glyph_symbol_and_rounded_image_ink_and_damage() {
     struct Corner;
     impl crate::IconSet for Corner {
         fn svg(&self, _: &str) -> Option<&'static str> {
@@ -3121,14 +3121,14 @@ fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
         }
     }
     let (device, queue) = headless_device();
-    let extent = [152, 80];
+    let extent = [228, 80];
     let (texture, view) = create_target(&device, extent);
     let mut renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
     renderer.register_icons(Arc::new(Corner));
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
-    let boxes = [Rect::new(11., 4., 18., 66.), Rect::new(91., 7., 22., 50.)];
+    let boxes = [Rect::new(11., 4., 18., 66.), Rect::new(91., 7., 22., 50.), Rect::new(162., 11., 40., 52.)];
     let mut render = |degrees| {
-        let mut scene = SceneTransaction::empty(Size::new(152., 80.), 1.);
+        let mut scene = SceneTransaction::empty(Size::new(228., 80.), 1.);
         let transform = scene.transforms.push(Some(TransformId::ROOT), [4., 3.], [1.; 2]);
         scene.transforms.resolve();
         let rotation = ctk_scene::Rotation::degrees(degrees);
@@ -3138,6 +3138,8 @@ fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
         list.push(DrawCmd::TextRun(letter));
         list.push(DrawCmd::Icon { rect: boxes[1], rotation, icon: IconId::from_static("corner"),
             tint: [1.; 4], transform, clip: None, effect: EffectId::ROOT });
+        list.push(DrawCmd::Image { rect: boxes[2], rotation, uv: [0., 0., 1., 1.], texture_id: ctk_scene::WHITE_TEXTURE,
+            tint: [1.; 4], radii: Radii([18., 0., 0., 0.]), transform, clip: None, effect: EffectId::ROOT });
         let bounds: Vec<_> = list.commands.iter().map(|cmd| cmd.world_bounds(&scene.transforms)).collect();
         driver.render(&device, &queue, &view, extent, 0, None, Some(&scene));
         (readback_rgba8(&device, &queue, &texture, extent), bounds)
@@ -3146,8 +3148,8 @@ fn atlas_rotation_preserves_asymmetric_glyph_and_symbol_ink_and_damage() {
     let (tilted, damage) = render(37.);
     let (sin, cos) = 37_f32.to_radians().sin_cos();
     let alpha = |frame: &[u8], x: i32, y: i32| -> f32 {
-        if (0..152).contains(&x) && (0..80).contains(&y) {
-            f32::from(frame[4 * (y as usize * 152 + x as usize) + 3])
+        if (0..228).contains(&x) && (0..80).contains(&y) {
+            f32::from(frame[4 * (y as usize * 228 + x as usize) + 3])
         } else {
             0.
         }

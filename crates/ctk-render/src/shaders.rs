@@ -1198,17 +1198,20 @@ struct VertexOut {
 fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance: u32) -> VertexOut {
     let inst = instances[instance];
     let c = quad_corner(vertex);
-    let pixel = atlas_pixel(inst.bounds, c, inst.rotation.xy);
     let raw_output = inst.radii.x < -0.5;
     let radii = select(pnl_radii(inst.bounds, inst.radii), vec4<f32>(0.0), raw_output);
     let has_radii = !raw_output && max(max(radii.x, radii.y), max(radii.z, radii.w)) > 0.0;
+    let grow = select(0.0, 1.0, has_radii && any(inst.rotation.xy != vec2<f32>(0.0)));
+    let quad = inst.bounds + vec4<f32>(-grow, -grow, 2.0 * grow, 2.0 * grow);
+    let pixel = atlas_pixel(quad, c, inst.rotation.xy);
+    let upright = quad.xy + c * quad.zw;
     let flags = select(0u, 1u, has_radii) | select(0u, 2u, inst.clip_rect.z >= 0.0) | select(0u, 4u, raw_output);
     let tint = vec4<f32>(inst.tint.rgb * inst.tint.a, inst.tint.a);
     return VertexOut(
         pixel_to_ndc(pixel),
-        mix(inst.uv.xy, inst.uv.zw, c),
+        mix(inst.uv.xy, inst.uv.zw, (c * quad.zw - grow) / max(inst.bounds.zw, vec2<f32>(1e-4))),
         vec3<u32>(pack2x16float(tint.rg), pack2x16float(tint.ba), flags),
-        shape_local(pixel, inst.bounds),
+        shape_local(upright, inst.bounds),
         vec3<u32>(pack_half_u16(inst.bounds.zw * 0.5), pack2x16float(radii.xy), pack2x16float(radii.zw)),
         shape_local(pixel, inst.clip_rect),
         pack_shape(inst.clip_rect, inst.clip_radii),

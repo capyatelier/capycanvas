@@ -629,23 +629,26 @@ impl UiRenderer {
             ..Default::default()
         });
 
-        let fallback_tex = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("ui fallback backdrop"),
-            size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-            mip_level_count: 1,
-            sample_count: 1,
-            dimension: wgpu::TextureDimension::D2,
-            format: wgpu::TextureFormat::Rgba8Unorm,
-            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-            view_formats: &[],
-        });
-        queue.write_texture(
-            wgpu::TexelCopyTextureInfo { texture: &fallback_tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-            &[32, 32, 36, 255],
-            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
-            wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
-        );
-        let fallback_view = fallback_tex.create_view(&wgpu::TextureViewDescriptor::default());
+        let one_texel = |label: &str, rgba: [u8; 4]| {
+            let texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some(label),
+                size: wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo { texture: &texture, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
+                &rgba,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4), rows_per_image: Some(1) },
+                wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+            );
+            texture.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let fallback_view = one_texel("ui fallback backdrop", [32, 32, 36, 255]);
         let make_tex_bg = |label: &str, view: &wgpu::TextureView| {
             device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some(label),
@@ -675,6 +678,7 @@ impl UiRenderer {
 
         let fallback_backdrop_bind_group = make_tex_bg("ui fallback backdrop group", &fallback_view);
         let icon_bind_group = make_tex_bg("ui icon atlas group", icon_atlas.view());
+        let white_bind_group = make_tex_bg("ui white texture group", &one_texel("ui white texture", [255; 4]));
         let glyph_bind_group = make_atlas_bg("ui glyph atlas group", glyph_atlas.alpha_view(), glyph_atlas.color_view());
         let shadow_atlas_bind_group = make_atlas_bg(
             "ui shadow atlas group",
@@ -722,7 +726,7 @@ impl UiRenderer {
             custom_bake_nodes: Vec::with_capacity(4),
             custom_direct_nodes: Vec::with_capacity(4),
             custom_slice_scratch: Vec::with_capacity(16),
-            external_textures: HashMap::new(),
+            external_textures: HashMap::from([(ctk_scene::WHITE_TEXTURE, white_bind_group)]),
             quads,
             shadows,
             glasses,
@@ -2873,6 +2877,7 @@ impl UiRenderer {
 
                 DrawCmd::Image {
                     rect,
+                    rotation,
                     uv,
                     texture_id,
                     tint,
@@ -2887,11 +2892,12 @@ impl UiRenderer {
                     }
                     let world = device_rect(&tx.transforms, *transform, *rect, scale);
                     let px_bounds = world.scale(scale);
-                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, px_bounds);
+                    let ink = if *rotation == ctk_scene::Rotation::IDENTITY { px_bounds } else { rotation.bounds(px_bounds.expand(1.0)) };
+                    let resolved_clip = resolve_cached_clip(&self.resolved_clips, *clip, ink);
                     if matches!(resolved_clip, ResolvedClip::Culled) {
                         continue;
                     }
-                    let px_rect = world.to_pixel_rect(scale, target_extent);
+                    let px_rect = ink.to_pixel_rect(1.0, target_extent);
                     if let Some(cull) = damage_cull
                         && px_rect.intersect(cull).is_empty()
                     {
@@ -2902,9 +2908,10 @@ impl UiRenderer {
                     let Some((clip_rect, clip_radii)) = resolved_clip.to_shader_clip() else {
                         continue;
                     };
+                    let [cos_delta, sin] = rotation.shader_basis();
                     let start = self.images.len() as u32;
                     self.images.push(ImageInstance {
-                        rotation: [0.0; 4],
+                        rotation: [cos_delta, sin, 0., 0.],
                         bounds: px_bounds.to_array(),
                         uv: *uv,
                         tint: [tint[0], tint[1], tint[2], tint[3] * opacity],

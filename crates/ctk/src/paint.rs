@@ -1297,7 +1297,7 @@ impl<T, O> Element<'_, '_, T, O> {
         }
         if let Some((texture_id, uv, tint)) = self.image {
             list.push(DrawCmd::Image {
-                rect: world, uv, texture_id, tint: tint.0, radii: self.radii,
+                rect: world, rotation: self.atlas_rotation, uv, texture_id, tint: tint.0, radii: self.radii,
                 transform: tx, clip, effect,
             });
         }
