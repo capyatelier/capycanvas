@@ -3,7 +3,8 @@ use ctk::{Button, GestureAxis, Interaction, LocalHit, PaintCtx, ScrollAreaKey, S
 use ctk_scene::{CursorIcon, Radii, Rect, TextAlign, TextTruncate};
 
 use crate::metrics::gallery as gm;
-use crate::{CAPY_ICONS, CapyButton, CapyTheme, GalleryTokens};
+use crate::components::controls::paint_separator;
+use crate::{CAPY_ICONS, CapyButton, CapySeparator, CapyTheme, GalleryTokens};
 
 use super::{GalleryMount, GalleryPart, GalleryScreenContent, button_node};
 
@@ -120,23 +121,21 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     }
 
     ctx.declare(panel).fill(tokens.bar_fill).finish();
-    let border_x = if content.rtl { panel.x } else { panel.max_x() - 1.0 };
-    ctx.declare(Rect::new(border_x, panel.y, 1.0, panel.height))
-        .fill(tokens.bar_border)
-        .finish();
+    let line = theme.metrics.spacing.separator;
     let panel_hit = controls.hit(GalleryPart::SidebarPanel);
     if ctx.interactive {
         ctx.hit_unconditional_cursor(panel, CursorIcon::Default, panel_hit);
     }
 
     ctx.with_clip(panel, Radii::ZERO, |ctx| {
-        let pinned: Vec<_> = content.sidebar_items.iter().enumerate().filter(|(_, item)| item.pinned()).collect();
-        let pinned_h = if pinned.is_empty() {
+        let trash: Vec<_> = content.sidebar_items.iter().enumerate().filter(|(_, item)| item.is_trash).collect();
+        let add = content.sidebar_items.iter().enumerate().find(|(_, item)| item.is_add);
+        let trash_h = if trash.is_empty() {
             0.0
         } else {
-            1.0 + SIDEBAR_PAD_Y * 2.0 + pinned.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
+            line + SIDEBAR_PAD_Y * 2.0 + trash.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
         };
-        let list = Rect::new(panel.x, panel.y, panel.width, (panel.height - pinned_h).max(0.0));
+        let list = Rect::new(panel.x, panel.y, panel.width, (panel.height - trash_h).max(0.0));
         let inner_x = panel.x + SIDEBAR_PAD_X;
         let inner_w = (panel.width - SIDEBAR_PAD_X * 2.0).max(0.0);
         let rows = tree_rows(content.sidebar_items);
@@ -146,39 +145,58 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
             ScrollSpec {
                 key: gallery_sidebar_scroll_key(),
                 viewport: list,
-                content_height: SIDEBAR_PAD_Y * 2.0 + rows_h - ROW_GAP,
+                content_height: SIDEBAR_PAD_Y * 2.0 + rows_h + add.map_or(-ROW_GAP, |(_, item)| item.height()),
                 offset_y: content.sidebar_scroll_offset_y,
                 axis: GestureAxis::Vertical,
             },
             |_, _| panel_hit,
         );
         let scroll_y = guard.scope.offset_y;
+        let add_row = add.map(|(index, item)| {
+            let natural = list.y + SIDEBAR_PAD_Y + rows_h - scroll_y;
+            let pinned = list.max_y() - SIDEBAR_PAD_Y - item.height();
+            (index, item, Rect::new(inner_x, natural.min(pinned), inner_w, item.height()), natural > pinned + 0.5)
+        });
+        let shown = match add_row {
+            Some((_, _, row, true)) => Rect::new(list.x, list.y, list.width, (row.y - SIDEBAR_PAD_Y - list.y).max(0.0)),
+            _ => list,
+        };
         let mut y = list.y + SIDEBAR_PAD_Y;
         for (index, item) in rows {
             let row = Rect::new(inner_x, y, inner_w, item.height());
-            let shown = paint_row(ctx, controls, theme, tokens, content, index, item, row, children);
+            let painted = paint_row(ctx, controls, theme, tokens, content, index, item, row, children);
             parts.extend(
-                shown
+                painted
                     .into_iter()
-                    .map(|(part, rect)| (part, rect.translate(0.0, -scroll_y).intersect(list)))
+                    .map(|(part, rect)| (part, rect.translate(0.0, -scroll_y).intersect(shown)))
                     .filter(|(_, rect)| !rect.is_empty()),
             );
             y = row.max_y() + ROW_GAP;
         }
         ctx.end_scroll(guard);
 
-        if !pinned.is_empty() {
-            ctx.declare(Rect::new(inner_x, list.max_y(), inner_w, 1.0))
-                .fill(tokens.bar_border)
-                .finish();
-            let mut y = list.max_y() + 1.0 + SIDEBAR_PAD_Y;
-            for (index, item) in pinned {
+        if let Some((index, item, row, stuck)) = add_row {
+            if stuck {
+                ctx.declare(Rect::new(list.x, shown.max_y(), list.width, list.max_y() - shown.max_y()))
+                    .fill(tokens.bar_fill)
+                    .finish();
+                paint_separator(ctx, theme, Rect::new(inner_x, shown.max_y(), inner_w, line), CapySeparator::Border);
+            }
+            parts.extend(paint_row(ctx, controls, theme, tokens, content, index, item, row, children));
+        }
+
+        if !trash.is_empty() {
+            paint_separator(ctx, theme, Rect::new(inner_x, list.max_y(), inner_w, line), CapySeparator::Border);
+            let mut y = list.max_y() + line + SIDEBAR_PAD_Y;
+            for (index, item) in trash {
                 let row = Rect::new(inner_x, y, inner_w, item.height());
                 parts.extend(paint_row(ctx, controls, theme, tokens, content, index, item, row, children));
                 y = row.max_y() + ROW_GAP;
             }
         }
     });
+    let border_x = if content.rtl { panel.x } else { panel.max_x() - line };
+    paint_separator(ctx, theme, Rect::new(border_x, panel.y, line, panel.height), CapySeparator::Border);
 
     parts
 }

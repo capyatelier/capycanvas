@@ -787,27 +787,61 @@ fn collapsing_a_location_hides_its_folders_behind_its_own_chevron() {
 }
 
 #[test]
-fn sidebar_list_scrolls_while_add_folder_and_recently_deleted_stay_pinned() {
+fn add_folder_follows_the_last_row_and_sticks_to_the_list_bottom_only_on_overflow() {
     let theme = CapyTheme::light_default();
+    let few = Bar { sidebar_progress: 1.0, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
+    let last_row = part_rect(&few.sidebar_parts, GalleryPart::SidebarEntry(2)).expect("last location row");
+    let add = part_rect(&few.sidebar_parts, GalleryPart::SidebarAddFolder).expect("Add folder");
+    let trash = part_rect(&few.sidebar_parts, GalleryPart::SidebarTrash).expect("Recently deleted");
+    assert!((add.y - last_row.max_y() - 4.0).abs() < 0.01, "Add folder sits right under {last_row:?}: {add:?}");
+    assert!(trash.y - add.max_y() > 200.0, "Add folder leaves the bottom to Recently deleted: {add:?} {trash:?}");
+
     let many = Bar { sidebar_progress: 1.0, sidebar_folders: 40, ..Bar::desktop(1440.0, ROOT) };
     let top = many.clone_shape().mount(&theme);
     let bottom = Bar { sidebar_scroll_y: 1.0e6, ..many.clone_shape() }.mount(&theme);
     let panel = top.spec.sidebar.unwrap();
-    let last = GalleryPart::SidebarEntry(40);
+    let last = GalleryPart::SidebarEntry(41);
+    let stuck = part_rect(&top.sidebar_parts, GalleryPart::SidebarAddFolder).expect("Add folder stays visible");
     for mounted in [&top, &bottom] {
-        let add = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarAddFolder).expect("Add folder pinned");
-        let trash = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarTrash).expect("Recently deleted pinned");
-        assert!(add.max_y() <= trash.y && trash.max_y() <= panel.max_y());
-        assert_eq!(add, part_rect(&top.sidebar_parts, GalleryPart::SidebarAddFolder).unwrap());
-    }
-    let add = part_rect(&top.sidebar_parts, GalleryPart::SidebarAddFolder).unwrap();
-    assert!(part_rect(&top.sidebar_parts, last).is_none(), "the last folder starts below the list");
-    let last_bottom = part_rect(&bottom.sidebar_parts, last).expect("scrolling to the end shows the last folder");
-    assert!(last_bottom.max_y() < add.y && last_bottom.y > panel.y, "{last_bottom:?}");
-    assert!(part_rect(&bottom.sidebar_parts, GalleryPart::SidebarEntry(0)).is_none(), "the first row scrolls away");
-    for mounted in [&top, &bottom] {
+        let add = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarAddFolder).unwrap();
+        let trash = part_rect(&mounted.sidebar_parts, GalleryPart::SidebarTrash).unwrap();
+        assert_eq!(add, stuck, "Add folder pins to the list bottom while the folders scroll");
+        assert!(add.max_y() < trash.y && trash.max_y() <= panel.max_y());
         let listed = mounted.sidebar_parts.iter().filter(|(p, _)| matches!(p, GalleryPart::SidebarEntry(_)));
-        assert!(listed.clone().all(|(_, r)| r.y >= panel.y && r.max_y() < add.y), "a row scrolled out of view keeps no target");
+        assert!(listed.clone().all(|(_, r)| r.y >= panel.y && r.max_y() < add.y), "no row target hides under Add folder");
+    }
+    assert!(part_rect(&top.sidebar_parts, last).is_none(), "the last row starts below the list");
+    let last_bottom = part_rect(&bottom.sidebar_parts, last).expect("scrolling to the end shows the last row");
+    assert!((stuck.y - last_bottom.max_y() - 4.0).abs() < 0.01, "at the end Add folder follows the last row: {last_bottom:?} {stuck:?}");
+    assert!(part_rect(&bottom.sidebar_parts, GalleryPart::SidebarEntry(0)).is_none(), "the first row scrolls away");
+}
+
+#[test]
+fn sidebar_edge_uses_the_toolbar_separator_token_and_thickness_in_both_themes() {
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let separator = ctk::SeparatorCatalog::separator_style(&theme, crate::CapySeparator::Border, ctk::SurfaceTone::Opaque);
+        for folders in [1, 40] {
+            let (mounted, assembly) = Bar { sidebar_progress: 1.0, sidebar_folders: folders, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+            let panel = mounted.spec.sidebar.unwrap();
+            let edge = Rect::new(panel.max_x() - separator.thickness, panel.y, separator.thickness, panel.height);
+            let drawn = assembly.list.commands.iter().position(|cmd| matches!(cmd,
+                DrawCmd::QuadSdf { rect, fill, .. } if same_rect(*rect, edge) && *fill == separator.color.0));
+            let drawn = drawn.unwrap_or_else(|| panic!("dark={}: the sidebar edge is drawn like a toolbar divider", theme.palette.dark));
+            let covering: Vec<_> = assembly.list.commands[drawn + 1..].iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, .. } if !rect.intersect(edge).is_empty() => Some(*rect),
+                _ => None,
+            }).collect();
+            assert!(covering.is_empty(), "dark={} folders={folders}: nothing covers the sidebar edge: {covering:?}", theme.palette.dark);
+        }
+        let (mounted, assembly) = Bar { sidebar_progress: 1.0, ..Bar::desktop(1440.0, ROOT) }.mount_scene(&theme);
+        let bar = mounted.spec.top_bar;
+        let underline = Rect::new(bar.x, bar.max_y() - separator.thickness, bar.width, separator.thickness);
+        assert!(
+            assembly.list.commands.iter().any(|cmd| matches!(cmd,
+                DrawCmd::QuadSdf { rect, fill, .. } if same_rect(*rect, underline) && *fill == separator.color.0)),
+            "dark={}: the top bar edge matches the sidebar edge",
+            theme.palette.dark
+        );
     }
 }
 

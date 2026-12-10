@@ -1450,7 +1450,7 @@ impl CapyTheme {
         GalleryTokens {
             background,
             bar_fill: c.panel_opaque,
-            bar_border: c.divider,
+            bar_border: c.border,
             tile_edge: Border::new(c.text.with_alpha(0.16), m.border.standard),
             blank_card_fill: alpha_over(background, c.card, 0.78),
             card_selected_border: Border::new(c.accent, m.border.thumb),
