@@ -24,11 +24,10 @@ pub use native::{
 #[cfg(target_arch = "wasm32")]
 pub use opfs::{OpfsGalleryBackend, OpfsStore};
 #[cfg(not(target_arch = "wasm32"))]
-pub use thumb_cache::{
-    CachedThumbnail, MAX_THUMBNAIL_CACHE_BYTES, MAX_THUMBNAIL_CACHE_ENTRIES, ThumbnailCache,
-};
+pub use thumb_cache::{MAX_THUMBNAIL_CACHE_BYTES, ThumbnailCache};
 
 use layer_core::package::ImmutableBacking;
+use layer_core::package::preview::{MAX_PREVIEW_BYTES, MAX_PREVIEW_DIMENSION, Preview};
 use layer_core::package::codec::PackageSummary;
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GalleryAccessState, GalleryDrawing, GalleryImportable,
@@ -153,6 +152,65 @@ pub struct GalleryDecodedThumb {
     pub width: u32,
     pub height: u32,
     pub rgba: Vec<u8>,
+}
+
+const THUMB_JPEG_QUALITY: u8 = 90;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbImage {
+    bytes: Arc<[u8]>,
+    jpeg: bool,
+}
+
+impl ThumbImage {
+    pub fn png(bytes: Arc<[u8]>) -> Self {
+        Self { bytes, jpeg: false }
+    }
+
+    pub fn compact(preview: &Preview) -> Self {
+        let [width, height] = preview.size();
+        let pixels = preview.pixels();
+        let opaque = pixels.as_chunks::<4>().0.iter().all(|pixel| pixel[3] == u8::MAX);
+        opaque
+            .then(|| {
+                libjpeg_turbo_rs::Encoder::new(pixels, width as usize, height as usize, libjpeg_turbo_rs::PixelFormat::Rgbx)
+                    .quality(THUMB_JPEG_QUALITY)
+                    .subsampling(libjpeg_turbo_rs::Subsampling::S420)
+                    .encode()
+                    .ok()
+            })
+            .flatten()
+            .filter(|jpeg| jpeg.len() * 3 < preview.encoded().len())
+            .map_or_else(|| Self::png(preview.encoded().clone()), |jpeg| Self { bytes: jpeg.into(), jpeg: true })
+    }
+
+    pub fn decode(&self) -> Result<GalleryDecodedThumb, String> {
+        if self.jpeg {
+            let bound = MAX_PREVIEW_DIMENSION as usize;
+            let limits = libjpeg_turbo_rs::DecodeLimits { max_width: bound, max_height: bound, max_scans: 1, max_memory: Some(MAX_PREVIEW_BYTES as u64), ..Default::default() };
+            let mut decoder = libjpeg_turbo_rs::Decoder::new_with_limits(&self.bytes, limits).map_err(|error| error.to_string())?;
+            decoder.set_stop_on_warning(true);
+            decoder.set_output_format(libjpeg_turbo_rs::PixelFormat::Rgba);
+            let image = decoder.decode_image().map_err(|error| error.to_string())?;
+            return Ok(GalleryDecodedThumb { width: image.width as u32, height: image.height as u32, rgba: image.data });
+        }
+        let preview = Preview::decode(self.bytes.clone())?;
+        let [width, height] = preview.size();
+        Ok(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) })
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ThumbMeta {
+    pub canvas_size: Option<[u32; 2]>,
+    pub has_import_report: bool,
+    pub has_import_notes: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CachedThumbnail {
+    pub meta: ThumbMeta,
+    pub image: Option<ThumbImage>,
 }
 
 enum StagedPayload {

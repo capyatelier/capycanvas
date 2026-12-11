@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 layer-color = { path = "../layer-color" }
+libjpeg-turbo-rs = { version = "=0.8.0", default-features = false, features = ["std"] }
 layer-core = { path = "../layer-core" }
 layer-engine = { path = "../layer-engine" }
 layer-psd = { path = "../layer-psd" }

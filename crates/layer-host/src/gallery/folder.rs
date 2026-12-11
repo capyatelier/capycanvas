@@ -1,10 +1,10 @@
 #[cfg(not(target_arch = "wasm32"))]
 use super::thumb_cache::ThumbnailCache;
 use super::{
-    BeforePublishFn, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
+    BeforePublishFn, CachedThumbnail, GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryFuture,
     GalleryListing, GalleryListingEntry, GallerySaveResult, GalleryStageTarget, GalleryStore,
     ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, StoreEntry, StoreFolder, StoreWriteMeta,
-    WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
+    ThumbImage, ThumbMeta, WriteFn, capy_stem, cloud_state_allows_read, join_rel, premultiply_rgba, split_rel,
 };
 use layer_core::{PortableId, ProjectLimits};
 use layer_core::package::codec::{PackageSummary, read_summary};
@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
-use std::sync::{Arc, Mutex};
+use std::sync::Mutex;
 
 const CAPY_EXT: &str = "capy";
 const MAX_TRASH_META_BYTES: u64 = 4 * 1024 * 1024;
@@ -32,10 +32,7 @@ const MAX_MEMORY_THUMBS: usize = 256;
 struct MemThumbEntry {
     modified_ms: u64,
     bytes: u64,
-    canvas_size: Option<[u32; 2]>,
-    has_import_report: bool,
-    has_import_notes: bool,
-    png: Option<Vec<u8>>,
+    thumb: CachedThumbnail,
 }
 
 enum EntryPlacement {
@@ -45,13 +42,6 @@ enum EntryPlacement {
         deleted_ms: u64,
         original_stack: Option<String>,
     },
-}
-
-struct CachedThumbData {
-    canvas_size: Option<[u32; 2]>,
-    has_import_report: bool,
-    has_import_notes: bool,
-    png: Option<Vec<u8>>,
 }
 
 enum GalleryThumbs {
@@ -68,68 +58,39 @@ impl GalleryThumbs {
         match self { Self::Disk(c) => Some(c), Self::Memory(_) => None }
     }
 
-    fn get_exact(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> Option<CachedThumbData> {
+    fn meta_exact(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> Option<ThumbMeta> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Disk(c) => c.get_exact(id, modified_ms, bytes).map(|v| CachedThumbData {
-                canvas_size: v.canvas_size,
-                has_import_report: v.has_import_report,
-                has_import_notes: v.has_import_notes,
-                png: v.has_png().then_some(v.png),
-            }),
+            Self::Disk(c) => c.meta_exact(id, modified_ms, bytes),
             Self::Memory(m) => m.lock().unwrap().get(id)
                 .filter(|e| e.modified_ms == modified_ms && e.bytes == bytes)
-                .map(|e| CachedThumbData {
-                    canvas_size: e.canvas_size,
-                    has_import_report: e.has_import_report,
-                    has_import_notes: e.has_import_notes,
-                    png: e.png.clone(),
-                }),
+                .map(|e| e.thumb.meta),
         }
     }
 
-    fn get_any(&self, id: &GalleryRef) -> Option<CachedThumbData> {
+    fn get_exact(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> Option<CachedThumbnail> {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
-            Self::Disk(c) => c.get_any(id).map(|v| CachedThumbData {
-                canvas_size: v.canvas_size,
-                has_import_report: v.has_import_report,
-                has_import_notes: v.has_import_notes,
-                png: v.has_png().then_some(v.png),
-            }),
+            Self::Disk(c) => c.get_exact(id, modified_ms, bytes),
             Self::Memory(m) => m.lock().unwrap().get(id)
-                .map(|e| CachedThumbData {
-                    canvas_size: e.canvas_size,
-                    has_import_report: e.has_import_report,
-                    has_import_notes: e.has_import_notes,
-                    png: e.png.clone(),
-                }),
+                .filter(|e| e.modified_ms == modified_ms && e.bytes == bytes)
+                .map(|e| e.thumb.clone()),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn put(
-        &self,
-        id: &GalleryRef,
-        modified_ms: u64,
-        bytes: u64,
-        canvas_size: Option<[u32; 2]>,
-        has_import_report: bool,
-        has_import_notes: bool,
-        png: Option<&[u8]>,
-    ) {
+    fn get_any(&self, id: &GalleryRef) -> Option<CachedThumbnail> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Self::Disk(c) => c.get_any(id),
+            Self::Memory(m) => m.lock().unwrap().get(id).map(|e| e.thumb.clone()),
+        }
+    }
+
+    fn put(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>) {
         match self {
             #[cfg(not(target_arch = "wasm32"))]
             Self::Disk(c) => {
-                let _ = c.put_with_import_flags(
-                    id,
-                    modified_ms,
-                    bytes,
-                    canvas_size,
-                    has_import_report,
-                    has_import_notes,
-                    png.unwrap_or(&[]),
-                );
+                let _ = c.put(id, modified_ms, bytes, meta, image.as_ref());
             }
             Self::Memory(m) => {
                 let mut guard = m.lock().unwrap();
@@ -138,14 +99,7 @@ impl GalleryThumbs {
                 {
                     guard.remove(&first);
                 }
-                guard.insert(id.clone(), MemThumbEntry {
-                    modified_ms,
-                    bytes,
-                    canvas_size,
-                    has_import_report,
-                    has_import_notes,
-                    png: png.map(ToOwned::to_owned),
-                });
+                guard.insert(id.clone(), MemThumbEntry { modified_ms, bytes, thumb: CachedThumbnail { meta, image } });
             }
         }
     }
@@ -329,7 +283,7 @@ impl<S: GalleryStore> FolderGallery<S> {
         let entry = GalleryEntryId::new(rel).ok()?;
         mix_entry_stamp(stamp, &entry.0, child.modified_ms, child.len);
         let id = GalleryRef { folder: folder.id.clone(), entry };
-        let preview_size = self.thumbs.get_exact(&id, child.modified_ms, child.len).and_then(|cached| cached.canvas_size);
+        let preview_size = self.thumbs.meta_exact(&id, child.modified_ms, child.len).and_then(|meta| meta.canvas_size);
         Some(GalleryImportable {
             id,
             stack: stack.map(str::to_owned),
@@ -342,26 +296,18 @@ impl<S: GalleryStore> FolderGallery<S> {
 
     async fn resolve_entry_meta(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, cloud: CloudState) -> (Option<[u32; 2]>, bool, bool) {
         if !cloud_state_allows_read(cloud) {
-            return self.thumbs.get_any(id).map_or((None, false, false), |c| (c.canvas_size, c.has_import_report, c.has_import_notes));
+            return self.thumbs.get_any(id).map_or((None, false, false), |c| (c.meta.canvas_size, c.meta.has_import_report, c.meta.has_import_notes));
         }
-        if let Some(cached) = self.thumbs.get_exact(id, modified_ms, bytes) {
-            return (cached.canvas_size, cached.has_import_report, cached.has_import_notes);
+        if let Some(meta) = self.thumbs.meta_exact(id, modified_ms, bytes) {
+            return (meta.canvas_size, meta.has_import_report, meta.has_import_notes);
         }
         let Ok(summary) = self.read_entry_summary(&id.folder, &id.entry.0).await else {
             return (None, false, false);
         };
-        let encoded = summary.preview.as_ref().map(|p| p.encoded().as_ref());
         let has_import_report = summary.import_report.is_some();
         let has_import_notes = summary.import_report.as_ref().is_some_and(|r| r.active_note_count > 0);
-        self.thumbs.put(
-            id,
-            modified_ms,
-            bytes,
-            summary.canvas_size,
-            has_import_report,
-            has_import_notes,
-            encoded,
-        );
+        let meta = ThumbMeta { canvas_size: summary.canvas_size, has_import_report, has_import_notes };
+        self.thumbs.put(id, modified_ms, bytes, meta, summary.preview.as_ref().map(|p| ThumbImage::png(p.encoded().clone())));
         (summary.canvas_size, has_import_report, has_import_notes)
     }
 
@@ -802,14 +748,14 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
 
     fn read_thumbnail<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
         Box::pin(async move {
-            if let Some(CachedThumbData { png: Some(png), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
-                && let Ok(decoded) = decode_png_rgba(&png)
+            if let Some(CachedThumbnail { image: Some(image), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
+                && let Ok(decoded) = image.decode()
             {
                 return Ok(Some(decoded));
             }
             id.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_readable(&id.folder).await?;
-            let cached_any = || self.thumbs.get_any(id).and_then(|c| c.png).and_then(|p| decode_png_rgba(&p).ok());
+            let cached_any = || self.thumbs.get_any(id).and_then(|c| c.image).and_then(|image| image.decode().ok());
             if !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
                 return Ok(cached_any());
             }
@@ -821,15 +767,8 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             let Some(preview) = summary.preview else { return Ok(None) };
             let has_import_report = summary.import_report.is_some();
             let has_import_notes = summary.import_report.as_ref().is_some_and(|r| r.active_note_count > 0);
-            self.thumbs.put(
-                id,
-                modified_ms,
-                bytes,
-                summary.canvas_size,
-                has_import_report,
-                has_import_notes,
-                Some(preview.encoded()),
-            );
+            let meta = ThumbMeta { canvas_size: summary.canvas_size, has_import_report, has_import_notes };
+            self.thumbs.put(id, modified_ms, bytes, meta, Some(ThumbImage::png(preview.encoded().clone())));
             let [width, height] = preview.size();
             Ok(Some(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) }))
         })
@@ -837,8 +776,8 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
 
     fn read_image_source<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
         Box::pin(async move {
-            if let Some(CachedThumbData { png: Some(png), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
-                && let Ok(decoded) = decode_png_rgba(&png)
+            if let Some(CachedThumbnail { image: Some(image), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
+                && let Ok(decoded) = image.decode()
             {
                 return Ok(ImageThumbSource::Cached(decoded));
             }
@@ -854,7 +793,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
     }
 
     fn put_image_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, preview: &Preview) {
-        self.thumbs.put(id, modified_ms, bytes, Some(preview.size()), false, false, Some(preview.encoded()));
+        self.thumbs.put(id, modified_ms, bytes, ThumbMeta { canvas_size: Some(preview.size()), ..ThumbMeta::default() }, Some(ThumbImage::compact(preview)));
     }
 
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {
@@ -1458,12 +1397,6 @@ fn restore_index_entry(index: &mut TrashIndex, key: String, previous: Option<Tra
         Some(prev) => { index.entries.insert(key, prev); }
         None => { index.entries.remove(&key); }
     }
-}
-
-fn decode_png_rgba(png: &[u8]) -> Result<GalleryDecodedThumb, String> {
-    let preview = Preview::decode(Arc::from(png))?;
-    let [width, height] = preview.size();
-    Ok(GalleryDecodedThumb { width, height, rgba: premultiply_rgba(preview.pixels()) })
 }
 
 fn map_name_error(error: NameError) -> GalleryBackendError {

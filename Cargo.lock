@@ -1983,6 +1983,7 @@ dependencies = [
  "layer-render-wgpu",
  "layer-ui",
  "layer-web-store",
+ "libjpeg-turbo-rs",
  "percent-encoding",
  "pollster",
  "psd-format",

@@ -734,19 +734,113 @@ fn fs_store_smoke_atomic_write_rename_no_replace_empty_list_and_readonly() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+fn cache_ref(name: &str) -> GalleryRef {
+    GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(name).unwrap() }
+}
+
+fn cached_thumb_files(dir: &Path) -> Vec<(String, u64)> {
+    let mut files: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .flatten()
+        .filter_map(|entry| Some((entry.file_name().into_string().ok()?, entry.metadata().ok()?.len())))
+        .filter(|(name, _)| name.ends_with(".thumb"))
+        .collect();
+    files.sort();
+    files
+}
+
+fn small_thumb() -> ThumbImage {
+    ThumbImage::png(Preview::from_rgba([16, 16], vec![255u8; 16 * 16 * 4].into()).unwrap().encoded().clone())
+}
+
+const SMALL_THUMB_META: ThumbMeta = ThumbMeta { canvas_size: Some([100, 100]), has_import_report: false, has_import_notes: false };
+
 #[test]
-fn thumbnail_cache_evicts_over_entry_and_byte_limits() {
-    let dir = temp_dir("thumb-evict");
-    let png = Preview::from_rgba([16, 16], vec![255u8; 16 * 16 * 4].into()).unwrap().encoded().to_vec();
-    let cache = ThumbnailCache::with_limits(dir.clone(), (png.len() as u64 + 64) * 2, 2);
-    let id = |n: &str| GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(n).unwrap() };
-    cache.put(&id("a.capy"), 1, 100, Some([100, 100]), &png).unwrap();
-    cache.put(&id("b.capy"), 2, 100, Some([100, 100]), &png).unwrap();
-    cache.put(&id("c.capy"), 3, 100, Some([100, 100]), &png).unwrap();
-    assert_eq!(fs::read_dir(&dir).unwrap().flatten().filter(|e| e.path().extension().and_then(|s| s.to_str()) == Some("thumb")).count(), 2);
-    assert!(cache.get_exact(&id("c.capy"), 3, 100).is_some());
-    cache.invalidate(&id("c.capy"));
-    assert!(cache.get_exact(&id("c.capy"), 3, 100).is_none());
+fn a_thumbnail_read_often_survives_a_burst_of_new_thumbnails() {
+    let dir = temp_dir("thumb-recency");
+    let image = small_thumb();
+    let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
+    ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    let entry = cached_thumb_files(&dir)[0].1;
+    let cache = ThumbnailCache::with_limit(dir.clone(), entry * 3);
+    for n in 1..12 {
+        assert!(cache.get_exact(&photo(0), 1, 100).is_some());
+        cache.put(&photo(n), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    }
+    let kept: Vec<usize> = (0..12).filter(|&n| cache.get_exact(&photo(n), 1, 100).is_some()).collect();
+    assert_eq!((kept, cached_thumb_files(&dir).len()), (vec![0, 10, 11], 3));
+    cache.invalidate(&photo(0));
+    assert!(cache.get_exact(&photo(0), 1, 100).is_none());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_thumbnail_cache_is_capped_by_bytes_not_by_entry_count() {
+    let dir = temp_dir("thumb-bytes");
+    let image = small_thumb();
+    let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
+    let unbounded = ThumbnailCache::new(dir.clone());
+    for n in 0..2_100 {
+        unbounded.put(&photo(n), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    }
+    let files = cached_thumb_files(&dir);
+    assert_eq!(files.len(), 2_100);
+    let entry = files[0].1;
+    let cap = entry * 500 + entry / 2;
+    let capped = ThumbnailCache::with_limit(dir.clone(), cap);
+    capped.put(&photo(2_100), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    let files = cached_thumb_files(&dir);
+    assert_eq!((files.len(), files.iter().map(|(_, len)| len).sum::<u64>() <= cap), (500, true));
+    assert!(capped.get_exact(&photo(2_100), 1, 100).is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn thumbnail_puts_evict_from_the_index_without_listing_the_folder() {
+    let dir = temp_dir("thumb-index");
+    let image = small_thumb();
+    let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
+    ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    let (first, entry) = cached_thumb_files(&dir)[0].clone();
+    let cache = ThumbnailCache::with_limit(dir.clone(), entry * 2);
+    assert!(cache.get_exact(&photo(0), 1, 100).is_some());
+    fs::copy(dir.join(&first), dir.join(format!("{:016x}_1_100.thumb", entry_cache_hash(&photo(1))))).unwrap();
+    cache.put(&photo(2), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    assert_eq!(cached_thumb_files(&dir).len(), 3);
+    assert!(cache.get_exact(&photo(1), 1, 100).is_none());
+    let reopened = ThumbnailCache::with_limit(dir.clone(), entry * 2);
+    assert!(reopened.get_exact(&photo(1), 1, 100).is_some());
+    reopened.put(&photo(3), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    assert_eq!(cached_thumb_files(&dir).len(), 2);
+    assert!(reopened.get_exact(&photo(3), 1, 100).is_some());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn opaque_photo_thumbnails_are_cached_as_jpeg_and_transparent_ones_stay_png() {
+    let dir = temp_dir("thumb-jpeg");
+    let cache = ThumbnailCache::new(dir.clone());
+    let mut seed = 7u32;
+    let mut grain = move || {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 29) as u8
+    };
+    let photo: Vec<u8> = (0..512 * 384).flat_map(|i| [(i % 512 / 4) as u8 + grain(), (i / 512 / 2) as u8 + grain(), 120 + grain(), 255]).collect();
+    let mut sticker = photo.clone();
+    sticker[3] = 0;
+    let [photo, sticker] = [photo, sticker].map(|pixels| Preview::from_rgba([512, 384], pixels.into()).unwrap());
+    cache.put(&cache_ref("Photo.jpg"), 1, 100, ThumbMeta::default(), Some(&ThumbImage::compact(&photo))).unwrap();
+    cache.put(&cache_ref("Sticker.png"), 1, 100, ThumbMeta::default(), Some(&ThumbImage::compact(&sticker))).unwrap();
+    let path = |name: &str| dir.join(format!("{:016x}_1_100.thumb", entry_cache_hash(&cache_ref(name))));
+    let (photo_file, sticker_file) = (fs::read(path("Photo.jpg")).unwrap(), fs::read(path("Sticker.png")).unwrap());
+    assert_eq!((&photo_file[..4], &sticker_file[..4]), (&b"CTJ1"[..], &b"CTH2"[..]));
+    assert!(photo_file.len() * 3 < photo.encoded().len());
+    let decoded = cache.get_exact(&cache_ref("Photo.jpg"), 1, 100).unwrap().image.unwrap().decode().unwrap();
+    assert_eq!([decoded.width, decoded.height], [512, 384]);
+    let error: u64 = decoded.rgba.iter().zip(photo.pixels().iter()).map(|(a, b)| u64::from(a.abs_diff(*b))).sum();
+    assert!(error < decoded.rgba.len() as u64 * 3, "mean error {}", error as f64 / decoded.rgba.len() as f64);
+    fs::write(path("Photo.jpg"), &photo_file[..photo_file.len() / 2]).unwrap();
+    assert!(cache.get_exact(&cache_ref("Photo.jpg"), 1, 100).unwrap().image.unwrap().decode().is_err());
     let _ = fs::remove_dir_all(&dir);
 }
 
