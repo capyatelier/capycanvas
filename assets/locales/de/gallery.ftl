@@ -114,3 +114,6 @@ gallery-import-summary-unsupported = Keine Zeichnungen oder Bilder
 gallery-import-summary-show-all = Alle { $count } anzeigen
 gallery-import-reason-cancelled = Abgebrochen
 gallery-import-reason-unsupported = Keine Zeichnung oder kein Bild.
+gallery-starter-suspension-bridge = Hängebrücke
+gallery-starter-architectonic = Architektonik
+gallery-starter-still-life = Stillleben

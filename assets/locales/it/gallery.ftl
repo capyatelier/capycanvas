@@ -117,3 +117,6 @@ gallery-import-summary-unsupported = Non sono disegni o immagini
 gallery-import-summary-show-all = Mostra tutti ({ $count })
 gallery-import-reason-cancelled = Annullato
 gallery-import-reason-unsupported = Non è un disegno o un’immagine.
+gallery-starter-suspension-bridge = Ponte sospeso
+gallery-starter-architectonic = Architettonica
+gallery-starter-still-life = Natura morta

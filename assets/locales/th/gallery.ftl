@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = ไม่ใช่ภาพวาดหร�
 gallery-import-summary-show-all = แสดงทั้งหมด { $count } รายการ
 gallery-import-reason-cancelled = ยกเลิกแล้ว
 gallery-import-reason-unsupported = ไม่ใช่ภาพวาดหรือรูปภาพ
+gallery-starter-suspension-bridge = สะพานแขวน
+gallery-starter-architectonic = สถาปัตยกรรมภาพ
+gallery-starter-still-life = ภาพหุ่นนิ่ง

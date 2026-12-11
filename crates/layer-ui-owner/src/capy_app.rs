@@ -371,6 +371,7 @@ pub trait HostServices: Send + Sync + 'static {
     fn photo_decoder(&self) -> layer_host::photo_reader::Decoder { layer_host::photo_reader::local }
     fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder { layer_host::photo_reader::local_preview }
     fn gallery_file_handle(&self) -> GalleryFileHandle { |_| None }
+    fn starter_drawings(&self) -> &'static [layer_ui::gallery::StarterDrawing] { &layer_ui::gallery::STARTER_DRAWINGS }
     fn downloads_dir(&self) -> Option<PathBuf> { None }
     fn gallery_backend(&self, roots: Option<&layer_host::StorageRoots>) -> Option<Arc<dyn layer_host::gallery::GalleryBackend>> {
         roots.and_then(default_gallery_backend)

@@ -119,3 +119,6 @@ gallery-import-summary-unsupported = Не рисунки и не изображ�
 gallery-import-summary-show-all = Показать все ({ $count })
 gallery-import-reason-cancelled = Отменено
 gallery-import-reason-unsupported = Не рисунок и не изображение.
+gallery-starter-suspension-bridge = Подвесной мост
+gallery-starter-architectonic = Архитектоника
+gallery-starter-still-life = Натюрморт

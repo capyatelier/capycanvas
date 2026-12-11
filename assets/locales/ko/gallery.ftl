@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = 작품 또는 이미지가 아님
 gallery-import-summary-show-all = { $count }개 모두 보기
 gallery-import-reason-cancelled = 취소됨
 gallery-import-reason-unsupported = 작품 또는 이미지가 아닙니다.
+gallery-starter-suspension-bridge = 현수교
+gallery-starter-architectonic = 회화적 건축
+gallery-starter-still-life = 정물

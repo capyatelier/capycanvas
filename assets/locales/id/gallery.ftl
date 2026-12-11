@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = Bukan gambar atau foto
 gallery-import-summary-show-all = Tampilkan Semua { $count }
 gallery-import-reason-cancelled = Dibatalkan
 gallery-import-reason-unsupported = Bukan gambar atau foto.
+gallery-starter-suspension-bridge = Jembatan gantung
+gallery-starter-architectonic = Arsitektonik
+gallery-starter-still-life = Alam benda

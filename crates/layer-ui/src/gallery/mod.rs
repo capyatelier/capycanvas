@@ -2,6 +2,7 @@ pub mod conflicts;
 pub mod import_batch;
 pub mod naming;
 pub mod schedule;
+pub mod starter;
 pub mod trash;
 
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub use schedule::{
     GALLERY_IDLE_SAVE_MS, GalleryLeaveAction, GallerySaveSchedule, GallerySaveTrigger,
     GalleryWriteDisposition,
 };
+pub use starter::{STARTER_DRAWINGS, StarterDrawing};
 pub use trash::{
     GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE, GALLERY_TRASH_RETENTION_DAYS,
     GALLERY_TRASH_RETENTION_MS, TrashIndex, TrashRecord, expired_trash_files, restore_target,
@@ -1195,6 +1197,15 @@ impl GalleryState {
 
     pub fn primary_folder_id(&self) -> FolderId {
         self.primary_folder().map_or_else(FolderId::primary, |folder| folder.id.clone())
+    }
+
+    pub fn primary_is_empty(&self) -> bool {
+        self.primary_folder().is_some_and(|primary| {
+            primary.access == GalleryAccessState::Ready
+                && self.drawings.iter().all(|drawing| drawing.deleted_ms.is_none() && drawing.id.folder != primary.id)
+                && self.subdirectories.iter().all(|(folder, _)| *folder != primary.id)
+                && self.importables.iter().all(|file| file.id.folder != primary.id)
+        })
     }
 
     pub fn active_folder(&self) -> Option<&GalleryFolder> {

@@ -55,12 +55,15 @@ const press = async ([x, y]) => {
   await mouse({type: 'mouseReleased', x, y, button: 'left', buttons: 0, clickCount: 1});
 };
 const guarded = `(() => { const event = new Event('beforeunload', {cancelable: true}); window.dispatchEvent(event); return event.defaultPrevented; })()`;
-const published = `(async () => {
+const starters = ['Architectonic.capy', 'Still life.capy', 'Suspension bridge.capy'];
+const drawings = `(async () => {
   const gallery = await (await navigator.storage.getDirectory()).getDirectoryHandle('capy-gallery');
+  const names = [];
   for await (const [name, entry] of gallery.entries())
-    if (entry.kind === 'file' && name.endsWith('.capy') && (await entry.getFile()).size > 0) return name;
-  return null;
-})().catch(() => null)`;
+    if (entry.kind === 'file' && name.endsWith('.capy') && (await entry.getFile()).size > 0) names.push(name);
+  return names.sort();
+})().catch(() => [])`;
+const published = `${drawings}.then(names => names.find(name => !${JSON.stringify(starters)}.includes(name)) ?? null)`;
 try {
   await cdp.attachPage();
   await cdp.call('Runtime.enable');
@@ -72,6 +75,8 @@ try {
   await loaded;
   await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, 'launch');
   await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+  await until(`${drawings}.then(names => names.length === ${starters.length})`, 'a fresh gallery fills with the starter drawings');
+  assert.deepEqual(await cdp.evaluate(drawings), starters, 'the starter drawings keep their names');
   const newDrawing = await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
   await new Promise(resolve => setTimeout(resolve, 2000));
   await cdp.settle();
@@ -93,7 +98,7 @@ try {
   await press(await until(control(/^Gallery(?:$|[ …(])/), 'the canvas offers Gallery'));
   const name = await until(published, 'leaving publishes the drawing whose tiles are in the recovery copy', 30000);
   assert.deepEqual(cdp.errors, []);
-  console.log(`Gallery save smoke: leaving publishes ${name} after its stroke moved into the recovery copy`);
+  console.log(`Gallery save smoke: a fresh gallery holds the starter drawings, and leaving publishes ${name} after its stroke moved into the recovery copy`);
 } finally {
   await cdp.close();
   server.close();

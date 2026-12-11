@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = Çizim veya görsel değil
 gallery-import-summary-show-all = Tümünü Göster ({ $count })
 gallery-import-reason-cancelled = İptal edildi
 gallery-import-reason-unsupported = Çizim veya görsel değil.
+gallery-starter-suspension-bridge = Asma köprü
+gallery-starter-architectonic = Resimsel mimari
+gallery-starter-still-life = Natürmort

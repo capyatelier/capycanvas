@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = 非作品或图片
 gallery-import-summary-show-all = 显示全部 { $count } 项
 gallery-import-reason-cancelled = 已取消
 gallery-import-reason-unsupported = 不是作品或图片。
+gallery-starter-suspension-bridge = 吊桥
+gallery-starter-architectonic = 绘画建筑
+gallery-starter-still-life = 静物

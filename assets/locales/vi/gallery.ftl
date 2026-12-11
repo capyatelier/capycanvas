@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = Không phải bản vẽ hoặc ảnh
 gallery-import-summary-show-all = Hiển thị tất cả { $count }
 gallery-import-reason-cancelled = Đã hủy
 gallery-import-reason-unsupported = Không phải bản vẽ hoặc ảnh.
+gallery-starter-suspension-bridge = Cầu treo
+gallery-starter-architectonic = Kiến trúc hội họa
+gallery-starter-still-life = Tĩnh vật

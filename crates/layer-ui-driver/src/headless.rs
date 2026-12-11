@@ -407,6 +407,10 @@ impl HostServices for HeadlessHostServices {
     fn downloads_dir(&self) -> Option<PathBuf> {
         self.downloads_dir.clone()
     }
+
+    fn starter_drawings(&self) -> &'static [layer_ui::gallery::StarterDrawing] {
+        &[]
+    }
 }
 
 pub struct HeadlessController {

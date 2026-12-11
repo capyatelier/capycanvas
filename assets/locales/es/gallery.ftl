@@ -117,3 +117,6 @@ gallery-import-summary-unsupported = No son dibujos ni imágenes
 gallery-import-summary-show-all = Mostrar los { $count }
 gallery-import-reason-cancelled = Cancelado
 gallery-import-reason-unsupported = No es un dibujo ni una imagen.
+gallery-starter-suspension-bridge = Puente colgante
+gallery-starter-architectonic = Arquitectónica
+gallery-starter-still-life = Bodegón

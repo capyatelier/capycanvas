@@ -96,3 +96,6 @@ gallery-import-summary-unsupported = 作品・画像以外のファイル
 gallery-import-summary-show-all = すべて表示（{ $count }）
 gallery-import-reason-cancelled = キャンセルされました
 gallery-import-reason-unsupported = 作品または画像ではありません。
+gallery-starter-suspension-bridge = 吊り橋
+gallery-starter-architectonic = 絵画的建築
+gallery-starter-still-life = 静物

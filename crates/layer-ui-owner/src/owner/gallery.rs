@@ -525,12 +525,14 @@ struct ActiveGalleryImport {
     cancel: Arc<AtomicBool>,
     stack: Option<String>,
     save_folder: FolderId,
+    quiet: bool,
 }
 
 struct QueuedGalleryImport {
     files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
     stack: Option<String>,
     save_folder: FolderId,
+    quiet: bool,
 }
 
 pub(super) struct OwnerGallery {
@@ -3029,7 +3031,7 @@ impl OwnerRuntime {
             _ => None,
         };
         let save_folder = self.gallery.state.save_folder_id();
-        self.import_gallery_files_into(files, save_folder, stack);
+        self.import_gallery_files_into(files, save_folder, stack, false);
     }
 
     fn import_gallery_files_into(
@@ -3037,6 +3039,7 @@ impl OwnerRuntime {
         files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
         save_folder: FolderId,
         stack: Option<String>,
+        quiet: bool,
     ) {
         if !self.gallery.is_enabled() {
             return;
@@ -3048,12 +3051,28 @@ impl OwnerRuntime {
         if files.is_empty() {
             return;
         }
-        let queued = QueuedGalleryImport { files, stack, save_folder };
+        let queued = QueuedGalleryImport { files, stack, save_folder, quiet };
         if self.gallery.active_import.is_some() {
             self.gallery.queued_imports.push_back(queued);
             return;
         }
         self.start_queued_gallery_import(queued);
+    }
+
+    fn add_starter_drawings(&mut self) {
+        let files = self
+            .services
+            .starter_drawings()
+            .iter()
+            .rev()
+            .map(|drawing| {
+                let name = format!("{}.webp", self.localization.text(drawing.name));
+                let file = MemoryGalleryFile { uri: name.clone(), name, bytes: Arc::from(drawing.webp) };
+                (FileHandle::new(file), Some(GalleryImportFileKind::Image))
+            })
+            .collect();
+        let primary = self.gallery.state.primary_folder_id();
+        self.import_gallery_files_into(files, primary, None, true);
     }
 
     fn import_listed_gallery_file(&mut self, target: GalleryRef) {
@@ -3084,15 +3103,8 @@ impl OwnerRuntime {
         );
     }
 
-    fn finish_active_gallery_import(&mut self, batch_id: u64) {
-        if self
-            .gallery
-            .active_import
-            .as_ref()
-            .is_some_and(|active| active.batch_id == batch_id)
-        {
-            self.gallery.active_import = None;
-        }
+    fn finish_active_gallery_import(&mut self, batch_id: u64) -> Option<ActiveGalleryImport> {
+        let finished = self.gallery.active_import.take_if(|active| active.batch_id == batch_id);
         if self
             .gallery
             .state
@@ -3106,6 +3118,7 @@ impl OwnerRuntime {
             .state
             .pending_drawings
             .retain(|d| !d.importing);
+        finished
     }
 
     fn start_next_queued_gallery_import(&mut self) {
@@ -3131,7 +3144,7 @@ impl OwnerRuntime {
         let Some(backend) = self.gallery.backend.as_ref().map(Arc::clone) else {
             return;
         };
-        let QueuedGalleryImport { files, stack, save_folder } = queued;
+        let QueuedGalleryImport { files, stack, save_folder, quiet } = queued;
         if files.is_empty() {
             return;
         }
@@ -3155,6 +3168,7 @@ impl OwnerRuntime {
             cancel: Arc::clone(&cancel),
             stack: stack.clone(),
             save_folder: save_folder.clone(),
+            quiet,
         });
         self.gallery.state.import_progress = Some(GalleryImportProgressState {
             batch_id,
@@ -4033,6 +4047,7 @@ impl OwnerRuntime {
         }
         match done {
             GalleryDone::Listed(Ok(listing)) => {
+                let first_listing = !self.gallery.state.listed;
                 self.gallery.listing_in_flight = false;
                 self.gallery.state.listed = true;
                 self.gallery.last_dir_stamp = listing.dir_stamp;
@@ -4075,6 +4090,9 @@ impl OwnerRuntime {
                     )
                 {
                     self.gallery.state.banner = None;
+                }
+                if first_listing && self.gallery.state.primary_is_empty() {
+                    self.add_starter_drawings();
                 }
                 if self.gallery.listing_queued {
                     self.gallery.refresh_list();
@@ -4567,7 +4585,7 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryDone::ListedFileOpened { file, result } => match result {
-                Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack),
+                Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack, false),
                 Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_IMPORT, error),
             },
             GalleryDone::ImportChosen(choice) => match choice {
@@ -4761,16 +4779,18 @@ impl OwnerRuntime {
                 self.start_next_queued_gallery_import();
             }
             GalleryDone::Imported { batch_id, result, access_banner } => {
-                self.finish_active_gallery_import(batch_id);
-                if let Some(access) = access_banner {
-                    self.gallery.state.banner = Some(access);
-                }
+                let quiet = self.finish_active_gallery_import(batch_id).is_some_and(|import| import.quiet);
                 let imported_count = result.imported_count();
-                let summary = GalleryImportSummaryState::new(result);
-                if self.gallery.state.import_summary.is_some() {
-                    self.gallery.queued_import_summaries.push_back(summary);
-                } else {
-                    self.gallery.state.import_summary = Some(summary);
+                if !quiet {
+                    if let Some(access) = access_banner {
+                        self.gallery.state.banner = Some(access);
+                    }
+                    let summary = GalleryImportSummaryState::new(result);
+                    if self.gallery.state.import_summary.is_some() {
+                        self.gallery.queued_import_summaries.push_back(summary);
+                    } else {
+                        self.gallery.state.import_summary = Some(summary);
+                    }
                 }
                 if imported_count > 0 {
                     self.gallery.refresh_list();
@@ -6847,7 +6867,7 @@ mod tests {
     use crate::owner::{ContactPhase, Demand, PointerButton, WindowCloseState};
     use crate::owner::fixture::OwnerFixture;
     use layer_core::package::codec::{OpenOutcome, open as open_package};
-    use layer_ui::gallery::{GalleryItem, GalleryRoute, LastView, ScreenMode};
+    use layer_ui::gallery::{GALLERY_TRASH_DIR, GalleryItem, GalleryRoute, LastView, ScreenMode};
     use std::path::PathBuf;
     use std::time::Duration;
 
@@ -10792,6 +10812,78 @@ mod tests {
             assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
         }
         assert_eq!(backend.thumbnail_reads.load(Ordering::Relaxed), reads);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn start_starter_gallery(label: &str, fill: impl Fn(&std::path::Path)) -> (PathBuf, PathBuf, OwnerFixture) {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots(label);
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        fill(&primary);
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_starter_gallery(roots, backend);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
+        (dir, primary, owner)
+    }
+
+    #[test]
+    fn starter_drawings_fill_only_an_empty_primary_folder_and_stay_quiet() {
+        let cases: [(&str, &[&str]); 5] = [
+            ("empty", &["Suspension bridge", "Architectonic", "Still life"]),
+            ("drawing", &["Study"]),
+            ("deleted", &[]),
+            ("folder", &[]),
+            ("importable", &[]),
+        ];
+        for (label, expected) in cases {
+            let (dir, primary, mut owner) = start_starter_gallery(&format!("starter-{label}"), |primary| match label {
+                "drawing" => std::fs::write(primary.join("Study.capy"), b"drawing").unwrap(),
+                "deleted" => {
+                    std::fs::create_dir_all(primary.join(GALLERY_TRASH_DIR)).unwrap();
+                    std::fs::write(primary.join(GALLERY_TRASH_DIR).join("Study.capy"), b"drawing").unwrap();
+                }
+                "folder" => std::fs::create_dir_all(primary.join("Studies")).unwrap(),
+                "importable" => {
+                    let png = Preview::from_rgba([2, 2], vec![90; 16].into()).unwrap();
+                    std::fs::write(primary.join("Sky.png"), png.encoded().as_ref()).unwrap();
+                }
+                _ => {}
+            });
+            let drawings = |owner: &OwnerFixture| -> Vec<String> {
+                owner.runtime().gallery.state.visible_items(owner.session().localization()).iter()
+                    .filter(|item| matches!(item, GalleryItem::Drawing(drawing) if !drawing.id.is_pending() && !drawing.importing))
+                    .map(|item| item.name().to_owned())
+                    .collect()
+            };
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.active_import.is_none() && drawings(owner).len() == expected.len()), "{label}");
+            assert_eq!(drawings(&owner), expected, "{label}");
+            assert_eq!(capy_files_in(&primary).len(), expected.len(), "{label}");
+            let state = &owner.runtime().gallery.state;
+            assert!(state.import_summary.is_none() && state.banner.is_none(), "{label}");
+            drop(owner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn starter_drawings_never_return_after_the_first_listing() {
+        let (dir, primary, mut owner) = start_starter_gallery("starter-relist", |_| {});
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.active_import.is_none() && owner.runtime().gallery.state.drawings.len() == 3
+        }));
+        for drawing in capy_files_in(&primary) {
+            std::fs::remove_file(drawing).unwrap();
+        }
+        owner.send(OwnerMsg::GalleryWatched);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.state.drawings.is_empty() && !owner.runtime().gallery.listing_in_flight
+        }));
+        owner.settle(64);
+        assert!(owner.runtime().gallery.active_import.is_none());
+        assert_eq!(owner.runtime().gallery.next_import_batch_id, 2);
+        assert!(capy_files_in(&primary).is_empty());
+        drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
