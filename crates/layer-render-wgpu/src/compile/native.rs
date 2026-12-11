@@ -36,12 +36,15 @@ pub(crate) fn retire_device_services(poll: crate::device_poll::Binding, root: im
     Ok(())
 }
 pub fn finish_shader_compiler_shutdown() {
+    finish(false);
+}
+fn finish(force: bool) {
     static FINISHING: Mutex<()> = Mutex::new(());
     let _finishing = FINISHING.lock().unwrap();
     loop {
         let mut joined = false;
         for coordinator in live_coordinators() {
-            if coordinator.stop(false) {
+            if coordinator.stop(force) {
                 joined |= coordinator.join();
             }
         }
@@ -106,6 +109,12 @@ impl Coordinator {
                     .spawn(move || compile(shared))
                     .map_err(|e| GpuRasterError::Effect(e.to_string()))?,
             );
+        }
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            extern "C" fn finish_before_driver_exit_handlers() { finish(true); }
+            static AT_EXIT: std::sync::Once = std::sync::Once::new();
+            AT_EXIT.call_once(|| unsafe { libc::atexit(finish_before_driver_exit_handlers); });
         }
         let coordinator = Arc::new(coordinator);
         let mut live = LIVE.lock().unwrap();

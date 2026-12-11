@@ -873,6 +873,38 @@ fn process_finalization_joins_a_pending_device_retirement() {
     drop((scope, recipe));
 }
 
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+#[test]
+fn process_exit_joins_inflight_compiles_before_driver_exit_handlers_unload_the_compiler() {
+    const CHILD: &str = "CAPY_EXIT_COMPILE_CHILD";
+    static COMPILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    static PROCESS_GPU: std::sync::OnceLock<Arc<native::Coordinator>> = std::sync::OnceLock::new();
+    extern "C" fn unload_driver_compiler() {
+        if COMPILING.load(Ordering::SeqCst) {
+            unsafe { libc::_exit(3) }
+        }
+    }
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "compile::native_tests::process_exit_joins_inflight_compiles_before_driver_exit_handlers_unload_the_compiler", "--test-threads=1"])
+            .env(CHILD, "1").output().unwrap();
+        assert!(output.status.success(), "a compile was still running when the driver's exit handler ran: {:?}\n{}{}",
+            output.status, String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        return;
+    }
+    assert_eq!(unsafe { libc::atexit(unload_driver_compiler) }, 0);
+    let scope = PROCESS_GPU.get_or_init(|| native::Coordinator::with_workers(1, None).unwrap()).scope().unwrap();
+    let (entered, started) = mpsc::channel();
+    let recipe = Deferred::new(move || {
+        COMPILING.store(true, Ordering::SeqCst);
+        entered.send(()).unwrap();
+        std::thread::sleep(Duration::from_millis(500));
+        COMPILING.store(false, Ordering::SeqCst);
+    });
+    scope.require([&recipe], BACKGROUND);
+    started.recv_timeout(Duration::from_secs(10)).unwrap();
+}
+
 #[test]
 fn concurrent_device_finalizers_both_join_the_shader_workers() {
     let coordinator = native::Coordinator::with_workers(1, None).unwrap();
