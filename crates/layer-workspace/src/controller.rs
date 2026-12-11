@@ -1666,6 +1666,10 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         [save, renew, incoming].into_iter().flatten().min()
     }
 
+    pub fn regaining_ownership(&self) -> bool {
+        !self.view.closed && (self.suspended || !self.view.ready || self.renew.is_some() || self.last_renew == 0)
+    }
+
     pub fn suspend_settled(&self) -> bool {
         self.suspended && !self.close_after_task && self.task.is_none()
     }

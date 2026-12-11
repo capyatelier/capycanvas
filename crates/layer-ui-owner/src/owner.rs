@@ -2199,7 +2199,7 @@ impl OwnerRuntime {
         let change = controller.tick(&mut self.session, wall_now_ms());
         let changed = self.apply_workspace_change(change);
         self.advance_window_close();
-        self.settle_background();
+        self.drain_queued_requests();
         changed
     }
 
@@ -2273,10 +2273,11 @@ impl OwnerRuntime {
         {
             return;
         }
+        let workspace_returning = self.session.workspace_read_only() && self.workspaces.as_ref().is_some_and(WorkspaceController::regaining_ownership);
         if std::mem::take(&mut self.window_close_queued) {
             self.queued_opens.clear();
             self.request_window_close();
-        } else if let Some(files) = self.queued_opens.pop_front() {
+        } else if !workspace_returning && let Some(files) = self.queued_opens.pop_front() {
             match self.session.request_file_drop(layer_ui::ImportIntent::Open) {
                 Ok((request, change)) => {
                     self.requests.dropped(self.drawing_tabs.selected(), self.session.engine().document().owner, request, (files, None, None));
@@ -6191,6 +6192,15 @@ mod tests {
         assert_eq!(moves.map(|(backgrounded, state)| super::background_change(backgrounded, state)), [None, Some(true), None, Some(false), Some(false), Some(true)]);
     }
 
+    fn turn_until(owner: &mut super::fixture::OwnerFixture, what: &str, done: &dyn Fn(&OwnerRuntime) -> bool) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !done(owner.runtime()) {
+            assert!(std::time::Instant::now() < deadline, "{what} never happened, error {:?}", owner.runtime().session.state().host_error);
+            owner.turn();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
     #[test]
     fn mob_2_a_backgrounded_window_checkpoints_its_drawings_and_suspends_its_workspace_until_it_returns() {
         use ctk_runtime::lifecycle::Lifecycle;
@@ -6198,14 +6208,6 @@ mod tests {
         let roots = layer_host::StorageRoots::within(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         let mut owner = super::fixture::OwnerFixture::released(Platform::Android, roots);
-        let turn_until = |owner: &mut super::fixture::OwnerFixture, what: &str, done: &dyn Fn(&OwnerRuntime) -> bool| {
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !done(owner.runtime()) {
-                assert!(std::time::Instant::now() < deadline, "{what} never happened");
-                owner.turn();
-                std::thread::sleep(Duration::from_millis(1));
-            }
-        };
         let recovery_idle = |runtime: &OwnerRuntime| runtime.recovery.as_ref().and_then(|recovery| recovery.checkpoint_due());
         turn_until(&mut owner, "the workspace and recovery open", &|runtime| !runtime.session.workspace_read_only() && recovery_idle(runtime).is_some());
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Hidden)));
@@ -6216,6 +6218,39 @@ mod tests {
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Suspended)));
         owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(Lifecycle::Inactive)));
         turn_until(&mut owner, "the workspace resumes in the foreground", &|runtime| !runtime.session.workspace_read_only());
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_drawing_opened_from_another_app_while_the_window_is_in_the_background_opens_when_it_returns() {
+        use ctk_runtime::lifecycle::Lifecycle;
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let dir = std::env::temp_dir().join(format!("capy-owner-background-open-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let shared = dir.join("Harbor.capy");
+        std::fs::write(&shared, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
+        let mut owner = super::fixture::OwnerFixture::released_detached(Platform::Ios, roots);
+        turn_until(&mut owner, "the workspace opens", &|runtime| !runtime.session.workspace_read_only());
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        for state in [Lifecycle::Inactive, Lifecycle::Hidden, Lifecycle::Suspended] {
+            owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(state)));
+        }
+        turn_until(&mut owner, "the workspace suspends", &|runtime| runtime.session.workspace_read_only());
+        owner.send(OwnerMsg::OpenFiles(vec![FileHandle::local(shared.clone())]));
+        owner.deliver();
+        for state in [Lifecycle::Inactive, Lifecycle::Active] {
+            owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(state)));
+        }
+        turn_until(&mut owner, "the shared drawing opens", &|runtime| {
+            runtime.session.state().document_file.location.as_ref().is_some_and(|location| location.name == "Harbor.capy")
+        });
+        assert_eq!(owner.runtime().session.state().host_error, None);
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
