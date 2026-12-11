@@ -2570,8 +2570,15 @@ fn paint_tile<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, m: &Met
     ctx.declare(cell).radii(Radii::uniform(radius)).fill(theme.state_tint(Color::TRANSPARENT, state, 0.08, 0.16)).border(ring).finish();
     let pad = m.f.stage_pad;
     let stage = Rect::new(cell.x + pad, cell.y + pad, cell.width - pad * 2.0, m.stage_height(cell.width) - pad);
-    ctx.declare(stage).radii(Radii::uniform(stage_radius)).fill(stage_fill).finish();
-    if let Some(texture) = entry.image {
+    let texture = entry.image.filter(|_| size == TileSize::Medium && !entry.mask);
+    if let Some(texture) = texture {
+        let side = stage.width.min(stage.height);
+        let image = Rect::new(stage.x + ((stage.width - side) * 0.5).round(), stage.y + ((stage.height - side) * 0.5).round(), side, side);
+        ctx.declare(image).radii(Radii::uniform(stage_radius)).image(texture, [0.0, 0.0, 1.0, 1.0], Color::WHITE).finish();
+    } else {
+        ctx.declare(stage).radii(Radii::uniform(stage_radius)).fill(stage_fill).finish();
+    }
+    if let Some(texture) = entry.image.filter(|_| texture.is_none()) {
         let side = stage.width.min(stage.height) - m.gap;
         let image = Rect::new(stage.x + (stage.width - side) * 0.5, stage.y + (stage.height - side) * 0.5, side, side);
         let ink = if entry.mask { c.brush_ink } else { Color::WHITE };

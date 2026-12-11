@@ -14137,7 +14137,12 @@ fn paper_picker_shows_preview_tiles_applies_the_picked_paper_and_imports_through
     let texture = crate::TextureNamespace::TileImage.texture_base() + 7;
     assert!(host.set_tile_image(crate::TileImage::Paper.key(&first), texture));
     let built = host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
-    assert!(built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::Image { texture_id, .. } if *texture_id == texture)));
+    let tile = built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        ctk_scene::DrawCmd::Image { texture_id, rect, radii, .. } if *texture_id == texture => Some((*rect, *radii)),
+        _ => None,
+    }).expect("the picked paper's preview is drawn");
+    assert!((tile.0.width - tile.0.height).abs() < 0.5, "the paper texture is a square squircle like GTK's .paper-preview, not a squashed rectangle: {:?}", tile.0);
+    assert!(tile.1.0[0] >= tile.0.width * 0.2, "the paper texture carries the stage's squircle radius, got {:?} on {:?}", tile.1, tile.0);
 
     let other = (0..view.picker.tiles.len()).find(|index| Some(*index) != view.selected).unwrap();
     click_dialog(&mut host, &mut session, dialog_node(D::PaperChoices, T::Option(other)), &mut snap, 1_000_000);
