@@ -389,6 +389,7 @@ struct LeavingTile {
 
 struct InFlightWrite {
     identity: DocumentIdentity,
+    target: Option<GalleryRef>,
     original_name: String,
     checkpoint: u64,
     revision: u64,
@@ -534,6 +535,7 @@ struct QueuedGalleryImport {
 
 pub(super) struct OwnerGallery {
     lane: Option<JobLane>,
+    open_lane: Option<JobLane>,
     import_lane: Option<JobLane>,
     import_worker: Option<WorkerLane>,
     lane_work: Weak<()>,
@@ -595,6 +597,7 @@ impl OwnerGallery {
         }
         Self {
             lane,
+            open_lane: None,
             import_lane,
             import_worker: None,
             lane_work: Weak::new(),
@@ -644,7 +647,7 @@ impl OwnerGallery {
         if let Some(import) = &self.active_import {
             import.cancel.store(true, Ordering::Relaxed);
         }
-        (self.lane, self.import_lane, self.import_worker) = (None, None, None);
+        (self.lane, self.open_lane, self.import_lane, self.import_worker) = (None, None, None, None);
     }
 
     pub(super) fn lanes_drained(&self) -> bool {
@@ -692,6 +695,14 @@ impl OwnerGallery {
         let id = self.next_write_id;
         self.next_write_id = self.next_write_id.wrapping_add(1).max(1);
         id
+    }
+
+    fn open_lane_for(&self, target: &GalleryRef) -> Option<&JobLane> {
+        if self.in_flight_writes.values().any(|write| write.target.as_ref() == Some(target)) {
+            self.lane.as_ref()
+        } else {
+            self.open_lane.as_ref().or(self.lane.as_ref())
+        }
     }
 
     fn active_write_for_document(&self, identity: DocumentIdentity) -> Option<u64> {
@@ -968,6 +979,7 @@ impl OwnerRuntime {
             .ok()
             .map(|import| drained_lane(import, &lane_work, &owner_tx))
             .or_else(|| Some(lane.clone()));
+        let open_lane = self.loop_host.job_lane("capy-gallery-open").ok().map(|open| drained_lane(open, &lane_work, &owner_tx));
         let saved_added = self.session.state().settings.gallery_added_folders.clone();
         let watcher = if saved_added.is_empty() {
             let watch_roots = backend.local_watch_roots();
@@ -993,6 +1005,7 @@ impl OwnerRuntime {
         {
             self.gallery.import_worker = self.loop_host.worker_lane("capy-gallery-import-worker").ok();
         }
+        self.gallery.open_lane = open_lane;
         self.gallery.lane_work = Arc::downgrade(&lane_work);
         self.gallery.seen_reports_path = seen_reports_path.clone();
         self.refresh_gallery_snapshot_gpu();
@@ -2451,6 +2464,7 @@ impl OwnerRuntime {
             write_id,
             InFlightWrite {
                 identity,
+                target: existing_ref.clone(),
                 original_name,
                 checkpoint: cp,
                 revision,
@@ -3422,7 +3436,7 @@ impl OwnerRuntime {
                 }
                 return;
             }
-            if let (Some(lane), Some(backend)) = (self.gallery.lane.clone(), &self.gallery.backend) {
+            if let (Some(lane), Some(backend)) = (self.gallery.open_lane_for(&target).cloned(), &self.gallery.backend) {
                 let backend = Arc::clone(backend);
                 let owner = self.gallery.owner.clone();
                 let target_clone = target.clone();
@@ -3451,7 +3465,7 @@ impl OwnerRuntime {
     }
 
     fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<u64>, open_report: bool) {
-        let (Some(lane), Some(backend)) = (self.gallery.lane.clone(), &self.gallery.backend) else {
+        let (Some(lane), Some(backend)) = (self.gallery.open_lane_for(&target).cloned(), &self.gallery.backend) else {
             return;
         };
         let backend = Arc::clone(backend);
@@ -8941,14 +8955,60 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.tab_for_ref(&alpha).is_none()));
 
-        owner.hold_lane("capy-gallery", true);
+        owner.hold_lane("capy-gallery-open", true);
         owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha.clone() } });
         assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.opening.as_ref() == Some(&alpha)));
-        owner.hold_lane("capy-gallery", false);
+        owner.hold_lane("capy-gallery-open", false);
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.tab_for_ref(&alpha) == Some(owner.runtime().drawing_tabs.selected())
                 && owner.runtime().snapshot.gallery.opening.is_none()
         }));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_cold_open_skips_a_running_save_of_another_drawing_and_waits_for_its_own() {
+        let (dir, roots) = temp_roots("open-beside-save");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+        }));
+        let selected = |owner: &OwnerFixture, target: &GalleryRef| {
+            owner.runtime().gallery.tab_for_ref(target) == Some(owner.runtime().drawing_tabs.selected())
+        };
+        let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
+        create_saved_drawing(&mut owner, "Beta");
+        let gamma = create_saved_drawing(&mut owner, "Gamma");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.tab_for_ref(&gamma).is_none()));
+        let alpha = create_saved_drawing(&mut owner, "Alpha");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == 3));
+        backend.set_hold_writes(true);
+        let finished = backend.writes_finished();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |_| backend.writes_started() == finished + 1));
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.tab_for_ref(&alpha).is_none()));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha.clone() } });
+        for _ in 0..20 {
+            owner.turn();
+        }
+        assert!(owner.runtime().gallery.tab_for_ref(&alpha).is_none(), "the drawing being saved opens only from its saved bytes");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: gamma.clone() } });
+        assert!(settle_until(&mut owner, |owner| selected(owner, &gamma)), "a cold open must not wait for a save of another drawing");
+        assert_eq!((backend.writes_finished(), layers(&owner)), (finished, 2), "the save is still running when the other drawing opens");
+
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |owner| selected(owner, &alpha) && owner.runtime().gallery.in_flight_writes.is_empty()));
+        assert_eq!(layers(&owner), 3, "the drawing opened after its save sees the saved layer");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
