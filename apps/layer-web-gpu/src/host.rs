@@ -135,6 +135,11 @@ fn window_size() -> [u32; 2] {
     })
 }
 
+#[wasm_bindgen(start)]
+fn seed_memory_budget() {
+    layer_host::browser_memory::seed_process_budget();
+}
+
 #[wasm_bindgen]
 pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     ctk_web::report_panics();
@@ -142,7 +147,6 @@ pub async fn start(glue: String, workspaces: JsValue) -> Result<(), JsValue> {
     if let Some(transport) = layer_host::browser_store_transport() {
         ctk_web::configure_dir_handle_transport(transport);
     }
-    layer_host::browser_memory::seed_process_budget();
     let ui_platform = match ctk_web::browser_keyboard_platform() {
         KeyboardPlatform::Apple => layer_ui::Platform::WebApple,
         KeyboardPlatform::Other => layer_ui::Platform::Web,
