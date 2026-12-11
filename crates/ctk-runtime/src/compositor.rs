@@ -1,5 +1,5 @@
 use crate::bucket::BucketedExtent;
-use crate::pacing::next_latch_slot;
+use crate::pacing::LatchSlot;
 use crate::platform::{
     BackdropSource, CompositorPlatform, GpuBackendFactory, GpuContext, Handled, JobLane, LoopBody, LoopSlot, MaybeSend, MaybeSync, PipelineCompiler,
     PopupAck, ShellJoin,
@@ -17,8 +17,6 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, mpsc};
 
-const LATCH_WAKE_EPSILON_NS: u64 = 200_000;
-const LATCH_PACED_SLACK_NS: u64 = 500_000;
 const FAILED_ACQUIRE_BACKOFF_NS: u64 = 8_333_333;
 
 #[derive(Default)]
@@ -1547,29 +1545,19 @@ impl<App: CtkApp> CompositorLoop<App> {
         } else if self.configure.pending.is_some() {
             true
         } else if self.dirty || self.motion.is_active() || canvas_requires_commit {
-            if let Some(period_ns) = self.shared.compositor.ui_clock.refresh() {
-                let lead_ns = self.shared.compositor.ui_latch.lock().unwrap().effective_lead(period_ns);
-                if let Some((slot_present, latch_at)) = next_latch_slot(
-                    self.shared.compositor.ui_clock.as_ref(),
-                    now_ns,
-                    self.last_submitted_present_ns,
-                    lead_ns,
-                ) {
-                    if now_ns.saturating_add(LATCH_WAKE_EPSILON_NS) >= latch_at {
-                        submitted_slot_ns = slot_present;
-                        if now_ns <= latch_at.saturating_add(LATCH_PACED_SLACK_NS) {
-                            target_present_ns = slot_present;
-                        }
-                        true
-                    } else {
-                        wait_deadline_ns = Some(latch_at);
-                        false
-                    }
-                } else {
-                    (self.dirty || canvas_requires_commit) && !self.frame_callback_inflight
+            let slot = self.shared.compositor.ui_latch.lock().unwrap()
+                .slot(self.shared.compositor.ui_clock.as_ref(), now_ns, self.last_submitted_present_ns);
+            match slot {
+                Some(LatchSlot::Open { present_ns, paced }) => {
+                    submitted_slot_ns = present_ns;
+                    if paced { target_present_ns = present_ns; }
+                    true
                 }
-            } else {
-                (self.dirty || canvas_requires_commit) && !self.frame_callback_inflight
+                Some(LatchSlot::Wait(latch_ns)) => {
+                    wait_deadline_ns = Some(latch_ns);
+                    false
+                }
+                None => (self.dirty || canvas_requires_commit) && !self.frame_callback_inflight,
             }
         } else {
             false
@@ -2166,7 +2154,7 @@ mod tests {
     }
 
     use super::*;
-    use crate::pacing::{INITIAL_LATCH_LEAD_NS, PresentationClock, TestPresentationClock, UiLatchPacer};
+    use crate::pacing::{INITIAL_LATCH_LEAD_NS, PresentationClock, TestPresentationClock, UiLatchPacer, next_latch_slot};
 
     #[test]
     fn a_ui_frame_yields_to_a_due_canvas_frame_for_at_most_one_refresh() {

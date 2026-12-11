@@ -1,5 +1,7 @@
 pub(crate) const INITIAL_LATCH_LEAD_NS: u64 = 2_000_000;
 const MIN_LATCH_LEAD_NS: u64 = 1_500_000;
+const LATCH_WAKE_EPSILON_NS: u64 = 200_000;
+const LATCH_PACED_SLACK_NS: u64 = 500_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct FrameTarget {
@@ -87,9 +89,31 @@ pub struct UiLatchPacer {
     misses: u8,
     last_target_ns: u64,
     recent_render_ns: u64,
+    recent_wake_ns: u64,
+    awaited_latch_ns: Option<u64>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LatchSlot {
+    Open { present_ns: u64, paced: bool },
+    Wait(u64),
 }
 
 impl UiLatchPacer {
+    pub(crate) fn slot(&mut self, clock: &dyn PresentationClock, now_ns: u64, last_submitted_present_ns: u64) -> Option<LatchSlot> {
+        let period_ns = clock.refresh()?;
+        let woken = self.awaited_latch_ns.take().filter(|&latch| now_ns.saturating_add(LATCH_WAKE_EPSILON_NS) >= latch);
+        if let Some(latch) = woken {
+            self.recent_wake_ns = now_ns.saturating_sub(latch).min(period_ns).max(self.recent_wake_ns.saturating_sub(self.recent_wake_ns / 16 + 1));
+        }
+        let (present_ns, latch_ns) = next_latch_slot(clock, now_ns, last_submitted_present_ns, self.effective_lead(period_ns))?;
+        if woken.is_some() || now_ns.saturating_add(LATCH_WAKE_EPSILON_NS) >= latch_ns {
+            return Some(LatchSlot::Open { present_ns, paced: now_ns <= latch_ns.saturating_add(LATCH_PACED_SLACK_NS) });
+        }
+        self.awaited_latch_ns = Some(latch_ns);
+        Some(LatchSlot::Wait(latch_ns))
+    }
+
     pub(crate) fn effective_lead(&self, period_ns: u64) -> u64 {
         let half = (period_ns / 2).max(1);
         let max_lead = (period_ns * 3 / 4).max(half);
@@ -99,7 +123,7 @@ impl UiLatchPacer {
         } else {
             INITIAL_LATCH_LEAD_NS.min(half)
         };
-        let work_cushion = self.recent_render_ns.saturating_add(1_000_000);
+        let work_cushion = self.recent_render_ns.saturating_add(self.recent_wake_ns).saturating_add(1_000_000);
         base.max(work_cushion).clamp(min_lead, max_lead)
     }
 
@@ -205,6 +229,35 @@ impl PresentationClock for TestPresentationClock {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_animation_keeps_presenting_when_every_wake_misses_its_latch() {
+        let wakes = [
+            ("4 ms after its latch", 4_000_000, 0, 0, 1),
+            ("half its wait late", 0, 5, 0, 1),
+            ("nine tenths of a period late", 0, 0, 9, 2),
+        ];
+        for period in [16_666_667, 11_111_111, 8_333_333] {
+            for (lateness, late_ns, wait_tenths, period_tenths, periods) in wakes {
+                let clock = TestPresentationClock::default();
+                clock.observe(1_000_000_000, period);
+                let mut pacer = UiLatchPacer::default();
+                let (mut now, mut submitted, mut presents) = (1_000_000_001, 0, Vec::new());
+                while presents.len() < 40 && now < 3_000_000_000 {
+                    match pacer.slot(&clock, now, submitted).unwrap() {
+                        LatchSlot::Open { present_ns, .. } => {
+                            pacer.observe_render_duration(500_000);
+                            presents.push(present_ns);
+                            (submitted, now) = (present_ns, now + 500_000);
+                        }
+                        LatchSlot::Wait(latch_ns) => now = latch_ns + late_ns + (latch_ns - now) * wait_tenths / 10 + period * period_tenths / 10,
+                    }
+                }
+                assert!(presents.len() == 40 && presents.windows(2).skip(5).all(|pair| pair[1] - pair[0] <= periods * period),
+                    "an animation whose loop wakes {lateness} at {period} ns presents every {periods} period(s): {presents:?}");
+            }
+        }
+    }
 
     #[test]
     fn refresh_estimate_ignores_skipped_updates_and_follows_rate_changes() {
