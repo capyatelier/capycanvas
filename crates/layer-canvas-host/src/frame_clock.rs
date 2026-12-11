@@ -96,9 +96,9 @@ impl FrameClock {
             return None;
         }
         match self.present_timing() {
-            PresentTiming::OnArrival => Some(true),
+            PresentTiming::OnArrival | PresentTiming::Immediate => Some(true),
             PresentTiming::VsyncOnArrival => Some(self.update_due()),
-            PresentTiming::Vsync | PresentTiming::Immediate => None,
+            PresentTiming::Vsync => None,
         }
     }
     fn update_due(&self) -> bool {

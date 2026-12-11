@@ -6781,7 +6781,7 @@ mod tests {
     }
 
     #[test]
-    fn immediate_presentation_renders_work_immediately_and_paces_idle_animation() {
+    fn immediate_presentation_renders_work_and_fresh_input_at_once_and_paces_idle_animation() {
         assert_eq!(owner_frame_demand(true, true, true, Demand::Work), Demand::Wait);
         assert_eq!(owner_frame_demand(false, true, true, Demand::Wait), Demand::Work);
         assert_eq!(owner_frame_demand(false, true, false, Demand::Wait), Demand::Animate);
@@ -6805,6 +6805,9 @@ mod tests {
         assert!(!pace.arm_after_render(&clock, Demand::Animate, ctx(after, true), now, false));
         assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (after + period, None, true));
         assert!(!pace.should_render(&clock, Demand::Animate, ctx(after + period / 2, true), false, &mut expedite));
+        let pen_sample = PaceContext { fresh_input: true, ..ctx(after + period / 4, true) };
+        assert!(pace.should_render(&clock, Demand::Animate, pen_sample, false, &mut expedite),
+            "a pen sample during a stroke renders on arrival instead of waiting a refresh after the last frame");
         assert!(pace.should_render(&clock, Demand::Work, ctx(after + period / 2, false), false, &mut expedite));
         assert!(pace.arm_after_render(&clock, Demand::Work, ctx(after + period / 2 + 200_000, false), after + period / 2, false));
         assert_eq!((pace.next_deadline_ns, pace.timer_armed), (0, false));
