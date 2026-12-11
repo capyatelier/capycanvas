@@ -6,7 +6,6 @@ use ctk::{
     WindowControlLabels, WindowControlOrder, WindowControlsCatalog,
 };
 use ctk_scene::{DrawCmd, Rect, TransformTree};
-use layer_ui::HeaderSize;
 use layer_ui::gallery::CloudState;
 
 use super::*;
@@ -84,7 +83,6 @@ struct Bar {
     scroll_y: f32,
     chrome_hidden: bool,
     hover: Option<GalleryPart>,
-    header_size: HeaderSize,
 }
 
 impl Bar {
@@ -105,7 +103,6 @@ impl Bar {
             scroll_y: 0.0,
             chrome_hidden: false,
             hover: None,
-            header_size: HeaderSize::default(),
         }
     }
 
@@ -243,7 +240,6 @@ impl Bar {
             hidden_hero_index: None,
             sidebar_progress: self.sidebar_progress,
             sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
-            header_size: self.header_size,
             sidebar_items: &sidebar_items,
             sidebar_scroll_offset_y: self.sidebar_scroll_y,
             sidebar_drop_target: None,
@@ -526,7 +522,7 @@ fn bar_actions_share_the_bar_button_classes_and_new_is_primary_until_the_chrome_
         let flat = drawn_button(&scene.list.commands, tile);
         assert_eq!(
             (flat.face, flat.label.is_some(), flat.icon_tint.is_some(), [tile.width, tile.height]),
-            (None, false, true, [HeaderSize::default().tile(); 2]),
+            (None, false, true, [gm::HEADER_SIZE.tile(); 2]),
             "dark={}: with the chrome hidden New is the flat + tile",
             c.dark
         );
@@ -775,7 +771,6 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     hidden_hero_index: None,
                     sidebar_progress: 0.0,
                     sidebar_width: layer_ui::gallery::SIDEBAR_WIDTH,
-                    header_size: HeaderSize::default(),
                     sidebar_items: &[],
                     sidebar_scroll_offset_y: 0.0,
                     sidebar_drop_target: None,
@@ -935,7 +930,7 @@ fn gallery_bar_draws_no_window_controls_where_the_host_cannot_close_the_window()
         let mounted = Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
         assert!(!mounted.bar_parts.iter().any(|(p, _)| matches!(p, GalleryPart::WindowControl(_))), "{:?}", mounted.bar_parts);
         let new = part_rect(&mounted.bar_parts, GalleryPart::NewDrawing).expect("New button");
-        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - HeaderSize::default().item_gap());
+        assert_eq!(new.max_x(), mounted.spec.top_bar.max_x() - gm::HEADER_SIZE.item_gap());
     }
 }
 
@@ -1391,7 +1386,7 @@ fn an_empty_recently_deleted_shows_one_muted_centred_line_and_nothing_else() {
 #[test]
 fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
     let browser = WindowCapabilities { window_menu: false, maximize: false, minimize: false, close: false };
-    let tile = HeaderSize::Small.tile();
+    let tile = gm::HEADER_SIZE.tile();
     let zone = |hit: Rect| Rect::new(hit.x + (hit.width - tile) * 0.5, hit.y + (hit.height - tile) * 0.5, tile, tile);
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for bar in [Bar { capabilities: browser, ..Bar::desktop(1440.0, ROOT) }, Bar::phone(390.0, ROOT)] {
@@ -1421,14 +1416,12 @@ fn capy_and_new_are_matching_flat_squircles_inset_alike_from_the_bar_ends() {
                 }
             }
         }
-        for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
-            let mounted = Bar { header_size: size, chrome_hidden: true, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
-            let rect = |part| part_rect(&mounted.bar_parts, part).unwrap();
-            let new = rect(GalleryPart::NewDrawing);
-            let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
-            let maximize = rect(GalleryPart::WindowControl(WindowControlButton::Maximize));
-            assert_eq!(minimize.x - new.max_x(), maximize.x - minimize.max_x(), "{size:?}: + sits one control spacing before {minimize:?}, {new:?}");
-        }
+        let mounted = Bar { chrome_hidden: true, ..Bar::desktop(1440.0, ROOT) }.mount(&theme);
+        let rect = |part| part_rect(&mounted.bar_parts, part).unwrap();
+        let new = rect(GalleryPart::NewDrawing);
+        let minimize = rect(GalleryPart::WindowControl(WindowControlButton::Minimize));
+        let maximize = rect(GalleryPart::WindowControl(WindowControlButton::Maximize));
+        assert_eq!(minimize.x - new.max_x(), maximize.x - minimize.max_x(), "+ sits one control spacing before {minimize:?}, {new:?}");
     }
 }
 
@@ -1438,42 +1431,40 @@ fn a_divider_parts_the_bar_actions_from_the_window_controls_only_while_both_show
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         let (m, c) = (&theme.metrics, &theme.palette);
         let ink = c.text.with_alpha(c.text.0[3] * m.header_divider_alpha).0;
-        for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
-            for (select_mode, chrome_hidden, capabilities) in [
-                (false, false, WindowCapabilities::default()),
-                (true, false, WindowCapabilities::default()),
-                (true, true, WindowCapabilities::default()),
-                (false, true, WindowCapabilities::default()),
-                (false, false, browser),
-            ] {
-                let bar = Bar { header_size: size, select_mode, chrome_hidden, capabilities, ..Bar::desktop(1440.0, ROOT) };
-                let (mounted, scene) = bar.mount_scene(&theme);
-                let top = mounted.spec.top_bar;
-                let dividers: Vec<Rect> = scene
-                    .list
-                    .commands
-                    .iter()
-                    .filter_map(|cmd| match cmd {
-                        DrawCmd::QuadSdf { rect, fill, .. } if *fill == ink && rect.width == m.spacing.separator && rect.intersect(top) == *rect => Some(*rect),
-                        _ => None,
-                    })
-                    .collect();
-                let case = format!("dark={} {size:?} select={select_mode} hidden={chrome_hidden} controls={}", c.dark, capabilities.close);
-                let minimize = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Minimize));
-                let Some(minimize) = minimize.filter(|_| !chrome_hidden || select_mode) else {
-                    assert_eq!(dividers, Vec::<Rect>::new(), "{case}: no divider");
-                    continue;
-                };
-                let action = part_rect(&mounted.bar_parts, if select_mode { GalleryPart::SelectToggle } else { GalleryPart::NewDrawing }).unwrap();
-                let close = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Close)).unwrap();
-                let style = theme.window_controls_style(CapyWindowControl::Flat, SurfaceTone::Opaque, Interaction::default());
-                let [divider] = dividers[..] else { panic!("{case}: one divider, got {dividers:?}") };
-                let edge_gap = top.max_x() - style.disc(close).max_x();
-                assert_eq!(divider.x - action.max_x(), edge_gap, "{case}: {action:?} {divider:?}");
-                assert_eq!(style.disc(minimize).x - divider.max_x(), edge_gap, "{case}: {divider:?} {minimize:?}");
-                assert_eq!(divider.height, size.tile() - 2.0 * m.header_divider_inset, "{case}");
-                assert!((centre_y(divider) - centre_y(minimize)).abs() < 0.01, "{case}");
-            }
+        for (select_mode, chrome_hidden, capabilities) in [
+            (false, false, WindowCapabilities::default()),
+            (true, false, WindowCapabilities::default()),
+            (true, true, WindowCapabilities::default()),
+            (false, true, WindowCapabilities::default()),
+            (false, false, browser),
+        ] {
+            let bar = Bar { select_mode, chrome_hidden, capabilities, ..Bar::desktop(1440.0, ROOT) };
+            let (mounted, scene) = bar.mount_scene(&theme);
+            let top = mounted.spec.top_bar;
+            let dividers: Vec<Rect> = scene
+                .list
+                .commands
+                .iter()
+                .filter_map(|cmd| match cmd {
+                    DrawCmd::QuadSdf { rect, fill, .. } if *fill == ink && rect.width == m.spacing.separator && rect.intersect(top) == *rect => Some(*rect),
+                    _ => None,
+                })
+                .collect();
+            let case = format!("dark={} select={select_mode} hidden={chrome_hidden} controls={}", c.dark, capabilities.close);
+            let minimize = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Minimize));
+            let Some(minimize) = minimize.filter(|_| !chrome_hidden || select_mode) else {
+                assert_eq!(dividers, Vec::<Rect>::new(), "{case}: no divider");
+                continue;
+            };
+            let action = part_rect(&mounted.bar_parts, if select_mode { GalleryPart::SelectToggle } else { GalleryPart::NewDrawing }).unwrap();
+            let close = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Close)).unwrap();
+            let style = theme.window_controls_style(CapyWindowControl::Flat, SurfaceTone::Opaque, Interaction::default());
+            let [divider] = dividers[..] else { panic!("{case}: one divider, got {dividers:?}") };
+            let edge_gap = top.max_x() - style.disc(close).max_x();
+            assert_eq!(divider.x - action.max_x(), edge_gap, "{case}: {action:?} {divider:?}");
+            assert_eq!(style.disc(minimize).x - divider.max_x(), edge_gap, "{case}: {divider:?} {minimize:?}");
+            assert_eq!(divider.height, gm::HEADER_SIZE.tile() - 2.0 * m.header_divider_inset, "{case}");
+            assert!((centre_y(divider) - centre_y(minimize)).abs() < 0.01, "{case}");
         }
     }
 }
@@ -1496,11 +1487,11 @@ fn hiding_the_chrome_leaves_a_bare_bar_with_only_the_capy_new_and_window_control
     }
 }
 
-fn paint_view_header(size: HeaderSize, theme: &CapyTheme, chrome: WindowChromeState, viewport: [f32; 2], hover: Option<WindowControlButton>,
+fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f32; 2], hover: Option<WindowControlButton>,
 ) -> SceneAssembly<LocalHit, u8> {
     use crate::components::header::{HeaderModel, mounted};
     let mut header = layer_ui::HeaderLayout::for_platform(layer_ui::Platform::Gtk);
-    header.size = size;
+    header.size = gm::HEADER_SIZE;
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let model = || HeaderModel { header: &header, loc: &loc, tabs: &[], workspaces: &[], platform: layer_ui::Platform::Gtk,
         insets: [0.0; 3], fullscreen: false, gallery_available: true, editing: false, has_options: false };
@@ -1557,40 +1548,38 @@ fn icon_within(cmds: &[DrawCmd], area: Rect) -> Option<(Rect, ctk_scene::IconId)
 #[test]
 fn gallery_and_paint_view_put_the_capy_and_window_controls_at_the_same_rects_with_the_same_glyphs() {
     use crate::components::header::mounted::HeaderPart;
-    for size in [HeaderSize::Small, HeaderSize::Medium, HeaderSize::Large] {
-        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
-            for hover in [None, Some(WindowControlButton::Minimize), Some(WindowControlButton::Maximize), Some(WindowControlButton::Close)] {
-                let bar = Bar { header_size: size, hover: hover.map(GalleryPart::WindowControl), ..Bar::desktop(1440.0, ROOT) };
-                let (gallery, gallery_scene) = bar.mount_scene(&theme);
-                let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities);
-                let paint = paint_view_header(size, &theme, chrome, bar.viewport, hover);
-                let case = format!("{size:?} dark={} hover={hover:?}", theme.palette.dark);
-                let mut controls = 0;
-                for (part, rect) in &gallery.bar_parts {
-                    let expected = match part {
-                        GalleryPart::WindowControl(button) => HeaderPart::WindowControl(*button),
-                        GalleryPart::Capy => HeaderPart::ZenButton,
-                        _ => continue,
-                    };
-                    let centre = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
-                    let (_, hit, paint_rect) = paint.hits.hit_test(centre).unwrap_or_else(|| panic!("{case}: nothing at {part:?} {rect:?}"));
-                    assert_eq!(hit.part_key, expected.part_key(), "{case}: {part:?} {rect:?} lands on another paint view part");
-                    assert!(same_rect(paint_rect, *rect), "{case}: {part:?} gallery {rect:?} paint view {paint_rect:?}");
-                    if *part == GalleryPart::Capy {
-                        assert_eq!(icon_within(&gallery_scene.list.commands, *rect), icon_within(&paint.list.commands, paint_rect), "{case}: Capy glyph");
-                        continue;
-                    }
-                    controls += 1;
-                    let (ours, theirs) = (drawn_within(&gallery_scene.list.commands, *rect), drawn_within(&paint.list.commands, paint_rect));
-                    let theirs = match hover {
-                        Some(button) if *part == GalleryPart::WindowControl(button) => theirs,
-                        _ => theirs.into_iter().filter(|cmd| !cmd.starts_with("disc")).collect(),
-                    };
-                    assert!(!ours.is_empty(), "{case}: {part:?} draws nothing");
-                    assert_eq!(ours, theirs, "{case}: {part:?}");
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for hover in [None, Some(WindowControlButton::Minimize), Some(WindowControlButton::Maximize), Some(WindowControlButton::Close)] {
+            let bar = Bar { hover: hover.map(GalleryPart::WindowControl), ..Bar::desktop(1440.0, ROOT) };
+            let (gallery, gallery_scene) = bar.mount_scene(&theme);
+            let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities);
+            let paint = paint_view_header(&theme, chrome, bar.viewport, hover);
+            let case = format!("dark={} hover={hover:?}", theme.palette.dark);
+            let mut controls = 0;
+            for (part, rect) in &gallery.bar_parts {
+                let expected = match part {
+                    GalleryPart::WindowControl(button) => HeaderPart::WindowControl(*button),
+                    GalleryPart::Capy => HeaderPart::ZenButton,
+                    _ => continue,
+                };
+                let centre = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                let (_, hit, paint_rect) = paint.hits.hit_test(centre).unwrap_or_else(|| panic!("{case}: nothing at {part:?} {rect:?}"));
+                assert_eq!(hit.part_key, expected.part_key(), "{case}: {part:?} {rect:?} lands on another paint view part");
+                assert!(same_rect(paint_rect, *rect), "{case}: {part:?} gallery {rect:?} paint view {paint_rect:?}");
+                if *part == GalleryPart::Capy {
+                    assert_eq!(icon_within(&gallery_scene.list.commands, *rect), icon_within(&paint.list.commands, paint_rect), "{case}: Capy glyph");
+                    continue;
                 }
-                assert_eq!(controls, 3, "{case}");
+                controls += 1;
+                let (ours, theirs) = (drawn_within(&gallery_scene.list.commands, *rect), drawn_within(&paint.list.commands, paint_rect));
+                let theirs = match hover {
+                    Some(button) if *part == GalleryPart::WindowControl(button) => theirs,
+                    _ => theirs.into_iter().filter(|cmd| !cmd.starts_with("disc")).collect(),
+                };
+                assert!(!ours.is_empty(), "{case}: {part:?} draws nothing");
+                assert_eq!(ours, theirs, "{case}: {part:?}");
             }
+            assert_eq!(controls, 3, "{case}");
         }
     }
 }

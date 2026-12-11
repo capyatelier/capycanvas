@@ -289,6 +289,7 @@ pub mod breadcrumb {
 }
 
 pub mod gallery {
+    pub const HEADER_SIZE: layer_ui::HeaderSize = layer_ui::HeaderSize::Small;
     pub const PHONE_TOP_BAR_HEIGHT: f32 = 48.0;
     pub const PHONE_BOTTOM_BAR_HEIGHT: f32 = 56.0;
     pub const PHONE_BAR_GAP: f32 = 2.0;

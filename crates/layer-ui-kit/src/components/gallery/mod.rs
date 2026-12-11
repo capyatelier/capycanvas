@@ -19,7 +19,6 @@ use ctk::{
     WindowControlButton, WindowControlLabels, WindowControlOrder, hash_key,
 };
 use ctk_scene::{CursorIcon, Radii, Rect, TransformId};
-use layer_ui::HeaderSize;
 use layer_ui::gallery::{CloudState, SIDEBAR_WIDTH};
 
 use crate::components::breadcrumb::Crumb;
@@ -242,7 +241,6 @@ pub struct GalleryScreenContent<'a> {
     pub hidden_hero_index: Option<usize>,
     pub sidebar_progress: f32,
     pub sidebar_width: f32,
-    pub header_size: HeaderSize,
     pub sidebar_items: &'a [GallerySidebarItemSpec<'a>],
     pub sidebar_scroll_offset_y: f32,
     pub sidebar_drop_target: Option<usize>,
@@ -307,7 +305,6 @@ impl GalleryLayoutSpec {
             content.items.len(),
             content.sidebar_progress,
             content.sidebar_width,
-            content.header_size,
         )
     }
 
@@ -337,7 +334,6 @@ impl GalleryLayoutSpec {
             item_count,
             sidebar_progress,
             SIDEBAR_WIDTH,
-            HeaderSize::default(),
         )
     }
 
@@ -355,11 +351,10 @@ impl GalleryLayoutSpec {
         item_count: usize,
         sidebar_progress: f32,
         sidebar_width: f32,
-        header_size: HeaderSize,
     ) -> Self {
         let vp = Rect::from_size(viewport);
         let phone_portrait = phone && viewport[1] >= viewport[0];
-        let top_h = if phone { gm::PHONE_TOP_BAR_HEIGHT } else { header_size.height() };
+        let top_h = if phone { gm::PHONE_TOP_BAR_HEIGHT } else { gm::HEADER_SIZE.height() };
         let band = Rect::new(0.0, 0.0, viewport[0], safe_area.top + top_h);
         let t = sidebar_progress.clamp(0.0, 1.0);
         let (sidebar, sidebar_scrim, content_x, content_w) = if phone {

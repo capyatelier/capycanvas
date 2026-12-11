@@ -702,7 +702,6 @@ impl GalleryScreenComponent {
             hidden_hero_index: f.gallery_hidden_hero_index,
             sidebar_progress: f.gallery_sidebar_progress,
             sidebar_width: f.gallery_sidebar_width,
-            header_size: snap.layout.workspace.layout.header.size,
             sidebar_items: &sidebar_items,
             sidebar_scroll_offset_y: state.gallery_sidebar_scroll.offset_y(),
             sidebar_drop_target: self.sidebar_drop_target,
@@ -3306,6 +3305,39 @@ mod tests {
             for (index, at) in buttons.into_iter().enumerate() {
                 let out = host.secondary_click(at, 5_000_000_000 + index as u64 * 1_000_000_000);
                 assert!(commands(&out).is_empty(), "{case}: {at:?} is a control, not the title bar");
+            }
+        }
+    }
+
+    #[test]
+    fn the_gallery_keeps_its_standard_capy_new_and_window_controls_whatever_header_size_the_workspace_uses() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1200.0_f32, 800.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let view = GalleryView { screen: ScreenMode::Gallery, items: vec![sample_drawing("Alpha", false, false)], ..GalleryView::default() };
+        let chrome_rects = |header_size: layer_ui::HeaderSize, chrome_hidden: bool| {
+            let mut snap = (*gallery_snapshot(&base, view.clone())).clone();
+            Arc::make_mut(&mut snap.layout).workspace.layout.header.size = header_size;
+            Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_hidden = chrome_hidden;
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(Arc::new(snap), 0);
+            let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+            let layout = host.latest_layout();
+            let mut rects: Vec<(GalleryPart, ctk_scene::Rect)> = layout.hits.iter()
+                .filter_map(|(rect, hit)| layout.parts.gallery(*hit).map(|part| (part, *rect)))
+                .filter(|(part, _)| matches!(part, GalleryPart::Capy | GalleryPart::WindowControl(_)) || (chrome_hidden && *part == GalleryPart::NewDrawing))
+                .collect();
+            rects.sort_by(|a, b| a.1.x.total_cmp(&b.1.x));
+            rects
+        };
+        for chrome_hidden in [false, true] {
+            let standard = chrome_rects(layer_ui::HeaderSize::default(), chrome_hidden);
+            assert_eq!(standard.len(), if chrome_hidden { 5 } else { 4 }, "capy {chrome_hidden}: {standard:?}");
+            let capy = standard.iter().find(|(part, _)| *part == GalleryPart::Capy).unwrap().1;
+            assert_eq!([capy.width, capy.height], [36.0; 2], "capy {chrome_hidden}");
+            for size in [layer_ui::HeaderSize::Medium, layer_ui::HeaderSize::Large] {
+                assert_eq!(chrome_rects(size, chrome_hidden), standard, "capy {chrome_hidden}: a {size:?} paint header leaves the gallery at its standard size");
             }
         }
     }
