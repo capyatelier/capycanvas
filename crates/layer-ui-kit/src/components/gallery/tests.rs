@@ -1109,7 +1109,7 @@ fn add_folder_follows_the_last_row_and_sticks_to_the_list_bottom_only_on_overflo
 }
 
 #[test]
-fn the_desktop_sidebar_is_a_full_height_nav_column_beside_a_drawings_side_bar_with_no_lines_until_the_grid_scrolls() {
+fn the_desktop_sidebar_is_a_full_height_nav_column_beside_a_drawings_side_bar_with_no_lines_at_rest_or_while_the_grid_scrolls() {
     for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         let dark = theme.palette.dark;
         let tokens = theme.gallery_tokens();
@@ -1165,13 +1165,14 @@ fn the_desktop_sidebar_is_a_full_height_nav_column_beside_a_drawings_side_bar_wi
                     assert!(!assembly.hits.caption_at([capy.x + capy.width * 0.5, capy.y + capy.height * 0.5], &[], None), "{case}: Capy is not caption");
                     let reach = strip.map_or(band, |s| s.union(band));
                     let column = spec.sidebar.unwrap_or(band);
-                    let lines: Vec<_> = quads(&assembly).into_iter().filter(|q| thin(&q) && !(q.rect.intersect(reach).is_empty() && q.rect.intersect(column).is_empty())).collect();
-                    assert!(lines.is_empty(), "{case}: no lines at rest: {:?}", lines.iter().map(|q| q.rect).collect::<Vec<_>>());
+                    let lines_in = |scene: &SceneAssembly<LocalHit, u8>| -> Vec<Rect> {
+                        quads(scene).into_iter().filter(|q| thin(&q) && !(q.rect.intersect(reach).is_empty() && q.rect.intersect(column).is_empty())).map(|q| q.rect).collect()
+                    };
+                    let at_rest = lines_in(&assembly);
+                    assert!(at_rest.is_empty(), "{case}: no lines at rest: {at_rest:?}");
                     let scrolled = Bar { scroll_y: 120.0, ..shape.clone_shape() }.mount_scene(&theme).1;
-                    let hairline = Rect::new(bar.x, bar.max_y() - separator.thickness, bar.width, separator.thickness);
-                    let under: Vec<_> = quads(&scrolled).into_iter().filter(|q| thin(&q) && !q.rect.intersect(reach).is_empty()).map(|q| q.rect).collect();
-                    assert_eq!(under.len(), 1, "{case}: one hairline under the bar while scrolled: {under:?}");
-                    assert!(same_rect(under[0], hairline), "{case}: {under:?} {hairline:?}");
+                    let under = lines_in(&scrolled);
+                    assert!(under.is_empty(), "{case}: no lines under the bar while scrolled: {under:?}");
                 }
             }
         }

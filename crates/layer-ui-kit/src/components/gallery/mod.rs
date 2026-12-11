@@ -747,14 +747,6 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         None
     };
 
-    if !spec.phone && content.chrome_shown() > 0.0 && scroll_scope.offset_y > 0.0 {
-        let line = theme.metrics.spacing.separator;
-        let bar = spec.top_bar;
-        ctx.with_opacity(content.chrome_shown(), |ctx| {
-            ctx.declare(Rect::new(bar.x, bar.max_y() - line, bar.width, line)).fill(tokens.bar_border).finish();
-        });
-    }
-
     let bottom_bar_parts = if let Some(bottom_bar) = spec.bottom_bar {
         bar::paint_bottom_bar(
             ctx,
