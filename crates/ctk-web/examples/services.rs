@@ -109,8 +109,41 @@ pub async fn web_psd_worker_retains_dropped_file(glue: String) -> Result<String,
     let blob_id = file.worker_blob_id().ok_or_else(|| JsValue::from_str("missing worker blob id"))?;
     let input_file = WorkerInputFile::PlatformBlob(WorkerBlob::new(blob_id, file.clone()));
     drop(file);
-    let lane = FrameLoopHost.worker_lane("services-psd").map_err(|e| JsValue::from_str(&e))?;
-    match lane.call_file(worker_read_psd_job, b"psd-meta".to_vec(), input_file).await {
+    Ok(format!("{name}:{}", read_psd_in_worker("services-psd", b"psd-meta", input_file).await?))
+}
+
+struct MemoryFile(std::io::Cursor<Vec<u8>>);
+
+impl Read for MemoryFile {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
+}
+
+impl std::io::Seek for MemoryFile {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> { self.0.seek(pos) }
+}
+
+impl WorkerReadAt for MemoryFile {
+    fn byte_len(&self) -> u64 { self.0.get_ref().len() as u64 }
+    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+        let start = usize::try_from(offset).map_err(std::io::Error::other)?;
+        let bytes = self.0.get_ref().get(start..start + buf.len()).ok_or(std::io::ErrorKind::UnexpectedEof)?;
+        buf.copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+#[wasm_bindgen]
+pub async fn web_worker_reads_memory_file(glue: String) -> Result<String, JsValue> {
+    ctk_web::set_glue_url(&glue);
+    let mut header = vec![0u8; 32];
+    header[..4].copy_from_slice(b"8BPS");
+    let input_file = WorkerInputFile::Reader(Box::new(move || Ok(Box::new(MemoryFile(std::io::Cursor::new(header))) as Box<dyn WorkerReadAt>)));
+    read_psd_in_worker("services-memory", b"memory-meta", input_file).await
+}
+
+async fn read_psd_in_worker(lane: &str, meta: &[u8], input_file: WorkerInputFile) -> Result<String, JsValue> {
+    let lane = FrameLoopHost.worker_lane(lane).map_err(|e| JsValue::from_str(&e))?;
+    match lane.call_file(worker_read_psd_job, meta.to_vec(), input_file).await {
         Outcome::Done(output) => {
             let meta = String::from_utf8_lossy(&output.meta).into_owned();
             let head = output.buffers.first().ok_or_else(|| JsValue::from_str("missing head buffer"))?
@@ -118,7 +151,7 @@ pub async fn web_psd_worker_retains_dropped_file(glue: String) -> Result<String,
             let len_bytes = output.buffers.get(1).ok_or_else(|| JsValue::from_str("missing len buffer"))?
                 .read_range(0, 8).map_err(|e| JsValue::from_str(&e))?;
             let len = u64::from_le_bytes(len_bytes.as_ref().try_into().map_err(|_| JsValue::from_str("bad len"))?);
-            Ok(format!("{name}:{meta}:{}:{len}", String::from_utf8_lossy(&head[..4])))
+            Ok(format!("{meta}:{}:{len}", String::from_utf8_lossy(&head[..4])))
         }
         Outcome::Cancelled => Err(JsValue::from_str("cancelled")),
         Outcome::Failed(error) => Err(JsValue::from_str(&error)),

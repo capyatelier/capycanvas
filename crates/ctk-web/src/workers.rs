@@ -1,6 +1,6 @@
 use ctk_loop::{
     Outcome, PendingJobs, WorkerBuffer, WorkerByteSource, WorkerDone, WorkerFileDone,
-    WorkerFileJob, WorkerFileOutput, WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt,
+    WorkerFileJob, WorkerFileOpener, WorkerFileOutput, WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt,
     WorkerReply, WorkerRunner,
 };
 use std::cell::{Cell, RefCell};
@@ -74,16 +74,19 @@ impl WorkerRunner for WebWorkers {
     fn submit_file(&self, job: WorkerFileJob, input: Vec<u8>, file: WorkerInputFile, done: WorkerFileDone) {
         let (blob, owner) = match file {
             WorkerInputFile::PlatformBlob(platform_blob) => match crate::files::worker_blob(platform_blob.id()) {
-                Some(file) => (file, platform_blob),
+                Some(file) => (file, Some(platform_blob)),
                 None => {
                     done(Outcome::Failed("The selected file is no longer available".into()));
                     return;
                 }
             },
-            WorkerInputFile::Reader(_) => {
-                done(Outcome::Failed("Browser workers require a platform file handle".into()));
-                return;
-            }
+            WorkerInputFile::Reader(open) => match read_into_file(open) {
+                Ok(file) => (file, None),
+                Err(error) => {
+                    done(Outcome::Failed(error));
+                    return;
+                }
+            },
         };
         let refused = LANES.with(|lanes| match lanes.borrow_mut().get_mut(&self.0) {
             None => Some((done, "The worker lane stopped".to_owned())),
@@ -103,6 +106,14 @@ impl WorkerRunner for WebWorkers {
     fn cancel(&self) {
         settle(self.0, WorkerReply::Cancelled);
     }
+}
+
+fn read_into_file(open: WorkerFileOpener) -> Result<web_sys::File, String> {
+    let reader = open().map_err(|error| error.to_string())?;
+    let mut bytes = vec![0; usize::try_from(reader.byte_len()).map_err(|error| error.to_string())?];
+    reader.read_exact_at(0, &mut bytes).map_err(|error| error.to_string())?;
+    let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(bytes.as_slice()));
+    web_sys::File::new_with_u8_array_sequence(&parts, "input").map_err(describe)
 }
 
 impl Drop for WebWorkers {

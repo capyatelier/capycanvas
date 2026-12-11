@@ -93,8 +93,10 @@ try {
   await cdp.call('DOM.setFileInputFiles', {files: [psdFile], backendNodeId: psdChooser.backendNodeId});
   const psdResult = await cdp.evaluate('window.psdRun');
   assert.equal(psdResult, 'picked.psd:psd-meta:8BPS:32', 'worker file input retains dropped FileHandle and transfers buffers');
+  const memoryResult = await cdp.evaluate(`window.services.then(s => s.web_worker_reads_memory_file(new URL('./services.js', location.href).href))`);
+  assert.equal(memoryResult, 'memory-meta:8BPS:32', 'a worker file job reads an in-memory file');
   assert.deepEqual(cdp.errors, []);
-  console.log('Services smoke: clipboard PNG and app clip round-trip, an opened file reads, a saved file downloads, a launched file opens');
+  console.log('Services smoke: clipboard PNG and app clip round-trip, an opened file reads, a saved file downloads, a launched file opens, worker jobs read picked and in-memory files');
 } finally {
   await cdp.close();
   server.close();
