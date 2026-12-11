@@ -14,7 +14,12 @@ pub enum TextureNamespace {
     TransitionHero,
 }
 
-pub const GALLERY_THUMB_POOL_CAPACITY: usize = 96;
+const GALLERY_THUMB_POOL_MIN: usize = 96;
+const GALLERY_THUMB_POOL_MAX: usize = 256;
+
+pub fn gallery_thumb_budget(visible_tiles: usize) -> usize {
+    (visible_tiles * layer_ui::gallery::STACK_CARDS).clamp(GALLERY_THUMB_POOL_MIN, GALLERY_THUMB_POOL_MAX)
+}
 
 pub fn gallery_thumb_key(reference: &layer_ui::gallery::GalleryRef) -> u64 {
     ctk::hash_key(("gallery-thumb", reference.folder.0.as_str(), reference.entry.0.as_str()))

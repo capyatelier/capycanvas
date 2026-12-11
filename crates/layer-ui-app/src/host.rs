@@ -914,8 +914,8 @@ impl WorkspaceHost {
         self.state.dialogs.set_image(key, tex) | self.state.brush_settings.form.set_image(key, tex)
     }
 
-    pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64) -> bool {
-        self.state.gallery_thumbs.retain(|k, (_, existing)| *k == key || *existing != tex);
+    pub fn set_gallery_thumb(&mut self, key: u64, stamp: u64, tex: u64) -> (bool, Vec<u64>) {
+        let evicted = self.state.gallery_thumbs.extract_if(|k, (_, existing)| *k != key && *existing == tex).map(|(k, _)| k).collect();
         let changed = self.state.gallery_thumbs.insert(key, (stamp, tex)) != Some((stamp, tex));
         let matches_current = self.state.snapshot.as_deref().is_some_and(|snap| {
             snap.gallery.items.iter().any(|item| match item {
@@ -932,7 +932,7 @@ impl WorkspaceHost {
         if changed {
             self.state.pending_full_redraw = true;
         }
-        changed
+        (changed, evicted)
     }
 
     pub fn set_gallery_live_texture(&mut self, key: u64, tex: Option<u64>) -> bool {

@@ -131,11 +131,11 @@ pub fn gallery_thumb_key(id: u64, stamp: u64) -> TextureKey {
     }
 }
 
-pub fn gallery_thumb_pool() -> TexturePoolSpec {
+pub fn gallery_thumb_pool(capacity: usize) -> TexturePoolSpec {
     TexturePoolSpec::LruPool {
         pool_id: TextureNamespace::GalleryThumb.id(),
         base_texture_id: TextureNamespace::GalleryThumb.texture_base(),
-        capacity: layer_ui_app::GALLERY_THUMB_POOL_CAPACITY,
+        capacity,
     }
 }
 
@@ -967,6 +967,7 @@ pub struct CapyCtkApp {
     pad_serial: u64,
     pad_pending_notify: bool,
     tile_image_inflight: std::collections::HashSet<u64>,
+    gallery_thumb_budget: usize,
     waveform_revision: Option<u64>,
     navigator: Option<NavigatorOverviewSpec>,
     filter_preview_demand: FilterPreviewDemand,
@@ -991,6 +992,7 @@ impl CapyCtkApp {
             pad_serial: 0,
             pad_pending_notify: false,
             tile_image_inflight: std::collections::HashSet::new(),
+            gallery_thumb_budget: layer_ui_app::gallery_thumb_budget(0),
             waveform_revision: None,
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
@@ -1347,6 +1349,11 @@ impl CtkApp for CapyCtkApp {
                 if changed { self.sync_status_subscription(); }
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
+            AppEvent::TextureReady { key, texture_id } if key.namespace == TextureNamespace::GalleryThumb.id() => {
+                let (changed, evicted) = self.host.set_gallery_thumb(key.id, key.revision, texture_id);
+                let ops = (!evicted.is_empty()).then(|| OutcomeOp::Action(CapyAction(OwnerMsg::GalleryThumbsEvicted(evicted)))).into_iter().collect();
+                NotifyOutcome { ops, ..NotifyOutcome::rebuild(changed) }
+            }
             AppEvent::TextureReady { key, texture_id } => {
                 let changed = match TextureNamespace::of(key.namespace) {
                     Some(TextureNamespace::BrushStamp) if key.id == self.preview_token => {
@@ -1389,9 +1396,6 @@ impl CtkApp for CapyCtkApp {
                         (key.sub_id >> 32) as u32,
                         key.sub_id as u32,
                     ),
-                    Some(TextureNamespace::GalleryThumb) => {
-                        self.host.set_gallery_thumb(key.id, key.revision, texture_id)
-                    }
                     _ => false,
                 };
                 NotifyOutcome::rebuild(changed)
@@ -1580,6 +1584,10 @@ impl CtkApp for CapyCtkApp {
             .collect();
         if !built.panels.requested_thumbnails.is_empty() {
             actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.panels.requested_thumbnails)));
+        }
+        if built.panels.gallery_thumb_budget > self.gallery_thumb_budget {
+            self.gallery_thumb_budget = built.panels.gallery_thumb_budget;
+            actions.push(CapyAction(OwnerMsg::GalleryThumbBudget(self.gallery_thumb_budget)));
         }
         if !built.panels.requested_gallery_thumbs.is_empty() {
             actions.push(CapyAction(OwnerMsg::RequestGalleryThumbs(built.panels.requested_gallery_thumbs)));

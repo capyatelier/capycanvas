@@ -67,6 +67,7 @@ pub mod scroll_keys {
 pub struct PanelRenderOutput {
     pub requested_thumbnails: Vec<(u64, u64, bool)>,
     pub requested_gallery_thumbs: Vec<(layer_ui::gallery::GalleryRef, u64, u64)>,
+    pub gallery_thumb_budget: usize,
     pub requested_brush_swatches: Vec<u32>,
     pub requested_tile_images: Vec<crate::TileImageRequest>,
     pub requested_toolbar_stamp: bool,
@@ -91,6 +92,7 @@ impl PanelRenderOutput {
                 self.requested_gallery_thumbs.push(req.clone());
             }
         }
+        self.gallery_thumb_budget = self.gallery_thumb_budget.max(other.gallery_thumb_budget);
         self.requested_brush_swatches.extend_from_slice(&other.requested_brush_swatches);
         self.requested_tile_images.extend_from_slice(&other.requested_tile_images);
         self.requested_toolbar_stamp |= other.requested_toolbar_stamp;

@@ -800,35 +800,31 @@ impl GalleryScreenComponent {
             }
         }
 
-        let mut requested = Vec::new();
+        let mut wanted: Vec<(bool, bool, &GalleryRef, u64)> = Vec::new();
         for index in mounted.prefetch_range.clone() {
+            let nearby = !mounted.visible_range.contains(&index);
             match gallery.items.get(index) {
-                Some(GalleryItem::Drawing(d)) if !d.id.is_pending() => {
-                    let stamp = drawing_stamp(d.modified_ms, d.bytes);
-                    if needs_thumb_request(state, &d.id, stamp) {
-                        requested.push((d.id.clone(), gallery_thumb_key(&d.id), stamp));
-                    }
-                }
-                Some(GalleryItem::Importable(file)) => {
-                    let stamp = drawing_stamp(file.modified_ms, file.bytes);
-                    if needs_thumb_request(state, &file.id, stamp) {
-                        requested.push((file.id.clone(), gallery_thumb_key(&file.id), stamp));
-                    }
-                }
-                Some(GalleryItem::Drawing(_)) => {}
+                Some(GalleryItem::Drawing(d)) if !d.id.is_pending() => wanted.push((nearby, false, &d.id, drawing_stamp(d.modified_ms, d.bytes))),
+                Some(GalleryItem::Importable(file)) => wanted.push((nearby, false, &file.id, drawing_stamp(file.modified_ms, file.bytes))),
                 Some(GalleryItem::Stack(s)) => {
                     let stamp = drawing_stamp(s.modified_ms, s.count as u64);
-                    for reference in s.cover.iter().chain(s.behind.iter().map(|(reference, _)| reference)) {
-                        if needs_thumb_request(state, reference, stamp) {
-                            requested.push((reference.clone(), gallery_thumb_key(reference), stamp));
-                        }
-                    }
+                    wanted.extend(s.cover.iter().map(|reference| (nearby, false, reference, stamp)));
+                    wanted.extend(s.behind.iter().map(|(reference, _)| (nearby, true, reference, stamp)));
                 }
-                None => {}
+                Some(GalleryItem::Drawing(_)) | None => {}
             }
         }
+        wanted.sort_by_key(|&(nearby, behind, ..)| (nearby, behind));
+        let budget = crate::textures::gallery_thumb_budget(mounted.visible_range.len());
+        let requested = wanted
+            .into_iter()
+            .take(budget)
+            .filter(|&(_, _, reference, stamp)| needs_thumb_request(state, reference, stamp))
+            .map(|(_, _, reference, stamp)| (reference.clone(), gallery_thumb_key(reference), stamp))
+            .collect();
         self.output = PanelRenderOutput {
             requested_gallery_thumbs: requested,
+            gallery_thumb_budget: budget,
             ..PanelRenderOutput::default()
         };
 

@@ -3773,6 +3773,8 @@ impl OwnerLoopState {
             OwnerMsg::LanguagePrepared(request, localization) => if self.rt.language.prepared(request, localization) { self.rt.publish_language(); },
             OwnerMsg::RequestThumbnails(reqs) => self.rt.request_thumbnails(reqs),
             OwnerMsg::RequestGalleryThumbs(reqs) => self.rt.request_gallery_thumbs(reqs),
+            OwnerMsg::GalleryThumbsEvicted(keys) => self.rt.forget_gallery_thumbs(keys),
+            OwnerMsg::GalleryThumbBudget(budget) => self.rt.set_gallery_thumb_budget(budget),
             OwnerMsg::Gallery(reply) => {
                 self.rt.on_gallery(reply);
                 *immediate_expedite = true;

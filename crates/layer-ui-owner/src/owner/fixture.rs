@@ -535,6 +535,10 @@ impl OwnerFixture {
         self.owner.send(message);
     }
 
+    pub(super) fn sender(&self) -> OwnerSender {
+        self.owner.clone()
+    }
+
     pub(super) fn dispatch(&mut self, action: UiAction) {
         self.dispatched += 1;
         self.owner.send(OwnerMsg::DispatchAsync { action, seq: self.dispatched, accepted_ns: self.clock.now_ns() });

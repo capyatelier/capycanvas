@@ -555,6 +555,7 @@ pub(super) struct OwnerGallery {
     opening: Option<GalleryRef>,
     in_flight_thumbs: HashSet<(u64, u64)>,
     uploaded_thumbs: HashMap<u64, u64>,
+    thumb_budget: usize,
     image_thumbs_in_flight: usize,
     failed_thumbs: HashSet<(u64, u64)>,
     listing_in_flight: bool,
@@ -617,6 +618,7 @@ impl OwnerGallery {
             opening: None,
             in_flight_thumbs: HashSet::new(),
             uploaded_thumbs: HashMap::new(),
+            thumb_budget: layer_ui_app::gallery_thumb_budget(0),
             image_thumbs_in_flight: 0,
             failed_thumbs: HashSet::new(),
             listing_in_flight: false,
@@ -2744,7 +2746,7 @@ impl OwnerRuntime {
                 self.gallery.uploaded_thumbs.insert(key, stamp);
                 let _ = self.comp_tx.send(CompMsg::UploadTexture {
                     key: gallery_thumb_key(key, stamp),
-                    pool: gallery_thumb_pool(),
+                    pool: gallery_thumb_pool(self.gallery.thumb_budget),
                     width: decoded.width,
                     height: decoded.height,
                     rgba: decoded.rgba,
@@ -2755,6 +2757,16 @@ impl OwnerRuntime {
             }
         }
         self.publish_gallery_snapshot();
+    }
+
+    pub(super) fn forget_gallery_thumbs(&mut self, keys: Vec<u64>) {
+        for key in keys {
+            self.gallery.uploaded_thumbs.remove(&key);
+        }
+    }
+
+    pub(super) fn set_gallery_thumb_budget(&mut self, budget: usize) {
+        self.gallery.thumb_budget = budget;
     }
 
     pub(super) fn request_gallery_thumbs(&mut self, requests: Vec<(GalleryRef, u64, u64)>) {
@@ -2917,7 +2929,7 @@ impl OwnerRuntime {
         self.gallery.uploaded_thumbs.insert(key, stamp);
         let _ = self.comp_tx.send(CompMsg::UploadTexture {
             key: gallery_thumb_key(key, stamp),
-            pool: gallery_thumb_pool(),
+            pool: gallery_thumb_pool(self.gallery.thumb_budget),
             width: thumb.width,
             height: thumb.height,
             rgba: thumb.rgba,
@@ -4146,7 +4158,7 @@ impl OwnerRuntime {
                     self.gallery.uploaded_thumbs.insert(key, stamp);
                     let _ = self.comp_tx.send(CompMsg::UploadTexture {
                         key: gallery_thumb_key(key, stamp),
-                        pool: gallery_thumb_pool(),
+                        pool: gallery_thumb_pool(self.gallery.thumb_budget),
                         width: decoded.width,
                         height: decoded.height,
                         rgba: decoded.rgba,
@@ -10906,6 +10918,163 @@ mod tests {
         assert_eq!(owner.runtime().gallery.next_import_batch_id, 2);
         assert!(capy_files_in(&primary).is_empty());
         drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    struct GalleryWindow {
+        app: crate::capy_app::CapyCtkApp,
+        sink: crate::capy_app::CapyActionSink,
+        slots: Vec<Option<(u64, u64)>>,
+        uses: u64,
+        now_ns: u64,
+        viewport: [u32; 2],
+    }
+
+    impl GalleryWindow {
+        fn open(folders: &[(String, usize)], viewport: [u32; 2]) -> (PathBuf, OwnerFixture, Self) {
+            let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+            let (dir, roots) = temp_roots("folder-covers");
+            let primary = dir.join("documents");
+            for (folder, (name, count)) in folders.iter().enumerate() {
+                std::fs::create_dir_all(primary.join(name)).unwrap();
+                for picture in 0..*count {
+                    let shade = ((folder * 31 + picture * 7) % 255) as u8;
+                    let pixels: Vec<u8> = (0..48 * 32).flat_map(|i| [shade, (i % 48 * 5) as u8, 255 - shade, 255]).collect();
+                    let png = Preview::from_rgba([48, 32], pixels.into()).unwrap().encoded().clone();
+                    std::fs::write(primary.join(name).join(format!("Photo {picture:03}.png")), png.as_ref()).unwrap();
+                }
+            }
+            let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+            let mut owner = OwnerFixture::with_gallery(viewport, roots, backend);
+            assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::ShowFiles { files: layer_ui::gallery::GalleryFiles::All } });
+            let pictures: usize = folders.iter().map(|(_, count)| count).sum();
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.importables.len() == pictures));
+            let window = Self {
+                app: crate::capy_app::CapyCtkApp::new(
+                    Arc::new(std::sync::atomic::AtomicBool::new(false)),
+                    owner.sender(),
+                    Arc::new(crate::capy_app::CapyChrome::default()),
+                ),
+                sink: crate::capy_app::CapyActionSink::new(owner.sender()),
+                slots: Vec::new(),
+                uses: 0,
+                now_ns: 0,
+                viewport,
+            };
+            (dir, owner, window)
+        }
+
+        fn upload(&mut self, id: u64, capacity: usize) -> u64 {
+            self.slots.resize(self.slots.len().max(capacity), None);
+            self.uses += 1;
+            let slot = self
+                .slots
+                .iter()
+                .position(|slot| slot.is_some_and(|(held, _)| held == id))
+                .or_else(|| self.slots.iter().position(Option::is_none))
+                .or_else(|| (0..self.slots.len()).min_by_key(|&slot| self.slots[slot].map_or(0, |(_, used)| used)))
+                .unwrap();
+            self.slots[slot] = Some((id, self.uses));
+            slot as u64
+        }
+
+        fn frame(&mut self, owner: &mut OwnerFixture) -> usize {
+            use ctk_runtime::state::ActionSink;
+            use ctk_runtime::ui::{AppEvent, CtkApp, OutcomeOp};
+            self.now_ns += 16_000_000;
+            for message in owner.ui_messages() {
+                if let UiMsg::Snapshot(snapshot) = message {
+                    let _ = self.app.notify(AppEvent::Snapshot { snapshot, now_ns: self.now_ns });
+                }
+            }
+            let [width, height] = self.viewport;
+            for action in self.app.build_scene([width as f32, height as f32], 1.0, self.now_ns).actions {
+                self.sink.send_action(action);
+            }
+            owner.turn();
+            let mut uploads = 0;
+            for message in owner.compositor_messages() {
+                let CompMsg::UploadTexture { key, pool: ctk_runtime::state::TexturePoolSpec::LruPool { base_texture_id, capacity, .. }, .. } = message else {
+                    continue;
+                };
+                if key.namespace != layer_ui_app::TextureNamespace::GalleryThumb.id() {
+                    continue;
+                }
+                uploads += 1;
+                let texture_id = base_texture_id + self.upload(key.id, capacity);
+                for op in self.app.notify(AppEvent::TextureReady { key, texture_id }).ops {
+                    if let OutcomeOp::Action(action) = op {
+                        self.sink.send_action(action);
+                    }
+                }
+            }
+            uploads
+        }
+
+        fn settle(&mut self, owner: &mut OwnerFixture) -> bool {
+            let mut quiet = 0;
+            for _ in 0..3000 {
+                let uploads = self.frame(owner);
+                quiet = if uploads == 0 && owner.runtime().gallery.in_flight_thumbs.is_empty() { quiet + 1 } else { 0 };
+                if quiet == 40 {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            false
+        }
+
+        fn blank_covers(&self, owner: &OwnerFixture) -> (usize, usize) {
+            let runtime = owner.runtime();
+            let covers: Vec<u64> = runtime
+                .gallery
+                .state
+                .visible_items()
+                .iter()
+                .filter_map(|item| match item {
+                    GalleryItem::Stack(stack) => stack.cover.as_ref().map(layer_ui_app::gallery_thumb_key),
+                    _ => None,
+                })
+                .collect();
+            let blank = covers.iter().filter(|key| !self.slots.iter().flatten().any(|(held, _)| held == *key)).count();
+            (blank, covers.len())
+        }
+    }
+
+    #[test]
+    fn every_folder_cover_returns_after_a_subfolder_fills_the_thumbnail_pool() {
+        let mut folders: Vec<(String, usize)> = (0..20).map(|day| (format!("Day {day:02}"), 3)).collect();
+        folders.push(("Trip".into(), 80));
+        let (dir, mut owner, mut window) = GalleryWindow::open(&folders, [1600, 1000]);
+        assert!(window.settle(&mut owner), "the folder grid must stop uploading");
+        assert_eq!(window.blank_covers(&owner), (0, 21));
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::EnterStack { name: "Trip".into() } });
+        assert!(window.settle(&mut owner), "the subfolder must stop uploading");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::LeaveStack });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.route == GalleryRoute::Root));
+        assert!(window.settle(&mut owner), "the folder grid must stop uploading after going back");
+        assert_eq!(window.blank_covers(&owner), (0, 21), "(blank covers, folders) after going back");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_folder_grid_with_more_pictures_than_the_pool_holds_settles_with_every_cover() {
+        let folders: Vec<(String, usize)> = (0..40).map(|day| (format!("Day {day:02}"), 3)).collect();
+        let (dir, mut owner, mut window) = GalleryWindow::open(&folders, [1600, 1000]);
+        assert!(window.settle(&mut owner), "the folder grid must stop uploading");
+        assert_eq!(window.blank_covers(&owner), (0, 40), "(blank covers, folders)");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_tall_window_showing_more_folders_than_the_smallest_pool_shows_every_cover() {
+        let folders: Vec<(String, usize)> = (0..100).map(|day| (format!("Day {day:03}"), 3)).collect();
+        let (dir, mut owner, mut window) = GalleryWindow::open(&folders, [2160, 4320]);
+        assert!(window.settle(&mut owner), "the folder grid must stop uploading");
+        assert_eq!(window.blank_covers(&owner), (0, 100), "(blank covers, folders)");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

@@ -721,6 +721,7 @@ struct LruTextureSlot {
     last_used: u64,
 }
 
+#[derive(Default)]
 struct LruTexturePool {
     slots: Vec<Option<LruTextureSlot>>,
     key_to_slot: HashMap<(u32, u64, u64), usize>,
@@ -728,12 +729,8 @@ struct LruTexturePool {
 }
 
 impl LruTexturePool {
-    fn new(capacity: usize) -> Self {
-        Self {
-            slots: (0..capacity.max(1)).map(|_| None).collect(),
-            key_to_slot: HashMap::new(),
-            use_seq: 0,
-        }
+    fn grow(&mut self, capacity: usize) {
+        self.slots.resize_with(self.slots.len().max(capacity).max(1), || None);
     }
 
     fn insert(
@@ -809,10 +806,8 @@ impl TexturePoolManager {
                 base_texture_id,
                 capacity,
             } => {
-                let lru = self
-                    .lru_pools
-                    .entry(pool_id)
-                    .or_insert_with(|| LruTexturePool::new(capacity));
+                let lru = self.lru_pools.entry(pool_id).or_default();
+                lru.grow(capacity);
                 let tid = lru.insert((key.namespace, key.id, key.sub_id), base_texture_id, tex);
                 renderer.register_texture(device, tid, &view);
                 (tid, upload_requires_direct_redraw(pool, true))
