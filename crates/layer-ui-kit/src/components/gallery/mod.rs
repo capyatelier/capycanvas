@@ -1132,19 +1132,20 @@ pub fn paint_transition_hero<T, O>(
     rect: Rect,
     radius: f32,
     images: TransitionHeroImages,
-    paper_color: Option<ctk_scene::Color>,
+    backing: Option<ctk_scene::Color>,
 ) {
     if rect.is_empty() {
         return;
     }
     let tokens = theme.gallery_tokens();
     let radii = Radii::uniform(radius.max(0.0));
-    let paper = paper_color.unwrap_or(tokens.preview_paper);
-    ctx.declare(rect)
-        .shape(tokens.corner_shape)
-        .radii(radii)
-        .fill(paper)
-        .finish();
+    if let Some(backing) = backing {
+        ctx.declare(rect)
+            .shape(tokens.corner_shape)
+            .radii(radii)
+            .fill(backing)
+            .finish();
+    }
     let progress = images.progress.clamp(0.0, 1.0);
     if let Some(bounds) = images.canvas_bounds
         && let Some(paper_start) = bounds.paper_rect

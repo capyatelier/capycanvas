@@ -407,7 +407,7 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) hero_progress: f32,
     pub(crate) hero_doc_aspect: Option<f32>,
     pub(crate) hero_effect: EffectId,
-    pub(crate) hero_paper_color: Option<ctk_scene::Color>,
+    pub(crate) hero_backing: Option<ctk_scene::Color>,
 }
 
 pub(crate) struct CapyCtx<'a> {

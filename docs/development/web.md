@@ -48,6 +48,7 @@ a listed drawing whose published checkpoint is gone reopens without a notice;
 released 1.0.15 recovery copies and checks that one tab adopts and restores both, a
 second tab adopts none, and both restore again after a relaunch;
 `node apps/layer-web-gpu/smoke/gallery-save-smoke.mjs` checks that leaving a new drawing for the gallery publishes it to browser storage after its stroke has moved into the recovery copy;
+`node apps/layer-web-gpu/smoke/gallery-open-smoke.mjs` (`--site=DIR` reuses a built site) opens a starter painting cold and warm and checks that every frame after the preview lands stays within a few levels of the canvas, so the hand-over shows no wash;
 `node apps/layer-web-gpu/smoke/launch-view-smoke.mjs` (`--site=DIR` reuses a built site) checks that the canvas and the gallery are saved as the last view, that reloading from the gallery paints the splash in the gallery colours and shows no canvas frame, and that reloading from a drawing reopens it;
 `node apps/layer-web-gpu/smoke/canvas-smoke.mjs` draws one stroke in headed
 Chromium and checks that a worker encoded its tiles and that Transform opens on it and applies a flip;

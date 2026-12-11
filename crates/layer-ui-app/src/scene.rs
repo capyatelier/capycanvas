@@ -809,11 +809,13 @@ pub(crate) fn build_scene_inner(
     let hero_progress = switch_sample.hero_progress;
     let hero_doc_aspect = active_document_size(state, snapshot.as_deref()).map(|[w, h]| w as f32 / h as f32);
     let hero_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.hero_opacity);
-    let hero_paper_color = snapshot
-        .as_deref()
-        .filter(|_| state.gallery_open.is_none())
-        .and_then(|s| s.gallery.active_paper_color)
-        .map(ctk_scene::Color);
+    let hero_backing = switch_sample.hide_live_canvas.then(|| {
+        snapshot
+            .as_deref()
+            .filter(|_| state.gallery_open.is_none())
+            .and_then(|s| s.gallery.active_paper_color)
+            .map_or(theme.gallery_tokens().preview_paper, ctk_scene::Color)
+    });
     let gallery_hidden_hero_index = if switch_sample.active && switch_sample.hides_tile && hero_frame.is_some() {
         snapshot.as_deref().and_then(|snap| {
             snap.gallery
@@ -982,7 +984,7 @@ pub(crate) fn build_scene_inner(
         gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome_visible, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
         transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
-        gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_paper_color,
+        gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
     let mut live_tab_groups = Vec::new();

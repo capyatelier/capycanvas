@@ -335,7 +335,7 @@ pub(crate) fn build_transition_hero(inputs: &mut BuildInputs<'_, '_>, out: &mut 
         doc_aspect: f.hero_doc_aspect,
     };
     out.with_effect(f.hero_effect, |out| {
-        paint_transition_hero(out, &f.theme, rect, radius, images, f.hero_paper_color);
+        paint_transition_hero(out, &f.theme, rect, radius, images, f.hero_backing);
     });
 }
 
@@ -1965,11 +1965,17 @@ mod tests {
         view.items = vec![closed_item];
         view.screen = ScreenMode::Canvas;
         host.update_snapshot(gallery_snapshot(&base, view), open_start);
+        let hero_backings = |built: &crate::BuiltScene, hero: ctk_scene::Rect| built.scene.display_list.commands.iter()
+            .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if *rect == hero))
+            .count();
         let mut previous = switch_sample(&host, open_start);
         for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 520, 560] {
             let t = open_start + ms * 1_000_000;
-            let _ = host.build_scene(viewport, 1.0, Some(true), t);
+            let built = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
+            if let Some(hero) = s.hero_rect.filter(|_| s.hero_opacity > 0.0) {
+                assert_eq!(hero_backings(&built, hero), 1, "open at {ms}ms backs the preview with paper while the canvas is hidden");
+            }
             assert!(
                 s.secondary_opacity <= previous.secondary_opacity && s.primary_chrome_opacity >= previous.primary_chrome_opacity,
                 "open at {ms}ms must cross-fade the gallery into canvas chrome: {previous:?} to {s:?}"
@@ -1984,10 +1990,12 @@ mod tests {
         assert!(host.note_canvas_ready(ready_t));
         let glide_ns = layer_ui_kit::CAPY_METRICS.motion.shared_element().retarget_glide.as_nanos() as u64;
         let fade_t = ready_t + glide_ns + 20_000_000;
-        let _ = host.build_scene(viewport, 1.0, Some(true), fade_t);
+        let built = host.build_scene(viewport, 1.0, Some(true), fade_t);
         let fade = switch_sample(&host, fade_t);
         assert!(!fade.hide_live_canvas, "late CanvasReady uncovers live canvas during cross-fade");
         assert!(fade.hero_opacity > 0.0 && fade.hero_opacity < 1.0);
+        assert_eq!(hero_backings(&built, fade.hero_rect.expect("fading preview")), 0,
+            "a dissolving preview fades as one image over the canvas, never over its own paper");
     }
 
     #[test]
