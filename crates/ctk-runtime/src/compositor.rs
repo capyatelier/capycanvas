@@ -171,28 +171,28 @@ enum CompositorTarget {
     },
     Composed {
         chrome: Arc<ctk_render::ComposedChrome>,
-        texture: Option<wgpu::Texture>,
     },
 }
 
 enum AcquiredCompositorFrame {
     Surface(wgpu::SurfaceTexture),
     Offscreen(wgpu::Texture),
-    Composed(wgpu::Texture, Arc<ctk_render::ComposedChrome>),
+    Composed(wgpu::Texture, u32, Arc<ctk_render::ComposedChrome>),
 }
 
 impl AcquiredCompositorFrame {
     fn texture(&self) -> &wgpu::Texture {
         match self {
             Self::Surface(frame) => &frame.texture,
-            Self::Offscreen(texture) | Self::Composed(texture, _) => texture,
+            Self::Offscreen(texture) | Self::Composed(texture, ..) => texture,
         }
     }
 
     fn buffer_age(&self) -> u32 {
         match self {
             Self::Surface(frame) => frame.buffer_age(),
-            Self::Offscreen(_) | Self::Composed(..) => 1,
+            Self::Offscreen(_) => 1,
+            Self::Composed(_, age, _) => *age,
         }
     }
 
@@ -208,7 +208,7 @@ impl AcquiredCompositorFrame {
         (geometry, scale, corner_radius, configure, ui_damage, coverage): (u64, f64, f32, Option<ctk_render::ChromeConfigure>, &[PixelRect], Vec<PixelRect>),
     ) -> bool {
         match self {
-            Self::Composed(texture, chrome) => {
+            Self::Composed(texture, _, chrome) => {
                 chrome.publish(&texture, geometry, physical_extent, scale, corner_radius, configure, ui_damage, coverage);
                 true
             }
@@ -260,8 +260,8 @@ impl CompositorTarget {
                 *texture = Some(retained_target(device, config, "ui offscreen target", *format,
                     wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC));
             }
-            Self::Composed { texture, .. } => {
-                *texture = Some(retained_target(device, config, "ui composed into canvas", ctk_render::CHROME_FORMAT, ctk_render::CHROME_USAGE));
+            Self::Composed { chrome } => {
+                chrome.set_textures([(); 2].map(|_| retained_target(device, config, "ui composed into canvas", ctk_render::CHROME_FORMAT, ctk_render::CHROME_USAGE)));
             }
         }
     }
@@ -294,8 +294,8 @@ impl CompositorTarget {
             Self::Offscreen { texture, .. } => {
                 texture.clone().map(AcquiredCompositorFrame::Offscreen)
             }
-            Self::Composed { texture, chrome } => {
-                texture.clone().map(|texture| AcquiredCompositorFrame::Composed(texture, Arc::clone(chrome)))
+            Self::Composed { chrome } => {
+                chrome.acquire().map(|(texture, age)| AcquiredCompositorFrame::Composed(texture, age, Arc::clone(chrome)))
             }
         }
     }
@@ -1031,6 +1031,7 @@ impl<App: CtkApp> LoopBody for AwaitingCanvasGpu<App> {
         };
         let start = self.start.take().expect("the compositor start is held until the canvas GPU opens");
         let shared = Arc::clone(&start.shared);
+        shared.composed_chrome.compose(self.wake.clone());
         let canvas_gpu = GpuContext { adapter: gpu.adapter, device: gpu.device, queue: gpu.queue };
         match CompositorLoop::new(start, Some(canvas_gpu), std::mem::take(&mut self.backlog)) {
             Ok(mut body) => {
@@ -1089,13 +1090,12 @@ impl<App: CtkApp> CompositorLoop<App> {
         let instance = gpu_factory.create_instance();
         let (gpu, main_target, format, alpha_mode, present_mode, output) =
             if platform.composes_chrome() {
-                shared.composed_chrome.compose();
                 if let Some(committer) = platform.composed_configure_committer() {
                     shared.composed_chrome.set_configure_committer(committer);
                 }
                 (
                     canvas_gpu.ok_or("The canvas GPU is not open")?,
-                    CompositorTarget::Composed { chrome: Arc::clone(&shared.composed_chrome), texture: None },
+                    CompositorTarget::Composed { chrome: Arc::clone(&shared.composed_chrome) },
                     ctk_render::CHROME_FORMAT,
                     wgpu::CompositeAlphaMode::PreMultiplied,
                     wgpu::PresentMode::Mailbox,
@@ -1745,6 +1745,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let acquired = if composed { Some(gate.acquire_unpaired(acquire)) } else { gate.acquire_frame_for_pair(canvas_epoch, paired.as_ref(), acquire) };
         let Some((commit, frame)) = acquired else { return RUN_AGAIN };
         let Some(frame) = frame else {
+            if composed { return None; }
             return failed_acquire_backoff(
                 submitted_slot_ns,
                 &mut self.last_submitted_present_ns,
@@ -2266,7 +2267,7 @@ mod tests {
 
     #[test]
     fn a_composed_ui_stays_upright_for_the_canvas_to_rotate_into_its_buffer() {
-        let composed = CompositorTarget::Composed { chrome: Arc::default(), texture: None };
+        let composed = CompositorTarget::Composed { chrome: Arc::default() };
         let offscreen = CompositorTarget::Offscreen { format: wgpu::TextureFormat::Rgba8Unorm, texture: None };
         for turns in 0..4 {
             assert_eq!(composed.quarter_turns(turns), 0);

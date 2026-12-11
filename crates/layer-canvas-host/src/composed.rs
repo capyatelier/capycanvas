@@ -11,7 +11,12 @@ pub struct ComposedFrame {
     pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<[u32; 4]>,
+    pub lease: Option<Arc<dyn FrameLease>>,
 }
+
+pub trait FrameLease: MaybeSend + MaybeSync {}
+
+impl<T: MaybeSend + MaybeSync> FrameLease for T {}
 
 impl ComposedFrame {
     pub fn shows_over(&self, canvas_geometry: u64, canvas_extent: [u32; 2]) -> bool {
@@ -28,7 +33,7 @@ pub trait ComposedLayer: MaybeSend + MaybeSync {
     fn canvas_idle(&self) -> bool { false }
     fn canvas_hidden(&self) -> bool { false }
     fn latest(&self) -> Option<ComposedFrame>;
-    fn take_damage(&self) -> Vec<[u32; 4]>;
+    fn damage_since(&self, shown: u64, frame: &ComposedFrame) -> Vec<[u32; 4]>;
     fn commit_configure(&self, _generation: u64, _physical: [u32; 2]) {}
     fn present_with(&self, present: Arc<dyn PresentLayer>);
     fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: SdrSurfaceColor, quarter_turns: u32) -> Box<dyn ComposedOverlay>;

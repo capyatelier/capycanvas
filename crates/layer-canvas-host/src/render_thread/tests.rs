@@ -2086,7 +2086,7 @@ struct GpuReportingLayer {
 impl ComposedLayer for GpuReportingLayer {
     fn composes(&self) -> bool { false }
     fn latest(&self) -> Option<ComposedFrame> { None }
-    fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
+    fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
     fn present_with(&self, _: Arc<dyn PresentLayer>) {}
     fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
     fn canvas_gpu_opened(&self, _: &wgpu::Adapter, device: &wgpu::Device, _: &wgpu::Queue) { let _ = self.opened.send(device.clone()); }
@@ -3120,7 +3120,7 @@ impl PublishedLayer {
         {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
-            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new() });
+            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3139,7 +3139,7 @@ impl ComposedLayer for PublishedLayer {
     fn composes(&self) -> bool { true }
     fn canvas_idle(&self) -> bool { self.idle.load(Ordering::Acquire) }
     fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
-    fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
+    fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
     fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
     fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> { Box::new(UncoveredOverlay) }
     fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
@@ -3253,7 +3253,7 @@ fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized
     impl ComposedLayer for RecordingLayer {
         fn composes(&self) -> bool { true }
         fn latest(&self) -> Option<ComposedFrame> { self.inner.latest() }
-        fn take_damage(&self) -> Vec<[u32; 4]> { Vec::new() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
         fn commit_configure(&self, generation: u64, physical: [u32; 2]) {
             self.events.lock().unwrap().push(format!("ack:{generation}:{physical:?}"));
         }

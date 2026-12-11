@@ -3,6 +3,7 @@ use crate::pipeline_host::{CompiledPipeline, PipelineCompiler, PipelineHost};
 use crate::presentation::TexelPipeline;
 use crate::SurfaceColorSpace;
 use ctk_scene::{PixelRect, Rect, SceneTransaction};
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -28,6 +29,45 @@ pub struct ChromeFrame {
     pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<PixelRect>,
+    lease: Option<Arc<ChromeLease>>,
+}
+
+struct ChromeLease {
+    slots: Arc<Mutex<ChromeSlots>>,
+    generation: u64,
+    slot: usize,
+}
+
+impl Drop for ChromeLease {
+    fn drop(&mut self) {
+        let wake = self.slots.lock().unwrap().release(self.generation, self.slot);
+        if let Some(wake) = wake { wake(); }
+    }
+}
+
+const CHROME_SLOTS: usize = 2;
+const DAMAGE_HISTORY: usize = 8;
+
+#[derive(Default)]
+struct ChromeSlots {
+    textures: Vec<wgpu::Texture>,
+    generation: u64,
+    rendered: [u64; CHROME_SLOTS],
+    renders: u64,
+    leased: [usize; CHROME_SLOTS],
+    newest: Option<usize>,
+    frame: Option<(u64, ChromeFrame)>,
+    damage: VecDeque<(u64, Vec<PixelRect>)>,
+    ui_waits: bool,
+    ui_wake: Option<Present>,
+}
+
+impl ChromeSlots {
+    fn release(&mut self, generation: u64, slot: usize) -> Option<Present> {
+        if generation != self.generation { return None; }
+        self.leased[slot] -= 1;
+        (self.leased[slot] == 0 && std::mem::take(&mut self.ui_waits)).then(|| self.ui_wake.clone()).flatten()
+    }
 }
 
 const SHADOW_REACH: f32 = 32.0;
@@ -109,19 +149,38 @@ pub struct ComposedChrome {
     composing: AtomicBool,
     canvas_idle: AtomicBool,
     canvas_hidden: AtomicBool,
-    frame: Mutex<Option<ChromeFrame>>,
-    damage: Mutex<Vec<PixelRect>>,
+    slots: Arc<Mutex<ChromeSlots>>,
     present: Mutex<Option<Present>>,
     pending_configure: Mutex<Option<ChromeConfigure>>,
     configure_committer: Mutex<Option<Committer>>,
     canvas_gpu: Mutex<CanvasGpuOpening>,
 }
 
-const UNTAKEN_DAMAGE_RECTS: usize = 8;
-
 impl ComposedChrome {
-    pub fn compose(&self) {
+    pub fn compose(&self, ui_wake: Present) {
+        self.slots.lock().unwrap().ui_wake = Some(ui_wake);
         self.composing.store(true, Ordering::Release);
+    }
+
+    pub fn set_textures(&self, textures: [wgpu::Texture; CHROME_SLOTS]) {
+        let mut slots = self.slots.lock().unwrap();
+        slots.generation += 1;
+        slots.textures = textures.into();
+        slots.rendered = [0; CHROME_SLOTS];
+        slots.leased = [0; CHROME_SLOTS];
+        slots.newest = None;
+    }
+
+    pub fn acquire(&self) -> Option<(wgpu::Texture, u32)> {
+        let mut slots = self.slots.lock().unwrap();
+        let Some(slot) = (0..slots.textures.len()).find(|&slot| slots.newest != Some(slot) && slots.leased[slot] == 0) else {
+            slots.ui_waits = true;
+            return None;
+        };
+        slots.renders += 1;
+        let age = match slots.rendered[slot] { 0 => 0, rendered => (slots.renders - rendered) as u32 };
+        slots.rendered[slot] = slots.renders;
+        Some((slots.textures[slot].clone(), age))
     }
 
     pub fn composes(&self) -> bool {
@@ -206,28 +265,36 @@ impl ComposedChrome {
     ) {
         {
             if let Some(next) = configure { self.queue_configure(next); }
-            let mut frame = self.frame.lock().unwrap();
-            let resized = frame.as_ref().is_none_or(|frame| frame.texture != *texture || frame.physical != physical);
-            let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
-            *frame = Some(ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage });
-            let mut untaken = self.damage.lock().unwrap();
+            let mut slots = self.slots.lock().unwrap();
+            let generation = slots.generation;
+            let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
+            let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
+            slots.frame = Some((generation, ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage, lease: None }));
+            slots.newest = slots.textures.iter().position(|slot| slot == texture);
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
-            untaken.extend(if resized { std::slice::from_ref(&full) } else { damage });
-            if untaken.len() > UNTAKEN_DAMAGE_RECTS {
-                let bounds = untaken.iter().copied().reduce(PixelRect::union).unwrap_or(full);
-                *untaken = vec![bounds];
-            }
+            if slots.damage.len() == DAMAGE_HISTORY { slots.damage.pop_front(); }
+            slots.damage.push_back((revision, if resized { vec![full] } else { damage.to_vec() }));
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
     }
 
     pub fn latest(&self) -> Option<ChromeFrame> {
-        self.frame.lock().unwrap().clone()
+        let mut slots = self.slots.lock().unwrap();
+        let (generation, mut frame) = slots.frame.clone()?;
+        if let Some(slot) = slots.newest.filter(|_| generation == slots.generation) {
+            slots.leased[slot] += 1;
+            frame.lease = Some(Arc::new(ChromeLease { slots: Arc::clone(&self.slots), generation, slot }));
+        }
+        Some(frame)
     }
 
-    pub fn take_damage(&self) -> Vec<PixelRect> {
-        std::mem::take(&mut *self.damage.lock().unwrap())
+    pub fn damage_since(&self, shown: u64, revision: u64, [width, height]: [u32; 2]) -> Vec<PixelRect> {
+        let slots = self.slots.lock().unwrap();
+        if slots.damage.front().is_none_or(|(oldest, _)| *oldest > shown + 1) {
+            return vec![PixelRect { x: 0, y: 0, width, height }];
+        }
+        slots.damage.iter().filter(|(published, _)| (shown + 1..=revision).contains(published)).flat_map(|(_, rects)| rects.iter().copied()).collect()
     }
 
     pub fn present_with(&self, present: Present) {
@@ -245,7 +312,7 @@ impl PipelineCompiler for CompiledAtOnce {
 
 pub struct ChromeOverlay {
     pipeline: TexelPipeline,
-    bound: Option<(wgpu::Texture, wgpu::BindGroup)>,
+    bound: VecDeque<(wgpu::Texture, wgpu::BindGroup)>,
     format: wgpu::TextureFormat,
     space: SurfaceColorSpace,
     quarter_turns: u32,
@@ -256,7 +323,7 @@ impl ChromeOverlay {
         let host = PipelineHost::new(Arc::new(CompiledAtOnce), None, None);
         let source = crate::shaders::overlay_shader(format, space, quarter_turns);
         let pipeline = TexelPipeline::new(device, &host, "UI over canvas", source, format, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
-        Self { pipeline, bound: None, format, space, quarter_turns }
+        Self { pipeline, bound: VecDeque::new(), format, space, quarter_turns }
     }
 
     pub fn targets(&self, format: wgpu::TextureFormat, space: SurfaceColorSpace, quarter_turns: u32) -> bool {
@@ -264,11 +331,13 @@ impl ChromeOverlay {
     }
 
     pub fn bind(&mut self, device: &wgpu::Device, chrome: &wgpu::Texture) -> Option<(wgpu::RenderPipeline, wgpu::BindGroup)> {
-        if self.bound.as_ref().is_none_or(|(texture, _)| texture != chrome) {
+        if !self.bound.iter().any(|(texture, _)| texture == chrome) {
             let group = self.pipeline.bind(device, "UI over canvas", &chrome.create_view(&Default::default()));
-            self.bound = Some((chrome.clone(), group));
+            if self.bound.len() == CHROME_SLOTS { self.bound.pop_front(); }
+            self.bound.push_back((chrome.clone(), group));
         }
-        Some((self.pipeline.get()?.clone(), self.bound.as_ref()?.1.clone()))
+        let group = self.bound.iter().find(|(texture, _)| texture == chrome)?.1.clone();
+        Some((self.pipeline.get()?.clone(), group))
     }
 
     pub fn to_buffer(&self, rect: PixelRect, chrome: &wgpu::Texture) -> PixelRect {

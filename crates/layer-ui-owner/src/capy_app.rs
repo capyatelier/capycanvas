@@ -600,17 +600,18 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {
         self.0.latest().map(|frame| layer_canvas_host::composed::ComposedFrame {
             coverage: pixel_rects(&frame.coverage),
-            texture: frame.texture,
+            texture: frame.texture.clone(),
             geometry: frame.geometry,
             physical: frame.physical,
             scale: frame.scale,
             corner_radius: frame.corner_radius,
             revision: frame.revision,
+            lease: Some(Arc::new(frame)),
         })
     }
 
-    fn take_damage(&self) -> Vec<[u32; 4]> {
-        pixel_rects(&self.0.take_damage())
+    fn damage_since(&self, shown: u64, frame: &layer_canvas_host::composed::ComposedFrame) -> Vec<[u32; 4]> {
+        pixel_rects(&self.0.damage_since(shown, frame.revision, [frame.texture.width(), frame.texture.height()]))
     }
 
     fn commit_configure(&self, generation: u64, physical: [u32; 2]) {

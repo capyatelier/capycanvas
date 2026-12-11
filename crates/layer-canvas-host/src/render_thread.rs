@@ -3750,7 +3750,7 @@ impl Worker {
     }
 
     fn chrome_overlay(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) -> Option<ComposedDraw> {
-        self.shown_chrome = frame.revision;
+        let damage = chrome.damage_since(std::mem::replace(&mut self.shown_chrome, frame.revision), frame);
         let (format, color, turns) = (self.config.format, self.presenter.surface_color(), self.presenter.quarter_turns());
         let overlay = match self.chrome_overlay.take() {
             Some(overlay) if overlay.targets(format, color, turns) => overlay,
@@ -3758,7 +3758,7 @@ impl Worker {
         };
         let overlay = self.chrome_overlay.insert(overlay);
         let to_buffer = |rects: Vec<[u32; 4]>| rects.into_iter().map(|rect| overlay.to_buffer(rect, &frame.texture)).collect::<Vec<_>>();
-        let (damage, coverage) = (to_buffer(chrome.take_damage()), to_buffer(frame.coverage.clone()));
+        let (damage, coverage) = (to_buffer(damage), to_buffer(frame.coverage.clone()));
         let (pipeline, group) = overlay.bind(self.renderer.device(), &frame.texture)?;
         Some((pipeline, group, frame.texture.clone(), coverage, damage))
     }

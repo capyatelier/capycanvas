@@ -3771,10 +3771,10 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
     assert!(chrome.latest().is_none());
     let hover = ctk_scene::PixelRect { x: 20, y: 4, width: 8, height: 8 };
     chrome.publish(&chrome_texture, 1, [48, 32], 1.0, 0.0, None, &[], Vec::new());
-    assert_eq!(chrome.take_damage(), vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
+    assert_eq!(chrome.damage_since(0, 1, [48, 32]), vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }], "a new UI texture damages all of it");
     chrome.publish(&chrome_texture, 2, [48, 32], 1.0, 0.0, None, &[hover], Vec::new());
-    assert_eq!(chrome.take_damage(), vec![hover], "later UI frames damage only what they redrew");
-    assert!(chrome.take_damage().is_empty());
+    assert_eq!(chrome.damage_since(1, 2, [48, 32]), vec![hover], "later UI frames damage only what they redrew");
+    assert!(chrome.damage_since(2, 2, [48, 32]).is_empty());
     let frame = chrome.latest().unwrap();
     assert_eq!((frame.geometry, frame.revision, presents.load(std::sync::atomic::Ordering::Acquire)), (2, 2, 2), "each UI frame asks the canvas to present");
 
@@ -3815,6 +3815,42 @@ fn the_canvas_frame_composites_the_retained_ui_once_over_its_own_pixels() {
             assert!(crate::ChromeOverlay::new(&device, format, space, turns).targets(format, space, turns));
         }
     }
+}
+
+#[test]
+fn the_ui_renders_beside_the_frame_the_canvas_holds_and_waits_while_both_are_taken() {
+    let (device, _) = headless_device();
+    let image = |label| device.create_texture(&wgpu::TextureDescriptor {
+        label: Some(label), size: wgpu::Extent3d { width: 48, height: 32, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: crate::CHROME_FORMAT, usage: crate::CHROME_USAGE, view_formats: &[],
+    });
+    let chrome = crate::ComposedChrome::default();
+    let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    chrome.compose({ let wakes = wakes.clone(); Arc::new(move || { wakes.fetch_add(1, std::sync::atomic::Ordering::AcqRel); }) });
+    chrome.set_textures([image("first UI image"), image("second UI image")]);
+    let canvas_screen = vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 16 }];
+    let flight = vec![ctk_scene::PixelRect { x: 0, y: 0, width: 48, height: 32 }];
+
+    let (first, age) = chrome.acquire().unwrap();
+    assert_eq!(age, 0);
+    chrome.publish(&first, 1, [48, 32], 1.0, 0.0, None, &[], canvas_screen.clone());
+    let held = chrome.latest().unwrap();
+    let (second, age) = chrome.acquire().unwrap();
+    assert!(second != held.texture, "the UI renders its next frame beside the one the canvas is compositing");
+    assert_eq!(age, 0);
+    chrome.publish(&second, 1, [48, 32], 1.0, 0.0, None, &flight, flight.clone());
+    assert!(held.texture == first && held.coverage == canvas_screen, "the held frame keeps its own image and coverage");
+    assert_eq!(chrome.damage_since(held.revision, held.revision + 1, [48, 32]), flight);
+
+    assert!(chrome.acquire().is_none(), "with the newest frame untaken and the other held, the UI waits instead of drawing into either");
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 0);
+    drop(held);
+    assert_eq!(wakes.load(std::sync::atomic::Ordering::Acquire), 1, "the canvas releasing its frame wakes the waiting UI");
+    let (third, age) = chrome.acquire().unwrap();
+    assert!(third == first && age == 2, "the UI reuses the released image and redraws what changed in the last two frames");
+    let newest = chrome.latest().unwrap();
+    assert!(newest.texture == second && newest.coverage == flight);
 }
 
 #[test]
