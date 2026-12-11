@@ -199,6 +199,7 @@ pub(crate) struct HostState {
     pub(crate) transition_hero_whole: Option<u64>,
     pub(crate) transition_hero_pending: bool,
     pub(crate) transition_hero_canvas_bounds: Option<layer_ui_kit::components::gallery::CanvasHeroBounds>,
+    pub(crate) gallery_open: Option<crate::gallery::GalleryOpen>,
     pub(crate) closing_document: Option<(Arc<layer_ui::snapshot::DocumentSnapshot>, Arc<layer_ui::snapshot::DocumentSnapshot>)>,
     pub(crate) last_gallery_hero_key: u64,
     pub(crate) gallery_item_rects: RefCell<HashMap<u64, Rect>>,
@@ -276,6 +277,7 @@ impl HostState {
             transition_hero_whole: None,
             transition_hero_pending: false,
             transition_hero_canvas_bounds: None,
+            gallery_open: None,
             closing_document: None,
             last_gallery_hero_key: 0,
             gallery_item_rects: RefCell::new(HashMap::new()),
@@ -971,6 +973,7 @@ impl WorkspaceHost {
         let was_animating = self.state.screen_switch.is_animating();
         if was_animating {
             let bounds = scene::gallery_canvas_bounds(
+                &self.state,
                 self.state.snapshot.as_deref(),
                 self.state.layout.resolved.as_deref(),
                 self.state.last_viewport,
@@ -1004,6 +1007,10 @@ impl WorkspaceHost {
             && self.state.screen_switch.target() == ctk::ScreenTarget::Secondary
     }
 
+    fn gallery_is_screen(&self) -> bool {
+        self.is_gallery_settled() || self.state.gallery_open.is_some()
+    }
+
     fn gallery_edge_back_enabled(&self) -> bool {
         if !self.is_gallery_settled()
             || self.popup_takes_keys()
@@ -1020,7 +1027,7 @@ impl WorkspaceHost {
     }
 
     pub fn back_navigable(&self) -> bool {
-        if !self.is_gallery_settled() {
+        if !self.gallery_is_screen() {
             return true;
         }
         if self.popup_takes_keys()
@@ -1038,7 +1045,7 @@ impl WorkspaceHost {
     }
 
     fn snap_screen_switch_and_rebuild(&mut self, now_ns: u64) -> Option<UiEventOutcome> {
-        if !self.state.screen_switch.is_animating() {
+        if !self.state.screen_switch.is_animating() || self.state.gallery_open.is_some() {
             return None;
         }
         self.state.screen_switch.snap_for_input();
@@ -1074,6 +1081,7 @@ impl WorkspaceHost {
         let motion = layer_ui_kit::CAPY_METRICS.motion.shared_element();
         let reduced = self.state.motion.reduced_motion();
         let bounds = scene::gallery_canvas_bounds(
+            &self.state,
             self.state.snapshot.as_deref(),
             self.state.layout.resolved.as_deref(),
             self.state.last_viewport,
@@ -1098,7 +1106,7 @@ impl WorkspaceHost {
         );
         match gesture {
             BackGesture::Started => {
-                if self.is_gallery_settled() || self.popup_takes_keys() || self.text_input_active() {
+                if self.gallery_is_screen() || self.popup_takes_keys() || self.text_input_active() {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
@@ -1107,7 +1115,7 @@ impl WorkspaceHost {
                 UiEventOutcome { consumed: true, needs_rebuild: true, ..Default::default() }
             }
             BackGesture::Progress(progress) => {
-                if self.is_gallery_settled() || self.popup_takes_keys() || self.text_input_active() {
+                if self.gallery_is_screen() || self.popup_takes_keys() || self.text_input_active() {
                     return UiEventOutcome::default();
                 }
                 self.state.transition_hero_canvas_bounds = Some(bounds);
@@ -1141,7 +1149,7 @@ impl WorkspaceHost {
                         consumed: true, needs_rebuild: true, a11y_changed: true, ..Default::default()
                     };
                 }
-                if self.is_gallery_settled() {
+                if self.gallery_is_screen() {
                     let Some(snap) = self.state.snapshot.as_deref() else { return UiEventOutcome::default() };
                     if snap.gallery.select_mode {
                         return UiEventOutcome {
@@ -1980,6 +1988,12 @@ impl WorkspaceHost {
         }
         out
     }
+
+    fn ack_floor(&self, out: &UiEventOutcome) -> u64 {
+        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
+        self.peek_action_seq() + prior
+    }
+
     fn merge_outcome(&mut self, win: WindowOutcome<AppIntent>, now_ns: u64, out: &mut UiEventOutcome) {
         out.merge_changes(&win);
         for op in win.ops {
@@ -1997,9 +2011,7 @@ impl WorkspaceHost {
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::PaletteCommand { request, command: layer_ui::PaletteCommand::RenameColor { id } })) => {
-                        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
-                        let ack_floor = self.peek_action_seq() + prior;
-                        if self.state.panels.arm_palette_name(request, id, ack_floor) {
+                        if self.state.panels.arm_palette_name(request, id, self.ack_floor(out)) {
                             out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                         }
                     }
@@ -2018,10 +2030,14 @@ impl WorkspaceHost {
                     }
                     AppIntent::Session(crate::SessionCommand::Ui(a @ UiAction::Layer { action: LayerAction::BeginRename { .. } | LayerAction::Rename { .. } | LayerAction::CancelRename })) => {
                         let target = if let UiAction::Layer { action: LayerAction::BeginRename { id } } = &a { Some(*id) } else { None };
-                        let prior = out.ops.iter().filter(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(_) | SessionCommand::Proof(_)))).count() as u64;
-                        let ack_floor = self.peek_action_seq() + prior;
-                        self.state.panels.arm_layer_rename(target, ack_floor);
+                        self.state.panels.arm_layer_rename(target, self.ack_floor(out));
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
+                    }
+                    AppIntent::Session(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenDrawing { target } })) => {
+                        let ack_floor = self.ack_floor(out);
+                        crate::gallery::begin_open(&mut self.state, &target, ack_floor, now_ns);
+                        out.needs_rebuild = true;
+                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenDrawing { target } })));
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {

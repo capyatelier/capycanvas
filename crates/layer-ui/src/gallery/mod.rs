@@ -758,6 +758,7 @@ pub struct GalleryView {
     pub active_drawing: Option<GalleryRef>,
     pub active_canvas_size: Option<[u32; 2]>,
     pub active_paper_color: Option<[f32; 4]>,
+    pub opening: Option<GalleryRef>,
     pub files: GalleryFiles,
 }
 
@@ -2019,6 +2020,7 @@ impl GalleryState {
             active_drawing: None,
             active_canvas_size: None,
             active_paper_color: None,
+            opening: None,
             files: self.files,
         }
     }

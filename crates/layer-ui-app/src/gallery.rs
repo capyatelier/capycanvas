@@ -15,7 +15,7 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::gallery::{
     FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryItemKey, GalleryPathAction,
-    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, format_dimensions, stack_within,
+    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
@@ -373,6 +373,45 @@ fn resolve_drawing_texture(state: &HostState, reference: &GalleryRef) -> Option<
         .get(&key)
         .copied()
         .or_else(|| state.gallery_thumbs.get(&key).map(|(_, tex)| *tex))
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct GalleryOpen {
+    pub(crate) target: GalleryRef,
+    pub(crate) ack_floor: u64,
+    pub(crate) canvas_size: Option<[u32; 2]>,
+}
+
+pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: u64, now_ns: u64) {
+    let Some(snap) = state.snapshot.clone().filter(|snap| snap.gallery.screen == ScreenMode::Gallery) else { return };
+    let Some(drawing) = snap.gallery.items.iter().find_map(|item| match item {
+        GalleryItem::Drawing(d) if &d.id == target => Some(d),
+        _ => None,
+    }) else {
+        return;
+    };
+    let key = gallery_thumb_key(target);
+    let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
+    let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
+    let keep_live_hero = state.screen_switch.is_animating()
+        && state.screen_switch.hero_key() == Some(key)
+        && (state.transition_hero_whole == Some(live_whole_slot)
+            || state.transition_hero_presented.map(|(tex, _)| tex) == Some(live_presented_slot));
+    if !keep_live_hero {
+        state.transition_hero_presented = None;
+        state.transition_hero_whole = resolve_drawing_texture(state, target);
+    }
+    state.last_gallery_hero_key = key;
+    state.gallery_open = Some(GalleryOpen { target: target.clone(), ack_floor, canvas_size: drawing.canvas_size });
+    let fallback_resolved = state.layout.resolved.is_none().then(|| snap.layout_input.resolve(state.last_viewport));
+    let resolved = state.layout.resolved.as_deref().or(fallback_resolved.as_ref());
+    let live_camera = drawing.open_tab.is_some() && snap.gallery.active_drawing.as_ref() == Some(target);
+    let bounds = crate::scene::gallery_canvas_bounds(state, Some(&snap), resolved, state.last_viewport, state.last_scale, live_camera);
+    let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key, false, true);
+    let reduced_motion = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
+    state.transition_hero_canvas_bounds = Some(bounds);
+    state.screen_switch.begin_open(key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
+    state.pending_full_redraw = true;
 }
 
 fn needs_thumb_request(state: &HostState, reference: &GalleryRef, stamp: u64) -> bool {
@@ -1178,7 +1217,7 @@ impl GalleryScreenComponent {
             GalleryPart::ImportCancel => action_update(GalleryAction::CancelImport),
             GalleryPart::ItemTitle(index) => {
                 if gallery.select_mode || matches!(gallery.route, GalleryRoute::Trash) {
-                    return self.activate_item(ctx, gallery, index);
+                    return self.activate_item(gallery, index);
                 }
                 match gallery.items.get(index) {
                     Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
@@ -1192,7 +1231,7 @@ impl GalleryScreenComponent {
             }
             GalleryPart::Item(index) => {
                 self.focused_index = Some(index);
-                self.activate_item(ctx, gallery, index)
+                self.activate_item(gallery, index)
             }
             _ => Update::consumed(),
         }
@@ -1230,34 +1269,13 @@ impl GalleryScreenComponent {
         }
     }
 
-    fn activate_item(
-        &mut self,
-        ctx: &mut CapyEventCtx<'_>,
-        gallery: &GalleryView,
-        index: usize,
-    ) -> Update<AppIntent> {
+    fn activate_item(&self, gallery: &GalleryView, index: usize) -> Update<AppIntent> {
         let Some(item) = gallery.items.get(index) else { return Update::consumed() };
         match item {
             GalleryItem::Drawing(d) => {
                 if gallery.select_mode {
                     action_update(GalleryAction::ToggleSelect { target: d.id.clone() })
                 } else {
-                    let key = gallery_thumb_key(&d.id);
-                    let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
-                    let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
-                    let keep_live_hero = ctx.state().screen_switch.is_animating()
-                        && ctx.state().screen_switch.hero_key() == Some(key)
-                        && (ctx.state().transition_hero_whole == Some(live_whole_slot)
-                            || ctx.state().transition_hero_presented.map(|(tex, _)| tex)
-                                == Some(live_presented_slot));
-                    ctx.state_mut().last_gallery_hero_key = key;
-                    if !keep_live_hero {
-                        ctx.state_mut().transition_hero_presented = None;
-                        let tex = resolve_drawing_texture(ctx.state(), &d.id);
-                        if tex.is_some() {
-                            ctx.state_mut().transition_hero_whole = tex;
-                        }
-                    }
                     action_update(GalleryAction::OpenDrawing { target: d.id.clone() })
                 }
             }
@@ -1434,7 +1452,7 @@ impl GalleryScreenComponent {
         }
         let Some(index) = current else { return Update::ignored() };
         match key.keysym {
-            KEYSYM_RETURN | KEYSYM_KP_ENTER => self.activate_item(ctx, gallery, index),
+            KEYSYM_RETURN | KEYSYM_KP_ENTER => self.activate_item(gallery, index),
             KEYSYM_SPACE => {
                 if gallery.select_mode {
                     if let Some(target) = find_drawing_ref(gallery, index).cloned() {
@@ -1442,7 +1460,7 @@ impl GalleryScreenComponent {
                     }
                     Update::consumed()
                 } else {
-                    self.activate_item(ctx, gallery, index)
+                    self.activate_item(gallery, index)
                 }
             }
             KEYSYM_F2 if !matches!(gallery.route, GalleryRoute::Trash) => match gallery.items.get(index) {
@@ -1507,7 +1525,7 @@ impl GalleryScreenComponent {
         for index in 0..gallery.items.len() {
             if GalleryPart::Item(index).node() == req.target_node {
                 self.focused_index = Some(index);
-                return Some(self.activate_item(ctx, gallery, index));
+                return Some(self.activate_item(gallery, index));
             }
         }
         let crumbs = (0..gallery.path.len()).map(GalleryPart::Crumb);
@@ -1626,6 +1644,12 @@ mod tests {
         Arc::new(snap)
     }
 
+    fn owner_answers(host: &mut WorkspaceHost, base: &UiSnapshot, view: GalleryView, now_ns: u64) {
+        let mut snap = (*gallery_snapshot(base, view)).clone();
+        snap.acked_action_seq = host.peek_action_seq();
+        host.update_snapshot(Arc::new(snap), now_ns);
+    }
+
     fn gallery_actions(ops: &[AppOutputOp]) -> Vec<GalleryAction> {
         ops.iter()
             .filter_map(|op| match op {
@@ -1712,6 +1736,7 @@ mod tests {
             gallery_actions(&enter.ops),
             vec![GalleryAction::OpenDrawing { target: beta.clone() }]
         );
+        owner_answers(&mut host, &base, view.clone(), 1_020_000_000);
 
         let f2 = host.key_event(&key(KEYSYM_F2), 1_030_000_000);
         assert_eq!(
@@ -1739,6 +1764,7 @@ mod tests {
                 [GalleryAction::EnterStack { .. }]
             )
         );
+        owner_answers(&mut host, &base, view.clone(), 1_060_000_000);
 
         view.select_mode = true;
         view.selected = BTreeSet::from([alpha.clone()]);
@@ -3077,6 +3103,111 @@ mod tests {
             vec![GalleryAction::OpenDrawing { target: alpha }],
             "pointer click arriving with a stale closing scene seq after settle must open the tile"
         );
+    }
+
+    #[test]
+    fn a_tapped_drawing_flies_before_the_owner_answers_and_flies_home_when_refused() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let alpha_key = crate::textures::gallery_thumb_key(&alpha);
+        let alpha_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        };
+        let tap_at = 2_000_000_000u64;
+        let frame = |ms: u64| tap_at + ms * 1_000_000;
+        let tap = || {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+            host.set_gallery_thumb(alpha_key, 1, alpha_thumb);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let out = host.pointer_click(rect_center(tile), viewport, tap_at);
+            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::OpenDrawing { target: alpha.clone() }]);
+            assert_eq!(host.screen_switch().hero_key(), Some(alpha_key), "the tap starts the flight");
+            assert_eq!(host.transition_hero_whole(), Some(alpha_thumb), "the flight carries the tile's picture");
+            let mut width = tile.width;
+            for ms in [8u64, 16, 24, 32, 40] {
+                let _ = host.build_scene(viewport, 1.0, Some(true), frame(ms));
+                let s = switch_sample(&host, frame(ms));
+                let rect = s.hero_rect.expect("the tapped drawing flies");
+                assert!(rect.width > width, "frame at {ms}ms must grow toward the canvas before the owner answers: {width} -> {rect:?}");
+                assert!(s.hide_live_canvas && s.target == ctk::ScreenTarget::Primary, "{ms}ms: {s:?}");
+                width = rect.width;
+            }
+            (host, tile)
+        };
+        let unsnapped = |host: &mut WorkspaceHost, answer: GalleryView, at: u64| {
+            let before = switch_sample(host, at).hero_rect.expect("flight before the answer");
+            owner_answers(host, &base, answer, at);
+            let after = switch_sample(host, at).hero_rect.expect("flight after the answer");
+            for (a, b) in before.to_array().into_iter().zip(after.to_array()) {
+                assert!((a - b).abs() < 0.5, "the owner's answer must not snap the flight: {before:?} -> {after:?}");
+            }
+        };
+
+        let (mut host, _) = tap();
+        unsnapped(&mut host, GalleryView { opening: Some(alpha.clone()), ..gallery.clone() }, frame(48));
+        let held = host.pointer_click([viewport[0] * 0.5, viewport[1] * 0.5], viewport, frame(52));
+        assert!(
+            held.ops.iter().all(|op| matches!(op, AppOutputOp::Action(SessionCommand::Chrome { .. }))),
+            "input before the owner opens the drawing reaches nothing under the flight: {:?}",
+            held.ops
+        );
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(56));
+        let s = switch_sample(&host, frame(56));
+        assert!(s.active && s.target == ctk::ScreenTarget::Primary, "a drawing the owner is still reading keeps flying through input: {s:?}");
+        let opened = GalleryView {
+            screen: ScreenMode::Canvas,
+            items: vec![sample_drawing("Alpha", true, false), sample_drawing("Beta", false, false)],
+            active_drawing: Some(alpha.clone()),
+            active_canvas_size: Some([1080, 1080]),
+            can_return_to_canvas: true,
+            ..gallery.clone()
+        };
+        let progress = switch_sample(&host, frame(64)).hero_progress;
+        unsnapped(&mut host, opened, frame(64));
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(72));
+        let continued = switch_sample(&host, frame(72));
+        assert!(continued.hero_progress < progress, "the owner's canvas continues the same flight instead of starting a second one: {progress} -> {continued:?}");
+        assert!(host.note_canvas_ready(frame(400)));
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(1_500));
+        assert!(!host.screen_switch().is_animating(), "the opened drawing lands");
+
+        let (mut host, tile) = tap();
+        unsnapped(&mut host, gallery.clone(), frame(48));
+        assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Secondary, "a refused open flies home");
+        let mut width = f32::MAX;
+        for ms in [72u64, 120, 160, 200] {
+            let _ = host.build_scene(viewport, 1.0, Some(true), frame(ms));
+            let rect = switch_sample(&host, frame(ms)).hero_rect.expect("the refused drawing flies home");
+            assert!(rect.width < width, "frame at {ms}ms must shrink toward the tile: {width} -> {rect:?}");
+            width = rect.width;
+        }
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(1_500));
+        assert!(host.is_gallery_settled(), "the refused drawing lands on its tile {tile:?}");
+
+        let beta = sample_ref("Beta");
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+        assert!(host.key_event(&key(KEYSYM_RIGHT), 1_500_000_000).consumed);
+        let entered = host.key_event(&key(KEYSYM_RETURN), tap_at);
+        assert_eq!(gallery_actions(&entered.ops), vec![GalleryAction::OpenDrawing { target: beta.clone() }]);
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(8));
+        let _ = host.key_event(&key(KEYSYM_LEFT), frame(10));
+        let again = host.key_event(&key(KEYSYM_RETURN), frame(12));
+        assert!(gallery_actions(&again.ops).is_empty(), "keys during the open flight open no other tile: {:?}", again.ops);
+        assert_eq!(host.screen_switch().hero_key(), Some(crate::textures::gallery_thumb_key(&beta)), "keys start no second flight");
+        assert!(!host.back_navigable(), "back before the owner opens the drawing leaves the gallery root as it would without the flight");
+        assert!(!host.handle_back_gesture(crate::host::BackGesture::Started, frame(14)).consumed, "back before the owner opens the drawing scrubs nothing");
+        assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Primary, "the keyed open keeps flying");
     }
 
     #[test]

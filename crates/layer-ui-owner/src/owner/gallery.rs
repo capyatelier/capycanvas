@@ -548,6 +548,7 @@ pub(super) struct OwnerGallery {
     next_live_slot: u64,
     in_flight_writes: HashMap<u64, InFlightWrite>,
     next_write_id: u64,
+    opening: Option<GalleryRef>,
     in_flight_thumbs: HashSet<(u64, u64)>,
     uploaded_thumbs: HashMap<u64, u64>,
     image_thumbs_in_flight: usize,
@@ -608,6 +609,7 @@ impl OwnerGallery {
             next_live_slot: 1,
             in_flight_writes: HashMap::new(),
             next_write_id: 1,
+            opening: None,
             in_flight_thumbs: HashSet::new(),
             uploaded_thumbs: HashMap::new(),
             image_thumbs_in_flight: 0,
@@ -827,6 +829,7 @@ impl OwnerGallery {
         self.sync_open_tab_markers(live_tabs);
         let can_return = self.can_return_to_canvas(live_tabs.len());
         let mut view = self.state.view(self.capabilities, can_return, localization);
+        view.opening = self.opening.clone();
         if can_return {
             view.active_drawing = self.tabs.get(&active_tab).and_then(|tab| match &tab.target {
                 GalleryTabTarget::Saved { id, .. } => Some(id.clone()),
@@ -3419,10 +3422,11 @@ impl OwnerRuntime {
                 }
                 return;
             }
-            if let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) {
+            if let (Some(lane), Some(backend)) = (self.gallery.lane.clone(), &self.gallery.backend) {
                 let backend = Arc::clone(backend);
                 let owner = self.gallery.owner.clone();
                 let target_clone = target.clone();
+                self.gallery.opening = Some(target.clone());
                 lane.request_async(
                     || false,
                     move || async move {
@@ -3447,7 +3451,7 @@ impl OwnerRuntime {
     }
 
     fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<u64>, open_report: bool) {
-        let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
+        let (Some(lane), Some(backend)) = (self.gallery.lane.clone(), &self.gallery.backend) else {
             return;
         };
         let backend = Arc::clone(backend);
@@ -3458,6 +3462,7 @@ impl OwnerRuntime {
         let worker = self.gallery.import_worker.clone();
         let platform_handle = self.services.gallery_file_handle();
         let yielder = lane.turn_yielder();
+        self.gallery.opening = Some(target.clone());
         lane.request_async(
             || false,
             move || async move {
@@ -4009,6 +4014,9 @@ impl OwnerRuntime {
     }
 
     pub(super) fn on_gallery(&mut self, GalleryReply(done): GalleryReply) {
+        if matches!(done, GalleryDone::Opened { .. } | GalleryDone::OpenChecked { .. }) {
+            self.gallery.opening = None;
+        }
         match done {
             GalleryDone::Listed(Ok(listing)) => {
                 self.gallery.listing_in_flight = false;
@@ -8902,6 +8910,47 @@ mod tests {
                 && owner.runtime().gallery.state.screen == ScreenMode::Canvas
                 && owner.session().new_drawing_view().is_none()
         }));
+    }
+
+    fn create_saved_drawing(owner: &mut OwnerFixture, name: &str) -> GalleryRef {
+        create_named_drawing(owner, name, None);
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(owner, |owner| owner.session().engine().document().artwork.paint.iter().count() == 2));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(owner, |owner| {
+            owner.runtime().gallery.in_flight_writes.is_empty()
+                && !owner.session().state().document_file.modified
+                && owner.runtime().gallery.state.drawings.iter().any(|d| d.name == name)
+        }));
+        owner_drawing_ref(owner, name)
+    }
+
+    #[test]
+    fn the_gallery_names_the_drawing_it_reads_until_the_read_answers() {
+        let (dir, roots) = temp_roots("opening-named");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend);
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+        }));
+        create_saved_drawing(&mut owner, "Beta");
+        let alpha = create_saved_drawing(&mut owner, "Alpha");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.tab_for_ref(&alpha).is_none()));
+
+        owner.hold_lane("capy-gallery", true);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha.clone() } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.opening.as_ref() == Some(&alpha)));
+        owner.hold_lane("capy-gallery", false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.tab_for_ref(&alpha) == Some(owner.runtime().drawing_tabs.selected())
+                && owner.runtime().snapshot.gallery.opening.is_none()
+        }));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

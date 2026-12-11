@@ -631,6 +631,7 @@ pub(crate) fn update_snapshot(
             }
             (Some(layer_ui::gallery::ScreenMode::Gallery), layer_ui::gallery::ScreenMode::Canvas) => {
                 components.clear_retired(&ComponentKey::Popups);
+                state.gallery_open = None;
                 state.last_gallery_hero_key = hero_key;
                 let has_open_tab = |snap: &layer_ui::UiSnapshot, active_ref: &layer_ui::gallery::GalleryRef| {
                     snap.gallery.items.iter().any(|item| {
@@ -665,10 +666,14 @@ pub(crate) fn update_snapshot(
                         .copied()
                         .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex)| *tex));
                 }
-                let bounds = gallery_canvas_bounds(Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
+                let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true);
                 state.transition_hero_canvas_bounds = Some(bounds);
-                state.screen_switch.begin_open(hero_key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, motion);
+                if reversing_same && state.screen_switch.target() == ctk::ScreenTarget::Primary {
+                    state.screen_switch.retarget_open_canvas(bounds.clip_rect, now_ns, motion);
+                } else {
+                    state.screen_switch.begin_open(hero_key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, motion);
+                }
                 if already_open {
                     state.screen_switch.note_primary_ready(now_ns);
                 }
@@ -703,7 +708,7 @@ pub(crate) fn update_snapshot(
                 if at_slot_zero && state.gallery_scroll.offset_y() > 0.0 {
                     state.gallery_scroll.sync_offset(0.0, None);
                 }
-                let bounds = gallery_canvas_bounds(Some(source), resolved, state.last_viewport, state.last_scale, true);
+                let bounds = gallery_canvas_bounds(state, Some(source), resolved, state.last_viewport, state.last_scale, true);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, false, false);
                 state.transition_hero_canvas_bounds = Some(bounds);
                 state.screen_switch.begin_close(hero_key, bounds.clip_rect, tile_rect, reduced_motion, now_ns, motion);
@@ -714,6 +719,17 @@ pub(crate) fn update_snapshot(
             _ => {}
         }
         state.gallery_screen_last = Some(next_screen);
+        state.pending_full_redraw = true;
+    }
+    if let Some(open) = state.gallery_open.take_if(|open| {
+        next.acked_action_seq >= open.ack_floor
+            && next_screen == layer_ui::gallery::ScreenMode::Gallery
+            && next.gallery.opening.as_ref() != Some(&open.target)
+    }) {
+        let key = crate::textures::gallery_thumb_key(&open.target);
+        let canvas = state.transition_hero_canvas_bounds.map_or_else(|| Rect::from_size(state.last_viewport), |bounds| bounds.clip_rect);
+        let tile_rect = gallery_tile_paper_rect(state, Some(&next), state.layout.resolved.as_deref(), state.last_viewport, key, false, true);
+        state.screen_switch.begin_close(key, canvas, tile_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
         state.pending_full_redraw = true;
     }
 
@@ -750,7 +766,7 @@ pub(crate) fn build_scene_inner(
     let motion_tokens = CAPY_METRICS.motion.shared_element();
     if viewport != prev_viewport && state.screen_switch.is_animating() {
         let hero_key = state.last_gallery_hero_key;
-        let bounds = gallery_canvas_bounds(snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, false);
+        let bounds = gallery_canvas_bounds(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, scale, false);
         let fallback_slot_zero = snapshot.as_deref().is_some_and(|s| s.gallery.active_drawing.is_none());
         let tile_rect = gallery_tile_paper_rect(state, snapshot.as_deref(), state.layout.resolved.as_deref(), viewport, hero_key, fallback_slot_zero, false);
         state.transition_hero_canvas_bounds = Some(bounds);
@@ -780,7 +796,7 @@ pub(crate) fn build_scene_inner(
         );
     let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
     let transition_backdrop_interactive = switch_sample.active
-        && switch_sample.target == ctk::ScreenTarget::Secondary
+        && (switch_sample.target == ctk::ScreenTarget::Secondary || state.gallery_open.is_some())
         && captured_owner != Some(ComponentKey::Gallery);
     let transition_backdrop_visible = transition_backdrop_fill || transition_backdrop_interactive;
     let gallery_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.secondary_opacity);
@@ -794,27 +810,30 @@ pub(crate) fn build_scene_inner(
         .filter(|_| switch_sample.hero_opacity > 0.0)
         .map(|rect| (rect, switch_sample.hero_radius));
     let hero_progress = switch_sample.hero_progress;
-    let hero_doc_aspect = active_document_size(snapshot.as_deref()).map(|[w, h]| w as f32 / h as f32);
+    let hero_doc_aspect = active_document_size(state, snapshot.as_deref()).map(|[w, h]| w as f32 / h as f32);
     let hero_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.hero_opacity);
     let hero_paper_color = snapshot
         .as_deref()
+        .filter(|_| state.gallery_open.is_none())
         .and_then(|s| s.gallery.active_paper_color)
         .map(ctk_scene::Color);
     let gallery_hidden_hero_index = if switch_sample.active && switch_sample.hides_tile && hero_frame.is_some() {
         snapshot.as_deref().and_then(|snap| {
-            if let Some(active) = snap.gallery.active_drawing.as_ref()
-                && let Some(index) = snap.gallery.items.iter().position(|item| {
-                    matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active)
+            snap.gallery
+                .items
+                .iter()
+                .position(|item| match item {
+                    layer_ui::gallery::GalleryItem::Drawing(d) => {
+                        switch_sample.hero_key == Some(crate::textures::gallery_thumb_key(&d.id))
+                    }
+                    _ => false,
                 })
-            {
-                return Some(index);
-            }
-            snap.gallery.items.iter().position(|item| match item {
-                layer_ui::gallery::GalleryItem::Drawing(d) => {
-                    switch_sample.hero_key == Some(crate::textures::gallery_thumb_key(&d.id))
-                }
-                _ => false,
-            })
+                .or_else(|| {
+                    let active = snap.gallery.active_drawing.as_ref()?;
+                    snap.gallery.items.iter().position(|item| {
+                        matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active)
+                    })
+                })
         })
     } else {
         None
@@ -1157,21 +1176,25 @@ pub(crate) fn build_scene_inner(
     }
 }
 
-fn active_document_size(snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
-    let s = snap?;
-    s.gallery
-        .active_canvas_size
-        .or_else(|| {
-            let active = s.gallery.active_drawing.as_ref()?;
-            s.gallery.items.iter().find_map(|item| match item {
-                layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active => d.canvas_size,
-                _ => None,
+fn active_document_size(state: &HostState, snap: Option<&UiSnapshot>) -> Option<[u32; 2]> {
+    let size = match &state.gallery_open {
+        Some(open) => open.canvas_size,
+        None => {
+            let s = snap?;
+            s.gallery.active_canvas_size.or_else(|| {
+                let active = s.gallery.active_drawing.as_ref()?;
+                s.gallery.items.iter().find_map(|item| match item {
+                    layer_ui::gallery::GalleryItem::Drawing(d) if &d.id == active => d.canvas_size,
+                    _ => None,
+                })
             })
-        })
-        .filter(|&[w, h]| w > 0 && h > 0)
+        }
+    };
+    size.filter(|&[w, h]| w > 0 && h > 0)
 }
 
 pub(crate) fn gallery_canvas_bounds(
+    state: &HostState,
     snap: Option<&UiSnapshot>,
     resolved: Option<&ResolvedLayout>,
     viewport: [f32; 2],
@@ -1200,7 +1223,7 @@ pub(crate) fn gallery_canvas_bounds(
         visible_area,
         viewport,
         scale,
-        active_document_size(snap),
+        active_document_size(state, snap),
         live_camera,
     )
 }
@@ -1245,7 +1268,7 @@ pub(crate) fn gallery_tile_paper_rect(
         Some(layer_ui::gallery::GalleryItem::Drawing(d)) => d.canvas_size.filter(|&[w, h]| w > 0 && h > 0),
         _ => None,
     };
-    let aspect = active_document_size(Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
+    let aspect = active_document_size(state, Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
     Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))
 }
 
