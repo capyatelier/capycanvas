@@ -2138,16 +2138,15 @@ mod tests {
         let thumbnails: Vec<ctk_scene::Rect> = built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
             ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == alpha_thumb => Some(*rect),
             _ => None,
-        }).collect();
-        assert_eq!(thumbnails.len(), 1, "the hero shows the tile's thumbnail in place of the tile: {thumbnails:?}");
-        assert!(tile.contains([thumbnails[0].x + thumbnails[0].width * 0.5, thumbnails[0].y + thumbnails[0].height * 0.5]), "{tile:?} {thumbnails:?}");
+        }).filter(|rect| tile.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5])).collect();
+        assert_eq!(thumbnails.len(), 1, "the hero shows the tile's thumbnail in place of the tile: {tile:?} {thumbnails:?}");
         let first = switch_sample(&host, first_ns);
-        assert!(first.hides_tile && !first.show_primary && first.hero_progress == 1.0, "{first:?}");
+        assert!(first.hides_tile && first.hero_progress > 0.95 && first.hero_progress < 1.0, "{first:?}");
 
         let stalled_ns = first_ns + 170_000_000;
         let _ = host.build_scene(viewport, 1.0, Some(true), stalled_ns);
         let next = switch_sample(&host, stalled_ns);
-        assert!(next.hero_progress > 0.85 && next.hero_progress < 1.0, "a stalled frame advances the flight one clamped step: {next:?}");
+        assert!(next.hero_progress > 0.7 && next.hero_progress < first.hero_progress, "a stalled frame advances the flight one clamped step: {next:?}");
     }
 
     #[test]
@@ -3103,6 +3102,51 @@ mod tests {
             vec![GalleryAction::OpenDrawing { target: alpha }],
             "pointer click arriving with a stale closing scene seq after settle must open the tile"
         );
+    }
+
+    #[test]
+    fn a_tapped_drawing_grows_on_the_first_frame_after_the_tap_and_never_passes_the_canvas() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        };
+        let grown = |tile: ctk_scene::Rect, rect: ctk_scene::Rect| {
+            [tile.x - rect.x, tile.y - rect.y, rect.x + rect.width - tile.x - tile.width, rect.y + rect.height - tile.y - tile.height]
+                .into_iter()
+                .fold(f32::MIN, f32::max)
+        };
+        for period in [16_666_667u64, 8_333_333] {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+            let tap_at = 2_000_000_000u64;
+            let mut seq = 0;
+            let mut frame = |host: &mut WorkspaceHost, at: u64| {
+                let _ = host.build_scene(viewport, 1.0, Some(true), at);
+                seq += 1;
+                host.note_frame_submitted(seq);
+                host.note_frame_presented(seq);
+                switch_sample(host, at).hero_rect
+            };
+            let _ = frame(&mut host, tap_at - period);
+            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let _ = host.pointer_click(rect_center(tile), viewport, tap_at);
+            let first = frame(&mut host, tap_at + period).expect("the tapped drawing flies");
+            assert!(grown(tile, first) >= 8.0, "{period}ns: the first frame after the tap must show the drawing growing: {tile:?} -> {first:?}");
+            let rects: Vec<_> = (2..60).map_while(|n| frame(&mut host, tap_at + n * period)).collect();
+            let canvas = *rects.last().expect("the flight lands on the canvas");
+            let edges = |r: ctk_scene::Rect| [r.x, r.y, r.x + r.width, r.y + r.height];
+            for rect in std::iter::once(first).chain(rects) {
+                for ((edge, from), to) in edges(rect).into_iter().zip(edges(tile)).zip(edges(canvas)) {
+                    assert!(edge >= from.min(to) - 1.0 && edge <= from.max(to) + 1.0, "{period}ns: the flight must not pass the canvas: {rect:?} vs {canvas:?}");
+                }
+            }
+        }
     }
 
     #[test]

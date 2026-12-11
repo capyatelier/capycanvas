@@ -5,6 +5,7 @@ use crate::style::SharedElementMotion;
 
 const MAX_SCRUB_VELOCITY: f32 = 20.0;
 const MAX_FRAME_STEP_NS: u64 = 33_333_333;
+const OPEN_FIRST_FRAME_MOTION_NS: u64 = 16_666_667;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenTarget {
@@ -235,14 +236,15 @@ impl ScreenSwitch {
         let now_ns = self.motion_now(now_ns);
         let offscreen = tile_rect.is_none();
         let tile = tile_rect.unwrap_or_else(|| scaled_rect(canvas_rect, motion.grid_scale));
-        let (start_p, start_v) = match self.state {
+        let (start_p, start_v, start_ns) = match self.state {
             SwitchState::Closing { key: prev_key, .. }
             | SwitchState::Scrubbing { key: prev_key, .. }
                 if prev_key == key =>
             {
-                self.live_motion_state(now_ns, motion)
+                let (p, v) = self.live_motion_state(now_ns, motion);
+                (p, v, now_ns)
             }
-            _ => (0.0, 0.0),
+            _ => (0.0, 0.0, now_ns.saturating_sub(OPEN_FIRST_FRAME_MOTION_NS)),
         };
         self.glide = None;
         self.state = SwitchState::Opening {
@@ -251,7 +253,7 @@ impl ScreenSwitch {
             canvas: canvas_rect,
             start_p: start_p.clamp(0.0, 1.0),
             start_v: if reduced_motion { 0.0 } else { start_v },
-            start_ns: now_ns,
+            start_ns,
             stand_in_ready_ns: None,
             reduced_motion,
             offscreen,
