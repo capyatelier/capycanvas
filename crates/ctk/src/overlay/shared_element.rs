@@ -6,7 +6,6 @@ use crate::style::SharedElementMotion;
 const MAX_SCRUB_VELOCITY: f32 = 20.0;
 const MAX_FRAME_STEP_NS: u64 = 33_333_333;
 const OPEN_FIRST_FRAME_MOTION_NS: u64 = 16_666_667;
-const OPEN_HOLD_LIMIT_NS: u64 = 3_000_000_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenTarget {
@@ -538,8 +537,7 @@ impl ScreenSwitch {
                     travel(start_p, start_v, 1.0, start_ns, now_ns, reduced_motion, motion);
                 let glide_end_ns = self.glide.map(|glide| glide.start_ns.saturating_add(dur_ns(motion.retarget_glide)));
                 let held_until_ns = travel_end_ns.max(glide_end_ns.unwrap_or(0));
-                let reveal_ns = stand_in_ready_ns.map_or(u64::MAX, |ready_ns| ready_ns.max(held_until_ns))
-                    .min(held_until_ns.saturating_add(OPEN_HOLD_LIMIT_NS));
+                let reveal_ns = stand_in_ready_ns.map_or(u64::MAX, |ready_ns| ready_ns.max(held_until_ns));
                 let (stand_in_opacity, hide_live_canvas) = if travel_done && now_ns >= reveal_ns {
                     let (q, faded, _) = travel(0.0, 0.0, 1.0, reveal_ns, now_ns, reduced_motion, motion);
                     if faded {
@@ -921,10 +919,11 @@ mod tests {
         assert!(!fading.hide_live_canvas && fading.hero_opacity > 0.05 && fading.hero_opacity < 0.6, "{fading:?}");
         assert!(!pending.advance(hold_ns + dur_ns(motion.open), motion).active);
 
-        let stuck = opened();
-        let limit_ns = landing_ns + OPEN_HOLD_LIMIT_NS;
-        assert!(stuck.sample(limit_ns - FRAME_NS, motion).hide_live_canvas);
-        assert!(!stuck.sample(limit_ns + FRAME_NS, motion).hide_live_canvas, "a renderer that never reports the canvas ready cannot hold the preview forever");
+        let mut slow = opened();
+        for t in (landing_ns..landing_ns + 6_000_000_000).step_by(FRAME_NS as usize) {
+            let held = slow.advance(t, motion);
+            assert!(held.active && held.hide_live_canvas && held.hero_opacity == 1.0, "a slow canvas keeps the preview over it until it is ready, at {t}: {held:?}");
+        }
 
         let mut touched = opened();
         touched.advance(landing_ns + 300_000_000, motion);

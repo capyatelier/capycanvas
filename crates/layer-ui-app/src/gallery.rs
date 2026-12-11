@@ -1969,7 +1969,7 @@ mod tests {
             .filter(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect, .. } if *rect == hero))
             .count();
         let mut previous = switch_sample(&host, open_start);
-        for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 520, 560] {
+        for ms in [0u64, 50, 99, 100, 110, 120, 180, 240, 400, 520, 560, 1_500, 3_400, 3_600, 4_800] {
             let t = open_start + ms * 1_000_000;
             let built = host.build_scene(viewport, 1.0, Some(true), t);
             let s = switch_sample(&host, t);
@@ -1986,7 +1986,7 @@ mod tests {
                 "open at {ms}ms must keep live canvas hidden until CanvasReady: {s:?}"
             );
         }
-        let ready_t = open_start + 600_000_000;
+        let ready_t = open_start + 5_000_000_000;
         assert!(host.note_canvas_ready(ready_t));
         let glide_ns = layer_ui_kit::CAPY_METRICS.motion.shared_element().retarget_glide.as_nanos() as u64;
         let fade_t = ready_t + glide_ns + 20_000_000;
