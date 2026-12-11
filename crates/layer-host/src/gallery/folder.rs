@@ -587,6 +587,65 @@ impl<S: GalleryStore> FolderGallery<S> {
         map.get_mut(folder).expect("loaded trash index")
     }
 
+    async fn move_into_trash(
+        &self,
+        index: &std::cell::RefCell<TrashIndex>,
+        from: &FolderId,
+        from_rel: &str,
+        trash: &FolderId,
+        record: Option<TrashRecord>,
+    ) -> Result<String, GalleryBackendError> {
+        let stem = capy_stem(split_rel(from_rel).1).ok_or_else(|| GalleryBackendError::Invalid("Invalid gallery entry".into()))?;
+        let (_, dst_rel, ()) = self.commit_unique(
+            trash,
+            GALLERY_TRASH_DIR,
+            |existing| unique_name(stem, existing),
+            |chosen, rel| {
+                let record = record.clone();
+                async move {
+                    let dest_file = format!("{chosen}.{CAPY_EXT}");
+                    let previous = match record {
+                        Some(record) => index.borrow_mut().entries.insert(dest_file.clone(), record),
+                        None => index.borrow_mut().entries.remove(&dest_file),
+                    };
+                    let snapshot = index.borrow().clone();
+                    if let Err(err) = self.save_trash_index(trash, &snapshot).await {
+                        restore_index_entry(&mut index.borrow_mut(), dest_file, previous);
+                        return Err(err);
+                    }
+                    if let Err(err) = self.store.move_between(from, from_rel, trash, &rel).await {
+                        restore_index_entry(&mut index.borrow_mut(), dest_file, previous);
+                        let rollback = index.borrow().clone();
+                        let _ = self.save_trash_index(trash, &rollback).await;
+                        return Err(err);
+                    }
+                    Ok(())
+                }
+            },
+        ).await?;
+        Ok(dst_rel)
+    }
+
+    async fn retire_home_folder_trash(&self) {
+        for home in self.store.folders() {
+            let Some(trash) = self.store.trash_folder(&home.id) else { continue };
+            let Ok(children) = self.store.list(&home.id, GALLERY_TRASH_DIR).await else { continue };
+            if children.is_empty() { continue; }
+            let Some(index) = self.load_trash_index(&trash).await else { continue };
+            let earlier = self.load_trash_index(&home.id).await.unwrap_or_default();
+            if self.store.mkdir(&trash, GALLERY_TRASH_DIR).await.is_err() { continue; }
+            let index = std::cell::RefCell::new(index);
+            for child in children.iter().filter(|child| !child.is_dir && !child.name.starts_with('.') && capy_stem(&child.name).is_some()) {
+                let rel = join_rel(GALLERY_TRASH_DIR, &child.name);
+                if self.move_into_trash(&index, &home.id, &rel, &trash, earlier.entries.get(&child.name).cloned()).await.is_err() { break; }
+                if let Ok(entry) = GalleryEntryId::new(rel) {
+                    self.thumbs.invalidate(&GalleryRef { folder: home.id.clone(), entry });
+                }
+            }
+            self.remove_emptied_trash(&home.id).await;
+        }
+    }
+
     async fn flush_trash_indices(&self, map: BTreeMap<FolderId, (TrashIndex, bool)>) {
         for (folder_id, (index, readable)) in map {
             if self.store.trash_folder(&folder_id).is_some() && self.remove_emptied_trash(&folder_id).await {
@@ -1039,8 +1098,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 self.ensure_writable(&id.folder).await?;
                 let trash = self.store.trash_folder(&id.folder).unwrap_or_else(|| id.folder.clone());
                 self.store.mkdir(&trash, GALLERY_TRASH_DIR).await?;
-                let (old_dir, file_name) = split_rel(&id.entry.0);
-                let stem = capy_stem(file_name).ok_or_else(|| GalleryBackendError::Invalid("Invalid gallery entry".into()))?;
+                let old_dir = split_rel(&id.entry.0).0;
                 let original_stack = (!old_dir.is_empty() && old_dir != GALLERY_TRASH_DIR).then(|| old_dir.to_owned());
                 if !indices.contains_key(&trash) {
                     let loaded = self.load_trash_index(&trash).await
@@ -1048,40 +1106,13 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                     indices.insert(trash.clone(), loaded);
                 }
                 let index = std::cell::RefCell::new(indices.remove(&trash).expect("loaded trash index"));
-                let res = self.commit_unique(
-                    &trash,
-                    GALLERY_TRASH_DIR,
-                    |existing| unique_name(stem, existing),
-                    |chosen, rel| {
-                        let index_ref = &index;
-                        let trash = &trash;
-                        let orig = original_stack.clone();
-                        async move {
-                            let dest_file = format!("{chosen}.{CAPY_EXT}");
-                            let previous = index_ref.borrow_mut().entries.insert(
-                                dest_file.clone(),
-                                TrashRecord { deleted_ms: now_ms, original_stack: orig },
-                            );
-                            let snapshot = index_ref.borrow().clone();
-                            if let Err(err) = self.save_trash_index(trash, &snapshot).await {
-                                restore_index_entry(&mut index_ref.borrow_mut(), dest_file, previous);
-                                return Err(err);
-                            }
-                            if let Err(err) = self.store.move_between(&id.folder, &id.entry.0, trash, &rel).await {
-                                restore_index_entry(&mut index_ref.borrow_mut(), dest_file, previous);
-                                let rollback = index_ref.borrow().clone();
-                                let _ = self.save_trash_index(trash, &rollback).await;
-                                return Err(err);
-                            }
-                            Ok(())
-                        }
-                    },
-                ).await;
+                let res = self.move_into_trash(&index, &id.folder, &id.entry.0, &trash, Some(TrashRecord { deleted_ms: now_ms, original_stack })).await;
                 indices.insert(trash.clone(), index.into_inner());
-                let (_, dst_rel, ()) = res?;
+                let dst_rel = res?;
                 self.thumbs.invalidate(id);
                 moved.push((id.clone(), GalleryRef { folder: trash, entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? }));
             }
+            self.retire_home_folder_trash().await;
             Ok(moved)
         })
     }
@@ -1121,6 +1152,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 restored.push((id.clone(), GalleryRef { folder: home, entry: GalleryEntryId::new(dst_rel).map_err(GalleryBackendError::Invalid)? }));
             }
             self.flush_trash_indices(indices).await;
+            self.retire_home_folder_trash().await;
             Ok(restored)
         })
     }
@@ -1143,6 +1175,7 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
                 }
             }
             self.flush_trash_indices(indices).await;
+            self.retire_home_folder_trash().await;
             Ok(())
         })
     }

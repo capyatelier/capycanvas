@@ -136,8 +136,10 @@ publisher, which flushes a private sibling before replacing the destination.
 Drawings deleted from the app's own drawings folder move to
 `recently-deleted/<folder id>/.recently-deleted` in data, outside the folder the
 painter sees. Added folders keep theirs in their own `.recently-deleted`, hidden
-on Windows. Older items in a home folder's `.recently-deleted` still list there,
-and that folder is removed once it is empty.
+on Windows. Older items in a home folder's `.recently-deleted` (`_.recently-deleted`
+in Android's shared Documents) still list; the next delete, restore or delete
+forever moves them to the private folder with their records, and that folder is
+removed once it is empty. Listing moves nothing.
 
 ## Folders on each platform
 
