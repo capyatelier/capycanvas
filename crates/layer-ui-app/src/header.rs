@@ -295,7 +295,7 @@ impl HeaderComponent {
                         HeaderPress::MiddleClose(id.clone()),
                     HeaderPart::DrawingTab { id } => {
                         let tabs = &state.snapshot.as_deref()?.document.tabs;
-                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.painted.tab_strip)?;
+                        let drag = DocumentTabDragState::begin_for_tabs(id, tabs, event.pos, self.painted.tab_strip, self.painted.tab_gap)?;
                         HeaderPress::Tab(Box::new(drag))
                     }
                     HeaderPart::ZenButton => HeaderPress::Zen,
@@ -1357,13 +1357,13 @@ mod tests {
         assert!(!header_tool_state(&snap, undo_id, HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Undo } }, WindowChromeState::default(), None).1);
 
         let mut drag = DocumentTabDragState::begin(
-            "tab-1".into(), vec!["tab-1".into(), "tab-2".into()], [75.0, 18.0], Rect::new(0.0, 0.0, 300.0, 36.0),
+            "tab-1".into(), vec!["tab-1".into(), "tab-2".into()], [75.0, 18.0], Rect::new(0.0, 0.0, 300.0, 36.0), 6.0,
         ).unwrap();
         let _ = drag.pointer_move(&ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Move, [230.0, 18.0], [300.0, 36.0], 2_000));
         let mid = drag.interpolated_offsets(2_000 + 40_000_000);
         assert!(mid[1] < -10.0 && mid[1] > -150.0, "the neighbour springs toward its new slot: {mid:?}");
         let end = (0..).map(|frame| 2_000 + frame * 8_333_333).find(|now| !drag.slide_active_at(*now)).unwrap();
-        assert!(end < 2_000 + 400_000_000 && (drag.interpolated_offsets(end)[1] + 150.0).abs() < 0.01, "and settles there");
+        assert!(end < 2_000 + 400_000_000 && (drag.interpolated_offsets(end)[1] + 153.0).abs() < 0.01, "and settles one tab and one gap over");
     }
 
     #[derive(Clone, Copy, Debug, PartialEq)]

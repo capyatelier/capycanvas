@@ -418,6 +418,7 @@ pub struct DocumentTabDragState {
     pub source_index: usize,
     motion: ctk::DirectDrag<usize>,
     strip_rect: Rect,
+    gap: f32,
     order: Vec<String>,
     drag: Option<DocumentTabDrag>,
     dragged_x: f32,
@@ -429,19 +430,19 @@ pub struct DocumentTabDragState {
 }
 
 impl DocumentTabDragState {
-    pub fn begin(id: String, order: Vec<String>, origin: [f32; 2], strip_rect: Rect) -> Option<Self> {
+    pub fn begin(id: String, order: Vec<String>, origin: [f32; 2], strip_rect: Rect, gap: f32) -> Option<Self> {
         let (source_index, len) = (order.iter().position(|t| t == &id)?, order.len());
-        let initial_x = strip_rect.x + source_index as f32 * if len == 0 { 0.0 } else { strip_rect.width / len as f32 };
+        let initial_x = document_tab_rects(strip_rect, len, gap).nth(source_index)?.x;
         let before_id = order.get(source_index + 1).cloned();
         Some(Self {
             id, source_index, motion: ctk::DirectDrag::press(source_index, origin, [initial_x, strip_rect.y], None, 0, 0),
-            strip_rect, order, drag: None, dragged_x: initial_x, target_offsets: vec![0.0; len],
+            strip_rect, gap, order, drag: None, dragged_x: initial_x, target_offsets: vec![0.0; len],
             slides: Default::default(), before_id, attached: true, in_place: true,
         })
     }
 
-    pub fn begin_for_tabs(id: &str, tabs: &[layer_ui::DocumentTab], origin: [f32; 2], strip_rect: Rect) -> Option<Self> {
-        Self::begin(id.to_owned(), tabs.iter().map(|tab| tab.id.clone()).collect(), origin, strip_rect)
+    pub fn begin_for_tabs(id: &str, tabs: &[layer_ui::DocumentTab], origin: [f32; 2], strip_rect: Rect, gap: f32) -> Option<Self> {
+        Self::begin(id.to_owned(), tabs.iter().map(|tab| tab.id.clone()).collect(), origin, strip_rect, gap)
     }
 
     fn same_order(&self, current_tabs: &[layer_ui::DocumentTab]) -> bool { self.order.iter().map(String::as_str).eq(current_tabs.iter().map(|t| t.id.as_str())) }
@@ -459,20 +460,11 @@ impl DocumentTabDragState {
             }
             let count = self.order.len();
             if count > 1 && self.strip_rect.width > 0.0 {
-                let slot_w = self.strip_rect.width / count as f32;
                 let ids: Vec<u64> = (1..=count as u64).collect();
                 let hits: Vec<DocumentTabHit> = ids
                     .iter()
-                    .enumerate()
-                    .map(|(i, &uid)| DocumentTabHit {
-                        id: uid,
-                        bounds: rect_to_bounds(Rect::new(
-                            self.strip_rect.x + i as f32 * slot_w,
-                            self.strip_rect.y,
-                            slot_w,
-                            self.strip_rect.height,
-                        )),
-                    })
+                    .zip(document_tab_rects(self.strip_rect, count, self.gap))
+                    .map(|(&uid, rect)| DocumentTabHit { id: uid, bounds: rect_to_bounds(rect) })
                     .collect();
                 let source_uid = (self.source_index + 1) as u64;
                 self.drag = DocumentTabDrag::new(&ids, source_uid, origin, &hits, rect_to_bounds(self.strip_rect));
@@ -511,6 +503,7 @@ impl DocumentTabDragState {
 
 pub struct DocumentTabsSpec<'a> {
     pub rect: Rect,
+    pub gap: f32,
     pub tabs: &'a [layer_ui::DocumentTab],
     pub compact: bool,
     pub fallback_title: &'a str,
@@ -525,6 +518,11 @@ pub fn format_single_document_title(entry: Option<&layer_ui::DocumentTab>, fallb
     } else {
         format!("{dot}{}", t.title)
     }
+}
+
+pub fn document_tab_rects(strip: Rect, count: usize, gap: f32) -> impl Iterator<Item = Rect> {
+    let width = ((strip.width - gap * count.saturating_sub(1) as f32) / count.max(1) as f32).max(0.0);
+    (0..count).map(move |idx| Rect::new(strip.x + idx as f32 * (width + gap), strip.y, width, strip.height))
 }
 
 pub fn document_tab_close_rect(tab_rect: Rect) -> Option<Rect> {
@@ -586,10 +584,8 @@ pub fn paint_document_tabs<T, O>(
     }
 
     let count = spec.tabs.len();
-    let slot_w = rect.width / count as f32;
     let mut resolved = Vec::with_capacity(count);
-    for (idx, tab) in spec.tabs.iter().enumerate() {
-        let mut r = Rect::new(rect.x + idx as f32 * slot_w, rect.y, slot_w, rect.height);
+    for ((idx, tab), mut r) in spec.tabs.iter().enumerate().zip(document_tab_rects(rect, count, spec.gap)) {
         if let Some(drag) = spec.drag {
             r.x = if idx == drag.source_index { drag.dragged_x }
                 else { r.x + drag.offsets.get(idx).copied().unwrap_or(0.0) };
@@ -611,7 +607,7 @@ pub fn paint_document_tabs<T, O>(
     };
     for idx in 0..count.saturating_sub(1) {
         if tab_is_idle(idx) && tab_is_idle(idx + 1) {
-            let div_x = resolved[idx + 1].0.x - 0.5;
+            let div_x = (resolved[idx].0.max_x() + resolved[idx + 1].0.x) * 0.5 - 0.5;
             ctx.declare(Rect::new(div_x, divider_y, 1.0, divider_h))
                 .fill(c.text.with_alpha(c.text.0[3] * TAB_DIVIDER_ALPHA))
                 .finish();
@@ -1301,7 +1297,7 @@ mod tests {
             assert!(width > 280.0, "the shared header allocator, not an intrinsic width clamp, handles long titles");
             let rect = Rect::new(100.0, 6.0, width, HeaderSize::Small.tile());
             let cmds = capture_cmds([1200.0, 600.0], |ctx| {
-                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None },
+                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, gap: HeaderSize::Small.gap(), tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None },
                     |_, _, _, _| (Interaction::default(), Interaction::default()));
             });
             let run = cmds.iter().find_map(|command| match command {
@@ -1493,7 +1489,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None },
+                &DocumentTabsSpec { rect, gap: 0.0, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None },
                 |_, _, _, _| (Interaction::default(), Interaction::default()),
             );
         });
@@ -1508,12 +1504,15 @@ mod tests {
             layer_ui::DocumentTab { id: "3".into(), title: "Three".into(), active: false, modified: true, location: String::new(), width: 800, height: 600 },
         ];
         let mut close_count = 0usize;
+        let mut tab_rects = Vec::new();
+        let gap = HeaderSize::Small.gap();
         let multi_cmds = capture_cmds([1000.0, 600.0], |ctx| {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
-                |_, _, _, close_r| {
+                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
+                |_, _, tab_r, close_r| {
+                    tab_rects.push(tab_r);
                     if close_r.is_some() {
                         close_count += 1;
                     }
@@ -1522,20 +1521,25 @@ mod tests {
             );
         });
         assert_eq!(close_count, 3);
+        assert_eq!(tab_rects.first().map(|r| r.x), Some(rect.x));
+        assert!((tab_rects[2].max_x() - rect.max_x()).abs() < 0.01, "the tabs fill the strip: {tab_rects:?}");
+        assert!(tab_rects.windows(2).all(|pair| (pair[1].x - pair[0].max_x() - gap).abs() < 0.01 && (pair[1].width - pair[0].width).abs() < 0.01),
+            "equal tabs separated by the title bar's tile gap: {tab_rects:?}");
         assert_eq!(multi_cmds.iter().filter(|command| matches!(command,
             DrawCmd::Icon { icon, rect, tint, .. } if icon.as_str() == theme.metrics.icons.window_close
                 && rect.width == 16.0 && rect.height == 16.0 && *tint == theme.palette.text.0)).count(), 3);
-        let dividers = multi_cmds.iter().filter(|c| matches!(
-            c,
-            DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01 && (r.height - 36.0 * 0.8).abs() < 0.5
-        )).count();
-        assert_eq!(dividers, 1);
+        let dividers: Vec<f32> = multi_cmds.iter().filter_map(|c| match c {
+            DrawCmd::QuadSdf { rect: r, .. } if (r.width - 1.0).abs() < 0.01 && (r.height - 36.0 * 0.8).abs() < 0.5 => Some(r.x + 0.5),
+            _ => None,
+        }).collect();
+        assert_eq!(dividers.len(), 1);
+        assert!((dividers[0] - (tab_rects[1].max_x() + tab_rects[2].x) * 0.5).abs() < 0.01, "the idle divider sits in the gap's centre");
 
         let hovered_cmds = capture_cmds([1000.0, 600.0], |ctx| {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
+                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
                 |_, idx, _, _| {
                     let st = if idx == 1 { Interaction::HOVER } else { Interaction::default() };
                     (st, Interaction::default())

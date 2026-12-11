@@ -114,6 +114,7 @@ pub fn window_control_probes(mount: MountId) -> [LocalHit; 3] {
 pub struct HeaderPaintBounds {
     pub rect: Rect,
     pub tab_strip: Rect,
+    pub tab_gap: f32,
     pub workspace_switcher: Option<Rect>,
 }
 
@@ -298,12 +299,13 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let tabs = model.tabs;
                 let drag_snap = content.drag.and_then(|(drag, now_ns)| drag.visual_for(tabs, now_ns));
                 painted.tab_strip = rect;
+                painted.tab_gap = size.gap();
                 if live { out.window_drag_hit(rect, controls.hit(P::DragRegion { documents: true })); }
                 let compact = tabs.len() > 1 && DocumentTabs::compact(rect.width, tabs.len());
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });
                 let mut tab_nodes = Vec::new();
-                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, tabs, compact, fallback_title: fallback.as_ref(), drag },
+                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, gap: size.gap(), tabs, compact, fallback_title: fallback.as_ref(), drag },
                     |out, idx, tab_r, close_r| {
                         if compact {
                             let st = controls.bind_header(out, P::DrawingTabCompact { id }, tab_r, live.then_some(true), ch, || {
