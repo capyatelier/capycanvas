@@ -434,7 +434,7 @@ object CtkShell {
     fun openIntent(activity: Activity, intent: Intent?) {
         val uris = when (intent?.action) {
             Intent.ACTION_VIEW -> listOfNotNull(intent.data)
-            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }.orEmpty()
+            Intent.ACTION_SEND, Intent.ACTION_SEND_MULTIPLE -> intent.clipData?.let { clip -> (0 until clip.itemCount).mapNotNull { clip.getItemAt(it).uri } }.orEmpty().ifEmpty { streamUris(intent) }
             else -> emptyList()
         }.filter { it.scheme == ContentResolver.SCHEME_CONTENT }
         if (uris.isEmpty()) return
@@ -444,6 +444,11 @@ object CtkShell {
             nativeOpened(uriStrings(uris), displayNames(activity, uris))
         }
     }
+
+    @Suppress("DEPRECATION")
+    private fun streamUris(intent: Intent): List<Uri> =
+        if (intent.action == Intent.ACTION_SEND_MULTIPLE) intent.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM).orEmpty().filterNotNull()
+        else listOfNotNull(intent.getParcelableExtra(Intent.EXTRA_STREAM))
 
     fun activityResult(activity: Activity, requestCode: Int, resultCode: Int, data: Intent?): Boolean {
         val id = requestCode - CHOOSER_REQUEST
