@@ -98,6 +98,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
     theme: &CapyTheme,
     tokens: &GalleryTokens,
     panel: Rect,
+    settled: Rect,
     scrim: Option<Rect>,
     content: &GalleryScreenContent<'_>,
     children: &mut Vec<NodeId>,
@@ -131,9 +132,9 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         } else {
             rule + SIDEBAR_PAD_Y * 2.0 + trash.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>() - ROW_GAP
         };
-        let list = Rect::new(panel.x, panel.y, panel.width, (panel.height - trash_h).max(0.0));
-        let inner_x = panel.x + SIDEBAR_PAD_X;
-        let inner_w = (panel.width - SIDEBAR_PAD_X * 2.0).max(0.0);
+        let list = Rect::new(settled.x, settled.y, settled.width, (settled.height - trash_h).max(0.0));
+        let inner_x = settled.x + SIDEBAR_PAD_X;
+        let inner_w = (settled.width - SIDEBAR_PAD_X * 2.0).max(0.0);
         let rows = tree_rows(content.sidebar_items);
         let rows_h = rows.iter().map(|(_, item)| item.height() + ROW_GAP).sum::<f32>();
         let guard = ctx.begin_scroll(
@@ -173,7 +174,7 @@ pub(crate) fn paint_sidebar<O: Copy + Eq + std::hash::Hash>(
         let scrollbar_state = ctx.interaction_for_owned(&controls.owner, &scrollbar_hit, None);
         let scrollbar_track = match content.sidebar_scrollbar_presentation.filter(|_| guard.scope.max_scroll_y > 0.5) {
             Some(presentation) => {
-                let edge = panel.max_x() - if content.rtl || scrim.is_some() { line } else { gm::SIDEBAR_DIVIDER_REACH };
+                let edge = settled.max_x() - if content.rtl || scrim.is_some() { line } else { gm::SIDEBAR_DIVIDER_REACH };
                 let viewport = Rect::new(list.x, list.y, (edge - list.x).max(0.0), list.height);
                 let track = ctx.end_scroll_with_bar(guard, viewport, edge, CapyClass, scrollbar_state, presentation, theme);
                 if let Some(track) = track {

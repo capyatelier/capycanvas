@@ -683,7 +683,7 @@ impl GalleryScreenComponent {
             select_all_label: select_all_label.as_ref(),
             selection_count_label: selection_count_label.as_deref(),
             has_selection: gallery.selected_count > 0,
-            chrome_hidden: !phone && snap.settings.settings.gallery_sidebar_hidden,
+            chrome_progress: f.gallery_chrome_progress,
             import_label: import_label.as_ref(),
             share_label: share_label.as_deref(),
             duplicate_label: duplicate_label.as_ref(),
@@ -4227,6 +4227,133 @@ mod tests {
         host.set_accessibility_active(true);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         (host, base, view)
+    }
+
+    #[test]
+    fn capy_mode_cross_fades_the_bar_on_the_sidebar_slide_and_slides_the_sidebar_rows_whole() {
+        use layer_ui::gallery::{GallerySidebarEntry, GallerySidebarKind};
+        use std::collections::BTreeMap;
+        struct Frame { slide: Option<f32>, chrome: Vec<(String, f32)>, bare: Vec<(String, f32)>, fixed: Vec<(String, f32)>, rows: Vec<(String, f32)> }
+        let toggles: [(u64, bool); 3] = [(0, true), (600, false), (704, true)];
+        let mut wide_slide: BTreeMap<(bool, u64), f32> = BTreeMap::new();
+        for viewport in [[1200.0_f32, 800.0], [700.0, 800.0]] {
+            let (_, base, mut view) = sidebar_gallery(viewport);
+            view.path = ["Drawings", "Studies"].map(|label| layer_ui::gallery::GalleryPathSegment { label: label.into(), link: None }).to_vec();
+            view.route = GalleryRoute::Stack { name: "Studies".into() };
+            view.sidebar.push(GallerySidebarEntry {
+                label: "Add folder".into(), subtitle: None, count: None, active: false, unavailable: false, depth: 0, kind: GallerySidebarKind::AddFolder,
+            });
+            let snap_for = |hidden: bool| {
+                let mut snap = (*gallery_snapshot(&base, view.clone())).clone();
+                Arc::make_mut(&mut snap.settings).settings.gallery_sidebar_hidden = hidden;
+                Arc::new(snap)
+            };
+            for dark in [false, true] {
+                let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+                let settle = |host: &mut WorkspaceHost, hidden: bool, now: u64| {
+                    host.update_snapshot(snap_for(hidden), now);
+                    let _ = host.build_scene(viewport, 1.0, Some(dark), now);
+                    let _ = host.build_scene(viewport, 1.0, Some(dark), now + 1_000_000_000);
+                    let layout = host.latest_layout();
+                    let hits: Vec<(GalleryPart, ctk_scene::Rect)> = layout.hits.iter().filter_map(|(rect, hit)| layout.parts.gallery(*hit).map(|part| (part, *rect))).collect();
+                    hits
+                };
+                let shown_hits = settle(&mut host, false, 1_000_000_000);
+                let hidden_hits = settle(&mut host, true, 3_000_000_000);
+                let shown_hits_again = settle(&mut host, false, 5_000_000_000);
+                assert_eq!(shown_hits, shown_hits_again);
+                let rect_of = |hits: &[(GalleryPart, ctk_scene::Rect)], part: GalleryPart| hits.iter().find(|(p, _)| *p == part).map(|(_, r)| *r);
+                let bare = rect_of(&hidden_hits, GalleryPart::NewDrawing).expect("bare +");
+                let fixed: Vec<(String, ctk_scene::Rect)> = shown_hits.iter()
+                    .filter(|(part, _)| matches!(part, GalleryPart::Capy | GalleryPart::WindowControl(_)))
+                    .map(|(part, rect)| (format!("{part:?}"), *rect)).collect();
+                assert_eq!(fixed.len(), 4);
+                let settled_panel = rect_of(&shown_hits, GalleryPart::SidebarPanel);
+                let band = 48.0;
+                let sample = |host: &mut WorkspaceHost, now: u64| -> Frame {
+                    let built = host.build_scene(viewport, 1.0, Some(dark), now);
+                    let scene = &built.scene;
+                    let layout = host.latest_layout();
+                    let panel = layout.hits.iter().find_map(|(rect, hit)| (layout.parts.gallery(*hit) == Some(GalleryPart::SidebarPanel)).then_some(*rect));
+                    for (name, rect) in &fixed {
+                        assert!(layout.hits.iter().any(|(r, hit)| layout.parts.gallery(*hit).is_some_and(|p| format!("{p:?}") == *name) && r == rect), "{name} stays at {rect:?}");
+                    }
+                    let mut frame = Frame {
+                        slide: settled_panel.map(|settled| panel.map_or(0.0, |panel| panel.width / settled.width)),
+                        chrome: Vec::new(), bare: Vec::new(), fixed: Vec::new(), rows: Vec::new(),
+                    };
+                    for cmd in scene.display_list.commands.iter() {
+                        let bounds = cmd.world_bounds(&scene.transforms);
+                        let opacity = scene.effects.effective_opacity(cmd.effect());
+                        if let ctk_scene::DrawCmd::TextRun(run) = cmd && bounds.y > band && let Some(panel) = panel {
+                            frame.rows.push((run.text.to_string(), panel.max_x() - bounds.x));
+                        }
+                        if bounds.max_y() > band + 0.5 || bounds.height >= band - 0.5 {
+                            continue;
+                        }
+                        let inside = |rect: &ctk_scene::Rect| bounds.intersect(*rect) == bounds;
+                        let what = match cmd {
+                            ctk_scene::DrawCmd::TextRun(run) => format!("text {}", run.text),
+                            ctk_scene::DrawCmd::Icon { icon, .. } => format!("icon {} at {:.0}", icon.as_str(), bounds.x),
+                            _ => format!("quad at {:.0},{:.0} {:.0}x{:.0}", bounds.x, bounds.y, bounds.width, bounds.height),
+                        };
+                        if fixed.iter().any(|(_, rect)| inside(rect)) {
+                            frame.fixed.push((what, opacity));
+                        } else if inside(&bare) && matches!(cmd, ctk_scene::DrawCmd::Icon { .. }) {
+                            frame.bare.push((what, opacity));
+                        } else {
+                            frame.chrome.push((what, opacity));
+                        }
+                    }
+                    frame
+                };
+                let settled_rows = {
+                    let frame = sample(&mut host, 6_000_000_000);
+                    assert!(frame.chrome.len() >= 6, "{:?}", frame.chrome);
+                    frame.rows
+                };
+                let start = 10_000_000_000u64;
+                let mut previous_slide = 1.0;
+                for ms in (0..=1000u64).step_by(8) {
+                    let now = start + ms * 1_000_000;
+                    if let Some((_, hidden)) = toggles.iter().find(|(at, _)| *at == ms) {
+                        host.update_snapshot(snap_for(*hidden), now);
+                    }
+                    let frame = sample(&mut host, now);
+                    let case = format!("{viewport:?} dark={dark} at {ms}ms");
+                    let slide = match frame.slide {
+                        Some(slide) => {
+                            wide_slide.insert((dark, ms), slide);
+                            slide
+                        }
+                        None => wide_slide[&(dark, ms)],
+                    };
+                    let heading = toggles.iter().rev().find(|(at, _)| *at < ms).is_none_or(|(_, hidden)| !hidden);
+                    assert!(if heading { slide >= previous_slide - 1e-4 } else { slide <= previous_slide + 1e-4 }, "{case}: the slide follows the last toggle, {previous_slide} then {slide}");
+                    previous_slide = slide;
+                    for (what, opacity) in &frame.fixed {
+                        assert_eq!(*opacity, 1.0, "{case}: {what} stays fully drawn");
+                    }
+                    for (what, opacity) in &frame.chrome {
+                        assert!((opacity - slide).abs() < 0.01, "{case}: {what} fades with the sidebar slide {slide}, drawn at {opacity}");
+                    }
+                    assert!(slide < 0.01 || frame.chrome.len() >= 6, "{case}: the bar's controls draw while the slide shows them: {:?}", frame.chrome);
+                    for (what, opacity) in &frame.bare {
+                        assert!((opacity - (1.0 - slide)).abs() < 0.01, "{case}: the bare {what} fades against the slide {slide}, drawn at {opacity}");
+                    }
+                    assert!(slide > 0.99 || !frame.bare.is_empty(), "{case}: the bare + draws while the slide hides the bar");
+                    if frame.slide.is_some_and(|slide| slide > 0.0) {
+                        for (text, offset) in &settled_rows {
+                            assert!(
+                                frame.rows.iter().any(|(t, o)| t == text && (o - offset).abs() < 0.5),
+                                "{case}: the sidebar row {text:?} slides whole with the column, {offset} from its edge, got {:?}", frame.rows
+                            );
+                        }
+                    }
+                }
+                assert_eq!(previous_slide, 0.0, "{viewport:?} dark={dark}: the slide settles hidden");
+            }
+        }
     }
 
     #[test]

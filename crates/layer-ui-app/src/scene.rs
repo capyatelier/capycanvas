@@ -839,25 +839,26 @@ pub(crate) fn build_scene_inner(
     }
     let gallery_phone = state.layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
     let gallery_has_sidebar = snapshot.as_deref().is_some_and(|s| !s.gallery.sidebar.is_empty());
-    let gallery_sidebar_open = if !gallery_has_sidebar {
-        false
-    } else if gallery_phone {
-        state.gallery_phone_sidebar_open
+    let gallery_sidebar_open = if gallery_phone {
+        gallery_has_sidebar && state.gallery_phone_sidebar_open
     } else {
-        snapshot.as_deref().is_some_and(|s| !s.settings.settings.gallery_sidebar_hidden) && viewport[0] >= layer_ui_kit::metrics::gallery::SIDEBAR_MIN_VIEWPORT_WIDTH
+        snapshot.as_deref().is_some_and(|s| !s.settings.settings.gallery_sidebar_hidden)
     };
     let sidebar_target = if gallery_sidebar_open { 1.0 } else { 0.0 };
-    if gallery_sidebar_open != state.gallery_sidebar_open {
+    let observed = (gallery_phone, gallery_sidebar_open);
+    if state.gallery_sidebar_open != Some(observed) {
         let slide = Transition::new(AnimProp::Translation, CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.slide_sheet);
-        if state.gallery_screen_last.is_none() && !gallery_phone {
-            state.gallery_sidebar_progress = sidebar_target;
-            state.gallery_sidebar_tween.clear();
+        if gallery_visible && state.gallery_sidebar_open.is_some_and(|(phone, _)| phone == gallery_phone) {
+            state.gallery_sidebar_tween.set_target((), sidebar_target, 1.0 - sidebar_target, slide, now_ns, reduced);
         } else {
-            state.gallery_sidebar_tween.set_target((), sidebar_target, state.gallery_sidebar_progress, slide, now_ns, reduced);
+            state.gallery_sidebar_tween.clear();
         }
-        state.gallery_sidebar_open = gallery_sidebar_open;
+        state.gallery_sidebar_open = Some(observed);
     }
-    let gallery_sidebar_progress = state.gallery_sidebar_tween.sample_at(&(), sidebar_target, now_ns);
+    let gallery_sidebar_slide = state.gallery_sidebar_tween.sample_at(&(), sidebar_target, now_ns);
+    let gallery_sidebar_fits = gallery_phone || (gallery_has_sidebar && viewport[0] >= layer_ui_kit::metrics::gallery::SIDEBAR_MIN_VIEWPORT_WIDTH);
+    let gallery_sidebar_progress = if gallery_sidebar_fits { gallery_sidebar_slide } else { 0.0 };
+    let gallery_chrome_progress = if gallery_phone { 1.0 } else { gallery_sidebar_slide };
     state.gallery_sidebar_progress = gallery_sidebar_progress;
     let saved_sidebar_width = layer_ui::gallery::sidebar_width(snapshot.as_deref().and_then(|s| s.settings.settings.gallery_sidebar_width));
     ctk::DirectDrag::reconcile_slot(&mut state.gallery_sidebar_resize, now_ns, snapshot.as_deref().map_or(0, |s| s.acked_action_seq));
@@ -962,7 +963,7 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
-        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, gallery_sidebar_width, canvas_chrome_visible, canvas_chrome_effect,
+        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome_visible, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
         transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_paper_color,
@@ -1056,6 +1057,7 @@ pub(crate) fn build_scene_inner(
             switch_sample.primary_chrome_opacity.to_bits(),
             switch_sample.secondary_opacity.to_bits(),
             gallery_sidebar_progress.to_bits(),
+            gallery_chrome_progress.to_bits(),
             gallery_sidebar_width.to_bits(),
             switch_sample.hero_opacity.to_bits(),
             switch_sample.hide_live_canvas,

@@ -222,7 +222,7 @@ pub struct GalleryScreenContent<'a> {
     pub select_all_label: &'a str,
     pub selection_count_label: Option<&'a str>,
     pub has_selection: bool,
-    pub chrome_hidden: bool,
+    pub chrome_progress: f32,
     pub import_label: &'a str,
     pub share_label: Option<&'a str>,
     pub duplicate_label: &'a str,
@@ -263,6 +263,12 @@ pub struct GalleryScreenContent<'a> {
     pub import_notes_badge: &'a str,
 }
 
+impl GalleryScreenContent<'_> {
+    pub fn chrome_shown(&self) -> f32 {
+        if self.select_mode { 1.0 } else { self.chrome_progress.clamp(0.0, 1.0) }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GalleryLayoutSpec {
     pub viewport: Rect,
@@ -271,6 +277,7 @@ pub struct GalleryLayoutSpec {
     pub rtl: bool,
     pub top_bar: Rect,
     pub sidebar: Option<Rect>,
+    pub sidebar_width: f32,
     pub sidebar_scrim: Option<Rect>,
     pub banner: Option<Rect>,
     pub trash_note: Option<Rect>,
@@ -357,7 +364,7 @@ impl GalleryLayoutSpec {
         let top_h = if phone { gm::PHONE_TOP_BAR_HEIGHT } else { gm::HEADER_SIZE.height() };
         let band = Rect::new(0.0, 0.0, viewport[0], safe_area.top + top_h);
         let t = sidebar_progress.clamp(0.0, 1.0);
-        let (sidebar, sidebar_scrim, content_x, content_w) = if phone {
+        let (sidebar, sidebar_width, sidebar_scrim, content_x, content_w) = if phone {
             if t > 0.001 {
                 let drawer_w = (viewport[0] * 0.82).clamp(SIDEBAR_WIDTH.min(viewport[0]), 320.0);
                 let drawer_h = (viewport[1] - band.max_y()).max(0.0);
@@ -368,26 +375,29 @@ impl GalleryLayoutSpec {
                 };
                 (
                     Some(Rect::new(x, band.max_y(), drawer_w, drawer_h)),
+                    drawer_w,
                     Some(Rect::new(0.0, band.max_y(), viewport[0], drawer_h)),
                     0.0,
                     viewport[0],
                 )
             } else {
-                (None, None, 0.0, viewport[0])
+                (None, 0.0, None, 0.0, viewport[0])
             }
         } else {
-            let panel_w = (sidebar_width * t).round().min((viewport[0] - gm::SIDEBAR_MIN_GRID_WIDTH).max(0.0));
+            let max_w = (viewport[0] - gm::SIDEBAR_MIN_GRID_WIDTH).max(0.0);
+            let panel_w = (sidebar_width * t).round().min(max_w);
             if panel_w > 0.5 {
                 let panel_x = if rtl { viewport[0] - panel_w } else { 0.0 };
                 let cx = if rtl { 0.0 } else { panel_w };
                 (
                     Some(Rect::new(panel_x, 0.0, panel_w, viewport[1])),
+                    sidebar_width.round().min(max_w),
                     None,
                     cx,
                     (viewport[0] - panel_w).max(1.0),
                 )
             } else {
-                (None, None, 0.0, viewport[0])
+                (None, 0.0, None, 0.0, viewport[0])
             }
         };
         let top_bar = if phone { band } else { Rect::new(content_x, band.y, content_w, band.height) };
@@ -469,6 +479,7 @@ impl GalleryLayoutSpec {
             rtl,
             top_bar,
             sidebar,
+            sidebar_width,
             sidebar_scrim,
             banner,
             trash_note,
@@ -500,6 +511,12 @@ impl GalleryLayoutSpec {
         let column = self.sidebar?;
         let top = self.sidebar_strip().map_or(column.y, |strip| strip.max_y());
         Some(Rect::new(column.x, top, column.width, (column.max_y() - top).max(0.0)))
+    }
+
+    pub fn sidebar_settled_body(&self) -> Option<Rect> {
+        let body = self.sidebar_body()?;
+        let width = self.sidebar_width.max(body.width);
+        Some(Rect::new(if self.rtl { body.x } else { body.max_x() - width }, body.y, width, body.height))
     }
 
     pub fn preview_rect_for_cell(&self, cell: Rect) -> Rect {
@@ -731,10 +748,12 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         None
     };
 
-    if !spec.phone && !(content.chrome_hidden && !content.select_mode) && scroll_scope.offset_y > 0.0 {
+    if !spec.phone && content.chrome_shown() > 0.0 && scroll_scope.offset_y > 0.0 {
         let line = theme.metrics.spacing.separator;
         let bar = spec.top_bar;
-        ctx.declare(Rect::new(bar.x, bar.max_y() - line, bar.width, line)).fill(tokens.bar_border).finish();
+        ctx.with_opacity(content.chrome_shown(), |ctx| {
+            ctx.declare(Rect::new(bar.x, bar.max_y() - line, bar.width, line)).fill(tokens.bar_border).finish();
+        });
     }
 
     let bottom_bar_parts = if let Some(bottom_bar) = spec.bottom_bar {
@@ -753,13 +772,14 @@ pub fn mount_gallery_screen<O: Copy + Eq + std::hash::Hash>(
         Vec::new()
     };
 
-    let (sidebar_parts, sidebar_scrollbar_track) = if let Some(panel) = spec.sidebar_body() {
+    let (sidebar_parts, sidebar_scrollbar_track) = if let (Some(panel), Some(settled)) = (spec.sidebar_body(), spec.sidebar_settled_body()) {
         sidebar::paint_sidebar(
             ctx,
             &mut controls,
             theme,
             &tokens,
             panel,
+            settled,
             spec.sidebar_scrim,
             content,
             &mut root_children,

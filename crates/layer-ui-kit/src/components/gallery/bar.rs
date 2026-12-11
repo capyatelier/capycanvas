@@ -435,7 +435,8 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     children: &mut Vec<NodeId>,
 ) -> Vec<(GalleryPart, Rect)> {
     let bar = spec.top_bar;
-    let bare = content.chrome_hidden && !content.select_mode;
+    let shown = content.chrome_shown();
+    let bare = shown < 0.5;
     let inner_top = content.safe_area.top;
     let center_y = inner_top + (bar.height - inner_top).max(0.0) * 0.5;
     if spec.phone {
@@ -466,53 +467,67 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
         .window_controls_style(CapyWindowControl::Flat, ctx.tone, Interaction::default())
         .disc(Rect::new(0.0, 0.0, metrics.tile, metrics.tile));
     let divider_gap = metrics.margin + disc.x;
-    let gap = |side: usize| match (beside_controls(side), bare) {
-        (true, true) => metrics.spacing,
-        (true, false) => divider_gap * 2.0 + separator - disc.x,
-        (false, _) => size.item_gap(),
+    let reach = |bare: bool| -> [f32; 2] {
+        std::array::from_fn(|side| {
+            let gap = match (beside_controls(side), bare) {
+                (true, true) => metrics.spacing,
+                (true, false) => divider_gap * 2.0 + separator - disc.x,
+                (false, _) => size.item_gap(),
+            };
+            (insets[side] + gap).max(safe[side] + size.item_gap())
+        })
     };
-    let reach: [f32; 2] = std::array::from_fn(|side| (insets[side] + gap(side)).max(safe[side] + size.item_gap()));
-    if let Some(side) = (0..2).find(|&side| !bare && beside_controls(side)) {
-        let x = if side == 0 { band.x + reach[0] - divider_gap - separator } else { band.max_x() - reach[1] + divider_gap };
-        paint_header_divider(ctx, theme, Rect::new(x, center_y - metrics.tile * 0.5, separator, metrics.tile));
-    }
-    let left = band.x + reach[0];
-    let right = band.max_x() - reach[1];
-    let mut row = BarRow {
-        center_y,
-        lead: if content.rtl { right } else { left },
-        trail: if content.rtl { left } else { right },
-        rtl: content.rtl,
+    let row = |reach: [f32; 2]| {
+        let (left, right) = (band.x + reach[0], band.max_x() - reach[1]);
+        BarRow { center_y, lead: if content.rtl { right } else { left }, trail: if content.rtl { left } else { right }, rtl: content.rtl }
     };
     let mut parts = Vec::new();
+    let interactive = ctx.interactive;
 
     let tile = size.tile();
-    let capy = row.take_lead(tile, tile, gm::BAR_GAP);
+    let mut bare_row = row(reach(true));
+    let capy = bare_row.take_lead(tile, tile, gm::BAR_GAP);
     paint_capy(ctx, controls, theme, capy, capy, content, children);
     parts.push((GalleryPart::Capy, capy));
-    if bare && content.can_create {
-        let new = row.take_trail(tile, tile, gm::BAR_GAP);
-        paint_new(ctx, controls, theme, new, new, content, children);
-        parts.push((GalleryPart::NewDrawing, new));
+    if shown < 1.0 && content.can_create {
+        ctx.with_opacity(1.0 - shown, |ctx| ctx.with_interactive(interactive && bare, |ctx| {
+            let new = bare_row.take_trail(tile, tile, gm::BAR_GAP);
+            paint_new(ctx, controls, theme, new, new, content, children);
+            if bare {
+                parts.push((GalleryPart::NewDrawing, new));
+            }
+        }));
     }
 
-    row.lead_from(if content.rtl { bar.max_x() - gm::GRID_PAD_DESKTOP } else { bar.x + gm::GRID_PAD_DESKTOP });
+    if shown > 0.0 {
+        ctx.with_opacity(shown, |ctx| ctx.with_interactive(interactive && !bare, |ctx| {
+            let reach = reach(false);
+            if let Some(side) = (0..2).find(|&side| beside_controls(side)) {
+                let x = if side == 0 { band.x + reach[0] - divider_gap - separator } else { band.max_x() - reach[1] + divider_gap };
+                paint_header_divider(ctx, theme, Rect::new(x, center_y - metrics.tile * 0.5, separator, metrics.tile));
+            }
+            let mut row = row(reach);
+            row.take_lead(tile, tile, gm::BAR_GAP);
+            row.lead_from(if content.rtl { bar.max_x() - gm::GRID_PAD_DESKTOP } else { bar.x + gm::GRID_PAD_DESKTOP });
+            let mut chrome = Vec::new();
+            for chip in bar_actions(content).iter().rev() {
+                let w = measure_chip_width(ctx, theme, chip, gm::BAR_BUTTON_MIN_WIDTH);
+                let rect = row.take_trail(w, gm::BAR_BUTTON_HEIGHT, gm::BAR_GAP);
+                paint_chip(ctx, controls, theme, rect, chip, children);
+                chrome.push((chip.part, rect));
+            }
 
-    if !bare {
-        for chip in bar_actions(content).iter().rev() {
-            let w = measure_chip_width(ctx, theme, chip, gm::BAR_BUTTON_MIN_WIDTH);
-            let rect = row.take_trail(w, gm::BAR_BUTTON_HEIGHT, gm::BAR_GAP);
-            paint_chip(ctx, controls, theme, rect, chip, children);
-            parts.push((chip.part, rect));
-        }
-
-        let (start, available) = row.free(gm::BAR_GAP);
-        let available = (available - gm::BAR_GAP).max(0.0);
-        if let Some(heading) = content.selection_count_label {
-            paint_heading(ctx, tokens, &row, start, available, heading);
-        } else {
-            parts.extend(paint_breadcrumb(ctx, controls, theme, content, &row, start, available, children));
-        }
+            let (start, available) = row.free(gm::BAR_GAP);
+            let available = (available - gm::BAR_GAP).max(0.0);
+            if let Some(heading) = content.selection_count_label {
+                paint_heading(ctx, tokens, &row, start, available, heading);
+            } else {
+                chrome.extend(paint_breadcrumb(ctx, controls, theme, content, &row, start, available, children));
+            }
+            if !bare {
+                parts.extend(chrome);
+            }
+        }));
     }
 
     let wc = WindowControls {
