@@ -101,7 +101,8 @@ impl ScrollStream {
         match (self.precise, motion.phase) {
             (false, _) => ctk::ScrollGesture::Detent,
             (true, ScrollPhase::Update) => ctk::ScrollGesture::Held,
-            (true, ScrollPhase::Unknown | ScrollPhase::Momentum) => ctk::ScrollGesture::Stream,
+            (true, ScrollPhase::Unknown) => ctk::ScrollGesture::Stream,
+            (true, ScrollPhase::Momentum) => ctk::ScrollGesture::Momentum,
             (true, ScrollPhase::End | ScrollPhase::MomentumEnd) => ctk::ScrollGesture::Lift,
         }
     }
@@ -2926,9 +2927,9 @@ mod tests {
             f.send(RouterInput::Scroll { surface: None, position_logical: Some([120.0, 200.0]), scale: 1.0, motion, modifiers: KeyModifiers::default(), time_ns: at * ms });
             gestures.extend(f.ui_rx.try_iter().filter_map(|msg| match msg { ShellUiMsg::Scroll { gesture, .. } => Some(gesture), _ => None }));
         }
-        use ctk::ScrollGesture::{Detent, Held, Lift, Stream};
-        assert_eq!(gestures, [Stream, Stream, Lift, Detent, Detent, Stream, Detent, Held, Stream, Lift],
-            "small browser deltas are a touchpad, a large first delta is a notch for its whole stream, platform momentum streams until it ends, and a lift with no motion still reaches the UI");
+        use ctk::ScrollGesture::{Detent, Held, Lift, Momentum, Stream};
+        assert_eq!(gestures, [Stream, Stream, Lift, Detent, Detent, Stream, Detent, Held, Momentum, Lift],
+            "small browser deltas are a touchpad, a large first delta is a notch for its whole stream, known platform momentum stays momentum until it ends, and a lift with no motion still reaches the UI");
 
         f.shared.ui.direct_scrolls.lock().unwrap().update(9, vec![DirectScrollTarget {
             key: ScrollAreaKey(4), scroll_id: scroll, viewport_rect: Rect::new(0.0, 0.0, 300.0, 900.0),

@@ -351,6 +351,7 @@ pub enum ScrollGesture {
     Detent,
     Held,
     Stream,
+    Momentum,
     Lift,
 }
 

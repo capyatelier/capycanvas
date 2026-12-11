@@ -221,11 +221,11 @@ impl DragSettle {
         let k = spec.deceleration;
         let stop_ns = now_ns + ((velocity.abs() / COAST_STOP_VELOCITY).ln() / k * 1e9) as u64;
         let rest = from + velocity / k * (1.0 - COAST_STOP_VELOCITY / velocity.abs());
-        let edge = spec.edges().into_iter()
-            .filter(|edge| (edge - from) * velocity > 0.0 && (rest - edge) * velocity > 0.0)
-            .find_map(|edge| {
+        let edge = spec.edges().into_iter().zip([-velocity, velocity])
+            .filter(|&(edge, outward)| ((edge - from) * velocity > 0.0 || edge == from && outward > 0.0) && (rest - edge) * velocity > 0.0)
+            .find_map(|(edge, _)| {
                 let decay = 1.0 - (edge - from) * k / velocity;
-                (decay > 0.0 && decay < 1.0).then(|| {
+                (decay > 0.0 && decay <= 1.0).then(|| {
                     let at = -decay.ln() / k;
                     let carried = if reduced || spec.edge_zone(edge) == Zone::Locked { 0.0 } else { velocity * decay };
                     (now_ns + (at * 1e9) as u64, edge, carried, spec.spring.curve())

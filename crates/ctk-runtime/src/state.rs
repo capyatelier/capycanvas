@@ -732,6 +732,7 @@ impl DirectScrollState {
         let range = 0.0..=target.max_scroll_y.max(0.0);
         let unclamped = target.offset_y + ctk::wheel_delta(target.axis, delta);
         if overscrolls && !(range.contains(&target.offset_y) && range.contains(&unclamped)) {
+            if !range.contains(&unclamped) { target.offset_y = unclamped; }
             return None;
         }
         let next = unclamped.clamp(*range.start(), *range.end());
@@ -1843,6 +1844,7 @@ mod tests {
         assert_eq!(wheel.3, 0.0, "a wheel scroll from an overdrag lands inside the range");
         assert_eq!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 30.0], 18, true).map(|applied| applied.3), Some(30.0));
         assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 30.0], 19, true).is_none(), "a touchpad scroll past the edge stays with the scroll view");
+        assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 15.0], 20, true).is_none(), "and so does the rest of its stream, before the view reports back");
     }
 
     #[test]

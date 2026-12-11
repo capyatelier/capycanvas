@@ -841,6 +841,124 @@ mod tests {
         assert!((rig.scroll.offset_y() - (200.0 + sent)).abs() < 1e-3, "the grid stays where the platform left it");
     }
 
+    fn at_rate(hz: f32, from: usize, count: usize) -> impl Iterator<Item = u64> {
+        (from..from + count).map(move |i| (i as f32 * 1000.0 / hz) as u64)
+    }
+
+    type Events = Vec<(f32, u64)>;
+
+    fn flick(hz: f32, ratio: f32, coalesced: bool) -> (Events, Events) {
+        let fingers = [750.0, 1500.0, 2250.0, 2750.0, 3000.0].iter().map(|speed| speed / hz).zip(at_rate(hz, 0, 5)).collect();
+        let tail = (0.6 * hz) as usize;
+        let deltas: Vec<f32> = (1..).map(|i| 3000.0 / hz * ratio.powi(i)).take_while(|delta| *delta > 1.0)
+            .chain(std::iter::repeat_n(1.0, tail)).chain(std::iter::repeat_n(0.4, tail)).collect();
+        let mut momentum = Events::new();
+        for (i, (delta, at)) in deltas.iter().copied().zip(at_rate(hz, 5, deltas.len())).enumerate() {
+            match momentum.last_mut() {
+                Some(last) if coalesced && i % 3 == 1 => *last = (last.0 + delta, at),
+                _ => momentum.push((delta, at)),
+            }
+        }
+        (fingers, momentum)
+    }
+
+    #[test]
+    fn platform_momentum_into_the_end_springs_back_at_impact_and_its_tail_never_stretches_the_grid() {
+        use crate::ScrollGesture::{Held, Lift, Momentum, Stream};
+        let spring = crate::settle::CAROUSEL_SPRING;
+        let omega = (spring.stiffness / spring.mass).sqrt();
+        let (epsilon, _) = AnimProp::Translation.settle_tolerance();
+        for (hz, ratio, coalesced, momentum) in [
+            (62.5, 0.92, false, Stream), (125.0, 0.95, false, Stream),
+            (60.0, 0.95, false, Stream), (120.0, 0.975, false, Stream), (60.0, 0.95, true, Stream), (120.0, 0.975, true, Stream),
+            (60.0, 0.94, false, Momentum), (120.0, 0.975, false, Momentum),
+        ] {
+            let case = format!("{hz} Hz, each delta {ratio} of the last, coalesced pairs {coalesced}, {momentum:?}");
+            let (fingers, glide) = flick(hz, ratio, coalesced);
+            let lift = 1000.0 - 0.8 * 3000.0 / hz * ratio / (1.0 - ratio);
+            let mut rig = TouchpadRig::at(lift - fingers.iter().map(|finger| finger.0).sum::<f32>());
+            for (delta, at) in &fingers { rig.send(if momentum == Momentum { Held } else { Stream }, *delta, *at); }
+            let impact = glide.iter().scan(lift, |y, event| { *y += event.0; Some(*y) }).position(|y| y > 1000.0).unwrap();
+            let (impact_ms, tail_end_ms) = (glide[impact].1, glide.last().unwrap().1);
+            let impact_speed = glide[impact].0 * 1000.0 / (impact_ms - glide[impact - 1].1) as f32;
+            assert!(tail_end_ms > impact_ms + 1_000, "{case}: the platform's tail goes on for over a second after the impact");
+            let mut spring_at = None;
+            for (delta, at) in &glide {
+                let effects = rig.send(momentum, *delta, *at);
+                match spring_at {
+                    Some(_) => assert!(effects.is_empty(), "{case}: the tail neither moves nor stretches the grid at {at} ms: {effects:?}"),
+                    None => spring_at = starts_glide(&effects).then_some((*at, effects)),
+                }
+            }
+            let (end_ms, ended) = if momentum == Momentum {
+                (tail_end_ms + 16, rig.send(Lift, 0.0, tail_end_ms + 16))
+            } else {
+                let (late, effects) = rig.release_after_gap();
+                (late / MS, effects)
+            };
+            let (spring_ms, effects) = match spring_at {
+                Some(spring) => {
+                    assert!(ended.is_empty(), "{case}: the end of the tail leaves the spring alone: {ended:?}");
+                    spring
+                }
+                None => (end_ms, ended),
+            };
+            assert_eq!(spring_ms, impact_ms, "{case}: the spring starts when the momentum reaches the end, not after its tail ends at {tail_end_ms} ms");
+            let frame = if hz > 100.0 { 8_333_333 } else { 16_666_667 };
+            let (fling, path) = rig.glide(&effects, spring_ms * MS, frame);
+            let peak = path.iter().copied().fold(f32::MIN, f32::max);
+            let bound = fling.velocity_y / (omega * std::f32::consts::E);
+            assert!((fling.velocity_y / impact_speed - 1.0).abs() < 0.3 && peak > 1000.0 && peak - 1000.0 <= bound,
+                "{case}: it carries its speed at impact {impact_speed}, {}, a little past the end, at most {bound}: {peak}", fling.velocity_y);
+            let after = path.iter().position(|y| *y == peak).unwrap();
+            assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25), "{case}: no bounce back past the edge: {path:?}");
+            assert_eq!((fling.settle.target(), *path.last().unwrap()), (1000.0, 1000.0), "{case}: it settles exactly at the end");
+            let settle = spring.curve().spring_settle_from(0.0, fling.velocity_y, epsilon).unwrap();
+            let took = path.len() as f32 * frame as f32 * 1e-9;
+            assert!(took <= settle + 2.0 * frame as f32 * 1e-9, "{case}: it settles on the spring's time {settle} s, not the tail's: {took} s");
+        }
+    }
+
+    #[test]
+    fn fingers_past_the_end_keep_their_stretch_unless_their_speed_decays_like_momentum() {
+        use crate::ScrollGesture::{Held, Stream};
+        let pull = |gesture, hz: f32, deltas: &[f32]| {
+            let mut rig = TouchpadRig::at(1000.0);
+            let effects: Vec<Vec<Effect>> = deltas.iter().zip(at_rate(hz, 0, deltas.len())).map(|(delta, at)| rig.send(gesture, *delta, at)).collect();
+            (rig, effects)
+        };
+        let steady = |hz: f32| vec![960.0 / hz; hz as usize];
+        let jittery: Vec<f32> = (0..120).map(|i| 8.0 * [1.0, 1.1, 0.92, 1.05, 0.95, 1.08, 0.9][i % 7]).collect();
+        let eased: Vec<f32> = [8.0; 12].into_iter().chain([7.8, 7.6]).chain([7.4; 100]).collect();
+        let decayed: Vec<f32> = (0..40).map(|i| 8.0 * 0.97_f32.powi(i)).collect();
+        for (gesture, hz, deltas, case) in [
+            (Stream, 120.0, steady(120.0), "steady at 120 Hz"), (Stream, 60.0, steady(60.0), "steady at 60 Hz"), (Stream, 120.0, jittery, "jittery"),
+            (Stream, 120.0, eased, "easing off less than momentum decays, then steady"), (Held, 120.0, decayed.clone(), "held and slowing"),
+        ] {
+            let (rig, effects) = pull(gesture, hz, &deltas);
+            let shown: Vec<f32> = effects.iter().flatten().filter_map(|e| match e { Effect::ScrollTo(_, y) => Some(*y), _ => None }).collect();
+            assert!(effects.iter().all(|step| !starts_glide(step)) && shown.len() == effects.len() && shown.windows(2).all(|pair| pair[1] > pair[0]),
+                "{case}: fingers past the end keep stretching it: {shown:?}");
+            assert!(rig.scroll.offset_y() > 1000.0);
+        }
+        let (mut rig, effects) = pull(Stream, 120.0, &decayed);
+        let sprang = effects.iter().position(|step| starts_glide(step));
+        assert!(sprang.is_some_and(|at| at < 20), "a stream that decays like momentum springs back: {sprang:?}");
+        assert!(effects[sprang.unwrap() + 1..].iter().all(Vec::is_empty) && rig.send(Stream, 1.0, 340).is_empty(), "its tail is ignored");
+        let rising: Vec<Vec<Effect>> = [10.0, 16.0, 22.0, 28.0].iter().zip((348..).step_by(8)).map(|(delta, at)| rig.send(Stream, *delta, at)).collect();
+        assert!(rising.iter().flatten().any(|e| *e == Effect::CancelFling(ScrollAreaKey(9))), "speeding up again is new fingers, which take over: {rising:?}");
+        let (mut rig, _) = pull(Stream, 120.0, &decayed);
+        assert!(rig.send(Held, 0.0, 340).contains(&Effect::CancelFling(ScrollAreaKey(9))), "fingers that touch down take over the spring");
+
+        let mut rig = TouchpadRig::at(990.0);
+        rig.stream(crate::ScrollGesture::Momentum, &[6.0, 4.0], 0, 8);
+        assert_eq!(rig.scroll.offset_y(), 1000.0);
+        let effects = rig.send(crate::ScrollGesture::Momentum, 3.0, 16);
+        let (fling, path) = rig.glide(&effects, 16 * MS, 8_333_333);
+        assert!(path.iter().all(|y| *y >= 1000.0) && *path.last().unwrap() == 1000.0 && fling.settle.target() == 1000.0,
+            "momentum from exactly the end springs back to it: {path:?}");
+    }
+
     #[test]
     fn mouse_wheel_notches_step_and_never_glide() {
         let mut rig = TouchpadRig::at(200.0);
