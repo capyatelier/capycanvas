@@ -984,6 +984,8 @@ struct FrameReport {
     paper_drawn: std::sync::atomic::AtomicU64,
     showing_drawing: AtomicBool,
     presented_drawing: AtomicBool,
+    presented_whole: AtomicBool,
+    renderer_settled: AtomicBool,
     showing_navigator: AtomicBool,
     region_cache_prepared: AtomicBool,
     compiling_shaders: AtomicBool,
@@ -1653,6 +1655,10 @@ impl RenderWorker {
     pub fn drawing_presented(&self) -> bool {
         self.report.presented_drawing.load(Ordering::Acquire)
     }
+    pub fn drawing_complete(&self) -> bool {
+        self.drawing_presented()
+            && (self.report.presented_whole.load(Ordering::Acquire) || self.report.renderer_settled.load(Ordering::Acquire))
+    }
     pub fn frames_idle(&self) -> bool {
         self.report.handled.load(Ordering::Acquire) == self.report.sent.load(Ordering::Acquire)
             && self.frames_drawn()
@@ -2289,6 +2295,10 @@ impl DetachedWorker {
     pub fn show_drawing(&self) {
         self.report.showing_drawing.store(true, Ordering::Release);
         self.report.presented_drawing.store(true, Ordering::Release);
+        self.report.presented_whole.store(true, Ordering::Release);
+    }
+    pub fn set_drawing_whole(&self, whole: bool) {
+        self.report.presented_whole.store(whole, Ordering::Release);
     }
     pub fn set_drawing_presented(&self, presented: bool) {
         self.report.presented_drawing.store(presented, Ordering::Release);
@@ -2429,6 +2439,7 @@ struct Worker {
     last_owner: Option<u64>,
     last_document: Option<(u64, layer_core::PortableId)>,
     presented_document: Option<(u64, layer_core::PortableId)>,
+    presented_whole: bool,
     backing_publications: Vec<layer_core::raster::RasterRevision>,
     hidden: bool,
     carried: PendingRasters,
@@ -3198,6 +3209,7 @@ impl Worker {
             last_owner: None,
             last_document: None,
             presented_document: None,
+            presented_whole: false,
             backing_publications: Vec::new(),
             hidden: false,
             carried: PendingRasters::default(),
@@ -3227,25 +3239,25 @@ impl Worker {
             else { None };
         screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp)).min()
     }
-    fn sync_presented_drawing(&mut self, report: &FrameReport) {
+    fn publish_presented(&mut self, report: &FrameReport) -> bool {
         let showing = self.renderer.showing_drawing();
         if !showing {
             self.presented_document = None;
         }
         let presented = showing && self.last_document.is_some() && self.presented_document == self.last_document;
-        if report.presented_drawing.swap(presented, Ordering::AcqRel) != presented {
+        let whole = presented && self.presented_whole;
+        (report.presented_drawing.swap(presented, Ordering::AcqRel) != presented) | (report.presented_whole.swap(whole, Ordering::AcqRel) != whole)
+    }
+    fn sync_presented_drawing(&mut self, report: &FrameReport) {
+        if self.publish_presented(report) {
             wake_canvas(&self.wake, &self.presented_chrome);
         }
     }
     fn report_frame(&mut self, report: &FrameReport) -> Outlook {
         let showing = self.renderer.showing_drawing();
-        if !showing {
-            self.presented_document = None;
-        }
-        let presented = showing && self.last_document.is_some() && self.presented_document == self.last_document;
         let navigator = self.renderer.showing_navigator();
         let drawing_changed = report.showing_drawing.swap(showing, Ordering::AcqRel) != showing;
-        let presented_changed = report.presented_drawing.swap(presented, Ordering::AcqRel) != presented;
+        let presented_changed = self.publish_presented(report);
         let navigator_changed = report.showing_navigator.swap(navigator, Ordering::AcqRel) != navigator;
         if drawing_changed || presented_changed || navigator_changed {
             wake_canvas(&self.wake, &self.presented_chrome);
@@ -3277,11 +3289,13 @@ impl Worker {
         report.settling.store(settling, Ordering::Release);
         let outlook = self.renderer.outlook(stamp);
         let demand = WgpuRasterizer::host_demand(outlook, stamp);
-        let settled = demand != FrameDemand::Work
-            && !settling
-            && self.renderer.settled()
+        let renderer_settled = demand != FrameDemand::Work && !settling && self.renderer.settled();
+        let settled = renderer_settled
             && (self.hidden || !self.pending_present && !self.chrome_unshown() && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
+        if !report.renderer_settled.swap(renderer_settled, Ordering::AcqRel) && renderer_settled {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
         report.region_cache_prepared.store(self.renderer.region_cache_prepared(), Ordering::Release);
         report.compiling_shaders.store(self.renderer.compiling_shaders(), Ordering::Release);
         publish_host_demand(report, demand, &self.wake, &self.presented_chrome);
@@ -4091,6 +4105,7 @@ impl Worker {
         };
         if presented && self.renderer.showing_drawing() {
             self.presented_document = self.last_document;
+            self.presented_whole = self.renderer.showing_whole_drawing();
         }
         let presented_ns = (self.platform.monotonic_ns)();
         self.latency_trace.record_present(presented_ns);

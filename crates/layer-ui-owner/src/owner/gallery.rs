@@ -575,6 +575,7 @@ pub(super) struct OwnerGallery {
     next_poll_ns: u64,
     launch: Launch,
     canvas_idle: bool,
+    canvas_reveal: bool,
     pub(super) pending_new_stack: Option<Option<String>>,
     device_name: String,
     snapshot_gpu: Option<SnapshotGpu>,
@@ -644,6 +645,7 @@ impl OwnerGallery {
             next_poll_ns: 0,
             launch: Launch::Waiting,
             canvas_idle: false,
+            canvas_reveal: false,
             pending_new_stack: None,
             device_name: resolve_device_name(),
             snapshot_gpu: None,
@@ -1404,8 +1406,20 @@ impl OwnerRuntime {
         if self.gallery.is_enabled() {
             self.refresh_gallery_snapshot_gpu();
             if self.gallery.state.screen == ScreenMode::Canvas {
-                let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                self.reveal_gallery_canvas();
             }
+        }
+    }
+
+    fn reveal_gallery_canvas(&mut self) {
+        self.gallery.canvas_reveal = true;
+        self.maybe_reveal_gallery_canvas();
+    }
+
+    pub(super) fn maybe_reveal_gallery_canvas(&mut self) {
+        if self.gallery.canvas_reveal && self.awaiting_document_frame.is_none() && self.session.engine().backend().drawing_complete() {
+            self.gallery.canvas_reveal = false;
+            let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
         }
     }
 
@@ -1460,7 +1474,7 @@ impl OwnerRuntime {
                     self.gallery.state.clear_selection();
                     self.show_screen(ScreenMode::Canvas);
                     self.publish_gallery_snapshot();
-                    let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
+                    self.reveal_gallery_canvas();
                 }
             }
             GalleryAction::SaveActive => {
@@ -3410,9 +3424,7 @@ impl OwnerRuntime {
                 self.show_screen(ScreenMode::Canvas);
                 self.publish_gallery_transition_now();
                 self.publish_gallery_snapshot();
-                if self.awaiting_document_frame.is_none() {
-                    let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
-                }
+                self.reveal_gallery_canvas();
             }
             return;
         }
@@ -3484,9 +3496,7 @@ impl OwnerRuntime {
                 self.show_screen(ScreenMode::Canvas);
                 self.publish_gallery_transition_now();
                 self.publish_gallery_snapshot();
-                if self.awaiting_document_frame.is_none() {
-                    let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
-                }
+                self.reveal_gallery_canvas();
                 return;
             }
             if let (Some(lane), Some(backend)) = (self.gallery.open_lane_for(&target).cloned(), &self.gallery.backend) {
@@ -4538,11 +4548,7 @@ impl OwnerRuntime {
                             self.publish_gallery_transition_now();
                             self.publish_gallery_snapshot();
                             self.checkpoint_recovery_soon();
-                            if self.awaiting_document_frame.is_none() {
-                                let _ = self
-                                    .ui_tx
-                                    .send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
-                            }
+                            self.reveal_gallery_canvas();
                         }
                         Err(error) => self.surface_host_error(error),
                     }
@@ -4562,9 +4568,7 @@ impl OwnerRuntime {
                     self.show_screen(ScreenMode::Canvas);
                     self.publish_gallery_transition_now();
                     self.publish_gallery_snapshot();
-                    if self.awaiting_document_frame.is_none() {
-                        let _ = self.ui_tx.send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
-                    }
+                    self.reveal_gallery_canvas();
                 }
                 OpenConflictAction::ReloadRemoteDropUndo => {
                     self.spawn_gallery_open(target, Some(tab_id), open_report);
@@ -4779,11 +4783,7 @@ impl OwnerRuntime {
                                 self.publish_gallery_snapshot();
                                 self.gallery.refresh_list();
                                 self.checkpoint_recovery_soon();
-                                if self.awaiting_document_frame.is_none() {
-                                    let _ = self
-                                        .ui_tx
-                                        .send(UiMsg::App(CapyUiEvent::CanvasReady, Delivery::Inline));
-                                }
+                                self.reveal_gallery_canvas();
                             }
                             Err(error) => {
                                 self.gallery.refresh_list();
@@ -9777,7 +9777,7 @@ mod tests {
     }
 
     #[test]
-    fn canvas_ready_waits_until_drawing_is_presented() {
+    fn canvas_ready_waits_until_the_whole_drawing_is_presented() {
         let (dir, roots) = temp_roots("canvas-ready-presented");
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");
@@ -9814,6 +9814,7 @@ mod tests {
         let _ = owner.ui_messages();
 
         owner.set_hold_presented(true);
+        owner.set_hold_whole(true);
         owner.dispatch(UiAction::Gallery {
             action: layer_ui::gallery::GalleryAction::OpenDrawing { target: target.clone() },
         });
@@ -9843,12 +9844,20 @@ mod tests {
         for _ in 0..4 {
             owner.turn();
         }
-        let after = owner.ui_messages();
-        assert!(
-            after.iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
-            "CanvasReady must fire once drawing_presented becomes true"
-        );
         assert!(owner.runtime().awaiting_document_frame.is_none());
+        assert!(
+            !owner.ui_messages().iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
+            "CanvasReady must wait while visible tiles are still rendering"
+        );
+
+        owner.set_hold_whole(false);
+        for _ in 0..4 {
+            owner.turn();
+        }
+        assert!(
+            owner.ui_messages().iter().any(|msg| matches!(msg, UiMsg::App(CapyUiEvent::CanvasReady, _))),
+            "CanvasReady must fire once every visible tile is presented"
+        );
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

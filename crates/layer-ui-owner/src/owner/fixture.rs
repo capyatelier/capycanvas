@@ -16,17 +16,25 @@ impl LoopWaker for ManualWaker {
 pub(super) struct DetachedWorkerPool {
     workers: Mutex<Vec<DetachedWorker>>,
     hold_presented: AtomicBool,
+    hold_whole: AtomicBool,
 }
 
 impl DetachedWorkerPool {
     pub(super) fn new() -> Self {
-        Self { workers: Mutex::new(Vec::new()), hold_presented: AtomicBool::new(false) }
+        Self { workers: Mutex::new(Vec::new()), hold_presented: AtomicBool::new(false), hold_whole: AtomicBool::new(false) }
     }
 
     pub(super) fn set_hold_presented(&self, held: bool) {
         self.hold_presented.store(held, Ordering::Release);
         for worker in self.workers.lock().unwrap().iter() {
             worker.set_drawing_presented(!held);
+        }
+    }
+
+    pub(super) fn set_hold_whole(&self, held: bool) {
+        self.hold_whole.store(held, Ordering::Release);
+        for worker in self.workers.lock().unwrap().iter() {
+            worker.set_drawing_whole(!held);
         }
     }
 
@@ -41,6 +49,9 @@ impl DetachedWorkerPool {
         worker.show_drawing();
         if self.hold_presented.load(Ordering::Acquire) {
             worker.set_drawing_presented(false);
+        }
+        if self.hold_whole.load(Ordering::Acquire) {
+            worker.set_drawing_whole(false);
         }
         self.workers.lock().unwrap().push(worker);
         renderer
@@ -57,6 +68,9 @@ impl DetachedWorkerPool {
             worker.show_drawing();
             if held {
                 worker.set_drawing_presented(false);
+            }
+            if self.hold_whole.load(Ordering::Acquire) {
+                worker.set_drawing_whole(false);
             }
         }
     }
@@ -368,6 +382,13 @@ impl OwnerFixture {
         self.worker.set_drawing_presented(!held);
         if let Some(pool) = &self.detached_pool {
             pool.set_hold_presented(held);
+        }
+    }
+
+    pub(super) fn set_hold_whole(&self, held: bool) {
+        self.worker.set_drawing_whole(!held);
+        if let Some(pool) = &self.detached_pool {
+            pool.set_hold_whole(held);
         }
     }
 

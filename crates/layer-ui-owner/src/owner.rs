@@ -4160,6 +4160,7 @@ impl OwnerLoopState {
         }
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
+        self.rt.maybe_reveal_gallery_canvas();
         Some(immediate_expedite)
     }
 
@@ -4316,6 +4317,7 @@ impl ModelApp for OwnerLoopState {
         }
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
+        self.rt.maybe_reveal_gallery_canvas();
         self.rt.sync_chrome_status();
         self.rt.sync_canvas_cursor();
         self.rt.sync_status_activity();

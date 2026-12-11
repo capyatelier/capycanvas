@@ -3579,6 +3579,7 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
     );
     assert!(harness.worker.showing_drawing());
     assert!(harness.worker.drawing_presented());
+    assert!(harness.worker.drawing_complete(), "the whole first drawing is on screen");
 
     let mut second = layer_core::Document::new(
         layer_core::PortableId::random(),
@@ -3603,6 +3604,7 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
         let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
     }
     assert!(!harness.worker.drawing_presented());
+    assert!(!harness.worker.drawing_complete(), "the outgoing drawing's whole picture never counts for the incoming one");
 
     chrome.publish(&texture, 2);
     let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -3619,6 +3621,12 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
     }
     assert!(harness.worker.showing_drawing());
     assert!(harness.presented_rx.try_recv().is_ok());
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while !harness.worker.drawing_complete() {
+        assert!(std::time::Instant::now() < deadline, "the incoming drawing reports complete once its visible tiles are presented");
+        let _ = harness.worker.ready().unwrap();
+        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(10));
+    }
     harness.stop();
 }
 

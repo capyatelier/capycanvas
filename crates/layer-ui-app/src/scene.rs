@@ -674,9 +674,6 @@ pub(crate) fn update_snapshot(
                 } else {
                     state.screen_switch.begin_open(hero_key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, motion);
                 }
-                if already_open {
-                    state.screen_switch.note_primary_ready(now_ns);
-                }
             }
             (Some(layer_ui::gallery::ScreenMode::Canvas), layer_ui::gallery::ScreenMode::Gallery) => {
                 let departing = state.snapshot.clone().filter(|_| state.closing_document.is_some());

@@ -1024,6 +1024,7 @@ struct DrawingPresentation {
     document: Option<(u64, layer_core::PortableId)>,
     published: bool,
     showing: bool,
+    whole: bool,
     navigator: bool,
 }
 
@@ -1780,6 +1781,7 @@ impl WgpuRasterizer {
         }
     }
     pub fn has_presentable_frame(&self) -> bool { self.presentation_page(None).is_some() }
+    pub fn showing_whole_drawing(&self) -> bool { self.presentation.whole }
     pub fn paper_lighting_ready(&self) -> bool {
         (self.paper_lighting.is_none() && self.paper_overlay.is_none()) || self.paper_shade().is_some()
     }
@@ -1789,13 +1791,17 @@ impl WgpuRasterizer {
             self.presentation.document = Some(document);
             self.presentation.published = false;
             self.presentation.showing = false;
+            self.presentation.whole = false;
             self.presentation.navigator = false;
             self.floor = None;
         }
     }
-    pub(crate) fn presentation_page(&self,view:Option<layer_render::ViewState>)->Option<scene::scale::PresentedPage<'_>> {
+    fn visible_bounds(&self,view:Option<layer_render::ViewState>)->PixelRect {
         let document=PixelRect::full(self.document_extent);
-        let visible=view.map_or(document,|view|display_mips::view_bounds(view,self.document_extent,0).unwrap_or(document));
+        view.map_or(document,|view|display_mips::view_bounds(view,self.document_extent,0).unwrap_or(document))
+    }
+    pub(crate) fn presentation_page(&self,view:Option<layer_render::ViewState>)->Option<scene::scale::PresentedPage<'_>> {
+        let visible=self.visible_bounds(view);
         let page=self.scale_display.as_ref().and_then(|cache|cache.presented_page(visible));
         match self.floor.as_ref().filter(|floor|Some(floor.document())==self.presentation.document) {
             Some(floor)=>floor.page(page),
@@ -4652,6 +4658,8 @@ impl WgpuRasterizer {
             if published_picture {
                 self.presentation.published = true;
             }
+            let visible=self.visible_bounds(Some(packet.view));
+            self.presentation.whole = self.presentation.showing && self.scale_display.as_ref().is_some_and(|cache| cache.shows_whole(visible));
             if self.presentation.showing && !self.presentation.navigator
                 && (self.navigator.revision != navigator_revision || self.navigator.content_revision() == scene) {
                 self.presentation.navigator = true;

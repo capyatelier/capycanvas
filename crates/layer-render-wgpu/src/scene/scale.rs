@@ -938,6 +938,7 @@ impl Cache {
     }
     pub fn presentation(&self)->Option<PresentedPage<'_>> {self.presentation_over(self.plan.bounds)}
     pub(crate) fn presented_page(&self,visible:PixelRect)->Option<PresentedPage<'_>> {self.presentable()?.presentation_over(visible)}
+    pub(crate) fn shows_whole(&self,visible:PixelRect)->bool {self.presentation_over(visible).is_some_and(|page|!page.holes)}
     fn presentation_over(&self,visible:PixelRect)->Option<PresentedPage<'_>> {
         let root=self.pixels.committed_root()?;
         let next=self.pixels.committed_next().unwrap_or(root);
