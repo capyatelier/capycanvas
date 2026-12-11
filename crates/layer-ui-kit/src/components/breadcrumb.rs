@@ -40,6 +40,7 @@ impl CapyTheme {
 pub struct Crumb<'a> {
     pub label: &'a str,
     pub link: bool,
+    pub actionable: bool,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -212,9 +213,9 @@ mod tests {
     #[test]
     fn breadcrumb_mirrors_in_rtl_and_collapsed_runs_target_the_deepest_link() {
         let crumbs = [
-            Crumb { label: "Documents", link: false },
-            Crumb { label: "Capy Canvas", link: true },
-            Crumb { label: "Sketchbook", link: false },
+            Crumb { label: "Documents", link: false, actionable: true },
+            Crumb { label: "Capy Canvas", link: true, actionable: true },
+            Crumb { label: "Sketchbook", link: false, actionable: true },
         ];
         let places = layout_breadcrumb(&[80.0, 90.0, 85.0], 30.0, 500.0, 400.0, 0.0, 34.0, true);
         assert_eq!(places[0].rect().max_x(), 500.0);

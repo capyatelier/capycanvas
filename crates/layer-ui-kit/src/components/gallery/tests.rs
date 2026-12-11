@@ -75,6 +75,7 @@ struct Bar {
     order: WindowControlOrder,
     capabilities: WindowCapabilities,
     path: Vec<(&'static str, bool)>,
+    plain_place: bool,
     select_mode: bool,
     sidebar_progress: f32,
     sidebar_expanded: bool,
@@ -95,6 +96,7 @@ impl Bar {
             order: WindowControlOrder::RIGHT,
             capabilities: WindowCapabilities::default(),
             path: path.to_vec(),
+            plain_place: false,
             select_mode: false,
             sidebar_progress: 0.0,
             sidebar_expanded: true,
@@ -130,7 +132,12 @@ impl Bar {
             restore: "Restore".into(),
             close: "Close".into(),
         };
-        let crumbs: Vec<Crumb<'_>> = self.path.iter().map(|&(label, link)| Crumb { label, link }).collect();
+        let crumbs: Vec<Crumb<'_>> = self
+            .path
+            .iter()
+            .enumerate()
+            .map(|(index, &(label, link))| Crumb { label, link, actionable: !(self.plain_place && index == 0) })
+            .collect();
         let pool = StableTransformPool::new();
         let folder_labels: Vec<String> = (1..=self.sidebar_folders)
             .map(|i| if i == 1 { "Studies".to_owned() } else { format!("Issue {i:02}") })
@@ -365,6 +372,29 @@ fn long_gallery_path_collapses_without_overlapping_the_actions_at_800() {
                 assert!(crumbs.iter().any(|(p, _)| *p == GalleryPart::Crumb(1)), "the root stays reachable: {crumbs:?}");
             }
         }
+    }
+}
+
+#[test]
+fn a_plain_place_crumb_has_no_part_or_hit_region_while_its_neighbours_stay_buttons() {
+    let crumb_hits = |scene: &SceneAssembly<LocalHit, u8>, part: GalleryPart| {
+        scene.hits.iter().filter(|(_, hit)| hit.part_key == part.key()).count()
+    };
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let (linked, linked_scene) = Bar::desktop(1440.0, STACK).mount_scene(&theme);
+        let place = part_rect(&linked.bar_parts, GalleryPart::Crumb(0)).expect("the place crumb is a button");
+        assert_eq!(crumb_hits(&linked_scene, GalleryPart::Crumb(0)), 1);
+
+        let (plain, plain_scene) = Bar { plain_place: true, ..Bar::desktop(1440.0, STACK) }.mount_scene(&theme);
+        assert!(part_rect(&plain.bar_parts, GalleryPart::Crumb(0)).is_none(), "{:?}", plain.bar_parts);
+        assert_eq!(crumb_hits(&plain_scene, GalleryPart::Crumb(0)), 0);
+        for neighbour in [GalleryPart::Crumb(1), GalleryPart::Crumb(2)] {
+            assert_eq!(part_rect(&plain.bar_parts, neighbour), part_rect(&linked.bar_parts, neighbour));
+            assert_eq!(crumb_hits(&plain_scene, neighbour), 1, "{neighbour:?}");
+        }
+        let centre = [place.x + place.width * 0.5, place.y + place.height * 0.5];
+        let owner = plain_scene.hits.hit_test(centre).map(|(_, hit, _)| hit.part_key);
+        assert_ne!(owner, Some(GalleryPart::Crumb(0).key()));
     }
 }
 
@@ -701,7 +731,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
         restore: "Restore".into(),
         close: "Close".into(),
     };
-    let crumbs = [Crumb { label: "Capy Canvas", link: false }];
+    let crumbs = [Crumb { label: "Capy Canvas", link: false, actionable: true }];
     let items = [
         GalleryItemSpec::Drawing(GalleryDrawingSpec {
             title: "Harbor study",

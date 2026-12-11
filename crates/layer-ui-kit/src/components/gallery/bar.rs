@@ -629,8 +629,12 @@ fn paint_breadcrumb<O: Copy + Eq + std::hash::Hash>(
             CrumbPlace::Collapsed { covers, .. } => (target.unwrap_or(covers.start), BREADCRUMB_ELLIPSIS),
         };
         let current = matches!(place, CrumbPlace::Segment { index, .. } if *index == last);
-        parts.push((GalleryPart::Crumb(shown), rect));
         let click_index = target.unwrap_or(shown);
+        if !content.path[click_index].actionable {
+            paint_crumb(ctx, theme, rect, label, current, None, row.rtl);
+            continue;
+        }
+        parts.push((GalleryPart::Crumb(shown), rect));
         let name = content.path[click_index].label;
         let bound = controls.bind_button(ctx, GalleryPart::Crumb(click_index), rect, true, children, || {
             button_node(format!("gallery-crumb-{click_index}"), name, rect)

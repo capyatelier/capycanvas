@@ -233,7 +233,6 @@ pub struct GalleryPathSegment {
 pub enum GalleryPathAction {
     Navigate { folder: Option<FolderId>, route: GalleryRoute },
     OpenFolderMenu,
-    RevealRoot,
     OpenSidebar,
 }
 
@@ -854,7 +853,7 @@ impl GalleryView {
             });
         }
         if desktop && self.capabilities.show_in_files {
-            Some(GalleryPathAction::RevealRoot)
+            None
         } else {
             Some(GalleryPathAction::OpenSidebar)
         }

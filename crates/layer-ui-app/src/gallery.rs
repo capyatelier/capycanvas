@@ -17,7 +17,7 @@ use layer_ui::gallery::{
     FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryItemKey, GalleryPathAction,
     GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
 };
-use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, UiAction};
+use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, Platform, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
 use layer_ui_kit::components::gallery::{
     GalleryArrangement, GalleryBannerSpec, GalleryDragGhostSpec, GalleryDrawingSpec,
@@ -475,6 +475,10 @@ fn aspect_of([width, height]: [u32; 2]) -> Option<f32> {
     (width > 0 && height > 0).then(|| width as f32 / height as f32)
 }
 
+fn desktop_gallery(platform: Platform, phone: bool) -> bool {
+    !platform.touch_primary() && !phone
+}
+
 fn action_update(action: GalleryAction) -> Update<AppIntent> {
     Update::intent(AppIntent::from(UiAction::Gallery { action })).with_rebuild()
 }
@@ -589,10 +593,16 @@ impl GalleryScreenComponent {
         let back_label = loc.text(MessageId::COMMON_BACK);
         let more_label = loc.text(MessageId::COMMON_MORE);
         let new_drawing_label = loc.text(MessageId::GALLERY_EMPTY_NEW);
+        let desktop = desktop_gallery(snap.settings.platform, phone);
         let path: Vec<Crumb<'_>> = gallery
             .path
             .iter()
-            .map(|segment| Crumb { label: &segment.label, link: segment.link.is_some() })
+            .enumerate()
+            .map(|(index, segment)| Crumb {
+                label: &segment.label,
+                link: segment.link.is_some(),
+                actionable: gallery.path_action(index, desktop).is_some(),
+            })
             .collect();
 
         let selection_count_label = gallery.select_mode.then(|| {
@@ -1146,8 +1156,8 @@ impl GalleryScreenComponent {
             }
             GalleryPart::Back => action_update(GalleryAction::LeaveStack),
             GalleryPart::Crumb(index) => {
-                let desktop = !snap.settings.platform.touch_primary()
-                    && ctx.state().layout.resolved.as_ref().is_none_or(|r| r.phone.is_none());
+                let phone = ctx.state().layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
+                let desktop = desktop_gallery(snap.settings.platform, phone);
                 match gallery.path_action(index, desktop) {
                     Some(GalleryPathAction::Navigate { route: GalleryRoute::Root, folder }) => {
                         action_update(GalleryAction::SelectLocation { folder })
@@ -1158,9 +1168,7 @@ impl GalleryScreenComponent {
                     Some(GalleryPathAction::Navigate { route: GalleryRoute::Trash, .. }) => {
                         action_update(GalleryAction::EnterTrash)
                     }
-                    Some(GalleryPathAction::RevealRoot) => action_update(GalleryAction::RevealCurrentFolder),
                     Some(GalleryPathAction::OpenSidebar) => {
-                        let phone = ctx.state().layout.resolved.as_ref().is_some_and(|r| r.phone.is_some());
                         if phone {
                             ctx.state_mut().gallery_phone_sidebar_open = true;
                             Update::consumed().with_rebuild()
@@ -3409,6 +3417,27 @@ mod tests {
 
     fn rect_center(rect: ctk_scene::Rect) -> [f32; 2] {
         [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+    }
+
+    #[test]
+    fn the_place_crumb_is_plain_text_on_desktop_with_show_in_files_and_a_button_without_it() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        for (show_in_files, place_is_button) in [(true, false), (false, true)] {
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                route: GalleryRoute::Root,
+                path: [("Documents", None), ("Capy Canvas", None)]
+                    .map(|(label, link)| layer_ui::gallery::GalleryPathSegment { label: label.into(), link })
+                    .to_vec(),
+                capabilities: layer_ui::gallery::GalleryCapabilities { show_in_files, ..Default::default() },
+                ..GalleryView::default()
+            };
+            let host = gallery_host(viewport, view);
+            let layout = host.latest_layout();
+            let has_hit = |part| layout.hits.iter().any(|(_, hit)| layout.parts.gallery(*hit) == Some(part));
+            assert_eq!(has_hit(GalleryPart::Crumb(0)), place_is_button, "show_in_files {show_in_files}");
+            assert!(has_hit(GalleryPart::Crumb(1)), "the current folder keeps its menu");
+        }
     }
 
     #[test]

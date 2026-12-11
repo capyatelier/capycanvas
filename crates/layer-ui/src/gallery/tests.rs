@@ -1129,7 +1129,7 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
     };
 
     let desktop = state.view(caps, false, &en);
-    assert_eq!(desktop.path_action(0, true), Some(GalleryPathAction::RevealRoot));
+    assert_eq!(desktop.path_action(0, true), None);
     assert_eq!(desktop.path_action(0, false), Some(GalleryPathAction::OpenSidebar));
     assert_eq!(
         desktop.path_action(1, true),
@@ -1139,6 +1139,13 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
 
     let tablet = state.view(no_reveal, false, &en);
     assert_eq!(tablet.path_action(0, true), Some(GalleryPathAction::OpenSidebar));
+
+    state.route = GalleryRoute::Root;
+    let root = state.view(caps, false, &en);
+    assert_eq!(root.path_action(0, true), None);
+    assert_eq!(root.path_action(0, false), Some(GalleryPathAction::OpenSidebar));
+    assert_eq!(root.path_action(1, true), Some(GalleryPathAction::OpenFolderMenu));
+    assert_eq!(root.path_action(2, true), None);
 
     let empty_linux = desktop.empty_space_menu(Platform::Gtk, &en);
     let empty_labels: Vec<&str> = empty_linux.sections.iter().flatten().map(|i| i.label.as_str()).collect();
