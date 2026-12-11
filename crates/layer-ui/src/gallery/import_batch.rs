@@ -155,6 +155,7 @@ pub struct GalleryImportProgressState {
     pub completed: usize,
     pub total: usize,
     pub current_name: String,
+    pub quiet: bool,
 }
 
 impl GalleryImportProgressState {

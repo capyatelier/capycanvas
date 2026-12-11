@@ -3175,6 +3175,7 @@ impl OwnerRuntime {
             completed: 0,
             total,
             current_name: first_name.clone(),
+            quiet,
         });
         self.set_importing_gallery_tile(batch_id, first_name, stack.clone(), save_folder.clone());
         self.publish_gallery_snapshot();
@@ -10815,7 +10816,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn start_starter_gallery(label: &str, fill: impl Fn(&std::path::Path)) -> (PathBuf, PathBuf, OwnerFixture) {
+    fn start_starter_gallery(label: &str, fill: impl Fn(&std::path::Path), hold_import: bool) -> (PathBuf, PathBuf, OwnerFixture) {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots(label);
         let primary = dir.join("documents");
@@ -10823,6 +10824,7 @@ mod tests {
         fill(&primary);
         let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
         let mut owner = OwnerFixture::with_starter_gallery(roots, backend);
+        owner.hold_lane("capy-gallery-import", hold_import);
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
         (dir, primary, owner)
     }
@@ -10849,7 +10851,7 @@ mod tests {
                     std::fs::write(primary.join("Sky.png"), png.encoded().as_ref()).unwrap();
                 }
                 _ => {}
-            });
+            }, false);
             let drawings = |owner: &OwnerFixture| -> Vec<String> {
                 owner.runtime().gallery.state.visible_items(owner.session().localization()).iter()
                     .filter(|item| matches!(item, GalleryItem::Drawing(drawing) if !drawing.id.is_pending() && !drawing.importing))
@@ -10867,8 +10869,22 @@ mod tests {
     }
 
     #[test]
+    fn starter_drawings_import_without_a_progress_bar() {
+        let (dir, _, mut owner) = start_starter_gallery("starter-progress", |_| {}, true);
+        let gallery = &owner.runtime().gallery;
+        assert!(gallery.state.import_progress.is_some());
+        assert!(gallery.state.view(gallery.capabilities, false, owner.session().localization()).import_progress.is_none());
+        owner.hold_lane("capy-gallery-import", false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.active_import.is_none() && owner.runtime().gallery.state.drawings.len() == 3
+        }));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn starter_drawings_never_return_after_the_first_listing() {
-        let (dir, primary, mut owner) = start_starter_gallery("starter-relist", |_| {});
+        let (dir, primary, mut owner) = start_starter_gallery("starter-relist", |_| {}, false);
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.active_import.is_none() && owner.runtime().gallery.state.drawings.len() == 3
         }));

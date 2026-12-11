@@ -2000,6 +2000,7 @@ impl GalleryState {
         let import_progress = self
             .import_progress
             .as_ref()
+            .filter(|progress| !progress.quiet)
             .map(|progress| progress.view(localization));
         let import_summary = self
             .import_summary
