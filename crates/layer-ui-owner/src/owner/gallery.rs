@@ -6968,6 +6968,20 @@ mod tests {
     }
 
     #[test]
+    fn an_idle_gallery_lets_speculative_shader_compiles_run() {
+        let (dir, roots) = temp_roots("gallery-speculative-compiles");
+        let mut owner = OwnerFixture::with_storage([1200, 800], Some(roots));
+        rest_in_gallery(&mut owner);
+        owner.worker.hold_picture_until(web_time::Instant::now() + Duration::from_secs(600));
+        owner.session().sync_shader_idle(owner.session().frame_demand());
+        assert_eq!(owner.session().engine().backend().reported_shader_idle(), Some((true, false)), "the hidden canvas still waits on its held picture");
+        assert!(settle_until(&mut owner, |owner| owner.session().engine().backend().reported_shader_idle() == Some((true, true))),
+            "a gallery that holds the canvas idle must not freeze the warming of drawings it may open");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn untouched_blank_canvas_left_for_gallery_is_discarded_without_writing_while_ctrl_s_writes() {
         let (dir, roots) = temp_roots("untouched-blank");
         let gallery_dir = roots.fallback_gallery();

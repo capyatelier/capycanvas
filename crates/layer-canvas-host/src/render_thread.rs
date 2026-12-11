@@ -1101,6 +1101,8 @@ pub struct RenderWorker {
     analysis_candidate: Option<layer_render_wgpu::effect_analysis::Candidate>,
     shader_activity: Option<layer_render_wgpu::ShaderActivity>,
     #[cfg(any(test, feature = "test-support"))]
+    reported_shader_idle: AtomicUsize,
+    #[cfg(any(test, feature = "test-support"))]
     startup_pause: Option<Arc<AtomicBool>>,
     pub proof_owner: u64,
     hdr_view: Option<Option<layer_core::color::hdr::SdrRendition>>,
@@ -1261,6 +1263,11 @@ impl RenderWorker {
         Ok(true)
     }
     pub fn chrome_status(&self) -> &Arc<ChromeStatus> { &self.presented_chrome }
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn reported_shader_idle(&self) -> Option<(bool, bool)> {
+        let reported = self.reported_shader_idle.load(Ordering::Acquire);
+        (reported != 0).then_some((reported & 2 != 0, reported & 4 != 0))
+    }
     #[cfg(any(test, feature = "test-support"))]
     pub fn pending_dependency(&self) -> Result<mpsc::Receiver<(usize, bool)>, BackendError> {
         let (sender, receiver) = mpsc::channel();
@@ -1443,6 +1450,8 @@ impl RenderWorker {
             analysis_job: None,
             analysis_candidate: None,
             shader_activity: None,
+            #[cfg(any(test, feature = "test-support"))]
+            reported_shader_idle: AtomicUsize::new(0),
             #[cfg(any(test, feature = "test-support"))]
             startup_pause: None,
             proof_owner,
@@ -1769,7 +1778,11 @@ impl CanvasRenderer for RenderWorker {
     fn set_display_rate(&mut self, hertz: u32) { let _ = self.send(Command::DisplayRate(hertz)); }
     fn set_watercolor_evaporation(&mut self, evaporation: f32) { let _ = self.send(Command::WatercolorEvaporation(evaporation)); }
     fn shader_input(&mut self) { if let Some(activity) = &self.shader_activity { activity.input(); } }
-    fn shader_idle(&self, idle: bool, speculative_idle: bool) { if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); } }
+    fn shader_idle(&self, idle: bool, speculative_idle: bool) {
+        #[cfg(any(test, feature = "test-support"))]
+        self.reported_shader_idle.store(1 | usize::from(idle) << 1 | usize::from(speculative_idle) << 2, Ordering::Release);
+        if let Some(activity) = &self.shader_activity { activity.idle(idle, speculative_idle); }
+    }
     fn preparation_key(&self, document: &layer_core::Document) -> Option<Arc<dyn layer_render::PreparationKey>> {
         Some(Arc::new(layer_render_wgpu::ShaderDocument::new(document)))
     }

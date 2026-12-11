@@ -1398,6 +1398,9 @@ impl OwnerRuntime {
     fn frame_demand(&self, now_ns: u64) -> Demand {
         let canvas_idle = self.is_canvas_idle();
         self.shared.composed_chrome.set_canvas_idle(canvas_idle || self.canvas_stopped);
+        if canvas_idle {
+            self.session.sync_shader_idle(layer_render::FrameDemand::Wait);
+        }
         if self.waiting_for_worker || self.canvas_stopped || canvas_idle {
             return Demand::Wait;
         }

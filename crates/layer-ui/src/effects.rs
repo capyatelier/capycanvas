@@ -95,7 +95,7 @@ impl<B: CanvasRenderer> UiSession<B> {
         let speculative_idle = idle && !self.region_tools.requesting() && self.frame_demand_raw() == layer_render::FrameDemand::Wait;
         self.engine.backend().shader_idle(idle, speculative_idle);
     }
-    pub(crate) fn sync_shader_idle(&self, demand: layer_render::FrameDemand) {
+    pub fn sync_shader_idle(&self, demand: layer_render::FrameDemand) {
         let idle = self.filter_previews_idle() && !self.state.settings_open;
         let speculative_idle = idle && !self.region_tools.requesting() && demand == layer_render::FrameDemand::Wait;
         self.engine.backend().shader_idle(idle, speculative_idle);
