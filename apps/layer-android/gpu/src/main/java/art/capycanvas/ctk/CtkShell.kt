@@ -47,6 +47,7 @@ import android.window.OnBackInvokedCallback
 import android.window.OnBackInvokedDispatcher
 import art.capycanvas.gpu.R
 import java.io.File
+import java.util.TimeZone
 
 object CtkShell {
     private val layerNames = arrayOf("ctk-canvas", "ctk-menu", "ctk-tooltip")
@@ -461,9 +462,9 @@ object CtkShell {
         }
         val grant = (data?.flags ?: 0) and URI_GRANTS
         background("ctk-chooser-read") {
-            if (uris == null) return@background nativeChosen(id, null, null)
+            if (uris == null) return@background nativeChosen(id, null, null, null)
             uris.forEach { runCatching { activity.contentResolver.takePersistableUriPermission(it, grant) } }
-            nativeChosen(id, uriStrings(uris), displayNames(activity, uris))
+            nativeChosen(id, uriStrings(uris), displayNames(activity, uris), datesTaken(activity, uris))
         }
         return true
     }
@@ -497,7 +498,7 @@ object CtkShell {
 
     @JvmStatic
     fun chooseFiles(id: Int, save: Boolean, folder: Boolean, multiple: Boolean, name: String, mimeTypes: Array<String>, initialUri: String?) {
-        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
+        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null, null) }
         val intent = if (folder) {
             Intent(Intent.ACTION_OPEN_DOCUMENT_TREE).apply {
                 addFlags(URI_GRANTS or Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION or Intent.FLAG_GRANT_PREFIX_URI_PERMISSION)
@@ -517,16 +518,16 @@ object CtkShell {
         }
         activity.runOnUiThread {
             try { activity.startActivityForResult(intent, CHOOSER_REQUEST + id) }
-            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null) } }
+            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null, null) } }
         }
     }
 
     @JvmStatic
     fun choosePhotos(id: Int) {
-        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
+        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null, null) }
         activity.runOnUiThread {
             try { activity.startActivityForResult(photoPickerIntent(), CHOOSER_REQUEST + id) }
-            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null) } }
+            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null, null) } }
         }
     }
 
@@ -658,6 +659,14 @@ object CtkShell {
 
     private fun displayNames(context: Context, uris: List<Uri>) = Array(uris.size) { displayName(context, uris[it]) }
 
+    private fun datesTaken(context: Context, uris: List<Uri>) = LongArray(uris.size) { index ->
+        runCatching {
+            context.contentResolver.query(uris[index], arrayOf(MediaStore.MediaColumns.DATE_TAKEN), null, null, null)?.use {
+                if (it.moveToFirst() && !it.isNull(0)) it.getLong(0) else null
+            }
+        }.getOrNull()?.takeIf { it > 0 }?.let { it + TimeZone.getDefault().getOffset(it) } ?: 0L
+    }
+
     private fun displayName(context: Context, uri: Uri): String {
         val tree = runCatching { DocumentsContract.isTreeUri(uri) }.getOrDefault(false)
         val queryUri = if (tree) {
@@ -699,7 +708,7 @@ object CtkShell {
     @JvmStatic private external fun nativeDropped(x: Float, y: Float, uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeIme(kind: Int, text: String, before: Int, after: Int)
     @JvmStatic private external fun nativeKey(keyCode: Int, unicode: Int, metaState: Int, down: Boolean, repeatCount: Int): Boolean
-    @JvmStatic private external fun nativeChosen(id: Int, uris: Array<String>?, names: Array<String>?)
+    @JvmStatic private external fun nativeChosen(id: Int, uris: Array<String>?, names: Array<String>?, taken: LongArray?)
     @JvmStatic private external fun nativeOpened(uris: Array<String>, names: Array<String>)
     @JvmStatic private external fun nativeLocalesChanged()
     @JvmStatic private external fun nativeLifecycle(presence: Int, callback: Int)

@@ -37,6 +37,38 @@ pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
     ChooserIntent { save, folder, multiple, name, mime_types, initial_uri }
 }
 
+pub(crate) fn chosen_file_name(uri: &str, name: String, taken_local_ms: Option<i64>) -> String {
+    if !is_photo_picker_uri(uri) {
+        return name;
+    }
+    let stem = taken_local_ms.filter(|ms| *ms > 0).map(taken_stamp).unwrap_or_default();
+    match name.rsplit_once('.') {
+        Some((_, extension)) if !extension.is_empty() => format!("{stem}.{extension}"),
+        _ => stem,
+    }
+}
+
+fn is_photo_picker_uri(uri: &str) -> bool {
+    let Some(rest) = uri.strip_prefix("content://") else { return false };
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    authority.rsplit('@').next() == Some("media") && path.split('/').next().is_some_and(|segment| segment.starts_with("picker"))
+}
+
+fn taken_stamp(local_ms: i64) -> String {
+    let seconds = local_ms.div_euclid(1000);
+    let (days, time) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    format!("{year:04}-{month:02}-{day:02} {:02}.{:02}.{:02}", time / 3600, time / 60 % 60, time % 60)
+}
+
 pub(crate) fn mime_type(extension: &str) -> &'static str {
     match extension.trim_start_matches('.').to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -266,6 +298,26 @@ mod tests {
     fn request(mode: FileChooserMode, extensions: Vec<&'static str>, folder: Option<FileHandle>) -> FileChooserRequest {
         FileChooserRequest { mode, title: Arc::from("Open"), accept_label: Arc::from("Open"),
             filters: vec![FileFilter { name: Arc::from("Drawings"), extensions }], folder }
+    }
+
+    #[test]
+    fn photos_the_picker_names_by_media_id_take_their_date_taken_and_real_names_stay() {
+        let picker = "content://media/picker/0/com.android.providers.media.photopicker/media/1000000033";
+        let taken = Some(1_796_975_340_000);
+        assert_eq!(chosen_file_name(picker, "1000000033.jpg".into(), taken), "2026-12-11 07.49.00.jpg");
+        assert_eq!(chosen_file_name("content://media/picker_get_content/0/com.android.providers.media.photopicker/media/41", "41.png".into(),
+            Some(951_782_400_000)), "2000-02-29 00.00.00.png");
+        assert_eq!(chosen_file_name("content://10@media/picker/10/com.android.providers.media.photopicker/media/7", "7.webp".into(),
+            Some(0)), ".webp", "a zero date taken is no date taken");
+        assert_eq!(chosen_file_name(picker, "1000000033.jpg".into(), None), ".jpg", "no date taken leaves the default drawing name");
+        assert_eq!(chosen_file_name(picker, "1000000033".into(), None), "");
+        for (uri, name) in [
+            ("content://com.android.externalstorage.documents/document/primary%3APictures%2FHarbor.jpg", "Harbor.jpg"),
+            ("content://media/external/images/media/1000000033", "IMG_20261211_074900.jpg"),
+            ("content://com.google.android.apps.photos.contentprovider/0/1/mediakey%3A%2Flocal/ORIGINAL/NONE/image%2Fjpeg/1", "PXL_2026.jpg"),
+        ] {
+            assert_eq!(chosen_file_name(uri, name.into(), taken), name, "{uri}");
+        }
     }
 
     #[test]

@@ -774,10 +774,23 @@ pub extern "system" fn Java_art_capycanvas_ctk_CtkShell_nativeChosen<'local>(
     id: jint,
     uris: JObjectArray<'local>,
     names: JObjectArray<'local>,
+    taken: jni::objects::JLongArray<'local>,
 ) {
     crate::jni_entry((), || {
         let Some(host) = HOST.get() else { return };
-        let choice = if uris.is_null() { FileChoice::Cancelled } else { FileChoice::Selected(content_files(&mut env, &uris, &names)) };
+        let choice = if uris.is_null() { FileChoice::Cancelled } else {
+            let length = env.get_array_length(&taken).unwrap_or(0).max(0) as usize;
+            let mut taken_ms = vec![0; length];
+            if env.get_long_array_region(&taken, 0, &mut taken_ms).is_err() {
+                taken_ms.clear();
+            }
+            FileChoice::Selected(strings(&mut env, &uris).into_iter().zip(strings(&mut env, &names)).enumerate()
+                .map(|(index, (uri, name))| {
+                    let name = crate::services::chosen_file_name(&uri, name, taken_ms.get(index).copied());
+                    content_file(uri, name)
+                })
+                .collect())
+        };
         host.chosen(id, Ok(choice));
     })
 }
