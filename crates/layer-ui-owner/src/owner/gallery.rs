@@ -1986,6 +1986,7 @@ impl OwnerRuntime {
     }
 
     fn open_gallery_screen(&mut self) {
+        self.apply_input(layer_ui::UiInput::Blur);
         self.return_to_drawing_folder();
         self.gallery.state.rename = None;
         self.gallery.state.select_mode = false;
@@ -14746,5 +14747,26 @@ mod tests {
         assert_eq!(brush_m.opens.load(Ordering::Relaxed), 1, "only the brush import reads the brush");
         assert_eq!(notes_m.prefix_reads.load(Ordering::Relaxed), 1, "Drawings must reuse the drop classification");
         assert_eq!(notes_m.opens.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_canvas_stroke_held_into_the_gallery_leaves_new_working() {
+        let (dir, roots) = temp_roots("held-stroke-gallery");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed));
+        create_named_drawing(&mut owner, "Held", None);
+        assert!(settle_until(&mut owner, |owner| owner.frame_demand() == Demand::Wait));
+        for (phase, at) in [(ContactPhase::Down, [500.0, 400.0]), (ContactPhase::Move, [620.0, 440.0])] {
+            let time_ns = owner.clock.now_ns();
+            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time_ns });
+            owner.turn();
+        }
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery && owner.runtime().gallery.in_flight_writes.is_empty()));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateNew });
+        assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()),
+            "New must open after a stroke held into the gallery, refused with {:?}", owner.session().command_disabled_reason(CommandId::NewDocument));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

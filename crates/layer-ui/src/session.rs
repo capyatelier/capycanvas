@@ -1910,7 +1910,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiInput::ReleaseKeys => reply.change = self.release_keys()?,
             UiInput::Blur => {
                 self.state.phone.capy_drag = false;
-                self.pen_input.clear();
+                for contact in self.pen_input.take_held() {
+                    self.pen(PenEvent { phase: PenPhase::Cancel, ..contact });
+                }
                 if self.cancel_picker() {
                     reply.change = self.changed(regions::BRUSH | regions::COMMANDS | regions::CUSTOMIZATION | regions::COLOR_PREVIEW, true);
                 }

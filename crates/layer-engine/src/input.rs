@@ -66,7 +66,7 @@ impl Default for PenInput {
     fn default()->Self {Self {contacts:vec![None;16].into_boxed_slice(),tilting:Default::default()}}
 }
 impl PenInput {
-    pub fn clear(&mut self) {self.contacts.fill(None);}
+    pub fn take_held(&mut self) -> Vec<PenEvent> {self.contacts.iter_mut().filter_map(Option::take).collect()}
     pub fn cancel(&mut self, id:u64, tool:ToolKind) -> Option<PenEvent> {
         let slot=self.contacts.iter().position(|previous|previous.is_some_and(|p|p.device_id==id && p.tool.pointer_class()==tool.pointer_class()))?;
         self.contacts[slot].take().map(|previous|PenEvent {phase:PenPhase::Cancel,..previous})
@@ -486,7 +486,7 @@ mod tests {
         assert!(input.cancel(5,ToolKind::Pen).is_none());
         assert!(input.filter(PenEvent {device_id:16,..crate::test_support::event(2,PenPhase::Down,16.)}).is_some());
         assert_eq!(input.cancel(6,ToolKind::Pen).unwrap().device_id,6);
-        input.clear();
+        assert_eq!(input.take_held().len(),15);
         assert!(input.cancel(0,ToolKind::Pen).is_none());
     }
 

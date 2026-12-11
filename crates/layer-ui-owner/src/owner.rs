@@ -2714,28 +2714,14 @@ impl OwnerRuntime {
     }
 
     fn apply_input(&mut self, input: layer_ui::UiInput) {
-        let blur = matches!(input, layer_ui::UiInput::Blur);
-        let pen_cancel = blur.then(|| self.painting_pen.take()).flatten().map(|device_id| {
-            self.session.take_pen_cancel(device_id, ToolKind::Pen).unwrap_or_else(|| PenEvent {
-                device_id,
-                sequence: 0,
-                timestamp_ns: self.now_ns(),
-                view_revision: self.session.state().camera.revision,
-                surface_position: layer_core::Point { x: 0.0, y: 0.0 },
-                pressure: 0.0,
-                tilt_radians: [0.0; 2],
-                twist_radians: 0.0,
-                distance: 0.0,
-                phase: PenPhase::Cancel,
-                tool: ToolKind::Pen,
-                flags: SampleFlags::PRIMARY,
-            })
-        });
+        if matches!(input, layer_ui::UiInput::Blur) {
+            self.painting_pen = None;
+            self.touch_points.clear();
+        }
         if let Ok(reply) = self.session.input(input) {
             if reply.cancel_paint {
-                if let Some(cancel) = pen_cancel {
-                    self.paint_contact(cancel);
-                }
+                self.cursor_dirty = true;
+                self.needs_present = true;
                 let now_ns = self.now_ns();
                 let points: Vec<_> = self.touch_points.drain().map(|(_, pos)| pos).collect();
                 for pos in points {
