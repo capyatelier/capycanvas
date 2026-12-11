@@ -3858,6 +3858,37 @@ mod tests {
     }
 
     #[test]
+    fn a_touchpad_flick_over_the_drawings_grid_glides_after_the_fingers_lift_and_wheel_notches_do_not() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        let start = 2_000_000_000u64;
+        let glide = |ops: &[AppOutputOp]| ops.iter().find_map(|op| match op { AppOutputOp::Effect(ctk::Effect::StartFling(f)) => Some(*f), _ => None });
+        let mut host = gallery_host(viewport, selecting(40));
+        let tile = rect_center(gallery_part_rect(&host, GalleryPart::Item(4)));
+        let (mut last, mut shown) = (start, 0.0);
+        let flick = [3.0, 8.0, 12.0, 14.0, 14.0, 15.0].into_iter().chain([16.0; 16]);
+        for (i, dy) in flick.enumerate() {
+            last = start + i as u64 * 8_000_000;
+            let out = host.scroll_event_for_scene(ctk::ScrollInput::new(tile, [0.0, dy], last).with_gesture(ctk::ScrollGesture::Stream, last), 0, None);
+            assert!(out.consumed && glide(&out.ops).is_none(), "the grid follows the fingers while they are down, even as other tiles pass under them");
+            shown = out.ops.iter().fold(shown, |shown, op| match op { AppOutputOp::Effect(ctk::Effect::ScrollTo(_, y)) => *y, _ => shown });
+            let _ = host.build_scene(viewport, 1.0, Some(false), last);
+        }
+        assert!(shown > 300.0, "the fingers scrolled the grid past a whole row: {shown}");
+        let due = host.next_timer_ns().expect("the grid waits for the fingers to lift");
+        assert_eq!(due, last + ctk::SCROLL_GESTURE_GAP_NS);
+        let fling = glide(&host.tick_timers(due).ops).expect("the grid glides on once the fingers lift");
+        assert_eq!(fling.key, layer_ui_kit::components::gallery::gallery_scroll_key());
+        assert!(fling.velocity_y > 1000.0, "the glide carries the flick's speed: {}", fling.velocity_y);
+
+        let mut host = gallery_host(viewport, selecting(40));
+        for i in 0..3 {
+            last = start + i * 16_000_000;
+            assert!(glide(&host.scroll_event(tile, [0.0, 120.0], last).ops).is_none());
+        }
+        assert!(glide(&host.tick_timers(last + ctk::SCROLL_GESTURE_GAP_NS).ops).is_none(), "wheel notches never glide");
+    }
+
+    #[test]
     fn outside_select_mode_a_drag_on_a_tile_never_moves_it_and_touch_scrolls_the_grid() {
         let viewport = [1200.0_f32, 800.0_f32];
         let mut view = selecting(40);

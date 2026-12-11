@@ -1783,7 +1783,7 @@ impl ShellState {
         let motion = ScrollMotion {
             source: if touchpad { ScrollSource::Touchpad } else { ScrollSource::Wheel },
             delta: ScrollDelta::Value120(if horizontal { [value120, 0] } else { [0, -value120] }),
-            phase: ScrollPhase::Update,
+            phase: ScrollPhase::Unknown,
         };
         let modifiers = self.refresh_modifiers();
         let (surface, pos) = self.popup_hit(pos_logical).map_or((None, pos_logical), |(ps, local)| (Some(ps), local));

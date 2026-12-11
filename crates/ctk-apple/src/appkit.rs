@@ -272,17 +272,19 @@ define_class!(
 
         #[unsafe(method(scrollWheel:))]
         fn scroll_wheel(&self, event: &NSEvent) {
-            if !event.momentumPhase().is_empty() {
-                return;
-            }
             let delta = [-event.scrollingDeltaX(), -event.scrollingDeltaY()];
             let motion = if event.hasPreciseScrollingDeltas() {
-                let ended = event.phase().intersects(NSEventPhase::Ended | NSEventPhase::Cancelled);
-                ScrollMotion {
-                    source: ScrollSource::Touchpad,
-                    delta: ScrollDelta::Pixels(delta.map(|d| d as f32)),
-                    phase: if ended { ScrollPhase::End } else { ScrollPhase::Update },
-                }
+                let (momentum, lifted) = (event.momentumPhase(), NSEventPhase::Ended | NSEventPhase::Cancelled);
+                let phase = if momentum.intersects(lifted) {
+                    ScrollPhase::MomentumEnd
+                } else if !momentum.is_empty() {
+                    ScrollPhase::Momentum
+                } else if !event.phase().intersects(lifted) {
+                    ScrollPhase::Update
+                } else {
+                    ScrollPhase::Unknown
+                };
+                ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels(delta.map(|d| d as f32)), phase }
             } else {
                 ScrollMotion::wheel(delta.map(|lines| (lines * 120.0).round() as i32))
             };

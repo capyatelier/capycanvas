@@ -753,7 +753,7 @@ impl WebShell {
         let motion = match event.delta_mode() {
             web_sys::WheelEvent::DOM_DELTA_LINE => ScrollMotion::wheel(delta.map(|lines| (lines * 40.0).round() as i32)),
             web_sys::WheelEvent::DOM_DELTA_PAGE => ScrollMotion::wheel(delta.map(|pages| (pages * 120.0 * 3.0).round() as i32)),
-            _ => ScrollMotion::pixels(ScrollSource::Wheel, delta),
+            _ => ScrollMotion::pixels(ScrollSource::Unknown, delta),
         };
         let Some(position) = self.mouse_logical(event.as_ref()) else { return };
         let modifiers = held_modifiers(self.keyboard, [event.ctrl_key(), event.shift_key(), event.alt_key(), event.meta_key()]);

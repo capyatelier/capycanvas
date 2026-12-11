@@ -883,7 +883,9 @@ where
     let before = components.interaction_snapshot();
     let (upd, transition) = {
         let mut ctx = make_ctx(state);
-        components.tick_gesture(&mut ctx, now_ns)
+        let (mut upd, transition) = components.tick_gesture(&mut ctx, now_ns);
+        upd.merge(components.release_idle_scroll(&mut ctx, now_ns));
+        (upd, transition)
     };
     let shell = state.as_mut();
     shell.apply_capture_transition(transition, None, &mut out);

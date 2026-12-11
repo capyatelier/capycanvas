@@ -1180,9 +1180,10 @@ impl CtkApp for CapyCtkApp {
                 let out = self.host.pointer_hover_with(pos, source, modifiers, now_ns);
                 self.convert_outcome(out, now_ns)
             }
-            AppInput::Scroll { pos, delta, modifiers, presentation, input_ns: _, now_ns } => {
+            AppInput::Scroll { pos, delta, gesture, modifiers, presentation, input_ns, now_ns } => {
                 let (scene_seq, captured) = input_geometry(presentation.as_deref());
-                let out = self.host.scroll_event_for_scene(pos, delta, modifiers, now_ns, scene_seq, captured);
+                let scroll = ctk::ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers).with_gesture(gesture, input_ns);
+                let out = self.host.scroll_event_for_scene(scroll, scene_seq, captured);
                 self.convert_outcome(out, now_ns)
             }
             AppInput::Key { key: ctk::KeyEvent::Modifiers(modifiers), .. } => {
@@ -2703,7 +2704,7 @@ mod tests {
         let target = frame.direct_scroll_targets.iter().find(|target| target.viewport_rect.contains(point) && target.max_scroll_y >= 40.).expect("mounted tool scroll");
         let mut receipt = ctk_runtime::state::PresentedHitSnapshot::default();
         receipt.scene_seq = 1;
-        let out = app.handle_input(AppInput::Scroll { presentation: Some(Arc::new(receipt)), pos: point, delta: [0., 40.], modifiers: Default::default(), input_ns: 2, now_ns: 2 });
+        let out = app.handle_input(AppInput::Scroll { presentation: Some(Arc::new(receipt)), pos: point, delta: [0., 40.], gesture: ctk::ScrollGesture::Detent, modifiers: Default::default(), input_ns: 2, now_ns: 2 });
         assert!(out.consumed && !out.dirty.rebuild);
         app.notify(AppEvent::ScrollOffsetSync { key: target.key, offset_y: 40. });
         let future = app.build_scene(viewport, 1., 3);
@@ -2745,9 +2746,9 @@ mod tests {
     }
 
     #[test]
-    fn routed_canvas_wheel_and_touchpad_scroll_drive_the_shared_camera_mapping() {
+    fn routed_canvas_wheel_and_touchpad_scroll_drive_the_shared_camera_mapping_and_platform_momentum_never_pans_it() {
         use ctk::KeyModifiers;
-        use ctk_runtime::router::{ContentEventSink, InputRouter, RouterInput, ScrollMotion, ScrollSource, dispatch_content_action};
+        use ctk_runtime::router::{ContentEventSink, InputRouter, RouterInput, ScrollDelta, ScrollMotion, ScrollPhase, ScrollSource, dispatch_content_action};
         use ctk_runtime::state::{CompSender, RuntimeCore, ShellUiMsg, ShellUiSender};
         use layer_ui::ScrollAmount::{Detents, Pixels};
 
@@ -2782,6 +2783,16 @@ mod tests {
             let camera = (routed.state().camera.zoom, routed.state().camera.translation);
             assert_ne!(camera, before, "{motion:?} must move the camera");
             assert_eq!(camera, (reference.state().camera.zoom, reference.state().camera.translation), "{motion:?}");
+        }
+        for phase in [ScrollPhase::Momentum, ScrollPhase::MomentumEnd] {
+            let mut routed = measured_preset(viewport, Platform::Gtk, layer_ui::WorkspacePreset::initial(Platform::Gtk, false), scale).0;
+            let before = (routed.state().camera.zoom, routed.state().camera.translation);
+            let momentum = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([12., -30.]), phase };
+            router.handle(scroll([800., 500.], momentum, plain), |a| { dispatch_content_action(Some(&sink), a); });
+            let OwnerMsg::Scroll(content) = inbox.try_recv().unwrap() else { panic!("expected canvas scroll") };
+            crate::owner_state::scroll_canvas(&mut routed, content, scale).unwrap();
+            assert_eq!((routed.state().camera.zoom, routed.state().camera.translation), before,
+                "{phase:?}: the canvas stops with the fingers, so a pen that lands next draws on a still canvas");
         }
         router.handle(scroll([100., 500.], ScrollMotion::wheel([0, 120]), plain), |_| panic!("chrome wheel reached the canvas"));
         assert!(matches!(ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { delta_logical: [0., 48.], .. })));

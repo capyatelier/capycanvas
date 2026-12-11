@@ -44,13 +44,13 @@ pub struct ContactInput {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollSource { Wheel, Touchpad }
+pub enum ScrollSource { Wheel, Touchpad, Unknown }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ScrollDelta { Value120([i32; 2]), Pixels([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ScrollPhase { Update, End }
+pub enum ScrollPhase { Update, End, Unknown, Momentum, MomentumEnd }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollMotion {
@@ -67,7 +67,7 @@ impl ScrollMotion {
     }
 
     pub const fn pixels(source: ScrollSource, delta: [f32; 2]) -> Self {
-        Self { source, delta: ScrollDelta::Pixels(delta), phase: ScrollPhase::Update }
+        Self { source, delta: ScrollDelta::Pixels(delta), phase: ScrollPhase::Unknown }
     }
 
     pub fn ui_delta_logical(self, page_height: Option<f32>) -> [f32; 2] {
@@ -77,6 +77,32 @@ impl ScrollMotion {
                 [x as f32 / 120.0 * Self::UI_DETENT_PX, y as f32 / 120.0 * step]
             }
             ScrollDelta::Pixels(delta) => delta,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct ScrollStream {
+    last_ns: Option<u64>,
+    precise: bool,
+}
+
+impl ScrollStream {
+    const NOTCH_PX: f32 = 40.0;
+
+    fn gesture(&mut self, motion: ScrollMotion, time_ns: u64) -> ctk::ScrollGesture {
+        let fresh = self.last_ns.replace(time_ns).is_none_or(|last| time_ns.saturating_sub(last) > ctk::SCROLL_GESTURE_GAP_NS);
+        self.precise = match (motion.source, motion.delta) {
+            (ScrollSource::Wheel, _) => false,
+            (ScrollSource::Touchpad, _) => true,
+            (ScrollSource::Unknown, ScrollDelta::Pixels([x, y])) if fresh => x.abs().max(y.abs()) < Self::NOTCH_PX,
+            (ScrollSource::Unknown, _) => self.precise,
+        };
+        match (self.precise, motion.phase) {
+            (false, _) => ctk::ScrollGesture::Detent,
+            (true, ScrollPhase::Update) => ctk::ScrollGesture::Held,
+            (true, ScrollPhase::Unknown | ScrollPhase::Momentum) => ctk::ScrollGesture::Stream,
+            (true, ScrollPhase::End | ScrollPhase::MomentumEnd) => ctk::ScrollGesture::Lift,
         }
     }
 }
@@ -343,6 +369,7 @@ pub struct InputRouter {
     tooltip_generation: Option<u64>,
     dismissed_transient: Option<u64>,
     arbiter: ContactArbiter,
+    scroll_stream: ScrollStream,
 }
 
 impl InputRouter {
@@ -374,6 +401,7 @@ impl InputRouter {
             tooltip_generation: None,
             dismissed_transient: None,
             arbiter: ContactArbiter::default(),
+            scroll_stream: ScrollStream::default(),
         }
     }
 
@@ -1187,14 +1215,15 @@ impl InputRouter {
                     return;
                 }
                 self.flush_touch(&mut emit);
+                let gesture = self.scroll_stream.gesture(motion, time_ns);
                 let to_content = !self.pointer_captured_by_ui();
                 let content = ContentScroll {
                     position_physical: Point::<WindowLogical>::from_array(pos).to_physical(OutputScale::new(scale)).to_array(),
                     motion, modifiers, time_ns,
                 };
                 if delta_logical[0].abs() <= 1e-4 && delta_logical[1].abs() <= 1e-4 {
-                    if to_content && !self.hits_ui(pos) { emit(RouterAction::ContentScroll(content)); }
-                    return;
+                    if to_content && !self.hits_ui(pos) { emit(RouterAction::ContentScroll(content)); return; }
+                    if gesture == ctk::ScrollGesture::Detent { return; }
                 }
                 let Some(presentation) = self.shared.ui.pin_presented_scene_at(pos) else {
                     if to_content { emit(RouterAction::ContentScroll(content)); }
@@ -1211,7 +1240,7 @@ impl InputRouter {
                         .direct_scrolls
                         .lock()
                         .unwrap()
-                        .apply_axis(scene_seq, pos, delta_logical, input_seq);
+                        .apply_axis(scene_seq, pos, delta_logical, input_seq, gesture != ctk::ScrollGesture::Detent);
                     if let Some((scene_seq, key, id, offset_y)) = direct {
                         let _ = self.comp_tx.send(CompMsg::CancelScrollFling(key));
                         let _ = self.comp_tx.send(CompMsg::ScrollTo {
@@ -1227,6 +1256,7 @@ impl InputRouter {
                     presentation: Some(presentation),
                     position_logical: pos,
                     delta_logical,
+                    gesture,
                     modifiers,
                     input_ns: time_ns,
                     input_seq,
@@ -2867,6 +2897,50 @@ mod tests {
         };
         assert!((detent - 900f32.powf(2.0 / 3.0)).abs() < 1e-3, "a wheel detent scrolls page^(2/3) like GTK, got {detent}");
         assert!(matches!(f.ui_rx.try_recv().unwrap(), ShellUiMsg::Scroll { delta_logical, .. } if (delta_logical[1] - detent).abs() < 1e-3));
+    }
+
+    #[test]
+    fn scroll_streams_reach_the_ui_as_notches_touchpad_gestures_and_lifts() {
+        let mut f = RouterFixture::new();
+        let scroll = crate::state::push_test_scroll(&mut ctk_scene::ScrollTree::new(), TransformId::ROOT);
+        let regions = Arc::clone(&f.shared.ui.presented_hits().regions);
+        f.shared.ui.publish_presented_hits_arc(8, regions);
+        f.shared.ui.direct_scrolls.lock().unwrap().update(8, vec![DirectScrollTarget {
+            key: ScrollAreaKey(4), scroll_id: scroll, viewport_rect: Rect::new(0.0, 0.0, 300.0, 900.0),
+            offset_y: 10.0, max_scroll_y: 200.0, axis: ctk::GestureAxis::Vertical,
+        }]);
+        let web = |dy| ScrollMotion::pixels(ScrollSource::Unknown, [0.0, dy]);
+        let lift = ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::End };
+        let ms = 1_000_000;
+        let stream = [
+            (web(3.0), 0), (web(5.5), 8), (lift, 16),
+            (web(100.0), 200), (web(4.0), 210),
+            (web(4.0), 400),
+            (ScrollMotion::wheel([0, 120]), 600),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 2.0]), phase: ScrollPhase::Update }, 610),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 1.5]), phase: ScrollPhase::Momentum }, 626),
+            (ScrollMotion { source: ScrollSource::Touchpad, delta: ScrollDelta::Pixels([0.0, 0.0]), phase: ScrollPhase::MomentumEnd }, 642),
+        ];
+        let mut gestures = Vec::new();
+        for (motion, at) in stream {
+            f.send(RouterInput::Scroll { surface: None, position_logical: Some([120.0, 200.0]), scale: 1.0, motion, modifiers: KeyModifiers::default(), time_ns: at * ms });
+            gestures.extend(f.ui_rx.try_iter().filter_map(|msg| match msg { ShellUiMsg::Scroll { gesture, .. } => Some(gesture), _ => None }));
+        }
+        use ctk::ScrollGesture::{Detent, Held, Lift, Stream};
+        assert_eq!(gestures, [Stream, Stream, Lift, Detent, Detent, Stream, Detent, Held, Stream, Lift],
+            "small browser deltas are a touchpad, a large first delta is a notch for its whole stream, platform momentum streams until it ends, and a lift with no motion still reaches the UI");
+
+        f.shared.ui.direct_scrolls.lock().unwrap().update(9, vec![DirectScrollTarget {
+            key: ScrollAreaKey(4), scroll_id: scroll, viewport_rect: Rect::new(0.0, 0.0, 300.0, 900.0),
+            offset_y: 190.0, max_scroll_y: 200.0, axis: ctk::GestureAxis::Vertical,
+        }]);
+        let regions = Arc::clone(&f.shared.ui.presented_hits().regions);
+        f.shared.ui.publish_presented_hits_arc(9, regions);
+        let _ = f.comp_rx.try_iter().count();
+        f.send(RouterInput::Scroll { surface: None, position_logical: Some([120.0, 200.0]), scale: 1.0,
+            motion: ScrollMotion::pixels(ScrollSource::Touchpad, [0.0, 25.0]), modifiers: KeyModifiers::default(), time_ns: 700 * ms });
+        assert!(f.comp_rx.try_recv().is_err(), "a touchpad scroll past the end is left to the scroll view's rubber band");
+        assert!(matches!(f.ui_rx.try_recv(), Ok(ShellUiMsg::Scroll { gesture: Stream, .. })));
     }
 
     #[test]

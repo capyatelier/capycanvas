@@ -742,6 +742,195 @@ mod tests {
         assert_eq!(path.first().copied(), Some(0.0), "low motion snaps an overdrag back to the edge at once");
     }
 
+    struct TouchpadRig {
+        scene: SceneTransaction,
+        binding: crate::widget::scrollbar::ScrollBinding,
+        scroll: crate::component::ScrollView,
+    }
+
+    const MS: u64 = 1_000_000;
+    const LATE_TIMER_NS: u64 = 30 * MS;
+
+    impl TouchpadRig {
+        fn at(start: f32) -> Self {
+            let mut scene = SceneTransaction::empty(ctk_scene::Size::new(200.0, 400.0), 1.0);
+            let transform_id = scene.transforms.push(Some(TransformId::ROOT), [0.0, 0.0], [1.0, 1.0]);
+            let scroll_id = scene.scrolls.push(ctk_scene::ScrollNode {
+                offset: ctk_scene::SyncedScrollOffset::default(), content_size: ctk_scene::Size::new(200.0, 1400.0),
+                viewport_size: ctk_scene::Size::new(200.0, 400.0), transform: transform_id,
+            });
+            let binding = crate::widget::scrollbar::ScrollBinding {
+                built_offset_y: start, scroll_id, transform_id, viewport_rect: Rect::new(0.0, 0.0, 200.0, 400.0),
+                max_scroll_y: 1000.0, axis: contact_gestures::Axis::Vertical,
+            };
+            let mut scroll = crate::component::ScrollView::new(ScrollAreaKey(9));
+            scroll.on_binding(binding);
+            scroll.sync_offset(start, Some(1000.0));
+            Self { scene, binding, scroll }
+        }
+
+        fn send(&mut self, gesture: crate::ScrollGesture, delta: f32, at_ms: u64) -> Vec<Effect> {
+            let input = crate::ScrollInput::new([100.0, 200.0], [0.0, delta], at_ms * MS).with_gesture(gesture, at_ms * MS);
+            self.scroll.handle_scroll::<()>(&input, self.binding).effects_vec()
+        }
+
+        fn stream(&mut self, gesture: crate::ScrollGesture, deltas: &[f32], from_ms: u64, every_ms: u64) -> Vec<f32> {
+            deltas.iter().enumerate().map(|(i, delta)| {
+                self.send(gesture, *delta, from_ms + every_ms * i as u64);
+                self.scroll.offset_y()
+            }).collect()
+        }
+
+        fn release_after_gap(&mut self) -> (u64, Vec<Effect>) {
+            let late = self.scroll.scroll_release_due().expect("a touchpad stream waits for its fingers to lift") + LATE_TIMER_NS;
+            (late, self.scroll.release_scroll::<()>(late).effects_vec())
+        }
+
+        fn glide(&mut self, effects: &[Effect], from_ns: u64, frame_ns: u64) -> (ScrollFlingAnim, Vec<f32>) {
+            let fling = effects.iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the lift glides on the compositor");
+            let mut comp = CompositorMotionState::new();
+            comp.start_scroll_fling(fling);
+            let (mut now, mut path) = (from_ns, Vec::new());
+            while comp.is_active() && now < from_ns + 5_000 * MS {
+                now += frame_ns;
+                path.extend(comp.apply_and_step(now, &mut self.scene).scroll_updates.iter().map(|(_, y)| *y));
+            }
+            assert!(!comp.is_active(), "the glide comes to rest");
+            (fling, path)
+        }
+    }
+
+    fn starts_glide(effects: &[Effect]) -> bool { effects.iter().any(|e| matches!(e, Effect::StartFling(_))) }
+
+    #[test]
+    fn a_touchpad_stream_that_ends_without_platform_momentum_glides_on_and_decays_to_rest() {
+        for (lift, frame) in [(true, 16_666_667), (false, 16_666_667), (true, 8_333_333), (false, 8_333_333)] {
+            let mut rig = TouchpadRig::at(200.0);
+            let gesture = if lift { crate::ScrollGesture::Held } else { crate::ScrollGesture::Stream };
+            let shown = rig.stream(gesture, &[3.0, 7.0, 10.0, 12.0, 12.5, 13.0, 12.5, 12.0, 11.5, 11.0], 0, 8);
+            assert_eq!(*shown.last().unwrap(), 200.0 + 104.5, "the fingers move the grid one to one, easing off a little before they lift");
+            let (lifted_ns, effects) = if lift {
+                assert_eq!(rig.scroll.scroll_release_due(), None, "resting fingers that will report their lift never time out");
+                (80 * MS, rig.send(crate::ScrollGesture::Lift, 0.0, 80))
+            } else {
+                let released = rig.release_after_gap();
+                assert!(rig.send(crate::ScrollGesture::Lift, 0.0, 200).is_empty(), "a late lift leaves the glide alone");
+                released
+            };
+            let (fling, path) = rig.glide(&effects, lifted_ns, frame);
+            assert!(fling.velocity_y > 1000.0, "lift {lift}: the glide carries the fingers' speed, {}", fling.velocity_y);
+            assert!(path.windows(2).all(|pair| pair[1] >= pair[0]), "lift {lift}: the glide keeps going the same way: {path:?}");
+            let steps: Vec<f32> = path.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            assert!(steps.windows(2).all(|pair| pair[1] <= pair[0] + 1e-3), "lift {lift}: the glide slows down: {steps:?}");
+            assert!(*path.last().unwrap() > 304.5 + 150.0 && *path.last().unwrap() < 1000.0, "lift {lift}: it glides on and rests inside the range: {path:?}");
+            assert_eq!(*path.last().unwrap(), fling.settle.target(), "lift {lift}: it rests where the curve ends");
+        }
+    }
+
+    #[test]
+    fn platform_momentum_is_applied_as_sent_and_never_boosted() {
+        let mut rig = TouchpadRig::at(200.0);
+        let fingers = [4.0, 9.0, 12.0, 12.0];
+        let momentum: Vec<f32> = (1..=40).map(|i| 12.0 * 0.92_f32.powi(i)).collect();
+        let deltas: Vec<f32> = fingers.iter().copied().chain(momentum.iter().copied()).collect();
+        let shown = rig.stream(crate::ScrollGesture::Stream, &deltas, 0, 16);
+        let sent: f32 = deltas.iter().sum();
+        assert!((shown.last().unwrap() - (200.0 + sent)).abs() < 1e-3, "every momentum event moves the grid by exactly its delta");
+        let (_, effects) = rig.release_after_gap();
+        assert!(!starts_glide(&effects), "the platform's own glide is not extended: {effects:?}");
+        assert!((rig.scroll.offset_y() - (200.0 + sent)).abs() < 1e-3, "the grid stays where the platform left it");
+    }
+
+    #[test]
+    fn mouse_wheel_notches_step_and_never_glide() {
+        let mut rig = TouchpadRig::at(200.0);
+        for at in 0..5 {
+            let effects = rig.send(crate::ScrollGesture::Detent, 120.0, at * 16);
+            assert!(effects.contains(&Effect::CancelFling(ScrollAreaKey(9))) && !starts_glide(&effects));
+        }
+        assert_eq!(rig.scroll.offset_y(), 800.0);
+        assert_eq!(rig.scroll.scroll_release_due(), None, "a notch never waits for a lift");
+        rig.send(crate::ScrollGesture::Detent, 400.0, 100);
+        assert_eq!(rig.scroll.offset_y(), 1000.0, "a notch stops at the end without overscrolling");
+    }
+
+    #[test]
+    fn a_new_touch_wheel_click_or_touchpad_scroll_stops_a_glide() {
+        let touch = crate::PointerSource::Touch { id: 1 };
+        let mouse = crate::PointerSource::Mouse { button: crate::MouseButton::Primary };
+        for interrupt in 0..4 {
+            let mut rig = TouchpadRig::at(200.0);
+            rig.stream(crate::ScrollGesture::Held, &[6.0, 12.0, 14.0, 14.0, 15.0], 0, 8);
+            let lift = rig.send(crate::ScrollGesture::Lift, 0.0, 40);
+            let fling = lift.iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).expect("the lift glides");
+            let mut comp = CompositorMotionState::new();
+            comp.start_scroll_fling(fling);
+            comp.apply_and_step(60 * MS, &mut rig.scene);
+            let area = Some((rig.binding.scroll_id, rig.binding.transform_id, 1000.0));
+            let pointer = |source| crate::PointerEvent::from_source(source, crate::PointerPhase::Down, [100.0, 200.0], [200.0, 400.0], 70 * MS);
+            let effects = match interrupt {
+                0 => rig.scroll.handle_pointer::<()>(&pointer(touch), area).effects_vec(),
+                1 => rig.scroll.handle_pointer::<()>(&pointer(mouse), area).effects_vec(),
+                2 => rig.send(crate::ScrollGesture::Detent, 120.0, 70),
+                _ => rig.send(crate::ScrollGesture::Held, 2.0, 70),
+            };
+            comp.apply_effects(&effects);
+            assert!(!comp.is_active(), "interrupt {interrupt} stops the glide: {effects:?}");
+        }
+    }
+
+    #[test]
+    fn a_touchpad_glide_into_the_end_overshoots_within_a_bound_and_settles_exactly_at_the_edge() {
+        let spring = crate::settle::CAROUSEL_SPRING;
+        let omega = (spring.stiffness / spring.mass).sqrt();
+        for frame in [16_666_667, 8_333_333] {
+            let mut rig = TouchpadRig::at(700.0);
+            rig.stream(crate::ScrollGesture::Held, &[8.0, 16.0, 20.0, 20.0, 20.0, 20.0], 0, 8);
+            let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 48);
+            let (fling, path) = rig.glide(&effects, 48 * MS, frame);
+            let peak = path.iter().copied().fold(f32::MIN, f32::max);
+            let bound = fling.velocity_y / (omega * std::f32::consts::E);
+            assert!(peak > 1000.0 && peak - 1000.0 <= bound, "the glide carries a little past the end, at most {bound}: {peak}");
+            let after = path.iter().position(|y| *y == peak).unwrap();
+            assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25), "it returns without bouncing back past the edge: {path:?}");
+            assert_eq!((fling.settle.target(), *path.last().unwrap()), (1000.0, 1000.0), "it settles exactly at the end");
+        }
+    }
+
+    #[test]
+    fn a_touchpad_scroll_past_the_edge_resists_springs_back_and_new_input_takes_over_the_spring() {
+        let mut rig = TouchpadRig::at(0.0);
+        let shown = rig.stream(crate::ScrollGesture::Held, &[-20.0; 10], 0, 8);
+        let over: Vec<f32> = shown.iter().map(|y| -y).collect();
+        assert!(over.windows(2).all(|pair| pair[1] > pair[0]) && over[9] < 200.0, "the grid follows the fingers past the top, less than they move: {over:?}");
+        let steps: Vec<f32> = over.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(steps.windows(2).all(|pair| pair[1] < pair[0]), "each further pixel gives less: {steps:?}");
+        let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 80);
+        let (fling, path) = rig.glide(&effects, 80 * MS, 8_333_333);
+        assert_eq!((fling.settle.target(), *path.last().unwrap()), (0.0, 0.0), "it springs back exactly to the top");
+        assert!(path.iter().all(|y| *y <= 0.25), "the spring never passes the top: {path:?}");
+
+        let mut rig = TouchpadRig::at(0.0);
+        rig.stream(crate::ScrollGesture::Held, &[-20.0; 10], 0, 8);
+        let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 80);
+        let fling = effects.iter().find_map(|e| match e { Effect::StartFling(f) => Some(*f), _ => None }).unwrap();
+        let mut comp = CompositorMotionState::new();
+        comp.start_scroll_fling(fling);
+        let mut spring_at = 0.0;
+        for frame in 1..=3 {
+            for (_, y) in comp.apply_and_step(80 * MS + frame * 8_333_333, &mut rig.scene).scroll_updates {
+                rig.scroll.sync_offset(y, Some(1000.0));
+                spring_at = y;
+            }
+        }
+        assert!(spring_at < -1.0, "the spring is still under way: {spring_at}");
+        let effects = rig.send(crate::ScrollGesture::Held, 1.0, 110);
+        comp.apply_effects(&effects);
+        assert!(!comp.is_active(), "new fingers stop the spring: {effects:?}");
+        let held = rig.scroll.offset_y();
+        assert!(held < 0.0 && (held - spring_at).abs() < 1.0, "the fingers pick the grid up where the spring had it: {held} vs {spring_at}");
+    }
+
     #[test]
     fn sync_from_preserves_running_progress_and_never_resurrects_settled_motion() {
         let mut scene = SceneTransaction::empty(ctk_scene::Size::new(400.0, 400.0), 1.0);

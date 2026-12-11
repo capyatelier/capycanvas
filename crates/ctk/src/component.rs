@@ -346,6 +346,7 @@ pub struct Components<C: Component> {
     arbiter: ContactArbiter,
     deadlines: Vec<(u64, u64, Update<C::Msg>)>,
     held_pointer: Option<(u64, PointerEvent)>,
+    precise_scroll: Option<PreciseScrollOwner<C::Target, C::Key>>,
     interaction: InteractionState<C::Key, C::Target>,
     transitions: RefCell<ControlTransitions<C::Key>>,
     retired: Vec<crate::retained::RetiredSurface<C::Key>>,
@@ -363,7 +364,7 @@ impl<C: Component> Components<C> {
             entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
-            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, interaction: InteractionState::default(),
+            dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
             transitions: RefCell::new(ControlTransitions::new()), retired: Vec::new(),
             a11y_owners: RefCell::new(Arc::default()), declares_a11y: true,
         }
@@ -542,7 +543,19 @@ impl<C: Component> Components<C> {
             .filter_map(|g| g.deadline())
             .chain(self.deadlines.iter().map(|(_, due, _)| *due))
             .chain(self.held_pointer.as_ref().map(|(due, _)| *due))
+            .chain(self.precise_scroll.as_ref().and_then(|owner| owner.release_ns))
             .min()
+    }
+
+    pub(crate) fn release_idle_scroll(&mut self, ctx: &mut C::EventCtx<'_>, now_ns: u64) -> Update<C::Msg> {
+        if self.precise_scroll.as_ref().and_then(|owner| owner.release_ns).is_none_or(|due| due > now_ns) { return Update::ignored(); }
+        let Some(owner) = self.precise_scroll.take() else { return Update::ignored() };
+        self.release_scroll_view(ctx, &owner.hit, now_ns)
+    }
+
+    fn release_scroll_view(&mut self, ctx: &mut C::EventCtx<'_>, hit: &RoutedHit<C::Target, C::Key>, now_ns: u64) -> Update<C::Msg> {
+        let Some(&idx) = self.index.get(&hit.owner) else { return Update::ignored() };
+        self.entries[idx].scroll_view(ctx, &hit.target).map_or_else(Update::ignored, |view| view.release_scroll(now_ns))
     }
 
     pub(crate) fn hold_pointer(&mut self, event: PointerEvent, due_ns: Option<u64>) {
@@ -1144,15 +1157,19 @@ impl<C: Component> Components<C> {
                         let ev = &ev.delivered(activate_on == crate::ActivateOn::Press, declared.and_then(|(_, handle)| handle), 0);
                         let (routed, rect) =
                             hit_ref.map_or((None, Rect::ZERO), |(r, rect)| (Some(r), *rect));
+                        let mut stopped = Update::ignored();
                         if let Some(r) = routed && let Some(b) = C::scroll_area(ctx, &r.target)
                             && ev.gesture.is_none_or(|g| g == Intent::Drag(b.axis))
                             && let Some(view) = entries[idx].scroll_view(ctx, &r.target) {
                             view.on_binding(b);
                             let update = view.handle_pointer(ev, Some((b.scroll_id, b.transform_id, b.max_scroll_y)));
                             if update.consumed { return update; }
+                            stopped = update;
                         }
                         let state = Interaction::PRESSED.with(Interaction::HOVER, !is_touch);
-                        entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, state))
+                        let mut handled = entries[idx].handle(ctx, routed, rect, ComponentInput::Pointer(ev, state));
+                        handled.merge(stopped);
+                        handled
                     }
                     PointerPhase::Move | PointerPhase::Up => {
                         let stayed = interaction.stays_within_press_slop(lane, ev);
@@ -1248,18 +1265,26 @@ impl<C: Component> Components<C> {
 
     pub fn route_wheel(
         &mut self, ctx: &mut C::EventCtx<'_>, hits: &OwnedHits<C::Target, C::Key>, scrolls: &[crate::ScrollHitOffset], input: &crate::ScrollInput,
-    ) -> Option<Update<C::Msg>> {
+    ) -> Option<Update<C::Msg>> where C::Target: Clone + PartialEq {
         let mut path = hits.hit_path_for(input.pos, scrolls, None).peekable();
         if !path.peek().is_some_and(|(hit, _)| self.target_is_live(&hit.target)) { return None; }
         for (hit, rect) in path {
             let Some(&idx) = self.index.get(&hit.owner) else { continue };
-            if C::takes_wheel(ctx, &hit.target) {
+            if input.delta != [0.0; 2] && C::takes_wheel(ctx, &hit.target) {
                 let update = self.route_input(&hit.owner, ctx, Some(hit), rect, ComponentInput::Scroll(input));
                 if update.consumed { return Some(update); }
             } else if let Some(b) = C::scroll_area(ctx, &hit.target).filter(|b| b.max_scroll_y > 0.0)
-                && let Some(view) = self.entries[idx].scroll_view(ctx, &hit.target) {
+                && let Some(key) = self.entries[idx].scroll_view(ctx, &hit.target).map(|view| view.key()) {
+                let mut update = match self.precise_scroll.take() {
+                    Some(previous) if previous.key != key => self.release_scroll_view(ctx, &previous.hit, input.now_ns),
+                    _ => Update::ignored(),
+                };
+                let view = self.entries[idx].scroll_view(ctx, &hit.target)?;
                 view.on_binding(b);
-                return Some(view.handle_wheel(wheel_delta(b.axis, input.delta), b.max_scroll_y));
+                update.merge(view.handle_scroll(input, b));
+                self.precise_scroll = view.has_scroll_gesture()
+                    .then(|| PreciseScrollOwner { hit: RoutedHit::clone(hit), key, release_ns: view.scroll_release_due() });
+                return Some(update);
             }
         }
         None
@@ -1745,6 +1770,8 @@ struct ThumbDragState {
 
 const SCROLL_DECELERATION: f32 = 4.0;
 const SCROLL_REACH: f32 = 400.0;
+pub const SCROLL_GESTURE_GAP_NS: u64 = 40_000_000;
+const DECAY_RUN: usize = 6;
 
 pub fn scroll_settle_spec(max_scroll_y: f32, reach: f32) -> crate::SettleSpec {
     let edge = crate::settle::Zone::Resist { max_travel: reach.max(1.0), stiffness: crate::settle::RUBBER_BAND };
@@ -1776,6 +1803,40 @@ struct ScrollDragState {
 }
 
 #[derive(Clone, Debug)]
+struct PreciseScrollOwner<T, K> {
+    hit: RoutedHit<T, K>,
+    key: ScrollAreaKey,
+    release_ns: Option<u64>,
+}
+
+#[derive(Clone, Debug)]
+struct PreciseScroll {
+    drag: ScrollDragState,
+    travel: f32,
+    input_ns: u64,
+    speeds: [f32; DECAY_RUN],
+    held: bool,
+}
+
+impl PreciseScroll {
+    fn scroll(&mut self, spec: &crate::SettleSpec, delta: f32, input: &crate::ScrollInput) -> Option<f32> {
+        let elapsed = input.input_ns.saturating_sub(self.input_ns);
+        (self.input_ns, self.drag.now_ns, self.held) = (input.input_ns, input.now_ns, input.gesture == crate::ScrollGesture::Held);
+        if delta == 0.0 { return None; }
+        if elapsed > 0 {
+            self.speeds.rotate_left(1);
+            self.speeds[DECAY_RUN - 1] = delta.abs() * 1e9 / elapsed as f32;
+        }
+        self.travel += delta;
+        Some(self.drag.settle.drag_at(spec, self.drag.start_raw_y + self.travel, input.input_ns, input.now_ns, false))
+    }
+
+    fn decaying(&self) -> bool {
+        self.speeds[0] > 0.0 && self.speeds.windows(2).all(|pair| pair[1] <= pair[0]) && self.speeds[DECAY_RUN - 1] < self.speeds[0]
+    }
+}
+
+#[derive(Clone, Debug)]
 pub struct ScrollView {
     key: ScrollAreaKey,
     offset_y: f32,
@@ -1783,6 +1844,7 @@ pub struct ScrollView {
     built_offset_y: f32,
     rebuild_threshold: f32,
     drag: Option<ScrollDragState>,
+    precise: Option<PreciseScroll>,
     thumb_drag: Option<ThumbDragState>,
     revision: u64,
     bound: Option<ScrollBinding>,
@@ -1794,7 +1856,7 @@ impl ScrollView {
     pub fn new(key: ScrollAreaKey) -> Self {
         Self {
             key, offset_y: 0.0, overshoot: 0.0, built_offset_y: 0.0,
-            rebuild_threshold: 44.0, drag: None, thumb_drag: None, revision: 0, bound: None,
+            rebuild_threshold: 44.0, drag: None, precise: None, thumb_drag: None, revision: 0, bound: None,
         }
     }
 
@@ -1816,7 +1878,7 @@ impl ScrollView {
     pub fn sync_offset(&mut self, offset_y: f32, max_scroll_y: Option<f32>) -> bool {
         let clamped = max_scroll_y.map_or(offset_y.max(0.0), |m| offset_y.clamp(0.0, m.max(0.0)));
         self.offset_y = clamped;
-        self.overshoot = if self.drag.is_some() { 0.0 } else { offset_y - clamped };
+        self.overshoot = if self.drag.is_some() || self.precise.is_some() { 0.0 } else { offset_y - clamped };
         let needs_rebuild = (clamped - self.built_offset_y).abs() >= self.rebuild_threshold;
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         needs_rebuild
@@ -1873,7 +1935,10 @@ impl ScrollView {
                     if event.gesture.is_some() && let Some(drag) = self.drag.as_mut() { drag.moved = true; }
                     update
                 }
-                _ => Update::ignored(),
+                _ => {
+                    self.precise = None;
+                    Update::ignored().with_effect(Effect::CancelFling(self.key))
+                }
             },
             PointerPhase::Move => self.move_drag(event),
             PointerPhase::Up => self.end_drag(event),
@@ -1886,9 +1951,9 @@ impl ScrollView {
     pub fn on_binding(&mut self, binding: ScrollBinding) {
         self.bound = Some(binding);
         let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
-        if self.drag.is_none() { self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0)); }
+        if self.drag.is_none() && self.precise.is_none() { self.offset_y = self.offset_y.clamp(0.0, max_scroll_y.max(0.0)); }
         self.built_offset_y = built_offset_y.clamp(0.0, max_scroll_y.max(0.0));
-        if let Some(drag) = self.drag.as_mut() {
+        for drag in self.drag.iter_mut().chain(self.precise.as_mut().map(|precise| &mut precise.drag)) {
             drag.scroll_id = scroll_id;
             drag.transform_id = Some(transform_id);
             drag.max_scroll_y = max_scroll_y;
@@ -1901,6 +1966,7 @@ impl ScrollView {
         max_scroll_y: f32,
         resp: &mut Update<Msg>,
     ) {
+        self.precise = None;
         let next = offset_y.clamp(0.0, max_scroll_y.max(0.0));
         let needs_rebuild = self.sync_offset(next, Some(max_scroll_y));
         resp.push_effect(Effect::ScrollTo(self.key, next));
@@ -1944,6 +2010,50 @@ impl ScrollView {
         resp
     }
 
+    pub fn handle_scroll<Msg>(&mut self, input: &crate::ScrollInput, binding: ScrollBinding) -> Update<Msg> {
+        let delta = wheel_delta(binding.axis, input.delta);
+        match input.gesture {
+            crate::ScrollGesture::Detent => return self.handle_wheel(delta, binding.max_scroll_y),
+            crate::ScrollGesture::Lift if self.precise.is_none() && delta == 0.0 => return Update::consumed(),
+            _ => {}
+        }
+        let spec = scroll_settle_spec(binding.max_scroll_y, self.reach());
+        let mut resp = Update::consumed();
+        if self.precise.is_none() {
+            resp.push_effect(Effect::CancelFling(self.key));
+            self.offset_y += std::mem::take(&mut self.overshoot);
+            let mut settle = crate::DragSettle::at(self.offset_y);
+            settle.press_at(input.input_ns, input.now_ns);
+            let drag = ScrollDragState {
+                axis: binding.axis, scroll_id: binding.scroll_id, transform_id: Some(binding.transform_id), max_scroll_y: binding.max_scroll_y,
+                origin_y: 0.0, start_raw_y: spec.raw(self.offset_y), settle, moved: true, now_ns: input.now_ns,
+            };
+            self.precise = Some(PreciseScroll { drag, travel: 0.0, input_ns: input.input_ns, speeds: [0.0; DECAY_RUN], held: false });
+        }
+        if let Some(shown) = self.precise.as_mut().and_then(|precise| precise.scroll(&spec, delta, input)) {
+            self.show_held(shown, binding.max_scroll_y, &mut resp);
+        }
+        if input.gesture == crate::ScrollGesture::Lift { resp.merge(self.release_scroll(input.now_ns)); }
+        resp
+    }
+
+    pub fn has_scroll_gesture(&self) -> bool { self.precise.is_some() }
+
+    pub fn scroll_release_due(&self) -> Option<u64> {
+        self.precise.as_ref().filter(|precise| !precise.held).map(|precise| precise.drag.now_ns.saturating_add(SCROLL_GESTURE_GAP_NS))
+    }
+
+    pub fn release_scroll<Msg>(&mut self, now_ns: u64) -> Update<Msg> {
+        let Some(mut precise) = self.precise.take() else { return Update::ignored() };
+        let spec = scroll_settle_spec(precise.drag.max_scroll_y, self.reach());
+        let handoff = precise.drag.settle.release_handoff(&spec, None, precise.input_ns, now_ns);
+        let velocity = if precise.decaying() { 0.0 } else { handoff.velocity[0] };
+        let mut resp = Update::consumed().with_rebuild();
+        self.start_settle(precise.drag, handoff.from[0], velocity, handoff.start_ns, now_ns, &mut resp);
+        self.revision = self.revision.wrapping_add(1);
+        resp
+    }
+
     pub(crate) fn begin_drag<Msg>(
         &mut self,
         scroll_id: ScrollId,
@@ -1951,6 +2061,7 @@ impl ScrollView {
         max_scroll_y: f32,
         event: &PointerEvent,
     ) -> Update<Msg> {
+        self.precise = None;
         let overshoot = std::mem::take(&mut self.overshoot);
         self.offset_y += overshoot;
         let mut settle = crate::DragSettle::at(self.offset_y);
@@ -1982,12 +2093,16 @@ impl ScrollView {
         (drag.moved, drag.now_ns) = (true, event.now_ns);
         let max = drag.max_scroll_y;
         let shown = drag.settle.drag_at(&scroll_settle_spec(max, reach), drag.start_raw_y + dy_total, device_ns, event.now_ns, false);
+        self.show_held(shown, max, &mut resp);
+        resp
+    }
+
+    fn show_held<Msg>(&mut self, shown: f32, max_scroll_y: f32, resp: &mut Update<Msg>) {
         self.offset_y = shown;
-        let needs_rebuild = (shown.clamp(0.0, max.max(0.0)) - self.built_offset_y).abs() >= self.rebuild_threshold;
+        let needs_rebuild = (shown.clamp(0.0, max_scroll_y.max(0.0)) - self.built_offset_y).abs() >= self.rebuild_threshold;
         if needs_rebuild { self.revision = self.revision.wrapping_add(1); }
         resp.push_effect(Effect::ScrollTo(self.key, shown));
         resp.rebuild |= needs_rebuild;
-        resp
     }
 
     pub(crate) fn end_drag<Msg>(&mut self, event: &PointerEvent) -> Update<Msg> {

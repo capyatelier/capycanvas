@@ -38,7 +38,7 @@ pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, EdgeBackStep, EdgeBackTrack, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeSpec, SwipeStep, SwipeTrack};
 pub use drag::{DirectDrag, DirectGlides, DirectStep, DirectSwipe, PullDragStep};
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SliderController, wheel_delta,
+    BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{
@@ -47,7 +47,7 @@ pub use coords::{
 pub use dispatch::{
     CaptureCursorPolicy, CaptureTransition, ContactArbiter, ContactDevice, ContactLane, DEFAULT_DOUBLE_CLICK_DIST, DEFAULT_DOUBLE_CLICK_NS,
     DoubleClickPolicy, DoubleClickTracker, Effect, MouseButton, AckedSeq, OptimisticValue, ActivateOn, Activation, ContainerDrag, ContainerHandle,
-    PalmPolicy, PointerEvent, PointerPhase, PointerSource, ScrollInput, TouchDecision, button_pointer_update, click_button_pointer,
+    PalmPolicy, PointerEvent, PointerPhase, PointerSource, ScrollGesture, ScrollInput, TouchDecision, button_pointer_update, click_button_pointer,
 };
 pub use epoch::{
     DesiredPlatformState, Epoch, PlatformDiff, PlatformReconciler, PopupSlot, PopupSurfaceSpec, ShellEpochs,

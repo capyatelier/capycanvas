@@ -102,7 +102,7 @@ impl WorkspaceHost {
         self.pointer_hover_with(pos, pos.map(|_| ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }), KeyModifiers::default(), now)
     }
     pub(super) fn scroll_event(&mut self, pos: [f32; 2], delta: [f32; 2], now: u64) -> crate::UiEventOutcome {
-        self.scroll_event_for_scene(pos, delta, KeyModifiers::default(), now, 0, None)
+        self.scroll_event_for_scene(ctk::ScrollInput::new(pos, delta, now), 0, None)
     }
     pub(crate) fn menu_row_center(&self, row: ctk_scene::Rect) -> [f32; 2] {
         let body = self.target_rect(TargetQuery::PopupMenu).unwrap();

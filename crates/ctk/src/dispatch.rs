@@ -345,12 +345,23 @@ impl<T> DoubleClickTracker<T> {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ScrollGesture {
+    #[default]
+    Detent,
+    Held,
+    Stream,
+    Lift,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ScrollInput {
     pub pos: [f32; 2],
     pub delta: [f32; 2],
     pub modifiers: KeyModifiers,
     pub now_ns: u64,
+    pub gesture: ScrollGesture,
+    pub input_ns: u64,
 }
 
 impl ScrollInput {
@@ -360,11 +371,19 @@ impl ScrollInput {
             delta,
             modifiers: KeyModifiers { ctrl: false, shift: false, alt: false, logo: false, primary_modifier: crate::text_edit::PrimaryModifier::Control },
             now_ns,
+            gesture: ScrollGesture::Detent,
+            input_ns: now_ns,
         }
     }
 
     pub const fn with_modifiers(mut self, modifiers: KeyModifiers) -> Self {
         self.modifiers = modifiers;
+        self
+    }
+
+    pub const fn with_gesture(mut self, gesture: ScrollGesture, input_ns: u64) -> Self {
+        self.gesture = gesture;
+        self.input_ns = input_ns;
         self
     }
 }

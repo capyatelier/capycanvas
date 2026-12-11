@@ -1734,18 +1734,16 @@ impl WorkspaceHost {
         self.record_popup_rename_invoker(opener_mount, &win);
         self.finish_outcome(win, now_ns)
     }
-    pub fn scroll_event_for_scene(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+    pub fn scroll_event_for_scene(&mut self, scroll: ScrollInput, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
+        let now_ns = scroll.now_ns;
         let revealed = self.state.shell.observe_wheel(now_ns);
-        let mut out = self.route_scroll(pos, delta, modifiers, now_ns, scene_seq, captured);
-        out.needs_rebuild |= revealed;
-        out
-    }
-    fn route_scroll(&mut self, pos: [f32; 2], delta: [f32; 2], modifiers: KeyModifiers, now_ns: u64, scene_seq: u64, captured: Option<&[(ScrollAreaKey, f32)]>) -> UiEventOutcome {
-        let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome::default(); };
-        let (scroll, focused) = (ScrollInput::new(pos, delta, now_ns).with_modifiers(modifiers), self.components.focused_node());
+        let Some(layout) = self.input_layout_at(scene_seq, captured) else { return UiEventOutcome { needs_rebuild: revealed, ..UiEventOutcome::default() }; };
+        let focused = self.components.focused_node();
         let win = ctk::dispatch_wheel(&mut self.components, &mut self.state, &layout.hits, &scroll, &self.scroll_offsets,
             |s, offsets| CapyEventCtx::with_layout(s, layout.clone(), offsets, focused, now_ns));
-        self.finish_outcome(win, now_ns)
+        let mut out = self.finish_outcome(win, now_ns);
+        out.needs_rebuild |= revealed;
+        out
     }
     pub fn update_snapshot(&mut self, next: Arc<UiSnapshot>, now_ns: u64) -> bool {
         ctk::style::text_measure::shared_resident_fonts().set_locale(next.settings.localization.language().tag());

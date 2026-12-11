@@ -717,6 +717,7 @@ impl DirectScrollState {
         pos: [f32; 2],
         delta: [f32; 2],
         input_seq: u64,
+        overscrolls: bool,
     ) -> Option<(u64, ScrollAreaKey, ScrollId, f32)> {
         if self.scene_seq == 0 || self.scene_seq != scene_seq {
             return None;
@@ -728,7 +729,12 @@ impl DirectScrollState {
             |t| t.max_scroll_y,
         )?;
         let target = &mut self.targets[idx];
-        let next = (target.offset_y + ctk::wheel_delta(target.axis, delta)).clamp(0.0, target.max_scroll_y.max(0.0));
+        let range = 0.0..=target.max_scroll_y.max(0.0);
+        let unclamped = target.offset_y + ctk::wheel_delta(target.axis, delta);
+        if overscrolls && !(range.contains(&target.offset_y) && range.contains(&unclamped)) {
+            return None;
+        }
+        let next = unclamped.clamp(*range.start(), *range.end());
         if (next - target.offset_y).abs() <= 1e-4 {
             return None;
         }
@@ -1265,6 +1271,7 @@ pub enum ShellUiMsg {
         presentation: Option<Arc<PresentedHitSnapshot>>,
         position_logical: [f32; 2],
         delta_logical: [f32; 2],
+        gesture: ctk::ScrollGesture,
         modifiers: KeyModifiers,
         input_ns: u64,
         input_seq: u64,
@@ -1393,6 +1400,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 presentation,
                 position_logical,
                 delta_logical,
+                gesture,
                 modifiers,
                 input_ns,
                 input_seq,
@@ -1401,6 +1409,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> From<ShellUiMsg
                 presentation,
                 position_logical,
                 delta_logical,
+                gesture,
                 modifiers,
                 input_ns,
                 input_seq,
@@ -1482,6 +1491,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         pins: u32,
         position_logical: [f32; 2],
         delta_logical: [f32; 2],
+        gesture: ctk::ScrollGesture,
         modifiers: KeyModifiers,
         input_ns: u64,
         input_seq: u64,
@@ -1814,22 +1824,25 @@ mod tests {
                 },
             ],
         );
-        assert!(scrolls.apply_axis(9, [100.0, 100.0], [0.0, 20.0], 1).is_none());
-        let first = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 25.0], 10).unwrap();
+        assert!(scrolls.apply_axis(9, [100.0, 100.0], [0.0, 20.0], 1, false).is_none());
+        let first = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 25.0], 10, false).unwrap();
         assert_eq!(first, (9, ScrollAreaKey(1), tx14, 35.0));
         scrolls.sync_offset(9, ScrollAreaKey(1), 15.0, 8, |_, _| panic!("stale input"));
-        let second = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 5.0], 11).unwrap();
+        let second = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 5.0], 11, false).unwrap();
         assert_eq!(second, (9, ScrollAreaKey(1), tx14, 40.0));
         scrolls.sync_offset(9, ScrollAreaKey(1), 20.0, 12, |_, offset| assert_eq!(offset, 20.0));
-        let third = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 40.0], 13).unwrap();
+        let third = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 40.0], 13, false).unwrap();
         assert_eq!(third, (9, ScrollAreaKey(1), tx14, 50.0));
-        assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 10.0], 14).is_none());
+        assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 10.0], 14, false).is_none());
         let mut sent = Vec::new();
         scrolls.sync_offset(9, ScrollAreaKey(1), 68.0, 15, |_, offset| sent.push(offset));
         scrolls.sync_offset(9, ScrollAreaKey(1), -24.0, 16, |_, offset| sent.push(offset));
         assert_eq!(sent, [68.0, -24.0], "a scroll view's resisted overdrag reaches the compositor as the view shows it");
-        let wheel = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 4.0], 17).unwrap();
+        assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 4.0], 17, true).is_none(), "a touchpad scroll from an overdrag stays with the scroll view");
+        let wheel = scrolls.apply_axis(9, [900.0, 200.0], [0.0, 4.0], 17, false).unwrap();
         assert_eq!(wheel.3, 0.0, "a wheel scroll from an overdrag lands inside the range");
+        assert_eq!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 30.0], 18, true).map(|applied| applied.3), Some(30.0));
+        assert!(scrolls.apply_axis(9, [900.0, 200.0], [0.0, 30.0], 19, true).is_none(), "a touchpad scroll past the edge stays with the scroll view");
     }
 
     #[test]

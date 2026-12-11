@@ -82,6 +82,7 @@ pub enum AppInput {
         presentation: Option<Arc<crate::state::PresentedHitSnapshot>>,
         pos: [f32; 2],
         delta: [f32; 2],
+        gesture: ctk::ScrollGesture,
         modifiers: KeyModifiers,
         input_ns: u64,
         now_ns: u64,
@@ -403,7 +404,7 @@ pub enum UiCoalesceKey {
     PointerMove(PointerSource),
     PointerHover(Option<PointerSource>),
     PopupMotion(PopupSlot, u64),
-    Scroll(usize, [u32; 2], KeyModifiers),
+    Scroll(usize, [u32; 2], bool, KeyModifiers),
     ScrollSync(ScrollAreaKey),
 }
 
@@ -425,9 +426,9 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for Ui
             UiMsg::PopupPointerMotion { slot, generation, .. } => {
                 UiCoalesceKey::PopupMotion(*slot, *generation)
             }
-            UiMsg::Scroll { presentation, position_logical, modifiers, .. } => {
+            UiMsg::Scroll { presentation, position_logical, gesture, modifiers, .. } => {
                 let identity = presentation.as_ref().map_or(0, |receipt| Arc::as_ptr(receipt) as usize);
-                UiCoalesceKey::Scroll(identity, position_logical.map(f32::to_bits), *modifiers)
+                UiCoalesceKey::Scroll(identity, position_logical.map(f32::to_bits), *gesture == ctk::ScrollGesture::Detent, *modifiers)
             }
             UiMsg::ScrollSync { key, .. } => UiCoalesceKey::ScrollSync(*key),
             _ => return Coalesce::Barrier,
@@ -452,10 +453,11 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for Ui
                 *input_seq = (*input_seq).max(seq);
             }
             (
-                UiMsg::Scroll { pins, position_logical, delta_logical, modifiers, input_ns, input_seq, .. },
+                UiMsg::Scroll { pins, position_logical, delta_logical, gesture, modifiers, input_ns, input_seq, .. },
                 UiMsg::Scroll {
                     position_logical: pos,
                     delta_logical: delta,
+                    gesture: later_gesture,
                     pins: later_pins,
                     modifiers: mods,
                     input_ns: ns,
@@ -467,6 +469,7 @@ impl<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> ModelMsg for Ui
                 *pins = pins.saturating_add(later_pins);
                 delta_logical[0] += delta[0];
                 delta_logical[1] += delta[1];
+                *gesture = later_gesture;
                 *modifiers = mods;
                 *input_ns = (*input_ns).max(ns);
                 *input_seq = (*input_seq).max(seq);
@@ -996,6 +999,7 @@ impl<App: CtkApp> UiLoop<App> {
                 pins,
                 position_logical: pos,
                 delta_logical: delta,
+                gesture,
                 modifiers,
                 input_ns,
                 input_seq,
@@ -1003,7 +1007,7 @@ impl<App: CtkApp> UiLoop<App> {
                 let scene_seq = presentation.as_ref().map_or(0, |receipt| receipt.scene_seq);
                 self.latest_input_ns = self.latest_input_ns.max(input_ns);
                 DispatchedMsg::Input {
-                    input: AppInput::Scroll { presentation, pos, delta, modifiers, input_ns, now_ns: now },
+                    input: AppInput::Scroll { presentation, pos, delta, gesture, modifiers, input_ns, now_ns: now },
                     input_ns,
                     input_seq,
                     pinned_scene_seq: (scene_seq != 0).then_some((scene_seq, pins)),
@@ -1392,7 +1396,7 @@ pub(crate) mod tests {
             let pos = [x, 3.0];
             let presentation = shared.ui.pin_presented_scene_at(pos).unwrap();
             messages.push(UiMsg::<u32, ()>::from(crate::state::ShellUiMsg::Scroll {
-                presentation: Some(presentation), position_logical: pos, delta_logical: [0., 1.],
+                presentation: Some(presentation), position_logical: pos, delta_logical: [0., 1.], gesture: ctk::ScrollGesture::Detent,
                 modifiers: KeyModifiers::default(), input_seq: 1, input_ns: 1,
             }));
         }
@@ -1424,6 +1428,7 @@ pub(crate) mod tests {
             pins: 0,
             position_logical: [5.0, 6.0],
             delta_logical: [0.0, dy],
+            gesture: ctk::ScrollGesture::Detent,
             modifiers: KeyModifiers::default(),
             input_ns: ns,
             input_seq: ns,
@@ -2211,6 +2216,7 @@ pub(crate) mod tests {
                 pins: 0,
                 position_logical: [15.0, 25.0],
                 delta_logical: [0.0, 24.0],
+                gesture: ctk::ScrollGesture::Detent,
                 modifiers: KeyModifiers::default(),
                 input_ns: 160,
                 input_seq: 4,

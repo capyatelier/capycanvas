@@ -64,7 +64,10 @@ impl CanvasTouch {
 pub(crate) fn scroll_canvas<R: layer_render::CanvasRenderer>(
     session: &mut layer_ui::UiSession<R>, scroll: ctk_runtime::router::ContentScroll, scale: f32,
 ) -> Result<layer_ui::UiChange, String> {
-    use ctk_runtime::router::ScrollDelta;
+    use ctk_runtime::router::{ScrollDelta, ScrollPhase};
+    if matches!(scroll.motion.phase, ScrollPhase::Momentum | ScrollPhase::MomentumEnd) {
+        return Ok(layer_ui::UiChange::default());
+    }
     let amount = match scroll.motion.delta {
         ScrollDelta::Value120(value120) => layer_ui::ScrollAmount::Detents(value120.map(|v| v as f32 / 120.0)),
         ScrollDelta::Pixels(pixels) => layer_ui::ScrollAmount::Pixels(pixels),
