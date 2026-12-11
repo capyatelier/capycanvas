@@ -47,6 +47,7 @@ pub async fn web5_open_and_save(save_text: String) -> Result<String, JsValue> {
     let services = WebServices::new(Vec::new());
     let opened = completed(|done| { let _ = services.choose_files(request(FileChooserMode::Open { multiple: false }), Box::new(done)); }).await;
     let Ok(FileChoice::Selected(files)) = opened else { return Err(JsValue::from_str(&format!("open: {opened:?}"))) };
+    files[0].ensure_readable().await.map_err(|error| JsValue::from_str(&error.to_string()))?;
     let mut text = String::new();
     files[0].read().and_then(|mut input| input.read_to_string(&mut text)).map_err(|error| JsValue::from_str(&error.to_string()))?;
     let saved = completed(|done| { let _ = services.choose_files(request(FileChooserMode::Save { name: "saved.txt".into() }), Box::new(done)); }).await;
@@ -60,12 +61,16 @@ pub fn web7_listen_for_launched_files() -> js_sys::Promise {
     js_sys::Promise::new(&mut |resolve, _| {
         let resolve = std::cell::RefCell::new(Some(resolve));
         ctk_web::on_launch_files(move |files| {
-            let mut text = String::new();
-            let read = files.first().map(|file| file.read().and_then(|mut input| input.read_to_string(&mut text)));
-            let summary = format!("{} {}:{text}:{}", files.len(), files.first().map_or("", |file| file.name()), read.is_some_and(|read| read.is_ok()));
-            if let Some(resolve) = resolve.borrow_mut().take() {
+            let Some(resolve) = resolve.borrow_mut().take() else { return };
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut text = String::new();
+                let read = match files.first() {
+                    Some(file) => file.ensure_readable().await.is_ok() && file.read().and_then(|mut input| input.read_to_string(&mut text)).is_ok(),
+                    None => false,
+                };
+                let summary = format!("{} {}:{text}:{read}", files.len(), files.first().map_or("", |file| file.name()));
                 let _ = resolve.call1(&JsValue::NULL, &summary.into());
-            }
+            });
         });
     })
 }
