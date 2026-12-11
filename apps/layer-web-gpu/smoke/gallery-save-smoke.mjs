@@ -72,7 +72,7 @@ try {
   await loaded;
   await until(`!document.getElementById('launch') && !!document.querySelector('.ctk-a11y [role=button]')`, 'launch');
   await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
-  const newDrawing = await until(control(/^New(?:…|$)/), 'the gallery offers New');
+  const newDrawing = await until(control(/^New(?: drawing)?$/), 'the gallery offers New');
   await new Promise(resolve => setTimeout(resolve, 2000));
   await cdp.settle();
   await press(newDrawing);
