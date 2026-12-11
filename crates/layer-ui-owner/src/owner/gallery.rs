@@ -2874,6 +2874,9 @@ impl OwnerRuntime {
         stack: Option<String>,
         save_folder: FolderId,
     ) {
+        if self.gallery.state.import_progress.as_ref().is_some_and(|progress| progress.quiet) {
+            return;
+        }
         self.gallery
             .state
             .pending_drawings
@@ -10869,11 +10872,13 @@ mod tests {
     }
 
     #[test]
-    fn starter_drawings_import_without_a_progress_bar() {
+    fn starter_drawings_import_without_showing_progress() {
         let (dir, _, mut owner) = start_starter_gallery("starter-progress", |_| {}, true);
         let gallery = &owner.runtime().gallery;
+        let localization = owner.session().localization();
         assert!(gallery.state.import_progress.is_some());
-        assert!(gallery.state.view(gallery.capabilities, false, owner.session().localization()).import_progress.is_none());
+        assert!(gallery.state.view(gallery.capabilities, false, localization).import_progress.is_none());
+        assert!(!gallery.state.visible_items(localization).iter().any(|item| matches!(item, GalleryItem::Drawing(drawing) if drawing.importing)));
         owner.hold_lane("capy-gallery-import", false);
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.active_import.is_none() && owner.runtime().gallery.state.drawings.len() == 3
