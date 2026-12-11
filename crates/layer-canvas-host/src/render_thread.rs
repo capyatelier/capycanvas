@@ -317,6 +317,7 @@ fn publish_host_demand(report: &FrameReport, demand: FrameDemand, wake: &Arc<dyn
 }
 const STEP_BUDGET: u32 = 32;
 const CANVAS_QUIET: Duration = Duration::from_millis(50);
+const INK_SETTLE: Duration = Duration::from_millis(100);
 #[derive(Clone)]
 struct WorkerWait {
     clock: Arc<dyn RuntimeClock>,
@@ -743,32 +744,53 @@ fn frame_requests_ink(dabs: &[Dab], previous: Option<&Overlays>, next: &Overlays
         })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InkReadiness {
+    Settling,
+    Navigating,
+    Inking,
+}
+
 struct SurfacePresentation {
     navigation_mode: wgpu::PresentMode,
     navigation_usage: wgpu::TextureUsages,
     ink_shared: bool,
-    shared: bool,
+    readiness: InkReadiness,
 }
 
 impl SurfacePresentation {
     fn new(navigation_mode: wgpu::PresentMode, navigation_usage: wgpu::TextureUsages, ink_shared: bool) -> Self {
-        Self { navigation_mode, navigation_usage, ink_shared, shared: ink_shared }
+        Self { navigation_mode, navigation_usage, ink_shared, readiness: InkReadiness::Settling }
     }
 
     fn request_ink(&mut self) {
-        if self.ink_shared {
-            self.shared = true;
+        self.readiness = InkReadiness::Inking;
+    }
+
+    fn settling(&self) -> bool {
+        self.ink_shared && self.readiness == InkReadiness::Settling
+    }
+
+    fn settle(&mut self) {
+        if self.readiness == InkReadiness::Settling {
+            self.readiness = InkReadiness::Inking;
         }
     }
 
     fn mode(&mut self, presented: Option<ViewState>, view: ViewState) -> wgpu::PresentMode {
-        if !self.ink_shared {
-            return self.navigation_mode;
+        if self.readiness == InkReadiness::Inking && presented.is_some_and(|presented| presented != view) {
+            self.readiness = InkReadiness::Navigating;
         }
-        if presented.is_some_and(|presented| presented != view) {
-            self.shared = false;
-        }
-        if self.shared {
+        self.current()
+    }
+
+    fn ui_mode(&mut self) -> wgpu::PresentMode {
+        self.readiness = InkReadiness::Settling;
+        self.current()
+    }
+
+    fn current(&self) -> wgpu::PresentMode {
+        if self.ink_shared && self.readiness == InkReadiness::Inking {
             wgpu::PresentMode::SharedDemandRefresh
         } else {
             self.navigation_mode
@@ -2401,6 +2423,7 @@ struct Worker {
     config: wgpu::SurfaceConfiguration,
     presentation: SurfacePresentation,
     presented_view: Option<ViewState>,
+    presented_at: Option<web_time::Instant>,
     surface_configured: bool,
     view_color: crate::display_color::ViewColor,
     last_view: Option<ViewState>,
@@ -2602,6 +2625,7 @@ impl Worker {
                 }
             };
             if queued.is_none() {
+                self.settle_ink(!pending_frames.is_empty());
                 let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
                 let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
                 if canvas_present || chrome_present {
@@ -3172,6 +3196,7 @@ impl Worker {
             presentation: SurfacePresentation::new(config.present_mode, config.usage, ink_shared),
             config,
             presented_view: None,
+            presented_at: None,
             surface_configured: false,
             last_view: None,
             pending_presentation: None,
@@ -3237,7 +3262,8 @@ impl Worker {
         let screen = if self.hdr_encoding.is_some() { Some(stamp.after(Duration::from_millis(100))) }
             else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
-        screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp)).min()
+        screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp))
+            .chain(self.ink_settle_deadline().map(|due| stamp.ns(due))).min()
     }
     fn publish_presented(&mut self, report: &FrameReport) -> bool {
         let showing = self.renderer.showing_drawing();
@@ -3680,6 +3706,19 @@ impl Worker {
                 || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
     }
 
+    fn ink_settle_deadline(&self) -> Option<web_time::Instant> {
+        self.presentation.settling().then_some(self.presented_at?).map(|presented| presented + INK_SETTLE)
+    }
+
+    fn settle_ink(&mut self, frames_pending: bool) {
+        if !frames_pending && !self.pending_present && !self.chrome_unshown() && self.renderer.showing_drawing()
+            && self.composed_chrome().is_none_or(|chrome| !chrome.canvas_idle())
+            && self.ink_settle_deadline().is_some_and(|due| due <= web_time::Instant::now()) {
+            self.presentation.settle();
+            self.pending_present = true;
+        }
+    }
+
     fn presents_chrome_alone(&self) -> bool {
         self.composed_chrome().is_none()
             || self.last_canvas_draw.is_none_or(|draw| draw.elapsed() >= self.canvas_quiet_after())
@@ -3828,25 +3867,13 @@ impl Worker {
 
     fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) -> Result<(), String> {
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
-        let Some(target) = self.acquire_target(view)? else { return Ok(()) };
+        let present_mode = self.presentation.ui_mode();
+        let Some(target) = self.acquire_target(view, present_mode)? else { return Ok(()) };
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
-        let held = !chrome.canvas_idle() && self.presenter.encode_held(&self.renderer, &mut encoder, &target_view, view).map_err(error)?;
         let overlay = self.chrome_overlay(chrome, frame);
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("UI before the first canvas frame"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &target_view, resolve_target: None, depth_slice: None,
-                ops: wgpu::Operations { load: if held { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) }, store: wgpu::StoreOp::Store },
-            })],
-            ..Default::default()
-        });
-        if let Some((pipeline, group, _, _, _)) = &overlay {
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group, &[]);
-            pass.draw(0..3, 0..1);
-        }
-        drop(pass);
+        self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, !chrome.canvas_idle(),
+            overlay.as_ref().map(|(pipeline, group, _, _, _)| (pipeline, group))).map_err(error)?;
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
         let scale = OutputScale::new(frame.scale);
@@ -3884,13 +3911,14 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
+        let present_mode = self.presentation.mode(self.presented_view, view);
         #[cfg(any(test, feature = "test-support"))]
         let acquired = match timing.as_deref_mut() {
-            Some(timing) => timing.acquire(|| self.acquire_target(view))?,
-            None => self.acquire_target(view)?,
+            Some(timing) => timing.acquire(|| self.acquire_target(view, present_mode))?,
+            None => self.acquire_target(view, present_mode)?,
         };
         #[cfg(not(any(test, feature = "test-support")))]
-        let acquired = self.acquire_target(view)?;
+        let acquired = self.acquire_target(view, present_mode)?;
         let Some(surface) = acquired else {
             self.pending_present = true;
             return Ok(false);
@@ -3904,7 +3932,7 @@ impl Worker {
         Ok(true)
     }
 
-    fn acquire_target(&mut self, view: ViewState) -> Result<Option<AcquiredCanvasTarget>, String> {
+    fn acquire_target(&mut self, view: ViewState, present_mode: wgpu::PresentMode) -> Result<Option<AcquiredCanvasTarget>, String> {
         if !self.child.attached() {
             return Ok(None);
         }
@@ -3930,7 +3958,6 @@ impl Worker {
         } else {
             [view.width_px, view.height_px]
         };
-        let present_mode = self.presentation.mode(self.presented_view, view);
         if !self.surface_configured || [self.config.width, self.config.height] != target_extent || self.config.present_mode != present_mode
             || self.child.buffer_quarter_turns() != self.presenter.quarter_turns() {
             self.config.present_mode = present_mode;
@@ -4079,6 +4106,7 @@ impl Worker {
                 });
                 if presented {
                     self.presented_view = Some(camera);
+                    self.presented_at = Some(web_time::Instant::now());
                     if let Some(ready) = ready {
                         let now_ns = self.platform.monotonic_ns;
                         self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));

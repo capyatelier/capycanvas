@@ -1817,24 +1817,38 @@ impl ViewportPresenter {
             self.held=None;self.held_draw=None;
         }
     }
-    pub fn encode_held(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, target:&wgpu::TextureView, view:ViewState)->Result<bool,GpuRasterError> {
+    pub fn encode_ui(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, target:&wgpu::TextureView, view:ViewState,
+        canvas:bool, overlay:Option<(&wgpu::RenderPipeline,&wgpu::BindGroup)>)->Result<(),GpuRasterError> {
+        let held=if canvas {self.prepare_held(renderer,encoder,view)?} else {None};
+        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("UI over the held canvas"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
+            view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
+            depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
+        if let (Some(navigator),Some(draw))=(held,&self.held_draw) {
+            draw.draw(&self.recipes.transition,&mut pass,0);
+            if let Some(rect)=navigator {
+                pass.set_scissor_rect(rect.min_x(),rect.min_y(),rect.width(),rect.height());
+                draw.draw(&self.recipes.transition,&mut pass,2);
+                let size=target.texture().size();
+                pass.set_scissor_rect(0,0,size.width,size.height);
+            }
+        }
+        if let Some((pipeline,group))=overlay {
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0,group,&[]);
+            pass.draw(0..3,0..1);
+        }
+        Ok(())
+    }
+    fn prepare_held(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, view:ViewState)->Result<Option<Option<crate::pixel_rect::PixelRect>>,GpuRasterError> {
         let presented=self.presented_drawing.is_some_and(|drawing|drawing.showing && drawing.document==renderer.presentation.document);
         self.release_stale_held(renderer,view,presented);
-        let Some(held)=self.held.as_ref().filter(|held|held.canvas.is_some() && self.recipes.transition.pipeline.ready()) else {return Ok(false);};
+        let Some(held)=self.held.as_ref().filter(|held|held.canvas.is_some() && self.recipes.transition.pipeline.ready()) else {return Ok(None);};
         let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
         let uploaded=draw.update(&mut self.uploads,encoder,layer_render::CanvasFade {drawing:Some(1.),navigator:held.navigator.as_ref().map(|_|1.)});
         self.uploads.finish_raw(encoder);
         uploaded?;
         held.retain_until_complete(&renderer.device,encoder);
-        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("held canvas under the UI"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
-            view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
-            depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
-        draw.draw(&self.recipes.transition,&mut pass,0);
-        if let Some((_,rect))=&held.navigator {
-            pass.set_scissor_rect(rect.min_x(),rect.min_y(),rect.width(),rect.height());
-            draw.draw(&self.recipes.transition,&mut pass,2);
-        }
-        Ok(true)
+        Ok(Some(held.navigator.as_ref().map(|(_,rect)|*rect)))
     }
     pub fn adopt_held(&mut self, held:Option<crate::HeldCanvas>) {
         self.held=held.filter(|held|held.device==*self.transition_device && held.format==self.format && held.encoding==self.color);

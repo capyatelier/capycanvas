@@ -87,10 +87,11 @@ workflow to browser file access and download handling.
 Android draws pen strokes into one retained Vulkan shared-demand image
 (`VK_KHR_shared_presentable_image`), redrawing only the damaged regions. The
 display can read while the app writes, so ink can tear; the trade is lower pen
-latency. Camera changes switch to FIFO presentation. A new paint contact or a
-workspace gesture with an unchanged camera and viewport can return to shared
-presentation. A camera or viewport change revokes that workspace gesture's
-eligibility until it ends; another layout update cannot switch it back.
+latency. A new canvas worker, such as the one opening another drawing starts,
+presents through FIFO, so its held-canvas frames and dissolve are never
+front-buffered; the drawing switches to shared presentation once it has been
+still for 100 ms, so the first stroke needs no switch. Frames that show the UI without the canvas
+present through FIFO. Camera changes switch to FIFO until the next paint contact.
 Buffered navigation permits two GPU frames in flight. Driver presentation
 backpressure can still delay the canvas owner; the tier tables record that
 response cost separately from presented frame rate.

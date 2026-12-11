@@ -3437,31 +3437,41 @@ fn reopened_standalone_navigator_clears_stale_image_and_publishes_refresh_on_idl
 }
 
 #[test]
-fn surface_presentation_stays_in_navigation_mode_across_pauses_until_ink_arrives() {
+fn surface_presentation_front_buffers_only_settled_or_inking_canvas_frames() {
     let v0 = ViewState { width_px: 1920, height_px: 1200, document_to_surface: [1., 0., 0., 1., 0., 0.] };
     let v1 = ViewState { document_to_surface: [1., 0., 0., 1., 24., -12.], ..v0 };
     let v2 = ViewState { document_to_surface: [1., 0., 0., 1., 48., -24.], ..v0 };
-    let mut presentation = SurfacePresentation::new(wgpu::PresentMode::Fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, true);
+    let (fifo, shared) = (wgpu::PresentMode::Fifo, wgpu::PresentMode::SharedDemandRefresh);
+    let mut presentation = SurfacePresentation::new(fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, true);
 
-    assert_eq!(presentation.mode(None, v0), wgpu::PresentMode::SharedDemandRefresh);
-    assert_eq!(presentation.mode(Some(v0), v0), wgpu::PresentMode::SharedDemandRefresh);
-    assert_eq!(presentation.mode(Some(v0), v1), wgpu::PresentMode::Fifo);
-    assert_eq!(presentation.mode(Some(v1), v1), wgpu::PresentMode::Fifo);
-    assert_eq!(presentation.mode(Some(v1), v2), wgpu::PresentMode::Fifo);
-    assert_eq!(presentation.mode(Some(v2), v2), wgpu::PresentMode::Fifo);
+    assert_eq!(presentation.ui_mode(), fifo, "a new worker presents the gallery and the open flight buffered");
+    assert_eq!(presentation.mode(None, v0), fifo, "the dissolve into a new drawing stays buffered");
+    assert_eq!(presentation.mode(Some(v0), v1), fifo, "a camera move before settling keeps settling");
+    assert!(presentation.settling());
+    presentation.settle();
+    assert!(!presentation.settling());
+    assert_eq!(presentation.mode(Some(v1), v1), shared, "the settled drawing waits for the pen front-buffered");
+
+    assert_eq!(presentation.mode(Some(v1), v2), fifo);
+    assert_eq!(presentation.mode(Some(v2), v2), fifo, "navigation stays buffered across pauses");
+    presentation.settle();
+    assert_eq!(presentation.mode(Some(v2), v2), fifo, "only ink leaves navigation");
+    presentation.request_ink();
+    assert_eq!(presentation.mode(Some(v2), v2), shared);
 
     presentation.request_ink();
-    assert_eq!(presentation.mode(Some(v2), v2), wgpu::PresentMode::SharedDemandRefresh);
-    assert_eq!(presentation.mode(Some(v2), v2), wgpu::PresentMode::SharedDemandRefresh);
-
+    assert_eq!(presentation.ui_mode(), fifo, "a flight that starts while ink is front-buffered presents buffered");
+    assert!(presentation.settling());
+    assert_eq!(presentation.mode(Some(v2), v2), fifo, "composed flight frames stay buffered until the screen settles");
     presentation.request_ink();
-    assert_eq!(presentation.mode(Some(v2), v1), wgpu::PresentMode::Fifo);
-    assert_eq!(presentation.mode(Some(v1), v1), wgpu::PresentMode::Fifo);
+    assert_eq!(presentation.mode(Some(v2), v2), shared, "a stroke front-buffers at once");
 
-    let mut non_shared = SurfacePresentation::new(wgpu::PresentMode::Fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, false);
+    let mut non_shared = SurfacePresentation::new(fifo, wgpu::TextureUsages::RENDER_ATTACHMENT, false);
+    assert!(!non_shared.settling());
+    non_shared.settle();
     non_shared.request_ink();
-    assert_eq!(non_shared.mode(None, v0), wgpu::PresentMode::Fifo);
-    assert_eq!(non_shared.mode(Some(v0), v0), wgpu::PresentMode::Fifo);
+    assert_eq!(non_shared.mode(None, v0), fifo);
+    assert_eq!(non_shared.ui_mode(), fifo);
 }
 
 #[test]
