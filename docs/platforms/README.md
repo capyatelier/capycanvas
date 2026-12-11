@@ -89,9 +89,11 @@ Android draws pen strokes into one retained Vulkan shared-demand image
 display can read while the app writes, so ink can tear; the trade is lower pen
 latency. A new canvas worker, such as the one opening another drawing starts,
 presents through FIFO, so its held-canvas frames and dissolve are never
-front-buffered; the drawing switches to shared presentation once it has been
-still for 100 ms, so the first stroke needs no switch. Frames that show the UI without the canvas
-present through FIFO. Camera changes switch to FIFO until the next paint contact.
+front-buffered; the drawing switches to shared presentation once the canvas
+screen has been still for 100 ms, so the first stroke needs no switch. The
+gallery, the flights to and from it, and frames that show the UI without the
+canvas present through FIFO; closing a drawing pays its switch on the first
+frame of the close. Camera changes switch to FIFO until the next paint contact.
 Buffered navigation permits two GPU frames in flight. Driver presentation
 backpressure can still delay the canvas owner; the tier tables record that
 response cost separately from presented frame rate.

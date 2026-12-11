@@ -26,6 +26,7 @@ impl<F: Fn() + MaybeSend + MaybeSync> PresentLayer for F {}
 pub trait ComposedLayer: MaybeSend + MaybeSync {
     fn composes(&self) -> bool;
     fn canvas_idle(&self) -> bool { false }
+    fn canvas_hidden(&self) -> bool { false }
     fn latest(&self) -> Option<ComposedFrame>;
     fn take_damage(&self) -> Vec<[u32; 4]>;
     fn commit_configure(&self, _generation: u64, _physical: [u32; 2]) {}

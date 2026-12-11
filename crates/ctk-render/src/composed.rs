@@ -108,6 +108,7 @@ impl Default for CanvasGpuOpening {
 pub struct ComposedChrome {
     composing: AtomicBool,
     canvas_idle: AtomicBool,
+    canvas_hidden: AtomicBool,
     frame: Mutex<Option<ChromeFrame>>,
     damage: Mutex<Vec<PixelRect>>,
     present: Mutex<Option<Present>>,
@@ -129,6 +130,8 @@ impl ComposedChrome {
 
     pub fn set_canvas_idle(&self, idle: bool) { self.canvas_idle.store(idle, Ordering::Release); }
     pub fn canvas_idle(&self) -> bool { self.canvas_idle.load(Ordering::Acquire) }
+    pub fn set_canvas_hidden(&self, hidden: bool) { self.canvas_hidden.store(hidden, Ordering::Release); }
+    pub fn canvas_hidden(&self) -> bool { self.canvas_hidden.load(Ordering::Acquire) }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
 
     pub fn commit_configure(&self, generation: u64, physical: [u32; 2]) -> bool {

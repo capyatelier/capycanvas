@@ -593,6 +593,10 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
         self.0.canvas_idle()
     }
 
+    fn canvas_hidden(&self) -> bool {
+        self.0.canvas_hidden()
+    }
+
     fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {
         self.0.latest().map(|frame| layer_canvas_host::composed::ComposedFrame {
             coverage: pixel_rects(&frame.coverage),

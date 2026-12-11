@@ -1517,7 +1517,9 @@ impl OwnerRuntime {
             active_paper_color,
             &self.localization,
         );
-        self.session.set_gallery_shown(gallery.screen == layer_ui::gallery::ScreenMode::Gallery);
+        let gallery_shown = gallery.screen == layer_ui::gallery::ScreenMode::Gallery;
+        self.session.set_gallery_shown(gallery_shown);
+        self.shared.composed_chrome.set_canvas_hidden(gallery_shown);
         if *snap.gallery != gallery {
             snap.gallery = Arc::new(gallery);
         }

@@ -746,6 +746,7 @@ fn frame_requests_ink(dabs: &[Dab], previous: Option<&Overlays>, next: &Overlays
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InkReadiness {
+    Hidden,
     Settling,
     Navigating,
     Inking,
@@ -777,15 +778,18 @@ impl SurfacePresentation {
         }
     }
 
-    fn mode(&mut self, presented: Option<ViewState>, view: ViewState) -> wgpu::PresentMode {
-        if self.readiness == InkReadiness::Inking && presented.is_some_and(|presented| presented != view) {
-            self.readiness = InkReadiness::Navigating;
-        }
+    fn mode(&mut self, presented: Option<ViewState>, view: ViewState, canvas_shown: bool) -> wgpu::PresentMode {
+        self.readiness = match self.readiness {
+            _ if !canvas_shown => InkReadiness::Hidden,
+            InkReadiness::Hidden => InkReadiness::Settling,
+            InkReadiness::Inking if presented.is_some_and(|presented| presented != view) => InkReadiness::Navigating,
+            readiness => readiness,
+        };
         self.current()
     }
 
-    fn ui_mode(&mut self) -> wgpu::PresentMode {
-        self.readiness = InkReadiness::Settling;
+    fn ui_mode(&mut self, canvas_shown: bool) -> wgpu::PresentMode {
+        self.readiness = if canvas_shown { InkReadiness::Settling } else { InkReadiness::Hidden };
         self.current()
     }
 
@@ -3719,13 +3723,17 @@ impl Worker {
                 || frame.shows_over(self.geometry.map_or(0, |geometry| geometry.epoch), self.last_view.map_or([0, 0], |view| [view.width_px, view.height_px])))
     }
 
+    fn canvas_shown(&self) -> bool {
+        self.composed_chrome().is_none_or(|chrome| !chrome.canvas_hidden() && !chrome.canvas_idle())
+    }
+
     fn ink_settle_deadline(&self) -> Option<web_time::Instant> {
-        self.presentation.settling().then_some(self.presented_at?).map(|presented| presented + INK_SETTLE)
+        (self.presentation.settling() && self.renderer.showing_drawing() && self.canvas_shown())
+            .then_some(self.presented_at?).map(|presented| presented + INK_SETTLE)
     }
 
     fn settle_ink(&mut self, frames_pending: bool) {
-        if !frames_pending && !self.pending_present && !self.chrome_unshown() && self.renderer.showing_drawing()
-            && self.composed_chrome().is_none_or(|chrome| !chrome.canvas_idle())
+        if !frames_pending && !self.pending_present && !self.chrome_unshown()
             && self.ink_settle_deadline().is_some_and(|due| due <= web_time::Instant::now()) {
             self.presentation.settle();
             self.pending_present = true;
@@ -3880,7 +3888,7 @@ impl Worker {
 
     fn present_ui_alone(&mut self, chrome: &Arc<dyn ComposedLayer>, frame: &ComposedFrame) -> Result<(), String> {
         let view = ViewState { width_px: frame.physical[0].max(1), height_px: frame.physical[1].max(1), document_to_surface: [1., 0., 0., 1., 0., 0.] };
-        let present_mode = self.presentation.ui_mode();
+        let present_mode = self.presentation.ui_mode(self.canvas_shown());
         let Some(target) = self.acquire_target(view, present_mode)? else { return Ok(()) };
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
@@ -3924,7 +3932,7 @@ impl Worker {
         #[cfg(any(test, feature = "test-support"))] mut timing: Option<&mut crate::timing::Timing>,
         #[cfg(any(test, feature = "test-support"))] queued_frames_at_chrome_admission: Option<usize>,
     ) -> Result<bool, String> {
-        let present_mode = self.presentation.mode(self.presented_view, view);
+        let present_mode = self.presentation.mode(self.presented_view, view, self.canvas_shown());
         #[cfg(any(test, feature = "test-support"))]
         let acquired = match timing.as_deref_mut() {
             Some(timing) => timing.acquire(|| self.acquire_target(view, present_mode))?,
