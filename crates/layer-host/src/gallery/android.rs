@@ -486,10 +486,9 @@ impl<B: AndroidGalleryBridge + 'static> SafStore<B> {
 
 impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     fn folders(&self) -> Vec<StoreFolder> {
-        let name = (self.folder_name != DEFAULT_FOLDER_NAME).then(|| self.folder_name.clone());
         let mut out = vec![StoreFolder {
             id: FolderId::primary(), role: FolderRole::Primary,
-            kind: GalleryFolderKind::Documents { folder_name: name }, initial_access: GalleryAccessState::Ready,
+            kind: GalleryFolderKind::Documents { folder_name: None }, initial_access: GalleryAccessState::Ready,
         }];
         out.extend(self.fallback.folders());
         for added in self.added.read().unwrap().iter() {
@@ -878,6 +877,18 @@ mod tests {
         assert_eq!(android_shared_folder_name("art.capycanvas.dev", true, Some("Capy Test 42")), "Capy Test 42");
         assert_eq!(android_shared_folder_name("art.capycanvas.dev", false, Some("Capy Test 42")), "Capy Canvas dev");
         assert_eq!(android_shared_folder_name("art.capycanvas.dev", false, Some("../escape")), "Capy Canvas dev");
+    }
+
+    #[test]
+    fn primary_folder_is_documents_whatever_the_shared_folder_is_named() {
+        let root = std::env::temp_dir().join(format!("capy-android-primary-kind-{}", PortableId::random()));
+        fs::create_dir_all(&root).unwrap();
+        let roots = StorageRoots::within(&root.join("app"));
+        let bridge = Arc::new(MockAndroidBridge::new(&root));
+        let store = SafStore::new(bridge, "Capy Canvas Test".into(), &roots);
+        let primary = store.folders().into_iter().find(|folder| folder.id == FolderId::primary()).unwrap();
+        assert_eq!(primary.kind, GalleryFolderKind::Documents { folder_name: None });
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
