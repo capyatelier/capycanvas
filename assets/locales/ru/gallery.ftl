@@ -102,8 +102,6 @@ gallery-action-new-folder = Новая папка
 gallery-action-new-folder-prompt = Новая папка…
 gallery-import-progress = Преобразование { $current } из { $total }
 gallery-import-tile-pending = Преобразование…
-gallery-import-file-title = Импортировать «{ $name }»?
-gallery-import-file-body = Из файла будет создан новый рисунок Capy Canvas. Исходный файл останется без изменений.
 gallery-a11y-importable = { $name }, файл для импорта
 gallery-import-summary-title = { $count ->
     [one] Импортирован { $count } рисунок

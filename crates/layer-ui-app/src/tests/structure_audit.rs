@@ -518,7 +518,6 @@ fn dialog_name(dialog: &OpenDialog<'_>) -> &'static str {
         OpenDialog::BrushLibrarySheet(_) => "BrushLibrarySheet",
         OpenDialog::ImportReport(_) => "ImportReport",
         OpenDialog::ImportSummary(_) => "ImportSummary",
-        OpenDialog::ImportFile(_) => "ImportFile",
     }
 }
 
@@ -541,7 +540,6 @@ fn dialog_intent(dialog: &OpenDialog<'_>) -> layer_ui::DialogIntent {
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::ExportAbr { .. }) => layer_ui::DialogIntent::editor(Some(layer_ui::DialogPrimary::Action)),
         OpenDialog::ImportReport(view) => view.dialog,
         OpenDialog::ImportSummary(view) => view.dialog,
-        OpenDialog::ImportFile(view) => view.dialog,
     }
 }
 

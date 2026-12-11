@@ -98,8 +98,6 @@ gallery-action-new-folder = New folder
 gallery-action-new-folder-prompt = New folder…
 gallery-import-progress = Converting { $current } of { $total }
 gallery-import-tile-pending = Converting…
-gallery-import-file-title = Import “{ $name }”?
-gallery-import-file-body = This converts the file to Capy Canvas format. The original file won’t change.
 gallery-a11y-importable = { $name }, file to import
 gallery-import-summary-title = { $count ->
     [one] Imported { $count } drawing

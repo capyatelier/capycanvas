@@ -384,10 +384,9 @@ pub(crate) struct GalleryOpen {
 
 pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: u64, now_ns: u64) {
     let Some(snap) = state.snapshot.clone().filter(|snap| snap.gallery.screen == ScreenMode::Gallery) else { return };
-    let Some(drawing) = snap.gallery.items.iter().find_map(|item| match item {
-        GalleryItem::Drawing(d) if &d.id == target => Some(d),
-        _ => None,
-    }) else {
+    let Some((item, canvas_size)) =
+        snap.gallery.items.iter().find_map(|item| item.picture().filter(|(id, _)| *id == target).map(|(_, size)| (item, size)))
+    else {
         return;
     };
     let key = gallery_thumb_key(target);
@@ -402,10 +401,10 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
         state.transition_hero_whole = resolve_drawing_texture(state, target);
     }
     state.last_gallery_hero_key = key;
-    state.gallery_open = Some(GalleryOpen { target: target.clone(), ack_floor, canvas_size: drawing.canvas_size });
+    state.gallery_open = Some(GalleryOpen { target: target.clone(), ack_floor, canvas_size });
     let fallback_resolved = state.layout.resolved.is_none().then(|| snap.layout_input.resolve(state.last_viewport));
     let resolved = state.layout.resolved.as_deref().or(fallback_resolved.as_ref());
-    let live_camera = drawing.open_tab.is_some() && snap.gallery.active_drawing.as_ref() == Some(target);
+    let live_camera = matches!(item, GalleryItem::Drawing(d) if d.open_tab.is_some()) && snap.gallery.active_drawing.as_ref() == Some(target);
     let bounds = crate::scene::gallery_canvas_bounds(state, Some(&snap), resolved, state.last_viewport, state.last_scale, live_camera);
     let tile_rect = crate::scene::gallery_tile_paper_rect(state, Some(&snap), resolved, state.last_viewport, key, false, true);
     let reduced_motion = state.reduced_motion_override.unwrap_or(snap.settings.reduced_motion);
@@ -796,8 +795,8 @@ impl GalleryScreenComponent {
 
         let mut entry_preview_rects = HashMap::with_capacity(mounted.item_rects.len());
         for &(index, _, preview) in &mounted.item_rects {
-            if let Some(GalleryItem::Drawing(d)) = gallery.items.get(index) {
-                entry_preview_rects.insert(gallery_thumb_key(&d.id), preview);
+            if let Some((id, _)) = gallery.items.get(index).and_then(GalleryItem::picture) {
+                entry_preview_rects.insert(gallery_thumb_key(id), preview);
             }
         }
 
@@ -1826,7 +1825,7 @@ mod tests {
     }
 
     #[test]
-    fn importable_tile_asks_before_importing_and_never_renames_deletes_or_selects() {
+    fn importable_tile_imports_when_activated_and_never_renames_deletes_or_selects() {
         layer_ui_kit::CapyTheme::install_ui_font();
         ctk::with_shared_measurer(|m| {
             m.fonts().wait_until_ready();
@@ -1875,39 +1874,6 @@ mod tests {
         let _ = host.build_scene(viewport, 1.0, Some(false), 1_060_000_000);
         assert!(gallery_actions(&host.key_event(&key(KEYSYM_SPACE), 1_070_000_000).ops).is_empty());
         assert!(gallery_actions(&host.key_event(&key(KEYSYM_RETURN), 1_080_000_000).ops).is_empty());
-
-        view.select_mode = false;
-        view.import_file_prompt = Some(layer_ui::gallery::GalleryImportFilePromptView {
-            dialog: layer_ui::DialogIntent::alert(),
-            target: target.clone(),
-            title: "Import “Harbour.psd”?".into(),
-            message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
-            confirm_label: "Import".into(),
-            cancel_label: "Cancel".into(),
-        });
-        host.update_snapshot(gallery_snapshot(&base, view.clone()), 1_090_000_000);
-        let mut now = 1_100_000_000;
-        for dark in [false, true] {
-            let built = host.build_scene(viewport, 1.0, Some(dark), now);
-            now += 400_000_000;
-            for text in ["Import “Harbour.psd”?", "This converts the file to Capy Canvas format. The original file won’t change."] {
-                assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, ctk_scene::DrawCmd::TextRun(run) if run.text.as_ref() == text)), "{text}");
-            }
-        }
-        let press = |host: &mut WorkspaceHost, label: &str, now: u64| {
-            let tree = host.build_accessibility_tree();
-            let bounds = tree.nodes.iter()
-                .find(|(_, node)| node.role() == Role::Button && node.label() == Some(label) && node.author_id() != Some("gallery-import"))
-                .and_then(|(_, node)| node.bounds())
-                .unwrap_or_else(|| panic!("{label} button"));
-            let point = [(bounds.x0 + bounds.x1) as f32 * 0.5, (bounds.y0 + bounds.y1) as f32 * 0.5];
-            let _ = host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Down, point, viewport, now));
-            gallery_actions(&host.dispatch_pointer(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, ctk::PointerPhase::Up, point, viewport, now + 50)).ops)
-        };
-        assert_eq!(press(&mut host, "Cancel", now), vec![GalleryAction::CancelImportFile]);
-        assert_eq!(press(&mut host, "Import", now + 200), vec![GalleryAction::ConfirmImportFile { target: target.clone() }]);
-        let esc = host.key_event(&key(KEYSYM_ESCAPE), now + 400);
-        assert_eq!(gallery_actions(&esc.ops), vec![GalleryAction::CancelImportFile]);
     }
 
     fn switch_sample(host: &WorkspaceHost, now_ns: u64) -> ctk::ScreenSwitchSample {
@@ -3266,6 +3232,85 @@ mod tests {
         assert!(!host.back_navigable(), "back before the owner opens the drawing leaves the gallery root as it would without the flight");
         assert!(!host.handle_back_gesture(crate::host::BackGesture::Started, frame(14)).consumed, "back before the owner opens the drawing scrubs nothing");
         assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Primary, "the keyed open keeps flying");
+    }
+
+    #[test]
+    fn a_clicked_picture_flies_while_it_imports_into_its_new_drawing_and_flies_home_when_the_import_fails() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let sky = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Sky.png".into()) };
+        let sky_key = crate::textures::gallery_thumb_key(&sky);
+        let sky_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
+        let picture = GalleryItem::Importable(layer_ui::gallery::GalleryImportable {
+            id: sky.clone(),
+            stack: None,
+            modified_ms: 1_700_000_000_000,
+            bytes: 4096,
+            cloud: CloudState::Local,
+            preview_size: Some([1600, 900]),
+        });
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![picture.clone(), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        };
+        let tap_at = 2_000_000_000u64;
+        let frame = |ms: u64| tap_at + ms * 1_000_000;
+        let tap = || {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+            host.set_gallery_thumb(sky_key, 1, sky_thumb);
+            let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
+            let tile = gallery_part_rect(&host, GalleryPart::Item(0));
+            let out = host.pointer_click(rect_center(tile), viewport, tap_at);
+            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ImportFile { target: sky.clone() }]);
+            assert_eq!(host.screen_switch().hero_key(), Some(sky_key), "the click starts the flight");
+            assert_eq!(host.transition_hero_whole(), Some(sky_thumb), "the flight carries the picture");
+            let _ = host.build_scene(viewport, 1.0, Some(true), frame(40));
+            let rect = switch_sample(&host, frame(40)).hero_rect.expect("the clicked picture flies");
+            assert!(rect.width > tile.width, "the picture grows toward the canvas: {tile:?} -> {rect:?}");
+            (host, tile)
+        };
+        let importing = GalleryView { opening: Some(sky.clone()), ..gallery.clone() };
+
+        let (mut host, _) = tap();
+        owner_answers(&mut host, &base, importing.clone(), frame(48));
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(2_000));
+        let held = switch_sample(&host, frame(2_000));
+        assert!(held.active && held.target == ctk::ScreenTarget::Primary && held.hide_live_canvas, "a picture the owner is still importing keeps its preview up: {held:?}");
+        let imported = sample_ref("Sky");
+        let opened = GalleryView {
+            screen: ScreenMode::Canvas,
+            items: vec![sample_drawing("Sky", true, false), picture.clone(), sample_drawing("Beta", false, false)],
+            active_drawing: Some(imported),
+            active_canvas_size: Some([1600, 900]),
+            can_return_to_canvas: true,
+            ..gallery.clone()
+        };
+        let before = switch_sample(&host, frame(2_100)).hero_rect.expect("held preview");
+        owner_answers(&mut host, &base, opened, frame(2_100));
+        let after = switch_sample(&host, frame(2_100)).hero_rect.expect("continued preview");
+        for (a, b) in before.to_array().into_iter().zip(after.to_array()) {
+            assert!((a - b).abs() < 0.5, "the imported drawing must not snap the preview: {before:?} -> {after:?}");
+        }
+        assert_eq!(host.screen_switch().hero_key(), Some(sky_key), "the imported drawing continues the picture's flight instead of starting a second one");
+        assert_eq!(host.transition_hero_whole(), Some(sky_thumb), "the picture stays up until the imported drawing is ready");
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(3_000));
+        assert!(switch_sample(&host, frame(3_000)).hide_live_canvas, "the preview holds over a canvas that is not ready");
+        assert!(host.note_canvas_ready(frame(3_100)));
+        let landed = host.build_scene(viewport, 1.0, Some(true), frame(5_000));
+        assert!(!host.screen_switch().is_animating(), "the preview dissolves into the imported drawing");
+        assert!(!landed.hides_live_canvas, "the imported drawing is shown");
+
+        let (mut host, tile) = tap();
+        owner_answers(&mut host, &base, importing, frame(48));
+        owner_answers(&mut host, &base, gallery.clone(), frame(600));
+        assert_eq!(host.screen_switch().target(), ctk::ScreenTarget::Secondary, "a failed import flies home");
+        let _ = host.build_scene(viewport, 1.0, Some(true), frame(2_000));
+        assert!(host.is_gallery_settled(), "the picture lands on its tile {tile:?}");
     }
 
     #[test]

@@ -98,8 +98,6 @@ gallery-action-new-folder = Neuer Ordner
 gallery-action-new-folder-prompt = Neuer Ordner…
 gallery-import-progress = Konvertiere { $current } von { $total }
 gallery-import-tile-pending = Konvertiere…
-gallery-import-file-title = „{ $name }“ importieren?
-gallery-import-file-body = Aus der Datei entsteht eine neue Zeichnung in Capy Canvas. Die Originaldatei bleibt unverändert.
 gallery-a11y-importable = { $name }, Datei zum Importieren
 gallery-import-summary-title = { $count ->
     [one] { $count } Zeichnung importiert

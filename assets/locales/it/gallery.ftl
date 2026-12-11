@@ -101,8 +101,6 @@ gallery-action-new-folder = Nuova cartella
 gallery-action-new-folder-prompt = Nuova cartella…
 gallery-import-progress = Conversione di { $current } di { $total }
 gallery-import-tile-pending = Conversione…
-gallery-import-file-title = Importare «{ $name }»?
-gallery-import-file-body = Dal file viene creato un nuovo disegno di Capy Canvas. Il file originale resta com’è.
 gallery-a11y-importable = { $name }, file da importare
 gallery-import-summary-title = { $count ->
     [one] Importato { $count } disegno

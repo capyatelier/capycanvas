@@ -631,7 +631,7 @@ pub(crate) fn update_snapshot(
             }
             (Some(layer_ui::gallery::ScreenMode::Gallery), layer_ui::gallery::ScreenMode::Canvas) => {
                 components.clear_retired(&ComponentKey::Popups);
-                state.gallery_open = None;
+                let flown_key = state.gallery_open.take().map_or(hero_key, |open| crate::textures::gallery_thumb_key(&open.target));
                 state.last_gallery_hero_key = hero_key;
                 let has_open_tab = |snap: &layer_ui::UiSnapshot, active_ref: &layer_ui::gallery::GalleryRef| {
                     snap.gallery.items.iter().any(|item| {
@@ -646,7 +646,7 @@ pub(crate) fn update_snapshot(
                 let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
                 let reversing_same = hero_key != 0
                     && state.screen_switch.is_animating()
-                    && state.screen_switch.hero_key() == Some(hero_key);
+                    && state.screen_switch.hero_key() == Some(flown_key);
                 if hero_key == 0 {
                     state.transition_hero_presented = None;
                     state.transition_hero_whole = None;
@@ -662,9 +662,9 @@ pub(crate) fn update_snapshot(
                 {
                     state.transition_hero_whole = state
                         .gallery_live_textures
-                        .get(&hero_key)
+                        .get(&flown_key)
                         .copied()
-                        .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex)| *tex));
+                        .or_else(|| state.gallery_thumbs.get(&flown_key).map(|(_, tex)| *tex));
                 }
                 let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true);
@@ -821,12 +821,7 @@ pub(crate) fn build_scene_inner(
             snap.gallery
                 .items
                 .iter()
-                .position(|item| match item {
-                    layer_ui::gallery::GalleryItem::Drawing(d) => {
-                        switch_sample.hero_key == Some(crate::textures::gallery_thumb_key(&d.id))
-                    }
-                    _ => false,
-                })
+                .position(|item| item.picture().is_some_and(|(id, _)| switch_sample.hero_key == Some(crate::textures::gallery_thumb_key(id))))
                 .or_else(|| {
                     let active = snap.gallery.active_drawing.as_ref()?;
                     snap.gallery.items.iter().position(|item| {
@@ -1244,7 +1239,7 @@ pub(crate) fn gallery_tile_paper_rect(
     }
     let snap = snap?;
     let slot_index = (hero_key != 0)
-        .then(|| snap.gallery.items.iter().position(|item| matches!(item, layer_ui::gallery::GalleryItem::Drawing(d) if crate::textures::gallery_thumb_key(&d.id) == hero_key)))
+        .then(|| snap.gallery.items.iter().position(|item| item.picture().is_some_and(|(id, _)| crate::textures::gallery_thumb_key(id) == hero_key)))
         .flatten()
         .or(fallback_slot_zero.then_some(0))?;
     let chrome = state.window_chrome.chrome();
@@ -1263,10 +1258,7 @@ pub(crate) fn gallery_tile_paper_rect(
         state.gallery_sidebar_progress,
         state.gallery_sidebar_width,
     );
-    let slot_size = match snap.gallery.items.get(slot_index) {
-        Some(layer_ui::gallery::GalleryItem::Drawing(d)) => d.canvas_size.filter(|&[w, h]| w > 0 && h > 0),
-        _ => None,
-    };
+    let slot_size = snap.gallery.items.get(slot_index).and_then(|item| item.picture()?.1).filter(|&[w, h]| w > 0 && h > 0);
     let aspect = active_document_size(state, Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
     Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))
 }

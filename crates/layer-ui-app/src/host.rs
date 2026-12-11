@@ -2032,11 +2032,15 @@ impl WorkspaceHost {
                         self.state.panels.arm_layer_rename(target, self.ack_floor(out));
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }
-                    AppIntent::Session(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenDrawing { target } })) => {
+                    AppIntent::Session(SessionCommand::Ui(UiAction::Gallery {
+                        action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ImportFile { .. }),
+                    })) => {
                         let ack_floor = self.ack_floor(out);
-                        crate::gallery::begin_open(&mut self.state, &target, ack_floor, now_ns);
+                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ImportFile { target } = &action {
+                            crate::gallery::begin_open(&mut self.state, target, ack_floor, now_ns);
+                        }
                         out.needs_rebuild = true;
-                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::OpenDrawing { target } })));
+                        out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::Gallery { action })));
                     }
                     AppIntent::Session(command) => out.ops.push(AppOutputOp::Action(command)),
                     AppIntent::Copy { text, target } => {
