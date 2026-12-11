@@ -349,7 +349,7 @@ impl GalleryFiles {
     pub fn folder_count(self, folder: &GalleryStack, localization: &Localizer) -> String {
         let mut args = FluentArgs::new();
         args.set("count", folder.count);
-        let message = if self == Self::All && !folder.is_trash { MessageId::GALLERY_STACK_ITEM_COUNT } else { MessageId::GALLERY_STACK_COUNT };
+        let message = if self == Self::All { MessageId::GALLERY_STACK_ITEM_COUNT } else { MessageId::GALLERY_STACK_COUNT };
         localization.format(message, &args).to_string()
     }
 }
@@ -423,7 +423,6 @@ pub struct GalleryStack {
     #[serde(default)]
     pub behind: Vec<(GalleryRef, Option<[u32; 2]>)>,
     pub modified_ms: u64,
-    pub is_trash: bool,
     pub has_open_tab: bool,
     pub has_on_this_device: bool,
 }
@@ -518,8 +517,8 @@ impl GalleryItem {
     pub fn key(&self) -> Option<GalleryItemKey> {
         match self {
             Self::Drawing(drawing) => Some(GalleryItemKey::Drawing { target: drawing.id.clone() }),
-            Self::Stack(stack) if !stack.is_trash => Some(GalleryItemKey::Folder { name: stack.path.clone() }),
-            Self::Stack(_) | Self::Importable(_) => None,
+            Self::Stack(stack) => Some(GalleryItemKey::Folder { name: stack.path.clone() }),
+            Self::Importable(_) => None,
         }
     }
 
@@ -898,7 +897,8 @@ impl GalleryView {
     pub fn current_folder_menu(&self, platform: Platform, localization: &Localizer) -> Option<ContextMenu> {
         match &self.route {
             GalleryRoute::Stack { name } => self.folder_menu(name, platform, localization),
-            _ => Some(self.location_context_menu(
+            GalleryRoute::Trash => Some(self.trash_context_menu(localization)),
+            GalleryRoute::Root => Some(self.location_context_menu(
                 self.title().to_owned(),
                 self.active_location.clone(),
                 self.active_location.is_some(),
@@ -1231,7 +1231,10 @@ impl GalleryState {
     }
 
     pub fn path(&self, localization: &Localizer) -> Vec<GalleryPathSegment> {
-        let mut path = self.root_path(localization);
+        let mut path = match self.route {
+            GalleryRoute::Trash => Vec::new(),
+            _ => self.root_path(localization),
+        };
         match &self.route {
             GalleryRoute::Root => {}
             GalleryRoute::Stack { name } => {
@@ -1515,9 +1518,9 @@ impl GalleryState {
         unplaced.into_iter().chain(placed).collect()
     }
 
-    pub fn reorder(&mut self, items: &[GalleryItemKey], before: Option<&GalleryItemKey>, localization: &Localizer) -> bool {
+    pub fn reorder(&mut self, items: &[GalleryItemKey], before: Option<&GalleryItemKey>) -> bool {
         let Some(scope) = self.order_scope() else { return false };
-        let current: Vec<GalleryItemKey> = self.visible_items(localization).iter().filter_map(GalleryItem::key).collect();
+        let current: Vec<GalleryItemKey> = self.visible_items().iter().filter_map(GalleryItem::key).collect();
         let mut next: Vec<GalleryItemKey> = current.iter().filter(|key| !items.contains(key)).cloned().collect();
         let at = before.and_then(|before| next.iter().position(|key| key == before)).unwrap_or(next.len());
         let moved = current.iter().filter(|key| items.contains(key)).cloned();
@@ -1559,36 +1562,9 @@ impl GalleryState {
         self.order != before
     }
 
-    pub fn visible_items(&self, localization: &Localizer) -> Vec<GalleryItem> {
+    pub fn visible_items(&self) -> Vec<GalleryItem> {
         match &self.route {
-            GalleryRoute::Root => {
-                let mut items = self.items_at(None);
-                let mut trashed: Vec<&GalleryDrawing> = self.drawings.iter().filter(|d| d.deleted_ms.is_some()).collect();
-                if !trashed.is_empty() {
-                    trashed.sort_by(|a, b| {
-                        b.deleted_ms
-                            .unwrap_or(b.modified_ms)
-                            .cmp(&a.deleted_ms.unwrap_or(a.modified_ms))
-                            .then_with(|| a.name.cmp(&b.name))
-                    });
-                    let modified_ms = trashed
-                        .first()
-                        .map_or(0, |d| d.deleted_ms.unwrap_or(d.modified_ms));
-                    items.push(GalleryItem::Stack(GalleryStack {
-                        name: localization.text(MessageId::GALLERY_RECENTLY_DELETED).to_string(),
-                        path: String::new(),
-                        count: trashed.len(),
-                        cover: trashed.first().map(|d| d.id.clone()),
-                        cover_size: trashed.first().and_then(|d| d.canvas_size),
-                        behind: trashed.iter().skip(1).take(STACK_CARDS - 1).map(|d| (d.id.clone(), d.canvas_size)).collect(),
-                        modified_ms,
-                        is_trash: true,
-                        has_open_tab: false,
-                        has_on_this_device: false,
-                    }));
-                }
-                items
-            }
+            GalleryRoute::Root => self.items_at(None),
             GalleryRoute::Stack { name } => self.items_at(Some(name)),
             GalleryRoute::Trash => {
                 let mut trashed: Vec<_> = self
@@ -1650,7 +1626,6 @@ impl GalleryState {
                 .map(|member| (member.id().clone(), member.size()))
                 .collect(),
             modified_ms: members.first().map_or(0, |member| member.modified_ms()),
-            is_trash: false,
             has_open_tab: drawings().any(|d| d.open_tab.is_some()),
             has_on_this_device: drawings().any(|d| d.on_this_device),
             path,
@@ -1760,10 +1735,10 @@ impl GalleryState {
         self.selected.len() + self.selected_folders.len()
     }
 
-    pub fn ungroup_order(&mut self, name: &str, localization: &Localizer) -> bool {
+    pub fn ungroup_order(&mut self, name: &str) -> bool {
         let Some(scope) = self.order_scope().filter(|_| stack_parent(name) == self.shown_stack()) else { return false };
         let folder = GalleryItemKey::Folder { name: name.to_owned() };
-        let mut next: Vec<GalleryItemKey> = self.visible_items(localization).iter().filter_map(GalleryItem::key).collect();
+        let mut next: Vec<GalleryItemKey> = self.visible_items().iter().filter_map(GalleryItem::key).collect();
         let Some(at) = next.iter().position(|key| *key == folder) else { return false };
         let contents = self.order_scope_at(Some(name));
         let members: Vec<GalleryItemKey> = self.items_at(Some(name)).iter().filter_map(GalleryItem::key).collect();
@@ -1783,17 +1758,17 @@ impl GalleryState {
         }
     }
 
-    pub fn select_all_visible(&mut self, localization: &Localizer) {
+    pub fn select_all_visible(&mut self) {
         self.clear_selection();
-        for item in self.visible_items(localization) {
+        for item in self.visible_items() {
             match item {
                 GalleryItem::Drawing(drawing) => {
                     self.selected.insert(drawing.id);
                 }
-                GalleryItem::Stack(stack) if !stack.is_trash => {
+                GalleryItem::Stack(stack) => {
                     self.selected_folders.insert(stack.path);
                 }
-                GalleryItem::Stack(_) | GalleryItem::Importable(_) => {}
+                GalleryItem::Importable(_) => {}
             }
         }
     }
@@ -1993,7 +1968,7 @@ impl GalleryState {
         can_return_to_canvas: bool,
         localization: &Localizer,
     ) -> GalleryView {
-        let items = self.visible_items(localization);
+        let items = self.visible_items();
         let trash_note = matches!(self.route, GalleryRoute::Trash)
             .then(|| localization.text(MessageId::GALLERY_RECENTLY_DELETED_NOTE).to_string());
         let empty = self.listed && items.is_empty() && matches!(self.route, GalleryRoute::Trash);
@@ -2174,19 +2149,6 @@ fn build_item_context_menu(
                 ],
             }
         }
-        GalleryItem::Stack(stack) if stack.is_trash => ContextMenu {
-            title: stack.name.clone(),
-            sections: vec![
-                vec![cmd(
-                    localization.text(MessageId::GALLERY_ACTION_OPEN).to_string(),
-                    GalleryAction::EnterTrash,
-                )],
-                vec![cmd(
-                    localization.text(MessageId::GALLERY_ACTION_EMPTY_DELETED).to_string(),
-                    GalleryAction::EmptyTrash,
-                )],
-            ],
-        },
         GalleryItem::Stack(stack) => {
             let mut actions = vec![
                 cmd(

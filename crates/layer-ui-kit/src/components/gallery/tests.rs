@@ -54,7 +54,6 @@ fn folder(detail: &'static str, path: &'static str, cover: Option<GalleryStackPi
         behind,
         has_open: false,
         in_fallback: false,
-        is_trash: false,
         selected: false,
     }
 }

@@ -129,11 +129,6 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         }
         None => {
             ctx.declare(front).fill(tokens.blank_card_fill).finish();
-            if stack.is_trash {
-                ctx.declare(front)
-                    .icon("user-trash-symbolic", tokens.detail_color, Some(gm::CLOUD_ICON_SIZE * 2.0))
-                    .finish();
-            }
         }
     });
     ctx.declare(front).shape(tokens.corner_shape).radii(radii).border(tokens.tile_edge).finish();
@@ -165,7 +160,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         place_badge(ctx, content.device_badge, tokens.device_pill_fill, tokens.device_pill_text);
     }
 
-    if content.select_mode && !stack.is_trash {
+    if content.select_mode {
         let check_x = if content.rtl {
             front.x + gm::PILL_INSET
         } else {
@@ -189,7 +184,7 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
     if bound.is_some() && ctx.declares_a11y() {
         let a11y_label = stack.a11y_label.to_owned();
         let selected = stack.selected;
-        let select_mode = content.select_mode && !stack.is_trash;
+        let select_mode = content.select_mode;
         ctx.a11y_owned_scrolled(None, node_id, controls.owner, cell, spec.scroll_viewport, move || {
             item_cell_node(format!("gallery-item-{index}"), &a11y_label, cell, selected, select_mode)
         });
@@ -211,10 +206,8 @@ pub(crate) fn paint_stack_tile<O: Copy + Eq + std::hash::Hash>(
         title_el = title_el.text_wrap(TextWrap::Word);
     }
     title_el.finish();
-    if !stack.is_trash {
-        let title_hit = controls.hit(GalleryPart::ItemTitle(index));
-        ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
-    }
+    let title_hit = controls.hit(GalleryPart::ItemTitle(index));
+    ctx.hit_cursor(title_rect, CursorIcon::Pointer, title_hit);
 
     let detail_y = title_rect.max_y() + 2.0;
     let detail_h = (caption.max_y() - detail_y).max(0.0);

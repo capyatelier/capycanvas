@@ -311,14 +311,13 @@ fn gallery_state_merges_fallback_folders_stacks_and_hides_empty_trash() {
         ..Default::default()
     };
 
-    let items = state.visible_items(&en);
+    let items = state.visible_items();
     assert_eq!(items.len(), 3);
     assert_eq!(items[0].name(), "Local");
     assert_eq!(items[1].name(), "Work");
     assert_eq!(items[2].name(), "A");
     let GalleryItem::Stack(stack) = &items[1] else { panic!("expected stack") };
     assert_eq!(stack.count, 2);
-    assert!(!stack.is_trash);
     assert!(stack.has_on_this_device);
 
     let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
@@ -333,9 +332,7 @@ fn gallery_state_merges_fallback_folders_stacks_and_hides_empty_trash() {
     let mut deleted = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 100);
     deleted.deleted_ms = Some(400);
     state.drawings.push(deleted);
-    let with_trash = state.visible_items(&en);
-    assert_eq!(with_trash.len(), 4);
-    assert!(matches!(&with_trash[3], GalleryItem::Stack(s) if s.is_trash && s.count == 1));
+    assert_eq!(state.visible_items(), items, "Recently deleted is not a folder of the drawings folder");
 
     state.toggle_select_mode();
     let local_id = GalleryRef { folder: FolderId::fallback(), entry: GalleryEntryId::new("Local.capy").unwrap() };
@@ -739,8 +736,8 @@ fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_select
         ..Default::default()
     };
 
-    let items = state.visible_items(&en);
-    assert_eq!(items.iter().map(GalleryItem::name).collect::<Vec<_>>(), ["A", "Work", "Sky.JPG", "Harbour.psd", "Recently deleted"]);
+    let items = state.visible_items();
+    assert_eq!(items.iter().map(GalleryItem::name).collect::<Vec<_>>(), ["A", "Work", "Sky.JPG", "Harbour.psd"]);
     let GalleryItem::Importable(harbour) = &items[3] else { panic!("expected an importable tile") };
     assert_eq!(harbour.badge(), "PSD");
     assert!(harbour.layered());
@@ -757,14 +754,14 @@ fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_select
     assert_eq!(entries, vec![("Import", Some(UiAction::Gallery { action: GalleryAction::ImportFile { target: harbour.id.clone() } }))]);
 
     state.toggle_select_mode();
-    state.select_all_visible(&en);
+    state.select_all_visible();
     assert!(state.selected.iter().all(|id| state.drawings.iter().any(|d| &d.id == id)));
     assert!(!state.selected.contains(&harbour.id));
 
     state.route = GalleryRoute::Stack { name: "Work".into() };
-    assert_eq!(state.visible_items(&en).iter().map(GalleryItem::name).collect::<Vec<_>>(), ["P1", "Leaf.clip"]);
+    assert_eq!(state.visible_items().iter().map(GalleryItem::name).collect::<Vec<_>>(), ["P1", "Leaf.clip"]);
     state.route = GalleryRoute::Trash;
-    assert_eq!(state.visible_items(&en).iter().map(GalleryItem::name).collect::<Vec<_>>(), ["Old"]);
+    assert_eq!(state.visible_items().iter().map(GalleryItem::name).collect::<Vec<_>>(), ["Old"]);
 
     assert!(state.import_file_prompt_view(&en).is_none());
     state.import_file_prompt = Some(harbour.id.clone());
@@ -787,7 +784,7 @@ fn the_drawings_filter_hides_file_tiles_keeps_folders_and_is_saved_as_a_preferen
         importables: vec![importable("Sky.png", None, 50), importable("Work/Leaf.png", Some("Work"), 10)],
         ..Default::default()
     };
-    let names = |state: &GalleryState| state.visible_items(&en).iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
+    let names = |state: &GalleryState| state.visible_items().iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
     assert_eq!(names(&state), ["A", "Work", "Sky.png"]);
 
     state.files = GalleryFiles::Drawings;
@@ -822,7 +819,7 @@ fn a_folders_cover_and_count_follow_the_files_filter() {
         ..Default::default()
     };
     state.subdirectories.push((FolderId::primary(), "Lion".into()));
-    let lion = |state: &GalleryState| match state.visible_items(&en).into_iter().next() {
+    let lion = |state: &GalleryState| match state.visible_items().into_iter().next() {
         Some(GalleryItem::Stack(lion)) => lion,
         other => panic!("expected the Lion folder: {other:?}"),
     };
@@ -840,7 +837,6 @@ fn a_folders_cover_and_count_follow_the_files_filter() {
 
 #[test]
 fn a_folder_stacks_its_cover_in_front_of_its_next_two_newest_pictures_under_the_files_filter() {
-    let en = Localizer::shared(UiLanguage::English);
     let mut poster = importable("Lion/Poster.psd", Some("Lion"), 400);
     poster.preview_size = Some([400, 300]);
     let mut state = GalleryState {
@@ -855,7 +851,7 @@ fn a_folder_stacks_its_cover_in_front_of_its_next_two_newest_pictures_under_the_
         importables: vec![importable("Lion/Sketch.png", Some("Lion"), 200), poster],
         ..Default::default()
     };
-    let stack = |state: &GalleryState| match state.visible_items(&en).into_iter().next() {
+    let stack = |state: &GalleryState| match state.visible_items().into_iter().next() {
         Some(GalleryItem::Stack(lion)) => {
             let entry = |reference: &GalleryRef| reference.entry.0.clone();
             (lion.cover.as_ref().map(entry), lion.behind.iter().map(|(reference, size)| (entry(reference), *size)).collect::<Vec<_>>())
@@ -934,7 +930,7 @@ fn gallery_path_names_where_saves_go_in_the_system_file_manager_words() {
 }
 
 #[test]
-fn gallery_path_appends_stacks_and_recently_deleted_and_links_only_the_root() {
+fn gallery_path_appends_stacks_links_only_the_root_and_shows_recently_deleted_on_its_own() {
     let en = Localizer::shared(UiLanguage::English);
     let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
     let documents = vec![(GalleryFolderKind::Documents { folder_name: None }, GalleryAccessState::Ready)];
@@ -953,10 +949,10 @@ fn gallery_path_appends_stacks_and_recently_deleted_and_links_only_the_root() {
     let mut old = drawing(FolderId::primary(), ".recently-deleted/Old.capy", "Old", None, 10);
     old.deleted_ms = Some(20);
     trash.drawings.push(old);
-    assert_eq!(
-        trash.view(caps, false, &en).path,
-        [segment("Documents", None), segment("Capy Canvas", Some(GalleryRoute::Root)), segment("Recently deleted", None)]
-    );
+    let trash = trash.view(caps, false, &en);
+    assert_eq!(trash.path, [segment("Recently deleted", None)]);
+    assert_eq!(trash.path_action(0, true), Some(GalleryPathAction::OpenFolderMenu));
+    assert_eq!(trash.current_folder_menu(Platform::Gtk, &en), Some(trash.trash_context_menu(&en)));
 
     let web = located(&[(GalleryFolderKind::Browser, GalleryAccessState::Ready)], GalleryRoute::Stack { name: "Ideas".into() });
     assert_eq!(
@@ -1545,7 +1541,6 @@ fn psd_first_save_notice_raises_export_psd_action_with_new_suggested_name() {
 
 #[test]
 fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_renames() {
-    let en = Localizer::shared(UiLanguage::English);
     let primary = FolderId::primary();
     let mut state = GalleryState {
         screen: ScreenMode::Gallery,
@@ -1564,15 +1559,15 @@ fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_rename
         ],
         ..Default::default()
     };
-    let names = |state: &GalleryState| state.visible_items(&en).iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
+    let names = |state: &GalleryState| state.visible_items().iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
     let key = |path: &str| GalleryItemKey::Drawing { target: GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new(path).unwrap() } };
     let work = GalleryItemKey::Folder { name: "Work".into() };
     assert_eq!(names(&state), ["A", "B", "C", "Work"]);
 
-    assert!(state.reorder(&[key("A.capy")], Some(&work), &en));
+    assert!(state.reorder(&[key("A.capy")], Some(&work)));
     assert_eq!(names(&state), ["B", "C", "A", "Work"]);
-    assert!(!state.reorder(&[key("A.capy")], Some(&work), &en), "dropping where it already is changes nothing");
-    assert!(state.reorder(&[work.clone(), key("B.capy")], None, &en));
+    assert!(!state.reorder(&[key("A.capy")], Some(&work)), "dropping where it already is changes nothing");
+    assert!(state.reorder(&[work.clone(), key("B.capy")], None));
     assert_eq!(names(&state), ["C", "A", "B", "Work"]);
 
     state.drawings.push(drawing(primary.clone(), "New.capy", "New", None, 500));
@@ -1586,7 +1581,7 @@ fn a_manual_order_places_moved_tiles_keeps_new_drawings_first_and_follows_rename
 
     state.route = GalleryRoute::Stack { name: "Work".into() };
     state.drawings.push(drawing(primary.clone(), "Work/Q.capy", "Q", Some("Work"), 50));
-    assert!(state.reorder(&[key("Work/P.capy")], None, &en));
+    assert!(state.reorder(&[key("Work/P.capy")], None));
     assert_eq!(names(&state), ["Q", "P"]);
     assert!(state.remap_order(&[], Some((None, "Work", "Jobs"))));
     assert!(state.order.contains_key("/Jobs") && !state.order.contains_key("/Work"));
@@ -1619,7 +1614,7 @@ fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folder
         ],
         ..Default::default()
     };
-    let names = |state: &GalleryState| state.visible_items(&en).iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
+    let names = |state: &GalleryState| state.visible_items().iter().map(|item| item.name().to_owned()).collect::<Vec<_>>();
     let caps = GalleryCapabilities::default();
     assert_eq!(names(&state), ["A", "Work", "B"]);
 
@@ -1635,12 +1630,12 @@ fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folder
     state.route = GalleryRoute::Stack { name: "Work".into() };
     assert_eq!(names(&state), ["P", "Q"]);
     let p = GalleryItemKey::Drawing { target: GalleryRef { folder: primary.clone(), entry: GalleryEntryId::new("Work/P.capy").unwrap() } };
-    assert!(state.reorder(&[p], None, &en));
+    assert!(state.reorder(&[p], None));
     assert_eq!(names(&state), ["Q", "P"]);
-    assert!(!state.ungroup_order("Work", &en), "ungrouping happens from the folder's parent");
+    assert!(!state.ungroup_order("Work"), "ungrouping happens from the folder's parent");
     state.route = GalleryRoute::Root;
 
-    assert!(state.ungroup_order("Work", &en));
+    assert!(state.ungroup_order("Work"));
     for (entry, name) in [("P.capy", "P"), ("Q.capy", "Q")] {
         let index = state.drawings.iter().position(|d| d.name == name).unwrap();
         let old = state.drawings[index].id.clone();

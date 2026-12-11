@@ -791,7 +791,7 @@ impl<B: AndroidGalleryBridge + 'static> AndroidGalleryBackend<B> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::gallery::GalleryBackend;
     use crate::storage::StorageRoots;
@@ -799,14 +799,14 @@ mod tests {
     use layer_ui::gallery::GALLERY_TRASH_RETENTION_MS;
     use std::sync::atomic::AtomicBool;
 
-    struct MockAndroidBridge {
-        mediastore_dir: PathBuf,
-        saf_dir: PathBuf,
-        saf_granted: AtomicBool,
+    pub(in crate::gallery) struct MockAndroidBridge {
+        pub(in crate::gallery) mediastore_dir: PathBuf,
+        pub(in crate::gallery) saf_dir: PathBuf,
+        pub(in crate::gallery) saf_granted: AtomicBool,
     }
 
     impl MockAndroidBridge {
-        fn new(root: &Path) -> Self {
+        pub(in crate::gallery) fn new(root: &Path) -> Self {
             let (mediastore_dir, saf_dir) = (root.join("mediastore"), root.join("saf"));
             fs::create_dir_all(&mediastore_dir).unwrap();
             fs::create_dir_all(&saf_dir).unwrap();

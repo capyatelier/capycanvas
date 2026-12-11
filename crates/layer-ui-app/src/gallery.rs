@@ -278,8 +278,8 @@ fn hold_selects(gallery: &GalleryView, part: GalleryPart) -> Option<GalleryItemK
     }
     match gallery.items.get(index)? {
         GalleryItem::Drawing(d) => Some(GalleryItemKey::Drawing { target: d.id.clone() }),
-        GalleryItem::Stack(s) if !s.is_trash => Some(GalleryItemKey::Folder { name: s.path.clone() }),
-        GalleryItem::Stack(_) | GalleryItem::Importable(_) => None,
+        GalleryItem::Stack(s) => Some(GalleryItemKey::Folder { name: s.path.clone() }),
+        GalleryItem::Importable(_) => None,
     }
 }
 
@@ -455,7 +455,7 @@ fn rename_index_for(gallery: &GalleryView) -> Option<usize> {
     let draft = gallery.rename.as_ref()?;
     gallery.items.iter().position(|item| match (&draft.target, item) {
         (RenameTarget::Drawing(target), GalleryItem::Drawing(d)) => &d.id == target,
-        (RenameTarget::Stack { name }, GalleryItem::Stack(s)) => !s.is_trash && &s.path == name,
+        (RenameTarget::Stack { name }, GalleryItem::Stack(s)) => &s.path == name,
         _ => false,
     })
 }
@@ -551,7 +551,6 @@ impl GalleryScreenComponent {
                         }),
                         has_open: s.has_open_tab,
                         in_fallback: s.has_on_this_device,
-                        is_trash: s.is_trash,
                         selected: gallery.selected_folders.contains(&s.path),
                     })
                 }
@@ -988,7 +987,7 @@ impl GalleryScreenComponent {
                             targets: std::iter::once(other.id.clone()).chain(dragged).collect(),
                             into_stack: None,
                         }),
-                        Some(GalleryItem::Stack(stack)) if !stack.is_trash => {
+                        Some(GalleryItem::Stack(stack)) => {
                             Some(GalleryAction::Stack { targets: dragged, into_stack: Some(stack.path.clone()) })
                         }
                         _ => None,
@@ -1231,7 +1230,7 @@ impl GalleryScreenComponent {
                     Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
                         target: RenameTarget::Drawing(d.id.clone()),
                     }),
-                    Some(GalleryItem::Stack(s)) if !s.is_trash => action_update(GalleryAction::BeginRename {
+                    Some(GalleryItem::Stack(s)) => action_update(GalleryAction::BeginRename {
                         target: RenameTarget::Stack { name: s.path.clone() },
                     }),
                     _ => Update::consumed(),
@@ -1288,9 +1287,7 @@ impl GalleryScreenComponent {
                 }
             }
             GalleryItem::Stack(s) => {
-                if s.is_trash {
-                    action_update(GalleryAction::EnterTrash)
-                } else if gallery.select_mode {
+                if gallery.select_mode {
                     action_update(GalleryAction::ToggleSelectFolder { name: s.path.clone() })
                 } else {
                     action_update(GalleryAction::EnterStack { name: s.path.clone() })
@@ -1475,7 +1472,7 @@ impl GalleryScreenComponent {
                 Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
                     target: RenameTarget::Drawing(d.id.clone()),
                 }),
-                Some(GalleryItem::Stack(s)) if !s.is_trash => action_update(GalleryAction::BeginRename {
+                Some(GalleryItem::Stack(s)) => action_update(GalleryAction::BeginRename {
                     target: RenameTarget::Stack { name: s.path.clone() },
                 }),
                 _ => Update::ignored(),
@@ -1488,7 +1485,7 @@ impl GalleryScreenComponent {
                         action_update(GalleryAction::Delete { targets: vec![d.id.clone()] })
                     }
                 }
-                Some(GalleryItem::Stack(s)) if !s.is_trash => {
+                Some(GalleryItem::Stack(s)) => {
                     action_update(GalleryAction::DeleteStack { name: s.path.clone() })
                 }
                 _ => Update::ignored(),
@@ -1701,7 +1698,6 @@ mod tests {
                     modified_ms: 1_700_000_000_000,
                     has_open_tab: false,
                     has_on_this_device: false,
-                    is_trash: false,
                 }),
             ],
             can_return_to_canvas: true,
@@ -3392,7 +3388,6 @@ mod tests {
             modified_ms: 1_700_000_000_000,
             has_open_tab: false,
             has_on_this_device: false,
-            is_trash: false,
         })
     }
 

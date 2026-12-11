@@ -4,9 +4,10 @@ use layer_core::package::preview::Preview;
 use layer_core::{Document, DocumentNames, Editor, PortableId};
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
-    GALLERY_TRASH_RETENTION_MS, GalleryAccessState, GalleryEntryId, GalleryFolderKind, GalleryRef,
+    GALLERY_TRASH_RETENTION_MS, GalleryAccessState, GalleryCapabilities, GalleryEntryId, GalleryFolderKind, GalleryItem,
+    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryState,
 };
-use layer_ui::{DestinationFingerprint, FingerprintWriter};
+use layer_ui::{DestinationFingerprint, FingerprintWriter, Localizer, UiLanguage};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
@@ -1500,5 +1501,90 @@ fn a_drawing_already_in_the_old_home_trash_still_lists_restores_and_its_folder_g
     assert_eq!(restored.entry.0, "Old.capy");
     assert!(home.join("Old.capy").is_file());
     assert!(!home.join(GALLERY_TRASH_DIR).exists(), "the emptied old trash folder is removed");
+    fs::remove_dir_all(dir).unwrap();
+}
+
+fn gallery_state(listing: GalleryListing) -> GalleryState {
+    GalleryState {
+        listed: true,
+        folders: listing.folders,
+        subdirectories: listing.subfolders,
+        drawings: listing.entries.into_iter().map(|entry| entry.drawing).collect(),
+        importables: listing.importables,
+        ..Default::default()
+    }
+}
+
+fn item_names(items: &[GalleryItem]) -> Vec<String> {
+    let mut names: Vec<String> = items.iter().map(|item| item.name().to_owned()).collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn recently_deleted_shows_only_through_its_sidebar_entry_and_never_inside_the_default_folder() {
+    let en = Localizer::shared(UiLanguage::English);
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let dir = temp_dir("trash-out-of-default");
+    let old = sample_package_bytes([64, 64], [40, 50, 60, 255]);
+    let seed = |path: PathBuf| {
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, &old).unwrap();
+    };
+    let android = |label: &str, saf: bool| {
+        let root = dir.join(label);
+        let bridge = Arc::new(android::tests::MockAndroidBridge::new(&root));
+        let backend = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &crate::storage::StorageRoots::within(&root.join("app")));
+        if saf {
+            bridge.saf_granted.store(true, Ordering::Release);
+            pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy")).unwrap();
+        }
+        (backend, if saf { bridge.saf_dir.clone() } else { bridge.mediastore_dir.clone() })
+    };
+    let (native_dir, native_home, _, native) = home_with_private_trash("trash-out-of-default-native");
+    let (saf, saf_home) = android("saf", true);
+    let (mediastore, mediastore_home) = android("mediastore", false);
+    seed(native_home.join(GALLERY_TRASH_DIR).join("Old.capy"));
+    seed(saf_home.join(GALLERY_TRASH_DIR).join("Old.capy"));
+    seed(mediastore_home.join("_.recently-deleted").join("Old.capy"));
+    let memory = MemoryStore::new(false, false);
+    memory.put_file(&FolderId::primary(), &format!("{GALLERY_TRASH_DIR}/Old.capy"), old.clone(), 500);
+    let browser = FolderGallery::with_memory_cache(memory);
+    let cases: [(&str, &dyn GalleryBackend, Option<&Path>); 4] = [
+        ("native", &native, Some(&native_home)),
+        ("android saf", &saf, Some(&saf_home)),
+        ("android mediastore", &mediastore, Some(&mediastore_home)),
+        ("browser storage", &browser, None),
+    ];
+
+    for (name, backend, home) in cases {
+        for (stem, color) in [("Keep", [200, 40, 20, 255]), ("Gone", [20, 120, 220, 255])] {
+            let id = block(backend.create_unique_entry(&FolderId::primary(), None, stem)).unwrap();
+            write_pkg(backend, &id, None, "Test", sample_package_bytes([64, 64], color)).unwrap();
+        }
+        let gone = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Gone.capy".to_owned()).unwrap() };
+        let trashed = block(backend.move_to_trash(std::slice::from_ref(&gone), 5_000)).unwrap()[0].1.clone();
+
+        let listed = gallery_state(block(backend.list(6_000)).unwrap());
+        assert_eq!(item_names(&listed.visible_items()), ["Keep"], "{name}: the default folder shows only what is in it");
+        assert!(listed.subdirectories.is_empty(), "{name}: {:?}", listed.subdirectories);
+        let sidebar = listed.sidebar(caps, &en);
+        assert_eq!(sidebar[0].count, Some(1), "{name}");
+        assert!(sidebar.iter().all(|entry| entry.depth == 0), "{name}: no folder row under the default folder");
+        let trash_entry = sidebar.iter().find(|entry| matches!(entry.kind, GallerySidebarKind::Trash));
+        assert_eq!(trash_entry.and_then(|entry| entry.count), Some(2), "{name}");
+        let trash = GalleryState { route: GalleryRoute::Trash, ..listed }.view(caps, false, &en);
+        assert_eq!(item_names(&trash.items), ["Gone", "Old"], "{name}");
+        assert_eq!(trash.path.iter().map(|segment| segment.label.as_str()).collect::<Vec<_>>(), ["Recently deleted"], "{name}");
+        if let Some(home) = home {
+            assert!(!home.join("Gone.capy").exists() && !home.join("recently-deleted").exists(), "{name}");
+        }
+
+        block(backend.restore_from_trash(std::slice::from_ref(&trashed))).unwrap();
+        let restored = gallery_state(block(backend.list(7_000)).unwrap());
+        assert_eq!(item_names(&restored.visible_items()), ["Gone", "Keep"], "{name}");
+        assert_eq!(restored.trash_count(), 1, "{name}");
+    }
+    fs::remove_dir_all(native_dir).unwrap();
     fs::remove_dir_all(dir).unwrap();
 }

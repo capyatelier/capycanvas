@@ -152,7 +152,6 @@ pub struct GalleryStackSpec<'a> {
     pub behind: [Option<GalleryStackPicture>; 2],
     pub has_open: bool,
     pub in_fallback: bool,
-    pub is_trash: bool,
     pub selected: bool,
 }
 

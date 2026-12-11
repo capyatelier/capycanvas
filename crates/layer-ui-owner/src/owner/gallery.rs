@@ -1644,7 +1644,7 @@ impl OwnerRuntime {
                 } else if let Some(first) = self
                     .gallery
                     .state
-                    .visible_items(&self.localization)
+                    .visible_items()
                     .into_iter()
                     .find_map(|item| match item {
                         layer_ui::gallery::GalleryItem::Drawing(d) => Some(d.id),
@@ -1819,7 +1819,7 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryAction::Reorder { items, before } => {
-                if self.gallery.state.reorder(&items, before.as_ref(), &self.localization) {
+                if self.gallery.state.reorder(&items, before.as_ref()) {
                     self.save_gallery_order();
                     self.publish_gallery_snapshot();
                 }
@@ -1838,7 +1838,7 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryAction::SelectAll => {
-                self.gallery.state.select_all_visible(&self.localization);
+                self.gallery.state.select_all_visible();
                 self.publish_gallery_snapshot();
             }
             GalleryAction::ClearSelection => {
@@ -3721,7 +3721,7 @@ impl OwnerRuntime {
         let mut folders = Vec::new();
         let mut ordered = false;
         for name in names {
-            ordered |= self.gallery.state.ungroup_order(&name, &self.localization);
+            ordered |= self.gallery.state.ungroup_order(&name);
             folders.extend(self.gallery.state.stack_folders(&name).into_iter().map(|folder| (folder, name.clone())));
         }
         if folders.is_empty() {
@@ -10856,7 +10856,7 @@ mod tests {
                 _ => {}
             }, false);
             let drawings = |owner: &OwnerFixture| -> Vec<String> {
-                owner.runtime().gallery.state.visible_items(owner.session().localization()).iter()
+                owner.runtime().gallery.state.visible_items().iter()
                     .filter(|item| matches!(item, GalleryItem::Drawing(drawing) if !drawing.id.is_pending() && !drawing.importing))
                     .map(|item| item.name().to_owned())
                     .collect()
@@ -10878,7 +10878,7 @@ mod tests {
         let localization = owner.session().localization();
         assert!(gallery.state.import_progress.is_some());
         assert!(gallery.state.view(gallery.capabilities, false, localization).import_progress.is_none());
-        assert!(!gallery.state.visible_items(localization).iter().any(|item| matches!(item, GalleryItem::Drawing(drawing) if drawing.importing)));
+        assert!(!gallery.state.visible_items().iter().any(|item| matches!(item, GalleryItem::Drawing(drawing) if drawing.importing)));
         owner.hold_lane("capy-gallery-import", false);
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.active_import.is_none() && owner.runtime().gallery.state.drawings.len() == 3
@@ -10997,7 +10997,7 @@ mod tests {
             preview_size: None,
         });
         let visible = |owner: &OwnerFixture| -> Vec<String> {
-            owner.runtime().gallery.state.visible_items(owner.session().localization()).iter().map(|item| item.name().to_owned()).collect()
+            owner.runtime().gallery.state.visible_items().iter().map(|item| item.name().to_owned()).collect()
         };
         assert!(settle_until(&mut owner, |owner| visible(owner) == ["Harbour.psb"]));
         let menu = owner.runtime().gallery.state.item_context_menu(&tile, layer_ui::Platform::Gtk, GalleryCapabilities::default(), owner.session().localization());
@@ -13930,7 +13930,7 @@ mod tests {
 
         let runtime = owner.runtime();
         assert_eq!(runtime.gallery.state.route, GalleryRoute::Stack { name: "Studies".into() });
-        assert!(runtime.gallery.state.visible_items(&runtime.localization).is_empty());
+        assert!(runtime.gallery.state.visible_items().is_empty());
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::LeaveStack });
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.route == GalleryRoute::Root));
@@ -13938,7 +13938,7 @@ mod tests {
         let listed: Vec<String> = runtime
             .gallery
             .state
-            .visible_items(&runtime.localization)
+            .visible_items()
             .iter()
             .map(|item| item.name().to_owned())
             .collect();
