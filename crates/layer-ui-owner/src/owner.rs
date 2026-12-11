@@ -2473,6 +2473,9 @@ impl OwnerRuntime {
     }
 
     fn lifecycle(&mut self, state: Lifecycle) {
+        if state != Lifecycle::Active {
+            self.apply_input(layer_ui::UiInput::Blur);
+        }
         self.session.renderer_mut().set_hidden(!state.presents());
         self.needs_present |= state.presents();
         if matches!(state, Lifecycle::Active) && self.close_state == WindowCloseState::Open {

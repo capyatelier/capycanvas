@@ -706,6 +706,11 @@ impl ContactArbiter {
         self.active_touches.clear();
         self.suppressed_touches.clear();
     }
+
+    pub fn end_pens(&mut self) {
+        self.pen_contacts.clear();
+        self.pen_hovering = false;
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -10,7 +10,7 @@ use ctk::{
     NativeSerial, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
 };
 use ctk_scene::CursorIcon;
-use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell,
@@ -2981,7 +2981,7 @@ impl Dispatch<XdgToplevel, ()> for ShellState {
         _proxy: &XdgToplevel,
         event: xdg_toplevel::Event,
         _data: &(),
-        _conn: &Connection,
+        conn: &Connection,
         _qh: &QueueHandle<Self>,
     ) {
         match event {
@@ -3003,7 +3003,8 @@ impl Dispatch<XdgToplevel, ()> for ShellState {
                 if flags.activated != prev_activated {
                     state.ui_tx.send(ShellUiMsg::WindowFocus(flags.activated));
                 }
-                PlatformEvent::Lifecycle(flags.lifecycle()).publish(&state.shared, &state.comp_tx, &state.ui_tx);
+                let time = InputTimestamp::same(monotonic_ns());
+                state.route_input(RouterInput::Lifecycle { state: flags.lifecycle(), scale: state.scale as f32, time }, conn);
             }
             xdg_toplevel::Event::ConfigureBounds { width, height } => {
                 if width > 0 && height > 0 {

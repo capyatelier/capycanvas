@@ -13,7 +13,7 @@ use content_input::{Axes, DeviceFeatures, InputDevice};
 use ctk::{KeyModifiers, MouseButton};
 use crate::ime::{DomText, WebTextInput, input_mode};
 use ctk_runtime::ime::{ImeComposer, ImeFocus};
-use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, RuntimePlatform, SHELL_STAGE, SharedFonts, ShellHandle,
     ShellLaunchConfig, ShellReady, SpawnedShell,
@@ -565,8 +565,8 @@ impl WebShell {
         if !state.presents() {
             self.cancel_active_pen(now_ns());
         }
-        let link = &self.input.link;
-        PlatformEvent::Lifecycle(state).publish(&link.core, &link.comp_tx, &link.ui_tx);
+        let closed = self.input.route(RouterInput::Lifecycle { state, scale: self.scale as f32, time: InputTimestamp::same(now_ns()) });
+        self.hide_popups(closed);
         host::set_visible(state.presents());
     }
 

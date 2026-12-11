@@ -11,7 +11,7 @@ use ctk::{
     PlacementRequest, Point, PressAuthority, PressGrant, TiledEdges, WindowCapabilities,
     WindowInsets, WindowLogical, place_anchored,
 };
-use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, PopupAck,
     RuntimePlatform, ShellExit, ShellHandle, ShellLaunchConfig, ShellReady,
@@ -247,7 +247,7 @@ pub(crate) fn suspend(release: ctk_runtime::platform::Job) {
 #[cfg(target_os = "ios")]
 pub(crate) fn memory_pressure() {
     with_state(|state| {
-        PlatformEvent::MemoryPressure(ctk_runtime::lifecycle::MemoryPressure::Critical).publish(&state.shared, &state.comp_tx, &state.ui_tx);
+        ctk_runtime::lifecycle::PlatformEvent::MemoryPressure(ctk_runtime::lifecycle::MemoryPressure::Critical).publish(&state.shared, &state.comp_tx, &state.ui_tx);
     });
 }
 
@@ -494,7 +494,8 @@ impl ShellState {
     fn publish_lifecycle(&mut self, lifecycle: Lifecycle) {
         self.display.observe(self.native.display_sample());
         if std::mem::replace(&mut self.lifecycle, lifecycle) != lifecycle {
-            PlatformEvent::Lifecycle(lifecycle).publish(&self.shared, &self.comp_tx, &self.ui_tx);
+            let time = InputTimestamp::same(uptime_ns());
+            self.route(RouterInput::Lifecycle { state: lifecycle, scale: self.scale(), time });
         }
     }
 

@@ -246,9 +246,10 @@ impl ShellState {
         }
     }
 
-    fn publish_lifecycle(&self) {
+    fn publish_lifecycle(&mut self) {
         let state = crate::lifecycle::presented(self.activity, self.view.visible);
-        ctk_runtime::lifecycle::PlatformEvent::Lifecycle(state).publish(&self.shared, &self.comp_tx, &self.ui_tx);
+        let time = InputTimestamp::same(ctk_runtime::linux::monotonic_ns());
+        self.route_input(RouterInput::Lifecycle { state, scale: self.scale() as f32, time });
     }
 
     fn publish_layout(&mut self, input_ns: u64) {

@@ -1,3 +1,4 @@
+use crate::lifecycle::{Lifecycle, PlatformEvent};
 use crate::state::PopupGesture;
 use crate::services::{DropInput, DropPhase};
 use crate::state::{
@@ -241,6 +242,11 @@ pub enum RouterInput {
         time_ns: u64,
     },
     Drop(DropInput),
+    Lifecycle {
+        state: Lifecycle,
+        scale: f32,
+        time: InputTimestamp,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -398,6 +404,19 @@ impl InputRouter {
         if !content.is_empty() {
             emit(RouterAction::ContentTouch(content));
         }
+    }
+
+    fn end_contacts(&mut self, scale: f32, time: InputTimestamp, emit: &mut dyn FnMut(RouterAction)) {
+        self.pending_touch.clear();
+        self.dispatch(RouterInput::TouchCancelAll { scale, time }, &mut *emit);
+        self.dispatch(RouterInput::PointerCancel { scale, time }, &mut *emit);
+        let pens: Vec<_> = self.pen_captures.drain().collect();
+        for (tool_id, (pos, target)) in pens {
+            if target == CaptureTarget::Ui {
+                self.deliver_ui_pointer(PointerPhase::Cancel, PointerSource::Pen { tool_id }, pos, KeyModifiers::default(), None, None, time.event_ns);
+            }
+        }
+        self.arbiter.end_pens();
     }
 
     fn withdraw_content_hover(&mut self, emit: &mut impl FnMut(RouterAction)) {
@@ -1306,6 +1325,12 @@ impl InputRouter {
                     ime,
                     input_ns: time_ns,
                 });
+            }
+            RouterInput::Lifecycle { state, scale, time } => {
+                if state != Lifecycle::Active && state != self.shared.shell.lifecycle() {
+                    self.end_contacts(scale, time, &mut emit);
+                }
+                PlatformEvent::Lifecycle(state).publish(&self.shared, &self.comp_tx, &self.ui_tx);
             }
             RouterInput::Drop(input) => {
                 if input.phase != DropPhase::Leave {
@@ -3547,6 +3572,38 @@ mod tests {
         assert_eq!(f.pen(11, PenPhase::Up, [135.0, 75.0], 50), (false, vec![]));
         assert!(f.ui_rx.try_recv().is_err());
         assert_eq!(f.router.popup_generation(PopupSlot::Menu), Some(7));
+    }
+
+    #[test]
+    fn leaving_the_active_state_ends_held_contacts_so_the_next_finger_reaches_the_ui() {
+        let touch = |slot, phase, ns| RouterInput::Touch {
+            scale: 1.0,
+            contacts: vec![TouchInput { slot, surface: None, phase, position_logical: Some([40.0, 40.0]), press_grant: None, time: InputTimestamp::same(ns) }],
+        };
+        let lifecycle = |state, ns| RouterInput::Lifecycle { state, scale: 1.0, time: InputTimestamp::same(ns) };
+        let finger_down = |msgs: &[ShellUiMsg]| msgs.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { .. }, .. }));
+
+        let mut f = RouterFixture::new();
+        f.send(touch(1, PointerPhase::Down, 10));
+        let held = match f.ui_rx.try_recv() {
+            Ok(ShellUiMsg::Pointer { phase: PointerPhase::Down, source: PointerSource::Touch { id }, .. }) => id,
+            _ => panic!("expected a UI touch down"),
+        };
+        f.send(lifecycle(Lifecycle::Inactive, 20));
+        let ended: Vec<_> = f.ui_rx.try_iter().collect();
+        assert!(ended.iter().any(|m| matches!(m, ShellUiMsg::Pointer { phase: PointerPhase::Cancel, source: PointerSource::Touch { id }, .. } if *id == held)),
+            "resigning active ends the UI touch whose lift never arrived");
+        f.send(lifecycle(Lifecycle::Active, 30));
+        f.send(touch(1, PointerPhase::Down, 40));
+        assert!(finger_down(&f.ui_rx.try_iter().collect::<Vec<_>>()), "the next finger on the same slot reaches the UI");
+
+        let mut f = RouterFixture::new();
+        f.pen(7, PenPhase::Down, [500.0, 400.0], 10);
+        f.send(lifecycle(Lifecycle::Hidden, 20));
+        f.send(lifecycle(Lifecycle::Active, 30));
+        let _ = f.ui_rx.try_iter().count();
+        f.send(touch(2, PointerPhase::Down, 40));
+        assert!(finger_down(&f.ui_rx.try_iter().collect::<Vec<_>>()), "a pen whose lift never arrived no longer rejects the finger as a palm");
     }
 
     #[test]

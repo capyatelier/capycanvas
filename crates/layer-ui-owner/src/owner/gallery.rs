@@ -14769,4 +14769,28 @@ mod tests {
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn resigning_active_ends_a_held_canvas_stroke_so_new_opens() {
+        use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+        let (dir, roots) = temp_roots("held-stroke-lifecycle");
+        let mut owner = OwnerFixture::with_storage_detached([1200, 800], Some(roots));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.listed));
+        create_named_drawing(&mut owner, "Held", None);
+        assert!(settle_until(&mut owner, |owner| owner.frame_demand() == Demand::Wait));
+        for (phase, at) in [(ContactPhase::Down, [500.0, 400.0]), (ContactPhase::Move, [620.0, 440.0])] {
+            let time_ns = owner.clock.now_ns();
+            owner.send(OwnerMsg::Pointer { id: 1, phase, button: PointerButton::Primary, position_physical: at, time_ns });
+            owner.turn();
+        }
+        for state in [Lifecycle::Inactive, Lifecycle::Active] {
+            owner.send(OwnerMsg::Platform(PlatformEvent::Lifecycle(state)));
+            owner.turn();
+        }
+        owner.dispatch(UiAction::Invoke { command: CommandId::NewDocument });
+        assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()),
+            "New must open after the app resigned active during a stroke, refused with {:?}", owner.session().command_disabled_reason(CommandId::NewDocument));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

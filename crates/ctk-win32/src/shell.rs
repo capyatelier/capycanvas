@@ -14,7 +14,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, Rect, WindowPart};
 use ctk_runtime::ime::{ComposedKeys, ImeComposer, ImeEdit};
 use ctk_runtime::shell::ContentSinkSlot;
-use ctk_runtime::lifecycle::{Lifecycle, PlatformEvent};
+use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::platform::{
     AccessibilityFactory, CompositorPlatform, LoopHost, LoopWaker, PopupAck, RuntimePlatform,
     ShellHandle, ShellLaunchConfig, ShellReady, SpawnedShell, ThreadLoopHost,
@@ -1992,7 +1992,8 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut state) = cell.try_borrow_mut() {
                 let minimized = wparam.0 == windows::Win32::UI::WindowsAndMessaging::SIZE_MINIMIZED as usize;
                 let lifecycle = if minimized { Lifecycle::Hidden } else { Lifecycle::Active };
-                PlatformEvent::Lifecycle(lifecycle).publish(&state.shared, &state.comp_tx, &state.ui_tx);
+                let scale = state.scale.max(0.5) as f32;
+                state.route_input(RouterInput::Lifecycle { state: lifecycle, scale, time: InputTimestamp::same(qpc_now_ns()) });
                 if !minimized {
                     state.publish_layout(qpc_now_ns());
                 }

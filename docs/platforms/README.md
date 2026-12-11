@@ -49,6 +49,8 @@ dialogs, which need a check on the real host
 ## Surfaces and timing
 
 Each shell owns surface creation, resize, scale, lifecycle and presentation.
+Shells report lifecycle changes as `RouterInput::Lifecycle`, so the router ends
+every held contact when the app stops being active.
 The shared renderer draws the canvas using the device selected for that surface.
 GPU waits stay off the UI and input threads. On the web, work follows browser
 animation callbacks and cannot assume blocking waits or a separate thread.
