@@ -798,7 +798,7 @@ fn the_drawings_filter_hides_file_tiles_keeps_folders_and_is_saved_as_a_preferen
     let menu = state.view(caps, false, &en).files_menu(&en);
     let entries: Vec<_> = menu.sections.iter().flatten().map(|item| (item.label.as_str(), item.selected, item.action.clone())).collect();
     let show = |files| Some(UiAction::Gallery { action: GalleryAction::ShowFiles { files } });
-    assert_eq!(entries, vec![("Drawings", Some(true), show(GalleryFiles::Drawings)), ("All files", Some(false), show(GalleryFiles::All))]);
+    assert_eq!(entries, vec![("Capy drawings", Some(true), show(GalleryFiles::Drawings)), ("All images", Some(false), show(GalleryFiles::All))]);
 
     let mut settings = crate::Settings::default();
     assert!(!serde_json::to_string(&settings).unwrap().contains("gallery_files"));

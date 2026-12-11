@@ -17,8 +17,8 @@ gallery-stack-item-count = { $count ->
     [one] { $count } Element
    *[other] { $count } Elemente
 }
-gallery-files-all = Alle Dateien
-gallery-files-drawings = Zeichnungen
+gallery-files-all = Alle Bilder
+gallery-files-drawings = Capy-Zeichnungen
 gallery-no-drawings = Keine Zeichnungen
 gallery-recently-deleted = Zuletzt gelöscht
 gallery-recently-deleted-note = Zeichnungen hier werden nach 30 Tagen entfernt.
