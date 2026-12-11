@@ -520,19 +520,26 @@ enum Launch {
     Decided,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ImportFinish {
+    Summary,
+    Quiet,
+    Open,
+}
+
 struct ActiveGalleryImport {
     batch_id: u64,
     cancel: Arc<AtomicBool>,
     stack: Option<String>,
     save_folder: FolderId,
-    quiet: bool,
+    finish: ImportFinish,
 }
 
 struct QueuedGalleryImport {
     files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
     stack: Option<String>,
     save_folder: FolderId,
-    quiet: bool,
+    finish: ImportFinish,
 }
 
 pub(super) struct OwnerGallery {
@@ -3049,7 +3056,17 @@ impl OwnerRuntime {
             _ => None,
         };
         let save_folder = self.gallery.state.save_folder_id();
-        self.import_gallery_files_into(files, save_folder, stack, false);
+        self.import_gallery_files_into(files, save_folder, stack, ImportFinish::Summary);
+    }
+
+    pub(super) fn import_opened_pictures(&mut self, pictures: Vec<(FileHandle, Option<GalleryImportFileKind>)>) {
+        let finish = if pictures.len() == 1 { ImportFinish::Open } else { ImportFinish::Summary };
+        if finish == ImportFinish::Summary && self.gallery.state.screen == ScreenMode::Canvas {
+            self.open_gallery_screen();
+        }
+        self.handle_gallery_action(GalleryAction::SelectLocation { folder: None });
+        let save_folder = self.gallery.state.save_folder_id();
+        self.import_gallery_files_into(pictures, save_folder, None, finish);
     }
 
     fn import_gallery_files_into(
@@ -3057,7 +3074,7 @@ impl OwnerRuntime {
         files: Vec<(FileHandle, Option<GalleryImportFileKind>)>,
         save_folder: FolderId,
         stack: Option<String>,
-        quiet: bool,
+        finish: ImportFinish,
     ) {
         if !self.gallery.is_enabled() {
             return;
@@ -3069,7 +3086,7 @@ impl OwnerRuntime {
         if files.is_empty() {
             return;
         }
-        let queued = QueuedGalleryImport { files, stack, save_folder, quiet };
+        let queued = QueuedGalleryImport { files, stack, save_folder, finish };
         if self.gallery.active_import.is_some() {
             self.gallery.queued_imports.push_back(queued);
             return;
@@ -3090,7 +3107,7 @@ impl OwnerRuntime {
             })
             .collect();
         let primary = self.gallery.state.primary_folder_id();
-        self.import_gallery_files_into(files, primary, None, true);
+        self.import_gallery_files_into(files, primary, None, ImportFinish::Quiet);
     }
 
     fn import_listed_gallery_file(&mut self, target: GalleryRef) {
@@ -3162,7 +3179,7 @@ impl OwnerRuntime {
         let Some(backend) = self.gallery.backend.as_ref().map(Arc::clone) else {
             return;
         };
-        let QueuedGalleryImport { files, stack, save_folder, quiet } = queued;
+        let QueuedGalleryImport { files, stack, save_folder, finish } = queued;
         if files.is_empty() {
             return;
         }
@@ -3186,14 +3203,14 @@ impl OwnerRuntime {
             cancel: Arc::clone(&cancel),
             stack: stack.clone(),
             save_folder: save_folder.clone(),
-            quiet,
+            finish,
         });
         self.gallery.state.import_progress = Some(GalleryImportProgressState {
             batch_id,
             completed: 0,
             total,
             current_name: first_name.clone(),
-            quiet,
+            quiet: finish == ImportFinish::Quiet,
         });
         self.set_importing_gallery_tile(batch_id, first_name, stack.clone(), save_folder.clone());
         self.publish_gallery_snapshot();
@@ -4604,7 +4621,7 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryDone::ListedFileOpened { file, result } => match result {
-                Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack, false),
+                Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack, ImportFinish::Summary),
                 Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_IMPORT, error),
             },
             GalleryDone::ImportChosen(choice) => match choice {
@@ -4672,7 +4689,7 @@ impl OwnerRuntime {
                 self.publish_gallery_snapshot();
             }
             GalleryDone::SingleImported { batch_id, result } => {
-                self.finish_active_gallery_import(batch_id);
+                let finish = self.finish_active_gallery_import(batch_id).map(|import| import.finish);
                 match *result {
                     SingleGalleryImportResult::Psd {
                         saved,
@@ -4780,9 +4797,13 @@ impl OwnerRuntime {
                                 thumb,
                             );
                         }
+                        let target = drawing.id.clone();
                         self.upsert_gallery_drawing(drawing);
                         self.gallery.refresh_list();
                         self.publish_gallery_snapshot();
+                        if finish == Some(ImportFinish::Open) {
+                            self.open_gallery_drawing_with_report(target, false);
+                        }
                     }
                     SingleGalleryImportResult::Cancelled => {
                         self.publish_gallery_snapshot();
@@ -4798,7 +4819,7 @@ impl OwnerRuntime {
                 self.start_next_queued_gallery_import();
             }
             GalleryDone::Imported { batch_id, result, access_banner } => {
-                let quiet = self.finish_active_gallery_import(batch_id).is_some_and(|import| import.quiet);
+                let quiet = self.finish_active_gallery_import(batch_id).is_some_and(|import| import.finish == ImportFinish::Quiet);
                 let imported_count = result.imported_count();
                 if !quiet {
                     if let Some(access) = access_banner {
@@ -15007,6 +15028,52 @@ mod tests {
             "progress {:?}, awaiting {:?}", owner.runtime().snapshot.progress, owner.runtime().awaiting_document_frame);
         assert_eq!(owner.runtime().snapshot.document.tabs.len(), 1);
         assert!(capy_files_in(&primary).is_empty(), "a drawing opens where it is");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn shows_imported_picture(owner: &OwnerFixture, primary: &std::path::Path) -> bool {
+        shows_opened_canvas(owner)
+            && owner.session().state().document_file.origin.gallery_ref().is_some_and(|r| r.entry.0 == "Sky.capy")
+            && owner.session().engine().document().composition().size == [40, 20]
+            && owner.runtime().gallery.state.drawings.iter().any(|d| d.id.entry.0 == "Sky.capy" && d.open_tab.is_some())
+            && capy_files_in(primary) == [primary.join("Sky.capy")]
+    }
+
+    #[test]
+    fn a_picture_opened_from_another_app_while_the_gallery_rests_lands_in_drawings_and_opens() {
+        let (dir, primary, files, mut owner) = opened_files_fixture("opened-warm", &["Sky.png"]);
+        rest_in_gallery(&mut owner);
+        owner.send(OwnerMsg::OpenFiles(files));
+        assert!(settle_until(&mut owner, |owner| shows_imported_picture(owner, &primary)),
+            "screen {:?}, progress {:?}, files {:?}", owner.runtime().snapshot.gallery.screen, owner.runtime().snapshot.progress, capy_files_in(&primary));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_picture_opened_at_launch_before_the_gallery_lists_lands_in_drawings_and_opens() {
+        let (dir, primary, files, mut owner) = opened_files_fixture("opened-cold", &["Sky.png"]);
+        owner.send(OwnerMsg::OpenFiles(files));
+        assert!(settle_until(&mut owner, |owner| shows_imported_picture(owner, &primary)),
+            "screen {:?}, progress {:?}, files {:?}", owner.runtime().snapshot.gallery.screen, owner.runtime().snapshot.progress, capy_files_in(&primary));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pictures_shared_into_a_drawing_land_in_drawings_and_the_gallery_shows_them() {
+        let (dir, primary, files, mut owner) = opened_files_fixture("opened-several", &["Sky.png", "Leaf.png"]);
+        rest_in_gallery(&mut owner);
+        create_named_drawing(&mut owner, "Study", None);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CreateFolder { folder: None, name: Some("Inks".into()), parent: None } });
+        owner.send(OwnerMsg::OpenFiles(files));
+        assert!(settle_until(&mut owner, |owner| {
+            let state = &owner.runtime().gallery.state;
+            state.screen == ScreenMode::Gallery && state.route == GalleryRoute::Root && state.import_summary.is_some()
+                && ["Sky.capy", "Leaf.capy"].iter().all(|name| state.drawings.iter().any(|d| d.id.entry.0 == *name && d.stack.is_none()))
+        }), "screen {:?}, route {:?}, files {:?}", owner.runtime().gallery.state.screen, owner.runtime().gallery.state.route, capy_files_in(&primary));
+        assert!(capy_files_in(&primary).contains(&primary.join("Sky.capy")) && capy_files_in(&primary).contains(&primary.join("Leaf.capy")));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

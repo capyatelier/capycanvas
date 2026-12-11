@@ -3955,8 +3955,15 @@ impl OwnerLoopState {
                             Err(error) => self.rt.surface_host_error(error),
                         },
                         None => {
-                            self.rt.queued_opens.push_back(others.into_iter().map(|(file, _, _)| file).collect());
-                            self.rt.drain_queued_requests();
+                            let (pictures, drawings): (Vec<_>, Vec<_>) = others.into_iter()
+                                .partition(|(_, _, kind)| self.rt.gallery.is_enabled() && *kind == layer_ui::GalleryImportFileKind::Image);
+                            if !pictures.is_empty() {
+                                self.rt.import_opened_pictures(pictures.into_iter().map(|(file, _, kind)| (file, Some(kind))).collect());
+                            }
+                            if !drawings.is_empty() {
+                                self.rt.queued_opens.push_back(drawings.into_iter().map(|(file, _, _)| file).collect());
+                                self.rt.drain_queued_requests();
+                            }
                         }
                     }
                 }
