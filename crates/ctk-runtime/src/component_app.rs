@@ -118,6 +118,7 @@ where
             effects: Vec::new(),
             direct_scroll_targets: Vec::new(),
             animating: false,
+            hides_content: false,
             ime_active: false,
             a11y_changed: false,
         }

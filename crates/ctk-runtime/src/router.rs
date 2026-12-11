@@ -2157,6 +2157,7 @@ mod tests {
             scene_seq,
             configure_generation: 1,
             canvas_epoch: crate::state::CanvasEpoch::default(),
+            hides_content: false,
             scene,
             direct_scroll_targets: Vec::new(),
         });

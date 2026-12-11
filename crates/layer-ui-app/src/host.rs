@@ -76,6 +76,7 @@ pub struct BuiltScene {
     pub panels: crate::panel_ctx::PanelRenderOutput,
     pub a11y_changed: bool,
     pub animating: bool,
+    pub hides_live_canvas: bool,
     pub actions: Vec<UiAction>, pub effects: Vec<Effect>,
     pub chrome: Option<ChromeChange>,
 }

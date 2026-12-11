@@ -1139,6 +1139,7 @@ pub struct Frame {
     pub scene_seq: u64,
     pub configure_generation: u64,
     pub canvas_epoch: CanvasEpoch,
+    pub hides_content: bool,
     pub scene: SceneTransaction,
     pub direct_scroll_targets: Vec<DirectScrollTarget>,
 }
@@ -1543,7 +1544,7 @@ pub mod test_support {
     use super::*;
 
     pub fn offer_scene(gate: &CanvasGeometryGate, cfg: SurfaceConfigure, epoch: CanvasEpoch, seq: u64, scene: SceneTransaction) -> Arc<Frame> {
-        let frame = Arc::new(Frame { content_gesture: None, scene_seq: seq, configure_generation: cfg.generation, canvas_epoch: epoch,
+        let frame = Arc::new(Frame { content_gesture: None, scene_seq: seq, configure_generation: cfg.generation, canvas_epoch: epoch, hides_content: false,
             scene, platform: Arc::default(), direct_scroll_targets: Vec::new() });
         gate.offer_frame(CanvasPair { frame: frame.clone(), configure: cfg, input_ns: 0, ui_build_ns: 0 });
         frame

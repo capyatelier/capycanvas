@@ -44,6 +44,7 @@ pub struct BuiltAppScene<A> {
     pub effects: Vec<Effect>,
     pub direct_scroll_targets: Vec<DirectScrollTarget>,
     pub animating: bool,
+    pub hides_content: bool,
     pub ime_active: bool,
     pub a11y_changed: bool,
 }
@@ -1214,6 +1215,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
                     scene_seq: self.scene_seq,
                     configure_generation: self.configure_generation,
                     canvas_epoch: crate::state::CanvasEpoch { geometry: self.configure_generation, chrome: built.canvas_chrome_revision },
+                    hides_content: built.hides_content,
                     scene: built.scene,
                     platform,
                     direct_scroll_targets: built.direct_scroll_targets,
@@ -1905,6 +1907,7 @@ pub(crate) mod tests {
                     max_scroll_y: 80.0, axis: ctk::GestureAxis::Vertical,
                 }],
                 animating: self.animating,
+                hides_content: false,
                 ime_active: self.ime_enabled,
                 a11y_changed: false,
             }

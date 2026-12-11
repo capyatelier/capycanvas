@@ -1671,6 +1671,7 @@ impl CtkApp for CapyCtkApp {
             effects: built.effects,
             direct_scroll_targets: self.host.direct_scroll_targets(),
             animating: built.animating,
+            hides_content: built.hides_live_canvas,
             ime_active: self.host.text_input_active(),
             a11y_changed: built.a11y_changed,
         }

@@ -3134,7 +3134,8 @@ mod tests {
             assert_eq!(host.transition_hero_whole(), Some(alpha_thumb), "the flight carries the tile's picture");
             let mut width = tile.width;
             for ms in [8u64, 16, 24, 32, 40] {
-                let _ = host.build_scene(viewport, 1.0, Some(true), frame(ms));
+                let built = host.build_scene(viewport, 1.0, Some(true), frame(ms));
+                assert!(built.hides_live_canvas, "{ms}ms: the flight's frames tell the compositor the live canvas is hidden");
                 let s = switch_sample(&host, frame(ms));
                 let rect = s.hero_rect.expect("the tapped drawing flies");
                 assert!(rect.width > width, "frame at {ms}ms must grow toward the canvas before the owner answers: {width} -> {rect:?}");
@@ -3177,8 +3178,9 @@ mod tests {
         let continued = switch_sample(&host, frame(72));
         assert!(continued.hero_progress < progress, "the owner's canvas continues the same flight instead of starting a second one: {progress} -> {continued:?}");
         assert!(host.note_canvas_ready(frame(400)));
-        let _ = host.build_scene(viewport, 1.0, Some(true), frame(1_500));
+        let landed = host.build_scene(viewport, 1.0, Some(true), frame(1_500));
         assert!(!host.screen_switch().is_animating(), "the opened drawing lands");
+        assert!(!landed.hides_live_canvas, "the landed canvas is shown again");
 
         let (mut host, tile) = tap();
         unsnapped(&mut host, gallery.clone(), frame(48));
