@@ -165,6 +165,9 @@ fn a_lit_canvas_requests_its_viewport_entry_with_startup_before_any_frame_shows(
     let unlit = presenter.pipeline.iter().any(|pipeline| {
         crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)
     });
+    let unlit_warm = presenter.pipeline.iter().all(|pipeline| {
+        crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::ANTICIPATED)
+    });
     drop(batch);
     drop(presenter);
     drop(renderer);
@@ -174,6 +177,7 @@ fn a_lit_canvas_requests_its_viewport_entry_with_startup_before_any_frame_shows(
         "the lit main entry compiles with the startup set, not after the first frame discovers it"
     );
     assert!(!unlit, "the unlit pair is not requested for a lit canvas");
+    assert!(unlit_warm, "a hidden lit canvas warms the unlit pair, so opening an unlit drawing from the gallery finds it compiled");
 }
 
 #[test]

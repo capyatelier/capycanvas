@@ -962,6 +962,11 @@ impl ViewportPresenter {
             let shown = self.shown_pipelines(renderer, lit_paper(renderer));
             renderer.compilation.require(&shown[..drawn], crate::startup::DOCUMENT);
         }
+        if !self.standalone_overview && renderer.presentation.document.is_some() && lit_paper(renderer) {
+            for pipeline in &self.pipeline {
+                renderer.compilation.warm(pipeline, crate::startup::ANTICIPATED, renderer.compilation.generation());
+            }
+        }
         for stand_in in pipelines.iter().flat_map(|pair| &pair[drawn..]) {
             renderer.compilation.warm(stand_in, crate::startup::OTHER, renderer.compilation.generation());
         }
@@ -2565,11 +2570,6 @@ impl ViewportPresenter {
         if showing {self.last_artwork_pipeline=Some((**pipeline).clone());}
         self.held_alpha=fade;
         self.presented_overview_buffer=self.overview_buffer.clone();
-        if lit && !overview_only && self.presented_drawing.is_none_or(|drawing| !drawing.showing) {
-            for pipeline in &self.pipeline {
-                renderer.compilation.warm(pipeline, crate::startup::ANTICIPATED, renderer.compilation.generation());
-            }
-        }
         self.presented_drawing = Some(if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) });
         self.presented_selection_overlay = renderer.selection_overlay;
         self.presented_variant = Some((source, lit));
