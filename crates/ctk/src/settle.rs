@@ -5,6 +5,9 @@ const RELEASE_WINDOW_NS: u64 = 50_000_000;
 const RELEASE_LEAD_MAX_NS: u64 = 25_000_000;
 const RELEASE_MOVE_EPSILON: f32 = 1e-4;
 pub const RUBBER_BAND: f32 = 0.55;
+pub const TRACKPAD_RUBBER_BAND: f32 = 0.075;
+const ELASTIC_AMPLITUDE: f32 = 0.31;
+const ELASTIC_RATE: f32 = 20.0 / 1.6;
 pub const CAROUSEL_SPRING: SpringParams = SpringParams::new(1.0, 0.5, 500.0);
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -69,13 +72,14 @@ pub fn free_spec(spring: SpringParams) -> SettleSpec {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub enum Zone { Free, Resist { max_travel: f32, stiffness: f32 }, Locked }
+pub enum Zone { Free, Resist { max_travel: f32, stiffness: f32 }, Elastic { max_travel: f32, stiffness: f32 }, Locked }
 
 impl Zone {
     fn give(self, over: f32) -> f32 {
         match self {
             Self::Free => over,
-            Self::Resist { max_travel, stiffness } => max_travel * (1.0 - 1.0 / (over * stiffness / max_travel.max(1e-3) + 1.0)),
+            Self::Resist { max_travel, stiffness } | Self::Elastic { max_travel, stiffness } =>
+                max_travel * (1.0 - 1.0 / (over * stiffness / max_travel.max(1e-3) + 1.0)),
             Self::Locked => 0.0,
         }
     }
@@ -83,8 +87,16 @@ impl Zone {
     fn take(self, given: f32) -> f32 {
         match self {
             Self::Free => given,
-            Self::Resist { max_travel, stiffness } => (max_travel / (1.0 - (given / max_travel.max(1e-3)).min(0.999)) - max_travel) / stiffness,
+            Self::Resist { max_travel, stiffness } | Self::Elastic { max_travel, stiffness } =>
+                (max_travel / (1.0 - (given / max_travel.max(1e-3)).min(0.999)) - max_travel) / stiffness,
             Self::Locked => 0.0,
+        }
+    }
+
+    fn rebound(self, spring: SpringParams, over: f32, velocity: f32) -> (Curve, f32) {
+        match self {
+            Self::Elastic { .. } => (Curve::critical_spring(ELASTIC_RATE), ELASTIC_AMPLITUDE * velocity - ELASTIC_RATE * over),
+            _ => (spring.curve(), velocity),
         }
     }
 }
@@ -128,6 +140,11 @@ impl SettleSpec {
     fn clamp(&self, offset: f32) -> f32 { let [low, high] = self.edges(); offset.clamp(low, high) }
 
     fn edge_zone(&self, edge: f32) -> Zone { if edge <= self.edges()[0] { self.below } else { self.above } }
+
+    fn zone_at(&self, offset: f32) -> Zone {
+        let [low, high] = self.edges();
+        if offset > high { self.above } else if offset < low { self.below } else { Zone::Free }
+    }
 
     pub fn target(&self, offset: f32, velocity: f32) -> Option<f32> {
         match &self.snaps {
@@ -227,15 +244,17 @@ impl DragSettle {
                 let decay = 1.0 - (edge - from) * k / velocity;
                 (decay > 0.0 && decay <= 1.0).then(|| {
                     let at = -decay.ln() / k;
-                    let carried = if reduced || spec.edge_zone(edge) == Zone::Locked { 0.0 } else { velocity * decay };
-                    (now_ns + (at * 1e9) as u64, edge, carried, spec.spring.curve())
+                    let zone = spec.edge_zone(edge);
+                    let (spring, carried) = zone.rebound(spec.spring, 0.0, velocity * decay);
+                    let carried = if reduced || zone == Zone::Locked { 0.0 } else { carried };
+                    (now_ns + (at * 1e9) as u64, edge, carried, spring)
                 })
             });
         self.phase = Phase::Coast { from, velocity, start_ns: now_ns, deceleration: k, stop_ns, edge };
     }
 
     pub fn spring_to(&mut self, spec: &SettleSpec, from: f32, target: f32, velocity: f32, now_ns: u64, reduced: bool) {
-        let spring = spec.spring.curve();
+        let (spring, velocity) = spec.zone_at(from).rebound(spec.spring, from - target, velocity);
         let (epsilon, _) = AnimProp::Translation.settle_tolerance();
         let settle = spring.spring_settle_from(from - target, velocity, epsilon).unwrap_or(0.0);
         self.phase = if reduced || settle <= 0.0 { Phase::Rest(target) } else {

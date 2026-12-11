@@ -159,7 +159,7 @@ pub struct ScrollFlingAnim {
     pub offset_y: f32,
     pub velocity_y: f32,
     pub max_scroll_y: f32,
-    pub reach: f32,
+    pub edge: crate::settle::Zone,
     pub settle: crate::DragSettle,
     pub settled_max: f32,
 }
@@ -168,7 +168,7 @@ impl ScrollFlingAnim {
     fn step(&mut self, now_ns: u64, reduced: bool) -> bool {
         if (self.max_scroll_y - self.settled_max).abs() > 0.5 {
             let (offset, velocity) = (self.settle.sample(now_ns), self.settle.motion_velocity(now_ns));
-            self.settle.fling(&crate::component::scroll_settle_spec(self.max_scroll_y, self.reach), offset, velocity, now_ns, reduced);
+            self.settle.fling(&crate::component::scroll_settle_spec(self.max_scroll_y, self.edge), offset, velocity, now_ns, reduced);
             self.settled_max = self.max_scroll_y;
         }
         self.offset_y = self.settle.sample(now_ns);
@@ -698,7 +698,7 @@ mod tests {
         for frame in [16_666_667, 8_333_333] {
             let (shown, path, took, target) = scroll_edge_run(0.0, &still, frame, false);
             let from = *shown.last().unwrap();
-            let analytic = crate::component::scroll_settle_spec(1000.0, 400.0).spring.curve().spring_settle_from(from, 0.0, 0.25).unwrap();
+            let analytic = crate::settle::CAROUSEL_SPRING.curve().spring_settle_from(from, 0.0, 0.25).unwrap();
             assert_eq!((target, *path.last().unwrap()), (0.0, 0.0), "it springs back to the top edge");
             assert!(took as f32 * 1e-9 <= analytic + frame as f32 * 1e-9, "settles within {analytic} s, took {took} ns at {frame} ns frames");
             assert!(path.iter().all(|y| *y <= 0.25) && path.windows(2).all(|pair| pair[1] >= pair[0] - 1e-3), "critically damped: no bounce past the edge: {path:?}");
@@ -802,6 +802,65 @@ mod tests {
 
     fn starts_glide(effects: &[Effect]) -> bool { effects.iter().any(|e| matches!(e, Effect::StartFling(_))) }
 
+    const APPKIT_REBOUND_RATE: f32 = 12.5;
+
+    fn appkit_overshoot_bound(velocity: f32) -> f32 { 0.31 * velocity / (APPKIT_REBOUND_RATE * std::f32::consts::E) }
+
+    #[test]
+    fn touchpad_fingers_stretch_the_end_on_appkits_trackpad_curve_and_touch_drags_on_uiscrollviews() {
+        let travels = [50usize, 100, 200, 400, 800];
+        let pinned = |shown: &[f32]| -> Vec<f32> { travels.iter().map(|travel| -shown[travel / 10 - 1]).collect() };
+        let close = |got: &[f32], want: [f32; 5]| got.iter().zip(want).all(|(got, want)| (got - want).abs() < 0.01);
+        for gesture in [crate::ScrollGesture::Held, crate::ScrollGesture::Stream] {
+            let mut rig = TouchpadRig::at(0.0);
+            let stretch = pinned(&rig.stream(gesture, &[-10.0; 80], 0, 8));
+            assert!(close(&stretch, [3.7152, 7.3620, 14.4578, 27.9070, 52.1739]), "{gesture:?}: 400 (1 - 1 / (1 + 0.075 x / 400)), not {stretch:?}");
+        }
+        let drag: Vec<(f32, u64)> = (0..=80).map(|i| (100.0 + 10.0 * i as f32, 8 * i as u64)).collect();
+        let stretch = pinned(&scroll_edge_run(0.0, &drag, 8_333_333, false).0);
+        assert!(close(&stretch, [25.7310, 48.3516, 86.2745, 141.9355, 209.5238]), "touch keeps 400 (1 - 1 / (1 + 0.55 x / 400)), not {stretch:?}");
+    }
+
+    #[test]
+    fn a_touchpad_stretch_springs_back_on_appkits_rebound_once_the_fingers_lift() {
+        for frame in [16_666_667, 8_333_333] {
+            let mut rig = TouchpadRig::at(0.0);
+            rig.stream(crate::ScrollGesture::Held, &[-10.0; 80], 0, 8);
+            let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 732);
+            let (fling, path) = rig.glide(&effects, 732 * MS, frame);
+            assert!(matches!(fling.edge, crate::settle::Zone::Elastic { .. }), "the touchpad's edge stays with its spring: {:?}", fling.edge);
+            let seconds = |frames: usize| (frames as u64 * frame) as f32 * 1e-9;
+            let curve = |at: usize| -52.1739 * (-APPKIT_REBOUND_RATE * seconds(at + 1)).exp();
+            assert!(path.iter().enumerate().all(|(at, y)| (y - curve(at)).abs() < 0.05 || *y == 0.0 && curve(at).abs() < 0.25),
+                "52.17 px at rest falls as e^(-12.5 t): {path:?}");
+            let within = seconds(path.iter().position(|y| y.abs() <= 0.5).unwrap() + 1);
+            assert!((0.3718..0.3718 + seconds(1) + 1e-3).contains(&within), "within half a pixel after ln(52.17 / 0.5) / 12.5 = 0.372 s, not {within} s");
+            assert!((0.4273..0.4273 + seconds(1) + 1e-3).contains(&seconds(path.len())), "at rest after {} s", seconds(path.len()));
+            assert_eq!((fling.settle.target(), *path.last().unwrap()), (0.0, 0.0), "it springs back exactly to the top");
+        }
+    }
+
+    #[test]
+    fn platform_momentum_reaching_the_end_overshoots_and_returns_on_appkits_rebound() {
+        let frame = 8_333_333;
+        for (speed, peak, back) in [(1000.0, 9.1234, 0.4506), (2500.0, 22.8085, 0.5381), (5000.0, 36.4936, 0.5820)] {
+            let delta = speed / 125.0;
+            let mut rig = TouchpadRig::at(1000.0 - 10.0 * delta);
+            rig.stream(crate::ScrollGesture::Momentum, &[delta; 10], 0, 8);
+            assert_eq!(rig.scroll.offset_y(), 1000.0);
+            let effects = rig.send(crate::ScrollGesture::Momentum, delta, 80);
+            let (fling, path) = rig.glide(&effects, 80 * MS, frame);
+            assert!(matches!(fling.edge, crate::settle::Zone::Elastic { .. }), "{speed}: {:?}", fling.edge);
+            let top = path.iter().copied().fold(f32::MIN, f32::max) - 1000.0;
+            assert!((top - peak).abs() < 0.01 * peak, "{speed} px/s, capped at 4000, peaks 0.31 v / (12.5 e) = {peak} past the end, not {top}");
+            let after = path.iter().position(|y| *y - 1000.0 == top).unwrap();
+            let within = path[after..].iter().position(|y| *y - 1000.0 <= 0.5).unwrap() + after + 1;
+            let since_impact = (80 * MS + within as u64 * frame - 72 * MS) as f32 * 1e-9;
+            assert!((back..back + frame as f32 * 1e-9 + 1e-3).contains(&since_impact), "{speed}: back within half a pixel {back} s after the impact, not {since_impact} s");
+            assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25) && *path.last().unwrap() == 1000.0, "{speed}: no bounce back past the end: {path:?}");
+        }
+    }
+
     #[test]
     fn a_touchpad_stream_that_ends_without_platform_momentum_glides_on_and_decays_to_rest() {
         for (lift, frame) in [(true, 16_666_667), (false, 16_666_667), (true, 8_333_333), (false, 8_333_333)] {
@@ -865,8 +924,6 @@ mod tests {
     #[test]
     fn platform_momentum_into_the_end_springs_back_at_impact_and_its_tail_never_stretches_the_grid() {
         use crate::ScrollGesture::{Held, Lift, Momentum, Stream};
-        let spring = crate::settle::CAROUSEL_SPRING;
-        let omega = (spring.stiffness / spring.mass).sqrt();
         let (epsilon, _) = AnimProp::Translation.settle_tolerance();
         for (hz, ratio, coalesced, momentum) in [
             (62.5, 0.92, false, Stream), (125.0, 0.95, false, Stream),
@@ -907,13 +964,13 @@ mod tests {
             let frame = if hz > 100.0 { 8_333_333 } else { 16_666_667 };
             let (fling, path) = rig.glide(&effects, spring_ms * MS, frame);
             let peak = path.iter().copied().fold(f32::MIN, f32::max);
-            let bound = fling.velocity_y / (omega * std::f32::consts::E);
+            let bound = appkit_overshoot_bound(fling.velocity_y);
             assert!((fling.velocity_y / impact_speed - 1.0).abs() < 0.3 && peak > 1000.0 && peak - 1000.0 <= bound,
                 "{case}: it carries its speed at impact {impact_speed}, {}, a little past the end, at most {bound}: {peak}", fling.velocity_y);
             let after = path.iter().position(|y| *y == peak).unwrap();
             assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25), "{case}: no bounce back past the edge: {path:?}");
             assert_eq!((fling.settle.target(), *path.last().unwrap()), (1000.0, 1000.0), "{case}: it settles exactly at the end");
-            let settle = spring.curve().spring_settle_from(0.0, fling.velocity_y, epsilon).unwrap();
+            let settle = Curve::critical_spring(APPKIT_REBOUND_RATE).spring_settle_from(0.0, 0.31 * fling.velocity_y, epsilon).unwrap();
             let took = path.len() as f32 * frame as f32 * 1e-9;
             assert!(took <= settle + 2.0 * frame as f32 * 1e-9, "{case}: it settles on the spring's time {settle} s, not the tail's: {took} s");
         }
@@ -999,15 +1056,13 @@ mod tests {
 
     #[test]
     fn a_touchpad_glide_into_the_end_overshoots_within_a_bound_and_settles_exactly_at_the_edge() {
-        let spring = crate::settle::CAROUSEL_SPRING;
-        let omega = (spring.stiffness / spring.mass).sqrt();
         for frame in [16_666_667, 8_333_333] {
             let mut rig = TouchpadRig::at(700.0);
             rig.stream(crate::ScrollGesture::Held, &[8.0, 16.0, 20.0, 20.0, 20.0, 20.0], 0, 8);
             let effects = rig.send(crate::ScrollGesture::Lift, 0.0, 48);
             let (fling, path) = rig.glide(&effects, 48 * MS, frame);
             let peak = path.iter().copied().fold(f32::MIN, f32::max);
-            let bound = fling.velocity_y / (omega * std::f32::consts::E);
+            let bound = appkit_overshoot_bound(fling.velocity_y);
             assert!(peak > 1000.0 && peak - 1000.0 <= bound, "the glide carries a little past the end, at most {bound}: {peak}");
             let after = path.iter().position(|y| *y == peak).unwrap();
             assert!(path[after..].iter().all(|y| *y >= 1000.0 - 0.25), "it returns without bouncing back past the edge: {path:?}");
@@ -1070,8 +1125,9 @@ mod tests {
             [240.0, 180.0],
             1_000_000,
         );
+        let edge = crate::settle::Zone::Resist { max_travel: 300.0, stiffness: crate::settle::RUBBER_BAND };
         let mut settle = crate::DragSettle::at(0.0);
-        settle.fling(&crate::component::scroll_settle_spec(200.0, 300.0), 0.0, 400.0, 1_000_000, false);
+        settle.fling(&crate::component::scroll_settle_spec(200.0, edge), 0.0, 400.0, 1_000_000, false);
         let fling = ScrollFlingAnim {
             key: ScrollAreaKey(1),
             scroll_id,
@@ -1079,7 +1135,7 @@ mod tests {
             offset_y: 0.0,
             velocity_y: 400.0,
             max_scroll_y: 200.0,
-            reach: 300.0,
+            edge,
             settle,
             settled_max: 200.0,
         };

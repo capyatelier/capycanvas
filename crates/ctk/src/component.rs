@@ -1776,8 +1776,7 @@ const DECAY_SPAN: usize = 4;
 const DECAY_RISE: f32 = 0.04;
 const DECAY_DROP: f32 = 0.15;
 
-pub fn scroll_settle_spec(max_scroll_y: f32, reach: f32) -> crate::SettleSpec {
-    let edge = crate::settle::Zone::Resist { max_travel: reach.max(1.0), stiffness: crate::settle::RUBBER_BAND };
+pub fn scroll_settle_spec(max_scroll_y: f32, edge: crate::settle::Zone) -> crate::SettleSpec {
     crate::SettleSpec {
         free: [0.0, max_scroll_y.max(0.0)], below: edge, above: edge, detents: Vec::new(), snaps: crate::SnapPoints::Range,
         spring: crate::settle::CAROUSEL_SPRING, fling_velocity: 0.0, deceleration: SCROLL_DECELERATION,
@@ -1800,6 +1799,7 @@ struct ScrollDragState {
     max_scroll_y: f32,
     origin_y: f32,
     start_raw_y: f32,
+    edge: crate::settle::Zone,
     settle: crate::DragSettle,
     moved: bool,
     now_ns: u64,
@@ -1994,6 +1994,14 @@ impl ScrollView {
 
     fn reach(&self) -> f32 { self.bound.map_or(SCROLL_REACH, |b| b.length()).max(1.0) }
 
+    fn touch_edge(&self) -> crate::settle::Zone {
+        crate::settle::Zone::Resist { max_travel: self.reach(), stiffness: crate::settle::RUBBER_BAND }
+    }
+
+    fn touchpad_edge(&self) -> crate::settle::Zone {
+        crate::settle::Zone::Elastic { max_travel: self.reach(), stiffness: crate::settle::TRACKPAD_RUBBER_BAND }
+    }
+
     pub fn on_binding(&mut self, binding: ScrollBinding) {
         self.bound = Some(binding);
         let ScrollBinding { scroll_id, transform_id, max_scroll_y, built_offset_y, .. } = binding;
@@ -2028,14 +2036,14 @@ impl ScrollView {
         now_ns: u64,
         resp: &mut Update<Msg>,
     ) {
-        let (reach, mut settle, velocity_y) = (self.reach(), drag.settle, velocity_y.clamp(-4000.0, 4000.0));
-        settle.settle_from(&scroll_settle_spec(drag.max_scroll_y, reach), from, velocity_y, start_ns, false);
+        let (edge, mut settle, velocity_y) = (drag.edge, drag.settle, velocity_y.clamp(-4000.0, 4000.0));
+        settle.settle_from(&scroll_settle_spec(drag.max_scroll_y, edge), from, velocity_y, start_ns, false);
         let shown = settle.sample(now_ns);
         self.sync_offset(shown, Some(drag.max_scroll_y));
         match drag.transform_id.filter(|_| settle.settling(now_ns) && drag.max_scroll_y > 0.0) {
             Some(transform) => resp.push_effect(Effect::StartFling(ScrollFlingAnim {
                 key: self.key, scroll_id: drag.scroll_id, transform, offset_y: shown, velocity_y,
-                max_scroll_y: drag.max_scroll_y, reach, settle, settled_max: drag.max_scroll_y,
+                max_scroll_y: drag.max_scroll_y, edge, settle, settled_max: drag.max_scroll_y,
             })),
             None => self.apply_offset(settle.target(), drag.max_scroll_y, resp),
         }
@@ -2064,20 +2072,24 @@ impl ScrollView {
             _ => {}
         }
         if self.precise.as_ref().is_some_and(|precise| precise.spent && precise.new_fingers(delta, input)) { self.precise = None; }
-        let spec = scroll_settle_spec(binding.max_scroll_y, self.reach());
         let mut resp = Update::consumed();
         if self.precise.is_none() {
             resp.push_effect(Effect::CancelFling(self.key));
             self.offset_y += std::mem::take(&mut self.overshoot);
             let mut settle = crate::DragSettle::at(self.offset_y);
             settle.press_at(input.input_ns, input.now_ns);
+            let edge = self.touchpad_edge();
             let drag = ScrollDragState {
                 axis: binding.axis, scroll_id: binding.scroll_id, transform_id: Some(binding.transform_id), max_scroll_y: binding.max_scroll_y,
-                origin_y: 0.0, start_raw_y: spec.raw(self.offset_y), settle, moved: true, now_ns: input.now_ns,
+                origin_y: 0.0, start_raw_y: scroll_settle_spec(binding.max_scroll_y, edge).raw(self.offset_y), edge, settle, moved: true, now_ns: input.now_ns,
             };
             self.precise = Some(PreciseScroll { drag, travel: 0.0, input_ns: input.input_ns, samples: [(0.0, u64::MAX); DECAY_RUN], held: false, glide: None, spent: false });
         }
-        match self.precise.as_mut().map_or(PreciseStep::Still, |precise| precise.scroll(&spec, delta, input)) {
+        let step = self.precise.as_mut().map_or(PreciseStep::Still, |precise| {
+            let spec = scroll_settle_spec(binding.max_scroll_y, precise.drag.edge);
+            precise.scroll(&spec, delta, input)
+        });
+        match step {
             PreciseStep::Follow(shown) => self.show_held(shown, binding.max_scroll_y, &mut resp),
             PreciseStep::Spring => if let Some(precise) = self.precise.take() {
                 resp.merge(self.settle_scroll(precise.drag.clone(), precise.input_ns, true, input.now_ns));
@@ -2103,7 +2115,7 @@ impl ScrollView {
     }
 
     fn settle_scroll<Msg>(&mut self, mut drag: ScrollDragState, input_ns: u64, carries: bool, now_ns: u64) -> Update<Msg> {
-        let spec = scroll_settle_spec(drag.max_scroll_y, self.reach());
+        let spec = scroll_settle_spec(drag.max_scroll_y, drag.edge);
         let handoff = drag.settle.release_handoff(&spec, None, input_ns, now_ns);
         let velocity = if carries { handoff.velocity[0] } else { 0.0 };
         let mut resp = Update::consumed().with_rebuild();
@@ -2124,14 +2136,15 @@ impl ScrollView {
         self.offset_y += overshoot;
         let mut settle = crate::DragSettle::at(self.offset_y);
         settle.press_at(event.device_ns, event.now_ns);
-        let axis = self.bound.map_or(Axis::Vertical, |b| b.axis);
+        let (axis, edge) = (self.bound.map_or(Axis::Vertical, |b| b.axis), self.touch_edge());
         self.drag = Some(ScrollDragState {
             axis,
             scroll_id,
             transform_id,
             max_scroll_y,
             origin_y: axis.along(event.pos),
-            start_raw_y: scroll_settle_spec(max_scroll_y, self.reach()).raw(self.offset_y),
+            start_raw_y: scroll_settle_spec(max_scroll_y, edge).raw(self.offset_y),
+            edge,
             settle,
             moved: false,
             now_ns: event.now_ns,
@@ -2143,14 +2156,13 @@ impl ScrollView {
     pub(crate) fn move_drag<Msg>(&mut self, event: &PointerEvent) -> Update<Msg> {
         let (pos, device_ns) = (event.pos, event.device_ns);
         let mut resp = Update::ignored();
-        let reach = self.reach();
         let Some(drag) = self.drag.as_mut() else { return resp };
         resp.consumed = true;
         let dy_total = drag.origin_y - drag.axis.along(pos);
         if !drag.moved && dy_total.abs() < event.slop() { return resp; }
         (drag.moved, drag.now_ns) = (true, event.now_ns);
         let max = drag.max_scroll_y;
-        let shown = drag.settle.drag_at(&scroll_settle_spec(max, reach), drag.start_raw_y + dy_total, device_ns, event.now_ns, false);
+        let shown = drag.settle.drag_at(&scroll_settle_spec(max, drag.edge), drag.start_raw_y + dy_total, device_ns, event.now_ns, false);
         self.show_held(shown, max, &mut resp);
         resp
     }
@@ -2174,8 +2186,7 @@ impl ScrollView {
         let mut resp = Update::consumed()
             .with_release();
         if drag.moved || self.offset_y != self.offset_y.clamp(0.0, drag.max_scroll_y.max(0.0)) {
-            let reach = self.reach();
-            let spec = scroll_settle_spec(drag.max_scroll_y, reach);
+            let spec = scroll_settle_spec(drag.max_scroll_y, drag.edge);
             let raw = drag.moved.then(|| drag.start_raw_y + (drag.origin_y - drag.axis.along(event.pos)));
             let handoff = drag.settle.release_handoff(&spec, raw, event.device_ns, event.now_ns);
             self.start_settle(drag, handoff.from[0], handoff.velocity[0], handoff.start_ns, event.now_ns, &mut resp);
