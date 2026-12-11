@@ -1279,9 +1279,16 @@ impl OwnerRuntime {
                 GallerySaveSchedule::for_new_created(cp, idle_now_ms),
             ),
         );
-        self.gallery.canvas_idle = false;
         self.clear_gallery_hero_textures();
         self.ensure_pending_gallery_tile(tab_id, leaving_ms);
+        self.show_opened_drawing();
+    }
+
+    pub(super) fn show_opened_drawing(&mut self) {
+        if !self.gallery.is_enabled() {
+            return;
+        }
+        self.gallery.canvas_idle = false;
         self.gallery.state.select_mode = false;
         self.gallery.state.clear_selection();
         self.gallery.state.rename = None;
@@ -1320,12 +1327,7 @@ impl OwnerRuntime {
         tab.psd_first_save_source = Some(source_name);
         tab.pending_psd_mark_seen = has_report;
         self.set_gallery_tab(tab_id, tab);
-        self.gallery.canvas_idle = false;
-        self.gallery.state.select_mode = false;
-        self.gallery.state.clear_selection();
-        self.gallery.state.rename = None;
-        self.show_screen(ScreenMode::Canvas);
-        self.publish_gallery_transition_now();
+        self.show_opened_drawing();
         self.checkpoint_recovery_soon();
     }
 
@@ -14959,6 +14961,52 @@ mod tests {
         owner.dispatch(UiAction::Invoke { command: CommandId::NewDocument });
         assert!(settle_until(&mut owner, |owner| owner.session().new_drawing_view().is_some()),
             "New must open after the app resigned active during a stroke, refused with {:?}", owner.session().command_disabled_reason(CommandId::NewDocument));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn opened_files_fixture(label: &str, names: &[&str]) -> (PathBuf, PathBuf, Vec<FileHandle>, OwnerFixture) {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots(label);
+        let (primary, shared) = (dir.join("documents"), dir.join("shared"));
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(&shared).unwrap();
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        let png = Preview::from_rgba([40, 20], pixels.into()).unwrap();
+        let files = names.iter().map(|name| {
+            let bytes: &[u8] = if name.ends_with(".capy") { include_bytes!("../../../layer-core/tests/compat/1.0.15/app-preview.capy") } else { png.encoded() };
+            std::fs::write(shared.join(name), bytes).unwrap();
+            FileHandle::local(shared.join(name))
+        }).collect();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        (dir, primary, files, OwnerFixture::with_gallery([1280, 800], roots, backend))
+    }
+
+    fn rest_in_gallery(owner: &mut OwnerFixture) {
+        assert!(settle_until(owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)
+            && owner.runtime().gallery.state.listed && owner.runtime().snapshot.gallery.screen == ScreenMode::Gallery));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.complete_launch_frame();
+        owner.settle(64);
+        assert!(owner.runtime().is_canvas_idle());
+    }
+
+    fn shows_opened_canvas(owner: &OwnerFixture) -> bool {
+        let runtime = owner.runtime();
+        runtime.snapshot.gallery.screen == ScreenMode::Canvas && runtime.snapshot.progress.is_none() && runtime.awaiting_document_frame.is_none()
+    }
+
+    #[test]
+    fn a_drawing_opened_from_another_app_while_the_gallery_rests_shows_and_its_progress_ends() {
+        let (dir, primary, files, mut owner) = opened_files_fixture("opened-drawing", &["Harbor.capy"]);
+        rest_in_gallery(&mut owner);
+        owner.send(OwnerMsg::OpenFiles(files));
+        assert!(settle_until(&mut owner, |owner| shows_opened_canvas(owner) && owner.session().state().document_file.location.is_some()),
+            "progress {:?}, awaiting {:?}", owner.runtime().snapshot.progress, owner.runtime().awaiting_document_frame);
+        assert_eq!(owner.runtime().snapshot.document.tabs.len(), 1);
+        assert!(capy_files_in(&primary).is_empty(), "a drawing opens where it is");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }

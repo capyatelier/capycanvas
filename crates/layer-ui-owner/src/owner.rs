@@ -4002,6 +4002,8 @@ impl OwnerLoopState {
                         if location.is_none() {
                             self.rt.on_new_drawing_adopted_gallery();
                         }
+                    } else {
+                        self.rt.show_opened_drawing();
                     }
                     if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
                         self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
