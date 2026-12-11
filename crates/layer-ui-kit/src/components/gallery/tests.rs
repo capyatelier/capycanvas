@@ -83,6 +83,9 @@ struct Bar {
     scroll_y: f32,
     chrome_hidden: bool,
     hover: Option<GalleryPart>,
+    import_menu: bool,
+    import_label: &'static str,
+    files_label: Option<&'static str>,
 }
 
 impl Bar {
@@ -104,6 +107,9 @@ impl Bar {
             scroll_y: 0.0,
             chrome_hidden: false,
             hover: None,
+            import_menu: false,
+            import_label: "Import",
+            files_label: None,
         }
     }
 
@@ -222,13 +228,13 @@ impl Bar {
             empty_trash_enabled: false,
             select_mode: self.select_mode,
             select_label: "Select",
-            files_label: None,
+            files_label: self.files_label,
             done_label: "Done",
             select_all_label: "Select All",
             selection_count_label: self.select_mode.then_some("2 selected"),
             has_selection: self.select_mode,
             chrome_progress: if self.chrome_hidden { 0.0 } else { 1.0 },
-            import_label: "Import",
+            import_label: self.import_label,
             share_label: Some("Export…"),
             duplicate_label: "Duplicate",
             stack_label: "Stack",
@@ -238,6 +244,7 @@ impl Bar {
             can_stack_selection: true,
             can_move_selection: true,
             can_import: true,
+            import_menu: self.import_menu,
             can_create: true,
             can_select: true,
             banner: None,
@@ -351,6 +358,34 @@ fn gallery_bar_actions_keep_even_gaps() {
     for button in [select, import] {
         assert_eq!(button.height, gm::BAR_BUTTON_HEIGHT);
     }
+}
+
+#[test]
+fn the_import_menu_button_matches_the_files_menu_and_fits_tablet_bars_in_every_language() {
+    for &language in layer_ui::localization::SHIPPED_LANGUAGES {
+        let loc = layer_ui::Localizer::shared(language);
+        let text = |id| -> &'static str { Box::leak(loc.text(id).to_string().into_boxed_str()) };
+        let (import_label, files_label) = (text(layer_ui::MessageId::GALLERY_IMPORT), Some(text(layer_ui::MessageId::GALLERY_FILES_ALL)));
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for width in [744.0_f32, 1024.0] {
+                let bar = |import_menu| Bar { import_menu, import_label, files_label, ..Bar::desktop(width, STACK) };
+                let plain = bar(false).mount(&theme);
+                let (menu, scene) = bar(true).mount_scene(&theme);
+                let case = format!("{language:?} dark={} at {width}", theme.palette.dark);
+                let rect = |mounted: &GalleryMountedLayout, part| part_rect(&mounted.bar_parts, part).unwrap_or_else(|| panic!("{case}: {part:?}"));
+                let (import, files) = (drawn_button(&scene.list.commands, rect(&menu, GalleryPart::Import)), drawn_button(&scene.list.commands, rect(&menu, GalleryPart::Files)));
+                assert_eq!((import.face, import.icon_tint), (files.face, files.icon_tint), "{case}: Import draws like the Files menu button");
+                assert!(import.icon_tint.is_some() && rect(&menu, GalleryPart::Import).width > rect(&plain, GalleryPart::Import).width, "{case}");
+                assert_disjoint(&menu.bar_parts);
+                for (part, r) in &menu.bar_parts {
+                    assert!(r.x >= 0.0 && r.max_x() <= width, "{case}: {part:?} {r:?}");
+                }
+                assert!(menu.bar_parts.iter().any(|(part, _)| matches!(part, GalleryPart::Crumb(_))), "{case}: the path still shows");
+            }
+        }
+    }
+    let phone = |import_menu| Bar { import_menu, ..Bar::phone(360.0, ROOT) }.mount(&CapyTheme::dark_default()).bar_parts;
+    assert_eq!(phone(true), phone(false), "the phone bar keeps Import in More");
 }
 
 #[test]
@@ -793,6 +828,7 @@ fn phone_rename_error_wraps_without_ellipsis_and_exposes_a11y_label() {
                     can_stack_selection: false,
                     can_move_selection: false,
                     can_import: true,
+                    import_menu: false,
                     can_create: true,
                     can_select: true,
                     banner: None,

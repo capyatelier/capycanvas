@@ -232,6 +232,7 @@ pub struct GalleryScreenContent<'a> {
     pub can_stack_selection: bool,
     pub can_move_selection: bool,
     pub can_import: bool,
+    pub import_menu: bool,
     pub can_create: bool,
     pub can_select: bool,
     pub banner: Option<GalleryBannerSpec<'a>>,

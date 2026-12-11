@@ -1,5 +1,5 @@
 use ctk_runtime::services::{
-    DataKinds, FileChoice, FileFilter, FileHandle, PersistedFolder, ServiceError, SystemSettings,
+    Completion, DataKinds, FileChoice, FileFilter, FileHandle, PersistedFolder, PlatformFile, ReadSeek, ServiceError, SystemSettings,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -7,6 +7,8 @@ use std::sync::Mutex;
 pub(crate) const TEXT_TYPE: &str = "public.utf8-plain-text";
 pub(crate) const PNG_TYPE: &str = "public.png";
 pub(crate) const FILE_URL_TYPE: &str = "public.file-url";
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) const IMAGE_TYPE: &str = "public.image";
 
 pub(crate) fn chooser_extensions(filters: &[FileFilter]) -> Vec<&'static str> {
     let mut extensions: Vec<&'static str> = Vec::new();
@@ -31,6 +33,61 @@ pub(crate) fn save_name(name: &str, filters: &[FileFilter]) -> String {
 pub(crate) fn picked<S: AsRef<str>>(urls: &[S]) -> FileChoice {
     let files: Vec<FileHandle> = urls.iter().filter_map(|url| crate::drop::file(url.as_ref())).collect();
     if files.is_empty() { FileChoice::Cancelled } else { FileChoice::Selected(files) }
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn keep_photo(loaded: &Path, suggested: Option<&str>) -> std::io::Result<FileHandle> {
+    let loaded_name = loaded.file_name().ok_or_else(|| std::io::Error::other("The photo has no file name"))?;
+    let name = match (suggested.and_then(|name| Path::new(name.trim()).file_name()), loaded.extension()) {
+        (Some(name), Some(extension)) if Path::new(name).extension().is_none_or(|typed| !typed.eq_ignore_ascii_case(extension)) => {
+            let mut named = name.to_os_string();
+            named.push(".");
+            named.push(extension);
+            named
+        }
+        (Some(name), _) => name.to_os_string(),
+        (None, _) => loaded_name.to_os_string(),
+    };
+    let kept = crate::drop::copy_aside(loaded, &name)?;
+    Ok(FileHandle::new(PickedPhoto(FileHandle::local(kept))))
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) struct PickedPhotos {
+    kept: crate::drop::Kept,
+    done: Option<Completion<FileChoice>>,
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+impl PickedPhotos {
+    pub(crate) fn new(count: usize, done: Completion<FileChoice>) -> Self {
+        Self { kept: crate::drop::Kept::new(count), done: Some(done) }
+    }
+
+    pub(crate) fn answer(&mut self, item: usize, file: Option<FileHandle>) {
+        if let Some(files) = self.kept.answer(item, file) && let Some(done) = self.done.take() {
+            done(if files.is_empty() { Err(ServiceError::Failed("The photos could not be loaded".into())) } else { Ok(FileChoice::Selected(files)) });
+        }
+    }
+}
+
+struct PickedPhoto(FileHandle);
+
+impl PlatformFile for PickedPhoto {
+    fn name(&self) -> &str { self.0.name() }
+    fn uri(&self) -> &str { self.0.uri() }
+    fn local_path(&self) -> Option<&Path> { self.0.local_path() }
+    fn byte_len(&self) -> Option<u64> { self.0.byte_len() }
+    fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> { self.0.read() }
+    fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> { self.0.write() }
+}
+
+impl Drop for PickedPhoto {
+    fn drop(&mut self) {
+        if let Some(folder) = self.0.local_path().and_then(Path::parent) {
+            let _ = std::fs::remove_dir_all(folder);
+        }
+    }
 }
 
 pub(crate) fn pasteboard_kinds<S: AsRef<str>>(types: &[S], app: Option<&str>) -> DataKinds {
@@ -168,6 +225,15 @@ mod apple {
             Pending::done()
         }
 
+        #[cfg(target_os = "ios")]
+        fn choose_photos(&self, done: Completion<FileChoice>) -> Pending {
+            dispatch2::DispatchQueue::main().exec_async(move || match crate::shell::native_window() {
+                Some(native) => native.choose_photos(done),
+                None => done(Err(ServiceError::Failed("The window closed".into()))),
+            });
+            Pending::done()
+        }
+
         fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
             match source {
                 ClipboardSource::Clipboard => super::pasteboard_kinds(&crate::pasteboard::types(), self.app_type()),
@@ -205,6 +271,7 @@ mod apple {
                 show_in_files: cfg!(target_os = "macos"),
                 share_files: true,
                 folder_picker: true,
+                photo_picker: cfg!(target_os = "ios"),
             }
         }
 
@@ -348,6 +415,50 @@ mod tests {
         let placeholder = save_placeholder("Sketch.capy").unwrap();
         assert_eq!((placeholder.file_name().unwrap().to_str(), std::fs::metadata(&placeholder).unwrap().len()), (Some("Sketch.capy"), 0));
         std::fs::remove_dir_all(placeholder.parent().unwrap()).unwrap();
+    }
+
+    #[test]
+    fn picked_photos_keep_their_name_and_type_until_the_import_lets_go_of_them() {
+        let provided = std::env::temp_dir().join(format!("capy-photo-provider-{}", std::process::id()));
+        std::fs::create_dir_all(&provided).unwrap();
+        let loaded = provided.join("7F2A-version.HEIC");
+        std::fs::write(&loaded, b"heic").unwrap();
+        for (suggested, expected) in [
+            (Some("IMG_0042"), "IMG_0042.HEIC"),
+            (Some("Beach.heic"), "Beach.heic"),
+            (Some("Trip/Harbor.jpeg"), "Harbor.jpeg.HEIC"),
+            (Some("  "), "7F2A-version.HEIC"),
+            (None, "7F2A-version.HEIC"),
+        ] {
+            let photo = keep_photo(&loaded, suggested).unwrap();
+            let folder = photo.local_path().unwrap().parent().unwrap().to_path_buf();
+            assert_eq!((photo.name(), std::fs::read(photo.local_path().unwrap()).unwrap()), (expected, b"heic".to_vec()), "{suggested:?}");
+            let held = photo.clone();
+            drop(photo);
+            assert!(folder.is_dir(), "{suggested:?}: the copy stays while the import holds it");
+            drop(held);
+            assert!(!folder.exists(), "{suggested:?}: the copy goes once the import lets go");
+        }
+        std::fs::remove_dir_all(&provided).unwrap();
+        assert!(keep_photo(&provided.join("gone.png"), Some("Gone")).is_err());
+        let chosen = Arc::new(Mutex::new(Vec::new()));
+        let pick = |count| {
+            let sink = Arc::clone(&chosen);
+            PickedPhotos::new(count, Box::new(move |choice| sink.lock().unwrap().push(choice)))
+        };
+        let [first, second] = [FileHandle::local("/tmp/IMG_0001.HEIC"), FileHandle::local("/tmp/IMG_0002.PNG")];
+        let mut photos = pick(3);
+        photos.answer(2, Some(second.clone()));
+        photos.answer(1, None);
+        assert!(chosen.lock().unwrap().is_empty(), "the import waits for every photo");
+        photos.answer(0, Some(first.clone()));
+        let mut failed = pick(2);
+        failed.answer(1, None);
+        failed.answer(0, None);
+        let chosen = std::mem::take(&mut *chosen.lock().unwrap());
+        assert_eq!(chosen[0], Ok(FileChoice::Selected(vec![first, second])), "photos keep the picked order and skip the ones that failed");
+        assert!(matches!(chosen[1], Err(ServiceError::Failed(_))), "no photo loaded: {chosen:?}");
+        assert_eq!(chosen.len(), 2);
     }
 
     #[test]

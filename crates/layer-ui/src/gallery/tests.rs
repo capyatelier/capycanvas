@@ -320,7 +320,7 @@ fn gallery_state_merges_fallback_folders_stacks_and_hides_empty_trash() {
     assert_eq!(stack.count, 2);
     assert!(stack.has_on_this_device);
 
-    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true, photo_picker: false };
     let local_menu = state.item_context_menu(&items[0], Platform::Mac, caps, &en);
     assert!(local_menu.sections.iter().flatten().any(|item| item.label == "Move to iCloud Drive"));
     assert!(local_menu.sections.iter().flatten().any(|item| item.label == "Show in Finder"));
@@ -748,7 +748,7 @@ fn importable_files_list_after_drawings_offer_only_import_and_stay_out_of_select
     let GalleryItem::Stack(work) = &items[1] else { panic!("expected the Work folder") };
     assert_eq!(work.count, 2);
 
-    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true, photo_picker: false };
     let menu = state.item_context_menu(&items[3], Platform::Gtk, caps, &en);
     let entries: Vec<_> = menu.sections.iter().flatten().map(|item| (item.label.as_str(), item.action.clone())).collect();
     assert_eq!(entries, vec![("Import", Some(UiAction::Gallery { action: GalleryAction::ImportFile { target: harbour.id.clone() } }))]);
@@ -791,7 +791,7 @@ fn the_drawings_filter_hides_file_tiles_keeps_folders_and_is_saved_as_a_preferen
     assert_eq!(names(&state), ["A", "Work"]);
     state.route = GalleryRoute::Stack { name: "Work".into() };
     assert_eq!(names(&state), ["P1"]);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true, photo_picker: false };
     let menu = state.view(caps, false, &en).files_menu(&en);
     let entries: Vec<_> = menu.sections.iter().flatten().map(|item| (item.label.as_str(), item.selected, item.action.clone())).collect();
     let show = |files| Some(UiAction::Gallery { action: GalleryAction::ShowFiles { files } });
@@ -804,6 +804,32 @@ fn the_drawings_filter_hides_file_tiles_keeps_folders_and_is_saved_as_a_preferen
     assert!(saved.contains(r#""gallery_files":"drawings""#), "{saved}");
     assert_eq!(crate::Settings::restore(&saved).gallery_files, GalleryFiles::Drawings);
     assert_eq!(crate::Settings::restore(&saved.replace(r#""drawings""#, r#""sketches""#)).gallery_files, GalleryFiles::All);
+}
+
+#[test]
+fn a_photo_picker_turns_import_into_photos_then_files_and_other_hosts_keep_one_import() {
+    let import = |action| Some(UiAction::Gallery { action });
+    let entries = |items: &[ContextMenuItem]| items.iter().map(|item| (item.label.clone(), item.action.clone())).collect::<Vec<_>>();
+    for &language in crate::localization::SHIPPED_LANGUAGES {
+        let loc = Localizer::shared(language);
+        let photos = loc.text(MessageId::GALLERY_IMPORT_FROM_PHOTOS).to_string();
+        let files = loc.text(MessageId::GALLERY_IMPORT_FROM_FILES).to_string();
+        let sources = vec![(photos, import(GalleryAction::ImportPhotos)), (files, import(GalleryAction::Import))];
+        let mobile = GalleryView { capabilities: GalleryCapabilities { photo_picker: true, ..Default::default() }, ..GalleryView::default() };
+        assert_eq!(entries(&mobile.import_menu(&loc).sections.concat()), sources, "{language:?}");
+        let more = mobile.more_menu(&loc);
+        let submenu = &more.sections[0][0];
+        assert_eq!((submenu.label.as_str(), &submenu.action), (&*loc.text(MessageId::GALLERY_IMPORT), &None), "{language:?}");
+        assert_eq!(entries(&submenu.sections.concat()), sources, "{language:?}: the phone More menu offers the same choices");
+        let empty = mobile.empty_space_menu(Platform::Android, &loc).sections.concat();
+        let submenu = empty.iter().find(|item| item.label == *loc.text(MessageId::GALLERY_IMPORT)).expect("the empty-space menu offers Import");
+        assert_eq!((&submenu.action, entries(&submenu.sections.concat())), (&None, sources.clone()), "{language:?}: the empty-space menu offers the same choices");
+
+        let desktop_import = (loc.text(MessageId::GALLERY_ACTION_IMPORT).to_string(), import(GalleryAction::Import));
+        let desktop = GalleryView::default();
+        assert_eq!(entries(&desktop.more_menu(&loc).sections[0]), vec![desktop_import.clone()], "{language:?}");
+        assert!(entries(&desktop.empty_space_menu(Platform::Gtk, &loc).sections.concat()).contains(&desktop_import), "{language:?}");
+    }
 }
 
 #[test]
@@ -824,7 +850,7 @@ fn a_folders_cover_and_count_follow_the_files_filter() {
         other => panic!("expected the Lion folder: {other:?}"),
     };
 
-    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true, photo_picker: false };
     let counts = |state: &GalleryState| state.sidebar(caps, &en).iter().map(|entry| entry.count).take(2).collect::<Vec<_>>();
     let all = lion(&state);
     assert_eq!((all.cover.as_ref(), all.cover_size, state.files.folder_count(&all, &en).as_str()), (Some(&poster.id), Some([400, 300]), "3 items"));
@@ -905,7 +931,7 @@ fn gallery_path_names_where_saves_go_in_the_system_file_manager_words() {
     use GalleryFolderKind as K;
     let en = Localizer::shared(UiLanguage::English);
     let de = Localizer::shared(UiLanguage::German);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
     let documents = |name: Option<&str>| K::Documents { folder_name: name.map(str::to_owned) };
     type Row<'a> = (&'a str, Vec<(K, GalleryAccessState)>, &'a Localizer, &'a str);
     let rows: [Row<'_>; 11] = [
@@ -932,7 +958,7 @@ fn gallery_path_names_where_saves_go_in_the_system_file_manager_words() {
 #[test]
 fn gallery_path_appends_stacks_links_only_the_root_and_shows_recently_deleted_on_its_own() {
     let en = Localizer::shared(UiLanguage::English);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
     let documents = vec![(GalleryFolderKind::Documents { folder_name: None }, GalleryAccessState::Ready)];
     let segment = |label: &str, link: Option<GalleryRoute>| GalleryPathSegment { label: label.into(), link };
 
@@ -1069,7 +1095,7 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
         ..Default::default()
     };
 
-    let desktop_caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let desktop_caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
     let view = state.view(desktop_caps, false, &en);
     let labels: Vec<_> = view
         .sidebar
@@ -1089,7 +1115,7 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
         ]
     );
 
-    let firefox_caps = GalleryCapabilities { show_in_files: false, share_files: false, folder_picker: false };
+    let firefox_caps = GalleryCapabilities { show_in_files: false, share_files: false, folder_picker: false, photo_picker: false };
     let firefox_view = state.view(firefox_caps, false, &en);
     assert!(
         !firefox_view.sidebar.iter().any(|e| matches!(e.kind, GallerySidebarKind::AddFolder)),
@@ -1105,8 +1131,8 @@ fn sidebar_lists_locations_nested_folders_add_folder_and_cross_location_trash() 
 #[test]
 fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
     let en = Localizer::shared(UiLanguage::English);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
-    let no_reveal = GalleryCapabilities { show_in_files: false, share_files: true, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
+    let no_reveal = GalleryCapabilities { show_in_files: false, share_files: true, folder_picker: true, photo_picker: false };
 
     let mut state = GalleryState {
         screen: ScreenMode::Gallery,
@@ -1184,7 +1210,7 @@ fn path_click_actions_and_context_menus_follow_platform_and_item_rules() {
 #[test]
 fn new_folder_is_made_inside_the_shown_folder() {
     let en = Localizer::shared(UiLanguage::English);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
     let art = FolderId("art".into());
     let folder = |id: FolderId, role| GalleryFolder { id, role, kind: GalleryFolderKind::OnDevice, access: GalleryAccessState::Ready };
     let mut state = GalleryState {
@@ -1652,7 +1678,7 @@ fn selected_folders_count_as_tiles_offer_ungroup_and_ungrouping_keeps_the_folder
 #[test]
 fn nested_folders_show_drawings_and_direct_subfolders_with_subtree_counts_and_leave_to_the_parent() {
     let en = Localizer::shared(UiLanguage::English);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
     let home = FolderId::primary();
     let mut state = GalleryState {
         screen: ScreenMode::Gallery,

@@ -141,7 +141,7 @@ pub(crate) enum GalleryDone {
         renamed_stack: Option<(Option<FolderId>, String, String)>,
         clear_selection: bool,
     },
-    ImportChosen(Result<FileChoice, ServiceError>),
+    ImportChosen(Result<FileChoice, ServiceError>, MessageId),
     ListedFileOpened {
         file: GalleryImportable,
         result: Result<FileHandle, String>,
@@ -587,6 +587,11 @@ pub(super) struct OwnerGallery {
 }
 
 impl OwnerGallery {
+    fn import_chosen(&self, failure: MessageId) -> ctk_runtime::services::Completion<FileChoice> {
+        let owner = self.owner.clone();
+        Box::new(move |result| owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImportChosen(result, failure)))))
+    }
+
     pub(super) fn new(
         lane: Option<JobLane>,
         import_lane: Option<JobLane>,
@@ -600,6 +605,7 @@ impl OwnerGallery {
             show_in_files: caps.show_in_files,
             share_files: caps.share_files,
             folder_picker: caps.folder_picker,
+            photo_picker: caps.photo_picker,
         };
         let mut state = GalleryState::default();
         if let Some(backend) = &backend {
@@ -1735,14 +1741,11 @@ impl OwnerRuntime {
                 }
             }
             GalleryAction::Import => {
-                let owner = self.gallery.owner.clone();
                 let request = gallery_import_chooser(&self.localization);
-                let _ = self.gallery.platform.choose_files(
-                    request,
-                    Box::new(move |result| {
-                        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImportChosen(result))));
-                    }),
-                );
+                let _ = self.gallery.platform.choose_files(request, self.gallery.import_chosen(MessageId::GALLERY_ERROR_CHOOSER));
+            }
+            GalleryAction::ImportPhotos => {
+                let _ = self.gallery.platform.choose_photos(self.gallery.import_chosen(MessageId::GALLERY_ERROR_IMPORT));
             }
             GalleryAction::ImportFile { target } => {
                 if self.gallery.state.importables.iter().any(|file| file.id == target) {
@@ -4624,10 +4627,10 @@ impl OwnerRuntime {
                 Ok(handle) => self.import_gallery_files_into(vec![(handle, None)], file.id.folder, file.stack, ImportFinish::Summary),
                 Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_IMPORT, error),
             },
-            GalleryDone::ImportChosen(choice) => match choice {
+            GalleryDone::ImportChosen(choice, failure) => match choice {
                 Ok(FileChoice::Selected(files)) => self.import_gallery_files(files),
                 Ok(FileChoice::Cancelled) => {}
-                Err(error) => self.notify_service_failure(MessageId::GALLERY_ERROR_CHOOSER, error),
+                Err(error) => self.notify_service_failure(failure, error),
             },
             GalleryDone::ImportStep {
                 batch_id,
@@ -13892,11 +13895,26 @@ mod tests {
     struct HeldFolderPicker {
         settings: ctk_runtime::services::SystemSettingsSource,
         open: std::sync::Mutex<Vec<ctk_runtime::services::Completion<FileChoice>>>,
+        photos: std::sync::Mutex<Vec<ctk_runtime::services::Completion<FileChoice>>>,
+    }
+
+    impl HeldFolderPicker {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
+                open: std::sync::Mutex::new(Vec::new()),
+                photos: std::sync::Mutex::new(Vec::new()),
+            })
+        }
     }
 
     impl PlatformServices for HeldFolderPicker {
         fn choose_files(&self, _: FileChooserRequest, done: ctk_runtime::services::Completion<FileChoice>) -> ctk_runtime::services::Pending {
             self.open.lock().unwrap().push(done);
+            ctk_runtime::services::Pending::done()
+        }
+        fn choose_photos(&self, done: ctk_runtime::services::Completion<FileChoice>) -> ctk_runtime::services::Pending {
+            self.photos.lock().unwrap().push(done);
             ctk_runtime::services::Pending::done()
         }
         fn clipboard_kinds(&self, _: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
@@ -13915,20 +13933,70 @@ mod tests {
             done(Ok(()));
         }
         fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
-            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true }
+            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: true }
         }
         fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { &self.settings }
     }
 
     fn held_folder_picker_owner(label: &str) -> (PathBuf, Arc<HeldFolderPicker>, OwnerFixture) {
         let (dir, roots) = temp_roots(label);
-        let picker = Arc::new(HeldFolderPicker {
-            settings: ctk_runtime::services::SystemSettingsSource::new(Default::default()),
-            open: std::sync::Mutex::new(Vec::new()),
-        });
+        let picker = HeldFolderPicker::new();
         let mut owner = OwnerFixture::with_platform([1200, 800], Some(roots), Arc::clone(&picker) as Arc<dyn PlatformServices>);
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.listed));
         (dir, picker, owner)
+    }
+
+    #[test]
+    fn photos_from_the_photo_picker_import_into_the_open_location_like_chosen_files() {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots("owner-photo-picker-import");
+        let primary = dir.join("documents");
+        let picked = dir.join("picked").join("IMG_0042.png");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(picked.parent().unwrap()).unwrap();
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        std::fs::write(&picked, Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+        let picker = HeldFolderPicker::new();
+        let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery_and_platform([1280, 800], roots, backend, Arc::clone(&picker) as Arc<dyn PlatformServices>);
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.deliver();
+        owner.turn();
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(16);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery));
+        assert!(owner.runtime().gallery.capabilities.photo_picker);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportPhotos });
+        assert!(settle_until(&mut owner, |_| picker.photos.lock().unwrap().len() == 1), "Photos opens the photo picker");
+        assert!(picker.open.lock().unwrap().is_empty(), "Photos does not open the file picker");
+        let done = picker.photos.lock().unwrap().pop().unwrap();
+        done(Ok(FileChoice::Selected(vec![FileHandle::local(&picked)])));
+        assert!(settle_until(&mut owner, |owner| {
+            let state = &owner.runtime().gallery.state;
+            state.import_progress.is_none()
+                && state.drawings.iter().any(|d| d.name == "IMG_0042" && d.id.folder == FolderId::primary() && !d.importing)
+        }));
+        assert_eq!(capy_files_in(&primary), vec![primary.join("IMG_0042.capy")]);
+
+        let failed = Localizer::shared(layer_ui::UiLanguage::English).text(MessageId::GALLERY_ERROR_IMPORT);
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportPhotos });
+        assert!(settle_until(&mut owner, |_| picker.photos.lock().unwrap().len() == 1));
+        let done = picker.photos.lock().unwrap().pop().unwrap();
+        done(Err(ctk_runtime::services::ServiceError::Failed("The photos could not be loaded".into())));
+        assert!(
+            settle_until(&mut owner, |owner| owner.notice().as_deref() == Some(&*failed)),
+            "photos that all fail to load say the file couldn't open, not the chooser: {:?}",
+            owner.notice()
+        );
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        assert!(settle_until(&mut owner, |_| picker.open.lock().unwrap().len() == 1), "Files opens the file picker");
+        assert!(picker.photos.lock().unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -14000,6 +14068,7 @@ mod tests {
                     show_in_files: true,
                     share_files: false,
                     folder_picker: true,
+                    photo_picker: false,
                 }
             }
             fn release_folder_access(&self, token: &str) {
@@ -14483,6 +14552,7 @@ mod tests {
                     show_in_files: false,
                     share_files: false,
                     folder_picker: true,
+                    photo_picker: false,
                 }
             }
             fn persist_folder_access(

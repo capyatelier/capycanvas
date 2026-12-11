@@ -94,6 +94,7 @@ impl PlatformServices for WaylandServices {
             show_in_files: true,
             share_files: false,
             folder_picker: true,
+            photo_picker: false,
         }
     }
 

@@ -58,6 +58,7 @@ pub struct ServiceCapabilities {
     pub show_in_files: bool,
     pub share_files: bool,
     pub folder_picker: bool,
+    pub photo_picker: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -148,6 +149,10 @@ pub fn default_persisted_folder(file: &FileHandle) -> PersistedFolder {
 
 pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending;
+    fn choose_photos(&self, done: Completion<FileChoice>) -> Pending {
+        complete_on_worker(done, || Err(ServiceError::Unsupported));
+        Pending::done()
+    }
     fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds;
     fn read_clipboard(&self, source: ClipboardSource, accept: DataKinds, done: Completion<Option<DataPayload>>) -> Pending;
     fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>);

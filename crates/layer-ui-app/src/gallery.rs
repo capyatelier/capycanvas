@@ -742,6 +742,7 @@ impl GalleryScreenComponent {
             can_stack_selection,
             can_move_selection,
             can_import: !is_trash,
+            import_menu: gallery.capabilities.photo_picker,
             can_create: !is_trash,
             can_select: !is_trash && !gallery.items.is_empty(),
             banner,
@@ -1192,6 +1193,9 @@ impl GalleryScreenComponent {
                 self.open_bar_menu(part, AppPopupKey::GalleryBulkMore, gallery.bulk_overflow_menu(&snap.settings.localization))
             }
             GalleryPart::NewDrawing => action_update(GalleryAction::CreateNew),
+            GalleryPart::Import if gallery.capabilities.photo_picker => {
+                self.open_bar_menu(part, AppPopupKey::GalleryImport, gallery.import_menu(&snap.settings.localization))
+            }
             GalleryPart::Import => action_update(GalleryAction::Import),
             GalleryPart::SelectToggle => action_update(GalleryAction::ToggleSelectMode),
             GalleryPart::SelectAll => action_update(GalleryAction::SelectAll),
@@ -4279,6 +4283,52 @@ mod tests {
 
             assert!(!pointed.is_empty(), "{label}: a pointer click does something");
             assert_eq!(spoken, pointed, "{label}");
+        }
+    }
+
+    #[test]
+    fn import_offers_photos_then_files_where_the_host_has_a_photo_picker_and_imports_directly_elsewhere() {
+        use crate::tests::OutcomeActions;
+        let viewport = [744.0_f32, 1133.0_f32];
+        let gallery = |action| UiAction::Gallery { action };
+        for photo_picker in [false, true] {
+            let view = GalleryView {
+                screen: ScreenMode::Gallery,
+                items: vec![sample_drawing("Alpha", false, false)],
+                capabilities: layer_ui::gallery::GalleryCapabilities { photo_picker, ..Default::default() },
+                ..GalleryView::default()
+            };
+            let mut host = gallery_host(viewport, view);
+            host.set_accessibility_active(true);
+            let _ = host.build_scene(viewport, 1.0, Some(false), 1_500_000_000);
+            let tree = host.build_accessibility_tree();
+            let (_, import) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("gallery-import")).expect("Import is announced");
+            let menu = photo_picker.then_some(accesskit::HasPopup::Menu);
+            assert_eq!((import.label(), import.has_popup()), (Some("Import"), menu), "photo picker {photo_picker}");
+            let at = rect_center(gallery_part_rect(&host, GalleryPart::Import));
+            let pressed: Vec<UiAction> = host.pointer_click(at, viewport, 2_000_000_000).into_ui_actions().collect();
+            if !photo_picker {
+                assert_eq!(pressed, [gallery(GalleryAction::Import)]);
+                assert!(host.active_menu_popup().is_none());
+                continue;
+            }
+            assert!(pressed.is_empty(), "{pressed:?}");
+            for (round, action) in [GalleryAction::ImportPhotos, GalleryAction::Import].into_iter().enumerate() {
+                if round > 0 {
+                    let _ = host.pointer_click(at, viewport, 3_000_000_000 + round as u64 * 1_000_000_000);
+                }
+                let popup = host.active_menu_popup().expect("Import opens its menu").clone();
+                assert!(matches!(&popup.kind, ctk::PopupKind::Menu { menu: crate::popup::AppPopupKey::GalleryImport, .. }));
+                let items: Vec<(&str, Option<UiAction>)> = popup.items.iter()
+                    .filter(|item| item.is_interactive())
+                    .map(|item| (item.label.as_ref(), item.action.clone()))
+                    .collect();
+                assert_eq!(items, [("Photos", Some(gallery(GalleryAction::ImportPhotos))), ("Files", Some(gallery(GalleryAction::Import)))]);
+                let item = popup.items.iter().find(|item| item.action == Some(gallery(action.clone()))).unwrap();
+                let chosen: Vec<UiAction> = host.popup_pointer_click(host.menu_row_center(item.rect)).into_ui_actions().collect();
+                assert_eq!(chosen, [gallery(action)]);
+                assert!(host.active_menu_popup().is_none());
+            }
         }
     }
 

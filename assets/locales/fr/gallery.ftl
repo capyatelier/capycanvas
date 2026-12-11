@@ -10,6 +10,8 @@ gallery-selected-count = { $count ->
    *[other] { $count } sélectionnés
 }
 gallery-import = Importer
+gallery-import-from-photos = Photos
+gallery-import-from-files = Fichiers
 gallery-new-drawing = Nouveau
 gallery-stack-default-name = Nouveau dossier
 gallery-stack-count = { $count ->

@@ -605,6 +605,7 @@ fn menu_is_live(
         }
         AppPopupKey::GalleryMore
         | AppPopupKey::GalleryFiles
+        | AppPopupKey::GalleryImport
         | AppPopupKey::GalleryNew
         | AppPopupKey::GalleryBulkMore
         | AppPopupKey::GalleryEmpty

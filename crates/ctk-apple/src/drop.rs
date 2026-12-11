@@ -1,5 +1,6 @@
 use crate::services::FILE_URL_TYPE;
 use ctk_runtime::services::{DataKinds, DragSession, FileHandle};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -24,13 +25,18 @@ impl Kept {
 
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) fn keep(source: &Path) -> std::io::Result<FileHandle> {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
     let name = source.file_name().ok_or_else(|| std::io::Error::other("The dropped item has no file name"))?;
-    let folder = std::env::temp_dir().join(format!("ctk-drop-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
+    copy_aside(source, name).map(FileHandle::local)
+}
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn copy_aside(source: &Path, name: &OsStr) -> std::io::Result<PathBuf> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let folder = std::env::temp_dir().join(format!("ctk-kept-{}-{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed)));
     std::fs::create_dir_all(&folder)?;
     let kept = folder.join(name);
-    std::fs::copy(source, &kept)?;
-    Ok(FileHandle::local(kept))
+    std::fs::copy(source, &kept).inspect_err(|_| drop(std::fs::remove_dir_all(&folder)))?;
+    Ok(kept)
 }
 
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]

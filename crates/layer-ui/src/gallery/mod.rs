@@ -554,6 +554,7 @@ pub struct GalleryCapabilities {
     pub show_in_files: bool,
     pub share_files: bool,
     pub folder_picker: bool,
+    pub photo_picker: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -656,6 +657,7 @@ pub enum GalleryAction {
         preset: Option<crate::PresetKey>,
     },
     Import,
+    ImportPhotos,
     ImportFile { target: GalleryRef },
     ConfirmImportFile { target: GalleryRef },
     CancelImportFile,
@@ -770,14 +772,33 @@ impl GalleryView {
     pub fn more_menu(&self, localization: &Localizer) -> ContextMenu {
         ContextMenu {
             title: localization.text(MessageId::COMMON_MORE).to_string(),
-            sections: vec![
-                vec![ContextMenuItem::command(
-                    localization.text(MessageId::GALLERY_ACTION_IMPORT).to_string(),
-                    UiAction::Gallery { action: GalleryAction::Import },
-                )],
-                self.files_items(localization),
-            ],
+            sections: vec![vec![self.import_item(localization)], self.files_items(localization)],
         }
+    }
+
+    pub fn import_menu(&self, localization: &Localizer) -> ContextMenu {
+        ContextMenu { title: String::new(), sections: vec![self.import_sources(localization)] }
+    }
+
+    fn import_item(&self, localization: &Localizer) -> ContextMenuItem {
+        if self.capabilities.photo_picker {
+            ContextMenuItem::submenu(&localization.text(MessageId::GALLERY_IMPORT), vec![self.import_sources(localization)])
+        } else {
+            ContextMenuItem::command(
+                localization.text(MessageId::GALLERY_ACTION_IMPORT).to_string(),
+                UiAction::Gallery { action: GalleryAction::Import },
+            )
+        }
+    }
+
+    fn import_sources(&self, localization: &Localizer) -> Vec<ContextMenuItem> {
+        [
+            (MessageId::GALLERY_IMPORT_FROM_PHOTOS, GalleryAction::ImportPhotos),
+            (MessageId::GALLERY_IMPORT_FROM_FILES, GalleryAction::Import),
+        ]
+        .into_iter()
+        .map(|(label, action)| ContextMenuItem::command(localization.text(label).to_string(), UiAction::Gallery { action }))
+        .collect()
     }
 
     pub fn files_menu(&self, localization: &Localizer) -> ContextMenu {
@@ -881,7 +902,7 @@ impl GalleryView {
                 GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None, parent },
             ));
         }
-        primary.push(cmd(localization.text(MessageId::GALLERY_ACTION_IMPORT).to_string(), GalleryAction::Import));
+        primary.push(self.import_item(localization));
         if self.capabilities.show_in_files {
             primary.push(cmd(
                 show_in_files_label(platform, localization).to_string(),

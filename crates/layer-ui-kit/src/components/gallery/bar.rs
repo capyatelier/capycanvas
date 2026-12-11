@@ -302,7 +302,7 @@ fn bar_actions<'a>(content: &'a GalleryScreenContent<'a>) -> Vec<ActionChip<'a>>
             icon: None,
             class: CapyButton::Secondary,
             enabled: true,
-            menu: false,
+            menu: content.import_menu,
         });
     }
     if content.can_create {

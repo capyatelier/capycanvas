@@ -1618,7 +1618,7 @@ fn item_names(items: &[GalleryItem]) -> Vec<String> {
 #[test]
 fn recently_deleted_shows_only_through_its_sidebar_entry_and_the_old_home_folder_trash_moves_out_on_the_next_delete() {
     let en = Localizer::shared(UiLanguage::English);
-    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true };
+    let caps = GalleryCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: false };
     let dir = temp_dir("trash-out-of-default");
     let old = sample_package_bytes([64, 64], [40, 50, 60, 255]);
     let record = TrashRecord { deleted_ms: 500, original_stack: Some("Studies/Faces".into()) };

@@ -27,8 +27,8 @@ use objc2::runtime::{AnyClass, AnyObject, Sel};
 use objc2::{ClassType, DefinedClass, MainThreadMarker, MainThreadOnly, available, define_class, msg_send, sel};
 use objc2_core_foundation::{CGPoint, CGRect, CGSize};
 use objc2_foundation::{
-    NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSNumber, NSObject, NSObjectProtocol, NSRange,
-    NSSet, NSString, NSURL,
+    NSArray, NSAttributedStringKey, NSComparisonResult, NSDictionary, NSError, NSInteger, NSItemProvider, NSNumber, NSObject, NSObjectProtocol,
+    NSRange, NSSet, NSString, NSURL,
 };
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use block2::RcBlock;
@@ -1240,10 +1240,35 @@ impl NativeWindow for UIKitWindow {
         }
         let delegate = DocumentPicker::new(mtm, done, placeholder);
         picker.setDelegate(Some(ProtocolObject::from_ref(&*delegate)));
-        PICKER.with(|slot| slot.replace(Some(delegate)));
+        PICKER.with(|slot| slot.replace(Some(Retained::into_super(delegate))));
         if let Some(controller) = self.window.rootViewController() {
             let _: () = unsafe {
                 msg_send![&*controller, presentViewController: &*picker, animated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None]
+            };
+        }
+    }
+
+    fn choose_photos(&self, done: Completion<FileChoice>) {
+        let (Some(configuration), Some(filter), Some(controller)) =
+            (AnyClass::get(c"PHPickerConfiguration"), AnyClass::get(c"PHPickerFilter"), AnyClass::get(c"PHPickerViewController"))
+        else {
+            return done(Err(ServiceError::Unsupported));
+        };
+        let configuration: Retained<AnyObject> = unsafe { msg_send![configuration, new] };
+        let images: Retained<AnyObject> = unsafe { msg_send![filter, imagesFilter] };
+        let picker: Retained<UIViewController> = unsafe {
+            let _: () = msg_send![&*configuration, setFilter: &*images];
+            let _: () = msg_send![&*configuration, setSelectionLimit: 0 as NSInteger];
+            let _: () = msg_send![&*configuration, setPreferredAssetRepresentationMode: PICKER_CURRENT_REPRESENTATION];
+            let alloc: objc2::rc::Allocated<UIViewController> = msg_send![controller, alloc];
+            msg_send![alloc, initWithConfiguration: &*configuration]
+        };
+        let delegate = PhotoPicker::new(MainThreadMarker::from(&*self.window), done);
+        let _: () = unsafe { msg_send![&*picker, setDelegate: &*delegate] };
+        PICKER.with(|slot| slot.replace(Some(Retained::into_super(delegate))));
+        if let Some(root) = self.window.rootViewController() {
+            let _: () = unsafe {
+                msg_send![&*root, presentViewController: &*picker, animated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None]
             };
         }
     }
@@ -1313,16 +1338,65 @@ impl DocumentPicker {
         if let Some(done) = self.ivars().done.take() {
             done(Ok(choice));
         }
-        SCENE.with(|slot| {
-            if let Some(scene) = slot.borrow().as_ref() {
-                refresh_window_scene_overlays(scene);
-            }
-        });
+        refresh_scene_overlays();
     }
 }
 
+const PICKER_CURRENT_REPRESENTATION: NSInteger = 1;
+
+#[link(name = "PhotosUI", kind = "framework")]
+unsafe extern "C" {}
+
+define_class!(
+    #[unsafe(super(NSObject))]
+    #[thread_kind = MainThreadOnly]
+    #[name = "CtkApplePhotoPicker"]
+    #[ivars = Cell<Option<Completion<FileChoice>>>]
+    struct PhotoPicker;
+
+    unsafe impl NSObjectProtocol for PhotoPicker {}
+
+    impl PhotoPicker {
+        #[unsafe(method(picker:didFinishPicking:))]
+        fn picked(&self, picker: &UIViewController, results: &NSArray<AnyObject>) {
+            let _: () = unsafe { msg_send![picker, dismissViewControllerAnimated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None] };
+            refresh_scene_overlays();
+            let Some(done) = self.ivars().take() else { return };
+            let providers: Vec<Retained<NSItemProvider>> = results.iter().map(|result| unsafe { msg_send![&*result, itemProvider] }).collect();
+            if providers.is_empty() {
+                return done(Ok(FileChoice::Cancelled));
+            }
+            let gathered = Arc::new(Mutex::new(crate::services::PickedPhotos::new(providers.len(), done)));
+            for (item, provider) in providers.into_iter().enumerate() {
+                let (gathered, suggested) = (Arc::clone(&gathered), provider.suggestedName().map(|name| name.to_string()));
+                let kept = RcBlock::new(move |url: *mut NSURL, _error: *mut NSError| {
+                    let file = unsafe { url.as_ref() }.and_then(|url| url.path())
+                        .and_then(|path| crate::services::keep_photo(std::path::Path::new(&path.to_string()), suggested.as_deref()).ok());
+                    gathered.lock().unwrap().answer(item, file);
+                });
+                let _ = unsafe { provider.loadFileRepresentationForTypeIdentifier_completionHandler(&NSString::from_str(crate::services::IMAGE_TYPE), &kept) };
+            }
+        }
+    }
+);
+
+impl PhotoPicker {
+    fn new(mtm: MainThreadMarker, done: Completion<FileChoice>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(Cell::new(Some(done)));
+        unsafe { msg_send![super(this), init] }
+    }
+}
+
+fn refresh_scene_overlays() {
+    SCENE.with(|slot| {
+        if let Some(scene) = slot.borrow().as_ref() {
+            refresh_window_scene_overlays(scene);
+        }
+    });
+}
+
 thread_local! {
-    static PICKER: RefCell<Option<Retained<DocumentPicker>>> = const { RefCell::new(None) };
+    static PICKER: RefCell<Option<Retained<NSObject>>> = const { RefCell::new(None) };
 }
 
 fn open_url_contexts(contexts: &NSSet<AnyObject>) {

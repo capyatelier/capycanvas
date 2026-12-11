@@ -187,6 +187,11 @@ mod platform {
             Pending::done()
         }
 
+        fn choose_photos(&self, done: Completion<FileChoice>) -> Pending {
+            self.host.choose_photos(done);
+            Pending::done()
+        }
+
         fn clipboard_kinds(&self, source: ClipboardSource) -> DataKinds {
             match source {
                 ClipboardSource::Clipboard => {
@@ -225,6 +230,7 @@ mod platform {
                 show_in_files: false,
                 share_files: true,
                 folder_picker: true,
+                photo_picker: true,
             }
         }
 

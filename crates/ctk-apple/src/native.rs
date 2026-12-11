@@ -26,6 +26,8 @@ pub(crate) trait NativeWindow {
     fn text_input_changed(&self, focus: Option<ctk_runtime::ime::ImeFocus>);
     fn accessibility_view(&self) -> *mut std::ffi::c_void;
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>);
+    #[cfg(target_os = "ios")]
+    fn choose_photos(&self, done: Completion<FileChoice>);
     fn share_files(&self, paths: Vec<std::path::PathBuf>, done: Completion<()>);
     fn display_sample(&self) -> crate::display::DisplaySample;
     #[cfg(target_os = "macos")]

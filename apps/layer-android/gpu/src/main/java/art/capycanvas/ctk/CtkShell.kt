@@ -1,5 +1,6 @@
 package art.capycanvas.ctk
 
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.ActivityNotFoundException
 import android.content.ClipData
@@ -12,7 +13,9 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.PersistableBundle
+import android.os.ext.SdkExtensions
 import android.provider.DocumentsContract
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import android.view.DragEvent
 import android.view.InputDevice
@@ -517,6 +520,23 @@ object CtkShell {
             catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null) } }
         }
     }
+
+    @JvmStatic
+    fun choosePhotos(id: Int) {
+        val activity = activity ?: return background("ctk-chooser-read") { nativeChosen(id, null, null) }
+        activity.runOnUiThread {
+            try { activity.startActivityForResult(photoPickerIntent(), CHOOSER_REQUEST + id) }
+            catch (_: ActivityNotFoundException) { background("ctk-chooser-read") { nativeChosen(id, null, null) } }
+        }
+    }
+
+    @SuppressLint("NewApi")
+    private fun photoPickerIntent(): Intent =
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU || SdkExtensions.getExtensionVersion(Build.VERSION_CODES.R) >= 2) {
+            Intent(MediaStore.ACTION_PICK_IMAGES).setType("image/*").putExtra(MediaStore.EXTRA_PICK_IMAGES_MAX, MediaStore.getPickImagesMaxLimit())
+        } else {
+            Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("image/*").putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true)
+        }
 
     @JvmStatic
     fun galleryHasSafTree(treeUri: String): Boolean =

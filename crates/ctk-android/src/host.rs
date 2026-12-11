@@ -468,13 +468,7 @@ impl Host {
     }
 
     pub(crate) fn choose_files(&self, intent: ChooserIntent, done: Completion<FileChoice>) {
-        let id = {
-            let mut choices = self.choices.lock().unwrap();
-            choices.next = choices.next.wrapping_add(1) & 0xff;
-            let id = choices.next;
-            choices.pending.insert(id, done);
-            id
-        };
+        let id = self.await_choice(done);
         let started = self.with_env(|env| {
             let name = env.new_string(&intent.name)?;
             let mime_types = string_array(env, intent.mime_types.iter().copied())?;
@@ -491,6 +485,21 @@ impl Host {
         if started.is_none() {
             self.chosen(id, Err(ServiceError::Failed("Android could not open the file picker".into())));
         }
+    }
+
+    pub(crate) fn choose_photos(&self, done: Completion<FileChoice>) {
+        let id = self.await_choice(done);
+        if self.with_env(|env| self.call(env, "choosePhotos", "(I)V", &[JValue::Int(id)]).map(drop)).is_none() {
+            self.chosen(id, Err(ServiceError::Failed("Android could not open the photo picker".into())));
+        }
+    }
+
+    fn await_choice(&self, done: Completion<FileChoice>) -> i32 {
+        let mut choices = self.choices.lock().unwrap();
+        choices.next = choices.next.wrapping_add(1) & 0xff;
+        let id = choices.next;
+        choices.pending.insert(id, done);
+        id
     }
 
     pub(crate) fn open_uri(&self, uri: &str) -> Result<(), ServiceError> {
