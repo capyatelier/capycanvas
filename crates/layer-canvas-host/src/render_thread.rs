@@ -3817,12 +3817,13 @@ impl Worker {
         let Some(target) = self.acquire_target(view)? else { return Ok(()) };
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
+        let held = !chrome.canvas_idle() && self.presenter.encode_held(&self.renderer, &mut encoder, &target_view, view).map_err(error)?;
         let overlay = self.chrome_overlay(chrome, frame);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("UI before the first canvas frame"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                 view: &target_view, resolve_target: None, depth_slice: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                ops: wgpu::Operations { load: if held { wgpu::LoadOp::Load } else { wgpu::LoadOp::Clear(wgpu::Color::BLACK) }, store: wgpu::StoreOp::Store },
             })],
             ..Default::default()
         });

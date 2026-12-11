@@ -63,12 +63,8 @@ impl HeldCanvas {
     pub fn canvas_texture(&self) -> Option<wgpu::Texture> {
         self.canvas.as_ref().map(|view| view.texture().clone())
     }
-    pub(crate) fn matches_document(&self, document: Option<(u64, layer_core::PortableId)>) -> bool {
-        match (self.document, document) {
-            (Some(held), Some((_, current))) => held == current,
-            (Some(_), None) => false,
-            (None, _) => true,
-        }
+    pub(crate) fn covers(&self, document: Option<(u64, layer_core::PortableId)>, showing: bool) -> bool {
+        !showing || self.document.is_none_or(|held| document.is_some_and(|(_, current)| current == held))
     }
     pub(crate) fn compatible(&self, device:&PipelineDevice,size:[u32;2],format:wgpu::TextureFormat,encoding:SdrSurfaceColor)->bool {
         self.device == **device && self.size == size && self.format == format && self.encoding == encoding

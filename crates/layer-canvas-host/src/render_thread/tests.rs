@@ -1961,16 +1961,40 @@ fn async_region_reply_demands_frame_work_until_consumed() {
     assert_eq!(worker.next_frame(), FrameDemand::Wait);
 }
 
+type PresentedTexels = Arc<std::sync::Mutex<Option<Vec<[u8; 4]>>>>;
+
+fn read_texel(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [x, y]: [u32; 2]) -> [u8; 4] {
+    let buffer = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("presented texel"), size: 4, usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ, mapped_at_creation: false,
+    });
+    let mut encoder = device.create_command_encoder(&Default::default());
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo { texture, mip_level: 0, origin: wgpu::Origin3d { x, y, z: 0 }, aspect: wgpu::TextureAspect::All },
+        wgpu::TexelCopyBufferInfo { buffer: &buffer, layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: None, rows_per_image: None } },
+        wgpu::Extent3d { width: 1, height: 1, depth_or_array_layers: 1 },
+    );
+    queue.submit([encoder.finish()]);
+    buffer.slice(..).map_async(wgpu::MapMode::Read, |result| result.unwrap());
+    device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    buffer.slice(..).get_mapped_range().unwrap()[..4].try_into().unwrap()
+}
+
 struct QuietSurface {
     presented: mpsc::Sender<()>,
     pause_before_sleep: Arc<AtomicUsize>,
     present_ms: Arc<AtomicU64>,
     initial_applied: bool,
     native_initial_callback: bool,
+    texels: PresentedTexels,
 }
 impl CanvasSurface for QuietSurface {
     fn offscreen_format(&self) -> Option<wgpu::TextureFormat> {
         Some(wgpu::TextureFormat::Rgba8UnormSrgb)
+    }
+    fn on_offscreen_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [width, height]: [u32; 2]) {
+        if let Some(texels) = self.texels.lock().unwrap().as_mut() {
+            texels.push(read_texel(device, queue, texture, [width / 4, height / 2]));
+        }
     }
     fn on_offscreen_present(&mut self, _: [u32; 2]) {
         std::thread::sleep(Duration::from_millis(self.present_ms.load(Ordering::Acquire)));
@@ -2004,7 +2028,7 @@ impl CanvasSurface for QuietSurface {
     fn feedback(&mut self, _: u64, _: FrameFeedback) {}
     fn set_viewport_crop(&mut self, _: [u32; 2], _: OutputScale) {}
 }
-struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, Arc<AtomicU64>, bool, Arc<AtomicUsize>);
+struct QuietParent(mpsc::Sender<()>, Arc<AtomicUsize>, Arc<AtomicU64>, bool, Arc<AtomicUsize>, PresentedTexels);
 impl CanvasParent for QuietParent {
     fn create_surface(&self, _: Arc<FrameClock>) -> Result<Box<dyn CanvasSurface>, String> {
         self.4.fetch_add(1, Ordering::AcqRel);
@@ -2014,6 +2038,7 @@ impl CanvasParent for QuietParent {
             present_ms: self.2.clone(),
             initial_applied: false,
             native_initial_callback: self.3,
+            texels: self.5.clone(),
         }))
     }
 }
@@ -2031,7 +2056,7 @@ fn inp_r6_a_switch_hands_the_parked_canvas_surface_to_the_incoming_worker() {
     let wait = Duration::from_secs(30);
     let (presented, _) = mpsc::channel();
     let opened = Arc::new(AtomicUsize::new(0));
-    let parent: Arc<dyn CanvasParent> = Arc::new(QuietParent(presented, Arc::default(), Arc::default(), false, opened.clone()));
+    let parent: Arc<dyn CanvasParent> = Arc::new(QuietParent(presented, Arc::default(), Arc::default(), false, opened.clone(), Arc::default()));
     let (local, local_work) = mpsc::channel();
     let (woke, woken) = mpsc::channel();
     let wake: Arc<dyn WakeHost> = Arc::new(LocalWake(local, woke));
@@ -2094,7 +2119,7 @@ fn a_canvas_surface_that_cannot_be_created_reports_its_own_message_to_the_compos
 #[test]
 fn a_canvas_that_opens_its_gpu_hands_the_compositor_that_device() {
     let (presented, _) = mpsc::channel();
-    let (mut worker, opened, failed) = start_reporting_worker(QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()));
+    let (mut worker, opened, failed) = start_reporting_worker(QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), Arc::default()));
     let device = opened.recv_timeout(Duration::from_secs(30)).expect("the canvas reports the device it opened");
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let process_gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
@@ -2115,6 +2140,7 @@ struct QuietWorker {
     pause_before_sleep: Arc<AtomicUsize>,
     present_ms: Arc<AtomicU64>,
     canvas_frames: Arc<std::sync::Mutex<Vec<isize>>>,
+    texels: PresentedTexels,
 }
 
 impl QuietWorker {
@@ -2166,11 +2192,12 @@ impl QuietWorker {
         let pause_before_sleep = Arc::new(AtomicUsize::new(0));
         let present_ms = Arc::new(AtomicU64::new(0));
         let canvas_frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let texels = PresentedTexels::default();
         let mut worker = RenderWorker::new_with_host(
             &ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)),
             ctk_loop::LoopStage(0),
             platform,
-            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0, Arc::default()),
+            QuietParent(presented_tx, pause_before_sleep.clone(), present_ms.clone(), epoch == 0, Arc::default(), texels.clone()),
             None,
             Arc::new(SignalWake(woke_tx, canvas_frames.clone())),
             color,
@@ -2221,6 +2248,7 @@ impl QuietWorker {
             pause_before_sleep,
             present_ms,
             canvas_frames,
+            texels,
         };
         harness.submit_doc(&[], true);
         let chrome_status = harness.worker.chrome_status().clone();
@@ -2475,7 +2503,7 @@ fn a_stopped_worker_reports_its_undrawn_frames_so_the_ui_stops_yielding_to_them(
     let platform = CanvasPlatform::test();
     let reports = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
-        platform, QuietParent(mpsc::channel().0, Arc::default(), Arc::default(), true, Arc::default()), None, Arc::new(Recorded(reports.clone())),
+        platform, QuietParent(mpsc::channel().0, Arc::default(), Arc::default(), true, Arc::default(), Arc::default()), None, Arc::new(Recorded(reports.clone())),
         document.composition().color, layer_ui::Localizer::shared(layer_ui::UiLanguage::English), None, None).unwrap();
     worker.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
     let view = ViewState { width_px: 64, height_px: 64, document_to_surface: [1., 0., 0., 1., 0., 0.] };
@@ -2962,7 +2990,7 @@ fn bound_worker(color: layer_core::color::DocumentColor) -> (Worker, Arc<Prepara
 
 fn clocked_worker(color: layer_core::color::DocumentColor, runtime: Arc<dyn RuntimeClock>) -> (Worker, Arc<PreparationSignal>) {
     let (presented, _) = mpsc::channel();
-    let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default());
+    let parent = QuietParent(presented, Arc::default(), Arc::default(), true, Arc::default(), Arc::default());
     let host = WorkerHost { platform: CanvasPlatform::test(), parent: Box::new(parent), transition: None, chrome: None, runtime };
     let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
     let mut worker = pollster::block_on(Worker::new(host, Arc::new(NoopWake), Arc::default(), Arc::new(ChromeStatus::new(0)), WorkerSlots::default(), color, &localization)).unwrap();
@@ -3169,7 +3197,7 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
     let platform = CanvasPlatform::test();
     let chrome = Arc::new(PublishedLayer::default());
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
-        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
+        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), Arc::default()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
     chrome.publish(&texture, 0);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the launch cover presents before the canvas has a document");
     drop(worker.stop());
@@ -3592,6 +3620,79 @@ fn drawing_presented_waits_for_showing_drawing_present_and_resets_on_document_sw
     assert!(harness.worker.showing_drawing());
     assert!(harness.presented_rx.try_recv().is_ok());
     harness.stop();
+}
+
+#[test]
+fn a_composed_switch_keeps_the_outgoing_picture_until_the_incoming_drawing_presents() {
+    struct Signal(mpsc::Sender<()>);
+    impl WakeHost for Signal {
+        fn wake_canvas(&self) { let _ = self.0.send(()); }
+        fn chrome_ready(&self, _: u64) { let _ = self.0.send(()); }
+        fn brush_stamp(&self, _: u64) {}
+        fn request_parent_commit(&self) {}
+        fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+    }
+    let extent = [200, 120];
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("composed chrome"), size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let chrome = Arc::new(PublishedLayer::default());
+    chrome.publish(&texture, 0);
+    let mut outgoing = QuietWorker::start_with_first_present(extent, extent, false, CanvasPlatform::test(), 0, Some(chrome.clone()), |_| {});
+    assert!(outgoing.worker.drawing_presented());
+    let texels = outgoing.texels.clone();
+    *texels.lock().unwrap() = Some(Vec::new());
+    chrome.publish(&texture, 0);
+    assert!(outgoing.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let transition = CanvasTransition::new(outgoing.worker.surface_probe_info().expect("the outgoing canvas reports its buffer").buffer_extent);
+    drop(outgoing.worker.stop_for_switch(transition.clone()));
+    let deadline = std::time::Instant::now() + Duration::from_secs(30);
+
+    let mut document = layer_core::Document::new(layer_core::PortableId::random(), extent[0], extent[1],
+        layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() });
+    let layer_core::SourceTarget::Paint(paint) = document.scene().source_target(document.scene().order()[0]).unwrap() else { panic!("expected paint layer") };
+    document.artwork.paint.get_mut(paint).unwrap().base = Some(layer_core::PaintBase::new(
+        layer_core::color::source::rgba8_source(extent, |_, _| [40, 200, 40, 255]).into()));
+    let platform = CanvasPlatform::test();
+    let (woke, woken) = mpsc::channel();
+    let mut incoming = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0), platform,
+        QuietParent(mpsc::channel().0, Arc::default(), Arc::default(), false, Arc::default(), texels.clone()), None, Arc::new(Signal(woke)),
+        document.composition().color, localization, Some(transition), Some(chrome.clone())).unwrap();
+    incoming.geometry = Some(Geometry { epoch: 0, position: [0, 0], scale: OutputScale::ONE, corner_radius: 0. });
+    while !incoming.ready().unwrap() {
+        assert!(woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).is_ok(), "the incoming worker starts");
+    }
+    incoming.prepare_startup(document.clone(), layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false).unwrap();
+    let view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., 0.] };
+    let mut reset = true;
+    while !incoming.drawing_presented() {
+        assert!(std::time::Instant::now() < deadline, "the incoming drawing presents");
+        let _ = incoming.ready().unwrap();
+        incoming.grant_ready_chrome().unwrap();
+        if incoming.startup.canvas_ready && incoming.in_flight.load(Ordering::Acquire) == 0 && incoming.can_submit()
+            && (reset || incoming.next_frame() == FrameDemand::Work) {
+            incoming.submit(FramePacket {
+                time_seconds: 0., view, document_extent: extent, scene: document.scene(), inspect_mask: None, selection_overlays: None,
+                dabs: &[], dab_batches: &[], restore_rasters: &[], stamp_publication: None, reset_layers: reset, commit_rasters: true,
+                composite_all: reset, blend_space: Default::default(),
+            }).unwrap();
+            reset = false;
+        }
+        chrome.publish(&texture, 0);
+        let _ = woken.recv_timeout(Duration::from_millis(10));
+    }
+    drop(incoming.stop());
+    let texels = texels.lock().unwrap().take().unwrap();
+    let outgoing_picture = |[r, g, b, _]: [u8; 4]| r > 150 && g < 100 && b < 100;
+    let incoming_picture = |[r, g, b, _]: [u8; 4]| g > 150 && r < 100 && b < 100;
+    let shown = texels.iter().position(|texel| incoming_picture(*texel)).unwrap_or_else(|| panic!("the incoming drawing presents: {texels:?}"));
+    assert!(shown > 1, "the UI presents while the incoming drawing prepares: {texels:?}");
+    assert!(texels[..shown].iter().all(|texel| outgoing_picture(*texel)), "every present before the incoming drawing shows the outgoing picture: {texels:?}");
 }
 
 #[test]

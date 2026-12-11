@@ -222,7 +222,9 @@ Standalone transparent overview targets retain their transparent clear.
 Before a drawing's first non-backdrop composition, the presenter shows the
 surround or the previous drawing's held artwork. The canvas part contains only
 the surface-sized artwork pass; chrome and cursor overlays stay live above it.
-`UiSession` starts a 150 ms fade when the renderer reports Showing. Rapid
+`UiSession` starts a 150 ms fade when the renderer reports Showing. Another
+drawing's held artwork is replaced without a fade once the incoming drawing
+shows, and a composed host presents its UI over it until then. Rapid
 switches through Waiting drawings retain the original image. A size, format,
 encoding or device mismatch discards it; completion releases its transient GPU
 charge.

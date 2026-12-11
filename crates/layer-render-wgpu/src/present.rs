@@ -1478,7 +1478,7 @@ impl ViewportPresenter {
         let drawing = self.presented_drawing?;
         if !drawing.showing {return self.held.take();}
         let (view,_,rotation,_)=self.presented_view?;
-        let size=if rotation.is_multiple_of(2) {[view.width_px,view.height_px]}else{[view.height_px,view.width_px]};
+        let size=Self::buffer_extent(view,rotation);
         let bounds=crate::pixel_rect::PixelRect::full(size);
         let rect=self.history.overviews.iter().map(|p|Self::overview_rect(p,view,rotation)).fold(crate::pixel_rect::PixelRect::EMPTY,|a,b|a.union(b)).intersect(bounds);
         let navigator_bindings=(drawing.navigator && !rect.is_empty()).then(|| {
@@ -1808,6 +1808,34 @@ impl ViewportPresenter {
         }
         Ok(Some(texture))
     }
+    fn buffer_extent(view:ViewState, quarter_turns:u32)->[u32;2] {
+        if quarter_turns.is_multiple_of(2) {[view.width_px,view.height_px]} else {[view.height_px,view.width_px]}
+    }
+    fn release_stale_held(&mut self, renderer:&WgpuRasterizer, view:ViewState, showing:bool) {
+        let size=Self::buffer_extent(view,self.quarter_turns);
+        if self.held.as_ref().is_some_and(|held|!held.compatible(&renderer.device,size,self.format,self.color) || !held.covers(renderer.presentation.document,showing)) {
+            self.held=None;self.held_draw=None;
+        }
+    }
+    pub fn encode_held(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, target:&wgpu::TextureView, view:ViewState)->Result<bool,GpuRasterError> {
+        let presented=self.presented_drawing.is_some_and(|drawing|drawing.showing && drawing.document==renderer.presentation.document);
+        self.release_stale_held(renderer,view,presented);
+        let Some(held)=self.held.as_ref().filter(|held|held.canvas.is_some() && self.recipes.transition.pipeline.ready()) else {return Ok(false);};
+        let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
+        let uploaded=draw.update(&mut self.uploads,encoder,layer_render::CanvasFade {drawing:Some(1.),navigator:held.navigator.as_ref().map(|_|1.)});
+        self.uploads.finish_raw(encoder);
+        uploaded?;
+        held.retain_until_complete(&renderer.device,encoder);
+        let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("held canvas under the UI"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
+            view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
+            depth_stencil_attachment:None,timestamp_writes:None,occlusion_query_set:None,multiview_mask:None});
+        draw.draw(&self.recipes.transition,&mut pass,0);
+        if let Some((_,rect))=&held.navigator {
+            pass.set_scissor_rect(rect.min_x(),rect.min_y(),rect.width(),rect.height());
+            draw.draw(&self.recipes.transition,&mut pass,2);
+        }
+        Ok(true)
+    }
     pub fn adopt_held(&mut self, held:Option<crate::HeldCanvas>) {
         self.held=held.filter(|held|held.device==*self.transition_device && held.format==self.format && held.encoding==self.color);
         self.held_draw=None;self.history.invalidate();
@@ -1818,7 +1846,7 @@ impl ViewportPresenter {
     }
 
     fn transition_alpha(&self, renderer: &WgpuRasterizer) -> layer_render::CanvasFade {
-        let held = self.held.as_ref().filter(|held| held.matches_document(renderer.presentation.document));
+        let held = self.held.as_ref().filter(|held| held.covers(renderer.presentation.document, renderer.presentation.showing));
         layer_render::CanvasFade {
             drawing:held.and_then(|held|held.canvas.as_ref()).map(|_|if renderer.presentation.showing {renderer.canvas_transition.drawing.unwrap_or(0.)}else{1.}),
             navigator:held.and_then(|held|held.navigator.as_ref()).map(|_|if renderer.presentation.navigator {renderer.canvas_transition.navigator.unwrap_or(0.)}else{1.}),
@@ -1935,23 +1963,11 @@ impl ViewportPresenter {
         let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
         let (source, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
         let pipeline = pipeline.clone();
-        let size = [target.texture().width(),target.texture().height()];
         if self.presented_drawing.is_some_and(|old|old.showing && old.document!=renderer.presentation.document) {
-            let same_document = self.presented_drawing
-                .and_then(|old| old.document.map(|(_, id)| id))
-                .zip(renderer.presentation.document.map(|(_, id)| id))
-                .is_some_and(|(old_id, new_id)| old_id == new_id);
-            if same_document {
-                let held=self.capture_into(encoder);
-                self.adopt_held(held);
-            } else {
-                self.held=None;self.held_draw=None;self.history.invalidate();
-                if let Some(retained)=&mut self.retained_image {retained.current=false;}
-            }
+            let held=self.capture_into(encoder);
+            self.adopt_held(held);
         }
-        if self.held.as_ref().is_some_and(|held|!held.compatible(&renderer.device,size,self.format,self.color) || !held.matches_document(renderer.presentation.document)) {
-            self.held=None;self.held_draw=None;
-        }
+        self.release_stale_held(renderer,view,renderer.presentation.showing);
         if let Some(held)=&mut self.held {
             let drop_canvas=held.canvas.is_some() && renderer.presentation.showing && renderer.canvas_transition.drawing.is_none();
             let drop_navigator=held.navigator.is_some() && (self.overviews.is_empty() || renderer.presentation.navigator && renderer.canvas_transition.navigator.is_none());
@@ -1967,7 +1983,7 @@ impl ViewportPresenter {
             held.retain_until_complete(&renderer.device,encoder);
         }
         if self.fill_before.as_ref().is_some_and(|(id,image)|renderer.fill_reveal.is_none_or(|reveal|reveal.transaction!=*id)
-            || [image.texture().width(),image.texture().height()]!=if self.quarter_turns.is_multiple_of(2) {[view.width_px,view.height_px]}else{[view.height_px,view.width_px]}) {
+            || [image.texture().width(),image.texture().height()]!=Self::buffer_extent(view,self.quarter_turns)) {
             self.fill_before=None;self.bind_group=None;
         }
         let showing = renderer.presentation.showing;
@@ -3522,7 +3538,7 @@ mod tests {
     }
 
     #[test]
-    fn document_switch_never_holds_previous_document_artwork() {
+    fn document_switch_holds_previous_artwork_only_until_the_next_document_shows() {
         use crate::layer_tests::placement::{paint_document, set_source};
         let extent = [64; 2];
         let mut doc_a = paint_document(extent, "red document");
@@ -3552,8 +3568,8 @@ mod tests {
         r.set_canvas_transition(layer_render::CanvasFade::WAITING);
         r.prepare_startup(&doc_b, &layer_core::default_brush(layer_core::DefaultBrushPreset::GPen), false).unwrap();
         same_presenter.present(&r, &target, view, surround).unwrap();
-        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex)[..4], &[0, 255, 0, 255]);
-        assert!(same_presenter.held.is_none());
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex)[..4], &[255, 0, 0, 255]);
+        assert!(same_presenter.held.is_some());
         assert!(same_presenter.presented_canvas_frame().is_none());
 
         let mut switched_presenter = ViewportPresenter::for_renderer(&r, format);
@@ -3562,8 +3578,8 @@ mod tests {
         pollster::block_on(switched_presenter.prepare(&r)).unwrap();
         let (tex2, target2) = crate::create_target(r.device(), extent, format, "adopted switch");
         switched_presenter.present(&r, &target2, view, surround).unwrap();
-        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex2)[..4], &[0, 255, 0, 255]);
-        assert!(switched_presenter.held.is_none());
+        assert_eq!(&crate::layer_tests::page_bytes(&r, &tex2)[..4], &[255, 0, 0, 255]);
+        assert!(switched_presenter.held.is_some());
 
         r.set_canvas_transition(Default::default());
         crate::test_support::submit_settled(&mut r, crate::test_support::packet(doc_b.scene(), extent));
@@ -3571,11 +3587,13 @@ mod tests {
         same_presenter.present(&r, &target, view, surround).unwrap();
         same_presenter.present(&r, &target, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex)[..4], &[0, 0, 255, 255]);
+        assert!(same_presenter.held.is_none());
         assert_eq!(same_presenter.presented_canvas_frame().unwrap().document, doc_b.scene().artwork().id);
 
         switched_presenter.present(&r, &target2, view, surround).unwrap();
         switched_presenter.present(&r, &target2, view, surround).unwrap();
         assert_eq!(&crate::layer_tests::page_bytes(&r, &tex2)[..4], &[0, 0, 255, 255]);
+        assert!(switched_presenter.held.is_none());
         assert_eq!(switched_presenter.presented_canvas_frame().unwrap().document, doc_b.scene().artwork().id);
     }
 }
