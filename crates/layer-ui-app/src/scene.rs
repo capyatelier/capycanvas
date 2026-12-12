@@ -133,7 +133,7 @@ impl Component for CapyComponent {
         use crate::panels::PanelPart as P;
         let parts = &ctx.layout().parts;
         workspace::takes_wheel(parts.workspace(*hit))
-            || parts.with_panel(*hit, |_, part| matches!(part, P::NumericReadout { .. } | P::NumericDial { .. } | P::Slider { .. })) == Some(true)
+            || parts.with_panel(*hit, |_, part| matches!(part, P::NumericReadout { .. })) == Some(true)
             || parts.form_part(*hit).is_some_and(|part| {
                 matches!(part.item, crate::dialogs::DialogItem::Brush(_))
                     && part.target == layer_ui_kit::components::form::FormTarget::Readout

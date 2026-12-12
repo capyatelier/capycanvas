@@ -10,7 +10,7 @@ use std::sync::Arc;
 use accesskit::NodeId;
 use ctk::{
     ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress, LongPressEvent, MountId,
-    MountRegistry, NumberFieldState, NumericControlAction, NumericControlsUpdate, PointerEvent,
+    MountRegistry, NumericControlAction, NumericControlsUpdate, PointerEvent,
     PointerPhase, ScrollAreaKey, ScrollHitOffset, ScrollView, SecondaryClickEvent,
     SliderGroup, SliderHit, Update, controls_revision, hash_key,
 };
@@ -460,8 +460,6 @@ pub fn dispatch_standard_panel_event(
                 None => Update::ignored(),
             }
         }
-        PanelEvent::Scroll { delta, modifiers, part: PanelPart::Slider { id, numeric, value, .. } } =>
-            sliders.map_or_else(Update::ignored, |sg| handle_slider_wheel(sg, id, numeric, *value, delta[1], modifiers)),
         PanelEvent::Reconcile { snapshot, .. } => {
             if let Some(sg) = sliders { let _ = sg.reconcile(snapshot.acked_action_seq); }
             Update::ignored()
@@ -1047,17 +1045,6 @@ pub fn handle_slider_group_pointer(
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> Update<AppIntent> {
     sliders.cancel(|id, val| slider_msg(id, ContactPhase::Cancel, val))
 }
-pub(crate) fn handle_slider_wheel(
-    sliders: &mut AppSliderGroup, id: &SliderId, numeric: &NumericControl, value: f32, delta_y: f32, modifiers: KeyModifiers,
-) -> Update<AppIntent> {
-    let cur = sliders.optimistic_value(id).unwrap_or(value);
-    let policy = layer_ui_kit::components::number_row::NumericControlPolicy(numeric.clone());
-    let Some(next) = NumberFieldState::handle_wheel(delta_y, modifiers, f64::from(cur), &policy) else {
-        return Update::ignored();
-    };
-    let next = next as f32;
-    sliders.set_value(id.clone(), next, Some(0), slider_msg(id, ContactPhase::Up, next))
-}
 pub(crate) struct NumericPanelControls {
     panel: Panel,
     secondary: Option<MountId>,
@@ -1137,11 +1124,9 @@ impl NumericPanelControls {
             }, |id| Some(Self::scoped(panel, secondary, id, true)) == *focused),
             PanelEvent::Ime(ime) => self.state.handle_ime(ime),
             PanelEvent::FocusLost(node) => self.state.blur_control(|id| Self::scoped(panel, secondary, id, true) == *node),
-            PanelEvent::Scroll { delta, modifiers, part } => {
-                let (id, numeric, value) = part.numeric_value_at(0)?;
-                self.state.handle_wheel(id.clone(), delta[1], *modifiers, sliders.optimistic_value(id).unwrap_or(value),
-                    &NumericControlPolicy(numeric.clone()))
-            }
+            PanelEvent::Scroll { delta, modifiers, part: PanelPart::NumericReadout { id, numeric, value } } =>
+                self.state.handle_wheel(id.clone(), delta[1], *modifiers, sliders.optimistic_value(id).unwrap_or(*value),
+                    &NumericControlPolicy(numeric.clone())),
 
             _ => None,
         }?;

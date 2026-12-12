@@ -417,21 +417,6 @@ mod tests {
             .expect("tool setting numeric readout hit")
     }
 
-    fn find_slider_rect(host: &WorkspaceHost, id: &'static str) -> Rect {
-        host.latest_layout().hits
-            .iter()
-            .find_map(|(r, h)| {
-                host.latest_layout().parts
-                    .with_panel(*h, |p, part| {
-                        (p == Panel::ToolSettings
-                            && matches!(part, PanelPart::Slider { id: SliderId::ToolSetting(name), .. } if *name == id))
-                            .then_some(*r)
-                    })
-                    .flatten()
-            })
-            .expect("tool setting slider hit")
-    }
-
     fn click_center(host: &mut WorkspaceHost, rect: Rect, t: u64) -> crate::host::UiEventOutcome {
         let pos = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1440.0, 900.0], t));
@@ -806,11 +791,10 @@ mod tests {
     }
 
     #[test]
-    fn wheel_over_numeric_readout_and_slider_steps_value_and_a11y_readout_bounds_match_rendered_box() {
+    fn wheel_over_numeric_readout_steps_value_and_a11y_readout_bounds_match_rendered_box() {
         let (s, mut host) = build_host();
         let initial = s.state().tool_settings.iter().find(|ts| ts.id == "size").unwrap().value;
         let readout_r = find_readout_rect(&host, "size");
-        let slider_r = find_slider_rect(&host, "size");
 
         let tree = host.build_accessibility_tree();
         let by_aid = |aid: &str| {
@@ -832,13 +816,6 @@ mod tests {
         }).expect("wheel on readout emits value");
         assert!(stepped1 > initial);
 
-        let w2 = host.scroll_event([slider_r.x + slider_r.width * 0.5, slider_r.y + slider_r.height * 0.5], [0.0, 1.0], 710);
-        assert!(w2.consumed);
-        let stepped2 = w2.into_ui_actions().find_map(|a| match a {
-            UiAction::SetToolSetting { id, value: v } if id == "size" => Some(v),
-            _ => None,
-        }).expect("wheel on slider emits value");
-        assert!(stepped2 < stepped1);
     }
 
     #[test]

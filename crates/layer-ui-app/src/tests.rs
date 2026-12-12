@@ -16185,13 +16185,15 @@ fn mp2_the_wheel_reaches_the_innermost_numeric_control_then_its_scroll_area_and_
     let _ = host.build_scene(viewport, 1.0, Some(true), 1);
     let layout = host.latest_layout();
     let list = layout.scroll_bindings.get(&key).expect("the tool settings list").viewport_rect;
-    let slider = layout.hits.iter().find_map(|(rect, hit)| (list.contains([rect.x + 1.0, rect.y + 1.0])
-        && matches!(layout.parts.panel(*hit), Some((_, PP::Slider { vertical: false, .. })))).then_some(*rect)).expect("a slider row in the list");
-    let on_slider = host.scroll_event([slider.x + slider.width * 0.5, slider.y + slider.height * 0.5], [0., 30.], 2);
-    assert!(on_slider.consumed && on_slider.ui_actions().next().is_some(), "the slider takes the wheel");
+    let part = |want: fn(&PP) -> bool, what: &str| layout.hits.iter().find_map(|(rect, hit)| (list.contains([rect.x + 1.0, rect.y + 1.0])
+        && layout.parts.panel(*hit).is_some_and(|(_, part)| want(&part))).then_some([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]))
+        .unwrap_or_else(|| panic!("{what} in the list"));
+    let (number, slider) = (part(|p| matches!(p, PP::NumericReadout { .. }), "a number"), part(|p| matches!(p, PP::Slider { vertical: false, .. }), "a slider"));
+    let on_number = host.scroll_event(number, [0., 30.], 2);
+    assert!(on_number.consumed && on_number.ui_actions().next().is_some(), "the number takes the wheel");
     assert_eq!(host.scroll_offset(key), 0.0, "and the list stays put");
-    assert!(host.scroll_event([list.x + 2.0, slider.y + slider.height * 0.5], [0., 30.], 3).consumed);
-    assert!(host.scroll_offset(key) > 0.0, "beside the slider the list scrolls");
+    assert!(host.scroll_event(slider, [0., 30.], 3).ui_actions().next().is_none(), "a slider leaves its value alone");
+    assert!(host.scroll_offset(key) > 0.0, "and the list scrolls under it");
     let (_, snap, viewport) = form_scene(FormScene::Preferences(layer_ui::SettingsPage::Appearance));
     let mut host = WorkspaceHost::new();
     host.update_snapshot(snap, 0);
