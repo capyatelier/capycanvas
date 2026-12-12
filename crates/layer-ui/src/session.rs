@@ -910,7 +910,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             return UiChange::default();
         }
         self.state.gallery_available = available;
-        self.state.phone.gallery_unavailable = !available;
         self.refresh_commands();
         self.refresh_chrome();
         self.changed(regions::COMMANDS | regions::LAYOUT | regions::CUSTOMIZATION, false)

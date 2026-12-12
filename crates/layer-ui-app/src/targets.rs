@@ -465,7 +465,6 @@ pub(crate) fn target_rect(state: &HostState, layout: &LayoutTree, target: Target
         Q::Bubble(id) => bubble_face_rect(layout, id),
         Q::HeaderTool(tool) => h.iter().find_map(|(r, x)| matches!(p.header(*x),
             Some(HeaderPart::Item { item: HeaderItem::Tool { control }, .. }) if control == tool).then_some(*r)),
-        Q::PhoneGallery => phone(PhonePart::Gallery),
         Q::GalleryNew => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::NewDrawing)).then_some(*r)),
         Q::GalleryImport => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::Import)).then_some(*r)),
         Q::GallerySelect => h.iter().find_map(|(r, x)| matches!(p.gallery(*x), Some(GalleryPart::SelectToggle)).then_some(*r)),

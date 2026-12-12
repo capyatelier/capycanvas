@@ -59,7 +59,6 @@ pub enum TargetQuery {
     Collapsed(Panel),
     Bubble(u32),
     HeaderTool(ToolbarControl),
-    PhoneGallery,
     GalleryNew,
     GalleryImport,
     GallerySelect,

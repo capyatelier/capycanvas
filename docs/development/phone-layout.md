@@ -216,8 +216,9 @@ the fills. Operation starts on Transform.
 ## Capy's menu and the Main Menu
 
 Capy's menu has one list and an icon strip parallel to the Capy bar, on the
-menu's edge nearest that bar. The strip runs from Capy's end: Preferences,
-Search Commands, One-finger drag, Zen mode, Swap Sides. Square tiles match the
+menu's edge nearest that bar. The strip runs from Capy's end: Gallery,
+Preferences, Search Commands, One-finger drag, Zen mode, Swap Sides. Gallery is
+how the phone leaves the canvas; it is left out when the host has no gallery. Square tiles match the
 measured native File–Window row height, with the Medium tile's icon ratio and
 standard hover, active and selected treatment. They pack from the left in
 portrait (right when swapped), or from the top in landscape, with a 2-unit gap.
@@ -228,15 +229,15 @@ tile and icon sizes follow the native text size together.
 ```text
 Portrait                         Landscape
 ┌─────────────────────────┐      ┌───┬──────────────────────┐
-│ (Sketch Paint Photo⋮) › │      │ ⚙ │(Sketch Paint Photo⋮)›│
-│ • Untitled 2      2   › │      │ ⌕ │ • Untitled 2   2   › │
-│ ─────────────────────── │      │ ☝ │ ──────────────────── │
-│ File                  › │      │ ◐ │ File               › │
-│ Edit                  › │      │ ⇄ │ Edit               › │
-│ …                       │      │   │ …                    │
+│ (Sketch Paint Photo⋮) › │      │ ▦ │(Sketch Paint Photo⋮)›│
+│ • Untitled 2      2   › │      │ ⚙ │ • Untitled 2   2   › │
+│ ─────────────────────── │      │ ⌕ │ ──────────────────── │
+│ File                  › │      │ ☝ │ File               › │
+│ Edit                  › │      │ ◐ │ Edit               › │
+│ …                       │      │ ⇄ │ …                    │
 │ Window                › │      │   │ Window             › │
 │ ─────────────────────── │      └───┴──────────────────────┘
-│ ⚙ ⌕ ☝ ◐ ⇄               │       ↑ 8 to tiles at the top
+│ ▦ ⚙ ⌕ ☝ ◐ ⇄             │       ↑ 8 to tiles at the top
 └─────────────────────────┘
   ↑ 8 from Capy's end; 8 above/below the strip tiles
 ```
@@ -244,8 +245,8 @@ Portrait                         Landscape
 Swapping sides mirrors the strip beside the Capy bar. Swap Sides shows the
 selected-tile highlight and accessible checked state and keeps the menu open.
 One-finger drag shows the current mode's icon and opens its page of four
-choices; choosing one returns to the main page. Preferences and Search open
-their existing page or bar and close the menu. Zen closes it and hides the bars.
+choices; choosing one returns to the main page. Gallery, Preferences and Search
+open their screen, page or bar and close the menu. Zen closes it and hides the bars.
 
 The list starts with the workspace switcher row, exactly one menu row tall: the
 title bar's switcher well, sized to its pinned workspaces with ⋮ inside and

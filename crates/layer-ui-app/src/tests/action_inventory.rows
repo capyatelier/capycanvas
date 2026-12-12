@@ -232,7 +232,7 @@ BUB-08|bubbles|bubble second finger beside the face|pair:100,0|a second finger w
 PHN-01|phone|phone hold on the chrome|hold|touch hold on phone chrome|workspace_phone.rs:54/242|phone|id:phone-tool-22|M
 PHN-02|phone|phone pointer press|tap|routes the contact to the phone bar|workspace_phone.rs:71/117|phone|id:phone-tool-23|*
 PHN-03|phone|phone Escape or deactivate|key:Escape|cancels the pending phone contact|workspace_phone.rs:259/268|phone>down@id:phone-tool-23|-|A:Shortcut Escape
-PHN-04|phone|phone menu strip button|tap|opens the strip page or runs its action|workspace_phone_menu.rs:173|phonemenu|id:phone-menu-strip-0|A:Settings
+PHN-04|phone|phone menu strip button|tap|opens the strip page or runs its action|workspace_phone_menu.rs:173|phonemenu|id:phone-menu-strip-0|A:Gallery
 PHN-05|phone|phone menu options button|tap|opens the workspace switcher options|workspace_phone_menu.rs:277|phoneswitcher|id:phone-menu-switcher-options|A:Workspace
 PHN-06|phone|phone menu row|tap|selects the workspace|workspace_phone_menu.rs:296|phoneswitcher|id:phone-menu-switch-1|A:Switch
 PHN-07|phone|phone menu switcher toggle|tap|toggles the switcher item|workspace_phone_menu.rs:319|phoneswitcher|label:Workspaces|A:Switch

@@ -5,6 +5,10 @@ fn phone_session(viewport: [u32; 2]) -> UiSession<Recorder> {
     s
 }
 
+fn strip_item(s: &UiSession<Recorder>, action: PhoneAction) -> crate::ContextMenuItem {
+    s.phone_menu().unwrap().strip.into_iter().find(|item| item.action == Some(UiAction::Phone { action: action.clone() })).unwrap()
+}
+
 #[test]
 fn drawer_glass_is_present_only_at_rest() {
     for viewport in [[412, 891], [891, 412]] {
@@ -254,8 +258,7 @@ fn phone_finger_page_lists_one_finger_drag_choices_and_returns_to_the_main_page(
     let selector = DrawingSelector::new(&labels, 1, &s.command(CommandId::NewDocument), s.localization());
     let finger = PhoneMenuRoute { page: Some(MenuPageId::OneFingerDrag), path: Vec::new() };
     for (index, mode) in FingerDrawing::ALL.into_iter().enumerate().rev() {
-        let menu = s.phone_menu().unwrap();
-        s.dispatch(menu.strip[2].action.clone().unwrap()).unwrap();
+        s.dispatch(strip_item(&s, PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag }).action.unwrap()).unwrap();
         assert!(s.state.phone.menu);
         assert_eq!(s.state.phone.menu_navigation.current(), finger);
         let view = s.phone_menu().unwrap().view(&selector, s.state.platform, s.localization());
@@ -267,7 +270,7 @@ fn phone_finger_page_lists_one_finger_drag_choices_and_returns_to_the_main_page(
         s.dispatch(rows[index].action.clone().unwrap()).unwrap();
         assert_eq!(s.state.settings.finger_drawing, mode);
         assert!(s.state.phone.menu && s.state.phone.menu_navigation.is_root(), "{mode:?}");
-        assert_eq!(s.phone_menu().unwrap().strip[2].icon.as_deref(), Some("layer-finger-draw-symbolic"));
+        assert_eq!(strip_item(&s, PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag }).icon.as_deref(), Some("layer-finger-draw-symbolic"));
         s.dispatch(UiAction::Phone { action: PhoneAction::MenuBack { route: PhoneMenuRoute::default() } }).unwrap();
         assert!(!s.state.phone.menu);
     }
@@ -511,16 +514,15 @@ fn phone_menu_toggles_keep_the_menu_open_and_zen_closes_it() {
     let mut s = phone_session([412, 891]);
     s.dispatch(UiAction::Phone { action: PhoneAction::Capy }).unwrap();
     for _ in 0..2 {
-        let first = s.phone_menu().unwrap().strip;
-        for item in [&first[2], &first[4]] {
+        for item in [PhoneAction::MenuOpen { page: MenuPageId::OneFingerDrag }, PhoneAction::SwapSides].map(|action| strip_item(&s, action)) {
             assert!(item.keep_open());
-            assert_eq!(serde_json::to_value(item).unwrap()["keep_open"], true);
+            assert_eq!(serde_json::to_value(&item).unwrap()["keep_open"], true);
             s.dispatch(item.action.clone().unwrap()).unwrap();
             assert!(s.state.phone.menu);
         }
     }
     assert!(!s.finger_drawing() && !s.state.phone.swapped);
-    let zen = s.phone_menu().unwrap().strip[3].clone();
+    let zen = s.phone_menu().unwrap().strip.into_iter().find(|item| item.action == Some(UiAction::Invoke { command: CommandId::ZenMode })).unwrap();
     assert!(!zen.keep_open());
     s.dispatch(zen.action.unwrap()).unwrap();
     assert!(s.state.phone.hidden && !s.state.phone.menu);
@@ -1136,10 +1138,16 @@ fn phone_main_menu_extras_follow_header_and_title_bar_edit_is_refused() {
         assert!(!primary.sections.iter().flatten().any(|item| matches!(item.action,
             Some(UiAction::Invoke { command: CommandId::Settings }))));
         let menu = s.phone_menu().unwrap();
-        assert_eq!(menu.strip.len(), 5);
-        assert_eq!(menu.strip.iter().map(|item| item.selected).collect::<Vec<_>>(), [None, None, None, None, Some(false)]);
-        assert!(matches!(menu.strip[0].action, Some(UiAction::Invoke { command: CommandId::Settings })));
-        assert_eq!(menu.strip[1..].iter().map(|item| &item.action).collect::<Vec<_>>(), primary.sections[..2].iter().flatten().map(|item| &item.action).collect::<Vec<_>>());
+        assert_eq!(menu.strip.len(), 6);
+        assert_eq!(menu.strip.iter().map(|item| item.selected).collect::<Vec<_>>(), [None, None, None, None, None, Some(false)]);
+        assert_eq!(menu.strip[..2].iter().map(|item| (&item.action, item.label.as_str())).collect::<Vec<_>>(), [
+            (&Some(UiAction::Invoke { command: CommandId::Gallery }), &*s.command(CommandId::Gallery).label),
+            (&Some(UiAction::Invoke { command: CommandId::Settings }), &*s.command(CommandId::Settings).label),
+        ], "Gallery leads the strip, before Settings");
+        let zen = format!("layer-{}-symbolic", s.state.settings.zen_icon.icon());
+        assert_eq!(menu.strip.iter().map(|item| item.icon.as_deref().unwrap()).collect::<Vec<_>>(), ["layer-gallery-symbolic", "layer-settings-symbolic",
+            "layer-search-symbolic", "layer-finger-draw-symbolic", &zen, "layer-swap-sides-symbolic"]);
+        assert_eq!(menu.strip[2..].iter().map(|item| &item.action).collect::<Vec<_>>(), primary.sections[..2].iter().flatten().map(|item| &item.action).collect::<Vec<_>>());
         assert_eq!(menu.list.sections, primary.sections[2..]);
         assert!(!s.application_menu(ApplicationMenu::Window).sections.iter().flatten().any(|item|
             matches!(item.action, Some(UiAction::Invoke { command: CommandId::CustomizeWorkspaceUi }))));

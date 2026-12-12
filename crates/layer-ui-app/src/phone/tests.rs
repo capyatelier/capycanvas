@@ -130,6 +130,12 @@ fn phone_bars_mount_the_shared_layout_inside_shell_insets_and_tap_through_shared
         assert_eq!(phone.part_rect(PhonePart::Settings).map(to_bounds), Some(layout.settings_hit));
         assert_eq!(phone.part_rect(PhonePart::Slider(0)).map(to_bounds), Some(layout.size));
         assert_eq!(phone.part_rect(PhonePart::Slider(1)).map(to_bounds), Some(layout.strength));
+        let tree = phone.host.latest_layout();
+        let mut capy_bar: Vec<String> = tree.hits.iter().filter(|(rect, _)| layout.bars[1].contains(rect.x + rect.width * 0.5, rect.y + rect.height * 0.5))
+            .filter_map(|(_, hit)| tree.parts.phone(*hit)).map(|part| format!("{part:?}")).collect();
+        capy_bar.sort();
+        capy_bar.dedup();
+        assert_eq!(capy_bar, ["Bar(1)", "Capy", "Settings", "Slider(0)", "Slider(1)"], "{viewport:?}: Gallery sits in Capy's menu, not on the bar");
 
         let tool = tiles.iter().position(|t| matches!(t.control, layer_ui::ToolbarControl::Command { .. })).unwrap();
         let actions = phone.tap(center(layout.tools[tool]));
@@ -356,11 +362,32 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
         assert_eq!(actions, [UiAction::Phone { action: PhoneAction::MenuBack { route: target } }], "{viewport:?}");
         phone.apply(actions);
         assert!(phone.session.state().phone.menu_navigation.is_root() && phone.session.state().phone.menu);
-        let swap = menu_rect(&phone, M::Strip(4)).unwrap();
+        let swap = view.strip.iter().position(|item| item.action == Some(UiAction::Phone { action: PhoneAction::SwapSides })).unwrap();
+        let swap = menu_rect(&phone, M::Strip(swap)).unwrap();
         let actions = phone.tap([swap.x + swap.width * 0.5, swap.y + swap.height * 0.5]);
         assert_eq!(actions.len(), 1, "{actions:?}");
         phone.apply(actions);
         assert!(phone.session.state().phone.swapped && phone.session.state().phone.menu, "Swap Sides keeps the menu open");
+    }
+}
+
+#[test]
+fn the_capy_menu_strip_leads_with_gallery_which_closes_the_menu_and_opens_the_gallery() {
+    use layer_ui::CommandId;
+    use layer_ui_kit::components::header::phone_menu::PhoneMenuPart as M;
+    for viewport in PHONES {
+        let mut phone = Phone::new(viewport, iphone_portrait());
+        let actions = phone.tap(center(phone.layout().capy));
+        phone.apply(actions);
+        let strip: Vec<_> = phone.snap.phone_menu.as_ref().expect("Capy opens its menu").strip.iter().map(|item| item.action.clone()).collect();
+        assert_eq!(strip[..2], [Some(UiAction::Invoke { command: CommandId::Gallery }), Some(UiAction::Invoke { command: CommandId::Settings })], "{viewport:?}");
+        let gallery = menu_rect(&phone, M::Strip(0)).expect("the strip shows Gallery");
+        let actions = phone.tap([gallery.x + gallery.width * 0.5, gallery.y + gallery.height * 0.5]);
+        assert_eq!(actions, [UiAction::Invoke { command: CommandId::Gallery }], "{viewport:?}");
+        phone.apply(actions);
+        assert!(!phone.session.state().phone.menu, "{viewport:?}: Gallery closes the menu");
+        assert!(phone.session.state().requests.iter().any(|request| matches!(request.kind,
+            layer_ui::HostRequestKind::Gallery { action: layer_ui::gallery::GalleryAction::OpenScreen })), "{viewport:?}: and opens the gallery");
     }
 }
 

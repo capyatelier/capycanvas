@@ -682,23 +682,12 @@ fn gallery_command_and_bar_tiles_hide_when_host_has_no_gallery_backend() {
             crate::LayoutChange::Restored,
         )
         .unwrap();
-    assert!(
-        phone_session
-            .state()
-            .phone_presentation([412.0, 891.0])
-            .expect("phone layout resolves")
-            .gallery
-            .width
-            > 0.0
-    );
+    phone_session.set_viewport([412.0, 891.0], [412, 891]).unwrap();
+    let strip = |s: &crate::UiSession<_>| s.phone_menu().expect("phone menu").strip.into_iter().map(|item| item.action).collect::<Vec<_>>();
+    assert_eq!(strip(&phone_session)[..2], [Some(gallery_action.clone()), Some(UiAction::Invoke { command: CommandId::Settings })]);
     let _ = phone_session.set_gallery_available(false);
-    let phone = phone_session
-        .state()
-        .phone_presentation([412.0, 891.0])
-        .expect("phone layout resolves");
-    assert_eq!(phone.gallery.width, 0.0, "phone bar must hide Gallery when unavailable");
-    assert_eq!(phone.gallery_hit.width, 0.0);
-    assert!(phone.size.width > 0.0 && phone.strength.width > 0.0);
+    assert_eq!(strip(&phone_session)[0], Some(UiAction::Invoke { command: CommandId::Settings }), "Capy's menu hides Gallery when unavailable");
+    assert!(!strip(&phone_session).contains(&Some(gallery_action)));
 }
 
 fn importable(path: &str, stack: Option<&str>, modified_ms: u64) -> GalleryImportable {

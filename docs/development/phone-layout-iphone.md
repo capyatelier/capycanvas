@@ -109,7 +109,7 @@ visitors:
   - every route `PhoneMenuNavigation` enumerates, both swapped and not;
   - the Drawings page with several drawings, the current check, unsaved dots,
     close buttons and New drawing;
-  - the strip buttons: Preferences, Search, One-finger drag (its page), Zen and Swap;
+  - the strip buttons: Gallery, Preferences, Search, One-finger drag (its page), Zen and Swap;
   - back swipe cancelled, halfway and completed;
   - a scroll that cancels a row press;
   - a release that activates exactly one row.

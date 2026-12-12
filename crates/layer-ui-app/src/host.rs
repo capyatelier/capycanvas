@@ -1468,7 +1468,7 @@ impl WorkspaceHost {
                 {
                     return true;
                 }
-                if matches!(
+                matches!(
                     layout.parts.panel(routed.target),
                     Some((
                         _,
@@ -1477,12 +1477,6 @@ impl WorkspaceHost {
                             ..
                         }
                     ))
-                ) {
-                    return true;
-                }
-                matches!(
-                    layout.parts.phone(routed.target),
-                    Some(layer_ui_kit::components::header::phone::PhonePart::Gallery)
                 )
             }
             ctk::ScreenTarget::Secondary => {

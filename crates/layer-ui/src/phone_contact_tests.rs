@@ -34,7 +34,7 @@ fn phone_ui_roundtrips_bar_contacts_and_projects_menu_geometry() {
     assert!(!placement.is_null());
     assert!(transported(json!({"kind":"menu_width","layout":phone,"minimum":200.,"natural":280.,"row_height":40.})).as_f64().unwrap() > 200.);
     let geometry = transported(json!({"kind":"menu_geometry","layout":phone,"placement":placement,"row_height":40.}));
-    assert_eq!(geometry["buttons"].as_array().unwrap().len(), 5);
+    assert_eq!(geometry["buttons"].as_array().unwrap().len(), 6);
     assert_eq!(transported(json!({"kind":"slider_stretch_distance","layout":phone})), json!(2. * phone.tile));
 }
 
