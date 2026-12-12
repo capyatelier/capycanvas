@@ -70,12 +70,13 @@ fn reservoir_exchange(@builtin(global_invocation_id) id: vec3<u32>) {
             let kept = select(0.0, exp2(-length(dab.motion) / max(half_life, 0.0001)), half_life > 0.0 && working_has_color(carried.a));
             carried = carried_toward(carried, footprint_average(dab, offset), average * (1.0 - kept), false);
         }
-        if coverage <= 0.0 || average >= 1.0 { continue; }
+        if coverage <= 0.0 { continue; }
         let refill = wet_refill(dab) * coverage;
         if refill > 0.000001 {
             let loaded = paint_share(refill, (1.0 - refill) * carried.a);
             carried = vec4<f32>(mix_color(carried.rgb, dab.color.rgb, loaded), max(carried.a, refill));
         }
+        if average >= 1.0 { continue; }
         let pickup = exchange_pickup(dab, offset, id.xy, world);
         if !working_has_color(pickup.a) { continue; }
         let exchange = reservoir_exchange_amount(dab, coverage) * (1.0 - average);

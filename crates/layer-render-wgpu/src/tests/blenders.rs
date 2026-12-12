@@ -431,6 +431,22 @@ fn color_mixer_lays_one_averaged_color_where_the_wet_blender_keeps_both() {
 }
 
 #[test]
+fn a_color_mixer_reloads_the_selected_color_under_firm_pressure() {
+    let green = |pressure| {
+        let mut canvas = canvas();
+        halves(&mut canvas, BLUE, RED);
+        let mut brush = brush(P::ColorMixer, 40.);
+        brush.color_rgba_linear = [0.05, 0.8, 0.05, 1.];
+        brush.wet_mix.refill = 1.;
+        canvas.stroke(1, &brush, &pressed(&brush, &line([66., 4.], [66., 124.]), pressure), 3, false);
+        pixel(&canvas.composite(), 66, 96)[1]
+    };
+    let [light, firm] = [green(0.4), green(1.)];
+    assert!(light < 0.2, "a light touch only moves paint: green {light}");
+    assert!(firm > light + 0.15, "firm pressure reloads the selected color at full Average pickup: green {firm} vs {light}");
+}
+
+#[test]
 fn blending_amount_follows_distance_not_spacing() {
     let mixed = |spacing| {
         let mut canvas = canvas();
