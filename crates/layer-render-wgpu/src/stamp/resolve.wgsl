@@ -98,38 +98,40 @@ fn apply_alpha_threshold(a: f32, thresh: f32, no_aa: bool) -> f32 {
     return clamp(clamped * smoothstep(low, high, clamped), 0.0, 1.0);
 }
 
-fn stroke_coverage_after_grain(local_p: vec2<i32>, mode_flags: u32) -> f32 {
+fn stroke_outline(local_p: vec2<i32>, mode_flags: u32) -> f32 {
     let world = vec2<f32>(params.page_origin_extent.xy) + vec2<f32>(local_p) + vec2<f32>(0.5);
-    var a = read_stroke_sample(local_p, world, mode_flags).a;
-    if a <= 0.0 {
-        return 0.0;
-    }
-    if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
-        let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
-        a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
-    }
-    return apply_alpha_threshold(a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
+    return apply_alpha_threshold(read_stroke_sample(local_p, world, mode_flags).a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
 }
 
-fn wet_coverage_after_grain(local_p: vec2<i32>, mode_flags: u32) -> f32 {
+fn wet_outline(local_p: vec2<i32>, mode_flags: u32) -> f32 {
     let shifted = local_p + vec2<i32>(64, 64);
-    if shifted.x < 0 || shifted.y < 0 || shifted.x >= 384 || shifted.y >= 384 {
+    if any(shifted < vec2<i32>(0)) || any(shifted >= vec2<i32>(384)) {
         return 0.0;
     }
     let aslot = amount_slot_at(u32(shifted.x >> 6), u32(shifted.y >> 6));
     if aslot < 0 {
         return 0.0;
     }
-    var a = read_wet_amount(u32(aslot), u32(shifted.x & 63), u32(shifted.y & 63));
-    if a <= 0.0 {
-        return 0.0;
-    }
-    if (mode_flags & RESOLVE_PER_STROKE_GRAIN) != 0u {
-        let world = vec2<f32>(params.page_origin_extent.xy) + vec2<f32>(local_p) + vec2<f32>(0.5);
-        let g = resolve_grain(world, (mode_flags & RESOLVE_INVERT_GRAIN) != 0u);
-        a = apply_grain_mode(a, g, params.grain_edge.x, params.flags.w >> 16u);
-    }
+    let a = read_wet_amount(u32(aslot), u32(shifted.x & 63), u32(shifted.y & 63));
     return apply_alpha_threshold(a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u);
+}
+
+const EDGE_BASES = array<vec2<f32>, 3>(vec2<f32>(1.0, 0.167), vec2<f32>(0.833, 0.333), vec2<f32>(0.667, 0.5));
+fn edge_profile(coord: vec2<i32>, mode_flags: u32, wet: bool, centre: f32) -> f32 {
+    if centre <= 0.0 { return 0.0; }
+    let r = clamp(params.grain_edge.w, 1.0, 16.0);
+    var bases = EDGE_BASES;
+    var outside = 0.0;
+    for (var i = 0u; i < 24u; i += 1u) {
+        let base = bases[i / 8u] * r;
+        let turned = select(base, base.yx, (i & 4u) != 0u);
+        let signs = vec2<f32>(select(1.0, -1.0, (i & 1u) != 0u), select(1.0, -1.0, (i & 2u) != 0u));
+        let p = coord + vec2<i32>(round(turned) * signs);
+        var c = 0.0;
+        if wet { c = wet_outline(p, mode_flags); } else { c = stroke_outline(p, mode_flags); }
+        outside += 1.0 - smoothstep(0.5 * centre, centre, c);
+    }
+    return min(outside / 12.0, 1.0);
 }
 
 fn quantize_native_color(raw_val: vec4<f32>) -> vec4<f32> {
@@ -243,19 +245,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         var work = read_stroke_texel(u32(slot), local_u.x & 63u, local_u.y & 63u);
         let coverage_scale = clamp(a / max(h_raw, 1e-5), 0.0, 1.0);
         if (mode_flags & RESOLVE_APPLY_EDGES) != 0u {
-            let r = clamp(params.grain_edge.w, 1.0, 16.0);
-            let ri = i32(round(r));
-            let rd = i32(round(r * 0.70710678));
-            var outside = 1.0;
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(ri, 0), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-ri, 0), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(0, ri), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(0, -ri), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(rd, rd), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-rd, rd), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(rd, -rd), mode_flags));
-            outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-rd, -rd), mode_flags));
-            let band = clamp(a - outside, 0.0, 1.0);
+            let band = a * edge_profile(coord, mode_flags, true, apply_alpha_threshold(h_raw, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u));
             let gain = select(params.grain_edge.y, 0.0, (mode_flags & RESOLVE_WET_HOLDS_ALPHA) != 0u);
             let added_alpha = gain * band * (1.0 - work.a) * 0.45;
             let work_a = clamp(work.a + added_alpha, 0.0, 1.0);
@@ -298,19 +288,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
 
     var pigment = resolve_pigment(raw);
     if (mode_flags & RESOLVE_APPLY_EDGES) != 0u {
-        let r = clamp(params.grain_edge.w, 1.0, 16.0);
-        let ri = i32(round(r));
-        let rd = i32(round(r * 0.70710678));
-        var outside = 1.0;
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(ri, 0), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(-ri, 0), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(0, ri), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(0, -ri), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(rd, rd), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(-rd, rd), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(rd, -rd), mode_flags));
-        outside = min(outside, stroke_coverage_after_grain(coord + vec2<i32>(-rd, -rd), mode_flags));
-        let band = clamp(a - outside, 0.0, 1.0);
+        let band = a * edge_profile(coord, mode_flags, false, apply_alpha_threshold(raw.a, params.threshold_color_mode.x, (mode_flags & RESOLVE_NO_AA) != 0u));
         let added_alpha = params.grain_edge.y * band * (1.0 - a) * 0.45;
         a = clamp(a + added_alpha, 0.0, 1.0);
         let darken = clamp((params.grain_edge.y * 0.18 + params.grain_edge.z * 0.62) * band, 0.0, 0.8);

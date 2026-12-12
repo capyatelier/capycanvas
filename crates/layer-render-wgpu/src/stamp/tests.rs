@@ -10029,6 +10029,134 @@ fn wet_test_dab(x: f32, distance: f32, pull: f32, deposit: f32) -> Dab {
 }
 
 #[test]
+fn a_watercolour_edge_darkens_most_at_the_outline_and_fades_inward() {
+    let extent = [128u32, 128u32];
+    let doc = paint_document(extent, "tapered-edge");
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.rendering.wet_edge = 0.8;
+    style.rendering.burnt_edge = 0.8;
+    style.rendering.edge_width = 12.0;
+    let dab = make_dab([64.0, 64.0], 40.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let lightness = |x: u32| { let p = pixel_at(&px, extent[0], x, 64); p[0] / p[3] };
+    let paper = lightness(64);
+    let darkening: Vec<f32> = (2..=15).map(|depth| 1.0 - lightness(104 - depth) / paper).collect();
+    let rim = darkening[0];
+    assert!(rim > 0.1, "the outline darkens: {darkening:?}");
+    assert!(darkening[5] < 0.75 * rim && darkening[9] < 0.4 * rim && darkening[13] < 0.02, "the rim fades inward: {darkening:?}");
+    assert!(darkening.windows(2).all(|w| w[1] <= w[0] + 0.01 && w[0] - w[1] < 0.35 * rim), "the rim fades without a hard inner line: {darkening:?}");
+}
+
+#[test]
+fn an_even_wash_at_the_alpha_cutoff_grows_no_edge_inside() {
+    let extent = [128u32, 128u32];
+    let interior = |edges: bool| {
+        let doc = paint_document(extent, "flat-cutoff");
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.rendering.alpha_threshold = 0.5;
+        if edges {
+            style.rendering.wet_edge = 1.0;
+            style.rendering.edge_width = 8.0;
+        }
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[make_dab([64.0, 64.0], 50.0, [0.8, 0.8, 0.8, 1.0], 0.5, 1.0)],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        pixel_at(&canonical_pixels(&mut r), extent[0], 64, 64)
+    };
+    let (plain, edged) = (interior(false), interior(true));
+    assert!(plain[3] > 0.1 && (0..4).all(|c| (plain[c] - edged[c]).abs() < 0.002), "an even wash keeps its middle: {edged:?} against {plain:?}");
+}
+
+#[test]
+fn opposite_and_turned_sides_of_a_hard_dab_get_the_same_edge() {
+    let extent = [128u32, 128u32];
+    for width in [1.0, 2.0, 16.0] {
+        let doc = paint_document(extent, "symmetric-edge");
+        let tid = target(&doc);
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+        style.rendering.anti_aliasing = false;
+        style.rendering.wet_edge = 1.0;
+        style.rendering.burnt_edge = 1.0;
+        style.rendering.edge_width = width;
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &[make_dab([64.0, 64.0], 40.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0)],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let px = canonical_pixels(&mut r);
+        let lightness = |x: u32, y: u32| { let p = pixel_at(&px, extent[0], x, y); p[0] / p[3] };
+        for depth in 0..3u32 {
+            let sides = [lightness(24 + depth, 63), lightness(103 - depth, 63), lightness(63, 24 + depth), lightness(63, 103 - depth)];
+            let spread = sides.iter().fold(0.0f32, |m, &v| m.max(v)) - sides.iter().fold(1.0f32, |m, &v| m.min(v));
+            assert!(spread < 0.01, "width {width} depth {depth}: {sides:?}");
+        }
+        assert!(lightness(24, 63) < lightness(64, 64) - 0.05, "width {width} darkens the outline");
+    }
+}
+
+#[test]
+fn paper_holes_inside_a_wash_grow_no_watercolour_edge() {
+    let extent = [128u32, 128u32];
+    let doc = paint_document(extent, "holes-no-edge");
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let grain_id = AssetId::from("test:stamp-grain-holes");
+    let grain_bytes: Vec<u8> = (0..32u32).flat_map(|y| (0..32u32).map(move |x| if (14..18).contains(&x) && (14..18).contains(&y) { 0 } else { 255 })).collect();
+    r.prepare_asset(&grain_id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &grain_bytes }).unwrap();
+    let mut style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.grain = Some(BrushGrain { depth: 1.0, texture: Some(grain_id), scale: 1.0, placement: GrainPlacement::PerStroke, ..Default::default() });
+    style.rendering.wet_edge = 0.8;
+    style.rendering.burnt_edge = 0.8;
+    style.rendering.edge_width = 8.0;
+    let mut dab = make_dab([64.0, 64.0], 60.0, [0.8, 0.8, 0.8, 1.0], 1.0, 1.0);
+    dab.material[0] = 1.0;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let holes = (24..104u32).flat_map(|y| (24..104u32).map(move |x| (x, y))).filter(|&(x, y)| pixel_at(&px, extent[0], x, y)[3] < 0.05).count();
+    let darkest = (24..104u32)
+        .flat_map(|y| (24..104u32).map(move |x| (x, y)))
+        .filter(|&(x, y)| (x as f32 - 64.0).hypot(y as f32 - 64.0) < 44.0)
+        .map(|(x, y)| pixel_at(&px, extent[0], x, y))
+        .filter(|p| p[3] > 0.95)
+        .map(|p| 1.0 - p[0] / p[3] / 0.8)
+        .fold(0.0_f32, f32::max);
+    assert!(holes > 16, "the paper leaves holes in the wash: {holes}");
+    assert!(darkest < 0.02, "paint around a paper hole is not an edge: darkened by {darkest}");
+}
+
+#[test]
 fn a_colourless_wet_stamp_fills_keeps_or_smears_clear_areas_as_chosen() {
     use layer_core::{BrushWetMix, WetTransparency};
     let paint = Dab { radii: [40.0, 40.0], ..make_dab([128.0, 32.0], 40.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
