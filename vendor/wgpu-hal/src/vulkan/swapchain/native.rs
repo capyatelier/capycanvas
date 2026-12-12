@@ -19,6 +19,22 @@ use crate::vulkan::{
 #[cfg(test)]
 mod tests;
 
+fn images_kept_by_presentation(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
+    caps.min_image_count - 1
+}
+
+fn max_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
+    if caps.max_image_count == 0 { !0 } else { caps.max_image_count }
+}
+
+fn frame_latencies(caps: &vk::SurfaceCapabilitiesKHR) -> core::ops::RangeInclusive<u32> {
+    1..=max_image_count(caps) - images_kept_by_presentation(caps)
+}
+
+fn swapchain_image_count(frame_latency: u32, caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
+    frame_latency.saturating_add(images_kept_by_presentation(caps)).min(max_image_count(caps))
+}
+
 pub(crate) struct NativeSurface {
     raw: vk::SurfaceKHR,
     functor: khr::surface::Instance,
@@ -131,13 +147,6 @@ impl Surface for NativeSurface {
             }
         };
 
-        // If image count is 0, the support number of images is unlimited.
-        let max_image_count = if caps.max_image_count == 0 {
-            !0
-        } else {
-            caps.max_image_count
-        };
-
         // `0xFFFFFFFF` indicates that the extent depends on the created swapchain.
         let current_extent = if caps.current_extent.width != !0 && caps.current_extent.height != !0
         {
@@ -205,11 +214,7 @@ impl Surface for NativeSurface {
         } else { None };
         Some(crate::SurfaceCapabilities {
             formats,
-            // TODO: Right now we're always truncating the swap chain
-            // (presumably - we're actually setting the min image count which isn't necessarily the swap chain size)
-            // Instead, we should use extensions when available to wait in present.
-            // See https://github.com/gfx-rs/wgpu/issues/2869
-            maximum_frame_latency: (caps.min_image_count - 1)..=(max_image_count - 1), // Note this can't underflow since both `min_image_count` is at least one and we already patched `max_image_count`.
+            maximum_frame_latency: frame_latencies(&caps),
             current_extent,
             usage: conv::map_vk_image_usage(caps.supported_usage_flags),
             present_modes: raw_present_modes
@@ -252,6 +257,16 @@ impl Surface for NativeSurface {
         }
 
         let shared = config.present_mode == wgt::PresentMode::SharedDemandRefresh;
+        let image_count = if shared {
+            1
+        } else {
+            let caps = unsafe { self.functor.get_physical_device_surface_capabilities(device.shared.physical_device, self.raw) }
+                .map_err(|error| match error {
+                    vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
+                    other => map_host_device_oom_and_lost_err(other).into(),
+                })?;
+            swapchain_image_count(config.maximum_frame_latency, &caps)
+        };
         if shared {
             if !device.shared.enabled_extensions.contains(&ash::ext::swapchain_maintenance1::NAME) {
                 return Err(crate::SurfaceError::Other("Shared presentation requires present fences"));
@@ -268,7 +283,7 @@ impl Surface for NativeSurface {
         let mut info = vk::SwapchainCreateInfoKHR::default()
             .flags(raw_flags)
             .surface(self.raw)
-            .min_image_count(if shared { 1 } else { config.maximum_frame_latency + 1 }) // TODO: https://github.com/gfx-rs/wgpu/issues/2869
+            .min_image_count(image_count)
             .image_format(original_format)
             .image_color_space(color_space)
             .image_extent(vk::Extent2D {

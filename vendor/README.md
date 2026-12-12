@@ -528,6 +528,15 @@ compositor can show it without a rotation pass.
 with a `VK_GOOGLE_display_timing` id and read back the actual present times of
 earlier presents, so a compositor can report when each frame reached the screen.
 
+`wgpu-vulkan-swapchain-image-count.patch` gives a Vulkan swapchain
+`desired_maximum_frame_latency` images beyond the `minImageCount - 1` that the
+presentation engine keeps, where wgpu made `latency + 1` images in all
+([wgpu#2869](https://github.com/gfx-rs/wgpu/issues/2869)). Android reports
+`minImageCount` as SurfaceFlinger's undequeued buffers plus two: it keeps the
+image on screen and one it has latched ahead. With three images, two frames in
+flight waited in `vkAcquireNextImageKHR` for the display to release one.
+Surfaces that keep one image are unchanged. The swapchain tests above cover it.
+
 Android uses shared presentation for retained SDR and HDR ink when the driver
 supports it; other drivers use FIFO ink with a frame latency of one. Camera
 navigation uses FIFO until a new paint contact. Other platform hosts retain

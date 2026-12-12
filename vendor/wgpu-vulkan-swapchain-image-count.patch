@@ -1,0 +1,120 @@
+diff --git a/wgpu-hal/src/vulkan/swapchain/native.rs b/wgpu-hal/src/vulkan/swapchain/native.rs
+index 16947092aa..0f6e4e96df 100644
+--- a/wgpu-hal/src/vulkan/swapchain/native.rs
++++ b/wgpu-hal/src/vulkan/swapchain/native.rs
+@@ -19,6 +19,22 @@ use crate::vulkan::{
+ #[cfg(test)]
+ mod tests;
+ 
++fn images_kept_by_presentation(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
++    caps.min_image_count - 1
++}
++
++fn max_image_count(caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
++    if caps.max_image_count == 0 { !0 } else { caps.max_image_count }
++}
++
++fn frame_latencies(caps: &vk::SurfaceCapabilitiesKHR) -> core::ops::RangeInclusive<u32> {
++    1..=max_image_count(caps) - images_kept_by_presentation(caps)
++}
++
++fn swapchain_image_count(frame_latency: u32, caps: &vk::SurfaceCapabilitiesKHR) -> u32 {
++    frame_latency.saturating_add(images_kept_by_presentation(caps)).min(max_image_count(caps))
++}
++
+ pub(crate) struct NativeSurface {
+     raw: vk::SurfaceKHR,
+     functor: khr::surface::Instance,
+@@ -131,13 +147,6 @@ impl Surface for NativeSurface {
+             }
+         };
+ 
+-        // If image count is 0, the support number of images is unlimited.
+-        let max_image_count = if caps.max_image_count == 0 {
+-            !0
+-        } else {
+-            caps.max_image_count
+-        };
+-
+         // `0xFFFFFFFF` indicates that the extent depends on the created swapchain.
+         let current_extent = if caps.current_extent.width != !0 && caps.current_extent.height != !0
+         {
+@@ -205,11 +214,7 @@ impl Surface for NativeSurface {
+         } else { None };
+         Some(crate::SurfaceCapabilities {
+             formats,
+-            // TODO: Right now we're always truncating the swap chain
+-            // (presumably - we're actually setting the min image count which isn't necessarily the swap chain size)
+-            // Instead, we should use extensions when available to wait in present.
+-            // See https://github.com/gfx-rs/wgpu/issues/2869
+-            maximum_frame_latency: (caps.min_image_count - 1)..=(max_image_count - 1), // Note this can't underflow since both `min_image_count` is at least one and we already patched `max_image_count`.
++            maximum_frame_latency: frame_latencies(&caps),
+             current_extent,
+             usage: conv::map_vk_image_usage(caps.supported_usage_flags),
+             present_modes: raw_present_modes
+@@ -252,6 +257,16 @@ impl Surface for NativeSurface {
+         }
+ 
+         let shared = config.present_mode == wgt::PresentMode::SharedDemandRefresh;
++        let image_count = if shared {
++            1
++        } else {
++            let caps = unsafe { self.functor.get_physical_device_surface_capabilities(device.shared.physical_device, self.raw) }
++                .map_err(|error| match error {
++                    vk::Result::ERROR_SURFACE_LOST_KHR => crate::SurfaceError::Lost,
++                    other => map_host_device_oom_and_lost_err(other).into(),
++                })?;
++            swapchain_image_count(config.maximum_frame_latency, &caps)
++        };
+         if shared {
+             if !device.shared.enabled_extensions.contains(&ash::ext::swapchain_maintenance1::NAME) {
+                 return Err(crate::SurfaceError::Other("Shared presentation requires present fences"));
+@@ -268,7 +283,7 @@ impl Surface for NativeSurface {
+         let mut info = vk::SwapchainCreateInfoKHR::default()
+             .flags(raw_flags)
+             .surface(self.raw)
+-            .min_image_count(if shared { 1 } else { config.maximum_frame_latency + 1 }) // TODO: https://github.com/gfx-rs/wgpu/issues/2869
++            .min_image_count(image_count)
+             .image_format(original_format)
+             .image_color_space(color_space)
+             .image_extent(vk::Extent2D {
+diff --git a/wgpu-hal/src/vulkan/swapchain/native/tests.rs b/wgpu-hal/src/vulkan/swapchain/native/tests.rs
+index fbe1f39f83..8067676eb0 100644
+--- a/wgpu-hal/src/vulkan/swapchain/native/tests.rs
++++ b/wgpu-hal/src/vulkan/swapchain/native/tests.rs
+@@ -1,4 +1,4 @@
+-use super::{clamp_damage_rects, PresentState};
++use super::{clamp_damage_rects, frame_latencies, swapchain_image_count, PresentState};
+ use ash::vk;
+ 
+ #[test]
+@@ -91,3 +91,14 @@ fn clamp_damage_rects_clips_to_extent_and_drops_empty() {
+     assert_eq!((clamped[0].offset.x, clamped[0].offset.y, clamped[0].extent.width, clamped[0].extent.height, clamped[0].layer), (0, 0, 20, 15, 0));
+     assert_eq!((clamped[1].offset.x, clamped[1].offset.y, clamped[1].extent.width, clamped[1].extent.height, clamped[1].layer), (180, 90, 20, 10, 0));
+ }
++
++#[test]
++fn every_frame_in_flight_gets_an_image_beyond_those_the_presentation_engine_keeps() {
++    let caps = |min_image_count, max_image_count| vk::SurfaceCapabilitiesKHR { min_image_count, max_image_count, ..Default::default() };
++    assert_eq!(swapchain_image_count(2, &caps(2, 8)), 3, "a display that keeps one image");
++    assert_eq!(swapchain_image_count(2, &caps(3, 64)), 4, "Android keeps the image on screen and the one it latched ahead");
++    assert_eq!(swapchain_image_count(2, &caps(4, 0)), 5, "no upper limit");
++    assert_eq!(swapchain_image_count(2, &caps(3, 3)), 3, "never past the surface's maximum");
++    assert_eq!(frame_latencies(&caps(3, 64)), 1..=62);
++    assert_eq!(frame_latencies(&caps(2, 0)), 1..=!0 - 1);
++}
+diff --git a/wgpu-types/src/surface.rs b/wgpu-types/src/surface.rs
+index 338519fe12..59559fa71c 100644
+--- a/wgpu-types/src/surface.rs
++++ b/wgpu-types/src/surface.rs
+@@ -969,8 +969,8 @@ pub struct SurfaceConfiguration<V> {
+     ///   of frames this may be a reasonable choice. ⚠️ On 60hz displays the latency can be very noticeable.
+     ///
+     /// This maps to the backend in the following ways:
+-    /// - Vulkan: Number of frames in the swapchain is `desired_maximum_frame_latency + 1`,
+-    ///   clamped to the supported range.
++    /// - Vulkan: Number of frames in the swapchain is `desired_maximum_frame_latency` plus the
++    ///   images the presentation engine keeps (`minImageCount - 1`), clamped to the supported range.
+     /// - DX12: Calls [`IDXGISwapChain2::SetMaximumFrameLatency(desired_maximum_frame_latency)`][SMFL].
+     /// - Metal: Sets the `maximumDrawableCount` of the underlying `CAMetalLayer` to
+     ///   `desired_maximum_frame_latency + 1`, clamped to the supported range.

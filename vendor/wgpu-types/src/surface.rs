@@ -969,8 +969,8 @@ pub struct SurfaceConfiguration<V> {
     ///   of frames this may be a reasonable choice. ⚠️ On 60hz displays the latency can be very noticeable.
     ///
     /// This maps to the backend in the following ways:
-    /// - Vulkan: Number of frames in the swapchain is `desired_maximum_frame_latency + 1`,
-    ///   clamped to the supported range.
+    /// - Vulkan: Number of frames in the swapchain is `desired_maximum_frame_latency` plus the
+    ///   images the presentation engine keeps (`minImageCount - 1`), clamped to the supported range.
     /// - DX12: Calls [`IDXGISwapChain2::SetMaximumFrameLatency(desired_maximum_frame_latency)`][SMFL].
     /// - Metal: Sets the `maximumDrawableCount` of the underlying `CAMetalLayer` to
     ///   `desired_maximum_frame_latency + 1`, clamped to the supported range.

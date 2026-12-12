@@ -1,4 +1,4 @@
-use super::{clamp_damage_rects, PresentState};
+use super::{clamp_damage_rects, frame_latencies, swapchain_image_count, PresentState};
 use ash::vk;
 
 #[test]
@@ -90,4 +90,15 @@ fn clamp_damage_rects_clips_to_extent_and_drops_empty() {
     assert_eq!(clamped.len(), 2);
     assert_eq!((clamped[0].offset.x, clamped[0].offset.y, clamped[0].extent.width, clamped[0].extent.height, clamped[0].layer), (0, 0, 20, 15, 0));
     assert_eq!((clamped[1].offset.x, clamped[1].offset.y, clamped[1].extent.width, clamped[1].extent.height, clamped[1].layer), (180, 90, 20, 10, 0));
+}
+
+#[test]
+fn every_frame_in_flight_gets_an_image_beyond_those_the_presentation_engine_keeps() {
+    let caps = |min_image_count, max_image_count| vk::SurfaceCapabilitiesKHR { min_image_count, max_image_count, ..Default::default() };
+    assert_eq!(swapchain_image_count(2, &caps(2, 8)), 3, "a display that keeps one image");
+    assert_eq!(swapchain_image_count(2, &caps(3, 64)), 4, "Android keeps the image on screen and the one it latched ahead");
+    assert_eq!(swapchain_image_count(2, &caps(4, 0)), 5, "no upper limit");
+    assert_eq!(swapchain_image_count(2, &caps(3, 3)), 3, "never past the surface's maximum");
+    assert_eq!(frame_latencies(&caps(3, 64)), 1..=62);
+    assert_eq!(frame_latencies(&caps(2, 0)), 1..=!0 - 1);
 }
