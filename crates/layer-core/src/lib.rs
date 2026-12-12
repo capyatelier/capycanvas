@@ -326,6 +326,15 @@ pub enum BrushSensor {
     StrokeRandom,
 }
 
+impl BrushSensor {
+    pub const fn natural_range(self) -> (f32, f32) {
+        match self {
+            Self::Speed => (0.0, 2000.0),
+            _ => (0.0, 1.0),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum BrushTarget {

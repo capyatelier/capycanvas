@@ -450,6 +450,7 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
     let mut mappings = brush.mappings.to_vec();
     let existing = mappings.iter().find(|m| m.target == target && m.sensor == sensor).copied();
     let curve = existing.map_or(BrushCurve::LINEAR, |m| m.curve);
+    let (input_min, input_max) = existing.map_or(sensor.natural_range(), |m| (m.input_min, m.input_max));
     let peak = existing
         .filter(|m| m.combine == BrushCombine::Multiply)
         .map_or(1., |m| m.output_bias + m.output_scale)
@@ -458,12 +459,12 @@ fn set_dynamic(brush: &mut BrushSnapshot, target: BrushTarget, sensor: BrushSens
     if amount > 0. {
         let mapping = if let Some(scale) = additive_scale(target) {
             BrushMapping {
-                sensor, target, combine: BrushCombine::Add, input_min: 0., input_max: 1.,
+                sensor, target, combine: BrushCombine::Add, input_min, input_max,
                 output_scale: scale * amount, output_bias: 0., curve,
             }
         } else {
             BrushMapping {
-                sensor, target, combine: BrushCombine::Multiply, input_min: 0., input_max: 1.,
+                sensor, target, combine: BrushCombine::Multiply, input_min, input_max,
                 output_scale: peak * amount, output_bias: peak * (1. - amount), curve,
             }
         };
@@ -1653,6 +1654,22 @@ pub(crate) fn edit_value(brush: &BrushSnapshot, id: &str, value: f32) -> Result<
 mod tests {
     use super::*;
     use layer_core::{DefaultBrushPreset, default_brush};
+
+    #[test]
+    fn a_speed_dynamic_spans_drawing_speeds_and_keeps_an_authored_range() {
+        let brush = default_brush(DefaultBrushPreset::Paintbrush);
+        let speed = |brush: &BrushSnapshot| *brush.mappings.iter().find(|m| m.sensor == BrushSensor::Speed).unwrap();
+        let mapped = edit_value(&brush, "size@speed", 0.5).unwrap();
+        assert_eq!((speed(&mapped).input_min, speed(&mapped).input_max), (0.0, 2000.0), "a new speed dynamic spans slow to fast strokes in canvas pixels per second");
+        let mut authored = mapped.clone();
+        let mut mappings = authored.mappings.to_vec();
+        mappings.iter_mut().filter(|m| m.sensor == BrushSensor::Speed).for_each(|m| m.input_max = 600.0);
+        authored.mappings = mappings.into();
+        let edited = edit_value(&authored, "size@speed", 0.8).unwrap();
+        assert_eq!(speed(&edited).input_max, 600.0, "changing the amount keeps the brush's own speed range");
+        let pressure = edit_value(&brush, "opacity@pressure", 0.5).unwrap();
+        assert!(pressure.mappings.iter().any(|m| m.sensor == BrushSensor::Pressure && m.input_max == 1.0));
+    }
 
     #[test]
     fn compact_action_transport_preserves_exclusive_groups_and_command_rows() {
