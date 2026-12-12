@@ -3,7 +3,7 @@
 use crate::NumericControl;
 use crate::localization::{Localizer, MessageId, UiLanguage};
 use std::sync::Arc;
-use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode, WatercolorTip};
+use layer_core::{BlenderKind, BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement, BrushCombine, BrushCurve, BrushExecution, BrushMapping, BrushSensor, BrushSnapshot, BrushTarget, BrushTaper, BrushTip, ColorMixSpace, LiquifyMode, TaperMode, WatercolorTip, WetTransparency};
 use layer_engine::{can_taper, supports_timed_emission, supports_tip_variation};
 use serde::Serialize;
 
@@ -514,6 +514,8 @@ const BRUSH_BLEND_MODES: [BrushBlendMode; 25] = [BrushBlendMode::Normal, BrushBl
 const OVERLAPS: [(BrushAccumulation, MessageId); 4] = [(BrushAccumulation::Flow, MessageId::BRUSH_SETTINGS_OVERLAP_BUILD_UP),
     (BrushAccumulation::Uniform, MessageId::BRUSH_SETTINGS_OVERLAP_GLAZE), (BrushAccumulation::Max, MessageId::BRUSH_SETTINGS_OVERLAP_MAXIMUM),
     (BrushAccumulation::Gradual, MessageId::BRUSH_SETTINGS_OVERLAP_GRADUAL)];
+const WET_TRANSPARENCIES: [(WetTransparency, MessageId); 3] = [(WetTransparency::Fill, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_FILL),
+    (WetTransparency::Keep, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_KEEP), (WetTransparency::Smear, MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY_SMEAR)];
 const GRAIN_PLACEMENTS: [(GrainPlacement, MessageId); 3] = [(GrainPlacement::PerStroke, MessageId::BRUSH_SETTINGS_TEXTURE_WHOLE_STROKE),
     (GrainPlacement::CanvasFixed, MessageId::BRUSH_SETTINGS_TEXTURE_EACH_DAB), (GrainPlacement::Moving, MessageId::BRUSH_SETTINGS_TEXTURE_MOVING)];
 const GRAIN_MODES: [(GrainBlendMode, MessageId); 11] = [(GrainBlendMode::Multiply, MessageId::RESOURCES_BLEND_MULTIPLY),
@@ -733,6 +735,16 @@ pub(crate) const CHOICES: &[ChoiceSetting] = &[
         options: || OVERLAPS.iter().map(|(rule, label)| (*rule as u8, *label)).collect(),
         get: |b| b.rendering.accumulation as u8,
         set: |b, v| OVERLAPS.iter().find(|(rule, _)| *rule as u8 == v).map(|(rule, _)| b.rendering.accumulation = *rule).is_some(),
+    },
+    ChoiceSetting {
+        id: "wet_transparency",
+        label: MessageId::BRUSH_SETTINGS_WET_TRANSPARENCY,
+        group: MessageId::TOOL_SETTING_GROUP_MIXING,
+        toggle: false,
+        applicable: BrushSnapshot::mixes_stamp_paint,
+        options: || WET_TRANSPARENCIES.iter().map(|(mode, label)| (*mode as u8, *label)).collect(),
+        get: |b| b.wet_mix.transparency as u8,
+        set: |b, v| WET_TRANSPARENCIES.iter().find(|(mode, _)| *mode as u8 == v).map(|(mode, _)| b.wet_mix.transparency = *mode).is_some(),
     },
     ChoiceSetting {
         id: "anti_aliasing",
@@ -1049,6 +1061,7 @@ pub(crate) fn about(id: &str) -> Option<MessageId> {
         "grain_keep_size" => MessageId::TOOL_SETTING_ABOUT_GRAIN_KEEP_SIZE,
         "taper" => MessageId::TOOL_SETTING_ABOUT_TAPER,
         "color_mixing" => MessageId::TOOL_SETTING_ABOUT_COLOR_MIXING,
+        "wet_transparency" => MessageId::TOOL_SETTING_ABOUT_WET_TRANSPARENCY,
         "charge" => MessageId::TOOL_SETTING_ABOUT_CHARGE,
         "attack" => MessageId::TOOL_SETTING_ABOUT_ATTACK,
         "charge_depletion" => MessageId::TOOL_SETTING_ABOUT_PAINT_FADE,

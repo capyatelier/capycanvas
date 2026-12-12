@@ -1054,6 +1054,7 @@ fn style_only_setting(id: &str) -> bool {
             | "persistence"
             | "pressure_refill"
             | "color_mixing"
+            | "wet_transparency"
             | "spread"
             | "streaks"
             | "sharpness"

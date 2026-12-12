@@ -155,5 +155,13 @@ mod tests {
         assert_eq!(restored.mix_space, crate::ColorMixSpace::LinearRgb);
         assert_eq!(restored.dilution, 0.3);
         assert_eq!(restored.charge, 0.5);
+        assert_eq!(restored.transparency, crate::WetTransparency::Fill);
+
+        let future = raw.replace(r#""stretch":0.0"#, r#""stretch":0.0,"transparency":"Evaporate""#);
+        assert_eq!(serde_json::from_str::<crate::BrushWetMix>(&future).unwrap().transparency, crate::WetTransparency::Fill);
+        for transparency in crate::WetTransparency::ALL {
+            let saved = serde_json::to_string(&crate::BrushWetMix { transparency, ..restored }).unwrap();
+            assert_eq!(serde_json::from_str::<crate::BrushWetMix>(&saved).unwrap().transparency, transparency);
+        }
     }
 }

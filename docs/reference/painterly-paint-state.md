@@ -86,6 +86,9 @@ spatial pickup at zero to Clip Studio Paint's single averaged Blend color at
 one. Persistence keeps the carried color for a half-life in diameters
 travelled, so spacing does not change it, and Pressure refill reloads the
 selected color under firm pressure while a light touch only moves paint.
+A wet stamp's Transparency sets the alpha it deposits: Fill only raises it,
+Keep leaves each pixel's alpha and mixes color, and Smear moves alpha toward the
+carried paint's, so an empty reservoir thins the paint it crosses.
 
 Smudge and the other blenders do not use that reservoir. Their page kernel
 reverse-composes the ordered contact motion into one backtrace, samples a field

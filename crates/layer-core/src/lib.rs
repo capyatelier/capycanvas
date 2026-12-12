@@ -704,6 +704,31 @@ fn deserialize_mix_space_lenient<'de, D: serde::Deserializer<'de>>(deserializer:
     Ok(serde_json::from_value(value).unwrap_or_default())
 }
 
+/// How a wet stamp moves see-through paint.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
+#[repr(u8)]
+pub enum WetTransparency {
+    /// Paint fills clear areas; nothing becomes more see-through.
+    #[default]
+    #[serde(rename = "Fill")]
+    Fill = 0,
+    /// Every pixel keeps its opacity while colours mix.
+    #[serde(rename = "Keep")]
+    Keep = 1,
+    /// Clear areas smear like paint and thin the paint they reach.
+    #[serde(rename = "Smear")]
+    Smear = 2,
+}
+
+impl WetTransparency {
+    pub const ALL: [Self; 3] = [Self::Fill, Self::Keep, Self::Smear];
+}
+
+fn deserialize_transparency_lenient<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<WetTransparency, D::Error> {
+    let value = <serde_json::Value as serde::Deserialize>::deserialize(deserializer)?;
+    Ok(serde_json::from_value(value).unwrap_or_default())
+}
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq, serde::Serialize, serde::Deserialize)]
 #[repr(u8)]
 pub enum LiquifyMode {
@@ -1015,6 +1040,8 @@ pub struct BrushWetMix {
     /// How far an averaged load keeps its color, as a half-life in diameters
     /// travelled.
     pub stretch: f32,
+    #[serde(default, deserialize_with = "deserialize_transparency_lenient")]
+    pub transparency: WetTransparency,
 }
 
 impl BrushWetMix {
@@ -1046,6 +1073,7 @@ impl Default for BrushWetMix {
             average: 0.0,
             refill: 0.0,
             stretch: 0.0,
+            transparency: WetTransparency::Fill,
         }
     }
 }

@@ -86,6 +86,7 @@ pub(crate) const RESOLVE_MASK: u32 = 512;
 pub(crate) const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024;
 pub(crate) const RESOLVE_PITCH_4: u32 = 2048;
 pub(crate) const RESOLVE_WET_MIX: u32 = 4096;
+pub(crate) const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]

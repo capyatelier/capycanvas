@@ -98,15 +98,23 @@ fn step_wet_cap(rule: u32, h: f32, w_in: f32, cap: f32) -> vec2<f32> {
 }
 
 const WET_EMPTY_ALPHA: f32 = 1.5 / 65535.0;
+const WET_KEEP: u32 = 1u;
+const WET_SMEAR: u32 = 2u;
 
 fn wet_source(held: vec4<f32>, fresh: vec4<f32>) -> vec4<f32> {
     let a = max(held.a, fresh.a);
     return vec4<f32>((held.rgb + fresh.rgb * (a - held.a)) / max(a, WET_EMPTY_ALPHA), a);
 }
 
-fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32) -> vec4<f32> {
+fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32, transparency: u32) -> vec4<f32> {
+    let out = deposit_wet_paint(state, src, w_eff, blend_code, is_behind, mix_space, transparency == WET_SMEAR);
+    if transparency != WET_KEEP { return out; }
+    return vec4<f32>(select(vec3<f32>(0.0), out.rgb / out.a, out.a > 1e-6) * state.a, state.a);
+}
+
+fn deposit_wet_paint(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32, smear: bool) -> vec4<f32> {
     let w = clamp(w_eff * src.a, 0.0, 1.0);
-    if w <= 0.0 { return state; }
+    if w <= 0.0 && !smear { return state; }
     if is_behind != 0u {
         let s = vec4<f32>(src.rgb * w, w);
         if (blend_code & 256u) != 0u {
@@ -116,14 +124,14 @@ fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u
         }
         return state + s * (1.0 - state.a);
     }
-    if blend_mode(blend_code) != 0u {
+    if blend_mode(blend_code) != 0u && !smear {
         let s = vec4<f32>(src.rgb * w, w);
         if (blend_code & 256u) != 0u {
             return working_decode(blend_composite(working_encode(s), working_encode(state), blend_code));
         }
         return blend_composite(s, state, blend_code);
     }
-    let a_next = mix(state.a, max(state.a, src.a), clamp(w_eff, 0.0, 1.0));
+    let a_next = mix(state.a, select(max(state.a, src.a), src.a, smear), clamp(w_eff, 0.0, 1.0));
     if state.a <= 1e-5 { return vec4<f32>(src.rgb * a_next, a_next); }
     let t_mix = clamp(w / max(a_next, 1e-5), 0.0, 1.0);
     return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
@@ -168,7 +176,8 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
     let blend_code = frame.blend_params.x;
     let grain_mode = frame.blend_params.y;
     let is_behind = frame.blend_params.z;
-    let mix_space = frame.blend_params.w;
+    let mix_space = frame.blend_params.w & 0xffu;
+    let transparency = frame.blend_params.w >> 8u;
 
     let wy = f32(gy) + 0.5;
     let wx0 = f32(gx0) + 0.5;
@@ -205,12 +214,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let sa = stepped.y;
             if sa > 0.0 {
                 let src = wet_source(sample_reservoir(plot_idx, lm.xy), wet_dabs.fresh_paint[plot_idx]);
-                if src.a < WET_EMPTY_ALPHA { continue; }
+                if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
                 if !loaded[lane] {
                     state[lane] = load_color_state(pidx0 + lane);
                     loaded[lane] = true;
                 }
-                state[lane] = deposit_wet_pixel(state[lane], src, sa, blend_code, is_behind, mix_space);
+                state[lane] = deposit_wet_pixel(state[lane], src, sa, blend_code, is_behind, mix_space, transparency);
                 let h_next = max(stepped.x, 1.0 / 65535.0);
                 if lane == 0u { h_pair.x = h_next; } else { h_pair.y = h_next; }
                 dirty[lane] = true;

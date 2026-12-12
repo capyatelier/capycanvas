@@ -404,6 +404,9 @@ pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -
     if tool_settings::supports(&out, "overlap") && tool_settings::supports(source, "overlap") {
         out.rendering.accumulation = source.rendering.accumulation;
     }
+    if tool_settings::supports(&out, "wet_transparency") && tool_settings::supports(source, "wet_transparency") {
+        out.wet_mix.transparency = source.wet_mix.transparency;
+    }
     if tool_settings::color_mixing_visible(&out) && tool_settings::color_mixing_visible(source) {
         out.wet_mix.mix_space = source.wet_mix.mix_space;
     }

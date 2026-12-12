@@ -2,7 +2,7 @@ use crate::{
     AssetId, BrushAccumulation, BrushBlendMode, BrushColorDynamics, BrushCombine, BrushContact, BrushCurve,
     BrushDeform, BrushExecution, BrushGrain, BrushMapping, BrushPath,
     BrushRendering, BrushSensor, BrushShape, BrushSnapshot, BrushTarget, BrushTip, BrushTransport,
-    BrushWetMix, BlenderKind, BrushBlender, ColorMixSpace, LiquifyMode, WatercolorTip,
+    BrushWetMix, BlenderKind, BrushBlender, ColorMixSpace, LiquifyMode, WatercolorTip, WetTransparency,
 };
 use std::sync::Arc;
 
@@ -287,6 +287,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 average: 0.0,
                 refill: 0.0,
                 stretch: 0.0,
+                transparency: WetTransparency::Fill,
             },
             mappings: Arc::from([BrushMapping::pressure_size(), pressure_flow(0.18, 0.72)]),
             ..BrushSnapshot::default()
@@ -910,6 +911,7 @@ fn wet_mix(
         average: 0.0,
         refill: 0.0,
         stretch: 0.0,
+        transparency: WetTransparency::Fill,
     }
 }
 

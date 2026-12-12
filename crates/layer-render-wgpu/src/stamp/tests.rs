@@ -9977,12 +9977,18 @@ fn a_nearly_fully_diluted_wet_stamp_still_lays_its_least_opacity_over_clear_canv
 }
 
 fn wet_stamp_over(base_alpha: f32, brush: &layer_core::BrushSnapshot, dabs: &[Dab]) -> Vec<[f32; 4]> {
+    wet_stamp_over_base(make_dab([64.0, 32.0], 64.0, [0.0, 0.0, 0.0, 1.0], base_alpha, 1.0), DabStyle::for_brush(brush, StrokeTool::Brush), dabs)
+}
+
+fn wet_stamp_over_base(base: Dab, style: DabStyle, dabs: &[Dab]) -> Vec<[f32; 4]> {
+    wet_stamp_over_layer(stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), base, style, dabs)
+}
+
+fn wet_stamp_over_layer(base_style: DabStyle, base: Dab, style: DabStyle, dabs: &[Dab]) -> Vec<[f32; 4]> {
     let extent = [128u32, 64u32];
     let doc = paint_document(extent, "wet-over-base");
     let tid = target(&doc);
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
-    let base = make_dab([64.0, 32.0], 64.0, [0.0, 0.0, 0.0, 1.0], base_alpha, 1.0);
-    let base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
     submit_settled(
         &mut r,
         FramePacket {
@@ -9996,7 +10002,7 @@ fn wet_stamp_over(base_alpha: f32, brush: &layer_core::BrushSnapshot, dabs: &[Da
         &mut r,
         FramePacket {
             dabs,
-            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, DabStyle::for_brush(brush, StrokeTool::Brush), extent)],
+            dab_batches: &[make_batch(tid, 2, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style, extent)],
             ..packet(doc.scene(), extent)
         },
     );
@@ -10020,6 +10026,67 @@ fn wet_test_dab(x: f32, distance: f32, pull: f32, deposit: f32) -> Dab {
     dab.contact = [1.0, 0.0, distance, 1.0];
     dab.material = [0.0, pull, deposit, 0.0];
     dab
+}
+
+#[test]
+fn a_colourless_wet_stamp_fills_keeps_or_smears_clear_areas_as_chosen() {
+    use layer_core::{BrushWetMix, WetTransparency};
+    let paint = Dab { radii: [40.0, 40.0], ..make_dab([128.0, 32.0], 40.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
+    let drag = |xs: &[f32]| -> Vec<Dab> {
+        xs.iter().enumerate().map(|(i, &x)| wet_test_dab(x, i as f32 * 0.25, 0.9, 0.0)).collect()
+    };
+    let into_paint = drag(&[40.0, 46.0, 52.0, 58.0, 64.0, 70.0, 76.0, 82.0, 88.0]);
+    let into_clear = drag(&[112.0, 106.0, 100.0, 94.0, 88.0, 82.0, 76.0, 70.0, 64.0]);
+    let alpha = |transparency, dabs: &[Dab], x: usize| {
+        let brush = wet_test_brush(BrushWetMix { dilution: 0.0, pull: 0.9, attack: 1.0, charge: 1.0, transparency, ..Default::default() }, BrushAccumulation::Flow);
+        wet_stamp_over_base(paint, DabStyle::for_brush(&brush, StrokeTool::Brush), dabs)[32 * 128 + x][3]
+    };
+    let painted = [WetTransparency::Fill, WetTransparency::Keep, WetTransparency::Smear].map(|t| alpha(t, &into_paint, 96));
+    let cleared = [WetTransparency::Fill, WetTransparency::Keep, WetTransparency::Smear].map(|t| alpha(t, &into_clear, 72));
+    assert!(painted[0] > 0.99 && painted[1] > 0.99 && painted[2] < 0.7, "dragging clear into paint thins it only with Smear: {painted:?}");
+    assert!(cleared[0] > 0.3 && cleared[1] < 0.01 && cleared[2] > 0.3, "dragging paint into clear fills it unless Keep: {cleared:?}");
+}
+
+fn wet_drag(xs: std::ops::Range<u32>, pull: f32, deposit: f32) -> Vec<Dab> {
+    xs.step_by(6).enumerate().map(|(i, x)| wet_test_dab(x as f32, i as f32 * 0.25, pull, deposit)).collect()
+}
+
+fn wet_transparency_brush(transparency: layer_core::WetTransparency, pull: f32) -> layer_core::BrushSnapshot {
+    wet_test_brush(layer_core::BrushWetMix { dilution: 0.0, pull, attack: 1.0, charge: 1.0, transparency, ..Default::default() }, BrushAccumulation::Flow)
+}
+
+#[test]
+fn keep_and_a_colourless_smear_lay_no_wet_edge_rim_on_a_clear_layer() {
+    use layer_core::WetTransparency;
+    let clear = make_dab([64.0, 32.0], 64.0, [0.0, 0.0, 0.0, 1.0], 0.0, 1.0);
+    for (transparency, deposit) in [(WetTransparency::Keep, 1.0), (WetTransparency::Smear, 0.0)] {
+        let mut style = DabStyle::for_brush(&wet_transparency_brush(transparency, 0.9), StrokeTool::Brush);
+        style.rendering.wet_edge = 1.0;
+        style.rendering.edge_width = 16.0;
+        let most = wet_stamp_over_base(clear, style, &wet_drag(40..92, 0.9, deposit)).iter().map(|p| p[3]).fold(0.0, f32::max);
+        assert!(most < 0.002, "{transparency:?} leaves a clear layer clear: {most}");
+    }
+}
+
+#[test]
+fn a_smear_thins_paint_the_same_in_any_blend_mode() {
+    let paint = Dab { radii: [40.0, 40.0], ..make_dab([128.0, 32.0], 40.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
+    let alpha = |blend_mode| {
+        let mut brush = wet_transparency_brush(layer_core::WetTransparency::Smear, 0.9);
+        brush.rendering.blend_mode = blend_mode;
+        wet_stamp_over_base(paint, DabStyle::for_brush(&brush, StrokeTool::Brush), &wet_drag(40..92, 0.9, 0.0))[32 * 128 + 96][3]
+    };
+    let (normal, multiply) = (alpha(BrushBlendMode::Normal), alpha(BrushBlendMode::Multiply));
+    assert!(normal < 0.7 && (normal - multiply).abs() < 0.01, "Multiply smears like Normal: {multiply} against {normal}");
+}
+
+#[test]
+fn an_alpha_locked_smear_of_clear_paint_keeps_the_layer_colour() {
+    let red = Dab { radii: [40.0, 40.0], ..make_dab([128.0, 32.0], 40.0, [1.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
+    let mut style = DabStyle::for_brush(&wet_transparency_brush(layer_core::WetTransparency::Smear, 1.0), StrokeTool::Brush);
+    style.alpha_locked = true;
+    let p = wet_stamp_over_base(red, style, &wet_drag(40..92, 1.0, 0.0))[32 * 128 + 96];
+    assert!(p[3] > 0.99 && p[0] > 0.9 && p[1] < 0.05, "a locked layer keeps its red: {p:?}");
 }
 
 #[test]

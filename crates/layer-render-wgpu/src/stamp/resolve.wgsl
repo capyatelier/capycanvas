@@ -36,6 +36,7 @@ const RESOLVE_MASK: u32 = 512u;
 const RESOLVE_REDUCE_PERCEPTUAL: u32 = 1024u;
 const RESOLVE_PITCH_4: u32 = 2048u;
 const RESOLVE_WET_MIX: u32 = 4096u;
+const RESOLVE_WET_HOLDS_ALPHA: u32 = 8192u;
 
 fn slot_at(tx: u32, ty: u32) -> i32 {
     let idx = ty * 6u + tx;
@@ -255,7 +256,8 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
             outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(rd, -rd), mode_flags));
             outside = min(outside, wet_coverage_after_grain(coord + vec2<i32>(-rd, -rd), mode_flags));
             let band = clamp(a - outside, 0.0, 1.0);
-            let added_alpha = params.grain_edge.y * band * (1.0 - work.a) * 0.45;
+            let gain = select(params.grain_edge.y, 0.0, (mode_flags & RESOLVE_WET_HOLDS_ALPHA) != 0u);
+            let added_alpha = gain * band * (1.0 - work.a) * 0.45;
             let work_a = clamp(work.a + added_alpha, 0.0, 1.0);
             let darken = clamp((params.grain_edge.y * 0.18 + params.grain_edge.z * 0.62) * band, 0.0, 0.8);
             var work_rgb = select(vec3<f32>(0.0), work.rgb / work.a, work.a > 1e-6);
@@ -274,7 +276,7 @@ fn resolve_pixel(local_u: vec2<u32>, mode_flags: u32, convert_mode: u32, touched
         *touched = true;
         var out_lin = mix(base, work, blend_t);
         if alpha_locked {
-            let rgb = select(vec3<f32>(0.0), out_lin.rgb / out_lin.a, out_lin.a > 1e-6);
+            let rgb = select(base.rgb / max(base.a, 1e-6), out_lin.rgb / out_lin.a, out_lin.a > 1e-6);
             out_lin = vec4<f32>(rgb * base.a, base.a);
         }
         let color_mode = params.threshold_color_mode.y;

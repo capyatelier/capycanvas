@@ -16,7 +16,7 @@ use binning::{
     FLAG_MOVING_GRAIN, FLAG_NO_AA, FLAG_TILT_FADE, PodBytes, PreviewDab, PreviewParams, PromoteParams,
     PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE,
     RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN,
-    RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_WET_MIX, ResolveParams,
+    RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_WET_HOLDS_ALPHA, RESOLVE_WET_MIX, ResolveParams,
     TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
     classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
     dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code, hairline, hairlines, dab_tilt_fade,
@@ -2215,6 +2215,9 @@ impl StampEngine {
         }
         if wet_mix {
             mode_flags |= RESOLVE_WET_MIX;
+            if stroke.style.wet_mix.transparency != layer_core::WetTransparency::Fill {
+                mode_flags |= RESOLVE_WET_HOLDS_ALPHA;
+            }
         }
 
         let [cm_code, cm_thresh, _, _] = crate::layer_color_parameters(color_mode, doc_color);
@@ -3798,7 +3801,7 @@ impl WgpuRasterizer {
             grain_tile,
             grain_axes,
             grain_params: [grain_depth, grain_lod, grain_brightness, grain_contrast],
-            blend_params: [blend_code, grain_mode, u32::from(is_behind), mix_space],
+            blend_params: [blend_code, grain_mode, u32::from(is_behind), mix_space | ((style.wet_mix.transparency as u32) << 8)],
         };
         let jobs_buf = init_buf(&self.device, "stamp wet tile jobs", &binned.jobs, wgpu::BufferUsages::STORAGE);
         let wet_dabs_buf = init_buf(&self.device, "stamp wet deposit dabs", &[*deposit_dabs], wgpu::BufferUsages::UNIFORM);
