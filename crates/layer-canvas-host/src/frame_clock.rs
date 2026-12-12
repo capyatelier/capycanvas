@@ -236,7 +236,7 @@ impl FrameClock {
             let delta = (time % period).abs_diff(previous % period);
             delta.min(period - delta)
         } else { 0 };
-        if old_period != period || time.saturating_sub(previous) >= 1_000_000_000
+        if !same_refresh(old_period, period) || time.saturating_sub(previous) >= 1_000_000_000
             || drift > period / 16
         {
             self.period_ns.store(period, Ordering::Relaxed);
@@ -288,7 +288,7 @@ impl FrameClock {
     pub fn aligned_for(&self, deadline: u64, interval: u64, stroke: bool) -> bool {
         let phase = self.phase_ns.load(Ordering::Acquire);
         let period = self.period();
-        if interval != period {
+        if !same_refresh(interval, period) {
             return false;
         }
         if phase == 0 {
@@ -519,7 +519,7 @@ mod clock_tests {
                     let shown = (ready + cutoff).div_ceil(refresh).max(last_shown / refresh + 1) * refresh;
                     if frame >= 60 {
                         let case = format!("frame {frame} at {refresh} ns refresh (stroke {stroke}) started {start}, aimed at {} and was shown at {shown}", aim.target_ns);
-                        assert_eq!(shown, aim.target_ns, "{case}");
+                        assert!(shown.abs_diff(aim.target_ns) < refresh / 16, "{case}");
                         assert!(frame == 301 || shown - last_shown == refresh, "{case}");
                         assert!(aim.target_ns - start <= cutoff + work.iter().max().unwrap() + 3 * refresh / 32, "{case}");
                     }
@@ -530,6 +530,19 @@ mod clock_tests {
             }
         }
     }
+    #[test]
+    fn two_estimates_of_one_refresh_keep_the_clock_period_and_the_planned_grid() {
+        let clock = FrameClock::default();
+        let (link, feedback, phase) = (16_665_583, 16_666_667, 10_000_000_000);
+        clock.observe_target(phase, phase - 4_000_000, link);
+        let deadline = clock.deadline(phase).unwrap();
+        clock.observe(phase + feedback, feedback);
+        assert_eq!(clock.period(), link);
+        assert!(clock.aligned(deadline + link, link));
+        clock.observe(phase + 2 * feedback, 8_333_333);
+        assert_eq!(clock.period(), 8_333_333, "a new refresh rate replaces the period");
+    }
+
     #[test]
     fn a_front_buffer_renders_on_arrival_and_predicts_one_refresh_ahead() {
         let clock = FrameClock::default();
