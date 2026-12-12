@@ -18455,6 +18455,64 @@ fn typed_brush_size_above_slider_max_in_brush_settings_keeps_slider_end_at_2048(
 }
 
 #[test]
+fn holding_the_color_wheel_grows_a_split_marker_and_lift_shrinks_it_whole() {
+    let vp = [1600., 1000.];
+    let open = layer_ui_kit::CAPY_METRICS.motion.popup().open.as_nanos() as u64;
+    for reduced in [false, true] {
+        let mut session = test_session();
+        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Color, visible: true } });
+        if let Some(group) = session.state().workspace.layout.panel_group(Panel::Color) { let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color }); }
+        let mut snap = apply_host_measurements(&mut session, vp, 1., 1);
+        let mut host = WorkspaceHost::new();
+        host.set_reduced_motion(reduced);
+        host.update_snapshot(snap.clone(), 0);
+        host.build_scene(vp, 1., Some(true), 0);
+        let wheel = host.target_arr(TargetQuery::ColorWheel).expect("color wheel");
+        let geom = layer_ui::ColorWheelGeometry::new(wheel[2]).unwrap();
+        let (small, large) = (geom.marker_radius(), geom.compare_radius());
+        let marker = |built: &crate::BuiltScene, snap: &UiSnapshot| {
+            let at = snap.brush.colors.wheel_marker(&geom);
+            let at = [wheel[0] + at[0], wheel[1] + at[1]];
+            built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, shape: ctk_scene::ShapeKind::Circle, fill, border_width, clip, transform, .. } if fill[3] == 1. && *border_width == 0. => {
+                    let r = world_rect_of_cmd(&built.scene, *rect, *transform);
+                    let center = [r.x + r.width * 0.5, r.y + r.height * 0.5];
+                    ((center[0] - at[0]).hypot(center[1] - at[1]) < 0.5).then(|| (r.width * 0.5, *fill, center[1],
+                        clip.and_then(|clip| built.scene.clips.resolved(clip, &built.scene.transforms)).map(|(clip, _)| clip.max_y())))
+                }
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let press = [wheel[0] + wheel[2] * 0.62, wheel[1] + wheel[3] * 0.4];
+        let mut step = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, t: u64| {
+            for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
+            snap = snap_from(session, Some(&snap), t);
+            host.update_snapshot(snap.clone(), t);
+            snap.clone()
+        };
+        let down = host.pen_event(ContactPhase::Down, press, vp, 1_000_000);
+        let held = step(&mut host, &mut session, down, 1_000_000);
+        assert!(held.color_hold.is_some(), "a pen press publishes the hold");
+        let [start, mid, end] = [1_000_000, 1_000_000 + open / 2, 1_000_000 + open].map(|t| marker(&host.build_scene(vp, 1., Some(true), t), &held));
+        let radius = |fills: &[(f32, [f32; 4], f32, Option<f32>)]| fills.iter().map(|fill| fill.0).fold(0., f32::max);
+        assert!((radius(&start) - if reduced { large } else { small }).abs() < 0.01, "{reduced}: {start:?}");
+        assert!(reduced || (radius(&mid) > small && radius(&mid) < large), "{mid:?}");
+        assert!((radius(&end) - large).abs() < 0.01, "{end:?}");
+        let [(_, below, _, panel), (_, above, center, Some(clip))] = end[..] else { panic!("the paint at press below the live paint: {end:?}") };
+        assert_ne!(below, above);
+        assert!((clip - center).abs() < 0.01 && panel.is_none_or(|panel| panel >= center + large), "the live paint fills the top half: {end:?}");
+        let up = host.pen_event(ContactPhase::Up, press, vp, 400_000_000);
+        let lifted = step(&mut host, &mut session, up, 400_000_000);
+        assert!(lifted.color_hold.is_none());
+        let shrinking = marker(&host.build_scene(vp, 1., Some(true), 400_000_000), &lifted);
+        assert!(matches!(shrinking[..], [(_, fill, _, _)] if fill == above), "lift shows the kept paint whole: {shrinking:?}");
+        assert!((radius(&shrinking) - if reduced { small } else { large }).abs() < 0.01, "{reduced}: {shrinking:?}");
+        let settled = marker(&host.build_scene(vp, 1., Some(true), 400_000_000 + open), &lifted);
+        assert!((radius(&settled) - small).abs() < 0.01, "{settled:?}");
+    }
+}
+
+#[test]
 fn the_color_panel_offers_the_hdr_arc_only_for_paint_that_can_hold_it() {
     let mut session = test_session();
     let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Color, visible: true } });

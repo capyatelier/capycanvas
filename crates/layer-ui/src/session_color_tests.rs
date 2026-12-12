@@ -1488,6 +1488,31 @@ fn history_chords_stay_on_the_pressed_color_surface() {
 }
 
 #[test]
+fn a_held_wheel_contact_publishes_the_paint_at_press_until_it_ends() {
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+    let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
+    for (pointer, x) in [(Some(PointerKind::Pen), 58.), (Some(PointerKind::Touch), 70.)] {
+        for (end, y) in [(ContactPhase::Up, 88.), (ContactPhase::Cancel, 100.)] {
+            let before = s.state.colors.definition();
+            let finger = (pointer == Some(PointerKind::Touch)).then_some([x / 160., y / 160.]);
+            let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).by(pointer);
+            s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down, action: pick([92., 62.]) }).unwrap();
+            s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Move, action: pick([x, y]) }).unwrap();
+            let (held, hold) = s.scoped_color_hold().expect("a held contact is published");
+            assert_eq!((held, hold.before), (scope, before), "{pointer:?}");
+            assert_eq!(hold.finger.map(|f| (f.point, f.lift)), finger.map(|point| (point, 44.)), "only a finger lifts the comparison");
+            s.dispatch(UiAction::ScopedColorContact { scope, phase: end, action: None }).unwrap();
+            assert_eq!(s.scoped_color_hold(), None, "{end:?} ends the hold");
+        }
+    }
+    let scope = ColorContactScope::new(2, s.color_edit_context(), ColorContactKind::Wheel);
+    s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down, action: pick([92., 62.]) }).unwrap();
+    s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();
+    assert_eq!(s.scoped_color_hold(), None, "a slot change retires the hold");
+}
+
+#[test]
 fn published_snapshots_show_the_paint_a_wheel_contact_edits() {
     let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
     for mask in [false, true] {
@@ -1497,11 +1522,12 @@ fn published_snapshots_show_the_paint_a_wheel_contact_edits() {
         let mut snap = UiSnapshot::from_state(s.state(), all, 0).publish_session(&mut s, all, 0);
         let (artwork, before) = (s.state.colors.definition(), snap.brush.colors.definition());
         assert_eq!(before, s.state.display_colors().definition(), "mask {mask}");
-        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).by(Some(PointerKind::Pen));
         for (seq, (phase, action)) in [(ContactPhase::Down, pick([92., 62.])), (ContactPhase::Move, pick([58., 88.])), (ContactPhase::Up, None)].into_iter().enumerate() {
             let change = s.dispatch(UiAction::ScopedColorContact { scope, phase, action }).unwrap();
             snap = snap.publish_session(&mut s, change, seq as u64 + 1);
             assert_eq!(snap.brush.colors.definition(), s.state.display_colors().definition(), "mask {mask} {phase:?}");
+            assert_eq!(snap.color_hold.map(|(held, hold)| (held, hold.before)), (phase != ContactPhase::Up).then_some((scope, before)), "mask {mask} {phase:?}");
         }
         assert_ne!(snap.brush.colors.definition(), before, "mask {mask}");
         assert_eq!(s.state.colors.definition() == artwork, mask, "a mask pick leaves the artwork paint alone");

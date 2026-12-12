@@ -224,6 +224,7 @@ pub struct UiSnapshot {
     pub toolbar_prompt: Option<Arc<crate::ToolbarPromptView>>,
     pub brush_settings: Option<Arc<crate::BrushSettingsView>>,
     pub color_menu_context: Option<crate::ColorMenuContext>,
+    pub color_hold: Option<(crate::ColorContactScope, crate::ColorHold)>,
     canvas_bar_menus: Arc<[(crate::CanvasBarMenuId, crate::ContextMenu)]>,
     pub gallery: Arc<crate::gallery::GalleryView>,
 }
@@ -533,6 +534,7 @@ impl UiSnapshot {
             tool_menus: Arc::from([]),
             tool_picker: None, color_editor: None, toolbar_manager: None, panel_configuration: None, toolbar_prompt: None, export_dialog: None, document_properties: None, import_report: None, import_compare: None, brush_settings: None, import_prompt: None, source_dialog: None, color_change_dialog: None, saved_profiles: Arc::from([]), profile_manager: None, palette_prompt: None, paper_picker: None,
             color_menu_context: None,
+            color_hold: None,
             canvas_bar_menus: Arc::from([]),
             gallery: Arc::new(crate::gallery::GalleryView::default()),
         }
@@ -760,6 +762,7 @@ impl UiSnapshot {
             import_prompt: self.import_prompt.clone(), source_dialog: self.source_dialog.clone(), color_change_dialog: self.color_change_dialog.clone(),
             saved_profiles: self.saved_profiles.clone(), profile_manager: self.profile_manager.clone(),
             color_menu_context: self.color_menu_context,
+            color_hold: self.color_hold,
             canvas_bar_menus: self.canvas_bar_menus.clone(),
             gallery: self.gallery.clone(),
         }
@@ -847,6 +850,7 @@ impl UiSnapshot {
         if next.color_menu_context.is_none() || mask & (regions::BRUSH | regions::DOCUMENT) != 0 {
             next.color_menu_context = Some(session.color_menu_context());
         }
+        next.color_hold = session.scoped_color_hold();
         next.layer_drop_receipt = session.layer_drop_receipt.clone();
         next.layer_context_receipt = session.layer_context_receipt.clone();
         if mask & regions::SETTINGS != 0 || self.settings_open != next.settings_open {

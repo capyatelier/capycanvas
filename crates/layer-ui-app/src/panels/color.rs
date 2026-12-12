@@ -8,7 +8,7 @@ use layer_ui::{
     ContactPhase, HdrIntensityArc, MessageId,
     UiAction, UiSnapshot,
 };
-use layer_ui_kit::components::charts::{ColorPanelButton, ColorPanelPaint, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
+use layer_ui_kit::components::charts::{ColorPanelButton, ColorPanelPaint, ColorWheelHold, HdrSwatchTileSpec, hdr_headroom, paint_hdr_swatch_tile};
 use layer_ui_kit::components::controls::ColorPair;
 use layer_ui_kit::components::panel_layout::ColorPanelStage;
 
@@ -155,7 +155,9 @@ impl PanelModule for ColorPanel {
             });
         }
 
-        let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, rendition, ev, hdr_range);
+        let hold = snapshot.color_hold.as_ref().filter(|(scope, _)| self.drag.is_some_and(|(held, _)| held == *scope)).map(|(_, hold)| hold);
+        let hold = ColorWheelHold { key: ctk::hash_key(("color-panel-wheel", ctx.panel_mount)), hold };
+        let caption = stage.paint_picker(&mut ctx.paint, ctx.theme, colors, headroom, rendition, ev, hdr_range, hold);
         ctx.record(ElementKind::CustomDrawing, wheel_r, None);
         if let Some((rect, text)) = caption {
             ctx.record(ElementKind::Slider, stage_r, None);
@@ -226,7 +228,7 @@ impl PanelModule for ColorPanel {
                     let context = *context;
                     let Some(drag) = ColorStageContact::hit([hit_rect.x, hit_rect.y], *stage_size, wheel.to_array(),
                         *shape, *hdr_range, *hdr_sensitive, event.pos) else { return Update::consumed(); };
-                    let scope = ColorContactScope::new(ctx.alloc_action_seq(), context, drag.kind());
+                    let scope = ColorContactScope::new(ctx.alloc_action_seq(), context, drag.kind()).by(layer_ui_kit::pointer_kind(event.source));
                     if !scope.matches(live) { return Update::ignored(); }
                     if drag.kind() == ColorContactKind::Intensity
                         && self.last_click.record(ColorClick::Intensity(context), event.pos, event.now_ns) {

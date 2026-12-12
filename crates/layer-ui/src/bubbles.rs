@@ -1190,7 +1190,11 @@ pub enum BubbleAction {
     },
     Tap { id: u32, position: [f32; 2] },
     Ring { id: u32, phase: ContactPhase, position: [f32; 2] },
-    Wheel { id: u32, phase: ContactPhase, part: ColorWheelPart, position: [f32; 2] },
+    Wheel {
+        id: u32, phase: ContactPhase, part: ColorWheelPart, position: [f32; 2],
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pointer: Option<crate::PointerKind>,
+    },
     Intensity { id: u32, phase: ContactPhase, position: [f32; 2] },
     SetIntensity { id: u32, stops: f32 },
     ResetRing { id: u32, position: [f32; 2] },
@@ -1369,17 +1373,17 @@ impl BubbleHit {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BubbleAdjustment {
     Ring,
-    Wheel(ColorWheelPart),
+    Wheel(ColorWheelPart, Option<crate::PointerKind>),
     Intensity,
     Choose,
     Beads,
 }
 
 impl BubbleAdjustment {
-    pub fn for_hit(hit: BubbleHit, wheel: Option<ColorWheelPart>) -> Option<Self> {
+    pub fn for_hit(hit: BubbleHit, wheel: Option<ColorWheelPart>, pointer: Option<crate::PointerKind>) -> Option<Self> {
         Some(match hit {
             BubbleHit::Ring => Self::Ring,
-            BubbleHit::Wheel => Self::Wheel(wheel?),
+            BubbleHit::Wheel => Self::Wheel(wheel?, pointer),
             BubbleHit::Intensity => Self::Intensity,
             BubbleHit::Item(_) => Self::Choose,
             BubbleHit::Bead => Self::Beads,
@@ -1390,7 +1394,7 @@ impl BubbleAdjustment {
     pub fn action(self, id: u32, phase: ContactPhase, position: [f32; 2]) -> BubbleAction {
         match self {
             Self::Ring => BubbleAction::Ring { id, phase, position },
-            Self::Wheel(part) => BubbleAction::Wheel { id, phase, part, position },
+            Self::Wheel(part, pointer) => BubbleAction::Wheel { id, phase, part, position, pointer },
             Self::Intensity => BubbleAction::Intensity { id, phase, position },
             Self::Choose => BubbleAction::Choose { id, phase, position },
             Self::Beads => BubbleAction::Beads { id, phase, position },
@@ -1567,6 +1571,7 @@ pub struct BubbleIntensityPresentation {
 pub struct BubblePresentation {
     pub color: Option<BubbleColorPresentation>,
     pub wheel: Option<ColorState>,
+    pub hold: Option<crate::ColorHold>,
     pub view: BubbleView,
     pub reach: f32,
     pub readout: [f32; 2],

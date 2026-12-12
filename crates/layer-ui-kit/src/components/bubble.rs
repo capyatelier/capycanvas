@@ -11,7 +11,7 @@ use ctk_scene::{
 };
 use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK, bubble_shadow};
 use layer_core::color::hdr::SdrRendition;
-use super::charts::{paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
+use super::charts::{ColorWheelHold, paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
 use super::surface::{GlassState, dock_panel_shell};
 
 use crate::theme::{CapySurface, CapyTheme};
@@ -396,7 +396,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let (headroom, rendition) = wheel_display;
         let wheel_size = layout.wheel_size() * scale;
         let wheel = square_at([0.; 2], wheel_size);
-        paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition);
+        paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition, ColorWheelHold { key: ctk::hash_key(("bubble-wheel", id)), hold: bubble.hold.as_ref() });
         ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), idle_cursor, hit(BubblePart::Wheel { id }));
         if let Some(color) = &bubble.color {
             let intensity = &color.intensity;
@@ -673,6 +673,7 @@ mod tests {
         BubblePresentation {
             color: None,
             wheel: None,
+            hold: None,
             view: BubbleView {
                 id: 1,
                 source: BubbleSource::Control { control: layer_ui::ToolbarControl::ColorPicker },

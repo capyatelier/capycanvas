@@ -11,7 +11,7 @@ use ctk::{
 use ctk_scene::{CursorIcon, EffectId, Radii, Rect, TransformId};
 use layer_ui::{
     Axis, Bounds, BubbleGrab, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
-    DividerDrag, DockLayout, LayoutResolveInput, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel, PointerKind,
+    DividerDrag, DockLayout, LayoutResolveInput, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel,
     ResizeEdge, ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
@@ -314,7 +314,7 @@ impl WorkspaceController {
         if !ctx.state().layout.parts.contains(leaf.target) || !ctx.state().snapshot.as_ref().is_some_and(|s| s.layout.workspace_id == snapshot.layout.workspace_id) { return None; }
         let ws = layout.parts.workspace(leaf.target);
         if matches!(ws, Some(W::Divider { .. } | W::FloatingResize { .. })) { return None; }
-        let (kind, contact) = (pointer_kind(ev.source)?, edge_contact(layout, leaf.target, rect, origin)?);
+        let (kind, contact) = (layer_ui_kit::pointer_kind(ev.source)?, edge_contact(layout, leaf.target, rect, origin)?);
         let inward = if let Some(W::CollapsedColumnIcon { column, .. }) = ws && snapshot.layout.workspace.layout.column_stack(column).drawers {
             Some((resolved.work_area.x + resolved.work_area.width * 0.5 - origin[0]).signum())
         } else { None };
@@ -608,14 +608,6 @@ impl WorkspaceController {
     }
 }
 
-fn pointer_kind(source: ctk::PointerSource) -> Option<PointerKind> {
-    Some(match source.contact_device()? {
-        ctk::ContactDevice::Touch => PointerKind::Touch,
-        ctk::ContactDevice::Pen => PointerKind::Pen,
-        ctk::ContactDevice::Mouse => PointerKind::Mouse,
-    })
-}
-
 fn plain_button(layout: &crate::host::LayoutTree, target: LocalHit) -> bool {
     use crate::panels::PanelPart as P;
     layout.parts.with_panel(target, |_, part| matches!(part, P::Action { .. } | P::CircleAction { .. } | P::LocalButton { .. }
@@ -640,7 +632,7 @@ fn edge_contact(layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, 
 pub(crate) fn edge_reset(state: &mut HostState, layout: &crate::host::LayoutTree, target: LocalHit, rect: Rect, ev: &PointerEvent) -> Option<UiAction> {
     if matches!(layout.parts.workspace(target), Some(WorkspacePart::CollapsedColumnIcon { .. })) || plain_button(layout, target) { return None; }
     let resolved = layout.resolved.as_ref()?;
-    let id = resolved.edge_reset_at(ev.pos, pointer_kind(ev.source)?, edge_contact(layout, target, rect, ev.pos)?)?;
+    let id = resolved.edge_reset_at(ev.pos, layer_ui_kit::pointer_kind(ev.source)?, edge_contact(layout, target, rect, ev.pos)?)?;
     let column = resolved.dividers.iter().any(|d| d.id == id && d.axis == Axis::Horizontal);
     (column && state.workspace.edge_drag.is_none() && state.workspace.last_click.record(WorkspaceClickTarget::Divider(id), ev.pos, ev.now_ns))
         .then_some(UiAction::ResetColumnWidth { id, viewport: ev.viewport })

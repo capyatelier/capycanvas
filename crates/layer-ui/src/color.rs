@@ -133,13 +133,17 @@ pub struct ColorContactScope {
     id: u64,
     context: ColorEditContext,
     kind: ColorContactKind,
+    #[serde(default)]
+    pointer: Option<crate::PointerKind>,
 }
 impl ColorContactScope {
     pub fn new(id: u64, context: ColorEditContext, kind: ColorContactKind) -> Self {
-        Self { id, context: if kind == ColorContactKind::Wheel { context.for_wheel() } else { context }, kind }
+        Self { id, context: if kind == ColorContactKind::Wheel { context.for_wheel() } else { context }, kind, pointer: None }
     }
+    pub fn by(self, pointer: Option<crate::PointerKind>) -> Self { Self { pointer, ..self } }
+    pub(crate) fn pointer(self) -> Option<crate::PointerKind> { self.pointer }
     pub fn matches(self, context: ColorEditContext) -> bool {
-        self == Self::new(self.id, context, self.kind)
+        self == Self::new(self.id, context, self.kind).by(self.pointer)
     }
     pub(crate) fn same_paint_target(self, context: ColorEditContext) -> bool { self.context.same_paint_target(context) }
     pub(crate) fn accepts(self, action: &ColorAction) -> bool {
@@ -147,6 +151,18 @@ impl ColorContactScope {
             (ColorContactKind::Wheel, ColorAction::PickWheel { .. }) |
             (ColorContactKind::Intensity, ColorAction::HdrIntensity { .. }))
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ColorHold {
+    pub before: RgbColor,
+    pub finger: Option<ColorHoldFinger>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct ColorHoldFinger {
+    pub point: [f32; 2],
+    pub lift: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1563,6 +1579,20 @@ impl ColorWheelGeometry {
     pub fn marker_radius(&self) -> f32 {
         (self.center[0] * 2. * 0.04).clamp(6., 10.)
     }
+    pub fn compare_radius(&self) -> f32 {
+        (self.center[0] * 2. * 0.12).min(24.).max(self.marker_radius() * 1.6)
+    }
+    pub fn compare_center(&self, marker: [f32; 2], finger: Option<ColorHoldFinger>) -> [f32; 2] {
+        let Some(ColorHoldFinger { point, lift }) = finger else { return marker };
+        let size = self.center[0] * 2.;
+        let (finger, radius) = ([point[0] * size, point[1] * size], self.compare_radius());
+        if (marker[0] - finger[0]).hypot(marker[1] - finger[1]) >= radius + lift * 0.5 { return marker; }
+        let inward = if finger[0] < self.center[0] { 1. } else { -1. };
+        let fits = |p: &[f32; 2]| (p[0] - self.center[0]).hypot(p[1] - self.center[1]) + radius + 2. <= size * 0.5;
+        [[0., -1.], [inward, 0.], [-inward, 0.], [0., 1.]].into_iter()
+            .map(|[x, y]| [finger[0] + x * lift, finger[1] + y * lift])
+            .find(fits).unwrap_or(marker)
+    }
     pub fn disc_radius(&self) -> f32 {
         self.disc_radius
     }
@@ -2149,6 +2179,26 @@ mod tests {
             assert_eq!(l.transparent[0], l.transparent[1], "{size}");
             assert!((center(l.transparent) - center(l.background)).abs() <= 0.75, "{size}");
             assert_eq!(l.height(), size as f32);
+        }
+    }
+
+    #[test]
+    fn the_comparison_stays_on_the_marker_unless_a_finger_would_cover_it() {
+        for size in [122., 240.] {
+            let g = ColorWheelGeometry::new(size).unwrap();
+            let radius = g.compare_radius();
+            assert_eq!(radius, (size * 0.12).min(24.));
+            let finger = |point: [f32; 2]| Some(ColorHoldFinger { point: [point[0] / size, point[1] / size], lift: 36. });
+            let inside = |p: [f32; 2]| (p[0] - g.center[0]).hypot(p[1] - g.center[1]) + radius + 2. <= size * 0.5;
+            let middle = g.center;
+            assert_eq!(g.compare_center(middle, None), middle, "pen and mouse stay on the marker");
+            assert_eq!(g.compare_center(middle, finger(middle)), [middle[0], middle[1] - 36.], "a finger lifts it");
+            let rim = g.hue_marker(10.);
+            assert_eq!(g.compare_center(middle, finger(rim)), middle, "a finger on the ring leaves the middle clear");
+            let top = g.disc_marker([0.3, 1.]);
+            let placed = g.compare_center(top, finger(top));
+            assert!(inside(placed), "{size}: {placed:?}");
+            assert!((placed[0] - top[0]).hypot(placed[1] - top[1]) >= 36. - 1e-3, "{size}: moved clear of the finger");
         }
     }
 

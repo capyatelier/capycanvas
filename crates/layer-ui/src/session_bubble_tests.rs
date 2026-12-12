@@ -92,7 +92,7 @@ fn chrome_motion_tracks_settled_ring_wheel_and_intensity_contacts() {
                     else { [fraction * 30., -10.] };
                 let action = match kind {
                     "ring" => BubbleAction::Ring { id, phase, position },
-                    "wheel" => BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position },
+                    "wheel" => BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None },
                     _ => BubbleAction::Intensity { id, phase, position },
                 };
                 act(&mut s, action).unwrap();
@@ -345,7 +345,7 @@ fn take_ring(s: &mut UiSession<Recorder>, at: [f32; 2]) -> u32 {
 }
 
 fn wheel_contact(s: &mut UiSession<Recorder>, id: u32, phase: ContactPhase, part: ColorWheelPart, position: [f32; 2]) -> Result<UiChange, String> {
-    act(s, BubbleAction::Wheel { id, phase, part, position })
+    act(s, BubbleAction::Wheel { id, phase, part, position, pointer: None })
 }
 
 fn hdr_desk(depth: layer_core::color::SampleDepth, platform: Platform) -> UiSession<Recorder> {
@@ -623,7 +623,7 @@ fn bubble_color_continuations_retire_while_drawings_activate() {
         let position = if intensity { view(&source, id).color.unwrap().intensity.unwrap().point(0.75) } else { [20., -10.] };
         let send = |s: &mut UiSession<Recorder>, id, phase| act(s, if intensity {
             BubbleAction::Intensity { id, phase, position }
-        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position } });
+        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None } });
         send(&mut source, id, ContactPhase::Down).unwrap();
         let source_color = source.state.colors.clone();
         let source_checkpoint = source.engine.checkpoint();
@@ -675,7 +675,7 @@ fn bubble_color_continuations_cannot_edit_an_unavailable_owner() {
             s.frame(0, 0).unwrap();
             let send = |s: &mut UiSession<Recorder>, phase| act(s, if intensity {
                 BubbleAction::Intensity { id, phase, position: [40., 100.] }
-            } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [20., -10.] } });
+            } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [20., -10.], pointer: None } });
             send(&mut s, ContactPhase::Down).unwrap();
             match unavailable {
                 "renderer" => { s.park_document().unwrap(); }
@@ -3016,7 +3016,7 @@ fn a_second_finger_ends_the_bubble_color_contact_it_rolls_back() {
         let arc = view(&s, id).color.unwrap().intensity.unwrap();
         let send = |s: &mut UiSession<Recorder>, phase, at: f32| act(s, if intensity {
             BubbleAction::Intensity { id, phase, position: arc.point(at) }
-        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [60. * at - 30., -10.] } }).unwrap();
+        } else { BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position: [60. * at - 30., -10.], pointer: None } }).unwrap();
         let touch = |s: &mut UiSession<Recorder>, finger: u64, phase, travel: f32, ms: u64|
             s.input(UiInput::ColorTouch { surface: 9, id: finger, phase, position: [40. * finger as f32 + travel, 0.], time_ns: ms * 1_000_000 }).unwrap();
         let case = format!("{depth:?} {platform:?} intensity={intensity}");
@@ -3337,4 +3337,24 @@ fn a_held_tile_dropped_outside_any_dock_and_its_toolbar_becomes_a_bubble_at_the_
     let placed = s.bubble_placements().into_iter().find(|p| p.id == bubble.id).unwrap();
     assert!((placed.center[0] - FAR[0]).hypot(placed.center[1] - FAR[1]) < 1., "the bubble lands at the drop: {placed:?}");
     assert!(s.state.workspace.layout.panel(panel).unwrap().tiles().iter().any(|t| t.id == tile), "the tile stays in its toolbar");
+}
+
+#[test]
+fn a_bubble_wheel_contact_publishes_its_hold_until_it_ends() {
+    let mut s = desk();
+    let id = take_ring(&mut s, FAR);
+    let before = s.state.colors.definition();
+    let hold = |s: &UiSession<Recorder>, id| s.bubble_presentations().into_iter().find(|b| b.view.id == id).and_then(|b| b.hold);
+    let size = view(&s, id).diameter - 2. * RING_RIM;
+    for (pointer, finger) in [(Some(PointerKind::Pen), None), (Some(PointerKind::Touch), Some([(10. + size / 2.) / size, (-20. + size / 2.) / size]))] {
+        act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part: ColorWheelPart::Field, position: [10., -20.], pointer }).unwrap();
+        let held = hold(&s, id).expect("the pressed bubble shows its hold");
+        assert_eq!((held.before, held.finger.map(|finger| (finger.point, finger.lift))), (before, finger.map(|point| (point, 44.))), "{pointer:?}");
+        act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Cancel, part: ColorWheelPart::Field, position: [0.; 2], pointer }).unwrap();
+        assert_eq!(hold(&s, id), None);
+    }
+    wheel_contact(&mut s, id, ContactPhase::Down, ColorWheelPart::Field, [10., -20.]).unwrap();
+    assert!(hold(&s, id).is_some());
+    invoke(&mut s, CommandId::QuickMask);
+    assert_eq!(hold(&s, id), None, "a new paint target hides the hold before the next contact event");
 }

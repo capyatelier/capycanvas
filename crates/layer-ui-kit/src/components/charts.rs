@@ -804,38 +804,56 @@ pub fn properties_swatch_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
 
 
 
+#[derive(Clone, Copy)]
+pub struct ColorWheelHold<'a> {
+    pub key: u64,
+    pub hold: Option<&'a layer_ui::ColorHold>,
+}
+
+fn opaque_linear(color: layer_core::color::RgbColor) -> [f32; 4] {
+    let linear = color.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(color.rgba);
+    [linear[0], linear[1], linear[2], 1.0]
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn paint_color_wheel_markers<T, O>(
+fn paint_color_wheel_markers<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
     wheel_r: Rect,
     colors: &layer_ui::ColorState,
     hue: f32,
-    def_lin: [f32; 4],
+    live: [f32; 4],
     headroom: f32,
     rendition: SdrRendition,
+    hold: ColorWheelHold<'_>,
 ) {
     let Some(geom) = layer_ui::ColorWheelGeometry::new(wheel_r.width) else { return };
     let mr = geom.marker_radius();
+    let at = |p: [f32; 2]| [wheel_r.x + p[0], wheel_r.y + p[1]];
+    let fp = colors.wheel_marker(&geom);
+    let popup = theme.metrics.motion.popup();
+    let duration = if hold.hold.is_some() { popup.open } else { popup.close };
+    let grow = ctx.transition_value((hold.key, "grow"), f32::from(u8::from(hold.hold.is_some())), Some(ctk::Transition::new(ctk::AnimProp::Scale, popup.curve, duration)));
+    let center = hold.hold.map_or(fp, |held| geom.compare_center(fp, held.finger));
+    if center != fp { paint_color_marker(ctx, theme, at(fp), mr, live, headroom, rendition); }
+    let before = hold.hold.map_or(live, |held| opaque_linear(held.before));
+    paint_split_marker(ctx, theme, at(center), mr + (geom.compare_radius() - mr) * grow, [live, before], headroom, rendition);
     let (hp, hs) = (colors.wheel_hue_marker(&geom, hue), colors.wheel_hue_color_in(hue, layer_core::color::RgbSpace::Srgb));
     let dec = |v: f32| layer_core::color::RgbSpace::Srgb.decode(f64::from(v)) as f32;
-    paint_color_marker(ctx, theme, [wheel_r.x + hp[0], wheel_r.y + hp[1]], mr, [dec(hs[0]), dec(hs[1]), dec(hs[2]), 1.0], 0.0, rendition);
-    let fp = colors.wheel_marker(&geom);
-    paint_color_marker(ctx, theme, [wheel_r.x + fp[0], wheel_r.y + fp[1]], mr, [def_lin[0], def_lin[1], def_lin[2], 1.0], headroom, rendition);
+    paint_color_marker(ctx, theme, at(hp), mr, [dec(hs[0]), dec(hs[1]), dec(hs[2]), 1.0], 0.0, rendition);
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn paint_color_wheel<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect,
-    colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition,
+    colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition, hold: ColorWheelHold<'_>,
 ) {
     let hue = colors.wheel_components()[0];
     let shape = match colors.shape { ColorShape::Circle => 0., ColorShape::Square => 1., ColorShape::Triangle => 2. };
     let ok = layer_ui::okhsv_hue_parameters(colors.rgb_space(), hue);
     let gain = if headroom > 0. { colors.hdr_intensity().exp2() } else { 1. };
     paint_color_wheel_cmd(ctx, rect, [hue, shape, gain, headroom, ok[0], ok[1], ok[2], ok[3], rendition.exposure, rendition.headroom, 1., 0.]);
-    let def = colors.definition();
-    let linear = def.linear_in(layer_core::color::RgbSpace::Srgb).unwrap_or(def.rgba);
-    paint_color_wheel_markers(ctx, theme, rect, colors, hue, linear, headroom, rendition);
+    paint_color_wheel_markers(ctx, theme, rect, colors, hue, opaque_linear(colors.definition()), headroom, rendition, hold);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -929,8 +947,8 @@ impl super::panel_layout::ColorPanelStage {
 
     #[allow(clippy::too_many_arguments)]
     pub fn paint_picker<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
-        colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition, ev: f32, range: Option<[f32; 2]>) -> Option<(Rect, String)> {
-        paint_color_wheel(ctx, theme, self.part(self.layout.wheel), colors, headroom, rendition);
+        colors: &layer_ui::ColorState, headroom: f32, rendition: SdrRendition, ev: f32, range: Option<[f32; 2]>, hold: ColorWheelHold<'_>) -> Option<(Rect, String)> {
+        paint_color_wheel(ctx, theme, self.part(self.layout.wheel), colors, headroom, rendition, hold);
         paint_color_hdr_arc_overlay(ctx, theme, self.rect, self.layout.intensity_caption, range?, ev,
             crate::theme::linear_srgb_from_rgb_color(colors.picker_base()), headroom, rendition)
     }
@@ -1252,22 +1270,26 @@ pub fn paint_color_marker<T, O>(
     headroom: f32,
     rendition: SdrRendition,
 ) {
+    paint_split_marker(ctx, theme, center, radius, [linear_rgba; 2], headroom, rendition);
+}
+
+fn paint_split_marker<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    theme: &CapyTheme,
+    center: [f32; 2],
+    radius: f32,
+    [top, bottom]: [[f32; 4]; 2],
+    headroom: f32,
+    rendition: SdrRendition,
+) {
     let fill_r = circle_rect(center[0], center[1], radius);
-    let params = [
-        linear_rgba[0],
-        linear_rgba[1],
-        linear_rgba[2],
-        linear_rgba[3],
-        radius,
-        1.0,
-        headroom,
-        TRANSPARENCY_CHECKER_CELL,
-        rendition.exposure,
-        rendition.headroom,
-        0.0,
-        0.0,
-    ];
-    push_color_control(ctx, fill_r, ColorControlKind::HdrSwatch, params);
+    let fill = |ctx: &mut PaintCtx<'_, T, O>, rgba: [f32; 4]| push_color_control(ctx, fill_r, ColorControlKind::HdrSwatch, [
+        rgba[0], rgba[1], rgba[2], rgba[3], radius, 1.0, headroom, TRANSPARENCY_CHECKER_CELL, rendition.exposure, rendition.headroom, 0.0, 0.0,
+    ]);
+    fill(ctx, bottom);
+    if top != bottom {
+        ctx.with_clip(Rect::new(fill_r.x, fill_r.y, fill_r.width, radius), Radii::ZERO, |ctx| fill(ctx, top));
+    }
     let c = &theme.palette;
     for (outset, width, color) in [(2.0_f32, 4., c.marker_outer_ring), (1.0, 2., c.marker_inner_ring)] {
         let r = radius + outset;
@@ -2204,7 +2226,7 @@ mod tests {
         ).unwrap();
         let colors = layer_ui::ColorState::default();
         let commands = paint_with(|ctx, theme| {
-            stage.paint_picker(ctx, theme, &colors, 4., SdrRendition::default(), 1.25, Some([-2., 3.]));
+            stage.paint_picker(ctx, theme, &colors, 4., SdrRendition::default(), 1.25, Some([-2., 3.]), ColorWheelHold { key: 0, hold: None });
         });
         let mut text = String::new();
         let caption = stage.layout.intensity_caption;
@@ -2225,7 +2247,7 @@ mod tests {
         let colors = layer_ui::ColorState::default();
         let stage = wheel_stage(242.);
         let commands = paint_with(|ctx, theme| {
-            stage.paint_picker(ctx, theme, &colors, 0., SdrRendition::default(), 0., None);
+            stage.paint_picker(ctx, theme, &colors, 0., SdrRendition::default(), 0., None, ColorWheelHold { key: 0, hold: None });
         });
         let wheel = stage.part(stage.layout.wheel);
         let geometry = layer_ui::ColorWheelGeometry::new(wheel.width).unwrap();
@@ -2399,6 +2421,35 @@ mod tests {
             let theme = inputs.current_frame();
             if let Some(f) = self.0.take() { f(ctx, theme); }
         }
+    }
+
+    #[test]
+    fn a_held_wheel_splits_its_marker_into_the_live_paint_over_the_paint_at_press() {
+        use layer_ui::{ColorHold, ColorHoldFinger, ColorWheelGeometry};
+        let colors = layer_ui::ColorState::default();
+        let rect = Rect::new(0., 0., 240., 240.);
+        let geom = ColorWheelGeometry::new(240.).unwrap();
+        let marker = colors.wheel_marker(&geom);
+        let red = layer_core::color::RgbColor::new(layer_core::color::RgbSpace::Srgb, [1., 0., 0., 1.]).unwrap();
+        let fills = |hold: Option<ColorHold>| {
+            let commands = paint_with(|ctx, theme| paint_color_wheel(ctx, theme, rect, &colors, 0., SdrRendition::default(), ColorWheelHold { key: 1, hold: hold.as_ref() }));
+            commands.into_iter().filter_map(|cmd| match cmd {
+                DrawCmd::QuadSdf { rect, shape: ShapeKind::Circle, fill, border_width, clip, .. } if fill[3] == 1. && border_width == 0. =>
+                    Some(([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5], rect.width * 0.5, fill, clip)),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let idle = fills(None);
+        assert_eq!(idle.iter().filter(|(center, ..)| *center == marker).count(), 1);
+        let pen = fills(Some(ColorHold { before: red, finger: None }));
+        let split: Vec<_> = pen.iter().filter(|(center, radius, ..)| *center == marker && *radius == geom.compare_radius()).collect();
+        assert_eq!(split.len(), 2, "the paint at press below, the live paint clipped to the top half");
+        assert_eq!(split[0].2, [1., 0., 0., 1.]);
+        assert!(split[0].3.is_none() && split[1].3.is_some());
+        assert_eq!(pen.last().map(|(_, radius, ..)| *radius), Some(geom.marker_radius()), "the hue thumb stays on top");
+        let finger = fills(Some(ColorHold { before: red, finger: Some(ColorHoldFinger { point: [marker[0] / 240., marker[1] / 240.], lift: 44. }) }));
+        assert!(finger.iter().any(|(center, radius, ..)| *center == marker && *radius == geom.marker_radius()), "the exact pick stays visible");
+        assert!(finger.iter().any(|(center, radius, ..)| *center == [marker[0], marker[1] - 44.] && *radius == geom.compare_radius()), "the comparison lifts clear of the finger");
     }
 
     fn paint_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> Vec<DrawCmd> {

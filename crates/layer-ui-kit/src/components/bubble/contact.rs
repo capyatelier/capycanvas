@@ -276,7 +276,7 @@ impl BubbleInteraction {
                     let Some((layout, colors)) = presented.view.color.zip(presented.wheel.as_ref()) else { return Update::ignored(); };
                     layout.wheel_hit(local, colors.shape)
                 } else { None };
-                let Some(adjust) = BubbleAdjustment::for_hit(hit, wheel) else { return Update::consumed(); };
+                let Some(adjust) = BubbleAdjustment::for_hit(hit, wheel, crate::pointer_kind(event.source)) else { return Update::consumed(); };
                 (Contact::Adjust(hit, adjust), Update::intent(I::adjust(id, adjust, C::Down, local)))
             };
             self.contact = Some(DirectDrag::press(BubblePress { id: Some(id), center, scale, contact }, pos, center, Some(event.source), event.device_ns, event.now_ns));

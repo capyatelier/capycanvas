@@ -26,6 +26,14 @@ are kept per paint, so neutral colors keep their hue. Hit testing, conversions,
 component values and the selected swatch live in Rust
 ([`color.rs`](../../crates/layer-ui/src/color.rs)).
 
+While a pen, mouse or finger holds the wheel's field, hue ring or intensity
+arc, the field marker grows into a circle with the paint being chosen on top
+and the paint at the press below. Under a finger it moves above the touch,
+or beside or below it near the wheel's edge, and a small marker stays on the
+exact pick. Lift or cancel shrinks it back as one color. The Color panel and
+the tool bubble's Color ring show it; Edit Color already shows Current and New.
+`ColorHold` and its placement live in Rust; the kit draws and animates it.
+
 Foreground and background swatches use the shared slot context menu for Edit
 Color, Palettes and Swap. A secondary press, touch/pen hold or keyboard menu
 activation targets that slot. The enclosing panel's customization menu keeps

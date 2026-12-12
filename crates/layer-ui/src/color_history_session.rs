@@ -1,5 +1,5 @@
 use super::*;
-use crate::color::{ColorHistory, PaintPair};
+use crate::color::{ColorHistory, ColorHold, ColorHoldFinger, PaintPair};
 use crate::interaction::{TouchGesture, TouchGestures};
 
 #[derive(Default)]
@@ -15,6 +15,11 @@ struct ColorHistoryContact {
     mask: bool,
     start: ColorState,
     scope: Option<ColorContactScope>,
+    finger: Option<[f32; 2]>,
+}
+
+pub(super) fn finger_point(point: [f32; 2], size: f32) -> Option<[f32; 2]> {
+    (size > 0.).then(|| [point[0] / size, point[1] / size])
 }
 
 pub(super) fn paint_edit(action: &UiAction) -> Option<bool> {
@@ -84,6 +89,24 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.apply_brush()?;
         Ok((regions::BRUSH, false))
     }
+    fn track_color_hold(&mut self, scope: ColorContactScope, action: &ColorAction) {
+        let Some(contact) = self.color_history.contact.as_mut() else { return };
+        contact.finger = match *action {
+            ColorAction::PickWheel { point, size, .. } => (scope.pointer() == Some(crate::PointerKind::Touch)).then(|| finger_point(point, size)).flatten(),
+            ColorAction::HdrIntensity { .. } => None,
+            _ => contact.finger,
+        };
+    }
+    pub(crate) fn color_hold(&self, scope: Option<ColorContactScope>, finger: Option<[f32; 2]>) -> Option<ColorHold> {
+        let contact = self.color_history.contact.as_ref().filter(|contact| contact.scope == scope && contact.mask == self.paint_mask())?;
+        let lift = || self.eyedropper.finger_offset.map_or_else(|| crate::finger_loupe_offset(None, 1.), |offset| offset / self.surface_scale());
+        Some(ColorHold { before: contact.start.definition(), finger: finger.map(|point| ColorHoldFinger { point, lift: lift() }) })
+    }
+    pub(crate) fn scoped_color_hold(&self) -> Option<(ColorContactScope, ColorHold)> {
+        let contact = self.color_history.contact.as_ref()?;
+        let scope = contact.scope?;
+        Some((scope, self.color_hold(Some(scope), contact.finger)?))
+    }
     pub(super) fn end_scoped_color_contact(&mut self) {
         if self.color_history.contact.as_ref().is_some_and(|contact| contact.scope.is_some()) { self.end_color_contact(); }
     }
@@ -138,7 +161,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.end_color_contact();
                     let _ = self.commit_vector_color_scrub();
                 }
-                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope });
+                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope, finger: None });
                 if !mask { self.begin_vector_color_scrub(); }
                 Ok((0, false))
             }
@@ -180,6 +203,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.color_contact_owned(phase, Some(scope))?;
                     self.retire_bubble_color_contact()
                 } else { false };
+                self.track_color_hold(scope, &action);
                 let mut result = apply(self, action);
                 if let Ok(change) = &mut result {
                     if retired_bubble { change.regions |= regions::BUBBLES; }

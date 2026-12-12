@@ -27,7 +27,7 @@ pub fn settings_search_key(key: &str, modifiers: Modifiers, editing: bool, captu
         && key.chars().all(|c| !c.is_control() && !c.is_whitespace())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PointerKind {
     Pen,

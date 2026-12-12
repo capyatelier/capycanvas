@@ -20,6 +20,14 @@ pub use theme::{
     platform_tag, rect_to_bounds, selected_if,
 };
 
+pub fn pointer_kind(source: ctk::PointerSource) -> Option<layer_ui::PointerKind> {
+    Some(match source.contact_device()? {
+        ctk::ContactDevice::Touch => layer_ui::PointerKind::Touch,
+        ctk::ContactDevice::Pen => layer_ui::PointerKind::Pen,
+        ctk::ContactDevice::Mouse => layer_ui::PointerKind::Mouse,
+    })
+}
+
 #[cfg(test)]
 #[path = "../../../tools/validation/ui_boundary.rs"]
 mod ui_boundary;

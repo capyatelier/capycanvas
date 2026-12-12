@@ -40,14 +40,14 @@ fn bubble_adjustments_keep_the_pressed_part_for_every_contact_phase() {
             (BubbleHit::Bead, None, BubbleAction::Beads { id, phase, position }),
             (BubbleHit::Item(3), None, BubbleAction::Choose { id, phase, position }),
             (BubbleHit::Intensity, None, BubbleAction::Intensity { id, phase, position }),
-            (BubbleHit::Wheel, Some(ColorWheelPart::Hue), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Hue, position }),
-            (BubbleHit::Wheel, Some(ColorWheelPart::Field), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position }),
+            (BubbleHit::Wheel, Some(ColorWheelPart::Hue), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Hue, position, pointer: None }),
+            (BubbleHit::Wheel, Some(ColorWheelPart::Field), BubbleAction::Wheel { id, phase, part: ColorWheelPart::Field, position, pointer: None }),
         ] {
-            assert_eq!(BubbleAdjustment::for_hit(hit, wheel).unwrap().action(id, phase, position), expected);
+            assert_eq!(BubbleAdjustment::for_hit(hit, wheel, None).unwrap().action(id, phase, position), expected);
         }
     }
     for hit in [BubbleHit::Face, BubbleHit::Half(0), BubbleHit::Card, BubbleHit::Pill, BubbleHit::Wheel] {
-        assert_eq!(BubbleAdjustment::for_hit(hit, None), None);
+        assert_eq!(BubbleAdjustment::for_hit(hit, None, None), None);
     }
 }
 
