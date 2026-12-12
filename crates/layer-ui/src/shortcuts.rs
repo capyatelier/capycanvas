@@ -757,7 +757,7 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.SaveDocumentAs" => key("s", true, true),
         "command.ExportDocument" => key("e", true, true),
         "command.CloseDocument" => key("w", true, false),
-        "command.CloseWindow" => key("w", true, true),
+        "command.CloseWindow" => return vec![key("w", true, true), key("q", true, false)],
         "canvas.pan" => key(" ", false, false),
         "canvas.zoom" => key(" ", true, false),
         "canvas.rotate" => key(" ", false, true),

@@ -39,7 +39,7 @@ opens leave current drawings unchanged. Reopening a path intentionally creates a
 independent drawing, consistent with existing opening semantics.
 
 Ctrl+Tab / Ctrl+Shift+Tab cycle drawings, Ctrl+PageDown / Ctrl+PageUp do the same,
-Ctrl+W closes the current drawing, and Ctrl+Shift+W closes the window.
+Ctrl+W closes the current drawing, and Ctrl+Shift+W or Ctrl+Q closes the window.
 The shared, customizable Drawings command defaults to Ctrl+Shift+A and opens the
 selector even when Document Title is removed or chrome is hidden in
 fullscreen/Zen mode. Text editors retain their keys. Ctrl+N continues to open

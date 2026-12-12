@@ -656,3 +656,17 @@ fn illustrator_vector_keys_bind_where_free_across_keymaps() {
         assert!(settings.command_keys(CommandId::ClosePath).is_empty(), "{}", preset.id);
     }
 }
+
+#[test]
+fn primary_q_quits_like_other_painting_apps_except_in_the_browser() {
+    let quit = chord("q", true, false, false);
+    for preset in std::iter::once("").chain(crate::keymaps::KEYMAP_PRESETS.iter().map(|preset| preset.id)) {
+        let mut settings = Settings::default();
+        if !preset.is_empty() { crate::keymaps::select(&mut settings, preset).unwrap(); }
+        for platform in [Platform::Gtk, Platform::Windows, Platform::Mac] {
+            let id = settings.shortcut_match(&quit, platform, Some(ToolCategory::Drawing)).map(|d| d.id);
+            assert_eq!(id.as_deref(), Some("command.CloseWindow"), "{preset} {platform:?}");
+        }
+        assert_eq!(settings.shortcut_match(&quit, Platform::Web, Some(ToolCategory::Drawing)).map(|d| d.id), None, "{preset}");
+    }
+}
