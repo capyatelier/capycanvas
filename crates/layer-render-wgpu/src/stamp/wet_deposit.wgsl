@@ -52,15 +52,25 @@ const FLAG_NO_AA: u32 = 8u;
 const FLAG_MOVING_GRAIN: u32 = 16u;
 const FLAG_TILT_FADE: u32 = 32u;
 
-fn sample_reservoir(slot: u32, loc: vec2<f32>) -> vec4<f32> {
+struct Held {
+    paint: vec4<f32>,
+    found: bool,
+}
+
+fn sample_reservoir(slot: u32, loc: vec2<f32>) -> Held {
     let f = clamp((loc * 0.5 + vec2<f32>(0.5)) * 64.0 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(63.0));
     let p0 = vec2<u32>(floor(f));
     let p1 = min(p0 + vec2<u32>(1u), vec2<u32>(63u));
     let t = f - vec2<f32>(p0);
     let base = slot * 4096u;
-    let c0 = mix(unpack_res(reservoir_buf[base + p0.y * 64u + p0.x]), unpack_res(reservoir_buf[base + p0.y * 64u + p1.x]), t.x);
-    let c1 = mix(unpack_res(reservoir_buf[base + p1.y * 64u + p0.x]), unpack_res(reservoir_buf[base + p1.y * 64u + p1.x]), t.x);
-    return mix(c0, c1, t.y);
+    let r00 = reservoir_buf[base + p0.y * 64u + p0.x];
+    let r10 = reservoir_buf[base + p0.y * 64u + p1.x];
+    let r01 = reservoir_buf[base + p1.y * 64u + p0.x];
+    let r11 = reservoir_buf[base + p1.y * 64u + p1.x];
+    let held = vec4<f32>(vec4<u32>(r00.y, r10.y, r01.y, r11.y) >> vec4<u32>(16u) & vec4<u32>(1u));
+    let weight = mix(mix(held.x, held.y, t.x), mix(held.z, held.w, t.x), t.y);
+    let paint = mix(mix(unpack_res(r00), unpack_res(r10), t.x), mix(unpack_res(r01), unpack_res(r11), t.x), t.y);
+    return Held(paint / max(weight, 1e-6), weight > 0.0);
 }
 
 fn step_wet_cap(rule: u32, h: f32, w_in: f32, cap: f32) -> vec2<f32> {
@@ -213,7 +223,10 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let stepped = step_wet_cap(rule, h_cur, w_raw, cap);
             let sa = stepped.y;
             if sa > 0.0 {
-                let src = wet_source(sample_reservoir(plot_idx, lm.xy), wet_dabs.fresh_paint[plot_idx]);
+                let held = sample_reservoir(plot_idx, lm.xy);
+                let fresh = wet_dabs.fresh_paint[plot_idx];
+                if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
+                let src = wet_source(held.paint, fresh);
                 if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
                 if !loaded[lane] {
                     state[lane] = load_color_state(pidx0 + lane);

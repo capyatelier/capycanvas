@@ -2,6 +2,7 @@ struct WetPickupDab {
     center_radii: vec4<f32>,
     rot_fresh_carry: vec4<f32>,
     fg_color: vec4<f32>,
+    tip_fade: vec4<f32>,
 }
 
 struct WetPickupUniform {
@@ -14,13 +15,15 @@ struct WetPickupUniform {
 @group(0) @binding(1) var<uniform> pickup: WetPickupUniform;
 @group(0) @binding(2) var<storage, read> slot_grid: array<i32>;
 @group(0) @binding(3) var<storage, read_write> reservoir_buf: array<vec2<u32>>;
+@group(0) @binding(4) var tip_tex: texture_2d_array<f32>;
+@group(0) @binding(5) var tip_sampler: sampler;
 
-fn load_res(slot: u32, lx: u32, ly: u32) -> vec4<f32> {
-    return unpack_res(reservoir_buf[slot * 4096u + ly * 64u + lx]);
+fn load_raw(slot: u32, lx: u32, ly: u32) -> vec2<u32> {
+    return reservoir_buf[slot * 4096u + ly * 64u + lx];
 }
 
-fn store_res(slot: u32, lx: u32, ly: u32, v: vec4<f32>) {
-    reservoir_buf[slot * 4096u + ly * 64u + lx] = pack_res(v);
+fn store_res(slot: u32, lx: u32, ly: u32, v: vec4<f32>, held: bool) {
+    reservoir_buf[slot * 4096u + ly * 64u + lx] = pack_res(v, held);
 }
 
 fn sample_work_px(px: i32, py: i32) -> vec4<f32> {
@@ -42,13 +45,35 @@ fn sample_work_px(px: i32, py: i32) -> vec4<f32> {
     return load_work_state(u32(slot) * 4096u + u32(py & 63) * 64u + u32(px & 63));
 }
 
-fn sample_work_bilinear(pos: vec2<f32>) -> vec4<f32> {
+struct Donor {
+    paint: vec4<f32>,
+    found: bool,
+}
+
+fn tip_contact(dab: WetPickupDab, offset: vec2<f32>, no_aa: bool) -> f32 {
+    let rot = dab.rot_fresh_carry.xy;
+    let u = vec2<f32>(rot.x * offset.x + rot.y * offset.y, rot.x * offset.y - rot.y * offset.x) / dab.center_radii.zw;
+    let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
+    return eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt;
+}
+
+fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool) -> Donor {
     let f = pos - vec2<f32>(0.5);
     let p0 = vec2<i32>(floor(f));
     let t = f - vec2<f32>(p0);
-    let c0 = mix(sample_work_px(p0.x, p0.y), sample_work_px(p0.x + 1, p0.y), t.x);
-    let c1 = mix(sample_work_px(p0.x, p0.y + 1), sample_work_px(p0.x + 1, p0.y + 1), t.x);
-    return mix(c0, c1, t.y);
+    var sum = vec4<f32>(0.0);
+    var weight = 0.0;
+    for (var i = 0; i < 4; i += 1) {
+        let o = vec2<i32>(i & 1, i >> 1);
+        let p = p0 + o;
+        let centre = vec2<f32>(p) + vec2<f32>(0.5);
+        let bilinear = select(1.0 - t.x, t.x, o.x == 1) * select(1.0 - t.y, t.y, o.y == 1);
+        let touched = tip_contact(dab, centre - dab.center_radii.xy, no_aa) > 0.0;
+        let w = select(0.0, bilinear * brush_selection_at(centre), touched);
+        sum += sample_work_px(p.x, p.y) * w;
+        weight += w;
+    }
+    return Donor(select(vec4<f32>(0.0), sum / weight, weight > 1e-6), weight > 1e-6);
 }
 
 @compute @workgroup_size(8, 8)
@@ -58,21 +83,29 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let flags = pickup.extent_count_flags.w;
     let mix_space = flags & 15u;
     let initialized = (flags & 256u) != 0u;
+    let no_aa = (flags & 512u) != 0u;
     let u = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 64.0 * 2.0 - vec2<f32>(1.0);
-    var res = select(vec4<f32>(0.0), load_res(3u, id.x, id.y), initialized);
+    let stored = load_raw(3u, id.x, id.y);
+    var res = select(vec4<f32>(0.0), unpack_res(stored), initialized);
+    var held = initialized && res_held(stored);
 
     for (var d = 0u; d < count; d += 1u) {
         let dab = pickup.dabs[d];
         let local = u * dab.center_radii.zw;
         let rot = dab.rot_fresh_carry.xy;
-        let world = dab.center_radii.xy + vec2<f32>(rot.x * local.x - rot.y * local.y, rot.y * local.x + rot.x * local.y);
-        let under = sample_work_bilinear(world);
+        let offset = vec2<f32>(rot.x * local.x - rot.y * local.y, rot.y * local.x + rot.x * local.y);
+        let world = dab.center_radii.xy + offset;
         let fresh = dab.rot_fresh_carry.z;
-        let carry = dab.rot_fresh_carry.w;
         let fg = dab.fg_color.rgb;
+        let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
+        let contact = eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt * brush_selection_at(world);
+        var donor = Donor(vec4<f32>(0.0), false);
+        if contact > 0.0 { donor = sample_work_touched(dab, world, no_aa); }
+        let under = donor.paint;
+        let carry = select(1.0, 1.0 - (1.0 - dab.rot_fresh_carry.w) * contact, donor.found && held);
 
-        var picked = under;
-        if (initialized || d > 0u) && carry > 0.0 {
+        var picked = select(res, under, donor.found && !held);
+        if carry < 1.0 {
             let a_pick = clamp(mix(under.a, res.a, carry), 0.0, 1.0);
             if under.a > 1e-5 && res.a > 1e-5 {
                 let t_keep = clamp((carry * res.a) / max(a_pick, 1e-5), 0.0, 1.0);
@@ -86,8 +119,10 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
         }
 
+        held = held || donor.found;
         var loaded = picked;
         if fresh > 0.0 {
+            held = true;
             let reloaded = clamp(picked.a + fresh * (1.0 - picked.a), 0.0, 1.0);
             var color = fg;
             if picked.a > 1e-5 {
@@ -95,13 +130,18 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
             }
             loaded = vec4<f32>(color * reloaded, reloaded);
         }
-        store_res(d, id.x, id.y, loaded);
+        store_res(d, id.x, id.y, loaded, held);
         res = loaded;
     }
-    store_res(3u, id.x, id.y, res);
+    store_res(3u, id.x, id.y, res, held);
 }
 
-fn blur_axis(id: vec3<u32>, horiz: bool) -> vec4<f32> {
+struct Blurred {
+    paint: vec4<f32>,
+    held: bool,
+}
+
+fn blur_axis(id: vec3<u32>, horiz: bool) -> Blurred {
     let sigma = max(pickup.wet_params.x, 0.25);
     let rad = min(10, max(1, i32(ceil(sigma * 2.2))));
     let inv2s2 = 0.5 / (sigma * sigma);
@@ -111,17 +151,19 @@ fn blur_axis(id: vec3<u32>, horiz: bool) -> vec4<f32> {
     for (var j = -rad; j <= rad; j += 1) {
         let sx = select(id.x, u32(clamp(i32(id.x) + j, 0, 63)), horiz);
         let sy = select(u32(clamp(i32(id.y) + j, 0, 63)), id.y, horiz);
-        let w = exp(-f32(j * j) * inv2s2);
-        sum += load_res(src_slot, sx, sy) * w;
+        let raw = load_raw(src_slot, sx, sy);
+        let w = select(0.0, exp(-f32(j * j) * inv2s2), res_held(raw));
+        sum += unpack_res(raw) * w;
         wsum += w;
     }
-    return sum / wsum;
+    return Blurred(select(vec4<f32>(0.0), sum / wsum, wsum > 0.0), wsum > 0.0);
 }
 
 @compute @workgroup_size(8, 8)
 fn blur_h(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= 64u || id.y >= 64u || id.z >= pickup.extent_count_flags.z { return; }
-    store_res(id.z + 4u, id.x, id.y, blur_axis(id, true));
+    let out = blur_axis(id, true);
+    store_res(id.z + 4u, id.x, id.y, out.paint, out.held);
 }
 
 @compute @workgroup_size(8, 8)
@@ -129,8 +171,8 @@ fn blur_v(@builtin(global_invocation_id) id: vec3<u32>) {
     let count = pickup.extent_count_flags.z;
     if id.x >= 64u || id.y >= 64u || id.z >= count { return; }
     let out = blur_axis(id, false);
-    store_res(id.z, id.x, id.y, out);
+    store_res(id.z, id.x, id.y, out.paint, out.held);
     if id.z + 1u == count {
-        store_res(3u, id.x, id.y, out);
+        store_res(3u, id.x, id.y, out.paint, out.held);
     }
 }

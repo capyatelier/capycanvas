@@ -113,6 +113,7 @@ pub(crate) struct WetPickupDab {
     pub center_radii: [f32; 4],
     pub rot_fresh_carry: [f32; 4],
     pub fg_color: [f32; 4],
+    pub tip_fade: [f32; 4],
 }
 
 #[repr(C)]
@@ -375,7 +376,8 @@ pub(crate) fn encode_dab_geom(
     analytic: bool,
     no_aa: bool,
 ) -> ([f32; 2], [f32; 2], f32, f32) {
-    encode_dab_geom_shifted(dab, tip_side, analytic, no_aa, 0, false)
+    let (ax, ay, lod, edge, _) = encode_dab_geom_shifted(dab, tip_side, analytic, no_aa, 0, false);
+    (ax, ay, lod, edge)
 }
 
 pub(crate) fn encode_dab_geom_shifted(
@@ -385,7 +387,7 @@ pub(crate) fn encode_dab_geom_shifted(
     no_aa: bool,
     display_shift: u32,
     disk_clip: bool,
-) -> ([f32; 2], [f32; 2], f32, f32) {
+) -> ([f32; 2], [f32; 2], f32, f32, [f32; 2]) {
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let mut rx = (dab.radii[0] * inv_scale).max(0.005);
     let mut ry = (dab.radii[1] * inv_scale).max(0.005);
@@ -409,7 +411,7 @@ pub(crate) fn encode_dab_geom_shifted(
         let ratio = tip_side.max(1) as f32 / (min_r * 2.0).max(0.5);
         (if ratio > 1.0 { ratio.log2() } else { 0.0 }, dab.previous[3].max(0.0))
     };
-    (ax, ay, lod, edge)
+    (ax, ay, lod, edge, [rx * fx, ry * fy])
 }
 
 pub(crate) fn dab_moving_grain_xform(
@@ -545,6 +547,7 @@ pub(crate) struct BinnedBatch {
     pub jobs: Vec<TileJob>,
     pub dabs: Vec<CompactDab>,
     pub extras: Vec<DabExtra>,
+    pub radii: Vec<[f32; 2]>,
     pub touched_slots: Vec<[u32; 2]>,
     pub sub_tiles: Vec<([u32; 2], [u32; 2], std::ops::Range<u32>)>,
     pub has_extra: bool,
@@ -995,6 +998,7 @@ pub(crate) fn bin_dabs_shifted(
 
     let mut encoded = Vec::with_capacity(active_with_bounds.len());
     let mut extras = Vec::with_capacity(if has_extra { active_with_bounds.len() } else { 1 });
+    let mut radii = Vec::with_capacity(active_with_bounds.len());
     let mut bounds = Vec::with_capacity(active_with_bounds.len());
     let tx_max = extent[0].div_ceil(tile_size);
     let ty_max = extent[1].div_ceil(tile_size);
@@ -1007,8 +1011,9 @@ pub(crate) fn bin_dabs_shifted(
         let min_y = min_y.saturating_sub(pad);
         let max_x = max_x.saturating_add(pad).min(extent[0]);
         let max_y = max_y.saturating_add(pad).min(extent[1]);
-        let (ax, ay, lod, edge) =
+        let (ax, ay, lod, edge, signed_radii) =
             encode_dab_geom_shifted(dab, tip.side, analytic, no_aa, display_shift, disk_clip);
+        radii.push(signed_radii);
         let mut dab = *dab;
         if !analytic && lod < 0.0 {
             dab.color_rgba_linear[3] *= tip.coverage_of(&dab);
@@ -1120,6 +1125,7 @@ pub(crate) fn bin_dabs_shifted(
         jobs: Vec::with_capacity(sub_tiles.len()),
         dabs: compact_stream,
         extras,
+        radii,
         touched_slots,
         sub_tiles,
         has_extra,

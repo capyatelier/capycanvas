@@ -542,12 +542,16 @@ fn stamp_mix_color(a: vec3<f32>, b: vec3<f32>, amount: f32, space: u32) -> vec3<
 fn unpack_res(raw: vec2<u32>) -> vec4<f32> {
     let rg = unpack2x16float(raw.x);
     let b = unpack2x16float(raw.y & 0xffffu).x;
-    return vec4<f32>(rg.x, rg.y, b, f32(raw.y >> 16u) / 65535.0);
+    return vec4<f32>(rg.x, rg.y, b, f32(raw.y >> 17u) / 32767.0);
 }
 
-fn pack_res(v: vec4<f32>) -> vec2<u32> {
+fn res_held(raw: vec2<u32>) -> bool {
+    return (raw.y & 0x10000u) != 0u;
+}
+
+fn pack_res(v: vec4<f32>, held: bool) -> vec2<u32> {
     let b = pack2x16float(vec2<f32>(v.z, 0.0)) & 0xffffu;
-    let a = u32(clamp(v.w, 0.0, 1.0) * 65535.0 + 0.5) << 16u;
+    let a = (u32(clamp(v.w, 0.0, 1.0) * 32767.0 + 0.5) << 17u) | select(0u, 0x10000u, held);
     return vec2<u32>(pack2x16float(v.xy), b | a);
 }
 "#;
@@ -558,6 +562,8 @@ fn wet_pickup_wgsl(space: layer_core::color::RgbSpace, is_f32: bool) -> String {
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
         if is_f32 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO },
+        include_str!("../selection_clip.wgsl"),
+        include_str!("tip.wgsl"),
         include_str!("wet_pickup.wgsl"),
     ])
     .into_owned()
@@ -776,6 +782,8 @@ impl StampPipelines {
                 ),
                 bindings::buffer(2, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: true }, false, None),
                 bindings::buffer(3, wgpu::ShaderStages::COMPUTE, wgpu::BufferBindingType::Storage { read_only: false }, false, None),
+                bindings::texture_array(4, wgpu::ShaderStages::COMPUTE, true),
+                bindings::sampler(5, wgpu::ShaderStages::COMPUTE, wgpu::SamplerBindingType::Filtering),
             ],
         );
         let wet_deposit_data_layout = bindings::layout(
@@ -843,7 +851,7 @@ impl StampPipelines {
         });
         let wet_pickup_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("stamp wet pickup layout"),
-            bind_group_layouts: &[Some(&wet_pickup_layout)],
+            bind_group_layouts: &[Some(&wet_pickup_layout), Some(target_layout)],
             immediate_size: 0,
         });
         let wet_deposit_pl_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {

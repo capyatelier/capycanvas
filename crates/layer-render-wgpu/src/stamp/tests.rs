@@ -10090,6 +10090,75 @@ fn an_alpha_locked_smear_of_clear_paint_keeps_the_layer_colour() {
 }
 
 #[test]
+fn a_wet_blender_inside_a_selection_picks_up_no_paint_from_outside_it() {
+    use layer_core::BrushWetMix;
+    let paint = Dab { radii: [44.0, 44.0], ..make_dab([20.0, 32.0], 44.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
+    let brush = wet_test_brush(BrushWetMix { dilution: 0.0, pull: 0.9, attack: 1.0, charge: 1.0, ..Default::default() }, BrushAccumulation::Flow);
+    let dabs: Vec<Dab> = (0..9).map(|i| wet_test_dab(64.0 + 6.0 * i as f32, i as f32 * 0.25, 0.9, 0.0)).collect();
+    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    let unselected = wet_stamp_over_base(paint, style.clone(), &dabs)[32 * 128 + 100][3];
+    let right = [[64.0, 0.0], [128.0, 0.0], [128.0, 64.0], [64.0, 64.0]].map(|[x, y]| Point { x, y });
+    style.selection = Some(Arc::new(Selection::polygon(right.to_vec()).unwrap()));
+    let selected = wet_stamp_over_base(paint, style, &dabs)[32 * 128 + 100][3];
+    assert!(unselected > 0.3, "without a selection the blender carries the paint it starts on: {unselected}");
+    assert!(selected < 0.01, "paint outside the selection must stay out of the blender: {selected}");
+}
+
+#[test]
+fn a_blurred_wet_blender_picks_up_no_paint_its_round_tip_does_not_touch() {
+    use layer_core::BrushWetMix;
+    let beside = Dab { radii: [12.0, 12.0], ..make_dab([92.0, 60.0], 12.0, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
+    let mut brush = wet_test_brush(BrushWetMix { dilution: 0.0, pull: 0.9, attack: 1.0, charge: 1.0, ..Default::default() }, BrushAccumulation::Flow);
+    brush.wet_mix.blur = 1.0;
+    let px = wet_stamp_over_base(beside, DabStyle::for_brush(&brush, StrokeTool::Brush), &[wet_test_dab(64.0, 0.0, 0.9, 0.0)]);
+    let inside = px[47 * 128 + 79][3];
+    assert!(inside < 0.002, "paint beyond the round tip must not blur into the dab: {inside}");
+}
+
+#[test]
+fn a_soft_colourless_smear_leaves_an_even_opaque_layer_opaque() {
+    let base = make_dab([64.0, 32.0], 200.0, [0.2, 0.4, 0.6, 1.0], 1.0, 1.0);
+    let mut brush = wet_transparency_brush(layer_core::WetTransparency::Smear, 0.9);
+    brush.tip = BrushTip::AnalyticEllipse;
+    let dabs: Vec<Dab> = wet_drag(40..90, 0.9, 0.0).into_iter().map(|dab| Dab { hardness: 0.2, ..dab }).collect();
+    let least = wet_stamp_over_base(base, DabStyle::for_brush(&brush, StrokeTool::Brush), &dabs).iter().map(|p| p[3]).fold(1.0, f32::min);
+    assert!(least > 0.99, "smearing an even layer with itself keeps it opaque: {least}");
+}
+
+#[test]
+fn a_hard_wet_tip_picks_up_nothing_from_just_outside_it() {
+    let mut base_style = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    base_style.rendering.anti_aliasing = false;
+    let stripe = Dab { radii: [0.5, 40.0], ..make_dab([40.5, 32.0], 0.5, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0) };
+    let mut brush = wet_transparency_brush(layer_core::WetTransparency::Fill, 0.9);
+    brush.tip = BrushTip::AnalyticEllipse;
+    brush.rendering.anti_aliasing = false;
+    let tap = Dab { center: Point { x: 32.25, y: 32.5 }, radii: [8.0, 8.0], ..wet_test_dab(32.0, 0.0, 0.9, 0.0) };
+    let px = wet_stamp_over_layer(base_style, stripe, DabStyle::for_brush(&brush, StrokeTool::Brush), &[tap]);
+    assert!(px[32 * 128 + 40][3] > 0.99, "the stripe is painted: {:?}", px[32 * 128 + 40]);
+    let inside = (24..40).map(|x| px[32 * 128 + x][3]).fold(0.0, f32::max);
+    assert!(inside < 0.002, "the tip lays none of the stripe it does not touch: {inside}");
+}
+
+#[test]
+fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
+    let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+    brush.wet_mix = layer_core::BrushWetMix { pull: 0.5, ..Default::default() };
+    let mut style = DabStyle::for_brush(&brush, StrokeTool::Brush);
+    style.tip = BrushTip::Mask(AssetId::from("test:tiny-wet-tip"));
+    style.rendering.anti_aliasing = true;
+    let mut dab = make_dab([32.25, 32.5], 1.0, [0.0, 0.0, 1.0, 1.0], 1.0, 1.0);
+    dab.material = [0.0, 0.5, 1.0, 0.0];
+    let expanded = expand_wet_dabs(&style, &[dab], &mut None);
+    let mut binned = bin_dabs(&style, &expanded, [64, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], None);
+    let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [64, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
+    let [_, _, rx, ry] = pickup[0].center_radii;
+    let [_, _, ax, _] = binned.dabs[0].c_ax;
+    let ay = f32::from_bits(binned.dabs[0].ay_packed[1]);
+    assert!((rx * ax - 1.0).abs() < 1e-5 && (ry * ay - 1.0).abs() < 1e-5, "pickup radii {rx}, {ry} must invert the deposit axes {ax}, {ay}");
+}
+
+#[test]
 fn a_wet_load_thinner_than_its_least_opacity_is_topped_up_with_brush_colour() {
     use layer_core::{BrushWetMix, ColorMixSpace};
     for (mix_space, expected) in [(ColorMixSpace::LinearRgb, 0.6), (ColorMixSpace::Classic, 0.455)] {

@@ -667,12 +667,11 @@ fn prepare_wet_microbatch(
         if let Some(paint) = fresh_paint.get_mut(pickup_dabs.len()) {
             *paint = [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], factors.empty_alpha];
         }
-        let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
-        let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
         pickup_dabs.push(WetPickupDab {
-            center_radii: [dab.center.x, dab.center.y, dab.radii[0] * fx, dab.radii[1] * fy],
+            center_radii: [dab.center.x, dab.center.y, 0.0, 0.0],
             rot_fresh_carry: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.carry],
             fg_color: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], dab.flow],
+            tip_fade: [0.0; 4],
         });
     }
     if pickup_dabs.is_empty() { return None; }
@@ -682,6 +681,10 @@ fn prepare_wet_microbatch(
         fresh_paint,
     };
     for (i, ex) in binned.extras.iter().enumerate().take(4) { deposit_dabs.extras[i] = *ex; }
+    for ((pickup, ex), radii) in pickup_dabs.iter_mut().zip(&binned.extras).zip(&binned.radii) {
+        pickup.center_radii[2..].copy_from_slice(radii);
+        pickup.tip_fade = [ex.params[0], ex.params[1], ex.fade[0], ex.fade[1]];
+    }
     binned.jobs.clear();
     for (slot_coord, origin, range) in &binned.sub_tiles {
         let mut mask = 0u32;
@@ -3735,6 +3738,7 @@ impl WgpuRasterizer {
         grain_lod: f32,
         grain_view: &wgpu::TextureView,
         tip_view: &wgpu::TextureView,
+        selection: &wgpu::BindGroup,
         pool_buf: &wgpu::Buffer,
         amount_buf: &wgpu::Buffer,
         reservoir_buf: &wgpu::Buffer,
@@ -3765,7 +3769,12 @@ impl WgpuRasterizer {
         }
         let pu = WetPickupUniform {
             grid_origin_dims,
-            extent_count_flags: [extent[0], extent[1], pickup_dabs.len() as u32, mix_space | (u32::from(initialized) << 8)],
+            extent_count_flags: [
+                extent[0],
+                extent[1],
+                pickup_dabs.len() as u32,
+                mix_space | (u32::from(initialized) << 8) | (u32::from(!style.rendering.anti_aliasing) << 9),
+            ],
             wet_params: [blur * 4.5, 0.0, 0.0, 0.0],
             dabs,
         };
@@ -3775,12 +3784,20 @@ impl WgpuRasterizer {
             &self.device,
             "stamp wet pickup",
             &self.pipelines.stamp.wet_pickup_layout,
-            [pool_buf.as_entire_binding(), pu_buf.as_entire_binding(), sg_buf.as_entire_binding(), reservoir_buf.as_entire_binding()],
+            [
+                pool_buf.as_entire_binding(),
+                pu_buf.as_entire_binding(),
+                sg_buf.as_entire_binding(),
+                reservoir_buf.as_entire_binding(),
+                wgpu::BindingResource::TextureView(tip_view),
+                wgpu::BindingResource::Sampler(&self.sampler),
+            ],
         );
         let run1 = |enc: &mut submission::CommandEncoder, label, pl: &wgpu::ComputePipeline, z| {
             let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some(label), timestamp_writes: None });
             pass.set_pipeline(pl);
             pass.set_bind_group(0, &pickup_bg, &[]);
+            pass.set_bind_group(1, selection, &[0]);
             pass.dispatch_workgroups(8, 8, z);
         };
         run1(encoder, "stamp wet pickup", &self.pipelines.stamp.wet_pickup[wet_idx], 1);
@@ -3864,9 +3881,9 @@ impl WgpuRasterizer {
                 active.wet_mix = Some(StampWetMixState::new(&self.device));
             }
         }
-        let (storage, grain_tile, grain_axes, grain_depth, grain_lod, halo) = {
+        let (storage, grain_tile, grain_axes, grain_depth, grain_lod, halo, selection) = {
             let a = self.stamp.active.as_ref().unwrap();
-            (a.storage, a.grain_tile, a.grain_axes, a.grain_depth, a.grain_lod, a.edge_radius)
+            (a.storage, a.grain_tile, a.grain_axes, a.grain_depth, a.grain_lod, a.edge_radius, a.selection_bind_group.clone())
         };
         let is_f32 = storage == StorageMode::ColorF32;
         let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
@@ -4009,7 +4026,7 @@ impl WgpuRasterizer {
             let pool_buf = self.stamp.pools[storage.index()].as_ref().expect("stamp wet pool").buffer().clone();
             let amount_buf = self.stamp.pools[StorageMode::Scalar.index()].as_ref().expect("stamp wet amount pool").buffer().clone();
             self.dispatch_wet_microbatch(
-                encoder, style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, grain_view, &tip.view,
+                encoder, style, extent, is_f32, grain_tile, grain_axes, grain_depth, grain_lod, grain_view, &tip.view, &selection,
                 &pool_buf, &amount_buf, &reservoir_buf, &pickup_dabs, initialized,
                 [min_sx as i32, min_sy as i32, gw as i32, gh as i32], &slot_grid, &binned, &deposit_dabs,
             );
@@ -4853,7 +4870,7 @@ impl WgpuRasterizer {
             ) else { continue; };
             self.dispatch_wet_microbatch(
                 &mut encoder, &request.style, [width, height], false, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view,
-                &work_buf, &amount_buf, &reservoir_buf, &pickup_dabs, initialized,
+                &self.target_bind_group, &work_buf, &amount_buf, &reservoir_buf, &pickup_dabs, initialized,
                 [0, 0, nx as i32, ny as i32], &slot_grid, &binned, &deposit_dabs,
             );
             initialized = true;
