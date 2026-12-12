@@ -2027,10 +2027,10 @@ impl WorkspaceHost {
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(a)));
                     }
                     AppIntent::Session(SessionCommand::Ui(UiAction::Gallery {
-                        action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ImportFile { .. }),
+                        action: action @ (layer_ui::gallery::GalleryAction::OpenDrawing { .. } | layer_ui::gallery::GalleryAction::ConfirmImportFile { .. }),
                     })) => {
                         let ack_floor = self.ack_floor(out);
-                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ImportFile { target } = &action {
+                        if let layer_ui::gallery::GalleryAction::OpenDrawing { target } | layer_ui::gallery::GalleryAction::ConfirmImportFile { target } = &action {
                             crate::gallery::begin_open(&mut self.state, target, ack_floor, now_ns);
                         }
                         out.needs_rebuild = true;

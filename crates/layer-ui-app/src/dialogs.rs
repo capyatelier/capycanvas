@@ -13,7 +13,7 @@ use layer_ui::{
 };
 use layer_ui::gallery::{
     GALLERY_IMPORT_SUMMARY_DIALOG_SIZE, GalleryAction, GalleryImportGroupKind,
-    GalleryImportSummaryView, ScreenMode,
+    GalleryImportFilePromptView, GalleryImportSummaryView, ScreenMode,
 };
 use layer_ui::saved_profiles::{ProfileManagerView, ProfileTarget, SavedProfile, SavedProfileAction};
 use layer_ui_kit::{CapyButton, CapyDialog};
@@ -115,6 +115,7 @@ pub(crate) enum OpenDialog<'a> {
     BrushLibrarySheet(&'a BrushLibrarySheetView),
     ImportReport(&'a ImportReportView),
     ImportSummary(&'a GalleryImportSummaryView),
+    ImportFile(&'a GalleryImportFilePromptView),
 }
 
 fn menu<T: Copy + PartialEq>(title: &str, choices: impl IntoIterator<Item = (T, String, bool)>, current: T, action: impl Fn(T) -> UiAction) -> Activation {
@@ -158,7 +159,7 @@ impl<'a> OpenDialog<'a> {
     pub(crate) fn beneath(snap: &'a UiSnapshot) -> Option<Self> { Self::stack(snap).nth(1) }
 
     fn stack(snap: &'a UiSnapshot) -> impl Iterator<Item = Self> {
-        let open: [fn(&'a UiSnapshot) -> Option<Self>; 23] = [
+        let open: [fn(&'a UiSnapshot) -> Option<Self>; 24] = [
             |snap| snap.brush_settings.as_deref().and_then(|v| v.library.as_ref()?.sheet.as_ref()).map(Self::BrushLibrarySheet),
             |snap| snap.toolbar_prompt.as_deref().map(Self::ToolbarPrompt),
             |snap| snap.profile_manager.as_deref().map(Self::ProfileManager),
@@ -175,6 +176,7 @@ impl<'a> OpenDialog<'a> {
             |snap| snap.document_properties.as_deref().map(Self::Properties),
             |snap| snap.import_report.as_deref().map(Self::ImportReport),
             |snap| (snap.gallery.screen == ScreenMode::Gallery).then(|| snap.gallery.import_summary.as_ref()).flatten().map(Self::ImportSummary),
+            |snap| (snap.gallery.screen == ScreenMode::Gallery).then(|| snap.gallery.import_file_prompt.as_ref()).flatten().map(Self::ImportFile),
             |snap| snap.workspace_manager.as_deref().filter(|view| view.dialog_open()).map(Self::Workspace),
             |snap| snap.document.layer_tools.selection_resize.as_ref().map(Self::Refine),
             |snap| snap.document.layer_tools.frequency_separation.as_ref().map(Self::Separation),
@@ -207,7 +209,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(view) => u8::from(PreferencesLayout::in_panes(single_pane, view.navigation.subpage, view.page_requested).subpage),
             Self::ToolPicker(_) | Self::ToolbarManager(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::Properties(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
                 | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ProfileManager(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_)
-                | Self::BrushLibrarySheet(_) | Self::ImportReport(_) | Self::ImportSummary(_) => 0,
+                | Self::BrushLibrarySheet(_) | Self::ImportReport(_) | Self::ImportSummary(_) | Self::ImportFile(_) => 0,
             Self::Export(export) => u8::from(export.view.page != ExportDialogPage::Root),
             Self::Workspace(view) => u8::from(workspace::subpage(view, single_pane)),
             Self::ColorEditor(view, _) => u8::from(view.form.editor.route == ColorEditorRoute::Swatches),
@@ -242,6 +244,7 @@ impl<'a> OpenDialog<'a> {
             Self::BrushLibrarySheet(sheet) => ctk::hash_key(("brush-library-sheet", std::mem::discriminant(*sheet))),
             Self::ImportReport(_) => ctk::hash_key("import-report"),
             Self::ImportSummary(_) => ctk::hash_key("import-summary"),
+            Self::ImportFile(_) => ctk::hash_key("gallery-import-file"),
         }
     }
 
@@ -293,7 +296,7 @@ impl<'a> OpenDialog<'a> {
                     ExportDialogPage::Color | ExportDialogPage::Presets => Vec::new(),
                 }
             }
-            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) => Vec::new(),
+            Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) | Self::ImportFile(_) => Vec::new(),
             Self::ProfileManager(view) => view.search.iter().map(|(query, _)| (DialogItem::ProfileSearch, FormValue::Search(query))).collect(),
             Self::Workspace(view) => workspace::field_values(view),
             Self::PalettePrompt(view) => view.name.as_deref().map(|name| (DialogItem::PaletteName, FormValue::Draft(name))).into_iter().collect(),
@@ -334,7 +337,7 @@ impl<'a> OpenDialog<'a> {
             Self::Preferences(_) => focused.as_ref().map(|(item, _)| *item).filter(|item| matches!(item, DialogItem::Search | DialogItem::ShortcutSearch | DialogItem::PickerSearch)),
             Self::ToolPicker(_) | Self::ToolbarManager(_) => Some(DialogItem::ToolSearch),
             Self::CanvasSize(_) | Self::ImageSize(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_) | Self::PalettePrompt(_) | Self::ToolbarPrompt(_) | Self::PaperPicker(_) => None,
-            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) => None,
+            Self::Export(_) | Self::Properties(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::ColorChange(_) | Self::ImportReport(_) | Self::ImportSummary(_) | Self::ImportFile(_) => None,
             Self::ProfileManager(_) => Some(DialogItem::ProfileSearch),
             Self::Workspace(view) => return Some(workspace::escape(view, single_pane, focused)),
             Self::ColorEditor(..) => Some(DialogItem::ColorSearch),
@@ -362,6 +365,7 @@ impl<'a> OpenDialog<'a> {
             (Self::Properties(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ImportReport(_), _) => self.header(DialogHeaderAction::Close, single_pane),
             (Self::ImportSummary(_), _) => self.header(DialogHeaderAction::Close, single_pane),
+            (Self::ImportFile(_), _) => self.header(DialogHeaderAction::Cancel, single_pane),
             (Self::ColorEditor(..), DialogEscape::ClearSearch) => Some(color(ColorEditorAction::Search { text: String::new() })),
             (Self::ColorEditor(..), DialogEscape::Back) => Some(color(ColorEditorAction::Back)),
             (Self::ColorEditor(..), DialogEscape::Cancel) => Some(color_dialog(ColorEditorDialogAction::Cancel)),
@@ -470,6 +474,9 @@ impl<'a> OpenDialog<'a> {
             (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
             (Self::ImportReport(_), _) => Some(UiAction::ImportReport { action: ImportReportAction::Close }),
             (Self::ImportSummary(_), _) => Some(UiAction::Gallery { action: GalleryAction::ImportSummaryClose }),
+            (Self::ImportFile(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) =>
+                Some(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: view.target.clone() } }),
+            (Self::ImportFile(_), _) => Some(UiAction::Gallery { action: GalleryAction::CancelImportFile }),
         }
     }
 
@@ -868,6 +875,7 @@ impl<'a> OpenDialog<'a> {
                 ] }),
                 None => (view.picker.dialog, &*view.title, layer_ui::PAPER_PICKER_DIALOG_SIZE, None, paper_picker_form(view, fields)),
             },
+            Self::ImportFile(view) => (view.dialog, view.title.as_str(), [0.0; 2], None, Form { blocks: vec![FormBlock::Note(view.message.as_str())] }),
             Self::ToolbarPrompt(view) => {
                 let mut blocks: Vec<_> = (!view.message.is_empty()).then_some(FormBlock::Note(view.message.as_str())).into_iter().collect();
                 blocks.extend(view.name.as_ref().map(|_| FormBlock::Row(FormRow { id: DialogItem::PromptName, label: "", description: "",
@@ -1005,7 +1013,7 @@ impl<'a> OpenDialog<'a> {
         let style = match self {
             Self::Preferences(_) => FormStyle::Preferences,
             Self::ColorEditor(..) => FormStyle::Picker,
-            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
+            Self::NewDrawing(..) | Self::ToolbarPrompt(_) | Self::ImportFile(_) | Self::PalettePrompt(_) | Self::CanvasSize(_) | Self::ImageSize(_) | Self::ImportPrompt(_) | Self::Source(_) | Self::Refine(_) | Self::Separation(_) | Self::Simplify(_)
                 | Self::BrushLibrarySheet(
                     BrushLibrarySheetView::DeleteSet { .. }
                         | BrushLibrarySheetView::RestoreLayout { .. }
@@ -1204,6 +1212,8 @@ impl<'a> OpenDialog<'a> {
             },
             (Self::ImportReport(view), _) => (&view.done_label, true, CapyButton::Standard),
             (Self::ImportSummary(view), _) => (&view.done_label, true, CapyButton::Accent),
+            (Self::ImportFile(view), DialogHeaderAction::Cancel) => (&view.cancel_label, true, CapyButton::Standard),
+            (Self::ImportFile(view), _) => (&view.confirm_label, true, CapyButton::Accent),
         }
     }
 }

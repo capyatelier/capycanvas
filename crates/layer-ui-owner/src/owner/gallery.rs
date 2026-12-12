@@ -1761,7 +1761,23 @@ impl OwnerRuntime {
             GalleryAction::ImportPhotos => {
                 let _ = self.gallery.platform.choose_photos(self.gallery.import_chosen(MessageId::GALLERY_ERROR_IMPORT));
             }
-            GalleryAction::ImportFile { target } => self.import_listed_gallery_file(target),
+            GalleryAction::ImportFile { target } => {
+                if self.gallery.state.importables.iter().any(|file| file.id == target) {
+                    self.gallery.state.import_file_prompt = Some(target);
+                    self.publish_gallery_snapshot();
+                }
+            }
+            GalleryAction::ConfirmImportFile { target } => {
+                if self.gallery.state.import_file_prompt.take().is_some() {
+                    self.publish_gallery_snapshot();
+                }
+                self.import_listed_gallery_file(target);
+            }
+            GalleryAction::CancelImportFile => {
+                if self.gallery.state.import_file_prompt.take().is_some() {
+                    self.publish_gallery_snapshot();
+                }
+            }
             GalleryAction::BeginRename { target } => {
                 self.gallery.state.begin_rename(target);
                 self.publish_gallery_snapshot();
@@ -11174,7 +11190,7 @@ mod tests {
 
         let source_bytes = std::fs::read(primary.join("Sky.png")).unwrap();
         assert!(owner.session().state().notice.is_none());
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: reference("Broken.png") } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: reference("Broken.png") } });
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.import_progress.is_none() && owner.session().state().notice.is_some()
         }));
@@ -11184,7 +11200,7 @@ mod tests {
         assert!(capy_files_in(&primary).is_empty());
 
         owner.hold_lane("capy-gallery-open", true);
-        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: reference("Sky.png") } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: reference("Sky.png") } });
         assert!(settle_until(&mut owner, |owner| owner.runtime().snapshot.gallery.opening == Some(reference("Sky.png"))), "the clicked picture is opening while it imports");
         let sky = reference("Sky.capy");
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.iter().any(|d| d.id == sky && !d.importing)));
@@ -11203,7 +11219,7 @@ mod tests {
     }
 
     #[test]
-    fn listed_importable_file_imports_beside_its_source_and_opens_without_asking() {
+    fn listed_importable_file_asks_then_imports_beside_its_source_and_opens() {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
         let (dir, roots) = temp_roots("listed-importable");
         let primary = dir.join("documents");
@@ -11250,6 +11266,16 @@ mod tests {
         );
 
         owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } });
+        owner.settle(16);
+        assert_eq!(owner.runtime().snapshot.gallery.import_file_prompt.as_ref().map(|prompt| prompt.title.as_str()), Some("Import “Harbour.psb”?"), "clicking a file asks before importing it");
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::CancelImportFile });
+        owner.settle(64);
+        assert!(owner.runtime().snapshot.gallery.import_file_prompt.is_none());
+        assert!(capy_files_in(&studies).is_empty(), "cancelling imports nothing");
+        assert_eq!(owner.runtime().gallery.state.screen, ScreenMode::Gallery);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ImportFile { target: target.clone() } });
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: target.clone() } });
         let harbour = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Studies/Harbour.capy").unwrap() };
         assert!(settle_until(&mut owner, |owner| {
             owner.runtime().gallery.state.import_progress.is_none()

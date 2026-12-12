@@ -3235,7 +3235,7 @@ mod tests {
     }
 
     #[test]
-    fn a_clicked_picture_flies_while_it_imports_into_its_new_drawing_and_flies_home_when_the_import_fails() {
+    fn a_confirmed_picture_flies_while_it_imports_into_its_new_drawing_and_flies_home_when_the_import_fails() {
         layer_ui_kit::CapyTheme::install_ui_font();
         let viewport = [1440.0_f32, 900.0_f32];
         let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
@@ -3259,6 +3259,7 @@ mod tests {
         };
         let tap_at = 2_000_000_000u64;
         let frame = |ms: u64| tap_at + ms * 1_000_000;
+        let importing = GalleryView { opening: Some(sky.clone()), ..gallery.clone() };
         let tap = || {
             let mut host = WorkspaceHost::with_platform(Platform::Gtk);
             host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
@@ -3267,14 +3268,27 @@ mod tests {
             let tile = gallery_part_rect(&host, GalleryPart::Item(0));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
             assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ImportFile { target: sky.clone() }]);
-            assert_eq!(host.screen_switch().hero_key(), Some(sky_key), "the click starts the flight");
+            assert_eq!(host.screen_switch().hero_key(), None, "the click asks before importing");
+            let prompt = layer_ui::gallery::GalleryImportFilePromptView {
+                dialog: layer_ui::DialogIntent::alert(),
+                target: sky.clone(),
+                title: "Import “Sky.png”?".into(),
+                message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
+                confirm_label: "Import".into(),
+                cancel_label: "Cancel".into(),
+            };
+            owner_answers(&mut host, &base, GalleryView { import_file_prompt: Some(prompt), ..gallery.clone() }, tap_at);
+            let _ = host.build_scene(viewport, 1.0, Some(true), tap_at);
+            let out = host.key_event(&key(KEYSYM_RETURN), tap_at);
+            assert_eq!(gallery_actions(&out.ops), vec![GalleryAction::ConfirmImportFile { target: sky.clone() }]);
+            owner_answers(&mut host, &base, importing.clone(), tap_at);
+            assert_eq!(host.screen_switch().hero_key(), Some(sky_key), "confirming the import starts the flight");
             assert_eq!(host.transition_hero_whole(), Some(sky_thumb), "the flight carries the picture");
             let _ = host.build_scene(viewport, 1.0, Some(true), frame(40));
             let rect = switch_sample(&host, frame(40)).hero_rect.expect("the clicked picture flies");
             assert!(rect.width > tile.width, "the picture grows toward the canvas: {tile:?} -> {rect:?}");
             (host, tile)
         };
-        let importing = GalleryView { opening: Some(sky.clone()), ..gallery.clone() };
 
         let (mut host, _) = tap();
         owner_answers(&mut host, &base, importing.clone(), frame(48));

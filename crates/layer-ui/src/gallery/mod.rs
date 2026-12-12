@@ -547,6 +547,16 @@ impl GalleryItem {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct GalleryImportFilePromptView {
+    pub dialog: crate::DialogIntent,
+    pub target: GalleryRef,
+    pub title: String,
+    pub message: String,
+    pub confirm_label: String,
+    pub cancel_label: String,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryCapabilities {
     pub show_in_files: bool,
@@ -657,6 +667,8 @@ pub enum GalleryAction {
     Import,
     ImportPhotos,
     ImportFile { target: GalleryRef },
+    ConfirmImportFile { target: GalleryRef },
+    CancelImportFile,
     CancelImport,
     OpenImportReport { target: GalleryRef },
     ImportSummaryToggleGroup { group: GalleryImportGroupKind },
@@ -724,6 +736,8 @@ pub struct GalleryState {
     #[serde(skip)]
     pub import_summary: Option<GalleryImportSummaryState>,
     #[serde(skip)]
+    pub import_file_prompt: Option<GalleryRef>,
+    #[serde(skip)]
     pub order: BTreeMap<String, Vec<String>>,
     pub files: GalleryFiles,
 }
@@ -746,6 +760,7 @@ pub struct GalleryView {
     pub banner: Option<GalleryBannerView>,
     pub import_progress: Option<GalleryImportProgressView>,
     pub import_summary: Option<GalleryImportSummaryView>,
+    pub import_file_prompt: Option<GalleryImportFilePromptView>,
     pub can_return_to_canvas: bool,
     pub trash_note: Option<String>,
     pub capabilities: GalleryCapabilities,
@@ -1449,6 +1464,21 @@ impl GalleryState {
         files.into_iter().cloned().map(GalleryItem::Importable).collect()
     }
 
+    pub fn import_file_prompt_view(&self, localization: &Localizer) -> Option<GalleryImportFilePromptView> {
+        let target = self.import_file_prompt.as_ref()?;
+        let file = self.importables.iter().find(|file| &file.id == target)?;
+        let mut args = FluentArgs::new();
+        args.set("name", file.file_name());
+        Some(GalleryImportFilePromptView {
+            dialog: crate::DialogIntent::alert(),
+            target: target.clone(),
+            title: localization.format(MessageId::GALLERY_IMPORT_FILE_TITLE, &args),
+            message: localization.text(MessageId::GALLERY_IMPORT_FILE_BODY).to_string(),
+            confirm_label: localization.text(MessageId::COMMON_IMPORT).to_string(),
+            cancel_label: localization.text(MessageId::COMMON_CANCEL).to_string(),
+        })
+    }
+
     pub fn existing_names_in_scope(&self, stack: Option<&str>) -> Vec<&str> {
         self.effective_drawings()
             .filter(|d| {
@@ -1997,6 +2027,7 @@ impl GalleryState {
             banner: self.banner_view(localization),
             import_progress,
             import_summary,
+            import_file_prompt: self.import_file_prompt_view(localization),
             can_return_to_canvas,
             trash_note,
             capabilities,
