@@ -35,7 +35,7 @@ use windows::Win32::Graphics::Dwm::{
     DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+    ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::Ole::{IDropTarget, OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
@@ -69,7 +69,9 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SendMessageW,
     SetCursor, SetForegroundWindow, SetWindowLongPtrW, SetWindowPlacement, SetWindowPos, SetWindowTextW, ShowWindow,
     TranslateMessage, WM_ACTIVATE, WM_APP, WM_CLOSE, WM_COPYDATA, WM_DESTROY, WM_DPICHANGED,
-    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT, WM_KEYDOWN,
+    WM_DISPLAYCHANGE, WM_ENDSESSION, WM_ENTERSIZEMOVE, WM_ERASEBKGND, WM_EXITMENULOOP, WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_GETOBJECT,
+    WM_KEYDOWN, WM_NCRBUTTONUP, EnableMenuItem, GetSystemMenu, MF_BYCOMMAND, MF_ENABLED, MF_GRAYED, SC_CLOSE, SC_MAXIMIZE,
+    SC_MINIMIZE, SC_MOVE, SC_SIZE, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TPM_TOPALIGN, TrackPopupMenu,
     WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_MOVE, WM_NCCALCSIZE, WM_NCHITTEST, WM_NCLBUTTONDBLCLK, WM_NCLBUTTONDOWN,
     WM_NCLBUTTONUP, WM_NCMOUSELEAVE, WM_NCMOUSEMOVE,
@@ -293,6 +295,19 @@ fn place_default_window(hwnd: HWND, client_px: [i32; 2]) -> bool {
     let [l, t, r, b] = insets.default_outer(client_px, work);
     let _ = unsafe { SetWindowPos(hwnd, None, l, t, r - l, b - t, SWP_FRAMECHANGED | SWP_NOZORDER | SWP_NOACTIVATE) };
     crate::protocol::fills_monitor(client_px, monitor)
+}
+
+fn show_window_menu(hwnd: HWND, at: POINT) {
+    let menu = unsafe { GetSystemMenu(hwnd, false) };
+    if menu.is_invalid() { return; }
+    let zoomed = unsafe { IsZoomed(hwnd) }.as_bool();
+    for (command, enabled) in [(SC_RESTORE, zoomed), (SC_MOVE, !zoomed), (SC_SIZE, !zoomed), (SC_MINIMIZE, true), (SC_MAXIMIZE, !zoomed), (SC_CLOSE, true)] {
+        let _ = unsafe { EnableMenuItem(menu, command, MF_BYCOMMAND | if enabled { MF_ENABLED } else { MF_GRAYED }) };
+    }
+    let command = unsafe { TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_LEFTALIGN | TPM_TOPALIGN, at.x, at.y, None, hwnd, None) };
+    if command.0 != 0 {
+        let _ = unsafe { PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(command.0 as usize), LPARAM(0)) };
+    }
 }
 
 fn restore_within_work_area(hwnd: HWND) {
@@ -933,6 +948,18 @@ impl ShellState {
 
     fn window_part_at(&self, screen: POINT) -> Option<WindowPart> {
         self.router.window_part_at(self.client_point_logical(self.screen_to_client_phys(screen)))
+    }
+
+    fn window_menu_anchor(&self) -> POINT {
+        let mut origin = POINT::default();
+        let _ = unsafe { ClientToScreen(self.hwnd, &mut origin) };
+        let band = self.router.caption_band().unwrap_or(0.0) * self.scale.max(0.5) as f32;
+        POINT { x: origin.x, y: origin.y + band.round() as i32 }
+    }
+
+    fn report_modifiers(&mut self) {
+        let modifiers = self.refresh_modifiers();
+        self.route_input(RouterInput::Key { key: ctk::KeyEvent::Modifiers(modifiers), time_ns: qpc_now_ns() });
     }
 
     fn clear_pointer_grant(&mut self, pointer_id: u32) {
@@ -1988,6 +2015,13 @@ unsafe extern "system" fn wnd_proc(
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.resizing = false;
                 state.publish_layout(qpc_now_ns());
+                state.report_modifiers();
+            }
+            return LRESULT(0);
+        }
+        WM_EXITMENULOOP => {
+            if let Ok(mut state) = cell.try_borrow_mut() {
+                state.report_modifiers();
             }
             return LRESULT(0);
         }
@@ -2062,6 +2096,11 @@ unsafe extern "system" fn wnd_proc(
             if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize && lparam.0 == 0 {
                 return LRESULT(0);
             }
+            if (wparam.0 & 0xFFF0) == SC_KEYMENU as usize && lparam.0 == ' ' as isize {
+                let anchor = cell.try_borrow().ok().map(|state| state.window_menu_anchor());
+                if let Some(anchor) = anchor { show_window_menu(hwnd, anchor); }
+                return LRESULT(0);
+            }
             if (wparam.0 & 0xFFF0) == SC_RESTORE as usize && unsafe { IsZoomed(hwnd) }.as_bool() {
                 restore_within_work_area(hwnd);
                 return LRESULT(0);
@@ -2115,6 +2154,10 @@ unsafe extern "system" fn wnd_proc(
             if lparam.0 != hwnd.0 as isize && let Ok(mut state) = cell.try_borrow_mut() {
                 state.mouse_capture_lost();
             }
+            return LRESULT(0);
+        }
+        WM_NCRBUTTONUP if wparam.0 == HTCAPTION as usize => {
+            show_window_menu(hwnd, POINT { x: signed_lo_word(lparam), y: signed_hi_word(lparam) });
             return LRESULT(0);
         }
         WM_NCMOUSEMOVE | WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK | WM_NCLBUTTONUP if wparam.0 == HTMAXBUTTON as usize => {
@@ -2216,6 +2259,7 @@ unsafe extern "system" fn wnd_proc(
             }
             return LRESULT(0);
         }
+        WM_SYSKEYDOWN | WM_SYSKEYUP if crate::keys::system_window_key((wparam.0 & 0xFFFF) as u16) => {}
         WM_KEYDOWN | WM_SYSKEYDOWN => {
             if let Ok(mut state) = cell.try_borrow_mut() {
                 state.handle_key(wparam, lparam, true);

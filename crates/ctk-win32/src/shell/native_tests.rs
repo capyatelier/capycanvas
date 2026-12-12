@@ -1,6 +1,7 @@
 use super::*;
 use ctk_runtime::router::ContentEventSink;
 use ctk_runtime::state::SurfaceConfigure;
+use windows::Win32::UI::Input::KeyboardAndMouse::{VK_E, VK_ESCAPE};
 use windows::Win32::Graphics::Gdi::ClientToScreen;
 use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, CWPSTRUCT, GetCursor, GetWindowThreadProcessId,
     SetWindowsHookExW, UnhookWindowsHookEx, WH_CALLWNDPROC, WM_NULL};
@@ -286,6 +287,68 @@ fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_kee
         logical_size: [120, 120], anchor_rect: Rect::new(300., 90., 10., 10.), opened_input_ns: 1000,
     }));
     assert_eq!(window.hit_test([400., 30.]), HTCLIENT, "a press outside an open menu dismisses it before any window move");
+}
+
+#[test]
+fn closing_the_window_menu_or_a_keyboard_move_reports_the_modifiers_held_now() {
+    let window = NativeWindow::new("ctk.test.menu-loop-modifiers");
+    for msg in [WM_EXITMENULOOP, WM_EXITSIZEMOVE] {
+        let _ = window.ui.try_iter().count();
+        window.message(msg, 0, 0);
+        let reported: Vec<_> = window.ui.try_iter().filter_map(|sent| match sent {
+            ShellUiMsg::Key { key: ctk::KeyEvent::Modifiers(modifiers), .. } => Some(modifiers),
+            _ => None,
+        }).collect();
+        assert_eq!(reported, [ctk::KeyModifiers::default()], "message {msg:#x} reports that Alt is no longer held");
+    }
+}
+
+fn keys_reaching_the_app_after(window: &NativeWindow, keys: &'static [(u16, u32)], open_menu: impl FnOnce(HWND) + Send + 'static) -> (Vec<u32>, bool) {
+    let _ = window.ui.try_iter().count();
+    window.on_shell(move |_, hwnd| {
+        for &(vk, scan) in keys {
+            for (msg, flags) in [(WM_KEYDOWN, 0), (WM_KEYUP, 3 << 30)] {
+                let _ = unsafe { PostMessageW(Some(hwnd), msg, WPARAM(vk as usize), LPARAM((1 | (scan << 16) | flags) as isize)) };
+            }
+        }
+        open_menu(hwnd);
+        let mut msg = MSG::default();
+        while unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+            let _ = unsafe { TranslateMessage(&msg) };
+            unsafe { DispatchMessageW(&msg) };
+        }
+    });
+    let (mut pressed, mut menu_closed) = (Vec::new(), false);
+    for sent in window.ui.try_iter() {
+        match sent {
+            ShellUiMsg::Key { key: ctk::KeyEvent::Press { key, .. }, .. } => pressed.push(key.keysym),
+            ShellUiMsg::Key { key: ctk::KeyEvent::Modifiers(_), .. } => menu_closed = true,
+            _ => {}
+        }
+    }
+    (pressed, menu_closed)
+}
+
+#[test]
+fn esc_closes_the_alt_space_window_menu_and_the_next_key_reaches_the_app() {
+    let window = NativeWindow::new("ctk.test.alt-space-menu");
+    let e = crate::keys::vk_to_keysym(VK_E.0, false, ctk::KeyModifiers::default(), "");
+    let (pressed, menu_closed) = keys_reaching_the_app_after(&window, &[(VK_ESCAPE.0, 0x01), (VK_E.0, 0x12)], |hwnd| unsafe {
+        SendMessageW(hwnd, WM_SYSCOMMAND, Some(WPARAM(SC_KEYMENU as usize)), Some(LPARAM(' ' as isize)));
+    });
+    assert!(menu_closed, "the window menu opened and closed");
+    assert_eq!(pressed, [e], "Esc only closes the menu, and E reaches the app instead of the menu");
+}
+
+#[test]
+fn right_clicking_the_empty_header_opens_the_window_menu() {
+    let window = NativeWindow::new("ctk.test.caption-menu");
+    let at = window.screen_point([200.0, 12.0]);
+    let (pressed, menu_closed) = keys_reaching_the_app_after(&window, &[(VK_ESCAPE.0, 0x01)], move |hwnd| unsafe {
+        SendMessageW(hwnd, WM_NCRBUTTONUP, Some(WPARAM(HTCAPTION as usize)), Some(LPARAM(((at.x & 0xFFFF) | ((at.y & 0xFFFF) << 16)) as isize)));
+    });
+    assert!(menu_closed, "the window menu opened and closed");
+    assert_eq!(pressed, Vec::<u32>::new(), "Esc closed the window menu");
 }
 
 #[test]

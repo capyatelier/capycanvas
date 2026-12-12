@@ -27,6 +27,7 @@ const VK_APPS: u16 = 0x5D;
 const VK_NUMPAD0: u16 = 0x60;
 const VK_NUMPAD9: u16 = 0x69;
 const VK_F1: u16 = 0x70;
+const VK_F4: u16 = 0x73;
 const VK_F24: u16 = 0x87;
 const VK_VOLUME_MUTE: u16 = 0xAD;
 const VK_VOLUME_DOWN: u16 = 0xAE;
@@ -45,6 +46,10 @@ const VK_OEM_4: u16 = 0xDB;
 const VK_OEM_5: u16 = 0xDC;
 const VK_OEM_6: u16 = 0xDD;
 const VK_OEM_7: u16 = 0xDE;
+
+pub(crate) fn system_window_key(vk: u16) -> bool {
+    matches!(vk, VK_F4 | VK_SPACE)
+}
 
 pub(crate) fn modifier_vk(vk: u16) -> bool {
     matches!(vk, 0x10..=0x12 | 0x5B | 0x5C | 0xA0..=0xA5)
@@ -204,6 +209,14 @@ mod tests {
         }
         for vk in [VK_SPACE, VK_APPS, 0x14, b'A' as u16] {
             assert!(!modifier_vk(vk), "{vk:#x}");
+        }
+    }
+
+    #[test]
+    fn windows_keeps_alt_f4_and_alt_space_for_the_window() {
+        assert!(system_window_key(VK_F4) && system_window_key(VK_SPACE));
+        for vk in [b'A' as u16, VK_UP, VK_RETURN, VK_F1, 0x12] {
+            assert!(!system_window_key(vk), "{vk:#x}");
         }
     }
 
