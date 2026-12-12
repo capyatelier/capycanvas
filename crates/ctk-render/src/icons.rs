@@ -38,6 +38,22 @@ const WINDOW_CONTROL_ICONS: &[(&str, &str)] = &[
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g fill="none" stroke="currentColor"><rect x="3.5" y="5.5" width="7" height="7" rx="1"/><path d="M5.5 3.5h6a1 1 0 0 1 1 1v6"/></g></svg>"#,
     ),
     (
+        "window-breeze-minimize",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path d="M4 7l5 5l5-5" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+    ),
+    (
+        "window-breeze-maximize",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path d="M4 11l5-5l5 5" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+    ),
+    (
+        "window-breeze-restore",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path d="M4 9l5-5l5 5l-5 5z" fill="none" stroke="currentColor" stroke-linejoin="round"/></svg>"#,
+    ),
+    (
+        "window-breeze-close",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="18" height="18" viewBox="0 0 18 18"><path d="M5 5l8 8m0-8l-8 8" fill="none" stroke="currentColor" stroke-linecap="round"/></svg>"#,
+    ),
+    (
         "window-caption-close",
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" d="M3.5 3.5l9 9m0-9l-9 9"/></svg>"#,
     ),

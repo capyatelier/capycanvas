@@ -296,7 +296,11 @@ DWM's 8px on Windows 11, and none on Windows 10 or when the window is maximized,
 snapped or tiled. The conventions also choose the window controls' shape:
 libadwaita's round buttons by default, and on Windows the 46px caption buttons
 flush with the top corner, with Windows' glyphs and a red close on hover.
-On Wayland the shell also asks for libadwaita's 1px inset outline, and
+Under KWin, recognised by its `org_kde_plasma_shell` and
+`org_kde_kwin_shadow_manager` globals, the shell reports Breeze's 5px corners and
+buttons: chevron and diamond glyphs on the header, a filled circle on hover and a
+red close, and no fading when the window is inactive.
+On Wayland the shell also asks for a 1px inset outline, and
 `ctk-wayland`'s `frame_shadow` places eight small shadow tiles below a floating
 window, outside its geometry, with a 12px resize band; they move with the
 window's configure commit, so the canvas swapchain never redraws for them.

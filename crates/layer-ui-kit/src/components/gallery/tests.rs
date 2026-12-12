@@ -1600,7 +1600,7 @@ fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_do
     let hovered = WindowControlButton::Close;
     for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for platform in layer_ui::Platform::ALL {
-            let theme = base.with_backdrop(Backdrop::for_window(platform, false));
+            let theme = base.with_backdrop(Backdrop::for_window(platform, ctk::WindowControlShape::Disc, false));
             let (text, idle_glyph) = (theme.palette.text.0, theme.palette.text.with_alpha(0.36).0);
             let windows = platform == layer_ui::Platform::Windows;
             let (opacity, idle, hovered_glyph) = match platform {
@@ -1640,6 +1640,61 @@ fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_do
                 assert!((scene.effects.effective_opacity(capy_effect) - opacity).abs() < 1e-4, "{platform:?} {name}: Capy");
             }
         }
+    }
+}
+
+#[test]
+fn kde_breeze_buttons_draw_breeze_glyphs_on_the_header_with_breeze_hover_circles() {
+    use ctk::SurfaceCatalog;
+    let conventions = ctk::WindowConventions { corner_radius: ctk::BREEZE_WINDOW_CORNER_RADIUS, controls: ctk::WindowControlShape::Breeze, outline: true };
+    let names = |button| match button {
+        WindowControlButton::Minimize => "window-breeze-minimize", WindowControlButton::Maximize => "window-breeze-maximize", WindowControlButton::Close => "window-breeze-close",
+    };
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        let backing = theme.surface_style(crate::theme::CapySurface::HeaderBar, ctk::SurfaceTone::Opaque).tint.with_alpha(1.0).0;
+        for hover in [None, Some(WindowControlButton::Maximize), Some(WindowControlButton::Close)] {
+            let bar = Bar { conventions, hover: hover.map(GalleryPart::WindowControl), ..Bar::desktop(1440.0, ROOT) };
+            let (gallery, gallery_scene) = bar.mount_scene(&theme);
+            let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities).with_conventions(conventions);
+            let paint = paint_view_header(&theme, chrome, bar.viewport, hover);
+            let case = format!("dark={} hover={hover:?}", theme.palette.dark);
+            let controls: Vec<_> = gallery.bar_parts.iter().filter_map(|(part, rect)| match part {
+                GalleryPart::WindowControl(button) => Some((*button, *rect)),
+                _ => None,
+            }).collect();
+            assert_eq!(controls.len(), 3, "{case}");
+            assert!(controls.windows(2).all(|pair| (pair[1].1.x - pair[0].1.x - 24.0).abs() < 1e-3), "{case}: Breeze spaces its buttons 24 px apart");
+            for (button, rect) in &controls {
+                for (scene, view) in [(&gallery_scene.list.commands, "gallery"), (&paint.list.commands, "paint view")] {
+                    let (icon_rect, icon, tint) = scene.iter().find_map(|cmd| match cmd {
+                        DrawCmd::Icon { rect: icon_rect, icon, tint, .. } if icon_rect.intersect(*rect) == *icon_rect => Some((*icon_rect, *icon, *tint)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{case} {view}: {button:?} has no glyph"));
+                    assert_eq!(icon, ctk_scene::IconId::from_static(names(*button)), "{case} {view}");
+                    assert_eq!([icon_rect.width, icon_rect.height], [18.0, 18.0], "{case} {view}");
+                    let circle = scene.iter().find_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect: quad, fill, shape: ctk_scene::ShapeKind::Circle, .. } if same_rect(*quad, icon_rect) && fill[3] > 0.0 => Some(*fill),
+                        _ => None,
+                    });
+                    match hover {
+                        Some(hovered) if hovered == *button => {
+                            let want = if *button == WindowControlButton::Close { [0xFF as f32 / 255.0, 0x98 as f32 / 255.0, 0xA2 as f32 / 255.0, 1.0] } else { theme.palette.text.0 };
+                            assert_eq!(circle, Some(want), "{case} {view}: {button:?} hover circle");
+                            assert_eq!(tint, backing, "{case} {view}: the glyph takes the header colour on the circle");
+                        }
+                        _ => {
+                            assert_eq!(circle, None, "{case} {view}: {button:?} has no circle at rest");
+                            assert_eq!(tint, theme.palette.text.0, "{case} {view}: {button:?}");
+                        }
+                    }
+                }
+            }
+            let group = controls.iter().map(|(_, rect)| *rect).reduce(Rect::union).unwrap();
+            assert!(paint.list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if same_rect(*rect, group))),
+                "{case}: the paint view backs its Breeze buttons with the header surface");
+        }
+        let inactive = crate::theme::Backdrop::for_window(layer_ui::Platform::Gtk, ctk::WindowControlShape::Breeze, false);
+        assert_eq!(inactive, crate::theme::Backdrop::Active, "KDE fades nothing in an inactive window");
     }
 }
 

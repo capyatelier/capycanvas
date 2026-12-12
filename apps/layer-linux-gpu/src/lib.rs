@@ -51,16 +51,18 @@ fn gsettings_string(namespace: &str, key: &str) -> Option<String> {
     Some(value.strip_prefix("'")?.strip_suffix("'")?.to_owned())
 }
 
+fn lists_desktop(current_desktops: &str, name: &str) -> bool {
+    current_desktops.split(':').any(|desktop| desktop.eq_ignore_ascii_case(name))
+}
+
 fn preferred_window_control_order() -> Option<layer_ui_owner::WindowControlOrder> {
     use layer_ui_owner::WindowControlOrder;
     let parse = |value: String| WindowControlOrder::from_decoration_layout(&value);
+    let desktops = std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default();
     gtk_settings_string("gtk-decoration-layout").and_then(parse)
         .or_else(|| portal_setting_string("org.gnome.desktop.wm.preferences", "button-layout", std::time::Duration::from_secs(3)).and_then(parse))
-        .or_else(|| {
-            std::env::var("XDG_CURRENT_DESKTOP").ok()?.split(':')
-                .any(|name| name.eq_ignore_ascii_case("GNOME")).then_some(())?;
-            gsettings_string("org.gnome.desktop.wm.preferences", "button-layout").and_then(parse)
-        })
+        .or_else(|| lists_desktop(&desktops, "GNOME").then(|| gsettings_string("org.gnome.desktop.wm.preferences", "button-layout").and_then(parse)).flatten())
+        .or_else(|| lists_desktop(&desktops, "KDE").then_some(WindowControlOrder::RIGHT))
 }
 
 impl HostServices for LinuxHostServices {
@@ -156,6 +158,13 @@ mod native_settings_tests {
         for layout in ["close:", ":close", ":", ""] {
             let contents = format!("[Settings]\ngtk-decoration-layout={layout}\n");
             assert_eq!(super::gtk_setting_from_contents(&contents, "gtk-decoration-layout"), Some(layout.to_owned()));
+        }
+    }
+
+    #[test]
+    fn the_desktop_defaults_follow_every_name_in_xdg_current_desktop() {
+        for (desktops, gnome, kde) in [("GNOME", true, false), ("ubuntu:GNOME", true, false), ("KDE", false, true), ("kde", false, true), ("", false, false), ("X-Cinnamon", false, false)] {
+            assert_eq!((super::lists_desktop(desktops, "GNOME"), super::lists_desktop(desktops, "KDE")), (gnome, kde), "{desktops}");
         }
     }
 }

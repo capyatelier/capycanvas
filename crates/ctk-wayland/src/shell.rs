@@ -1839,6 +1839,7 @@ struct ShellState {
     shm_cursor_pool: Option<ShmCursorPool>,
     frame_shadow: Option<Arc<FrameShadow<ShellState>>>,
     frame_pointer: Option<FramePointer>,
+    conventions: ctk::WindowConventions,
     wm_base: XdgWmBase,
     surface: WlSurface,
     xdg_surface: XdgSurface,
@@ -1956,7 +1957,7 @@ impl ShellState {
     }
 
     fn frame_position(&self, slice: usize, local: [f32; 2]) -> [f32; 2] {
-        crate::frame_shadow::window_position(slice, local, self.shared.shell.layout.load().logical_size())
+        self.frame_shadow.as_ref().map_or(local, |shadow| shadow.window_position(slice, local, self.shared.shell.layout.load().logical_size()))
     }
 
     fn classify_popup_surface(&self, surface: &WlSurface) -> Option<PopupSurface> {
@@ -2234,7 +2235,7 @@ impl ShellState {
             double_click: ctk::DoubleClickPolicy::default(),
             activated: self.pending_activated,
             configured,
-            conventions: ctk::WindowConventions { outline: true, ..Default::default() },
+            conventions: self.conventions,
             ..ShellLayout::default()
         }));
         if let Some(shadow) = &self.frame_shadow {
@@ -2588,9 +2589,10 @@ fn run_shell(
         .map(|mgr| mgr.get_fractional_scale(&surface, &qh, ()));
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
     let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    let conventions = desktop_conventions(&globals.contents().with_list(|list| list.iter().map(|global| global.interface.clone()).collect::<Vec<_>>()));
     let frame_shadow = match (&subcompositor, &viewporter, &shm) {
         (Some(subcompositor), Some(viewporter), Some(_)) => {
-            Some(Arc::new(FrameShadow::new(&wl_compositor, subcompositor, viewporter, &surface, &qh)))
+            Some(Arc::new(FrameShadow::new(&wl_compositor, subcompositor, viewporter, &surface, &qh, conventions.corner_radius as u32)))
         }
         _ => None,
     };
@@ -2688,6 +2690,7 @@ fn run_shell(
         shm_cursor_pool: None,
         frame_shadow,
         frame_pointer: None,
+        conventions,
         wm_base,
         surface: surface.clone(),
         xdg_surface,
@@ -2949,6 +2952,15 @@ impl Dispatch<XdgSurface, PopupTag> for ShellState {
                 &state.comp_tx,
             );
         }
+    }
+}
+
+fn desktop_conventions(interfaces: &[String]) -> ctk::WindowConventions {
+    let kwin = ["org_kde_plasma_shell", "org_kde_kwin_shadow_manager"].iter().all(|kde| interfaces.iter().any(|name| name == kde));
+    if kwin {
+        ctk::WindowConventions { corner_radius: ctk::BREEZE_WINDOW_CORNER_RADIUS, controls: ctk::WindowControlShape::Breeze, outline: true }
+    } else {
+        ctk::WindowConventions { outline: true, ..Default::default() }
     }
 }
 
@@ -4147,6 +4159,17 @@ fn shortcut_keysym(state: &xkb::State, key: xkb::Keycode) -> u32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn kwin_is_known_by_its_wayland_globals_and_gets_breeze_window_conventions() {
+        let names = |list: &[&str]| list.iter().map(|name| name.to_string()).collect::<Vec<_>>();
+        let kwin = super::desktop_conventions(&names(&["wl_compositor", "org_kde_plasma_shell", "org_kde_kwin_shadow_manager", "xdg_wm_base"]));
+        assert_eq!((kwin.controls, kwin.corner_radius, kwin.outline), (ctk::WindowControlShape::Breeze, ctk::BREEZE_WINDOW_CORNER_RADIUS, true));
+        for other in [&["wl_compositor", "xdg_wm_base"][..], &["org_kde_kwin_server_decoration_manager", "zwlr_layer_shell_v1"], &["org_kde_kwin_shadow_manager"]] {
+            let conventions = super::desktop_conventions(&names(other));
+            assert_eq!((conventions.controls, conventions.corner_radius), (ctk::WindowControlShape::Disc, ctk::FLOATING_WINDOW_CORNER_RADIUS), "{other:?}");
+        }
+    }
+
     #[test]
     fn k4_non_latin_layouts_keep_the_latin_shortcut_key_and_their_own_text() {
         let context = xkb::Context::new(xkb::CONTEXT_NO_FLAGS);

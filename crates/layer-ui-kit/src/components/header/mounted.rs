@@ -131,7 +131,7 @@ pub struct HeaderPaintFrame {
 fn paint_caption_backing<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, f: &HeaderPaintFrame, size: HeaderSize, glass: GlassState,
 ) {
-    if f.chrome.control_shape != ctk::WindowControlShape::Caption { return; }
+    if f.chrome.control_shape == ctk::WindowControlShape::Disc { return; }
     let layout = window_control_metrics(size).layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
     let mut groups = layout.as_slice().iter().map(|(_, rect)| *rect);
     let Some(first) = groups.next() else { return };

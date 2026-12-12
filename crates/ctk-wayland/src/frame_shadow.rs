@@ -15,7 +15,6 @@ use wayland_protocols::wp::viewporter::client::wp_viewporter::WpViewporter;
 
 pub(crate) const SHADOW_MARGIN: u32 = 20;
 pub(crate) const RESIZE_REACH: f32 = 12.0;
-const RADIUS: u32 = ctk::FLOATING_WINDOW_CORNER_RADIUS as u32;
 const VIRTUAL_WINDOW: f32 = 1024.0;
 const SLICES: usize = 8;
 
@@ -60,9 +59,9 @@ fn rounded_coverage(p: [f32; 2], half: [f32; 2], corner: f32) -> f32 {
     (0.5 - outside).clamp(0.0, 1.0)
 }
 
-fn layer_alpha(layer: Layer, p: [f32; 2], window_half: [f32; 2]) -> f32 {
+fn layer_alpha(layer: Layer, p: [f32; 2], window_half: [f32; 2], radius: u32) -> f32 {
     let half = window_half.map(|h| h + layer.spread);
-    let corner = RADIUS as f32 + layer.spread;
+    let corner = radius as f32 + layer.spread;
     if layer.blur <= 0.0 {
         return layer.alpha * rounded_coverage(p, half, corner);
     }
@@ -79,10 +78,10 @@ fn layer_alpha(layer: Layer, p: [f32; 2], window_half: [f32; 2]) -> f32 {
     layer.alpha * covered
 }
 
-fn shadow_alpha(p: [f32; 2], layers: &[Layer]) -> f32 {
+fn shadow_alpha(p: [f32; 2], layers: &[Layer], radius: u32) -> f32 {
     let half = [VIRTUAL_WINDOW * 0.5; 2];
     let centred = [p[0] - half[0], p[1] - half[1]];
-    1.0 - layers.iter().map(|layer| 1.0 - layer_alpha(*layer, centred, half)).product::<f32>()
+    1.0 - layers.iter().map(|layer| 1.0 - layer_alpha(*layer, centred, half, radius)).product::<f32>()
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -92,13 +91,13 @@ pub(crate) struct ShadowTile {
 }
 
 impl ShadowTile {
-    fn render(origin: [f32; 2], logical: [u32; 2], scale: u32, layers: &[Layer]) -> Self {
+    fn render(origin: [f32; 2], logical: [u32; 2], scale: u32, layers: &[Layer], radius: u32) -> Self {
         let size = logical.map(|side| side * scale);
         let argb = (0..size[1])
             .flat_map(|y| (0..size[0]).map(move |x| [x, y]))
             .map(|[x, y]| {
                 let p = [origin[0] + (x as f32 + 0.5) / scale as f32, origin[1] + (y as f32 + 0.5) / scale as f32];
-                ((shadow_alpha(p, layers) * 255.0).round() as u32) << 24
+                ((shadow_alpha(p, layers, radius) * 255.0).round() as u32) << 24
             })
             .collect();
         Self { size, argb }
@@ -117,13 +116,13 @@ impl ShadowTile {
     }
 }
 
-pub(crate) fn shadow_tiles(scale: u32, focused: bool) -> [ShadowTile; SLICES] {
+pub(crate) fn shadow_tiles(scale: u32, focused: bool, radius: u32) -> [ShadowTile; SLICES] {
     let layers = if focused { FOCUSED } else { BACKDROP };
     let (margin, middle) = (SHADOW_MARGIN as f32, VIRTUAL_WINDOW * 0.5);
-    let side = SHADOW_MARGIN + RADIUS;
-    let corner = ShadowTile::render([-margin, -margin], [side, side], scale, layers);
-    let top = ShadowTile::render([middle, -margin], [1, SHADOW_MARGIN], scale, layers);
-    let left = ShadowTile::render([-margin, middle], [SHADOW_MARGIN, 1], scale, layers);
+    let side = SHADOW_MARGIN + radius;
+    let corner = ShadowTile::render([-margin, -margin], [side, side], scale, layers, radius);
+    let top = ShadowTile::render([middle, -margin], [1, SHADOW_MARGIN], scale, layers, radius);
+    let left = ShadowTile::render([-margin, middle], [SHADOW_MARGIN, 1], scale, layers, radius);
     [
         corner.mirrored(false, false),
         corner.mirrored(true, false),
@@ -143,8 +142,8 @@ pub(crate) struct SliceRect {
     pub(crate) input: [i32; 4],
 }
 
-pub(crate) fn slice_rects(window: [u32; 2]) -> [SliceRect; SLICES] {
-    let (m, r, q) = (SHADOW_MARGIN as i32, RADIUS as i32, RESIZE_REACH as i32);
+pub(crate) fn slice_rects(window: [u32; 2], radius: u32) -> [SliceRect; SLICES] {
+    let (m, r, q) = (SHADOW_MARGIN as i32, radius as i32, RESIZE_REACH as i32);
     let (w, h) = (window[0] as i32, window[1] as i32);
     let (side, reach) = (m + r, q + r);
     let (span_x, span_y) = ((w - 2 * r).max(1), (h - 2 * r).max(1));
@@ -160,10 +159,6 @@ pub(crate) fn slice_rects(window: [u32; 2]) -> [SliceRect; SLICES] {
     ]
 }
 
-pub(crate) fn window_position(slice: usize, local: [f32; 2], window: [u32; 2]) -> [f32; 2] {
-    let origin = slice_rects(window)[slice].origin;
-    [origin[0] as f32 + local[0], origin[1] as f32 + local[1]]
-}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct FrameSliceTag;
@@ -188,6 +183,7 @@ struct Look {
 }
 
 pub(crate) struct FrameShadow<D> {
+    radius: u32,
     compositor: WlCompositor,
     qh: QueueHandle<D>,
     slices: [Slice; SLICES],
@@ -208,7 +204,7 @@ where
 {
     pub(crate) fn new(
         compositor: &WlCompositor, subcompositor: &WlSubcompositor, viewporter: &WpViewporter, parent: &WlSurface,
-        qh: &QueueHandle<D>,
+        qh: &QueueHandle<D>, radius: u32,
     ) -> Self {
         let slices = std::array::from_fn(|_| {
             let surface = compositor.create_surface(qh, FrameSliceTag);
@@ -218,9 +214,14 @@ where
             Slice { surface, subsurface, viewport }
         });
         Self {
-            compositor: compositor.clone(), qh: qh.clone(), slices,
+            radius, compositor: compositor.clone(), qh: qh.clone(), slices,
             arts: Mutex::new(Vec::new()), want: Mutex::new(Look::default()), shown: Mutex::new(None),
         }
+    }
+
+    pub(crate) fn window_position(&self, slice: usize, local: [f32; 2], window: [u32; 2]) -> [f32; 2] {
+        let origin = slice_rects(window, self.radius)[slice].origin;
+        [origin[0] as f32 + local[0], origin[1] as f32 + local[1]]
     }
 
     pub(crate) fn slice_of(&self, surface: &WlSurface) -> Option<usize> {
@@ -231,7 +232,7 @@ where
         let scale = scale.ceil().max(1.0) as u32;
         let mut arts = self.arts.lock().unwrap();
         if !arts.iter().any(|art| art.scale == scale)
-            && let Some(art) = Art::new(shm, scale, &self.qh)
+            && let Some(art) = Art::new(shm, scale, self.radius, &self.qh)
         {
             arts.push(art);
         }
@@ -252,7 +253,7 @@ where
         let arts = self.arts.lock().unwrap();
         let art = arts.iter().find(|art| art.scale == want.scale).filter(|_| want.visible);
         let restyle = shown.is_none_or(|(look, _)| look != want);
-        for (index, (slice, rect)) in self.slices.iter().zip(slice_rects(window)).enumerate() {
+        for (index, (slice, rect)) in self.slices.iter().zip(slice_rects(window, self.radius)).enumerate() {
             match art {
                 Some(art) => {
                     slice.subsurface.set_position(rect.origin[0], rect.origin[1]);
@@ -277,9 +278,9 @@ where
 
 impl Art {
     fn new<D: Dispatch<WlShmPool, ()> + Dispatch<WlBuffer, ()> + 'static>(
-        shm: &WlShm, scale: u32, qh: &QueueHandle<D>,
+        shm: &WlShm, scale: u32, radius: u32, qh: &QueueHandle<D>,
     ) -> Option<Self> {
-        let looks = [shadow_tiles(scale, true), shadow_tiles(scale, false)];
+        let looks = [shadow_tiles(scale, true, radius), shadow_tiles(scale, false, radius)];
         let bytes: Vec<u8> = looks.iter().flatten().flat_map(|tile| tile.argb.iter().flat_map(|px| px.to_ne_bytes())).collect();
         let file = crate::shell::create_shm_file(&bytes)?;
         let pool = shm.create_pool(file.as_fd(), bytes.len() as i32, qh, ());
@@ -307,8 +308,10 @@ mod tests {
 
     #[test]
     fn the_shadow_falls_off_like_libadwaita_and_fades_when_the_window_is_inactive() {
-        for scale in [1, 2] {
-            let [focused, backdrop] = [true, false].map(|focused| shadow_tiles(scale, focused));
+        for (scale, radius) in [(1, ctk::FLOATING_WINDOW_CORNER_RADIUS), (2, ctk::FLOATING_WINDOW_CORNER_RADIUS), (1, ctk::BREEZE_WINDOW_CORNER_RADIUS), (2, ctk::BREEZE_WINDOW_CORNER_RADIUS)] {
+            let radius = radius as u32;
+            let [focused, backdrop] = [true, false].map(|focused| shadow_tiles(scale, focused, radius));
+            assert_eq!(focused[0].size, [(SHADOW_MARGIN + radius) * scale; 2], "the corner tile spans the margin and the window's corner");
             let top = |tiles: &[ShadowTile; SLICES], outside: f32| alpha(&tiles[4], [0.0, SHADOW_MARGIN as f32 - outside], scale);
             let near = top(&focused, 0.5);
             assert!((0.15..0.3).contains(&near), "scale {scale}: focused edge {near}");
@@ -329,8 +332,8 @@ mod tests {
     #[test]
     fn slices_frame_the_window_and_take_input_only_within_reach_of_its_edges() {
         let window = [800, 600];
-        let (m, r, q) = (SHADOW_MARGIN as i32, RADIUS as i32, RESIZE_REACH as i32);
-        let rects = slice_rects(window);
+        let (m, r, q) = (SHADOW_MARGIN as i32, ctk::FLOATING_WINDOW_CORNER_RADIUS as i32, RESIZE_REACH as i32);
+        let rects = slice_rects(window, r as u32);
         let covers = |rect: &SliceRect, p: [i32; 2]| {
             let local = [p[0] - rect.origin[0], p[1] - rect.origin[1]];
             local[0] >= rect.input[0] && local[0] < rect.input[0] + rect.input[2]

@@ -101,6 +101,10 @@ const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
 pub(crate) const BACKDROP_CONTENT_OPACITY: f32 = 0.5;
 const WINDOW_OUTLINE: f32 = 0.07;
 const WINDOW_OUTLINE_HIGH_CONTRAST: f32 = 0.3;
+const BREEZE_OUTLINE_MIX: f32 = 0.2;
+const BREEZE_BUTTON_DISC: f32 = 18.0;
+const BREEZE_CLOSE_HOVER: Color = Color::rgba(0xFF as f32 / 255.0, 0x98 as f32 / 255.0, 0xA2 as f32 / 255.0, 1.0);
+const BREEZE_CLOSE_PRESSED: Color = Color::rgba(0x6D as f32 / 255.0, 0x22 as f32 / 255.0, 0x29 as f32 / 255.0, 1.0);
 const CAPTION_TINT_LIGHT: [f32; 2] = [0x09 as f32 / 255.0, 0x06 as f32 / 255.0];
 const CAPTION_TINT_DARK: [f32; 2] = [0x0F as f32 / 255.0, 0x0A as f32 / 255.0];
 const CAPTION_CLOSE_FILL: Color = Color::rgba(0xC4 as f32 / 255.0, 0x2B as f32 / 255.0, 0x1C as f32 / 255.0, 1.0);
@@ -164,9 +168,10 @@ pub enum Backdrop {
 }
 
 impl Backdrop {
-    pub const fn for_window(platform: Platform, active: bool) -> Self {
+    pub const fn for_window(platform: Platform, controls: ctk::WindowControlShape, active: bool) -> Self {
         match platform {
             _ if active => Self::Active,
+            Platform::Gtk if matches!(controls, ctk::WindowControlShape::Breeze) => Self::Active,
             Platform::Gtk | Platform::Mac => Self::DimHeader,
             Platform::Windows => Self::DimWindowControls,
             Platform::Web | Platform::WebApple | Platform::Ios | Platform::Android => Self::Active,
@@ -1365,9 +1370,14 @@ impl CapyTheme {
         self
     }
 
-    pub fn paint_window_outline<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, viewport: [f32; 2], radius: f32) {
+    pub fn paint_window_outline<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, viewport: [f32; 2], radius: f32, shape: ctk::WindowControlShape) {
         let alpha = if self.high_contrast { WINDOW_OUTLINE_HIGH_CONTRAST } else { WINDOW_OUTLINE };
-        ctx.declare(Rect::new(0.0, 0.0, viewport[0], viewport[1])).radius(radius).border(Border::new(Color::WHITE.with_alpha(alpha), 1.0)).finish();
+        let color = if shape == ctk::WindowControlShape::Breeze {
+            ctk::Lerp::lerp(self.surface_style(CapySurface::HeaderBar, SurfaceTone::Opaque).tint.with_alpha(1.0), self.palette.text, BREEZE_OUTLINE_MIX)
+        } else {
+            Color::WHITE.with_alpha(alpha)
+        };
+        ctx.declare(Rect::new(0.0, 0.0, viewport[0], viewport[1])).radius(radius).border(Border::new(color, 1.0)).finish();
     }
 
     pub fn backdrop_amount<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {
@@ -2362,7 +2372,11 @@ impl WindowControlsCatalog for CapyTheme {
         _: SurfaceTone,
         state: Interaction,
     ) -> WindowControlsStyle {
-        if shape == ctk::WindowControlShape::Caption { return self.caption_button_style(button, state); }
+        match shape {
+            ctk::WindowControlShape::Caption => return self.caption_button_style(button, state),
+            ctk::WindowControlShape::Breeze => return self.breeze_button_style(button, state),
+            ctk::WindowControlShape::Disc => {}
+        }
         let (m, c) = (&self.metrics, &self.palette);
         let dis = state.contains(Interaction::DISABLED);
         let disc = match class {
@@ -2393,6 +2407,33 @@ impl WindowControlsCatalog for CapyTheme {
 }
 
 impl CapyTheme {
+    fn breeze_button_style(&self, button: ctk::WindowControlButton, state: Interaction) -> WindowControlsStyle {
+        let c = &self.palette;
+        let (dis, pressed, hovered) = (state.is_disabled(), state.is_pressed(), state.is_hovered());
+        let close = button == ctk::WindowControlButton::Close;
+        let backing = self.surface_style(CapySurface::HeaderBar, SurfaceTone::Opaque).tint.with_alpha(1.0);
+        let disc_fill = match (dis, close, pressed, hovered) {
+            (true, ..) | (false, _, false, false) => Color::TRANSPARENT,
+            (false, true, true, _) => BREEZE_CLOSE_PRESSED,
+            (false, true, false, true) => BREEZE_CLOSE_HOVER,
+            (false, false, true, _) => ctk::Lerp::lerp(backing, c.text, 0.3),
+            (false, false, false, true) => c.text,
+        };
+        WindowControlsStyle {
+            disc_fill,
+            disc_border: self.high_contrast_border(),
+            focus_ring: self.focus_ring(state),
+            icon_color: if dis { c.text.with_alpha(CAPTION_GLYPH_INACTIVE) } else if pressed || hovered { backing } else { c.text },
+            icon_size: BREEZE_BUTTON_DISC,
+            disc_padding: 0.0,
+            minimize_icon: "window-breeze-minimize",
+            maximize_icon: "window-breeze-maximize",
+            restore_icon: "window-breeze-restore",
+            close_icon: "window-breeze-close",
+            transition: None,
+        }
+    }
+
     fn caption_button_style(&self, button: ctk::WindowControlButton, state: Interaction) -> WindowControlsStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let (dis, pressed, hovered) = (state.is_disabled(), state.is_pressed(), state.is_hovered());

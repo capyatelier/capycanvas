@@ -300,7 +300,7 @@ impl Component for CapyComponent {
             Self::Launch => crate::launch::build_launch_cover(inputs, out),
             Self::WindowOutline => {
                 let (theme, viewport, chrome) = inputs.read(|ctx| (ctx.frame().theme, ctx.frame().viewport, ctx.frame().chrome));
-                theme.paint_window_outline(out, viewport, chrome.outer_corner_radius);
+                theme.paint_window_outline(out, viewport, chrome.outer_corner_radius, chrome.control_shape);
             }
         }
     }

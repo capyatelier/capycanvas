@@ -10,6 +10,8 @@ use ctk_scene::{Radii, Rect};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
 pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+pub const BREEZE_WINDOW_CORNER_RADIUS: f32 = 5.0;
+const BREEZE_BUTTON_PITCH: f32 = 24.0;
 pub const CAPTION_BUTTON_MAX_HEIGHT: f32 = 48.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -17,6 +19,7 @@ pub enum WindowControlShape {
     #[default]
     Disc,
     Caption,
+    Breeze,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -272,6 +275,7 @@ impl WindowControlMetrics {
         match chrome.control_shape {
             WindowControlShape::Disc => (self.margin, self.spacing, [self.tile; 2]),
             WindowControlShape::Caption => (0.0, 0.0, [CAPTION_BUTTON_WIDTH, (self.tile + 2.0 * self.margin).min(CAPTION_BUTTON_MAX_HEIGHT)]),
+            WindowControlShape::Breeze => (self.margin, 0.0, [BREEZE_BUTTON_PITCH, self.tile]),
         }
     }
 
