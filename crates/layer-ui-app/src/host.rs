@@ -296,7 +296,7 @@ impl HostState {
         if let Some((cs, cp, cd, chc, theme)) = self.cached_theme.borrow().as_ref()
             && *cp == platform && *cd == dark && *chc == high_contrast
             && match (cs, settings_arc) { (Some(a), Some(b)) => Arc::ptr_eq(a, b), (None, None) => true, _ => false }
-        { return theme.with_backdrop(!self.window_active); }
+        { return theme.with_backdrop(layer_ui_kit::theme::Backdrop::for_window(platform, self.window_active)); }
         let theme_enum = if dark { Theme::Dark } else { Theme::Light };
         let computed = match settings_arc {
             Some(s) => CapyTheme::from_palette(&s.palette_for(theme_enum), dark),
@@ -304,7 +304,7 @@ impl HostState {
         }
         .with_high_contrast(high_contrast);
         *self.cached_theme.borrow_mut() = Some((settings_arc.cloned(), platform, dark, high_contrast, computed));
-        computed.with_backdrop(!self.window_active)
+        computed.with_backdrop(layer_ui_kit::theme::Backdrop::for_window(platform, self.window_active))
     }
 
     pub(crate) fn localizer(&self) -> Arc<Localizer> {

@@ -145,6 +145,25 @@ pub const fn default_platform() -> Platform {
     { Platform::Gtk }
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Backdrop {
+    #[default]
+    Active,
+    DimHeader,
+    DimWindowControls,
+}
+
+impl Backdrop {
+    pub const fn for_window(platform: Platform, active: bool) -> Self {
+        match platform {
+            _ if active => Self::Active,
+            Platform::Gtk => Self::DimHeader,
+            Platform::Windows => Self::DimWindowControls,
+            Platform::Web | Platform::WebApple | Platform::Mac | Platform::Ios | Platform::Android => Self::Active,
+        }
+    }
+}
+
 pub fn platform_tag(platform: Platform) -> &'static str {
     match platform {
         Platform::Gtk => "gtk",
@@ -1205,7 +1224,7 @@ pub struct CapyTheme {
     pub palette: CapyPalette,
     pub metrics: CapyMetrics,
     pub high_contrast: bool,
-    pub backdrop: bool,
+    pub backdrop: Backdrop,
     tokens: Tokens,
 }
 
@@ -1304,7 +1323,7 @@ impl CapyTheme {
             palette: capy,
             metrics,
             high_contrast: false,
-            backdrop: false,
+            backdrop: Backdrop::Active,
         }
     }
 
@@ -1320,7 +1339,7 @@ impl CapyTheme {
             palette: capy,
             metrics,
             high_contrast: false,
-            backdrop: false,
+            backdrop: Backdrop::Active,
         }
     }
 
@@ -1331,13 +1350,14 @@ impl CapyTheme {
         self
     }
 
-    pub const fn with_backdrop(mut self, backdrop: bool) -> Self {
+    pub const fn with_backdrop(mut self, backdrop: Backdrop) -> Self {
         self.backdrop = backdrop;
         self
     }
 
     pub fn backdrop_amount<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {
-        ctx.transition_value(("backdrop", part), f32::from(u8::from(self.backdrop)), Some(self.metrics.motion.tint()))
+        let dimmed = self.backdrop == Backdrop::DimHeader;
+        ctx.transition_value(("backdrop", part), f32::from(u8::from(dimmed)), Some(self.metrics.motion.tint()))
     }
 
     pub fn backdrop_sidebar<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> Color {
@@ -2337,11 +2357,13 @@ impl WindowControlsCatalog for CapyTheme {
         } else {
             self.state_tint(disc, state, 0.10, 0.16)
         };
+        let idle = !state.is_hovered() && !state.is_pressed();
+        let dim = dis || (idle && self.backdrop == Backdrop::DimWindowControls);
         WindowControlsStyle {
             disc_fill,
             disc_border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
-            icon_color: if dis { c.secondary_text.with_alpha(0.4) } else { c.text },
+            icon_color: if dim { c.secondary_text.with_alpha(0.4) } else { c.text },
             icon_size: m.icon.md,
             disc_padding: m.window_control_disc_padding,
             minimize_icon: m.icons.name(IconRole::WindowMinimize),

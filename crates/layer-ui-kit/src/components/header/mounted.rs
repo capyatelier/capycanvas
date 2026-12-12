@@ -226,6 +226,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
     let geom = edit.map_or(content.geometry, |drag| &drag.preview().geometry);
     let held = edit.filter(|drag| !drag.is_dropped()).map(|drag| (drag.source(), drag.preview()));
     let (theme, m) = (&f.theme, &f.theme.metrics);
+    let dim = theme.backdrop_content_opacity(out, "header");
     let (size, zen, loc) = (geom.size, content.zen_hidden, model.loc);
     let (fullscreen, editing) = (f.chrome.fullscreen || model.fullscreen, model.editing);
     let (pill_r, mut union_bounds) = (size.tile() * 0.5, Rect::ZERO);
@@ -281,7 +282,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             out.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Grab, controls.hit(P::Item { id, item }));
         }
         'item: {
-        if item == I::Capy { paint_zen(out, controls, &mut union_bounds, ch, rect, GlassState::STILL); break 'item; }
+        if item == I::Capy { out.with_opacity(dim, |out| paint_zen(out, controls, &mut union_bounds, ch, rect, GlassState::STILL)); break 'item; }
         if matches!(item, I::Clock | I::Battery) && !fullscreen && !editing { break 'item; }
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { break 'item; }
@@ -294,7 +295,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         } else if item != I::Space && !grouped {
             paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
         }
-        out.with_effect(f.zen_effect, |out| match item {
+        out.with_effect(f.zen_effect, |out| out.with_opacity(dim, |out| match item {
             I::DocumentTitle => {
                 let tabs = model.tabs;
                 let drag_snap = content.drag.and_then(|(drag, now_ns)| drag.visual_for(tabs, now_ns));
@@ -400,7 +401,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 });
             }
             I::Space | I::Capy => {}
-        });
+        }));
         }
         if let Some(scope) = ghost { scope.end(out); }
     }
@@ -451,7 +452,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         ctk::PickupGhost { rect: bounds_to_rect(preview.held), removing: false }
             .paint(out, theme, |out, rect| super::editor::paint_chip(out, theme, source, rect, loc, Interaction::NONE));
     }
-    let wc = out.with_effect(f.zen_effect, |o| paint_window_controls(controls, o, f, size, !zen, loc, ch));
+    let wc = out.with_effect(f.zen_effect, |o| o.with_opacity(dim, |o| paint_window_controls(controls, o, f, size, !zen, loc, ch)));
     union_non_empty(union_bounds, wc)
 }
 

@@ -1592,6 +1592,50 @@ fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f3
     }
 }
 
+#[test]
+fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_does() {
+    use crate::theme::Backdrop;
+    let hovered = WindowControlButton::Close;
+    for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for platform in layer_ui::Platform::ALL {
+            let theme = base.with_backdrop(Backdrop::for_window(platform, false));
+            let (text, idle_glyph) = (theme.palette.text.0, theme.palette.secondary_text.with_alpha(0.4).0);
+            let (opacity, idle) = match platform {
+                layer_ui::Platform::Gtk => (0.5, text),
+                layer_ui::Platform::Windows => (1.0, idle_glyph),
+                _ => (1.0, text),
+            };
+            let bar = Bar { hover: Some(GalleryPart::WindowControl(hovered)), ..Bar::desktop(1440.0, ROOT) };
+            let (gallery, mut gallery_scene) = bar.mount_scene(&theme);
+            let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities);
+            let mut paint = paint_view_header(&theme, chrome, bar.viewport, Some(hovered));
+            for (name, scene) in [("gallery", &mut gallery_scene), ("paint view", &mut paint)] {
+                scene.effects.resolve();
+                for (part, rect) in &gallery.bar_parts {
+                    let want_tint = match part {
+                        GalleryPart::WindowControl(button) if *button == hovered => text,
+                        GalleryPart::WindowControl(_) => idle,
+                        _ => continue,
+                    };
+                    let case = format!("{platform:?} dark={} {name} {part:?}", theme.palette.dark);
+                    let (tint, effect) = scene.list.commands.iter().find_map(|cmd| match cmd {
+                        DrawCmd::Icon { rect: icon, tint, effect, .. } if icon.intersect(*rect) == *icon => Some((*tint, *effect)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{case}: no glyph"));
+                    assert_eq!(tint, want_tint, "{case}");
+                    assert!((scene.effects.effective_opacity(effect) - opacity).abs() < 1e-4, "{case}: {}", scene.effects.effective_opacity(effect));
+                }
+                let capy = gallery.bar_parts.iter().find(|(part, _)| *part == GalleryPart::Capy).map(|(_, rect)| *rect).expect("capy");
+                let capy_effect = scene.list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::Icon { rect, effect, .. } if rect.intersect(capy) == *rect => Some(*effect),
+                    _ => None,
+                }).expect("capy glyph");
+                assert!((scene.effects.effective_opacity(capy_effect) - opacity).abs() < 1e-4, "{platform:?} {name}: Capy");
+            }
+        }
+    }
+}
+
 fn drawn_within(cmds: &[DrawCmd], area: Rect) -> Vec<String> {
     let inside = |rect: Rect| rect.intersect(area) == rect;
     cmds.iter()
