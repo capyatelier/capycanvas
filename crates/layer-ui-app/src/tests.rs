@@ -12873,6 +12873,30 @@ fn panel_transparency_choices_are_inline_glass_circles_that_pick_a_level() {
     assert_eq!(selected, Some(3));
 }
 
+#[test]
+fn the_system_reducing_transparency_shows_the_choice_at_off_and_keeps_it_from_changing() {
+    use crate::dialogs::DialogItem as D;
+    use layer_ui::{PreferenceId, PreferenceKind, SettingsPage};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let mut session = test_session();
+    session.dispatch(UiAction::SystemTransparencyChanged { reduced: true }).unwrap();
+    session.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    host.build_scene([1200.0, 900.0], 1.0, Some(true), 0);
+    let tree = host.build_accessibility_tree();
+    let option = |index| tree.nodes.iter().find(|(node, _)| *node == dialog_node(D::Preference(PreferenceId::Transparency), T::Option(index))).map(|(_, node)| node.clone()).expect("transparency circle");
+    for index in 0..4 { assert!(option(index).is_disabled(), "option {index} is disabled while the system reduces transparency"); }
+    let selected = |session: &UiSession<DummyRenderer>| session.preferences().unwrap().pages.iter().flat_map(|page| &page.groups).flat_map(|group| &group.rows)
+        .find(|row| row.id == PreferenceId::Transparency).and_then(|row| match row.kind { PreferenceKind::Choice { selected, .. } => Some(selected), _ => None });
+    assert_eq!(selected(&session), Some(0), "the choice shows Off");
+    let saved = session.state().settings.transparency;
+    click_dialog(&mut host, &mut session, dialog_node(D::Preference(PreferenceId::Transparency), T::Option(3)), &mut snap, 1_000_000);
+    assert_eq!((selected(&session), session.state().settings.transparency), (Some(0), saved), "a click on a disabled level changes nothing");
+}
+
 fn click_dialog(host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, node: accesskit::NodeId, snap: &mut Arc<UiSnapshot>, t: u64) {
     let at = node_center(host, node);
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, [1200.0, 900.0], t);

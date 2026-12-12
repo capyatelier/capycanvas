@@ -1690,7 +1690,7 @@ fn color_editor_form<'a>(view: &'a ColorEditorDialogView, display: (f32, SdrRend
     use DialogItem as D;
     let (editor, copy) = (&view.form.editor, &view.form.copy);
     let field = |item, placeholder: &'a str| FormControl::Field { field: fields.field(item), placeholder, unit: "", steps: false };
-    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected, icon: None, ink: None };
+    let chip = |color, label: &'a str, selected| FormChip { swatch: FormSwatch::rgb(color, None), label, selected, icon: None, ink: None, enabled: true };
     if let Some(sheet) = view.sheet.as_ref().filter(|_| editor.route == ColorEditorRoute::Swatches) {
         let mut blocks = vec![cells(vec![cell(D::ColorSearch, &copy.swatch_search, field(D::ColorSearch, &copy.swatch_search), Caption::Hidden, 1.0)])];
         blocks.extend(sheet.empty.as_deref().map(FormBlock::Note));
@@ -1884,7 +1884,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
             let palette = [
                 cells(vec![cell(D::PaperColors, &copy.paper_colors, FormControl::Status { text: &drawer.count, problem: false }, Caption::Before, 1.0)]),
                 FormBlock::Swatches { id: D::PaperColors, layout: SwatchLayout::Grid, editor: None, add: Some((&copy.add_paper_color, drawer.can_add)),
-                    chips: drawer.palette.iter().map(|choice| FormChip { swatch: FormSwatch::rgb(choice.color, None), label: &choice.name, selected: choice.selected, icon: None, ink: None }).collect() },
+                    chips: drawer.palette.iter().map(|choice| FormChip { swatch: FormSwatch::rgb(choice.color, None), label: &choice.name, selected: choice.selected, icon: None, ink: None, enabled: true }).collect() },
             ];
             let Some(form) = OpenDialog::NewDrawing(view, display).color_form() else {
                 return (&copy.paper_color, Form { blocks: std::iter::once(cells(vec![well])).chain(palette).collect() });
@@ -1964,13 +1964,13 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     FormControl::Menu(options.get(*selected as usize).map_or("", String::as_str)),
                 PreferenceKind::Choice { options, selected, presentation: ChoicePresentation::Circles { alphas }, .. } => {
                     chips = Some((SwatchLayout::Inline, options.iter().zip(alphas).enumerate().map(|(index, (label, alphas))| FormChip {
-                        swatch: FormSwatch::glass(*alphas), label, selected: index == *selected as usize, icon: None, ink: None,
+                        swatch: FormSwatch::glass(*alphas), label, selected: index == *selected as usize, icon: None, ink: None, enabled: pref.enabled,
                     }).collect()));
                     FormControl::Value("")
                 }
                 PreferenceKind::Choice { options, selected, icons, .. } => {
                     tiles = Some(options.iter().enumerate().map(|(index, label)| FormEntry {
-                        selected: index == *selected as usize, icon: icons.get(index).map(String::as_str), ..entry(label)
+                        selected: index == *selected as usize, icon: icons.get(index).map(String::as_str), enabled: pref.enabled, ..entry(label)
                     }).collect());
                     FormControl::Value("")
                 }
@@ -1982,7 +1982,7 @@ fn preferences_form<'a>(view: &'a PreferencesView, fields: &'a FormHost<DialogIt
                     chips = Some((layout, swatches.iter().enumerate().map(|(index, swatch)| FormChip {
                         swatch: swatch.color.map_or(FormSwatch { color: ctk_scene::Color::TRANSPARENT, aspect: None, glass: None }, FormSwatch::hex),
                         label: &swatch.label, selected: index == *selected as usize, icon: swatch.icon.as_deref(),
-                        ink: swatch.foreground.map(|hex| layer_ui_kit::color_from_hex(hex, 1.0)),
+                        ink: swatch.foreground.map(|hex| layer_ui_kit::color_from_hex(hex, 1.0)), enabled: pref.enabled,
                     }).collect()));
                     FormControl::Value("")
                 }

@@ -171,7 +171,7 @@ impl FormSwatch {
     pub fn glass(alphas: [f32; 2]) -> Self { Self { color: Color::TRANSPARENT, aspect: None, glass: Some(alphas) } }
 }
 
-pub struct FormChip<'a> { pub swatch: FormSwatch, pub label: &'a str, pub selected: bool, pub icon: Option<&'a str>, pub ink: Option<Color> }
+pub struct FormChip<'a> { pub swatch: FormSwatch, pub label: &'a str, pub selected: bool, pub icon: Option<&'a str>, pub ink: Option<Color>, pub enabled: bool }
 
 pub struct FormSwatchEditor<'a, I> { pub field: FormField<'a, I>, pub placeholder: &'a str }
 
@@ -1268,12 +1268,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                             let top = if suffix { area.y + ((area.height - size) * 0.5).round() } else { area.y + row as f32 * (size + m.f.swatch_gap) };
                             Rect::new(left + column as f32 * (size + m.f.swatch_gap), top, size, size)
                         } else { m.chip(area, index) };
-                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, true, MountedFocus::Button, |r| {
+                        let state = bind_control(ctx, binding, FormPart { item: *id, target: FormTarget::Option(index) }, cell, chip.enabled, MountedFocus::Button, |r| {
                             let mut node = labeled_node(Role::Button, "", chip.label, Some(r));
                             node.set_selected(chip.selected);
                             node
                         });
-                        paint_chip(ctx, theme, chip, cell, state, *layout);
+                        ctx.with_opacity(if chip.enabled { 1.0 } else { theme.metrics.form.disabled_opacity }, |ctx| paint_chip(ctx, theme, chip, cell, state, *layout));
                     }
                     if let Some((label, enabled)) = add {
                         let cell = m.chip(area, chips.len());
@@ -3051,7 +3051,7 @@ mod tests {
             FormBlock::Inline { cells: vec![inline(7, "Pixels", FormControl::Menu("Pixels")).into(), inline(8, "Relative", FormControl::Check(false)).into()], spacing: CellSpacing::Group },
             FormBlock::Note("Current size"),
         ] };
-        let chip = |selected| FormChip { swatch: FormSwatch { color: Color::rgba(0.0, 0.0, 0.0, 1.0), aspect: None, glass: None }, label: "", selected, icon: None, ink: None };
+        let chip = |selected| FormChip { swatch: FormSwatch { color: Color::rgba(0.0, 0.0, 0.0, 1.0), aspect: None, glass: None }, label: "", selected, icon: None, ink: None, enabled: true };
         let swatches = Form { blocks: vec![
             row(9, "Dark theme base color", FormControl::Value("")),
             FormBlock::Swatches { id: 9, chips: (0..4).map(|i| chip(i == 2)).collect(), add: None, layout: SwatchLayout::Inline, editor: None },
