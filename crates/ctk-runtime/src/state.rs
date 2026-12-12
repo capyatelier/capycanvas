@@ -9,7 +9,7 @@ use arc_swap::ArcSwap;
 use ctk::{
     CompositorMotionState, DirectScrollTarget, DoubleClickPolicy, ImeCursorState, ImeEvent,
     KeyModifiers, PointerPhase, PointerSource, PressGrant, ScrollAreaKey,
-    ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, WindowInsets, select_scrollable_index,
+    ScrollFlingAnim, TiledEdges, WindowCapabilities, WindowChromeState, WindowConventions, WindowInsets, select_scrollable_index,
 };
 use ctk_scene::{CursorIcon, HitTestRegions, Rect, SceneTransaction, ScrollId};
 use std::collections::HashMap;
@@ -137,6 +137,7 @@ pub struct ShellLayout {
     pub maximized: bool,
     pub fullscreen: bool,
     pub tiled: TiledEdges,
+    pub conventions: WindowConventions,
     pub capabilities: WindowCapabilities,
     pub double_click: DoubleClickPolicy,
     pub activated: bool,
@@ -159,6 +160,7 @@ impl ShellLayout {
             self.tiled,
             self.capabilities,
         )
+        .with_conventions(self.conventions)
         .with_double_click(self.double_click)
         .with_insets(self.insets)
     }
@@ -178,6 +180,7 @@ impl Default for ShellLayout {
             maximized: false,
             fullscreen: false,
             tiled: TiledEdges::default(),
+            conventions: WindowConventions::default(),
             capabilities: WindowCapabilities::default(),
             double_click: DoubleClickPolicy::default(),
             activated: false,

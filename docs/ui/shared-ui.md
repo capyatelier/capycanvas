@@ -290,8 +290,10 @@ the window width stays the same.
 The ctk header draws the window controls and drag region (`ctk::window_chrome`),
 and the shell starts the system window move; on Wayland, `ctk-wayland` calls
 `xdg_toplevel.move`. The toolkit allocates the full-window canvas, transparent
-header, HUD and panels in one surface. The window frame rounds the outer corners;
-no crop or theme-colored strips hide any canvas area. The optional
+header, HUD and panels in one surface. The window frame rounds the outer corners
+at the radius the shell reports in `ctk::WindowConventions`: 15px by default,
+DWM's 8px on Windows 11, and none on Windows 10 or when the window is maximized,
+snapped or tiled. No crop or theme-colored strips hide any canvas area. The optional
 [panel transparency](panel-transparency.md) blurs behind panels inside the
 canvas renderer rather than in a compositor.
 

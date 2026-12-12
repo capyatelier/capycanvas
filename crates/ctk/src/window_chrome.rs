@@ -9,6 +9,15 @@ use crate::update::{PressGrant, Update};
 use ctk_scene::{Radii, Rect};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct WindowConventions {
+    pub corner_radius: f32,
+}
+
+impl Default for WindowConventions {
+    fn default() -> Self { Self { corner_radius: FLOATING_WINDOW_CORNER_RADIUS } }
+}
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -151,6 +160,11 @@ impl WindowChromeState {
             double_click: DoubleClickPolicy::default(), insets: WindowInsets::default(),
             rtl: false,
         }
+    }
+
+    pub fn with_conventions(self, conventions: WindowConventions) -> Self {
+        let outer_corner_radius = if self.outer_corner_radius > 0.0 { conventions.corner_radius } else { 0.0 };
+        Self { outer_corner_radius, ..self }
     }
 
     pub fn with_double_click(self, double_click: DoubleClickPolicy) -> Self {

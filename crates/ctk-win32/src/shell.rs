@@ -9,7 +9,7 @@ use std::thread::JoinHandle;
 
 use ctk::{
     DoubleClickPolicy, KeyModifiers, MouseButton, OutputScale, PhysicalPx, Point, PointerPhase,
-    PointerSource, PressAuthority, PressGrant, TiledEdges, WindowCapabilities, WindowLogical,
+    PointerSource, PressAuthority, PressGrant, WindowCapabilities, WindowLogical,
 };
 use ctk_scene::{CursorIcon, Rect, WindowPart};
 use ctk_runtime::ime::{ComposedKeys, ImeComposer, ImeEdit};
@@ -31,7 +31,8 @@ use windows::Win32::Foundation::{
     HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
 };
 use windows::Win32::Graphics::Dwm::{
-    DWM_TIMING_INFO, DwmExtendFrameIntoClientArea, DwmFlush, DwmGetCompositionTimingInfo,
+    DWM_TIMING_INFO, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmExtendFrameIntoClientArea, DwmFlush,
+    DwmGetCompositionTimingInfo, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
@@ -59,7 +60,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyCursor, DestroyWindow, DispatchMessageW, GWLP_USERDATA, GWL_STYLE,
     GetClientRect, GetMessageW, GetWindowLongPtrW, GetWindowPlacement, GetWindowRect, HCURSOR, HTCAPTION, HTCLIENT, HTMAXBUTTON,
     HTTOP, IDC_ARROW, IDC_CROSS, IDC_HAND, IDC_IBEAM, IDC_NO, IDC_SIZEALL, IDC_SIZENESW,
-    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
+    IDC_SIZENS, IDC_SIZENWSE, IDC_SIZEWE, IsIconic, IsWindow, IsWindowArranged, IsZoomed, LR_DEFAULTCOLOR, LoadCursorW, MINMAXINFO, MSG,
     NCCALCSIZE_PARAMS, PM_REMOVE, PeekMessageW, PEN_FLAG_BARREL, PEN_FLAG_ERASER, PEN_FLAG_INVERTED, PEN_MASK_PRESSURE,
     PEN_MASK_ROTATION, PEN_MASK_TILT_X, PEN_MASK_TILT_Y, PT_PEN, PT_TOUCH, PostMessageW,
     PostQuitMessage, RegisterClassExW, SC_KEYMENU, SC_RESTORE, SM_CXCURSOR, SM_CXDOUBLECLK, SM_CXPADDEDBORDER,
@@ -93,8 +94,8 @@ use crate::ime::{
 };
 use crate::keys::make_key_press;
 use crate::protocol::{
-    ContactMove, FramelessInsets, SingleInstance, fit_to_work_area, ZOOM_IN_CUR, ZOOM_OUT_CUR, decode_open_paths_payload,
-    extract_cur_resource, normalize_pen_pressure, place_popup_logical,
+    ContactMove, FramelessInsets, SingleInstance, arranged_edges, dwm_window_conventions, fit_to_work_area, ZOOM_IN_CUR,
+    ZOOM_OUT_CUR, decode_open_paths_payload, extract_cur_resource, normalize_pen_pressure, place_popup_logical,
     rotation_deg_to_rad, tilt_deg_to_rad, workspace_work_area,
 };
 
@@ -828,6 +829,7 @@ struct ShellState {
     hwnd_atomic: Arc<AtomicUsize>,
     min_size: [u32; 2],
     scale: f64,
+    conventions: ctk::WindowConventions,
     fullscreen_restore: Option<FullscreenRestore>,
     resizing: bool,
     tracking_mouse_leave: bool,
@@ -1128,7 +1130,8 @@ impl ShellState {
             refresh_hz,
             maximized: unsafe { IsZoomed(self.hwnd) }.as_bool(),
             fullscreen: fullscreen_style(window_style(self.hwnd)),
-            tiled: TiledEdges::default(),
+            tiled: arranged_edges(unsafe { IsWindowArranged(self.hwnd) }.as_bool()),
+            conventions: self.conventions,
             capabilities: caps,
             double_click: system_double_click(self.scale),
             activated: previous.activated,
@@ -2319,6 +2322,9 @@ fn spawn_win32_shell_thread(
                     cyBottomHeight: 0,
                 };
                 let _ = unsafe { DwmExtendFrameIntoClientArea(hwnd, &margins) };
+                let dwm_rounds = unsafe {
+                    DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, std::ptr::from_ref(&DWMWCP_ROUND).cast(), size_of_val(&DWMWCP_ROUND) as u32)
+                }.is_ok();
                 start_maximized = place_default_window(hwnd, client_px);
 
                 let dcomp = Arc::new(Mutex::new(DCompTree::new(hwnd)?));
@@ -2382,6 +2388,7 @@ fn spawn_win32_shell_thread(
                     hwnd_atomic: Arc::clone(&hwnd_for_shell),
                     min_size: config.min_size,
                     scale,
+                    conventions: dwm_window_conventions(dwm_rounds),
                     fullscreen_restore: None,
                     resizing: false,
                     tracking_mouse_leave: false,

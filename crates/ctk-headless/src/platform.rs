@@ -693,6 +693,7 @@ impl ShellBridge {
             maximized: self.window.maximized,
             fullscreen: self.window.fullscreen(),
             tiled: TiledEdges::default(),
+            conventions: ctk::WindowConventions::default(),
             capabilities: WindowCapabilities::default(),
             double_click: ctk::DoubleClickPolicy::default(),
             activated: self.window.activated,

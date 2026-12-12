@@ -472,6 +472,7 @@ impl ShellState {
             maximized: window.maximized,
             fullscreen: window.fullscreen,
             tiled: window.tiled,
+            conventions: ctk::WindowConventions::default(),
             capabilities: window.capabilities,
             activated: true,
             configured: true,

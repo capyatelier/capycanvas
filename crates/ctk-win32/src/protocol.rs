@@ -1,5 +1,5 @@
 use accesskit::{Affine, NodeId, TreeUpdate};
-use ctk::{PlacementRequest, place_anchored};
+use ctk::{PlacementRequest, TiledEdges, WindowConventions, place_anchored};
 use ctk_scene::{Rect, Size};
 use std::path::PathBuf;
 
@@ -155,6 +155,16 @@ impl ContactMove {
 
 const DEFAULT_WORK_AREA_PERCENT: i32 = 80;
 
+const DWM_ROUND_CORNER_RADIUS: f32 = 8.0;
+
+pub(crate) fn dwm_window_conventions(dwm_rounds: bool) -> WindowConventions {
+    WindowConventions { corner_radius: if dwm_rounds { DWM_ROUND_CORNER_RADIUS } else { 0.0 } }
+}
+
+pub(crate) fn arranged_edges(arranged: bool) -> TiledEdges {
+    TiledEdges { left: arranged, right: arranged, top: arranged, bottom: arranged }
+}
+
 pub(crate) fn fills_monitor(requested_client: [i32; 2], monitor: [i32; 4]) -> bool {
     requested_client[0] >= monitor[2] - monitor[0] && requested_client[1] >= monitor[3] - monitor[1]
 }
@@ -258,6 +268,25 @@ pub(crate) fn extract_cur_resource(data: &[u8], target_px: u32) -> Option<Parsed
 mod tests {
     use super::*;
     use accesskit::{Node, Role, TreeId, TreeInfo};
+
+    #[test]
+    fn window_content_follows_the_corners_dwm_draws_at_every_scale() {
+        let layout = |dpi: u32, dwm_rounds: bool, maximized: bool, arranged: bool| ctk_runtime::state::ShellLayout {
+            scale: f64::from(dpi) / 96.0,
+            maximized,
+            tiled: arranged_edges(arranged),
+            conventions: dwm_window_conventions(dwm_rounds),
+            ..Default::default()
+        };
+        for (dpi, dwm_radius_px) in [(96, 8.0), (144, 12.0), (192, 16.0)] {
+            let floating = layout(dpi, true, false, false);
+            assert_eq!(floating.outer_corner_radius() * floating.scale as f32, dwm_radius_px, "{dpi} dpi");
+            assert_eq!(floating.window_chrome().outer_corner_radius, floating.outer_corner_radius());
+            for square in [layout(dpi, true, true, false), layout(dpi, true, false, true), layout(dpi, false, false, false)] {
+                assert_eq!(square.outer_corner_radius(), 0.0, "{dpi} dpi, maximized, snapped or unrounded");
+            }
+        }
+    }
 
     #[test]
     fn default_windows_take_a_centred_share_of_the_work_area_with_the_whole_frame_inside() {
