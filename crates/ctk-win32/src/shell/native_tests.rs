@@ -290,6 +290,22 @@ fn caption_regions_answer_htcaption_while_controls_menus_and_the_resize_band_kee
 }
 
 #[test]
+fn moving_between_the_client_area_and_the_maximize_button_keeps_the_pointer_in_the_window() {
+    let window = NativeWindow::new("ctk.test.maximize-hover");
+    window.on_shell(|cell, _| {
+        let mut state = cell.borrow_mut();
+        (state.tracking_mouse_leave, state.tracking_maximize_leave, state.pointer_in_client) = (false, true, true);
+    });
+    window.message(WM_MOUSELEAVE, 0, 0);
+    window.on_shell(|cell, _| assert!(cell.borrow().pointer_in_client, "the client leave that follows a move onto Maximize keeps its hover"));
+    window.on_shell(|cell, _| cell.borrow_mut().tracking_mouse_leave = true);
+    window.message(WM_NCMOUSELEAVE, 0, 0);
+    window.on_shell(|cell, _| assert!(cell.borrow().pointer_in_client, "the Maximize leave that follows a move into the client keeps its hover"));
+    window.message(WM_MOUSELEAVE, 0, 0);
+    window.on_shell(|cell, _| assert!(!cell.borrow().pointer_in_client, "leaving the window ends the hover"));
+}
+
+#[test]
 fn closing_the_window_menu_or_a_keyboard_move_reports_the_modifiers_held_now() {
     let window = NativeWindow::new("ctk.test.menu-loop-modifiers");
     for msg in [WM_EXITMENULOOP, WM_EXITSIZEMOVE] {

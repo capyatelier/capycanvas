@@ -2179,6 +2179,9 @@ unsafe extern "system" fn wnd_proc(
                 } else {
                     state.tracking_mouse_leave = false;
                 }
+                if state.tracking_maximize_leave || state.tracking_mouse_leave {
+                    return LRESULT(0);
+                }
                 state.pointer_in_client = false;
                 state.applied_cursor = None;
                 let scale = state.scale.max(0.5) as f32;
