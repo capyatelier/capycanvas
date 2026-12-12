@@ -423,7 +423,7 @@ pub(crate) fn base_setting(id: &str) -> &str {
 fn additive_scale(target: BrushTarget) -> Option<f32> {
     match target {
         BrushTarget::Rotation => Some(std::f32::consts::TAU),
-        BrushTarget::ScatterAlong | BrushTarget::ScatterAcross => Some(2.0),
+        BrushTarget::ScatterAlong | BrushTarget::ScatterAcross => Some(layer_core::SCATTER_DYNAMIC_DIAMETERS),
         BrushTarget::Hue
         | BrushTarget::Saturation
         | BrushTarget::Lightness

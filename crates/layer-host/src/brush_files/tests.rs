@@ -130,7 +130,9 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
         .with("Nm  ", txt("NoTex"))
         .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
         .with("useTexture", Value::Boolean(true))
-        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("gone-pat"))));
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("gone-pat"))))
+        .with("useScatter", Value::Boolean(true))
+        .with("scatterDynamics", brvr(5, 20.0, 0.0));
     let folders = vec![vec!["Inks".into(), "Heavy".into()], vec!["Inks".into()], vec![]];
     let v6 = write_v6_folders(2, &[big_sample], &[pat], &[p1, p_missing_tip, p_missing_pat], &folders, true).unwrap();
     let parsed = read_abr(&v6, "studio.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
@@ -153,6 +155,8 @@ fn abr_reads_legacy_v6_10_polarity_rotation_downsample_patterns_folders_and_note
     assert!(parsed.notes.contains(&BrushImportNote::AbrDualBrushFirstTipOnly));
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTips { count: 1 }));
     assert!(parsed.notes.contains(&BrushImportNote::AbrMissingTextures { count: 1 }));
+    assert!(parsed.notes.contains(&BrushImportNote::AbrUnsupportedDynamics), "a scatter driven by an unsupported control must say so");
+    assert_eq!(parsed.manifest.brushes[1].settings.get("scatter_across"), Some(&1.0));
 }
 
 #[test]
@@ -205,6 +209,38 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     assert!((b0.settings["spacing"] - 0.22).abs() < 0.01);
     assert!((b0.settings["angle"] - (-0.5)).abs() < 0.01);
     assert!((b0.settings["size@pressure"] - 0.7).abs() < 0.01);
+}
+
+#[test]
+fn abr_scatter_driven_by_pressure_keeps_its_full_pressure_reach_through_a_round_trip() {
+    let set_uid = PortableId::random();
+    let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+    manifest.sets.push(PackSet { uid: set_uid, tool: layer_ui::Tool::Brush, name: "Spray".into(), origin: None });
+    for (name, axis, fixed, pressure) in [("Pressed", "scatter_across", 0.0, 1.0), ("Ranged", "scatter_across", 1.0, 0.25), ("Along", "scatter_along", 0.0, 1.0)] {
+        let mut settings = stamp_brush_base();
+        settings.insert(axis.into(), fixed);
+        settings.insert(format!("{axis}@pressure"), pressure);
+        manifest.brushes.push(PackBrush {
+            uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
+            name: name.into(), set: Some(PortableSetRef::Own(set_uid)), settings,
+            colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, texture: None, brush_type: None, meta: None,
+        });
+    }
+    let abr_bytes = export_abr(&manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let re = read_abr(&abr_bytes, "spray.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let reach_on = |name: &str, axis: &str| {
+        let settings = &re.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings;
+        let fixed = settings.get(axis).copied().unwrap_or(0.0);
+        let dynamic = settings.get(&format!("{axis}@pressure")).copied().unwrap_or(0.0);
+        (fixed, fixed + dynamic * layer_core::SCATTER_DYNAMIC_DIAMETERS)
+    };
+    let reach = |name: &str| reach_on(name, "scatter_across");
+    let (along_fixed, along_peak) = reach_on("Along", "scatter_along");
+    assert!(along_fixed.abs() < 0.01 && (along_peak - 2.0).abs() < 0.01, "pressure on Along alone must survive export, got {along_fixed}..{along_peak}");
+    let (pressed_fixed, pressed_peak) = reach("Pressed");
+    assert!(pressed_fixed.abs() < 0.01 && (pressed_peak - 2.0).abs() < 0.01, "pressure alone must scatter up to two diameters, got {pressed_fixed}..{pressed_peak}");
+    let (_, ranged_peak) = reach("Ranged");
+    assert!((ranged_peak - 1.5).abs() < 0.01, "a fixed and a pressure scatter must keep their 1.5 diameter peak, got {ranged_peak}");
 }
 
 fn utf16le(s: &str) -> Vec<u8> { s.encode_utf16().flat_map(u16::to_le_bytes).collect() }

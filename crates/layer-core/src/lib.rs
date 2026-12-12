@@ -306,6 +306,7 @@ pub const BRUSH_CURVE_SAMPLES: usize = 16;
 pub const MAX_BRUSH_DIAMETER: f32 = 32_768.0;
 pub const MAX_BRUSH_MAPPINGS: usize = 32;
 pub const MAX_BRUSH_SCATTER_DIAMETERS: f32 = 16.0;
+pub const SCATTER_DYNAMIC_DIAMETERS: f32 = 2.0;
 pub const MAX_BRUSH_STAMP_COUNT: u8 = 100;
 pub const MAX_BRUSH_TIP_IMAGES: usize = 16;
 
@@ -1536,18 +1537,22 @@ impl BrushSnapshot {
     pub fn conservative_radius(&self) -> f32 {
         let (_, diameter_max) = self.target_range(BrushTarget::Diameter);
         let (aspect_min, aspect_max) = self.target_range(BrushTarget::Aspect);
-        let diameter = diameter_max.clamp(0.01, MAX_BRUSH_DIAMETER);
+        let diameter = diameter_max
+            .clamp(self.bounds.minimum_size, self.bounds.maximum_size)
+            .clamp(0.01, MAX_BRUSH_DIAMETER);
         let aspect_min = aspect_min.clamp(0.02, 50.0);
         let aspect_max = aspect_max.clamp(0.02, 50.0);
-        let shape_radius = diameter * 0.5 * (1.0 / aspect_min).max(aspect_max).max(1.0);
-        let scatter = [BrushTarget::ScatterAlong, BrushTarget::ScatterAcross].map(|target| {
-            let (minimum, maximum) = self.target_range(target);
-            minimum.abs().max(maximum.abs())
-        });
+        let extent = diameter * (1.0 / aspect_min).max(aspect_max).max(1.0);
+        let shape_radius = extent * 0.5 * (1.0 + self.shape.size_jitter.abs());
+        let scatter = [
+            (BrushTarget::ScatterAlong, self.path.jitter_along),
+            (BrushTarget::ScatterAcross, self.path.jitter_across),
+        ]
+        .map(|(target, jitter)| (jitter + self.target_range(target).1).max(0.0));
         let scatter_radius = scatter[0]
             .min(MAX_BRUSH_SCATTER_DIAMETERS)
             .hypot(scatter[1].min(MAX_BRUSH_SCATTER_DIAMETERS))
-            * diameter;
+            * extent;
         let contact_extent = self.contact.and_then(|c| c.dry).map_or(1.5, |m|
             m.poses.iter().flat_map(|p| p.radii).fold(1_f32, f32::max) * 1.5);
         shape_radius * contact_extent + scatter_radius + 2.0

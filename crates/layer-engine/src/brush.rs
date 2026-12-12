@@ -1250,23 +1250,7 @@ impl DabGenerator {
         } else {
             point.direction_unwrapped
         } * std::f32::consts::TAU;
-        let (along, across) = if brush.is_stamp() {
-            (
-                finite_or(values.scatter_along, 0.0)
-                    .clamp(-MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_SCATTER_DIAMETERS)
-                    * diameter,
-                finite_or(values.scatter_across, 0.0)
-                    .clamp(-MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_SCATTER_DIAMETERS)
-                    * diameter,
-            )
-        } else {
-            (0.0, 0.0)
-        };
-        let (sin, cos) = direction.sin_cos();
-        let center = Point {
-            x: point.position().x + cos.mul_add(along, -sin * across),
-            y: point.position().y + sin.mul_add(along, cos * across),
-        };
+        let center = point.position();
         let tilt_direction = point.point.tilt[1].atan2(point.point.tilt[0]);
         let tilt = (point.point.tilt[0].hypot(point.point.tilt[1]) / 1.2).clamp(0.0, 1.0);
         let mut rotation = finite_or(values.rotation, brush.angle_radians)
@@ -1519,14 +1503,23 @@ impl DabGenerator {
         let distortion = if brush.execution == layer_core::BrushExecution::Liquify
             && !matches!(brush.deform.mode, layer_core::LiquifyMode::Crystals | layer_core::LiquifyMode::Reconstruct)
             { brush.deform.distortion * 0.1 } else { 0. };
-        let jitter_along = if stamp { brush.path.jitter_along } else { 0.0 };
-        let jitter_across = if stamp { brush.path.jitter_across } else { 0.0 };
-        let max_along = (jitter_along + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
-        let max_across = (jitter_across + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
+        let spread = |jitter: f32, mapped: f32| if stamp { (jitter + finite_or(mapped, 0.0)).max(0.0) } else { 0.0 };
+        let along = spread(brush.path.jitter_along, evaluated.values.scatter_along);
+        let across = spread(brush.path.jitter_across, evaluated.values.scatter_across);
+        let radial = stamp && brush.path.scatter_radial;
+        let (along, across) = if radial {
+            let set = |jitter: f32, target| jitter > 0.0 || brush.mappings.iter().any(|m| m.target == target);
+            let along_set = set(brush.path.jitter_along, layer_core::BrushTarget::ScatterAlong);
+            let across_set = set(brush.path.jitter_across, layer_core::BrushTarget::ScatterAcross);
+            (if along_set || !across_set { along } else { across }, if across_set || !along_set { across } else { along })
+        } else {
+            (along, across)
+        };
+        let max_along = (along + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
+        let max_across = (across + distortion).min(MAX_BRUSH_SCATTER_DIAMETERS) * diameter;
         let bias = if stamp { brush.path.particle_bias.clamp(-1.0, 1.0) } else { 0.0 };
-        let (along, across) = if stamp && brush.path.scatter_radial {
-            let rx = if max_along > 0.0 { max_along } else { max_across };
-            let ry = if max_across > 0.0 { max_across } else { max_along };
+        let (along, across) = if radial {
+            let (rx, ry) = (max_along, max_across);
             let angle = hash_to_unit(hash32(variant ^ 0x68bc_21eb)) * std::f32::consts::TAU;
             let radius =
                 hash_to_unit(hash32(variant ^ 0x02e5_be93)).powf(0.5 * 4.0_f32.powf(bias));
@@ -2873,6 +2866,74 @@ mod tests {
         }
         let heading = dabs[dabs.len() / 2].texture_sign[1];
         assert!(heading.abs() < 0.2, "the stroke travels along the hairs: {heading}");
+    }
+
+    fn scatter_mapping(sensor: BrushSensor, target: BrushTarget) -> BrushMapping {
+        BrushMapping {
+            sensor,
+            target,
+            combine: BrushCombine::Add,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: layer_core::SCATTER_DYNAMIC_DIAMETERS,
+            output_bias: 0.0,
+            curve: BrushCurve::LINEAR,
+        }
+    }
+
+    fn scattered_dabs(brush: &BrushSnapshot, pressure: f32, tilt: f32) -> Vec<Dab> {
+        let mut generator = DabGenerator::default();
+        generator.reset_for_stroke(StrokeId(19), brush);
+        let mut dabs = Vec::new();
+        for (x, micros) in [(0.0, 0), (400.0, 40_000)] {
+            let mut sample = point(x, pressure, micros);
+            sample.tilt = [tilt, 0.0];
+            generator.append(sample, brush, &mut dabs);
+        }
+        generator.finish(brush, &mut dabs);
+        dabs
+    }
+
+    #[test]
+    fn a_pressure_mapping_on_scatter_spreads_dabs_both_ways_within_the_stroke_bounds() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.diameter = 10.0;
+        brush.spacing = 0.2;
+        brush.path.jitter_across = 0.0;
+        brush.mappings = std::sync::Arc::from([scatter_mapping(BrushSensor::Pressure, BrushTarget::ScatterAcross)]);
+        let offsets = |brush: &BrushSnapshot, pressure: f32| scattered_dabs(brush, pressure, 0.0).iter().map(|dab| dab.center.y).collect::<Vec<_>>();
+        let light = offsets(&brush, 0.1);
+        let firm = offsets(&brush, 1.0);
+        let spread = |offsets: &[f32]| offsets.iter().map(|y| y.abs()).sum::<f32>() / offsets.len() as f32;
+        assert!(firm.iter().any(|&y| y > 2.0) && firm.iter().any(|&y| y < -2.0), "firm pressure must scatter to both sides: {firm:?}");
+        assert!(spread(&firm) > 4.0 * spread(&light), "pressure must widen the scatter: light {} firm {}", spread(&light), spread(&firm));
+        brush.bounds.minimum_size = 30.0;
+        brush.shape.size_jitter = 1.0;
+        let reach = brush.conservative_radius();
+        let dabs = scattered_dabs(&brush, 1.0, 0.0);
+        assert!(dabs.iter().any(|dab| dab.center.y.abs() > 30.0), "dabs held to the minimum size must scatter by it");
+        assert!(
+            dabs.iter().all(|dab| dab.center.y.abs() + dab.radii[0].max(dab.radii[1]) <= reach),
+            "scattered dabs must stay inside the stroke's bounds ({reach})"
+        );
+    }
+
+    #[test]
+    fn a_mapped_radial_spray_grows_smoothly_from_zero() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.diameter = 100.0;
+        brush.spacing = 0.2;
+        brush.path.scatter_radial = true;
+        brush.path.particle_bias = 0.0;
+        brush.path.jitter_along = 1.0;
+        brush.path.jitter_across = 0.0;
+        brush.mappings = std::sync::Arc::from([scatter_mapping(BrushSensor::TiltMagnitude, BrushTarget::ScatterAcross)]);
+        let upright = scattered_dabs(&brush, 1.0, 0.0);
+        let leaning = scattered_dabs(&brush, 1.0, 0.01);
+        assert_eq!(upright.len(), leaning.len());
+        let jump = upright.iter().zip(&leaning).map(|(a, b)| (a.center.y - b.center.y).abs()).fold(0.0, f32::max);
+        assert!(jump < 3.0, "a 0.01 tilt must move a radial spray's dabs by at most 0.02 diameters, moved {jump} px");
+        assert!(upright.iter().any(|dab| (dab.center.x - upright[0].center.x).abs() > 0.0), "the spray still scatters along the stroke");
     }
 
     #[test]

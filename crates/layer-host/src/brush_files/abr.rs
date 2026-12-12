@@ -8,7 +8,7 @@ use layer_core::paper::paper_id_from_asset;
 use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
-    BrushTip, DefaultBrushPreset, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS,
+    BrushTip, DefaultBrushPreset, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
     MAX_PAPER_IMAGE_EXTENT,
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
@@ -411,11 +411,14 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 let (sc, amt, _, sf) = dynamic_spec(desc_obj(preset, "scatterDynamics"));
                 let reach = (amt * 5.0).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS);
                 if reach > 0.0 {
-                    settings.insert("scatter_across".into(), reach);
-                    apply_control(&mut settings, "scatter_across", sc, 1.0, sf, &mut notes);
-                    if desc_bool(preset, "bothAxes") == Some(true) {
-                        settings.insert("scatter_along".into(), reach);
-                        apply_control(&mut settings, "scatter_along", sc, 1.0, sf, &mut notes);
+                    let controlled = matches!(sc, 1..=4);
+                    if sc != 0 && !controlled { push_note(&mut notes, BrushImportNote::AbrUnsupportedDynamics); }
+                    let dynamic = if controlled { (reach / SCATTER_DYNAMIC_DIAMETERS).min(1.0) } else { 0.0 };
+                    let fixed = reach - dynamic * SCATTER_DYNAMIC_DIAMETERS;
+                    let both = desc_bool(preset, "bothAxes") == Some(true);
+                    for axis in std::iter::once("scatter_across").chain(both.then_some("scatter_along")) {
+                        if fixed > 0.0 { settings.insert(axis.into(), fixed); }
+                        apply_control(&mut settings, axis, sc, dynamic, sf, &mut notes);
                     }
                 }
                 let cnt = desc_num(preset, "Cnt ").map_or(1.0, |v| v.round().clamp(1.0, 16.0) as f32);
@@ -689,7 +692,10 @@ pub fn export_abr(
         let use_tip_dyn = sz_c != 0 || snap.shape.size_jitter > 0.0 || ang_c != 0 || snap.shape.rotation_jitter > 0.0
             || rd_c != 0 || rd_j > 0.0 || snap.shape.flip_x_probability > 0.0 || snap.shape.flip_y_probability > 0.0;
         let use_paint_dyn = op_c != 0 || op_j > 0.0 || fl_c != 0 || fl_j > 0.0;
-        let use_scatter = snap.path.jitter_across > 0.0 || snap.path.jitter_along > 0.0 || snap.shape.count > 1;
+        let reach = |jitter: f32, target| jitter + snap.target_range(target).1.max(0.0);
+        let along_reach = reach(snap.path.jitter_along, BrushTarget::ScatterAlong);
+        let across_reach = reach(snap.path.jitter_across, BrushTarget::ScatterAcross);
+        let use_scatter = across_reach > 0.0 || along_reach > 0.0 || snap.shape.count > 1;
         let mut preset = Descriptor::new("brushPreset")
             .with("Nm  ", abr_text(&b.name))
             .with("Brsh", Value::Descriptor(brsh))
@@ -708,11 +714,15 @@ pub fn export_abr(
                 .with("flipY", Value::Boolean(snap.shape.flip_y_probability > 0.0));
         }
         if use_scatter {
-            let scatter = snap.path.jitter_across.max(snap.path.jitter_along) / 5.0;
-            let (sc_c, _, _) = mapping_for(&snap, BrushTarget::ScatterAcross);
+            let scatter = across_reach.max(along_reach) / 5.0;
+            let sc_c = [BrushTarget::ScatterAcross, BrushTarget::ScatterAlong]
+                .into_iter()
+                .map(|target| mapping_for(&snap, target).0)
+                .find(|&ctrl| ctrl != 0)
+                .unwrap_or(0);
             let (cc, _, _) = mapping_for(&snap, BrushTarget::Count);
             preset = preset
-                .with("bothAxes", Value::Boolean(snap.path.jitter_along > 0.0))
+                .with("bothAxes", Value::Boolean(along_reach > 0.0))
                 .with("scatterDynamics", brvr(sc_c, scatter, 0.0, snap.path.fade_steps))
                 .with("Cnt ", Value::Double(f64::from(snap.shape.count.clamp(1, 16))))
                 .with("countDynamics", brvr(cc, snap.shape.count_jitter, 0.0, snap.path.fade_steps));
