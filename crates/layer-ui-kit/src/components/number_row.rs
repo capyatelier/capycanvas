@@ -811,29 +811,13 @@ impl RangeSliderRow<'_> {
 mod tests {
     use super::*;
     use ctk::widget::number_field::NumberFieldPolicy;
+    use crate::components::capture;
     use ctk::{
-        Component, Components, KeyModifiers, KeyPress, MouseButton, NumericControlAction,
-        NumericControlsState, NumericFieldBegin, NumericRangeBegin, PointerEvent, PointerPhase,
-        SceneAssembly,
+        KeyModifiers, KeyPress, MouseButton, NumericControlAction, NumericControlsState, NumericFieldBegin,
+        NumericRangeBegin, PointerEvent, PointerPhase,
     };
-    use ctk_scene::{DrawCmd, TransformTree};
+    use ctk_scene::DrawCmd;
     use layer_ui::UI_TEXT_PX;
-
-    struct PaintProbe<F>(Option<F>);
-    impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintProbe<F> {
-        type Key = u8;
-        type BuildCtx<'a> = ();
-        type EventCtx<'a> = ();
-        type Target = ();
-        type Msg = ();
-        fn key(&self) -> u8 { 0 }
-
-        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
-            if let Some(f) = self.0.take() {
-                f(out);
-            }
-        }
-    }
 
     #[test]
     fn popover_sliders_paint_the_libadwaita_scale_with_an_accent_fill_and_a_shadowed_knob() {
@@ -848,18 +832,6 @@ mod tests {
         assert!(focused.iter().any(|cmd| matches!(cmd, DrawCmd::StrokeQuad { rect, width, offset, .. } if rect.width == 18. && *width == 2. && *offset == -1.)), "the focus ring hugs the knob like libadwaita's slider outline");
         let (_, panel) = capture([300., 60.], |ctx| paint_inline_slider(ctx, &theme, InlineSlider { rect: Rect::new(10., 10., 220., 32.), numeric: &numeric, value: 0.5, state: Interaction::default(), scale: false }, |_, _, _| TransformId::ROOT));
         assert!(!panel.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if *fill == c.accent.0)));
-    }
-
-    fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
-        let mut out = None;
-        let mut comps = Components::new();
-        comps.push(PaintProbe(Some(|ctx: &mut PaintCtx<'_, (), u8>| {
-            out = Some(f(ctx));
-        })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.0, 0.0);
-        let mut target = assembly.splice_target();
-        comps.build_scene(&(), size, 1.0, &mut target);
-        (out.unwrap(), assembly.list.commands)
     }
 
     #[test]

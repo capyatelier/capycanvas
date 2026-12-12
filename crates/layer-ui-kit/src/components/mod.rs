@@ -28,3 +28,35 @@ pub mod tooltip;
 pub enum ElementKind {
     TextRun, Slider, Toggle, Segmented, MenuButton, Icon, ListRow, Button, CustomDrawing, Separator,
 }
+
+#[cfg(test)]
+struct PaintProbe<F>(Option<F>);
+
+#[cfg(test)]
+impl<F: FnOnce(&mut ctk::PaintCtx<'_, (), u8>)> ctk::Component for PaintProbe<F> {
+    type Key = u8;
+    type BuildCtx<'a> = ();
+    type EventCtx<'a> = ();
+    type Target = ();
+    type Msg = ();
+    fn key(&self) -> u8 { 0 }
+
+    fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut ctk::PaintCtx<'_, (), u8>) {
+        if let Some(f) = self.0.take() {
+            f(out);
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut ctk::PaintCtx<'_, (), u8>) -> R) -> (R, Vec<ctk_scene::DrawCmd>) {
+    let mut out = None;
+    let mut comps = ctk::Components::new();
+    comps.push(PaintProbe(Some(|ctx: &mut ctk::PaintCtx<'_, (), u8>| {
+        out = Some(f(ctx));
+    })));
+    let mut assembly = ctk::SceneAssembly::new(ctk_scene::TransformTree::new(), size, 1.0, 0.0);
+    let mut target = assembly.splice_target();
+    comps.build_scene(&(), size, 1.0, &mut target);
+    (out.unwrap(), assembly.list.commands)
+}

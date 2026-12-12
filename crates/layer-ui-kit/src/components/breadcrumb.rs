@@ -1,7 +1,7 @@
 use std::ops::Range;
 
 use ctk::{ButtonCatalog, Interaction, PaintCtx, TypeStyle};
-use ctk_scene::{Color, Radii, Rect, ShapeKind, TextAlign, TextTruncate};
+use ctk_scene::{Color, Radii, Rect, TextAlign, TextTruncate};
 
 use crate::metrics::breadcrumb as bm;
 use crate::CapyTheme;
@@ -16,8 +16,6 @@ pub struct BreadcrumbTokens {
     pub current_color: Color,
     pub separator_color: Color,
     pub separator_icon: &'static str,
-    pub radius: f32,
-    pub shape: ShapeKind,
 }
 
 impl CapyTheme {
@@ -30,8 +28,6 @@ impl CapyTheme {
             current_color: c.text,
             separator_color: c.secondary_text,
             separator_icon: crate::CAPY_ICONS.submenu_arrow,
-            radius: m.radius.input,
-            shape: m.radius.corner_shape,
         }
     }
 }
@@ -151,12 +147,12 @@ pub fn paint_crumb<T, O>(
 ) {
     let tokens = theme.breadcrumb_tokens();
     if let Some(state) = state {
-        let focus = theme.button_style(crate::CapyButton::Ghost, ctx.tone, state).focus_ring;
+        let ghost = theme.button_style(crate::CapyButton::Ghost, ctx.tone, state);
         ctx.declare(rect)
-            .shape(tokens.shape)
-            .radii(Radii::uniform(tokens.radius))
+            .shape(ghost.shape)
+            .radii(Radii::uniform(ghost.radius))
             .fill(theme.flat_tint(state))
-            .focus_ring(focus)
+            .focus_ring(ghost.focus_ring)
             .finish();
     }
     let (style, color) = if current { (tokens.current, tokens.current_color) } else { (tokens.text, tokens.color) };
@@ -224,5 +220,15 @@ mod tests {
         assert_eq!(crumb_target(&crumbs, &collapsed), Some(1));
         assert_eq!(crumb_target(&crumbs, &CrumbPlace::Segment { index: 0, rect: Rect::ZERO }), None);
         assert_eq!(crumb_target(&crumbs, &CrumbPlace::Segment { index: 2, rect: Rect::ZERO }), None);
+    }
+
+    #[test]
+    fn a_hovered_crumb_takes_the_ghost_button_squircle() {
+        let theme = CapyTheme::light_default();
+        let rect = Rect::new(10.0, 10.0, 120.0, 34.0);
+        let (_, cmds) = crate::components::capture([200.0, 60.0], |ctx| paint_crumb(ctx, &theme, rect, "Studies", false, Some(ctk::Interaction::HOVER), false));
+        let ghost = theme.button_style(crate::CapyButton::Ghost, ctk::SurfaceTone::default(), ctk::Interaction::HOVER);
+        assert!(cmds.iter().any(|cmd| matches!(cmd, ctk_scene::DrawCmd::QuadSdf { rect: painted, radii, shape, .. }
+            if *painted == rect && *shape == ghost.shape && *radii == Radii::uniform(ghost.radius))), "{cmds:?}");
     }
 }

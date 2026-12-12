@@ -601,37 +601,9 @@ pub fn slider_bookmarks_for(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use ctk::{Component, Components, SceneAssembly};
-    use ctk_scene::{DrawCmd, TransformTree};
+    use crate::components::capture;
+    use ctk_scene::DrawCmd;
     use layer_ui::UiLanguage;
-
-    struct PaintProbe<F>(Option<F>);
-    impl<F: FnOnce(&mut PaintCtx<'_, (), u8>)> Component for PaintProbe<F> {
-        type Key = u8;
-        type BuildCtx<'a> = ();
-        type EventCtx<'a> = ();
-        type Target = ();
-        type Msg = ();
-        fn key(&self) -> u8 { 0 }
-
-        fn build(&mut self, _: &mut ctk::BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, (), u8>) {
-            if let Some(f) = self.0.take() {
-                f(out);
-            }
-        }
-    }
-
-    fn capture<R>(size: [f32; 2], f: impl FnOnce(&mut PaintCtx<'_, (), u8>) -> R) -> (R, Vec<DrawCmd>) {
-        let mut out = None;
-        let mut comps = Components::new();
-        comps.push(PaintProbe(Some(|ctx: &mut PaintCtx<'_, (), u8>| {
-            out = Some(f(ctx));
-        })));
-        let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.0, 0.0);
-        let mut target = assembly.splice_target();
-        comps.build_scene(&(), size, 1.0, &mut target);
-        (out.unwrap(), assembly.list.commands)
-    }
 
     #[test]
     fn only_standalone_brush_sliders_fit_the_cross_axis() {
