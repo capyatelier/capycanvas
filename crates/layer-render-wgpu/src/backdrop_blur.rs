@@ -398,6 +398,12 @@ impl BackdropBlur {
         self.cache.as_ref().map(|(texture,_)| (texture,self.reprojection))
     }
 
+    pub fn cached_unrotated(&self) -> Option<(&wgpu::Texture, Affine)> {
+        let [width, height] = self.extent.map(|v| v as f32);
+        let logical = if self.turns % 2 == 1 { [height, width] } else { [width, height] };
+        self.cached().map(|(texture, reprojection)| (texture, surface_rotation(self.turns, logical).then(reprojection)))
+    }
+
     fn bind(&self, device: &wgpu::Device, texture: &wgpu::Texture) -> wgpu::BindGroup {
         crate::bindings::group(device, "backdrop blur", &self.layout, [
             wgpu::BindingResource::TextureView(&texture.create_view(&Default::default())),

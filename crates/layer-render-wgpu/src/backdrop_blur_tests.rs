@@ -320,6 +320,28 @@ fn held_artwork_damage_refreshes_the_glass_on_release() {
 }
 
 #[test]
+fn published_blur_maps_unrotated_chrome_pixels_on_rotated_surfaces() {
+    let size = [128, 64];
+    let r = document(size);
+    let logical = region([8., 8., 24., 16.], [4.; 4]);
+    let centre = Point { x: 20., y: 16. };
+    for turns in 0..4 {
+        let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
+        let surface = texture(&r, buffer);
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_surface_rotation(turns);
+        presenter.set_backdrop(&r, std::slice::from_ref(&logical), Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, 0.), [0., 0., 0., 1.]).unwrap();
+        let (_, published, _) = presenter.cached_backdrop().expect("rendered blur cache");
+        let [x, y, w, h] = logical.rotated(turns, size.map(|v| v as f32)).bounds;
+        let p = published.map(centre);
+        assert!(p.x > x && p.x < x + w && p.y > y && p.y < y + h,
+            "turn {turns}: the chrome pixel {centre:?} samples the cache at {p:?}, outside the region's blur at {:?}", [x, y, w, h]);
+    }
+}
+
+#[test]
 fn regions_follow_the_surface_rotation() {
     let logical = region([10., 5., 20., 10.], [1., 2., 3., 4.]);
     let size = [100., 50.];

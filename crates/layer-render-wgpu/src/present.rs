@@ -1298,7 +1298,7 @@ impl ViewportPresenter {
     pub fn surface_color(&self) -> SdrSurfaceColor { self.color }
 
     pub fn cached_backdrop(&self) -> Option<(&wgpu::Texture, layer_core::Affine, SdrSurfaceColor)> {
-        self.backdrop.as_ref()?.cached().map(|(texture, transform)| (texture, transform, self.color))
+        self.backdrop.as_ref()?.cached_unrotated().map(|(texture, transform)| (texture, transform, self.color))
     }
 
     pub fn damage_area_pixels(&self) -> u64 { self.presented_area }
