@@ -95,6 +95,7 @@ pub(crate) enum ComponentKey {
     Gallery,
     TransitionHero,
     Launch,
+    WindowOutline,
 }
 
 pub(crate) type SceneHits = OwnedHits<LocalHit, ComponentKey>;

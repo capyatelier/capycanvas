@@ -47,6 +47,9 @@ use wayland_client::protocol::wl_registry::{self, WlRegistry};
 use wayland_client::protocol::wl_seat::{self, WlSeat};
 use wayland_client::protocol::wl_shm::{self, WlShm};
 use wayland_client::protocol::wl_shm_pool::WlShmPool;
+use wayland_client::protocol::wl_subcompositor::WlSubcompositor;
+use wayland_client::protocol::wl_subsurface::WlSubsurface;
+use crate::frame_shadow::{FrameShadow, FrameSliceTag};
 use wayland_client::protocol::wl_surface::{self, WlSurface};
 use wayland_client::protocol::wl_touch::{self, WlTouch};
 use wayland_client::{Connection, Dispatch, Proxy, QueueHandle, WEnum, delegate_noop};
@@ -201,12 +204,13 @@ pub(crate) fn resize_edge_for_layout(layout: &ShellLayout, pos: [f32; 2]) -> Opt
     }
     let w = layout.logical_size()[0] as f32;
     let h = layout.logical_size()[1] as f32;
+    let reach = crate::frame_shadow::RESIZE_REACH;
     if !pos[0].is_finite()
         || !pos[1].is_finite()
-        || pos[0] < 0.0
-        || pos[1] < 0.0
-        || pos[0] > w
-        || pos[1] > h
+        || pos[0] < -reach
+        || pos[1] < -reach
+        || pos[0] >= w + reach
+        || pos[1] >= h + reach
     {
         return None;
     }
@@ -650,8 +654,8 @@ pub(crate) fn fallback_cursor_image(icon: CursorIcon) -> Option<CursorImage> {
     Some(canvas.into_image(hotspot))
 }
 
-fn create_cursor_shm_file(bytes: &[u8]) -> Option<std::fs::File> {
-    let raw_fd = unsafe { libc::memfd_create(c"ctk-wayland-cursor".as_ptr(), libc::MFD_CLOEXEC) };
+pub(crate) fn create_shm_file(bytes: &[u8]) -> Option<std::fs::File> {
+    let raw_fd = unsafe { libc::memfd_create(c"ctk-wayland-shm".as_ptr(), libc::MFD_CLOEXEC) };
     if raw_fd < 0 {
         return None;
     }
@@ -662,6 +666,12 @@ fn create_cursor_shm_file(bytes: &[u8]) -> Option<std::fs::File> {
 
 #[derive(Clone, Copy, Debug)]
 struct CursorSurfaceTag;
+
+#[derive(Clone, Copy, Debug)]
+struct FramePointer {
+    slice: usize,
+    local: [f32; 2],
+}
 
 struct ShmCursorPool {
     pool: WlShmPool,
@@ -681,7 +691,7 @@ impl ShmCursorPool {
                 packed.extend_from_slice(&pixel.to_ne_bytes());
             }
         }
-        let file = create_cursor_shm_file(&packed)?;
+        let file = create_shm_file(&packed)?;
         let pool = shm.create_pool(file.as_fd(), packed.len() as i32, qh, ());
         Some(Self {
             pool,
@@ -1625,6 +1635,7 @@ struct WaylandCompositorPlatform {
     tooltip_surface: WlSurface,
     tooltip_viewport: Option<WpViewport>,
     popup_cleared: calloop::channel::Sender<(PopupSlot, u64)>,
+    frame_shadow: Option<Arc<FrameShadow<ShellState>>>,
 }
 
 impl CompositorPlatform for WaylandCompositorPlatform {
@@ -1641,7 +1652,9 @@ impl CompositorPlatform for WaylandCompositorPlatform {
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_runtime::platform::CommitConfigure>> {
         let xdg_surface = self.xdg_surface.clone();
         let conn = self.conn.clone();
+        let frame_shadow = self.frame_shadow.clone();
         Some(Arc::new(move |serial, logical| {
+            if let Some(shadow) = &frame_shadow { shadow.apply(logical); }
             xdg_surface.set_window_geometry(0, 0, logical[0] as i32, logical[1] as i32);
             if serial != 0 {
                 xdg_surface.ack_configure(serial);
@@ -1824,6 +1837,8 @@ struct ShellState {
     wl_compositor: WlCompositor,
     shm: Option<WlShm>,
     shm_cursor_pool: Option<ShmCursorPool>,
+    frame_shadow: Option<Arc<FrameShadow<ShellState>>>,
+    frame_pointer: Option<FramePointer>,
     wm_base: XdgWmBase,
     surface: WlSurface,
     xdg_surface: XdgSurface,
@@ -1910,11 +1925,11 @@ impl ShellState {
         let Some(pointer) = self.pointer.as_ref() else {
             return;
         };
-        let on_popup = self.router.pointer_surface().is_some();
-        let resize_edge = if on_popup || self.router.has_pointer_capture() {
-            None
-        } else {
-            self.resize_edge_at(self.router.pointer_logical())
+        let on_popup = self.frame_pointer.is_none() && self.router.pointer_surface().is_some();
+        let resize_edge = match self.frame_pointer {
+            Some(frame) => self.resize_edge_at(self.frame_position(frame.slice, frame.local)),
+            None if on_popup || self.router.has_pointer_capture() => None,
+            None => self.resize_edge_at(self.router.pointer_logical()),
         };
         let next = resolve_effective_cursor(on_popup, resize_edge, self.desired_cursor.for_device(ctk::CursorDevice::Pointer));
         let mut target = WaylandPointerCursorTarget {
@@ -1934,6 +1949,14 @@ impl ShellState {
 
     fn seat_id(&self) -> u32 {
         self.seat.as_ref().map_or(0, |s| s.id().protocol_id())
+    }
+
+    fn frame_slice(&self, surface: &WlSurface) -> Option<usize> {
+        self.frame_shadow.as_ref()?.slice_of(surface)
+    }
+
+    fn frame_position(&self, slice: usize, local: [f32; 2]) -> [f32; 2] {
+        crate::frame_shadow::window_position(slice, local, self.shared.shell.layout.load().logical_size())
     }
 
     fn classify_popup_surface(&self, surface: &WlSurface) -> Option<PopupSurface> {
@@ -2211,8 +2234,14 @@ impl ShellState {
             double_click: ctk::DoubleClickPolicy::default(),
             activated: self.pending_activated,
             configured,
+            conventions: ctk::WindowConventions { outline: true, ..Default::default() },
             ..ShellLayout::default()
         }));
+        if let Some(shadow) = &self.frame_shadow {
+            if let Some(shm) = &self.shm { shadow.prepare_scale(shm, self.scale); }
+            let floating = !self.pending_maximized && !self.pending_fullscreen && !self.pending_tiled.any();
+            shadow.set_window_state(floating, self.pending_activated);
+        }
     }
 
     fn send_configure(&self, serial: u32, resizing: bool, input_ns: u64) {
@@ -2518,6 +2547,7 @@ fn run_shell(
         .bind(&qh, 1..=6, ())
         .map_err(|e| e.to_string())?;
     let viewporter: Option<WpViewporter> = globals.bind(&qh, 1..=1, ()).ok();
+    let subcompositor: Option<WlSubcompositor> = globals.bind(&qh, 1..=1, ()).ok();
     let fractional_mgr: Option<WpFractionalScaleManagerV1> = globals.bind(&qh, 1..=1, ()).ok();
     let presentation: Option<WpPresentation> = globals.bind(&qh, 1..=1, ()).ok();
     let tablet_manager: Option<ZwpTabletManagerV2> = globals.bind(&qh, 1..=1, ()).ok();
@@ -2558,6 +2588,12 @@ fn run_shell(
         .map(|mgr| mgr.get_fractional_scale(&surface, &qh, ()));
     let xdg_surface = wm_base.get_xdg_surface(&surface, &qh, ());
     let xdg_toplevel = xdg_surface.get_toplevel(&qh, ());
+    let frame_shadow = match (&subcompositor, &viewporter, &shm) {
+        (Some(subcompositor), Some(viewporter), Some(_)) => {
+            Some(Arc::new(FrameShadow::new(&wl_compositor, subcompositor, viewporter, &surface, &qh)))
+        }
+        _ => None,
+    };
     let _export = globals.bind::<ZxdgExporterV2, _, _>(&qh, 1..=1, ()).ok()
         .map(|exporter| exporter.export_toplevel(&surface, &qh, ()));
     xdg_toplevel.set_title(config.title);
@@ -2626,6 +2662,7 @@ fn run_shell(
         tooltip_surface: tooltip_surface.clone(),
         tooltip_viewport: tooltip_viewport.clone(),
         popup_cleared,
+        frame_shadow: frame_shadow.clone(),
     });
 
     let router = InputRouter::new(shared.clone(), comp_tx.clone(), ui_tx.clone());
@@ -2649,6 +2686,8 @@ fn run_shell(
         wl_compositor,
         shm,
         shm_cursor_pool: None,
+        frame_shadow,
+        frame_pointer: None,
         wm_base,
         surface: surface.clone(),
         xdg_surface,
@@ -2813,6 +2852,8 @@ delegate_noop!(ShellState: ignore WlRegion);
 delegate_noop!(ShellState: ignore WlShm);
 delegate_noop!(ShellState: ignore WlShmPool);
 delegate_noop!(ShellState: ignore WlBuffer);
+delegate_noop!(ShellState: ignore WlSubcompositor);
+delegate_noop!(ShellState: ignore WlSubsurface);
 delegate_noop!(ShellState: ignore WpViewporter);
 delegate_noop!(ShellState: ignore ZxdgExporterV2);
 delegate_noop!(ShellState: ignore ZxdgOutputManagerV1);
@@ -2840,6 +2881,10 @@ delegate_noop!(ShellState: ignore ZwpTextInputManagerV3);
 delegate_noop!(ShellState: ignore WpCursorShapeManagerV1);
 delegate_noop!(ShellState: ignore WpCursorShapeDeviceV1);
 delegate_noop!(ShellState: ignore XdgPositioner);
+
+impl Dispatch<WlSurface, FrameSliceTag> for ShellState {
+    fn event(_: &mut Self, _: &WlSurface, _: wl_surface::Event, _: &FrameSliceTag, _: &Connection, _: &QueueHandle<Self>) {}
+}
 
 impl Dispatch<WlSurface, CursorSurfaceTag> for ShellState {
     fn event(
@@ -3349,7 +3394,37 @@ impl Dispatch<WlPointer, ()> for ShellState {
         _qh: &QueueHandle<Self>,
     ) {
         if state.pointer.as_ref() != Some(proxy) { return; }
+        if state.frame_pointer.is_some() && !matches!(event,
+            wl_pointer::Event::Enter { .. } | wl_pointer::Event::Leave { .. } | wl_pointer::Event::Motion { .. } | wl_pointer::Event::Button { .. })
+        {
+            return;
+        }
         match event {
+            wl_pointer::Event::Enter {
+                serial,
+                surface,
+                surface_x,
+                surface_y,
+            } if let Some(slice) = state.frame_slice(&surface) => {
+                state.frame_pointer = Some(FramePointer { slice, local: [surface_x as f32, surface_y as f32] });
+                state.pointer_cursor.on_enter(serial);
+                state.apply_pointer_cursor(conn);
+            }
+            wl_pointer::Event::Motion { surface_x, surface_y, .. } if let Some(frame) = state.frame_pointer => {
+                state.frame_pointer = Some(FramePointer { local: [surface_x as f32, surface_y as f32], ..frame });
+                state.apply_pointer_cursor(conn);
+            }
+            wl_pointer::Event::Leave { .. } if state.frame_pointer.take().is_some() => {
+                state.pointer_cursor.on_leave();
+            }
+            wl_pointer::Event::Button { serial, time, button, state: WEnum::Value(btn_state) } if let Some(frame) = state.frame_pointer => {
+                let event_ns = state.pointer_clock.timestamp_ns(time, monotonic_ns());
+                if btn_state == wl_pointer::ButtonState::Pressed && button == 272
+                    && let Some(edge) = state.resize_edge_at(state.frame_position(frame.slice, frame.local))
+                {
+                    state.start_interactive_resize(edge, serial, event_ns, conn);
+                }
+            }
             wl_pointer::Event::Enter {
                 serial,
                 surface,
@@ -3528,7 +3603,11 @@ impl Dispatch<WlTouch, ()> for ShellState {
         match event {
             wl_touch::Event::Down { serial, time, surface, id, x, y } => {
                 let event_ns = state.touch_clock.timestamp_ns(time, now);
-                let pos = [x as f32, y as f32];
+                let frame_slice = state.frame_slice(&surface);
+                let pos = match frame_slice {
+                    Some(slice) => state.frame_position(slice, [x as f32, y as f32]),
+                    None => [x as f32, y as f32],
+                };
                 let popup_surface = state.classify_popup_surface(&surface);
                 let mut press_grant = None;
                 if popup_surface.is_none() {
@@ -3540,6 +3619,9 @@ impl Dispatch<WlTouch, ()> for ShellState {
                         if state.start_interactive_resize(edge, serial, event_ns, conn) {
                             return;
                         }
+                    }
+                    if frame_slice.is_some() {
+                        return;
                     }
                     if state.router.hits_ui(pos) && state.router.popup_generation(PopupSlot::Menu).is_none() {
                         let seat_id = state.seat_id();
@@ -4189,7 +4271,12 @@ mod tests {
         assert_eq!(resize_edge_for_layout(&layout, [1176.0, 24.0]), None);
         assert_eq!(resize_edge_for_layout(&layout, [1193.0, 7.0]), None);
         assert_eq!(resize_edge_for_layout(&layout, [7.0, 7.0]), None);
-        assert_eq!(resize_edge_for_layout(&layout, [-1.0, 10.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [-1.0, 10.0]), Some(ResizeEdge::TopLeft));
+        assert_eq!(resize_edge_for_layout(&layout, [-11.0, 400.0]), Some(ResizeEdge::Left));
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 811.0]), Some(ResizeEdge::Bottom));
+        assert_eq!(resize_edge_for_layout(&layout, [1211.0, 811.0]), Some(ResizeEdge::BottomRight));
+        assert_eq!(resize_edge_for_layout(&layout, [-13.0, 400.0]), None);
+        assert_eq!(resize_edge_for_layout(&layout, [600.0, 812.0]), None);
         assert_eq!(resize_edge_for_layout(&layout, [f32::NAN, 2.0]), None);
 
         let maximized = ShellLayout {
@@ -4531,7 +4618,7 @@ mod tests {
                 );
             }
         }
-        let file = create_cursor_shm_file(&packed).expect("memfd shm file");
+        let file = create_shm_file(&packed).expect("memfd shm file");
         assert_eq!(file.metadata().unwrap().len() as usize, packed.len());
     }
 

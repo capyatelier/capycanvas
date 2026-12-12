@@ -1,6 +1,7 @@
 pub mod a11y;
 pub mod clock;
 mod file_chooser;
+mod frame_shadow;
 mod open_uri;
 mod portal_settings;
 mod services;

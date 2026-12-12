@@ -158,7 +158,7 @@ const DEFAULT_WORK_AREA_PERCENT: i32 = 80;
 const DWM_ROUND_CORNER_RADIUS: f32 = 8.0;
 
 pub(crate) fn dwm_window_conventions(dwm_rounds: bool) -> WindowConventions {
-    WindowConventions { corner_radius: if dwm_rounds { DWM_ROUND_CORNER_RADIUS } else { 0.0 }, controls: WindowControlShape::Caption }
+    WindowConventions { corner_radius: if dwm_rounds { DWM_ROUND_CORNER_RADIUS } else { 0.0 }, controls: WindowControlShape::Caption, outline: false }
 }
 
 pub(crate) fn arranged_edges(arranged: bool) -> TiledEdges {

@@ -23,10 +23,11 @@ pub enum WindowControlShape {
 pub struct WindowConventions {
     pub corner_radius: f32,
     pub controls: WindowControlShape,
+    pub outline: bool,
 }
 
 impl Default for WindowConventions {
-    fn default() -> Self { Self { corner_radius: FLOATING_WINDOW_CORNER_RADIUS, controls: WindowControlShape::Disc } }
+    fn default() -> Self { Self { corner_radius: FLOATING_WINDOW_CORNER_RADIUS, controls: WindowControlShape::Disc, outline: false } }
 }
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
 
@@ -131,6 +132,7 @@ pub struct WindowChromeState {
     pub insets: WindowInsets,
     pub rtl: bool,
     pub control_shape: WindowControlShape,
+    pub outline: bool,
 }
 
 impl Hash for WindowChromeState {
@@ -142,6 +144,7 @@ impl Hash for WindowChromeState {
         self.insets.hash(state);
         self.rtl.hash(state);
         self.control_shape.hash(state);
+        self.outline.hash(state);
     }
 }
 
@@ -155,6 +158,7 @@ impl Default for WindowChromeState {
             insets: WindowInsets::default(),
             rtl: false,
             control_shape: WindowControlShape::Disc,
+            outline: false,
         }
     }
 }
@@ -171,13 +175,14 @@ impl WindowChromeState {
         Self {
             maximized, fullscreen, outer_corner_radius, capabilities,
             double_click: DoubleClickPolicy::default(), insets: WindowInsets::default(),
-            rtl: false, control_shape: WindowControlShape::Disc,
+            rtl: false, control_shape: WindowControlShape::Disc, outline: false,
         }
     }
 
     pub fn with_conventions(self, conventions: WindowConventions) -> Self {
         let outer_corner_radius = if self.outer_corner_radius > 0.0 { conventions.corner_radius } else { 0.0 };
-        Self { outer_corner_radius, control_shape: conventions.controls, ..self }
+        let outline = conventions.outline && self.outer_corner_radius > 0.0;
+        Self { outer_corner_radius, control_shape: conventions.controls, outline, ..self }
     }
 
     pub fn with_double_click(self, double_click: DoubleClickPolicy) -> Self {
@@ -823,6 +828,14 @@ mod tests {
         assert!(chrome.set_chrome(captions));
         assert_eq!(chrome.chrome().control_shape, WindowControlShape::Caption);
         assert!(!chrome.set_chrome(captions));
+
+        let gnome = WindowConventions { outline: true, ..WindowConventions::default() };
+        assert!(floating.with_conventions(gnome).outline);
+        let tiled = TiledEdges { left: true, top: true, bottom: true, ..TiledEdges::default() };
+        for (maximized, fullscreen, tiled) in [(true, false, TiledEdges::default()), (false, true, TiledEdges::default()), (false, false, tiled)] {
+            let bounded = WindowChromeState::from_flags(maximized, fullscreen, tiled, WindowCapabilities::default());
+            assert!(!bounded.with_conventions(gnome).outline, "no outline on a {maximized} {fullscreen} {tiled:?} window");
+        }
     }
 
     #[test]
@@ -890,7 +903,7 @@ mod tests {
     fn caption_buttons_sit_flush_in_the_top_corner_across_the_header_height() {
         use WindowControlButton as B;
         let chrome = WindowChromeState::default()
-            .with_conventions(WindowConventions { corner_radius: 8.0, controls: WindowControlShape::Caption });
+            .with_conventions(WindowConventions { corner_radius: 8.0, controls: WindowControlShape::Caption, outline: false });
         let height = SMALL_METRICS.tile + 2.0 * SMALL_METRICS.margin;
         let tall = WindowControlMetrics { tile: 60.0, ..SMALL_METRICS };
         assert_eq!(tall.buttons(1200.0, chrome)[2].1, Rect::new(1154.0, 0.0, 46.0, CAPTION_BUTTON_MAX_HEIGHT));

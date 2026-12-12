@@ -1646,7 +1646,7 @@ fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_do
 #[test]
 fn windows_caption_buttons_fill_the_top_corner_with_windows_glyphs_in_the_gallery_and_paint_view() {
     use crate::components::header::mounted::HeaderPart;
-    let conventions = ctk::WindowConventions { corner_radius: 8.0, controls: ctk::WindowControlShape::Caption };
+    let conventions = ctk::WindowConventions { corner_radius: 8.0, controls: ctk::WindowControlShape::Caption, outline: false };
     let glyph = |name: &str| ctk_scene::IconId::from_static(match name {
         "min" => "window-caption-minimize", "max" => "window-caption-maximize", _ => "window-caption-close",
     });

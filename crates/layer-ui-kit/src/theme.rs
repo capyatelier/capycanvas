@@ -99,6 +99,8 @@ const PROGRESS_TRACK_HEIGHT: f32 = 8.0;
 const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
 const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
 pub(crate) const BACKDROP_CONTENT_OPACITY: f32 = 0.5;
+const WINDOW_OUTLINE: f32 = 0.07;
+const WINDOW_OUTLINE_HIGH_CONTRAST: f32 = 0.3;
 const CAPTION_TINT_LIGHT: [f32; 2] = [0x09 as f32 / 255.0, 0x06 as f32 / 255.0];
 const CAPTION_TINT_DARK: [f32; 2] = [0x0F as f32 / 255.0, 0x0A as f32 / 255.0];
 const CAPTION_CLOSE_FILL: Color = Color::rgba(0xC4 as f32 / 255.0, 0x2B as f32 / 255.0, 0x1C as f32 / 255.0, 1.0);
@@ -1361,6 +1363,11 @@ impl CapyTheme {
     pub const fn with_backdrop(mut self, backdrop: Backdrop) -> Self {
         self.backdrop = backdrop;
         self
+    }
+
+    pub fn paint_window_outline<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, viewport: [f32; 2], radius: f32) {
+        let alpha = if self.high_contrast { WINDOW_OUTLINE_HIGH_CONTRAST } else { WINDOW_OUTLINE };
+        ctx.declare(Rect::new(0.0, 0.0, viewport[0], viewport[1])).radius(radius).border(Border::new(Color::WHITE.with_alpha(alpha), 1.0)).finish();
     }
 
     pub fn backdrop_amount<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {

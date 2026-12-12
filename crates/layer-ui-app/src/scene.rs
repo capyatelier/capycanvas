@@ -36,7 +36,7 @@ pub(crate) enum CapyComponent {
     TransitionBackdrop,
     Header(Box<HeaderComponent>), Phone(Box<crate::phone::PhoneComponent>), PhoneMenu(Box<crate::phone::PhoneMenuComponent>), Bridges, CollapsedColumn(u32, Vec<ctk_scene::Rect>), Group(u32, MountedDockSurface),
     Workspace, DropHint, Drawer(DrawerId, MountedDockSurface), Bubble(BubbleComponent), Canvas, BrushSettings, Calibration, Popups,
-    Panel(PanelSlot, Panel), Gallery(Box<crate::gallery::GalleryScreenComponent>), TransitionHero, Launch,
+    Panel(PanelSlot, Panel), Gallery(Box<crate::gallery::GalleryScreenComponent>), TransitionHero, Launch, WindowOutline,
 }
 
 impl CapyComponent {
@@ -61,6 +61,7 @@ impl CapyComponent {
             K::Gallery => Self::Gallery(Box::default()),
             K::TransitionHero => Self::TransitionHero,
             K::Launch => Self::Launch,
+            K::WindowOutline => Self::WindowOutline,
         }
     }
 }
@@ -237,6 +238,7 @@ impl Component for CapyComponent {
             Self::Gallery(_) => K::Gallery,
             Self::TransitionHero => K::TransitionHero,
             Self::Launch => K::Launch,
+            Self::WindowOutline => K::WindowOutline,
         }
     }
     fn can_reuse(&self) -> bool { !matches!(self, Self::Header(header) if header.has_tab_drag()) }
@@ -262,6 +264,7 @@ impl Component for CapyComponent {
             Self::Gallery(_) => crate::gallery::visible(ctx),
             Self::TransitionHero => crate::gallery::hero_visible(ctx),
             Self::Launch => crate::launch::launch_cover_visible(ctx),
+            Self::WindowOutline => ctx.frame().chrome.outline,
         }
     }
     fn translation(&self, ctx: &CapyCtx<'_>) -> [f32; 2] {
@@ -295,6 +298,10 @@ impl Component for CapyComponent {
             Self::Gallery(g) => g.build(inputs, out),
             Self::TransitionHero => crate::gallery::build_transition_hero(inputs, out),
             Self::Launch => crate::launch::build_launch_cover(inputs, out),
+            Self::WindowOutline => {
+                let (theme, viewport, chrome) = inputs.read(|ctx| (ctx.frame().theme, ctx.frame().viewport, ctx.frame().chrome));
+                theme.paint_window_outline(out, viewport, chrome.outer_corner_radius);
+            }
         }
     }
     #[cfg(debug_assertions)]
@@ -1264,7 +1271,7 @@ pub(crate) fn gallery_tile_paper_rect(
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups, ComponentKey::Launch]
+    vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
@@ -1295,6 +1302,6 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     for key in state.panels.tearing_choice_mounts() {
         if !keys.contains(&key) { keys.push(key); }
     }
-    keys.push(ComponentKey::Launch);
+    keys.extend([ComponentKey::Launch, ComponentKey::WindowOutline]);
     keys
 }

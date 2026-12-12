@@ -1,13 +1,14 @@
 use super::*;
 use ctk_runtime::linux::EventFdLoopWaker;
 use std::{io::Read, os::unix::net::UnixStream, time::Duration};
-use wayland_client::protocol::{wl_callback, wl_compositor, wl_display};
+use wayland_client::protocol::{wl_callback, wl_compositor, wl_display, wl_subcompositor};
 use wayland_protocols::xdg::xdg_output::zv1::client::zxdg_output_manager_v1;
 
 const GLOBALS: [&str; 3] = ["wl_compositor", "xdg_wm_base", "wl_seat"];
 const VERSIONS: [u32; 3] = [6, 6, 9];
 const TABLET_GLOBAL: u32 = 9;
 const OUTPUT_GLOBALS: [(u32, &str, u32); 2] = [(10, "wl_output", 4), (11, "zxdg_output_manager_v1", 3)];
+const FRAME_GLOBALS: [(u32, &str, u32); 3] = [(12, "wl_subcompositor", 1), (13, "wp_viewporter", 1), (14, "wl_shm", 1)];
 
 struct SeatServer {
     socket: UnixStream,
@@ -18,6 +19,9 @@ struct SeatServer {
     tablet_manager: Option<u32>,
     output: Option<[u32; 2]>,
     xdg_output_manager: u32,
+    frame: bool,
+    subcompositor: u32,
+    slices: Vec<u32>,
     surface: u32,
     devices: [u32; 3],
     created: Vec<u32>,
@@ -27,7 +31,7 @@ struct SeatServer {
 impl SeatServer {
     fn new(socket: UnixStream) -> Self {
         socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
-        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, output: None, xdg_output_manager: 0, surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
+        Self { socket, unsent: Vec::new(), registry: 0, globals: [0; 4], color_version: None, tablet_manager: None, output: None, xdg_output_manager: 0, frame: false, subcompositor: 0, slices: Vec::new(), surface: 0, devices: [0; 3], created: Vec::new(), released: Vec::new() }
     }
 
     fn event(&mut self, object: u32, opcode: u16, args: &[u32]) {
@@ -46,7 +50,8 @@ impl SeatServer {
         let globals = GLOBALS.into_iter().zip(VERSIONS).chain(self.color_version.map(|v| ("wp_color_manager_v1", v)));
         let tablet = self.tablet_manager.map(|_| (TABLET_GLOBAL, "zwp_tablet_manager_v2", 1));
         let outputs = self.output.map(|_| OUTPUT_GLOBALS).into_iter().flatten();
-        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(outputs) {
+        let frame = self.frame.then_some(FRAME_GLOBALS).into_iter().flatten();
+        for (name, interface, version) in globals.enumerate().map(|(index, (interface, version))| (index as u32 + 1, interface, version)).chain(tablet).chain(outputs).chain(frame) {
             let mut args = vec![name];
             args.extend(Self::string(interface));
             args.push(version);
@@ -83,6 +88,10 @@ impl SeatServer {
             self.tablet_manager = args.last().copied();
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && OUTPUT_GLOBALS.iter().any(|global| global.0 == args[0]) {
             if args[0] == OUTPUT_GLOBALS[1].0 { self.xdg_output_manager = *args.last().unwrap(); }
+        } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE && FRAME_GLOBALS.iter().any(|global| global.0 == args[0]) {
+            if args[0] == FRAME_GLOBALS[0].0 { self.subcompositor = *args.last().unwrap(); }
+        } else if object == self.subcompositor && opcode == wl_subcompositor::REQ_GET_SUBSURFACE_OPCODE {
+            self.slices.push(args[1]);
         } else if object == self.xdg_output_manager && opcode == zxdg_output_manager_v1::REQ_GET_XDG_OUTPUT_OPCODE {
             self.event(args[0], zxdg_output_v1::EVT_LOGICAL_SIZE_OPCODE, &self.output.unwrap());
         } else if object == self.registry && opcode == wl_registry::REQ_BIND_OPCODE {
@@ -568,6 +577,42 @@ fn a_window_that_fills_the_monitor_asks_to_be_maximized_before_its_first_commit(
         ready.shell.send(ShellCmd::CloseWindow);
         shell.shell.join().unwrap().unwrap();
     }
+}
+
+#[test]
+fn touches_and_clicks_on_the_window_shadow_resize_from_the_edge_they_are_outside_and_never_reach_the_canvas() {
+    let (client, socket) = UnixStream::pair().unwrap();
+    let mut server = SeatServer::new(socket);
+    server.frame = true;
+    let (content_tx, content_rx) = mpsc::channel();
+    let shell = wire_shell(Connection::from_socket(client).unwrap(), Arc::new(Contacts(content_tx, mpsc::channel().0)));
+    let (mut xdg, mut top) = (0, 0);
+    while server.devices.contains(&0) || server.slices.len() < 8 || top == 0 {
+        let (object, opcode, args) = server.request();
+        if object == server.globals[1] && opcode == xdg_wm_base::REQ_GET_XDG_SURFACE_OPCODE { xdg = args[0]; }
+        if object == xdg && opcode == xdg_surface::REQ_GET_TOPLEVEL_OPCODE { top = args[0]; }
+    }
+    let ready = shell.ready_rx.recv_timeout(Duration::from_secs(5)).unwrap().unwrap();
+    server.event(top, xdg_toplevel::EVT_CONFIGURE_OPCODE, &[600, 500, 0]);
+    server.event(xdg, xdg_surface::EVT_CONFIGURE_OPCODE, &[7]);
+    server.roundtrip(8);
+    let resize = |server: &mut SeatServer| loop {
+        let (object, opcode, args) = server.request();
+        if object == top && opcode == xdg_toplevel::REQ_RESIZE_OPCODE { break args; }
+    };
+    let (right, bottom_left) = (server.slices[5], server.slices[3]);
+    let ms = (monotonic_ns() / 1_000_000) as u32;
+    server.event(server.devices[2], wl_touch::EVT_DOWN_OPCODE, &[20, ms, right, 3, 6 << 8, 200 << 8]);
+    server.event(server.devices[2], wl_touch::EVT_FRAME_OPCODE, &[]);
+    assert_eq!(resize(&mut server), [server.globals[2], 20, ResizeEdge::Right as u32], "a finger 6px right of the window resizes its right edge");
+    server.event(server.devices[0], wl_pointer::EVT_ENTER_OPCODE, &[30, bottom_left, 14 << 8, 18 << 8]);
+    server.event(server.devices[0], wl_pointer::EVT_BUTTON_OPCODE, &[31, 100, 272, 1]);
+    server.event(server.devices[0], wl_pointer::EVT_FRAME_OPCODE, &[]);
+    assert_eq!(resize(&mut server), [server.globals[2], 31, ResizeEdge::BottomLeft as u32], "a click just outside the bottom-left corner resizes from that corner");
+    server.roundtrip(40);
+    assert_eq!(content_rx.try_iter().collect::<Vec<_>>(), [], "nothing on the shadow reaches the canvas");
+    ready.shell.send(ShellCmd::CloseWindow);
+    shell.shell.join().unwrap().unwrap();
 }
 
 #[test]

@@ -296,6 +296,10 @@ DWM's 8px on Windows 11, and none on Windows 10 or when the window is maximized,
 snapped or tiled. The conventions also choose the window controls' shape:
 libadwaita's round buttons by default, and on Windows the 46px caption buttons
 flush with the top corner, with Windows' glyphs and a red close on hover.
+On Wayland the shell also asks for libadwaita's 1px inset outline, and
+`ctk-wayland`'s `frame_shadow` places eight small shadow tiles below a floating
+window, outside its geometry, with a 12px resize band; they move with the
+window's configure commit, so the canvas swapchain never redraws for them.
 No crop or theme-colored strips hide any canvas area. The optional
 [panel transparency](panel-transparency.md) blurs behind panels inside the
 canvas renderer rather than in a compositor.
