@@ -1961,7 +1961,7 @@ fn async_region_reply_demands_frame_work_until_consumed() {
     assert_eq!(worker.next_frame(), FrameDemand::Wait);
 }
 
-type PresentedTexels = Arc<std::sync::Mutex<Option<Vec<[u8; 4]>>>>;
+type PresentedTexels = Arc<std::sync::Mutex<Option<Vec<[[u8; 4]; 2]>>>>;
 
 fn read_texel(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [x, y]: [u32; 2]) -> [u8; 4] {
     let buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1993,7 +1993,7 @@ impl CanvasSurface for QuietSurface {
     }
     fn on_offscreen_frame(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture, [width, height]: [u32; 2]) {
         if let Some(texels) = self.texels.lock().unwrap().as_mut() {
-            texels.push(read_texel(device, queue, texture, [width / 4, height / 2]));
+            texels.push([[0, 0], [width / 4, height / 2]].map(|texel| read_texel(device, queue, texture, texel)));
         }
     }
     fn on_offscreen_present(&mut self, _: [u32; 2]) {
@@ -3204,6 +3204,38 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
 }
 
 #[test]
+fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent() {
+    struct Idle;
+    impl WakeHost for Idle {
+        fn wake_canvas(&self) {}
+        fn chrome_ready(&self, _: u64) {}
+        fn brush_stamp(&self, _: u64) {}
+        fn request_parent_commit(&self) {}
+        fn schedule_local(&self, work: Box<dyn FnOnce() + Send>) { work(); }
+    }
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(&CanvasPlatform::test().create_instance(), &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance))).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("launch cover"), size: wgpu::Extent3d { width: 96, height: 64, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE, view_formats: &[],
+    });
+    let (presented, presented_rx) = mpsc::channel();
+    let texels = PresentedTexels::new(std::sync::Mutex::new(Some(Vec::new())));
+    let platform = CanvasPlatform::test();
+    let chrome = Arc::new(PublishedLayer::default());
+    let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
+        platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), texels.clone()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
+    chrome.publish(&texture, 0);
+    assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the first UI frame presents before the canvas has a document");
+    drop(worker.stop());
+    let [corner, inside] = texels.lock().unwrap().take().unwrap()[0];
+    assert_eq!(corner[3], 0, "the first frame of a floating window leaves the area outside its rounded corner transparent: {corner:?}");
+    assert_eq!(inside, [0, 0, 0, 255], "the first frame stays opaque inside the window where no UI or canvas is drawn yet");
+}
+
+#[test]
 fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized_ui() {
     let events = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
     struct RecordingSurface {
@@ -3719,9 +3751,9 @@ fn a_composed_switch_keeps_the_outgoing_picture_until_the_incoming_drawing_prese
     let texels = texels.lock().unwrap().take().unwrap();
     let outgoing_picture = |[r, g, b, _]: [u8; 4]| r > 150 && g < 100 && b < 100;
     let incoming_picture = |[r, g, b, _]: [u8; 4]| g > 150 && r < 100 && b < 100;
-    let shown = texels.iter().position(|texel| incoming_picture(*texel)).unwrap_or_else(|| panic!("the incoming drawing presents: {texels:?}"));
+    let shown = texels.iter().position(|[_, texel]| incoming_picture(*texel)).unwrap_or_else(|| panic!("the incoming drawing presents: {texels:?}"));
     assert!(shown > 1, "the UI presents while the incoming drawing prepares: {texels:?}");
-    assert!(texels[..shown].iter().all(|texel| outgoing_picture(*texel)), "every present before the incoming drawing shows the outgoing picture: {texels:?}");
+    assert!(texels[..shown].iter().all(|[_, texel]| outgoing_picture(*texel)), "every present before the incoming drawing shows the outgoing picture: {texels:?}");
 }
 
 #[test]

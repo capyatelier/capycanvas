@@ -3893,11 +3893,12 @@ impl Worker {
         let target_view = target.texture().create_view(&Default::default());
         let mut encoder = self.renderer.device().create_command_encoder(&Default::default());
         let overlay = self.chrome_overlay(chrome, frame);
+        let scale = OutputScale::new(frame.scale);
+        self.presenter.set_corner_radius(frame.corner_radius * scale.factor());
         self.presenter.encode_ui(&self.renderer, &mut encoder, &target_view, view, !chrome.canvas_idle(),
             overlay.as_ref().map(|(pipeline, group, _, _, _)| (pipeline, group))).map_err(error)?;
         self.renderer.submit_commands([encoder.finish()]);
         drop(target_view);
-        let scale = OutputScale::new(frame.scale);
         self.child.geometry(Geometry { epoch: frame.geometry, position: [0, 0], scale, corner_radius: frame.corner_radius });
         self.child.set_viewport_crop([view.width_px, view.height_px], scale);
         let presented = match target {

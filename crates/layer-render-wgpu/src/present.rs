@@ -406,6 +406,60 @@ pub struct ViewportPresenter {
     overviews: Vec<[f32; 21]>,
     overviews_changed: bool,
     standalone_overview: bool,
+    corner_mask: Option<CornerMask>,
+}
+
+const CORNER_MASK_SHADER: &str = r#"
+@group(0) @binding(0) var<uniform> window: vec4<f32>;
+@vertex fn vs(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
+    var quad = array<vec2<f32>, 6>(vec2(0., 0.), vec2(1., 0.), vec2(0., 1.), vec2(0., 1.), vec2(1., 0.), vec2(1., 1.));
+    let corner = vec2(f32(index / 6u % 2u), f32(index / 12u));
+    let size = min(window.z + 2., min(window.x, window.y));
+    let pixel = corner * (window.xy - size) + quad[index % 6u] * size;
+    return vec4(pixel / window.xy * vec2(2., -2.) + vec2(-1., 1.), 0., 1.);
+}
+@fragment fn fs(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
+    let q = abs(position.xy - window.xy * .5) - window.xy * .5 + window.z;
+    let distance = length(max(q, vec2(0.))) + min(max(q.x, q.y), 0.) - window.z;
+    return vec4(0., 0., 0., clamp(.5 - distance, 0., 1.));
+}
+"#;
+
+struct CornerMask {
+    pipeline: wgpu::RenderPipeline,
+    group: wgpu::BindGroup,
+    uniform: wgpu::Buffer,
+    shape: Option<[f32; 4]>,
+}
+
+impl CornerMask {
+    fn new(device: &wgpu::Device, format: wgpu::TextureFormat) -> Self {
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("window corners"), source: wgpu::ShaderSource::Wgsl(CORNER_MASK_SHADER.into()) });
+        let keep_covered = wgpu::BlendComponent { src_factor: wgpu::BlendFactor::Zero, dst_factor: wgpu::BlendFactor::SrcAlpha, operation: wgpu::BlendOperation::Add };
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("window corners"), layout: None,
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState { color: keep_covered, alpha: keep_covered }), write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("window corners"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("window corners"), layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
+        Self { pipeline, group, uniform, shape: None }
+    }
+
+    fn draw(&mut self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, [width, height]: [u32; 2], radius: f32) {
+        let shape = [width as f32, height as f32, radius, 0.];
+        if self.shape != Some(shape) {
+            queue.write_buffer(&self.uniform, 0, &shape.map(f32::to_ne_bytes).concat());
+            self.shape = Some(shape);
+        }
+        pass.set_viewport(0., 0., shape[0], shape[1], 0., 1.);
+        pass.set_pipeline(&self.pipeline);
+        pass.set_bind_group(0, &self.group, &[]);
+        pass.draw(0..24, 0..1);
+    }
 }
 
 const PAPER_SHADE_SIZE: u64 = 96;
@@ -1155,6 +1209,7 @@ impl ViewportPresenter {
             overviews: Vec::new(),
             overviews_changed: false,
             standalone_overview,
+            corner_mask: None,
         };
         presenter.prepare_overviews(renderer);
         presenter.pipelines_ready(renderer);
@@ -1841,6 +1896,11 @@ impl ViewportPresenter {
             pass.set_pipeline(pipeline);
             pass.set_bind_group(0,group,&[]);
             pass.draw(0..3,0..1);
+        }
+        if self.corner_radius>0. {
+            let (format,size,radius)=(self.format,target.texture().size(),self.corner_radius);
+            let window=[view.width_px.min(size.width),view.height_px.min(size.height)];
+            self.corner_mask.get_or_insert_with(||CornerMask::new(renderer.device(),format)).draw(renderer.queue(),&mut pass,window,radius);
         }
         Ok(())
     }
