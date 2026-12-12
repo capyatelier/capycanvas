@@ -1,5 +1,5 @@
 use accesskit::{Affine, NodeId, TreeUpdate};
-use ctk::{PlacementRequest, TiledEdges, WindowConventions, place_anchored};
+use ctk::{PlacementRequest, TiledEdges, WindowControlShape, WindowConventions, place_anchored};
 use ctk_scene::{Rect, Size};
 use std::path::PathBuf;
 
@@ -158,7 +158,7 @@ const DEFAULT_WORK_AREA_PERCENT: i32 = 80;
 const DWM_ROUND_CORNER_RADIUS: f32 = 8.0;
 
 pub(crate) fn dwm_window_conventions(dwm_rounds: bool) -> WindowConventions {
-    WindowConventions { corner_radius: if dwm_rounds { DWM_ROUND_CORNER_RADIUS } else { 0.0 } }
+    WindowConventions { corner_radius: if dwm_rounds { DWM_ROUND_CORNER_RADIUS } else { 0.0 }, controls: WindowControlShape::Caption }
 }
 
 pub(crate) fn arranged_edges(arranged: bool) -> TiledEdges {
@@ -282,6 +282,7 @@ mod tests {
             let floating = layout(dpi, true, false, false);
             assert_eq!(floating.outer_corner_radius() * floating.scale as f32, dwm_radius_px, "{dpi} dpi");
             assert_eq!(floating.window_chrome().outer_corner_radius, floating.outer_corner_radius());
+            assert_eq!(floating.window_chrome().control_shape, WindowControlShape::Caption, "{dpi} dpi");
             for square in [layout(dpi, true, true, false), layout(dpi, true, false, true), layout(dpi, false, false, false)] {
                 assert_eq!(square.outer_corner_radius(), 0.0, "{dpi} dpi, maximized, snapped or unrounded");
             }

@@ -581,7 +581,9 @@ impl WindowControlsStyle {
 
 pub trait WindowControlsCatalog {
     type Class: Copy + Default;
-    fn window_controls_style(&self, class: Self::Class, tone: SurfaceTone, state: Interaction) -> WindowControlsStyle;
+    fn window_controls_style(
+        &self, class: Self::Class, button: crate::WindowControlButton, shape: crate::WindowControlShape, tone: SurfaceTone, state: Interaction,
+    ) -> WindowControlsStyle;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]

@@ -9,14 +9,24 @@ use crate::update::{PressGrant, Update};
 use ctk_scene::{Radii, Rect};
 
 pub const FLOATING_WINDOW_CORNER_RADIUS: f32 = 15.0;
+pub const CAPTION_BUTTON_WIDTH: f32 = 46.0;
+pub const CAPTION_BUTTON_MAX_HEIGHT: f32 = 48.0;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum WindowControlShape {
+    #[default]
+    Disc,
+    Caption,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct WindowConventions {
     pub corner_radius: f32,
+    pub controls: WindowControlShape,
 }
 
 impl Default for WindowConventions {
-    fn default() -> Self { Self { corner_radius: FLOATING_WINDOW_CORNER_RADIUS } }
+    fn default() -> Self { Self { corner_radius: FLOATING_WINDOW_CORNER_RADIUS, controls: WindowControlShape::Disc } }
 }
 pub const WINDOW_CONTROL_SPACING: f32 = 3.0;
 
@@ -120,6 +130,7 @@ pub struct WindowChromeState {
     pub double_click: DoubleClickPolicy,
     pub insets: WindowInsets,
     pub rtl: bool,
+    pub control_shape: WindowControlShape,
 }
 
 impl Hash for WindowChromeState {
@@ -130,6 +141,7 @@ impl Hash for WindowChromeState {
         self.capabilities.hash(state);
         self.insets.hash(state);
         self.rtl.hash(state);
+        self.control_shape.hash(state);
     }
 }
 
@@ -142,6 +154,7 @@ impl Default for WindowChromeState {
             double_click: DoubleClickPolicy::default(),
             insets: WindowInsets::default(),
             rtl: false,
+            control_shape: WindowControlShape::Disc,
         }
     }
 }
@@ -158,13 +171,13 @@ impl WindowChromeState {
         Self {
             maximized, fullscreen, outer_corner_radius, capabilities,
             double_click: DoubleClickPolicy::default(), insets: WindowInsets::default(),
-            rtl: false,
+            rtl: false, control_shape: WindowControlShape::Disc,
         }
     }
 
     pub fn with_conventions(self, conventions: WindowConventions) -> Self {
         let outer_corner_radius = if self.outer_corner_radius > 0.0 { conventions.corner_radius } else { 0.0 };
-        Self { outer_corner_radius, ..self }
+        Self { outer_corner_radius, control_shape: conventions.controls, ..self }
     }
 
     pub fn with_double_click(self, double_click: DoubleClickPolicy) -> Self {
@@ -250,8 +263,16 @@ impl WindowControlLayout {
 }
 
 impl WindowControlMetrics {
-    fn total_width_for(self, count: usize) -> f32 {
-        if count == 0 { 0.0 } else { count as f32 * self.tile + (count - 1) as f32 * self.spacing }
+    fn placement(self, chrome: WindowChromeState) -> (f32, f32, [f32; 2]) {
+        match chrome.control_shape {
+            WindowControlShape::Disc => (self.margin, self.spacing, [self.tile; 2]),
+            WindowControlShape::Caption => (0.0, 0.0, [CAPTION_BUTTON_WIDTH, (self.tile + 2.0 * self.margin).min(CAPTION_BUTTON_MAX_HEIGHT)]),
+        }
+    }
+
+    fn total_width_for(self, count: usize, chrome: WindowChromeState) -> f32 {
+        let (_, spacing, [width, _]) = self.placement(chrome);
+        if count == 0 { 0.0 } else { count as f32 * width + (count - 1) as f32 * spacing }
     }
 
     pub fn right_inset(self, chrome: WindowChromeState) -> f32 {
@@ -261,7 +282,7 @@ impl WindowControlMetrics {
     pub fn insets_for(self, chrome: WindowChromeState, order: WindowControlOrder) -> [f32; 2] {
         order.groups.map(|buttons| {
             let count = buttons.into_iter().flatten().filter(|button| chrome.has_button(*button)).count();
-            if count == 0 { 0.0 } else { self.total_width_for(count) + self.margin }
+            if count == 0 { 0.0 } else { self.total_width_for(count, chrome) + self.placement(chrome).0 }
         })
     }
 
@@ -277,12 +298,13 @@ impl WindowControlMetrics {
     ) -> WindowControlLayout {
         let mut items = [(WindowControlButton::Close, Rect::ZERO); 3];
         let mut len = 0;
+        let (margin, spacing, [width, height]) = self.placement(chrome);
         for (side, group) in order.groups.into_iter().enumerate() {
             let buttons = group.into_iter().flatten().filter(|button| chrome.has_button(*button));
             let count = buttons.clone().count();
-            let x = if side == 0 { self.margin } else { viewport_width - self.total_width_for(count) - self.margin };
+            let x = if side == 0 { margin } else { viewport_width - self.total_width_for(count, chrome) - margin };
             for (index, button) in buttons.enumerate() {
-                let rect = Rect::new(x + (self.tile + self.spacing) * index as f32, self.margin, self.tile, self.tile);
+                let rect = Rect::new(x + (width + spacing) * index as f32, margin, width, height);
                 items[len] = (button, rect);
                 len += 1;
             }
@@ -381,18 +403,19 @@ impl<C: Copy> WindowControls<C> {
             self.class_standard
         };
         let state = window_control_interaction(state);
-        let style = theme.window_controls_style(class, ctx.tone, state);
+        let style = theme.window_controls_style(class, button, self.chrome.control_shape, ctx.tone, state);
         ctx.set_transition_key(hash_key((0x5743_u32, button.index())), state);
         let disc_fill = ctx.transition_fill(style.disc_fill, style.transition);
-        let disc_rect = style.disc(rect);
+        let captions = self.chrome.control_shape == WindowControlShape::Caption;
+        let disc_rect = if captions { rect } else { style.disc(rect) };
         let icon_name = match button {
             WindowControlButton::Minimize => style.minimize_icon,
             WindowControlButton::Maximize if self.chrome.maximized => style.restore_icon,
             WindowControlButton::Maximize => style.maximize_icon,
             WindowControlButton::Close => style.close_icon,
         };
-        ctx.declare(disc_rect)
-            .circle()
+        let disc = ctx.declare(disc_rect);
+        if captions { disc } else { disc.circle() }
             .fill(disc_fill)
             .border(style.disc_border)
             .focus_ring(style.focus_ring)
@@ -414,11 +437,7 @@ impl WindowChromeInteraction {
     pub fn chrome(&self) -> WindowChromeState { self.chrome }
 
     pub fn set_chrome(&mut self, chrome: WindowChromeState) -> bool {
-        let changed = self.chrome.maximized != chrome.maximized
-            || self.chrome.fullscreen != chrome.fullscreen
-            || self.chrome.capabilities != chrome.capabilities
-            || self.chrome.rtl != chrome.rtl
-            || (self.chrome.outer_corner_radius - chrome.outer_corner_radius).abs() > 1e-3;
+        let changed = WindowChromeState { double_click: self.chrome.double_click, insets: self.chrome.insets, ..chrome } != self.chrome;
         let insets = self.chrome.insets != chrome.insets;
         if changed { self.chrome = chrome; }
         self.chrome.double_click = chrome.double_click;
@@ -657,12 +676,12 @@ mod tests {
 
         let dark_theme = DefaultTheme::dark();
         let light_theme = DefaultTheme::light();
-        let rest = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::NONE);
-        let hover = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::HOVER);
-        let pressed = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::PRESSED);
-        let focused = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
-        let selected = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::SELECTED);
-        let disabled = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, SurfaceTone::Opaque, Interaction::DISABLED);
+        let rest = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, WindowControlButton::Minimize, WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::NONE);
+        let hover = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, WindowControlButton::Minimize, WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::HOVER);
+        let pressed = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, WindowControlButton::Minimize, WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::PRESSED);
+        let focused = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, WindowControlButton::Minimize, WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
+        let selected = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, WindowControlButton::Minimize, WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::SELECTED);
+        let disabled = dark_theme.window_controls_style(DefaultWindowControlClass::Standard, WindowControlButton::Minimize, WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::DISABLED);
         assert_ne!(hover.disc_fill, rest.disc_fill);
         assert_ne!(pressed.disc_fill, hover.disc_fill);
         assert_eq!(focused.disc_fill, rest.disc_fill);
@@ -796,6 +815,17 @@ mod tests {
     }
 
     #[test]
+    fn a_shell_that_reports_only_its_desktop_conventions_still_changes_the_chrome() {
+        let mut chrome = WindowChromeInteraction::new();
+        let floating = WindowChromeState::from_flags(false, false, TiledEdges::default(), WindowCapabilities::default());
+        assert_eq!(floating.outer_corner_radius, WindowChromeState::default().outer_corner_radius);
+        let captions = floating.with_conventions(WindowConventions { controls: WindowControlShape::Caption, ..WindowConventions::default() });
+        assert!(chrome.set_chrome(captions));
+        assert_eq!(chrome.chrome().control_shape, WindowControlShape::Caption);
+        assert!(!chrome.set_chrome(captions));
+    }
+
+    #[test]
     fn concentric_window_radii_matches_outer_window_corners() {
         let base = Radii::uniform(12.0);
         let inset_rect = Rect::new(2.0, 2.0, 200.0, 200.0);
@@ -854,6 +884,24 @@ mod tests {
         let up = chrome.handle_pointer::<()>(false, Some(WindowControlButton::Close), &ev(PointerPhase::Up, [1180.0, 20.0]), Interaction::HOVER).unwrap();
         assert_eq!(up.capture, CaptureAction::Release);
         assert_eq!(up.first_window_command(), Some(&WindowCommand::Close));
+    }
+
+    #[test]
+    fn caption_buttons_sit_flush_in_the_top_corner_across_the_header_height() {
+        use WindowControlButton as B;
+        let chrome = WindowChromeState::default()
+            .with_conventions(WindowConventions { corner_radius: 8.0, controls: WindowControlShape::Caption });
+        let height = SMALL_METRICS.tile + 2.0 * SMALL_METRICS.margin;
+        let tall = WindowControlMetrics { tile: 60.0, ..SMALL_METRICS };
+        assert_eq!(tall.buttons(1200.0, chrome)[2].1, Rect::new(1154.0, 0.0, 46.0, CAPTION_BUTTON_MAX_HEIGHT));
+        assert_eq!(SMALL_METRICS.buttons(1200.0, chrome), vec![
+            (B::Minimize, Rect::new(1062.0, 0.0, 46.0, height)),
+            (B::Maximize, Rect::new(1108.0, 0.0, 46.0, height)),
+            (B::Close, Rect::new(1154.0, 0.0, 46.0, height)),
+        ]);
+        assert_eq!(SMALL_METRICS.insets_for(chrome, WindowControlOrder::RIGHT), [0.0, 138.0]);
+        assert_eq!(SMALL_METRICS.insets_for(chrome.with_conventions(WindowConventions::default()), WindowControlOrder::RIGHT)[1],
+            3.0 * SMALL_METRICS.tile + 2.0 * SMALL_METRICS.spacing + SMALL_METRICS.margin);
     }
 
     #[test]

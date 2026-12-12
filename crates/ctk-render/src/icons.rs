@@ -25,6 +25,22 @@ const WINDOW_CONTROL_ICONS: &[(&str, &str)] = &[
         "window-restore",
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round" d="M4.25 6.25h5.5v5.5h-5.5zM6.25 6.25V4.25h5.5v5.5h-2"/></svg>"#,
     ),
+    (
+        "window-caption-minimize",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="currentColor" d="M3 7.5h10v1H3z"/></svg>"#,
+    ),
+    (
+        "window-caption-maximize",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><rect x="3.5" y="3.5" width="9" height="9" rx="1" fill="none" stroke="currentColor"/></svg>"#,
+    ),
+    (
+        "window-caption-restore",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><g fill="none" stroke="currentColor"><rect x="3.5" y="5.5" width="7" height="7" rx="1"/><path d="M5.5 3.5h6a1 1 0 0 1 1 1v6"/></g></svg>"#,
+    ),
+    (
+        "window-caption-close",
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16"><path fill="none" stroke="currentColor" d="M3.5 3.5l9 9m0-9l-9 9"/></svg>"#,
+    ),
 ];
 
 pub trait IconSet: Send + Sync + 'static {

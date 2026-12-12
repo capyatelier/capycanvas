@@ -373,11 +373,11 @@ mod tests {
             assert_eq!(slider.track_height, 4.0);
             assert_eq!(slider.thumb_diameter, 0.0);
 
-            let wc_idle = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::NONE);
-            let wc_hov = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::HOVER);
-            let wc_pre = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::PRESSED);
-            let wc_foc = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
-            let wc_dis = theme.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::DISABLED);
+            let wc_idle = theme.window_controls_style(CapyWindowControl::Standard, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::NONE);
+            let wc_hov = theme.window_controls_style(CapyWindowControl::Standard, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::HOVER);
+            let wc_pre = theme.window_controls_style(CapyWindowControl::Standard, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::PRESSED);
+            let wc_foc = theme.window_controls_style(CapyWindowControl::Standard, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::FOCUS_VISIBLE);
+            let wc_dis = theme.window_controls_style(CapyWindowControl::Standard, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::DISABLED);
             assert_eq!(wc_idle.disc_fill, theme.palette.surface_subtle);
             assert_ne!(wc_hov.disc_fill, wc_idle.disc_fill);
             assert_ne!(wc_pre.disc_fill, wc_hov.disc_fill);
@@ -458,7 +458,7 @@ mod tests {
         assert_ne!(swapped.tooltip_style(CapyClass, SurfaceTone::Opaque).surface_fill, dark.palette.popup_surface);
         assert_ne!(swapped.dialog_style(CapyDialog::Modal, SurfaceTone::Opaque, Interaction::NONE).surface_fill, dark.palette.surface);
         assert_ne!(swapped.toast_style(CapyToast::Info, SurfaceTone::Opaque).fill, dark.palette.surface);
-        assert_ne!(swapped.window_controls_style(CapyWindowControl::Standard, SurfaceTone::Opaque, Interaction::NONE).icon_color, dark.palette.text);
+        assert_ne!(swapped.window_controls_style(CapyWindowControl::Standard, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::NONE).icon_color, dark.palette.text);
         assert_ne!(swapped.surface_style(CapySurface::Panel, SurfaceTone::Glass).tint, dark.palette.surface);
     }
 

@@ -128,15 +128,30 @@ pub struct HeaderPaintFrame {
     pub zen_effect: ctk_scene::EffectId,
 }
 
+fn paint_caption_backing<O: Copy + Eq + std::hash::Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, f: &HeaderPaintFrame, size: HeaderSize, glass: GlassState,
+) {
+    if f.chrome.control_shape != ctk::WindowControlShape::Caption { return; }
+    let layout = window_control_metrics(size).layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
+    let mut groups = layout.as_slice().iter().map(|(_, rect)| *rect);
+    let Some(first) = groups.next() else { return };
+    let group = groups.fold(first, Rect::union);
+    let corner = size.tile() * 0.5;
+    let radii = if group.x <= 0.0 { Radii::new(0.0, 0.0, corner, 0.0) } else { Radii::new(0.0, 0.0, 0.0, corner) };
+    header_pill(out, &f.theme, CapySurface::HeaderBar, group,
+        ctk::concentric_window_radii(group, radii, f.viewport, f.chrome.outer_corner_radius), glass);
+}
+
 fn paint_window_controls<O: Copy + Eq + std::hash::Hash>(
     controls: &mut ChromeMount<O, HeaderPart>, out: &mut PaintCtx<'_, LocalHit, O>, f: &HeaderPaintFrame,
     size: HeaderSize, emit_hits: bool, loc: &Localizer, ch: &mut Vec<NodeId>,
 ) -> Rect {
     let labels = std::cell::LazyCell::new(|| window_control_labels(loc));
-    WindowControls {
+    let controls_at = WindowControls {
         class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close,
         metrics: window_control_metrics(size), viewport_width: f.viewport[0], chrome: f.chrome,
-    }.paint_ordered(out, &f.theme, f.window_control_order, |out, button, rect| {
+    };
+    controls_at.paint_ordered(out, &f.theme, f.window_control_order, |out, button, rect| {
         controls.bind_header(out, HeaderPart::WindowControl(button), rect, emit_hits.then_some(true), ch,
             || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect))
     })
@@ -200,6 +215,7 @@ pub fn mount_header<O: Copy + Eq + std::hash::Hash>(
         let i = m.header_fallback_inset;
         let fb = Rect::new(i, i, (f.viewport[0] - i * 2.0).max(FALLBACK_MIN_WIDTH), m.header_fallback_height);
         header_fallback_surface(out, &f.theme, fb);
+        paint_caption_backing(out, f, size, glass);
         let wc = paint_window_controls(&mut controls, out, f, size, true, &loc, &mut ch);
         union_non_empty(fb, wc)
     };
@@ -452,7 +468,10 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         ctk::PickupGhost { rect: bounds_to_rect(preview.held), removing: false }
             .paint(out, theme, |out, rect| super::editor::paint_chip(out, theme, source, rect, loc, Interaction::NONE));
     }
-    let wc = out.with_effect(f.zen_effect, |o| o.with_opacity(dim, |o| paint_window_controls(controls, o, f, size, !zen, loc, ch)));
+    let wc = out.with_effect(f.zen_effect, |o| o.with_opacity(dim, |o| {
+        paint_caption_backing(o, f, size, glass);
+        paint_window_controls(controls, o, f, size, !zen, loc, ch)
+    }));
     union_non_empty(union_bounds, wc)
 }
 

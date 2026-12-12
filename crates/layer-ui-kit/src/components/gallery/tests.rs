@@ -73,6 +73,7 @@ struct Bar {
     rtl: bool,
     order: WindowControlOrder,
     capabilities: WindowCapabilities,
+    conventions: ctk::WindowConventions,
     path: Vec<(&'static str, bool)>,
     plain_place: bool,
     select_mode: bool,
@@ -97,6 +98,7 @@ impl Bar {
             rtl: false,
             order: WindowControlOrder::RIGHT,
             capabilities: WindowCapabilities::default(),
+            conventions: ctk::WindowConventions::default(),
             path: path.to_vec(),
             plain_place: false,
             select_mode: false,
@@ -212,7 +214,7 @@ impl Bar {
             keyboard_height: 0.0,
             phone: self.phone,
             rtl: self.rtl,
-            chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), self.capabilities),
+            chrome: WindowChromeState::from_flags(false, false, TiledEdges::default(), self.capabilities).with_conventions(self.conventions),
             window_control_order: self.order,
             window_control_labels: &labels,
             path: &crumbs,
@@ -1524,7 +1526,7 @@ fn a_divider_parts_the_bar_actions_from_the_window_controls_only_while_both_show
             };
             let action = part_rect(&mounted.bar_parts, if select_mode { GalleryPart::SelectToggle } else { GalleryPart::NewDrawing }).unwrap();
             let close = part_rect(&mounted.bar_parts, GalleryPart::WindowControl(WindowControlButton::Close)).unwrap();
-            let style = theme.window_controls_style(CapyWindowControl::Flat, SurfaceTone::Opaque, Interaction::default());
+            let style = theme.window_controls_style(CapyWindowControl::Flat, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, SurfaceTone::Opaque, Interaction::default());
             let [divider] = dividers[..] else { panic!("{case}: one divider, got {dividers:?}") };
             let edge_gap = top.max_x() - style.disc(close).max_x();
             assert_eq!(divider.x - action.max_x(), edge_gap, "{case}: {action:?} {divider:?}");
@@ -1599,21 +1601,26 @@ fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_do
     for base in [CapyTheme::light_default(), CapyTheme::dark_default()] {
         for platform in layer_ui::Platform::ALL {
             let theme = base.with_backdrop(Backdrop::for_window(platform, false));
-            let (text, idle_glyph) = (theme.palette.text.0, theme.palette.secondary_text.with_alpha(0.4).0);
-            let (opacity, idle) = match platform {
-                layer_ui::Platform::Gtk => (0.5, text),
-                layer_ui::Platform::Windows => (1.0, idle_glyph),
-                _ => (1.0, text),
+            let (text, idle_glyph) = (theme.palette.text.0, theme.palette.text.with_alpha(0.36).0);
+            let windows = platform == layer_ui::Platform::Windows;
+            let (opacity, idle, hovered_glyph) = match platform {
+                layer_ui::Platform::Gtk => (0.5, text, text),
+                layer_ui::Platform::Windows => (1.0, idle_glyph, [1.0; 4]),
+                _ => (1.0, text, text),
             };
-            let bar = Bar { hover: Some(GalleryPart::WindowControl(hovered)), ..Bar::desktop(1440.0, ROOT) };
+            let conventions = ctk::WindowConventions {
+                controls: if windows { ctk::WindowControlShape::Caption } else { ctk::WindowControlShape::Disc },
+                ..Default::default()
+            };
+            let bar = Bar { conventions, hover: Some(GalleryPart::WindowControl(hovered)), ..Bar::desktop(1440.0, ROOT) };
             let (gallery, mut gallery_scene) = bar.mount_scene(&theme);
-            let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities);
+            let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities).with_conventions(conventions);
             let mut paint = paint_view_header(&theme, chrome, bar.viewport, Some(hovered));
             for (name, scene) in [("gallery", &mut gallery_scene), ("paint view", &mut paint)] {
                 scene.effects.resolve();
                 for (part, rect) in &gallery.bar_parts {
                     let want_tint = match part {
-                        GalleryPart::WindowControl(button) if *button == hovered => text,
+                        GalleryPart::WindowControl(button) if *button == hovered => hovered_glyph,
                         GalleryPart::WindowControl(_) => idle,
                         _ => continue,
                     };
@@ -1632,6 +1639,67 @@ fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_do
                 }).expect("capy glyph");
                 assert!((scene.effects.effective_opacity(capy_effect) - opacity).abs() < 1e-4, "{platform:?} {name}: Capy");
             }
+        }
+    }
+}
+
+#[test]
+fn windows_caption_buttons_fill_the_top_corner_with_windows_glyphs_in_the_gallery_and_paint_view() {
+    use crate::components::header::mounted::HeaderPart;
+    let conventions = ctk::WindowConventions { corner_radius: 8.0, controls: ctk::WindowControlShape::Caption };
+    let glyph = |name: &str| ctk_scene::IconId::from_static(match name {
+        "min" => "window-caption-minimize", "max" => "window-caption-maximize", _ => "window-caption-close",
+    });
+    for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+        for hover in [None, Some(WindowControlButton::Minimize), Some(WindowControlButton::Close)] {
+            let bar = Bar { conventions, hover: hover.map(GalleryPart::WindowControl), ..Bar::desktop(1440.0, ROOT) };
+            let (gallery, gallery_scene) = bar.mount_scene(&theme);
+            let chrome = WindowChromeState::from_flags(false, false, TiledEdges::default(), bar.capabilities).with_conventions(conventions);
+            let paint = paint_view_header(&theme, chrome, bar.viewport, hover);
+            let case = format!("dark={} hover={hover:?}", theme.palette.dark);
+            let height = (gm::HEADER_SIZE.tile() + 2.0 * gm::HEADER_SIZE.item_gap()).min(ctk::CAPTION_BUTTON_MAX_HEIGHT);
+            let controls: Vec<_> = gallery.bar_parts.iter().filter_map(|(part, rect)| match part {
+                GalleryPart::WindowControl(button) => Some((*button, *rect)),
+                _ => None,
+            }).collect();
+            let expected: Vec<_> = [(WindowControlButton::Minimize, 3.0, "min"), (WindowControlButton::Maximize, 2.0, "max"), (WindowControlButton::Close, 1.0, "close")]
+                .map(|(button, from_right, name)| (button, Rect::new(1440.0 - 46.0 * from_right, 0.0, 46.0, height), name)).to_vec();
+            assert_eq!(controls, expected.iter().map(|(b, r, _)| (*b, *r)).collect::<Vec<_>>(), "{case}");
+            for (button, rect, name) in &expected {
+                let (_, hit, paint_rect) = paint.hits.hit_test([rect.x + 23.0, rect.y + height * 0.5]).unwrap_or_else(|| panic!("{case}: {button:?}"));
+                assert_eq!(hit.part_key, HeaderPart::WindowControl(*button).part_key(), "{case}: {button:?}");
+                assert!(same_rect(paint_rect, *rect), "{case}: {button:?} paint view {paint_rect:?}");
+                for (scene, view) in [(&gallery_scene.list.commands, "gallery"), (&paint.list.commands, "paint view")] {
+                    let (icon_rect, icon, tint) = scene.iter().find_map(|cmd| match cmd {
+                        DrawCmd::Icon { rect: icon_rect, icon, tint, .. } if icon_rect.intersect(*rect) == *icon_rect => Some((*icon_rect, *icon, *tint)),
+                        _ => None,
+                    }).unwrap_or_else(|| panic!("{case} {view}: {button:?} has no glyph"));
+                    assert_eq!(icon, glyph(name), "{case} {view}");
+                    assert_eq!([icon_rect.width, icon_rect.height], [16.0, 16.0], "{case} {view}");
+                    let fill = scene.iter().find_map(|cmd| match cmd {
+                        DrawCmd::QuadSdf { rect: quad, fill, shape, .. } if same_rect(*quad, *rect) => Some((*fill, *shape)),
+                        _ => None,
+                    });
+                    match hover {
+                        Some(hovered) if hovered == *button && hovered == WindowControlButton::Close => {
+                            assert_eq!(fill.map(|(fill, _)| fill), Some([0xC4 as f32 / 255.0, 0x2B as f32 / 255.0, 0x1C as f32 / 255.0, 1.0]), "{case} {view}");
+                            assert_eq!(tint, [1.0; 4], "{case} {view}: white glyph on red");
+                        }
+                        Some(hovered) if hovered == *button => {
+                            let (fill, shape) = fill.unwrap_or_else(|| panic!("{case} {view}: no hover fill"));
+                            assert_ne!(shape, ctk_scene::ShapeKind::Circle, "{case} {view}");
+                            assert!(fill[3] > 0.0 && fill[3] < 0.1, "{case} {view}: subtle hover {fill:?}");
+                        }
+                        _ => assert_eq!(tint, theme.palette.text.0, "{case} {view}: {button:?}"),
+                    }
+                }
+            }
+            let group = Rect::new(1440.0 - 138.0, 0.0, 138.0, height);
+            assert!(paint.list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { rect, .. } if same_rect(*rect, group))),
+                "{case}: the paint view backs its caption buttons with the header surface");
+            let dividers = gallery_scene.list.commands.iter().filter(|cmd| matches!(cmd,
+                DrawCmd::QuadSdf { rect, .. } if rect.width == theme.metrics.spacing.separator && rect.max_x() <= group.x)).count();
+            assert_eq!(dividers, 0, "{case}: no divider before caption buttons");
         }
     }
 }

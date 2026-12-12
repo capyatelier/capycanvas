@@ -461,10 +461,11 @@ pub(crate) fn paint_top_bar<O: Copy + Eq + std::hash::Hash>(
     let insets = metrics.insets_for(content.chrome, content.window_control_order);
     let safe = [content.safe_area.left, content.safe_area.right];
     let lead_side = usize::from(content.rtl);
-    let beside_controls = |side: usize| side != lead_side && insets[side] > 0.0;
+    let discs = content.chrome.control_shape == ctk::WindowControlShape::Disc;
+    let beside_controls = |side: usize| discs && side != lead_side && insets[side] > 0.0;
     let separator = theme.metrics.spacing.separator;
     let disc = theme
-        .window_controls_style(CapyWindowControl::Flat, ctx.tone, Interaction::default())
+        .window_controls_style(CapyWindowControl::Flat, ctk::WindowControlButton::Minimize, ctk::WindowControlShape::Disc, ctx.tone, Interaction::default())
         .disc(Rect::new(0.0, 0.0, metrics.tile, metrics.tile));
     let divider_gap = metrics.margin + disc.x;
     let reach = |bare: bool| -> [f32; 2] {

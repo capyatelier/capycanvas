@@ -142,7 +142,7 @@ pub use widget::{
 pub use window_chrome::{
     CornerRadii, EdgeInsets, FLOATING_WINDOW_CORNER_RADIUS, TiledEdges, WINDOW_CONTROL_SPACING, WindowCapabilities, WindowConventions,
     WindowChromeInteraction, WindowChromeState, WindowCommand,
-    WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics, WindowControlOrder,
+    CAPTION_BUTTON_MAX_HEIGHT, CAPTION_BUTTON_WIDTH, WindowControlButton, WindowControlLabels, WindowControlLayout, WindowControlMetrics, WindowControlOrder, WindowControlShape,
     WindowControls, WindowInsets, concentric_window_radii,
 };
 

@@ -293,7 +293,10 @@ and the shell starts the system window move; on Wayland, `ctk-wayland` calls
 header, HUD and panels in one surface. The window frame rounds the outer corners
 at the radius the shell reports in `ctk::WindowConventions`: 15px by default,
 DWM's 8px on Windows 11, and none on Windows 10 or when the window is maximized,
-snapped or tiled. No crop or theme-colored strips hide any canvas area. The optional
+snapped or tiled. The conventions also choose the window controls' shape:
+libadwaita's round buttons by default, and on Windows the 46px caption buttons
+flush with the top corner, with Windows' glyphs and a red close on hover.
+No crop or theme-colored strips hide any canvas area. The optional
 [panel transparency](panel-transparency.md) blurs behind panels inside the
 canvas renderer rather than in a compositor.
 

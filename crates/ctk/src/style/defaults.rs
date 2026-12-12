@@ -475,7 +475,7 @@ impl WindowControlsCatalog for DefaultTheme {
     type Class = DefaultWindowControlClass;
 
     fn window_controls_style(
-        &self, class: Self::Class, _: SurfaceTone, state: Interaction,
+        &self, class: Self::Class, _: crate::WindowControlButton, _: crate::WindowControlShape, _: SurfaceTone, state: Interaction,
     ) -> WindowControlsStyle {
         let (t, c) = (&self.tokens, &self.tokens.color);
         let disc_fill = if state.is_disabled() { c.surface_subtle }

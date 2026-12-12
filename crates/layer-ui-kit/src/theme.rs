@@ -99,6 +99,14 @@ const PROGRESS_TRACK_HEIGHT: f32 = 8.0;
 const HIGH_CONTRAST_BORDER_ALPHA: f32 = 0.50;
 const HIGH_CONTRAST_SWITCH_ALPHA: f32 = 0.30;
 pub(crate) const BACKDROP_CONTENT_OPACITY: f32 = 0.5;
+const CAPTION_TINT_LIGHT: [f32; 2] = [0x09 as f32 / 255.0, 0x06 as f32 / 255.0];
+const CAPTION_TINT_DARK: [f32; 2] = [0x0F as f32 / 255.0, 0x0A as f32 / 255.0];
+const CAPTION_CLOSE_FILL: Color = Color::rgba(0xC4 as f32 / 255.0, 0x2B as f32 / 255.0, 0x1C as f32 / 255.0, 1.0);
+const CAPTION_CLOSE_PRESSED_ALPHA: f32 = 0.9;
+const CAPTION_CLOSE_PRESSED_GLYPH: f32 = 0.7;
+const CAPTION_GLYPH_PRESSED_LIGHT: f32 = 0.6;
+const CAPTION_GLYPH_PRESSED_DARK: f32 = 0.78;
+const CAPTION_GLYPH_INACTIVE: f32 = 0.36;
 const HIGH_CONTRAST_DISABLED_OPACITY: f32 = 0.40;
 const HIGH_CONTRAST_DIM_OPACITY: f32 = 0.90;
 const SWITCH_TRACK_ALPHA: [f32; 2] = [0.15, 0.20];
@@ -2342,9 +2350,12 @@ impl WindowControlsCatalog for CapyTheme {
     fn window_controls_style(
         &self,
         class: Self::Class,
+        button: ctk::WindowControlButton,
+        shape: ctk::WindowControlShape,
         _: SurfaceTone,
         state: Interaction,
     ) -> WindowControlsStyle {
+        if shape == ctk::WindowControlShape::Caption { return self.caption_button_style(button, state); }
         let (m, c) = (&self.metrics, &self.palette);
         let dis = state.contains(Interaction::DISABLED);
         let disc = match class {
@@ -2357,19 +2368,54 @@ impl WindowControlsCatalog for CapyTheme {
         } else {
             self.state_tint(disc, state, 0.10, 0.16)
         };
-        let idle = !state.is_hovered() && !state.is_pressed();
-        let dim = dis || (idle && self.backdrop == Backdrop::DimWindowControls);
+
         WindowControlsStyle {
             disc_fill,
             disc_border: self.high_contrast_border(),
             focus_ring: self.focus_ring(state),
-            icon_color: if dim { c.secondary_text.with_alpha(0.4) } else { c.text },
+            icon_color: if dis { c.secondary_text.with_alpha(0.4) } else { c.text },
             icon_size: m.icon.md,
             disc_padding: m.window_control_disc_padding,
             minimize_icon: m.icons.name(IconRole::WindowMinimize),
             maximize_icon: m.icons.name(IconRole::WindowMaximize),
             restore_icon: m.icons.name(IconRole::WindowRestore),
             close_icon: m.icons.name(IconRole::WindowClose),
+            transition: Some(m.motion.control_state()),
+        }
+    }
+}
+
+impl CapyTheme {
+    fn caption_button_style(&self, button: ctk::WindowControlButton, state: Interaction) -> WindowControlsStyle {
+        let (m, c) = (&self.metrics, &self.palette);
+        let (dis, pressed, hovered) = (state.is_disabled(), state.is_pressed(), state.is_hovered());
+        let close = button == ctk::WindowControlButton::Close;
+        let [hover, press] = if c.dark { CAPTION_TINT_DARK } else { CAPTION_TINT_LIGHT };
+        let disc_fill = match (dis, close, pressed, hovered) {
+            (true, ..) | (false, _, false, false) => Color::TRANSPARENT,
+            (false, true, true, _) => CAPTION_CLOSE_FILL.with_alpha(CAPTION_CLOSE_PRESSED_ALPHA),
+            (false, true, false, true) => CAPTION_CLOSE_FILL,
+            (false, false, true, _) => c.text.with_alpha(press),
+            (false, false, false, true) => c.text.with_alpha(hover),
+        };
+        let inactive = self.backdrop == Backdrop::DimWindowControls && !pressed && !hovered;
+        let icon_color = match (dis || inactive, close && (pressed || hovered)) {
+            (true, _) => c.text.with_alpha(CAPTION_GLYPH_INACTIVE),
+            (false, true) => Color::WHITE.with_alpha(if pressed { CAPTION_CLOSE_PRESSED_GLYPH } else { 1.0 }),
+            (false, false) if pressed => c.text.with_alpha(if c.dark { CAPTION_GLYPH_PRESSED_DARK } else { CAPTION_GLYPH_PRESSED_LIGHT }),
+            (false, false) => c.text,
+        };
+        WindowControlsStyle {
+            disc_fill,
+            disc_border: self.high_contrast_border(),
+            focus_ring: self.focus_ring(state),
+            icon_color,
+            icon_size: m.icon.md,
+            disc_padding: 0.0,
+            minimize_icon: "window-caption-minimize",
+            maximize_icon: "window-caption-maximize",
+            restore_icon: "window-caption-restore",
+            close_icon: "window-caption-close",
             transition: Some(m.motion.control_state()),
         }
     }
