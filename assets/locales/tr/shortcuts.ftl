@@ -82,11 +82,13 @@ shortcut-paste = Yapıştır
 shortcut-select-all = Tümünü seç
 shortcut-everywhere = Her yerde
 shortcut-on-canvas = Tuvalde
+shortcut-in-gallery = Galeride
 shortcut-with-tools = { $tools } araçlarıyla
 shortcut-scope-instead =
     { $scope ->
         [application] { $key } bunun yerine her yerde { $action } eylemini gerçekleştirir
         [canvas] { $key } bunun yerine tuvalde { $action } eylemini gerçekleştirir
+        [gallery] { $key } bunun yerine galeride { $action } eylemini gerçekleştirir
        *[tools] { $key } bunun yerine { $tools } araçlarıyla { $action } eylemini gerçekleştirir
     }
 shortcut-scope-elsewhere = { $key } başka bir yerde { $action } eylemini gerçekleştirir

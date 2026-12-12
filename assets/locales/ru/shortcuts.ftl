@@ -82,11 +82,13 @@ shortcut-paste = Вставить
 shortcut-select-all = Выделить всё
 shortcut-everywhere = Везде
 shortcut-on-canvas = На холсте
+shortcut-in-gallery = В галерее
 shortcut-with-tools = Для инструментов: { $tools }
 shortcut-scope-instead =
     { $scope ->
         [application] Вместо этого { $key } выполняет «{ $action }» везде
         [canvas] Вместо этого { $key } выполняет «{ $action }» на холсте
+        [gallery] Вместо этого { $key } выполняет «{ $action }» в галерее
        *[tools] Вместо этого { $key } выполняет «{ $action }» для инструментов «{ $tools }»
     }
 shortcut-scope-elsewhere = В других местах { $key } выполняет «{ $action }»

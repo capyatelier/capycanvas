@@ -189,6 +189,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     reply.change = reply.change.merged(change);
                 }
             }
+            ShortcutAction::Gallery { .. } => {}
         }
         Ok(())
     }

@@ -82,11 +82,13 @@ shortcut-paste = Dán
 shortcut-select-all = Chọn tất cả
 shortcut-everywhere = Mọi nơi
 shortcut-on-canvas = Trên khung vẽ
+shortcut-in-gallery = Trong thư viện
 shortcut-with-tools = Với các công cụ { $tools }
 shortcut-scope-instead =
     { $scope ->
         [application] Thay vào đó, { $key } sẽ thực hiện { $action } ở mọi nơi
         [canvas] Thay vào đó, { $key } sẽ thực hiện { $action } trên khung vẽ
+        [gallery] Thay vào đó, { $key } sẽ thực hiện { $action } trong thư viện
        *[tools] Thay vào đó, { $key } sẽ thực hiện { $action } với các công cụ { $tools }
     }
 shortcut-scope-elsewhere = { $key } thực hiện { $action } ở nơi khác

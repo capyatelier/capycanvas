@@ -336,6 +336,33 @@ pub enum ShortcutAction {
     Momentary {
         action: Box<UiAction>,
     },
+    Gallery { key: GalleryKey },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GalleryKey { Open, Back, NewFolder, Rename, Delete, SelectAll }
+impl GalleryKey {
+    pub const ALL: [Self; 6] = [Self::Open, Self::Back, Self::NewFolder, Self::Rename, Self::Delete, Self::SelectAll];
+    fn id(self) -> &'static str {
+        match self {
+            Self::Open => "gallery.open",
+            Self::Back => "gallery.back",
+            Self::NewFolder => "gallery.new_folder",
+            Self::Rename => "gallery.rename",
+            Self::Delete => "gallery.delete",
+            Self::SelectAll => "gallery.select_all",
+        }
+    }
+    fn label(self) -> ShortcutLabel {
+        match self {
+            Self::Open => ShortcutLabel::Message(MessageId::GALLERY_ACTION_OPEN),
+            Self::Back => ShortcutLabel::Message(MessageId::COMMON_BACK),
+            Self::NewFolder => ShortcutLabel::Message(MessageId::GALLERY_ACTION_NEW_FOLDER),
+            Self::Rename => ShortcutLabel::Message(MessageId::GALLERY_ACTION_RENAME),
+            Self::Delete => ShortcutLabel::Message(MessageId::GALLERY_ACTION_DELETE),
+            Self::SelectAll => ShortcutLabel::Command(CommandId::SelectAll),
+        }
+    }
 }
 impl ShortcutAction {
     pub fn held(&self) -> bool {
@@ -347,6 +374,7 @@ pub enum BindingScope {
     #[default]
     Application,
     Canvas,
+    Gallery,
     Tools {
         categories: Vec<ToolCategory>,
     },
@@ -355,7 +383,7 @@ impl BindingScope {
     pub fn specificity(&self) -> u8 {
         match self {
             Self::Application => 0,
-            Self::Canvas => 1,
+            Self::Canvas | Self::Gallery => 1,
             Self::Tools { .. } => 2,
         }
     }
@@ -363,12 +391,14 @@ impl BindingScope {
         match self {
             Self::Application => true,
             Self::Canvas => canvas.is_some(),
+            Self::Gallery => false,
             Self::Tools { categories } => canvas.is_some_and(|c| categories.contains(&c)),
         }
     }
     pub fn overlaps(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Tools { categories: a }, Self::Tools { categories: b }) => a.iter().any(|c| b.contains(c)),
+            (Self::Gallery, Self::Canvas | Self::Tools { .. }) | (Self::Canvas | Self::Tools { .. }, Self::Gallery) => false,
             _ => true,
         }
     }
@@ -630,6 +660,11 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
     if matches!(id, "command.ClearSelected" | "command.DeleteRuler") {
         return vec![key("delete", false, false), key("backspace", false, false)];
     }
+    match id {
+        "gallery.back" => return vec![KeyChord { key: "arrowup".into(), command: false, shift: false, alt: true }, key("arrowup", true, false)],
+        "gallery.delete" => return vec![key("delete", false, false), key("backspace", false, false), key("backspace", true, false)],
+        _ => {}
+    }
     let chord = match id {
         "command.SoftProof" => KeyChord { key: "p".into(), command: true, shift: false, alt: true },
         "command.GamutWarning" => KeyChord { key: "y".into(), command: true, shift: true, alt: false },
@@ -697,6 +732,10 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
         "command.Settings" => key(",", true, false),
         "command.KeyboardShortcuts" => key("?", true, true),
         "command.NewDocument" => key("n", true, false),
+        "gallery.open" => key("arrowdown", true, false),
+        "gallery.new_folder" => key("n", true, true),
+        "gallery.rename" => key("f2", false, false),
+        "gallery.select_all" => key("a", true, false),
         "command.AddLayer" => key("n", true, true),
         "command.NewVectorLayer" => KeyChord { key: "n".into(), command: true, shift: true, alt: true },
         "command.MakeCompoundPath" => key("8", true, false),
@@ -732,13 +771,13 @@ pub(crate) fn defaults(id: &str) -> Vec<KeyChord> {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ShortcutSection { Tools, Painting, Edit, Select, Transform, Layer, View, Color, File, Window, Help, BrushPresets, BrushSizes }
+pub enum ShortcutSection { Tools, Painting, Edit, Select, Transform, Layer, View, Color, File, Gallery, Window, Help, BrushPresets, BrushSizes }
 impl ShortcutSection {
- pub fn id(self) -> &'static str { match self { Self::Tools => "Tools", Self::Painting => "Painting", Self::Edit => "Edit", Self::Select => "Select", Self::Transform => "Transform", Self::Layer => "Layer", Self::View => "View", Self::Color => "Color", Self::File => "File", Self::Window => "Window", Self::Help => "Help", Self::BrushPresets => "Brush presets", Self::BrushSizes => "Brush sizes" } }
- pub fn localized_label(self, l: &Localizer) -> String { l.text(match self { Self::Tools => MessageId::SHORTCUT_TOOLS, Self::Painting => MessageId::SHORTCUT_PAINTING, Self::Edit => MessageId::SHORTCUT_EDIT, Self::Select => MessageId::SHORTCUT_SELECT, Self::Transform => MessageId::SHORTCUT_TRANSFORM, Self::Layer => MessageId::SHORTCUT_LAYER, Self::View => MessageId::SHORTCUT_VIEW, Self::Color => MessageId::SHORTCUT_COLOR, Self::File => MessageId::SHORTCUT_FILE, Self::Window => MessageId::SHORTCUT_WINDOW, Self::Help => MessageId::SHORTCUT_HELP, Self::BrushPresets => MessageId::SHORTCUT_BRUSH_PRESETS, Self::BrushSizes => MessageId::SHORTCUT_BRUSH_SIZES }).to_string() }
+ pub fn id(self) -> &'static str { match self { Self::Tools => "Tools", Self::Painting => "Painting", Self::Edit => "Edit", Self::Select => "Select", Self::Transform => "Transform", Self::Layer => "Layer", Self::View => "View", Self::Color => "Color", Self::File => "File", Self::Gallery => "Gallery", Self::Window => "Window", Self::Help => "Help", Self::BrushPresets => "Brush presets", Self::BrushSizes => "Brush sizes" } }
+ pub fn localized_label(self, l: &Localizer) -> String { l.text(match self { Self::Tools => MessageId::SHORTCUT_TOOLS, Self::Painting => MessageId::SHORTCUT_PAINTING, Self::Edit => MessageId::SHORTCUT_EDIT, Self::Select => MessageId::SHORTCUT_SELECT, Self::Transform => MessageId::SHORTCUT_TRANSFORM, Self::Layer => MessageId::SHORTCUT_LAYER, Self::View => MessageId::SHORTCUT_VIEW, Self::Color => MessageId::SHORTCUT_COLOR, Self::File => MessageId::SHORTCUT_FILE, Self::Gallery => MessageId::COMMAND_GALLERY, Self::Window => MessageId::SHORTCUT_WINDOW, Self::Help => MessageId::SHORTCUT_HELP, Self::BrushPresets => MessageId::SHORTCUT_BRUSH_PRESETS, Self::BrushSizes => MessageId::SHORTCUT_BRUSH_SIZES }).to_string() }
 }
-pub const SHORTCUT_SECTIONS: [ShortcutSection; 13] = [
-    ShortcutSection::Tools, ShortcutSection::Painting, ShortcutSection::Edit, ShortcutSection::Select, ShortcutSection::Transform, ShortcutSection::Layer, ShortcutSection::View, ShortcutSection::Color, ShortcutSection::File, ShortcutSection::Window, ShortcutSection::Help,
+pub const SHORTCUT_SECTIONS: [ShortcutSection; 14] = [
+    ShortcutSection::Tools, ShortcutSection::Painting, ShortcutSection::Edit, ShortcutSection::Select, ShortcutSection::Transform, ShortcutSection::Layer, ShortcutSection::View, ShortcutSection::Color, ShortcutSection::File, ShortcutSection::Gallery, ShortcutSection::Window, ShortcutSection::Help,
     ShortcutSection::BrushPresets, ShortcutSection::BrushSizes,
 ];
 
@@ -915,6 +954,12 @@ fn build_definitions(platform: Platform) -> Vec<(ShortcutDefinition, ShortcutSec
     }));
     let held: Vec<_> = rows.iter().filter_map(|(definition, section)| held(definition, section)).collect();
     rows.extend(held);
+    rows.extend(GalleryKey::ALL.map(|key| {
+        (
+            ShortcutDefinition { id: key.id().into(), label: key.label(), action: ShortcutAction::Gallery { key }, repeat: false, scope: BindingScope::Gallery, target: None },
+            ShortcutSection::Gallery,
+        )
+    }));
     rows
 }
 fn held(target: &ShortcutDefinition, section: &ShortcutSection) -> Option<(ShortcutDefinition, ShortcutSection)> {
@@ -1038,6 +1083,12 @@ impl Settings {
             .filter(|key| !preset.is_some_and(|p| p.binds(key)))
             .collect()
     }
+    pub fn gallery_key(&self, chord: &KeyChord, platform: Platform) -> Option<GalleryKey> {
+        if !chord.available(platform) {
+            return None;
+        }
+        GalleryKey::ALL.into_iter().find(|key| self.keys(key.id()).contains(chord))
+    }
     pub(crate) fn keys(&self, id: &str) -> Vec<KeyChord> {
         if let Some(keys) = self.shortcuts.get(id) {
             return keys.clone();
@@ -1122,6 +1173,7 @@ impl Settings {
         let describe = |scope: &BindingScope| match scope {
             BindingScope::Application => l.text(MessageId::SHORTCUT_EVERYWHERE).to_string(),
             BindingScope::Canvas => l.text(MessageId::SHORTCUT_ON_CANVAS).to_string(),
+            BindingScope::Gallery => l.text(MessageId::SHORTCUT_IN_GALLERY).to_string(),
             BindingScope::Tools { categories } => shortcut_with_tools(l, categories.iter().map(|c| c.localized_label(l).to_string()).collect::<Vec<_>>().join(", ")),
         };
         let mut overlaps = Vec::new();
@@ -1331,6 +1383,7 @@ fn shortcut_scope_overlap(l: &Localizer, key: String, action: String, scope: &Bi
     let (scope, tools) = match scope {
         BindingScope::Application => ("application", String::new()),
         BindingScope::Canvas => ("canvas", String::new()),
+        BindingScope::Gallery => ("gallery", String::new()),
         BindingScope::Tools { categories } => ("tools", categories.iter().map(|category| category.localized_label(l).to_string()).collect::<Vec<_>>().join(", ")),
     };
     shortcut_format(l, if instead { MessageId::SHORTCUT_SCOPE_INSTEAD } else { MessageId::SHORTCUT_SCOPE_ELSEWHERE }, &[("key", key), ("action", action), ("scope", scope.into()), ("tools", tools)])

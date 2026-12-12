@@ -224,7 +224,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 ShortcutAction::Momentary { action } => {
                     change = change.merged(self.press_momentary(token.clone(), (**action).clone())?);
                 }
-                ShortcutAction::Action { .. } => {}
+                ShortcutAction::Action { .. } | ShortcutAction::Gallery { .. } => {}
             }
         }
         self.interaction.modifier_holds = desired;
@@ -301,6 +301,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 _ => true,
             },
             ShortcutAction::Navigate { .. } | ShortcutAction::Hold { .. } | ShortcutAction::Momentary { .. } => true,
+            ShortcutAction::Gallery { .. } => false,
         }
     }
 

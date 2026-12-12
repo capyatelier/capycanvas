@@ -547,6 +547,18 @@ impl GalleryItem {
     }
 }
 
+pub fn new_folder_action(route: &GalleryRoute, location: Option<FolderId>) -> Option<GalleryAction> {
+    let parent = match route {
+        GalleryRoute::Stack { name } => Some(name.clone()),
+        GalleryRoute::Root => None,
+        GalleryRoute::Trash => return None,
+    };
+    parent
+        .as_deref()
+        .is_none_or(|parent| parent.split('/').count() < MAX_FOLDER_DEPTH)
+        .then_some(GalleryAction::CreateFolder { folder: location, name: None, parent })
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GalleryImportFilePromptView {
     pub dialog: crate::DialogIntent,
@@ -900,15 +912,8 @@ impl GalleryView {
             localization.text(MessageId::GALLERY_ACTION_NEW_DRAWING).to_string(),
             GalleryAction::CreateNew,
         )];
-        let parent = match &self.route {
-            GalleryRoute::Stack { name } => Some(name.clone()),
-            GalleryRoute::Root | GalleryRoute::Trash => None,
-        };
-        if parent.as_deref().is_none_or(|parent| parent.split('/').count() < MAX_FOLDER_DEPTH) {
-            primary.push(cmd(
-                localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(),
-                GalleryAction::CreateFolder { folder: self.active_location.clone(), name: None, parent },
-            ));
+        if let Some(action) = new_folder_action(&self.route, self.active_location.clone()) {
+            primary.push(cmd(localization.text(MessageId::GALLERY_ACTION_NEW_FOLDER).to_string(), action));
         }
         primary.push(self.import_item(localization));
         if self.capabilities.show_in_files {

@@ -1,5 +1,5 @@
 use super::fixture::OwnerFixture;
-use layer_ui::{BindingScope, CommandId, DocumentRequest, HostRequestKind, KeyChord, Platform, ShortcutDefinition, ToolCategory, ToolFamily, UiAction};
+use layer_ui::{BindingScope, CommandId, DocumentRequest, HostRequestKind, KeyChord, Platform, ShortcutAction, ShortcutDefinition, ToolCategory, ToolFamily, UiAction};
 
 const F12: u32 = 0xffc9;
 
@@ -42,7 +42,9 @@ fn press(definition: &ShortcutDefinition) -> Result<(), String> {
 
 #[test]
 fn act0_every_shortcut_action_reaches_its_handler_through_the_owner() {
-    let definitions: Vec<_> = layer_ui::shortcut_definitions(Platform::Gtk).collect();
+    let definitions: Vec<_> = layer_ui::shortcut_definitions(Platform::Gtk)
+        .filter(|definition| !matches!(definition.action, ShortcutAction::Gallery { .. }))
+        .collect();
     let lanes = std::thread::available_parallelism().map_or(4, |n| n.get().min(16));
     let failures: Vec<String> = std::thread::scope(|scope| {
         definitions.chunks(definitions.len().div_ceil(lanes))

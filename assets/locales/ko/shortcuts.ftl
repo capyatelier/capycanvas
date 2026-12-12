@@ -82,11 +82,13 @@ shortcut-paste = 붙여넣기
 shortcut-select-all = 모두 선택
 shortcut-everywhere = 앱 전체
 shortcut-on-canvas = 캔버스에서
+shortcut-in-gallery = 갤러리에서
 shortcut-with-tools = { $tools } 도구 사용 시
 shortcut-scope-instead =
     { $scope ->
         [application] 대신 앱 전체에서 { $key } 키로 { $action } 동작을 실행합니다.
         [canvas] 대신 캔버스에서 { $key } 키로 { $action } 동작을 실행합니다.
+        [gallery] 대신 갤러리에서 { $key } 키로 { $action } 동작을 실행합니다.
        *[tools] 대신 { $tools } 도구 사용 시 { $key } 키로 { $action } 동작을 실행합니다.
     }
 shortcut-scope-elsewhere = 다른 곳에서는 { $key } 키로 { $action } 동작을 실행합니다.

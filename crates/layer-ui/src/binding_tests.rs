@@ -198,6 +198,9 @@ fn defaults_and_presets_never_share_a_key_between_overlapping_contexts() {
             ("command.DeleteRuler", "command.ClearSelected"),
             ("command.CropCycleOverlay", "command.Move"),
             ("command.CropCycleOverlay", "command.Eyedropper"),
+            ("gallery.select_all", "command.SelectAll"),
+            ("gallery.delete", "command.ClearSelected"),
+            ("gallery.new_folder", "command.AddLayer"),
         ]
         .iter()
         .any(|&(x, y)| (a, b) == (x, y) || (a, b) == (y, x))
@@ -338,4 +341,31 @@ fn set_source_holds_with_retouching_tools_and_is_listed_with_them() {
     assert!(view.shortcut_page.contexts.iter().any(|c| c.category == Some(ToolCategory::Retouching)));
     let pen = view.shortcut_page.triggers.iter().find(|t| t.id == "pen.button.primary").unwrap();
     assert!(pen.action.contains("source"), "{}", pen.action);
+}
+
+#[test]
+fn gallery_keys_are_listed_bound_by_platform_convention_and_never_run_on_the_canvas() {
+    use crate::shortcuts::GalleryKey;
+    let settings = Settings::default();
+    let chord = |key: &str, command: bool, shift: bool, alt: bool| KeyChord { key: key.into(), command, shift, alt };
+    for (pressed, bound) in [
+        (chord("arrowup", false, false, true), GalleryKey::Back),
+        (chord("arrowup", true, false, false), GalleryKey::Back),
+        (chord("arrowdown", true, false, false), GalleryKey::Open),
+        (chord("n", true, true, false), GalleryKey::NewFolder),
+        (chord("f2", false, false, false), GalleryKey::Rename),
+        (chord("delete", false, false, false), GalleryKey::Delete),
+        (chord("backspace", true, false, false), GalleryKey::Delete),
+        (chord("a", true, false, false), GalleryKey::SelectAll),
+    ] {
+        assert_eq!(settings.gallery_key(&pressed, Platform::Mac), Some(bound), "{pressed:?}");
+        assert!(settings.shortcut_matches(&pressed, Platform::Gtk, None).iter().all(|d| d.scope != BindingScope::Gallery), "{pressed:?}");
+    }
+    let new_layer = settings.shortcut_matches(&chord("n", true, true, false), Platform::Gtk, Some(ToolCategory::Drawing));
+    assert_eq!(new_layer.first().map(|d| d.id.as_str()), Some("command.AddLayer"), "Primary+Shift+N still adds a layer on the canvas");
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::Invoke { command: CommandId::KeyboardShortcuts }).unwrap();
+    let view = s.preferences().unwrap();
+    let rename = view.shortcuts.iter().find(|r| r.id == "gallery.rename").expect("gallery keys are listed");
+    assert_eq!((rename.group.as_str(), rename.shortcut.as_str()), ("Gallery", "F2"));
 }

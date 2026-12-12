@@ -82,11 +82,13 @@ shortcut-paste = 粘贴
 shortcut-select-all = 全选
 shortcut-everywhere = 全局
 shortcut-on-canvas = 在画布上
+shortcut-in-gallery = 在图库中
 shortcut-with-tools = 使用{ $tools }工具时
 shortcut-scope-instead =
     { $scope ->
         [application] { $key }改为在全局执行{ $action }
         [canvas] { $key }改为在画布上执行{ $action }
+        [gallery] { $key }改为在图库中执行{ $action }
        *[tools] { $key }改为在使用{ $tools }工具时执行{ $action }
     }
 shortcut-scope-elsewhere = { $key }在其他位置执行{ $action }

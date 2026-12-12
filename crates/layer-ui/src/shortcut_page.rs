@@ -162,6 +162,7 @@ pub(crate) fn scope_label_localized(scope: &BindingScope, l: &Localizer) -> Stri
     match scope {
         BindingScope::Application => String::new(),
         BindingScope::Canvas => l.text(MessageId::SHORTCUT_CANVAS).to_string(),
+        BindingScope::Gallery => l.text(MessageId::COMMAND_GALLERY).to_string(),
         BindingScope::Tools { categories } => categories.iter().map(|c| c.localized_label(l).to_string()).collect::<Vec<_>>().join(", "),
     }
 }
@@ -170,6 +171,7 @@ fn scope_caption(scope: &BindingScope, l: &Localizer) -> String {
     match scope {
         BindingScope::Application => String::new(),
         BindingScope::Canvas => l.text(MessageId::SHORTCUT_ON_CANVAS).to_string(),
+        BindingScope::Gallery => l.text(MessageId::SHORTCUT_IN_GALLERY).to_string(),
         BindingScope::Tools { categories } => shortcut_context_summary(l, tools_phrase(categories, l)),
     }
 }
@@ -595,6 +597,7 @@ pub(crate) fn view_localized(
         let query = crate::search::normalize(query.trim());
         SHORTCUT_SECTIONS
             .iter()
+            .filter(|section| **section != ShortcutSection::Gallery)
             .filter_map(|section| {
                 let actions: Vec<_> = rows
                     .iter()
@@ -878,6 +881,7 @@ mod tests {
                 match scope {
                     BindingScope::Application => assert!(row.scope_caption.is_empty()),
                     BindingScope::Canvas => assert_eq!(row.scope_caption, l.text(MessageId::SHORTCUT_ON_CANVAS).as_ref()),
+                    BindingScope::Gallery => assert_eq!(row.scope_caption, l.text(MessageId::SHORTCUT_IN_GALLERY).as_ref()),
                     BindingScope::Tools { categories } => assert_eq!(row.scope_caption, shortcut_context_summary(&l, tools_phrase(categories, &l))),
                 }
             }

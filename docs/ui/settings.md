@@ -130,9 +130,12 @@ Nested shortcut sheets own their keys except during recording, when shared Rust
 captures the chord. Escape cancels recording first; the next Escape closes the
 sheet through its native dismissal.
 
-Each binding has a scope: Application, Canvas, or specific tool categories.
-Canvas and tool scopes apply only while no chrome control such as a divider owns
-keyboard focus. Recording a chord that another action already uses anywhere its
+Each binding has a scope: Application, Canvas, Gallery, or specific tool
+categories. Canvas and tool scopes apply only while no chrome control such as a
+divider owns keyboard focus. Gallery keys (open, back, new folder, rename,
+delete, select all) never overlap the canvas; the gallery grid resolves them
+with `Settings::gallery_key` against the focused tile, while arrows, Home, End,
+Page Up/Down, Enter, Space and Escape stay fixed grid navigation. Recording a chord that another action already uses anywhere its
 scope overlaps is a conflict; Reassign moves the chord. At runtime a chord runs
 the most specific binding that is enabled, so a disabled one lets the next run:
 Delete and Backspace delete the selected guide with the Ruler and Move tools,

@@ -82,11 +82,13 @@ shortcut-paste = Incolla
 shortcut-select-all = Seleziona tutto
 shortcut-everywhere = Ovunque
 shortcut-on-canvas = Sulla tela
+shortcut-in-gallery = Nella galleria
 shortcut-with-tools = Con gli strumenti { $tools }
 shortcut-scope-instead =
     { $scope ->
         [application] { $key } esegue invece { $action } ovunque
         [canvas] { $key } esegue invece { $action } sulla tela
+        [gallery] { $key } esegue invece { $action } nella galleria
        *[tools] { $key } esegue invece { $action } con gli strumenti { $tools }
     }
 shortcut-scope-elsewhere = { $key } esegue { $action } altrove

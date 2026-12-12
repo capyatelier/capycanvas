@@ -82,11 +82,13 @@ shortcut-paste = 貼り付け
 shortcut-select-all = すべて選択
 shortcut-everywhere = アプリ全体
 shortcut-on-canvas = キャンバス上
+shortcut-in-gallery = ギャラリー内
 shortcut-with-tools = { $tools }のツール使用時
 shortcut-scope-instead =
     { $scope ->
         [application] アプリ全体では、{ $key }で代わりに「{ $action }」を実行します。
         [canvas] キャンバスでは、{ $key }で代わりに「{ $action }」を実行します。
+        [gallery] ギャラリーでは、{ $key }で代わりに「{ $action }」を実行します。
        *[tools] { $tools }のツールでは、{ $key }で代わりに「{ $action }」を実行します。
     }
 shortcut-scope-elsewhere = 他の場所では、{ $key }で「{ $action }」を実行します。

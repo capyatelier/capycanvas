@@ -2,9 +2,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use accesskit::{Action, ActionRequest};
+use layer_ui::GalleryKey;
 use ctk::text_edit::{
-    ImeEvent, KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_KP_ENTER, KEYSYM_LEFT,
-    KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KeyPress,
+    ImeEvent, KEYSYM_ESCAPE, KEYSYM_KP_ENTER, KEYSYM_LEFT, KEYSYM_RETURN, KEYSYM_RIGHT, KEYSYM_SPACE, KeyPress,
 };
 use ctk::widget::ScrollbarTrack;
 use ctk::{
@@ -38,8 +38,6 @@ use crate::scene::BuildInputs;
 use crate::targets::MountedParts;
 use crate::textures::gallery_thumb_key;
 
-const POLICY_LOWER_A: u32 = 0x61;
-const POLICY_UPPER_A: u32 = 0x41;
 
 #[derive(Clone, Debug, PartialEq)]
 struct Arrangement {
@@ -1420,12 +1418,21 @@ impl GalleryScreenComponent {
             }
             return Update::ignored();
         }
-        if key.modifiers.primary_chord()
-            && matches!(key.keysym, POLICY_LOWER_A | POLICY_UPPER_A)
-            && !gallery.items.is_empty()
-            && !matches!(gallery.route, GalleryRoute::Trash)
-        {
-            return action_update(GalleryAction::SelectAll);
+        let bound = key.name().and_then(|ctk::KeyName { name, latin }| {
+            let chord = layer_ui::KeyChord::new(layer_ui::shortcut_key(&name, latin.as_deref()), crate::command_modifiers(key.modifiers));
+            snap.settings.settings.gallery_key(&chord, snap.settings.platform)
+        });
+        match bound {
+            Some(GalleryKey::SelectAll) if !gallery.items.is_empty() && !matches!(gallery.route, GalleryRoute::Trash) => {
+                return action_update(GalleryAction::SelectAll);
+            }
+            Some(GalleryKey::Back) if !matches!(gallery.route, GalleryRoute::Root) => return action_update(GalleryAction::LeaveStack),
+            Some(GalleryKey::NewFolder) => {
+                if let Some(action) = layer_ui::gallery::new_folder_action(&gallery.route, gallery.active_location.clone()) {
+                    return action_update(action);
+                }
+            }
+            _ => {}
         }
         let rtl = ctx.state().window_chrome.chrome().rtl;
         if ctx.focused() == Some(GalleryPart::SidebarDivider.node())
@@ -1455,9 +1462,9 @@ impl GalleryScreenComponent {
             return out;
         }
         let Some(index) = current else { return Update::ignored() };
-        match key.keysym {
-            KEYSYM_RETURN | KEYSYM_KP_ENTER => self.activate_item(gallery, index),
-            KEYSYM_SPACE => {
+        match (key.keysym, bound) {
+            (KEYSYM_RETURN | KEYSYM_KP_ENTER, _) | (_, Some(GalleryKey::Open)) => self.activate_item(gallery, index),
+            (KEYSYM_SPACE, _) => {
                 if gallery.select_mode {
                     if let Some(target) = find_drawing_ref(gallery, index).cloned() {
                         return action_update(GalleryAction::ToggleSelect { target });
@@ -1467,7 +1474,7 @@ impl GalleryScreenComponent {
                     self.activate_item(gallery, index)
                 }
             }
-            KEYSYM_F2 if !matches!(gallery.route, GalleryRoute::Trash) => match gallery.items.get(index) {
+            (_, Some(GalleryKey::Rename)) if !matches!(gallery.route, GalleryRoute::Trash) => match gallery.items.get(index) {
                 Some(GalleryItem::Drawing(d)) => action_update(GalleryAction::BeginRename {
                     target: RenameTarget::Drawing(d.id.clone()),
                 }),
@@ -1476,7 +1483,7 @@ impl GalleryScreenComponent {
                 }),
                 _ => Update::ignored(),
             },
-            KEYSYM_DELETE | KEYSYM_BACKSPACE => match gallery.items.get(index) {
+            (_, Some(GalleryKey::Delete)) => match gallery.items.get(index) {
                 Some(GalleryItem::Drawing(d)) => {
                     if matches!(gallery.route, GalleryRoute::Trash) {
                         action_update(GalleryAction::DeletePermanently { targets: vec![d.id.clone()] })
@@ -1595,8 +1602,8 @@ mod tests {
 
     use accesskit::{Role, Toggled};
     use ctk::text_edit::{
-        KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_LEFT, KEYSYM_RETURN,
-        KEYSYM_RIGHT, KEYSYM_SPACE, KeyModifiers, KeyPress,
+        KEYSYM_BACKSPACE, KEYSYM_DELETE, KEYSYM_DOWN, KEYSYM_ESCAPE, KEYSYM_F2, KEYSYM_LEFT, KEYSYM_RETURN,
+        KEYSYM_RIGHT, KEYSYM_SPACE, KEYSYM_UP, KeyModifiers, KeyPress,
     };
     use layer_ui::gallery::{
         CloudState, FolderId, GalleryAction, GalleryDrawing, GalleryEntryId, GalleryItem, GalleryItemKey,
@@ -3456,6 +3463,51 @@ mod tests {
             has_open_tab: false,
             has_on_this_device: false,
         })
+    }
+
+    #[test]
+    fn gallery_keys_follow_the_keyboard_shortcuts_and_their_platform_defaults() {
+        let viewport = [1200.0_f32, 800.0_f32];
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let mut session = test_session_with_preset(Platform::Gtk, [1200, 800], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let folder = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Stack { name: "Studies".into() },
+            items: vec![sample_drawing("Alpha", false, false), sample_drawing("Beta", false, false)],
+            ..GalleryView::default()
+        };
+        let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+        host.update_snapshot(gallery_snapshot(&base, folder.clone()), 0);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_000_000_000);
+        let chord = |keysym: u32, ctrl: bool, shift: bool, alt: bool| KeyPress {
+            keysym,
+            utf8: String::new(),
+            modifiers: KeyModifiers { ctrl, shift, alt, ..KeyModifiers::default() },
+        };
+        let press = |host: &mut WorkspaceHost, pressed: KeyPress| gallery_actions(&host.key_event(&pressed, 1_010_000_000).ops);
+        assert!(host.key_event(&key(ctk::text_edit::KEYSYM_HOME), 1_005_000_000).consumed);
+
+        assert_eq!(press(&mut host, chord(KEYSYM_UP, false, false, true)), [GalleryAction::LeaveStack], "Alt+Up goes up a folder");
+        assert_eq!(press(&mut host, chord(KEYSYM_UP, true, false, false)), [GalleryAction::LeaveStack], "Primary+Up goes up a folder");
+        assert_eq!(
+            press(&mut host, chord(0x6e, true, true, false)),
+            [GalleryAction::CreateFolder { folder: None, name: None, parent: Some("Studies".into()) }],
+            "Primary+Shift+N makes a folder here",
+        );
+        assert_eq!(press(&mut host, chord(0x61, true, false, false)), [GalleryAction::SelectAll]);
+        assert_eq!(press(&mut host, chord(KEYSYM_DOWN, true, false, false)), [GalleryAction::OpenDrawing { target: sample_ref("Alpha") }]);
+        owner_answers(&mut host, &base, folder.clone(), 1_020_000_000);
+        assert_eq!(press(&mut host, chord(KEYSYM_BACKSPACE, true, false, false)), [GalleryAction::Delete { targets: vec![sample_ref("Alpha")] }]);
+
+        let mut rebound = (*base).clone();
+        Arc::make_mut(&mut rebound.settings).settings.shortcuts.insert("gallery.rename".into(), vec![layer_ui::KeyChord::new("r", layer_ui::Modifiers::default())]);
+        owner_answers(&mut host, &rebound, folder.clone(), 1_030_000_000);
+        assert!(press(&mut host, key(KEYSYM_F2)).is_empty(), "a rebound rename leaves F2 free");
+        assert_eq!(press(&mut host, chord(0x72, false, false, false)), [GalleryAction::BeginRename { target: RenameTarget::Drawing(sample_ref("Alpha")) }]);
+
+        owner_answers(&mut host, &rebound, GalleryView { route: GalleryRoute::Root, ..folder }, 1_040_000_000);
+        assert!(press(&mut host, chord(KEYSYM_UP, false, false, true)).is_empty(), "the top of the gallery has no folder above it");
     }
 
     fn gallery_host(viewport: [f32; 2], view: GalleryView) -> WorkspaceHost {

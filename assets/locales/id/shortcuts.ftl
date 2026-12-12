@@ -166,11 +166,14 @@ shortcut-everywhere = Di mana saja
 
 shortcut-on-canvas = Di kanvas
 
+shortcut-in-gallery = Di galeri
+
 shortcut-with-tools = Dengan alat { $tools }
 
 shortcut-scope-instead = { $scope ->
     [application] { $key } menjalankan { $action } di mana saja sebagai gantinya
     [canvas] { $key } menjalankan { $action } di kanvas sebagai gantinya
+    [gallery] { $key } menjalankan { $action } di galeri sebagai gantinya
     *[tools] { $key } menjalankan { $action } dengan alat { $tools } sebagai gantinya
     }
 

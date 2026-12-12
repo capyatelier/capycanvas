@@ -82,11 +82,13 @@ shortcut-paste = วาง
 shortcut-select-all = เลือกทั้งหมด
 shortcut-everywhere = ทุกที่
 shortcut-on-canvas = บนผืนผ้าใบ
+shortcut-in-gallery = ในแกลเลอรี
 shortcut-with-tools = กับเครื่องมือ { $tools }
 shortcut-scope-instead =
     { $scope ->
         [application] { $key } ทำ { $action } ทุกที่แทน
         [canvas] { $key } ทำ { $action } บนผืนผ้าใบแทน
+        [gallery] { $key } ทำ { $action } ในแกลเลอรีแทน
        *[tools] { $key } ทำ { $action } กับเครื่องมือ { $tools } แทน
     }
 shortcut-scope-elsewhere = { $key } ทำ { $action } ในที่อื่น

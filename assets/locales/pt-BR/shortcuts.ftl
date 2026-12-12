@@ -82,11 +82,13 @@ shortcut-paste = Colar
 shortcut-select-all = Selecionar tudo
 shortcut-everywhere = Em todo lugar
 shortcut-on-canvas = Na tela
+shortcut-in-gallery = Na galeria
 shortcut-with-tools = Com ferramentas de { $tools }
 shortcut-scope-instead =
     { $scope ->
         [application] { $key } executa { $action } em todo lugar em vez disso
         [canvas] { $key } executa { $action } na tela em vez disso
+        [gallery] { $key } executa { $action } na galeria em vez disso
        *[tools] { $key } executa { $action } com ferramentas de { $tools } em vez disso
     }
 shortcut-scope-elsewhere = { $key } executa { $action } em outro lugar
