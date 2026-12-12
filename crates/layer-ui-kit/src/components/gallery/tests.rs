@@ -1604,7 +1604,7 @@ fn an_unfocused_window_dims_the_gallery_and_paint_view_headers_as_its_desktop_do
             let (text, idle_glyph) = (theme.palette.text.0, theme.palette.text.with_alpha(0.36).0);
             let windows = platform == layer_ui::Platform::Windows;
             let (opacity, idle, hovered_glyph) = match platform {
-                layer_ui::Platform::Gtk => (0.5, text, text),
+                layer_ui::Platform::Gtk | layer_ui::Platform::Mac => (0.5, text, text),
                 layer_ui::Platform::Windows => (1.0, idle_glyph, [1.0; 4]),
                 _ => (1.0, text, text),
             };

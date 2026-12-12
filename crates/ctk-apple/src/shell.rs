@@ -114,7 +114,7 @@ impl RuntimePlatform<AppleEmbeddedSurface> for AppleRuntimePlatform {
             })
             .map_err(|e| format!("spawn ctk-apple-bind failed: {e}"))?;
         let services = Arc::new(crate::services::AppleServices::new(crate::services::preferred_languages()));
-        services.follow_languages();
+        services.follow_system();
         let ready = ShellReady {
             embedded: AppleEmbeddedSurface {
                 canvas_layer: opened.layers.canvas(),
@@ -494,9 +494,13 @@ impl ShellState {
 
     fn publish_lifecycle(&mut self, lifecycle: Lifecycle) {
         self.display.observe(self.native.display_sample());
-        if std::mem::replace(&mut self.lifecycle, lifecycle) != lifecycle {
+        let previous = std::mem::replace(&mut self.lifecycle, lifecycle);
+        if previous != lifecycle {
             let time = InputTimestamp::same(uptime_ns());
             self.route(RouterInput::Lifecycle { state: lifecycle, scale: self.scale(), time });
+            if (previous == Lifecycle::Active) != (lifecycle == Lifecycle::Active) {
+                self.ui_tx.send(ShellUiMsg::WindowFocus(lifecycle == Lifecycle::Active));
+            }
         }
     }
 

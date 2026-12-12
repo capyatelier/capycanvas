@@ -167,9 +167,9 @@ impl Backdrop {
     pub const fn for_window(platform: Platform, active: bool) -> Self {
         match platform {
             _ if active => Self::Active,
-            Platform::Gtk => Self::DimHeader,
+            Platform::Gtk | Platform::Mac => Self::DimHeader,
             Platform::Windows => Self::DimWindowControls,
-            Platform::Web | Platform::WebApple | Platform::Mac | Platform::Ios | Platform::Android => Self::Active,
+            Platform::Web | Platform::WebApple | Platform::Ios | Platform::Android => Self::Active,
         }
     }
 }
