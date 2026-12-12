@@ -29,17 +29,30 @@ fn average_position(dab: Dab, tap: u32) -> vec2<f32> {
     return dab.center + rotate(vogel(tap, AVERAGE_TAPS, 0.0) * dab.radii, dab.rotation.x, dab.rotation.y);
 }
 
-fn footprint_average(dab: Dab, offset: u32) -> vec4<f32> {
-    var sum = vec4<f32>(0.0);
-    var weights = 0.0;
-    for (var index = 0u; index < AVERAGE_TAPS; index += 1u) {
-        let world = average_position(dab, index);
+var<workgroup> average_taps: array<vec4<f32>, AVERAGE_TAPS>;
+var<workgroup> average_weights: array<f32, AVERAGE_TAPS>;
+var<workgroup> footprint_mean: vec4<f32>;
+
+fn footprint_average(dab: Dab, offset: u32, lane: u32) -> vec4<f32> {
+    if lane < AVERAGE_TAPS {
+        let world = average_position(dab, lane);
         let inside = all(world >= vec2<f32>(0.0)) && all(world < render_target.document_extent.xy);
         let weight = select(0.0, contact_coverage(dab, world), inside);
-        sum += mix_space_tap(footprint_tap(dab, offset, index, world)) * weight;
-        weights += weight;
+        average_taps[lane] = mix_space_tap(footprint_tap(dab, offset, lane, world)) * weight;
+        average_weights[lane] = weight;
     }
-    return resolve_mix_space(sum / max(weights, 0.000001));
+    workgroupBarrier();
+    if lane == 0u {
+        var sum = vec4<f32>(0.0);
+        var weights = 0.0;
+        for (var index = 0u; index < AVERAGE_TAPS; index += 1u) {
+            sum += average_taps[index];
+            weights += average_weights[index];
+        }
+        footprint_mean = resolve_mix_space(sum / max(weights, 0.000001));
+    }
+    workgroupBarrier();
+    return footprint_mean;
 }
 
 fn carried_toward(carried: vec4<f32>, goal: vec4<f32>, exchange: f32, keep_alpha: bool) -> vec4<f32> {
@@ -53,7 +66,7 @@ fn carried_toward(carried: vec4<f32>, goal: vec4<f32>, exchange: f32, keep_alpha
 }
 
 @compute @workgroup_size(TRANSPORT_WORKGROUP_X, TRANSPORT_WORKGROUP_Y)
-fn reservoir_exchange(@builtin(global_invocation_id) id: vec3<u32>) {
+fn reservoir_exchange(@builtin(global_invocation_id) id: vec3<u32>, @builtin(local_invocation_index) lane: u32) {
     let local = reservoir_local(id.xy);
     var carried = textureLoad(reservoir_texture, vec2<i32>(id.xy), 0);
     if style.canvas_opacity.w > 0.5 {
@@ -68,24 +81,25 @@ fn reservoir_exchange(@builtin(global_invocation_id) id: vec3<u32>) {
             let diameter = max(max(dab.radii.x, dab.radii.y) * 2.0, 0.01);
             let half_life = max(style.deformation.x, 0.0) * diameter;
             let kept = select(0.0, exp2(-length(dab.motion) / max(half_life, 0.0001)), half_life > 0.0 && working_has_color(carried.a));
-            carried = carried_toward(carried, footprint_average(dab, offset), average * (1.0 - kept), false);
+            carried = carried_toward(carried, footprint_average(dab, offset, lane), average * (1.0 - kept), false);
         }
-        if coverage <= 0.0 { continue; }
         let refill = wet_refill(dab) * coverage;
         if refill > 0.000001 {
             let loaded = paint_share(refill, (1.0 - refill) * carried.a);
             carried = vec4<f32>(mix_color(carried.rgb, dab.color.rgb, loaded), max(carried.a, refill));
         }
-        if average >= 1.0 { continue; }
-        let pickup = exchange_pickup(dab, offset, id.xy, world);
-        if !working_has_color(pickup.a) { continue; }
-        let exchange = reservoir_exchange_amount(dab, coverage) * (1.0 - average);
-        let alpha_exchange = exchange * (1.0 - style.material_a.w * 0.5);
-        let incoming = exchange * pickup.a;
-        carried = vec4<f32>(
-            mix_color(carried.rgb, pickup.rgb / pickup.a, paint_share(incoming, (1.0 - exchange) * carried.a)),
-            replenished_reservoir_alpha(carried.a, pickup.a, alpha_exchange),
-        );
+        if coverage > 0.0 && average < 1.0 {
+            let pickup = exchange_pickup(dab, offset, id.xy, world);
+            if working_has_color(pickup.a) {
+                let exchange = reservoir_exchange_amount(dab, coverage) * (1.0 - average);
+                let alpha_exchange = exchange * (1.0 - style.material_a.w * 0.5);
+                let incoming = exchange * pickup.a;
+                carried = vec4<f32>(
+                    mix_color(carried.rgb, pickup.rgb / pickup.a, paint_share(incoming, (1.0 - exchange) * carried.a)),
+                    replenished_reservoir_alpha(carried.a, pickup.a, alpha_exchange),
+                );
+            }
+        }
     }
     store_dry_color(id.xy, carried);
 }
