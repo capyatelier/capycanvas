@@ -291,6 +291,55 @@ pub(crate) fn dab_flow_cap(rule: BrushAccumulation, dab: &Dab) -> (f32, f32) {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TipMetrics<'a> {
+    pub side: u32,
+    pub coverage: &'a [f32],
+}
+
+impl TipMetrics<'_> {
+    pub(crate) fn coverage_of(&self, dab: &Dab) -> f32 {
+        let layer = (dab.previous[3].max(0.0) + 0.5) as usize;
+        self.coverage.get(layer.min(self.coverage.len().saturating_sub(1))).copied().unwrap_or(1.0)
+    }
+}
+
+fn thinnest_drawn(style: &DabStyle, display_shift: u32) -> f32 {
+    let pixel = (1u32 << display_shift) as f32;
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    if analytic && style.rendering.anti_aliasing { pixel } else { 0.5 * pixel }
+}
+
+pub(crate) fn is_hairline(dab: &Dab, style: &DabStyle, display_shift: u32) -> bool {
+    let thinnest = dab.radii[0].min(dab.radii[1]);
+    let least = thinnest_drawn(style, display_shift);
+    if style.rendering.anti_aliasing { thinnest < least } else { thinnest <= least }
+}
+
+pub(crate) fn hairline(mut dab: Dab, style: &DabStyle, display_shift: u32) -> Dab {
+    if !is_hairline(&dab, style, display_shift) {
+        return dab;
+    }
+    let pixel = (1u32 << display_shift) as f32;
+    let least = thinnest_drawn(style, display_shift);
+    if !style.rendering.anti_aliasing {
+        let snap = |v: f32| ((v / pixel).floor() + 0.5) * pixel;
+        dab.center = layer_core::Point { x: snap(dab.center.x), y: snap(dab.center.y) };
+    } else {
+        dab.color_rgba_linear[3] *= (2.0 * dab.radii[0].min(dab.radii[1]) / pixel).min(1.0);
+    }
+    dab.radii = dab.radii.map(|r| r.max(least));
+    dab
+}
+
+pub(crate) fn hairlines<'a>(dabs: &'a [Dab], style: &DabStyle, display_shift: u32) -> std::borrow::Cow<'a, [Dab]> {
+    if dabs.iter().any(|dab| is_hairline(dab, style, display_shift)) {
+        std::borrow::Cow::Owned(dabs.iter().map(|&dab| hairline(dab, style, display_shift)).collect())
+    } else {
+        std::borrow::Cow::Borrowed(dabs)
+    }
+}
+
 pub(crate) fn dab_is_fed(rule: BrushAccumulation, dab: &Dab) -> bool {
     let (eff_flow, cap) = dab_flow_cap(rule, dab);
     eff_flow > 0.0 && cap > 0.0
@@ -314,21 +363,22 @@ pub(crate) fn encode_dab_geom_shifted(
     disk_clip: bool,
 ) -> ([f32; 2], [f32; 2], f32, f32) {
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let rx = (dab.radii[0] * inv_scale).max(0.005);
-    let ry = (dab.radii[1] * inv_scale).max(0.005);
+    let mut rx = (dab.radii[0] * inv_scale).max(0.005);
+    let mut ry = (dab.radii[1] * inv_scale).max(0.005);
+    let cone = analytic || (!disk_clip && rx.min(ry) <= 1.0);
+    let ramp = if analytic { 1.0 - dab.hardness.clamp(0.0, 1.0) } else { 0.0 };
+    if cone && !analytic && !no_aa {
+        rx += 0.5;
+        ry += 0.5;
+    }
     let [cos, sin] = dab.rotation;
     let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
     let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
     let ax = [cos * fx / rx, sin * fx / rx];
     let ay = [-sin * fy / ry, cos * fy / ry];
     let min_r = rx.min(ry);
-    let (lod, edge) = if analytic {
-        let e = if no_aa {
-            1.0 - dab.hardness.clamp(0.0, 1.0)
-        } else {
-            (1.0 - dab.hardness.clamp(0.0, 1.0)).max(1.0 / min_r)
-        };
-        (-1.0_f32, e)
+    let (lod, edge) = if cone {
+        (-1.0_f32, if no_aa { ramp } else { ramp.max(1.0 / min_r) })
     } else if disk_clip {
         (0.0, -1.0)
     } else {
@@ -568,8 +618,8 @@ pub(crate) fn dab_pixel_bounds_shifted(
     let inv_scale = 1.0 / (1u32 << display_shift) as f32;
     let cx = dab.center.x * inv_scale;
     let cy = dab.center.y * inv_scale;
-    let rx = (dab.radii[0] * inv_scale).max(0.005);
-    let ry = (dab.radii[1] * inv_scale).max(0.005);
+    let rx = (dab.radii[0] * inv_scale).max(1.0);
+    let ry = (dab.radii[1] * inv_scale).max(1.0);
     let [cos, sin] = dab.rotation;
     let (hx, hy) = if analytic {
         ((rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0)
@@ -676,7 +726,7 @@ pub(crate) fn classify_storage_for(
     let Some(first_fed) = dabs.iter().find(|d| dab_is_fed(rule, d)) else {
         return existing.map_or(StorageMode::Scalar, |(m, _)| m);
     };
-    if dabs.iter().any(|d| dab_needs_f32_coverage(rule, d)) {
+    if dabs.iter().any(|d| dab_needs_f32_coverage(rule, &hairline(*d, style, 0))) {
         return StorageMode::ColorF32;
     }
     if is_mask || style.mode == DabMode::Erase {
@@ -858,7 +908,7 @@ pub(crate) fn bin_dabs(
     style: &DabStyle,
     dabs: &[Dab],
     extent: [u32; 2],
-    tip_side: u32,
+    tip: TipMetrics,
     space: RgbSpace,
     storage: StorageMode,
     relief: f32,
@@ -870,7 +920,7 @@ pub(crate) fn bin_dabs(
         style,
         dabs,
         extent,
-        tip_side,
+        tip,
         space,
         storage,
         relief,
@@ -886,7 +936,7 @@ pub(crate) fn bin_dabs_shifted(
     style: &DabStyle,
     dabs: &[Dab],
     extent: [u32; 2],
-    tip_side: u32,
+    tip: TipMetrics,
     space: RgbSpace,
     storage: StorageMode,
     relief: f32,
@@ -931,7 +981,12 @@ pub(crate) fn bin_dabs_shifted(
         let max_x = max_x.saturating_add(pad).min(extent[0]);
         let max_y = max_y.saturating_add(pad).min(extent[1]);
         let (ax, ay, lod, edge) =
-            encode_dab_geom_shifted(dab, tip_side, analytic, no_aa, display_shift, disk_clip);
+            encode_dab_geom_shifted(dab, tip.side, analytic, no_aa, display_shift, disk_clip);
+        let mut dab = *dab;
+        if !analytic && lod < 0.0 {
+            dab.color_rgba_linear[3] *= tip.coverage_of(&dab);
+        }
+        let dab = &dab;
         let (eff_flow, cap) = dab_flow_cap(rule, dab);
         let word7 = if has_extra {
             let rgb = encode_dab_rgb(

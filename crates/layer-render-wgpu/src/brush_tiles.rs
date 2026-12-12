@@ -811,7 +811,7 @@ mod tests {
             &stamp_style,
             &dabs,
             [1024, 256],
-            1,
+            crate::stamp::binning::TipMetrics { side: 1, coverage: &[1.0] },
             Default::default(),
             crate::stamp::pool::StorageMode::Scalar,
             0.0,

@@ -2,6 +2,7 @@ use super::*;
 use crate::layer_tests::placement::{
     mask_snapshot, occurrence_mut, paint_document, paint_mut, reveal_all, set_mask, target,
 };
+use super::binning::TipMetrics;
 use crate::test_support::{canonical_pixels, complete, packet, submit_ready, submit_settled};
 use layer_core::color::{DocumentColor, LayerColorMode, RgbSpace, SampleDepth};
 use layer_core::{
@@ -3806,7 +3807,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &small_particles,
         extent,
-        1,
+        TipMetrics { side: 1, coverage: &[1.0] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3822,7 +3823,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &mixed,
         extent,
-        1,
+        TipMetrics { side: 1, coverage: &[1.0] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3837,7 +3838,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &big,
         [512, 512],
-        1,
+        TipMetrics { side: 1, coverage: &[1.0] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -3855,7 +3856,7 @@ fn m2_grain_modes_tone_moving_gradual_and_particle_binning_match_f64_oracle() {
         &style_bin,
         &unfed,
         extent,
-        1,
+        TipMetrics { side: 1, coverage: &[1.0] },
         RgbSpace::Srgb,
         StorageMode::Scalar,
         0.0,
@@ -9636,6 +9637,255 @@ fn wet_stamp_drags_canvas_color_by_distance_not_dab_spacing() {
     assert!(mapped < 0.05, "a pressure mapping that zeroes pull must stop the drag: {mapped}");
 }
 
+fn stamp_line_alpha(style: &DabStyle, diameter: f32, from: [f32; 2], to: [f32; 2]) -> Vec<f32> {
+    let extent = [64u32, 64u32];
+    let doc = paint_document(extent, "hairline");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    if let BrushTip::Mask(id) = &style.tip {
+        let bytes = [255u8; 32 * 32];
+        r.prepare_asset(id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
+    }
+    let steps = (((to[0] - from[0]).hypot(to[1] - from[1])) / 0.25).ceil() as usize;
+    let dabs: Vec<Dab> = (0..=steps)
+        .map(|i| {
+            let t = i as f32 / steps as f32;
+            make_dab([from[0] + (to[0] - from[0]) * t, from[1] + (to[1] - from[1]) * t], diameter * 0.5, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0)
+        })
+        .collect();
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &dabs,
+            dab_batches: &[make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, style.clone(), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    canonical_pixels(&mut r).iter().map(|p| p[3]).collect()
+}
+
+#[test]
+fn a_thin_line_lays_the_same_ink_wherever_it_falls() {
+    for tip in [BrushTip::AnalyticEllipse, BrushTip::Mask(AssetId::from("test:hairline-solid"))] {
+        let analytic = tip == BrushTip::AnalyticEllipse;
+        for rule in [BrushAccumulation::Max, BrushAccumulation::Uniform] {
+            let mut style = stamp_style(rule, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+            style.tip = tip.clone();
+            for diameter in [0.5f32, 1.0, 1.5, 2.0] {
+                let ink = if analytic { diameter.min(1.0) } else { diameter };
+                for (x, y) in [(8.0, 32.0), (8.0, 32.25), (8.0, 32.5), (8.125, 32.5)] {
+                    let alpha = stamp_line_alpha(&style, diameter, [x, y], [x + 48.0, y]);
+                    let column: f32 = (24..40).map(|row| alpha[row * 64 + 32]).sum();
+                    let most = if rule == BrushAccumulation::Max { ink } else { 2.0 * ink };
+                    assert!(
+                        column > 0.875 * ink - 0.06 && column < most + 0.06,
+                        "{tip:?} {rule:?} {diameter} px line from ({x}, {y}) must lay {ink} of a pixel per column, less at most an eighth between dabs, got {column}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_image_tip_lays_the_same_ink_either_side_of_its_smallest_image_size() {
+    let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.tip = BrushTip::Mask(AssetId::from("test:hairline-solid"));
+    let column = |diameter: f32| -> f32 {
+        let alpha = stamp_line_alpha(&style, diameter, [8.0, 32.0], [56.0, 32.0]);
+        (24..40).map(|row| alpha[row * 64 + 32]).sum()
+    };
+    let (drawn, sampled) = (column(2.0), column(2.001));
+    assert!((drawn - sampled).abs() < 0.1, "a 2 px line drawn as a shape lays {drawn} where its image laid {sampled}");
+}
+
+#[test]
+fn each_image_of_a_tip_array_keeps_its_strength_at_one_pixel() {
+    let extent = [64u32, 32u32];
+    let doc = paint_document(extent, "hairline-array");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let (full, faint) = (AssetId::from("test:hairline-full"), AssetId::from("test:hairline-faint"));
+    for (id, byte) in [(&full, 255u8), (&faint, 64u8)] {
+        let bytes = [byte; 32 * 32];
+        r.prepare_asset(id, HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &bytes }).unwrap();
+    }
+    let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.tip = BrushTip::Masks { assets: Arc::from([full, faint]), order: layer_core::BrushTipOrder::Repeat };
+    let mut d0 = make_dab([16.5, 16.5], 0.5, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    d0.previous[3] = 0.0;
+    let mut d1 = make_dab([48.5, 16.5], 0.5, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    d1.previous[3] = 1.0;
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[d0, d1],
+            dab_batches: &[make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 2, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let px = canonical_pixels(&mut r);
+    let (a, b) = (pixel_at(&px, extent[0], 16, 16)[3], pixel_at(&px, extent[0], 48, 16)[3]);
+    let expected = 64.0 / 255.0 / std::f32::consts::FRAC_PI_4;
+    assert!((a - 1.0).abs() < 0.02 && (b - expected).abs() < 0.03, "image 0 lays 1 and image 1 lays {expected}, got {a} and {b}");
+}
+
+#[test]
+fn a_thin_dab_beside_a_page_edge_paints_without_the_next_page() {
+    let extent = [512u32, 256u32];
+    let doc = paint_document(extent, "hairline-page");
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dab = make_dab([254.5, 64.5], 0.25, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let alpha = pixel_at(&canonical_pixels(&mut r), extent[0], 254, 64)[3];
+    assert!((alpha - 0.5).abs() < 0.02, "a 0.5 px dab lays half its ink, got {alpha}");
+}
+
+#[test]
+fn a_one_pixel_aliased_line_is_solid_and_unbroken() {
+    let mut style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    style.rendering.anti_aliasing = false;
+    for (from, to) in [
+        ([8.0, 32.0], [56.0, 32.0]),
+        ([8.0, 32.7], [56.0, 32.7]),
+        ([8.0, 20.0], [56.0, 44.0]),
+        ([8.0, 8.0], [56.0, 56.0]),
+        ([8.0, 8.5], [56.0, 56.5]),
+    ] {
+        let alpha = stamp_line_alpha(&style, 1.0, from, to);
+        let widest = if from[1] == to[1] { 1 } else { 2 };
+        let mut last: Option<(usize, usize)> = None;
+        for x in 10..54 {
+            let rows: Vec<usize> = (0..64).filter(|&y| alpha[y * 64 + x] > 0.0).collect();
+            assert!(
+                !rows.is_empty() && rows.len() <= widest && rows[rows.len() - 1] - rows[0] + 1 == rows.len() && rows.iter().all(|&y| alpha[y * 64 + x] > 0.99),
+                "line {from:?}->{to:?} column {x} must hold at most {widest} adjacent solid pixels, got rows {rows:?}"
+            );
+            let (top, bottom) = (rows[0], rows[rows.len() - 1]);
+            assert!(last.is_none_or(|(t, b)| top <= b + 1 && bottom + 1 >= t), "line {from:?}->{to:?} must stay connected at column {x}");
+            last = Some((top, bottom));
+        }
+    }
+}
+
+#[test]
+fn a_sub_pixel_stamp_with_a_tiny_flow_still_marks_float_artwork() {
+    let extent = [64, 64];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::F32 };
+    let doc = doc_with_color(extent, color, LayerColorMode::FullColor);
+    let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+    let style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let dab = make_dab([32.5, 32.5], 0.025, [0.0, 0.0, 0.0, 1.0], 0.0001, 1.0);
+    submit_settled(
+        &mut r,
+        FramePacket {
+            reset_layers: true,
+            dabs: &[dab],
+            dab_batches: &[make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    let p = canonical_pixels(&mut r)[32 * 64 + 32];
+    assert!((p[3] - 0.000005).abs() < 0.000002, "a 0.05 px dab at 0.0001 flow lays a twentieth of its flow, got {p:?}");
+}
+
+fn wet_tap_over_a_dark_pixel(at: [f32; 2]) -> [f32; 4] {
+    use layer_core::BrushWetMix;
+    let extent = [64u32, 64u32];
+    let doc = paint_document(extent, "wet-hairline");
+    let tid = target(&doc);
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let ground = stamp_style(BrushAccumulation::Flow, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let mut speck = ground.clone();
+    speck.rendering.anti_aliasing = false;
+    let white = make_dab([32.0, 32.0], 64.0, [1.0; 4], 1.0, 1.0);
+    let black = make_dab([32.5, 32.5], 0.5, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    for (id, dab, style) in [(1, white, ground), (2, black, speck)] {
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: id == 1,
+                dabs: &[dab],
+                dab_batches: &[make_batch(tid, id, DabBatchKind::Persistent, true, true, 0, 1, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+    }
+    let mut brush = wet_test_brush(BrushWetMix { dilution: 1.0, pull: 0.0, attack: 1.0, charge: 1.0, ..Default::default() }, BrushAccumulation::Flow);
+    brush.rendering.anti_aliasing = false;
+    let mut tap = make_dab(at, 0.5, [1.0; 4], 1.0, 1.0);
+    tap.contact = [1.0, 0.0, 0.0, 1.0];
+    tap.material = [0.0, 0.0, 1.0, 0.0];
+    submit_settled(
+        &mut r,
+        FramePacket {
+            dabs: &[tap],
+            dab_batches: &[make_batch(tid, 3, DabBatchKind::Persistent, true, true, 0, 1, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+            ..packet(doc.scene(), extent)
+        },
+    );
+    canonical_pixels(&mut r)[32 * 64 + 32]
+}
+
+#[test]
+fn an_aliased_one_pixel_wet_tap_picks_up_the_pixel_it_paints() {
+    let centred = wet_tap_over_a_dark_pixel([32.5, 32.5]);
+    let cornered = wet_tap_over_a_dark_pixel([32.0, 32.0]);
+    assert!(
+        centred.iter().zip(&cornered).all(|(a, b)| (a - b).abs() < 0.01),
+        "taps that land on the same pixel must pick up and lay the same paint: centred {centred:?}, at the corner {cornered:?}"
+    );
+}
+
+fn stamp_preview_alpha(r: &mut WgpuRasterizer, style: DabStyle, dabs: Vec<Dab>, id: u64) -> Vec<u8> {
+    let request = layer_render::BrushStampRequest {
+        style,
+        dabs,
+        bounds: Rect { min: Point { x: 0.0, y: 0.0 }, max: Point { x: 16.0, y: 16.0 } },
+        shape_strength: None,
+        size: [64, 64],
+        colored_ground: false,
+    };
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !r.request_brush_stamp(id, &request).unwrap() {
+        assert!(Instant::now() < deadline, "preview request timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let image = loop {
+        if let Some(result) = r.take_brush_stamp() {
+            break result.unwrap();
+        }
+        assert!(Instant::now() < deadline, "preview readback timed out");
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    let channels = (image.stride / image.width).max(1) as usize;
+    (0..image.height as usize)
+        .flat_map(|y| (0..image.width as usize).map(move |x| (y, x)))
+        .map(|(y, x)| image.bytes[y * image.stride as usize + x * channels + channels - 1])
+        .collect()
+}
+
+#[test]
+fn wet_and_dry_previews_widen_a_hairline_in_document_pixels() {
+    use layer_core::BrushWetMix;
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let dab = make_dab([8.125, 8.125], 0.25, [0.0, 0.0, 0.0, 1.0], 1.0, 1.0);
+    let mut brush = wet_test_brush(BrushWetMix { dilution: 0.0, pull: 0.5, attack: 1.0, charge: 1.0, ..Default::default() }, BrushAccumulation::Max);
+    brush.color_rgba_linear = [0.0, 0.0, 0.0, 1.0];
+    let wet = stamp_preview_alpha(&mut r, DabStyle::for_brush(&brush, StrokeTool::Brush), vec![dab], 1)[32 * 64 + 32];
+    let dry = stamp_preview_alpha(&mut r, stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal), vec![dab], 2)[32 * 64 + 32];
+    assert!(dry.abs_diff(128) <= 16 && wet.abs_diff(dry) <= 16, "a half-pixel dab previews at half strength, dry {dry} wet {wet}");
+}
+
 #[test]
 fn a_nearly_fully_diluted_wet_stamp_still_lays_its_least_opacity_over_clear_canvas() {
     use layer_core::BrushWetMix;
@@ -9750,7 +10000,7 @@ fn a_wet_exchange_counts_the_travel_under_dabs_that_lay_no_paint() {
     };
     let last_exchange = |dabs: &[Dab]| {
         let expanded = expand_wet_dabs(&style, dabs, &mut None);
-        let mut binned = bin_dabs(&style, &expanded, [128, 64], 64, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], None);
+        let mut binned = bin_dabs(&style, &expanded, [128, 64], TipMetrics { side: 64, coverage: &[1.0] }, RgbSpace::Srgb, StorageMode::ColorHdr16, 0.0, [0.0; 4], [0.0; 4], None);
         let (pickup, _) = prepare_wet_microbatch(&style, &expanded, [128, 64], &mut WetCursor::default(), &mut binned, |_| 0, |_| 0).unwrap();
         pickup.last().unwrap().rot_fresh_carry
     };

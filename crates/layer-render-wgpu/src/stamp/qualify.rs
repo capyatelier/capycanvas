@@ -1,4 +1,7 @@
-use super::binning::{dab_flow_cap, dab_is_fed, dab_needs_f32_coverage, dab_pixel_bounds, encode_dab_rgb, needs_per_dab_blend};
+use super::binning::{
+    TipMetrics, dab_flow_cap, dab_is_fed, dab_needs_f32_coverage, dab_pixel_bounds, encode_dab_rgb, is_hairline,
+    needs_per_dab_blend,
+};
 use super::pool::{SLOT_SIDE, StorageMode};
 use crate::IdMap;
 use layer_core::{
@@ -14,6 +17,13 @@ pub(crate) struct TipSource {
     pub is_bitmap: bool,
     pub l_tip_euc: f32,
     pub rim_max: f32,
+    pub coverage: Vec<f32>,
+}
+
+impl TipSource {
+    pub(crate) fn metrics(&self) -> TipMetrics<'_> {
+        TipMetrics { side: self.side, coverage: &self.coverage }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -75,6 +85,12 @@ pub(crate) fn e_bernoulli(d: f64) -> f64 {
         dk *= d;
     }
     worst.max(2.64 * dk)
+}
+
+pub(crate) fn mask_coverage(bytes: &[u8]) -> f32 {
+    let total: u64 = bytes.iter().map(|&b| u64::from(b)).sum();
+    let mean = total as f32 / (255.0 * bytes.len().max(1) as f32);
+    (mean / std::f32::consts::FRAC_PI_4).min(1.0)
 }
 
 pub(crate) fn compute_mask_gradient_and_rim(bytes: &[u8], width: u32, height: u32) -> (f32, f32) {
@@ -235,6 +251,7 @@ pub(crate) fn check_batch_cert(
         || tip.side == 0
         || tip.rim_max != 0.0
         || !tip.l_tip_euc.is_finite()
+        || dabs.iter().any(|dab| is_hairline(dab, style, 0))
     {
         return None;
     }

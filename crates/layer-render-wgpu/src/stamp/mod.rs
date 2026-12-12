@@ -19,7 +19,7 @@ use binning::{
     RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_WET_MIX, ResolveParams,
     TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
     classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
-    dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code,
+    dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code, hairline, hairlines,
     native_quant_params, needs_per_dab_blend, pack2x16unorm, rule_code, stamp_wet_dab_factors, WET_STEP_DIAMETERS,
     stroke_grain_transform, stroke_grain_transform_shifted,
 };
@@ -2413,6 +2413,7 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
             is_bitmap: false,
             l_tip_euc: f32::INFINITY,
             rim_max: 1.0,
+            coverage: vec![1.0],
         }),
         [id] => {
             let mask = r.mask(id)?;
@@ -2423,10 +2424,12 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 is_bitmap: true,
                 l_tip_euc: mask.l_tip_euc,
                 rim_max: mask.rim_max,
+                coverage: vec![mask.coverage],
             })
         }
         many => {
             let (view, side, identity) = r.resolve_tip_array(many)?;
+            let coverage = many.iter().map(|id| r.mask(id).map(|mask| mask.coverage)).collect::<Result<Vec<_>, _>>()?;
             Ok(TipSource {
                 view,
                 side,
@@ -2434,6 +2437,7 @@ fn resolve_tip_source(r: &mut WgpuRasterizer, style: &DabStyle) -> Result<TipSou
                 is_bitmap: true,
                 l_tip_euc: f32::INFINITY,
                 rim_max: 1.0,
+                coverage,
             })
         }
     }
@@ -3003,9 +3007,9 @@ impl WgpuRasterizer {
         );
         let mut binned = bin_dabs_shifted(
             &batch.style,
-            slice,
+            &hairlines(slice, &batch.style, display_shift),
             display_extent,
-            tip.side,
+            tip.metrics(),
             space,
             storage,
             relief,
@@ -3482,9 +3486,9 @@ impl WgpuRasterizer {
             .flatten();
         let mut binned = bin_dabs(
             &style,
-            slice,
+            &hairlines(slice, &style, 0),
             extent,
-            tip.side,
+            tip.metrics(),
             space,
             planned_storage,
             relief,
@@ -3862,6 +3866,7 @@ impl WgpuRasterizer {
         };
         let rule = style.rendering.accumulation;
         for item in expand_wet_dabs(style, slice, &mut last_dab) {
+            let item = hairline(item, style, 0);
             if dab_is_fed(rule, &item) && dab_pixel_bounds(&item, analytic, extent).is_some() {
                 queue.push(item);
             }
@@ -3876,7 +3881,7 @@ impl WgpuRasterizer {
         let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
 
         for chunk in wet_chunks(&queue, microbatch_k, opening) {
-            let mut binned = bin_dabs(style, chunk, extent, tip.side, space, storage, relief, grain_tile, grain_axes, None);
+            let mut binned = bin_dabs(style, chunk, extent, tip.metrics(), space, storage, relief, grain_tile, grain_axes, None);
             if binned.sub_tiles.is_empty() { continue; }
             let missing_coords: Vec<[u32; 2]> = {
                 let active = self.stamp.active.as_ref().unwrap();
@@ -4815,6 +4820,7 @@ impl WgpuRasterizer {
         let mut last_dab = None;
         let scaled: Vec<Dab> = expand_wet_dabs(&request.style, &request.dabs, &mut last_dab)
             .into_iter()
+            .map(|out| hairline(out, &request.style, 0))
             .map(|mut out| {
                 out.center.x = (out.center.x - request.bounds.min.x) * sx;
                 out.center.y = (out.center.y - request.bounds.min.y) * sy;
@@ -4829,7 +4835,7 @@ impl WgpuRasterizer {
         let mut initialized = false;
         let mut cursor = WetCursor::default();
         for chunk in wet_chunks(&scaled, microbatch_k, true) {
-            let mut binned = bin_dabs(&request.style, chunk, [width, height], tip.side, space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, None);
+            let mut binned = bin_dabs(&request.style, chunk, [width, height], tip.metrics(), space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, None);
             if binned.sub_tiles.is_empty() { continue; }
             let Some((pickup_dabs, deposit_dabs)) = prepare_wet_microbatch(
                 &request.style, chunk, [width, height], &mut cursor, &mut binned, |c| c[1] * nx + c[0], |c| c[1] * nx + c[0],
@@ -4929,8 +4935,6 @@ impl WgpuRasterizer {
         }
         let [width, height] = request.size;
         let tip = resolve_tip_source(self, &request.style)?;
-        let tip_view = tip.view;
-        let tip_side = tip.side;
         let (grain_view, grain_extent, paper_grain, relief, _) =
             resolve_grain_source(self, &request.style)?;
         let (grain_tile, grain_axes, _) =
@@ -4961,7 +4965,12 @@ impl WgpuRasterizer {
         let mut dabs = Vec::with_capacity(request.dabs.len().max(1));
         let mut extents = Vec::with_capacity(request.dabs.len().max(1));
         for dab in &request.dabs {
-            let (ax, ay, lod, edge) = encode_dab_geom(dab, tip_side, analytic, no_aa);
+            let mut dab = hairline(*dab, &request.style, 0);
+            let (ax, ay, lod, edge) = encode_dab_geom(&dab, tip.side, analytic, no_aa);
+            if !analytic && lod < 0.0 {
+                dab.color_rgba_linear[3] *= tip.metrics().coverage_of(&dab);
+            }
+            let dab = &dab;
             let (eff_flow, cap) = dab_flow_cap(rule, dab);
             let gd = (dab.material[0] * relief).clamp(0.0, 1.0);
             let grain_xform = if moving_grain {
@@ -5079,7 +5088,7 @@ impl WgpuRasterizer {
             "stamp preview textures",
             &self.pipelines.stamp.preview_tex_layout,
             [
-                wgpu::BindingResource::TextureView(&tip_view),
+                wgpu::BindingResource::TextureView(&tip.view),
                 wgpu::BindingResource::TextureView(&grain_view),
                 wgpu::BindingResource::Sampler(&self.sampler),
                 wgpu::BindingResource::Sampler(&self.brush_sampler),
