@@ -306,3 +306,26 @@ mod tests {
         }
     }
 }
+
+#[cfg(test)]
+mod system_tests {
+    use crate::{PreferenceId, PreferenceKind, SettingsPage, Transparency, UiAction};
+
+    #[test]
+    fn a_system_that_reduces_transparency_makes_panels_opaque_without_changing_the_saved_choice() {
+        let mut s = crate::session::test_support::session(crate::Platform::Windows);
+        s.dispatch(UiAction::OpenSettings { page: SettingsPage::Appearance }).unwrap();
+        let shown = |s: &crate::UiSession<crate::session::test_support::Recorder>| {
+            let view = s.preferences().unwrap();
+            let row = view.pages.iter().flat_map(|p| &p.groups).flat_map(|g| &g.rows).find(|r| r.id == PreferenceId::Transparency).unwrap().clone();
+            let PreferenceKind::Choice { selected, .. } = row.kind else { panic!("transparency is a choice") };
+            (s.state.palette.glass.transparency, row.enabled, selected)
+        };
+        assert_eq!(shown(&s), (Transparency::Medium, true, 2));
+        s.dispatch(UiAction::SystemTransparencyChanged { reduced: true }).unwrap();
+        assert_eq!(shown(&s), (Transparency::Off, false, 0));
+        assert_eq!(s.state.settings.transparency, Transparency::Medium, "the artist's own choice stays saved");
+        s.dispatch(UiAction::SystemTransparencyChanged { reduced: false }).unwrap();
+        assert_eq!(shown(&s), (Transparency::Medium, true, 2));
+    }
+}

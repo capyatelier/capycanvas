@@ -169,8 +169,9 @@ tables, such as [low tier](../performance/low-tier.md).
   animations, such as the title-bar bars sliding, report only their final
   geometry. Shadows are drawn outside each glass surface only, so a translucent
   surface never shows its own shadow; drawer and column shadows are also cut
-  beneath their connectors. Neither platform's Reduce Transparency setting is
-  applied yet; Off is the opaque mode.
+  beneath their connectors.
+- Reduce Transparency on macOS and iPadOS and Windows with Transparency effects
+  off show panels as Off does and disable the setting; the saved choice is kept.
 
 ## Validation
 

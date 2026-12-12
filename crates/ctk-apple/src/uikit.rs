@@ -104,6 +104,12 @@ define_class!(
             }
         }
 
+        #[unsafe(method(traitCollectionDidChange:))]
+        fn trait_collection_did_change(&self, previous: Option<&AnyObject>) {
+            let _: () = unsafe { msg_send![super(self), traitCollectionDidChange: previous] };
+            crate::services::system_changed();
+        }
+
         #[unsafe(method(safeAreaInsetsDidChange))]
         fn safe_area_insets_did_change(&self) {
             let _: () = unsafe { msg_send![super(self), safeAreaInsetsDidChange] };

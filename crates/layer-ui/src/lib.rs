@@ -2161,6 +2161,7 @@ pub enum UiAction {
     },
     SystemMotionChanged {reduced:bool},
     SystemContrastChanged { high_contrast: bool },
+    SystemTransparencyChanged { reduced: bool },
     SystemThemeChanged {
         theme: Theme,
         #[serde(default)]
@@ -2207,6 +2208,7 @@ impl UiAction {
             Self::PenInput { .. }
                 | Self::SystemMotionChanged { .. }
                 | Self::SystemContrastChanged { .. }
+                | Self::SystemTransparencyChanged { .. }
                 | Self::RestoreSavedSettings { .. }
                 | Self::CompleteRequest { .. }
                 | Self::MeasurePanels { .. }
@@ -2249,6 +2251,7 @@ impl UiAction {
                 | Self::SystemThemeChanged { .. }
                 | Self::SystemMotionChanged { .. }
                 | Self::SystemContrastChanged { .. }
+                | Self::SystemTransparencyChanged { .. }
                 | Self::WindowFullscreen { .. }
         )
     }

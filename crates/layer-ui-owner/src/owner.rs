@@ -477,13 +477,14 @@ struct OwnerExit {
     gate: Arc<ctk_runtime::state::CanvasGeometryGate>,
 }
 
-fn system_settings_actions(settings: &ctk_runtime::services::SystemSettings) -> [UiAction; 3] {
+fn system_settings_actions(settings: &ctk_runtime::services::SystemSettings) -> [UiAction; 4] {
     [
         UiAction::SystemThemeChanged {
             theme: if settings.dark == Some(true) { layer_ui::Theme::Dark } else { layer_ui::Theme::Light },
             accent: settings.accent.map(layer_ui::HexColor),
         },
         UiAction::SystemContrastChanged { high_contrast: settings.high_contrast },
+        UiAction::SystemTransparencyChanged { reduced: settings.reduced_transparency },
         UiAction::SystemMotionChanged { reduced: settings.reduced_motion },
     ]
 }
@@ -6571,10 +6572,10 @@ mod tests {
         }
     }
 
-    type OsAppearance = (layer_ui::Theme, layer_ui::HexColor, bool, bool);
+    type OsAppearance = (layer_ui::Theme, layer_ui::HexColor, bool, bool, layer_ui::Transparency);
 
     fn os_settings_at_launch_and_on_change(launch: ctk_runtime::services::SystemSettings, change: ctk_runtime::services::SystemSettings) -> [OsAppearance; 2] {
-        let observe = |state: &layer_ui::UiState| (state.theme, state.palette.accent, state.high_contrast, state.reduced_motion);
+        let observe = |state: &layer_ui::UiState| (state.theme, state.palette.accent, state.high_contrast, state.reduced_motion, state.palette.glass.transparency);
         let mut owner = super::fixture::OwnerFixture::launch([1200, 800], None, launch);
         let launched = observe(owner.state());
         owner.publish_system_settings(change);
@@ -6588,7 +6589,7 @@ mod tests {
         let red = [224, 27, 36];
         let dark = ctk_runtime::services::SystemSettings { dark: Some(true), accent: Some(red), ..Default::default() };
         assert_eq!(os_settings_at_launch_and_on_change(dark, Default::default()),
-            [(Theme::Dark, HexColor(red), false, false), (Theme::Light, DEFAULT_ACCENT, false, false)]);
+            [(Theme::Dark, HexColor(red), false, false, Default::default()), (Theme::Light, DEFAULT_ACCENT, false, false, Default::default())]);
     }
 
     #[test]
@@ -6607,6 +6608,13 @@ mod tests {
         owner.turn();
         assert!(owner.state().hdr_display_available, "an HDR display enables the HDR viewing commands");
         assert_eq!(owner.worker.take_hdr_views().last(), Some(&None), "the canvas view follows the shared SDR rendition");
+    }
+
+    #[test]
+    fn os_reduced_transparency_reaches_the_session_at_launch_and_on_change() {
+        let reduced = ctk_runtime::services::SystemSettings { reduced_transparency: true, ..Default::default() };
+        assert_eq!(os_settings_at_launch_and_on_change(reduced, Default::default()).map(|appearance| appearance.4),
+            [layer_ui::Transparency::Off, layer_ui::Transparency::Medium]);
     }
 
     #[test]

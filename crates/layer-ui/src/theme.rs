@@ -324,12 +324,10 @@ impl ThemePalette {
     }
 }
 impl Settings {
-    pub fn palette(
-        &self,
-        theme: Theme,
-        platform: Platform,
-        system_accent: Option<HexColor>,
-    ) -> ThemePalette {
+    pub fn palette(&self, theme: Theme, platform: Platform, system_accent: Option<HexColor>) -> ThemePalette {
+        self.palette_with(theme, platform, system_accent, self.transparency)
+    }
+    pub fn palette_with(&self, theme: Theme, platform: Platform, system_accent: Option<HexColor>, transparency: crate::Transparency) -> ThemePalette {
         let dark = theme == Theme::Dark;
         let bg = if dark {
             self.dark_base
@@ -384,7 +382,7 @@ impl Settings {
             checker_dark: TRANSPARENCY_CHECKER[1],
             lines: Lines::new(dark, [settings, bg, panel, sidebar], text),
             surround_linear: bg.linear(),
-            glass: crate::GlassPalette::new(self.transparency, dark, bg, panel, tabbar, selection, header_selection),
+            glass: crate::GlassPalette::new(transparency, dark, bg, panel, tabbar, selection, header_selection),
         }
     }
 }

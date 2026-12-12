@@ -393,6 +393,7 @@ pub struct UiSession<R: CanvasRenderer> {
     objects: object_editing::ObjectEditing,
     system_theme: Theme,
     system_accent: Option<HexColor>,
+    system_reduced_transparency: bool,
     platform_prediction_available: Option<bool>,
     gallery_shown: bool,
     logical_viewport: Option<[f32; 2]>,
@@ -706,6 +707,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             objects: Default::default(),
             system_theme: Theme::Light,
             system_accent: None,
+            system_reduced_transparency: false,
             platform_prediction_available: None,
             gallery_shown: false,
             logical_viewport: None,
@@ -883,6 +885,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.platform,
                 self.platform_prediction_available(),
                 self.system_accent,
+                self.system_reduced_transparency,
                 &self.state.localization,
             )
         })
@@ -4901,6 +4904,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let changed = std::mem::replace(&mut self.state.high_contrast, high_contrast) != high_contrast;
                 (if changed { SETTINGS } else { 0 }, false)
             }
+            UiAction::SystemTransparencyChanged { reduced } => {
+                let changed = std::mem::replace(&mut self.system_reduced_transparency, reduced) != reduced;
+                (if changed { SETTINGS } else { 0 }, false)
+            }
             UiAction::SystemThemeChanged { theme, accent } => {
                 self.system_theme = theme;
                 let accent_changed = std::mem::replace(&mut self.system_accent, accent) != accent;
@@ -7737,10 +7744,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut presentation_wake = false;
         if regions & regions::SETTINGS != 0 {
             self.preferences_revision += 1;
-            let palette = self
-                .state
-                .settings
-                .palette(self.state.theme, self.state.platform, self.system_accent);
+            let transparency = if self.system_reduced_transparency { crate::Transparency::Off } else { self.state.settings.transparency };
+            let palette = self.state.settings.palette_with(self.state.theme, self.state.platform, self.system_accent, transparency);
             presentation_wake = self.state.palette != palette;
             self.state.palette = palette;
         }

@@ -167,7 +167,7 @@ pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::{AppleServices, content_types, file_url, preferred_languages};
 #[cfg(target_os = "ios")]
-pub(crate) use apple::{accessed_url, folder_content_types};
+pub(crate) use apple::{accessed_url, folder_content_types, system_changed};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
@@ -199,20 +199,121 @@ mod apple {
 
         fn app_type(&self) -> Option<&'static str> { *self.app.lock().unwrap() }
 
-        pub(crate) fn follow_languages(self: &Arc<Self>) {
-            let Some(center) = AnyClass::get(c"NSNotificationCenter") else { return };
-            let services = Arc::downgrade(self);
-            let changed = RcBlock::new(move |_notification: *mut AnyObject| {
-                if let Some(services) = services.upgrade() {
-                    let settings = &services.settings;
-                    settings.publish(super::with_languages(&settings.current(), preferred_languages()));
-                }
+        fn republish(&self) {
+            let next = super::with_languages(&self.settings.current(), preferred_languages());
+            self.settings.publish(dispatch2::run_on_main(move |_| appearance::read(next)));
+        }
+
+        pub(crate) fn follow_system(self: &Arc<Self>) {
+            self.republish();
+            *WATCHED.lock().unwrap() = Arc::downgrade(self);
+            let changed = RcBlock::new(|_notification: *mut AnyObject| system_changed());
+            for (center, name) in appearance::observed() {
+                let _observer: Retained<AnyObject> = unsafe {
+                    msg_send![&*center, addObserverForName: &*name, object: Option::<&AnyObject>::None, queue: Option::<&AnyObject>::None, usingBlock: &*changed]
+                };
+            }
+        }
+    }
+
+    static WATCHED: Mutex<std::sync::Weak<AppleServices>> = Mutex::new(std::sync::Weak::new());
+
+    pub(crate) fn system_changed() {
+        let watched = WATCHED.lock().unwrap().upgrade();
+        if let Some(services) = watched { services.republish(); }
+    }
+
+    fn center(class: &std::ffi::CStr) -> Option<Retained<AnyObject>> {
+        AnyClass::get(class).map(|class| unsafe { msg_send![class, defaultCenter] })
+    }
+
+    #[cfg(target_os = "macos")]
+    mod appearance {
+        use super::*;
+        use objc2::Message;
+
+        unsafe extern "C" {
+            static NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification: &'static NSString;
+            static NSSystemColorsDidChangeNotification: &'static NSString;
+        }
+
+        pub(super) fn observed() -> Vec<(Retained<AnyObject>, Retained<NSString>)> {
+            let workspace = AnyClass::get(c"NSWorkspace").map(|class| {
+                let shared: Retained<AnyObject> = unsafe { msg_send![class, sharedWorkspace] };
+                unsafe { msg_send![&*shared, notificationCenter] }
             });
-            let center: Retained<AnyObject> = unsafe { msg_send![center, defaultCenter] };
-            let _observer: Retained<AnyObject> = unsafe {
-                msg_send![&*center, addObserverForName: &*NSString::from_str("NSCurrentLocaleDidChangeNotification"),
-                    object: Option::<&AnyObject>::None, queue: Option::<&AnyObject>::None, usingBlock: &*changed]
-            };
+            [
+                (center(c"NSNotificationCenter"), NSString::from_str("NSCurrentLocaleDidChangeNotification")),
+                (center(c"NSNotificationCenter"), unsafe { NSSystemColorsDidChangeNotification }.retain()),
+                (center(c"NSDistributedNotificationCenter"), NSString::from_str("AppleInterfaceThemeChangedNotification")),
+                (workspace, unsafe { NSWorkspaceAccessibilityDisplayOptionsDidChangeNotification }.retain()),
+            ].into_iter().filter_map(|(center, name)| center.map(|center| (center, name))).collect()
+        }
+
+        pub(super) fn read(mut settings: SystemSettings) -> SystemSettings {
+            let (Some(defaults), Some(workspace), Some(color), Some(space)) =
+                (AnyClass::get(c"NSUserDefaults"), AnyClass::get(c"NSWorkspace"), AnyClass::get(c"NSColor"), AnyClass::get(c"NSColorSpace")) else { return settings };
+            unsafe {
+                let defaults: Retained<AnyObject> = msg_send![defaults, standardUserDefaults];
+                let style: Option<Retained<NSString>> = msg_send![&*defaults, stringForKey: &*NSString::from_str("AppleInterfaceStyle")];
+                settings.dark = Some(style.is_some_and(|style| style.to_string() == "Dark"));
+                let chosen_accent: Option<Retained<AnyObject>> = msg_send![&*defaults, objectForKey: &*NSString::from_str("AppleAccentColor")];
+                settings.accent = chosen_accent.and_then(|_| {
+                    let accent: Retained<AnyObject> = msg_send![color, controlAccentColor];
+                    let srgb: Retained<AnyObject> = msg_send![space, sRGBColorSpace];
+                    let accent: Option<Retained<AnyObject>> = msg_send![&*accent, colorUsingColorSpace: &*srgb];
+                    let channel = |value: f64| (value.clamp(0., 1.) * 255.).round() as u8;
+                    accent.map(|accent| [
+                        channel(msg_send![&*accent, redComponent]),
+                        channel(msg_send![&*accent, greenComponent]),
+                        channel(msg_send![&*accent, blueComponent]),
+                    ])
+                });
+                let workspace: Retained<AnyObject> = msg_send![workspace, sharedWorkspace];
+                settings.reduced_motion = msg_send![&*workspace, accessibilityDisplayShouldReduceMotion];
+                settings.high_contrast = msg_send![&*workspace, accessibilityDisplayShouldIncreaseContrast];
+                settings.reduced_transparency = msg_send![&*workspace, accessibilityDisplayShouldReduceTransparency];
+            }
+            settings
+        }
+    }
+
+    #[cfg(target_os = "ios")]
+    mod appearance {
+        use super::*;
+        use objc2::Message;
+
+        unsafe extern "C" {
+            static UIAccessibilityReduceMotionStatusDidChangeNotification: &'static NSString;
+            static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
+            static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
+            fn UIAccessibilityIsReduceMotionEnabled() -> bool;
+            fn UIAccessibilityIsReduceTransparencyEnabled() -> bool;
+            fn UIAccessibilityDarkerSystemColorsEnabled() -> bool;
+        }
+
+        pub(super) fn observed() -> Vec<(Retained<AnyObject>, Retained<NSString>)> {
+            let Some(center) = center(c"NSNotificationCenter") else { return Vec::new() };
+            [
+                NSString::from_str("NSCurrentLocaleDidChangeNotification"),
+                unsafe { UIAccessibilityReduceMotionStatusDidChangeNotification }.retain(),
+                unsafe { UIAccessibilityReduceTransparencyStatusDidChangeNotification }.retain(),
+                unsafe { UIAccessibilityDarkerSystemColorsStatusDidChangeNotification }.retain(),
+            ].into_iter().map(|name| (center.clone(), name)).collect()
+        }
+
+        pub(super) fn read(mut settings: SystemSettings) -> SystemSettings {
+            let Some(screen) = AnyClass::get(c"UIScreen") else { return settings };
+            unsafe {
+                let screen: Retained<AnyObject> = msg_send![screen, mainScreen];
+                let traits: Retained<AnyObject> = msg_send![&*screen, traitCollection];
+                let style: isize = msg_send![&*traits, userInterfaceStyle];
+                settings.dark = Some(style == 2);
+                settings.reduced_motion = UIAccessibilityIsReduceMotionEnabled();
+                settings.reduced_transparency = UIAccessibilityIsReduceTransparencyEnabled();
+                settings.high_contrast = UIAccessibilityDarkerSystemColorsEnabled();
+            }
+            settings
         }
     }
 
