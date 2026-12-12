@@ -153,16 +153,25 @@ impl ColorContactScope {
     }
 }
 
+const COMPARE_CLEARANCE: f32 = 4.;
+const COMPARE_LIFT_SHARE: f32 = 0.75;
+const COMPARE_KEEP: f32 = std::f32::consts::FRAC_PI_4 * 3.;
+const COMPARE_SWITCH: f32 = std::f32::consts::FRAC_PI_4;
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct ColorHold {
     pub before: RgbColor,
-    pub finger: Option<ColorHoldFinger>,
+    pub lifted: Option<[f32; 2]>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
-pub struct ColorHoldFinger {
-    pub point: [f32; 2],
-    pub lift: f32,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ColorHoldPlace {
+    pub lifted: Option<[f32; 2]>,
+    pub side: f32,
+}
+
+impl Default for ColorHoldPlace {
+    fn default() -> Self { Self { lifted: None, side: 0. } }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1554,6 +1563,7 @@ pub struct ColorWheelGeometry {
 }
 impl ColorWheelGeometry {
     pub const HUE_START_DEGREES: f32 = -150.;
+    pub const MARKER_OUTLINE: f32 = 2.;
     pub fn new(size: f32) -> Option<Self> {
         if !size.is_finite() || size < 1. {
             return None;
@@ -1582,16 +1592,42 @@ impl ColorWheelGeometry {
     pub fn compare_radius(&self) -> f32 {
         (self.center[0] * 2. * 0.12).min(24.).max(self.marker_radius() * 1.6)
     }
-    pub fn compare_center(&self, marker: [f32; 2], finger: Option<ColorHoldFinger>) -> [f32; 2] {
-        let Some(ColorHoldFinger { point, lift }) = finger else { return marker };
-        let size = self.center[0] * 2.;
-        let (finger, radius) = ([point[0] * size, point[1] * size], self.compare_radius());
-        if (marker[0] - finger[0]).hypot(marker[1] - finger[1]) >= radius + lift * 0.5 { return marker; }
-        let inward = if finger[0] < self.center[0] { 1. } else { -1. };
-        let fits = |p: &[f32; 2]| (p[0] - self.center[0]).hypot(p[1] - self.center[1]) + radius + 2. <= size * 0.5;
-        [[0., -1.], [inward, 0.], [-inward, 0.], [0., 1.]].into_iter()
-            .map(|[x, y]| [finger[0] + x * lift, finger[1] + y * lift])
-            .find(fits).unwrap_or(marker)
+    pub fn compare_inward(&self, marker: [f32; 2], radius: f32) -> [f32; 2] {
+        let (dx, dy) = (marker[0] - self.center[0], marker[1] - self.center[1]);
+        let (reach, small) = (dx.hypot(dy), self.marker_radius());
+        let over = |radius: f32| (reach + radius + Self::MARKER_OUTLINE - self.inner).max(0.);
+        let grown = ((radius - small) / (self.compare_radius() - small)).clamp(0., 1.);
+        let push = over(radius) - over(small) * (1. - grown);
+        if push <= 0. || reach <= 0. { return marker; }
+        [marker[0] - dx / reach * push, marker[1] - dy / reach * push]
+    }
+    pub fn compare_place(&self, marker: [f32; 2], at: [f32; 2], lift: f32, previous: ColorHoldPlace) -> ColorHoldPlace {
+        let clear = self.compare_clear(lift);
+        let reach = if previous.lifted.is_some() { clear + COMPARE_CLEARANCE } else { clear };
+        let side = previous.side;
+        let rest = self.compare_inward(marker, self.compare_radius());
+        let (dx, dy, room) = (at[0] - self.center[0], at[1] - self.center[1], self.compare_room());
+        let distance = dx.hypot(dy);
+        let fits = (room * room - distance * distance - clear * clear) / (2. * distance * clear);
+        if (rest[0] - at[0]).hypot(rest[1] - at[1]) >= reach || room <= clear || fits < -1. { return ColorHoldPlace { lifted: None, side }; }
+        let (out, spread, half) = (dx.atan2(-dy), fits.min(1.).acos(), std::f32::consts::PI);
+        let exits = if out.abs().min(2. * half - out.abs()) >= spread { [Some(0.); 2] } else {
+            [out - spread, out + spread].map(|angle| Some(angle).filter(|angle| angle.abs() <= half))
+        };
+        let point = |angle: f32| [at[0] + angle.sin() * clear, at[1] - angle.cos() * clear];
+        let kept = if side == 0. { None } else { exits[usize::from(side > 0.)] };
+        let nearest = exits.into_iter().flatten().min_by(|a, b| a.abs().total_cmp(&b.abs()));
+        let Some(angle) = kept.zip(nearest)
+            .filter(|(kept, nearest)| kept.abs() <= COMPARE_KEEP || kept.abs() <= nearest.abs() + COMPARE_SWITCH)
+            .map(|(kept, _)| kept).or(nearest) else { return ColorHoldPlace { lifted: None, side } };
+        let (p, size) = (point(angle), self.center[0] * 2.);
+        ColorHoldPlace { lifted: Some([p[0] / size, p[1] / size]), side: if angle == 0. { 0. } else { angle.signum() } }
+    }
+    pub(crate) fn compare_clear(&self, lift: f32) -> f32 {
+        lift.min(self.compare_room() * COMPARE_LIFT_SHARE).max(self.compare_radius() + COMPARE_CLEARANCE)
+    }
+    fn compare_room(&self) -> f32 {
+        self.inner - self.compare_radius() - Self::MARKER_OUTLINE
     }
     pub fn disc_radius(&self) -> f32 {
         self.disc_radius
@@ -2183,22 +2219,87 @@ mod tests {
     }
 
     #[test]
-    fn the_comparison_stays_on_the_marker_unless_a_finger_would_cover_it() {
-        for size in [122., 240.] {
+    fn the_comparison_clears_the_contact_and_the_hue_ring() {
+        for size in [114., 122., 128., 240.] {
             let g = ColorWheelGeometry::new(size).unwrap();
             let radius = g.compare_radius();
             assert_eq!(radius, (size * 0.12).min(24.));
-            let finger = |point: [f32; 2]| Some(ColorHoldFinger { point: [point[0] / size, point[1] / size], lift: 36. });
-            let inside = |p: [f32; 2]| (p[0] - g.center[0]).hypot(p[1] - g.center[1]) + radius + 2. <= size * 0.5;
+            let place = |marker: [f32; 2], at: [f32; 2], lift: f32| g.compare_place(marker, at, lift, ColorHoldPlace::default()).lifted.map(|p| [p[0] * size, p[1] * size]);
+            let close = |a: Option<[f32; 2]>, b: [f32; 2]| a.is_some_and(|a| (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3);
             let middle = g.center;
-            assert_eq!(g.compare_center(middle, None), middle, "pen and mouse stay on the marker");
-            assert_eq!(g.compare_center(middle, finger(middle)), [middle[0], middle[1] - 36.], "a finger lifts it");
-            let rim = g.hue_marker(10.);
-            assert_eq!(g.compare_center(middle, finger(rim)), middle, "a finger on the ring leaves the middle clear");
-            let top = g.disc_marker([0.3, 1.]);
-            let placed = g.compare_center(top, finger(top));
-            assert!(inside(placed), "{size}: {placed:?}");
-            assert!((placed[0] - top[0]).hypot(placed[1] - top[1]) >= 36. - 1e-3, "{size}: moved clear of the finger");
+            assert!(close(place(middle, middle, 36.), [middle[0], middle[1] - g.compare_clear(36.)]), "a finger lifts it");
+            assert!(size < 200. || g.compare_clear(44.) == 44., "a full-size wheel keeps the finger's whole lift");
+            assert!(close(place(middle, middle, 0.), [middle[0], middle[1] - radius - 4.]), "a pen lifts it just clear of the nib");
+            assert_eq!(place(middle, g.hue_marker(10.), 36.), None, "a contact on the ring leaves the middle clear");
+            let corner = [g.square[0] + g.square[2], g.square[1]];
+            let field = |at: [f32; 2]| {
+                let reach = (at[0] - middle[0]).hypot(at[1] - middle[1]).max(g.disc_radius()) / g.disc_radius();
+                [middle[0] + (at[0] - middle[0]) / reach, middle[1] + (at[1] - middle[1]) / reach]
+            };
+            let from_middle = |p: [f32; 2]| (p[0] - middle[0]).hypot(p[1] - middle[1]);
+            let off_ring = |placed: [f32; 2]| from_middle(placed) + radius + ColorWheelGeometry::MARKER_OUTLINE <= g.inner + 1e-3;
+            for marker in [g.disc_marker([1., 1.]), g.disc_marker([0.5, 1.]), corner] {
+                assert_eq!(g.compare_inward(marker, g.marker_radius()), marker, "{size}: the marker rests where it is");
+                let rest = g.compare_inward(marker, radius);
+                assert!(off_ring(rest), "{size}: a grown circle stays off the hue ring: {rest:?}");
+                let toward = [(rest[0] - marker[0]) * (middle[1] - marker[1]) - (rest[1] - marker[1]) * (middle[0] - marker[0]), from_middle(rest) - from_middle(marker)];
+                assert!(toward[0].abs() < 1e-2 && toward[1] < -1., "{size}: it moves straight toward the centre: {rest:?}");
+            }
+            let mut held = ColorHoldPlace::default();
+            let sides: Vec<f32> = (0..=27).map(|step| {
+                let at = [size * (121. - step as f32) / 240., size * 70. / 240.];
+                held = g.compare_place(field(at), at, 0., held);
+                held.side
+            }).collect();
+            assert!(sides.windows(2).all(|pair| pair[0] * pair[1] >= 0.), "{size}: a pen along the top band keeps its side: {sides:?}");
+            let drawn = |place: ColorHoldPlace, marker: [f32; 2]| place.lifted.map_or_else(|| g.compare_inward(marker, radius), |p| [p[0] * size, p[1] * size]);
+            for lift in [0f32, 36., 44.] {
+                let clear = g.compare_clear(lift);
+                for step in 0..=(size as usize) * (size as usize) / 4 {
+                    let at = [(step % (size as usize / 2)) as f32 * 2., (step / (size as usize / 2)) as f32 * 2.];
+                    if from_middle(at) > size * 0.5 { continue; }
+                    for marker in [field(at), corner] {
+                        let placed = drawn(g.compare_place(marker, at, lift, ColorHoldPlace::default()), marker);
+                        assert!(off_ring(placed), "{size} {lift} {at:?} {marker:?}: {placed:?} on the hue ring");
+                        assert!(from_middle(at) > g.inner || (placed[0] - at[0]).hypot(placed[1] - at[1]) >= clear - 1e-3, "{size} {lift} {at:?} {marker:?}: {placed:?} under the contact");
+                    }
+                }
+                type Sweep<'a> = &'a dyn Fn(f32) -> ([f32; 2], [f32; 2]);
+                let sweeps: [Sweep; 7] = [
+                    &|k| { let at = [size * (121. - 31. * k) / 240., size * 50. / 240.]; (at, field(at)) },
+                    &|k| { let at = [middle[0] + size * 0.03 * (k * 37.).sin(), size * 0.19]; (at, at) },
+                    &|k| (g.hue_marker(-60. + 120. * k), [middle[0] + size * 0.18, middle[1] + size * 0.22]),
+                    &|k| (g.hue_marker(-90. + 360. * k), corner),
+                    &|k| { let at = [middle[0] + size * 0.1 * (k * 9.).sin(), middle[1] - size * 0.48 * k]; (at, field(at)) },
+                    &|k| ([middle[0] + size * 0.02 * (k * 37.).sin(), size * 14. / 122.], [middle[0], middle[1] - g.disc_radius()]),
+                    &|k| ([size * 81. / 114., size * (16. - 10. * k) / 114.], corner),
+                ];
+                for (path, sweep) in sweeps.iter().enumerate() {
+                    let (mut previous, mut last, mut moves) = (ColorHoldPlace::default(), None::<[f32; 2]>, 0);
+                    for step in 0..=400 {
+                        let (at, marker) = sweep(step as f32 / 400.);
+                        let place = g.compare_place(marker, at, lift, previous);
+                        let placed = drawn(place, marker);
+                        assert!(off_ring(placed), "{size} {lift} path {path} step {step}: {placed:?} on the hue ring");
+                        let moved = previous.side * place.side < 0. || previous.lifted.is_some() != place.lifted.is_some();
+                        moves += usize::from(moved && step > 0);
+                        if let Some(last) = last { assert!(moved || (placed[0] - last[0]).hypot(placed[1] - last[1]) < 6., "{size} {lift} path {path} step {step}: {last:?} -> {placed:?}"); }
+                        for nudge in [[1., 0.], [-1., 0.], [0., 1.], [0., -1.]] {
+                            let (mut rocked, mut at_rest, mut jumps) = (place, placed, 0);
+                            for rock in 0..6 {
+                                let shift = if rock % 2 == 0 { nudge } else { [0.; 2] };
+                                rocked = g.compare_place(marker, [at[0] + shift[0], at[1] + shift[1]], lift, rocked);
+                                let now = drawn(rocked, marker);
+                                jumps += usize::from((now[0] - at_rest[0]).hypot(now[1] - at_rest[1]) >= radius);
+                                at_rest = now;
+                            }
+                            assert!(jumps <= 1, "{size} {lift} path {path} step {step}: a 1 px wobble flickers the circle");
+                        }
+                        (previous, last) = (place, Some(placed));
+                    }
+                    assert!(moves <= 4, "{size} {lift} path {path}: the circle moved {moves} times");
+                }
+            }
         }
     }
 

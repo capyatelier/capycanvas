@@ -28,9 +28,10 @@ component values and the selected swatch live in Rust
 
 While a pen, mouse or finger holds the wheel's field, hue ring or intensity
 arc, the field marker grows into a circle with the paint being chosen on top
-and the paint at the press below. Under a finger it moves above the touch,
-or beside or below it near the wheel's edge, and a small marker stays on the
-exact pick. Lift or cancel shrinks it back as one color. The Color panel and
+and the paint at the press below. It stays inside the hue ring.
+When a pen or finger would cover it, it rises just clear of the nib or above the
+touch; near the ring it slides inward around the contact to the nearest place
+that fits and keeps to that side, and a small marker stays on the exact pick. Lift or cancel shrinks it back as one color. The Color panel and
 the tool bubble's Color ring show it; Edit Color already shows Current and New.
 `ColorHold` and its placement live in Rust; the kit draws and animates it.
 

@@ -4541,8 +4541,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 (BRUSH, false)
             }
             UiAction::Color { action } => {
+                let held = matches!(action, ColorAction::PickWheel { .. } | ColorAction::HdrIntensity { .. }).then(|| action.clone());
                 if self.selection_masks.target().is_some() {
                     self.mask_color_action(action)?;
+                    if let Some(held) = held { self.track_color_hold(&held); }
                     return Ok(self.changed(BRUSH | DOCUMENT, true));
                 }
                 let hdr = self.engine.document().composition().color.depth.is_float();
@@ -4553,6 +4555,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.state.colors.apply(action).map_err(|reason|reason.message(self.localization()))?;
                 self.state.brush.color = self.state.colors.preview(self.state.colors.definition());
                 self.apply_brush()?;
+                if let Some(held) = held { self.track_color_hold(&held); }
                 (BRUSH, false)
             }
             UiAction::ColorPicker { action } => {

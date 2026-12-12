@@ -97,7 +97,6 @@ struct WheelContact {
     part: Option<ColorWheelPart>,
     intensity: Option<f32>,
     pointer: Option<crate::PointerKind>,
-    finger: Option<[f32; 2]>,
 }
 
 fn control_face(state: &UiState, control: ToolbarControl) -> (String, &'static str, bool, bool) {
@@ -132,7 +131,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             color: view.color.and_then(|layout| self.bubble_color_presentation(view.id, layout, colors)),
             wheel: view.color.map(|_| colors.clone()),
             hold: self.bubble_state.wheel.filter(|wheel| wheel.id == view.id && wheel.context == self.color_wheel_context())
-                .and_then(|wheel| self.color_hold(None, wheel.finger)),
+                .and_then(|_| self.color_hold(None)),
             reach: view.reach(),
             readout: view.readout_center(),
             pill: view.palette_bounds(),
@@ -219,6 +218,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(change)
     }
 
+    pub(super) fn bubble_wheel_pointer(&self) -> Option<crate::PointerKind> {
+        self.bubble_state.wheel.and_then(|wheel| wheel.pointer)
+    }
     pub(super) fn retire_bubble_color_contact(&mut self) -> bool {
         self.bubble_state.wheel.take().is_some()
     }
@@ -1116,7 +1118,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             let colors = if self.selection_masks.target().is_some() { &self.selection_masks.colors } else { &self.state.colors };
             if part.is_none() && (self.color_bubble(self.bubble(id)?).intensity.is_none() || colors.slot == ColorSlot::Transparent) { return Ok(UiChange::default()); }
             let wheel = WheelContact { id, context: self.color_wheel_context(),
-                intensity: colors.hdr_depth().is_float().then(|| colors.hdr_intensity()), part, pointer, finger: None };
+                intensity: colors.hdr_depth().is_float().then(|| colors.hdr_intensity()), part, pointer };
             let pressed = self.dispatch(UiAction::ColorContact { phase })?;
             self.defer_publication(pressed);
             self.bubble_state.wheel = Some(wheel);
@@ -1131,10 +1133,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         let action = if let Some(part) = wheel.part {
             let layout = self.color_bubble(self.bubble(id)?);
-            let (point, size) = (layout.wheel_point(position), layout.wheel_size());
-            let finger = (wheel.pointer == Some(crate::PointerKind::Touch)).then(|| super::color_history_session::finger_point(point, size)).flatten();
-            if let Some(held) = self.bubble_state.wheel.as_mut() { held.finger = finger; }
-            ColorAction::PickWheel { part, point, size }
+            ColorAction::PickWheel { part, point: layout.wheel_point(position), size: layout.wheel_size() }
         } else {
             let arc = self.color_bubble(self.bubble(id)?).intensity.ok_or("This bubble has no intensity control")?;
             let colors = self.state.display_colors();

@@ -3340,16 +3340,46 @@ fn a_held_tile_dropped_outside_any_dock_and_its_toolbar_becomes_a_bubble_at_the_
 }
 
 #[test]
+fn a_color_ring_pick_queued_behind_ink_lifts_the_circle_where_it_lands() {
+    let mut s = desk();
+    let id = take_ring(&mut s, FAR);
+    s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
+    s.dispatch(UiAction::SetColor { rgba: [1., 0., 0., 1.] }).unwrap();
+    let red = s.state.colors.definition();
+    let size = view(&s, id).diameter - 2. * RING_RIM;
+    let geometry = crate::ColorWheelGeometry::new(size).unwrap();
+    s.frame(1, 1).unwrap();
+    s.renderer_mut().painting_unready = true;
+    for (sequence, phase) in [(1, PenPhase::Down), (2, PenPhase::Move), (3, PenPhase::Up)] {
+        s.pen(event(&s, sequence, phase, 0.5));
+    }
+    act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part: ColorWheelPart::Field, position: [0., 0.], pointer: Some(PointerKind::Pen) }).unwrap();
+    assert!(s.holding_input() && s.state.colors.definition() == red, "the pick waits behind the ink");
+    s.renderer_mut().painting_unready = false;
+    for frame in 2..40 { s.frame(frame * 10_000_000, frame * 10_000_000).unwrap(); }
+    let marker = s.state.colors.wheel_marker(&geometry);
+    let center = [size / 2., size / 2.];
+    assert!((marker[0] - center[0]).hypot(marker[1] - center[1]) < 1., "the pick landed under the pen: {marker:?}");
+    let held = s.bubble_presentations().into_iter().find(|b| b.view.id == id).and_then(|b| b.hold).expect("the held ring shows its hold");
+    let lifted = held.lifted.expect("the circle lifts off the pen where the pick landed");
+    assert!((lifted[0] * size - center[0]).abs() < 1e-3 && (lifted[1] * size - (center[1] - geometry.compare_radius() - 4.)).abs() < 1e-2, "{lifted:?}");
+}
+
+#[test]
 fn a_bubble_wheel_contact_publishes_its_hold_until_it_ends() {
     let mut s = desk();
     let id = take_ring(&mut s, FAR);
     let before = s.state.colors.definition();
     let hold = |s: &UiSession<Recorder>, id| s.bubble_presentations().into_iter().find(|b| b.view.id == id).and_then(|b| b.hold);
     let size = view(&s, id).diameter - 2. * RING_RIM;
-    for (pointer, finger) in [(Some(PointerKind::Pen), None), (Some(PointerKind::Touch), Some([(10. + size / 2.) / size, (-20. + size / 2.) / size]))] {
+    let geometry = crate::ColorWheelGeometry::new(size).unwrap();
+    for (pointer, lift) in [(Some(PointerKind::Mouse), None), (Some(PointerKind::Pen), Some(0.)), (Some(PointerKind::Touch), Some(44.))] {
         act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Down, part: ColorWheelPart::Field, position: [10., -20.], pointer }).unwrap();
         let held = hold(&s, id).expect("the pressed bubble shows its hold");
-        assert_eq!((held.before, held.finger.map(|finger| (finger.point, finger.lift))), (before, finger.map(|point| (point, 44.))), "{pointer:?}");
+        let marker = s.state.colors.wheel_marker(&geometry);
+        let placed = lift.and_then(|lift| geometry.compare_place(marker, [10. + size / 2., -20. + size / 2.], lift, crate::ColorHoldPlace::default()).lifted);
+        assert!(lift.is_none() || placed.is_some(), "{pointer:?}: a pen or finger on the marker lifts it");
+        assert_eq!((held.before, held.lifted), (before, placed), "{pointer:?}");
         act(&mut s, BubbleAction::Wheel { id, phase: ContactPhase::Cancel, part: ColorWheelPart::Field, position: [0.; 2], pointer }).unwrap();
         assert_eq!(hold(&s, id), None);
     }
