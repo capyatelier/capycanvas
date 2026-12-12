@@ -572,14 +572,18 @@ fn wet_microbatch_k(style: &DabStyle) -> usize {
     if eff_spacing >= 0.08 { 1 } else { 3 }
 }
 
-fn wet_dispatch_len(len: usize, k: usize, opening: bool) -> usize {
-    let first = usize::from(opening).min(len);
-    first + (len - first) / k * k
+fn wet_opening_len(len: usize, k: usize, exchanged: u32) -> usize {
+    k.saturating_sub(exchanged as usize).min(len)
 }
 
-fn wet_chunks<T>(queue: &[T], k: usize, opening: bool) -> impl Iterator<Item = &[T]> {
-    let (first, rest) = queue.split_at(usize::from(opening).min(queue.len()));
-    std::iter::once(first).filter(|chunk| !chunk.is_empty()).chain(rest.chunks(k))
+fn wet_dispatch_len(len: usize, k: usize, exchanged: u32) -> usize {
+    let opening = wet_opening_len(len, k, exchanged);
+    opening + (len - opening) / k * k
+}
+
+fn wet_chunks<T>(queue: &[T], k: usize, exchanged: u32) -> impl Iterator<Item = &[T]> {
+    let (opening, rest) = queue.split_at(wet_opening_len(queue.len(), k, exchanged));
+    opening.chunks(1).chain(rest.chunks(k))
 }
 
 fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
@@ -3875,8 +3879,8 @@ impl WgpuRasterizer {
                 queue.push(item);
             }
         }
-        let opening = !self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap().initialized;
-        let dispatch_len = if batch.stroke_end { queue.len() } else { wet_dispatch_len(queue.len(), microbatch_k, opening) };
+        let exchanged = self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap().cursor.exchanged;
+        let dispatch_len = if batch.stroke_end { queue.len() } else { wet_dispatch_len(queue.len(), microbatch_k, exchanged) };
         let remainder = queue.split_off(dispatch_len);
 
         let mut total_damage = PixelRect::EMPTY;
@@ -3884,7 +3888,7 @@ impl WgpuRasterizer {
         let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
 
-        for chunk in wet_chunks(&queue, microbatch_k, opening) {
+        for chunk in wet_chunks(&queue, microbatch_k, exchanged) {
             let mut binned = bin_dabs(style, chunk, extent, tip.metrics(), space, storage, relief, grain_tile, grain_axes, None);
             if binned.sub_tiles.is_empty() { continue; }
             let missing_coords: Vec<[u32; 2]> = {
@@ -4838,7 +4842,7 @@ impl WgpuRasterizer {
         let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("stamp wet preview") });
         let mut initialized = false;
         let mut cursor = WetCursor::default();
-        for chunk in wet_chunks(&scaled, microbatch_k, true) {
+        for chunk in wet_chunks(&scaled, microbatch_k, 0) {
             let mut binned = bin_dabs(&request.style, chunk, [width, height], tip.metrics(), space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, None);
             if binned.sub_tiles.is_empty() { continue; }
             let Some((pickup_dabs, deposit_dabs)) = prepare_wet_microbatch(

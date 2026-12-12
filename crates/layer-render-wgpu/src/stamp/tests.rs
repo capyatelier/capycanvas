@@ -10122,7 +10122,7 @@ fn a_wet_stamp_breaks_up_where_stroke_distance_deepens_its_paper() {
 }
 
 #[test]
-fn a_dense_wet_stamp_shows_its_first_dab_before_the_pen_moves_on() {
+fn a_dense_wet_stamp_shows_each_opening_dab_as_it_lands() {
     use layer_core::BrushWetMix;
     let extent = [96u32, 64u32];
     let doc = paint_document(extent, "wet-opening");
@@ -10138,18 +10138,21 @@ fn a_dense_wet_stamp_shows_its_first_dab_before_the_pen_moves_on() {
     brush.wet_mix = BrushWetMix { dilution: 0.3, ..Default::default() };
     let style = DabStyle::for_brush(&brush, StrokeTool::Brush);
     assert!(style.stamp_wet_mix() && wet_microbatch_k(&style) > 1);
-    let dabs = wet_stroke_dabs(&brush, tid, 32.0, 64.0, 32.0);
-    submit_settled(
-        &mut r,
-        FramePacket {
-            reset_layers: true,
-            dabs: &dabs[..1],
-            dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, false, 0, 1, style, extent)],
-            ..packet(doc.scene(), extent)
-        },
-    );
-    let pressed = canonical_pixels(&mut r)[32 * extent[0] as usize + 32][3];
-    assert!(pressed > 0.5, "the first dab must land while the pen rests: alpha={pressed}");
+    let template = wet_stroke_dabs(&brush, tid, 16.0, 18.0, 32.0)[0];
+    for (i, x) in [16.0f32, 48.0, 80.0].into_iter().enumerate() {
+        let dab = Dab { center: Point { x, y: 32.0 }, contact: [template.contact[0], template.contact[1], x - 16.0, template.contact[3]], ..template };
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: i == 0,
+                dabs: &[dab],
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, i == 0, false, 0, 1, style.clone(), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let pressed = canonical_pixels(&mut r)[32 * extent[0] as usize + x as usize][3];
+        assert!(pressed > 0.5, "dab {i} must land while the pen rests: alpha={pressed}");
+    }
 }
 
 #[test]
