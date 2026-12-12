@@ -874,3 +874,80 @@ fn a_declare_pass_creates_no_bind_groups() {
     assert!(r.scale_display.is_some(), "the frame refines a reduced display");
     assert_eq!(crate::scene::sources::DECLARED_GPU_OBJECTS.with(std::cell::Cell::get), 0);
 }
+
+fn render_ink(brush: &layer_core::BrushSnapshot, dabs: &[Dab]) -> Vec<u8> {
+    let extent = [256; 2];
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let document = paint_document(extent, "ink stroke");
+    let damage = Rect { min: Point { x: 0., y: 0. }, max: Point { x: 256., y: 256. } };
+    let style = DabStyle::for_brush(brush, layer_core::StrokeTool::Brush);
+    let batches = [DabBatch { dab_count: dabs.len() as u32, ..crate::test_support::dab_batch(target(&document), style, damage) }];
+    crate::test_support::submit_ready(&mut r, FramePacket { dabs, dab_batches: &batches, ..packet(document.scene(), extent) }).unwrap();
+    r.readback_srgb_rgba8().unwrap()
+}
+
+fn ink_stroke(mut brush: layer_core::BrushSnapshot, from: Point, to: Point, pressure: [f32; 2]) -> Vec<u8> {
+    let document = paint_document([256; 2], "ink stroke");
+    brush.color_rgba_linear = [0., 0., 0., 1.];
+    let points: Vec<_> = (0..=64u32).map(|i| {
+        let t = i as f32 / 64.;
+        layer_core::StrokePoint {
+            position: Point { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t },
+            pressure: pressure[0] + (pressure[1] - pressure[0]) * t, tilt: [0.; 2], twist: 0., elapsed_micros: i * 4000,
+        }
+    }).collect();
+    let stroke = layer_core::Stroke::new(StrokeId(1), target(&document), layer_core::StrokeTool::Brush, brush.clone(), points).unwrap();
+    let mut dabs = Vec::new();
+    layer_engine::DabGenerator::generate(&stroke, layer_core::color::DocumentColor::default().space, &mut dabs);
+    render_ink(&brush, &dabs)
+}
+
+#[test]
+fn a_hairline_flat_nib_lays_no_ink_more_than_a_pixel_beyond_its_bounds() {
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen);
+    brush.rendering.accumulation = layer_core::BrushAccumulation::Uniform;
+    brush.grain = None;
+    brush.contact = brush.contact.map(|contact| layer_core::BrushContact {
+        bristles: None, paper: 0., edge_roughness: 0., fiber_strength: 0., pooling: 0., depletion: 0., ..contact
+    });
+    let rotation = [0.96f32.sqrt(), 0.2];
+    let radii = [20., 0.5];
+    let center = Point { x: 43.924286, y: 60.3 };
+    let nib = Dab {
+        center, radii, rotation,
+        previous: [radii[0], radii[1], rotation[0], rotation[1]],
+        contact: [1., 0., 0., 0.], previous_contact: [1., 0., 0., 0.],
+        ..dab([0., 0., 0., 1.])
+    };
+    let pixels = render_ink(&brush, &[nib]);
+    let mut inked = 0;
+    for y in 0..256usize {
+        for x in 0..256usize {
+            let alpha = pixels[(y * 256 + x) * 4 + 3];
+            if alpha == 0 { continue; }
+            inked += 1;
+            let (dx, dy) = (x as f32 + 0.5 - center.x, y as f32 + 0.5 - center.y);
+            let along = (dx * rotation[0] + dy * rotation[1]).abs() - radii[0];
+            let across = (dy * rotation[0] - dx * rotation[1]).abs() - radii[1];
+            assert!(along.max(across) < 1.0, "ink {alpha} at ({x}, {y}), {along} px past the tip and {across} px past the side");
+        }
+    }
+    assert!(inked > 20, "the nib lays its stroke: {inked} pixels");
+}
+
+#[test]
+fn an_angled_flat_nib_sweeps_edges_about_a_pixel_soft() {
+    for accumulation in [layer_core::BrushAccumulation::Uniform, layer_core::BrushAccumulation::Flow] {
+        for pressure in [[0.8, 0.8], [0.3, 1.0]] {
+            let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen);
+            brush.rendering.accumulation = accumulation;
+            let pixels = ink_stroke(brush, Point { x: 20., y: 128. }, Point { x: 236., y: 128. }, pressure);
+            for x in [100usize, 128, 156] {
+                let column: Vec<u8> = (0..256).map(|y| pixels[(y * 256 + x) * 4 + 3]).collect();
+                let full = column.iter().copied().max().unwrap();
+                let soft = column.iter().filter(|&&a| a > full / 10 && a < full - full / 10).count();
+                assert!(full > 200 && soft <= 4, "{accumulation:?} pressure {pressure:?} column {x}: {soft} partly covered pixels under {full}");
+            }
+        }
+    }
+}
