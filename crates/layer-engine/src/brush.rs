@@ -101,7 +101,6 @@ struct EvaluatedDab {
     index: u32,
     spacing: f32,
     direction_radians: f32,
-    grain_direction_radians: f32,
     values: Registers,
 }
 
@@ -816,7 +815,7 @@ impl DabGenerator {
         }
 
         let mut damage = Rect::EMPTY;
-        let Some(last) = self.last else {
+        let Some(mut last) = self.last else {
             if brush.contact.is_some_and(|c| c.dry.is_some()) && !has_completions(brush) {
                 self.touchdown = current.position();
                 self.tap_peak = Some(current);
@@ -867,6 +866,10 @@ impl DabGenerator {
             return damage;
         }
 
+        if last.stroke_distance == 0.0 && brush.is_stamp() {
+            last.direction_turns = current.direction_turns;
+            last.direction_unwrapped = current.direction_unwrapped;
+        }
         let mut traveled = self.distance_until_next;
         let mut emitted = 0;
         while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT {
@@ -1119,7 +1122,7 @@ impl DabGenerator {
             let turns = (dy.atan2(dx) / std::f32::consts::TAU).rem_euclid(1.0);
             let unwrapped = mix_angle_unwrapped(last.direction_unwrapped, turns, 1.0, 1.0);
             if self.initial_direction.is_none() {
-                self.initial_direction = Some(turns);
+                self.initial_direction = Some(unwrapped);
             }
             (turns, unwrapped)
         } else {
@@ -1243,15 +1246,10 @@ impl DabGenerator {
         let mut values = self.mapped_values(point, brush, variant, dab_index, transfer);
         let (diameter, aspect) = tip_size(brush, values);
         let direction = if brush.shape.initial_direction {
-            self.initial_direction.unwrap_or(point.direction_turns) * std::f32::consts::TAU
+            self.initial_direction.unwrap_or(point.direction_unwrapped)
         } else {
-            point.direction_turns * std::f32::consts::TAU
-        };
-        let grain_direction_radians = if brush.shape.initial_direction {
-            self.initial_direction.unwrap_or(point.direction_unwrapped) * std::f32::consts::TAU
-        } else {
-            point.direction_unwrapped * std::f32::consts::TAU
-        };
+            point.direction_unwrapped
+        } * std::f32::consts::TAU;
         let (along, across) = if brush.is_stamp() {
             (
                 finite_or(values.scatter_along, 0.0)
@@ -1384,7 +1382,6 @@ impl DabGenerator {
                 finite_or(values.spacing, brush.spacing).max(0.005)
             },
             direction_radians: direction,
-            grain_direction_radians,
             values,
             pose: point,
             variant,
@@ -1482,7 +1479,7 @@ impl DabGenerator {
                 dab.previous_contact = pack_stamp_dab_metadata(
                     evaluated.index,
                     u32::from(particle),
-                    evaluated.grain_direction_radians,
+                    evaluated.direction_radians,
                     brush.diameter,
                 );
                 dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
@@ -3347,15 +3344,80 @@ mod tests {
             generator.append(crate::test_support::point(100.0, 120.0, 0.8, 10_000), &brush, &mut dabs);
             generator.append(crate::test_support::point(100.0, 40.0, 0.8, 20_000), &brush, &mut dabs);
             let last = dabs.last().expect("emitted upward dabs");
-            let expected = (0.75 * std::f32::consts::TAU * 0.25_f32).sin_cos();
+            let expected = (-0.25 * std::f32::consts::TAU * 0.25_f32).sin_cos();
             assert!(
                 (last.rotation[0] - expected.1).abs() < 1e-4
                     && (last.rotation[1] - expected.0).abs() < 1e-4,
-                "initial_direction={initial_direction}: expected +67.5 deg {:?}, got {:?}",
+                "initial_direction={initial_direction}: expected -22.5 deg {:?}, got {:?}",
                 [expected.1, expected.0],
                 last.rotation
             );
         }
+    }
+
+    fn heading_brush(follow_direction: f32) -> BrushSnapshot {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.grain = None;
+        brush.aspect = 0.4;
+        brush.angle_radians = 0.0;
+        brush.spacing = 0.1;
+        brush.mappings = std::sync::Arc::from([]);
+        brush.shape.follow_direction = follow_direction;
+        brush.shape.rotation_jitter = 0.0;
+        brush.path.jitter_along = 0.0;
+        brush.path.jitter_across = 0.0;
+        brush
+    }
+
+    fn rotation_degrees(dab: &Dab) -> f32 {
+        dab.rotation[1].atan2(dab.rotation[0]).to_degrees()
+    }
+
+    #[test]
+    fn partial_direction_following_turns_smoothly_through_a_rightward_heading() {
+        let brush = heading_brush(0.3);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(91), &brush);
+        let mut dabs = Vec::new();
+        for (i, (x, y)) in [(0.0, 40.0), (40.0, 30.0), (80.0, 25.0), (120.0, 25.0), (160.0, 30.0), (200.0, 40.0)].into_iter().enumerate() {
+            generator.append(crate::test_support::point(100.0 + x, 100.0 + y, 0.8, i as u32 * 10_000), &brush, &mut dabs);
+        }
+        assert!(dabs.len() > 8, "expected a run of dabs, got {}", dabs.len());
+        for pair in dabs[1..].windows(2) {
+            let turn = (rotation_degrees(&pair[1]) - rotation_degrees(&pair[0]) + 540.0).rem_euclid(360.0) - 180.0;
+            assert!(turn.abs() < 10.0, "tip jumped {turn} degrees between neighbouring dabs");
+        }
+    }
+
+    #[test]
+    fn a_direction_following_stamp_paints_at_pen_down_and_turns_along_its_first_movement_after_a_rest() {
+        let brush = heading_brush(1.0);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(92), &brush);
+        let mut dabs = Vec::new();
+        for held in 0..4u32 {
+            generator.append(crate::test_support::point(100.0, 100.0, 0.8, held * 50_000), &brush, &mut dabs);
+        }
+        assert_eq!(dabs.len(), 1, "pen-down paints once while the pen rests");
+        for step in 1..6u32 {
+            let along = 20.0 * step as f32;
+            generator.append(crate::test_support::point(100.0 + along, 100.0 + along, 0.8, 150_000 + step * 10_000), &brush, &mut dabs);
+        }
+        assert!(dabs.len() > 4, "expected a run of dabs, got {}", dabs.len());
+        for dab in &dabs[1..] {
+            assert!((rotation_degrees(dab) - 45.0).abs() < 0.5, "dab rotated {} degrees on a 45 degree stroke", rotation_degrees(dab));
+        }
+    }
+
+    #[test]
+    fn a_tap_with_a_direction_following_stamp_still_leaves_one_dab() {
+        let brush = heading_brush(1.0);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(93), &brush);
+        let mut dabs = Vec::new();
+        generator.append(crate::test_support::point(100.0, 100.0, 0.8, 0), &brush, &mut dabs);
+        generator.append_end(crate::test_support::point(100.0, 100.0, 0.8, 30_000), &brush, &mut dabs);
+        assert_eq!(dabs.len(), 1);
     }
 
     #[test]

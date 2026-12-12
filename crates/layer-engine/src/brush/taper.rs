@@ -1071,7 +1071,7 @@ impl DabGenerator {
                     dab.previous_contact = super::pack_stamp_dab_metadata(
                         record.index,
                         copy as u32,
-                        evaluated.as_ref().map_or(original.previous_contact[2], |e| e.grain_direction_radians),
+                        evaluated.as_ref().map_or(original.previous_contact[2], |e| e.direction_radians),
                         brush.diameter,
                     );
                     dab.previous[3] = super::stamp_tip_index(&brush.tip, record.index, copy as u32, copy_seed) as f32;
