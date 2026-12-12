@@ -20,8 +20,10 @@ use crate::panels::{
     bind_panel_button, PanelButtonOptions,
 };
 
+pub(crate) fn hdr_paint(snapshot: &UiSnapshot) -> bool { snapshot.is_float_document && snapshot.brush.colors.hdr_depth().is_float() }
+
 pub(crate) fn snapshot_color_display(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> (f32, SdrRendition) {
-    (hdr_headroom(snapshot.is_float_document, snapshot.preview_sdr, snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
+    (hdr_headroom(hdr_paint(snapshot), snapshot.preview_sdr, snapshot.display_headroom), optimistic.unwrap_or(snapshot.sdr_rendition))
 }
 
 pub(crate) fn color_pair(snapshot: &UiSnapshot, optimistic: Option<SdrRendition>) -> ColorPair {
@@ -111,7 +113,7 @@ impl PanelModule for ColorPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let (m, snapshot) = (ctx.theme.metrics, ctx.snapshot);
         let colors = &snapshot.brush.colors;
-        let hdr = snapshot.is_float_document;
+        let hdr = hdr_paint(snapshot);
         let Some(stage) = ColorPanelStage::fit(body, hdr, &m) else { return; };
         let (stage_r, layout) = (stage.rect, &stage.layout);
 

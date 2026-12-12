@@ -430,7 +430,7 @@ impl UiSnapshot {
             }),
             brush: Arc::new(BrushSnapshot {
                 brush: state.brush.clone(),
-                colors: state.colors.clone(),
+                colors: state.display_colors().clone(),
                 color_library: state.color_library.clone(),
                 color_picker: state.color_picker.clone(),
                 tool_settings: state.tool_settings.clone(),
@@ -598,7 +598,7 @@ impl UiSnapshot {
             brush: if brush_dirty {
                 Arc::new(BrushSnapshot {
                     brush: state.brush.clone(),
-                    colors: state.colors.clone(),
+                    colors: state.display_colors().clone(),
                     color_library: state.color_library.clone(),
                     color_picker: state.color_picker.clone(),
                     tool_settings: state.tool_settings.clone(),

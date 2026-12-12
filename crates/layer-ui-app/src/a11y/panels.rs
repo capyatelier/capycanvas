@@ -71,7 +71,7 @@ pub(crate) fn action_panel(
         B::HdrIntensity(context) => {
             let snap = ctx.state().snapshot.as_deref()?;
             let colors = &snap.brush.colors;
-            if snap.color_menu_context.map(|live| live.edit) != Some(context) || !snap.is_float_document || colors.transparent() {
+            if snap.color_menu_context.map(|live| live.edit) != Some(context) || !crate::panels::color::hdr_paint(snap) || colors.transparent() {
                 return None;
             }
             let action = match ctk::a11y::SliderAction::from_request(req)? {

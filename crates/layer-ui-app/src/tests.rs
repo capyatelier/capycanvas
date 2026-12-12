@@ -18453,3 +18453,20 @@ fn typed_brush_size_above_slider_max_in_brush_settings_keeps_slider_end_at_2048(
     }
     assert_eq!(session.state().brush.diameter, 2048.0);
 }
+
+#[test]
+fn the_color_panel_offers_the_hdr_arc_only_for_paint_that_can_hold_it() {
+    let mut session = test_session();
+    let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Color, visible: true } });
+    if let Some(group) = session.state().workspace.layout.panel_group(Panel::Color) { let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color }); }
+    let mut snap = (*apply_host_measurements(&mut session, [1600., 1000.], 1., 1)).clone();
+    (snap.is_float_document, snap.preview_sdr, snap.display_headroom) = (true, false, 4.);
+    let mut host = WorkspaceHost::new();
+    for (depth, arc, headroom) in [(layer_core::color::SampleDepth::U8, false, 0.), (layer_core::color::SampleDepth::F16, true, 4.)] {
+        Arc::make_mut(&mut snap.brush).colors.set_document_depth(depth).unwrap();
+        host.update_snapshot(Arc::new(snap.clone()), 0);
+        host.build_scene([1600., 1000.], 1., Some(true), 0);
+        assert_eq!(host.target_arr(TargetQuery::ColorHdrArc).is_some(), arc, "{depth:?} paint in a float drawing");
+        assert_eq!(crate::panels::color::snapshot_color_display(&snap, None).0, headroom, "{depth:?} paint keeps its own range");
+    }
+}

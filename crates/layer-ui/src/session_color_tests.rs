@@ -1486,3 +1486,24 @@ fn history_chords_stay_on_the_pressed_color_surface() {
     assert_eq!(s.state.colors.foreground, original);
     assert!(!color_touch(&mut s, 1, ContactPhase::Up, [40., 0.], 90).handled);
 }
+
+#[test]
+fn published_snapshots_show_the_paint_a_wheel_contact_edits() {
+    let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
+    for mask in [false, true] {
+        let mut s = session(Platform::Gtk);
+        if mask { invoke(&mut s, CommandId::QuickMask); }
+        let all = UiChange { revision: s.state().revision, regions: regions::ALL, ..Default::default() };
+        let mut snap = UiSnapshot::from_state(s.state(), all, 0).publish_session(&mut s, all, 0);
+        let (artwork, before) = (s.state.colors.definition(), snap.brush.colors.definition());
+        assert_eq!(before, s.state.display_colors().definition(), "mask {mask}");
+        let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel);
+        for (seq, (phase, action)) in [(ContactPhase::Down, pick([92., 62.])), (ContactPhase::Move, pick([58., 88.])), (ContactPhase::Up, None)].into_iter().enumerate() {
+            let change = s.dispatch(UiAction::ScopedColorContact { scope, phase, action }).unwrap();
+            snap = snap.publish_session(&mut s, change, seq as u64 + 1);
+            assert_eq!(snap.brush.colors.definition(), s.state.display_colors().definition(), "mask {mask} {phase:?}");
+        }
+        assert_ne!(snap.brush.colors.definition(), before, "mask {mask}");
+        assert_eq!(s.state.colors.definition() == artwork, mask, "a mask pick leaves the artwork paint alone");
+    }
+}
