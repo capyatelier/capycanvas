@@ -20,38 +20,47 @@ pub fn scatter_weight(srgb_linear: [f64; 3]) -> f64 {
     0.22 + 0.78 * y.sqrt()
 }
 
-pub fn srgb_to_ks(srgb_linear: [f64; 3]) -> ([f64; 8], f64) {
+fn reflectance(srgb_linear: [f64; 3]) -> [f64; 8] {
     let [r, g, b] = srgb_linear.map(|c| c.clamp(0.0, 1.0));
     let w = r.min(g).min(b);
     let (r0, g0, b0) = (r - w, g - w, b - w);
     let (cy, mg, yl) = (g0.min(b0), r0.min(b0), r0.min(g0));
     let (r1, g1, b1) = (r0 - mg - yl, g0 - cy - yl, b0 - cy - mg);
-    let ks = std::array::from_fn(|i| {
-        let refl = (w
-            + cy * CURVE_C[i]
-            + mg * CURVE_M[i]
-            + yl * CURVE_Y[i]
-            + r1 * CURVE_R[i]
-            + g1 * CURVE_G[i]
-            + b1 * CURVE_B[i])
-            .clamp(0.0, 1.0);
+    std::array::from_fn(|i| {
+        (w + cy * CURVE_C[i] + mg * CURVE_M[i] + yl * CURVE_Y[i] + r1 * CURVE_R[i] + g1 * CURVE_G[i] + b1 * CURVE_B[i])
+            .clamp(0.0, 1.0)
+    })
+}
+
+fn ks_of(refl: [f64; 8]) -> [f64; 8] {
+    refl.map(|refl| {
         let rk = KM_LO + KM_SPAN * refl;
         let inv = 1.0 - rk;
         (inv * inv) / (2.0 * rk)
-    });
-    (ks, scatter_weight([r, g, b]))
+    })
 }
 
-pub fn ks_to_srgb(ks: [f64; 8]) -> [f64; 3] {
-    let refl: [f64; 8] = std::array::from_fn(|i| {
-        let k = ks[i].max(0.0);
+fn project(refl: [f64; 8]) -> [f64; 3] {
+    let dot = |w: [f64; 8]| (0..8).fold(0.0, |acc, i| acc + w[i] * refl[i]);
+    [dot(WEIGHT_R), dot(WEIGHT_G), dot(WEIGHT_B)]
+}
+
+fn miss(srgb_linear: [f64; 3]) -> [f64; 3] {
+    let c = srgb_linear.map(|c| c.clamp(0.0, 1.0));
+    let projected = project(reflectance(c));
+    std::array::from_fn(|i| c[i] - projected[i])
+}
+
+fn ks_to_srgb(ks: [f64; 8]) -> [f64; 3] {
+    let projected = project(ks.map(|k| {
+        let k = k.max(0.0);
         let rk = 1.0 + k - (k * k + 2.0 * k).sqrt();
         ((rk - KM_LO) / KM_SPAN).clamp(0.0, 1.0)
-    });
-    let dot = |w: [f64; 8]| {
-        (0..8).fold(0.0, |acc, i| acc + w[i] * refl[i]).clamp(0.0, 1.0)
-    };
-    [dot(WEIGHT_R), dot(WEIGHT_G), dot(WEIGHT_B)]
+    }));
+    let first = miss(projected);
+    let estimate = std::array::from_fn(|i| projected[i] + first[i]);
+    let second = miss(estimate);
+    std::array::from_fn(|i| (projected[i] + second[i]).clamp(0.0, 1.0))
 }
 
 pub fn mix_srgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -61,13 +70,11 @@ pub fn mix_srgb(a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
     if t >= 1.0 {
         return b;
     }
-    let (ks_a, sa) = srgb_to_ks(a);
-    let (ks_b, sb) = srgb_to_ks(b);
-    let wa = sa * (1.0 - t);
-    let wb = sb * t;
+    let (ks_a, ks_b) = (ks_of(reflectance(a)), ks_of(reflectance(b)));
+    let wa = scatter_weight(a.map(|c| c.clamp(0.0, 1.0))) * (1.0 - t);
+    let wb = scatter_weight(b.map(|c| c.clamp(0.0, 1.0))) * t;
     let denom = (wa + wb).max(1e-12);
-    let ks = std::array::from_fn(|i| (ks_a[i] * wa + ks_b[i] * wb) / denom);
-    ks_to_srgb(ks)
+    ks_to_srgb(std::array::from_fn(|i| (ks_a[i] * wa + ks_b[i] * wb) / denom))
 }
 
 pub fn mix_linear(space: RgbSpace, a: [f64; 3], b: [f64; 3], t: f64) -> [f64; 3] {
@@ -99,14 +106,28 @@ mod tests {
         let pink = mix_srgb([1.0, 0.0, 0.0], [1.0, 1.0, 1.0], 0.5);
         assert!(pink[0] > 0.9 && pink[2] > 0.05 && (pink[1] - pink[2]).abs() < 0.05, "expected rose pink, got {pink:?}");
         for c in [[0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.0, 1.0, 0.0], [1.0, 1.0, 1.0], [0.25, 0.25, 0.25]] {
-            let (ks, _) = srgb_to_ks(c);
-            let rt = ks_to_srgb(ks);
+            let rt = ks_to_srgb(ks_of(reflectance(c)));
             for i in 0..3 {
-                assert!((rt[i] - c[i]).abs() < 0.02, "round-trip mismatch for {c:?}: {rt:?}");
+                assert!((rt[i] - c[i]).abs() < 0.0005, "round-trip mismatch for {c:?}: {rt:?}");
             }
         }
         assert_eq!(mix_srgb([0.2, 0.4, 0.8], [0.9, 0.1, 0.2], 0.0), [0.2, 0.4, 0.8]);
         assert_eq!(mix_srgb([0.2, 0.4, 0.8], [0.9, 0.1, 0.2], 1.0), [0.9, 0.1, 0.2]);
+    }
+
+    #[test]
+    fn mixing_a_color_into_a_near_copy_of_itself_keeps_its_hue() {
+        for start in [[0.40, 0.08, 0.03], [0.05, 0.95, 0.05], [1.0, 1.0, 0.0], [1.0, 0.0, 0.0], [0.0, 1.0, 1.0], [1.0, 0.4, 0.0]] {
+            for step in [0.001, -0.001] {
+                let mut color = start;
+                for _ in 0..300 {
+                    color = mix_srgb(color.map(|c| c + step), color, 0.99);
+                }
+                for i in 0..3 {
+                    assert!((color[i] - start[i]).abs() < 0.005, "repeated mixing drifted {start:?} to {color:?}");
+                }
+            }
+        }
     }
 
     #[test]

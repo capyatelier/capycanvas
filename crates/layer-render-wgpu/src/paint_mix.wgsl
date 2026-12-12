@@ -21,10 +21,27 @@ const PAINT_WG1: vec4<f32> = vec4<f32>(0.397987, 0.077001, -0.033558, -0.008700)
 const PAINT_WB0: vec4<f32> = vec4<f32>(0.230890, 0.782268, 0.126087, -0.047127);
 const PAINT_WB1: vec4<f32> = vec4<f32>(-0.059451, -0.026280, -0.005696, -0.000691);
 
+const PAINT_MISS_RGB: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(-0.0001240, -0.0034034, -0.0001808),
+    vec3<f32>(0.0000156, 0.0000041, 0.0000547),
+    vec3<f32>(0.0000172, 0.0000200, 0.0000236),
+);
+const PAINT_MISS_CMY: mat3x3<f32> = mat3x3<f32>(
+    vec3<f32>(-0.0004130, 0.0039894, 0.0002908),
+    vec3<f32>(0.0000201, 0.0000010, -0.0000204),
+    vec3<f32>(0.0128076, 0.0085464, 0.0086468),
+);
+
 struct PaintSpectrum {
     lo: vec4<f32>,
     hi: vec4<f32>,
     scatter: f32,
+}
+
+struct PaintBasis {
+    white: f32,
+    cmy: vec3<f32>,
+    rgb: vec3<f32>,
 }
 
 fn paint_ks_of(refl: vec4<f32>) -> vec4<f32> {
@@ -39,8 +56,7 @@ fn paint_refl_of(ks: vec4<f32>) -> vec4<f32> {
     return clamp((rk - vec4<f32>(PAINT_KM_LO)) / vec4<f32>(PAINT_KM_SPAN), vec4<f32>(0.0), vec4<f32>(1.0));
 }
 
-fn paint_srgb_to_ks(c_in: vec3<f32>) -> PaintSpectrum {
-    let c = clamp(c_in, vec3<f32>(0.0), vec3<f32>(1.0));
+fn paint_basis(c: vec3<f32>) -> PaintBasis {
     let w = min(c.r, min(c.g, c.b));
     let r0 = c.r - w;
     let g0 = c.g - w;
@@ -48,27 +64,33 @@ fn paint_srgb_to_ks(c_in: vec3<f32>) -> PaintSpectrum {
     let cy = min(g0, b0);
     let mg = min(r0, b0);
     let yl = min(r0, g0);
-    let r1 = r0 - mg - yl;
-    let g1 = g0 - cy - yl;
-    let b1 = b0 - cy - mg;
-    let lo = vec4<f32>(w) + cy * PAINT_C0 + mg * PAINT_M0 + yl * PAINT_Y0 + r1 * PAINT_R0 + g1 * PAINT_G0 + b1 * PAINT_B0;
-    let hi = vec4<f32>(w) + cy * PAINT_C1 + mg * PAINT_M1 + yl * PAINT_Y1 + r1 * PAINT_R1 + g1 * PAINT_G1 + b1 * PAINT_B1;
+    return PaintBasis(w, vec3<f32>(cy, mg, yl), vec3<f32>(r0 - mg - yl, g0 - cy - yl, b0 - cy - mg));
+}
+
+fn paint_srgb_to_ks(c_in: vec3<f32>) -> PaintSpectrum {
+    let c = clamp(c_in, vec3<f32>(0.0), vec3<f32>(1.0));
+    let b = paint_basis(c);
+    let lo = vec4<f32>(b.white) + b.cmy.x * PAINT_C0 + b.cmy.y * PAINT_M0 + b.cmy.z * PAINT_Y0 + b.rgb.x * PAINT_R0 + b.rgb.y * PAINT_G0 + b.rgb.z * PAINT_B0;
+    let hi = vec4<f32>(b.white) + b.cmy.x * PAINT_C1 + b.cmy.y * PAINT_M1 + b.cmy.z * PAINT_Y1 + b.rgb.x * PAINT_R1 + b.rgb.y * PAINT_G1 + b.rgb.z * PAINT_B1;
     let y = clamp(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
     return PaintSpectrum(paint_ks_of(lo), paint_ks_of(hi), 0.22 + 0.78 * sqrt(y));
+}
+
+fn paint_miss(c: vec3<f32>) -> vec3<f32> {
+    let b = paint_basis(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
+    return PAINT_MISS_RGB * b.rgb + PAINT_MISS_CMY * b.cmy;
 }
 
 fn paint_ks_to_srgb(lo: vec4<f32>, hi: vec4<f32>) -> vec3<f32> {
     let r0 = paint_refl_of(lo);
     let r1 = paint_refl_of(hi);
-    return clamp(
-        vec3<f32>(
-            dot(PAINT_WR0, r0) + dot(PAINT_WR1, r1),
-            dot(PAINT_WG0, r0) + dot(PAINT_WG1, r1),
-            dot(PAINT_WB0, r0) + dot(PAINT_WB1, r1),
-        ),
-        vec3<f32>(0.0),
-        vec3<f32>(1.0),
+    let projected = vec3<f32>(
+        dot(PAINT_WR0, r0) + dot(PAINT_WR1, r1),
+        dot(PAINT_WG0, r0) + dot(PAINT_WG1, r1),
+        dot(PAINT_WB0, r0) + dot(PAINT_WB1, r1),
     );
+    let estimate = projected + paint_miss(projected);
+    return clamp(projected + paint_miss(estimate), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
 fn paint_mix_working(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {

@@ -619,6 +619,48 @@ fn repeated_blenders_preserve_pigment_color_at_transparent_edges() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
+fn paint_scrubbed(left: [f32; 4], right: [f32; 4]) -> impl Iterator<Item = (P, Vec<[f64; 4]>, Vec<[f64; 4]>)> {
+    blenders().chain([P::MixingBrush]).filter(|&p| !matches!(layer_core::default_brush(p).blender.kind, layer_core::BlenderKind::TextureKeeping | layer_core::BlenderKind::Comb)).map(move |preset| {
+        let mut canvas = canvas();
+        halves(&mut canvas, left, right);
+        let mut brush = brush(preset, 40.);
+        brush.wet_mix.mix_space = layer_core::ColorMixSpace::Paint;
+        brush.color_rgba_linear = left;
+        let dabs = contacts(&brush, &line([34., 64.], [98., 64.]));
+        let before = canvas.composite();
+        for pass in 0..12 { canvas.stroke(pass + 1, &brush, &dabs, 6, false); }
+        (preset, before, canvas.composite())
+    })
+}
+
+#[test]
+fn paint_mixing_blenders_scrubbed_across_an_edge_keep_its_colors_hues() {
+    let [brick, cobalt] = [[0.58, 0.045, 0.032, 1.], [0.021, 0.1, 0.4, 1.]];
+    let mut failures = Vec::new();
+    for (preset, before, after) in paint_scrubbed(brick, cobalt) {
+        let moved = before.iter().zip(&after).map(|(a, b)| (0..3).map(|i| (a[i] - b[i]).abs()).fold(0., f64::max)).fold(0., f64::max);
+        if moved < 0.05 { failures.push(format!("{preset:?}: the scrub moved no paint ({moved})")); }
+        let least_blue = after.iter().filter(|p| p[3] > 0.5).map(|p| p[2] / p[3]).fold(f64::INFINITY, f64::min);
+        if least_blue < 0.5 * f64::from(brick[2]) { failures.push(format!("{preset:?}: least blue {least_blue}")); }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
+fn paint_mixing_blenders_scrubbed_across_near_copies_of_a_color_stay_between_them() {
+    let mut failures = Vec::new();
+    for [left, right] in [[[0.05, 0.95, 0.05, 1.], [0.06, 0.92, 0.05, 1.]], [[0.95, 0.9, 0., 1.], [1., 0.85, 0.02, 1.]], [[0.58, 0.045, 0.032, 1.], [0.6, 0.05, 0.03, 1.]]] {
+        for (preset, _, after) in paint_scrubbed(left, right).filter(|(p, ..)| layer_core::default_brush(*p).blender.kind != layer_core::BlenderKind::Hue) {
+            let drift = after.iter().filter(|p| p[3] > 0.5).map(|p| (0..3).map(|i| {
+                let (low, high) = (f64::from(left[i].min(right[i])), f64::from(left[i].max(right[i])));
+                (low - p[i] / p[3]).max(p[i] / p[3] - high).max(0.)
+            }).fold(0., f64::max)).fold(0., f64::max);
+            if drift > 0.004 { failures.push(format!("{preset:?} over {left:?} and {right:?}: drifted {drift} outside them")); }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
 #[test]
 fn blenders_preserve_faint_uniform_pigment_color() {
     let mut failures = Vec::new();
