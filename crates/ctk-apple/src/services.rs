@@ -272,7 +272,6 @@ mod apple {
                 let workspace: Retained<AnyObject> = msg_send![workspace, sharedWorkspace];
                 settings.reduced_motion = msg_send![&*workspace, accessibilityDisplayShouldReduceMotion];
                 settings.high_contrast = msg_send![&*workspace, accessibilityDisplayShouldIncreaseContrast];
-                settings.reduced_transparency = msg_send![&*workspace, accessibilityDisplayShouldReduceTransparency];
             }
             settings
         }
@@ -285,10 +284,8 @@ mod apple {
 
         unsafe extern "C" {
             static UIAccessibilityReduceMotionStatusDidChangeNotification: &'static NSString;
-            static UIAccessibilityReduceTransparencyStatusDidChangeNotification: &'static NSString;
             static UIAccessibilityDarkerSystemColorsStatusDidChangeNotification: &'static NSString;
             fn UIAccessibilityIsReduceMotionEnabled() -> bool;
-            fn UIAccessibilityIsReduceTransparencyEnabled() -> bool;
             fn UIAccessibilityDarkerSystemColorsEnabled() -> bool;
         }
 
@@ -297,7 +294,6 @@ mod apple {
             [
                 NSString::from_str("NSCurrentLocaleDidChangeNotification"),
                 unsafe { UIAccessibilityReduceMotionStatusDidChangeNotification }.retain(),
-                unsafe { UIAccessibilityReduceTransparencyStatusDidChangeNotification }.retain(),
                 unsafe { UIAccessibilityDarkerSystemColorsStatusDidChangeNotification }.retain(),
             ].into_iter().map(|name| (center.clone(), name)).collect()
         }
@@ -310,7 +306,6 @@ mod apple {
                 let style: isize = msg_send![&*traits, userInterfaceStyle];
                 settings.dark = Some(style == 2);
                 settings.reduced_motion = UIAccessibilityIsReduceMotionEnabled();
-                settings.reduced_transparency = UIAccessibilityIsReduceTransparencyEnabled();
                 settings.high_contrast = UIAccessibilityDarkerSystemColorsEnabled();
             }
             settings

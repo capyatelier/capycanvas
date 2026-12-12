@@ -1812,7 +1812,6 @@ impl PreferencesState {
         platform: Platform,
         platform_prediction_available: bool,
         system_accent: Option<HexColor>,
-        system_reduced_transparency: bool,
         localizer: &Localizer,
     ) -> PreferencesView {
         let query = crate::search::normalize(self.query.trim());
@@ -1826,10 +1825,6 @@ impl PreferencesState {
             if row.id == PreferenceId::PlatformPrediction && !platform_prediction_available {
                 row.enabled = false;
                 row.kind = PreferenceKind::Switch { active: false };
-            }
-            if row.id == PreferenceId::Transparency && system_reduced_transparency {
-                row.enabled = false;
-                if let PreferenceKind::Choice { selected, .. } = &mut row.kind { *selected = 0; }
             }
             if row.id == PreferenceId::PredictionHorizon
                 && platform_prediction_available
@@ -2547,7 +2542,7 @@ mod copy_tests {
 
     fn accent_row(settings: &Settings, system: Option<HexColor>) -> (Vec<Swatch>, u32, String) {
         let row = PreferencesState::default()
-            .view(settings, Platform::Gtk, false, system, false, &Localizer::shared(UiLanguage::English))
+            .view(settings, Platform::Gtk, false, system, &Localizer::shared(UiLanguage::English))
             .pages
             .into_iter()
             .flat_map(|p| p.groups)
@@ -3109,7 +3104,7 @@ mod copy_tests {
                 state.capture.as_mut().unwrap().conflict = Some(definition.label.resolve(&Localizer::shared(UiLanguage::English)));
                 check(
                     &state
-                        .view(&capture_settings, platform, true, None, false, &Localizer::shared(UiLanguage::English))
+                        .view(&capture_settings, platform, true, None, &Localizer::shared(UiLanguage::English))
                         .capture
                         .unwrap()
                         .notice,
@@ -3117,7 +3112,7 @@ mod copy_tests {
                 state.error = Some("Choose another key for this shortcut.".into());
                 assert_eq!(
                     state
-                        .view(&capture_settings, platform, true, None, false, &Localizer::shared(UiLanguage::English))
+                        .view(&capture_settings, platform, true, None, &Localizer::shared(UiLanguage::English))
                         .capture
                         .unwrap()
                         .notice,
@@ -3299,7 +3294,7 @@ mod localization_tests {
                 assert_eq!(capture.chord.as_ref(), Some(&chord));
                 assert_eq!(capture.label, CommandId::Redo.localized_label(&l).to_string());
                 assert_eq!(capture.conflict.as_ref().unwrap(), &CommandId::Undo.localized_label(&l).to_string());
-                let view = state.view(&settings, platform, true, None, false, &l);
+                let view = state.view(&settings, platform, true, None, &l);
                 assert_eq!(view.capture_icon, Some(crate::ShortcutCaptureIcon::Warning));
                 assert_eq!(view.capture.unwrap().notice, state.error.clone().unwrap());
                 assert_eq!(settings, before);
@@ -3375,7 +3370,7 @@ mod localization_tests {
         assert!(capture.existing);
         assert_eq!(capture.chord.as_ref(), Some(&key));
         assert_eq!(capture.label, japanese.text(MessageId::SETTINGS_NEW_MODIFIER_KEY).to_string());
-        let view = state.view(&settings, Platform::Gtk, true, None, false, &japanese);
+        let view = state.view(&settings, Platform::Gtk, true, None, &japanese);
         assert_eq!(view.capture_icon, Some(crate::ShortcutCaptureIcon::Information));
         assert_eq!(view.capture.unwrap().notice, japanese.text(MessageId::SETTINGS_ALREADY_A_MODIFIER_KEY).to_string());
     }
@@ -3431,7 +3426,7 @@ mod localization_tests {
         let localizer = Localizer::shared(UiLanguage::Japanese);
         for query in ["言語", "ＬＡＮＧＵＡＧＥ"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
-            let view = state.view(&Settings::default(), Platform::Gtk, true, None, false, &localizer);
+            let view = state.view(&Settings::default(), Platform::Gtk, true, None, &localizer);
             assert!(view.search_results.iter().any(|result| result.title == "言語"));
         }
     }
@@ -3443,14 +3438,14 @@ mod localization_tests {
         crate::shortcut_page::set_pen_button_localized(&mut settings, Platform::Gtk, "pen.button.primary", None, "command.Eyedropper", &localizer).unwrap();
         for query in ["Undo", "元に戻す"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
-            let view = state.view(&settings, Platform::Gtk, true, None, false, &localizer);
+            let view = state.view(&settings, Platform::Gtk, true, None, &localizer);
             assert!(view.search_results.iter().any(|result| result.action == PreferenceAction::EditShortcut { id: crate::CommandId::Undo.shortcut_id() }));
             let trigger = view.shortcut_page.triggers.iter().find(|trigger| trigger.id == "touch.tap.2").unwrap();
             assert!(view.search_results.iter().any(|result| result.title == trigger.label && result.action == PreferenceAction::Page { page: SettingsPage::Touch }));
         }
         for query in ["Sample color", "色を取得"] {
             let state = PreferencesState { query: query.into(), ..Default::default() };
-            let view = state.view(&settings, Platform::Gtk, true, None, false, &localizer);
+            let view = state.view(&settings, Platform::Gtk, true, None, &localizer);
             let trigger = view.shortcut_page.triggers.iter().find(|trigger| trigger.id == "pen.button.primary").unwrap();
             assert!(view.search_results.iter().any(|result| result.title == trigger.label && result.action == PreferenceAction::Page { page: SettingsPage::Input }));
         }
@@ -3460,7 +3455,7 @@ mod localization_tests {
     fn preference_search_normalizes_compatibility_characters() {
         let localizer = Localizer::shared(UiLanguage::English);
         let state = PreferencesState { query: "ＣＯＬＯＲ ＴＨＥＭＥ".into(), ..Default::default() };
-        let view = state.view(&Settings::default(), Platform::Gtk, true, None, false, &localizer);
+        let view = state.view(&Settings::default(), Platform::Gtk, true, None, &localizer);
         assert!(view.search_results.iter().any(|result| result.title == "Color theme"));
     }
 }

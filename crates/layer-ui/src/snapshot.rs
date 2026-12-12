@@ -88,7 +88,7 @@ pub struct SettingsSnapshot {
 
 impl SettingsSnapshot {
     pub fn palette_for(&self, theme: Theme) -> ThemePalette {
-        if theme == self.theme { self.palette } else { self.settings.palette_with(theme, self.platform, None, self.palette.glass.transparency) }
+        if theme == self.theme { self.palette } else { self.settings.palette(theme, self.platform, None) }
     }
 }
 

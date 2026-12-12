@@ -329,7 +329,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.finger.device = previous.finger.device;
         self.system_theme = previous.system_theme;
         self.system_accent = previous.system_accent;
-        self.system_reduced_transparency = previous.system_reduced_transparency;
         self.state.high_contrast = previous.state.high_contrast;
         if self.state.reduced_motion != previous.state.reduced_motion {
             self.set_reduced_motion(previous.state.reduced_motion)?;
@@ -1071,28 +1070,23 @@ mod tests {
     }
 
     #[test]
-    fn window_motion_contrast_and_transparency_follow_fresh_and_parked_drawings() {
-        use crate::Transparency;
+    fn window_motion_and_contrast_follow_fresh_and_parked_drawings() {
         for platform in Platform::ALL {
             let mut first = UiSession::blank(Recorder::default(), [800, 600], platform).unwrap();
             let mut next = UiSession::blank(Recorder::default(), [800, 600], platform).unwrap();
             first.dispatch(UiAction::SystemMotionChanged { reduced: true }).unwrap();
             first.dispatch(UiAction::SystemContrastChanged { high_contrast: true }).unwrap();
-            first.dispatch(UiAction::SystemTransparencyChanged { reduced: true }).unwrap();
             let change = next.inherit_window_state(&first).unwrap();
             let fresh = crate::UiSnapshot::from_state(next.state(), change, 0);
             assert!(fresh.settings.reduced_motion && fresh.settings.high_contrast, "{platform:?}");
-            assert_eq!(fresh.settings.palette.glass.transparency, Transparency::Off, "{platform:?}: a new drawing keeps the system's reduced transparency");
 
             first.frame(0, 0).unwrap();
             first.park_document().unwrap();
             next.dispatch(UiAction::SystemMotionChanged { reduced: false }).unwrap();
             next.dispatch(UiAction::SystemContrastChanged { high_contrast: false }).unwrap();
-            next.dispatch(UiAction::SystemTransparencyChanged { reduced: false }).unwrap();
             let change = first.inherit_window_state(&next).unwrap();
             let restored = fresh.publish_session(&mut first, change, 1);
             assert!(!restored.settings.reduced_motion && !restored.settings.high_contrast, "{platform:?}");
-            assert_eq!(restored.settings.palette.glass.transparency, first.state().settings.transparency, "{platform:?}: a parked drawing returns to the chosen transparency");
         }
     }
 

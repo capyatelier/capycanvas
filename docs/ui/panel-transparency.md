@@ -170,8 +170,9 @@ tables, such as [low tier](../performance/low-tier.md).
   geometry. Shadows are drawn outside each glass surface only, so a translucent
   surface never shows its own shadow; drawer and column shadows are also cut
   beneath their connectors.
-- Reduce Transparency on macOS and iPadOS and Windows with Transparency effects
-  off show panels as Off does and disable the setting; the saved choice is kept.
+- The Transparency setting alone decides panel glass. Capy doesn't follow
+  Reduce Transparency on macOS and iPadOS or Windows Transparency effects;
+  Off is the opaque mode.
 
 ## Validation
 

@@ -38,9 +38,7 @@ fn read_system_appearance(settings: &mut SystemSettings) {
         .is_ok_and(|()| contrast.dwFlags.contains(HCF_HIGHCONTRASTON));
     settings.reduced_motion = unsafe { SystemParametersInfoW(SPI_GETCLIENTAREAANIMATION, 0, Some((&raw mut animations).cast()), unchanged) }
         .is_ok_and(|()| !animations.as_bool());
-    let personalize = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
-    settings.dark = user_dword(personalize, w!("AppsUseLightTheme")).map(|light| light == 0);
-    settings.reduced_transparency = user_dword(personalize, w!("EnableTransparency")) == Some(0);
+    settings.dark = user_dword(w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"), w!("AppsUseLightTheme")).map(|light| light == 0);
     settings.accent = user_dword(w!("Software\\Microsoft\\Windows\\DWM"), w!("AccentColor")).map(|abgr| [abgr as u8, (abgr >> 8) as u8, (abgr >> 16) as u8]);
 }
 
