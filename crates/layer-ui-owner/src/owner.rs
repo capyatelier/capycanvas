@@ -36,7 +36,7 @@ use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
 use layer_canvas_host::pacing::{
-    canvas_deadline_aligned, plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before,
+    canvas_deadline_aligned, plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before, Lead, Scheduled,
 };
 use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost};
 use layer_canvas_host::surface::{CanvasParent, Geometry, OutputScale};
@@ -2615,7 +2615,7 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn render_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>) -> Result<(), String> {
+    fn render_frame(&mut self, now_ns: u64, scheduled: Option<Scheduled>) -> Result<(), String> {
         if !self.configured_geometry || self.is_canvas_idle() {
             return Ok(());
         }
@@ -2647,8 +2647,8 @@ impl OwnerRuntime {
             self.logical_viewport(),
             extent,
         )?;
-        let stroke_pacing = self.stroke_pacing();
-        let presentation_ns = self.session.renderer_mut().aim_frame(now_ns, scheduled_ns, stroke_pacing);
+        let stroke = self.stroke_pacing() && !self.navigating_now(now_ns);
+        let presentation_ns = self.session.renderer_mut().aim_frame(now_ns, scheduled, stroke);
         if let Some(trace) = self.latency_trace.as_ref()
             && !self.pending_pen_sequences.is_empty()
         {
@@ -4159,9 +4159,10 @@ impl OwnerLoopState {
             return None;
         }
         let deadline_ns = self.pace.next_deadline_ns;
-        let scheduled_ns = (!immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
-            .then(|| deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns);
-        if let Err(err) = self.rt.render_frame(now_ns, scheduled_ns) {
+        let scheduled = self.pace.last_lead
+            .filter(|_| !immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
+            .map(|lead| Scheduled { start_ns: deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns, lead });
+        if let Err(err) = self.rt.render_frame(now_ns, scheduled) {
             ctk_runtime::platform::report_error(format_args!("capy-owner render_frame error: {err}"));
         }
         self.rt.maybe_emit_launch_probe();
@@ -4661,12 +4662,12 @@ struct FramePaceState {
     next_deadline_ns: u64,
     timer_armed: bool,
     timer_is_frame_pace: bool,
-    last_stroke_lead: Option<u64>,
+    last_lead: Option<Lead>,
 }
 
 impl FramePaceState {
     fn clear(&mut self) {
-        clear_frame_pace(&mut self.next_deadline_ns, &mut self.last_stroke_lead, &mut self.timer_is_frame_pace);
+        clear_frame_pace(&mut self.next_deadline_ns, &mut self.last_lead, &mut self.timer_is_frame_pace);
         self.timer_armed = false;
     }
 
@@ -4674,7 +4675,7 @@ impl FramePaceState {
         self.next_deadline_ns = deadline_ns;
         self.timer_armed = true;
         self.timer_is_frame_pace = false;
-        self.last_stroke_lead = None;
+        self.last_lead = None;
     }
 
     fn should_render(
@@ -4708,7 +4709,7 @@ impl FramePaceState {
                     }
                     self.next_deadline_ns = plan.deadline;
                     self.timer_is_frame_pace = true;
-                    self.last_stroke_lead = plan.stroke_lead;
+                    self.last_lead = plan.lead;
                     if plan.deadline <= ctx.now_ns + 300_000 {
                         true
                     } else {
@@ -4748,24 +4749,24 @@ impl FramePaceState {
                     self.next_deadline_ns
                         + ((render_now_ns.saturating_sub(self.next_deadline_ns) / ctx.period_ns) + 1) * ctx.period_ns
                 };
-                let (deadline, stroke_lead) = if next_grid != 0
-                    && canvas_deadline_aligned(clock, next_grid, ctx.period_ns, ctx.navigating, stroke, self.last_stroke_lead)
+                let (deadline, lead) = if next_grid != 0
+                    && canvas_deadline_aligned(clock, next_grid, ctx.period_ns, ctx.navigating, stroke, self.last_lead)
                 {
-                    (next_grid, stroke.then(|| clock.stroke_lead(ctx.period_ns)))
+                    (next_grid, self.last_lead)
                 } else {
                     let not_before = if clock.immediate() {
                         ctx.now_ns.saturating_add(ctx.period_ns)
                     } else {
-                        let stroke_guard = !ctx.navigating && (self.last_stroke_lead.is_some() || stroke);
+                        let stroke_guard = !ctx.navigating && (self.last_lead.is_some_and(|lead| lead.stroke) || stroke);
                         stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, clock.presentation(render_now_ns))
                     };
                     let plan = plan_canvas_deadline(
                         clock, ctx.now_ns, ctx.navigating,
                         stroke, render_now_ns.saturating_add(ctx.period_ns), not_before,
                     );
-                    (plan.deadline, plan.stroke_lead)
+                    (plan.deadline, plan.lead)
                 };
-                self.last_stroke_lead = stroke_lead;
+                self.last_lead = lead;
                 self.next_deadline_ns = deadline;
                 self.timer_armed = true;
                 self.timer_is_frame_pace = true;
@@ -4791,7 +4792,7 @@ impl FramePaceState {
                         clock, ctx.now_ns, ctx.navigating,
                         ctx.stroke_pacing, ctx.now_ns + FRAME_NS, not_before,
                     );
-                    self.last_stroke_lead = plan.stroke_lead;
+                    self.last_lead = plan.lead;
                     self.next_deadline_ns = plan.deadline;
                     self.timer_armed = true;
                     self.timer_is_frame_pace = true;
@@ -4805,11 +4806,11 @@ impl FramePaceState {
 
 pub fn clear_frame_pace(
     next_deadline_ns: &mut u64,
-    last_stroke_lead: &mut Option<u64>,
+    last_lead: &mut Option<Lead>,
     timer_is_frame_pace: &mut bool,
 ) {
     *next_deadline_ns = 0;
-    *last_stroke_lead = None;
+    *last_lead = None;
     *timer_is_frame_pace = false;
 }
 
@@ -5408,7 +5409,7 @@ mod tests {
     #[test]
     fn wait_demand_clears_stale_frame_pace_so_worker_wake_repaces_to_clock() {
         let mut deadline = 1_000_000_000;
-        let mut lead = Some(5_000_000);
+        let mut lead = Some(Lead { stroke: true, ns: 5_000_000 });
         let mut paced = true;
         clear_frame_pace(&mut deadline, &mut lead, &mut paced);
         assert_eq!(deadline, 0);
@@ -6843,9 +6844,9 @@ mod tests {
         let mut pace = FramePaceState::default();
         let mut expedite = false;
         assert!(pace.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite));
-        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead), (now, None));
+        assert_eq!((pace.next_deadline_ns, pace.last_lead), (now, None));
         assert!(!pace.arm_after_render(&clock, Demand::Animate, ctx(after, true), now, false));
-        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (after + period, None, true));
+        assert_eq!((pace.next_deadline_ns, pace.last_lead, pace.timer_armed), (after + period, None, true));
         assert!(!pace.should_render(&clock, Demand::Animate, ctx(after + period / 2, true), false, &mut expedite));
         let pen_sample = PaceContext { fresh_input: true, ..ctx(after + period / 4, true) };
         assert!(pace.should_render(&clock, Demand::Animate, pen_sample, false, &mut expedite),
@@ -6962,10 +6963,10 @@ mod tests {
         let mut expedite = false;
         let expected = phase + period - period * 3 / 4;
         assert!(!pace.should_render(&clock, Demand::Work, ctx(phase + 500_000), false, &mut expedite));
-        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected, Some(period * 3 / 4), true));
+        assert_eq!((pace.next_deadline_ns, pace.last_lead, pace.timer_armed), (expected, Some(Lead { stroke: true, ns: period * 3 / 4 }), true));
         assert!(pace.should_render(&clock, Demand::Work, ctx(expected), false, &mut expedite));
         assert!(!pace.arm_after_render(&clock, Demand::Work, ctx(expected + 300_000), expected, false));
-        assert_eq!((pace.next_deadline_ns, pace.last_stroke_lead, pace.timer_armed), (expected + period, Some(period * 3 / 4), true));
+        assert_eq!((pace.next_deadline_ns, pace.last_lead, pace.timer_armed), (expected + period, Some(Lead { stroke: true, ns: period * 3 / 4 }), true));
         assert!(pace.should_render(&clock, Demand::Animate, ctx(expected + 1_000_000), true, &mut expedite));
         assert!(expedite);
     }

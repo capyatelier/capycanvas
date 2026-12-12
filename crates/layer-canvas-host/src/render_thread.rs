@@ -1588,8 +1588,8 @@ impl RenderWorker {
     pub fn started(&self) -> bool {
         self.initialized
     }
-    pub fn aim_frame(&mut self, now_ns: u64, scheduled_ns: Option<u64>, stroke_pacing: bool) -> u64 {
-        let (aim, presentation_ns) = self.clock.aim(now_ns, scheduled_ns, stroke_pacing);
+    pub fn aim_frame(&mut self, now_ns: u64, scheduled: Option<crate::pacing::Scheduled>, stroke: bool) -> u64 {
+        let (aim, presentation_ns) = self.clock.aim(now_ns, scheduled, stroke);
         self.aim = aim;
         presentation_ns
     }
@@ -4101,7 +4101,7 @@ impl Worker {
         } else { false };
         let ink = self.presented_view.is_none_or(|presented| presented == camera);
         let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
-        let ready = feedback.stroke.as_ref().map(|stroke| stroke.ready_ns.clone());
+        let ready = feedback.paced.as_ref().map(|paced| paced.ready_ns.clone());
         #[cfg(any(test, feature = "test-support"))]
         self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]

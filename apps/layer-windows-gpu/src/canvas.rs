@@ -233,7 +233,7 @@ impl CanvasSurface for Win32CanvasSurface {
             }
         }
         while let Some(frame) = self.pending_feedback.front() {
-            let ready_ns = frame.stroke.as_ref().map_or(0, |stroke| stroke.ready_ns.load(Ordering::Acquire));
+            let ready_ns = frame.paced.as_ref().map_or(0, |paced| paced.ready_ns.load(Ordering::Acquire));
             if ready_ns == 0
                 || (vblank_ns <= ready_ns && now_ns.saturating_sub(ready_ns) < period_ns)
             {
@@ -310,7 +310,7 @@ impl CanvasSurface for Win32CanvasSurface {
     }
 
     fn feedback(&mut self, _id: u64, frame: FrameFeedback) {
-        self.pending_feedback.extend(frame.stroke.is_some().then_some(frame));
+        self.pending_feedback.extend(frame.paced.is_some().then_some(frame));
     }
 
     fn set_viewport_crop(&mut self, physical: [u32; 2], _scale: OutputScale) {
@@ -325,7 +325,7 @@ impl CanvasSurface for Win32CanvasSurface {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use layer_canvas_host::pacing::{FrameAim, StrokeTarget};
+    use layer_canvas_host::pacing::{FrameAim, PaceTarget};
 
     #[test]
     fn resolve_timing_period_prefers_secondary_monitor_then_dwm_then_primary() {
@@ -342,7 +342,7 @@ mod tests {
     }
 
     #[test]
-    fn only_stroke_frames_wait_for_their_gpu_work_and_presentation() {
+    fn only_paced_frames_wait_for_their_gpu_work_and_presentation() {
         let mut surface = Win32CanvasSurface {
             hwnd: 0,
             content_visual: 0,
@@ -365,12 +365,13 @@ mod tests {
         };
         surface.feedback(1, FrameFeedback::default());
         assert!(!surface.feedback_pending());
-        let frame = FrameFeedback::new(FrameAim { target_ns: 100, stroke: Some(StrokeTarget {
+        let frame = FrameFeedback::new(FrameAim { target_ns: 100, paced: Some(PaceTarget {
             presentation_ns: 100,
             period_ns: 8_333_333,
             start_ns: 0,
+            stroke: true,
         }) });
-        let ready = frame.stroke.as_ref().unwrap().ready_ns.clone();
+        let ready = frame.paced.as_ref().unwrap().ready_ns.clone();
         surface.feedback(2, frame);
         surface.dispatch().unwrap();
         assert!(surface.feedback_pending());
