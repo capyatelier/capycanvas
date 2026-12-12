@@ -6095,7 +6095,7 @@ impl StyleGpu {
             result.contact_c = [
                 contact.pressure_gain,
                 contact.depletion,
-                0.,
+                style.diameter,
                 f32::from(contact.linear_edge),
             ];
             if let Some(dry) = contact.dry {

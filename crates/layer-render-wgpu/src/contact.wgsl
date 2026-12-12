@@ -7,6 +7,52 @@ fn contact_box_limit(local: vec2<f32>, axes: vec2<f32>, boundary: f32) -> f32 {
     return clamp(0.5 - max(outside.x, outside.y), 0.0, 1.0);
 }
 
+fn strand_line(column: f32, along: f32) -> f32 {
+    let shifted = along + contact_hash(vec2<f32>(column, -1.0));
+    let cell = floor(shifted);
+    let f = shifted - cell;
+    return mix(contact_hash(vec2<f32>(column, cell)), contact_hash(vec2<f32>(column, cell + 1.0)), f * f * (3.0 - 2.0 * f));
+}
+
+fn strand_noise(p: vec2<f32>) -> f32 {
+    let column = floor(p.x);
+    let f = p.x - column;
+    return mix(strand_line(column, p.y), strand_line(column + 1.0, p.y), f * f * (3.0 - 2.0 * f));
+}
+
+fn ink_strands(variation: f32, pressure: f32, load: f32, separation: f32) -> f32 {
+    let blur = clamp(0.5 * style.contact_b.y / max(style.contact_c.z, 0.01), 0.02, 0.31);
+    let middle = 0.41 - pressure * 0.06;
+    let fibers = smoothstep(middle - blur, middle + blur, variation);
+    let supply = smoothstep(0.08, 0.3, load - variation * 0.65);
+    return mix(1.0, fibers, style.contact_b.z * (1.0 - pressure * 0.45) * separation) * mix(1.0, supply, style.contact_b.z);
+}
+
+fn contact_boundary(roughness: f32, pressure: f32) -> f32 {
+    var boundary = 1.0;
+    if contact_feature(4u, style.contact_a.w > 0.0) {
+        boundary += (roughness - 0.5) * style.contact_a.w * (1.5 - pressure * 0.5);
+    }
+    let pool = select(0.0, style.contact_b.w, contact_feature(16u, style.contact_b.w > 0.0));
+    return boundary + pool * 0.12 * (0.3 + 0.7 * pressure);
+}
+
+fn tooth_contact(tooth: f32, pressure: f32) -> f32 {
+    let penetration = clamp(pressure * style.contact_c.x, 0.0, 1.0);
+    var contact = smoothstep(0.5 - penetration * 0.5, 0.85 - penetration * 0.35, tooth)
+        * (0.3 + penetration * 0.7);
+    if contact_uniform() {
+        let threshold = 0.62 - penetration * 0.3;
+        contact = smoothstep(threshold - 0.08, threshold + 0.08, tooth);
+    }
+    return mix(1.0, contact, style.contact_a.y);
+}
+
+fn ink_load(distance: f32) -> f32 {
+    if contact_feature(32u, style.contact_c.y > 0.0) { return exp(-style.contact_c.y * distance); }
+    return 1.0;
+}
+
 fn evolving_contact_prepared(
     world: vec2<f32>, center: vec2<f32>, radii: vec2<f32>, rotation: vec2<f32>,
     motion: vec2<f32>, previous: vec4<f32>, sensors: vec4<f32>,
@@ -48,14 +94,11 @@ fn evolving_contact_prepared(
     if radius > 1.45 { return vec2<f32>(0.0); }
     let input = mix(previous_sensors, sensors, progress);
     let pressure = clamp(input.x, 0.0, 1.0);
+    let start_pressure = clamp(previous_sensors.x, 0.0, 1.0);
     let aa = contact_edge_aa(local, axes, radius);
 
-    var boundary = 1.0;
-    if contact_feature(4u, style.contact_a.w > 0.0) {
-        boundary += (field.x - 0.5) * style.contact_a.w * (1.5 - pressure * 0.5);
-    }
-    let pool = select(0.0, style.contact_b.w, contact_feature(16u, style.contact_b.w > 0.0));
-    boundary += pool * 0.12 * (0.3 + 0.7 * pressure);
+    let boundary = contact_boundary(field.x, pressure);
+    let boundaries = vec2<f32>(boundary, select(boundary, contact_boundary(field.x, start_pressure), contact_uniform()));
     let start_orientation = select(rotation, previous.zw / max(length(previous.zw), 0.00001),
         dot(previous.zw, previous.zw) > 0.00001);
     let start_axes = max(previous.xy, vec2<f32>(0.005));
@@ -64,13 +107,12 @@ fn evolving_contact_prepared(
     let radii_from = vec2<f32>(radius, start_radius);
     let edge_aa = vec2<f32>(aa, contact_edge_aa(start_local, start_axes, start_radius));
     let feather = max(vec2<f32>(1.0 - hardness), edge_aa);
-    var edge = 1.0 - smoothstep(boundary - feather, vec2<f32>(boundary) + edge_aa * 0.5, radii_from);
+    var edge = 1.0 - smoothstep(boundaries - feather, boundaries + edge_aa * 0.5, radii_from);
     if contact_feature(256u, style.contact_c.w > 0.5) {
-        edge = clamp((boundary - radii_from) / feather, vec2<f32>(0.0), vec2<f32>(1.0));
+        edge = clamp((boundaries - radii_from) / feather, vec2<f32>(0.0), vec2<f32>(1.0));
     }
-    edge = min(edge, vec2<f32>(contact_box_limit(local, axes, boundary), contact_box_limit(start_local, start_axes, boundary)));
-    var coverage = edge.x;
-    let start_coverage = select(0.0, edge.y, contact_uniform() && distance2 > 0.000001);
+    edge = min(edge, vec2<f32>(contact_box_limit(local, axes, boundary), contact_box_limit(start_local, start_axes, boundaries.y)));
+    var coverage = vec2<f32>(edge.x, select(0.0, edge.y, contact_uniform() && distance2 > 0.000001));
     if !contact_uniform() {
         var integral_motion = nib_motion;
         var integral_offset = nib_offset;
@@ -95,48 +137,38 @@ fn evolving_contact_prepared(
         let section = 2.0 * reach * mix(q * (2.0 / 3.0), 1.0, hard_weight);
         let feed = mix(1.0, 1.0 / max(section, 0.001), firmness);
         let directional_feed = mix(normalization, 1.0, firmness);
-        coverage = integral * directional_feed * feed * smoothstep(0.0, sweep_aa * 2.0, q);
+        coverage.x = integral * directional_feed * feed * smoothstep(0.0, sweep_aa * 2.0, q);
         if distance2 <= 0.000001 {
-            coverage = 0.08 * max(1.0 - radius * radius, 0.0);
+            coverage.x = 0.08 * max(1.0 - radius * radius, 0.0);
         }
     }
-    if coverage <= 0.0 { return vec2<f32>(0.0); }
-    let shape = coverage;
+    if coverage.x <= 0.0 { return vec2<f32>(0.0); }
 
     if contact_feature(2u, style.contact_a.y > 0.0) {
-        let tooth = field.y;
-        let penetration = clamp(pressure * style.contact_c.x, 0.0, 1.0);
-        var contact = smoothstep(0.5 - penetration * 0.5, 0.85 - penetration * 0.35, tooth)
-            * (0.3 + penetration * 0.7);
-        if contact_uniform() {
-            let threshold = 0.62 - penetration * 0.3;
-            contact = smoothstep(threshold - 0.08, threshold + 0.08, tooth);
-        }
-        coverage *= mix(1.0, contact, style.contact_a.y);
+        coverage.x *= tooth_contact(field.y, pressure);
+        if contact_uniform() { coverage.y *= tooth_contact(field.y, start_pressure); }
     }
 
-    var load = 1.0;
-    if contact_feature(32u, style.contact_c.y > 0.0) { load = exp(-style.contact_c.y * input.z); }
+    let load = ink_load(input.z);
+    var start_load = load;
+    if contact_uniform() { start_load = ink_load(previous_sensors.z); }
+    coverage *= mix(vec2<f32>(1.0), vec2<f32>(load, start_load), 0.85 * (1.0 - style.contact_b.z));
     if contact_feature(8u, style.contact_b.z > 0.0) && sensors.z > 0.0 {
-        var strand_y = local.y;
-        if distance2 > 0.000001 {
-            let turn = previous.z * rotation.y - previous.w * rotation.x;
-            let along_nib = local.x * axes.x;
-            strand_y -= 0.5 * turn * along_nib * along_nib
-                / max(invariants.x * axes.y, 0.000001);
-        }
-        let across = (strand_y * 0.5 + 0.5) * style.contact_b.y;
-        let along = previous_sensors.z + dot(world - start, motion)
-            * (sensors.z - previous_sensors.z) / max(distance2, 0.000001);
-        let variation = contact_noise(vec2<f32>(across,
-            along * style.contact_b.y * 0.08 + sensors.w));
-        let fibers = smoothstep(0.1, 0.72 - pressure * 0.12, variation);
-        let separation = style.contact_b.z * (1.0 - pressure * 0.45)
-            * smoothstep(0.12, 0.78, abs(local.y));
-        coverage *= mix(1.0, fibers, separation);
-        let supply = smoothstep(0.08, 0.3, load - variation * 0.65);
-        coverage *= mix(1.0, supply, style.contact_b.z);
+        let size = max(style.contact_c.z, 0.01);
+        let incoming = dot(previous_sensors.yw, previous_sensors.yw) > 0.5;
+        let end_heading = select(select(rotation, previous_sensors.yw, incoming), motion / invariants.x, invariants.x > 0.000001);
+        let start_heading = select(end_heading, previous_sensors.yw, incoming);
+        let start_field = vec2<f32>(previous_sensors.z * size, 0.0) + rotate(world - start, start_heading.x, -start_heading.y);
+        let end_field = vec2<f32>(sensors.z * size, 0.0) + rotate(world - center, end_heading.x, -end_heading.y);
+        let strand_field = mix(start_field, end_field, progress) / size;
+        let blend = mix(start_heading, end_heading, progress);
+        let heading = select(end_heading, normalize(blend), dot(blend, blend) > 0.000001);
+        let normal = vec2<f32>(-heading.y, heading.x);
+        let reach = length(vec2<f32>(dot(normal, orientation) * axes.x, (normal.y * orientation.x - normal.x * orientation.y) * axes.y));
+        let variation = strand_noise(vec2<f32>(strand_field.y * style.contact_b.y, strand_field.x * 0.4 + sensors.w));
+        let separation = smoothstep(0.12, 0.78, abs(strand_field.y) * size / max(reach, 0.000001));
+        coverage.x *= ink_strands(variation, pressure, load, separation);
+        if contact_uniform() && previous_sensors.z > 0.0 { coverage.y *= ink_strands(variation, start_pressure, start_load, separation); }
     }
-    coverage *= mix(1.0, load, 0.85 * (1.0 - style.contact_b.z));
-    return clamp(vec2<f32>(coverage, start_coverage * coverage / shape), vec2<f32>(0.0), vec2<f32>(1.0));
+    return clamp(coverage, vec2<f32>(0.0), vec2<f32>(1.0));
 }

@@ -1080,7 +1080,9 @@ impl DabGenerator {
         let Some(mut dab) = self.last_contact else {
             return;
         };
-        let modeled = if dab.previous[0] > 0.0 {
+        let incoming = dab.motion;
+        let linked = dab.previous[0] > 0.0;
+        let modeled = if linked {
             dab.previous = [dab.radii[0], dab.radii[1], dab.rotation[0], dab.rotation[1]];
             dab.previous_contact = dab.contact;
             dab.center
@@ -1093,6 +1095,7 @@ impl DabGenerator {
         dab.center = endpoint;
         dab.motion = [endpoint.x - modeled.x, endpoint.y - modeled.y];
         if dab.motion == [0.; 2] && is_swept_contact(brush) { return; }
+        if linked && let Some(diameter) = strand_diameter(brush) { extend_strands(incoming, &mut dab, diameter); }
         output.push(dab);
     }
 
@@ -1463,7 +1466,7 @@ impl DabGenerator {
                 dab.previous_contact = pack_stamp_dab_metadata(evaluated.tilt_fade, evaluated.direction_radians, brush.diameter);
                 dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
             } else if is_swept_contact(brush) {
-                connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab);
+                connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab, strand_diameter(brush).is_some());
             }
             include_dab(damage, dab);
             if connect { self.last_contact = Some(dab); }
@@ -1588,7 +1591,7 @@ impl DabGenerator {
     ) {
         let mut dab = evaluated.dab;
         let opening = self.last_contact.is_none();
-        connect_contact(self.last_contact, &mut dab);
+        connect_contact(self.last_contact, &mut dab, false);
         self.last_contact = Some(dab);
         if dab.motion != [0.; 2] || opening {
             let ending = if completions {
@@ -1862,11 +1865,28 @@ fn tip_diameter(brush: &BrushSnapshot, diameter: f32) -> f32 {
         .clamp(0.01, MAX_BRUSH_DIAMETER)
 }
 
-fn connect_contact(previous: Option<Dab>, dab: &mut Dab) {
+fn connect_contact(previous: Option<Dab>, dab: &mut Dab, heading: bool) {
     let previous = previous.unwrap_or(*dab);
     dab.previous = [previous.radii[0], previous.radii[1], previous.rotation[0], previous.rotation[1]];
     dab.previous_contact = previous.contact;
     dab.motion = [dab.center.x - previous.center.x, dab.center.y - previous.center.y];
+    if heading { carry_heading(previous.motion, dab); }
+}
+
+pub(super) fn strand_diameter(brush: &BrushSnapshot) -> Option<f32> {
+    (is_swept_contact(brush) && brush.contact.is_some_and(|c| c.fibers > 0. && c.fiber_strength > 0. && c.dry.is_none() && c.bristles.is_none()))
+        .then_some(brush.diameter.max(0.01))
+}
+
+fn carry_heading(incoming: [f32; 2], dab: &mut Dab) {
+    let length = incoming[0].hypot(incoming[1]);
+    let heading = if length > 0. { incoming.map(|v| v / length) } else { [0.; 2] };
+    [dab.previous_contact[1], dab.previous_contact[3]] = heading;
+}
+
+pub(super) fn extend_strands(incoming: [f32; 2], dab: &mut Dab, diameter: f32) {
+    carry_heading(incoming, dab);
+    dab.contact[2] = dab.previous_contact[2] + dab.motion[0].hypot(dab.motion[1]) / diameter;
 }
 
 fn dry_radii(radii: [f32; 2], pose: layer_core::BrushDryPose) -> [f32; 2] {
@@ -2851,6 +2871,55 @@ mod tests {
         }
         let heading = dabs[dabs.len() / 2].texture_sign[1];
         assert!(heading.abs() < 0.2, "the stroke travels along the hairs: {heading}");
+    }
+
+    fn arc_dabs(brush: BrushSnapshot) -> Vec<Dab> {
+        let points: Vec<_> = (0..=60u32).map(|i| {
+            let t = i as f32 / 60.;
+            let mut sample = point(t * 200., 0.8, i * 4_000);
+            sample.position.y = 30. * (t * std::f32::consts::PI).sin();
+            sample
+        }).collect();
+        let stroke = Stroke::new(StrokeId(5), layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(1)),
+            layer_core::StrokeTool::Brush, brush, points).unwrap();
+        let mut dabs = Vec::new();
+        DabGenerator::generate(&stroke, RgbSpace::Srgb, &mut dabs);
+        assert!(dabs.len() > 8);
+        dabs
+    }
+
+    #[test]
+    fn strand_ink_carries_the_incoming_travel_and_plain_ink_keeps_its_sensors() {
+        for (preset, strands) in [(layer_core::DefaultBrushPreset::BrushedInk, true), (layer_core::DefaultBrushPreset::GPen, false)] {
+            let dabs = arc_dabs(layer_core::default_brush(preset));
+            for pair in dabs.windows(2) {
+                let [x, y] = pair[0].motion;
+                let length = x.hypot(y);
+                let heading = if length > 0. { [x / length, y / length] } else { [0.; 2] };
+                let expected = if strands { [pair[0].contact[0], heading[0], pair[0].contact[2], heading[1]] } else { pair[0].contact };
+                assert_eq!(pair[1].previous_contact, expected, "{preset:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_strand_ink_endpoint_extension_runs_its_strands_on() {
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::BrushedInk);
+        brush.stabilization.strength = 0.;
+        brush.diameter = 64.;
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(7), &brush);
+        let mut dabs = Vec::new();
+        for i in 0..=20u32 {
+            generator.append(point(i as f32 * 10., 0.8, i * 8_000), &brush, &mut dabs);
+        }
+        let last = *dabs.last().unwrap();
+        let start = dabs.len();
+        generator.reach_endpoint(Point { x: last.center.x + 8., y: last.center.y }, start, true, &brush, &mut dabs);
+        let [extension] = dabs[start..] else { panic!("one extension: {}", dabs.len() - start) };
+        let length = last.motion[0].hypot(last.motion[1]);
+        assert_eq!(extension.previous_contact, [last.contact[0], last.motion[0] / length, last.contact[2], last.motion[1] / length]);
+        assert!((extension.contact[2] - last.contact[2] - 0.125).abs() < 1e-5, "{} after {}", extension.contact[2], last.contact[2]);
     }
 
     fn scatter_mapping(sensor: BrushSensor, target: BrushTarget) -> BrushMapping {

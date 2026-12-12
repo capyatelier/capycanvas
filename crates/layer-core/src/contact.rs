@@ -116,7 +116,7 @@ pub struct BrushContact {
     pub edge_roughness: f32,
     /// Document-space size of edge irregularities, in pixels.
     pub edge_scale: f32,
-    /// Strand count at 128 px diameter; larger tools retain fine bristles.
+    /// Strands across the brush's nominal diameter.
     pub fibers: f32,
     /// Strength of strand separation, 0 for an unbroken contact.
     pub fiber_strength: f32,

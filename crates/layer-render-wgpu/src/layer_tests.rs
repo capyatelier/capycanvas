@@ -886,14 +886,14 @@ fn render_ink(brush: &layer_core::BrushSnapshot, dabs: &[Dab]) -> Vec<u8> {
     r.readback_srgb_rgba8().unwrap()
 }
 
-fn ink_stroke(mut brush: layer_core::BrushSnapshot, from: Point, to: Point, pressure: [f32; 2]) -> Vec<u8> {
+fn ink_stroke(mut brush: layer_core::BrushSnapshot, segments: u32, path: impl Fn(f32) -> Point, pressure: impl Fn(f32) -> f32) -> Vec<u8> {
     let document = paint_document([256; 2], "ink stroke");
     brush.color_rgba_linear = [0., 0., 0., 1.];
-    let points: Vec<_> = (0..=64u32).map(|i| {
-        let t = i as f32 / 64.;
+    let points: Vec<_> = (0..=segments).map(|i| {
+        let t = i as f32 / segments as f32;
         layer_core::StrokePoint {
-            position: Point { x: from.x + (to.x - from.x) * t, y: from.y + (to.y - from.y) * t },
-            pressure: pressure[0] + (pressure[1] - pressure[0]) * t, tilt: [0.; 2], twist: 0., elapsed_micros: i * 4000,
+            position: path(t),
+            pressure: pressure(t), tilt: [0.; 2], twist: 0., elapsed_micros: i * 256_000 / segments,
         }
     }).collect();
     let stroke = layer_core::Stroke::new(StrokeId(1), target(&document), layer_core::StrokeTool::Brush, brush.clone(), points).unwrap();
@@ -936,12 +936,47 @@ fn a_hairline_flat_nib_lays_no_ink_more_than_a_pixel_beyond_its_bounds() {
 }
 
 #[test]
+fn an_angled_ink_nib_lays_no_ribs_at_each_pen_event() {
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::AntiquePen);
+    brush.grain = None;
+    brush.contact = brush.contact.map(|contact| layer_core::BrushContact { paper: 0., edge_roughness: 0., depletion: 0.05, ..contact });
+    let pixels = ink_stroke(brush, 72, |t| Point { x: 30. + 196. * t, y: 128. }, |_| 0.9);
+    let alpha = |x: usize, y: usize| f32::from(pixels[(y * 256 + x) * 4 + 3]);
+    let core = || (122..135usize).flat_map(|y| (70..190usize).map(move |x| (x, y)));
+    let count = core().count() as f32;
+    let mean = core().map(|(x, y)| alpha(x, y)).sum::<f32>() / count;
+    let along = core().map(|(x, y)| (alpha(x + 1, y) - alpha(x, y)).abs()).sum::<f32>() / count;
+    assert!(mean > 150. && mean < 245., "the depleted ink is partly covered: {mean}");
+    assert!(along < 0.5, "ink changes by {along} levels per pixel along the stroke");
+}
+
+#[test]
+fn strand_ink_pressed_harder_mid_stroke_fills_in_at_once() {
+    let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::BrushedInk);
+    brush.grain = None;
+    brush.diameter = 40.;
+    brush.mappings = std::sync::Arc::from([]);
+    brush.contact = brush.contact.map(|contact| layer_core::BrushContact { paper: 0., edge_roughness: 0., depletion: 0., pooling: 0., ..contact });
+    let path = |t: f32| Point { x: 20. + 216. * t, y: 128. };
+    let firm = ink_stroke(brush.clone(), 72, path, |_| 1.);
+    let stepped = ink_stroke(brush, 72, path, |t| if t < 0.5 { 0.2 } else { 1. });
+    let difference = |columns: std::ops::Range<usize>| {
+        let pixels = || (108..116usize).chain(140..148).flat_map(|y| columns.clone().map(move |x| (y * 256 + x) * 4 + 3));
+        pixels().map(|i| f32::from(firm[i].abs_diff(stepped[i]))).sum::<f32>() / pixels().count() as f32
+    };
+    let light = difference(60..100);
+    let pressed = difference(130..144);
+    assert!(light > 8., "light pressure separates the strands: {light}");
+    assert!(pressed < light * 0.25, "pressing harder fills the strands within half a diameter: {pressed} against {light}");
+}
+
+#[test]
 fn an_angled_flat_nib_sweeps_edges_about_a_pixel_soft() {
     for accumulation in [layer_core::BrushAccumulation::Uniform, layer_core::BrushAccumulation::Flow] {
         for pressure in [[0.8, 0.8], [0.3, 1.0]] {
             let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen);
             brush.rendering.accumulation = accumulation;
-            let pixels = ink_stroke(brush, Point { x: 20., y: 128. }, Point { x: 236., y: 128. }, pressure);
+            let pixels = ink_stroke(brush, 64, |t| Point { x: 20. + 216. * t, y: 128. }, |t| pressure[0] + (pressure[1] - pressure[0]) * t);
             for x in [100usize, 128, 156] {
                 let column: Vec<u8> = (0..256).map(|y| pixels[(y * 256 + x) * 4 + 3]).collect();
                 let full = column.iter().copied().max().unwrap();

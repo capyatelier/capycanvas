@@ -161,6 +161,7 @@ pub struct Dab {
     /// A bristle fan carries the height of its rolled edge in place of tilt.
     pub contact: [f32; 4],
     /// The preceding contact's sensor values, or dry completion's two directions.
+    /// Ink with strands carries its incoming travel direction in place of tilt and seed.
     pub previous_contact: [f32; 4],
 }
 

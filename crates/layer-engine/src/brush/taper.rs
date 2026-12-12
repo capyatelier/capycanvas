@@ -1,4 +1,4 @@
-use super::{completion, connect_contact, dry_radii, has_completions, random_variant, size_jitter, supports_tip_variation, tip_diameter, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
+use super::{completion, connect_contact, dry_radii, extend_strands, has_completions, random_variant, size_jitter, strand_diameter, supports_tip_variation, tip_diameter, DabGenerator, DynamicPoint, EvaluatedDab, Evaluation};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushCombine, BrushDryMedia, BrushExecution, BrushMapping, BrushSensor,
     BrushSnapshot, BrushTarget, Point, StrokePoint, TaperMode, MAX_BRUSH_MAPPINGS,
@@ -787,7 +787,7 @@ impl HeldStroke {
         let tail = std::mem::take(&mut tip.records);
         let chain = self.chain(&tail);
         if chain.len() == 0 {
-            Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new());
+            Self::finish_present(output, start, 0, Vec::new(), self.previous, Vec::new(), strand_diameter(brush));
             if has_completions(brush) && let Some(mut path) = self.completion.clone() {
                 let mut preview = output.split_off(start);
                 complete_dabs(&mut path, &mut preview, true);
@@ -858,7 +858,7 @@ impl HeldStroke {
         let joint = held_records.last().copied().zip(shaped.last().copied()).or(self.previous);
         let mut body = Vec::new();
         tip.shape(brush, &profile, &tail_records, joint, &tail_dabs, true, resolution, &mut body);
-        Self::finish_present(output, start, recorded, body, joint, shaped);
+        Self::finish_present(output, start, recorded, body, joint, shaped, strand_diameter(brush));
         if has_completions(brush) {
             let mut path = self.completion.clone().unwrap_or_default();
             let mut preview = output.split_off(start);
@@ -867,18 +867,22 @@ impl HeldStroke {
         }
     }
 
-    fn finish_present(output: &mut Vec<Dab>, start: usize, recorded: usize, body: Vec<Dab>, joint: Option<(ContactRecord, Dab)>, held: Vec<Dab>) {
+    fn finish_present(output: &mut Vec<Dab>, start: usize, recorded: usize, body: Vec<Dab>, joint: Option<(ContactRecord, Dab)>, held: Vec<Dab>, strands: Option<f32>) {
         let shaped = body.len();
         output.splice(start..start + recorded, body);
-        if let Some(last) = output[start..start + shaped].last().copied().or(joint.map(|(_, dab)| dab)) {
+        if let Some(mut link) = output[start..start + shaped].last().copied().or(joint.map(|(_, dab)| dab)) {
             for dab in &mut output[start + shaped..] {
                 *dab = Dab {
                     center: dab.center,
                     motion: dab.motion,
-                    previous: [last.radii[0], last.radii[1], last.rotation[0], last.rotation[1]],
-                    previous_contact: last.contact,
-                    ..last
+                    previous: [link.radii[0], link.radii[1], link.rotation[0], link.rotation[1]],
+                    previous_contact: link.contact,
+                    ..link
                 };
+                if let Some(diameter) = strands {
+                    extend_strands(link.motion, dab, diameter);
+                    link = *dab;
+                }
             }
         }
         output.splice(start..start, held);
@@ -961,7 +965,7 @@ pub(crate) fn landing_preview(brush: &BrushSnapshot, dabs: &[Dab], scale: f32) -
         .map(|index| {
             let mut dab = dabs[index];
             if linked.is_some() {
-                connect_contact(linked, &mut dab);
+                connect_contact(linked, &mut dab, strand_diameter(brush).is_some());
             }
             linked = Some(dab);
             dab
@@ -1042,12 +1046,13 @@ impl DabGenerator {
         let dry = brush.contact.is_some_and(|c| c.dry.is_some());
         let stamp = brush.is_stamp();
         let connected = brush.contact.is_some();
+        let heading = strand_diameter(brush).is_some();
         let shaped_dab = |evaluated: &EvaluatedDab, seed| if dry { evaluated.dab } else { self.copy_contact(evaluated, brush, seed) };
         let thinning = resolution.preview.zip(size_mapping(brush).map(|(_, mapping)| mapping));
         let mut linked = previous.map(|(_, dab)| dab);
         let mut push = |mut dab: Dab, output: &mut Vec<Dab>| {
             if connected {
-                connect_contact(linked, &mut dab);
+                connect_contact(linked, &mut dab, heading);
             }
             linked = Some(dab);
             output.push(dab);
