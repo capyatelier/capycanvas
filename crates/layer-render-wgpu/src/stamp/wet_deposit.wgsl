@@ -31,6 +31,7 @@ struct AccumUniform {
 struct WetDepositDabs {
     dabs: array<CompactDab, 4>,
     extras: array<DabExtra, 4>,
+    fresh_paint: array<vec4<f32>, 4>,
 }
 
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
@@ -94,13 +95,18 @@ fn step_wet_cap(rule: u32, h: f32, w_in: f32, cap: f32) -> vec2<f32> {
     }
 }
 
+const WET_EMPTY_ALPHA: f32 = 1.5 / 65535.0;
+
+fn wet_source(held: vec4<f32>, fresh: vec4<f32>) -> vec4<f32> {
+    let a = max(held.a, fresh.a);
+    return vec4<f32>((held.rgb + fresh.rgb * (a - held.a)) / max(a, WET_EMPTY_ALPHA), a);
+}
+
 fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u32, is_behind: u32, mix_space: u32) -> vec4<f32> {
-    if w_eff <= 0.0 || src.a <= 1e-5 { return state; }
-    let src_rgb = src.rgb / src.a;
     let w = clamp(w_eff * src.a, 0.0, 1.0);
     if w <= 0.0 { return state; }
     if is_behind != 0u {
-        let s = vec4<f32>(src_rgb * w, w);
+        let s = vec4<f32>(src.rgb * w, w);
         if (blend_code & 256u) != 0u {
             let dst_enc = working_encode(state);
             let src_enc = working_encode(s);
@@ -109,16 +115,16 @@ fn deposit_wet_pixel(state: vec4<f32>, src: vec4<f32>, w_eff: f32, blend_code: u
         return state + s * (1.0 - state.a);
     }
     if blend_mode(blend_code) != 0u {
-        let s = vec4<f32>(src_rgb * w, w);
+        let s = vec4<f32>(src.rgb * w, w);
         if (blend_code & 256u) != 0u {
             return working_decode(blend_composite(working_encode(s), working_encode(state), blend_code));
         }
         return blend_composite(s, state, blend_code);
     }
     let a_next = mix(state.a, max(state.a, src.a), clamp(w_eff, 0.0, 1.0));
-    if state.a <= 1e-5 { return vec4<f32>(src_rgb * a_next, a_next); }
+    if state.a <= 1e-5 { return vec4<f32>(src.rgb * a_next, a_next); }
     let t_mix = clamp(w / max(a_next, 1e-5), 0.0, 1.0);
-    return vec4<f32>(stamp_mix_color(state.rgb / state.a, src_rgb, t_mix, mix_space) * a_next, a_next);
+    return vec4<f32>(stamp_mix_color(state.rgb / state.a, src.rgb, t_mix, mix_space) * a_next, a_next);
 }
 
 fn eval_wet_mask(world: vec2<f32>, cd: CompactDab, extra: DabExtra, canvas_g: f32, flags: u32, grain_mode: u32) -> vec3<f32> {
@@ -193,11 +199,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let stepped = step_wet_cap(rule, h_cur, w_raw, cap);
             let sa = stepped.y;
             if sa > 0.0 {
+                let src = wet_source(sample_reservoir(plot_idx, lm.xy), wet_dabs.fresh_paint[plot_idx]);
+                if src.a < WET_EMPTY_ALPHA { continue; }
                 if !loaded[lane] {
                     state[lane] = load_color_state(pidx0 + lane);
                     loaded[lane] = true;
                 }
-                let src = sample_reservoir(plot_idx, lm.xy);
                 state[lane] = deposit_wet_pixel(state[lane], src, sa, blend_code, is_behind, mix_space);
                 let h_next = max(stepped.x, 1.0 / 65535.0);
                 if lane == 0u { h_pair.x = h_next; } else { h_pair.y = h_next; }

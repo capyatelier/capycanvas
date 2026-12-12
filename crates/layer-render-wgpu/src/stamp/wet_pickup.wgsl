@@ -1,6 +1,6 @@
 struct WetPickupDab {
     center_radii: vec4<f32>,
-    rot_fresh_empty: vec4<f32>,
+    rot_fresh_carry: vec4<f32>,
     fg_color: vec4<f32>,
 }
 
@@ -58,18 +58,17 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
     let flags = pickup.extent_count_flags.w;
     let mix_space = flags & 15u;
     let initialized = (flags & 256u) != 0u;
-    let carry = pickup.wet_params.x;
     let u = (vec2<f32>(id.xy) + vec2<f32>(0.5)) / 64.0 * 2.0 - vec2<f32>(1.0);
     var res = select(vec4<f32>(0.0), load_res(3u, id.x, id.y), initialized);
 
     for (var d = 0u; d < count; d += 1u) {
         let dab = pickup.dabs[d];
         let local = u * dab.center_radii.zw;
-        let rot = dab.rot_fresh_empty.xy;
+        let rot = dab.rot_fresh_carry.xy;
         let world = dab.center_radii.xy + vec2<f32>(rot.x * local.x - rot.y * local.y, rot.y * local.x + rot.x * local.y);
         let under = sample_work_bilinear(world);
-        let fresh = dab.rot_fresh_empty.z;
-        let empty_alpha = dab.rot_fresh_empty.w;
+        let fresh = dab.rot_fresh_carry.z;
+        let carry = dab.rot_fresh_carry.w;
         let fg = dab.fg_color.rgb;
 
         var picked = under;
@@ -89,12 +88,12 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
 
         var loaded = picked;
         if fresh > 0.0 {
-            if picked.a <= 1e-5 {
-                loaded = vec4<f32>(fg * empty_alpha, empty_alpha);
-            } else {
-                let out_a = clamp(max(picked.a, empty_alpha), 0.0, 1.0);
-                loaded = vec4<f32>(stamp_mix_color(picked.rgb / picked.a, fg, fresh, mix_space) * out_a, out_a);
+            let reloaded = clamp(picked.a + fresh * (1.0 - picked.a), 0.0, 1.0);
+            var color = fg;
+            if picked.a > 1e-5 {
+                color = stamp_mix_color(picked.rgb / picked.a, fg, fresh / reloaded, mix_space);
             }
+            loaded = vec4<f32>(color * reloaded, reloaded);
         }
         store_res(d, id.x, id.y, loaded);
         res = loaded;
@@ -103,7 +102,7 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 fn blur_axis(id: vec3<u32>, horiz: bool) -> vec4<f32> {
-    let sigma = max(pickup.wet_params.y, 0.25);
+    let sigma = max(pickup.wet_params.x, 0.25);
     let rad = min(10, max(1, i32(ceil(sigma * 2.2))));
     let inv2s2 = 0.5 / (sigma * sigma);
     let src_slot = select(id.z + 4u, id.z, horiz);

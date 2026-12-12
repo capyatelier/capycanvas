@@ -1315,7 +1315,7 @@ impl DabGenerator {
         values.opacity = (values.opacity * falloff)
             .clamp(brush.bounds.minimum_opacity, brush.bounds.maximum_opacity);
         let charge = brush.wet_mix.charge
-            * (-brush.wet_mix.charge_depletion * point.stroke_distance / diameter.max(0.01)).exp();
+            * (-brush.wet_mix.charge_depletion * point.stroke_distance / brush.diameter.max(0.01)).exp();
         let strength = brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0);
         let shaped_pressure = transfer.map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |pressure| pressure));
         let tilt_grad = if brush.contact.is_none() {
@@ -3004,6 +3004,34 @@ mod tests {
         generator.append(point(0.0, 1.0, 0), &brush, &mut dabs);
         generator.append(point(220.0, 1.0, 20_000), &brush, &mut dabs);
         assert!(dabs.last().unwrap().material[2] < dabs.first().unwrap().material[2] * 0.2);
+    }
+
+    #[test]
+    fn paint_charge_never_refills_when_a_mapping_widens_the_tip() {
+        let brush = BrushSnapshot {
+            diameter: 100.0,
+            spacing: 0.1,
+            wet_mix: layer_core::BrushWetMix { charge: 1.0, charge_depletion: 1.0, ..layer_core::BrushWetMix::default() },
+            mappings: std::sync::Arc::from([layer_core::BrushMapping {
+                sensor: layer_core::BrushSensor::StrokeDistance,
+                input_min: 99.0,
+                input_max: 101.0,
+                output_scale: 0.8,
+                output_bias: 0.2,
+                ..layer_core::BrushMapping::pressure_size()
+            }]),
+            ..BrushSnapshot::default()
+        };
+        let mut generator = DabGenerator::default();
+        generator.reset_for_stroke(StrokeId(18), &brush);
+        let mut dabs = Vec::new();
+        generator.append(point(0.0, 1.0, 0), &brush, &mut dabs);
+        generator.append(point(200.0, 1.0, 20_000), &brush, &mut dabs);
+        generator.finish(&brush, &mut dabs);
+        assert!(dabs.iter().any(|d| d.radii[0] < 15.0) && dabs.iter().any(|d| d.radii[0] > 45.0));
+        for pair in dabs.windows(2) {
+            assert!(pair[1].material[2] <= pair[0].material[2] + 1e-6, "charge rose from {} to {} as the tip widened", pair[0].material[2], pair[1].material[2]);
+        }
     }
 
     #[test]

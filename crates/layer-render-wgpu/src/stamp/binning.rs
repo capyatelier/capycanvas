@@ -87,7 +87,7 @@ pub(crate) struct ResolveParams {
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct WetPickupDab {
     pub center_radii: [f32; 4],
-    pub rot_fresh_empty: [f32; 4],
+    pub rot_fresh_carry: [f32; 4],
     pub fg_color: [f32; 4],
 }
 
@@ -105,30 +105,51 @@ pub(crate) struct WetPickupUniform {
 pub(crate) struct WetDepositDabs {
     pub dabs: [CompactDab; 4],
     pub extras: [DabExtra; 4],
+    pub fresh_paint: [[f32; 4]; 4],
 }
 
-pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32) -> (f32, f32) {
+pub(crate) const WET_STEP_DIAMETERS: f32 = 0.4;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct WetDabFactors {
+    pub fresh: f32,
+    pub empty_alpha: f32,
+    pub carry: f32,
+}
+
+pub(crate) fn stamp_wet_dab_factors(style: &DabStyle, dab: &Dab, dab_index: u32, steps: f32) -> WetDabFactors {
     let wm = style.wet_mix;
     let dil = wm.dilution.clamp(0.0, 1.0);
-    let chg = wm.charge.clamp(0.0, 1.0);
-    let depl = wm.charge_depletion.clamp(0.0, 1.0);
     let atk = wm.attack.clamp(0.0, 1.0);
-    let pull = wm.pull.clamp(0.0, 1.0);
+    let load = dab.material[2].clamp(0.0, 1.0);
+    let pull = dab.material[1].clamp(0.0, 1.0);
     let jit = wm.wetness_jitter.clamp(0.0, 1.0);
     let p = dab.contact[0].clamp(0.0, 1.0);
-    let dist = dab.contact[2].max(0.0);
     let mut h = dab.contact[3].to_bits() ^ dab_index.wrapping_mul(0x9e37_79b9);
     h = (h ^ (h >> 16)).wrapping_mul(0x7feb_352d);
     h = (h ^ (h >> 15)).wrapping_mul(0x846c_a68b);
     h ^= h >> 16;
     let r_jit = (h >> 8) as f32 / 16_777_216.0;
     let dil_eff = (dil + (r_jit - 0.5) * jit * 0.8).clamp(0.0, 1.0);
-    let load = chg * (-depl * 0.65 * dist).exp();
-    let atk_scale = 0.15 + 0.85 * atk * p.powf(1.0 - 0.5 * atk);
+    let atk_scale = 0.15 + 0.85 * atk * p.powf(1.0 - atk);
     let jit_scale = 1.0 - 0.5 * r_jit * jit;
-    let fresh = (load * atk_scale * (1.0 - dil_eff) * (1.0 - 0.8 * pull) * jit_scale).clamp(0.0, 1.0);
-    let empty_alpha = (load * atk_scale * (1.0 - 0.75 * dil_eff) * jit_scale).clamp(0.0, 1.0);
-    (fresh, empty_alpha)
+    let full = (load * atk_scale * (1.0 - dil_eff) * (1.0 - 0.8 * pull) * jit_scale).clamp(0.0, 1.0);
+    let (fresh, carry) = wet_exchange(full, pull, steps);
+    let empty_alpha = if full > 0.0 { (load * atk_scale * (1.0 - 0.75 * dil_eff) * jit_scale).clamp(0.0, 1.0) } else { 0.0 };
+    WetDabFactors { fresh, empty_alpha, carry }
+}
+
+pub(crate) fn wet_exchange(fresh: f32, pull: f32, steps: f32) -> (f32, f32) {
+    if steps.is_infinite() {
+        return (fresh, pull);
+    }
+    let kept = (1.0 - fresh) * pull;
+    if steps <= 0.0 || kept >= 1.0 {
+        return (0.0, 1.0);
+    }
+    let kept_now = kept.powf(steps);
+    let fresh_now = fresh * (1.0 - kept_now) / (1.0 - kept);
+    (fresh_now, if fresh_now < 1.0 { kept_now / (1.0 - fresh_now) } else { 0.0 })
 }
 
 #[repr(C)]

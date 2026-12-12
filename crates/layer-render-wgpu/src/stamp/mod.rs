@@ -20,7 +20,7 @@ use binning::{
     TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
     classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
     dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code,
-    native_quant_params, needs_per_dab_blend, pack2x16unorm, rule_code, stamp_wet_dab_factors,
+    native_quant_params, needs_per_dab_blend, pack2x16unorm, rule_code, stamp_wet_dab_factors, WET_STEP_DIAMETERS,
     stroke_grain_transform, stroke_grain_transform_shifted,
 };
 use layer_core::{
@@ -527,10 +527,16 @@ impl ResolveStaging {
 struct StampWetMixState {
     reservoir: wgpu::Buffer,
     amount_slots: IdMap<[u32; 2], u32>,
-    pending_dabs: Vec<(Dab, u8)>,
+    pending_dabs: Vec<Dab>,
     last_dab: Option<Dab>,
     initialized: bool,
-    dab_counter: u32,
+    cursor: WetCursor,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct WetCursor {
+    exchanged: u32,
+    distance: f32,
 }
 
 impl StampWetMixState {
@@ -548,7 +554,7 @@ impl StampWetMixState {
             pending_dabs: Vec::new(),
             last_dab: None,
             initialized: false,
-            dab_counter: 0,
+            cursor: WetCursor::default(),
         }
     }
 }
@@ -566,13 +572,23 @@ fn wet_microbatch_k(style: &DabStyle) -> usize {
     if eff_spacing >= 0.08 { 1 } else { 3 }
 }
 
-fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<(Dab, u8)> {
+fn wet_dispatch_len(len: usize, k: usize, opening: bool) -> usize {
+    let first = usize::from(opening).min(len);
+    first + (len - first) / k * k
+}
+
+fn wet_chunks<T>(queue: &[T], k: usize, opening: bool) -> impl Iterator<Item = &[T]> {
+    let (first, rest) = queue.split_at(usize::from(opening).min(queue.len()));
+    std::iter::once(first).filter(|chunk| !chunk.is_empty()).chain(rest.chunks(k))
+}
+
+fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) -> Vec<Dab> {
     let sub = wet_substeps(style.spacing);
     if sub <= 1 {
         if let Some(&last) = slice.last() {
             *last_dab = Some(last);
         }
-        return slice.iter().map(|&d| (d, 1u8)).collect();
+        return slice.to_vec();
     }
     let scale_flow = matches!(style.rendering.accumulation, BrushAccumulation::Flow | BrushAccumulation::Gradual);
     let mut out = Vec::with_capacity(slice.len() * sub);
@@ -610,13 +626,13 @@ fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) 
                     interp.hardness = lerp(prev.hardness, dab.hardness);
                     interp.material = std::array::from_fn(|i| lerp(prev.material[i], dab.material[i]));
                     interp.contact = std::array::from_fn(|i| lerp(prev.contact[i], dab.contact[i]));
-                    out.push((interp, n as u8));
+                    out.push(interp);
                 }
                 *last_dab = Some(dab);
                 continue;
             }
         }
-        out.push((dab, 1u8));
+        out.push(dab);
         *last_dab = Some(dab);
     }
     out
@@ -624,9 +640,9 @@ fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) 
 
 fn prepare_wet_microbatch(
     style: &DabStyle,
-    chunk: &[(Dab, u8)],
+    chunk: &[Dab],
     extent: [u32; 2],
-    dab_counter: &mut u32,
+    cursor: &mut WetCursor,
     binned: &mut BinnedBatch,
     slot_for: impl Fn([u32; 2]) -> u32,
     amount_slot_for: impl Fn([u32; 2]) -> u32,
@@ -634,20 +650,24 @@ fn prepare_wet_microbatch(
     let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
     let rule = style.rendering.accumulation;
     let mut pickup_dabs = Vec::with_capacity(chunk.len());
-    for &(dab, sub_n) in chunk {
+    let mut fresh_paint = [[0.0; 4]; 4];
+    for &dab in chunk {
         if !dab_is_fed(rule, &dab) || dab_pixel_bounds(&dab, analytic, extent).is_none() { continue; }
-        let (fresh_raw, empty_alpha) = stamp_wet_dab_factors(style, &dab, *dab_counter);
-        *dab_counter = dab_counter.wrapping_add(1);
-        let fresh = if sub_n > 1 {
-            1.0 - (1.0 - fresh_raw).powf(1.0 / f32::from(sub_n))
+        let steps = if cursor.exchanged == 0 {
+            f32::INFINITY
         } else {
-            fresh_raw
+            (dab.contact[2] - cursor.distance).max(0.0) / WET_STEP_DIAMETERS
         };
+        let factors = stamp_wet_dab_factors(style, &dab, cursor.exchanged, steps);
+        *cursor = WetCursor { exchanged: cursor.exchanged.wrapping_add(1), distance: dab.contact[2] };
+        if let Some(paint) = fresh_paint.get_mut(pickup_dabs.len()) {
+            *paint = [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], factors.empty_alpha];
+        }
         let fx = if dab.texture_sign[0] < 0.0 { -1.0 } else { 1.0 };
         let fy = if dab.texture_sign[1] < 0.0 { -1.0 } else { 1.0 };
         pickup_dabs.push(WetPickupDab {
             center_radii: [dab.center.x, dab.center.y, dab.radii[0] * fx, dab.radii[1] * fy],
-            rot_fresh_empty: [dab.rotation[0], dab.rotation[1], fresh, empty_alpha],
+            rot_fresh_carry: [dab.rotation[0], dab.rotation[1], factors.fresh, factors.carry],
             fg_color: [dab.color_rgba_linear[0], dab.color_rgba_linear[1], dab.color_rgba_linear[2], dab.flow],
         });
     }
@@ -655,6 +675,7 @@ fn prepare_wet_microbatch(
     let mut deposit_dabs = WetDepositDabs {
         dabs: [CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; 4],
         extras: [DabExtra { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4] }; 4],
+        fresh_paint,
     };
     for (i, ex) in binned.extras.iter().enumerate().take(4) { deposit_dabs.extras[i] = *ex; }
     binned.jobs.clear();
@@ -723,10 +744,10 @@ struct ActiveSnapshot {
     constant_rgb: [f32; 3],
     committed_slots: IdMap<[u32; 2], u32>,
     wet_amount_slots: IdMap<[u32; 2], u32>,
-    wet_pending_dabs: Vec<(Dab, u8)>,
+    wet_pending_dabs: Vec<Dab>,
     wet_last_dab: Option<Dab>,
     wet_initialized: bool,
-    wet_dab_counter: u32,
+    wet_cursor: WetCursor,
     preview_slots: IdMap<[u32; 2], u32>,
     display_preview_shift: u32,
     display_preview_slots: IdMap<[u32; 2], u32>,
@@ -1211,7 +1232,7 @@ impl StampEngine {
                 wet_pending_dabs: active.wet_mix.as_ref().map_or_else(Vec::new, |w| w.pending_dabs.clone()),
                 wet_last_dab: active.wet_mix.as_ref().and_then(|w| w.last_dab),
                 wet_initialized: active.wet_mix.as_ref().is_some_and(|w| w.initialized),
-                wet_dab_counter: active.wet_mix.as_ref().map_or(0, |w| w.dab_counter),
+                wet_cursor: active.wet_mix.as_ref().map_or_else(WetCursor::default, |w| w.cursor),
                 preview_slots: active.preview_slots.clone(),
                 display_preview_shift: active.display_preview_shift,
                 display_preview_slots: active.display_preview_slots.clone(),
@@ -1265,7 +1286,7 @@ impl StampEngine {
                                 wet.pending_dabs = snap.wet_pending_dabs;
                                 wet.last_dab = snap.wet_last_dab;
                                 wet.initialized = snap.wet_initialized;
-                                wet.dab_counter = snap.wet_dab_counter;
+                                wet.cursor = snap.wet_cursor;
                             }
                             active.preview_slots = snap.preview_slots;
                             active.display_preview_shift = snap.display_preview_shift;
@@ -1841,8 +1862,7 @@ impl StampEngine {
             && let Some(wet) = &active.wet_mix
             && !wet.pending_dabs.is_empty()
         {
-            let dabs: Vec<Dab> = wet.pending_dabs.iter().map(|&(d, _)| d).collect();
-            add_dab_pages(&mut pages, &active.style, &dabs, extent, 0);
+            add_dab_pages(&mut pages, &active.style, &wet.pending_dabs, extent, 0);
         }
         pages
     }
@@ -1856,10 +1876,7 @@ impl StampEngine {
         extent: [u32; 2],
         last_dab: &mut Option<Dab>,
     ) -> BTreeSet<[u32; 2]> {
-        let expanded: Vec<Dab> = expand_wet_dabs(style, dabs, last_dab)
-            .into_iter()
-            .map(|(d, _)| d)
-            .collect();
+        let expanded = expand_wet_dabs(style, dabs, last_dab);
         let mut pages = self.wet_pending_pages(target, stroke_id, extent);
         add_dab_pages(&mut pages, style, &expanded, extent, 0);
         pages
@@ -1902,8 +1919,7 @@ impl StampEngine {
             if let Some(wet) = &active.wet_mix
                 && !wet.pending_dabs.is_empty()
             {
-                let dabs: Vec<Dab> = wet.pending_dabs.iter().map(|&(d, _)| d).collect();
-                add_dab_pages(&mut pages, &active.style, &dabs, extent, 0);
+                add_dab_pages(&mut pages, &active.style, &wet.pending_dabs, extent, 0);
             }
         }
         let mut wet_last = self.wet_last_dab(target, stroke_id);
@@ -1921,10 +1937,7 @@ impl StampEngine {
                 continue;
             };
             if batch.style.stamp_wet_mix() && !target.is_coverage() {
-                let expanded: Vec<Dab> = expand_wet_dabs(&batch.style, slice, &mut wet_last)
-                    .into_iter()
-                    .map(|(d, _)| d)
-                    .collect();
+                let expanded = expand_wet_dabs(&batch.style, slice, &mut wet_last);
                 add_dab_pages(&mut pages, &batch.style, &expanded, extent, 0);
                 continue;
             }
@@ -3719,9 +3732,6 @@ impl WgpuRasterizer {
         deposit_dabs: &WetDepositDabs,
     ) {
         let wet_idx = usize::from(is_f32);
-        let pull = style.wet_mix.pull.clamp(0.0, 1.0);
-        let eff_spacing = style.spacing / wet_substeps(style.spacing) as f32;
-        let carry = if pull > 0.0 { pull.powf(eff_spacing.clamp(0.01, 1.0) * 2.5) } else { 0.0 };
         let blur = style.wet_mix.blur.clamp(0.0, 1.0);
         let mix_space = style.wet_mix.mix_space as u32;
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
@@ -3742,7 +3752,7 @@ impl WgpuRasterizer {
         let pu = WetPickupUniform {
             grid_origin_dims,
             extent_count_flags: [extent[0], extent[1], pickup_dabs.len() as u32, mix_space | (u32::from(initialized) << 8)],
-            wet_params: [carry, blur * 4.5, 0.0, 0.0],
+            wet_params: [blur * 4.5, 0.0, 0.0, 0.0],
             dabs,
         };
         let pu_buf = init_buf(&self.device, "stamp wet pickup uniform", &[pu], wgpu::BufferUsages::UNIFORM);
@@ -3852,15 +3862,12 @@ impl WgpuRasterizer {
         };
         let rule = style.rendering.accumulation;
         for item in expand_wet_dabs(style, slice, &mut last_dab) {
-            if dab_is_fed(rule, &item.0) && dab_pixel_bounds(&item.0, analytic, extent).is_some() {
+            if dab_is_fed(rule, &item) && dab_pixel_bounds(&item, analytic, extent).is_some() {
                 queue.push(item);
             }
         }
-        let dispatch_len = if batch.stroke_end {
-            queue.len()
-        } else {
-            (queue.len() / microbatch_k) * microbatch_k
-        };
+        let opening = !self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap().initialized;
+        let dispatch_len = if batch.stroke_end { queue.len() } else { wet_dispatch_len(queue.len(), microbatch_k, opening) };
         let remainder = queue.split_off(dispatch_len);
 
         let mut total_damage = PixelRect::EMPTY;
@@ -3868,9 +3875,8 @@ impl WgpuRasterizer {
         let mut batch_page_slots: IdMap<[u32; 2], u16> = IdMap::default();
         let mut batch_pages: BTreeSet<[u32; 2]> = BTreeSet::new();
 
-        for chunk in queue.chunks(microbatch_k) {
-            let chunk_dabs: Vec<Dab> = chunk.iter().map(|&(d, _)| d).collect();
-            let mut binned = bin_dabs(style, &chunk_dabs, extent, tip.side, space, storage, relief, grain_tile, grain_axes, None);
+        for chunk in wet_chunks(&queue, microbatch_k, opening) {
+            let mut binned = bin_dabs(style, chunk, extent, tip.side, space, storage, relief, grain_tile, grain_axes, None);
             if binned.sub_tiles.is_empty() { continue; }
             let missing_coords: Vec<[u32; 2]> = {
                 let active = self.stamp.active.as_ref().unwrap();
@@ -3951,21 +3957,21 @@ impl WgpuRasterizer {
                     pass.dispatch_workgroups(8, 8, entries.len() as u32);
                 }
             }
-            let (initialized, mut dab_counter) = {
+            let (initialized, mut cursor) = {
                 let wet = self.stamp.active.as_ref().unwrap().wet_mix.as_ref().unwrap();
-                (wet.initialized, wet.dab_counter)
+                (wet.initialized, wet.cursor)
             };
             let prepared = {
                 let active = self.stamp.active.as_ref().unwrap();
                 let slots = &active.committed_slots;
                 let amounts = &active.wet_mix.as_ref().unwrap().amount_slots;
-                prepare_wet_microbatch(style, chunk, extent, &mut dab_counter, &mut binned, |c| slots[&c], |c| amounts[&c])
+                prepare_wet_microbatch(style, chunk, extent, &mut cursor, &mut binned, |c| slots[&c], |c| amounts[&c])
             };
             let Some((pickup_dabs, deposit_dabs)) = prepared else { continue; };
             {
                 let wet = self.stamp.active.as_mut().unwrap().wet_mix.as_mut().unwrap();
                 wet.initialized = true;
-                wet.dab_counter = dab_counter;
+                wet.cursor = cursor;
             }
             let (mut min_sx, mut min_sy, mut max_sx, mut max_sy) = (u32::MAX, u32::MAX, 0u32, 0u32);
             for &[sx, sy] in &binned.touched_slots {
@@ -3991,7 +3997,7 @@ impl WgpuRasterizer {
                 &pool_buf, &amount_buf, &reservoir_buf, &pickup_dabs, initialized,
                 [min_sx as i32, min_sy as i32, gw as i32, gh as i32], &slot_grid, &binned, &deposit_dabs,
             );
-            for dab in &chunk_dabs {
+            for dab in chunk {
                 if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
                     let rect = PixelRect::new(min_x, min_y, max_x, max_y);
                     let expanded = if halo > 0 { rect.expand(halo, extent) } else { rect };
@@ -4807,27 +4813,26 @@ impl WgpuRasterizer {
         });
         let slot_grid: Vec<i32> = (0..n_slots as i32).collect();
         let mut last_dab = None;
-        let scaled: Vec<(Dab, u8)> = expand_wet_dabs(&request.style, &request.dabs, &mut last_dab)
+        let scaled: Vec<Dab> = expand_wet_dabs(&request.style, &request.dabs, &mut last_dab)
             .into_iter()
-            .map(|(mut out, sub_n)| {
+            .map(|mut out| {
                 out.center.x = (out.center.x - request.bounds.min.x) * sx;
                 out.center.y = (out.center.y - request.bounds.min.y) * sy;
                 out.radii[0] *= sx;
                 out.radii[1] *= sy;
-                (out, sub_n)
+                out
             })
             .collect();
         let space = self.device.working_space();
         let microbatch_k = wet_microbatch_k(&request.style);
         let mut encoder = submission::CommandEncoder::new(&self.device, &wgpu::CommandEncoderDescriptor { label: Some("stamp wet preview") });
         let mut initialized = false;
-        let mut dab_counter = 0u32;
-        for chunk in scaled.chunks(microbatch_k) {
-            let chunk_dabs: Vec<Dab> = chunk.iter().map(|&(d, _)| d).collect();
-            let mut binned = bin_dabs(&request.style, &chunk_dabs, [width, height], tip.side, space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, None);
+        let mut cursor = WetCursor::default();
+        for chunk in wet_chunks(&scaled, microbatch_k, true) {
+            let mut binned = bin_dabs(&request.style, chunk, [width, height], tip.side, space, StorageMode::ColorHdr16, relief, grain_tile, grain_axes, None);
             if binned.sub_tiles.is_empty() { continue; }
             let Some((pickup_dabs, deposit_dabs)) = prepare_wet_microbatch(
-                &request.style, chunk, [width, height], &mut dab_counter, &mut binned, |c| c[1] * nx + c[0], |c| c[1] * nx + c[0],
+                &request.style, chunk, [width, height], &mut cursor, &mut binned, |c| c[1] * nx + c[0], |c| c[1] * nx + c[0],
             ) else { continue; };
             self.dispatch_wet_microbatch(
                 &mut encoder, &request.style, [width, height], false, grain_tile, grain_axes, grain_depth, grain_lod, &grain_view, &tip.view,
