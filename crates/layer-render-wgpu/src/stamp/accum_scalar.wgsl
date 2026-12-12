@@ -47,6 +47,7 @@ fn main(
     let has_extra = (flags & FLAG_HAS_EXTRA) != 0u;
     let no_aa = (flags & FLAG_NO_AA) != 0u;
     let moving_grain = (flags & FLAG_MOVING_GRAIN) != 0u;
+    let tilted = (flags & FLAG_TILT_FADE) != 0u;
 
     var gc0 = 1.0;
     var gc1 = 1.0;
@@ -72,6 +73,7 @@ fn main(
         var edge = 0.0;
         var gd = frame.grain_params.x;
         var gxform = vec4<f32>(0.0);
+        var fade = vec2<f32>(0.0);
         if has_extra {
             let extra = dab_extras[cd.ay_packed.w];
             eff_flow = extra.params.w;
@@ -80,6 +82,7 @@ fn main(
             edge = extra.params.y;
             gd = extra.params.z;
             gxform = extra.grain_xform;
+            fade = extra.fade.xy;
         } else {
             let le = unpack2x16float(cd.ay_packed.w);
             lod = le.x;
@@ -98,25 +101,37 @@ fn main(
             gr3 = sample_grain_moving(d0 + vec2<f32>(3.0, 0.0), gxform, invert_grain);
         }
 
-        let t0 = eval_tip(tip_local(vec2<f32>(wx0, wy), center, ax, ay), lod, edge, no_aa);
+        var t0 = eval_tip(tip_local(vec2<f32>(wx0, wy), center, ax, ay), lod, edge, no_aa);
+        if tilted {
+            t0 *= tilt_fade(d0, fade);
+        }
         let m0 = select(t0, apply_grain_mode(t0, gr0, gd, grain_mode), has_grain);
         if m0 > 0.0 {
             s0 = step_rule(rule, s0, eff_flow * m0, cap);
             dirty = true;
         }
-        let t1 = eval_tip(tip_local(vec2<f32>(wx0 + 1.0, wy), center, ax, ay), lod, edge, no_aa);
+        var t1 = eval_tip(tip_local(vec2<f32>(wx0 + 1.0, wy), center, ax, ay), lod, edge, no_aa);
+        if tilted {
+            t1 *= tilt_fade(d0 + vec2<f32>(1.0, 0.0), fade);
+        }
         let m1 = select(t1, apply_grain_mode(t1, gr1, gd, grain_mode), has_grain);
         if m1 > 0.0 && valid_n > 1u {
             s1 = step_rule(rule, s1, eff_flow * m1, cap);
             dirty = true;
         }
-        let t2 = eval_tip(tip_local(vec2<f32>(wx0 + 2.0, wy), center, ax, ay), lod, edge, no_aa);
+        var t2 = eval_tip(tip_local(vec2<f32>(wx0 + 2.0, wy), center, ax, ay), lod, edge, no_aa);
+        if tilted {
+            t2 *= tilt_fade(d0 + vec2<f32>(2.0, 0.0), fade);
+        }
         let m2 = select(t2, apply_grain_mode(t2, gr2, gd, grain_mode), has_grain);
         if m2 > 0.0 && valid_n > 2u {
             s2 = step_rule(rule, s2, eff_flow * m2, cap);
             dirty = true;
         }
-        let t3 = eval_tip(tip_local(vec2<f32>(wx0 + 3.0, wy), center, ax, ay), lod, edge, no_aa);
+        var t3 = eval_tip(tip_local(vec2<f32>(wx0 + 3.0, wy), center, ax, ay), lod, edge, no_aa);
+        if tilted {
+            t3 *= tilt_fade(d0 + vec2<f32>(3.0, 0.0), fade);
+        }
         let m3 = select(t3, apply_grain_mode(t3, gr3, gd, grain_mode), has_grain);
         if m3 > 0.0 && valid_n > 3u {
             s3 = step_rule(rule, s3, eff_flow * m3, cap);

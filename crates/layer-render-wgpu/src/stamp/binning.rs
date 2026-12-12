@@ -11,6 +11,7 @@ pub(crate) const FLAG_INVERT_GRAIN: u32 = 2;
 pub(crate) const FLAG_HAS_EXTRA: u32 = 4;
 pub(crate) const FLAG_NO_AA: u32 = 8;
 pub(crate) const FLAG_MOVING_GRAIN: u32 = 16;
+pub(crate) const FLAG_TILT_FADE: u32 = 32;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -25,6 +26,28 @@ pub(crate) struct DabExtra {
     pub color: [f32; 4],
     pub params: [f32; 4],
     pub grain_xform: [f32; 4],
+    pub fade: [f32; 4],
+}
+
+impl DabExtra {
+    pub(crate) const EMPTY: Self = Self { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4], fade: [0.0; 4] };
+}
+
+pub(crate) fn dab_has_tilt_fade(dab: &Dab) -> bool {
+    dab.previous_contact[0] != 0.0 || dab.previous_contact[1] != 0.0
+}
+
+pub(crate) fn dab_tilt_fade(dab: &Dab, display_shift: u32) -> [f32; 2] {
+    let fade = [dab.previous_contact[0], dab.previous_contact[1]];
+    let strength = fade[0].hypot(fade[1]);
+    if !strength.is_finite() || strength <= 0.0 {
+        return [0.0; 2];
+    }
+    let [cos, sin] = dab.rotation;
+    let (ux, uy) = (fade[0] / strength, fade[1] / strength);
+    let reach = (dab.radii[0] * (cos * ux + sin * uy)).hypot(dab.radii[1] * (cos * uy - sin * ux));
+    let scale = (1u32 << display_shift) as f32 / reach.max(1e-4);
+    [fade[0] * scale, fade[1] * scale]
 }
 
 #[repr(C)]
@@ -526,6 +549,7 @@ pub(crate) struct BinnedBatch {
     pub has_extra: bool,
     pub has_grain: bool,
     pub moving_grain: bool,
+    pub tilt_fade: bool,
 }
 
 pub(crate) fn dab_needs_f32_coverage(rule: BrushAccumulation, dab: &Dab) -> bool {
@@ -965,6 +989,8 @@ pub(crate) fn bin_dabs_shifted(
     let active_only: Vec<Dab> = active_with_bounds.iter().map(|(d, _)| *d).collect();
     let (has_grain, moving_grain, has_extra) =
         classify_packing_for(style, &active_only, storage, relief, reduced_pitch);
+    let tilt_fade = reduced_pitch.is_none() && active_only.iter().any(dab_has_tilt_fade);
+    let has_extra = has_extra || tilt_fade;
 
     let mut encoded = Vec::with_capacity(active_with_bounds.len());
     let mut extras = Vec::with_capacity(if has_extra { active_with_bounds.len() } else { 1 });
@@ -1002,10 +1028,12 @@ pub(crate) fn bin_dabs_shifted(
                 [0.0; 4]
             };
             let extra_idx = extras.len() as u32;
+            let [fade_x, fade_y] = dab_tilt_fade(dab, display_shift);
             extras.push(DabExtra {
                 color: [rgb[0], rgb[1], rgb[2], cap],
                 params: [lod, edge, gd, eff_flow],
                 grain_xform,
+                fade: [fade_x, fade_y, 0.0, 0.0],
             });
             extra_idx
         } else {
@@ -1029,11 +1057,7 @@ pub(crate) fn bin_dabs_shifted(
     }
 
     if extras.is_empty() {
-        extras.push(DabExtra {
-            color: [0.0; 4],
-            params: [0.0; 4],
-            grain_xform: [0.0; 4],
-        });
+        extras.push(DabExtra::EMPTY);
     }
 
     let mut tile_counts: IdMap<[u32; 2], u32> = IdMap::default();
@@ -1100,5 +1124,6 @@ pub(crate) fn bin_dabs_shifted(
         has_extra,
         has_grain,
         moving_grain,
+        tilt_fade,
     }
 }

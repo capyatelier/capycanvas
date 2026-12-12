@@ -101,6 +101,7 @@ struct EvaluatedDab {
     index: u32,
     spacing: f32,
     direction_radians: f32,
+    tilt_fade: [f32; 2],
     values: Registers,
 }
 
@@ -1302,17 +1303,15 @@ impl DabGenerator {
             * (-brush.wet_mix.charge_depletion * point.stroke_distance / brush.diameter.max(0.01)).exp();
         let strength = brush.flow * finite_or(values.flow, 1.).clamp(0.0, 1.0);
         let shaped_pressure = transfer.map_or(point.point.pressure, |transfer| transfer.apply(point.point.pressure, |pressure| pressure));
-        let tilt_grad = if brush.contact.is_none() {
-            (brush.shape.tilt_gradation * tilt).clamp(0.0, 1.0)
-        } else {
-            0.0
-        };
+        let lean = point.point.tilt[0].hypot(point.point.tilt[1]);
+        let fade = if brush.is_stamp() && lean > 0.0 { (brush.shape.tilt_gradation * tilt).clamp(0.0, 1.0) / lean } else { 0.0 };
+        let tilt_fade = if fade > 0.0 { [-point.point.tilt[0] * fade, -point.point.tilt[1] * fade] } else { [0.0; 2] };
         let (flow, pressure) = if let Some(contact) = brush.contact.filter(|c| c.dry.is_some()) {
             (1., (shaped_pressure * contact.pressure_gain).clamp(0., 1.) * strength)
         } else {
-            (strength * (1.0 - 0.5 * tilt_grad), point.point.pressure)
+            (strength, point.point.pressure)
         };
-        let hardness = (finite_or(values.hardness, brush.hardness) * (1.0 - tilt_grad))
+        let hardness = finite_or(values.hardness, brush.hardness)
             .clamp(0., if liquify { layer_core::liquify::MAX_HARDNESS } else { 1. });
         let deformation = values.deform_strength.clamp(0., 1.);
         EvaluatedDab {
@@ -1366,6 +1365,7 @@ impl DabGenerator {
                 finite_or(values.spacing, brush.spacing).max(0.005)
             },
             direction_radians: direction,
+            tilt_fade,
             values,
             pose: point,
             variant,
@@ -1460,12 +1460,7 @@ impl DabGenerator {
             };
             let mut dab = self.copy_contact(evaluated, brush, variant);
             if stamp {
-                dab.previous_contact = pack_stamp_dab_metadata(
-                    evaluated.index,
-                    u32::from(particle),
-                    evaluated.direction_radians,
-                    brush.diameter,
-                );
+                dab.previous_contact = pack_stamp_dab_metadata(evaluated.tilt_fade, evaluated.direction_radians, brush.diameter);
                 dab.previous[3] = stamp_tip_index(&brush.tip, evaluated.index, u32::from(particle), variant) as f32;
             } else if is_swept_contact(brush) {
                 connect_contact(connect.then_some(self.last_contact).flatten(), &mut dab);
@@ -2008,18 +2003,8 @@ fn sensor_value(point: DynamicPoint, sensor: BrushSensor, variant: u32, index: u
     }
 }
 
-pub(super) fn pack_stamp_dab_metadata(
-    index: u32,
-    particle: u32,
-    grain_direction_radians: f32,
-    diameter: f32,
-) -> [f32; 4] {
-    [
-        f32::from_bits(index),
-        f32::from_bits(particle),
-        grain_direction_radians,
-        diameter.max(0.01),
-    ]
+pub(super) fn pack_stamp_dab_metadata(tilt_fade: [f32; 2], grain_direction_radians: f32, diameter: f32) -> [f32; 4] {
+    [tilt_fade[0], tilt_fade[1], grain_direction_radians, diameter.max(0.01)]
 }
 
 pub(super) fn stamp_tip_index(tip: &layer_core::BrushTip, index: u32, particle: u32, variant: u32) -> u32 {
@@ -3328,8 +3313,9 @@ mod tests {
         assert!(rect_center < rect_edge * 0.7);
 
         let (tilted, _) = eval_mean_radius(&base, [0.9, 0.0]);
-        assert!(tilted[0].hardness < dabs_zero[0].hardness * 0.6);
-        assert!(tilted[0].flow < dabs_zero[0].flow * 0.8);
+        assert_eq!((tilted[0].hardness, tilted[0].flow), (dabs_zero[0].hardness, dabs_zero[0].flow));
+        assert_eq!(dabs_zero[0].previous_contact[..2], [0.0; 2]);
+        assert!((tilted[0].previous_contact[0] + 0.5625).abs() < 1e-5 && tilted[0].previous_contact[1] == 0.0, "the tilted tip fades away from the pen by 0.75 of a 0.75 lean");
 
         let mut mapped_count = base.clone();
         mapped_count.mappings = Arc::from([BrushMapping {

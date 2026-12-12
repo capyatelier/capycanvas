@@ -13,13 +13,13 @@ use crate::{
 };
 use binning::{
     AccumUniform, BinnedBatch, CompactDab, CopyParams, DabExtra, FLAG_HAS_EXTRA, FLAG_HAS_GRAIN, FLAG_INVERT_GRAIN,
-    FLAG_MOVING_GRAIN, FLAG_NO_AA, PodBytes, PreviewDab, PreviewParams, PromoteParams,
+    FLAG_MOVING_GRAIN, FLAG_NO_AA, FLAG_TILT_FADE, PodBytes, PreviewDab, PreviewParams, PromoteParams,
     PromoteReducedParams, PromoteReducedSlot, RESOLVE_ALPHA_LOCKED, RESOLVE_APPLY_EDGES, RESOLVE_BEHIND, RESOLVE_ERASE,
     RESOLVE_HAS_BASE, RESOLVE_INVERT_GRAIN, RESOLVE_MASK, RESOLVE_NO_AA, RESOLVE_PER_STROKE_GRAIN,
     RESOLVE_PERCEPTUAL, RESOLVE_PITCH_4, RESOLVE_REDUCE_PERCEPTUAL, RESOLVE_WET_MIX, ResolveParams,
     TileJob, WetDepositDabs, WetPickupDab, WetPickupUniform, as_bytes, bin_dabs, bin_dabs_shifted,
     classify_batch_dabs, classify_storage, classify_storage_for, dab_flow_cap, dab_is_fed,
-    dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code, hairline, hairlines,
+    dab_moving_grain_xform, dab_pixel_bounds, encode_dab_geom, encode_dab_rgb, grain_mode_code, hairline, hairlines, dab_tilt_fade,
     native_quant_params, needs_per_dab_blend, pack2x16unorm, rule_code, stamp_wet_dab_factors, WET_STEP_DIAMETERS,
     stroke_grain_transform, stroke_grain_transform_shifted,
 };
@@ -674,7 +674,7 @@ fn prepare_wet_microbatch(
     if pickup_dabs.is_empty() { return None; }
     let mut deposit_dabs = WetDepositDabs {
         dabs: [CompactDab { c_ax: [0.0; 4], ay_packed: [0; 4] }; 4],
-        extras: [DabExtra { color: [0.0; 4], params: [0.0; 4], grain_xform: [0.0; 4] }; 4],
+        extras: [DabExtra::EMPTY; 4],
         fresh_paint,
     };
     for (i, ex) in binned.extras.iter().enumerate().take(4) { deposit_dabs.extras[i] = *ex; }
@@ -2823,6 +2823,9 @@ impl WgpuRasterizer {
         if binned.moving_grain {
             accum_flags |= FLAG_MOVING_GRAIN;
         }
+        if binned.tilt_fade {
+            accum_flags |= FLAG_TILT_FADE;
+        }
         let (grain_brightness, grain_contrast, grain_mode, _) = grain_tone_mode(style, false);
         let blend_code = if needs_per_dab_blend(style, is_mask) {
             resolve_blend_code(style, self.document_color)
@@ -3785,6 +3788,7 @@ impl WgpuRasterizer {
         if binned.has_extra { accum_flags |= FLAG_HAS_EXTRA; }
         if !style.rendering.anti_aliasing { accum_flags |= FLAG_NO_AA; }
         if binned.moving_grain { accum_flags |= FLAG_MOVING_GRAIN; }
+        if binned.tilt_fade { accum_flags |= FLAG_TILT_FADE; }
         let uniform = AccumUniform {
             extent_rule_flags: [extent[0], extent[1], rule_code(style.rendering.accumulation), accum_flags],
             grain_tile,
@@ -4978,10 +4982,11 @@ impl WgpuRasterizer {
             } else {
                 [0.0; 4]
             };
+            let [fade_x, fade_y] = dab_tilt_fade(dab, 0);
             dabs.push(PreviewDab {
                 c_ax: [dab.center.x, dab.center.y, ax[0], ax[1]],
-                ay_packed: [ay[0].to_bits(), ay[1].to_bits(), pack2x16unorm(eff_flow, cap), 0],
-                extra: [lod, edge, gd, 0.0],
+                ay_packed: [ay[0].to_bits(), ay[1].to_bits(), pack2x16unorm(eff_flow, cap), fade_y.to_bits()],
+                extra: [lod, edge, gd, fade_x],
                 grain_xform,
             });
             let b = dab.bounds();

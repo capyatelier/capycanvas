@@ -99,7 +99,8 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
             let ay = vec2<f32>(bitcast<f32>(dab.ay_packed.x), bitcast<f32>(dab.ay_packed.y));
             let d = world - dab.c_ax.xy;
             let loc = vec2<f32>(dot(d, ax), dot(d, ay));
-            let tip = eval_tip(loc, dab.extra.x, dab.extra.y, no_aa);
+            let fade = vec2<f32>(dab.extra.w, bitcast<f32>(dab.ay_packed.w));
+            let tip = eval_tip(loc, dab.extra.x, dab.extra.y, no_aa) * clamp(1.0 - dot(d, fade), 0.0, 1.0);
             if tip <= 0.0 {
                 continue;
             }

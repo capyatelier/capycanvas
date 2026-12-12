@@ -9886,6 +9886,69 @@ fn wet_and_dry_previews_widen_a_hairline_in_document_pixels() {
     assert!(dry.abs_diff(128) <= 16 && wet.abs_diff(dry) <= 16, "a half-pixel dab previews at half strength, dry {dry} wet {wet}");
 }
 
+fn tilted_dab(x: f32, color: [f32; 4]) -> Dab {
+    let mut dab = make_dab([x, 32.0], 16.0, color, 1.0, 1.0);
+    dab.previous_contact = [-0.75, 0.0, 0.0, 32.0];
+    dab
+}
+
+#[test]
+fn a_tilted_stamp_fades_away_from_the_pen() {
+    let extent = [128u32, 64u32];
+    let fade = |row: &[f32], center: usize| (row[center - 14], row[center + 14]);
+    for blend in [BrushBlendMode::Normal, BrushBlendMode::Multiply] {
+        let doc = paint_document(extent, "tilt-fade");
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, blend);
+        let dabs = [tilted_dab(32.0, [0.0, 0.0, 0.0, 1.0]), tilted_dab(96.0, [0.2, 0.0, 0.0, 1.0])];
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(target(&doc), 1, DabBatchKind::Persistent, true, true, 0, 2, style, extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        let row: Vec<f32> = canonical_pixels(&mut r)[32 * 128..33 * 128].iter().map(|p| p[3]).collect();
+        for center in [32usize, 96] {
+            let (far, near) = fade(&row, center);
+            assert!(
+                (far - 0.37).abs() < 0.08 && near > 0.95,
+                "{blend:?}: a 0.75 tilt fade leaves 1 - 0.75 * 14/16 on the far side and full paint on the near side, got far {far} near {near}"
+            );
+        }
+    }
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut tilted = tilted_dab(8.0, [0.0, 0.0, 0.0, 1.0]);
+    tilted.center.y = 8.0;
+    tilted.radii = [4.0, 4.0];
+    let upright = Dab { previous_contact: [0.0, 0.0, 0.0, 8.0], ..tilted };
+    let style = stamp_style(BrushAccumulation::Max, 1.0, BlendSpace::Linear, BrushBlendMode::Normal);
+    let mut preview = |dab: Dab, id: u64| {
+        let alpha = stamp_preview_alpha(&mut r, style.clone(), vec![dab], id);
+        (f32::from(alpha[32 * 64 + 22]), f32::from(alpha[32 * 64 + 42]))
+    };
+    let (far, near) = preview(tilted, 3);
+    let (left, right) = preview(upright, 4);
+    assert!(
+        (far / left - 0.53).abs() < 0.08 && (near / right - 1.0).abs() < 0.03,
+        "the preview fades 2.5 px of a 4 px radius to 1 - 0.75 * 2.5/4 on the far side only, got {far}/{left} and {near}/{right}"
+    );
+    let brush = wet_test_brush(layer_core::BrushWetMix { dilution: 0.0, pull: 0.0, attack: 1.0, charge: 1.0, ..Default::default() }, BrushAccumulation::Flow);
+    let wet = |fade: f32| {
+        let mut dab = wet_test_dab(64.0, 0.0, 0.0, 1.0);
+        dab.previous_contact = [fade, 0.0, 0.0, 48.0];
+        let pixels = wet_stamp_over(0.0, &brush, &[dab]);
+        (pixels[32 * 128 + 48][3], pixels[32 * 128 + 80][3])
+    };
+    let ((far, near), (left, right)) = (wet(-0.75), wet(0.0));
+    assert!(
+        (far / left - 0.5).abs() < 0.08 && (near / right - 1.0).abs() < 0.03,
+        "a wet stamp fades 16 px of a 24 px radius to 1 - 0.75 * 16/24 on the far side only, got {far}/{left} and {near}/{right}"
+    );
+}
+
 #[test]
 fn a_nearly_fully_diluted_wet_stamp_still_lays_its_least_opacity_over_clear_canvas() {
     use layer_core::BrushWetMix;

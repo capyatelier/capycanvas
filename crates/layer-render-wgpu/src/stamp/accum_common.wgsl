@@ -7,6 +7,7 @@ struct DabExtra {
     color: vec4<f32>,
     params: vec4<f32>,
     grain_xform: vec4<f32>,
+    fade: vec4<f32>,
 }
 
 struct TileJob {
@@ -42,6 +43,11 @@ const FLAG_INVERT_GRAIN: u32 = 2u;
 const FLAG_HAS_EXTRA: u32 = 4u;
 const FLAG_NO_AA: u32 = 8u;
 const FLAG_MOVING_GRAIN: u32 = 16u;
+const FLAG_TILT_FADE: u32 = 32u;
+
+fn tilt_fade(d: vec2<f32>, fade: vec2<f32>) -> f32 {
+    return clamp(1.0 - dot(d, fade), 0.0, 1.0);
+}
 
 fn tip_local(world: vec2<f32>, center: vec2<f32>, ax: vec2<f32>, ay: vec2<f32>) -> vec2<f32> {
     let d = world - center;

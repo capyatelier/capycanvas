@@ -7,6 +7,7 @@ struct DabExtra {
     color: vec4<f32>,
     params: vec4<f32>,
     grain_xform: vec4<f32>,
+    fade: vec4<f32>,
 }
 
 struct TileJob {
@@ -49,6 +50,7 @@ const FLAG_INVERT_GRAIN: u32 = 2u;
 const FLAG_HAS_EXTRA: u32 = 4u;
 const FLAG_NO_AA: u32 = 8u;
 const FLAG_MOVING_GRAIN: u32 = 16u;
+const FLAG_TILT_FADE: u32 = 32u;
 
 fn sample_reservoir(slot: u32, loc: vec2<f32>) -> vec4<f32> {
     let f = clamp((loc * 0.5 + vec2<f32>(0.5)) * 64.0 - vec2<f32>(0.5), vec2<f32>(0.0), vec2<f32>(63.0));
@@ -133,6 +135,9 @@ fn eval_wet_mask(world: vec2<f32>, cd: CompactDab, extra: DabExtra, canvas_g: f3
     let d = world - cd.c_ax.xy;
     let loc = vec2<f32>(dot(d, ax), dot(d, ay));
     var m = eval_tip(loc, extra.params.x, extra.params.y, (flags & FLAG_NO_AA) != 0u);
+    if (flags & FLAG_TILT_FADE) != 0u {
+        m *= clamp(1.0 - dot(d, extra.fade.xy), 0.0, 1.0);
+    }
     if m > 0.0 && (flags & FLAG_HAS_GRAIN) != 0u {
         let moving = (flags & FLAG_MOVING_GRAIN) != 0u;
         let invert = (flags & FLAG_INVERT_GRAIN) != 0u;

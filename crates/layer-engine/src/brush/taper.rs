@@ -1069,8 +1069,7 @@ impl DabGenerator {
                 let mut dab = evaluated.as_ref().map_or(*original, |evaluated| shaped_dab(evaluated, copy_seed));
                 if stamp {
                     dab.previous_contact = super::pack_stamp_dab_metadata(
-                        record.index,
-                        copy as u32,
+                        evaluated.as_ref().map_or([original.previous_contact[0], original.previous_contact[1]], |e| e.tilt_fade),
                         evaluated.as_ref().map_or(original.previous_contact[2], |e| e.direction_radians),
                         brush.diameter,
                     );

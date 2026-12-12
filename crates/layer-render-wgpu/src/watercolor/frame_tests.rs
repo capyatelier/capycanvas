@@ -4727,7 +4727,8 @@ fn coarse_packed_batch_slot_reuse_full_first_bake_preserves_underpaint_outside_w
     let mut doc = paint_document(extent, "8px slot reuse over underpaint");
     let tgt = target(&doc);
     let underpaint = [0.12, 0.72, 0.88, 1.0];
-    let bg_dabs = [ink([128., 128.], 220., underpaint), ink([896., 128.], 220., underpaint)];
+    let bg_dabs = [ink([128., 128.], 220., underpaint), ink([896., 128.], 220., underpaint)]
+        .map(|dab| layer_render::Dab { previous_contact: [0.; 4], ..dab });
     let bg_batch = DabBatch {
         dab_count: 2,
         damage: bg_dabs[0].bounds().union(bg_dabs[1].bounds()),
