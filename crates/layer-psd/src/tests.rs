@@ -4806,6 +4806,37 @@ fn flattened_reader_skips_huge_layer_section_within_tight_memory_budget() {
 }
 
 #[test]
+fn a_resource_missing_its_odd_pad_byte_imports_with_the_resources_after_it() {
+    let mut b = PsdBuilder::new(8, 8);
+    b.push_layer(LayerSpec::new("Layer", 0, 0, 8, 8, PixelData::Rgba8([10, 20, 220, 255].repeat(64))));
+    b.composite(PixelData::Rgba8([30, 180, 90, 255].repeat(64)));
+    let mut file = PsdFile::from_bytes(&b.to_bytes().unwrap()).unwrap();
+    let xmp = b"<x:xmpmeta>odd</x:xmpmeta>!".to_vec();
+    assert_eq!(xmp.len() % 2, 1);
+    file.resources = vec![
+        ImageResource::new(res_ids::XMP, xmp.clone()),
+        ImageResource::new(res_ids::RESOLUTION_INFO, ResolutionInfo::from_dpi(300.0).to_bytes()),
+    ];
+    let mut bytes = file.to_bytes().unwrap();
+    let res_len_at = 30 + u32::from_be_bytes(bytes[26..30].try_into().unwrap()) as usize;
+    let res_len = u32::from_be_bytes(bytes[res_len_at..res_len_at + 4].try_into().unwrap());
+    bytes[res_len_at..res_len_at + 4].copy_from_slice(&(res_len - 1).to_be_bytes());
+    assert_eq!(bytes.remove(res_len_at + 4 + 12 + xmp.len()), 0);
+
+    let outcome = default_import(&bytes);
+    let resolution = outcome.document.composition().resolution.unwrap();
+    assert_eq!(resolution.density, [[300, 1], [300, 1]]);
+    assert!(outcome.document.artwork.metadata.xmp.is_some());
+    let flat = crate::import_psd_flattened_image_from_reader(
+        &mut std::io::Cursor::new(&bytes),
+        &PsdImportLimits::default(),
+        &AtomicBool::new(false),
+    )
+    .expect("the seekable reader accepts the unpadded boundary");
+    assert_eq!(flat.image.extent, [8, 8]);
+}
+
+#[test]
 fn memory_admission_covers_psd_head_and_seeks_past_unused_resources() {
     use std::sync::{
         Arc,

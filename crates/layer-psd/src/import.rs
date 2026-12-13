@@ -33,7 +33,7 @@ use psd_format::{
     Source, VersionedDescriptor, annotations,
     descriptor::Value as DescriptorValue,
     guides as psd_guides,
-    resources::ids as res_ids,
+    resources::{ids as res_ids, is_resource_signature, next_resource_offset},
 };
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -178,7 +178,7 @@ fn read_filtered_resources_from_reader<R: std::io::Read + std::io::Seek>(
         let mut prefix = [0u8; 7];
         read_exact_checked(reader, &mut prefix)?;
         let signature = [prefix[0], prefix[1], prefix[2], prefix[3]];
-        if !matches!(&signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+        if !is_resource_signature(&signature) {
             return Err(PsdImportError::Parse(
                 psd_format::PsdError::InvalidSignature {
                     expected: "8BIM resource",
@@ -241,18 +241,13 @@ fn read_filtered_resources_from_reader<R: std::io::Read + std::io::Seek>(
                 name: name_buf[..name_len].to_vec(),
                 data,
             });
-        } else {
-            reader
-                .seek(SeekFrom::Start(data_end))
-                .map_err(|e| PsdImportError::Io(e.to_string()))?;
         }
-        pos = data_end;
-        if data_len % 2 == 1 && pos < end {
-            pos += 1;
-            reader
-                .seek(SeekFrom::Start(pos))
-                .map_err(|e| PsdImportError::Io(e.to_string()))?;
-        }
+        pos = next_resource_offset(data_end, data_len, end, |offset, buf| {
+            reader.seek(SeekFrom::Start(offset)).is_ok() && reader.read_exact(buf).is_ok()
+        });
+        reader
+            .seek(SeekFrom::Start(pos))
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
         record_count += 1;
     }
     reader

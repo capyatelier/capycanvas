@@ -114,10 +114,50 @@ impl ImageResourceView<'_> {
     }
 }
 
+/// `true` for the signatures image-resource blocks start with.
+pub fn is_resource_signature(signature: &[u8]) -> bool {
+    matches!(signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR")
+}
+
+/// Where the resource after one whose `data_len` bytes of data end at `data_end` starts.
+///
+/// Odd-length data is padded to an even length. Some writers omit that pad, so the unpadded
+/// boundary is used when the padded one holds no resource signature and the unpadded one holds a
+/// whole resource that ends within `section_end`. `read_at` fills a buffer from an offset and
+/// returns `false` if it can't.
+pub fn next_resource_offset(
+    data_end: u64,
+    data_len: u64,
+    section_end: u64,
+    mut read_at: impl FnMut(u64, &mut [u8]) -> bool,
+) -> u64 {
+    if data_len.is_multiple_of(2) || data_end >= section_end {
+        return data_end;
+    }
+    let padded = data_end + 1;
+    let mut signature = [0u8; 4];
+    let padded_holds_resource =
+        padded.saturating_add(4) <= section_end && read_at(padded, &mut signature) && is_resource_signature(&signature);
+    if !padded_holds_resource && whole_resource_at(data_end, section_end, &mut read_at) { data_end } else { padded }
+}
+
+fn whole_resource_at(offset: u64, section_end: u64, read_at: &mut impl FnMut(u64, &mut [u8]) -> bool) -> bool {
+    let mut prefix = [0u8; 7];
+    if offset.saturating_add(7) > section_end || !read_at(offset, &mut prefix) || !is_resource_signature(&prefix[..4]) {
+        return false;
+    }
+    let name_len = u64::from(prefix[6]);
+    let len_offset = offset + 7 + name_len + (name_len + 1) % 2;
+    let mut len = [0u8; 4];
+    len_offset.saturating_add(4) <= section_end
+        && read_at(len_offset, &mut len)
+        && (len_offset + 4).saturating_add(u64::from(u32::from_be_bytes(len))) <= section_end
+}
+
 impl<'a> ImageResourceView<'a> {
     pub(crate) fn read(r: &mut Reader<'a>) -> Result<Self> {
         let signature = r.array::<4>()?;
-        if !matches!(&signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+        if !is_resource_signature(&signature) {
             return Err(PsdError::InvalidSignature { expected: "8BIM resource", found: signature });
         }
         let id = r.u16()?;
@@ -128,11 +168,11 @@ impl<'a> ImageResourceView<'a> {
         r.skip(name_pad)?;
         let len = r.u32()?;
         let data = r.bytes_u64(u64::from(len))?;
-        // A writer that drops the pad byte after the section's last resource is common; that
-        // byte would be past the section, so don't fail the whole file over it.
-        if len % 2 == 1 && !r.is_empty() {
-            r.skip(1)?;
-        }
+        let rest = r.peek_rest();
+        let pad = next_resource_offset(0, u64::from(len), rest.len() as u64, |offset, buf| {
+            rest.get(offset as usize..offset as usize + buf.len()).map(|bytes| buf.copy_from_slice(bytes)).is_some()
+        });
+        r.skip(pad as usize)?;
         Ok(ImageResourceView { signature, id, name, data })
     }
 }

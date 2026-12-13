@@ -185,7 +185,7 @@ impl Head {
             }
             let prefix = read_source_array::<7>(source, pos, res_end)?;
             let signature = [prefix[0], prefix[1], prefix[2], prefix[3]];
-            if !matches!(&signature, b"8BIM" | b"MeSa" | b"AgHg" | b"PHUT" | b"DCSR") {
+            if !resources::is_resource_signature(&signature) {
                 return Err(PsdError::InvalidSignature {
                     expected: "8BIM resource",
                     found: signature,
@@ -238,10 +238,9 @@ impl Head {
                     data,
                 });
             }
-            pos = data_end;
-            if data_len % 2 == 1 && pos < res_end {
-                pos += 1;
-            }
+            pos = resources::next_resource_offset(data_end, data_len, res_end, |offset, buf| {
+                source.get().read_at(offset, buf).is_ok()
+            });
             record_count += 1;
         }
         Ok(Head {
@@ -407,6 +406,29 @@ mod tests {
                 assert!(Head::from_source(&Source::new(bytes[..cut].to_vec())).is_err(), "source of {cut} bytes");
             }
         }
+    }
+
+    #[test]
+    fn a_resource_without_its_odd_pad_byte_is_followed_by_the_next_resource() {
+        let (_, bytes) = cases().remove(0);
+        let odd = ImageResource::new(resources::ids::GUIDES, (1..=21).collect());
+        let icc = ImageResource::new(resources::ids::ICC_PROFILE, b"profile!".to_vec());
+        let mut section = Vec::new();
+        resources::write_section(&mut section, &[odd.clone(), icc.clone()]).unwrap();
+        let pad_at = 4 + 12 + odd.data.len();
+        assert_eq!(section.remove(pad_at), 0);
+        let section_len = (section.len() - 4) as u32;
+        section[..4].copy_from_slice(&section_len.to_be_bytes());
+        let mut unpadded = bytes[..26].to_vec();
+        unpadded.extend_from_slice(&0u32.to_be_bytes());
+        unpadded.extend_from_slice(&section);
+
+        let expected = vec![odd, icc];
+        assert_eq!(Head::from_bytes(&unpadded).unwrap().resources, expected);
+        assert_eq!(Head::from_source(&Source::new(unpadded.clone())).unwrap().resources, expected);
+        let view = HeadView::from_bytes(&unpadded).unwrap();
+        let viewed = view.resources().map(|r| r.map(crate::ImageResourceView::into_owned)).collect::<Result<Vec<_>>>().unwrap();
+        assert_eq!(viewed, expected);
     }
 
     #[test]
