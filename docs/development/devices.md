@@ -14,9 +14,12 @@ without disturbing anyone else. Shared machine resources are in
 | `tcl` | TCL TAB 11 Gen 2 (9465X) | Low tier reference | Mali-G52 MC2 |
 | `movinkpad11` | Wacom MovinkPad 11 (DTHA116) | Mid tier reference | Mali-G57 MC2 |
 | `movinkpad14` | Wacom MovinkPad Pro 14 (DTHA140) | Top tier reference | Adreno 735 |
-| `huion` | Huion Kamvas Pad 12 (KP1202) | Pen input testing | Mali-G57 |
+| `huion` | Huion Kamvas Pad 12 (KP1202) | Mid tier, MediaTek MT8391 with Cortex-A78 cores; pen input testing | Mali-G57 MC2 |
 | `xppen` | XP-Pen Magic Note Pad (MNP1095) | Mid tier, same SoC as its reference; pen input testing | Mali-G57 |
+| `tcl_9491g` | TCL tablet (9491G), Android 15 | Mid tier, same SoC as its reference (MT8781) | Mali-G57 MC2 |
 | `sm_t878u` | Samsung Galaxy Tab S7 (SM-T878U) | Optional High tier reference; Android 13 without shared presentation | Adreno 650 |
+| `note10` | Samsung Galaxy Note10 phone (SM-N970U1), Android 12 | High tier, Snapdragon 855; phone layout testing | Adreno 640 |
+| `rubens_t8` | Frunsi RubensTab T8, Android 13 | Low tier, below its reference: MediaTek MT8183, 4 GB RAM, 800 × 1280 | Mali-G72 MP3 |
 
 [Tier hardware](../performance/hardware.md) has the full specifications.
 Device quirks that affect tests:

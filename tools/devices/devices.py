@@ -24,9 +24,12 @@ TABLETS = {
     "9465X": ("tcl", "low"),
     "DTHA116": ("movinkpad11", "mid"),
     "DTHA140": ("movinkpad14", "top"),
-    "KP1202": ("huion", None),
     "MNP1095": ("xppen", "mid"),
     "SM_T878U": ("sm_t878u", "high"),
+    "9491G": ("tcl_9491g", "mid"),
+    "KP1202": ("huion", "mid"),
+    "SM_N970U1": ("note10", "high"),
+    "T8": ("rubens_t8", "low"),
 }
 TIERS = ("low", "mid", "high", "top")
 AUTOMATION_HINT = ("UI tests failed. If the log says 'Timed out while enabling automation mode', unlock the device and "
