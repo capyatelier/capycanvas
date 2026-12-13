@@ -229,7 +229,8 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             has_vector_fields: col_i(&lt, r, "VectorNormalStrokeIndex").unwrap_or(0) > 0
                 || col_i(&lt, r, "VectorNormalFillIndex").unwrap_or(0) > 0
                 || col_i(&lt, r, "VectorNormalBalloonIndex").unwrap_or(0) > 0,
-            has_3d: col_on(&lt, r, "Layer3DObjectInfo") || col_on(&lt, r, "Layer3DModelData") || col_on(&lt, r, "Layer3DLayerInfo"),
+            has_3d: col_on(&lt, r, "Layer3DObjectInfo") || col_on(&lt, r, "Layer3DModelData") || col_on(&lt, r, "Layer3DLayerInfo")
+                || (col_i(&lt, r, "Manager3DOd").unwrap_or(0) > 0 && col_i(&lt, r, "FirstLayerObject").unwrap_or(0) > 0),
             shows_black_only: [col_i(&lt, r, "LayerColorTypeIndex"), col_i(&lt, r, "LayerColorTypeBlackChecked"), col_i(&lt, r, "LayerColorTypeWhiteChecked")] == [Some(1), Some(1), Some(0)],
             animation_uuid: (col_i(&lt, r, "AnimationFolder").unwrap_or(0) != 0)
                 .then(|| take_s(&lt, r, "LayerUuid").unwrap_or_default().bytes().filter_map(|c| char::from(c).to_digit(16)).map(|d| d as u8).collect::<Vec<_>>().as_chunks::<2>().0.iter().map(|[hi, lo]| (hi << 4) | lo).collect()),
@@ -1052,7 +1053,7 @@ fn build_layer_record(
                 channels = bmp.channels;
                 has_pixels = true;
             }
-            BitmapLookup::Uncached if layer.has_text || is_vector => {}
+            BitmapLookup::Uncached if layer.has_text || layer.has_3d || is_vector => {}
             BitmapLookup::Uncached | BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
             BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
             BitmapLookup::Absent | BitmapLookup::Decoded(_) => {}

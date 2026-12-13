@@ -319,6 +319,7 @@ struct TestLayer {
     has_text: bool,
     frame_mipmap: i64,
     has_3d: bool,
+    pose_3d: bool,
     expression_color: Option<[i64; 3]>,
     animation_uuid: Option<&'static str>,
     timeline_mipmap: i64,
@@ -357,6 +358,7 @@ impl TestLayer {
             has_text: false,
             frame_mipmap: 0,
             has_3d: false,
+            pose_3d: false,
             expression_color: None,
             animation_uuid: None,
             timeline_mipmap: 0,
@@ -410,12 +412,14 @@ impl TestLayer {
             SqlValue::Int(self.timeline_mipmap),
             SqlValue::Int(self.timeline_offset_x),
             SqlValue::Int(self.resizable_mipmap),
+            SqlValue::Int(if self.pose_3d { 2 } else { 0 }),
+            SqlValue::Int(if self.pose_3d { 6 } else { 0 }),
         ])
         .collect()
     }
 }
 
-const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT, TimeLineOriginalMipmap INTEGER, TimeLineRenderOriginalOffsetX INTEGER, ResizableOriginalMipmap INTEGER)";
+const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT, TimeLineOriginalMipmap INTEGER, TimeLineRenderOriginalOffsetX INTEGER, ResizableOriginalMipmap INTEGER, Manager3DOd INTEGER, FirstLayerObject INTEGER)";
 
 struct ClipBuilder {
     unit: i64,
@@ -1716,7 +1720,7 @@ fn folders_nested_past_the_depth_limit_keep_their_deepest_layer() {
 }
 
 #[test]
-fn vector_and_text_layers_without_a_saved_render_are_not_called_damaged() {
+fn vector_text_and_3d_layers_without_a_saved_render_are_not_called_damaged() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(64, 64, 72.0);
     b.mipmaps.push((30, 30));
@@ -1733,15 +1737,20 @@ fn vector_and_text_layers_without_a_saved_render_are_not_called_damaged() {
     caption.render_mipmap = 30;
     caption.has_text = true;
     caption.next = 4;
-    let mut paint = TestLayer::base(4, "Paint");
+    let mut pose = TestLayer::base(4, "Pose");
+    pose.render_mipmap = 30;
+    pose.pose_3d = true;
+    pose.next = 5;
+    let mut paint = TestLayer::base(5, "Paint");
     paint.render_mipmap = 30;
-    b.layers = vec![root, strokes, caption, paint];
+    b.layers = vec![root, strokes, caption, pose, paint];
 
     let outcome = import_psd_bytes(&b.build(), "uncached.clip", &PsdImportLimits::default(), &cancel).unwrap();
     let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
     assert_eq!(items, [
         (ReportKind::VectorWithoutPixels, Some("Strokes")),
         (ReportKind::TextWithoutPixels, Some("Caption")),
+        (ReportKind::ThreeDWithoutPixels, Some("Pose")),
         (ReportKind::DamagedLayerSkipped, Some("Paint")),
     ]);
 }

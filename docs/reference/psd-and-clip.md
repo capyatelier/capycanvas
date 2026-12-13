@@ -76,9 +76,10 @@ Compare, flattened-preview, report and layer-note behaviour.
   note); Tone (`EffectTone`) reports as unrecognized layer data (`cTon`).
 - **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
   `RenderMipmap` pixels and report under Converted, or under Not imported when
-  the file saved none. A comic panel's border (`ComicFrameLineMipmap` on its
-  folder) becomes a pixel layer directly above the folder, outside the panel
-  mask, and reports the same way.
+  the file saved none. A layer is 3D when it has `Layer3D*` data or a positive
+  `Manager3DOd` with a `FirstLayerObject`. A comic panel's border
+  (`ComicFrameLineMipmap` on its folder) becomes a pixel layer directly above
+  the folder, outside the panel mask, and reports the same way.
 - **Preview image.** `CanvasPreview.ImageData` PNG decodes and scales to canvas
   dimensions as the file's saved composite; when absent, `VersionInfo` marks
   `has_real_merged_data = false`.
