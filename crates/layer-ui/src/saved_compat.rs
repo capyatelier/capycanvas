@@ -357,7 +357,7 @@ fn complete_editing(english:&Localizer)->EditingState {
                 asset: layer_core::paper::paper_asset_id("burlap"),
             }).unwrap();
         }
-        editing.tools.set_curve(id,crate::PenInput::Pressure,vec![[0.,0.],[0.4,0.75],[1.,1.]]).unwrap();
+        editing.tools.set_curve(id,crate::PenInput::Pressure.into(),vec![[0.,0.],[0.4,0.75],[1.,1.]]).unwrap();
         editing.tools.panel.insert(id,controls.iter().map(|control| control.id.to_owned()).rev().take(1).collect());
         editing.tools.remember(id);
     }

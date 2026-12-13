@@ -679,7 +679,7 @@ pub struct BrushFieldChanges {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub colors: MapDelta<String, layer_core::color::RgbColor>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub curves: MapDelta<crate::PenInput, Vec<[f32; 2]>>,
+    pub curves: MapDelta<crate::BrushCurveKey, crate::CurveChoice>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tip: Option<(Option<crate::SavedBrushTip>, Option<crate::SavedBrushTip>)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -723,7 +723,7 @@ impl BrushFieldChanges {
         &self,
         settings: Option<&BTreeMap<String, f32>>,
         colors: Option<&BTreeMap<String, layer_core::color::RgbColor>>,
-        curves: Option<&BTreeMap<crate::PenInput, Vec<[f32; 2]>>>,
+        curves: Option<&crate::CurveOverrides>,
         tip: Option<&crate::SavedBrushTip>,
         second_tip: Option<&crate::SavedBrushTip>,
         texture: Option<&crate::SavedBrushTexture>,
@@ -805,7 +805,7 @@ impl BrushValuesDelta {
         if eff.len() == 1 && self.overrides.curves.is_empty() {
             Some(eff[0].clone())
         } else if eff.is_empty() && self.overrides.curves.len() == 1 {
-            self.overrides.curves.keys().next().map(|i| format!("curve:{}", i.key()))
+            self.overrides.curves.keys().next().map(|key| format!("curve:{}", key.as_str()))
         } else {
             None
         }

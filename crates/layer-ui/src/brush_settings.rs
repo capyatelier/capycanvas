@@ -154,7 +154,9 @@ pub enum BrushSettingsAction {
     Delete,
     UpdateDefault,
     SetColor { id: String, color: layer_core::color::RgbColor },
-    SetPenCurve { input: PenInput, points: Vec<[f32; 2]> },
+    SetPenCurve { key: BrushCurveKey, points: Vec<[f32; 2]> },
+    ChooseCurve { input: PenInput, key: BrushCurveKey },
+    UseSharedCurve { key: BrushCurveKey },
     SetPenAmount { setting: String, input: PenInput, amount: f32 },
     AddPenBinding { setting: String, input: PenInput },
     RemovePenBinding { setting: String, input: PenInput },
@@ -204,7 +206,7 @@ pub enum BrushMenuAction {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct BrushCurveDrag {
     pub preset: u32,
-    pub input: PenInput,
+    pub key: BrushCurveKey,
     pub baseline: Vec<[f32; 2]>,
     pub live_points: Vec<[f32; 2]>,
     pub index: Option<usize>,
@@ -230,7 +232,8 @@ pub(crate) struct BrushSettingsSession {
     pub naming: bool,
     pub open_inputs: std::collections::BTreeSet<PenInput>,
     pub curve_epoch: u64,
-    pub curve_selected: std::collections::BTreeMap<PenInput, usize>,
+    pub curve_selected: std::collections::BTreeMap<BrushCurveKey, usize>,
+    pub curve_choice: std::collections::BTreeMap<PenInput, BrushCurveKey>,
     pub curve_drag: Option<BrushCurveDrag>,
     pub frame: crate::session::response_calibration::FloatingFrame,
     pub last_viewport: Option<[f32; 2]>,
@@ -243,7 +246,110 @@ pub(crate) struct BrushSettingsSession {
 
 pub(crate) type Overrides = std::collections::BTreeMap<String, f32>;
 pub(crate) type ColorOverrides = std::collections::BTreeMap<String, layer_core::color::RgbColor>;
-pub(crate) type CurveOverrides = std::collections::BTreeMap<PenInput, Vec<[f32; 2]>>;
+pub type CurveOverrides = std::collections::BTreeMap<BrushCurveKey, CurveChoice>;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum BrushCurveKey {
+    Input(PenInput),
+    Setting(&'static str),
+}
+
+impl BrushCurveKey {
+    pub fn parse(key: &str) -> Option<Self> {
+        PenInput::ALL.into_iter().find(|input| input.key() == key).map(Self::Input)
+            .or_else(|| tool_settings::dynamic(key).map(|entry| Self::Setting(entry.0)))
+    }
+
+    pub fn of_mapping(mapping: &layer_core::BrushMapping) -> Option<Self> {
+        tool_settings::dynamic_for(mapping.target, mapping.sensor).map(Self::Setting)
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Input(input) => input.key(),
+            Self::Setting(key) => key,
+        }
+    }
+
+    pub fn input(self) -> PenInput {
+        match self {
+            Self::Input(input) => input,
+            Self::Setting(key) => tool_settings::dynamic(key).map_or(PenInput::Pressure, |entry| PenInput::of(entry.3)),
+        }
+    }
+
+    pub fn is_setting(self) -> bool {
+        matches!(self, Self::Setting(_))
+    }
+}
+
+impl From<PenInput> for BrushCurveKey {
+    fn from(input: PenInput) -> Self {
+        Self::Input(input)
+    }
+}
+
+impl Serialize for BrushCurveKey {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for BrushCurveKey {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let key = std::borrow::Cow::<str>::deserialize(deserializer)?;
+        Self::parse(&key).ok_or_else(|| serde::de::Error::custom(format!("unknown brush curve {key}")))
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub enum CurveChoice {
+    Points(Vec<[f32; 2]>),
+    Shared,
+}
+
+const SHARED_CURVE: &str = "shared";
+
+impl CurveChoice {
+    pub fn points(&self) -> Option<&[[f32; 2]]> {
+        match self {
+            Self::Points(points) => Some(points),
+            Self::Shared => None,
+        }
+    }
+}
+
+impl Serialize for CurveChoice {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Points(points) => points.serialize(serializer),
+            Self::Shared => serializer.serialize_str(SHARED_CURVE),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for CurveChoice {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Saved<'a> {
+            Points(Vec<[f32; 2]>),
+            Marker(std::borrow::Cow<'a, str>),
+        }
+        match Saved::deserialize(deserializer)? {
+            Saved::Points(points) => Ok(Self::Points(points)),
+            Saved::Marker(marker) if marker == SHARED_CURVE => Ok(Self::Shared),
+            Saved::Marker(marker) => Err(serde::de::Error::custom(format!("unknown brush curve value {marker}"))),
+        }
+    }
+}
+
+pub(crate) fn valid_curve_choice(key: BrushCurveKey, choice: &CurveChoice, live: bool) -> bool {
+    match choice {
+        CurveChoice::Points(points) => valid_curve_points(points),
+        CurveChoice::Shared => live && key.is_setting(),
+    }
+}
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct BrushFields {
@@ -870,6 +976,7 @@ pub struct BrushPenInputView {
     pub curve_target: crate::CurveEditorTarget,
     pub curve: crate::CurveEditorView,
     pub curve_changed: bool,
+    pub curve_menu: Option<BrushPenCurveMenu>,
     pub bindings: Vec<BrushPenBindingView>,
     pub addable: Vec<BrushPenAddableSetting>,
     pub changed: bool,
@@ -884,6 +991,21 @@ pub struct BrushPenBindingView {
     pub changed: bool,
     pub remove: crate::UiAction,
     pub remove_tooltip: Arc<str>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BrushPenCurveMenu {
+    pub label: Arc<str>,
+    pub selected: Arc<str>,
+    pub choices: Vec<BrushPenCurveChoice>,
+    pub use_shared: Option<BrushPenCurveChoice>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct BrushPenCurveChoice {
+    pub label: Arc<str>,
+    pub selected: bool,
+    pub action: crate::UiAction,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1290,7 +1412,7 @@ pub(crate) fn valid_curve_points(points: &[[f32; 2]]) -> bool {
         && points.windows(2).all(|pair| pair[0][0] < pair[1][0])
 }
 
-pub(crate) fn same_curve_points(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
+pub fn same_curve_points(a: &[[f32; 2]], b: &[[f32; 2]]) -> bool {
     a.len() == b.len()
         && a.iter().zip(b).all(|(p, q)| (p[0] - q[0]).abs() < 1e-5 && (p[1] - q[1]).abs() < 1e-5)
 }
@@ -1318,10 +1440,53 @@ pub(crate) fn curve_points_from_brush_curve(curve: layer_core::BrushCurve) -> Ve
         .collect()
 }
 
-pub(crate) fn default_curve_points(brush: &BrushSnapshot, input: PenInput) -> Vec<[f32; 2]> {
-    brush.mappings.iter()
-        .find(|m| PenInput::of(m.sensor) == input)
-        .map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], |m| curve_points_from_brush_curve(m.curve))
+pub(crate) fn curve_points_in(curves: &CurveOverrides, key: BrushCurveKey) -> Option<&[[f32; 2]]> {
+    curves.get(&key).and_then(CurveChoice::points)
+}
+
+pub(crate) fn follows_shared_curve(live: Option<&CurveOverrides>, saved: Option<&CurveOverrides>, key: BrushCurveKey) -> bool {
+    match live.and_then(|live| live.get(&key)) {
+        Some(choice) => *choice == CurveChoice::Shared,
+        None => saved.and_then(|saved| curve_points_in(saved, key)).is_none(),
+    }
+}
+
+pub(crate) struct CurveSources<'a> {
+    pub base: u32,
+    pub live: &'a CurveOverrides,
+    pub saved: &'a CurveOverrides,
+    pub defaults: &'a BrushSnapshot,
+}
+
+impl CurveSources<'_> {
+    pub(crate) fn default_points(&self, key: BrushCurveKey) -> Vec<[f32; 2]> {
+        if let Some(points) = curve_points_in(self.saved, key) {
+            return points.to_vec();
+        }
+        let input = key.input();
+        if key.is_setting() {
+            return self.default_points(BrushCurveKey::Input(input));
+        }
+        let native = || crate::tools::preset(self.base).map(crate::tools::defaults).ok()
+            .and_then(|native| native.mappings.iter().find(|m| PenInput::of(m.sensor) == input).map(|m| m.curve));
+        self.defaults.mappings.iter()
+            .find(|m| PenInput::of(m.sensor) == input && BrushCurveKey::of_mapping(m).is_none_or(|own| curve_points_in(self.saved, own).is_none()))
+            .map(|m| m.curve)
+            .or_else(native)
+            .map_or_else(|| vec![[0.0, 0.0], [1.0, 1.0]], curve_points_from_brush_curve)
+    }
+
+    pub(crate) fn points(&self, key: BrushCurveKey) -> Vec<[f32; 2]> {
+        match self.live.get(&key) {
+            Some(CurveChoice::Points(points)) => points.clone(),
+            _ if key.is_setting() && self.follows_shared(key) => self.points(BrushCurveKey::Input(key.input())),
+            _ => self.default_points(key),
+        }
+    }
+
+    pub(crate) fn follows_shared(&self, key: BrushCurveKey) -> bool {
+        follows_shared_curve(Some(self.live), Some(self.saved), key)
+    }
 }
 
 fn brush_curve_view(
@@ -1718,11 +1883,13 @@ pub(crate) fn view(
     let mut pen_active = Vec::new();
     let mut pen_unused = Vec::new();
     let mut pen_section_changed = false;
+    let mut curve_changes = 0;
+    let sources = CurveSources { base: input.base_preset, live: input.curves, saved: input.default_curves, defaults: input.defaults };
     for pen_input in PenInput::ALL {
-        let default_pts = input.default_curves.get(&pen_input).cloned()
-            .unwrap_or_else(|| default_curve_points(input.defaults, pen_input));
-        let current_pts = input.curves.get(&pen_input).cloned().unwrap_or_else(|| default_pts.clone());
-        let curve_changed = !same_curve_points(&current_pts, &default_pts);
+        let shared_key = BrushCurveKey::Input(pen_input);
+        let shared_changed = !same_curve_points(&sources.points(shared_key), &sources.default_points(shared_key));
+        let setting_edits = input.curves.keys().filter(|key| key.is_setting() && key.input() == pen_input).count();
+        curve_changes += usize::from(shared_changed) + setting_edits;
         let mut bindings = Vec::new();
         let mut addable = Vec::new();
         let mut any_default_removed = false;
@@ -1738,10 +1905,15 @@ pub(crate) fn view(
                 let mut args = FluentArgs::new();
                 args.set("input", localizer.text(pen_input.label()).to_string());
                 args.set("setting", setting.label.to_string());
+                let label = if sources.follows_shared(BrushCurveKey::Setting(dynamic_id)) {
+                    setting.label.clone()
+                } else {
+                    localizer.format(MessageId::BRUSH_SETTINGS_PEN_OWN_CURVE, &args).into()
+                };
                 bindings.push(BrushPenBindingView {
                     setting_id: setting.id,
                     dynamic_id,
-                    label: setting.label.clone(),
+                    label,
                     amount: ToolSetting {
                         preview: false,
                         id: dynamic_id,
@@ -1778,9 +1950,39 @@ pub(crate) fn view(
                 });
             }
         }
-        let input_changed = curve_changed || bindings.iter().any(|b| b.changed) || any_default_removed;
+        let input_changed = shared_changed || setting_edits > 0 || bindings.iter().any(|b| b.changed) || any_default_removed;
         pen_section_changed |= input_changed;
-        if !bindings.is_empty() || curve_changed || session.open_inputs.contains(&pen_input) {
+        if !bindings.is_empty() || shared_changed || setting_edits > 0 || session.open_inputs.contains(&pen_input) {
+            let own_keys: Vec<_> = bindings.iter().map(|binding| BrushCurveKey::Setting(binding.dynamic_id)).collect();
+            let all_own = !own_keys.is_empty() && own_keys.iter().all(|&key| !sources.follows_shared(key));
+            let selected = session.curve_choice.get(&pen_input).copied()
+                .filter(|key| *key == shared_key || own_keys.contains(key))
+                .unwrap_or(if all_own { own_keys[0] } else { shared_key });
+            let current_pts = sources.points(selected);
+            let curve_changed = if selected.is_setting() { input.curves.contains_key(&selected) } else { shared_changed };
+            let choose = |key, label: Arc<str>| BrushPenCurveChoice {
+                label,
+                selected: key == selected,
+                action: crate::UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: pen_input, key } },
+            };
+            let curve_menu = (!own_keys.is_empty()).then(|| {
+                let choices: Vec<_> = std::iter::once(choose(shared_key, localizer.text(MessageId::BRUSH_SETTINGS_PEN_SHARED_CURVE)))
+                    .chain(input.controls.iter().filter_map(|setting| {
+                        let key = BrushCurveKey::Setting(tool_settings::dynamic_id_for(setting.id, pen_input)?);
+                        own_keys.contains(&key).then(|| choose(key, setting.label.clone()))
+                    }))
+                    .collect();
+                BrushPenCurveMenu {
+                    label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_CURVE),
+                    selected: choices.iter().find(|choice| choice.selected).map(|choice| choice.label.clone()).unwrap_or_default(),
+                    choices,
+                    use_shared: (selected.is_setting() && !sources.follows_shared(selected)).then(|| BrushPenCurveChoice {
+                        label: localizer.text(MessageId::BRUSH_SETTINGS_PEN_USE_SHARED_CURVE),
+                        selected: false,
+                        action: crate::UiAction::BrushSettings { action: BrushSettingsAction::UseSharedCurve { key: selected } },
+                    }),
+                }
+            });
             let mut args = FluentArgs::new();
             args.set("input", localizer.text(pen_input.label()).to_string());
             pen_active.push(BrushPenInputView {
@@ -1789,15 +1991,16 @@ pub(crate) fn view(
                 description: localizer.text(pen_input.about()),
                 add_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_PEN_ADD_TOOLTIP, &args).into(),
                 icon: pen_input.icon(),
-                curve_target: crate::CurveEditorTarget::BrushInput { input: pen_input },
+                curve_target: crate::CurveEditorTarget::BrushInput { key: selected },
                 curve: brush_curve_view(
                     current_pts,
                     curve_changed,
-                    session.curve_selected.get(&pen_input).copied(),
+                    session.curve_selected.get(&selected).copied(),
                     session.curve_epoch,
                     localizer,
                 ),
                 curve_changed,
+                curve_menu,
                 bindings,
                 addable,
                 changed: input_changed,
@@ -1981,7 +2184,7 @@ pub(crate) fn view(
     let changes = hidden_second + sections.iter().map(|group| group.rows.iter().filter(|row| row.changed).count()
         + group.choices.iter().filter(|choice| choice.changed).count()
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
-        + pen.active.iter().filter(|entry| entry.curve_changed).count()
+        + curve_changes
         + [&tip_well, &second_tip_well].into_iter().flatten().filter(|well| well.changed).count()
         + usize::from(texture_well.as_ref().is_some_and(|well| well.changed))
         + usize::from(brush_type.as_ref().is_some_and(|kind| kind.changed));

@@ -802,7 +802,7 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
     assert!((hue_mapping.output_scale - 0.8).abs() < 1e-5);
 
     let custom_curve = vec![[0.0, 0.0], [0.5, 0.9], [1.0, 1.0]];
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenCurve { input: PenInput::Pressure, points: custom_curve.clone() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenCurve { key: PenInput::Pressure.into(), points: custom_curve.clone() } }).unwrap();
     let pressure_mapping = s.engine.configured_brush().mappings.iter()
         .find(|m| m.sensor == layer_core::BrushSensor::Pressure)
         .copied().unwrap();
@@ -812,11 +812,11 @@ fn pen_section_curves_bindings_and_additive_dynamics_work_and_persist() {
 
     let epoch = pen_pressure.curve.controls.epoch;
     s.dispatch(UiAction::CurveEditor {
-        target: CurveEditorTarget::BrushInput { input: PenInput::Pressure },
+        target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
         action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [50.0, 20.0], extent: [100.0, 100.0] },
     }).unwrap();
     s.dispatch(UiAction::CurveEditor {
-        target: CurveEditorTarget::BrushInput { input: PenInput::Pressure },
+        target: CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() },
         action: CurveEditorAction::Reset,
     }).unwrap();
     assert!(!s.state.brush_settings.as_ref().unwrap().pen.active.iter().find(|i| i.input == PenInput::Pressure).unwrap().curve_changed);
@@ -2835,7 +2835,7 @@ fn cancelling_curve_drag_with_escape_restores_brush_history_and_redo() {
 
     let epoch = s.state.brush_settings.as_ref().unwrap().pen.active.iter()
         .find(|i| i.input == PenInput::Pressure).unwrap().curve.controls.epoch;
-    let target = CurveEditorTarget::BrushInput { input: PenInput::Pressure };
+    let target = CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() };
     s.dispatch(UiAction::CurveEditor {
         target: target.clone(),
         action: CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 100.0], extent: [200.0, 200.0] },

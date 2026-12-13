@@ -52,9 +52,13 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   starts with the same kind of well (`texture_well`): Canvas paper, the built-in
   papers and imported images. Color rows include a colour button for the second
   colour.
-  The Pen page (`pen`) has a heading per input in use with its 200 × 200 curve,
-  an amount per setting it drives with its remove button centred at the right
-  edge on the slider line, Add a setting, and a More inputs line.
+  The Pen page (`pen`) has a heading per input in use with a Curve menu that
+  picks the shared curve or one setting's own curve (`curve_menu`), its
+  200 × 200 curve, Use shared curve under a setting's own curve, an amount per
+  setting it drives with its remove button centred at the right edge on the
+  slider line, Add a setting, and a More inputs line. A setting with its own
+  curve reads "(own curve)" after its name, and resetting its amount resets its
+  curve.
 - **More.** Each page lists its basic rows and every row in use; a quiet "More
   settings (n)" row with a chevron at its end, starting at the label column,
   opens the rest in place on that page until the editor closes, and then reads

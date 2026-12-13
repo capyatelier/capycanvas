@@ -407,6 +407,10 @@ pub(crate) fn dynamic(id: &str) -> Option<(&'static str, &'static str, BrushTarg
     DYNAMICS.iter().find(|entry| entry.0 == id).copied()
 }
 
+pub(crate) fn dynamic_for(target: BrushTarget, sensor: BrushSensor) -> Option<&'static str> {
+    DYNAMICS.iter().find(|entry| entry.2 == target && entry.3 == sensor).map(|entry| entry.0)
+}
+
 pub(crate) fn dynamic_id_for(setting: &str, input: crate::PenInput) -> Option<&'static str> {
     let sensor = input.sensor();
     DYNAMICS.iter().find(|entry| entry.1 == setting && entry.3 == sensor).map(|entry| entry.0)

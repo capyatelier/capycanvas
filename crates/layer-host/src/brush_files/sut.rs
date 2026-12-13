@@ -1,6 +1,6 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack,
+    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
     manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     store_texture_asset, store_tip_asset,
 };
@@ -357,27 +357,22 @@ pub(super) fn collect_ordered_nodes(db: &sqlite::Database<'_>, nodes: &Table) ->
     ordered
 }
 
+type Responses = Vec<(u8, PenInput, &'static str, Vec<[f32; 2]>)>;
+
 fn apply_effector(
     settings: &mut BTreeMap<String, f32>,
-    curves: &mut BTreeMap<PenInput, Vec<[f32; 2]>>,
+    responses: &mut Responses,
     base: &str,
     eff: &Effector,
-    capture_curve: bool,
+    priority: u8,
 ) {
-    if let Some(p) = &eff.pressure {
-        settings.insert(format!("{base}@pressure"), (1.0 - p.least).clamp(0.0, 1.0));
-        if capture_curve && !curves.contains_key(&PenInput::Pressure)
-            && let Some(pts) = normalize_capy_curve(&p.points)
-        {
-            curves.insert(PenInput::Pressure, pts);
-        }
-    }
-    if let Some(t) = &eff.tilt {
-        settings.insert(format!("{base}@tilt"), (1.0 - t.least).clamp(0.0, 1.0));
-        if capture_curve && !curves.contains_key(&PenInput::Tilt)
-            && let Some(pts) = normalize_capy_curve(&t.points)
-        {
-            curves.insert(PenInput::Tilt, pts);
+    for (input, source) in [(PenInput::Pressure, &eff.pressure), (PenInput::Tilt, &eff.tilt)] {
+        let Some(source) = source else { continue };
+        let key = format!("{base}@{}", input.key());
+        let amount = (1.0 - source.least).clamp(0.0, 1.0);
+        settings.insert(key.clone(), amount);
+        if amount > 0.0 && let Some(layer_ui::BrushCurveKey::Setting(key)) = layer_ui::BrushCurveKey::parse(&key) {
+            responses.push((priority, input, key, normalize_capy_curve(&source.points).unwrap_or_else(|| LINEAR_CURVE.to_vec())));
         }
     }
     if let Some(s) = eff.speed {
@@ -451,7 +446,7 @@ pub fn read_sut(
             break;
         }
         let mut settings = stamp_brush_base();
-        let mut curves = BTreeMap::new();
+        let mut responses = Responses::new();
         let mut length = |k: &str, unit_k: &str| -> Option<f32> {
             let unit = num(unit_k).unwrap_or(0.0);
             let val = num(k)?;
@@ -575,17 +570,17 @@ pub fn read_sut(
                 settings.insert("scatter_bias".into(), ((bias / 100.0) as f32).clamp(-1.0, 1.0));
             }
             if let Some(eff) = blob("brushspraydensityeffector").and_then(parse_effector) {
-                apply_effector(&mut settings, &mut curves, "count", &eff, false);
+                apply_effector(&mut settings, &mut responses, "count", &eff, 4);
             }
         }
-        for (col, target, capture) in [
-            ("brushsizeeffector", "size", true),
-            ("brushopacityeffector", "opacity", true),
-            ("brushfloweffector", "flow", true),
-            ("brushthicknesseffector", "roundness", false),
-        ] {
+        for (priority, (col, target)) in [
+            ("brushsizeeffector", "size"),
+            ("brushopacityeffector", "opacity"),
+            ("brushfloweffector", "flow"),
+            ("brushthicknesseffector", "roundness"),
+        ].into_iter().enumerate() {
             if let Some(eff) = blob(col).and_then(parse_effector) {
-                apply_effector(&mut settings, &mut curves, target, &eff, capture);
+                apply_effector(&mut settings, &mut responses, target, &eff, priority as u8);
             }
         }
         let of_stroke = num("brushinouttype").is_some_and(|v| v == 1.0);
@@ -666,12 +661,16 @@ pub fn read_sut(
                     settings.insert("grain_contrast".into(), (ct / 100.0) as f32);
                 }
                 if let Some(eff) = blob("texturedensityeffector").and_then(parse_effector) {
-                    apply_effector(&mut settings, &mut curves, "grain_depth", &eff, false);
+                    apply_effector(&mut settings, &mut responses, "grain_depth", &eff, 5);
                 }
             } else {
                 missing_materials += 1;
             }
         }
+        responses.sort_by_key(|response| response.0);
+        let curves = [PenInput::Pressure, PenInput::Tilt].into_iter()
+            .flat_map(|input| input_curves(input, None, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice()))))
+            .collect();
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         budget.charge_brushes(1)?;
         manifest.brushes.push(PackBrush {

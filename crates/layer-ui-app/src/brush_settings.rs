@@ -35,6 +35,7 @@ pub enum BrushItem {
     Section(BrushSettingsSection), PenHeading(PenInput),
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
+    PenCurve(PenInput), PenSharedCurve(PenInput),
     Library(LibraryItem),
 }
 
@@ -341,8 +342,16 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
                     tooltip: &input.description,
                     reset: None,
                 });
+                if let Some(curves) = &input.curve_menu {
+                    blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::PenCurve(input.input)), label: &curves.label, description: "",
+                        control: FormControl::Menu(&curves.selected), enabled: true }));
+                }
                 blocks.push(FormBlock::Curve { id: item(BrushItem::Curve(input.input)), square: true, readouts: None, reset: &input.curve.controls.reset_label,
                     curve: CurveEditor { view: &input.curve, white: None, disabled: false, directions: None } });
+                if let Some(shared) = input.curve_menu.as_ref().and_then(|curves| curves.use_shared.as_ref()) {
+                    blocks.push(FormBlock::Row(FormRow { id: item(BrushItem::PenSharedCurve(input.input)), label: "", description: "",
+                        control: FormControl::FlatAction(&shared.label), enabled: true }));
+                }
                 for binding in &input.bindings {
                     let brush_item = BrushItem::PenAmount(binding.dynamic_id);
                     let id = item(brush_item);
@@ -652,6 +661,12 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
                 UiAction::ToolbarEdit { context: context(snap), action: Box::new(add.action.clone()) }))))
         }
         (B::PenUnused, T::Option(index)) => edit(&view.pen.unused.get(index)?.action),
+        (B::PenCurve(pen), _) => {
+            let curves = pen_input(view, pen)?.curve_menu.as_ref()?;
+            Some(menu(&curves.label, curves.choices.iter().map(|choice| (choice.label.to_string(), choice.selected, true,
+                UiAction::ToolbarEdit { context: context(snap), action: Box::new(choice.action.clone()) }))))
+        }
+        (B::PenSharedCurve(pen), _) => edit(&pen_input(view, pen)?.curve_menu.as_ref()?.use_shared.as_ref()?.action),
         (B::Curve(pen), T::Activate) => edit(&UiAction::CurveEditor { target: pen_input(view, pen)?.curve_target.clone(), action: CurveEditorAction::Reset }),
         _ => None,
     }
@@ -703,6 +718,7 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::PenAmount(id), _) => &view.pen.active.iter().flat_map(|input| &input.bindings).find(|binding| binding.dynamic_id == id)?.amount.details.description,
         (B::PenUnused, T::Option(index)) => &view.pen.unused.get(index)?.description,
         (B::PenAdd(pen), _) => &pen_input(view, pen)?.add_tooltip,
+        (B::PenCurve(pen), _) => &pen_input(view, pen)?.curve_menu.as_ref()?.label,
         (B::Curve(pen), T::Activate) => &pen_input(view, pen)?.curve.controls.reset_label,
         (B::Curve(pen), _) => &pen_input(view, pen)?.curve.controls.help,
         (B::Dynamic(id), _) => &view.sections.iter().flat_map(|group| &group.rows).flat_map(|row| &row.setting.details.dynamics)

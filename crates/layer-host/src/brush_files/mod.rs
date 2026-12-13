@@ -22,7 +22,7 @@ use layer_ui::brush_pack::{
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
 };
-use layer_ui::{PenInput, Tool};
+use layer_ui::{BrushCurveKey, CurveChoice, CurveOverrides, PenInput, Tool, same_curve_points};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -163,8 +163,33 @@ pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]
     out[0][0] = 0.0;
     let last_idx = out.len() - 1;
     out[last_idx][0] = 1.0;
-    let is_linear = out.iter().all(|p| (p[0] - p[1]).abs() < 1e-3);
-    (!is_linear && out.windows(2).all(|w| w[0][0] < w[1][0])).then_some(out)
+    if out.iter().all(|p| (p[0] - p[1]).abs() < 1e-3) {
+        return Some(LINEAR_CURVE.to_vec());
+    }
+    out.windows(2).all(|w| w[0][0] < w[1][0]).then_some(out)
+}
+
+pub(super) const LINEAR_CURVE: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
+
+pub(super) fn input_curves<'a>(
+    input: PenInput,
+    shared: Option<&'a [[f32; 2]]>,
+    responses: impl IntoIterator<Item = (&'static str, &'a [[f32; 2]])>,
+) -> CurveOverrides {
+    let responses: Vec<_> = responses.into_iter().collect();
+    let shared = shared
+        .or_else(|| responses.iter().map(|&(_, points)| points).find(|points| !same_curve_points(points, &LINEAR_CURVE)))
+        .unwrap_or(&LINEAR_CURVE);
+    let mut curves = CurveOverrides::new();
+    if !same_curve_points(shared, &LINEAR_CURVE) {
+        curves.insert(BrushCurveKey::Input(input), CurveChoice::Points(shared.to_vec()));
+    }
+    for (key, points) in responses {
+        if !same_curve_points(points, shared) && let Some(key) = BrushCurveKey::parse(key) {
+            curves.insert(key, CurveChoice::Points(points.to_vec()));
+        }
+    }
+    curves
 }
 
 pub(super) fn push_note(notes: &mut Vec<BrushImportNote>, note: BrushImportNote) {
@@ -282,8 +307,8 @@ pub(super) fn store_texture_asset(
     Ok(paper_asset_id(&id))
 }
 
-pub(super) fn fade_out_curve() -> BTreeMap<PenInput, Vec<[f32; 2]>> {
-    BTreeMap::from([(PenInput::Fade, vec![[0.0, 1.0], [1.0, 0.0]])])
+pub(super) fn fade_out_curve() -> CurveOverrides {
+    CurveOverrides::from([(BrushCurveKey::Input(PenInput::Fade), CurveChoice::Points(vec![[0.0, 1.0], [1.0, 0.0]]))])
 }
 
 pub(super) fn finalize_pack(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {
@@ -292,6 +317,7 @@ pub(super) fn finalize_pack(manifest: &mut BrushArchiveManifest, assets: &BTreeM
             brush.settings.entry(key.into()).or_insert(0.0);
         }
     }
+    manifest.version = manifest.required_version();
     manifest.assets.clear();
     for (kind, id) in manifest.required_assets() {
         if let Some(png) = assets.get(&(kind, id.clone())) {

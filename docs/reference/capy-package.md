@@ -1018,11 +1018,11 @@ identity.
 | Field | Meaning |
 | --- | --- |
 | `format` | Required literal `capy.brushes`. |
-| `version` | Required integer `1` or `2`. Version 2 is required, and written only, when any brush or override has a `second_tip`, including an explicit round one, or a `second_*` setting; version 1 rejects both, including `"second_tip": null`. Version 2 rejects unknown `second_*` settings, out-of-range values and unknown `second_tip` fields. |
+| `version` | Required integer `1`, `2` or `3`. Version 2 is required, and written only, when any brush or override has a `second_tip`, including an explicit round one, or a `second_*` setting; version 1 rejects both, including `"second_tip": null`. Version 2 rejects unknown `second_*` settings, out-of-range values and unknown `second_tip` fields. Version 3 is required, and written only, when any brush or override has a curve for one setting; versions 1 and 2 reject those keys. |
 | `kind` | Required `pack` or `backup`. |
 | `name` | Optional pack name. |
 | `sets` | Own sets with portable `uid`, `tool`, `name` and optional `origin`. |
-| `brushes` | Authored brushes (`uid`, `base` built-in preset, `name`, optional `set`, keyed settings, colors, curves, tip, second tip, texture, brush type, `meta`). Packs carry effective authored values; backups carry own brush baselines. |
+| `brushes` | Authored brushes (`uid`, `base` built-in preset, `name`, optional `set`, keyed settings, colors, curves, tip, second tip, texture, brush type, `meta`). Packs carry effective authored values; backups carry own brush baselines. `curves` maps a pen input (`pressure`) to the curve every setting driven by that input shares, and a setting's input key (`flow@pressure`) to that setting's own curve. A curve is a list of `[x, y]` points. In `overrides` only, a setting's input key may instead hold `"shared"`, which makes that setting follow the shared curve again although its brush has an own curve. |
 | `assets` | Required asset table (`kind`, content-identity `id`, canonical `path`, PNG `sha256`, `bytes`) covering every custom tip, second tip and texture referenced by the manifest. |
 | `layouts`, `members`, `overrides`, `pins`, `hidden_sets`, `hidden_brushes`, `tiles` | Backup-only library arrangement, live overrides (for built-ins and own brushes), pins, hidden items and per-workspace set tile lists (`pack` leaves these empty except `members`). |
 

@@ -348,6 +348,7 @@ impl UiState {
                     B::Undo | B::Redo | B::Duplicate | B::SaveAsNew | B::BeginRename | B::Rename { .. } | B::UpdateDefault | B::Delete | B::ResetAll
                     | B::ResetSetting { .. } | B::ShowInToolPanel { .. } | B::SetColor { .. }
                     | B::SetPenAmount { .. } | B::AddPenBinding { .. } | B::RemovePenBinding { .. } | B::OpenPenInput { .. }
+                    | B::ChooseCurve { .. } | B::UseSharedCurve { .. }
                     | B::SetTipShape { .. } | B::SelectTipImage { .. } | B::ToggleTipImage { .. } | B::ImportTip { .. }
                     | B::SelectTextureImage { .. } | B::ImportTexture | B::SetType { .. } => available,
                     _ => false,

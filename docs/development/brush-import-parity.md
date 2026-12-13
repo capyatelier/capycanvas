@@ -60,7 +60,6 @@ also limits what an import can reproduce:
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
 | Colour tips and main and sub colour channels | **Silent.** Collapsed to darkness times alpha, or alpha | Coloured tips and both colour channels |
-| Pressure and tilt curves | **Silent.** Size, opacity and flow share the first non-linear curve found for each input; other settings can't have their own | A curve per setting |
 | Tilt range | **Silent.** Tilt can't raise a setting above its full value | Tilt gain above full value |
 | Auto spacing | **Silent.** The three automatic gaps become 25%, 10% or 5% of tip size | Clip Studio's spacing law |
 | Ribbon strokes | **Silent.** Rotated, spaced stamps | Ribbon rendering |
@@ -86,7 +85,7 @@ also limits what an import can reproduce:
 | Separate touch and Apple Pencil settings | **Silent.** One set, preferring the Pencil's taper | Separate settings by input |
 | Shape | **Silent.** Random start sets the initial stroke direction. Partial or reversed rotation becomes full rotation or none. Roll and azimuth can turn the tip; lateral and lengthwise jitter import | Each shape setting |
 | Grain | **Silent.** Moving and fixed grain, scale, zoom, rotation and a new start position import. Filtering, finer movement settings and depth jitter are lost | Each grain setting |
-| Bleed and curves | **Silent.** Bleed is left off and pressure settings share one curve. Some pressure, tilt and roll effects on size, opacity and colour import | Each bleed and curve |
+| Bleed and pen effects | **Silent.** Bleed is left off. Some pressure, tilt and roll effects on size, opacity and colour import; size and opacity keep their own pressure curves | Bleed and each effect |
 | Rendering modes | **Silent.** Six modes become four ways of overlapping dabs | Procreate's rendering modes |
 | Wet mix | Grade becomes charge depletion; reported. Blur jitter is dropped, **silent** | Procreate's wet mix |
 | Lighter and darker jitter | **Silent.** The larger amount is used, once per dab and once per stroke | Each jitter |

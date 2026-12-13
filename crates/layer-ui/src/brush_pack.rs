@@ -3,7 +3,6 @@ use crate::brush_settings::{BrushType, SavedBrushImages, SavedBrushTexture, Save
 use crate::localization::{Localizer, MessageId};
 use crate::paper_library::{valid_paper_id, BrushAssetCapacity, BrushAssetKind};
 use crate::tools::{self, OwnBrush, Tool, ToolGroup, ToolMemory, OWN_BRUSH_FIRST};
-use crate::PenInput;
 use layer_core::authored::PortableId;
 use layer_core::color::RgbColor;
 use layer_core::DefaultBrushPreset;
@@ -15,6 +14,7 @@ use std::{fmt, str::FromStr};
 pub const BRUSH_ARCHIVE_FORMAT: &str = "capy.brushes";
 pub const BRUSH_ARCHIVE_VERSION: u32 = 1;
 pub const BRUSH_ARCHIVE_SECOND_TIP_VERSION: u32 = 2;
+pub const BRUSH_ARCHIVE_SETTING_CURVE_VERSION: u32 = 3;
 pub const MAX_BRUSH_ARCHIVE_METADATA: usize = 16 * 1024 * 1024;
 pub const MAX_BRUSH_ARCHIVE_ENTRIES: usize = 2_050;
 pub const MAX_BRUSH_JOB_BRUSHES: usize = 20_000;
@@ -140,7 +140,7 @@ pub struct PackBrush {
     #[serde(default, skip_serializing_if = "Option::is_none")] pub set: Option<PortableSetRef>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub settings: BTreeMap<String, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub colors: BTreeMap<String, RgbColor>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub curves: BTreeMap<PenInput, Vec<[f32; 2]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub curves: crate::CurveOverrides,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub tip: Option<SavedBrushTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub second_tip: Option<SavedBrushTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub texture: Option<SavedBrushTexture>,
@@ -166,6 +166,19 @@ fn uses_second_tip(settings: &BTreeMap<String, f32>, second_tip: Option<&SavedBr
 }
 
 const SECOND_TIP_PREFIX: &str = "second_";
+
+fn uses_setting_curves(curves: &crate::CurveOverrides) -> bool {
+    curves.keys().any(|key| key.is_setting())
+}
+
+fn strict_setting_curves(item: &serde_json::Value, version: u64) -> Result<(), ManifestError> {
+    let curves = item.get("curves").and_then(serde_json::Value::as_object).into_iter().flatten();
+    let setting_key = |key: &str| crate::BrushCurveKey::parse(key).is_none_or(crate::BrushCurveKey::is_setting);
+    if version < u64::from(BRUSH_ARCHIVE_SETTING_CURVE_VERSION) && curves.clone().any(|(key, _)| setting_key(key)) {
+        return Err(ManifestError::Invalid("This brush file version can't hold a curve for one setting".into()));
+    }
+    Ok(())
+}
 
 fn strict_second_tip(item: &serde_json::Value, version: u64) -> Result<(), ManifestError> {
     let settings = item.get("settings").and_then(serde_json::Value::as_object).into_iter().flatten()
@@ -201,7 +214,7 @@ pub struct PackBrushOverride {
     pub target: PortableBrushRef,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub settings: BTreeMap<String, f32>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub colors: BTreeMap<String, RgbColor>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub curves: BTreeMap<PenInput, Vec<[f32; 2]>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub curves: crate::CurveOverrides,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub tip: Option<SavedBrushTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub second_tip: Option<SavedBrushTip>,
     #[serde(default, skip_serializing_if = "Option::is_none")] pub texture: Option<SavedBrushTexture>,
@@ -293,21 +306,21 @@ impl PackBrush {
         let PortableBrushRef::Builtin(base) = self.base else {
             return Err("Brush must be based on a built-in preset".into());
         };
-        validate_authored(base, tools::defaults(base), &self.settings, &self.colors, &self.curves, self.images(), self.brush_type).map(|_| ())
+        validate_authored(base, tools::defaults(base), &self.settings, &self.colors, &self.curves, None, self.images(), self.brush_type).map(|_| ())
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn validate_authored(
     base: DefaultBrushPreset, baseline: layer_core::BrushSnapshot, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
-    curves: &BTreeMap<PenInput, Vec<[f32; 2]>>, images: SavedBrushImages, brush_type: Option<BrushType>,
+    curves: &crate::CurveOverrides, saved_curves: Option<&crate::CurveOverrides>, images: SavedBrushImages, brush_type: Option<BrushType>,
 ) -> Result<layer_core::BrushSnapshot, String> {
     for (k, c) in colors { if k != "secondary_color" { return Err("Unknown brush color setting".into()); } c.validate_working_spaces()?; }
-    if curves.values().any(|pts| !crate::brush_settings::valid_curve_points(pts)) { return Err("Invalid brush curve points".into()); }
+    if !curves.iter().all(|(&key, choice)| crate::brush_settings::valid_curve_choice(key, choice, saved_curves.is_some())) { return Err("Invalid brush curve points".into()); }
     if images.tip.into_iter().chain(images.second_tip).any(|t| !t.is_valid()) { return Err("Invalid brush tip image".into()); }
     if images.texture.is_some_and(|t| !t.is_valid()) { return Err("Invalid brush texture image".into()); }
     if brush_type.is_some() && BrushType::of(&tools::defaults(base)).is_none() { return Err("This brush cannot change brush type".into()); }
-    ToolMemory::configured(base as u32, baseline, settings, colors, curves, images, brush_type, layer_core::color::RgbSpace::Srgb)
+    ToolMemory::configured(base as u32, baseline, settings, colors, curves, saved_curves, images, brush_type, layer_core::color::RgbSpace::Srgb)
 }
 
 impl BrushArchiveManifest {
@@ -325,16 +338,23 @@ impl BrushArchiveManifest {
     }
 
     pub fn required_version(&self) -> u32 {
+        let setting_curves = self.brushes.iter().map(|b| &b.curves).chain(self.overrides.iter().map(|o| &o.curves)).any(uses_setting_curves);
         let second_tip = self.brushes.iter().any(|b| uses_second_tip(&b.settings, b.second_tip.as_ref()))
             || self.overrides.iter().any(|o| uses_second_tip(&o.settings, o.second_tip.as_ref()));
-        if second_tip { BRUSH_ARCHIVE_SECOND_TIP_VERSION } else { BRUSH_ARCHIVE_VERSION }
+        if setting_curves {
+            BRUSH_ARCHIVE_SETTING_CURVE_VERSION
+        } else if second_tip {
+            BRUSH_ARCHIVE_SECOND_TIP_VERSION
+        } else {
+            BRUSH_ARCHIVE_VERSION
+        }
     }
 
     pub fn validate(&self) -> Result<(), ManifestError> {
         let inv = |msg: &str| ManifestError::Invalid(msg.into());
         if self.format != BRUSH_ARCHIVE_FORMAT { return Err(inv("Not a Capy Canvas brush file")); }
-        if !(BRUSH_ARCHIVE_VERSION..=BRUSH_ARCHIVE_SECOND_TIP_VERSION).contains(&self.version) { return Err(ManifestError::UnsupportedVersion); }
-        if self.required_version() > self.version { return Err(inv("This brush file version can't hold a second tip")); }
+        if !(BRUSH_ARCHIVE_VERSION..=BRUSH_ARCHIVE_SETTING_CURVE_VERSION).contains(&self.version) { return Err(ManifestError::UnsupportedVersion); }
+        if self.required_version() > self.version { return Err(inv("This brush file version can't hold these brush settings")); }
         if self.brushes.len() > MAX_BRUSH_JOB_BRUSHES { return Err(inv("Brush file exceeds brush limit")); }
         if self.kind == BrushArchiveKind::Pack && (!self.layouts.is_empty() || !self.overrides.is_empty() || !self.pins.is_empty() || !self.hidden_sets.is_empty() || !self.hidden_brushes.is_empty() || !self.tiles.is_empty()) {
             return Err(inv("Brush pack contains backup-only fields"));
@@ -355,7 +375,7 @@ impl BrushArchiveManifest {
                 let sk = match sr { PortableSetRef::Builtin(g) => BrushKind::of_group(g), PortableSetRef::Own(u) => *set_kinds.get(&u).ok_or_else(|| inv("Brush references a missing set"))? };
                 if sk != kind { return Err(inv("Brush kind does not match its set")); }
             }
-            let baseline = validate_authored(base, tools::defaults(base), &b.settings, &b.colors, &b.curves, b.images(), b.brush_type).map_err(ManifestError::Invalid)?;
+            let baseline = validate_authored(base, tools::defaults(base), &b.settings, &b.colors, &b.curves, None, b.images(), b.brush_type).map_err(ManifestError::Invalid)?;
             baselines.insert(b.uid, (base, baseline));
         }
         let check_set = |r: PortableSetRef| match r { PortableSetRef::Builtin(_) => Ok(()), PortableSetRef::Own(u) if set_kinds.contains_key(&u) => Ok(()), _ => Err(inv("Manifest references an unknown set")) };
@@ -371,11 +391,17 @@ impl BrushArchiveManifest {
             for &r in brushes { check_brush(r)?; if !seen.insert(r) { return Err(ManifestError::DuplicateBrushUid); } }
         }
         let mut ov_targets = HashSet::new();
+        let empty = crate::CurveOverrides::new();
+        let saved_curves_of: HashMap<_, _> = self.brushes.iter().map(|b| (b.uid, &b.curves)).collect();
         for ov in &self.overrides {
             check_brush(ov.target)?;
             if !ov_targets.insert(ov.target) { return Err(ManifestError::DuplicateBrushUid); }
             let (base, baseline) = match ov.target { PortableBrushRef::Builtin(p) => (p, tools::defaults(p)), PortableBrushRef::Own(u) => baselines[&u].clone() };
-            validate_authored(base, baseline, &ov.settings, &ov.colors, &ov.curves, ov.images(), ov.brush_type).map_err(ManifestError::Invalid)?;
+            let saved_curves = match ov.target {
+                PortableBrushRef::Own(u) => saved_curves_of.get(&u).copied().unwrap_or(&empty),
+                PortableBrushRef::Builtin(_) => &empty,
+            };
+            validate_authored(base, baseline, &ov.settings, &ov.colors, &ov.curves, Some(saved_curves), ov.images(), ov.brush_type).map_err(ManifestError::Invalid)?;
         }
         for &r in self.pins.iter().chain(&self.hidden_brushes) { check_brush(r)?; }
         for &r in &self.hidden_sets { check_set(r)?; }
@@ -411,12 +437,13 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
     let obj = value.as_object_mut().ok_or_else(|| ManifestError::Invalid("Brush manifest must be a JSON object".into()))?;
     if obj.get("format").and_then(|v| v.as_str()) != Some(BRUSH_ARCHIVE_FORMAT) { return Err(ManifestError::Invalid("Not a Capy Canvas brush file".into())); }
     let version = match obj.get("version").and_then(|v| v.as_u64()) {
-        Some(v) if (u64::from(BRUSH_ARCHIVE_VERSION)..=u64::from(BRUSH_ARCHIVE_SECOND_TIP_VERSION)).contains(&v) => v,
+        Some(v) if (u64::from(BRUSH_ARCHIVE_VERSION)..=u64::from(BRUSH_ARCHIVE_SETTING_CURVE_VERSION)).contains(&v) => v,
         Some(_) => return Err(ManifestError::UnsupportedVersion),
         None => return Err(ManifestError::Invalid("Missing brush manifest version".into())),
     };
     for item in ["brushes", "overrides"].into_iter().filter_map(|section| obj.get(section).and_then(|v| v.as_array())).flatten() {
         strict_second_tip(item, version)?;
+        strict_setting_curves(item, version)?;
     }
     let valid_mix = |v: f32| layer_core::ColorMixSpace::ALL.iter().any(|s| f32::from(*s as u8) == v);
     for section in ["brushes", "overrides"] {
@@ -446,9 +473,9 @@ pub fn parse_manifest_strict(bytes: &[u8]) -> Result<BrushArchiveManifest, Manif
 impl ToolMemory {
     pub fn configured_for_export(
         base: u32, settings: &BTreeMap<String, f32>, colors: &BTreeMap<String, RgbColor>,
-        curves: &BTreeMap<PenInput, Vec<[f32; 2]>>, images: SavedBrushImages, brush_type: Option<BrushType>,
+        curves: &crate::CurveOverrides, images: SavedBrushImages, brush_type: Option<BrushType>,
     ) -> Result<layer_core::BrushSnapshot, String> {
-        Self::configured(base, tools::defaults(tools::preset(base)?), settings, colors, curves, images, brush_type, layer_core::color::RgbSpace::Srgb)
+        Self::configured(base, tools::defaults(tools::preset(base)?), settings, colors, curves, None, images, brush_type, layer_core::color::RgbSpace::Srgb)
             .map(|brush| crate::tool_settings::settled(base, brush))
     }
 
@@ -487,8 +514,9 @@ impl ToolMemory {
         };
         let mut colors = if rebased { BTreeMap::new() } else { own.map_or_else(BTreeMap::new, |o| o.colors.clone()) };
         if let Some(ov) = self.colors.get(&id) { colors.extend(ov.clone()); }
-        let mut curves = if rebased { BTreeMap::new() } else { own.map_or_else(BTreeMap::new, |o| o.curves.clone()) };
-        if let Some(ov) = self.curves.get(&id) { curves.extend(ov.clone()); }
+        let empty = crate::CurveOverrides::new();
+        let saved_curves = if rebased { &empty } else { own.map_or(&empty, |o| &o.curves) };
+        let curves = tools::merged_curves(saved_curves, self.curves.get(&id).unwrap_or(&empty));
         Ok(PackBrush {
             uid: own.and_then(|o| o.uid).unwrap_or_else(PortableId::random),
             base: PortableBrushRef::Builtin(self.base(id)?),

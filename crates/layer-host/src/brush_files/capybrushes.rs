@@ -145,7 +145,7 @@ mod tests {
         let curve = vec![[0.0, 0.0], [0.35, 0.72], [1.0, 1.0]];
         tools.set_override(own_id, "size@pressure", 0.73, &loc).unwrap();
         tools.set_override(own_id, "flow@pressure", 0.3, &loc).unwrap();
-        tools.curves.entry(own_id).or_default().insert(PenInput::Pressure, curve.clone());
+        tools.curves.entry(own_id).or_default().insert(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(curve.clone()));
         tools.tips.insert(own_id, SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) });
         tools.textures.insert(own_id, SavedBrushTexture::Image { asset: layer_core::paper::paper_asset_id(&tex_id) });
         tools.set_override(DefaultBrushPreset::Pencil as u32, "size", 24.0, &loc).unwrap();
@@ -192,7 +192,7 @@ mod tests {
         assert_eq!(brush.uid, own_uid);
         assert_eq!(brush.settings.get("size@pressure"), Some(&0.73));
         assert_eq!(brush.settings.get("flow@pressure"), Some(&0.3));
-        assert_eq!(brush.curves.get(&PenInput::Pressure), Some(&curve));
+        assert_eq!(brush.curves.get(&PenInput::Pressure.into()), Some(&layer_ui::CurveChoice::Points(curve.clone())));
         assert_eq!(decoded_pack.assets.len(), 2);
 
         let ws_tiles = vec![PackWorkspaceTiles {

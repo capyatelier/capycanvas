@@ -19,7 +19,7 @@ pub enum CurveEditorTarget {
     Effect { layer: u64, key: String },
     Pressure,
     Tilt,
-    BrushInput { input: crate::PenInput },
+    BrushInput { key: crate::BrushCurveKey },
 }
 
 pub(crate) fn dragged_outside(point: [f32; 2], extent: [f32; 2]) -> bool {

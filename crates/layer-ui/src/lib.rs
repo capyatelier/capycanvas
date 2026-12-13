@@ -132,13 +132,13 @@ mod brush_settings;
 mod brush_previews;
 pub use brush_previews::bundled_brush_preview;
 pub use brush_settings::{
-    tool_action_label, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
+    tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
     BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup, BrushSettingsMore,
     BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
     BrushTextureWellView, BrushTipImportAction, BrushTipShape,
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
-    BrushTypeView, BrushValues, PenInput, SavedBrushImages, SavedBrushTexture, SavedBrushTip,
+    BrushTypeView, BrushValues, CurveChoice, CurveOverrides, PenInput, same_curve_points, SavedBrushImages, SavedBrushTexture, SavedBrushTip,
     BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
     BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION, BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
     BRUSH_SETTINGS_WIDTH, DOCUMENT_PAPER_TEXTURE,

@@ -723,10 +723,10 @@ fn history_notices_drawing_switch_curve_cancel_id_monotonicity_and_localization(
     let tip_req = curve_s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::ImportTip }).then_some(r.id)).unwrap();
     curve_s.dispatch(UiAction::SelectBrush { id: brush_b }).unwrap();
-    let before_curve = curve_s.tools.curve_points(brush_b, crate::PenInput::Pressure).unwrap();
+    let before_curve = curve_s.tools.curve_points(brush_b, crate::PenInput::Pressure.into()).unwrap();
     let epoch = curve_s.brush_settings.as_ref().unwrap().curve_epoch;
     curve_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 50.0], extent: [200.0, 200.0] },
     }).unwrap();
     let pixels = vec![180u8; 16 * 16];
@@ -734,10 +734,10 @@ fn history_notices_drawing_switch_curve_cancel_id_monotonicity_and_localization(
     let entry = crate::paper_library::PaperEntry { id: tip_id.clone(), name: "DelayedTip".into(), bytes: 256, preview: layer_core::tip_masks::tip_preview_pixels(16, 16, &pixels).into() };
     curve_s.tip_imported(Some(tip_req), vec![entry], &tip_id, 16, 16, pixels.into()).unwrap();
     curve_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Cancel, point: [100.0, 50.0], extent: [200.0, 200.0] },
     }).unwrap();
-    assert_eq!(curve_s.tools.curve_points(brush_b, crate::PenInput::Pressure).unwrap(), before_curve);
+    assert_eq!(curve_s.tools.curve_points(brush_b, crate::PenInput::Pressure.into()).unwrap(), before_curve);
     assert!(curve_s.tools.tips.contains_key(&spray));
     brush_settings(&mut curve_s, BrushSettingsAction::Undo).unwrap();
     assert!(!curve_s.tools.tips.contains_key(&spray));
@@ -826,24 +826,24 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
     cancel_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = cancel_s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::ImportTip }).then_some(r.id)).unwrap();
-    let before_curve = cancel_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap();
+    let before_curve = cancel_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap();
     let epoch = cancel_s.brush_settings.as_ref().unwrap().curve_epoch;
     cancel_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 40.0], extent: [200.0, 200.0] },
     }).unwrap();
     cancel_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [110.0, 30.0], extent: [200.0, 200.0] },
     }).unwrap();
-    assert_eq!(cancel_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap(), before_curve);
+    assert_eq!(cancel_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap(), before_curve);
     let (tip_id, entry, pixels) = make_tip(170);
     cancel_s.tip_imported(Some(tip_req), vec![entry], &tip_id, 16, 16, pixels.into()).unwrap();
     cancel_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Cancel, point: [110.0, 30.0], extent: [200.0, 200.0] },
     }).unwrap();
-    assert_eq!(cancel_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap(), before_curve);
+    assert_eq!(cancel_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap(), before_curve);
     assert!(cancel_s.tools.tips.contains_key(&spray));
     brush_settings(&mut cancel_s, BrushSettingsAction::Undo).unwrap();
     assert!(!cancel_s.tools.tips.contains_key(&spray));
@@ -854,26 +854,26 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
     release_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = release_s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::ImportTip }).then_some(r.id)).unwrap();
-    let before_curve = release_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap();
+    let before_curve = release_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap();
     let epoch = release_s.brush_settings.as_ref().unwrap().curve_epoch;
     release_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Down, point: [100.0, 40.0], extent: [200.0, 200.0] },
     }).unwrap();
     release_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Move, point: [110.0, 30.0], extent: [200.0, 200.0] },
     }).unwrap();
     let (tip_id, entry, pixels) = make_tip(190);
     release_s.tip_imported(Some(tip_req), vec![entry], &tip_id, 16, 16, pixels.into()).unwrap();
     release_s.dispatch(UiAction::CurveEditor {
-        target: crate::CurveEditorTarget::BrushInput { input: crate::PenInput::Pressure },
+        target: crate::CurveEditorTarget::BrushInput { key: crate::PenInput::Pressure.into() },
         action: crate::CurveEditorAction::Contact { epoch, phase: ContactPhase::Up, point: [110.0, 30.0], extent: [200.0, 200.0] },
     }).unwrap();
-    assert_ne!(release_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap(), before_curve);
+    assert_ne!(release_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap(), before_curve);
     assert!(release_s.tools.tips.contains_key(&spray));
     brush_settings(&mut release_s, BrushSettingsAction::Undo).unwrap();
-    assert_eq!(release_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap(), before_curve);
+    assert_eq!(release_s.tools.curve_points(spray, crate::PenInput::Pressure.into()).unwrap(), before_curve);
     assert!(release_s.tools.tips.contains_key(&spray));
     brush_settings(&mut release_s, BrushSettingsAction::Undo).unwrap();
     assert!(!release_s.tools.tips.contains_key(&spray));

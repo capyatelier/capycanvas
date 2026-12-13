@@ -4567,6 +4567,77 @@ fn brush_library_pack_backup_and_sheets_journey() {
 }
 
 #[test]
+fn brush_settings_curve_menu_gives_flow_its_own_pressure_curve_journey() {
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{BrushCurveKey, BrushSettingsAction, BrushSettingsSection, CurveEditorTarget, PenInput};
+
+    let flow = BrushCurveKey::parse("flow@pressure").unwrap();
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("setting-curves-{theme:?}"));
+        let headless = HeadlessApp::launch(HeadlessAppConfig::default().with_initial_size([1400, 900]).with_workspaces_dir(dir.clone()))
+            .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        let pressure = || snap().brush_settings.as_deref().and_then(|v| v.pen.active.iter().find(|i| i.input == PenInput::Pressure).cloned());
+        let wait = |what: &str, done: &dyn Fn() -> bool| assert!(headless.wait_until(Duration::from_secs(10), || { headless.advance_frame(); done() }), "{theme:?}: {what}");
+        let target = |name: &str, part: &str| {
+            let size = [1400u32, 900u32];
+            let points: Vec<[f32; 2]> = (0..size[1] / 4).flat_map(|row| (0..size[0] / 4).map(move |col| [col as f32 * 4. + 2., row as f32 * 4. + 2.])).collect();
+            let hits = app.query_hits(points.clone());
+            let found: Vec<[f32; 2]> = points.iter().zip(&hits)
+                .filter(|(_, hit)| hit.as_deref().is_some_and(|hit| hit.contains(&format!("({name})")) && hit.contains(part)))
+                .map(|(point, _)| *point).collect();
+            assert!(!found.is_empty(), "{theme:?}: no {name} {part} on screen");
+            let (min, max) = found.iter().fold(([f32::MAX; 2], [f32::MIN; 2]), |(min, max), p| ([min[0].min(p[0]), min[1].min(p[1])], [max[0].max(p[0]), max[1].max(p[1])]));
+            [(min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5]
+        };
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        wait("theme", &|| snap().settings.theme == theme);
+
+        app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        for setting in ["size", "flow"] {
+            app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenAmount { setting: setting.into(), input: PenInput::Pressure, amount: 0.7 } }).unwrap();
+        }
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Pen } }).unwrap();
+        wait("the Pen page shows a Curve menu", &|| pressure().is_some_and(|p| p.curve_menu.as_ref().is_some_and(|m| m.choices.len() == 3)));
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+
+        headless.pointer_click(target("PenCurve(Pressure)", "Activate"));
+        headless.sync_shell();
+        wait("the Curve menu opens", &|| app.menu_popup_mapped());
+        headless.press_escape();
+        headless.sync_shell();
+        wait("the Curve menu closes", &|| !app.menu_popup_mapped());
+
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { input: PenInput::Pressure, key: flow } }).unwrap();
+        wait("the graph shows Flow's curve", &|| pressure().is_some_and(|p| p.curve_target == CurveEditorTarget::BrushInput { key: flow }));
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+
+        let at = target("Curve(Pressure)", "Surface");
+        headless.pointer_press(ctk_headless::MouseButton::Primary, at);
+        for step in 1..=8 {
+            headless.advance_ms(16);
+            headless.pointer_move([at[0] + step as f32 * 2.0, at[1] + step as f32 * 5.0]);
+        }
+        headless.advance_ms(16);
+        headless.inject(HeadlessEvent::PointerButton { button: ctk_headless::MouseButton::Primary, pressed: false });
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+        assert!(pressure().is_some_and(|p| p.curve_changed && p.curve_menu.as_ref().is_some_and(|m| m.use_shared.is_some())), "{theme:?}: Flow has its own curve");
+
+        headless.pointer_click(target("PenSharedCurve(Pressure)", "Activate"));
+        headless.sync_shell();
+        wait("Flow follows the shared curve again", &|| pressure().is_some_and(|p| {
+            p.curve_target == CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() } && p.curve_menu.as_ref().is_some_and(|m| m.use_shared.is_none())
+        }));
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+#[test]
 fn brush_settings_stamp_mixing_section_journey() {
     use layer_core::DefaultBrushPreset;
     use layer_ui::{BrushSettingsAction, BrushSettingsSection, ToolOption};

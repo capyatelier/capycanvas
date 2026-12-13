@@ -1,6 +1,6 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, manifest_refusal,
+    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     store_texture_asset, store_tip_asset,
 };
@@ -552,7 +552,7 @@ fn import_brush_in<R: Read + Seek>(
     let author = f.text("authorName");
 
     let mut settings = stamp_brush_base();
-    let mut curves: BTreeMap<PenInput, Vec<[f32; 2]>> = BTreeMap::new();
+    let mut curves = layer_ui::CurveOverrides::new();
 
     let shape_inverted = f.flag("shapeInverted");
     let shape_bundled = f.text("bundledShapePath");
@@ -968,13 +968,20 @@ fn import_brush_in<R: Read + Seek>(
         }
     }
 
-    if let Some(pts) = f
-        .curve("dynamicsPressureOverall")
-        .or_else(|| f.curve("dynamicsPressureSizeCurve"))
-        .and_then(|p| normalize_capy_curve(&p))
-    {
-        curves.insert(PenInput::Pressure, pts);
-    }
+    let shaped = |curve: &str| f.curve(curve).and_then(|p| normalize_capy_curve(&p)).filter(|points| !layer_ui::same_curve_points(points, &LINEAR_CURVE));
+    let overall = shaped("dynamicsPressureOverall");
+    let own_curves = [("size@pressure", "dynamicsPressureSizeCurve"), ("opacity@pressure", "dynamicsPressureOpacityCurve")];
+    let responses: Vec<(&'static str, Vec<[f32; 2]>)> = settings.iter()
+        .filter(|&(key, &amount)| amount > 0.0 && key.ends_with("@pressure"))
+        .filter_map(|(key, _)| match layer_ui::BrushCurveKey::parse(key)? { layer_ui::BrushCurveKey::Setting(key) => Some(key), _ => None })
+        .map(|key| {
+            let own = own_curves.iter().find(|(own, _)| *own == key).and_then(|(_, curve)| shaped(curve));
+            (key, own.or_else(|| overall.clone()).unwrap_or_else(|| LINEAR_CURVE.to_vec()))
+        })
+        .collect();
+    let shared = overall.or_else(|| responses.iter().find(|(key, _)| *key == "size@pressure").map(|(_, size)| size.clone())
+        .filter(|size| responses.iter().all(|(_, points)| layer_ui::same_curve_points(points, size))));
+    curves.extend(input_curves(PenInput::Pressure, Some(shared.as_deref().unwrap_or(&LINEAR_CURVE)), responses.iter().map(|(key, points)| (*key, points.as_slice()))));
 
     let taper_start = f
         .num("pencilTaperStartLength")

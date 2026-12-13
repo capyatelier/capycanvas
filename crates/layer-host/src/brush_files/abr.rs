@@ -538,7 +538,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let name = if raw_name.trim().is_empty() { format!("Brush {}", idx + 1) } else { raw_name.trim().to_string() };
             let set = abr.folders.get(idx).and_then(|path| ensure_folder_set(path, &mut manifest.sets, &mut sets_by_path));
             budget.charge_brushes(1)?;
-            let curves = if settings.keys().any(|key| key.ends_with("@fade")) { fade_out_curve() } else { BTreeMap::new() };
+            let curves = if settings.keys().any(|key| key.ends_with("@fade")) { fade_out_curve() } else { layer_ui::CurveOverrides::new() };
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set, settings, colors: BTreeMap::new(), curves,

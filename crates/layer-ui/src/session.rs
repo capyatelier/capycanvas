@@ -1703,9 +1703,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if key == "escape" && !editing && self.canvas_idle() && !self.interaction.facts.popup_open
                         && self.brush_settings.as_ref().is_some_and(|session| session.focused)
                     {
-                        if let Some((input, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().filter(|d| d.preset == self.state.brush.preset).map(|drag| (drag.input, session.curve_epoch))) {
+                        if let Some((key, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().filter(|d| d.preset == self.state.brush.preset).map(|drag| (drag.key, session.curve_epoch))) {
                             reply.change = reply.change.merged(self.dispatch(UiAction::CurveEditor {
-                                target: CurveEditorTarget::BrushInput { input },
+                                target: CurveEditorTarget::BrushInput { key },
                                 action: CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers },
                             })?);
                         } else if self.brush_settings.as_ref().is_some_and(|session| session.naming) {
@@ -3799,8 +3799,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             UiAction::CurveEditor { target: CurveEditorTarget::Pressure, action } => {
                 self.pressure_curve_action(action); (PRESSURE_CALIBRATION, false)
             }
-            UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { input }, action } => {
-                self.brush_input_curve_action(input, action)?; (BRUSH, false)
+            UiAction::CurveEditor { target: CurveEditorTarget::BrushInput { key }, action } => {
+                self.brush_input_curve_action(key, action)?; (BRUSH, false)
             }
             UiAction::PressureCalibration { action } => {
                 save_settings = self.pressure_action(action); (PRESSURE_CALIBRATION | if save_settings { SETTINGS } else { 0 }, false)
@@ -7048,7 +7048,13 @@ impl<R: CanvasRenderer> UiSession<R> {
             let compiled = crate::brush_settings::compile_brush_curve(&drag.live_points);
             let mut mappings = brush.mappings.to_vec();
             for mapping in &mut mappings {
-                if crate::PenInput::of(mapping.sensor) == drag.input {
+                let own = crate::BrushCurveKey::of_mapping(mapping);
+                let previewed = match drag.key {
+                    crate::BrushCurveKey::Setting(_) => own == Some(drag.key),
+                    crate::BrushCurveKey::Input(input) => crate::PenInput::of(mapping.sensor) == input
+                        && own.is_none_or(|key| self.tools.follows_shared_curve(id, key)),
+                };
+                if previewed {
                     mapping.curve = compiled;
                 }
             }
@@ -7103,6 +7109,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.more.clear();
                 session.open_inputs.clear();
                 session.curve_selected.clear();
+                session.curve_choice.clear();
                 session.curve_drag = None;
                 session.curve_epoch = session.curve_epoch.wrapping_add(1);
             }
@@ -7133,6 +7140,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.more.clear();
                 session.open_inputs.clear();
                 session.curve_selected.clear();
+                session.curve_choice.clear();
                 session.curve_drag = None;
                 session.curve_epoch = session.curve_epoch.wrapping_add(1);
             }
@@ -9139,6 +9147,7 @@ mod tests {
     include!("own_brushes_tests.rs");
     include!("brush_library_tests.rs");
     include!("second_tip_settings_tests.rs");
+    include!("setting_curve_tests.rs");
     include!("blending_tests.rs");
     include!("retouch_layer_tests.rs");
 

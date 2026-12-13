@@ -177,7 +177,7 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
     manifest.brushes.push(PackBrush {
         uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Graphite Stamp".into(), set: Some(PortableSetRef::Own(set_uid)), settings: s1,
-        colors: BTreeMap::new(), curves: BTreeMap::from([(PenInput::Pressure, vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]])]),
+        colors: BTreeMap::new(), curves: layer_ui::CurveOverrides::from([(PenInput::Pressure.into(), layer_ui::CurveChoice::Points(vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]]))]),
         tip: Some(SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
         second_tip: None,
         texture: None, brush_type: None, meta: None,
@@ -381,7 +381,7 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
     assert_eq!(gpen.settings.get("taper"), Some(&(TaperMode::Fixed as u8 as f32)));
     assert_eq!(gpen.settings.get("grain_mode"), Some(&(GrainBlendMode::Outline as u8 as f32)));
     assert_eq!(gpen.settings.get("grain_placement"), Some(&(GrainPlacement::CanvasFixed as u8 as f32)));
-    assert!(gpen.curves.contains_key(&PenInput::Pressure));
+    assert!(gpen.curves.contains_key(&PenInput::Pressure.into()));
     assert!(matches!(gpen.tip, Some(SavedBrushTip::Image { .. })));
     assert!((gpen.settings["spacing@random"] - 0.4).abs() < 1e-6);
     assert_eq!(gpen.settings.get("grain_brightness"), Some(&0.0));
@@ -1107,7 +1107,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb.settings.get("grain_mode"), Some(&(GrainBlendMode::Height as u8 as f32)));
     assert_eq!(wb.settings.get("grain_invert"), Some(&1.0));
     assert_eq!(wb.settings.get("taper"), Some(&(TaperMode::Proportional as u8 as f32)));
-    assert!(wb.curves.contains_key(&PenInput::Pressure));
+    assert!(wb.curves.contains_key(&PenInput::Pressure.into()));
     assert_eq!(wb.meta.as_ref().and_then(|m| m.maker.as_deref()), Some("Atelier Pro"));
     let Some(SavedBrushTip::Image { asset: tip_asset }) = &wb.tip else { panic!("embedded tip expected") };
     let tip_id = tip_id_from_asset(tip_asset).unwrap();
@@ -1457,4 +1457,108 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
     assert!((smooth.settings["smoothing_strength"] - 0.6).abs() < 1e-6);
     assert_eq!(bare.settings.get("smoothing_strength"), None);
     assert!(bare.curves.is_empty());
+}
+
+fn pressure_response(brush: &PackBrush, target: layer_core::BrushTarget, pressure: f32) -> f32 {
+    let base = brush.base_preset().unwrap() as u32;
+    let snapshot = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    snapshot.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Pressure).unwrap().curve.sample(pressure)
+}
+
+fn curve_keys(brush: &PackBrush) -> Vec<&'static str> {
+    brush.curves.keys().map(|key| key.as_str()).collect()
+}
+
+#[test]
+fn imported_pressure_curves_stay_with_the_setting_they_shape() {
+    use super::plist::Value as PVal;
+    use layer_core::BrushTarget::{Diameter, Flow, Opacity};
+    let cancel = AtomicBool::new(false);
+    let firm = [(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)];
+    let soft = [(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)];
+
+    let [uid_root, uid_a, uid_b] = [[1u8; 4], [2; 4], [3; 4]].map(|uid| uid.to_vec());
+    let db = test_database(&[
+        ("Manager", "CREATE TABLE Manager(RootUuid BLOB)", vec![vec![SqlValue::Blob(uid_root.clone())]]),
+        (
+            "Node",
+            "CREATE TABLE Node(NodeUuid BLOB, NodeName TEXT, NodeVariantID INTEGER, NodeFirstChildUuid BLOB, NodeNextUuid BLOB)",
+            vec![
+                vec![SqlValue::Blob(uid_root), SqlValue::Text("Root".into()), SqlValue::Int(0), SqlValue::Blob(uid_a.clone()), SqlValue::Blob(vec![0])],
+                vec![SqlValue::Blob(uid_a), SqlValue::Text("Mixed".into()), SqlValue::Int(1), SqlValue::Blob(vec![0]), SqlValue::Blob(uid_b.clone())],
+                vec![SqlValue::Blob(uid_b), SqlValue::Text("Quiet size".into()), SqlValue::Int(2), SqlValue::Blob(vec![0]), SqlValue::Blob(vec![0])],
+            ],
+        ),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB, BrushOpacityEffector BLOB, BrushFlowEffector BLOB)",
+            vec![
+                vec![
+                    SqlValue::Int(1), SqlValue::Real(40.0),
+                    SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &firm)),
+                    SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &soft)),
+                    SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &firm)),
+                ],
+                vec![
+                    SqlValue::Int(2), SqlValue::Real(40.0),
+                    SqlValue::Blob(make_effector(0x10, [100, 0, 0, 0], &firm)),
+                    SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &soft)),
+                    SqlValue::Null,
+                ],
+            ],
+        ),
+    ]);
+    let read = read_sut(&db, "curves.sut", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    assert_eq!(read.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
+    let [mixed, quiet] = &read.manifest.brushes[..] else { panic!("two brushes expected") };
+    assert_eq!(curve_keys(mixed), ["pressure", "opacity@pressure"]);
+    assert!((pressure_response(mixed, Diameter, 0.5) - 0.8).abs() < 0.02);
+    assert!((pressure_response(mixed, Flow, 0.5) - 0.8).abs() < 0.02);
+    assert!((pressure_response(mixed, Opacity, 0.5) - 0.2).abs() < 0.02);
+    assert_eq!(curve_keys(quiet), ["pressure"]);
+    assert!((pressure_response(quiet, Opacity, 0.5) - 0.2).abs() < 0.02);
+
+    let procreate = |amounts: [f64; 2], curves: &[(&'static str, &[(f64, f64)])]| {
+        let archive = build_procreate_archive(|b| {
+            let mut entries = vec![("name", b.string("Brush")), ("dynamicsPressureSize", PVal::Real(amounts[0])), ("dynamicsPressureOpacity", PVal::Real(amounts[1]))];
+            for &(key, points) in curves {
+                let points = points.iter().map(|(x, y)| b.string(&format!("{{{x}, {y}}}"))).collect();
+                let points = b.array(points);
+                entries.push((key, b.object(&["SilicaCurve", "NSObject"], vec![("points", points)])));
+            }
+            entries
+        }, 100_000);
+        let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+        let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        (read.manifest.version, read.manifest.brushes.into_iter().next().unwrap())
+    };
+    let overall = [(0.0, 0.0), (0.5, 0.6), (1.0, 1.0)];
+    let (version, own_size) = procreate([0.9, 0.0], &[
+        ("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &soft),
+    ]);
+    assert_eq!(version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
+    assert_eq!(curve_keys(&own_size), ["pressure", "size@pressure"]);
+    assert!((pressure_response(&own_size, Diameter, 0.5) - 0.8).abs() < 0.02);
+
+    let (_, split) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &soft)]);
+    assert_eq!(curve_keys(&split), ["opacity@pressure", "size@pressure"]);
+    assert!((pressure_response(&split, Diameter, 0.5) - 0.8).abs() < 0.02);
+    assert!((pressure_response(&split, Opacity, 0.5) - 0.2).abs() < 0.02);
+
+    let (version, matching) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm), ("dynamicsPressureOpacityCurve", &firm)]);
+    assert_eq!(version, 1);
+    assert_eq!(curve_keys(&matching), ["pressure"]);
+    assert!((pressure_response(&matching, Opacity, 0.5) - 0.8).abs() < 0.02);
+
+    let (_, untouched_size) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &overall), ("dynamicsPressureSizeCurve", &[(0.0, 0.0), (1.0, 1.0)])]);
+    assert_eq!(curve_keys(&untouched_size), ["pressure"], "a straight Size curve follows the overall curve");
+    let (_, untouched_overall) = procreate([0.9, 0.0], &[("dynamicsPressureOverall", &[(0.0, 0.0), (1.0, 1.0)]), ("dynamicsPressureSizeCurve", &firm)]);
+    assert_eq!(curve_keys(&untouched_overall), ["pressure"], "a straight overall curve leaves Size's curve shared");
+
+    let (_, opacity_only) = procreate([0.0, 0.7], &[("dynamicsPressureOpacityCurve", &soft)]);
+    assert_eq!(curve_keys(&opacity_only), ["opacity@pressure"], "without Overall only Size's curve is shared");
+
+    let (_, size_only) = procreate([0.9, 0.7], &[("dynamicsPressureSizeCurve", &firm)]);
+    assert_eq!(curve_keys(&size_only), ["size@pressure"]);
+    assert!((pressure_response(&size_only, Opacity, 0.5) - 0.5).abs() < 0.02, "opacity without its own curve stays linear");
 }

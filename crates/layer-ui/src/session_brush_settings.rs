@@ -196,6 +196,21 @@ impl<R: CanvasRenderer> UiSession<R> {
                             .filter_map(|id| Some((id, tool_settings::value(&defaults, id)?)))
                             .filter(|&(id, default)| tool_settings::value(brush, id).is_some_and(|current| current != default)).collect()
                     };
+                    let curve_keys: Vec<_> = tool_settings::dynamics_of(base)
+                        .filter(|&(dynamic, _)| raw_base == id || dynamic == id)
+                        .map(|(dynamic, _)| crate::BrushCurveKey::Setting(dynamic))
+                        .collect();
+                    let curves_reset = self.mutate_session(|m| curve_keys.iter().fold(false, |reset, &key| m.tools.reset_curve(preset, key) | reset))?;
+                    if let Some(session) = self.brush_settings.as_mut()
+                        && session.curve_drag.as_ref().is_some_and(|drag| drag.preset == preset && curve_keys.contains(&drag.key))
+                    {
+                        session.curve_drag = None;
+                        session.curve_epoch = session.curve_epoch.wrapping_add(1);
+                    }
+                    if curves_reset {
+                        self.brush_history.break_coalescing();
+                        if edits.is_empty() { self.select_brush(preset)?; }
+                    }
                     self.edit_brush(edits)?;
                 }
                 self.observe_brush_values(preset);
@@ -290,9 +305,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.observe_brush_values(preset);
                 self.select_brush(preset)?;
             }
-            BrushSettingsAction::SetPenCurve { input, points } => {
+            BrushSettingsAction::SetPenCurve { key, points } => {
                 let preset = self.state.brush.preset;
-                self.try_mutate_session(|m| m.tools.set_curve(preset, input, points))?;
+                let input = key.input();
+                self.try_mutate_session(|m| m.tools.set_curve(preset, key, points))?;
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
                 if let Some(session) = self.brush_settings.as_mut() {
@@ -350,6 +366,30 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::OpenPenInput { input } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.open_inputs.insert(input);
+            }
+            BrushSettingsAction::ChooseCurve { input, key } => {
+                if key.input() != input {
+                    return Err("That curve belongs to another pen input".into());
+                }
+                let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
+                session.curve_choice.insert(input, key);
+                session.curve_drag = None;
+                session.curve_epoch = session.curve_epoch.wrapping_add(1);
+                self.reconfigure_active_brush()?;
+            }
+            BrushSettingsAction::UseSharedCurve { key } => {
+                let preset = self.state.brush.preset;
+                let changed = self.try_mutate_session(|m| m.tools.use_shared_curve(preset, key))?;
+                if let Some(session) = self.brush_settings.as_mut() {
+                    session.curve_choice.insert(key.input(), crate::BrushCurveKey::Input(key.input()));
+                    session.curve_drag = None;
+                    session.curve_epoch = session.curve_epoch.wrapping_add(1);
+                }
+                if changed {
+                    self.brush_history.break_coalescing();
+                    self.observe_brush_values(preset);
+                    self.select_brush(preset)?;
+                }
             }
             BrushSettingsAction::OpenPenDynamics { .. } => {}
             BrushSettingsAction::SetTipShape { target, .. } if self.one_tip_image(self.state.brush.preset, target) => {}
@@ -908,9 +948,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok(())
     }
 
-    pub(super) fn brush_input_curve_action(&mut self, input: crate::PenInput, action: crate::CurveEditorAction) -> GateResult<()> {
+    pub(super) fn brush_input_curve_action(&mut self, key: crate::BrushCurveKey, action: crate::CurveEditorAction) -> GateResult<()> {
         if let crate::CurveEditorAction::Gesture { action, .. } = action {
-            return self.brush_input_curve_action(input, *action);
+            return self.brush_input_curve_action(key, *action);
         }
         let preset = self.state.brush.preset;
         let Some(session) = self.brush_settings.as_mut() else {
@@ -918,9 +958,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         session.focused = true;
         session.undo_focus = true;
-        session.open_inputs.insert(input);
-        let stored_points = self.tools.curve_points(preset, input)?;
-        let active_drag = session.curve_drag.as_ref().is_some_and(|d| d.preset == preset && d.input == input);
+        session.open_inputs.insert(key.input());
+        let stored_points = self.tools.curve_points(preset, key)?;
+        let active_drag = session.curve_drag.as_ref().is_some_and(|d| d.preset == preset && d.key == key);
         let mut points = if active_drag {
             session.curve_drag.as_ref().unwrap().live_points.clone()
         } else {
@@ -958,10 +998,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                             }
                         };
                         if let Some(index) = index {
-                            session.curve_selected.insert(input, index);
+                            session.curve_selected.insert(key, index);
                             session.curve_drag = Some(brush_settings::BrushCurveDrag {
                                 preset,
-                                input,
+                                key,
                                 baseline,
                                 live_points: live,
                                 index: Some(index),
@@ -971,7 +1011,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                     ContactPhase::Move | ContactPhase::Up => {
-                        if let Some(drag) = session.curve_drag.as_mut().filter(|d| d.preset == preset && d.input == input)
+                        if let Some(drag) = session.curve_drag.as_mut().filter(|d| d.preset == preset && d.key == key)
                             && let Some(index) = drag.index
                             && index < drag.live_points.len()
                         {
@@ -997,7 +1037,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             }
                             if index > 0 && index + 1 < live.len() && crate::curve_editor::dragged_outside(point, drag.extent) {
                                 live.remove(index);
-                                session.curve_selected.remove(&input);
+                                session.curve_selected.remove(&key);
                                 drag.index = None;
                                 transient_changed = true;
                             } else if live[index] != next {
@@ -1009,7 +1049,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                             && let Some(drag) = session.curve_drag.take()
                         {
                             if drag.preset == preset
-                                && drag.input == input
+                                && drag.key == key
                                 && brush_settings::same_curve_points(&stored_points, &drag.baseline)
                                 && !brush_settings::same_curve_points(&drag.live_points, &drag.baseline)
                             {
@@ -1020,8 +1060,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                     }
                     ContactPhase::Cancel => {
-                        if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.input == input) {
-                            session.curve_selected.remove(&input);
+                        if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.key == key) {
+                            session.curve_selected.remove(&key);
                             transient_changed = true;
                         }
                     }
@@ -1032,16 +1072,16 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(());
                 }
                 if point_count.is_some_and(|count| count != points.len()) {
-                    if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.input == input) {
+                    if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.key == key) {
                         transient_changed = true;
                     }
-                    session.curve_selected.remove(&input);
+                    session.curve_selected.remove(&key);
                 } else if let Some(index) = super::effects::curves::hit(&points, point, extent)
                     && index > 0
                     && index + 1 < points.len()
                 {
                     points.remove(index);
-                    session.curve_selected.remove(&input);
+                    session.curve_selected.remove(&key);
                     session.curve_drag = None;
                     commit_points = Some(points);
                 }
@@ -1051,15 +1091,15 @@ impl<R: CanvasRenderer> UiSession<R> {
                     return Ok(());
                 }
                 if key_event == "Escape" {
-                    if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.input == input) {
-                        session.curve_selected.remove(&input);
+                    if session.curve_drag.take().is_some_and(|d| d.preset == preset && d.key == key) {
+                        session.curve_selected.remove(&key);
                         transient_changed = true;
                     }
-                } else if let Some(&index) = session.curve_selected.get(&input).filter(|&&i| i < points.len()) {
+                } else if let Some(&index) = session.curve_selected.get(&key).filter(|&&i| i < points.len()) {
                     if key_event == "Delete" || key_event == "Backspace" {
                         if index > 0 && index + 1 < points.len() {
                             points.remove(index);
-                            session.curve_selected.remove(&input);
+                            session.curve_selected.remove(&key);
                             session.curve_drag = None;
                             commit_points = Some(points);
                         }
@@ -1095,7 +1135,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if action_epoch != epoch {
                     return Ok(());
                 }
-                if let Some(&index) = session.curve_selected.get(&input).filter(|&&i| i < points.len()) {
+                if let Some(&index) = session.curve_selected.get(&key).filter(|&&i| i < points.len()) {
                     let current = match axis {
                         crate::CurveAxis::Input => f64::from(points[index][0]),
                         crate::CurveAxis::Output => f64::from(points[index][1]),
@@ -1112,14 +1152,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             crate::CurveEditorAction::Reset => {
                 self.brush_history.break_coalescing();
-                session.curve_selected.insert(input, 0);
+                session.curve_selected.insert(key, 0);
                 session.curve_drag = None;
                 reset = true;
             }
             crate::CurveEditorAction::Gesture { .. } => unreachable!(),
         }
         if reset {
-            if self.mutate_session(|m| m.tools.reset_curve(preset, input))? {
+            if self.mutate_session(|m| m.tools.reset_curve(preset, key))? {
                 self.observe_brush_values(preset);
                 self.select_brush(preset)?;
             } else {
@@ -1127,7 +1167,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.refresh_brush_settings();
             }
         } else if let Some(next_points) = commit_points {
-            self.try_mutate_session(|m| m.tools.set_curve(preset, input, next_points))?;
+            self.try_mutate_session(|m| m.tools.set_curve(preset, key, next_points))?;
             self.observe_brush_values(preset);
             self.select_brush(preset)?;
         } else if transient_changed {
@@ -1161,7 +1201,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }).ok_or("Unknown staged brush")?;
             let base = pb.base_preset()? as u32;
             let configured = crate::tool_settings::settled(base, crate::tools::ToolMemory::configured(
-                base, tools::defaults(tools::preset(base)?), &pb.settings, &pb.colors, &pb.curves,
+                base, tools::defaults(tools::preset(base)?), &pb.settings, &pb.colors, &pb.curves, None,
                 pb.images(), pb.brush_type, space,
             )?);
             (configured, tools::tool(base))
@@ -1409,7 +1449,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut live_curves;
         let curves = if let Some(drag) = session.curve_drag.as_ref().filter(|d| d.preset == preset) {
             live_curves = self.tools.curves.get(&preset).cloned().unwrap_or_default();
-            live_curves.insert(drag.input, drag.live_points.clone());
+            live_curves.insert(drag.key, crate::CurveChoice::Points(drag.live_points.clone()));
             &live_curves
         } else {
             self.tools.curves.get(&preset).unwrap_or(&empty_curves)

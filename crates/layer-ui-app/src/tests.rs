@@ -15273,6 +15273,65 @@ fn bs1_brush_settings_pen_section_edits_and_resets_each_input_curve() {
 }
 
 #[test]
+fn brush_settings_curve_menu_gives_a_setting_its_own_pressure_curve_and_rejoins_the_shared_one() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::{BrushCurveKey, BrushSettingsAction, BrushSettingsSection, CurveEditorTarget, PenInput};
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: 1 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    for setting in ["size", "flow"] {
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetPenAmount { setting: setting.into(), input: PenInput::Pressure, amount: 0.7 } }).unwrap();
+    }
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    let measure = built.actions.iter().find(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } })).unwrap().clone();
+    session.dispatch(measure).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+    let pen = session.state().brush_settings.as_ref().unwrap().sections.iter().position(|group| group.section == BrushSettingsSection::Pen).expect("a Pen section");
+    click_dialog(&mut host, &mut session, node(B::Sections, T::Option(pen)), &mut snap, 2_000_000);
+    let pressure = |session: &UiSession<DummyRenderer>| session.state().brush_settings.as_ref().unwrap().pen.active.iter()
+        .find(|active| active.input == PenInput::Pressure).cloned().unwrap();
+    let flow = BrushCurveKey::parse("flow@pressure").unwrap();
+
+    click_dialog(&mut host, &mut session, node(B::PenCurve(PenInput::Pressure), T::Activate), &mut snap, 3_000_000);
+    let popup = host.active_menu_popup().expect("the Curve menu opens");
+    let choose_flow = popup.items.iter().find_map(|item| match &item.action {
+        Some(UiAction::ToolbarEdit { action, .. }) if matches!(action.as_ref(), UiAction::BrushSettings { action: BrushSettingsAction::ChooseCurve { key, .. } } if *key == flow) => item.action.clone(),
+        _ => None,
+    }).expect("Flow is in the Curve menu");
+    let _ = host.close_menu_popup();
+    session.dispatch(choose_flow).unwrap();
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
+    assert_eq!(pressure(&session).curve_target, CurveEditorTarget::BrushInput { key: flow });
+
+    let at = node_center(&mut host, node(B::Curve(PenInput::Pressure), T::Surface));
+    let to = [at[0] + 12.0, at[1] + 30.0];
+    for (step, (phase, point)) in [(ContactPhase::Down, at), (ContactPhase::Move, to), (ContactPhase::Up, to)].into_iter().enumerate() {
+        let t = 5_000_000 + step as u64 * 100_000;
+        let actions: Vec<_> = host.pointer_event(phase, PointerButton::Primary, point, viewport, t).into_ui_actions().collect();
+        for action in actions { session.dispatch(action).unwrap(); }
+        publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, t + 50_000);
+    }
+    let own = pressure(&session);
+    assert!(own.curve_changed, "the drag gives Flow its own curve");
+    assert!(own.curve_menu.as_ref().and_then(|menu| menu.use_shared.as_ref()).is_some());
+    let tree = host.build_accessibility_tree();
+    assert!(tree.nodes.iter().any(|(id, _)| *id == node(B::PenSharedCurve(PenInput::Pressure), T::Activate)), "Use shared curve is on screen");
+
+    click_dialog(&mut host, &mut session, node(B::PenSharedCurve(PenInput::Pressure), T::Activate), &mut snap, 7_000_000);
+    let rejoined = pressure(&session);
+    assert_eq!(rejoined.curve_target, CurveEditorTarget::BrushInput { key: PenInput::Pressure.into() });
+    assert!(rejoined.curve_menu.unwrap().use_shared.is_none());
+}
+
+#[test]
 fn pc1_pc3_calibration_resets_from_the_footer_lead_and_tilt_puts_sensitivity_and_direction_on_one_row() {
     use crate::calibration::CalibrationItem as C;
     use crate::dialogs::DialogItem;

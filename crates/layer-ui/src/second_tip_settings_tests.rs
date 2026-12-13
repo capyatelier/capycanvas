@@ -175,7 +175,7 @@ fn brush_files_hold_a_second_tip_only_in_version_two() {
         assert!(crate::brush_pack::parse_manifest_strict(&file(2, extra.clone())).is_ok(), "version 2 reads {extra}");
     }
     assert!(crate::brush_pack::parse_manifest_strict(&file(1, serde_json::json!({}))).is_ok());
-    assert!(matches!(crate::brush_pack::parse_manifest_strict(&file(3, serde_json::json!({}))), Err(crate::brush_pack::ManifestError::UnsupportedVersion)));
+    assert!(matches!(crate::brush_pack::parse_manifest_strict(&file(4, serde_json::json!({}))), Err(crate::brush_pack::ManifestError::UnsupportedVersion)));
     let read = crate::brush_pack::parse_manifest_strict(&file(2, second)).unwrap();
     assert_eq!(read.brushes[0].second_tip, Some(leaf_tip()));
 }
