@@ -1625,12 +1625,16 @@ impl TreeBuildContext<'_> {
                 SectionClassification::GroupBoundary => {
                     frame_stack.push(Vec::new());
                 }
+                SectionClassification::OpenGroup | SectionClassification::ClosedGroup
+                    if frame_stack.len() == 1 =>
+                {
+                    self.report.push_layer(ReportKind::DamagedLayerSkipped, None, rec.name(), !rec.is_visible());
+                }
+                SectionClassification::Unknown(_) if !layer_has_stored_pixels(rec) => {
+                    self.report.push_layer(ReportKind::DamagedLayerSkipped, None, rec.name(), !rec.is_visible());
+                }
                 SectionClassification::OpenGroup | SectionClassification::ClosedGroup => {
-                    let children = if frame_stack.len() > 1 {
-                        frame_stack.pop().unwrap_or_default()
-                    } else {
-                        Vec::new()
-                    };
+                    let children = frame_stack.pop().unwrap_or_default();
                     let current_depth = frame_stack.len();
                     let is_artboard = rec.block(b"artb").is_some()
                         || rec.block(b"artd").is_some()

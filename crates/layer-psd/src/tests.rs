@@ -2083,6 +2083,29 @@ fn damaged_layer_section_salvages_and_deep_groups_flatten() {
 }
 
 #[test]
+fn an_invalid_group_divider_keeps_the_group_contents_without_empty_structural_layers() {
+    let layer = |name: &str| LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(vec![9, 8, 7, 255]));
+    let mut b = PsdBuilder::new(1, 1);
+    b.begin_group(GroupSpec::new("Group"));
+    b.push_layer(layer("A"));
+    b.push_layer(layer("B"));
+    b.end_group().unwrap();
+    b.composite(PixelData::Rgba8(vec![9, 8, 7, 255]));
+    let mut file = b.build().unwrap();
+    let divider = &mut file.layer_info.as_mut().unwrap().layers[0];
+    assert_eq!(divider.section_type(), SectionType::BoundingDivider);
+    divider.blocks.retain(|block| &block.key != b"lsct");
+    divider.blocks.push(TaggedBlock::section_divider(SectionType::Unknown(0xcafe_babe), None, None));
+    let divider_name = divider.name();
+
+    let out = default_import(&file.to_bytes().unwrap());
+    let names: Vec<String> = root_occurrences(&out.document).iter().map(|occ| occ.name.to_string()).collect();
+    assert_eq!(names, ["B", "A"]);
+    let skipped: Vec<_> = out.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.clone().unwrap_or_default())).collect();
+    assert_eq!(skipped, [(ReportKind::DamagedLayerSkipped, divider_name), (ReportKind::DamagedLayerSkipped, "Group".to_string())]);
+}
+
+#[test]
 fn groups_nested_past_the_graph_depth_splice_their_contents_into_the_deepest_kept_group() {
     let layer = |name: &str| LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(vec![9, 8, 7, 255]));
     let mut b = PsdBuilder::new(1, 1);
