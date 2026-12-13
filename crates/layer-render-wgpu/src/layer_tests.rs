@@ -970,19 +970,34 @@ fn strand_ink_pressed_harder_mid_stroke_fills_in_at_once() {
     assert!(pressed < light * 0.25, "pressing harder fills the strands within half a diameter: {pressed} against {light}");
 }
 
+fn flat_nib_edge_softness(brush: layer_core::BrushSnapshot, pressure: [f32; 2]) -> Vec<(u8, usize)> {
+    let pixels = ink_stroke(brush, 64, |t| Point { x: 20. + 216. * t, y: 128. }, |t| pressure[0] + (pressure[1] - pressure[0]) * t);
+    [100usize, 128, 156].map(|x| {
+        let column: Vec<u8> = (0..256).map(|y| pixels[(y * 256 + x) * 4 + 3]).collect();
+        let full = column.iter().copied().max().unwrap();
+        (full, column.iter().filter(|&&a| a > full / 10 && a < full - full / 10).count())
+    }).to_vec()
+}
+
 #[test]
-fn an_angled_flat_nib_sweeps_edges_about_a_pixel_soft() {
+fn an_angled_flat_nib_at_full_hardness_sweeps_edges_about_a_pixel_soft() {
     for accumulation in [layer_core::BrushAccumulation::Uniform, layer_core::BrushAccumulation::Flow] {
         for pressure in [[0.8, 0.8], [0.3, 1.0]] {
             let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen);
             brush.rendering.accumulation = accumulation;
-            let pixels = ink_stroke(brush, 64, |t| Point { x: 20. + 216. * t, y: 128. }, |t| pressure[0] + (pressure[1] - pressure[0]) * t);
-            for x in [100usize, 128, 156] {
-                let column: Vec<u8> = (0..256).map(|y| pixels[(y * 256 + x) * 4 + 3]).collect();
-                let full = column.iter().copied().max().unwrap();
-                let soft = column.iter().filter(|&&a| a > full / 10 && a < full - full / 10).count();
-                assert!(full > 200 && soft <= 4, "{accumulation:?} pressure {pressure:?} column {x}: {soft} partly covered pixels under {full}");
+            brush.hardness = 1.0;
+            for (full, soft) in flat_nib_edge_softness(brush, pressure) {
+                assert!(full > 200 && soft <= 4, "{accumulation:?} pressure {pressure:?}: {soft} partly covered pixels under {full}");
             }
+        }
+    }
+}
+
+#[test]
+fn calligraphy_pen_draws_edges_between_crisp_and_soft() {
+    for pressure in [[0.8, 0.8], [0.3, 1.0]] {
+        for (full, soft) in flat_nib_edge_softness(layer_core::default_brush(layer_core::DefaultBrushPreset::CalligraphyPen), pressure) {
+            assert!(full > 200 && (3..=5).contains(&soft), "pressure {pressure:?}: {soft} partly covered pixels under {full}");
         }
     }
 }

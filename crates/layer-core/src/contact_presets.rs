@@ -144,6 +144,7 @@ pub(crate) fn contact_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             brush.angle_radians = -0.65;
             // A held, angled nib changes width with drawing direction.
             brush.shape.follow_direction = 0.0;
+            brush.hardness = 0.7;
             model.edge_roughness = 0.03;
         }
         AntiquePen => {
