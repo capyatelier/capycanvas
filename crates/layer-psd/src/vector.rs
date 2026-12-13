@@ -209,7 +209,14 @@ pub fn try_build_vector_shape(
 
     let vector = VectorObject::from_records(records);
     vector.validate().ok()?;
-    Some(vector)
+    let stored = rec.rect;
+    let meets_stored_pixels = vector.bounds().is_some_and(|[x0, y0, x1, y1]| {
+        f64::from(stored.left) < x1
+            && f64::from(stored.right) > x0
+            && f64::from(stored.top) < y1
+            && f64::from(stored.bottom) > y0
+    });
+    (stored.is_empty() || meets_stored_pixels).then_some(vector)
 }
 
 fn parse_solid_shape_fill(

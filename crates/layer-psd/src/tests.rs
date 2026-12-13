@@ -2929,6 +2929,36 @@ fn combined_shape_components_fill_their_union() {
 }
 
 #[test]
+fn shape_whose_stored_pixels_lie_elsewhere_keeps_them_where_they_are() {
+    let mut file = single_layer_file_with_blocks(
+        16,
+        16,
+        "Moved",
+        vec![
+            vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), 0),
+            soco_block(0.0, 0.0, 0.0),
+        ],
+        false,
+    );
+    let rec = &mut file.layer_info.as_mut().unwrap().layers[0];
+    rec.rect = Rect::from_xywh(200, 120, 4, 4);
+    for id in [0i16, 1, 2, CHANNEL_TRANSPARENCY] {
+        rec.channels.push(
+            ChannelData::encode(id, Compression::Raw, &[255u8; 16], 4, 4, 8, Version::Psd).unwrap(),
+        );
+    }
+    let out = default_import(&file.to_bytes().unwrap());
+    assert!(
+        out.report.items.iter().any(|i| i.kind == ReportKind::ShapeAsPixels),
+        "{:?}",
+        out.report.items
+    );
+    let occ = root_occurrences(&out.document)[0];
+    assert!(matches!(occ.content, OccurrenceContent::Paint(_)));
+    assert_eq!(occ.offset, [200, 120]);
+}
+
+#[test]
 fn shape_stroke_widths_in_points_follow_the_document_resolution() {
     let stroke_width = |width: DVal| {
         let mut file = single_layer_file_with_blocks(
