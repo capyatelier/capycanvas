@@ -8,6 +8,39 @@ import { fileURLToPath } from "node:url";
 import test from "node:test";
 
 const root = fileURLToPath(new URL("../../", import.meta.url));
+
+test("the revision follows the checkout and build overrides without leaking into public releases", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "capy-revision-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "Cargo.toml"), `[package]
+name = "revision-check"
+version = "0.0.0"
+edition = "2024"
+[[bin]]
+name = "revision-check"
+path = "main.rs"
+[dependencies]
+layer-build-info = { path = ${JSON.stringify(join(root, "crates/layer-build-info"))} }
+`);
+  writeFileSync(join(dir, "main.rs"), 'fn main() { print!("{}", layer_build_info::revision()) }');
+  const env = { ...process.env, CARGO_TARGET_DIR: join(dir, "target") };
+  delete env.CAPY_SOURCE_REVISION;
+  delete env.CAPY_PUBLIC_RELEASE;
+  function revision(overrides) {
+    const result = spawnSync("cargo", ["run", "--offline", "--quiet"], {
+      cwd: dir, env: { ...env, ...overrides }, encoding: "utf8",
+    });
+    assert.equal(result.status, 0, result.stderr);
+    return result.stdout;
+  }
+  const checkout = spawnSync("sh", [join(root, "tools/build/source-revision.sh")], { encoding: "utf8" });
+  assert.equal(checkout.status, 0, checkout.stderr);
+  assert.equal(revision({}), checkout.stdout.trim());
+  assert.equal(revision({ CAPY_SOURCE_REVISION: "123456789*" }), "123456789*");
+  assert.equal(revision({ CAPY_SOURCE_REVISION: "123456789*", CAPY_PUBLIC_RELEASE: "true" }), "");
+  assert.equal(revision({}), checkout.stdout.trim());
+});
+
 let defaultLinuxTarget;
 try {
   accessSync("/mnt/localssd", constants.W_OK);

@@ -8,6 +8,7 @@ members = [
     "crates/layer-engine",
     "crates/layer-render-wgpu",
     "crates/layer-bench",
+    "crates/layer-build-info",
     "crates/layer-ui",
     "crates/display-geometry",
     "crates/error-sink",

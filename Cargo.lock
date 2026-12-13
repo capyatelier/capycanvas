@@ -1894,6 +1894,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "layer-build-info"
+version = "1.2.0"
+
+[[package]]
 name = "layer-canvas-host"
 version = "1.2.0"
 dependencies = [
@@ -2099,6 +2103,7 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "futures-util",
+ "layer-build-info",
  "layer-color",
  "layer-core",
  "layer-engine",

@@ -12,6 +12,7 @@ fluent-bundle = "0.16"
 unic-langid = "0.9"
 unicode-normalization = "0.1"
 sha2 = "0.10"
+layer-build-info = { path = "../layer-build-info" }
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }
 layer-engine = { path = "../layer-engine" }

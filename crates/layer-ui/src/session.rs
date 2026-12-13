@@ -2659,7 +2659,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             ..crate::stats::view(telemetry, self.localization())
         };
         view.report = crate::stats::report(&view.rows, adapter.as_deref(), &crate::stats::Environment {
-            version: crate::settings::version_label(env!("CAPY_BUILD_REVISION"), cfg!(debug_assertions)),
+            version: crate::settings::build_version(),
             platform: self.state.platform,
             phone: self.phone_layout().is_some(),
             window: self.state.camera.viewport,
