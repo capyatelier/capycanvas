@@ -4696,7 +4696,7 @@ impl FramePaceState {
                 if self.next_deadline_ns == 0 {
                     let plan = plan_canvas_deadline(
                         clock, ctx.now_ns, ctx.navigating,
-                        ctx.stroke_pacing, ctx.now_ns, |_, _| 0,
+                        ctx.stroke_pacing, ctx.now_ns, 0,
                     );
                     if should_expedite_pen_down(idle_pen_down, false, plan.deadline, ctx.now_ns, ctx.period_ns) {
                         *immediate_expedite = true;
@@ -4749,25 +4749,15 @@ impl FramePaceState {
                 {
                     (next_grid, self.last_lead)
                 } else {
+                    let not_before = if clock.immediate() {
+                        ctx.now_ns.saturating_add(ctx.period_ns)
+                    } else {
+                        let stroke_guard = !ctx.navigating && (self.last_lead.is_some_and(|lead| lead.stroke) || stroke);
+                        stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, clock.presentation(render_now_ns))
+                    };
                     let plan = plan_canvas_deadline(
                         clock, ctx.now_ns, ctx.navigating,
-                        stroke, render_now_ns.saturating_add(ctx.period_ns),
-                        |lead, learned| if clock.immediate() {
-                            ctx.now_ns.saturating_add(ctx.period_ns)
-                        } else {
-                            let stroke_guard = !ctx.navigating && (self.last_lead.is_some_and(|lead| lead.stroke) || stroke);
-                            let floor = if learned {
-                                clock.presentation(render_now_ns)
-                            } else {
-                                render_now_ns.saturating_add(ctx.period_ns * 3 / 4)
-                            };
-                            let not_before = stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, floor);
-                            if !learned && render_now_ns >= self.next_deadline_ns && self.last_lead.is_some_and(|last| last.stroke == stroke && lead < last.ns) {
-                                not_before.max(next_grid)
-                            } else {
-                                not_before
-                            }
-                        },
+                        stroke, render_now_ns.saturating_add(ctx.period_ns), not_before,
                     );
                     (plan.deadline, plan.lead)
                 };
@@ -4795,7 +4785,7 @@ impl FramePaceState {
                     let not_before = if clock.immediate() { ctx.now_ns.saturating_add(ctx.period_ns) } else { 0 };
                     let plan = plan_canvas_deadline(
                         clock, ctx.now_ns, ctx.navigating,
-                        ctx.stroke_pacing, ctx.now_ns + FRAME_NS, |_, _| not_before,
+                        ctx.stroke_pacing, ctx.now_ns + FRAME_NS, not_before,
                     );
                     self.last_lead = plan.lead;
                     self.next_deadline_ns = plan.deadline;
@@ -6935,116 +6925,24 @@ mod tests {
 
     #[test]
     fn a_frame_lead_that_shrinks_mid_gesture_waits_for_the_next_refresh() {
-        for stroke in [false, true] {
-            for first_work in [5_000_000, 1_500_000] {
-                frames_with_a_shrinking_lead_aim_one_refresh_apart(stroke, first_work);
-            }
-        }
-    }
-
-    fn frames_with_a_shrinking_lead_aim_one_refresh_apart(stroke: bool, first_work: u64) {
         let (period, phase) = (8_333_333, 10_000_000_000);
         let clock = FrameClock::default();
         clock.observe_target(phase, phase - 2_000_000, period);
-        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: !stroke, stroke_pacing: stroke, fresh_input: false };
+        clock.observe_draw_work(5_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
         let mut pace = FramePaceState::default();
         let mut expedite = false;
         let mut now = phase + 100_000;
         let mut targets = Vec::new();
-        let mut ready_frames = std::collections::VecDeque::new();
-        let long_lead = clock.lead(period, stroke);
         while targets.len() < 24 {
-            while let Some((paced, ready)) = ready_frames.pop_front_if(|(_, ready): &mut (layer_canvas_host::pacing::PacedFrame, u64)| *ready <= now) {
-                clock.frame_ready(&paced, ready);
-            }
             if pace.should_render(&clock, Demand::Work, ctx(now), false, &mut expedite) {
-                let (aim, _) = clock.aim(now, Some(Scheduled { start_ns: now, lead: pace.last_lead.unwrap() }), false);
-                targets.push(aim.target_ns);
-                let work = if targets.len() == 1 { first_work } else { 500_000 };
-                ready_frames.push_back((layer_canvas_host::pacing::PacedFrame::new(aim.paced.unwrap()), now + work));
+                targets.push(clock.presentation(now));
+                clock.observe_draw_work(500_000);
                 pace.arm_after_render(&clock, Demand::Work, ctx(now + 200_000), now, false);
             }
             now = pace.next_deadline_ns.max(now + 1);
         }
-        assert!(clock.lead(period, stroke) < long_lead, "the lead shrank");
-        assert!(targets.windows(2).all(|pair| pair[1] - pair[0] == period), "stroke {stroke}, first work {first_work}, frame targets: {targets:?}");
-    }
-
-    #[test]
-    fn until_the_lead_is_learned_the_next_frame_starts_three_quarters_of_a_refresh_after_the_last() {
-        let period = 8_000_000;
-        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
-        let rearm = |clock: FrameClock, deadline_ns: u64| {
-            clock.observe_target(1_008_000_000, deadline_ns, period);
-            let mut pace = FramePaceState::default();
-            pace.arm_after_render(&clock, Demand::Work, ctx(1_000_100_000), 1_000_000_000, false);
-            pace.next_deadline_ns
-        };
-        assert_eq!(rearm(FrameClock::default(), 1_006_000_000), 1_006_000_000);
-        assert_eq!(rearm(FrameClock::default(), 1_005_999_999), 1_013_999_999);
-        let clock = FrameClock::default();
-        clock.observe_target(1_008_000_000, 1_005_000_000, period);
-        let mut pace = FramePaceState::default();
-        pace.arm_after_render(&clock, Demand::Work, PaceContext { navigating: false, stroke_pacing: true, ..ctx(1_000_100_000) }, 1_000_000_000, false);
-        assert_eq!(pace.next_deadline_ns, 1_005_000_000, "a stroke keeps its half-refresh guard");
-    }
-
-    #[test]
-    fn a_learned_lead_keeps_the_wait_for_the_next_presentation() {
-        use layer_canvas_host::pacing::{FrameAim, FrameFeedback, PaceTarget};
-        let period = 8_000_000;
-        for stroke in [false, true] {
-            let clock = FrameClock::default();
-            clock.observe(period, period);
-            for frame in 2..40 {
-                let vblank = frame * period;
-                let lead = clock.lead(period, stroke);
-                let frame = FrameFeedback::new(FrameAim { target_ns: 0, paced: Some(PaceTarget { presentation_ns: vblank, period_ns: period, start_ns: vblank - lead, stroke }) });
-                clock.frame_ready(frame.paced.as_ref().unwrap(), vblank - lead + 1_000_000);
-                clock.presented(vblank, period, &frame);
-            }
-            let (learned, is_learned) = clock.lead_and_learned(period, stroke);
-            assert!(is_learned && learned < period / 4, "learned {learned}");
-            let mut pace = FramePaceState { next_deadline_ns: 1_004_750_000, timer_armed: true, timer_is_frame_pace: true, last_lead: Some(Lead { stroke, ns: 11_250_000 }) };
-            let ctx = PaceContext { now_ns: 1_004_950_000, period_ns: period, navigating: !stroke, stroke_pacing: stroke, fresh_input: false };
-            pace.arm_after_render(&clock, Demand::Work, ctx, 1_004_750_000, false);
-            assert_eq!(pace.next_deadline_ns, 1_016_000_000 - learned, "stroke {stroke}");
-            if !stroke {
-                let mut fresh = FramePaceState::default();
-                fresh.arm_after_render(&clock, Demand::Work, PaceContext { now_ns: 1_000_300_000, ..ctx }, 1_000_100_000, false);
-                assert_eq!(fresh.next_deadline_ns, 1_016_000_000 - learned);
-            }
-        }
-    }
-
-    #[test]
-    fn ink_drawn_before_its_timer_keeps_the_next_refresh_when_the_lead_shrinks() {
-        use layer_canvas_host::pacing::{PaceTarget, PacedFrame};
-        let period = 8_333_333;
-        let clock = FrameClock::default();
-        clock.observe_target(1_000_000_000 + period, 1_000_000_000 + period - 4_000_000, period);
-        clock.frame_ready(&PacedFrame::new(PaceTarget { presentation_ns: 0, period_ns: period, start_ns: 0, stroke: true }), 3_800_000);
-        let mut pace = FramePaceState { next_deadline_ns: 1_004_333_333, timer_armed: true, timer_is_frame_pace: true, last_lead: Some(Lead { stroke: true, ns: 12_333_333 }) };
-        let ctx = PaceContext { now_ns: 1_001_700_000, period_ns: period, navigating: false, stroke_pacing: true, fresh_input: false };
-        pace.arm_after_render(&clock, Demand::Work, ctx, 1_001_500_000, false);
-        assert_eq!((pace.next_deadline_ns, pace.last_lead.unwrap().ns), (1_000_000_000 + 2 * period - 7_800_000, 7_800_000));
-    }
-
-    #[test]
-    fn a_stale_long_lead_holds_the_next_frame_back_one_refresh_at_most() {
-        use layer_canvas_host::pacing::{PaceTarget, PacedFrame};
-        let period = 10_000_000;
-        let clock = FrameClock::default();
-        clock.observe_target(1_010_000_000, 1_000_000_000, period);
-        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
-        let target = |start_ns| PaceTarget { presentation_ns: 0, period_ns: period, start_ns, stroke: false };
-        clock.frame_ready(&PacedFrame::new(target(0)), 40_000_000);
-        let mut pace = FramePaceState::default();
-        pace.arm_after_render(&clock, Demand::Work, ctx(1_000_200_000), 1_000_000_000, false);
-        assert_eq!((pace.next_deadline_ns, pace.last_lead.unwrap().ns), (1_010_000_000, 50_000_000));
-        clock.frame_ready(&PacedFrame::new(target(1_000_000_000)), 1_002_000_000);
-        pace.arm_after_render(&clock, Demand::Work, ctx(1_010_200_000), 1_010_000_000, false);
-        assert_eq!((pace.next_deadline_ns, pace.last_lead.unwrap().ns), (1_028_000_000, 12_000_000));
+        assert!(targets.windows(2).all(|pair| pair[1] - pair[0] == period), "frame targets: {targets:?}");
     }
 
     #[test]

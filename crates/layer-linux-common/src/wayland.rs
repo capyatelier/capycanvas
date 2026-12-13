@@ -226,6 +226,9 @@ impl Child {
     pub fn feedback_pending(&self) -> bool {
         self.state.feedback_pending != 0
     }
+    pub fn observe_draw_work(&self, elapsed_ns: u64) {
+        self.state.clock.observe_draw_work(elapsed_ns);
+    }
 
     pub fn launch_frame(&self, completion: Arc<LaunchCompletion>) {
         self.surface.frame(&self.events.handle(), LaunchFrame(completion));
@@ -280,6 +283,7 @@ impl CanvasSurface for Child {
     fn take_camera_feedback(&mut self) -> Vec<(u64, [f32; 6], u64, u64, Option<usize>)> { Child::take_camera_feedback(self) }
     fn feedback_pending(&self) -> bool { Child::feedback_pending(self) }
     fn watching_display(&self) -> bool { Child::watching_display(self) }
+    fn observe_draw_work(&self, elapsed_ns: u64) { Child::observe_draw_work(self, elapsed_ns) }
     fn set_clock(&mut self, clock: Arc<FrameClock>) { Child::set_clock(self, clock) }
     fn has_viewport(&self) -> bool { Child::has_viewport(self) }
     fn geometry(&mut self, geometry: Geometry) -> bool { Child::geometry(self, geometry) }

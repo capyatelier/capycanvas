@@ -280,6 +280,10 @@ impl CanvasSurface for Win32CanvasSurface {
         true
     }
 
+    fn observe_draw_work(&self, elapsed_ns: u64) {
+        self.clock.observe_draw_work(elapsed_ns);
+    }
+
     fn set_clock(&mut self, clock: Arc<FrameClock>) {
         self.clock = clock;
         self.poll_timing(qpc_now_ns());

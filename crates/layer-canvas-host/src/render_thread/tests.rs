@@ -1219,7 +1219,7 @@ fn a_frame_refused_for_memory_drops_its_contact_and_the_worker_paints_the_next()
             let frame = match commands.try_recv() { Ok(Command::Frame(frame, _)) => Some(frame), Ok(_) => continue, Err(_) => None };
             let last = frame.is_none();
             let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report) { Ok(true) } else {
-                match submit_frame(renderer, frame, &report) {
+                match submit_frame(renderer, frame, &mut std::time::Instant::now(), &report) {
                     std::task::Poll::Pending => Ok(false),
                     std::task::Poll::Ready(result) => result.map(|_| true),
                 }
@@ -1387,7 +1387,7 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
         let frame = match commands.try_recv() { Ok(Command::Frame(frame, _)) => Some(frame), Ok(_) => continue, Err(_) => None };
         let last = frame.is_none();
         let admitted = admit_frame(frame, pending, |frame| if frame.withdraw_refused(&report) { Ok(true) } else {
-            match submit_frame(renderer, frame, &report) {
+            match submit_frame(renderer, frame, &mut std::time::Instant::now(), &report) {
                 std::task::Poll::Pending => Ok(false),
                 std::task::Poll::Ready(result) => result.map(|_| true),
             }
@@ -1425,6 +1425,26 @@ fn a_contact_queued_behind_a_refused_stroke_end_keeps_its_dabs_and_the_refused_s
     assert!(engine.undo().unwrap() && engine.undo().unwrap() && engine.checkpoint() == checkpoint, "each contact is one history entry");
 }
 
+#[derive(Default)]
+struct TimedRenderer { ready: bool, readiness: Duration, work: Duration, submissions: usize }
+impl CanvasRenderer for TimedRenderer {
+    fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+    fn end_wash(&mut self, _: SourceTarget, _: layer_core::raster::RasterIdentity) {}
+    fn set_display_rate(&mut self, _: u32) {}
+    type Error = BackendError;
+    fn submission_turn(&mut self, packet: FramePacket<'_>, _: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
+        std::thread::sleep(self.readiness);
+        if self.ready { layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet)) } else { layer_render::SubmissionTurn::Held }
+    }
+    fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+    fn prepare_asset(&mut self, _: &AssetId, _: HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+    fn release_asset(&mut self, _: &AssetId) {}
+    fn submit(&mut self, _: FramePacket<'_>) -> Result<(), Self::Error> {
+        std::thread::sleep(self.work);
+        self.submissions += 1;
+        Ok(())
+    }
+}
 fn timed_packet(document: &layer_core::Document) -> FramePacket<'_> {
     FramePacket {
         time_seconds: 0., view: ViewState { width_px: 32, height_px: 24, document_to_surface: [1., 0., 0., 1., 0., 0.] },
@@ -1433,6 +1453,29 @@ fn timed_packet(document: &layer_core::Document) -> FramePacket<'_> {
         composite_all: false, blend_space: Default::default(),
     }
 }
+
+#[test]
+fn a_ready_frame_observes_its_submission_but_not_its_readiness() {
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let mut renderer = TimedRenderer { ready: true, readiness: Duration::from_millis(40), work: Duration::from_millis(5), ..Default::default() };
+    let mut draw_start = std::time::Instant::now();
+    assert_eq!(submit_ready_frame(&mut renderer, timed_packet(&document), None, &mut draw_start, &FrameReport::default()), std::task::Poll::Ready(Ok(None)));
+    let observed = draw_start.elapsed();
+    assert_eq!(renderer.submissions, 1);
+    assert!(observed >= Duration::from_millis(5) && observed < Duration::from_millis(40), "observed draw work {observed:?}");
+}
+
+#[test]
+fn a_pending_frame_submits_nothing_and_keeps_its_draw_start() {
+    let document = layer_ui::new_drawing(32, 24, &layer_ui::Localizer::shared(layer_ui::UiLanguage::English)).unwrap();
+    let mut renderer = TimedRenderer { readiness: Duration::from_millis(5), ..Default::default() };
+    let started = std::time::Instant::now();
+    let mut draw_start = started;
+    assert_eq!(submit_ready_frame(&mut renderer, timed_packet(&document), None, &mut draw_start, &FrameReport::default()), std::task::Poll::Pending);
+    assert_eq!(renderer.submissions, 0);
+    assert_eq!(draw_start, started);
+}
+
 
 fn first_preview_at_the_gpu_worker_boundary(pattern: bool, fit: bool) {
     let extent = [1100, 700];
@@ -1976,6 +2019,7 @@ impl CanvasSurface for QuietSurface {
         false
     }
     fn watching_display(&self) -> bool { false }
+    fn observe_draw_work(&self, _: u64) {}
     fn set_clock(&mut self, _: Arc<FrameClock>) {}
     fn has_viewport(&self) -> bool { true }
     fn geometry(&mut self, _: Geometry) -> bool { false }
@@ -2476,33 +2520,6 @@ fn a_stopped_worker_reports_its_undrawn_frames_so_the_ui_stops_yielding_to_them(
     let reports = reports.lock().unwrap().clone();
     assert_eq!(reports.iter().filter(|&&report| report == 1).count(), 1, "the frame reached the worker's queue: {reports:?}");
     assert_eq!(reports.iter().sum::<isize>(), 0, "a frame the stopped worker never drew no longer counts as due: {reports:?}");
-}
-
-#[test]
-fn a_frame_held_in_present_times_only_its_own_work_for_the_start_lead() {
-    let mut harness = QuietWorker::start([256, 256], false);
-    let (clock, monotonic_ns) = (harness.worker.clock.clone(), harness.worker.platform.monotonic_ns);
-    let (period, latch) = (8_333_333, 2_000_000);
-    let vblank = monotonic_ns() + period;
-    clock.set_present_timing(PresentTiming::Vsync);
-    clock.observe(vblank, period);
-    clock.observe_target(vblank, vblank - latch, period);
-    harness.present_ms.store(40, Ordering::Release);
-    for frame in 1..=3 {
-        let now = monotonic_ns();
-        harness.worker.aim_frame(now, Some(crate::pacing::Scheduled { start_ns: now, lead: crate::pacing::Lead { stroke: false, ns: clock.lead(period, false) } }), false);
-        harness.view.document_to_surface[4] = frame as f32;
-        harness.submit_doc(&[], false);
-        harness.presented_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while clock.lead(period, false) == latch + period && std::time::Instant::now() < deadline {
-        let _ = harness.worker.ready();
-        let _ = harness.woke_rx.recv_timeout(Duration::from_millis(5));
-    }
-    let work = clock.lead(period, false) - latch;
-    harness.stop();
-    assert!(work != period && work < 40_000_000, "a frame held 40 ms in present measured {work} ns of work");
 }
 
 #[test]
@@ -3241,6 +3258,7 @@ fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized
         fn screen_color(&self) -> (u64, layer_color::screen::ScreenColor) { (0, Default::default()) }
         fn feedback_pending(&self) -> bool { false }
         fn watching_display(&self) -> bool { false }
+        fn observe_draw_work(&self, _: u64) {}
         fn set_clock(&mut self, _: Arc<FrameClock>) {}
         fn has_viewport(&self) -> bool { true }
         fn geometry(&mut self, geometry: Geometry) -> bool {

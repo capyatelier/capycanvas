@@ -311,6 +311,9 @@ impl CanvasSurface for HeadlessCanvasSurface {
         false
     }
 
+    fn observe_draw_work(&self, elapsed_ns: u64) {
+        self.frame_clock.observe_draw_work(elapsed_ns);
+    }
 
     fn set_clock(&mut self, clock: Arc<FrameClock>) {
         self.frame_clock = clock;
