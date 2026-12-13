@@ -1941,23 +1941,23 @@ fn parse_gradient_fill(
     let reverse = desc.get_bool("Rvrs").unwrap_or(false);
     let raw_scale = desc.get_number("Scl ").unwrap_or(100.0);
     let angle = (desc.get_number("Angl").unwrap_or(90.0) as f32).clamp(-180.0, 180.0);
-    let Some(ratio) = gradient_fill_psd_scale_ratio(capy_style, angle, canvas_size) else {
+    let offset = desc.get_object("Ofst");
+    let offset = ["Hrzn", "Vrtc"].map(|key| offset.and_then(|o| o.get_number(key)).unwrap_or(0.0));
+    let Some([angle, scale, cx, cy]) = gradient_fill_on_pixel_grid(
+        capy_style,
+        angle,
+        raw_scale,
+        offset.map(|o| 50.0 + o),
+        canvas_size,
+    ) else {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     };
-    let scale = (raw_scale / ratio) as f32;
-    if !(10.0..=400.0).contains(&scale) {
+    if !(10.0..=400.0).contains(&scale)
+        || !(0.0..=100.0).contains(&cx)
+        || !(0.0..=100.0).contains(&cy)
+    {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     }
-    let (cx, cy) = if let Some(offset) = desc.get_object("Ofst") {
-        let hx = 50.0 + offset.get_number("Hrzn").unwrap_or(0.0) as f32;
-        let vy = 50.0 + offset.get_number("Vrtc").unwrap_or(0.0) as f32;
-        if !(0.0..=100.0).contains(&hx) || !(0.0..=100.0).contains(&vy) {
-            return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-        }
-        (hx, vy)
-    } else {
-        (50.0, 50.0)
-    };
     let Some(grad_desc) = desc.get_object("Grad") else {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     };
@@ -2686,6 +2686,40 @@ fn serialize_solid_color(
     let mut bytes = VersionedDescriptor::new(desc).to_bytes();
     pad_to_4(&mut bytes);
     Some(vec![(*b"SoCo", bytes)])
+}
+
+fn gradient_fill_on_pixel_grid(
+    style: &str,
+    angle_deg: f32,
+    psd_scale: f64,
+    center_percent: [f64; 2],
+    canvas_size: [u32; 2],
+) -> Option<[f32; 4]> {
+    let ratio = gradient_fill_psd_scale_ratio(style, angle_deg, canvas_size)?;
+    let extent = canvas_size.map(|v| f64::from(v.max(1)));
+    let span = |direction: [f64; 2]| match style {
+        "radial" => 0.5 * extent[0].hypot(extent[1]),
+        _ => direction[0].abs() * extent[0] + direction[1].abs() * extent[1],
+    };
+    let (sin, cos) = f64::from(angle_deg).to_radians().sin_cos();
+    let axis = [cos, -sin];
+    let length = psd_scale / ratio / 100.0 * span(axis);
+    let center = [0, 1].map(|i| extent[i] * center_percent[i] / 100.0);
+    let lead = if style == "linear" { 0.5 } else { 0.0 };
+    let snap = |p: f64| (p + 1e-6).floor() + 0.5;
+    let start = [0, 1].map(|i| snap(center[i] - axis[i] * length * lead));
+    let (end, length) = if style == "radial" {
+        ([0, 1].map(|i| start[i] + axis[i] * length), length)
+    } else {
+        let end = [0, 1].map(|i| snap(center[i] + axis[i] * length * (1.0 - lead)));
+        (end, (end[0] - start[0]).hypot(end[1] - start[1]))
+    };
+    let direction = [0, 1].map(|i| (end[i] - start[i]) / length);
+    let angle = (-direction[1]).atan2(direction[0]).to_degrees();
+    let center = [0, 1].map(|i| 100.0 * (start[i] + (end[i] - start[i]) * lead) / extent[i]);
+    let scale = 100.0 * length / span(direction);
+    let values = [angle, scale, center[0], center[1]].map(|v| v as f32);
+    values.iter().all(|v| v.is_finite()).then_some(values)
 }
 
 fn gradient_fill_psd_scale_ratio(

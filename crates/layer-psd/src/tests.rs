@@ -5479,3 +5479,52 @@ fn color_to_transparent_fill_keeps_photoshop_smooth_opacity() {
     }
     assert!(outcome.report.is_clean(), "{:?}", outcome.report.items);
 }
+
+#[test]
+fn gradient_fill_endpoints_land_on_photoshop_pixel_grid() {
+    let stop = |loc: i32, rgb: Descriptor| {
+        DVal::Descriptor(
+            Descriptor::new("Clrt")
+                .with("Lctn", DVal::Integer(loc))
+                .with("Mdpn", DVal::Integer(50))
+                .with("Clr ", DVal::Descriptor(rgb)),
+        )
+    };
+    let geometry = |style: &str, angle: f64, size: u32| {
+        let grad = Descriptor::new("Grdn")
+            .with("GrdF", DVal::Enumerated { type_id: Id::new("GrdF"), value: Id::new("CstS") })
+            .with("Intr", DVal::Double(4096.0))
+            .with(
+                "Clrs",
+                DVal::List(vec![stop(0, rgb_desc(0.0, 0.0, 255.0)), stop(4096, rgb_desc(255.0, 0.0, 0.0))]),
+            )
+            .with("Trns", DVal::List(Vec::new()));
+        let fill = VersionedDescriptor::new(
+            Descriptor::new("null")
+                .with("Type", DVal::Enumerated { type_id: Id::new("GrdT"), value: Id::new(style) })
+                .with("Angl", DVal::UnitFloat { unit: *b"#Ang", value: angle })
+                .with("Grad", DVal::Descriptor(grad)),
+        )
+        .to_bytes();
+        let outcome = default_import(
+            &single_layer_file_with_blocks(size, size, "Fill", vec![TaggedBlock::new(*b"GdFl", fill)], false)
+                .to_bytes()
+                .unwrap(),
+        );
+        let artwork = &outcome.document.artwork;
+        let root = artwork.stacks.get(outcome.document.composition().result).unwrap();
+        let OccurrenceContent::Effect(eh) = artwork.occurrences.get(root.entries[0]).unwrap().content else {
+            panic!("expected a live gradient fill, got {:?}", outcome.report.items);
+        };
+        let effect = artwork.effects.get(eh).unwrap();
+        ["angle", "scale", "center_x", "center_y"].map(|key| match effect_param(effect, key) {
+            Some(layer_core::EffectValue::Number(v)) => *v,
+            other => panic!("{key}: {other:?}"),
+        })
+    };
+    let close = |got: [f32; 4], saved: [f32; 4]| {
+        assert!(got.iter().zip(saved).all(|(g, s)| (g - s).abs() < 1e-3), "{got:?} vs {saved:?}");
+    };
+    close(geometry("Rflc", 30.0, 4), [45.0, 50.0, 62.5, 62.5]);
+    close(geometry("Lnr ", 90.0, 32), [90.0, 100.0, 51.5625, 51.5625]);
+}
