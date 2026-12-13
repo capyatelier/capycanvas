@@ -1539,12 +1539,17 @@ fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files()
     }
     let before = block(backend.directory_stamp());
     let listing = block(backend.list(1_000)).unwrap();
+    assert_eq!(listing.dir_stamp, before, "polling an unchanged photo folder must not invalidate the gallery");
     assert_eq!(
         listed_importables(&listing),
         vec![("Harbour.psd", None), ("Sketch.clip", None), ("Sky.JPG", None), ("Studies/Leaf.png", Some("Studies"))]
     );
     assert_eq!(listing.entries.iter().map(|entry| entry.drawing.name.as_str()).collect::<Vec<_>>(), vec!["Real"]);
 
+    fs::write(primary.join("Studies/Leaf.png"), b"changed").unwrap();
+    assert_ne!(before, block(backend.directory_stamp()));
+    let before = block(backend.list(1_000)).unwrap().dir_stamp;
+    assert_eq!(before, block(backend.directory_stamp()));
     fs::write(primary.join("Dusk.webp"), b"RIFF\0\0\0\0WEBP").unwrap();
     assert_ne!(before, block(backend.directory_stamp()));
     let harbour = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.psd").unwrap() };

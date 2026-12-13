@@ -19,6 +19,7 @@ use layer_ui::gallery::{
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::future::Future;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
@@ -224,6 +225,26 @@ impl<S: GalleryStore> FolderGallery<S> {
         walked
     }
 
+    async fn directory_tree(&self, folder: &FolderId, stamp: &mut u64) -> Result<Vec<(String, Vec<StoreEntry>)>, GalleryBackendError> {
+        let root = self.store.list(folder, "").await?;
+        let mut tree = self.walk_folders(folder, "", &root, MAX_LISTED_FOLDERS).await;
+        if root.iter().any(|e| e.is_dir && e.name == GALLERY_TRASH_DIR) {
+            tree.push((GALLERY_TRASH_DIR.to_owned(), self.store.list(folder, GALLERY_TRASH_DIR).await.unwrap_or_default()));
+        }
+        tree.insert(0, (String::new(), root));
+        for (path, children) in &tree {
+            *stamp ^= directory_fingerprint(folder, path, children);
+        }
+        *stamp ^= self.store.root_stamp_ns(folder);
+        Ok(tree)
+    }
+
+    async fn private_trash_entries(&self, folder: &FolderId, stamp: &mut u64) -> Vec<StoreEntry> {
+        let children = self.store.list(folder, GALLERY_TRASH_DIR).await.unwrap_or_default();
+        *stamp ^= directory_fingerprint(folder, GALLERY_TRASH_DIR, &children);
+        children
+    }
+
     async fn moved_subtree(&self, folder: &FolderId, from: &str, to: &str) -> Vec<(GalleryRef, GalleryRef)> {
         let mut moved = Vec::new();
         for rel in self.subtree_drawings(folder, to).await {
@@ -280,10 +301,9 @@ impl<S: GalleryStore> FolderGallery<S> {
             .map_err(GalleryBackendError::Invalid)
     }
 
-    fn listed_importable(&self, folder: &StoreFolder, rel: String, stack: Option<&str>, child: &StoreEntry, stamp: &mut u64) -> Option<GalleryImportable> {
+    fn listed_importable(&self, folder: &StoreFolder, rel: String, stack: Option<&str>, child: &StoreEntry) -> Option<GalleryImportable> {
         listed_import_kind(&child.name)?;
         let entry = GalleryEntryId::new(rel).ok()?;
-        mix_entry_stamp(stamp, &entry.0, child.modified_ms, child.len);
         let id = GalleryRef { folder: folder.id.clone(), entry };
         let preview_size = self.thumbs.meta_exact(&id, child.modified_ms, child.len).and_then(|meta| meta.canvas_size);
         Some(GalleryImportable {
@@ -340,12 +360,10 @@ impl<S: GalleryStore> FolderGallery<S> {
         stem: &str,
         child: StoreEntry,
         placement: EntryPlacement,
-        stamp: &mut u64,
     ) -> Option<GalleryListingEntry> {
         let entry_id = GalleryEntryId::new(rel).ok()?;
         let id = GalleryRef { folder: folder.id.clone(), entry: entry_id };
         let (canvas_size, has_import_report, has_import_notes) = self.resolve_entry_meta(&id, child.modified_ms, child.len, child.cloud).await;
-        mix_entry_stamp(stamp, &id.entry.0, child.modified_ms, child.len);
         let (stack, deleted_ms, original_stack) = match placement {
             EntryPlacement::Root => (None, None, None),
             EntryPlacement::Stack(name) => (Some(name), None, None),
@@ -372,11 +390,11 @@ impl<S: GalleryStore> FolderGallery<S> {
         })
     }
 
-    async fn scan_trash_dir(&self, folder: &StoreFolder, now_ms: u64, stamp: &mut u64, entries: &mut Vec<GalleryListingEntry>) {
+    async fn scan_trash_dir(&self, folder: &StoreFolder, now_ms: u64, raw_children: Vec<StoreEntry>, entries: &mut Vec<GalleryListingEntry>) {
+        if raw_children.is_empty() { return; }
         let loaded = self.load_trash_index(&folder.id).await;
         let index_readable = loaded.is_some();
         let mut index = loaded.unwrap_or_default();
-        let Ok(raw_children) = self.store.list(&folder.id, GALLERY_TRASH_DIR).await else { return };
 
         let mut found = Vec::new();
         let mut dirty = false;
@@ -417,27 +435,26 @@ impl<S: GalleryStore> FolderGallery<S> {
             let Some(stem) = capy_stem(&child.name).map(str::to_owned) else { continue };
             let orig = index_readable.then(|| index.original_stack(&child.name).map(str::to_owned)).flatten();
             let rel = join_rel(GALLERY_TRASH_DIR, &child.name);
-            if let Some(item) = self.build_listing_entry(folder, rel, &stem, child, EntryPlacement::Trashed { deleted_ms, original_stack: orig }, stamp).await {
+            if let Some(item) = self.build_listing_entry(folder, rel, &stem, child, EntryPlacement::Trashed { deleted_ms, original_stack: orig }).await {
                 entries.push(item);
             }
         }
     }
 
-    async fn scan_stack_dir(&self, folder: &StoreFolder, stack_name: &str, children: Vec<StoreEntry>, stamp: &mut u64, entries: &mut Vec<GalleryListingEntry>, importables: &mut Vec<GalleryImportable>) {
-        let mut count = 0u64;
+    async fn scan_directory(&self, folder: &StoreFolder, path: &str, children: Vec<StoreEntry>, entries: &mut Vec<GalleryListingEntry>, importables: &mut Vec<GalleryImportable>) {
+        let stack = (!path.is_empty()).then_some(path);
         for child in children {
-            count += 1;
             if child.is_dir || child.name.starts_with('.') { continue; }
+            let rel = join_rel(path, &child.name);
             let Some(stem) = capy_stem(&child.name).map(str::to_owned) else {
-                importables.extend(self.listed_importable(folder, join_rel(stack_name, &child.name), Some(stack_name), &child, stamp));
+                importables.extend(self.listed_importable(folder, rel, stack, &child));
                 continue;
             };
-            let rel = join_rel(stack_name, &child.name);
-            if let Some(item) = self.build_listing_entry(folder, rel, &stem, child, EntryPlacement::Stack(stack_name.to_owned()), stamp).await {
+            let placement = stack.map_or(EntryPlacement::Root, |name| EntryPlacement::Stack(name.to_owned()));
+            if let Some(item) = self.build_listing_entry(folder, rel, &stem, child, placement).await {
                 entries.push(item);
             }
         }
-        mix_u64(stamp, count);
     }
 
     async fn write_unique_new(
@@ -620,64 +637,40 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             let mut subfolders = Vec::new();
             let mut entries = Vec::new();
             let mut importables = Vec::new();
-            let mut stamp = 0xcbf2_9ce4_8422_2325_u64;
+            let mut stamp = 0;
 
             for trash in self.private_trash_folders() {
-                mix_str(&mut stamp, &trash.id.0);
-                self.scan_trash_dir(&trash, now_ms, &mut stamp, &mut entries).await;
+                let children = self.private_trash_entries(&trash.id, &mut stamp).await;
+                self.scan_trash_dir(&trash, now_ms, children, &mut entries).await;
             }
             for folder in &specs {
-                let base_access = self.store.probe_access(&folder.id).await;
-                if base_access == GalleryAccessState::Unreachable {
-                    mix_u64(&mut stamp, 0);
-                    folders.push(GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access: GalleryAccessState::Unreachable });
+                let access = self.store.probe_access(&folder.id).await;
+                let listed = |access| GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access };
+                if access == GalleryAccessState::Unreachable {
+                    folders.push(listed(access));
                     continue;
                 }
                 if let Err(err) = self.store.begin_list(&folder.id).await {
-                    folders.push(GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access: err.access_state().unwrap_or(GalleryAccessState::Unreachable) });
+                    folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable)));
                     continue;
                 }
-                let root_entries = match self.store.list(&folder.id, "").await {
-                    Ok(list) => list,
-                    Err(err) => {
-                        self.store.end_list(&folder.id);
-                        folders.push(GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access: err.access_state().unwrap_or(GalleryAccessState::Unreachable) });
-                        continue;
-                    }
-                };
-                mix_str(&mut stamp, &folder.id.0);
-                mix_u64(&mut stamp, self.store.root_stamp_ns(&folder.id));
-
-                let mut root_items = 0u64;
-                let walked = self.walk_folders(&folder.id, "", &root_entries, MAX_LISTED_FOLDERS).await;
-                for item in root_entries {
-                    root_items += 1;
-                    if item.name == GALLERY_TRASH_DIR && item.is_dir {
-                        mix_str(&mut stamp, GALLERY_TRASH_DIR);
-                        mix_u64(&mut stamp, item.dir_stamp_ns);
-                        self.scan_trash_dir(folder, now_ms, &mut stamp, &mut entries).await;
-                    } else if item.name.starts_with('.') {
-                        continue;
-                    } else if item.is_dir {
-                        mix_str(&mut stamp, &item.name);
-                        mix_u64(&mut stamp, item.dir_stamp_ns);
-                    } else if let Some(stem) = capy_stem(&item.name).map(str::to_owned) {
-                        let rel = item.name.clone();
-                        if let Some(entry) = self.build_listing_entry(folder, rel, &stem, item, EntryPlacement::Root, &mut stamp).await {
-                            entries.push(entry);
+                match self.directory_tree(&folder.id, &mut stamp).await {
+                    Err(err) => folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable))),
+                    Ok(tree) => {
+                        folders.push(listed(access));
+                        for (path, children) in tree {
+                            if path == GALLERY_TRASH_DIR {
+                                self.scan_trash_dir(folder, now_ms, children, &mut entries).await;
+                                continue;
+                            }
+                            if !path.is_empty() {
+                                subfolders.push((folder.id.clone(), path.clone()));
+                            }
+                            self.scan_directory(folder, &path, children, &mut entries, &mut importables).await;
                         }
-                    } else {
-                        importables.extend(self.listed_importable(folder, item.name.clone(), None, &item, &mut stamp));
                     }
                 }
-                for (path, children) in walked {
-                    mix_str(&mut stamp, &path);
-                    subfolders.push((folder.id.clone(), path.clone()));
-                    self.scan_stack_dir(folder, &path, children, &mut stamp, &mut entries, &mut importables).await;
-                }
-                mix_u64(&mut stamp, root_items);
                 self.store.end_list(&folder.id);
-                folders.push(GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access: base_access });
             }
 
             let dir_stamp = self.store.directory_stamp_override().unwrap_or(stamp);
@@ -690,48 +683,15 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             if let Some(override_stamp) = self.store.directory_stamp_override() {
                 return override_stamp;
             }
-            let mut stamp = 0xcbf2_9ce4_8422_2325_u64;
+            let mut stamp = 0;
             for trash in self.private_trash_folders() {
-                mix_str(&mut stamp, &trash.id.0);
-                for child in self.store.list(&trash.id, GALLERY_TRASH_DIR).await.unwrap_or_default() {
-                    mix_entry_stamp(&mut stamp, &child.name, child.modified_ms, child.len);
-                }
+                self.private_trash_entries(&trash.id, &mut stamp).await;
             }
             for folder in self.store.folders() {
-                if !self.store.probe_readable(&folder.id).await
-                    || self.store.begin_list(&folder.id).await.is_err()
-                {
-                    mix_u64(&mut stamp, 0);
-                    continue;
+                if self.store.probe_readable(&folder.id).await && self.store.begin_list(&folder.id).await.is_ok() {
+                    let _ = self.directory_tree(&folder.id, &mut stamp).await;
+                    self.store.end_list(&folder.id);
                 }
-                if let Ok(root_entries) = self.store.list(&folder.id, "").await {
-                    mix_str(&mut stamp, &folder.id.0);
-                    mix_u64(&mut stamp, self.store.root_stamp_ns(&folder.id));
-                    let mut count = 0u64;
-                    let trash = self.store.list(&folder.id, GALLERY_TRASH_DIR).await.ok().filter(|_| root_entries.iter().any(|e| e.is_dir && e.name == GALLERY_TRASH_DIR));
-                    let walked = self.walk_folders(&folder.id, "", &root_entries, MAX_LISTED_FOLDERS).await;
-                    for item in root_entries {
-                        count += 1;
-                        if item.is_dir && (item.name == GALLERY_TRASH_DIR || is_listed_folder(&item.name)) {
-                            mix_str(&mut stamp, &item.name);
-                            mix_u64(&mut stamp, item.dir_stamp_ns);
-                        } else if !item.is_dir && !item.name.starts_with('.') && (capy_stem(&item.name).is_some() || listed_import_kind(&item.name).is_some()) {
-                            mix_entry_stamp(&mut stamp, &item.name, item.modified_ms, item.len);
-                        }
-                    }
-                    for (path, children) in trash.map(|trash| (GALLERY_TRASH_DIR.to_owned(), trash)).into_iter().chain(walked) {
-                        mix_str(&mut stamp, &path);
-                        let sub_count = children.len() as u64;
-                        for child in children {
-                            mix_entry_stamp(&mut stamp, &child.name, child.modified_ms, child.len);
-                        }
-                        mix_u64(&mut stamp, sub_count);
-                    }
-                    mix_u64(&mut stamp, count);
-                } else {
-                    mix_u64(&mut stamp, 0);
-                }
-                self.store.end_list(&folder.id);
             }
             stamp
         })
@@ -1411,23 +1371,12 @@ fn map_name_error(error: NameError) -> GalleryBackendError {
     }
 }
 
-fn mix_u64(hash: &mut u64, value: u64) {
-    for byte in value.to_le_bytes() {
-        *hash ^= u64::from(byte);
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-}
-
-fn mix_str(hash: &mut u64, text: &str) {
-    for byte in text.as_bytes() {
-        *hash ^= u64::from(*byte);
-        *hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-}
-
-
-fn mix_entry_stamp(hash: &mut u64, name: &str, modified_ms: u64, bytes: u64) {
-    mix_str(hash, name);
-    mix_u64(hash, modified_ms);
-    mix_u64(hash, bytes);
+fn directory_fingerprint(folder: &FolderId, path: &str, entries: &[StoreEntry]) -> u64 {
+    let hash = BuildHasherDefault::<DefaultHasher>::default();
+    let contents = entries.iter().fold(0u64, |sum, entry| {
+        sum.wrapping_add(hash.hash_one((
+            &entry.name, entry.is_dir, entry.modified_ms, entry.len, entry.dir_stamp_ns, cloud_state_allows_read(entry.cloud),
+        )))
+    });
+    hash.hash_one((folder, path, entries.len(), contents))
 }
