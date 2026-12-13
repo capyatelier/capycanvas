@@ -22,6 +22,7 @@ use layer_core::{
 use psd_format::{
     ColorMode, LayerRecord, PsdFile, Rect,
     layer::{CHANNEL_REAL_USER_MASK, CHANNEL_TRANSPARENCY, CHANNEL_USER_MASK},
+    resources::ids as res_ids,
 };
 use std::sync::{Arc, atomic::AtomicBool};
 
@@ -585,6 +586,102 @@ fn encode_planes_to_raster(
     Ok(RasterRevision::backed(raster))
 }
 
+fn unmatte_white_u8(c: u8, a: u8) -> u8 {
+    if a == 0 || a == 255 {
+        return c;
+    }
+    let a32 = u32::from(a);
+    ((u32::from(c) + a32).saturating_sub(255) * 255 + a32 / 2)
+        .checked_div(a32)
+        .map_or(c, |s| s.min(255) as u8)
+}
+
+struct MergedPlanes<'a> {
+    color: Vec<&'a [u8]>,
+    alpha: Option<&'a [u8]>,
+    unmatte_white: bool,
+}
+
+fn split_merged_planes<'a>(
+    file: &PsdFile,
+    merged: &'a [u8],
+    color_channels: usize,
+    plane_bytes: usize,
+    cancelled: &AtomicBool,
+) -> Result<MergedPlanes<'a>, PsdImportError> {
+    let color: Vec<&[u8]> = (0..color_channels)
+        .map(|c| &merged[c * plane_bytes..(c + 1) * plane_bytes])
+        .collect();
+    let alpha = (file.merged_has_alpha() && usize::from(file.header.channels) > color_channels)
+        .then(|| merged.get(color_channels * plane_bytes..(color_channels + 1) * plane_bytes))
+        .flatten();
+    let unmatte_white = match alpha {
+        Some(alpha) if file.header.color_mode == ColorMode::Rgb && file.header.depth == 8 => {
+            rgb8_merge_is_white_matted(file, &color, alpha, file.header.width as usize, cancelled)?
+        }
+        Some(_) => matches!(
+            file.header.color_mode,
+            ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk | ColorMode::Lab
+        ),
+        None => false,
+    };
+    Ok(MergedPlanes {
+        color,
+        alpha,
+        unmatte_white,
+    })
+}
+
+const MIN_EDGE_PIXELS_FOR_STRAIGHT: usize = 16;
+
+fn rgb8_merge_is_white_matted(
+    file: &PsdFile,
+    color: &[&[u8]],
+    alpha: &[u8],
+    width: usize,
+    cancelled: &AtomicBool,
+) -> Result<bool, PsdImportError> {
+    let version_record = file.resource(res_ids::VERSION_INFO).is_some();
+    let mut straight_edge_error = 0u64;
+    let mut unmatted_edge_error = 0u64;
+    let mut edge_pixels = 0usize;
+    for (y, row) in alpha.chunks_exact(width.max(1)).enumerate() {
+        if y % 64 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        for (x, &a) in row.iter().enumerate() {
+            if a == 0 || a == 255 {
+                continue;
+            }
+            let i = y * width + x;
+            let rgb = [color[0][i], color[1][i], color[2][i]];
+            if rgb.iter().any(|&c| u32::from(c) + u32::from(a) + 2 < 255) {
+                return Ok(false);
+            }
+            if version_record {
+                continue;
+            }
+            let opaque_neighbour = [
+                (x > 0).then(|| i - 1),
+                (x + 1 < width).then_some(i + 1),
+                i.checked_sub(width),
+                Some(i + width),
+            ]
+            .into_iter()
+            .flatten()
+            .find(|&j| alpha.get(j) == Some(&255));
+            if let Some(j) = opaque_neighbour {
+                edge_pixels += 1;
+                for (c, plane) in rgb.into_iter().zip(color) {
+                    straight_edge_error += u64::from(c.abs_diff(plane[j]));
+                    unmatted_edge_error += u64::from(unmatte_white_u8(c, a).abs_diff(plane[j]));
+                }
+            }
+        }
+    }
+    Ok(version_record || edge_pixels < MIN_EDGE_PIXELS_FOR_STRAIGHT || unmatted_edge_error < straight_edge_error)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn convert_row_for_paint(
     color_planes: &[&[u8]],
@@ -600,13 +697,7 @@ fn convert_row_for_paint(
     let row_start = y * width;
     let depth = plan.source_depth;
     let unmatte_u8_val = |c: u8, a: u8| -> u8 {
-        if !unmatte_white || a == 0 || a == 255 {
-            return c;
-        }
-        let a32 = u32::from(a);
-        ((u32::from(c) + a32).saturating_sub(255) * 255 + a32 / 2)
-            .checked_div(a32)
-            .map_or(c, |s| s.min(255) as u8)
+        if unmatte_white { unmatte_white_u8(c, a) } else { c }
     };
     let unmatte_u16_val = |c: u16, a: u16| -> u16 {
         if !unmatte_white || a == 0 || a == 65535 {
@@ -1344,19 +1435,7 @@ pub fn decode_saved_composite(
     if merged.len() < plane_bytes.saturating_mul(cc) {
         return Ok(None);
     }
-    let color_planes: Vec<&[u8]> = (0..cc)
-        .map(|c| &merged[c * plane_bytes..(c + 1) * plane_bytes])
-        .collect();
-    let has_alpha = file.merged_has_alpha() && usize::from(file.header.channels) > cc;
-    let alpha_plane = has_alpha
-        .then(|| merged.get(cc * plane_bytes..(cc + 1) * plane_bytes))
-        .flatten();
-
-    let unmatte = has_alpha
-        && matches!(
-            file.header.color_mode,
-            ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk | ColorMode::Lab
-        );
+    let planes = split_merged_planes(file, merged, cc, plane_bytes, cancelled)?;
 
     let interpretation = SourceInterpretation {
         channels: SourceChannels::Rgba,
@@ -1383,12 +1462,12 @@ pub fn decode_saved_composite(
             check_cancelled(cancelled)?;
         }
         convert_row_for_paint(
-            &color_planes,
-            alpha_plane,
+            &planes.color,
+            planes.alpha,
             width,
             y,
             plan,
-            unmatte,
+            planes.unmatte_white,
             &mut row_paint,
             &mut scratch_in,
             &mut scratch_lin,
@@ -1457,25 +1536,14 @@ pub fn decode_flattened_paint_source(
     if merged.len() < plane_bytes.saturating_mul(cc) {
         return Err(PsdImportError::NoMergedImage);
     }
-    let color_planes: Vec<&[u8]> = (0..cc)
-        .map(|c| &merged[c * plane_bytes..(c + 1) * plane_bytes])
-        .collect();
-    let has_alpha = file.merged_has_alpha() && usize::from(file.header.channels) > cc;
-    let alpha_plane = has_alpha
-        .then(|| merged.get(cc * plane_bytes..(cc + 1) * plane_bytes))
-        .flatten();
-    let unmatte = has_alpha
-        && matches!(
-            file.header.color_mode,
-            ColorMode::Rgb | ColorMode::Grayscale | ColorMode::Cmyk | ColorMode::Lab
-        );
+    let planes = split_merged_planes(file, merged, cc, plane_bytes, cancelled)?;
     let raster = encode_planes_to_raster(
-        &color_planes,
-        alpha_plane,
+        &planes.color,
+        planes.alpha,
         width,
         height,
         plan,
-        unmatte,
+        planes.unmatte_white,
         budget_bytes,
         cancelled,
     )?;

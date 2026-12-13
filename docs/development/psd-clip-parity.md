@@ -84,12 +84,9 @@ they matter.
 
 ## The saved image
 
-**Compare** and **Use Flattened Image** read the image the file saved. Two
-decoding gaps change what they show:
+**Compare** and **Use Flattened Image** read the image the file saved. One
+decoding gap changes what they show:
 
-- The decoder removes a white matte from every merged image, including the
-  straight-alpha merges Krita and some sprite tools write, so translucent edges
-  come out wrong (8 real files).
 - A fourth channel holding unmarked transparency is read as a saved selection,
   so the flattened image is opaque (1 real file). A fourth channel alone can't
   prove transparency; the decoder needs a reliable sign before trusting it.

@@ -1008,18 +1008,16 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
         Some(png) => decode_preview_to_planes(png, canvas_w, canvas_h, limits, &mut admission, cancelled)?,
         None => None,
     };
+    resources.push(ImageResource {
+        signature: *b"8BIM", id: res_ids::VERSION_INFO, name: Vec::new(),
+        data: VersionInfo {
+            version: 1, has_real_merged_data: preview_planes.is_some(),
+            writer: UnicodeString::new("Clip Studio"), reader: UnicodeString::new("Clip Studio"), file_version: 1,
+        }.to_bytes(),
+    });
     let (channels, merged_alpha, decoded_merged) = match preview_planes {
         Some((planes, has_alpha)) => (if has_alpha { 4u16 } else { 3u16 }, has_alpha, Some(planes)),
-        None => {
-            resources.push(ImageResource {
-                signature: *b"8BIM", id: res_ids::VERSION_INFO, name: Vec::new(),
-                data: VersionInfo {
-                    version: 1, has_real_merged_data: false,
-                    writer: UnicodeString::new("Clip Studio"), reader: UnicodeString::new("Clip Studio"), file_version: 1,
-                }.to_bytes(),
-            });
-            (3u16, false, None)
-        }
+        None => (3u16, false, None),
     };
 
     let file = PsdFile {

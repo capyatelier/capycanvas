@@ -3500,6 +3500,58 @@ fn sf6_lab_merged_composite_unmattes_white_in_lab_space() {
     assert_eq!(flat_raw[3], 128);
 }
 
+fn flat_rgb8_merge_second_pixel(planes: [[u8; 2]; 4], pairs: usize, resources: Vec<ImageResource>) -> [[u8; 4]; 2] {
+    let file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 4,
+            height: 1,
+            width: 2 * pairs as u32,
+            depth: 8,
+            color_mode: ColorMode::Rgb,
+        },
+        color_mode_data: Vec::new(),
+        resources,
+        layer_info: None,
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, planes.iter().flat_map(|pair| pair.repeat(pairs)).collect()),
+        write_as_psb: false,
+    };
+    let out = default_import(&file.to_bytes().unwrap());
+    let saved = out.saved_composite.expect("has saved composite").image.tiles.get(&[0, 0]).unwrap().decode_on_worker().unwrap();
+    let root = out.document.artwork.stacks.get(out.document.composition().result).unwrap();
+    let OccurrenceContent::Paint(paint) = out.document.artwork.occurrences.get(root.entries[0]).unwrap().content else {
+        panic!("expected paint");
+    };
+    let layer = out.document.artwork.paint.get(paint).unwrap().raster.try_data().unwrap().unwrap().tiles
+        .get(&TileKey { plane: RasterPlane::Color, coordinate: [0, 0] })
+        .unwrap()
+        .wait_backing()
+        .unwrap()
+        .decode_on_worker()
+        .unwrap();
+    [saved[4..8].try_into().unwrap(), layer[4..8].try_into().unwrap()]
+}
+
+#[test]
+fn rgb8_merge_removes_white_matte_only_when_its_pixels_show_one() {
+    let photoshop = || vec![psd_format::resources::version_info_resource(true)];
+    let cases = [
+        ("straight edge", [[80, 80], [80, 80], [80, 80], [255, 200]], 16, Vec::new(), [80, 80, 80, 200]),
+        ("straight edge too short to tell", [[80, 80], [80, 80], [80, 80], [255, 200]], 15, Vec::new(), [32, 32, 32, 200]),
+        ("Photoshop matte", [[80, 80], [80, 80], [80, 80], [255, 200]], 16, photoshop(), [32, 32, 32, 200]),
+        ("matted edge", [[0, 55], [0, 55], [0, 55], [255, 200]], 16, Vec::new(), [0, 0, 0, 200]),
+        ("darker than a matte", [[100, 100], [100, 100], [100, 100], [255, 64]], 1, photoshop(), [100, 100, 100, 64]),
+    ];
+    for (case, planes, pairs, resources, expected) in cases {
+        assert_eq!(flat_rgb8_merge_second_pixel(planes, pairs, resources), [expected; 2], "{case}");
+    }
+}
+
 #[test]
 fn sf7_f32_preserves_values_above_65504_and_rejects_nonlinear_32bit_lut_profile() {
     let mut planes = Vec::new();
