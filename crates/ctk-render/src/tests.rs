@@ -2342,6 +2342,13 @@ fn window_corner_mask_clips_floating_corners_and_preserves_square_windows() {
         sq_prof.draw_calls + 1,
         "zero radius should skip corner mask pass"
     );
+
+    driver.renderer.set_clips_window(false);
+    driver.render(&device, &queue, &view, extent, 0, None, Some(&tx_round));
+    let composed_px = readback_rgba8(&device, &queue, &tex, extent);
+    for (x, y) in [(0, 0), (3, 3), (124, 3), (127, 127)] {
+        assert_eq!(at(&composed_px, x, y), [255, 0, 0, 255], "the canvas clips a composed UI once, so the UI keeps corner ({x},{y})");
+    }
 }
 
 fn empty_tx(list: DisplayList, clips: ClipTree) -> SceneTransaction {

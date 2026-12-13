@@ -273,5 +273,5 @@ fn pnl_coverage(point: vec2<f32>,header: u32) -> vec2<f32> {
         }
     }
     let alpha=tint.a*coverage+shadow*(1.-coverage);
-    return vec4(tint.rgb*coverage,alpha)*pnl_fade(point,in.header)*window_coverage(point);
+    return vec4(tint.rgb*coverage,alpha)*pnl_fade(point,in.header);
 }

@@ -231,6 +231,10 @@ impl CompositorTarget {
         if matches!(self, Self::Composed { .. }) { 0 } else { shell_turns }
     }
 
+    fn clips_window(&self) -> bool {
+        !matches!(self, Self::Composed { .. })
+    }
+
     fn pre_rotate(&self, clockwise_quarter_turns: u32) {
         if let Self::Surface(surface) = self {
             pre_rotate_hal_ui_surface(surface, clockwise_quarter_turns);
@@ -1134,6 +1138,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         let adapter = gpu.adapter;
 
         let mut ui_renderer = UiRenderer::with_pipeline_host(&device, &queue, format, SurfaceColorSpace::Srgb, None, pipelines);
+        ui_renderer.set_clips_window(main_target.clips_window());
         let mut font_epoch = 0u64;
         let resident_fonts = ctk::style::text_measure::shared_resident_fonts();
         if resident_fonts.is_ready() {
@@ -2260,9 +2265,10 @@ mod tests {
     }
 
     #[test]
-    fn a_composed_ui_stays_upright_for_the_canvas_to_rotate_into_its_buffer() {
+    fn a_composed_ui_leaves_rotation_and_window_corners_to_the_canvas() {
         let composed = CompositorTarget::Composed { chrome: Arc::default() };
         let offscreen = CompositorTarget::Offscreen { format: wgpu::TextureFormat::Rgba8Unorm, texture: None };
+        assert!(!composed.clips_window() && offscreen.clips_window(), "the canvas clips the composed frame once, after the UI is drawn over it");
         for turns in 0..4 {
             assert_eq!(composed.quarter_turns(turns), 0);
             assert_eq!(offscreen.quarter_turns(turns), turns);

@@ -360,27 +360,19 @@ fn view_quantize(original:vec4<f32>,surface:vec2<f32>,enabled:bool)->vec4<f32> {
     if VIEW_SRGB_ATTACHMENT {encoded=select(stored.rgb,sdr_decode(clamp(encoded,vec3(0.),vec3(1.)),0u),interior);}
     return vec4(encoded,stored.a);
 }
-fn window_coverage(surface: vec2<f32>) -> f32 {
-    let radius = camera.viewport.w;
-    let q = abs(surface - camera.viewport.xy * 0.5) - camera.viewport.xy * 0.5 + radius;
-    if radius <= 0.0 || (min(q.x, q.y) <= 0.0 && max(q.x, q.y) < radius - 0.5) { return 1.0; }
-    let distance = length(max(q, vec2<f32>(0.0))) + min(max(q.x, q.y), 0.0) - radius;
-    return clamp(0.5 - distance, 0.0, 1.0);
-}
 @fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex,false);}
 @fragment fn fs_stand_in(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex,true);}
 @fragment fn fs_surround(vertex: Vertex) -> @location(0) vec4<f32> {
     let surface = logical_surface(vertex.position.xy * camera.rotation.w);
-    return surround_color(surface, vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy);
+    return surround_color(vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy);
 }
-fn surround_color(surface: vec2<f32>, p: vec2<f32>) -> vec4<f32> {
+fn surround_color(p: vec2<f32>) -> vec4<f32> {
     var rgb = view_ui_rgb(camera.surround.rgb);
     if !PLAIN && camera.crop_offset.w > .5 && inside_crop(p) {
         rgb = vec3<f32>(transparency_checker(p, 16.));
     }
     if camera.viewport.z > .5 { rgb = display_color(rgb); }
-    let coverage = window_coverage(surface);
-    return view_store(vec4<f32>(rgb * coverage, coverage));
+    return view_store(vec4<f32>(rgb, 1.));
 }
 fn surface_color(vertex:Vertex,stand_in:bool)->vec4<f32> {
     let footprint = camera.rotation.w;
@@ -391,9 +383,9 @@ fn surface_color(vertex:Vertex,stand_in:bool)->vec4<f32> {
     let p = vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy;
     let extent = camera.offset_document.zw;
     let cropping = !PLAIN && camera.crop_offset.w > .5;
-    if any(p < vec2<f32>(0.)) || any(p >= extent) { return surround_color(surface, p); }
+    if any(p < vec2<f32>(0.)) || any(p >= extent) { return surround_color(p); }
     let written = grid_written(p);
-    if !written && (!stand_in || camera.levels.y == 0.) {return surround_color(surface,p);}
+    if !written && (!stand_in || camera.levels.y == 0.) {return surround_color(p);}
     // Explicit LOD keeps sampling valid across the finite-canvas boundary.
     let dx = camera.inverse.xy * footprint;
     let dy = camera.inverse.zw * footprint;
@@ -440,10 +432,8 @@ fn surface_color(vertex:Vertex,stand_in:bool)->vec4<f32> {
         let keep = 1. - camera.crop_offset.z;
         rgb = select(rgb * keep, sdr_encode(sdr_decode(rgb, 0u) * keep, 0u), camera.viewport.z > .5);
     }
-    // Signed distance to the full-window rounded rectangle; no inset/cropping.
-    let coverage = window_coverage(surface);
     let quantize=paint.a>0. && camera.composite.z==0. && camera.composite.w==0. && camera.selection.z<.5 && camera.rotation.z<.5 && !shielded;
-    return view_quantize(vec4<f32>(rgb * coverage, coverage),surface,quantize);
+    return view_quantize(vec4<f32>(rgb, 1.),surface,quantize);
 }
 
 struct CursorVertex {
@@ -484,7 +474,7 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
             mix(tool_cursor_distance(icon, p + vec2(0, 1)), tool_cursor_distance(icon, p + vec2(1, 1)), f.x), f.y) * v.line.w;
         let ink = clamp(.5 - d, 0., 1.);
         let halo = clamp(.75 * v.line.w + .5 - d, 0., 1.);
-        return view_store(vec4(vec3(halo - ink), halo) * window_coverage(logical_surface(v.position.xy)));
+        return view_store(vec4(vec3(halo - ink), halo));
     }
     let distance = length(vec2<f32>(max(max(-v.local.x, v.local.x-v.line.x), 0.0), v.local.y));
     let scale = v.line.w;
@@ -528,7 +518,6 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
         let dark = clamp(0.5 - d, 0., 1.);
         white = alpha - dark;
     }
-    let clip = window_coverage(logical_surface(v.position.xy));
     if v.line.z > 5.5 {
         let radius = v.line.x - scale;
         let ring = abs(length(v.local) - radius) - scale;
@@ -538,9 +527,9 @@ fn tool_cursor_distance(icon: u32, point: vec2<i32>) -> f32 {
         let ink = clamp(0.5 - d, 0., 1.);
         let halo = clamp(scale + 0.5 - d, 0., 1.);
         return view_store(vec4<f32>(vec3<f32>(0.75, 0.025, 0.02) * ink
-            + vec3<f32>(halo - ink), halo) * clip);
+            + vec3<f32>(halo - ink), halo));
     }
-    return view_store(vec4<f32>(vec3<f32>(white), alpha) * clip);
+    return view_store(vec4<f32>(vec3<f32>(white), alpha));
 }
 
 struct OverviewVertex {
@@ -596,8 +585,7 @@ fn segment_distance(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
     rgb = mix(rgb,view_ui_rgb(v.outline.rgb),clamp(.75*scale+.5-edge,0.,1.));
     if camera.viewport.z > .5 { rgb = display_color(rgb); }
     let opacity = v.outline.a;
-    // Keep destination window alpha; only mix color inside its coverage.
-    return view_store(vec4(rgb * opacity * window_coverage(p),opacity));
+    return view_store(vec4(rgb * opacity,opacity));
 }
 
 struct PickerVertex {

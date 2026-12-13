@@ -449,6 +449,12 @@ impl CornerMask {
         Self { pipeline, group, uniform, shape: None }
     }
 
+    fn touches(&self, [width, height]: [u32; 2], radius: f32, rect: crate::pixel_rect::PixelRect) -> bool {
+        let side = (radius.ceil() as u32 + 2).min(width).min(height);
+        let near = |min: u32, max: u32, extent: u32| min < side || max > extent - side;
+        near(rect.min_x(), rect.max_x(), width) && near(rect.min_y(), rect.max_y(), height)
+    }
+
     fn draw(&mut self, queue: &wgpu::Queue, pass: &mut wgpu::RenderPass<'_>, [width, height]: [u32; 2], radius: f32) {
         let shape = [width as f32, height as f32, radius, 0.];
         if self.shape != Some(shape) {
@@ -2173,7 +2179,7 @@ impl ViewportPresenter {
             view.width_px as f32,
             view.height_px as f32,
             f32::from(self.encode_srgb),
-            self.corner_radius,
+            0.,
             surround_linear[0],
             surround_linear[1],
             surround_linear[2],
@@ -2455,6 +2461,9 @@ impl ViewportPresenter {
         self.shaded_area = 0;
         let artwork = crate::present_damage::damage(crate::pixel_rect::PixelRect::full(self.document_extent), view, self.quarter_turns);
         crate::performance_trace::counter(c"Capy viewport regions", regions.len() as u64);
+        let window = [extent[0].min(size.width), extent[1].min(size.height)];
+        let format = self.format;
+        let mut corner_mask = (self.corner_radius > 0.).then(|| self.corner_mask.get_or_insert_with(|| CornerMask::new(renderer.device(), format)));
         for (index, repaint) in regions.iter().enumerate() {
             // Each pass needs its own view: wgpu can defer encoding until
             // finish(), so mutating one view would reuse the last area.
@@ -2566,17 +2575,6 @@ impl ViewportPresenter {
                         );
                         fused_interiors = fused_interiors.into_iter().flat_map(|r| r.subtract(cutout)).filter(|r| !r.is_empty()).collect();
                     }
-                    if self.corner_radius > 0.0 {
-                        let r = (self.corner_radius.ceil() as u32 + 2).min(extent[0]).min(extent[1]);
-                        for cutout in [
-                            crate::pixel_rect::PixelRect::new(0, 0, r, r),
-                            crate::pixel_rect::PixelRect::new(extent[0] - r, 0, extent[0], r),
-                            crate::pixel_rect::PixelRect::new(0, extent[1] - r, r, extent[1]),
-                            crate::pixel_rect::PixelRect::new(extent[0] - r, extent[1] - r, extent[0], extent[1]),
-                        ] {
-                            fused_interiors = fused_interiors.into_iter().flat_map(|rect| rect.subtract(cutout)).filter(|rect| !rect.is_empty()).collect();
-                        }
-                    }
                 }
                 if let Some(backdrop) = &self.backdrop {
                     backdrop.draw_excluding(&mut pass, *repaint, &fused_interiors);
@@ -2618,6 +2616,10 @@ impl ViewportPresenter {
                 if !fused_interiors.is_empty() && let Some(backdrop) = &self.backdrop {
                     backdrop.draw_chrome_interiors(&mut pass, &fused_interiors);
                 }
+            }
+            if let Some(mask) = corner_mask.as_mut().filter(|mask| mask.touches(window, self.corner_radius, *repaint)) {
+                pass.set_scissor_rect(repaint.min_x(), repaint.min_y(), repaint.width(), repaint.height());
+                mask.draw(renderer.queue(), &mut pass, window, self.corner_radius);
             }
         }
         if let Some((texture, _)) = &image {
@@ -2864,7 +2866,7 @@ mod tests {
     }
 
     #[test]
-    fn rounded_window_corners_keep_their_coverage_and_an_opaque_interior() {
+    fn rounded_window_corners_clip_the_canvas_and_the_ui_over_it_once() {
         let (extent, radius) = ([64u32, 48u32], 12f32);
         let document = crate::layer_tests::placement::paint_document([8; 2], "Window corners");
         let mut renderer = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
@@ -2872,30 +2874,67 @@ mod tests {
         let format = wgpu::TextureFormat::Rgba32Float;
         let mut presenter = ViewportPresenter::for_surface(&renderer, format, SdrSurfaceColor::ExtendedLinearSrgb).unwrap();
         presenter.set_corner_radius(radius);
+        presenter.set_target_retention(TargetRetention::Kept);
         pollster::block_on(presenter.prepare(&renderer)).unwrap();
         let (texture, target) = crate::create_target(renderer.device(), extent, format, "rounded window");
         let view = ViewState { document_to_surface: [1., 0., 0., 1., 1000., 1000.], ..crate::test_support::view(extent) };
-        presenter.present(&renderer, &target, view, [0.2, 0.4, 0.6, 1.]).unwrap();
-        let pixels: Vec<f32> = crate::layer_tests::page_bytes(&renderer, &texture)
-            .as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+        let device = renderer.device();
+        let ui = [0.8f32, 0.4, 0.2, 1.];
+        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor { label: Some("opaque UI"), source: wgpu::ShaderSource::Wgsl(r#"
+            @group(0) @binding(0) var<uniform> ui: vec4<f32>;
+            @vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { return vec4(vec2(f32(i & 1u), f32(i >> 1u)) * 4. - 1., 0., 1.); }
+            @fragment fn fs() -> @location(0) vec4<f32> { return ui; }
+        "#.into()) });
+        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("opaque UI"), layout: None,
+            vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), compilation_options: Default::default(), buffers: &[] },
+            fragment: Some(wgpu::FragmentState { module: &shader, entry_point: Some("fs"), compilation_options: Default::default(),
+                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })] }),
+            primitive: Default::default(), depth_stencil: None, multisample: Default::default(), multiview_mask: None, cache: None,
+        });
+        let uniform = device.create_buffer(&wgpu::BufferDescriptor { label: Some("opaque UI"), size: 16, usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST, mapped_at_creation: false });
+        renderer.queue().write_buffer(&uniform, 0, &ui.map(f32::to_ne_bytes).concat());
+        let group = device.create_bind_group(&wgpu::BindGroupDescriptor { label: Some("opaque UI"), layout: &pipeline.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry { binding: 0, resource: uniform.as_entire_binding() }] });
         let size = extent.map(|v| v as f32);
-        let mut partial = 0;
-        for y in 0..extent[1] {
-            for x in 0..extent[0] {
-                let p = [x as f32 + 0.5, y as f32 + 0.5];
-                let q = [0, 1].map(|i| (p[i] - size[i] * 0.5).abs() - size[i] * 0.5 + radius);
-                let distance = q[0].max(0.).hypot(q[1].max(0.)) + q[0].max(q[1]).min(0.) - radius;
-                let expected = (0.5 - distance).clamp(0., 1.);
-                let alpha = pixels[((y * extent[0] + x) * 4 + 3) as usize];
-                if expected == 1. {
-                    assert_eq!(alpha, 1., "pixel {x},{y} inside the rounded window is opaque");
-                } else {
-                    partial += 1;
-                    assert!((alpha - expected).abs() < 1e-5, "pixel {x},{y}: coverage {alpha} != {expected}");
+        let coverage = |x: u32, y: u32| {
+            let p = [x as f32 + 0.5, y as f32 + 0.5];
+            let q = [0, 1].map(|i| (p[i] - size[i] * 0.5).abs() - size[i] * 0.5 + radius);
+            let distance = q[0].max(0.).hypot(q[1].max(0.)) + q[0].max(q[1]).min(0.) - radius;
+            (0.5 - distance).clamp(0., 1.)
+        };
+        let check = |frame: &str, color: Option<[f32; 4]>| {
+            let pixels: Vec<f32> = crate::layer_tests::page_bytes(&renderer, &texture)
+                .as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+            let mut partial = 0;
+            for y in 0..extent[1] {
+                for x in 0..extent[0] {
+                    let expected = coverage(x, y);
+                    let i = ((y * extent[0] + x) * 4) as usize;
+                    let pixel = &pixels[i..i + 4];
+                    partial += usize::from(expected > 0. && expected < 1.);
+                    assert!((pixel[3] - expected).abs() < 1e-5, "{frame}: pixel {x},{y} has coverage {} instead of {expected}", pixel[3]);
+                    if let Some(color) = color {
+                        let want = color.map(|c| c * expected);
+                        assert!(pixel.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-5), "{frame}: pixel {x},{y} is {pixel:?} instead of the UI clipped once, {want:?}");
+                    }
                 }
             }
+            assert!(partial > 4 * radius as usize, "{frame}: each corner has an antialiased arc");
+        };
+        presenter.present(&renderer, &target, view, [0.2, 0.4, 0.6, 1.]).unwrap();
+        check("canvas", None);
+        let chrome = crate::create_target(device, [1, 1], format, "UI").0;
+        for (frame, damage) in [("UI over the canvas", [0, 0, extent[0], extent[1]]), ("UI repainted at a corner", [0, 0, 16, 16]), ("UI repainted between corners", [24, 16, 8, 8])] {
+            presenter.overlay(Some((pipeline.clone(), group.clone(), chrome.clone(), vec![[0, 0, extent[0], extent[1]]])), [damage]);
+            presenter.present(&renderer, &target, view, [0.2, 0.4, 0.6, 1.]).unwrap();
+            assert_eq!(presenter.damage_area_pixels(), u64::from(damage[2] * damage[3]), "{frame}");
+            check(frame, Some(ui));
         }
-        assert!(partial > 4 * radius as usize, "each corner has an antialiased arc");
+        let mut encoder = device.create_command_encoder(&Default::default());
+        presenter.encode_ui(&renderer, &mut encoder, &target, view, false, Some((&pipeline, &group))).unwrap();
+        renderer.submit_commands([encoder.finish()]);
+        check("UI alone", Some(ui));
     }
 
     #[test]

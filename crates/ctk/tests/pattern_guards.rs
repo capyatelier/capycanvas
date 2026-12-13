@@ -505,7 +505,7 @@ const CIRCLE_SHAPE_ALLOW: [(&str, usize, &str); 7] = [
     ("layer-ui-kit/src/color_shaders.rs", 1, "circular HDR swatch shader dispatch"),
     ("layer-ui-kit/src/components/bubble.rs", 15, "tool bubbles intentional circle motif"),
     ("layer-ui-kit/src/components/charts.rs", 10, "circular swatches, color wheel markers, proof dial, dab preview"),
-    ("layer-ui-kit/src/theme.rs", 4, "intentional circle/pill classes: CircleIcon, WindowClose, Chip, Toggle::Row"),
+    ("layer-ui-kit/src/theme.rs", 5, "intentional circle/pill classes: CircleIcon, WindowClose, Chip, Toggle::Row, and the window outline on the desktop's circular window corner"),
 ];
 
 #[test]

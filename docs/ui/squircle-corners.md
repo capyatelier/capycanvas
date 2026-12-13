@@ -86,8 +86,9 @@ The Capy button icon choices in settings are tiles: full squircles like the
 Capy button itself.
 
 True circles stay round: color swatches and wheel buttons, wheel markers,
-dials, radio indicators, gradient stops, circular range knobs and native
-window controls. They use `ShapeKind::Circle`.
+dials, radio indicators, gradient stops, circular range knobs, native
+window controls and the window outline, which follows the desktop's circular
+window corner. They use `ShapeKind::Circle`.
 
 ## Corner fit
 

@@ -576,6 +576,7 @@ pub struct UiRenderer {
     ui_backdrops_prepared: bool,
     texture_generation: u64,
     window_clip_px: [f32; 3],
+    clips_window: bool,
     total_allocs: u64,
 }
 
@@ -752,6 +753,7 @@ impl UiRenderer {
             ui_backdrops_prepared: false,
             texture_generation: 0,
             window_clip_px: [0.0; 3],
+            clips_window: true,
             total_allocs: 0,
         }
     }
@@ -766,6 +768,10 @@ impl UiRenderer {
 
     pub fn set_text_locale(&mut self, locale: Option<parley::Language>) {
         self.glyph_atlas.set_text_locale(locale);
+    }
+
+    pub fn set_clips_window(&mut self, clips: bool) {
+        self.clips_window = clips;
     }
 
     pub fn estimated_gpu_bytes(&self) -> u64 {
@@ -1935,7 +1941,7 @@ impl UiRenderer {
 
         let win_w = tx.display_list.viewport.width * scale;
         let win_h = tx.display_list.viewport.height * scale;
-        let win_r = if allow_ui_backdrops { tx.display_list.corner_radius.max(0.0) * scale } else { 0.0 };
+        let win_r = if allow_ui_backdrops && self.clips_window { tx.display_list.corner_radius.max(0.0) * scale } else { 0.0 };
         self.window_clip_px = [win_w, win_h, win_r];
 
         let globals = GlobalsUniform {

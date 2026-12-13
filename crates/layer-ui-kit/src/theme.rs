@@ -1377,7 +1377,7 @@ impl CapyTheme {
         } else {
             Color::WHITE.with_alpha(alpha)
         };
-        ctx.declare(Rect::new(0.0, 0.0, viewport[0], viewport[1])).radius(radius).border(Border::new(color, 1.0)).finish();
+        ctx.declare(Rect::new(0.0, 0.0, viewport[0], viewport[1])).radius(radius).shape(ShapeKind::Circle).border(Border::new(color, 1.0)).finish();
     }
 
     pub fn backdrop_amount<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {

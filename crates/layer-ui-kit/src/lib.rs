@@ -213,6 +213,59 @@ mod tests {
 
     #[test]
     #[cfg(not(target_arch = "wasm32"))]
+    fn the_window_outline_follows_each_rounded_window_corner_as_fully_as_its_edges() {
+        use ctk::{Component, Components, SceneAssembly, WindowControlShape};
+        use ctk_scene::{Rect, SceneTransaction, Size, TransformTree};
+        const VIEWPORT: [f32; 2] = [96., 64.];
+        struct Window(f32, WindowControlShape);
+        impl Component for Window {
+            type Key = u8;
+            type BuildCtx<'a> = CapyTheme;
+            type EventCtx<'a> = ();
+            type Target = ();
+            type Msg = ();
+            fn key(&self) -> u8 { 0 }
+            fn build(&mut self, inputs: &mut ctk::BuildInputs<'_, '_, Self>, ctx: &mut ctk::PaintCtx<'_, (), u8>) {
+                let theme = inputs.current_frame();
+                ctx.declare(Rect::new(0., 0., VIEWPORT[0], VIEWPORT[1])).fill(Color([0., 0., 0., 1.])).finish();
+                theme.paint_window_outline(ctx, VIEWPORT, self.0, self.1);
+            }
+        }
+        let cases = [(ctk::FLOATING_WINDOW_CORNER_RADIUS, WindowControlShape::Disc), (ctk::BREEZE_WINDOW_CORNER_RADIUS, WindowControlShape::Breeze)];
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            for (radius, shape) in cases {
+                for scale in [1., 2.] {
+                    let mut components = Components::new();
+                    components.push(Window(radius, shape));
+                    let mut assembly = SceneAssembly::new(TransformTree::new(), VIEWPORT, scale, radius);
+                    components.build_scene(&theme, VIEWPORT, scale, &mut assembly.splice_target());
+                    let mut tx = SceneTransaction::empty(Size::new(VIEWPORT[0], VIEWPORT[1]), scale);
+                    *std::sync::Arc::make_mut(&mut tx.display_list) = assembly.list;
+                    let extent = VIEWPORT.map(|side| (side * scale) as u32);
+                    let pixels = crate::color_shaders::gpu_tests::render_scene(extent, &tx, None);
+                    let ink = |x: u32, y: u32| -> f32 {
+                        let i = ((y * extent[0] + x) * 4) as usize;
+                        pixels[i..i + 3].iter().map(|&c| f32::from(c)).sum()
+                    };
+                    let (r, width) = (radius * scale, scale);
+                    let edge: f32 = (0..(4. * scale) as u32).map(|y| ink(extent[0] / 2, y)).sum();
+                    let arc = edge * std::f32::consts::FRAC_PI_2 * (r - width / 2.);
+                    let side = r.ceil() as u32;
+                    for (flip_x, flip_y) in [(false, false), (true, false), (false, true), (true, true)] {
+                        let corner: f32 = (0..side).flat_map(|y| (0..side).map(move |x| (x, y)))
+                            .map(|(x, y)| ink(if flip_x { extent[0] - 1 - x } else { x }, if flip_y { extent[1] - 1 - y } else { y }))
+                            .sum();
+                        let case = format!("dark={} {shape:?} r={radius} at {scale}x, corner flipped {flip_x},{flip_y}", theme.palette.dark);
+                        assert!(edge > 0., "{case}: the straight edge shows the outline");
+                        assert!((0.6..1.2).contains(&(corner / arc)), "{case}: the corner shows {:.2} of the outline the edges show along the same length", corner / arc);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(not(target_arch = "wasm32"))]
     fn popup_body_and_both_pointer_slopes_share_one_stroked_outline() {
         use ctk::{PopupItemSpec, PopupSlot, PopupStack};
         use ctk_scene::{DrawCmd, Rect};
