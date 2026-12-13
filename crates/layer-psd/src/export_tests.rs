@@ -2535,7 +2535,7 @@ fn ir1_and_ir2_group_blend_mode_in_record_and_curves_crv_extra_block() {
 }
 
 #[test]
-fn exported_gradients_reimport_with_the_same_straight_ramp() {
+fn exported_gradients_reimport_and_export_again_unchanged() {
     let space = RgbSpace::Srgb;
     let gradient = |stops: &[(f32, [f32; 4])]| {
         let mut ramp = GradientDefinition::new(
@@ -2556,7 +2556,7 @@ fn exported_gradients_reimport_with_the_same_straight_ramp() {
         &(0..12)
             .map(|i| {
                 let t = if i == 11 { 1.0 } else { i as f32 / 16.0 };
-                (t, [t, (i % 2) as f32, 1.0 - t, 1.0])
+                (t, [t, (i % 2) as f32, 1.0 - t, if i % 3 == 1 { 147.0 / 255.0 } else { 1.0 }])
             })
             .collect::<Vec<_>>(),
     );
@@ -2581,31 +2581,68 @@ fn exported_gradients_reimport_with_the_same_straight_ramp() {
     let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
     artwork.stacks.get_mut(root_stack).unwrap().entries = entries;
 
-    let analysis = analyze_psd_export(&artwork).unwrap();
-    let layers = analysis
-        .bakes
-        .iter()
-        .map(|req| {
-            let image = solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]);
-            (req.key, BakedLayerPixels { image, origin: [0, 0] })
-        })
-        .collect();
-    let bakes = PsdBakedAssets {
-        composite: solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
-        layers,
+    let export = |artwork: &Artwork| {
+        let analysis = analyze_psd_export(artwork).unwrap();
+        let layers = analysis
+            .bakes
+            .iter()
+            .map(|req| {
+                let image = solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]);
+                (req.key, BakedLayerPixels { image, origin: [0, 0] })
+            })
+            .collect();
+        let bakes = PsdBakedAssets {
+            composite: solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
+            layers,
+        };
+        export_psd_bytes(artwork, &analysis, &bakes, &PsdExportOptions::default(), &AtomicBool::new(false))
+            .unwrap()
+            .0
     };
-    let (bytes, _) = export_psd_bytes(
-        &artwork,
-        &analysis,
-        &bakes,
-        &PsdExportOptions::default(),
-        &AtomicBool::new(false),
-    )
-    .unwrap();
-    let imported =
-        import_psd_bytes(&bytes, "gradients.psd", &PsdImportLimits::default(), &AtomicBool::new(false))
-            .unwrap();
+    let saved_gradients = |bytes: &[u8]| {
+        let parsed = PsdFile::from_bytes(bytes).unwrap();
+        let block = |name: &str, key: &[u8; 4]| {
+            let rec = parsed.layers().iter().find(|r| r.name() == name).unwrap();
+            rec.block(key).unwrap().data.clone()
+        };
+        let fill = psd_format::descriptor::VersionedDescriptor::from_bytes(&block("Fill", b"GdFl"))
+            .unwrap()
+            .descriptor;
+        (block("Map", b"grdm"), fill.get_object("Grad").unwrap().clone())
+    };
+    let first = export(&artwork);
+    let (first_map, grad) = saved_gradients(&first);
+    let list = |key: &str| match grad.get(key) {
+        Some(psd_format::descriptor::Value::List(items)) => items
+            .iter()
+            .map(|item| match item {
+                psd_format::descriptor::Value::Descriptor(stop) => stop.clone(),
+                other => panic!("{key} holds {other:?}"),
+            })
+            .collect::<Vec<_>>(),
+        other => panic!("{key} is {other:?}"),
+    };
+    let (colors, opacities) = (list("Clrs"), list("Trns"));
+    let locations: Vec<f64> = colors.iter().map(|stop| stop.get_number("Lctn").unwrap()).collect();
+    assert_eq!(locations, [0, 1, 64, 1472, 1535, 1536, 1537, 1600, 4032, 4095, 4096].map(f64::from));
+    for (color, opacity) in colors.iter().zip(&opacities) {
+        let at = color.get_number("Lctn").unwrap();
+        let rgb = color.get_object("Clr ").unwrap();
+        let written = ["Rd  ", "Grn ", "Bl  "]
+            .map(|key| rgb.get_number(key).unwrap() / 255.0)
+            .into_iter()
+            .chain([opacity.get_number("Opct").unwrap() / 100.0]);
+        let capy = fill_ramp.sample((at / 4096.0) as f32, space).unwrap().rgba;
+        assert!(
+            written.clone().zip(capy).all(|(w, c)| (w - f64::from(c)).abs() <= 1e-5),
+            "location {at}: wrote {:?}, Capy draws {capy:?}",
+            written.collect::<Vec<_>>()
+        );
+    }
 
+    let imported =
+        import_psd_bytes(&first, "gradients.psd", &PsdImportLimits::default(), &AtomicBool::new(false))
+            .unwrap();
     let artwork = &imported.document.artwork;
     let root = artwork.stacks.get(imported.document.composition().result).unwrap();
     for (&handle, original) in root.entries.iter().zip([&map_ramp, &fill_ramp]) {
@@ -2619,17 +2656,26 @@ fn exported_gradients_reimport_with_the_same_straight_ramp() {
             panic!("{} has no gradient", occurrence.name);
         };
         assert_eq!(ramp.stops.len(), original.stops.len(), "{}: {:?}", occurrence.name, ramp.stops);
+        for (got, saved) in ramp.stops.iter().zip(&original.stops) {
+            assert_eq!(got.position, saved.position, "{}", occurrence.name);
+            assert!(
+                got.color.rgba.iter().zip(saved.color.rgba).all(|(g, s)| (g - s).abs() * 65535.0 <= 1.0),
+                "{}: {got:?} vs {saved:?}",
+                occurrence.name
+            );
+        }
         for k in 0..=4096 {
             let t = k as f32 / 4096.0;
             let got = ramp.sample(t, space).unwrap().rgba;
             let saved = original.sample(t, space).unwrap().rgba;
             assert!(
-                got.iter().zip(saved).all(|(g, s)| (g - s).abs() * 255.0 <= 0.5),
+                got.iter().zip(saved).all(|(g, s)| (g - s).abs() * 255.0 <= 0.05),
                 "{} at {t}: {got:?} vs {saved:?}",
                 occurrence.name
             );
         }
     }
+    assert_eq!(saved_gradients(&export(artwork)), (first_map, grad));
 }
 
 #[test]
