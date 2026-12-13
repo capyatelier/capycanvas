@@ -427,10 +427,11 @@ impl ClipBuilder {
     }
 
     fn add_raster(&mut self, id: i64, width: u32, height: u32, blocks: &[Option<Vec<u8>>], is_mask: bool, default_white: bool) {
-        self.add_packed(id, width, height, blocks, if is_mask { 0 } else { 4 }, default_white);
+        self.add_packed(id, width, height, blocks, if is_mask { 0 } else { 4 }, default_white, false);
     }
 
-    fn add_packed(&mut self, id: i64, width: u32, height: u32, blocks: &[Option<Vec<u8>>], second_channels: u32, default_white: bool) {
+    #[allow(clippy::too_many_arguments)]
+    fn add_packed(&mut self, id: i64, width: u32, height: u32, blocks: &[Option<Vec<u8>>], second_channels: u32, default_white: bool, bit_packed: bool) {
         let grid_w = width.div_ceil(256).max(1);
         let grid_h = height.div_ceil(256).max(1);
         let attr = make_offscreen_attr(
@@ -441,7 +442,7 @@ impl ClipBuilder {
             default_white,
             1,
             second_channels,
-            false,
+            bit_packed,
         );
         let key = format!("exta_{id}").into_bytes();
         self.mipmaps.push((id, id));
@@ -1383,9 +1384,9 @@ fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 72.0);
     let gray_tile: Vec<u8> = std::iter::repeat_n(255u8, 256 * 256).chain(std::iter::repeat_n(90u8, 256 * 256)).collect();
-    b.add_packed(10, 256, 256, &[Some(zip_compress(&gray_tile))], 1, false);
-    b.add_packed(11, 256, 256, &[Some(compress_mask_tile(128))], 0, false);
-    b.add_packed(12, 256, 256, &[Some(compress_mask_tile(128))], 0, false);
+    b.add_packed(10, 256, 256, &[Some(zip_compress(&gray_tile))], 1, false, false);
+    b.add_packed(11, 256, 256, &[Some(compress_mask_tile(128))], 0, false, false);
+    b.add_packed(12, 256, 256, &[Some(compress_mask_tile(128))], 0, false, false);
     let mut root = TestLayer::base(1, "Root");
     root.folder = 1;
     root.first_child = 2;
@@ -1411,11 +1412,50 @@ fn gray_and_single_plane_raster_layers_open_with_their_pixels() {
 }
 
 #[test]
+fn one_bit_monochrome_layers_and_masks_open_with_their_pixels() {
+    let cancel = AtomicBool::new(false);
+    let mut planes = vec![0u8; 2 * 8192];
+    planes[0] = 0b1010_0001;
+    planes[32] = 0b0100_0000;
+    planes[8192] = 0b0010_0000;
+    let mut mask_plane = vec![0u8; 8192];
+    mask_plane[0] = 0b1000_0000;
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_packed(10, 256, 256, &[Some(zip_compress(&planes))], 1, false, true);
+    b.add_packed(11, 256, 256, &[Some(zip_compress(&mask_plane))], 0, false, true);
+    b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut lines = TestLayer::base(2, "Lines");
+    lines.render_mipmap = 10;
+    lines.next = 3;
+    let mut masked = TestLayer::base(3, "Masked");
+    masked.render_mipmap = 12;
+    masked.mask_mipmap = 11;
+    b.layers = vec![root, lines, masked];
+
+    let outcome = import_psd_bytes(&b.build(), "mono.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+    let lines = occurrence("Lines");
+    let alpha = |x, y| sample_paint_rgba(&outcome.document, lines, x, y)[3];
+    assert_eq!(sample_paint_rgba(&outcome.document, lines, 0, 0), [0, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, lines, 2, 0), [255, 255, 255, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, lines, 7, 0), [0, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, lines, 1, 1), [0, 0, 0, 255]);
+    assert_eq!([alpha(1, 0), alpha(6, 0), alpha(8, 0), alpha(0, 1)], [0; 4]);
+    let masked = occurrence("Masked");
+    assert_eq!(sample_mask_u8(&outcome.document, masked, 0, 0), 255);
+    assert_eq!(sample_mask_u8(&outcome.document, masked, 1, 0), 0);
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+}
+
+#[test]
 fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 72.0);
-    b.add_packed(10, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], 4, false);
-    b.add_packed(11, 256, 256, &[Some(compress_mask_tile(200))], 2, false);
+    b.add_packed(10, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], 4, false, false);
+    b.add_packed(11, 256, 256, &[Some(compress_mask_tile(200))], 2, false, false);
     let mut root = TestLayer::base(1, "Root");
     root.folder = 1;
     root.first_child = 2;

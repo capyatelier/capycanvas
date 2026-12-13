@@ -12,6 +12,8 @@ use std::sync::atomic::AtomicBool;
 
 const TILE_SIDE: usize = 256;
 const TILE_PIXELS: usize = TILE_SIDE * TILE_SIDE;
+const TILE_BIT_ROW: usize = TILE_SIDE / 8;
+const TILE_BIT_PLANE: usize = TILE_PIXELS / 8;
 
 pub struct ClipAdmission {
     pub budget: u64,
@@ -77,18 +79,29 @@ pub enum Packing {
     Color,
     Gray,
     Ink,
+    MaskBits,
+    Monochrome,
 }
 
 pub fn packing(attr: &OffscreenAttr, is_mask: bool, shows_black_only: bool) -> Option<Packing> {
-    if attr.bit_packed {
-        return None;
-    }
-    match (is_mask, attr.first_channels, attr.second_channels) {
-        (true, 1, 0) | (true, 0, 1) => Some(Packing::Mask),
-        (false, 1, 4) => Some(Packing::Color),
-        (false, 1, 1) => Some(Packing::Gray),
-        (false, 1, 0) if shows_black_only => Some(Packing::Ink),
+    match (attr.bit_packed, is_mask, attr.first_channels, attr.second_channels) {
+        (false, true, 1, 0) | (false, true, 0, 1) => Some(Packing::Mask),
+        (false, false, 1, 4) => Some(Packing::Color),
+        (false, false, 1, 1) => Some(Packing::Gray),
+        (false, false, 1, 0) if shows_black_only => Some(Packing::Ink),
+        (true, true, 1, 0) => Some(Packing::MaskBits),
+        (true, false, 1, 1) => Some(Packing::Monochrome),
         _ => None,
+    }
+}
+
+fn bit_plane_row(plane: &[u8], y: usize) -> &[u8] {
+    &plane[y * TILE_BIT_ROW..(y + 1) * TILE_BIT_ROW]
+}
+
+fn expand_bits(row: &[u8], dst: &mut [u8]) {
+    for (x, out) in dst.iter_mut().enumerate() {
+        *out = if row[x / 8] & (0x80 >> (x % 8)) != 0 { 255 } else { 0 };
     }
 }
 
@@ -137,7 +150,7 @@ pub fn decode_clip_bitmap(
     cancelled: &AtomicBool,
 ) -> Result<DecodedClipBitmap, PsdImportError> {
     check_cancelled(cancelled)?;
-    let is_mask = packing == Packing::Mask;
+    let is_mask = matches!(packing, Packing::Mask | Packing::MaskBits);
     let (grid_w, grid_h) = (usize::try_from(attr.grid_w).unwrap_or(usize::MAX), usize::try_from(attr.grid_h).unwrap_or(usize::MAX));
     if grid_w.checked_mul(grid_h) != Some(blocks.len()) {
         return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile count does not match grid".into())));
@@ -186,6 +199,8 @@ pub fn decode_clip_bitmap(
         Packing::Mask | Packing::Ink => TILE_PIXELS,
         Packing::Gray => 2 * TILE_PIXELS,
         Packing::Color => 5 * TILE_PIXELS,
+        Packing::MaskBits => TILE_BIT_PLANE,
+        Packing::Monochrome => 2 * TILE_BIT_PLANE,
     };
     let decoded_bytes = (out_w as u64)
         .checked_mul(out_h as u64)
@@ -230,9 +245,17 @@ pub fn decode_clip_bitmap(
             let tile_w = (out_w - tile_x0).min(TILE_SIDE);
             for y in 0..band_h {
                 let (src_row, dst_row) = (y * TILE_SIDE, y * out_w + tile_x0);
-                bands[0][dst_row..dst_row + tile_w].copy_from_slice(&tile[src_row..src_row + tile_w]);
                 match packing {
-                    Packing::Mask | Packing::Ink => {}
+                    Packing::MaskBits | Packing::Monochrome => expand_bits(bit_plane_row(&tile, y), &mut bands[0][dst_row..dst_row + tile_w]),
+                    _ => bands[0][dst_row..dst_row + tile_w].copy_from_slice(&tile[src_row..src_row + tile_w]),
+                }
+                match packing {
+                    Packing::Mask | Packing::Ink | Packing::MaskBits => {}
+                    Packing::Monochrome => {
+                        let (gray, rest) = bands[1..].split_at_mut(1);
+                        expand_bits(bit_plane_row(&tile[TILE_BIT_PLANE..], y), &mut gray[0][dst_row..dst_row + tile_w]);
+                        for band in rest { band[dst_row..dst_row + tile_w].copy_from_slice(&gray[0][dst_row..dst_row + tile_w]); }
+                    }
                     Packing::Gray => {
                         let gray = &tile[TILE_PIXELS + src_row..TILE_PIXELS + src_row + tile_w];
                         for band in &mut bands[1..] { band[dst_row..dst_row + tile_w].copy_from_slice(gray); }
