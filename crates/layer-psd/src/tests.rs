@@ -1817,10 +1817,7 @@ fn placeholder_composite_limits_budget_cancellation_and_source_import_work() {
     )
     .unwrap_err();
     assert!(matches!(flat_err, PsdImportError::NoMergedImage));
-    assert_eq!(
-        flat_err.to_string(),
-        "Open Photoshop files as a drawing, or drop them on Drawings to import them."
-    );
+    assert_eq!(flat_err.to_string(), "The file has no saved image");
 
     let real_bytes = b.to_bytes().unwrap();
     let flat_ok = import_psd_flattened_image(

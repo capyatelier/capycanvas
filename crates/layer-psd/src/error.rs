@@ -24,7 +24,7 @@ pub enum PsdImportError {
     MemoryLimitExceeded { estimated_bytes: u64, budget_bytes: u64 },
     #[error("{}", layer_core::package::storage_budget::STORAGE_UNAVAILABLE)]
     StorageUnavailable,
-    #[error("Open Photoshop files as a drawing, or drop them on Drawings to import them.")]
+    #[error("The file has no saved image")]
     NoMergedImage,
     #[error("Imported document failed validation: {0}")]
     DocumentValidation(String),
