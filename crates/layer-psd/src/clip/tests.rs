@@ -1938,6 +1938,42 @@ fn vector_lines_without_a_saved_render_open_as_editable_strokes() {
 }
 
 #[test]
+fn vector_lines_close_only_when_their_closed_flag_is_set() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.mipmaps.push((30, 30));
+    b.mipmap_infos.push((30, 30));
+    b.offscreens.push((30, b"exta_never_saved".to_vec(), make_offscreen_attr(64, 64, 1, 1, false, 1, 4, false)));
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut open = TestLayer::base(2, "Open");
+    open.render_mipmap = 30;
+    open.next = 3;
+    let mut closed = TestLayer::base(3, "Closed");
+    closed.render_mipmap = 30;
+    b.layers = vec![root, open, closed];
+    let points = [([10.0, 40.0], 1.0, 1.0, None), ([32.0, 10.0], 1.0, 1.0, None), ([54.0, 40.0], 1.0, 1.0, None)];
+    let mut rows = Vec::new();
+    for (main_id, (layer_id, flags)) in (1..).zip([(2, 0x1081), (3, 0x181)]) {
+        let key = format!("extrnlid{layer_id:032}").into_bytes();
+        b.extas.push((key.clone(), vector_object(88, &[0], 1.0, [0, 0, 0], flags, &points)));
+        rows.push(vec![SqlValue::Int(main_id), SqlValue::Int(layer_id), SqlValue::Blob(key)]);
+    }
+    b.tables.push(("VectorObjectList", "CREATE TABLE VectorObjectList(MainId INTEGER, LayerId INTEGER, VectorData BLOB)", rows));
+
+    let outcome = import_psd_bytes(&b.build(), "closed.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let artwork = &outcome.document.artwork;
+    let closed_of = |name: &str| {
+        let occ = artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+        let OccurrenceContent::Vector(handle) = occ.content else { panic!("{name} is not a vector layer") };
+        let vector = artwork.vectors.get(handle).unwrap();
+        vector.paths().next().unwrap().1.geometry.subpaths()[0].closed
+    };
+    assert_eq!([closed_of("Open"), closed_of("Closed")], [false, true]);
+}
+
+#[test]
 fn gradient_fills_without_a_saved_render_draw_from_their_stops() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(64, 64, 72.0);
