@@ -667,7 +667,8 @@ pub fn read_sut(
         let adj_angle = raw_angle - if follows { FRAC_PI_2 } else { 0.0 };
         settings.insert("angle".into(), normalize_angle_radians(adj_angle));
         if turns & TURNS_AT_RANDOM != 0 {
-            let rand = num("brushrotationrandomscale").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / 100.0) as f32);
+            let full_turn = if num("brushusespray") == Some(0.0) && num("brushribbon") == Some(0.0) { 200.0 } else { 100.0 };
+            let rand = num("brushrotationrandomscale").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / full_turn) as f32);
             settings.insert("rotation_jitter".into(), rand);
         }
         let fixed_interval = num("brushautointervaltype").is_none_or(|v| v == 0.0);

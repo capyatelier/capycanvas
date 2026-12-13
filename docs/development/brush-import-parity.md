@@ -62,6 +62,7 @@ also limits what an import can reproduce:
 | Colour tips and main and sub colour channels | **Silent.** Collapsed to darkness times alpha, or alpha | Coloured tips and both colour channels |
 | Tilt range | **Silent.** Tilt can't raise a setting above its full value | Tilt gain above full value |
 | Auto spacing | **Silent.** The three automatic gaps become 25%, 10% or 5% of tip size | Clip Studio's spacing law |
+| Random angle | **Silent.** Outside spray and ribbons, 50% random rotation turns the tip up to a quarter turn either way. Spray and ribbon rotation still differ | Separate tip and particle angles |
 | Ribbon strokes | **Silent.** Rotated, spaced stamps | Ribbon rendering |
 | Spray | **Silent.** Particle size becomes the tip size; spread, count and bias import. Particles don't turn toward the centre and don't spray at rest | Both behaviours |
 | Texture emphasis | **Silent.** Doubles texture depth, up to 100% | Clip Studio's emphasis |

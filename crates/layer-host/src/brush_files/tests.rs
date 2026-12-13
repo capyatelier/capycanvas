@@ -885,6 +885,28 @@ fn clip_studio_random_size_stays_under_the_chosen_size() {
 }
 
 #[test]
+fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
+    let rows = [(1, 0xc3, 50.0, 0, 0), (2, 0xc3, 100.0, 0, 0), (3, 0x43, 50.0, 0, 0), (4, 0xc3, 50.0, 1, 0), (5, 0xc3, 50.0, 0, 1)];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().map(|r| vec![SqlValue::Text(format!("Brush {}", r.0)), SqlValue::Int(r.0)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushRotation REAL, BrushRotationEffector INTEGER, BrushRotationRandomScale REAL, BrushUseSpray INTEGER, BrushRibbon INTEGER)",
+            rows.iter().map(|&(id, turns, scale, spray, ribbon)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Real(90.0), SqlValue::Int(turns), SqlValue::Real(scale), SqlValue::Int(spray), SqlValue::Int(ribbon),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "turns.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let jitter = |k: usize| read.manifest.brushes[k].settings.get("rotation_jitter").copied();
+    let first = &read.manifest.brushes[0];
+    let base = first.base_preset().unwrap() as u32;
+    let snap = layer_ui::ToolMemory::configured_for_export(base, &first.settings, &first.colors, &first.curves, first.images(), first.brush_type).unwrap();
+    assert_eq!((first.settings.get("angle_follow"), first.settings["angle"].abs() < 1e-6, snap.shape.rotation_jitter), (Some(&1.0), true, 0.25));
+    assert_eq!((jitter(1), jitter(2), jitter(3), jitter(4)), (Some(0.5), None, Some(0.5), Some(0.5)));
+}
+
+#[test]
 fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
     let nothing = make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]);
