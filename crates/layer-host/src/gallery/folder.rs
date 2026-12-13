@@ -645,19 +645,24 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             }
             for folder in &specs {
                 let access = self.store.probe_access(&folder.id).await;
-                let listed = |access| GalleryFolder { id: folder.id.clone(), role: folder.role, kind: folder.kind.clone(), access };
+                let listed = |access, kind: Option<_>| GalleryFolder {
+                    id: folder.id.clone(), role: folder.role, kind: kind.unwrap_or_else(|| folder.kind.clone()), access,
+                };
                 if access == GalleryAccessState::Unreachable {
-                    folders.push(listed(access));
+                    folders.push(listed(access, None));
                     continue;
                 }
-                if let Err(err) = self.store.begin_list(&folder.id).await {
-                    folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable)));
-                    continue;
-                }
+                let kind = match self.store.begin_list(&folder.id).await {
+                    Ok(kind) => kind,
+                    Err(err) => {
+                        folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable), None));
+                        continue;
+                    }
+                };
                 match self.directory_tree(&folder.id, &mut stamp).await {
-                    Err(err) => folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable))),
+                    Err(err) => folders.push(listed(err.access_state().unwrap_or(GalleryAccessState::Unreachable), kind)),
                     Ok(tree) => {
-                        folders.push(listed(access));
+                        folders.push(listed(access, kind));
                         for (path, children) in tree {
                             if path == GALLERY_TRASH_DIR {
                                 self.scan_trash_dir(folder, now_ms, children, &mut entries).await;

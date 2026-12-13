@@ -4254,6 +4254,7 @@ mod tests {
         rebuild(&mut host);
         let tree = rebuild(&mut host);
         let (capy, comics) = (find(&tree, "Capy Canvas").unwrap(), find(&tree, "Comics").unwrap());
+        assert_eq!(tree.nodes.iter().find(|(id, _)| *id == capy.0).unwrap().1.description(), Some("App storage"));
         assert_eq!((capy.1, capy.2, capy.3), (Some(true), false, true), "the row itself reports and offers collapsing");
         assert_eq!((comics.1, comics.2, comics.3), (Some(false), true, false));
         assert!(find(&tree, "Studies").is_some() && find(&tree, "Issue 1").is_none());

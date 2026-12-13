@@ -97,8 +97,17 @@ object CtkGalleryStorage {
     fun initialTreeUri(folderName: String): String =
         DocumentsContract.buildDocumentUri(
             EXTERNAL_AUTHORITY,
-            "primary:${Environment.DIRECTORY_DOCUMENTS}/$folderName"
+            defaultDocumentId(folderName)
         ).toString()
+
+    fun isDefaultTree(uri: Uri, folderName: String): Boolean =
+        uri.authority == EXTERNAL_AUTHORITY &&
+            runCatching { DocumentsContract.getTreeDocumentId(uri) == defaultDocumentId(folderName) }.getOrDefault(false)
+
+    fun externalStorageTree(uri: Uri): Boolean = uri.authority == EXTERNAL_AUTHORITY
+
+    private fun defaultDocumentId(folderName: String): String =
+        "primary:${Environment.DIRECTORY_DOCUMENTS}/$folderName"
 
     fun hasSafTree(context: Context, treeUriString: String): Boolean {
         if (treeUriString.isBlank()) return false

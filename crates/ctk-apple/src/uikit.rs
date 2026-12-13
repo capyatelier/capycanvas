@@ -932,6 +932,10 @@ fn device_idiom(idiom: UIUserInterfaceIdiom) -> DeviceIdiom {
     }
 }
 
+pub fn is_ipad() -> bool {
+    dispatch2::run_on_main(|mtm| device_idiom(UIDevice::currentDevice(mtm).userInterfaceIdiom()) == DeviceIdiom::Pad)
+}
+
 fn ui_rect_edge(edges: DeferredEdges) -> UIRectEdge {
     let mut rect_edge = UIRectEdge::None;
     if edges.contains(DeferredEdges::TOP) { rect_edge |= UIRectEdge::Top; }

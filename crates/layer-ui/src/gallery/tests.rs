@@ -1287,6 +1287,43 @@ fn an_added_folder_with_no_known_place_is_on_this_device_not_in_app_storage() {
 }
 
 #[test]
+fn default_sidebar_subtitle_describes_the_current_save_destination() {
+    let en = Localizer::shared(UiLanguage::English);
+    let mut state = GalleryState {
+        folders: vec![
+            GalleryFolder { id: FolderId::primary(), role: FolderRole::Primary, kind: GalleryFolderKind::ICloudDrive, access: GalleryAccessState::Ready },
+            GalleryFolder { id: FolderId::fallback(), role: FolderRole::Fallback, kind: GalleryFolderKind::OnMyIPad, access: GalleryAccessState::Ready },
+        ],
+        ..Default::default()
+    };
+    let row = |state: &GalleryState| state.sidebar(GalleryCapabilities::default(), &en).remove(0);
+    assert_eq!(row(&state).subtitle.as_deref(), Some("iCloud Drive"));
+    state.folders[0].access = GalleryAccessState::Unreachable;
+    assert_eq!(row(&state).subtitle.as_deref(), Some("On My iPad"));
+    state.folders[1].kind = GalleryFolderKind::Documents { folder_name: None };
+    assert_eq!(row(&state).subtitle.as_deref(), Some("Documents"));
+    state.folders[1].kind = GalleryFolderKind::OnDevice;
+    assert_eq!(row(&state).subtitle.as_deref(), Some("On-device app storage"));
+
+    state.folders.truncate(1);
+    state.folders[0].access = GalleryAccessState::Ready;
+    for (kind, subtitle) in [
+        (GalleryFolderKind::OnMyIPhone, "On My iPhone"),
+        (GalleryFolderKind::Browser, "In this browser"),
+        (GalleryFolderKind::LocalDocuments, "Documents on this device"),
+        (GalleryFolderKind::Documents { folder_name: Some("Dossiers".into()) }, "Dossiers"),
+        (GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: None }, "Sketches"),
+        (GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: Some("Drive".into()) }, "Sketches · Drive"),
+        (GalleryFolderKind::Chosen { name: None, provider: None }, "Chosen folder"),
+    ] {
+        state.folders[0].kind = kind;
+        let entry = row(&state);
+        assert_eq!(entry.label, "Capy Canvas");
+        assert_eq!(entry.subtitle.as_deref(), Some(subtitle));
+    }
+}
+
+#[test]
 fn a_missing_or_unreadable_gallery_sidebar_width_reads_as_the_default_without_rewriting_the_file() {
     use crate::gallery::{SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_WIDTH, sidebar_width};
     let cases = [

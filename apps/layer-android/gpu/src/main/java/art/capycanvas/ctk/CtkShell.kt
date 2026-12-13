@@ -548,6 +548,18 @@ object CtkShell {
         CtkGalleryStorage.initialTreeUri(folderName)
 
     @JvmStatic
+    fun galleryTreeLocation(treeUri: String, defaultFolder: String): Array<String>? {
+        val context = activity ?: return null
+        val uri = Uri.parse(treeUri)
+        if (CtkGalleryStorage.isDefaultTree(uri, defaultFolder)) return emptyArray()
+        val manager = context.packageManager
+        val provider = uri.authority?.takeUnless { CtkGalleryStorage.externalStorageTree(uri) }?.let { authority ->
+            runCatching { manager.resolveContentProvider(authority, 0)?.loadLabel(manager)?.toString() }.getOrNull()
+        }
+        return arrayOf(queryDisplayName(context, uri).orEmpty(), provider.orEmpty())
+    }
+
+    @JvmStatic
     fun galleryList(folderName: String, treeUri: String?): Array<String> =
         activity?.let { CtkGalleryStorage.list(it, folderName, treeUri) }
             ?: arrayOf("E:UNREACHABLE:Activity unavailable")
@@ -667,7 +679,12 @@ object CtkShell {
         }.getOrNull()?.takeIf { it > 0 }?.let { it + TimeZone.getDefault().getOffset(it) } ?: 0L
     }
 
-    private fun displayName(context: Context, uri: Uri): String {
+    private fun displayName(context: Context, uri: Uri): String =
+        queryDisplayName(context, uri)
+            ?: uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
+            ?: uri.lastPathSegment.orEmpty()
+
+    private fun queryDisplayName(context: Context, uri: Uri): String? {
         val tree = runCatching { DocumentsContract.isTreeUri(uri) }.getOrDefault(false)
         val queryUri = if (tree) {
             runCatching {
@@ -682,8 +699,6 @@ object CtkShell {
                 if (it.moveToFirst()) it.getString(0)?.takeIf { name -> name.isNotBlank() } else null
             }
         }.getOrNull()
-            ?: uri.lastPathSegment?.substringAfterLast(':')?.substringAfterLast('/')?.takeIf { it.isNotBlank() }
-            ?: uri.lastPathSegment.orEmpty()
     }
 
     @JvmStatic

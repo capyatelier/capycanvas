@@ -581,7 +581,7 @@ pub trait GalleryStore: GalleryThread {
         Box::pin(copy_then_remove(self, from, from_rel, to, to_rel))
     }
 
-    fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> { ready(Ok(())) }
+    fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> { ready(Ok(None)) }
     fn end_list(&self, _folder: &FolderId) {}
     fn root_stamp_ns(&self, _folder: &FolderId) -> u64 { 0 }
     fn directory_stamp_override(&self) -> Option<u64> { None }

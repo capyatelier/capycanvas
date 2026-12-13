@@ -184,20 +184,43 @@ pub enum GalleryFolderKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         place: Option<String>,
     },
+    LocalDocuments,
+    Chosen {
+        name: Option<String>,
+        provider: Option<String>,
+    },
 }
 
 impl GalleryFolderKind {
     pub fn label(&self, localization: &Localizer) -> String {
         match self {
             Self::Documents { folder_name: Some(name) } if !name.trim().is_empty() => name.clone(),
-            Self::Documents { .. } => localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string(),
+            Self::Documents { .. } | Self::LocalDocuments => localization.text(MessageId::GALLERY_FOLDER_DOCUMENTS).to_string(),
             Self::OnDevice => localization.text(MessageId::GALLERY_FOLDER_ON_DEVICE).to_string(),
             Self::ICloudDrive => localization.text(MessageId::GALLERY_FOLDER_ICLOUD).to_string(),
             Self::Browser => localization.text(MessageId::GALLERY_FOLDER_BROWSER).to_string(),
             Self::OnMyIPad => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPAD).to_string(),
             Self::OnMyIPhone => localization.text(MessageId::GALLERY_FOLDER_ON_MY_IPHONE).to_string(),
             Self::Added { label, .. } => label.clone(),
+            Self::Chosen { name, provider } => name.as_ref().or(provider.as_ref()).cloned()
+                .unwrap_or_else(|| localization.text(MessageId::GALLERY_SIDEBAR_CHOSEN_FOLDER).to_string()),
         }
+    }
+
+    fn default_storage_subtitle(&self, localization: &Localizer) -> String {
+        let message = match self {
+            Self::OnDevice => MessageId::GALLERY_SIDEBAR_APP_STORAGE_ON_DEVICE,
+            Self::Browser => MessageId::GALLERY_SIDEBAR_IN_BROWSER,
+            Self::LocalDocuments => MessageId::GALLERY_SIDEBAR_DEVICE_DOCUMENTS,
+            Self::Chosen { name: Some(name), provider: Some(provider) } if name != provider => {
+                let mut args = FluentArgs::new();
+                args.set("folder", name.as_str());
+                args.set("provider", provider.as_str());
+                return localization.format(MessageId::GALLERY_SIDEBAR_FOLDER_WITH_PROVIDER, &args);
+            }
+            _ => return self.place_subtitle(localization),
+        };
+        localization.text(message).to_string()
     }
 
     pub fn place_subtitle(&self, localization: &Localizer) -> String {
@@ -1336,7 +1359,7 @@ impl GalleryState {
             .root_path(localization)
             .pop()
             .map_or_else(|| GALLERY_FOLDER_NAME.to_owned(), |s| s.label);
-        let home_subtitle = home_kind.place_subtitle(localization);
+        let home_subtitle = home_kind.default_storage_subtitle(localization);
         let home_count = self.tile_members(None).count();
         entries.push(GallerySidebarEntry {
             label: home_label,

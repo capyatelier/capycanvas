@@ -48,6 +48,18 @@ mod host {
         ctk_apple::start_cloud_download(path).map_err(GalleryBackendError::Io)
     }
 
+    fn apple_local_documents(docs: PathBuf) -> (PathBuf, GalleryFolderKind) {
+        #[cfg(target_os = "ios")]
+        {
+            let kind = if ctk_apple::is_ipad() { GalleryFolderKind::OnMyIPad } else { GalleryFolderKind::OnMyIPhone };
+            (docs, kind)
+        }
+        #[cfg(target_os = "macos")]
+        {
+            (docs.join("Capy Canvas"), GalleryFolderKind::Documents { folder_name: None })
+        }
+    }
+
     fn apple_gallery_roots(roots: &StorageRoots) -> Vec<GalleryFolderRoot> {
         if let Some(override_dir) = roots.test_gallery_override() {
             let mut out = vec![GalleryFolderRoot {
@@ -69,14 +81,9 @@ mod host {
             }
             return out;
         }
-        let home_docs = std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Documents"));
-        let local_docs = if cfg!(target_os = "ios") {
-            home_docs.unwrap_or_else(|| roots.fallback_gallery())
-        } else {
-            home_docs
-                .map(|docs| docs.join("Capy Canvas"))
-                .unwrap_or_else(|| roots.fallback_gallery())
-        };
+        let (local_docs, local_kind) = std::env::var_os("HOME")
+            .map(|home| apple_local_documents(PathBuf::from(home).join("Documents")))
+            .unwrap_or_else(|| (roots.fallback_gallery(), GalleryFolderKind::OnDevice));
         const RELEASE_BUNDLE_ID: &str = "art.capycanvas.CapyCanvas";
         if let Some(icloud_docs) = ctk_apple::icloud_documents_dir(cfg!(feature = "release-identity"), RELEASE_BUNDLE_ID) {
             return vec![
@@ -90,38 +97,29 @@ mod host {
                 GalleryFolderRoot {
                     id: FolderId::fallback(),
                     role: FolderRole::Fallback,
-                    kind: GalleryFolderKind::OnDevice,
+                    kind: local_kind,
                     path: local_docs,
                     access_override: None,
                 },
             ];
         }
-        if cfg!(target_os = "ios") {
-            vec![GalleryFolderRoot {
-                id: FolderId::primary(),
-                role: FolderRole::Primary,
+        let mut folders = vec![GalleryFolderRoot {
+            id: FolderId::primary(),
+            role: FolderRole::Primary,
+            kind: local_kind,
+            path: local_docs,
+            access_override: None,
+        }];
+        if cfg!(target_os = "macos") && folders[0].path != roots.fallback_gallery() {
+            folders.push(GalleryFolderRoot {
+                id: FolderId::fallback(),
+                role: FolderRole::Fallback,
                 kind: GalleryFolderKind::OnDevice,
-                path: local_docs,
+                path: roots.fallback_gallery(),
                 access_override: None,
-            }]
-        } else {
-            vec![
-                GalleryFolderRoot {
-                    id: FolderId::primary(),
-                    role: FolderRole::Primary,
-                    kind: GalleryFolderKind::Documents { folder_name: None },
-                    path: local_docs,
-                    access_override: None,
-                },
-                GalleryFolderRoot {
-                    id: FolderId::fallback(),
-                    role: FolderRole::Fallback,
-                    kind: GalleryFolderKind::OnDevice,
-                    path: roots.fallback_gallery(),
-                    access_override: None,
-                },
-            ]
+            });
         }
+        folders
     }
 
     struct AppleHostServices;

@@ -118,6 +118,9 @@ pub trait AndroidGalleryBridge: Send + Sync {
     fn list(&self, folder_name: &str, tree_uri: Option<&str>) -> Result<Vec<AndroidRawEntry>, GalleryBackendError>;
     fn has_saf_tree(&self, tree_uri: &str) -> bool;
     fn initial_tree_uri(&self, folder_name: &str) -> Option<String>;
+    fn tree_kind(&self, _tree_uri: &str, _default_folder: &str) -> GalleryFolderKind {
+        GalleryFolderKind::Chosen { name: None, provider: None }
+    }
     fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError>;
     fn write_from_file(&self, folder_name: &str, tree_uri: Option<&str>, rel_path: &str, temp_path: &Path, no_replace: bool) -> Result<AndroidWriteReply, GalleryBackendError>;
     fn rename(&self, folder_name: &str, tree_uri: Option<&str>, from_rel: &str, to_rel: &str, no_replace: bool) -> Result<(), GalleryBackendError>;
@@ -488,7 +491,12 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
     fn folders(&self) -> Vec<StoreFolder> {
         let mut out = vec![StoreFolder {
             id: FolderId::primary(), role: FolderRole::Primary,
-            kind: GalleryFolderKind::Documents { folder_name: None }, initial_access: GalleryAccessState::Ready,
+            kind: if self.saved_tree_uri.read().unwrap().is_some() {
+                GalleryFolderKind::Chosen { name: None, provider: None }
+            } else {
+                GalleryFolderKind::LocalDocuments
+            },
+            initial_access: GalleryAccessState::Ready,
         }];
         out.extend(self.fallback.folders());
         for added in self.added.read().unwrap().iter() {
@@ -552,12 +560,15 @@ impl<B: AndroidGalleryBridge + 'static> GalleryStore for SafStore<B> {
         ready(if self.resolve_target(folder).is_ok() { GalleryAccessState::Ready } else { GalleryAccessState::Unreachable })
     }
 
-    fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
-        if Self::is_fallback(folder) { return ready(Ok(())); }
+    fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> {
+        if Self::is_fallback(folder) { return ready(Ok(None)); }
         ready(self.resolve_target(folder).and_then(|(folder_name, tree_uri)| {
             let listed = self.list_bridge_entries(folder, &folder_name, tree_uri.as_deref())?;
             self.scan_cache.lock().unwrap().insert(folder.clone(), listed);
-            Ok(())
+            Ok((folder == &FolderId::primary()).then(|| tree_uri.as_deref().map_or(
+                GalleryFolderKind::LocalDocuments,
+                |uri| self.bridge.tree_kind(uri, &folder_name),
+            )))
         }))
     }
 
@@ -837,6 +848,10 @@ pub(super) mod tests {
         }
         fn has_saf_tree(&self, uri: &str) -> bool { uri == "content://saf/tree" && self.saf_granted.load(Ordering::Acquire) }
         fn initial_tree_uri(&self, folder: &str) -> Option<String> { Some(format!("content://documents/primary%3ADocuments%2F{folder}")) }
+        fn tree_kind(&self, uri: &str, _: &str) -> GalleryFolderKind {
+            assert_eq!(uri, "content://saf/tree");
+            GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: Some("Drive".into()) }
+        }
         fn open_read(&self, uri: &str) -> Result<File, GalleryBackendError> {
             File::open(uri.strip_prefix("mock://").unwrap_or(uri)).map_err(|e| GalleryBackendError::NotFound(e.to_string()))
         }
@@ -880,14 +895,14 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn primary_folder_is_documents_whatever_the_shared_folder_is_named() {
+    fn primary_folder_is_local_documents_whatever_the_shared_folder_is_named() {
         let root = std::env::temp_dir().join(format!("capy-android-primary-kind-{}", PortableId::random()));
         fs::create_dir_all(&root).unwrap();
         let roots = StorageRoots::within(&root.join("app"));
         let bridge = Arc::new(MockAndroidBridge::new(&root));
         let store = SafStore::new(bridge, "Capy Canvas Test".into(), &roots);
         let primary = store.folders().into_iter().find(|folder| folder.id == FolderId::primary()).unwrap();
-        assert_eq!(primary.kind, GalleryFolderKind::Documents { folder_name: None });
+        assert_eq!(primary.kind, GalleryFolderKind::LocalDocuments);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -982,10 +997,14 @@ pub(super) mod tests {
         assert!(pollster::block_on(backend.list(20_000)).unwrap().entries.iter().any(|e| e.drawing.name == "PriorInstall"));
 
         let reloaded = AndroidGalleryBackend::new(Arc::clone(&bridge), "Capy Canvas Test".into(), &roots);
-        assert!(pollster::block_on(reloaded.list(21_000)).unwrap().entries.iter().any(|e| e.drawing.name == "PriorInstall"));
+        let listing = pollster::block_on(reloaded.list(21_000)).unwrap();
+        assert!(listing.entries.iter().any(|e| e.drawing.name == "PriorInstall"));
+        assert_eq!(listing.folders[0].kind, GalleryFolderKind::Chosen { name: Some("Sketches".into()), provider: Some("Drive".into()) });
 
         bridge.saf_granted.store(false, Ordering::Release);
-        assert!(pollster::block_on(reloaded.list(22_000)).unwrap().entries.iter().all(|e| e.drawing.name != "PriorInstall"));
+        let listing = pollster::block_on(reloaded.list(22_000)).unwrap();
+        assert!(listing.entries.iter().all(|e| e.drawing.name != "PriorInstall"));
+        assert_eq!(listing.folders[0].kind, GalleryFolderKind::LocalDocuments);
         let _ = fs::remove_dir_all(&root);
     }
 

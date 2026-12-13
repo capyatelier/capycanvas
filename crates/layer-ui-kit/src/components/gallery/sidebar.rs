@@ -263,6 +263,9 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     };
     let state = controls.bind_button(ctx, part, row, true, children, || {
         let mut node = button_node(author_id, item.label, row);
+        if let Some(subtitle) = item.subtitle {
+            node.set_description(subtitle);
+        }
         if let Some(expanded) = item.expanded {
             node.set_expanded(expanded);
             node.add_action(if expanded { accesskit::Action::Collapse } else { accesskit::Action::Expand });
@@ -318,7 +321,8 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     let text_x = span_x(row, rtl, text_start, text_w);
     let align = if rtl { TextAlign::End } else { TextAlign::Start };
     let title_h = tokens.title_style.line_height;
-    let block_h = item.subtitle.map_or(title_h, |_| title_h + tokens.detail_style.line_height);
+    let detail_h = tokens.detail_style.line_height;
+    let block_h = item.subtitle.map_or(title_h, |_| title_h + detail_h);
     let top = row.y + (row.height - block_h) * 0.5;
     ctx.declare(Rect::new(text_x, top, text_w, title_h))
         .text(item.label, tokens.title_style, title_color, align)
@@ -326,7 +330,8 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
         .text_truncate(TextTruncate::Ellipsis)
         .finish();
     if let Some(subtitle) = item.subtitle {
-        ctx.declare(Rect::new(text_x, top + title_h, text_w, tokens.detail_style.line_height))
+        let subtitle_w = if reconnect.is_some() { text_w } else { (row.width - text_start - ROW_PAD_END).max(0.0) };
+        ctx.declare(Rect::new(span_x(row, rtl, text_start, subtitle_w), top + title_h, subtitle_w, detail_h))
             .text(subtitle, tokens.detail_style, tokens.detail_color, align)
             .max_lines(Some(1))
             .text_truncate(TextTruncate::Ellipsis)
@@ -336,9 +341,9 @@ fn paint_row<O: Copy + Eq + std::hash::Hash>(
     if let Some(count) = item.count.filter(|_| reconnect.is_none()) {
         let count_rect = Rect::new(
             span_x(row, rtl, row.width - ROW_PAD_END - COUNT_W, COUNT_W),
-            row.y + (row.height - tokens.detail_style.line_height) * 0.5,
+            top + (title_h - detail_h) * 0.5,
             COUNT_W,
-            tokens.detail_style.line_height,
+            detail_h,
         );
         let count_align = if rtl { TextAlign::Start } else { TextAlign::End };
         ctx.declare(count_rect)

@@ -54,7 +54,7 @@ pub use appkit::{run_app, terminate_app};
 pub use menu_bar::{MenuBarItem, MenuBarSource, MenuKey, install_menu_bar};
 pub use menu_role::MenuRole;
 #[cfg(target_os = "ios")]
-pub use uikit::{run_app, terminate_app};
+pub use uikit::{is_ipad, run_app, terminate_app};
 #[cfg(target_vendor = "apple")]
 pub use clock::{thread_cpu_ms, uptime_ns};
 #[cfg(target_vendor = "apple")]

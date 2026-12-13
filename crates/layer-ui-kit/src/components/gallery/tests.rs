@@ -163,7 +163,7 @@ impl Bar {
         };
         let mut sidebar_items = vec![GallerySidebarItemSpec {
             expanded: Some(self.sidebar_expanded),
-            ..row("Capy Canvas", Some("Documents"), Some(24), true, false, 0)
+            ..row("Capy Canvas", Some("Documents on this device"), Some(24), true, false, 0)
         }];
         sidebar_items.extend(folder_labels.iter().map(|label| row(label.as_str(), None, Some(4), false, false, 1)));
         sidebar_items.extend([
@@ -987,6 +987,13 @@ fn selected_sidebar_row_uses_the_selection_tint_with_readable_text_in_both_theme
         let detail = contrast(tokens.detail_color.0, shown);
         assert!(title >= 4.5, "label contrast {title} on the selected row, dark={}", theme.palette.dark);
         assert!(detail >= 3.0, "subtitle contrast {detail} on the selected row, dark={}", theme.palette.dark);
+        let text_rect = |text: &str| assembly.list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if run.text.as_ref() == text => Some(run.rect),
+            _ => None,
+        }).expect("sidebar text");
+        let count = text_rect("24");
+        let subtitle = text_rect("Documents on this device");
+        assert!(count.max_y() <= subtitle.y && count.max_x() <= subtitle.max_x());
     }
 }
 

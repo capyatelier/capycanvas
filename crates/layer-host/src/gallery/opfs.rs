@@ -293,11 +293,11 @@ mod wasm {
             })
         }
 
-        fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        fn begin_list<'a>(&'a self, folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> {
             Box::pin(async move {
                 let dir_key = self.resolve_dir_key(folder)?;
                 let cache = self.cache_for(folder);
-                cache.begin_with(|| self.list_raw(dir_key.as_deref())).await
+                cache.begin_with(|| self.list_raw(dir_key.as_deref())).await.map(|()| None)
             })
         }
 
@@ -592,13 +592,13 @@ mod tests {
             ready(if folder == &FolderId::primary() { GalleryAccessState::Ready } else { GalleryAccessState::Unreachable })
         }
 
-        fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<(), GalleryBackendError>> {
+        fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> {
             Box::pin(async move {
                 let entries = self.list_raw().await?;
                 let mut guard = self.state.lock().unwrap();
                 guard.active_scans += 1;
                 guard.scan_cache = Some(entries);
-                Ok(())
+                Ok(None)
             })
         }
 

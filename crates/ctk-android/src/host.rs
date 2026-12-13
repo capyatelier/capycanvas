@@ -165,6 +165,17 @@ pub fn gallery_initial_tree_uri(folder_name: &str) -> Option<String> {
     .flatten()
 }
 
+pub fn gallery_tree_location(tree_uri: &str, default_folder: &str) -> Option<Vec<String>> {
+    let host = host().ok()?;
+    host.with_env(|env| {
+        let uri = env.new_string(tree_uri)?;
+        let folder = env.new_string(default_folder)?;
+        let values = host.call(env, "galleryTreeLocation", "(Ljava/lang/String;Ljava/lang/String;)[Ljava/lang/String;",
+            &[JValue::Object(&uri), JValue::Object(&folder)])?.l()?;
+        Ok((!values.is_null()).then(|| strings(env, &JObjectArray::from(values))))
+    }).flatten()
+}
+
 pub fn gallery_list(folder_name: &str, tree_uri: Option<&str>) -> Result<Vec<String>, String> {
     let host = host()?;
     host.with_env(|env| {
