@@ -414,6 +414,7 @@ documents-import-report-vector-brush-simplified = พู่กันเวกเ
 documents-import-report-3d-pixels = เลเยอร์ 3D (บันทึกเป็นพิกเซล)
 documents-import-report-video-pixels = เลเยอร์วิดีโอ (บันทึกเป็นพิกเซล)
 documents-import-report-frame-pixels = เลเยอร์กรอบภาพ (บันทึกเป็นพิกเซล)
+documents-import-report-tone-pixels = เอฟเฟกต์โทน (บันทึกเป็นพิกเซล)
 documents-import-report-solid-fill-pixels = สีเติมทึบ (บันทึกเป็นพิกเซล)
 documents-import-report-pattern-fill-pixels = สีเติมลวดลาย (บันทึกเป็นพิกเซล)
 documents-import-report-gradient-fill-pixels = สีเติมไล่ระดับ (บันทึกเป็นพิกเซล)

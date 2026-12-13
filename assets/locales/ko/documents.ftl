@@ -418,6 +418,7 @@ documents-import-report-vector-brush-simplified = 질감 있는 벡터 브러시
 documents-import-report-3d-pixels = 3D 레이어(픽셀로 저장됨)
 documents-import-report-video-pixels = 비디오 레이어(픽셀로 저장됨)
 documents-import-report-frame-pixels = 프레임 레이어(픽셀로 저장됨)
+documents-import-report-tone-pixels = 톤 효과(픽셀로 저장됨)
 documents-import-report-solid-fill-pixels = 단색 칠(픽셀로 저장됨)
 documents-import-report-pattern-fill-pixels = 패턴 칠(픽셀로 저장됨)
 documents-import-report-gradient-fill-pixels = 그레이디언트 칠(픽셀로 저장됨)

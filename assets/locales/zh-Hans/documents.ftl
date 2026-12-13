@@ -417,6 +417,7 @@ documents-import-report-vector-brush-simplified = 带纹理的矢量画笔（绘
 documents-import-report-3d-pixels = 3D 图层（已存为像素）
 documents-import-report-video-pixels = 视频图层（已存为像素）
 documents-import-report-frame-pixels = 图框图层（已存为像素）
+documents-import-report-tone-pixels = 网点效果（已存为像素）
 documents-import-report-solid-fill-pixels = 纯色填充（已存为像素）
 documents-import-report-pattern-fill-pixels = 图案填充（已存为像素）
 documents-import-report-gradient-fill-pixels = 渐变填充（已存为像素）

@@ -423,6 +423,7 @@ documents-import-report-vector-brush-simplified = Pinceaux vectoriels texturés,
 documents-import-report-3d-pixels = Calque 3D, enregistré en pixels
 documents-import-report-video-pixels = Calque vidéo, enregistré en pixels
 documents-import-report-frame-pixels = Calque de cadre, enregistré en pixels
+documents-import-report-tone-pixels = Effet de trame, enregistré en pixels
 documents-import-report-solid-fill-pixels = Couleur unie, enregistrée en pixels
 documents-import-report-pattern-fill-pixels = Remplissage de motif, enregistré en pixels
 documents-import-report-gradient-fill-pixels = Dégradé, enregistré en pixels

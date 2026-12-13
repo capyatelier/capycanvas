@@ -425,6 +425,7 @@ documents-import-report-vector-brush-simplified = Текстурные вект�
 documents-import-report-3d-pixels = 3D-слой, сохранён как пиксели
 documents-import-report-video-pixels = Видеослой, сохранён как пиксели
 documents-import-report-frame-pixels = Слой рамки, сохранён как пиксели
+documents-import-report-tone-pixels = Эффект скринтона, сохранён как пиксели
 documents-import-report-solid-fill-pixels = Сплошная заливка, сохранена как пиксели
 documents-import-report-pattern-fill-pixels = Заливка узором, сохранена как пиксели
 documents-import-report-gradient-fill-pixels = Градиентная заливка, сохранена как пиксели

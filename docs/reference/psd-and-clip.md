@@ -81,8 +81,16 @@ Compare, flattened-preview, report and layer-note behaviour.
   render, while unsupported shapes, repeats or stop curves fall back to rendered
   pixels. A Gradient Map keeps its stops with straight blends between them and
   reports as a close match. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not
-  imported` + layer note); Tone (`EffectTone`) reports as unrecognized layer
-  data (`cTon`).
+  imported` + layer note). A raster layer's Tone (`EffectTone`) with round
+  dots, density from the layer's brightness, an angle that is a multiple of
+  45°, no position offset and the document's resolution is drawn into the
+  layer's pixels (Converted). Each dot cell steps the screen period
+  (resolution ÷ lines per inch) along the angle, rounded to whole pixels and
+  anchored at the canvas origin, and its pixels switch on in Euclidean
+  round-dot order. A pixel is black where the cell's order is below its
+  darkness × alpha × layer opacity, white where it is below alpha × layer
+  opacity, and clear elsewhere; the layer then keeps full opacity. Other tones
+  report under Not imported.
 - **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
   `RenderMipmap` pixels and report under Converted. Text and 3D layers report
   under Not imported when the file saved none. A layer is 3D when it has

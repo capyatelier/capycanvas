@@ -417,6 +417,7 @@ documents-import-report-vector-brush-simplified = Cọ vector có kết cấu, v
 documents-import-report-3d-pixels = Lớp 3D, lưu dạng điểm ảnh
 documents-import-report-video-pixels = Lớp video, lưu dạng điểm ảnh
 documents-import-report-frame-pixels = Lớp khung, lưu dạng điểm ảnh
+documents-import-report-tone-pixels = Hiệu ứng tông chấm, lưu dạng điểm ảnh
 documents-import-report-solid-fill-pixels = Tô màu đặc, lưu dạng điểm ảnh
 documents-import-report-pattern-fill-pixels = Tô hoa văn, lưu dạng điểm ảnh
 documents-import-report-gradient-fill-pixels = Tô chuyển sắc, lưu dạng điểm ảnh

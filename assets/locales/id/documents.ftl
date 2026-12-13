@@ -563,6 +563,7 @@ documents-import-report-vector-brush-simplified = Kuas vektor bertekstur, digamb
 documents-import-report-3d-pixels = Lapisan 3D, disimpan sebagai piksel
 documents-import-report-video-pixels = Lapisan video, disimpan sebagai piksel
 documents-import-report-frame-pixels = Lapisan bingkai, disimpan sebagai piksel
+documents-import-report-tone-pixels = Efek nada layar, disimpan sebagai piksel
 documents-import-report-solid-fill-pixels = Isi solid, disimpan sebagai piksel
 documents-import-report-pattern-fill-pixels = Isi pola, disimpan sebagai piksel
 documents-import-report-gradient-fill-pixels = Isi gradien, disimpan sebagai piksel

@@ -423,6 +423,7 @@ documents-import-report-vector-brush-simplified = Pinceles vectoriales con textu
 documents-import-report-3d-pixels = Capa 3D, guardada como píxeles
 documents-import-report-video-pixels = Capa de vídeo, guardada como píxeles
 documents-import-report-frame-pixels = Capa de marco, guardada como píxeles
+documents-import-report-tone-pixels = Efecto de trama, guardado como píxeles
 documents-import-report-solid-fill-pixels = Relleno sólido, guardado como píxeles
 documents-import-report-pattern-fill-pixels = Relleno de motivo, guardado como píxeles
 documents-import-report-gradient-fill-pixels = Relleno de degradado, guardado como píxeles

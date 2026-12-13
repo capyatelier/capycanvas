@@ -423,6 +423,7 @@ documents-import-report-vector-brush-simplified = Pincéis vetoriais com textura
 documents-import-report-3d-pixels = Camada 3D, salva como pixels
 documents-import-report-video-pixels = Camada de vídeo, salva como pixels
 documents-import-report-frame-pixels = Camada de quadro, salva como pixels
+documents-import-report-tone-pixels = Efeito de retícula, salvo como pixels
 documents-import-report-solid-fill-pixels = Preenchimento sólido, salvo como pixels
 documents-import-report-pattern-fill-pixels = Preenchimento de padrão, salvo como pixels
 documents-import-report-gradient-fill-pixels = Preenchimento degradê, salvo como pixels

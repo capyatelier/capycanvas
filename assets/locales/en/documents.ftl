@@ -423,6 +423,7 @@ documents-import-report-vector-brush-simplified = Textured vector brushes, drawn
 documents-import-report-3d-pixels = 3D layer, saved as pixels
 documents-import-report-video-pixels = Video layer, saved as pixels
 documents-import-report-frame-pixels = Frame layer, saved as pixels
+documents-import-report-tone-pixels = Tone effect, saved as pixels
 documents-import-report-solid-fill-pixels = Solid fill, saved as pixels
 documents-import-report-pattern-fill-pixels = Pattern fill, saved as pixels
 documents-import-report-gradient-fill-pixels = Gradient fill, saved as pixels

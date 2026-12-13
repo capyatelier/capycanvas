@@ -3,6 +3,7 @@ use crate::{
         container::{BinReader, ClipIndex, parse_exta_blocks, read_source_bounded},
         strokes::{self, ClipBrush, ClipStrokes},
         tiles::{ClipAdmission, DecodedClipBitmap, LayerColor, decode_clip_bitmap, packing, parse_offscreen_attribute},
+        tone::{Tone, read_tone},
     },
     error::PsdImportError,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header, try_alloc_zeroed},
@@ -51,6 +52,7 @@ const DEFAULT_HUE2_RANGES: [u8; 84] = [
 #[derive(Clone, Debug)]
 pub enum ClipLayerExtra {
     ToneEffect,
+    ToneAsPixels,
     Draft,
     BorderEffect,
     DamagedMask,
@@ -1275,7 +1277,7 @@ fn build_layer_record(
     }
 
     let (blend_mode, glow) = map_blend_mode(layer.composite);
-    let opacity = if glow { 255 } else { clip_opacity(layer) };
+    let mut opacity = if glow { 255 } else { clip_opacity(layer) };
     let (locked_edit, locked_alpha) = ((layer.lock & 1) != 0, (layer.lock & 16) != 0);
     let mut flags = LayerFlags(0);
     flags.set_hidden(!is_visible(layer));
@@ -1297,7 +1299,14 @@ fn build_layer_record(
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
         if has_enabled_effect(ei, "EffectEdge") { extras.push(ClipLayerExtra::BorderEffect); }
-        if has_enabled_effect(ei, "EffectTone") { extras.push(ClipLayerExtra::ToneEffect); }
+        match find_effect_payload(ei, "EffectTone").map(|r| read_tone(r, meta.canvas.dpi)) {
+            Some(Tone::Dots(screen)) if has_pixels && !glow && layer_color(layer).is_none() && screen.draw(rect, opacity, &mut channels, admission, cancelled)? => {
+                opacity = 255;
+                extras.push(ClipLayerExtra::ToneAsPixels);
+            }
+            Some(Tone::Off) | None => {}
+            Some(Tone::Dots(_) | Tone::Unsupported) => extras.push(ClipLayerExtra::ToneEffect),
+        }
     }
 
     if !is_folder {

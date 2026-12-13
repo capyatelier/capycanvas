@@ -420,6 +420,7 @@ documents-import-report-vector-brush-simplified = Pennelli vettoriali con textur
 documents-import-report-3d-pixels = Livello 3D, salvato come pixel
 documents-import-report-video-pixels = Livello video, salvato come pixel
 documents-import-report-frame-pixels = Livello cornice, salvato come pixel
+documents-import-report-tone-pixels = Effetto retino, salvato come pixel
 documents-import-report-solid-fill-pixels = Tinta unita, salvata come pixel
 documents-import-report-pattern-fill-pixels = Riempimento pattern, salvato come pixel
 documents-import-report-gradient-fill-pixels = Riempimento sfumatura, salvato come pixel

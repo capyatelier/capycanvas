@@ -423,6 +423,7 @@ documents-import-report-vector-brush-simplified = Strukturierte Vektorpinsel, al
 documents-import-report-3d-pixels = 3D-Ebene, als Pixel gespeichert
 documents-import-report-video-pixels = Videoebene, als Pixel gespeichert
 documents-import-report-frame-pixels = Rahmenebene, als Pixel gespeichert
+documents-import-report-tone-pixels = Rasterton-Effekt, als Pixel gespeichert
 documents-import-report-solid-fill-pixels = Farbfläche, als Pixel gespeichert
 documents-import-report-pattern-fill-pixels = Musterfüllung, als Pixel gespeichert
 documents-import-report-gradient-fill-pixels = Verlaufsfüllung, als Pixel gespeichert

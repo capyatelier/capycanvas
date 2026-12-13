@@ -418,6 +418,7 @@ documents-import-report-vector-brush-simplified = テクスチャのあるベク
 documents-import-report-3d-pixels = 3D レイヤー（ピクセルとして保存）
 documents-import-report-video-pixels = ビデオレイヤー（ピクセルとして保存）
 documents-import-report-frame-pixels = フレームレイヤー（ピクセルとして保存）
+documents-import-report-tone-pixels = トーン効果（ピクセルとして保存）
 documents-import-report-solid-fill-pixels = べた塗り（ピクセルとして保存）
 documents-import-report-pattern-fill-pixels = パターン塗り（ピクセルとして保存）
 documents-import-report-gradient-fill-pixels = グラデーション塗り（ピクセルとして保存）

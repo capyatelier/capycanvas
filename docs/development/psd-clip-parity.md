@@ -44,7 +44,7 @@ then the whole corpus; a dash means only real artwork was traced.
 | Vector shape edges | Curves flattened coarsely, so ellipse edges differ by a pixel | test files | Exact curve coverage in the vector kernel; flattening finer cost 2.5–3× the derive time |
 | Shapes other than a solid fill with a centered stroke; gradient and pattern fills Capy can't draw live | Kept as stored pixels; reported | 14 / 109 | Wider vector and fill support |
 | Gradient and pattern fills with no stored pixels | Dropped; reported | 0 / 14 | Drawing them from their settings |
-| Clip Studio screentones (`EffectTone`) | Tone pattern not drawn; reported | 7 / 8 | Screentones from document resolution, frequency, angle and coverage |
+| Clip Studio screentones (`EffectTone`) other than round dots at multiples of 45° on a raster layer | Round dots at multiples of 45° are drawn into the layer's pixels; other dot shapes and angles, fixed densities, position offsets, layer colors and tones on folders or fills are not drawn; reported | 7 / 8 | The other dot shapes, angles, densities and offsets, and tones over a folder's or fill's result |
 | Clip Studio vector layers with no stored render | Round strokes from their points, color, size, pen pressure and speed; tip images, textures, spray and watercolor left out and reported | 22 / 27 | Clip's brush tips and effects, with textured Capy vector brushes |
 | Clip Studio rotated, skewed or meshed layers whose stored render is missing | Missing; reported | 2 / – | Placing the original raster with its full saved transform |
 | Clip Studio comic panels in some files | Frame renders and panel masks missing; reported | 2 / – | With the comics feature |

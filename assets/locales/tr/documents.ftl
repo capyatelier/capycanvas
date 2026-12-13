@@ -417,6 +417,7 @@ documents-import-report-vector-brush-simplified = Dokulu vektör fırçalar, dü
 documents-import-report-3d-pixels = 3B katman, piksel olarak kaydedildi
 documents-import-report-video-pixels = Video katmanı, piksel olarak kaydedildi
 documents-import-report-frame-pixels = Çerçeve katmanı, piksel olarak kaydedildi
+documents-import-report-tone-pixels = Ton efekti, piksel olarak kaydedildi
 documents-import-report-solid-fill-pixels = Düz dolgu, piksel olarak kaydedildi
 documents-import-report-pattern-fill-pixels = Desen dolgusu, piksel olarak kaydedildi
 documents-import-report-gradient-fill-pixels = Degrade dolgusu, piksel olarak kaydedildi

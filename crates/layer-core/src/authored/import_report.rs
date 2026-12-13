@@ -215,6 +215,7 @@ pub enum ImportReportKind {
         adjustment: String,
     },
     DamagedLayersSalvaged,
+    ToneAsPixels,
 }
 
 impl ImportReportKind {
@@ -283,7 +284,8 @@ impl ImportReportKind {
             | Self::CloseMatchGradientMap
             | Self::CloseMatchSelectiveColor
             | Self::AdjustmentRangeClamped { .. }
-            | Self::DamagedLayersSalvaged => ImportReportGroup::Converted,
+            | Self::DamagedLayersSalvaged
+            | Self::ToneAsPixels => ImportReportGroup::Converted,
         }
     }
 
@@ -580,6 +582,9 @@ impl ImportReportKind {
             Self::DamagedLayersSalvaged => {
                 map.insert("kind".into(), "damaged_layers_salvaged".into());
             }
+            Self::ToneAsPixels => {
+                map.insert("kind".into(), "tone_as_pixels".into());
+            }
         }
     }
 
@@ -694,6 +699,7 @@ impl ImportReportKind {
                 adjustment: req_str("adjustment")?,
             },
             "damaged_layers_salvaged" => Self::DamagedLayersSalvaged,
+            "tone_as_pixels" => Self::ToneAsPixels,
             _ => return Ok(None),
         }))
     }
