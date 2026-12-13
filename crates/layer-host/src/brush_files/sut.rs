@@ -121,6 +121,17 @@ fn parse_taper_targets(blob: &[u8]) -> Option<(f32, f32)> {
     Some((amount(&[TAPERS_SIZE]), amount(&[TAPERS_OPACITY, TAPERS_FLOW])))
 }
 
+fn ends_select_nothing(blob: &[u8]) -> bool {
+    let word = |at: usize| blob.get(at..at.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    let (Some(head), Some(count @ 1..=64), Some(12)) = (word(0), word(4), word(8)) else { return false };
+    let records: Option<Vec<(u32, u32)>> = (0..count as usize).map(|k| {
+        let at = (head as usize).checked_add(12 * k)?;
+        word(at.checked_add(8)?)?;
+        Some((word(at)?, word(at + 4)?))
+    }).collect();
+    records.is_some_and(|records| records.iter().any(|&(id, _)| id == TAPERS_SIZE) && records.iter().all(|&(_, on)| on == 0))
+}
+
 pub(super) fn pattern_keys(blob: &[u8]) -> Vec<String> {
     let mut keys = Vec::new();
     let mut seen = HashSet::new();
@@ -692,7 +703,9 @@ pub fn read_sut(
                 settings.insert("taper_end_widths".into(), (taper_end.unwrap_or(0.0) / brush_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
             }
             settings.insert("taper_pointiness".into(), size_taper.clamp(0.0, 1.0));
-        } else if num("brushusein") == Some(0.0) && num("brushuseout") == Some(0.0) {
+        } else if (num("brushusein") == Some(0.0) && num("brushuseout") == Some(0.0))
+            || ([num("brushusein"), num("brushuseout")].contains(&Some(1.0)) && blob("brushinouttarget").is_some_and(ends_select_nothing))
+        {
             settings.insert("taper".into(), TaperMode::Off as u8 as f32);
         }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {

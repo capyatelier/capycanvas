@@ -391,7 +391,7 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
     assert_eq!(spray.settings.get("size"), Some(&8.0));
     assert_eq!(spray.settings.get("count"), Some(&12.0));
     assert_eq!(spray.settings.get("scatter_bias"), Some(&0.5));
-    assert!(!spray.settings.contains_key("taper"));
+    assert_eq!(spray.settings.get("taper"), Some(&(TaperMode::Off as u8 as f32)), "a start that changes nothing turns taper off");
     assert!(!spray.settings.contains_key("spacing@random"));
     assert_eq!(spray.tip, Some(SavedBrushTip::Round));
 
@@ -711,6 +711,31 @@ fn procreate_brushes_without_taper_stay_untapered() {
     assert_eq!(taper(zeros(&["taperOpacity"])).for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
     let pencil = [zeros(&["pencilTaperStartLength", "pencilTaperSize"]), vec![("pencilTaperStartLength", 0.2), ("pencilTaperSize", 1.0)]].concat();
     assert_eq!(taper(pencil).mode, TaperMode::Proportional);
+}
+
+#[test]
+fn clip_studio_ends_that_change_nothing_do_not_taper() {
+    let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
+    let nothing = make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]);
+    let truncated = nothing[..nothing.len() - 4].to_vec();
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Nothing", "Truncated"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL, BrushOutLength REAL, BrushInOutTarget BLOB)",
+            [(1, nothing), (2, truncated)].into_iter().map(|(id, targets)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Blob(rising.clone()), SqlValue::Int(1), SqlValue::Int(1), SqlValue::Real(20.0), SqlValue::Real(20.0), SqlValue::Blob(targets),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "ends.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let ends = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        let base = brush.base_preset().unwrap() as u32;
+        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().taper.for_input(false).lengths()
+    };
+    assert_eq!(ends("Nothing"), None);
+    assert_eq!(ends("Truncated"), Some([BrushTaper::AUTO_WIDTHS; 2]));
 }
 
 #[test]

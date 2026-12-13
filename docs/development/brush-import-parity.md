@@ -69,7 +69,7 @@ also limits what an import can reproduce:
 | Ink amount, density, running colour and colour stretch | **Silent.** Paint amount sets charge and dilution, stretch sets Pull, running colour can add blur and some mixing settings select Paint. Separate density, blur radius and brightness correction are lost | Clip Studio's mixing model |
 | Stroke correction | **Silent.** Stabilization and correction stay off when the brush turns all of them off; otherwise correction, sharp corners and correction by speed or scale don't import | The matching correction |
 | View-linked size | **Silent.** The size stays fixed in drawing pixels as you zoom | Size linked to the view |
-| Start and end | **Silent.** Only size taper is read, and only eligible brushes use it. A brush with both ends off has no taper | Taper on opacity, flow and other targets |
+| Start and end | **Silent.** Only size taper is read, and only eligible brushes use it. A brush with both ends off, or whose ends change nothing, has no taper | Taper on opacity, flow and other targets |
 | Other settings | **Silent.** Brush blend mode, anti-aliasing level, colour jitter and the sub tool's own pressure graph don't import | Each setting |
 | Missing materials | Missing images are skipped: without a tip image the brush is round, and without a texture the stroke is plain. Failed lookups are reported | — |
 | Preview images | A preview stands in for a tip or texture only when the material's own image can't be read; reported | — |
