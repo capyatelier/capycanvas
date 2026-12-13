@@ -706,10 +706,12 @@ fn import_brush_in<R: Read + Seek>(
         settings.insert("initial_direction".into(), 1.0);
     }
 
+    let ceiling = f.num("maxOpacity").filter(|&max| (0.01..=1.0).contains(&max) && (0.0..=max).contains(&f.num("minOpacity").unwrap_or(0.0)));
     let opacity = f
         .num("paintOpacity")
         .or_else(|| f.num("maxOpacity"))
         .unwrap_or(1.0)
+        .min(ceiling.unwrap_or(1.0))
         .clamp(0.01, 1.0) as f32;
     settings.insert("opacity".into(), opacity);
     let flow = f.num("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;

@@ -679,6 +679,22 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
     assert_eq!(again.manifest.brushes[0].tip, read.manifest.brushes[0].tip);
 }
 
+fn procreate_brush(fields: Vec<(&'static str, f64)>) -> PackBrush {
+    let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat(), 100_000);
+    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+    let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    read.manifest.brushes.into_iter().next().unwrap()
+}
+
+#[test]
+fn procreate_opacity_stays_under_its_maximum() {
+    let opacity = |fields| procreate_brush(fields).settings["opacity"];
+    assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);
+    assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 0.4)]), 0.4);
+    assert_eq!(opacity(vec![("minOpacity", 0.25), ("paintOpacity", 0.9)]), 0.9);
+    assert_eq!(opacity(vec![("minOpacity", 0.8), ("maxOpacity", 0.6), ("paintOpacity", 0.9)]), 0.9);
+}
+
 #[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
