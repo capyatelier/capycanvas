@@ -221,7 +221,7 @@ pub struct FramePacer {
     periods: Vec<PeriodLead>,
     discarded: Vec<(PaceTarget, u64)>,
     last_presented_ns: u64,
-    behind: Option<(u64, u64)>,
+    behind: Option<(u64, u64, u64)>,
     caught_up_ns: u64,
 }
 
@@ -241,8 +241,8 @@ impl FramePacer {
         }
         if let Some((target, ready_ns)) = paced {
             let late = (presented_ns + refresh / 4).saturating_sub(target.presentation_ns) / refresh;
-            if late > 0 && previous_ns + refresh / 4 >= target.presentation_ns && target.start_ns >= self.caught_up_ns {
-                self.behind = Some((presented_ns, late));
+            if late > 0 && same_refresh(target.period_ns, refresh) && previous_ns + refresh / 4 >= target.presentation_ns && target.start_ns >= self.caught_up_ns {
+                self.behind = Some((presented_ns, late, refresh));
             }
             self.observe(target, ready_ns, refresh, Some(presented_ns), free_refresh);
         }
@@ -252,7 +252,7 @@ impl FramePacer {
     }
     pub fn catch_up(&mut self, deadline: u64, period: u64) -> u64 {
         match self.behind.take() {
-            Some((shown_ns, refreshes)) if deadline < shown_ns + (MAX_CUTOFF_REFRESHES + 2) * period => {
+            Some((shown_ns, refreshes, refresh)) if same_refresh(refresh, period) && deadline < shown_ns + (MAX_CUTOFF_REFRESHES + 2) * period => {
                 self.caught_up_ns = deadline + refreshes * period;
                 self.caught_up_ns
             }
@@ -401,6 +401,22 @@ mod tests {
         assert_eq!(pacer.catch_up(205 * HZ120, HZ120), 206 * HZ120, "half a refresh more is not another refresh lost");
         pacer.presented(205 * HZ120 + 4_180_000, HZ120, Some(frame(204)));
         assert!(!pacer.behind(), "a frame started before the catch-up is not counted again");
+    }
+
+    #[test]
+    fn a_frame_aimed_at_another_rate_never_puts_the_display_behind() {
+        let mut pacer = FramePacer::default();
+        let at_60 = (PaceTarget { presentation_ns: 50 * HZ60, period_ns: HZ60, start_ns: 48 * HZ60, stroke: false }, 49 * HZ60);
+        pacer.presented(50 * HZ60, HZ120, None);
+        pacer.presented(50 * HZ60 + HZ120, HZ120, Some(at_60));
+        assert_eq!(pacer.catch_up(50 * HZ60 + 2 * HZ120, HZ120), 50 * HZ60 + 2 * HZ120);
+        let mut pacer = FramePacer::default();
+        let frame = |n: u64| (PaceTarget { presentation_ns: n * HZ120, period_ns: HZ120, start_ns: n * HZ120 - 10_000_000, stroke: false }, n * HZ120 - 6_000_000);
+        pacer.presented(200 * HZ120, HZ120, Some(frame(200)));
+        pacer.presented(202 * HZ120, HZ120, Some(frame(201)));
+        pacer.presented(203 * HZ120, HZ120, Some(frame(202)));
+        assert!(pacer.behind());
+        assert_eq!(pacer.catch_up(203 * HZ120, HZ60), 203 * HZ120, "a correction counted at 120 Hz does not apply at 60 Hz");
     }
 
     #[test]
