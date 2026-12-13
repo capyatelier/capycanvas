@@ -561,6 +561,7 @@ resources-blend-color-burn = Bakar Warna
 
 resources-blend-linear-burn = Bakar Linear
 
+resources-blend-glow-dodge = Terangkan Warna (Pendar)
 resources-blend-color-dodge = Terangkan Warna
 
 resources-blend-hard-light = Cahaya Keras

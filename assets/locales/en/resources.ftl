@@ -276,6 +276,7 @@ resources-blend-darken = Darken
 resources-blend-lighten = Lighten
 resources-blend-color-burn = Color Burn
 resources-blend-linear-burn = Linear Burn
+resources-blend-glow-dodge = Glow Dodge
 resources-blend-color-dodge = Color Dodge
 resources-blend-hard-light = Hard Light
 resources-blend-vivid-light = Vivid Light

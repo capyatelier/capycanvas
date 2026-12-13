@@ -276,6 +276,7 @@ resources-blend-darken = Затемнение
 resources-blend-lighten = Осветление
 resources-blend-color-burn = Затемнение основы
 resources-blend-linear-burn = Линейное затемнение
+resources-blend-glow-dodge = Осветление основы (свечение)
 resources-blend-color-dodge = Осветление основы
 resources-blend-hard-light = Жёсткий свет
 resources-blend-vivid-light = Яркий свет

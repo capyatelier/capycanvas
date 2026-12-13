@@ -276,6 +276,7 @@ resources-blend-darken = 어둡게
 resources-blend-lighten = 밝게
 resources-blend-color-burn = 색상 번
 resources-blend-linear-burn = 선형 번
+resources-blend-glow-dodge = 색상 닷지(발광)
 resources-blend-color-dodge = 색상 닷지
 resources-blend-hard-light = 하드 라이트
 resources-blend-vivid-light = 선명한 라이트

@@ -62,6 +62,7 @@ pub enum ExportChangeKind {
     LinearBlendSpace,
     LargeDocumentPsb,
     AddGlowAsLinearDodge,
+    GlowDodgeAsColorDodge,
     AlphaChannelLimitDropped {
         dropped: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -675,9 +676,14 @@ impl<'a> Analyzer<'a> {
                 continue;
             }
 
-            if occ.blend == LayerBlend::AddGlow {
+            let approximated = match occ.blend {
+                LayerBlend::AddGlow => Some(ExportChangeKind::AddGlowAsLinearDodge),
+                LayerBlend::GlowDodge => Some(ExportChangeKind::GlowDodgeAsColorDodge),
+                _ => None,
+            };
+            if let Some(kind) = approximated {
                 self.items.push(ExportChangeItem {
-                    kind: ExportChangeKind::AddGlowAsLinearDodge,
+                    kind,
                     layer_id: self.layer_id(h),
                     layer_name: Some(occ.name.to_string()),
                 });

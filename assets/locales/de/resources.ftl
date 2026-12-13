@@ -276,6 +276,7 @@ resources-blend-darken = Abdunkeln
 resources-blend-lighten = Aufhellen
 resources-blend-color-burn = Farbig nachbelichten
 resources-blend-linear-burn = Linear nachbelichten
+resources-blend-glow-dodge = Farbig abwedeln (Leuchten)
 resources-blend-color-dodge = Farbig abwedeln
 resources-blend-hard-light = Hartes Licht
 resources-blend-vivid-light = Strahlendes Licht

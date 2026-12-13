@@ -51,9 +51,8 @@ Compare, flattened-preview, report and layer-note behaviour.
   original that is moved, resized or a `ResizableOriginalMipmap` reports as a
   transformed layer without stored pixels.
 - **Layer properties and blend modes.** All 28 Clip Studio blend modes map to
-  Capy blend modes (Glow Dodge `10` maps to Color Dodge with
-  `TransparencyShapesLayerOff` reported, Add (Glow) `12` to Add (Glow); unknown
-  modes substitute with a report item). Opacity (`0..=256` scaled to `0..=255`),
+  Capy blend modes, including Glow Dodge `10` and Add (Glow) `12`; unknown
+  modes substitute with a report item. Opacity (`0..=256` scaled to `0..=255`),
   clipping, visibility, full and alpha locks (`LayerLock`), linked/disabled masks
   and palette color (`lclr`) carry over. Draft layers (`OutputAttribute != 0`)
   keep their visibility and report under Converted.
@@ -104,7 +103,7 @@ Compare, flattened-preview, report and layer-note behaviour.
 
 - **Dialog:** the Size, Color and Comparison pages hide for PSD. **Changes in
   PSD** lists what is merged, saved as pixels or blends differently, or reports
-  "Everything is kept as layers." Add (Glow) saves as Linear Dodge (Add).
+  "Everything is kept as layers." Add (Glow) saves as Linear Dodge (Add) and Glow Dodge as Color Dodge.
 - **Depth and PSB:** 16-bit float writes as 32-bit float. Drawings exceeding
   30,000 pixels on a side or an estimated 2 GB choose `.psb` before the save
   dialog opens so the suggested extension matches.

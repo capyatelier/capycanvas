@@ -142,7 +142,7 @@ blend_names! { Normal => "normal", Multiply => "multiply", Screen => "screen", A
     LinearBurn => "linear_burn", ColorDodge => "color_dodge", HardLight => "hard_light", VividLight => "vivid_light",
     LinearLight => "linear_light", PinLight => "pin_light", HardMix => "hard_mix", Difference => "difference",
     Exclusion => "exclusion", Subtract => "subtract", Divide => "divide", Hue => "hue", Saturation => "saturation",
-    Luminosity => "luminosity", PassThrough => "pass_through", AddGlow => "add_glow" }
+    Luminosity => "luminosity", PassThrough => "pass_through", AddGlow => "add_glow", GlowDodge => "glow_dodge" }
 
 pub fn parse_point(value: &Value) -> DecodeResult<Point> { let [x, y] = floats(value)?; Ok(Point { x, y }) }
 pub fn encode_point(value: Point) -> Result<Value, String> { check_finite(&[value.x, value.y])?; Ok(float_array(&[value.x, value.y])) }
@@ -273,7 +273,7 @@ mod tests {
         assert_eq!(LayerBlend::ALL.map(encode_layer_blend), ["normal", "multiply", "screen", "add", "overlay", "soft_light",
             "color", "darken", "lighten", "color_burn", "linear_burn", "color_dodge", "hard_light", "vivid_light",
             "linear_light", "pin_light", "hard_mix", "difference", "exclusion", "subtract", "divide", "hue", "saturation",
-            "luminosity", "pass_through", "add_glow"].map(Value::from));
+            "luminosity", "pass_through", "add_glow", "glow_dodge"].map(Value::from));
         for blend in BlendSpace::ALL { assert_eq!(parse_blend_space(&encode_blend_space(blend)).unwrap(), blend); }
         for unit in [ResolutionUnit::Inch, ResolutionUnit::Centimetre, ResolutionUnit::Metre] {
             let resolution = ImageResolution { unit, density:[[u32::MAX,123],[24001,80]] };

@@ -870,12 +870,11 @@ fn clip_raster_tiles_masks_folders_blends_locks_and_preview_import() {
     }));
 
     let glow_occ = occs.iter().find(|o| o.name.as_ref() == "Glow Dodge").unwrap();
-    assert_eq!(glow_occ.blend, LayerBlend::ColorDodge);
+    assert_eq!(glow_occ.blend, LayerBlend::GlowDodge);
     let add_occ = occs.iter().find(|o| o.name.as_ref() == "Add Glow").unwrap();
     assert_eq!(add_occ.blend, LayerBlend::AddGlow);
 
-    let shapes_off: Vec<_> = outcome.report.items.iter().filter(|i| i.kind == ReportKind::TransparencyShapesLayerOff).collect();
-    assert_eq!(shapes_off.iter().map(|i| i.layer_name.as_deref()).collect::<Vec<_>>(), [Some("Glow Dodge")]);
+    assert!(!outcome.report.items.iter().any(|i| i.kind == ReportKind::TransparencyShapesLayerOff));
     assert!(outcome.report.items.iter().any(|i| matches!(
         i.kind,
         ReportKind::BlendModeSubstituted { original: SubstitutedBlend::DarkerColor, .. }

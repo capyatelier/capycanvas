@@ -1618,11 +1618,11 @@ struct TreeBuildContext<'a> {
 
 impl TreeBuildContext<'_> {
     fn classify_blend(&self, mode: psd_format::BlendMode, layer_idx: usize) -> BlendClassification {
-        let add_glow = self
-            .clip_extras
-            .get(layer_idx)
-            .is_some_and(|extras| extras.contains(&crate::clip::map::ClipLayerExtra::AddGlow));
-        classify_blend_mode(mode, if add_glow { LayerBlend::AddGlow } else { self.linear_dodge })
+        let clip_blend = self.clip_extras.get(layer_idx).into_iter().flatten().find_map(|extra| match extra {
+            crate::clip::map::ClipLayerExtra::Blend(blend) => Some(*blend),
+            _ => None,
+        });
+        clip_blend.map_or_else(|| classify_blend_mode(mode, self.linear_dodge), BlendClassification::Exact)
     }
 
     fn build_root_layers(&mut self) -> Result<Vec<OccurrenceHandle>, PsdImportError> {
@@ -1850,7 +1850,7 @@ impl TreeBuildContext<'_> {
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::DamagedMask
                     | ClipLayerExtra::Draft
-                    | ClipLayerExtra::AddGlow => None,
+                    | ClipLayerExtra::Blend(_) => None,
                 };
                 if let Some(kind) = skip_kind {
                     self.report.push_layer(kind, None, name, hidden);

@@ -276,6 +276,7 @@ resources-blend-darken = Oscurecer
 resources-blend-lighten = Aclarar
 resources-blend-color-burn = Subexponer color
 resources-blend-linear-burn = Subexposición lineal
+resources-blend-glow-dodge = Sobreexponer color (resplandor)
 resources-blend-color-dodge = Sobreexponer color
 resources-blend-hard-light = Luz fuerte
 resources-blend-vivid-light = Luz intensa

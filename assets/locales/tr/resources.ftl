@@ -276,6 +276,7 @@ resources-blend-darken = Koyulaştır
 resources-blend-lighten = Açıklaştır
 resources-blend-color-burn = Renk yakma
 resources-blend-linear-burn = Doğrusal yakma
+resources-blend-glow-dodge = Renk açma (parlama)
 resources-blend-color-dodge = Renk açma
 resources-blend-hard-light = Sert ışık
 resources-blend-vivid-light = Canlı ışık

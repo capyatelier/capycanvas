@@ -276,6 +276,7 @@ resources-blend-darken = 变暗
 resources-blend-lighten = 变亮
 resources-blend-color-burn = 颜色加深
 resources-blend-linear-burn = 线性加深
+resources-blend-glow-dodge = 颜色减淡（发光）
 resources-blend-color-dodge = 颜色减淡
 resources-blend-hard-light = 强光
 resources-blend-vivid-light = 亮光

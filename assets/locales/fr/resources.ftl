@@ -276,6 +276,7 @@ resources-blend-darken = Obscurcir
 resources-blend-lighten = Éclaircir
 resources-blend-color-burn = Densité couleur +
 resources-blend-linear-burn = Densité linéaire +
+resources-blend-glow-dodge = Densité couleur − (lueur)
 resources-blend-color-dodge = Densité couleur −
 resources-blend-hard-light = Lumière crue
 resources-blend-vivid-light = Lumière vive

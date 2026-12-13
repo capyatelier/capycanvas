@@ -73,7 +73,7 @@ pub(super) fn blend(s: Rgb, d: Rgb, mode: LayerBlend, float: bool, w: Rgb, space
         B::Lighten => each(&f64::max),
         B::ColorBurn => each(&burn),
         B::LinearBurn => each(&|s, d| (s + d - 1.).max(0.)),
-        B::ColorDodge => each(&dodge),
+        B::ColorDodge | B::GlowDodge => each(&dodge),
         B::HardLight => each(&hard_light),
         B::VividLight => each(&|s, d| if s < 0.5 { burn(2. * s, d) } else { dodge(2. * s - 1., d) }),
         B::LinearLight => each(&|s, d| bounded((d + 2. * s - 1.).max(0.))),
@@ -116,30 +116,44 @@ pub(super) fn combine(form: Form, s: Rgb, sa: f64, dst: Rgba, b: Rgb) -> Rgba {
         }
     }
 }
-fn add_glow(form: Form, s: Rgb, sa: f64, dst: Rgba, float: bool) -> Rgba {
-    let (a, weight) = match form {
-        Form::Composite => ((sa + dst[3]).min(1.), 1.),
-        Form::Clip => (dst[3], dst[3]),
-    };
-    let rgb: Rgb = std::array::from_fn(|i| {
-        let sum = dst[i] + s[i] * sa * weight;
-        if float { sum } else { sum.min(a) }
+fn glow(form: Form, s: Rgb, sa: f64, dst: Rgba, d: Rgb, mode: LayerBlend, float: bool) -> Rgba {
+    let da = dst[3];
+    if mode == LayerBlend::AddGlow {
+        let (a, weight) = match form {
+            Form::Composite => ((sa + da).min(1.), 1.),
+            Form::Clip => (da, da),
+        };
+        let rgb: Rgb = std::array::from_fn(|i| {
+            let sum = dst[i] + s[i] * sa * weight;
+            if float { sum } else { sum.min(a) }
+        });
+        return [rgb[0], rgb[1], rgb[2], a];
+    }
+    let dodged: Rgb = std::array::from_fn(|i| {
+        let du = d[i].clamp(0., 1.);
+        (d[i] - du + dodge((s[i] * sa).clamp(0., 1.), du)) * da
     });
-    [rgb[0], rgb[1], rgb[2], a]
+    match form {
+        Form::Composite => {
+            let rgb: Rgb = std::array::from_fn(|i| s[i] * sa * (1. - da) + dodged[i]);
+            [rgb[0], rgb[1], rgb[2], sa + da * (1. - sa)]
+        }
+        Form::Clip => [dodged[0], dodged[1], dodged[2], da],
+    }
 }
 /// The reference result and its range under operand perturbations of a few
 /// f32 ulps, which is where branches and divisions are ill-conditioned.
 #[allow(clippy::too_many_arguments)] // The reference's operands.
 fn expected(form: Form, s: Rgb, sa: f64, dst: Rgba, mode: LayerBlend, float: bool, w: Rgb, space: BlendSpace) -> [Rgba; 2] {
-    if mode == LayerBlend::AddGlow {
-        return [add_glow(form, s, sa, dst, float); 2];
-    }
     let d = straight(dst);
     let nudge = |c: Rgb, k: f64| c.map(|v| v + k * (v.abs() * 2e-6 + 1e-7));
     let mut range = [[f64::INFINITY; 4], [f64::NEG_INFINITY; 4]];
     for i in [-1., 0., 1.] {
         for j in [-1., 0., 1.] {
-            let result = combine(form, s, sa, dst, blend(nudge(s, i), nudge(d, j), mode, float, w, space));
+            let result = match mode {
+                LayerBlend::AddGlow | LayerBlend::GlowDodge => glow(form, nudge(s, i), sa, dst, nudge(d, j), mode, float),
+                _ => combine(form, s, sa, dst, blend(nudge(s, i), nudge(d, j), mode, float, w, space)),
+            };
             for c in 0..4 {
                 range[0][c] = range[0][c].min(result[c]);
                 range[1][c] = range[1][c].max(result[c]);
@@ -484,7 +498,7 @@ fn reduced_blend_modes_match_the_reference_at_every_depth() {
 }
 
 #[test]
-fn add_glow_adds_a_light_at_its_coverage_like_paint_tool_sai() {
+fn glow_modes_add_and_dodge_a_light_at_its_coverage_like_paint_tool_sai_and_clip_studio() {
     let byte = |c: [u8; 4]| c.map(|v| f32::from(v) / 255.);
     let mut document = drawing(SampleDepth::U8, BlendSpace::Perceptual);
     let light = paint(&mut document, "Light", source(SampleDepth::U8, |_, _| byte([255, 219, 93, 131])));
@@ -505,6 +519,8 @@ fn add_glow_adds_a_light_at_its_coverage_like_paint_tool_sai() {
     check(LayerBlend::Add, layer_core::Attachment::None, [[191.3, 136.51, 106.78, 255.], [161.27, 124.55, 77.39, 193.24]]);
     check(LayerBlend::AddGlow, layer_core::Attachment::None, [[255., 136.51, 106.78, 255.], [193.24, 124.55, 77.39, 255.]]);
     check(LayerBlend::AddGlow, layer_core::Attachment::Clip, [[255., 136.51, 106.78, 255.], [128., 68.52, 53.6, 128.]]);
+    check(LayerBlend::GlowDodge, layer_core::Attachment::None, [[255., 42.95, 72.6, 255.], [193.24, 77.59, 60.24, 193.24]]);
+    check(LayerBlend::GlowDodge, layer_core::Attachment::Clip, [[255., 42.95, 72.6, 255.], [128., 21.56, 36.44, 128.]]);
 }
 
 #[test]

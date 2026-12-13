@@ -412,6 +412,7 @@ color-features-export-psd-filter-below = { $effect } บน { $layer } จะถ
 color-features-export-psd-filter-below-same = { $effect } จะถูกรวมกับเลเยอร์ด้านล่าง โดยเก็บต้นฉบับไว้แบบซ่อน
 color-features-export-psd-close-match = { $adjustment } บน { $layer } ให้ผลลัพธ์ใกล้เคียงใน Photoshop
 color-features-export-psd-close-match-same = { $adjustment } ให้ผลลัพธ์ใกล้เคียงใน Photoshop
+color-features-export-psd-glow-dodge = หลบสี (เรืองแสง) บน { $layer } จะถูกบันทึกเป็น Color Dodge และอาจดูต่างไปใน Photoshop
 color-features-export-psd-add-glow = เพิ่ม (เรืองแสง) บน { $layer } จะถูกบันทึกเป็น Linear Dodge (Add) และอาจดูมืดลงใน Photoshop
 color-features-export-psd-linear-blend = เลเยอร์ PSD แบบ 8 และ 16 บิตจะผสมสีต่างออกไปใน Photoshop สีอาจเปลี่ยนเล็กน้อย
 color-features-export-psd-float16 = โฟลต 16 บิตจะถูกบันทึกเป็นโฟลต 32 บิต

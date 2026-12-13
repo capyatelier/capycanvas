@@ -276,6 +276,7 @@ resources-blend-darken = Làm tối
 resources-blend-lighten = Làm sáng
 resources-blend-color-burn = Đốt màu
 resources-blend-linear-burn = Đốt tuyến tính
+resources-blend-glow-dodge = Làm sáng màu (phát sáng)
 resources-blend-color-dodge = Làm sáng màu
 resources-blend-hard-light = Ánh sáng mạnh
 resources-blend-vivid-light = Ánh sáng rực

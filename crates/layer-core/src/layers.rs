@@ -191,6 +191,7 @@ pub enum LayerBlend {
     /// result and what lies below.
     PassThrough = 24,
     AddGlow = 25,
+    GlowDodge = 26,
 }
 /// The operands a blend mode is defined on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,7 +244,7 @@ impl BlendSpace {
     }
 }
 impl LayerBlend {
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Normal,
         Self::Multiply,
         Self::Screen,
@@ -270,13 +271,14 @@ impl LayerBlend {
         Self::Luminosity,
         Self::PassThrough,
         Self::AddGlow,
+        Self::GlowDodge,
     ];
     /// Menu groups in Photoshop's order: Pass Through and Normal, darken,
     /// lighten, contrast, inversion and component modes.
     pub const MENU: [&'static [Self]; 6] = [
         &[Self::PassThrough, Self::Normal],
         &[Self::Darken, Self::Multiply, Self::ColorBurn, Self::LinearBurn],
-        &[Self::Lighten, Self::Screen, Self::ColorDodge, Self::Add, Self::AddGlow],
+        &[Self::Lighten, Self::Screen, Self::ColorDodge, Self::GlowDodge, Self::Add, Self::AddGlow],
         &[Self::Overlay, Self::SoftLight, Self::HardLight, Self::VividLight, Self::LinearLight, Self::PinLight, Self::HardMix],
         &[Self::Difference, Self::Exclusion, Self::Subtract, Self::Divide],
         &[Self::Hue, Self::Saturation, Self::Color, Self::Luminosity],
@@ -294,6 +296,7 @@ impl LayerBlend {
             | Self::HardLight
             | Self::ColorBurn
             | Self::ColorDodge
+            | Self::GlowDodge
             | Self::VividLight
             | Self::HardMix
             | Self::Exclusion => BlendRange::Unit,
@@ -333,6 +336,7 @@ impl LayerBlend {
             Self::Luminosity => "Luminosity",
             Self::PassThrough => "Pass Through",
             Self::AddGlow => "Add (Glow)",
+            Self::GlowDodge => "Glow Dodge",
         }
     }
 }
@@ -1320,7 +1324,8 @@ mod organization_tests {
     fn blend_codes_are_stable_and_every_mode_has_one_menu_place() {
         let shipped = ["Normal", "Multiply", "Screen", "Add", "Overlay", "SoftLight", "Color", "Darken", "Lighten",
             "ColorBurn", "LinearBurn", "ColorDodge", "HardLight", "VividLight", "LinearLight", "PinLight", "HardMix",
-            "Difference", "Exclusion", "Subtract", "Divide", "Hue", "Saturation", "Luminosity", "PassThrough", "AddGlow"];
+            "Difference", "Exclusion", "Subtract", "Divide", "Hue", "Saturation", "Luminosity", "PassThrough", "AddGlow",
+            "GlowDodge"];
         assert_eq!(shipped.len(), LayerBlend::ALL.len());
         for (code, name) in shipped.into_iter().enumerate() {
             let blend = LayerBlend::from_code(code as u32).unwrap();

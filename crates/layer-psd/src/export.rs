@@ -1226,6 +1226,7 @@ fn map_blend_mode(blend: LayerBlend, is_group: bool) -> BlendMode {
         LayerBlend::Screen => BlendMode::Screen,
         LayerBlend::ColorDodge => BlendMode::ColorDodge,
         LayerBlend::Add | LayerBlend::AddGlow => BlendMode::LinearDodge,
+        LayerBlend::GlowDodge => BlendMode::ColorDodge,
         LayerBlend::Overlay => BlendMode::Overlay,
         LayerBlend::SoftLight => BlendMode::SoftLight,
         LayerBlend::HardLight => BlendMode::HardLight,

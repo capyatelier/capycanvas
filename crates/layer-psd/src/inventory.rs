@@ -91,7 +91,8 @@ pub fn is_special_fill_opacity_blend(blend: LayerBlend) -> bool {
         | LayerBlend::Saturation
         | LayerBlend::Luminosity
         | LayerBlend::PassThrough
-        | LayerBlend::AddGlow => false,
+        | LayerBlend::AddGlow
+        | LayerBlend::GlowDodge => false,
     }
 }
 
@@ -123,6 +124,7 @@ pub fn blend_display_name(blend: LayerBlend) -> &'static str {
         LayerBlend::Luminosity => "Luminosity",
         LayerBlend::PassThrough => "Pass Through",
         LayerBlend::AddGlow => "Add (Glow)",
+        LayerBlend::GlowDodge => "Glow Dodge",
     }
 }
 

@@ -424,6 +424,7 @@ color-features-export-psd-filter-below = { $effect } sur { $layer } est fusionn�
 color-features-export-psd-filter-below-same = { $effect } est fusionné avec les calques en dessous. Les originaux sont conservés masqués.
 color-features-export-psd-close-match = { $adjustment } sur { $layer } reste très proche dans Photoshop.
 color-features-export-psd-close-match-same = { $adjustment } reste très proche dans Photoshop.
+color-features-export-psd-glow-dodge = Densité couleur − (lueur) sur { $layer } est enregistré en Densité couleur − et peut paraître différent dans Photoshop.
 color-features-export-psd-add-glow = Ajouter (lueur) sur { $layer } est enregistré en Densité linéaire - (Ajout) et peut paraître plus terne dans Photoshop.
 color-features-export-psd-linear-blend = Les calques PSD 8 et 16 bits se mélangent différemment dans Photoshop. Les couleurs peuvent légèrement varier.
 color-features-export-psd-float16 = Les flottants 16 bits sont enregistrés en flottants 32 bits.

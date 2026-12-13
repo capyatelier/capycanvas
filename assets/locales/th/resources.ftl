@@ -276,6 +276,7 @@ resources-blend-darken = ทำให้มืด
 resources-blend-lighten = ทำให้สว่าง
 resources-blend-color-burn = เผาสี
 resources-blend-linear-burn = เผาเชิงเส้น
+resources-blend-glow-dodge = หลบสี (เรืองแสง)
 resources-blend-color-dodge = หลบสี
 resources-blend-hard-light = แสงแข็ง
 resources-blend-vivid-light = แสงสด

@@ -421,6 +421,7 @@ color-features-export-psd-filter-below = { $layer } 上的{ $effect }與下方�
 color-features-export-psd-filter-below-same = { $effect }與下方圖層合併。原圖層將保持隱藏狀態。
 color-features-export-psd-close-match = { $layer } 上的{ $adjustment }在 Photoshop 中為近似效果。
 color-features-export-psd-close-match-same = { $adjustment }在 Photoshop 中為近似效果。
+color-features-export-psd-glow-dodge = { $layer } 上的加亮顏色（發光）會儲存為加亮顏色，在 Photoshop 中可能顯得不同。
 color-features-export-psd-add-glow = { $layer } 上的相加（發光）會儲存為線性加亮 (增加)，在 Photoshop 中可能顯得較暗。
 color-features-export-psd-linear-blend = 8 位元與 16 位元 PSD 圖層在 Photoshop 中的混合方式不同，顏色可能略有變化。
 color-features-export-psd-float16 = 16 位元浮點將儲存為 32 位元浮點。

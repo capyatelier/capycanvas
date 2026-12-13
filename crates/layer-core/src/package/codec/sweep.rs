@@ -105,7 +105,8 @@ pub(super) fn generate(directory: &Path) {
     ] {
         let object = ImageObject::new(image(channels, depth, profile, channels == SourceChannels::GrayAlpha));
         let object = layers.objects.insert(PortableId::random(), object).unwrap();
-        occurrence(&mut layers, OccurrenceContent::Objects(object), "Source channels");
+        let source = occurrence(&mut layers, OccurrenceContent::Objects(object), "Source channels and Glow Dodge");
+        layers.occurrences.get_mut(source).unwrap().blend = crate::LayerBlend::GlowDodge;
     }
     {
         use crate::authored::vector::*;

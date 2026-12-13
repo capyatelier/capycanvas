@@ -276,6 +276,7 @@ resources-blend-darken = Scurisci
 resources-blend-lighten = Schiarisci
 resources-blend-color-burn = Colore brucia
 resources-blend-linear-burn = Brucia lineare
+resources-blend-glow-dodge = Colore scherma (bagliore)
 resources-blend-color-dodge = Colore scherma
 resources-blend-hard-light = Luce intensa
 resources-blend-vivid-light = Luce vivida

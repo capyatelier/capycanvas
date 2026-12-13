@@ -276,6 +276,7 @@ resources-blend-darken = 比較（暗）
 resources-blend-lighten = 比較（明）
 resources-blend-color-burn = 焼き込みカラー
 resources-blend-linear-burn = 焼き込み（リニア）
+resources-blend-glow-dodge = 覆い焼き（発光）
 resources-blend-color-dodge = 覆い焼きカラー
 resources-blend-hard-light = ハードライト
 resources-blend-vivid-light = ビビッドライト
