@@ -41,6 +41,8 @@ const ROUND_TIP_SHARE: f32 = 0.8157;
 const BEHIND_NUMBER: i64 = 18;
 const OLD_DARKEN: i64 = 19;
 const DARKEN: i64 = 34;
+const OLD_GRAIN_HEIGHT: i64 = 27;
+const OLD_GRAIN_LINEAR_HEIGHT: i64 = 28;
 const GRAIN_HEIGHT: i64 = 30;
 const GRAIN_LINEAR_HEIGHT: i64 = 31;
 
@@ -277,8 +279,8 @@ fn procreate_grain_mode(n: i64) -> GrainBlendMode {
         11 => GrainBlendMode::Overlay,
         OLD_DARKEN | DARKEN => GrainBlendMode::Darken,
         20 => GrainBlendMode::HardMix,
-        GRAIN_HEIGHT => GrainBlendMode::Height,
-        GRAIN_LINEAR_HEIGHT => GrainBlendMode::LinearHeight,
+        OLD_GRAIN_HEIGHT | GRAIN_HEIGHT => GrainBlendMode::Height,
+        OLD_GRAIN_LINEAR_HEIGHT | GRAIN_LINEAR_HEIGHT => GrainBlendMode::LinearHeight,
         _ => GrainBlendMode::Multiply,
     }
 }

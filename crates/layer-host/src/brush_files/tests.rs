@@ -903,6 +903,18 @@ fn procreate_fast_strokes_get_thinner_and_fainter() {
 }
 
 #[test]
+fn procreate_grain_height_modes_import_from_both_numberings() {
+    let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
+    let mode = |fields: Vec<(&'static str, f64)>| procreate_brush_with(fields, &[("Grain.png", &grain)]).settings.get("grain_mode").copied();
+    let as_value = |mode: GrainBlendMode| Some(mode as u8 as f32);
+    assert_eq!(mode(vec![("grainBlendMode", 27.0)]), as_value(GrainBlendMode::Height));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 28.0), ("grainBlendMode", 27.0)]), as_value(GrainBlendMode::LinearHeight));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 30.0)]), as_value(GrainBlendMode::Height));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 31.0)]), as_value(GrainBlendMode::LinearHeight));
+    assert_eq!(mode(vec![("grainBlendModeExtended", 29.0)]), as_value(GrainBlendMode::Multiply));
+}
+
+#[test]
 fn procreate_size_sits_within_its_saved_range() {
     let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200; 256]).unwrap();
     let size = |fields: Vec<(&'static str, f64)>, image: bool| {
