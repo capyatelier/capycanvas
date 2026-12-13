@@ -644,6 +644,42 @@ fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
 }
 
 #[test]
+fn clip_studio_tip_sequences_keep_repeated_slots() {
+    let slot = |key: &str| {
+        let path = utf16le(key);
+        [&((8 + path.len()) as i32).to_be_bytes()[..], &(path.len() as i32).to_be_bytes(), &path].concat()
+    };
+    let slots = [&8i32.to_be_bytes()[..], &3i32.to_be_bytes(), &slot("0:data:tip-a"), &slot("0:data:tip-a"), &slot("0:data:tip-b")].concat();
+    let material = |grey: u8| make_tar(&[("thumbnail/thumbnail.png", &layer_core::tip_masks::encode_tip_png(8, 8, &[grey; 64]).unwrap())]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Repeat".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(slots)]],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![
+                vec![SqlValue::Text("0:data:tip-a".into()), SqlValue::Blob(material(0))],
+                vec![SqlValue::Text("0:data:tip-b".into()), SqlValue::Blob(material(128))],
+            ],
+        ),
+    ]);
+    let read = read_sut(&db, "repeat.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let Some(SavedBrushTip::Images { assets, order: BrushTipOrder::Repeat }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
+    assert_eq!(assets.len(), 3);
+    assert!(assets[0] == assets[1] && assets[1] != assets[2]);
+    assert_eq!(read.assets.keys().filter(|(kind, _)| *kind == BrushAssetKind::Tip).count(), 2);
+
+    let mut written = Vec::new();
+    write_capybrushes(&mut written, &read.manifest, |kind, id| read.assets.get(&(kind, id.into())).cloned().ok_or(BrushImportRefusal::MissingAsset)).unwrap();
+    let again = read_capybrushes(&mut Cursor::new(written), &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(again.manifest.brushes[0].tip, read.manifest.brushes[0].tip);
+}
+
+#[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});

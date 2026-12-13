@@ -135,7 +135,7 @@ pub(super) fn pattern_keys(blob: &[u8]) -> Vec<String> {
             if path_len <= MAX_KEY_LEN * 2 && let Some(raw) = rec.get(4..4 + path_len) {
                 let units: Vec<u16> = raw.as_chunks::<2>().0.iter().map(|c| u16::from_le_bytes(*c)).collect();
                 let s = String::from_utf16_lossy(&units).trim_end_matches('\0').to_string();
-                if s.contains(":data:") && seen.insert(s.clone()) {
+                if s.contains(":data:") {
                     keys.push(s);
                     if keys.len() >= MAX_BRUSH_TIP_IMAGES { return keys; }
                 }
