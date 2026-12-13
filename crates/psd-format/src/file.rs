@@ -135,8 +135,10 @@ impl PsdFile {
             let cmd_len = r.u32()?;
             let color_mode_data = r.bytes_u64(u64::from(cmd_len))?.to_vec();
             let resources = resources::read_section(&mut r)?;
-            let lm_len = r.len_field(header.version.is_psb())?;
-            r.bytes_u64(lm_len)?;
+            let psb = header.version.is_psb();
+            let lm_len = r.len_field(psb)?;
+            let mut section = r.sub(lm_len)?;
+            let merged_alpha = section.len_field(psb).is_ok_and(|len| len >= 2) && section.i16().is_ok_and(|count| count < 0);
             let mut file = PsdFile {
                 header,
                 color_mode_data,
@@ -144,7 +146,7 @@ impl PsdFile {
                 layer_info: None,
                 layer_info_placement: LayerInfoPlacement::Section,
                 global_layer_mask: None,
-                global_blocks: Vec::new(),
+                global_blocks: merged_alpha.then(|| TaggedBlock::new(*b"Mtrn", Vec::new())).into_iter().collect(),
                 layer_mask_trailing: Vec::new(),
                 image_data: ImageData::new(Compression::Raw, Vec::new()),
                 write_as_psb: false,
@@ -739,7 +741,8 @@ mod write_tests {
 
     #[test]
     fn salvaging_keeps_the_merged_image_of_a_file_whose_layers_are_damaged() {
-        let mut b = crate::PsdBuilder::new(3, 2);
+        let localized_alpha_name = crate::channel_resources::pascal_names(["Transparence"]);
+        let mut b = crate::PsdBuilder::new(3, 2).resource(ImageResource::new(ids::ALPHA_NAMES, localized_alpha_name));
         b.push_layer(crate::LayerSpec::new("l", 0, 0, 3, 2, crate::PixelData::Rgba8(vec![7; 24])));
         b.composite(crate::PixelData::Rgba8(vec![200; 24]));
         let good = b.to_bytes().unwrap();
@@ -753,11 +756,11 @@ mod write_tests {
         assert!(PsdFile::from_bytes(&bad).is_err());
         let (file, skipped) = PsdFile::from_bytes_salvaging(&bad).unwrap();
         assert!(skipped.is_some());
-        assert!(file.layers().is_empty() && file.global_blocks.is_empty());
+        assert!(file.layers().is_empty() && file.merged_has_alpha());
         assert_eq!(file.composite_rgba8().unwrap(), PsdFile::from_bytes(&good).unwrap().composite_rgba8().unwrap());
         // What it writes is a flattened document that opens normally.
         let flat = PsdFile::from_bytes(&file.to_bytes().unwrap()).unwrap();
-        assert!(flat.layers().is_empty());
+        assert!(flat.layers().is_empty() && flat.merged_has_alpha());
         assert_eq!(flat.decode_merged().unwrap(), file.decode_merged().unwrap());
 
         // Damage outside the layer section is not salvaged: a cut merged image, a bad header.
