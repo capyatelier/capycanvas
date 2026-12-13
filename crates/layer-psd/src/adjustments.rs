@@ -1029,7 +1029,9 @@ fn parse_channel_mixer(
         });
     };
     let d = &block.data;
-    if d.len() < 44 {
+    let monochrome = d.len() >= 4 && u16::from_be_bytes([d[2], d[3]]) != 0;
+    let rgb_rows = if monochrome { 1 } else { 3 };
+    if d.len() < 4 + rgb_rows * 10 {
         return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
             key: "mixr".into(),
         });
@@ -1039,8 +1041,6 @@ fn parse_channel_mixer(
             key: "mixr".into(),
         });
     };
-
-    let monochrome = u16::from_be_bytes([d[2], d[3]]) != 0;
     let _ = fx.set("monochrome", EffectValue::Toggle(monochrome));
 
     let read_rec = |idx: usize| -> [f32; 5] {
@@ -1048,13 +1048,6 @@ fn parse_channel_mixer(
         let i16_at = |off: usize| f32::from(i16::from_be_bytes([d[base + off], d[base + off + 1]]));
         [i16_at(0), i16_at(2), i16_at(4), i16_at(6), i16_at(8)]
     };
-
-    let row_count = (d.len() - 4) / 10;
-    if (0..row_count).any(|idx| read_rec(idx)[3] != 0.0) {
-        return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
-            key: "mixr".into(),
-        });
-    }
 
     let mut clamped = false;
     if monochrome {

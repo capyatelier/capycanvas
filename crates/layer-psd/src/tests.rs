@@ -1038,6 +1038,34 @@ fn adjustment_presets_stored_in_cged_keep_their_adjustment_through_export() {
 }
 
 #[test]
+fn rgb_channel_mixer_ignores_the_black_ink_row_and_column() {
+    let check = |monochrome: bool, rows: &[[i16; 5]], expected: &[(&str, f32)]| {
+        let mut data = [1u16, u16::from(monochrome)].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+        data.extend(rows.iter().flatten().flat_map(|v| v.to_be_bytes()));
+        let file = single_layer_file_with_blocks(4, 4, "Channel Mixer 1", vec![TaggedBlock::new(*b"mixr", data)], false);
+        let imported = default_import(&file.to_bytes().unwrap());
+        assert!(imported.report.is_clean(), "{:?}", imported.report.items);
+        for outcome in [&imported, &export_and_reimport(&imported)] {
+            let OccurrenceContent::Effect(eh) = single_root_occurrence(outcome).content else {
+                panic!("expected a channel mixer");
+            };
+            let eff = outcome.document.artwork.effects.get(eh).unwrap();
+            assert_eq!(eff.program.id.as_ref(), "channel_mixer");
+            assert_eq!(effect_param(eff, "monochrome"), Some(&layer_core::EffectValue::Toggle(monochrome)));
+            for &(key, value) in expected {
+                assert_eq!(effect_param(eff, key), Some(&layer_core::EffectValue::Number(value)), "{key}");
+            }
+        }
+    };
+    check(
+        false,
+        &[[80, 10, 0, 20, 5], [0, 100, 0, 0, 0], [0, -6, 90, 0, 0], [0, 0, 0, 100, 0]],
+        &[("red_red", 80.0), ("red_green", 10.0), ("red_constant", 5.0), ("blue_green", -6.0), ("blue_blue", 90.0)],
+    );
+    check(true, &[[45, 25, 30, 0, 3]], &[("gray_red", 45.0), ("gray_green", 25.0), ("gray_blue", 30.0), ("gray_constant", 3.0)]);
+}
+
+#[test]
 fn clipped_adjustment_fill_base_and_passthrough_isolation_produce_valid_groups() {
     let mut base = LayerRecord {
         name: b"Base".to_vec(),
