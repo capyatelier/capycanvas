@@ -3504,6 +3504,43 @@ mod tests {
         host
     }
 
+    #[test]
+    fn returning_to_a_parent_restores_its_scroll_and_reveals_the_child_after_a_reorder() {
+        let viewport = [1200.0, 800.0];
+        let key = layer_ui_kit::components::gallery::gallery_scroll_key();
+        let mut parent = GalleryView { select_mode: false, ..selecting(80) };
+        parent.items.push(studies_stack(1));
+        let child = GalleryView { route: GalleryRoute::Stack { name: "Studies".into() }, select_mode: false, ..selecting(1) };
+        let mut host = gallery_host(viewport, parent.clone());
+        let base = host.snapshot().unwrap().clone();
+        let mut now = 1_000_000_000;
+        let mut navigate = |host: &mut WorkspaceHost, view| {
+            now += 500_000_000;
+            owner_answers(host, &base, view, now);
+            let _ = host.build_scene(viewport, 1.0, Some(false), now + 400_000_000);
+        };
+        let max = host.latest_layout().scroll_bindings.get(&key).unwrap().max_scroll_y;
+        host.sync_scroll_offset(key, max);
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_100_000_000);
+        let tile = gallery_part_rect(&host, GalleryPart::Item(80));
+        host.sync_scroll_offset(key, max - (viewport[1] - rect_center(tile)[1]));
+        let _ = host.build_scene(viewport, 1.0, Some(false), 1_200_000_000);
+        let saved = host.scroll_offset(key);
+        assert!(saved > viewport[1]);
+        navigate(&mut host, child.clone());
+        assert_eq!(host.scroll_offset(key), 0.0);
+        navigate(&mut host, parent.clone());
+        assert_eq!(host.scroll_offset(key), saved);
+        navigate(&mut host, child.clone());
+        parent.items.swap(0, 80);
+        navigate(&mut host, parent.clone());
+        assert!(gallery_part_rect(&host, GalleryPart::Item(0)).y >= 0.0);
+        let mut direct = gallery_host(viewport, child);
+        parent.items.swap(0, 80);
+        navigate(&mut direct, parent);
+        assert!(gallery_part_rect(&direct, GalleryPart::Item(80)).max_y() <= viewport[1]);
+    }
+
     fn gallery_part_rect(host: &WorkspaceHost, part: GalleryPart) -> ctk_scene::Rect {
         let layout = host.latest_layout();
         layout

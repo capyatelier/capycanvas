@@ -533,6 +533,7 @@ pub(crate) fn update_snapshot(
 
     let workspace_changed = state.snapshot.as_ref().is_some_and(|prev| prev.layout.workspace_id != next.layout.workspace_id);
     let switched = |prev: Option<&str>, next: Option<&str>| matches!((prev, next), (Some(prev), Some(next)) if prev != next);
+    navigate_gallery(state, &next);
     let gallery_view_changed = |prev: &UiSnapshot| {
         prev.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
             && next.gallery.screen == layer_ui::gallery::ScreenMode::Gallery
@@ -1229,6 +1230,64 @@ pub(crate) fn gallery_canvas_bounds(
     )
 }
 
+fn gallery_layout(
+    state: &HostState, snap: &UiSnapshot, resolved: Option<&ResolvedLayout>, viewport: [f32; 2], count: usize,
+) -> layer_ui_kit::components::gallery::GalleryLayoutSpec {
+    let chrome = state.window_chrome.chrome();
+    let phone = resolved.is_some_and(|r| r.phone.is_some());
+    layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_progress(
+        viewport,
+        chrome.insets.safe_area,
+        chrome.insets.keyboard.bottom,
+        phone,
+        chrome.rtl,
+        snap.gallery.select_mode || matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Trash),
+        snap.gallery.banner.is_some(),
+        snap.gallery.trash_note.is_some(),
+        snap.gallery.import_progress.is_some(),
+        count,
+        state.gallery_sidebar_progress,
+        state.gallery_sidebar_width,
+    )
+}
+
+fn navigate_gallery(state: &mut HostState, next: &UiSnapshot) {
+    use layer_ui::gallery::{GalleryItem, GalleryRoute, stack_within};
+    fn path(route: &GalleryRoute) -> Option<&str> {
+        match route {
+            GalleryRoute::Root => Some(""),
+            GalleryRoute::Stack { name } => Some(name),
+            GalleryRoute::Trash => None,
+        }
+    }
+    let Some(prev) = state.snapshot.as_ref().map(|s| &s.gallery) else { return };
+    let view = &next.gallery;
+    let same_location = prev.active_location == view.active_location;
+    if same_location && prev.route == view.route { return; }
+    let history = &mut state.gallery_parent_offsets;
+    let mut offset = 0.0;
+    if same_location && let (Some(from), Some(to)) = (path(&prev.route), path(&view.route)) {
+        let saved = history.remove(to);
+        offset = saved.unwrap_or_default();
+        let ancestor = |folder: &str| folder.is_empty() || stack_within(to, folder);
+        history.retain(|folder, _| ancestor(folder));
+        if ancestor(from) {
+            history.insert(from.to_owned(), state.gallery_scroll.offset_y());
+        } else if let Some(index) = view.items.iter().position(|item| matches!(item, GalleryItem::Stack(s) if stack_within(from, &s.path))) {
+            let spec = gallery_layout(state, next, state.layout.resolved.as_deref(), state.last_viewport, view.items.len());
+            let viewport = spec.scroll_viewport;
+            offset = offset.min((spec.content_height - viewport.height).max(0.0));
+            let cell = spec.cell_rect_in_viewport(index, offset);
+            if saved.is_none() || cell.intersect(viewport).is_empty() {
+                offset += ctk::widget::reveal_delta(cell.y, cell.height, viewport.y, viewport.height);
+            }
+        }
+    } else {
+        history.clear();
+    }
+    state.gallery_scroll.sync_offset(offset, None);
+}
+
 pub(crate) fn gallery_tile_paper_rect(
     state: &HostState,
     snap: Option<&UiSnapshot>,
@@ -1249,22 +1308,7 @@ pub(crate) fn gallery_tile_paper_rect(
         .then(|| snap.gallery.items.iter().position(|item| item.picture().is_some_and(|(id, _)| crate::textures::gallery_thumb_key(id) == hero_key)))
         .flatten()
         .or(fallback_slot_zero.then_some(0))?;
-    let chrome = state.window_chrome.chrome();
-    let phone = resolved.is_some_and(|r| r.phone.is_some());
-    let spec = layer_ui_kit::components::gallery::GalleryLayoutSpec::compute_with_progress(
-        viewport,
-        chrome.insets.safe_area,
-        chrome.insets.keyboard.bottom,
-        phone,
-        chrome.rtl,
-        snap.gallery.select_mode || matches!(snap.gallery.route, layer_ui::gallery::GalleryRoute::Trash),
-        snap.gallery.banner.is_some(),
-        snap.gallery.trash_note.is_some(),
-        snap.gallery.import_progress.is_some(),
-        snap.gallery.items.len().max(slot_index + 1),
-        state.gallery_sidebar_progress,
-        state.gallery_sidebar_width,
-    );
+    let spec = gallery_layout(state, snap, resolved, viewport, snap.gallery.items.len().max(slot_index + 1));
     let slot_size = snap.gallery.items.get(slot_index).and_then(|item| item.picture()?.1).filter(|&[w, h]| w > 0 && h > 0);
     let aspect = active_document_size(state, Some(snap)).or(slot_size).map(|[w, h]| w as f32 / h as f32);
     Some(spec.slot_paper_rect(slot_index, state.gallery_scroll.offset_y(), aspect))
