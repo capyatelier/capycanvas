@@ -630,10 +630,9 @@ pub fn read_sut(
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
             if !ribbon
                 && num("brushusespray").is_none_or(|v| v == 0.0)
-                && let Some(least) = blob("brushintervaleffector").and_then(parse_effector).and_then(|eff| eff.random)
-                && least < 1.0
+                && let Some(eff) = blob("brushintervaleffector").and_then(parse_effector)
             {
-                settings.insert("spacing@random".into(), (1.0 - least).clamp(0.0, 1.0));
+                apply_effector(&mut settings, &mut responses, "spacing", &eff, 6);
             }
         } else {
             let auto_sp = match num("brushautointervaltype").map(|v| v as i64) {

@@ -620,6 +620,30 @@ fn textures_reduced_to_fit_keep_their_repeat() {
 }
 
 #[test]
+fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
+    let (firm, soft) = ([(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)], [(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Fixed", "Auto"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushSizeEffector BLOB, BrushIntervalEffector BLOB)",
+            [(1, 0), (2, 2)].into_iter().map(|(id, auto)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Real(25.0), SqlValue::Int(auto),
+                SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &firm)), SqlValue::Blob(make_effector(0x10, [40, 0, 0, 0], &soft)),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "gaps.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let brush = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+    let fixed = brush("Fixed");
+    assert_eq!((fixed.settings["spacing"], fixed.settings["spacing@pressure"]), (0.25, 0.6));
+    assert!((pressure_response(fixed, layer_core::BrushTarget::Diameter, 0.5) - 0.8).abs() < 0.02);
+    assert!((pressure_response(fixed, layer_core::BrushTarget::Spacing, 0.5) - 0.2).abs() < 0.02);
+    let auto = brush("Auto");
+    assert_eq!((auto.settings["spacing"], auto.settings.get("spacing@pressure")), (0.10, None));
+}
+
+#[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});
