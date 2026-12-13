@@ -518,8 +518,13 @@ fn has_enabled_effect(effect_info: &[u8], name: &str) -> bool {
 fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerExtra>, info: &[u8]) {
     let mut r = BinReader::new(info);
     let Some(filter_index) = r.u32() else { extras.push(ClipLayerExtra::UnsupportedAdjustment("")); return; };
-    let _ = r.u32();
+    let declared = r.u32();
     let payload = &info[r.pos..];
+    let sized = |len: usize| (declared == Some(len as u32) && payload.len() == len).then(|| BinReader::new(payload));
+    let mut push_or_skip = |block: Option<TaggedBlock>, key: &'static str| match block {
+        Some(block) => blocks.push(block),
+        None => extras.push(ClipLayerExtra::UnsupportedAdjustment(key)),
+    };
     match filter_index {
         1 => {
             let mut pr = BinReader::new(payload);
@@ -569,14 +574,20 @@ fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerEx
         }
         5 => extras.push(ClipLayerExtra::UnsupportedAdjustment("blnc")),
         6 => blocks.push(TaggedBlock::new(*b"nvrt", vec![0u8; 4])),
-        7 => extras.push(ClipLayerExtra::UnsupportedAdjustment("post")),
-        8 => extras.push(ClipLayerExtra::UnsupportedAdjustment("thrs")),
+        7 => push_or_skip(sized(4).and_then(|mut r| r.i32()).map(|level| level_block(*b"post", level)), "post"),
+        8 => push_or_skip(sized(4).and_then(|mut r| r.i32()).map(|level| level_block(*b"thrs", level)), "thrs"),
         9 => match BinReader::new(payload).slice_prefixed().and_then(read_gradient_stops).filter(|stops| stops.len() >= 2) {
             Some(stops) => blocks.push(gradient_map_block(&stops)),
             None => extras.push(ClipLayerExtra::UnsupportedAdjustment("grdm")),
         },
         _ => extras.push(ClipLayerExtra::UnsupportedAdjustment("")),
     }
+}
+
+fn level_block(key: [u8; 4], level: i32) -> TaggedBlock {
+    let mut data = (level.clamp(0, i32::from(u16::MAX)) as u16).to_be_bytes().to_vec();
+    data.extend_from_slice(&[0, 0]);
+    TaggedBlock::new(key, data)
 }
 
 fn quad_bezier_y_for_x(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), x: f64) -> f64 {

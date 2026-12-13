@@ -614,7 +614,7 @@ fn cel_track_mixer(layout: MixerLayout, clips: &[CelClip<'_>]) -> Vec<u8> {
 fn make_filter_blob(index: u32, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len());
     out.extend_from_slice(&index.to_be_bytes());
-    out.extend_from_slice(&0u32.to_be_bytes());
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
     out.extend_from_slice(payload);
     out
 }
@@ -700,12 +700,12 @@ fn make_gradation_blob(
     out
 }
 
-fn import_clip_filter(index: u32, payload: &[u8]) -> crate::PsdImportOutcome {
+fn import_clip_filter(filter_info: Vec<u8>) -> crate::PsdImportOutcome {
     let mut root = TestLayer::base(1, "Root");
     root.folder = 1;
     root.first_child = 2;
     let mut filter = TestLayer::base(2, "Correction");
-    filter.filter_info = Some(make_filter_blob(index, payload));
+    filter.filter_info = Some(filter_info);
     let mut b = ClipBuilder::new(8, 8, 72.0);
     b.layers = vec![root, filter];
     import_psd_bytes(&b.build(), "correction.clip", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap()
@@ -1235,7 +1235,7 @@ fn clip_brightness_contrast_follows_clip_studio_response() {
     let mut payload = Vec::new();
     payload.extend_from_slice(&(-47i32).to_be_bytes());
     payload.extend_from_slice(&(-36i32).to_be_bytes());
-    let outcome = import_clip_filter(1, &payload);
+    let outcome = import_clip_filter(make_filter_blob(1, &payload));
     let fx = effect_layer(&outcome, "Correction");
     assert_eq!(fx.program.id.as_ref(), "brightness_contrast");
     let (brightness, contrast) = (effect_number(fx, "brightness"), effect_number(fx, "contrast"));
@@ -1244,8 +1244,40 @@ fn clip_brightness_contrast_follows_clip_studio_response() {
         let got = capy(input);
         assert!((got - clip_studio).abs() <= 1.0, "{input} gives {got}, Clip Studio draws {clip_studio}");
     }
-    let kinds: Vec<&ReportKind> = outcome.report.items.iter().map(|i| &i.kind).collect();
-    assert_eq!(kinds, [&ReportKind::CloseMatchBrightnessContrast]);
+    assert_eq!(report_kinds(&outcome), [&ReportKind::CloseMatchBrightnessContrast]);
+}
+
+fn report_kinds(outcome: &crate::PsdImportOutcome) -> Vec<&ReportKind> {
+    outcome.report.items.iter().map(|i| &i.kind).collect()
+}
+
+#[test]
+fn clip_posterize_and_threshold_import_as_live_filters() {
+    let posterize = import_clip_filter(make_filter_blob(7, &5i32.to_be_bytes()));
+    let fx = effect_layer(&posterize, "Correction");
+    assert_eq!(fx.program.id.as_ref(), "posterize");
+    assert_eq!(effect_number(fx, "levels"), 5.0);
+    assert_eq!(report_kinds(&posterize), [&ReportKind::CloseMatchPosterize]);
+
+    let threshold = import_clip_filter(make_filter_blob(8, &128i32.to_be_bytes()));
+    let fx = effect_layer(&threshold, "Correction");
+    assert_eq!(fx.program.id.as_ref(), "threshold");
+    assert!((effect_number(fx, "threshold") - 128.0 / 255.0).abs() < 1e-6);
+    assert_eq!(report_kinds(&threshold), [&ReportKind::CloseMatchThreshold]);
+}
+
+#[test]
+fn clip_corrections_with_malformed_payloads_report_unsupported() {
+    let mut undeclared = make_filter_blob(7, &5i32.to_be_bytes());
+    undeclared[4..8].copy_from_slice(&0u32.to_be_bytes());
+    for (filter_info, key) in [
+        (make_filter_blob(7, &[0; 8]), "post"),
+        (undeclared, "post"),
+        (make_filter_blob(8, &[]), "thrs"),
+    ] {
+        let outcome = import_clip_filter(filter_info);
+        assert_eq!(report_kinds(&outcome), [&ReportKind::UnsupportedAdjustment { key: key.into() }]);
+    }
 }
 
 #[test]
@@ -1926,7 +1958,7 @@ fn clip_gradient_maps_become_gradient_map_filters_with_linear_stops() {
     let stops = gradient_stop_data(16, &[([14, 0, 40], u32::MAX, 0, true), ([89, 36, 102], u32::MAX, 0x5A00, false), ([145, 75, 123], u32::MAX, 0x7F80, false)]);
     let mut payload = (stops.len() as u32).to_be_bytes().to_vec();
     payload.extend_from_slice(&stops);
-    let outcome = import_clip_filter(9, &payload);
+    let outcome = import_clip_filter(make_filter_blob(9, &payload));
     let map = effect_layer(&outcome, "Correction");
     assert_eq!(map.program.id.as_ref(), "gradient_map");
     let EffectValue::Gradient(ref gradient) = *effect_param(map, "gradient") else { panic!("expected gradient") };
@@ -1935,7 +1967,7 @@ fn clip_gradient_maps_become_gradient_map_filters_with_linear_stops() {
     let kinds: Vec<_> = outcome.report.items.iter().map(|i| i.kind.clone()).collect();
     assert_eq!(kinds, [ReportKind::CloseMatchGradientMap]);
 
-    let truncated = import_clip_filter(9, &payload[..payload.len() - 8]);
+    let truncated = import_clip_filter(make_filter_blob(9, &payload[..payload.len() - 8]));
     let kinds: Vec<_> = truncated.report.items.iter().map(|i| i.kind.clone()).collect();
     assert_eq!(kinds, [ReportKind::UnsupportedAdjustment { key: "grdm".into() }]);
 }

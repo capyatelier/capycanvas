@@ -69,8 +69,9 @@ Compare, flattened-preview, report and layer-note behaviour.
   visibility. The timeline itself counts in the report's extras line.
 - **Correction, fill and effect layers.** `FilterLayerInfo` maps Brightness/Contrast
   (`1`), Levels (`2`), Tone Curve (`3`, quadratic Bezier LUT), Hue/Saturation
-  (`4`), Invert (`6`) and Gradient Map (`9`) to live filters; unsupported
-  correction kinds report under Not imported. Paper (`DrawColorEnable` with
+  (`4`), Invert (`6`), Posterize (`7`), Threshold (`8`) and Gradient Map (`9`)
+  to live filters; unsupported correction kinds and payloads of the wrong size
+  report under Not imported. Paper (`DrawColorEnable` with
   `MonochromeFillInfo`) and flat `GradationFillInfo` become solid color fills.
   A layer color (`DrawColorEnable` without `MonochromeFillInfo`) recolors the
   layer's pixels, black to the main color and white to the sub color. Gradient
