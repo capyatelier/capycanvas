@@ -25,7 +25,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | Pass Through with Fill below 100%, styles, Blend If, or as a clip base holding an adjustment | An isolated group. |
 | Fill layer as a clip base | Wrapped in an isolated group. |
 | Text, smart objects, 3D, video, frames | The stored pixels. A smart object's filter mask is mixed in from the file's `FEid` data. |
-| Shapes with solid fill and centered stroke | Vector layers; other shapes become pixels. |
+| Shapes with solid fill and centered stroke | Vector layers, including a lone path set to Exclude Overlapping Shapes when it is a rectangle or has no fill; other shapes become pixels. |
 | Vector mask, density, feather | Painted into the layer mask. A disabled vector mask stays disabled, or reports as unrecognized data beside a pixel mask. |
 | Bitmap, Indexed, Duotone, Multichannel | One layer from the saved image. |
 | Saved image with transparency | Read without Photoshop's white matte. An 8-bit RGB image keeps its colors as stored when a partly transparent pixel is darker than the matte allows, or when the file has no version record (resource 1057) and at least 16 partly transparent pixels next to opaque ones match those neighbors better, taken together, as stored. |

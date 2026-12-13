@@ -39,7 +39,6 @@ then the whole corpus; a dash means only real artwork was traced.
 | A clipped group whose lowest child is itself clipped | **Silent.** That child becomes the base of the clipping run | 1 / – | Keep the children independent inside the outer clip |
 | GIMP's Soft Light, saved under Photoshop's Soft Light key | **Silent.** Drawn with Photoshop's formula | 2 / – | Recognize GIMP as the writer, as SAI's glow already is |
 | Photoshop text edges | **Silent.** Stored text pixels blend as ordinary paint, so antialiased edges come out darker | 1 / – | Blend text coverage the way Photoshop does, in a gamma near 1.45 |
-| Stroked shapes whose path uses combine operation 0, with no stored pixels | **Silent.** The fill and mask draw; the stroke is lost | 2 / – | Accept operation 0 on native shapes |
 | Adjustment models: Curves, Hue/Saturation, Brightness/Contrast, Posterize, Threshold, Exposure, Vibrance, Color Balance, tinted Black & White, Photo Filter, Selective Color, Gradient Map (luma weights and stop interpolation), Color Lookup | Capy's filter with converted settings; reported as close matches | 5 / 202 | Photoshop's transfer functions, one filter at a time |
 | Unsupported adjustments: Channel Mixer, Gradient Map in Gray documents, some Levels, Curves and Color Lookup variants, and Clip Studio Color Balance and Posterize | Dropped; reported | 10 / 31 | The missing filters and variants |
 | Clip Studio Hue/Saturation and Tone Curve | Mapped to Capy's filters; reported | 4 / 8 | Clip's own responses |
@@ -109,7 +108,7 @@ saved picture.
 - **Krita exports** (44 real files, most of the remaining differences). Krita
   writes inherited alpha into the saved image but not into the layers, writes
   modes PSD lacks (Add, Grain Merge, Colorful Light) as Normal, and saves
-  panel shapes with white fills its saved image doesn't show.
+  panel shapes with white fills and strokes its saved image doesn't show.
 - **Contradictory fixtures.** Some reader test files have saved images that
   contradict their layers.
 

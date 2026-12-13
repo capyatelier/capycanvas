@@ -1197,9 +1197,9 @@ fn styles_blending_flags_and_fill_opacity_special_modes_are_reported() {
     assert_eq!(outcome.report.marked_occurrence_ids().len(), 1);
 }
 
-fn centered_stroke_vstk(width: DVal) -> TaggedBlock {
+fn centered_stroke_vstk(fill_enabled: bool, width: DVal) -> TaggedBlock {
     let vstk = Descriptor::new("strokeStyle")
-        .with("fillEnabled", DVal::Boolean(true))
+        .with("fillEnabled", DVal::Boolean(fill_enabled))
         .with("strokeEnabled", DVal::Boolean(true))
         .with("strokeStyleLineWidth", width)
         .with(
@@ -1250,7 +1250,7 @@ fn shapes_become_native_vectors_with_live_shapes_or_fall_back_to_pixels() {
         vec![
             vmsk_block(&rect_path, 0),
             soco_block(255.0, 0.0, 0.0),
-            centered_stroke_vstk(DVal::Double(2.0)),
+            centered_stroke_vstk(true, DVal::Double(2.0)),
             TaggedBlock::new(*b"vogk", vogk),
         ],
         true,
@@ -3167,7 +3167,7 @@ fn shape_stroke_widths_in_points_follow_the_document_resolution() {
             vec![
                 vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), 0),
                 soco_block(255.0, 0.0, 0.0),
-                centered_stroke_vstk(width),
+                centered_stroke_vstk(true, width),
             ],
             true,
         );
@@ -3186,6 +3186,41 @@ fn shape_stroke_widths_in_points_follow_the_document_resolution() {
     let points = stroke_width(DVal::UnitFloat { unit: *b"#Pnt", value: 6.0 });
     assert!((points - 25.0).abs() < 1e-9, "{points}");
     assert_eq!(stroke_width(DVal::UnitFloat { unit: *b"#Pxl", value: 6.0 }), 6.0);
+}
+
+#[test]
+fn lone_exclusion_paths_keep_their_strokes() {
+    let rect = |l: f64, t: f64, r: f64, b: f64| polygon_records(&[(l, t), (r, t), (r, b), (l, b)], 0, 0);
+    let open_line = polygon_records(&[(0.25, 0.5), (0.75, 0.5)], 0, 0)
+        .into_iter()
+        .map(|r| PathRecord {
+            selector: if r.selector == selector::CLOSED_LENGTH { selector::OPEN_LENGTH } else { selector::OPEN_KNOT_UNLINKED },
+            ..r
+        })
+        .collect();
+    let compound = [rect(0.1, 0.1, 0.6, 0.6), rect(0.4, 0.4, 0.9, 0.9)].concat();
+    let strokes = |records: Vec<PathRecord>, fill_enabled: bool| {
+        let file = single_layer_file_with_blocks(
+            16,
+            16,
+            "Panel",
+            vec![
+                vmsk_block(&PathData { records }, 0),
+                soco_block(255.0, 255.0, 255.0),
+                centered_stroke_vstk(fill_enabled, DVal::Double(2.0)),
+            ],
+            false,
+        );
+        let out = default_import(&file.to_bytes().unwrap());
+        let OccurrenceContent::Vector(handle) = root_occurrences(&out.document)[0].content else {
+            return None;
+        };
+        let vector = out.document.artwork.vectors.get(handle).unwrap();
+        Some(vector.paths().map(|(_, item)| item.style.strokes().count()).sum::<usize>())
+    };
+    assert_eq!(strokes(open_line, false), Some(1));
+    assert_eq!(strokes(rect(0.25, 0.25, 0.75, 0.75), true), Some(1));
+    assert_eq!(strokes(compound, true), None);
 }
 
 #[test]

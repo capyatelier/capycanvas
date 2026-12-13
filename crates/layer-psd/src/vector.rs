@@ -128,15 +128,6 @@ pub fn try_build_vector_shape(
         return None;
     }
 
-    let psd_subpaths = vmask.path.subpaths();
-    let components = path_components(&psd_subpaths);
-    if components.is_empty()
-        || components.iter().any(|c| c.op != 1)
-        || psd_subpaths.iter().any(|sp| sp.knots.is_empty())
-    {
-        return None;
-    }
-
     let vstk = rec
         .block(b"vstk")
         .and_then(|b| parse_desc_prefix(&b.data));
@@ -145,6 +136,20 @@ pub fn try_build_vector_shape(
         .as_ref()
         .and_then(|d| d.get_bool("fillEnabled"))
         .unwrap_or(true);
+
+    let psd_subpaths = vmask.path.subpaths();
+    let components = path_components(&psd_subpaths);
+    let lone_exclusion = matches!(
+        psd_subpaths.as_slice(),
+        [sp] if sp.operation == 0 && (!fill_enabled || is_axis_aligned_rectangle(sp))
+    );
+    if components.is_empty()
+        || components.iter().any(|c| c.op != 1 && !lone_exclusion)
+        || psd_subpaths.iter().any(|sp| sp.knots.is_empty())
+    {
+        return None;
+    }
+
     let stroke_enabled = vstk
         .as_ref()
         .and_then(|d| d.get_bool("strokeEnabled"))
@@ -198,7 +203,7 @@ pub fn try_build_vector_shape(
         }
         let geometry = Arc::new(PathGeometry::new(subpaths).ok()?);
         let mut item = PathItem::new(ItemId(id), geometry, Arc::clone(&style));
-        item.fill_rule = component.fill_rule?;
+        item.fill_rule = component.fill_rule.or(lone_exclusion.then_some(FillRule::NonZero))?;
         if psd_subpaths.len() == 1
             && let Some(live) = try_parse_vogk_live_shape(rec)
         {
@@ -217,6 +222,16 @@ pub fn try_build_vector_shape(
             && f64::from(stored.bottom) > y0
     });
     (stored.is_empty() || meets_stored_pixels).then_some(vector)
+}
+
+fn is_axis_aligned_rectangle(sp: &PsdSubpath) -> bool {
+    sp.closed
+        && sp.knots.len() == 4
+        && sp.knots.iter().all(|k| k.pre == k.anchor && k.post == k.anchor)
+        && (0..4).all(|i| {
+            let (a, b) = (sp.knots[i].anchor, sp.knots[(i + 1) % 4].anchor);
+            (a.0 == b.0) != (a.1 == b.1)
+        })
 }
 
 fn parse_solid_shape_fill(
