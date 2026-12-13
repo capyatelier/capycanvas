@@ -89,9 +89,10 @@ fn parse_effector(blob: &[u8]) -> Option<Effector> {
     })
 }
 
-fn varies_evenly_at_random(blob: &[u8]) -> bool {
+fn random_minimum(blob: &[u8]) -> Option<(u32, i32)> {
     let word = |at: usize| blob.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
-    parse_effector(blob).is_some() && word(8) == Some(BY_CHANCE) && word(24).map(|w| w as i32) == Some(-100)
+    parse_effector(blob)?;
+    Some((word(8)?, word(24)? as i32))
 }
 
 fn parse_curve(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f32, f32)>> {
@@ -577,7 +578,7 @@ pub fn read_sut(
                 settings.insert("stroke_hue_jitter".into(), hue);
             }
             if num("brushchangepatterncolor") == Some(1.0)
-                && blob("brushhuechangeeffector").is_some_and(varies_evenly_at_random)
+                && blob("brushhuechangeeffector").and_then(random_minimum) == Some((BY_CHANCE, -100))
                 && let Some(hue) = turn("brushhuechange")
             {
                 settings.insert("stamp_hue_jitter".into(), hue);
@@ -728,6 +729,13 @@ pub fn read_sut(
             || ([num("brushusein"), num("brushuseout")].contains(&Some(1.0)) && blob("brushinouttarget").is_some_and(ends_select_nothing))
         {
             settings.insert("taper".into(), TaperMode::Off as u8 as f32);
+        }
+        if num("brushusespray") == Some(0.0)
+            && settings.get("taper") == Some(&(TaperMode::Off as u8 as f32))
+            && let Some((_, least)) = blob("brushsizeeffector").and_then(random_minimum).filter(|&(on, least)| on & BY_CHANCE != 0 && (0..100).contains(&least))
+        {
+            settings.remove("size_jitter");
+            settings.insert("size@random".into(), 1.0 - least as f32 / 100.0);
         }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);

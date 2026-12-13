@@ -793,6 +793,34 @@ fn procreate_brushes_without_taper_stay_untapered() {
 }
 
 #[test]
+fn clip_studio_random_size_stays_under_the_chosen_size() {
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Limited", "Pressed", "Spray", "Tapered"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB, BrushUseSpray INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL)",
+            [(1, 0x80, 0, 0), (2, 0x90, 0, 0), (3, 0x80, 1, 0), (4, 0x80, 0, 1)].into_iter().map(|(id, on, spray, ends)| vec![
+                SqlValue::Int(id), SqlValue::Real(100.0), SqlValue::Blob(make_effector(on, [50, 0, 0, 60], &[])), SqlValue::Int(spray), SqlValue::Int(ends), SqlValue::Int(ends), SqlValue::Real(20.0),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "random.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let brush = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+    let range = |name: &str| {
+        let brush = brush(name);
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let (low, high) = snap.target_range(layer_core::BrushTarget::Diameter);
+        ((low * 10.0).round() / 10.0, (high * 10.0).round() / 10.0, snap.shape.size_jitter)
+    };
+    assert_eq!(range("Limited"), (60.0, 100.0, 0.0));
+    assert_eq!(range("Pressed"), (30.0, 100.0, 0.0));
+    for kept in ["Spray", "Tapered"] {
+        assert!((brush(kept).settings["size_jitter"] - 0.4).abs() < 1e-6 && !brush(kept).settings.contains_key("size@random"), "{kept}");
+    }
+}
+
+#[test]
 fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
     let nothing = make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]);
