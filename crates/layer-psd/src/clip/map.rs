@@ -1,7 +1,7 @@
 use crate::{
     clip::{
         container::{BinReader, ClipIndex, parse_exta_blocks, read_source_bounded},
-        tiles::{ClipAdmission, DecodedClipBitmap, decode_clip_bitmap, packing, parse_offscreen_attribute},
+        tiles::{ClipAdmission, DecodedClipBitmap, LayerColor, decode_clip_bitmap, packing, parse_offscreen_attribute},
     },
     error::PsdImportError,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header, try_alloc_zeroed},
@@ -72,7 +72,7 @@ struct ClipLayer {
     output_attribute: i64, offset_x: i64, offset_y: i64, render_offscr_x: i64, render_offscr_y: i64,
     mask_offset_x: i64, mask_offset_y: i64, mask_offscr_x: i64, mask_offscr_y: i64,
     render_mipmap: i64, mask_mipmap: i64, use_palette_color: i64, palette_rgb: Option<[i64; 3]>,
-    draw_color_enable: i64, draw_color_rgb: [i64; 3],
+    draw_color_enable: i64, draw_color_rgb: [i64; 3], draw_color_sub_rgb: [i64; 3], paper_fill: bool,
     filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
     frame_mipmap: i64, has_text: bool, has_vector_fields: bool, has_3d: bool, shows_black_only: bool,
 }
@@ -197,6 +197,8 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             palette_rgb,
             draw_color_enable: col_i(&lt, r, "DrawColorEnable").unwrap_or(0),
             draw_color_rgb: [col_i(&lt, r, "DrawColorMainRed").unwrap_or(0), col_i(&lt, r, "DrawColorMainGreen").unwrap_or(0), col_i(&lt, r, "DrawColorMainBlue").unwrap_or(0)],
+            draw_color_sub_rgb: [col_i(&lt, r, "DrawColorSubRed").unwrap_or(0), col_i(&lt, r, "DrawColorSubGreen").unwrap_or(0), col_i(&lt, r, "DrawColorSubBlue").unwrap_or(0)],
+            paper_fill: col_on(&lt, r, "MonochromeFillInfo"),
             filter_info: take_b(&lt, r, "FilterLayerInfo").filter(|b| !b.is_empty()),
             gradation_info: take_b(&lt, r, "GradationFillInfo").filter(|b| !b.is_empty()),
             effect_info: take_b(&lt, r, "LayerEffectInfo").filter(|b| !b.is_empty()),
@@ -583,7 +585,7 @@ enum BitmapLookup {
 #[allow(clippy::too_many_arguments)]
 fn resolve_and_decode_bitmap(
     meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt, mipmap_id: i64, is_mask: bool, shows_black_only: bool,
-    version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
+    layer_color: Option<LayerColor>, version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<BitmapLookup, PsdImportError> {
     if mipmap_id == 0 { return Ok(BitmapLookup::Absent); }
     let Some(&base_id) = meta.mipmap_base.get(&mipmap_id) else { return Ok(BitmapLookup::Damaged) };
@@ -595,7 +597,7 @@ fn resolve_and_decode_bitmap(
     admission.check_working(len)?;
     let raw = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
     let Some(blocks) = parse_exta_blocks(&raw, cancelled)? else { return Ok(BitmapLookup::Damaged) };
-    decode_clip_bitmap(&attr, &blocks, raw.len() as u64, packing, version, max_dim, admission, cancelled).map(BitmapLookup::Decoded)
+    decode_clip_bitmap(&attr, &blocks, raw.len() as u64, packing, layer_color, version, max_dim, admission, cancelled).map(BitmapLookup::Decoded)
 }
 
 fn decode_preview_source_rgba(png: &[u8], limits: &PsdImportLimits, available_budget: u64, cancelled: &AtomicBool) -> Result<Option<(u32, u32, Vec<u8>)>, PsdImportError> {
@@ -848,6 +850,16 @@ fn is_visible(layer: &ClipLayer) -> bool {
     (layer.visibility & 1) != 0 && layer.output_attribute == 0
 }
 
+fn is_paper(layer: &ClipLayer) -> bool {
+    layer.draw_color_enable != 0 && layer.paper_fill
+}
+
+fn layer_color(layer: &ClipLayer) -> Option<LayerColor> {
+    let byte = |v: i64| (v.clamp(0, i64::from(u32::MAX)) as f64 * 255.0 / f64::from(u32::MAX)).round() as u8;
+    (layer.draw_color_enable != 0 && !layer.paper_fill)
+        .then(|| LayerColor { main: layer.draw_color_rgb.map(byte), sub: layer.draw_color_sub_rgb.map(byte) })
+}
+
 fn clip_opacity(layer: &ClipLayer) -> u8 {
     ((layer.opacity.clamp(0, 256) * 255 + 128) / 256).clamp(0, 255) as u8
 }
@@ -857,7 +869,7 @@ fn build_frame_line_record(
     layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt,
     version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<Option<(LayerRecord, Vec<ClipLayerExtra>)>, PsdImportError> {
-    let (rect, channels, extras) = match resolve_and_decode_bitmap(meta, index, source, layer.frame_mipmap, false, false, version, max_dim, admission, cancelled)? {
+    let (rect, channels, extras) = match resolve_and_decode_bitmap(meta, index, source, layer.frame_mipmap, false, false, None, version, max_dim, admission, cancelled)? {
         BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => (placed_rect(&bmp, layer.offset_x, layer.offset_y), bmp.channels, Vec::new()),
         BitmapLookup::Absent | BitmapLookup::Decoded(_) => return Ok(None),
         BitmapLookup::Uncached | BitmapLookup::Damaged | BitmapLookup::Unreadable => (Rect::default(), blank_channels(), vec![ClipLayerExtra::FrameWithoutPixels]),
@@ -881,13 +893,13 @@ fn build_layer_record(
     version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<(LayerRecord, Vec<ClipLayerExtra>), PsdImportError> {
     let parsed_grad = layer.gradation_info.as_deref().and_then(parse_gradation_info);
-    let need_pixels = !is_folder && layer.filter_info.is_none() && layer.draw_color_enable == 0 && !matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
+    let need_pixels = !is_folder && layer.filter_info.is_none() && !is_paper(layer) && !matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
     let is_vector = meta.vector_layers.contains(&layer.main_id) || layer.has_vector_fields;
     let mut extras = Vec::new();
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
     if need_pixels {
-        match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, version, max_dim, admission, cancelled)? {
+        match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled)? {
             BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => {
                 rect = placed_rect(&bmp, layer.offset_x.saturating_add(layer.render_offscr_x), layer.offset_y.saturating_add(layer.render_offscr_y));
                 channels = bmp.channels;
@@ -901,7 +913,7 @@ fn build_layer_record(
     }
 
     let mut mask = MaskData::None;
-    match resolve_and_decode_bitmap(meta, index, source, layer.mask_mipmap, true, false, version, max_dim, admission, cancelled)? {
+    match resolve_and_decode_bitmap(meta, index, source, layer.mask_mipmap, true, false, None, version, max_dim, admission, cancelled)? {
         BitmapLookup::Decoded(mbmp) => {
             let dx = layer.mask_offset_x.saturating_add(layer.offset_x).saturating_add(layer.mask_offscr_x);
             let dy = layer.mask_offset_y.saturating_add(layer.offset_y).saturating_add(layer.mask_offscr_y);
@@ -940,7 +952,7 @@ fn build_layer_record(
     }
 
     if !is_folder {
-        if layer.draw_color_enable != 0 {
+        if is_paper(layer) {
             let s = 255.0 / f64::from(u32::MAX);
             blocks.push(solid_color_block([layer.draw_color_rgb[0].max(0) as f64 * s, layer.draw_color_rgb[1].max(0) as f64 * s, layer.draw_color_rgb[2].max(0) as f64 * s]));
         } else if let Some(fi) = layer.filter_info.as_deref() {

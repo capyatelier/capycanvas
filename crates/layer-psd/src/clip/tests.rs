@@ -310,6 +310,8 @@ struct TestLayer {
     palette_rgb: [i64; 3],
     draw_color_enable: i64,
     draw_color_rgb: [i64; 3],
+    draw_color_sub_rgb: [i64; 3],
+    paper_fill: bool,
     filter_info: Option<Vec<u8>>,
     gradation_info: Option<Vec<u8>>,
     effect_info: Option<Vec<u8>>,
@@ -342,6 +344,8 @@ impl TestLayer {
             palette_rgb: [0, 0, 0],
             draw_color_enable: 0,
             draw_color_rgb: [0, 0, 0],
+            draw_color_sub_rgb: [0, 0, 0],
+            paper_fill: false,
             filter_info: None,
             gradation_info: None,
             effect_info: None,
@@ -378,6 +382,10 @@ impl TestLayer {
             SqlValue::Int(self.draw_color_rgb[0]),
             SqlValue::Int(self.draw_color_rgb[1]),
             SqlValue::Int(self.draw_color_rgb[2]),
+            SqlValue::Int(self.draw_color_sub_rgb[0]),
+            SqlValue::Int(self.draw_color_sub_rgb[1]),
+            SqlValue::Int(self.draw_color_sub_rgb[2]),
+            if self.paper_fill { SqlValue::Blob(vec![0; 4]) } else { SqlValue::Null },
             self.filter_info.clone().map_or(SqlValue::Null, SqlValue::Blob),
             self.gradation_info.clone().map_or(SqlValue::Null, SqlValue::Blob),
             self.effect_info.clone().map_or(SqlValue::Null, SqlValue::Blob),
@@ -391,7 +399,7 @@ impl TestLayer {
     }
 }
 
-const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER)";
+const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER)";
 
 struct ClipBuilder {
     unit: i64,
@@ -912,6 +920,7 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     let mut l_solid = TestLayer::base(8, "Solid Fill");
     l_solid.draw_color_enable = 1;
     l_solid.draw_color_rgb = [i64::from(u32::MAX), 0, i64::from(u32::MAX)];
+    l_solid.paper_fill = true;
     l_solid.next = 9;
 
     let mut l_flat_grad = TestLayer::base(9, "Flat Grad");
@@ -1199,6 +1208,7 @@ fn f2_memory_admission_sqlite_missing_overflow_preview_working_set_and_cumulativ
         &[Some(tile_bytes.as_slice())],
         tile_bytes.len() as u64,
         Packing::Color,
+        None,
         Version::Psb,
         16_384,
         &mut inflate_admission,
@@ -1214,6 +1224,7 @@ fn f2_memory_admission_sqlite_missing_overflow_preview_working_set_and_cumulativ
         &[Some(tile_bytes.as_slice())],
         tile_bytes.len() as u64,
         Packing::Color,
+        None,
         Version::Psb,
         16_384,
         &mut roomy_tile,
@@ -1436,6 +1447,44 @@ fn one_bit_monochrome_layers_and_masks_open_with_their_pixels() {
     let masked = occurrence("Masked");
     assert_eq!(sample_mask_u8(&outcome.document, masked, 0, 0), 255);
     assert_eq!(sample_mask_u8(&outcome.document, masked, 1, 0), 0);
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+}
+
+#[test]
+fn a_layer_color_recolors_the_layer_and_only_paper_becomes_a_fill() {
+    let cancel = AtomicBool::new(false);
+    let mut planes = vec![0u8; 2 * 8192];
+    planes[0] = 0b1100_0000;
+    planes[8192] = 0b0100_0000;
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_packed(10, 256, 256, &[Some(zip_compress(&planes))], 1, false, true);
+    b.add_raster(11, 256, 256, &[Some(compress_rgba_tile([0, 0, 0, 255]))], false, false);
+    let channel = |v: i64| v * i64::from(u32::MAX) / 255;
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut notes = TestLayer::base(2, "Notes");
+    notes.render_mipmap = 10;
+    notes.draw_color_enable = 1;
+    notes.draw_color_rgb = [channel(0), channel(102), channel(255)];
+    notes.draw_color_sub_rgb = [channel(255), channel(204), channel(0)];
+    notes.next = 3;
+    let mut paper = TestLayer::base(3, "Paper");
+    paper.render_mipmap = 11;
+    paper.draw_color_enable = 1;
+    paper.draw_color_rgb = [channel(250), channel(240), channel(230)];
+    paper.paper_fill = true;
+    b.layers = vec![root, notes, paper];
+
+    let outcome = import_psd_bytes(&b.build(), "notes.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+    let notes = occurrence("Notes");
+    assert_eq!(sample_paint_rgba(&outcome.document, notes, 0, 0), [0, 102, 255, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, notes, 1, 0), [255, 204, 0, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, notes, 2, 0)[3], 0);
+    let paper = occurrence("Paper");
+    let OccurrenceContent::Effect(fill) = paper.content else { panic!("paper is not a fill") };
+    assert_eq!(outcome.document.artwork.effects.get(fill).unwrap().program.id.as_ref(), "solid_color");
     assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
 }
 

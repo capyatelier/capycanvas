@@ -105,6 +105,20 @@ fn expand_bits(row: &[u8], dst: &mut [u8]) {
     }
 }
 
+#[derive(Clone, Copy)]
+pub struct LayerColor {
+    pub main: [u8; 3],
+    pub sub: [u8; 3],
+}
+
+fn apply_layer_color(color: LayerColor, [red, green, blue]: [&mut [u8]; 3]) {
+    for ((r, g), b) in red.iter_mut().zip(green.iter_mut()).zip(blue.iter_mut()) {
+        let lum = (u32::from(*r) * 77 + u32::from(*g) * 150 + u32::from(*b) * 29 + 128) >> 8;
+        let tint = |c: usize| ((u32::from(color.main[c]) * (255 - lum) + u32::from(color.sub[c]) * lum + 127) / 255) as u8;
+        (*r, *g, *b) = (tint(0), tint(1), tint(2));
+    }
+}
+
 pub struct DecodedClipBitmap {
     pub offset_x: i32,
     pub offset_y: i32,
@@ -144,6 +158,7 @@ pub fn decode_clip_bitmap(
     blocks: &[Option<&[u8]>],
     raw_exta_bytes: u64,
     packing: Packing,
+    layer_color: Option<LayerColor>,
     version: Version,
     max_dim: u32,
     admission: &mut ClipAdmission,
@@ -271,6 +286,11 @@ pub fn decode_clip_bitmap(
                     }
                 }
             }
+        }
+
+        if let (Some(color), [_, red, green, blue]) = (layer_color, bands.as_mut_slice()) {
+            let n = band_h * out_w;
+            apply_layer_color(color, [&mut red[..n], &mut green[..n], &mut blue[..n]]);
         }
 
         for ch in 0..ch_count {

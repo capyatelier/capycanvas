@@ -56,8 +56,11 @@ Compare, flattened-preview, report and layer-note behaviour.
 - **Correction, fill and effect layers.** `FilterLayerInfo` maps Brightness/Contrast
   (`1`), Levels (`2`), Tone Curve (`3`, quadratic Bezier LUT), Hue/Saturation
   (`4`) and Invert (`6`) to live filters; unsupported correction kinds report
-  under Not imported. `DrawColorEnable` and flat `GradationFillInfo` become
-  solid color fills; linear and radial `GradationFillInfo` become live gradient
+  under Not imported. Paper (`DrawColorEnable` with `MonochromeFillInfo`) and
+  flat `GradationFillInfo` become solid color fills. A layer color
+  (`DrawColorEnable` without `MonochromeFillInfo`) recolors the layer's pixels,
+  black to the main color and white to the sub color. Linear and radial
+  `GradationFillInfo` become live gradient
   fills, while unsupported shapes, repeats or stop curves fall back to rendered
   pixels. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not imported` + layer
   note); Tone (`EffectTone`) reports as unrecognized layer data (`cTon`).
