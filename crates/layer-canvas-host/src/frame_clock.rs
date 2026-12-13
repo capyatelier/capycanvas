@@ -45,7 +45,9 @@ pub struct FrameClock {
     timing: AtomicU8,
     latch_lead_ns: AtomicU64,
     glass: Mutex<layer_render::GlassLatency>,
-    update_ready: AtomicBool,
+    updates: AtomicU64,
+    updates_used: AtomicU64,
+    update_taken: AtomicU64,
     update_wanted: AtomicBool,
     presentations: Mutex<VecDeque<(u64, u64)>>,
     next_presentation: AtomicU64,
@@ -86,7 +88,7 @@ impl FrameClock {
     }
     pub fn tick(&self, expected_present_ns: u64, deadline_ns: u64, period_ns: u64) {
         self.observe_target(expected_present_ns, deadline_ns, period_ns);
-        self.update_ready.store(true, Ordering::SeqCst);
+        self.updates.fetch_add(1, Ordering::SeqCst);
         if self.update_wanted.swap(false, Ordering::SeqCst) {
             self.wake();
         }
@@ -102,13 +104,16 @@ impl FrameClock {
         }
     }
     fn update_due(&self) -> bool {
-        if !self.update_ready.load(Ordering::SeqCst) {
+        let used = self.updates_used.load(Ordering::SeqCst);
+        if self.updates.load(Ordering::SeqCst) <= used {
             self.update_wanted.store(true, Ordering::SeqCst);
         }
-        self.update_ready.load(Ordering::SeqCst)
+        let updates = self.updates.load(Ordering::SeqCst);
+        self.update_taken.store(updates, Ordering::SeqCst);
+        updates > used
     }
     pub fn frame_submitted(&self) {
-        self.update_ready.store(false, Ordering::SeqCst);
+        self.updates_used.fetch_max(self.update_taken.load(Ordering::SeqCst), Ordering::SeqCst);
     }
     pub fn presenting(&self, now_ns: u64, ink: bool) -> u64 {
         if !self.holds_until_presented() || !ink {
@@ -336,6 +341,19 @@ mod clock_tests {
     use super::*;
     use crate::pacing::plan_canvas_deadline;
     use layer_render::{FrameRate, FrameRateSource};
+    #[test]
+    fn an_update_that_arrives_while_a_frame_is_sent_stays_for_the_next_frame() {
+        let clock = FrameClock::default();
+        let period = 8_333_333;
+        clock.set_present_timing(PresentTiming::VsyncOnArrival);
+        clock.tick(period, period, period);
+        assert_eq!(clock.input_frame(true), Some(true));
+        clock.tick(2 * period, 2 * period, period);
+        clock.frame_submitted();
+        assert_eq!(clock.input_frame(true), Some(true), "the update that arrived during the send is not spent by it");
+        clock.frame_submitted();
+        assert_eq!(clock.input_frame(true), Some(false));
+    }
     #[test]
     fn frame_rate_counts_canvas_presents_not_display_targets() {
         let clock = FrameClock::default();
