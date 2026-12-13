@@ -915,6 +915,41 @@ fn procreate_grain_height_modes_import_from_both_numberings() {
 }
 
 #[test]
+fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
+    let spacing = |extra: Vec<(&'static str, f64)>| {
+        let brush = procreate_brush([vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1)], extra].concat());
+        ["spacing", "spacing_jitter", "spacing@speed"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
+    };
+    assert_eq!(spacing(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.0)]), [Some(0.2), Some(0.5), None]);
+    assert_eq!(spacing(vec![("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)]), [Some(0.15), None, Some(0.333)]);
+    assert_eq!(spacing(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.5)]), [Some(0.1), Some(0.2), None]);
+    assert_eq!(spacing(vec![("plotSpacingJitter", 2.0)]), [Some(0.1), Some(0.2), None]);
+    let graph = build_procreate_archive(|b| {
+        let points = ["{0, 0}", "{1, 1}"].iter().map(|p| b.string(p)).collect();
+        let points = b.array(points);
+        vec![
+            ("name", b.string("Graph")), ("plotSpacingVersion", super::plist::Value::Real(1.0)), ("plotSpacing", super::plist::Value::Real(0.1)),
+            ("plotSpacingJitter", super::plist::Value::Real(2.0)), ("plotSpacingSpeed", super::plist::Value::Real(0.0)),
+            ("dynamicsPressurePlotSpacingJitter", b.object(&["SilicaCurve", "NSObject"], vec![("points", points)])),
+        ]
+    }, 100_000);
+    let zip = build_zip(&[("Brush.archive", &graph, 0, graph.len() as u64)]);
+    let read = read_brush_file(&mut Cursor::new(&zip), "graph.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(read.manifest.brushes[0].settings.get("spacing"), Some(&0.1));
+
+    let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget| {
+        let brush = procreate_brush([vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1), ("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)], fields].concat());
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Speed)
+            .map(|m| [0.0, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
+    };
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Spacing), Some([0.667, 1.0]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], layer_core::BrushTarget::Diameter), Some([1.0, 0.4]));
+    assert_eq!(factors(vec![], layer_core::BrushTarget::Spacing), Some([0.667, 1.0]));
+}
+
+#[test]
 fn procreate_size_sits_within_its_saved_range() {
     let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200; 256]).unwrap();
     let size = |fields: Vec<(&'static str, f64)>, image: bool| {

@@ -86,8 +86,8 @@ also limits what an import can reproduce:
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
 | StreamLine, stabilisation and motion filtering | **Silent.** The strongest one is used | Each smoothing kept separately |
-| Spacing jitter | **Silent.** Imports at a fixed strength; pressure can't vary it | Pressure on spacing jitter |
-| Speed effects | **Silent.** Positive size and opacity speed values make faster strokes thinner and fainter, but Capy decides how fast counts as fast. Negative values and speed spacing are lost | Signed speed controls, spacing and Procreate's speed scale |
+| Spacing jitter | **Silent.** Jitter only widens the gap, up to its full range. Older brushes, and brushes that also change spacing with speed or pressure, use a narrower range that can also close the gap | Each spacing jitter setting |
+| Speed effects | **Silent.** Positive size and opacity speed values make faster strokes thinner and fainter, and speed spacing widens the gap, but Capy decides how fast counts as fast. Negative values, and speed spacing on brushes with spacing jitter, are lost | Signed speed controls, spacing with jitter and Procreate's speed scale |
 | Separate touch and Apple Pencil settings | **Silent.** Both use one size taper, preferring the Pencil's. When both are complete and each has no size effect or no length, taper stays off. Opacity taper is lost | Separate settings by input |
 | Shape | **Silent.** Randomized turns the tip a random amount for each stroke. Partial or reversed rotation becomes full forward rotation or none. Roll takes precedence over azimuth; lateral and lengthwise jitter import | Each shape setting |
 | Grain movement | **Silent.** Moving and texturized grain keep their scale and orientation; only moving grain turns with or against the stroke and reads zoom and a new start position. Movement strength and filtering are lost | Movement and filtering |

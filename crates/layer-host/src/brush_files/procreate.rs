@@ -635,13 +635,28 @@ fn import_brush_in<R: Read + Seek>(
     .clamp(1.0, 2000.0);
     settings.insert("size".into(), size);
 
-    if let Some(sp) = f.num("plotSpacing") {
-        settings.insert("spacing".into(), (sp as f32).clamp(0.005, 10.0));
-    }
-    if let Some(sj) = f.num("plotSpacingJitter") {
-        let v = (sj as f32 / 10.0).clamp(0.0, 1.0);
-        if v > 0.0 {
-            settings.insert("spacing_jitter".into(), v);
+    let widens = |v: f64| v > 0.0 && v <= 10.0;
+    let spread = (f.num("plotSpacingVersion") == Some(1.0) && f.curve("dynamicsPressurePlotSpacingJitter").is_none())
+        .then(|| Some((f.num("plotSpacing")?, f.num("plotSpacingJitter")?, f.num("plotSpacingSpeed")?)))
+        .flatten()
+        .filter(|&(s, j, k)| s >= 0.005 && (widens(j) && k == 0.0 || j == 0.0 && widens(k)) && s * (1.0 + j + k) <= 10.0);
+    if let Some((s, j, k)) = spread {
+        if j > 0.0 {
+            settings.insert("spacing".into(), (s * (1.0 + j / 2.0)) as f32);
+            settings.insert("spacing_jitter".into(), (j / (2.0 + j)) as f32);
+        } else {
+            settings.insert("spacing".into(), (s * (1.0 + k)) as f32);
+            settings.insert("spacing@speed".into(), (k / (1.0 + k)) as f32);
+        }
+    } else {
+        if let Some(sp) = f.num("plotSpacing") {
+            settings.insert("spacing".into(), (sp as f32).clamp(0.005, 10.0));
+        }
+        if let Some(sj) = f.num("plotSpacingJitter") {
+            let v = (sj as f32 / 10.0).clamp(0.0, 1.0);
+            if v > 0.0 {
+                settings.insert("spacing_jitter".into(), v);
+            }
         }
     }
     let lateral = f.num("plotJitter").map(|v| (v as f32).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
@@ -1019,7 +1034,8 @@ fn import_brush_in<R: Read + Seek>(
         .filter(|size| responses.iter().all(|(_, points)| layer_ui::same_curve_points(points, size))));
     curves.extend(input_curves(PenInput::Pressure, Some(shared.as_deref().unwrap_or(&LINEAR_CURVE)), responses.iter().map(|(key, points)| (*key, points.as_slice()))));
     if ["size@speed", "opacity@speed"].into_iter().any(|key| settings.contains_key(key)) {
-        curves.extend(input_curves(PenInput::Speed, Some(FALLING_CURVE.as_slice()), []));
+        let spacing = settings.contains_key("spacing@speed").then_some(("spacing@speed", LINEAR_CURVE.as_slice()));
+        curves.extend(input_curves(PenInput::Speed, Some(FALLING_CURVE.as_slice()), spacing));
     }
 
     let taper_start = f
