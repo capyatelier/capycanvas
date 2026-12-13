@@ -551,6 +551,9 @@ pub fn read_sut(
         if let Some(fl) = num("brushflow").filter(|v| (0.0..=100.0).contains(v)) {
             settings.insert("flow".into(), (fl / 100.0) as f32);
         }
+        if ["flickerreduction", "flickerreductionbyspeed", "brushuserevision", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0)) {
+            settings.insert("smoothing_strength".into(), 0.0);
+        }
         let patterned = num("brushusepatternimage").is_none_or(|v| v != 0.0);
         let mut tip_dims = None;
         let tip = if patterned && let Some(raw_arr) = blob("brushpatternimagearray") {
@@ -690,6 +693,8 @@ pub fn read_sut(
                 settings.insert("taper_end_widths".into(), (taper_end.unwrap_or(0.0) / brush_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
             }
             settings.insert("taper_pointiness".into(), size_taper.clamp(0.0, 1.0));
+        } else if num("brushusein") == Some(0.0) && num("brushuseout") == Some(0.0) {
+            settings.insert("taper".into(), TaperMode::Off as u8 as f32);
         }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);

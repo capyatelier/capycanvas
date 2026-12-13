@@ -2,7 +2,7 @@ use super::sqlite::{Value as SqlValue, test_database};
 use super::*;
 use layer_core::authored::PortableId;
 use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
-use layer_core::{BrushBlendMode, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement, TaperMode};
+use layer_core::{BrushBlendMode, BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement, TaperMode};
 use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
     PackSet, PortableBrushRef, PortableSetRef,
@@ -550,6 +550,35 @@ fn clip_studio_materials_with_a_damaged_chunk_keep_their_preview() {
     layer[width_at + 3] = 40;
     let (side, _, preview) = imported_tip(&sut_with_material(&layer), &mut BrushJobBudget::for_process());
     assert_eq!((side, preview), (16, true));
+}
+
+#[test]
+fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off() {
+    let (off, on, missing) = (|| SqlValue::Int(0), || SqlValue::Int(1), || SqlValue::Null);
+    let rising = || SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]));
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Off", "Unsaid", "Starts"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, FlickerReduction INTEGER, FlickerReductionBySpeed INTEGER, BrushUseRevision INTEGER, BrushRevisionBySpeed INTEGER, BrushSharpenCorner INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL, BrushSizeEffector BLOB)",
+            vec![
+                vec![SqlValue::Int(1), SqlValue::Real(40.0), off(), off(), off(), on(), off(), off(), off(), SqlValue::Real(30.0), rising()],
+                vec![SqlValue::Int(2), SqlValue::Real(40.0), off(), missing(), off(), off(), off(), off(), missing(), SqlValue::Real(30.0), rising()],
+                vec![SqlValue::Int(3), SqlValue::Real(40.0), off(), off(), on(), off(), off(), on(), off(), SqlValue::Real(30.0), rising()],
+            ],
+        ),
+    ]);
+    let read = read_sut(&db, "switches.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let snapshot = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        layer_ui::ToolMemory::configured_for_export(brush.base_preset().unwrap() as u32, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap()
+    };
+    let (off, unsaid, starts) = (snapshot("Off"), snapshot("Unsaid"), snapshot("Starts"));
+    assert_eq!((off.stabilization.strength, off.taper.for_input(false).lengths()), (0.0, None));
+    assert!(unsaid.stabilization.strength > 0.0);
+    assert_eq!(unsaid.taper.for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
+    assert_eq!(starts.stabilization.strength, unsaid.stabilization.strength);
+    assert_eq!((starts.taper.mode, starts.taper.fixed_widths[0]), (TaperMode::Fixed, 0.75));
 }
 
 #[test]
