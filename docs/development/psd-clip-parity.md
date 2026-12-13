@@ -48,7 +48,7 @@ then the whole corpus; a dash means only real artwork was traced.
 | Gradient and pattern fills with no stored pixels | Dropped; reported | 0 / 14 | Drawing them from their settings |
 | Clip Studio screentones (`EffectTone`) | Tone pattern not drawn; reported | 7 / 8 | Screentones from document resolution, frequency, angle and coverage |
 | Clip Studio vector layers with no stored render | Missing; reported | 22 / 27 | Strokes drawn from their saved geometry, widths and brush |
-| Clip Studio transformed layers whose stored render is missing | Missing; reported | 12 / 12 | Placing the original raster with its saved transform and tiling |
+| Clip Studio rotated, skewed or meshed layers whose stored render is missing | Missing; reported | 2 / – | Placing the original raster with its full saved transform |
 | Clip Studio comic panels in some files | Frame renders and panel masks missing; reported | 2 / – | With the comics feature |
 | Clip Studio animated position and rotation | **Silent.** Motion tracks aren't read, so the saved frame can show another pose | 1 / – | With the animation feature |
 | Faint strokes under Clip Studio Color Dodge | **Silent.** Small rounding differences, which the dodge amplifies | 1 / – | Clip's opacity and coverage rounding |

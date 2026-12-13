@@ -48,9 +48,12 @@ Compare, flattened-preview, report and layer-note behaviour.
   `MipmapInfo.MainId` → `Offscreen.MainId` → `Exta` `BlockData` chunks of
   zlib-compressed 256×256 tiles, decoded band-by-band into PackBits RLE channels
   with empty-block cropping. When a layer's render tiles are missing, a stored
-  `TimeLineOriginalMipmap` of the same size and offset stands in; a stored
-  original that is moved, resized or a `ResizableOriginalMipmap` reports as a
-  transformed layer without stored pixels.
+  `TimeLineOriginalMipmap` of the same size and offset stands in, and a stored
+  `ResizableOriginalMipmap` is placed by its `ResizableImageInfo`: offset,
+  axis-aligned scale and tiling across the canvas, averaged over each pixel
+  when scaled. A moved or resized timeline original, or a resizable one that is
+  rotated, skewed or meshed, reports as a transformed layer without stored
+  pixels.
 - **Layer properties and blend modes.** All 28 Clip Studio blend modes map to
   Capy blend modes; Glow Dodge `10` and Add (Glow) `12` are written as Color
   Dodge and Linear Dodge with Transparency Shapes Layer off and their opacity

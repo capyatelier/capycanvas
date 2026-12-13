@@ -325,6 +325,7 @@ struct TestLayer {
     timeline_mipmap: i64,
     timeline_offset_x: i64,
     resizable_mipmap: i64,
+    resizable_info: Option<Vec<u8>>,
 }
 
 impl TestLayer {
@@ -364,6 +365,7 @@ impl TestLayer {
             timeline_mipmap: 0,
             timeline_offset_x: 0,
             resizable_mipmap: 0,
+            resizable_info: None,
         }
     }
 
@@ -414,12 +416,13 @@ impl TestLayer {
             SqlValue::Int(self.resizable_mipmap),
             SqlValue::Int(if self.pose_3d { 2 } else { 0 }),
             SqlValue::Int(if self.pose_3d { 6 } else { 0 }),
+            self.resizable_info.clone().map_or(SqlValue::Null, SqlValue::Blob),
         ])
         .collect()
     }
 }
 
-const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT, TimeLineOriginalMipmap INTEGER, TimeLineRenderOriginalOffsetX INTEGER, ResizableOriginalMipmap INTEGER, Manager3DOd INTEGER, FirstLayerObject INTEGER)";
+const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT, TimeLineOriginalMipmap INTEGER, TimeLineRenderOriginalOffsetX INTEGER, ResizableOriginalMipmap INTEGER, Manager3DOd INTEGER, FirstLayerObject INTEGER, ResizableImageInfo BLOB)";
 
 struct ClipBuilder {
     unit: i64,
@@ -1859,6 +1862,68 @@ fn a_missing_render_uses_the_original_raster_in_place_and_lists_transformed_ones
     assert_eq!(sample_paint_rgba(&outcome.document, blush, 10, 10), [200, 40, 60, 255]);
     let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
     assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Moved")), (ReportKind::TransformedWithoutPixels, Some("Heart"))]);
+}
+
+fn resizable_image_info(size: (u32, u32), scale: f64, angle: f64, origin: (f64, f64), repeat: bool) -> Vec<u8> {
+    let tile = u32::from(repeat);
+    let (w, h) = (f64::from(size.0) * scale, f64::from(size.1) * scale);
+    let mut out = Vec::new();
+    for v in [120, 16, 4, 0, tile, 3 * tile, 2, 2, size.0, size.1] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [scale, scale, angle, origin.0 + w / 2.0, origin.1 + h / 2.0, f64::from(size.0) / 2.0, f64::from(size.1) / 2.0] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [3u32, 1, 0, 1, 0, tile] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    for v in [origin.0, origin.1, origin.0 + w, origin.1, origin.0, origin.1 + h, origin.0 + w, origin.1 + h] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+#[test]
+fn resizable_originals_are_placed_with_their_saved_offset_scale_and_repeat() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(128, 128, 72.0);
+    b.mipmaps.push((30, 30));
+    b.mipmap_infos.push((30, 30));
+    b.offscreens.push((30, b"exta_never_saved".to_vec(), make_offscreen_attr(128, 128, 1, 1, false, 1, 4, false)));
+    b.add_raster(32, 300, 300, &[Some(compress_rgba_tile([10, 20, 30, 255])), None, None, None], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut placed = TestLayer::base(2, "Placed");
+    placed.render_mipmap = 30;
+    placed.resizable_mipmap = 32;
+    placed.resizable_info = Some(resizable_image_info((300, 300), 1.0, 0.0, (8.0, 4.0), false));
+    placed.next = 3;
+    let mut tiled = TestLayer::base(3, "Tiled");
+    tiled.render_mipmap = 30;
+    tiled.resizable_mipmap = 32;
+    tiled.resizable_info = Some(resizable_image_info((300, 300), 0.25, 0.0, (0.0, 0.0), true));
+    tiled.next = 4;
+    let mut scaled = TestLayer::base(4, "Scaled");
+    scaled.render_mipmap = 30;
+    scaled.resizable_mipmap = 32;
+    scaled.resizable_info = Some(resizable_image_info((300, 300), 0.5, 0.0, (20.0, 30.0), false));
+    scaled.next = 5;
+    let mut rotated = TestLayer::base(5, "Rotated");
+    rotated.render_mipmap = 30;
+    rotated.resizable_mipmap = 32;
+    rotated.resizable_info = Some(resizable_image_info((300, 300), 0.25, 30.0, (0.0, 0.0), true));
+    b.layers = vec![root, placed, tiled, scaled, rotated];
+
+    let outcome = import_psd_bytes(&b.build(), "placed.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let layer = |name: &str| doc.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+    let (color, clear) = ([10, 20, 30, 255], [0, 0, 0, 0]);
+    assert_eq!([(7, 4), (8, 4), (8, 3), (100, 100)].map(|(x, y)| sample_paint_rgba(doc, layer("Placed"), x, y)), [clear, color, clear, color]);
+    assert_eq!([(10, 10), (70, 10), (80, 10), (10, 70), (10, 80), (120, 120)].map(|(x, y)| sample_paint_rgba(doc, layer("Tiled"), x, y)), [color, clear, color, clear, color, color]);
+    assert_eq!([(19, 31), (20, 30), (20, 29), (147, 157), (148, 157)].map(|(x, y)| sample_paint_rgba(doc, layer("Scaled"), x, y)), [clear, color, clear, color, clear]);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Rotated"))]);
 }
 
 #[test]

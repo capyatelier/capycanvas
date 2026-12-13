@@ -22,7 +22,7 @@ use psd_format::{
     ImageResource, LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData,
     PsdError, PsdFile, ReadAt, Rect, ResolutionInfo, SectionType, TaggedBlock, Version,
     VersionedDescriptor,
-    compression::zip_decompress_up_to,
+    compression::{PlaneLayout, decode_planes_cancellable, zip_decompress_up_to},
     descriptor::{Id, UnicodeString, Value as DescValue},
     layer::CHANNEL_TRANSPARENCY,
     resources::{VersionInfo, ids as res_ids},
@@ -81,6 +81,7 @@ struct ClipLayer {
     filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
     frame_mipmap: i64, has_text: bool, has_vector_fields: bool, has_3d: bool, shows_black_only: bool,
     animation_uuid: Option<Vec<u8>>, timeline_mipmap: i64, timeline_offscr_x: i64, timeline_offscr_y: i64, resizable_mipmap: i64,
+    resizable_info: Option<Vec<u8>>,
 }
 
 struct ClipMetadata {
@@ -214,6 +215,7 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             timeline_offscr_x: col_i(&lt, r, "TimeLineRenderOriginalOffsetX").unwrap_or(0),
             timeline_offscr_y: col_i(&lt, r, "TimeLineRenderOriginalOffsetY").unwrap_or(0),
             resizable_mipmap: col_i(&lt, r, "ResizableOriginalMipmap").unwrap_or(0),
+            resizable_info: take_b(&lt, r, "ResizableImageInfo").filter(|b| !b.is_empty()),
             mask_mipmap: col_i(&lt, r, "LayerLayerMaskMipmap").unwrap_or(0),
             frame_mipmap: col_i(&lt, r, "ComicFrameLineMipmap").unwrap_or(0),
             use_palette_color: col_i(&lt, r, "LayerUsePaletteColor").unwrap_or(0),
@@ -235,7 +237,7 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             animation_uuid: (col_i(&lt, r, "AnimationFolder").unwrap_or(0) != 0)
                 .then(|| take_s(&lt, r, "LayerUuid").unwrap_or_default().bytes().filter_map(|c| char::from(c).to_digit(16)).map(|d| d as u8).collect::<Vec<_>>().as_chunks::<2>().0.iter().map(|[hi, lo]| (hi << 4) | lo).collect()),
         };
-        let kept = [&layer.filter_info, &layer.gradation_info, &layer.effect_info].into_iter().flatten().map(Vec::len).sum::<usize>() + layer.name.len();
+        let kept = [&layer.filter_info, &layer.gradation_info, &layer.effect_info, &layer.resizable_info].into_iter().flatten().map(Vec::len).sum::<usize>() + layer.name.len();
         admission.charge_retained(kept as u64)?;
         retained_bytes += kept as u64;
         layers.insert(main_id, layer);
@@ -1014,13 +1016,113 @@ fn placed_rect(bmp: &DecodedClipBitmap, dx: i64, dy: i64) -> Rect {
     Rect::from_xywh(place(bmp.offset_x, dx), place(bmp.offset_y, dy), bmp.width, bmp.height)
 }
 
-fn original_in_place(layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex) -> Option<bool> {
+struct Placement { x: f64, y: f64, scale_x: f64, scale_y: f64, repeat: bool }
+
+enum StoredOriginal { InPlace, Placed(Placement), Transformed }
+
+fn resizable_placement(info: &[u8], (width, height): (u32, u32)) -> Option<Placement> {
+    let mut r = BinReader::new(info);
+    let header: Vec<u32> = (0..8).map(|_| r.u32()).collect::<Option<_>>()?;
+    let size = (r.u32()?, r.u32()?);
+    let (sx, sy, angle) = (r.f64()?, r.f64()?, r.f64()?);
+    r.slice(32)?;
+    let flags: Vec<u32> = (0..6).map(|_| r.u32()).collect::<Option<_>>()?;
+    let quad: Vec<f64> = (0..8).map(|_| r.f64()).collect::<Option<_>>()?;
+    let &[left, top, right, top_right, bottom_left, bottom, bottom_right_x, bottom_right_y] = quad.as_slice() else { return None };
+    let repeat = match (header[4], header[5], flags[5]) {
+        (0, 0, 0) => false,
+        (1, 3, 1) => true,
+        _ => return None,
+    };
+    let same = |a: f64, b: f64| (a - b).abs() < 1e-6;
+    let (scale_x, scale_y) = ((right - left) / f64::from(width), (bottom - top) / f64::from(height));
+    let axis_aligned = angle == 0.0 && same(top, top_right) && same(left, bottom_left) && same(right, bottom_right_x) && same(bottom, bottom_right_y);
+    (header[0] == 120 && width > 0 && height > 0 && size == (width, height) && axis_aligned && scale_x > 0.0 && scale_y > 0.0 && same(scale_x, sx) && same(scale_y, sy))
+        .then_some(Placement { x: left, y: top, scale_x, scale_y, repeat })
+}
+
+fn stored_original(layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex) -> Option<StoredOriginal> {
     let stored = |mipmap_id| meta.mipmap_extent(mipmap_id).filter(|(key, _)| index.exta.contains_key(*key)).map(|(_, extent)| extent);
     match (stored(layer.timeline_mipmap), stored(layer.resizable_mipmap)) {
-        (Some(extent), _) => Some((layer.timeline_offscr_x, layer.timeline_offscr_y) == (layer.render_offscr_x, layer.render_offscr_y)
-            && meta.mipmap_extent(layer.render_mipmap).map(|(_, render)| render) == Some(extent)),
-        (None, resizable) => resizable.map(|_| false),
+        (Some(extent), _) if (layer.timeline_offscr_x, layer.timeline_offscr_y) == (layer.render_offscr_x, layer.render_offscr_y)
+            && meta.mipmap_extent(layer.render_mipmap).map(|(_, render)| render) == Some(extent) => Some(StoredOriginal::InPlace),
+        (Some(_), _) => Some(StoredOriginal::Transformed),
+        (None, Some(extent)) => Some(layer.resizable_info.as_deref().and_then(|info| resizable_placement(info, extent)).map_or(StoredOriginal::Transformed, StoredOriginal::Placed)),
+        (None, None) => None,
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn place_original(
+    bmp: DecodedClipBitmap, source_size: (u32, u32), placement: &Placement, offset: (i64, i64), canvas: &ClipCanvas,
+    max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<Option<(Rect, Vec<ChannelData>)>, PsdImportError> {
+    let (x, y) = (placement.x + offset.0 as f64, placement.y + offset.1 as f64);
+    if !placement.repeat && placement.scale_x == 1.0 && placement.scale_y == 1.0 && x.fract() == 0.0 && y.fract() == 0.0 {
+        return Ok(Some((placed_rect(&bmp, x as i64, y as i64), bmp.channels)));
+    }
+    let (left, top, right, bottom) = if placement.repeat {
+        (0.0, 0.0, f64::from(canvas.width), f64::from(canvas.height))
+    } else {
+        (x.floor(), y.floor(), (x + f64::from(source_size.0) * placement.scale_x).ceil(), (y + f64::from(source_size.1) * placement.scale_y).ceil())
+    };
+    let (out_w, out_h) = (right - left, bottom - top);
+    let source_retained = bmp.channels.iter().map(|ch| ch.data.len() as u64).sum::<u64>();
+    if !(1.0..=f64::from(max_dim)).contains(&out_w) || !(1.0..=f64::from(max_dim)).contains(&out_h) || left.abs() > f64::from(i32::MAX) || top.abs() > f64::from(i32::MAX) {
+        admission.release_retained(source_retained);
+        return Ok(None);
+    }
+    let (out_w, out_h, src_w, src_h) = (out_w as usize, out_h as usize, bmp.width as usize, bmp.height as usize);
+    let (src_bytes, out_bytes) = (src_w * src_h * 4, (out_w as u64) * (out_h as u64) * 4);
+    admission.charge_decoded(out_bytes)?;
+    admission.check_working((src_bytes as u64).saturating_add(out_bytes))?;
+    let layout = PlaneLayout { planes: 1, width: src_w, height: src_h, depth: 8, version: Version::Psb };
+    let planes = bmp.channels.iter().map(|ch| decode_planes_cancellable(Compression::Rle, &ch.data, &layout, cancelled)).collect::<Result<Vec<_>, _>>().map_err(PsdImportError::Parse)?;
+    admission.release_retained(source_retained);
+    let texel = |sx: i64, sy: i64| -> [f32; 4] {
+        let (sx, sy) = if placement.repeat { (sx.rem_euclid(i64::from(source_size.0)), sy.rem_euclid(i64::from(source_size.1))) } else { (sx, sy) };
+        let (lx, ly) = (sx - i64::from(bmp.offset_x), sy - i64::from(bmp.offset_y));
+        if lx < 0 || ly < 0 || lx >= src_w as i64 || ly >= src_h as i64 { return [0.0; 4]; }
+        let i = ly as usize * src_w + lx as usize;
+        let alpha = f32::from(planes[0][i]) / 255.0;
+        [alpha, f32::from(planes[1][i]) * alpha, f32::from(planes[2][i]) * alpha, f32::from(planes[3][i]) * alpha]
+    };
+    let taps = |scale: f64| (1.0 / scale).ceil().clamp(1.0, 8.0) as usize;
+    let (taps_x, taps_y) = (taps(placement.scale_x), taps(placement.scale_y));
+    let mut out = (0..4).map(|_| try_alloc_zeroed::<u8>(out_w * out_h, admission.budget)).collect::<Result<Vec<_>, _>>()?;
+    for row in 0..out_h {
+        if row & 63 == 0 { check_cancelled(cancelled)?; }
+        for col in 0..out_w {
+            let mut sum = [0.0f32; 4];
+            for ty in 0..taps_y {
+                let v = (top + row as f64 + (ty as f64 + 0.5) / taps_y as f64 - y) / placement.scale_y - 0.5;
+                let (v0, fv) = (v.floor(), (v - v.floor()) as f32);
+                for tx in 0..taps_x {
+                    let u = (left + col as f64 + (tx as f64 + 0.5) / taps_x as f64 - x) / placement.scale_x - 0.5;
+                    let (u0, fu) = (u.floor(), (u - u.floor()) as f32);
+                    let (u0, v0) = (u0 as i64, v0 as i64);
+                    let [a, b, c, d] = [texel(u0, v0), texel(u0 + 1, v0), texel(u0, v0 + 1), texel(u0 + 1, v0 + 1)];
+                    for (k, total) in sum.iter_mut().enumerate() {
+                        *total += (a[k] * (1.0 - fu) + b[k] * fu) * (1.0 - fv) + (c[k] * (1.0 - fu) + d[k] * fu) * fv;
+                    }
+                }
+            }
+            let alpha = sum[0] / (taps_x * taps_y) as f32;
+            let i = row * out_w + col;
+            out[0][i] = (alpha * 255.0).round() as u8;
+            for (plane, total) in out[1..].iter_mut().zip(&sum[1..]) {
+                plane[i] = if sum[0] > 0.0 { (total / sum[0]).round().clamp(0.0, 255.0) as u8 } else { 0 };
+            }
+        }
+    }
+    drop(planes);
+    let mut channels = Vec::with_capacity(4);
+    for (id, plane) in [CHANNEL_TRANSPARENCY, 0, 1, 2].into_iter().zip(&out) {
+        let channel = ChannelData::encode(id, Compression::Rle, plane, out_w, out_h, 8, Version::Psb).map_err(PsdImportError::Parse)?;
+        admission.charge_retained(channel.data.len() as u64)?;
+        channels.push(channel);
+    }
+    Ok(Some((Rect::from_xywh(left as i32, top as i32, out_w as u32, out_h as u32), channels)))
 }
 
 fn is_visible(layer: &ClipLayer) -> bool {
@@ -1076,21 +1178,40 @@ fn build_layer_record(
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
     if need_pixels {
-        let mut lookup = resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled)?;
-        if matches!(lookup, BitmapLookup::Uncached | BitmapLookup::Damaged) && let Some(in_place) = original_in_place(layer, meta, index) {
-            lookup = if in_place {
-                resolve_and_decode_bitmap(meta, index, source, layer.timeline_mipmap, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled)?
-            } else {
-                extras.push(ClipLayerExtra::TransformedWithoutPixels);
-                BitmapLookup::Absent
+        let decode = |mipmap_id, admission: &mut ClipAdmission| resolve_and_decode_bitmap(meta, index, source, mipmap_id, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled);
+        let mut lookup = decode(layer.render_mipmap, admission)?;
+        let mut placement = None;
+        if matches!(lookup, BitmapLookup::Uncached | BitmapLookup::Damaged) && let Some(original) = stored_original(layer, meta, index) {
+            lookup = match original {
+                StoredOriginal::InPlace => decode(layer.timeline_mipmap, admission)?,
+                StoredOriginal::Placed(placed) => {
+                    placement = Some(placed);
+                    decode(layer.resizable_mipmap, admission)?
+                }
+                StoredOriginal::Transformed => {
+                    extras.push(ClipLayerExtra::TransformedWithoutPixels);
+                    BitmapLookup::Absent
+                }
             };
         }
         match lookup {
-            BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => {
-                rect = placed_rect(&bmp, layer.offset_x.saturating_add(layer.render_offscr_x), layer.offset_y.saturating_add(layer.render_offscr_y));
-                channels = bmp.channels;
-                has_pixels = true;
-            }
+            BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => match placement {
+                None => {
+                    rect = placed_rect(&bmp, layer.offset_x.saturating_add(layer.render_offscr_x), layer.offset_y.saturating_add(layer.render_offscr_y));
+                    channels = bmp.channels;
+                    has_pixels = true;
+                }
+                Some(placed) => {
+                    let source_size = meta.mipmap_extent(layer.resizable_mipmap).map_or((0, 0), |(_, extent)| extent);
+                    match place_original(bmp, source_size, &placed, (layer.offset_x, layer.offset_y), &meta.canvas, max_dim, admission, cancelled)? {
+                        Some(placed) => {
+                            (rect, channels) = placed;
+                            has_pixels = true;
+                        }
+                        None => extras.push(ClipLayerExtra::TransformedWithoutPixels),
+                    }
+                }
+            },
             BitmapLookup::Uncached if layer.has_text || layer.has_3d || is_vector || matches!(parsed_grad, Some(ParsedGradation::Gradient(..))) => {}
             BitmapLookup::Uncached | BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
             BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
