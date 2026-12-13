@@ -968,13 +968,10 @@ pub fn decode_layer_mask(
         psd_mask.is_some() && rec.channel(CHANNEL_USER_MASK).is_some()
     };
 
-    let active_vector_mask = if is_native_vector_layer {
-        None
-    } else {
-        vector_mask.filter(|vm| !vm.disabled)
-    };
+    let vector_mask = if is_native_vector_layer { None } else { vector_mask };
+    let kept_vector_mask = vector_mask.filter(|vm| !vm.disabled || !has_raster_mask);
 
-    if !has_raster_mask && active_vector_mask.is_none() {
+    if !has_raster_mask && kept_vector_mask.is_none() {
         return Ok(DecodedMaskOutcome {
             mask: None,
             notes: Vec::new(),
@@ -1005,7 +1002,7 @@ pub fn decode_layer_mask(
     let user_linked = raster_flags & 1 == 0;
     let user_inverted = raster_flags & 4 != 0;
 
-    let apply_user_mask = has_raster_mask && (user_enabled || active_vector_mask.is_none());
+    let apply_user_mask = has_raster_mask && (user_enabled || kept_vector_mask.is_none());
 
     let mut notes = Vec::new();
     let params = psd_mask.and_then(|m| m.parameters);
@@ -1027,12 +1024,14 @@ pub fn decode_layer_mask(
     let has_user_param =
         apply_user_mask && ((user_density - 1.0).abs() > 1e-3 || user_feather > 0.05);
     let has_vec_param =
-        active_vector_mask.is_some() && ((vec_density - 1.0).abs() > 1e-3 || vec_feather > 0.05);
+        kept_vector_mask.is_some() && ((vec_density - 1.0).abs() > 1e-3 || vec_feather > 0.05);
     if has_user_param || has_vec_param {
         notes.push(ReportKind::MaskFeatherOrDensityApplied);
     }
-    if active_vector_mask.is_some() {
+    if kept_vector_mask.is_some() {
         notes.push(ReportKind::VectorMaskAsPixels);
+    } else if vector_mask.is_some() {
+        notes.push(ReportKind::UnrecognizedLayerDataKeptPixels { key: "vmsk".into() });
     }
 
     let mut decoded_raster_plane: Option<(usize, usize, Vec<u8>)> = None;
@@ -1052,15 +1051,15 @@ pub fn decode_layer_mask(
     }
 
     let use_user_mask = apply_user_mask && !user_mask_damaged;
-    if !use_user_mask && active_vector_mask.is_none() {
+    if !use_user_mask && kept_vector_mask.is_none() {
         return Ok(DecodedMaskOutcome { mask: None, notes });
     }
 
     let bounds = compute_mask_bounds(
         (use_user_mask && decoded_raster_plane.is_some()).then_some(raster_rect),
         if use_user_mask { user_feather } else { 0.0 },
-        active_vector_mask,
-        if active_vector_mask.is_some() {
+        kept_vector_mask,
+        if kept_vector_mask.is_some() {
             vec_feather
         } else {
             0.0
@@ -1088,7 +1087,7 @@ pub fn decode_layer_mask(
     })?;
 
     let bake_user_invert =
-        use_user_mask && user_inverted && (active_vector_mask.is_some() || (user_density - 1.0).abs() > 1e-4);
+        use_user_mask && user_inverted && (kept_vector_mask.is_some() || (user_density - 1.0).abs() > 1e-4);
 
     let mut combined_opt: Option<(Vec<f32>, f32)> = if use_user_mask {
         let mut buf = try_alloc_zeroed::<f32>(pixel_count, budget_bytes)?;
@@ -1137,7 +1136,7 @@ pub fn decode_layer_mask(
         None
     };
 
-    if let Some(vmask) = active_vector_mask {
+    if let Some(vmask) = kept_vector_mask {
         let mut vec_buf =
             rasterize_vector_mask(vmask, [canvas_w, canvas_h], bounds, budget_bytes, cancelled)?;
         let vec_default_raw = vector_mask_default_coverage(vmask);
@@ -1166,13 +1165,9 @@ pub fn decode_layer_mask(
         return Ok(DecodedMaskOutcome { mask: None, notes });
     };
 
-    let (enabled, linked, inverted) = if active_vector_mask.is_some() {
-        let link = if use_user_mask {
-            user_linked
-        } else {
-            active_vector_mask.is_none_or(|vm| !vm.not_linked)
-        };
-        (true, link, false)
+    let (enabled, linked, inverted) = if let Some(vm) = kept_vector_mask {
+        let link = if use_user_mask { user_linked } else { !vm.not_linked };
+        (!vm.disabled, link, false)
     } else {
         (user_enabled, user_linked, user_inverted && !bake_user_invert)
     };

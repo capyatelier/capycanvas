@@ -26,7 +26,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | Fill layer as a clip base | Wrapped in an isolated group. |
 | Text, smart objects, 3D, video, frames | The stored pixels. A smart object's filter mask is mixed in from the file's `FEid` data. |
 | Shapes with solid fill and centered stroke | Vector layers; other shapes become pixels. |
-| Vector mask, density, feather | Painted into the layer mask. |
+| Vector mask, density, feather | Painted into the layer mask. A disabled vector mask stays disabled, or reports as unrecognized data beside a pixel mask. |
 | Bitmap, Indexed, Duotone, Multichannel | One layer from the saved image. |
 | Guides, alpha channels, resolution, transparency and full locks, XMP, EXIF | Guides, saved selections and the same metadata values. |
 

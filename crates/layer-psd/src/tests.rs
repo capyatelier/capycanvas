@@ -1379,6 +1379,36 @@ fn vector_mask_drawn_with_a_shape_tool_on_a_pixel_layer_survives_export() {
 }
 
 #[test]
+fn a_disabled_vector_mask_stays_disabled_or_is_reported_beside_a_pixel_mask() {
+    let disabled = 1 << 2;
+    let alone = single_layer_file_with_blocks(8, 8, "Masked pixels", vec![vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), disabled)], true);
+    let imported = default_import(&alone.to_bytes().unwrap());
+    let kinds: Vec<_> = imported.report.items.iter().map(|i| &i.kind).collect();
+    assert_eq!(kinds, [&ReportKind::VectorMaskAsPixels]);
+    for outcome in [&imported, &export_and_reimport(&imported)] {
+        let occ = single_root_occurrence(outcome);
+        let mask = occ.mask.as_ref().expect("the disabled vector mask is kept as a layer mask");
+        assert!(!mask.enabled && !mask.inverted);
+        assert_eq!(sample_mask_u8(&outcome.document, occ, 1, 1), 0);
+        assert_eq!(sample_mask_u8(&outcome.document, occ, 4, 4), 255);
+    }
+
+    let mut beside_pixel_mask = alone;
+    let rec = &mut beside_pixel_mask.layer_info.as_mut().unwrap().layers[0];
+    rec.mask = MaskData::Mask(LayerMask::new(Rect::from_xywh(0, 0, 4, 4), 0, 0));
+    rec.channels.push(
+        ChannelData::encode(CHANNEL_USER_MASK, Compression::Raw, &[255u8; 16], 4, 4, 8, Version::Psd).unwrap(),
+    );
+    let imported = default_import(&beside_pixel_mask.to_bytes().unwrap());
+    let kinds: Vec<_> = imported.report.items.iter().map(|i| &i.kind).collect();
+    assert_eq!(kinds, [&ReportKind::UnrecognizedLayerDataKeptPixels { key: "vmsk".into() }]);
+    let occ = single_root_occurrence(&imported);
+    assert!(occ.mask.as_ref().expect("the pixel mask is kept").enabled);
+    assert_eq!(sample_mask_u8(&imported.document, occ, 1, 1), 255);
+    assert_eq!(sample_mask_u8(&imported.document, occ, 6, 6), 0);
+}
+
+#[test]
 fn text_smart_filter_mask_3d_video_frame_vector_mask_and_feather_are_handled() {
     let engine_bytes = b"<< /EngineDict << /StyleRun << /RunArray [ << /StyleSheet << /StyleSheetData << /Font 0 >> >> >> ] >> >> /ResourceDict << /FontSet [ << /Name (Inter-Bold) >> ] >> >>";
     let mut tysh = Vec::new();
