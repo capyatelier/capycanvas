@@ -1165,6 +1165,7 @@ pub enum CompMsg {
         ui_build_ns: u64,
     },
     ScrollTo { scene_seq: u64, id: ScrollId, offset_y: f32, input_ns: u64, input_seq: u64 },
+    ReleaseTexture { texture_id: u64 },
     UploadTexture {
         key: TextureKey,
         pool: TexturePoolSpec,
@@ -1511,6 +1512,7 @@ pub enum UiMsg<S: MaybeSend + MaybeSync + 'static, Q: MaybeSend + 'static> {
         scene_seq: u64,
     },
     AnimationTick,
+    TextureReleased { texture_id: u64 },
     TextureReady {
         key: TextureKey,
         texture_id: u64,

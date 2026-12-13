@@ -663,7 +663,7 @@ pub(crate) fn update_snapshot(
                         .gallery_live_textures
                         .get(&hero_key)
                         .copied()
-                        .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex)| *tex));
+                        .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex, _)| *tex));
                 } else if state.transition_hero_whole != Some(live_whole_slot)
                     && state.transition_hero_presented.map(|(tex, _)| tex) != Some(live_presented_slot)
                 {
@@ -671,7 +671,7 @@ pub(crate) fn update_snapshot(
                         .gallery_live_textures
                         .get(&flown_key)
                         .copied()
-                        .or_else(|| state.gallery_thumbs.get(&flown_key).map(|(_, tex)| *tex));
+                        .or_else(|| state.gallery_thumbs.get(&flown_key).map(|(_, tex, _)| *tex));
                 }
                 let bounds = gallery_canvas_bounds(state, Some(&next), resolved, state.last_viewport, state.last_scale, already_open);
                 let tile_rect = gallery_tile_paper_rect(state, Some(&next), resolved, state.last_viewport, hero_key, active.is_none(), true);
@@ -703,7 +703,7 @@ pub(crate) fn update_snapshot(
                             .gallery_live_textures
                             .get(&hero_key)
                             .copied()
-                            .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex)| *tex));
+                            .or_else(|| state.gallery_thumbs.get(&hero_key).map(|(_, tex, _)| *tex));
                     }
                 }
                 let at_slot_zero = active.is_some_and(|active_ref| {
@@ -975,7 +975,7 @@ pub(crate) fn build_scene_inner(
         .and_then(|s| s.gallery.active_drawing.as_ref())
         .map(crate::textures::gallery_thumb_key)
         .filter(|&k| k != 0)
-        .and_then(|k| state.gallery_live_textures.get(&k).copied().or_else(|| state.gallery_thumbs.get(&k).map(|(_, tex)| *tex)))
+        .and_then(|k| state.gallery_live_textures.get(&k).copied().or_else(|| state.gallery_thumbs.get(&k).map(|(_, tex, _)| *tex)))
         .or(state.transition_hero_whole);
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {

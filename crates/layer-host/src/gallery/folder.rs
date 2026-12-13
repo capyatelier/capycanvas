@@ -8,7 +8,6 @@ use super::{
 };
 use layer_core::{PortableId, ProjectLimits};
 use layer_core::package::codec::{PackageSummary, read_summary};
-use layer_core::package::preview::Preview;
 use layer_ui::DestinationFingerprint;
 use layer_ui::gallery::{
     CloudState, FileObservation, FolderId, FolderRole, GALLERY_TRASH_DIR, GALLERY_TRASH_META_FILE,
@@ -28,6 +27,7 @@ const CAPY_EXT: &str = "capy";
 const MAX_TRASH_META_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_UNIQUE_RETRIES: usize = 256;
 const MAX_MEMORY_THUMBS: usize = 256;
+const MAX_MEMORY_THUMB_BYTES: usize = 16 << 20;
 
 struct MemThumbEntry {
     modified_ms: u64,
@@ -94,10 +94,12 @@ impl GalleryThumbs {
             }
             Self::Memory(m) => {
                 let mut guard = m.lock().unwrap();
-                if guard.len() >= MAX_MEMORY_THUMBS && !guard.contains_key(id)
-                    && let Some(first) = guard.keys().next().cloned()
-                {
-                    guard.remove(&first);
+                guard.remove(id);
+                let size = |image: &Option<ThumbImage>| image.as_ref().map_or(0, |i| i.bytes.len());
+                let mut total = size(&image) + guard.values().map(|e| size(&e.thumb.image)).sum::<usize>();
+                while guard.len() >= MAX_MEMORY_THUMBS || total > MAX_MEMORY_THUMB_BYTES {
+                    let Some(victim) = guard.keys().next().cloned() else { return };
+                    total -= size(&guard.remove(&victim).unwrap().thumb.image);
                 }
                 guard.insert(id.clone(), MemThumbEntry { modified_ms, bytes, thumb: CachedThumbnail { meta, image } });
             }
@@ -776,10 +778,13 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
 
     fn read_image_source<'a>(&'a self, id: &'a GalleryRef, modified_ms: u64, bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
         Box::pin(async move {
-            if let Some(CachedThumbnail { image: Some(image), .. }) = self.thumbs.get_exact(id, modified_ms, bytes)
-                && let Ok(decoded) = image.decode()
-            {
-                return Ok(ImageThumbSource::Cached(decoded));
+            if let Some(CachedThumbnail { image: Some(image), .. }) = self.thumbs.get_exact(id, modified_ms, bytes) {
+                #[cfg(target_arch = "wasm32")]
+                return Ok(ImageThumbSource::Encoded(super::StoreRead::Bytes(image.bytes.to_vec())));
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Ok(decoded) = image.decode() {
+                    return Ok(ImageThumbSource::Cached(decoded));
+                }
             }
             id.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_readable(&id.folder).await?;
@@ -792,8 +797,8 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         })
     }
 
-    fn put_image_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, preview: &Preview) {
-        self.thumbs.put(id, modified_ms, bytes, ThumbMeta { canvas_size: Some(preview.size()), ..ThumbMeta::default() }, Some(ThumbImage::compact(preview)));
+    fn put_image_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, size: [u32; 2], image: ThumbImage) {
+        self.thumbs.put(id, modified_ms, bytes, ThumbMeta { canvas_size: Some(size), ..ThumbMeta::default() }, Some(image));
     }
 
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {

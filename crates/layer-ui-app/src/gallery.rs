@@ -15,7 +15,7 @@ use ctk::{
 use ctk_scene::Rect;
 use layer_ui::gallery::{
     FolderId, GalleryAction, GalleryBannerActionKind, GalleryBulkActionKind, GalleryItem, GalleryItemKey, GalleryPathAction,
-    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
+    GalleryRef, GalleryRoute, GallerySidebarKind, GalleryThumb, GalleryView, RenameTarget, ScreenMode, format_dimensions, stack_within,
 };
 use layer_ui::{CommandId, FluentArgs, Localizer, MessageId, Platform, UiAction};
 use layer_ui_kit::components::breadcrumb::Crumb;
@@ -360,17 +360,13 @@ pub(crate) fn sync_rename(state: &mut HostState, gallery: &GalleryView, scale: f
     }
 }
 
-fn drawing_stamp(modified_ms: u64, bytes: u64) -> u64 {
-    hash_key((modified_ms, bytes))
-}
-
-fn resolve_drawing_texture(state: &HostState, reference: &GalleryRef) -> Option<u64> {
-    let key = gallery_thumb_key(reference);
-    state
-        .gallery_live_textures
-        .get(&key)
-        .copied()
-        .or_else(|| state.gallery_thumbs.get(&key).map(|(_, tex)| *tex))
+fn picture(state: &HostState, id: &GalleryRef, modified_ms: u64, bytes: u64, size: Option<[u32; 2]>) -> GalleryStackPicture {
+    let key = gallery_thumb_key(id);
+    let thumb = state.gallery_thumbs.get(&key).filter(|(stamp, ..)| *stamp == hash_key((modified_ms, bytes)));
+    GalleryStackPicture {
+        texture: state.gallery_live_textures.get(&key).copied().or_else(|| thumb.map(|(_, tex, _)| *tex)),
+        aspect: size.or_else(|| thumb.map(|(_, _, size)| *size)).and_then(aspect_of),
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -388,6 +384,7 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
         return;
     };
     let key = gallery_thumb_key(target);
+    let canvas_size = canvas_size.or_else(|| state.gallery_thumbs.get(&key).map(|(_, _, size)| *size));
     let live_presented_slot = crate::textures::TextureNamespace::TransitionHero.texture(0);
     let live_whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
     let keep_live_hero = state.screen_switch.is_animating()
@@ -396,7 +393,8 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
             || state.transition_hero_presented.map(|(tex, _)| tex) == Some(live_presented_slot));
     if !keep_live_hero {
         state.transition_hero_presented = None;
-        state.transition_hero_whole = resolve_drawing_texture(state, target);
+        state.transition_hero_whole = state.gallery_live_textures.get(&key).copied()
+            .or_else(|| state.gallery_thumbs.get(&key).map(|(_, tex, _)| *tex));
     }
     state.last_gallery_hero_key = key;
     state.gallery_open = Some(GalleryOpen { target: target.clone(), ack_floor, canvas_size });
@@ -409,17 +407,6 @@ pub(crate) fn begin_open(state: &mut HostState, target: &GalleryRef, ack_floor: 
     state.transition_hero_canvas_bounds = Some(bounds);
     state.screen_switch.begin_open(key, tile_rect, bounds.clip_rect, reduced_motion, now_ns, CAPY_METRICS.motion.shared_element());
     state.pending_full_redraw = true;
-}
-
-fn needs_thumb_request(state: &HostState, reference: &GalleryRef, stamp: u64) -> bool {
-    let key = gallery_thumb_key(reference);
-    if state.gallery_live_textures.contains_key(&key) {
-        return false;
-    }
-    state
-        .gallery_thumbs
-        .get(&key)
-        .is_none_or(|(cached_stamp, _)| *cached_stamp != stamp)
 }
 
 fn item_a11y_label(item: &GalleryItem, detail: &str, loc: &Localizer) -> String {
@@ -521,7 +508,7 @@ impl GalleryScreenComponent {
                     title: &d.name,
                     detail,
                     a11y_label: a11y,
-                    preview_texture: resolve_drawing_texture(state, &d.id),
+                    preview_texture: picture(state, &d.id, d.modified_ms, d.bytes, d.canvas_size).texture,
                     aspect_ratio: d.canvas_size.and_then(aspect_of),
                     open: d.open_tab.is_some(),
                     in_fallback: d.on_this_device,
@@ -536,29 +523,26 @@ impl GalleryScreenComponent {
                         detail,
                         a11y_label: a11y,
                         path: &s.path,
-                        cover: s.cover.as_ref().map(|reference| GalleryStackPicture {
-                            texture: resolve_drawing_texture(state, reference),
-                            aspect: s.cover_size.and_then(aspect_of),
-                        }),
+                        cover: s.cover.as_ref().map(|t| picture(state, &t.id, t.modified_ms, t.bytes, s.cover_size)),
                         behind: std::array::from_fn(|depth| {
-                            s.behind.get(depth).map(|(reference, size)| GalleryStackPicture {
-                                texture: resolve_drawing_texture(state, reference),
-                                aspect: size.and_then(aspect_of),
-                            })
+                            s.behind.get(depth).map(|(t, size)| picture(state, &t.id, t.modified_ms, t.bytes, *size))
                         }),
                         has_open: s.has_open_tab,
                         in_fallback: s.has_on_this_device,
                         selected: gallery.selected_folders.contains(&s.path),
                     })
                 }
-                GalleryItem::Importable(file) => GalleryItemSpec::Importable(GalleryImportableSpec {
-                    title: file.file_name(),
-                    badge: detail,
-                    a11y_label: a11y,
-                    icon: if file.layered() { "layer-layers-symbolic" } else { "layer-image-symbolic" },
-                    preview_texture: resolve_drawing_texture(state, &file.id),
-                    aspect_ratio: file.preview_size.and_then(aspect_of),
-                }),
+                GalleryItem::Importable(file) => {
+                    let preview = picture(state, &file.id, file.modified_ms, file.bytes, file.preview_size);
+                    GalleryItemSpec::Importable(GalleryImportableSpec {
+                        title: file.file_name(),
+                        badge: detail,
+                        a11y_label: a11y,
+                        icon: if file.layered() { "layer-layers-symbolic" } else { "layer-image-symbolic" },
+                        preview_texture: preview.texture,
+                        aspect_ratio: preview.aspect,
+                    })
+                }
             })
             .collect();
 
@@ -798,31 +782,31 @@ impl GalleryScreenComponent {
             }
         }
 
-        let mut wanted: Vec<(bool, bool, &GalleryRef, u64)> = Vec::new();
+        let mut wanted = Vec::new();
         for index in mounted.prefetch_range.clone() {
             let nearby = !mounted.visible_range.contains(&index);
+            let index = arrangement.map_or(index, |arrangement| arrangement.item_at(index));
             match gallery.items.get(index) {
-                Some(GalleryItem::Drawing(d)) if !d.id.is_pending() => wanted.push((nearby, false, &d.id, drawing_stamp(d.modified_ms, d.bytes))),
-                Some(GalleryItem::Importable(file)) => wanted.push((nearby, false, &file.id, drawing_stamp(file.modified_ms, file.bytes))),
-                Some(GalleryItem::Stack(s)) => {
-                    let stamp = drawing_stamp(s.modified_ms, s.count as u64);
-                    wanted.extend(s.cover.iter().map(|reference| (nearby, false, reference, stamp)));
-                    wanted.extend(s.behind.iter().map(|(reference, _)| (nearby, true, reference, stamp)));
+                Some(GalleryItem::Drawing(d)) if !d.id.is_pending() && !d.importing => {
+                    wanted.push((nearby, false, GalleryThumb { id: d.id.clone(), modified_ms: d.modified_ms, bytes: d.bytes }));
                 }
-                Some(GalleryItem::Drawing(_)) | None => {}
+                Some(GalleryItem::Importable(file)) => {
+                    wanted.push((nearby, false, GalleryThumb { id: file.id.clone(), modified_ms: file.modified_ms, bytes: file.bytes }));
+                }
+                Some(GalleryItem::Stack(s)) => {
+                    wanted.extend(s.cover.iter().map(|thumb| (nearby, false, thumb.clone())));
+                    wanted.extend(s.behind.iter().map(|(thumb, _)| (nearby, true, thumb.clone())));
+                }
+                _ => {}
             }
         }
-        wanted.sort_by_key(|&(nearby, behind, ..)| (nearby, behind));
-        let budget = crate::textures::gallery_thumb_budget(mounted.visible_range.len());
-        let requested = wanted
-            .into_iter()
-            .take(budget)
-            .filter(|&(_, _, reference, stamp)| needs_thumb_request(state, reference, stamp))
-            .map(|(_, _, reference, stamp)| (reference.clone(), gallery_thumb_key(reference), stamp))
-            .collect();
+        wanted.sort_by_key(|&(nearby, behind, _)| (nearby, behind));
+        let visible = wanted.partition_point(|&(nearby, ..)| !nearby);
         self.output = PanelRenderOutput {
-            requested_gallery_thumbs: requested,
-            gallery_thumb_budget: budget,
+            gallery_thumbs: wanted.into_iter()
+                .filter(|(_, _, thumb)| !state.gallery_live_textures.contains_key(&gallery_thumb_key(&thumb.id)))
+                .take(visible.max(layer_ui::gallery::THUMB_PREFETCH_LIMIT))
+                .map(|(_, _, thumb)| thumb).collect(),
             ..PanelRenderOutput::default()
         };
 
@@ -1991,7 +1975,7 @@ mod tests {
         let stale_thumb = crate::textures::TextureNamespace::GalleryThumb.texture(1);
         let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
-        host.set_gallery_thumb(super::gallery_thumb_key(&alpha), 1, stale_thumb);
+        host.set_gallery_thumb(super::gallery_thumb_key(&alpha), 1, stale_thumb, [1920, 1080]);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
         let hero_images = |built: &crate::BuiltScene, hero: ctk_scene::Rect| built.scene.display_list.commands.iter()
@@ -2098,7 +2082,7 @@ mod tests {
         let mut view = GalleryView { screen: ScreenMode::Gallery, route: GalleryRoute::Root, items: vec![closed_item], ..GalleryView::default() };
         let mut host = WorkspaceHost::with_platform(Platform::Gtk);
         host.update_snapshot(gallery_snapshot(&base, view.clone()), 0);
-        host.set_gallery_thumb(crate::textures::gallery_thumb_key(&alpha), 1, alpha_thumb);
+        host.set_gallery_thumb(crate::textures::gallery_thumb_key(&alpha), 1, alpha_thumb, [1920, 1080]);
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
         host.note_frame_submitted(1);
         host.note_frame_presented(1);
@@ -2840,7 +2824,7 @@ mod tests {
         let whole_slot = crate::textures::TextureNamespace::TransitionHero.texture(1);
         let live_tile_slot = crate::textures::TextureNamespace::GalleryLive.texture(1);
         let stale_thumb_slot = crate::textures::TextureNamespace::GalleryThumb.texture(7);
-        host.set_gallery_thumb(alpha_key, 1, stale_thumb_slot);
+        host.set_gallery_thumb(alpha_key, 1, stale_thumb_slot, [1920, 1080]);
         let placement = [780.0 / 1920.0, 427.5 / 1080.0, 1140.0 / 1920.0, 652.5 / 1080.0];
         host.set_transition_hero_presented(Some((presented_slot, placement)));
         host.set_transition_hero_whole(None);
@@ -3154,7 +3138,7 @@ mod tests {
         let tap = || {
             let mut host = WorkspaceHost::with_platform(Platform::Gtk);
             host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
-            host.set_gallery_thumb(alpha_key, 1, alpha_thumb);
+            host.set_gallery_thumb(alpha_key, 1, alpha_thumb, [1920, 1080]);
             let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
             let tile = gallery_part_rect(&host, GalleryPart::Item(0));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
@@ -3270,7 +3254,7 @@ mod tests {
         let tap = || {
             let mut host = WorkspaceHost::with_platform(Platform::Gtk);
             host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
-            host.set_gallery_thumb(sky_key, 1, sky_thumb);
+            host.set_gallery_thumb(sky_key, 1, sky_thumb, [1920, 1080]);
             let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
             let tile = gallery_part_rect(&host, GalleryPart::Item(0));
             let out = host.pointer_click(rect_center(tile), viewport, tap_at);
@@ -3368,7 +3352,7 @@ mod tests {
         let leave = |next: Arc<UiSnapshot>| {
             let mut host = WorkspaceHost::with_platform(Platform::Gtk);
             host.update_snapshot(gallery_snapshot(&open, on_canvas.clone()), 0);
-            host.set_gallery_thumb(alpha_key, 1, alpha_thumb);
+            host.set_gallery_thumb(alpha_key, 1, alpha_thumb, [1920, 1080]);
             let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
             host.update_snapshot(next, 2_000_000_000);
             host

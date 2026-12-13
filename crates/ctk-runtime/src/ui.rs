@@ -188,6 +188,7 @@ pub enum AppEvent<S = (), Q = ()> {
         now_ns: u64,
     },
     WindowChrome(WindowChromeState),
+    TextureReleased { texture_id: u64 },
     TextureReady {
         key: TextureKey,
         texture_id: u64,
@@ -840,6 +841,7 @@ impl<App: CtkApp> UiLoop<App> {
                 DispatchedMsg::event(AppEvent::CompositorSettled { now_ns: now })
             }
             UiMsg::AnimationTick => DispatchedMsg::event(AppEvent::AnimationTick),
+            UiMsg::TextureReleased { texture_id } => DispatchedMsg::event(AppEvent::TextureReleased { texture_id }),
             UiMsg::TextureReady { key, texture_id } => {
                 DispatchedMsg::event(AppEvent::TextureReady { key, texture_id })
             }
@@ -1838,6 +1840,7 @@ pub(crate) mod tests {
                     ("snapshot", NotifyOutcome::rebuild(true))
                 }
                 AppEvent::WindowChrome(_) => ("window_chrome", NotifyOutcome::rebuild(true)),
+                AppEvent::TextureReleased { .. } => ("texture_released", NotifyOutcome::rebuild(true)),
                 AppEvent::TextureReady { .. } => ("texture_ready", NotifyOutcome::rebuild(true)),
                 AppEvent::ScrollOffsetSync { key, offset_y } => {
                     self.scroll_offset = offset_y.clamp(0.0, 80.0);

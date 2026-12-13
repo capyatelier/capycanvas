@@ -1304,6 +1304,12 @@ impl<App: CtkApp> CompositorLoop<App> {
                     self.dirty_input_ns = self.dirty_input_ns.max(input_ns);
                 }
             }
+            CompMsg::ReleaseTexture { texture_id } => {
+                if self.texture_pools.direct.remove(&texture_id).is_some() {
+                    self.driver.renderer.unregister_texture(texture_id);
+                    let _ = self.ui_tx.send(UiMsg::TextureReleased { texture_id });
+                }
+            }
             CompMsg::UploadTexture {
                 key,
                 pool,

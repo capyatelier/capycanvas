@@ -45,6 +45,7 @@ pub const SIDEBAR_WIDTH: f32 = 248.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 224.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 400.0;
 pub const STACK_CARDS: usize = 3;
+pub const THUMB_PREFETCH_LIMIT: usize = 96;
 
 pub fn sidebar_width(saved: Option<f32>) -> f32 {
     saved.filter(|width| width.is_finite()).map_or(SIDEBAR_WIDTH, |width| width.clamp(SIDEBAR_MIN_WIDTH, SIDEBAR_MAX_WIDTH))
@@ -413,15 +414,23 @@ pub struct GalleryDrawing {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GalleryThumb {
+    #[serde(flatten)]
+    pub id: GalleryRef,
+    pub modified_ms: u64,
+    pub bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct GalleryStack {
     pub name: String,
     #[serde(default)]
     pub path: String,
     pub count: usize,
-    pub cover: Option<GalleryRef>,
+    pub cover: Option<GalleryThumb>,
     pub cover_size: Option<[u32; 2]>,
     #[serde(default)]
-    pub behind: Vec<(GalleryRef, Option<[u32; 2]>)>,
+    pub behind: Vec<(GalleryThumb, Option<[u32; 2]>)>,
     pub modified_ms: u64,
     pub has_open_tab: bool,
     pub has_on_this_device: bool,
@@ -457,6 +466,17 @@ impl<'a> TileMember<'a> {
             Self::Drawing(drawing) => drawing.modified_ms,
             Self::File(file) => file.modified_ms,
         }
+    }
+
+    fn bytes(self) -> u64 {
+        match self {
+            Self::Drawing(drawing) => drawing.bytes,
+            Self::File(file) => file.bytes,
+        }
+    }
+
+    fn thumb(self) -> GalleryThumb {
+        GalleryThumb { id: self.id().clone(), modified_ms: self.modified_ms(), bytes: self.bytes() }
     }
 
     fn name(self) -> &'a str {
@@ -751,6 +771,8 @@ pub struct GalleryState {
     pub import_file_prompt: Option<GalleryRef>,
     #[serde(skip)]
     pub order: BTreeMap<String, Vec<String>>,
+    #[serde(skip)]
+    pub unavailable_thumbs: BTreeMap<GalleryRef, (u64, u64)>,
     pub files: GalleryFiles,
 }
 
@@ -1626,7 +1648,7 @@ impl GalleryState {
             self.tile_drawings(location).filter(|d| d.stack.as_deref() == at).cloned().map(GalleryItem::Drawing).collect();
         items.extend(self.folder_paths_in(location).into_iter().filter(|path| stack_parent(path) == at).map(|path| {
             let inside = members.remove(path.as_str()).unwrap_or_default();
-            GalleryItem::Stack(Self::folder_tile(path, inside))
+            GalleryItem::Stack(self.folder_tile(path, inside))
         }));
         items.sort_by(|a, b| {
             b.modified_ms()
@@ -1639,25 +1661,28 @@ impl GalleryState {
         items
     }
 
-    fn folder_tile(path: String, mut members: Vec<TileMember<'_>>) -> GalleryStack {
+    fn folder_tile(&self, path: String, mut members: Vec<TileMember<'_>>) -> GalleryStack {
         members.sort_by(|a, b| {
             b.modified_ms()
                 .cmp(&a.modified_ms())
                 .then_with(|| a.name().cmp(b.name()))
                 .then_with(|| a.id().cmp(b.id()))
         });
-        let cover = members.iter().find(|member| member.stack() == Some(path.as_str())).or(members.first());
+        let pictures = members.iter().copied().filter(|member| {
+            !member.id().is_pending() && !member.drawing().is_some_and(|d| d.importing)
+                && self.unavailable_thumbs.get(member.id()).is_none_or(|&version| version != (member.modified_ms(), member.bytes()))
+        });
+        let cover = pictures.clone().find(|member| member.stack() == Some(path.as_str())).or_else(|| pictures.clone().next());
         let drawings = || members.iter().filter_map(|member| member.drawing());
         GalleryStack {
             name: stack_leaf(&path).to_owned(),
             count: members.len(),
-            cover: cover.map(|member| member.id().clone()),
-            cover_size: cover.and_then(|member| member.size()),
-            behind: members
-                .iter()
+            cover: cover.map(TileMember::thumb),
+            cover_size: cover.and_then(TileMember::size),
+            behind: pictures
                 .filter(|member| cover.is_none_or(|cover| cover.id() != member.id()))
                 .take(STACK_CARDS - 1)
-                .map(|member| (member.id().clone(), member.size()))
+                .map(|member| (member.thumb(), member.size()))
                 .collect(),
             modified_ms: members.first().map_or(0, |member| member.modified_ms()),
             has_open_tab: drawings().any(|d| d.open_tab.is_some()),

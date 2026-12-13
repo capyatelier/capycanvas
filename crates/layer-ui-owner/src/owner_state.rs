@@ -125,9 +125,7 @@ pub enum OwnerMsg {
     ProofPrepared(Box<PreparedProof>),
     ProofUploaded { owner: u64, serial: u64, result: Result<(), String> },
     RequestThumbnails(Vec<(u64, u64, bool)>),
-    RequestGalleryThumbs(Vec<(layer_ui::gallery::GalleryRef, u64, u64)>),
-    GalleryThumbsEvicted(Vec<u64>),
-    GalleryThumbBudget(usize),
+    RequestGalleryThumbs(Arc<[layer_ui::gallery::GalleryThumb]>),
     Gallery(crate::owner::GalleryReply),
     GalleryWatched,
     GalleryArtworkCaptured {

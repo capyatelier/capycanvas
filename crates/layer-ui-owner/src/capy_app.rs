@@ -122,23 +122,6 @@ pub fn layer_thumb_pool() -> TexturePoolSpec {
     }
 }
 
-pub fn gallery_thumb_key(id: u64, stamp: u64) -> TextureKey {
-    TextureKey {
-        namespace: TextureNamespace::GalleryThumb.id(),
-        id,
-        sub_id: 0,
-        revision: stamp,
-    }
-}
-
-pub fn gallery_thumb_pool(capacity: usize) -> TexturePoolSpec {
-    TexturePoolSpec::LruPool {
-        pool_id: TextureNamespace::GalleryThumb.id(),
-        base_texture_id: TextureNamespace::GalleryThumb.texture_base(),
-        capacity,
-    }
-}
-
 pub struct CapyAction(OwnerMsg);
 
 #[derive(Clone, Debug, PartialEq)]
@@ -972,7 +955,7 @@ pub struct CapyCtkApp {
     pad_serial: u64,
     pad_pending_notify: bool,
     tile_image_inflight: std::collections::HashSet<u64>,
-    gallery_thumb_budget: usize,
+    gallery_thumbs: Arc<[layer_ui::gallery::GalleryThumb]>,
     waveform_revision: Option<u64>,
     navigator: Option<NavigatorOverviewSpec>,
     filter_preview_demand: FilterPreviewDemand,
@@ -997,7 +980,7 @@ impl CapyCtkApp {
             pad_serial: 0,
             pad_pending_notify: false,
             tile_image_inflight: std::collections::HashSet::new(),
-            gallery_thumb_budget: layer_ui_app::gallery_thumb_budget(0),
+            gallery_thumbs: Arc::default(),
             waveform_revision: None,
             navigator: None,
             filter_preview_demand: FilterPreviewDemand::default(),
@@ -1355,13 +1338,15 @@ impl CtkApp for CapyCtkApp {
                 if changed { self.sync_status_subscription(); }
                 AppDirty { rebuild: changed, a11y: changed }.into()
             }
-            AppEvent::TextureReady { key, texture_id } if key.namespace == TextureNamespace::GalleryThumb.id() => {
-                let (changed, evicted) = self.host.set_gallery_thumb(key.id, key.revision, texture_id);
-                let ops = (!evicted.is_empty()).then(|| OutcomeOp::Action(CapyAction(OwnerMsg::GalleryThumbsEvicted(evicted)))).into_iter().collect();
-                NotifyOutcome { ops, ..NotifyOutcome::rebuild(changed) }
+            AppEvent::TextureReleased { texture_id } => {
+                self.host.release_gallery_thumb(texture_id);
+                NotifyOutcome::default()
             }
             AppEvent::TextureReady { key, texture_id } => {
                 let changed = match TextureNamespace::of(key.namespace) {
+                    Some(TextureNamespace::GalleryThumb) => self.host.set_gallery_thumb(
+                        key.id, key.revision, texture_id, [(key.sub_id >> 32) as u32, key.sub_id as u32],
+                    ),
                     Some(TextureNamespace::BrushStamp) if key.id == self.preview_token => {
                         let extent = f32::from_bits((key.sub_id >> 32) as u32);
                         let view_scale = f32::from_bits(key.sub_id as u32);
@@ -1591,12 +1576,16 @@ impl CtkApp for CapyCtkApp {
         if !built.panels.requested_thumbnails.is_empty() {
             actions.push(CapyAction(OwnerMsg::RequestThumbnails(built.panels.requested_thumbnails)));
         }
-        if built.panels.gallery_thumb_budget > self.gallery_thumb_budget {
-            self.gallery_thumb_budget = built.panels.gallery_thumb_budget;
-            actions.push(CapyAction(OwnerMsg::GalleryThumbBudget(self.gallery_thumb_budget)));
+        let mut thumbs = built.panels.gallery_thumbs;
+        if let Some(key) = self.host.gallery_transition_key() {
+            let is_hero = |thumb: &layer_ui::gallery::GalleryThumb| layer_ui_app::gallery_thumb_key(&thumb.id) == key;
+            if !thumbs.iter().any(is_hero) && let Some(hero) = self.gallery_thumbs.iter().find(|t| is_hero(t)) {
+                thumbs = std::iter::once(hero).chain(thumbs.iter()).cloned().collect();
+            }
         }
-        if !built.panels.requested_gallery_thumbs.is_empty() {
-            actions.push(CapyAction(OwnerMsg::RequestGalleryThumbs(built.panels.requested_gallery_thumbs)));
+        if self.gallery_thumbs != thumbs {
+            self.gallery_thumbs = thumbs;
+            actions.push(CapyAction(OwnerMsg::RequestGalleryThumbs(self.gallery_thumbs.clone())));
         }
         if !built.panels.requested_brush_swatches.is_empty() {
             let requests = built.panels
@@ -4364,9 +4353,7 @@ mod tests {
         }
     }
 
-    #[test]
-    fn query_inventory_crossing_screen_switch_settle_requests_rebuild() {
-        let viewport = [1280.0_f32, 860.0_f32];
+    fn single_drawing_app(viewport: [f32; 2], screen: layer_ui::gallery::ScreenMode) -> (CapyCtkApp, UiSnapshot) {
         let (_session, mut snap, _seq) = measured_presentation_session(viewport);
         let folder = layer_ui::gallery::FolderId::primary();
         let entry = layer_ui::gallery::GalleryRef {
@@ -4389,26 +4376,47 @@ mod tests {
             has_import_notes: false,
             importing: false,
         });
-        let mut gallery = layer_ui::gallery::GalleryView {
-            screen: layer_ui::gallery::ScreenMode::Canvas,
+        snap.gallery = Arc::new(layer_ui::gallery::GalleryView {
+            screen,
             path: vec![layer_ui::gallery::GalleryPathSegment { label: "Drawings".into(), link: None }],
             items: vec![item],
             active_drawing: Some(entry),
             active_canvas_size: Some([1920, 1080]),
             can_return_to_canvas: true,
             ..Default::default()
-        };
-        snap.gallery = Arc::new(gallery.clone());
+        });
 
         let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 1_000_000_000 });
         let _ = app.build_scene(viewport, 1.0, 1_000_000_000);
+        (app, snap)
+    }
 
+    #[test]
+    fn the_opening_picture_stays_resident_until_the_canvas_takes_over() {
+        use layer_ui::gallery::ScreenMode;
+        let viewport = [1280.0, 860.0];
+        let (mut app, mut snap) = single_drawing_app(viewport, ScreenMode::Gallery);
+        let grid = app.gallery_thumbs.clone();
+        assert_eq!(grid.len(), 1);
+        Arc::make_mut(&mut snap.gallery).screen = ScreenMode::Canvas;
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: 2_000_000_000 });
+        let held = app.build_scene(viewport, 1.0, 3_000_000_000);
+        assert!(held.animating);
+        assert_eq!(app.gallery_thumbs, grid);
+        app.host.note_canvas_ready(3_000_000_000);
+        app.build_scene(viewport, 1.0, 4_000_000_000);
+        assert!(app.gallery_thumbs.is_empty());
+    }
+
+    #[test]
+    fn query_inventory_crossing_screen_switch_settle_requests_rebuild() {
+        let viewport = [1280.0_f32, 860.0_f32];
+        let (mut app, mut snap) = single_drawing_app(viewport, layer_ui::gallery::ScreenMode::Canvas);
         let close_start = 2_000_000_000u64;
         let close_end = close_start + layer_ui_kit::CAPY_METRICS.motion.shared_element().close.as_nanos() as u64;
-        gallery.screen = layer_ui::gallery::ScreenMode::Gallery;
-        snap.gallery = Arc::new(gallery);
+        Arc::make_mut(&mut snap.gallery).screen = layer_ui::gallery::ScreenMode::Gallery;
         let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: close_start });
         let mid = app.build_scene(viewport, 1.0, close_start + 120_000_000);
         assert!(mid.animating);

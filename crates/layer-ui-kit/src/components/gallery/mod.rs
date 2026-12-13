@@ -189,7 +189,7 @@ pub struct GalleryArrangement<'a> {
 }
 
 impl GalleryArrangement<'_> {
-    fn item_at(&self, slot: usize) -> usize {
+    pub fn item_at(&self, slot: usize) -> usize {
         self.order.get(slot).copied().unwrap_or(slot)
     }
 }

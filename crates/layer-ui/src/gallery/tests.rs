@@ -842,7 +842,7 @@ fn a_folders_cover_and_count_follow_the_files_filter() {
     let caps = GalleryCapabilities { show_in_files: true, share_files: true, folder_picker: true, photo_picker: false };
     let counts = |state: &GalleryState| state.sidebar(caps, &en).iter().map(|entry| entry.count).take(2).collect::<Vec<_>>();
     let all = lion(&state);
-    assert_eq!((all.cover.as_ref(), all.cover_size, state.files.folder_count(&all, &en).as_str()), (Some(&poster.id), Some([400, 300]), "3 items"));
+    assert_eq!((all.cover.as_ref().map(|thumb| &thumb.id), all.cover_size, state.files.folder_count(&all, &en).as_str()), (Some(&poster.id), Some([400, 300]), "3 items"));
     assert_eq!(counts(&state), [Some(3), Some(3)]);
     state.files = GalleryFiles::Drawings;
     let drawings = lion(&state);
@@ -868,7 +868,7 @@ fn a_folder_stacks_its_cover_in_front_of_its_next_two_newest_pictures_under_the_
     };
     let stack = |state: &GalleryState| match state.visible_items().into_iter().next() {
         Some(GalleryItem::Stack(lion)) => {
-            let entry = |reference: &GalleryRef| reference.entry.0.clone();
+            let entry = |thumb: &GalleryThumb| thumb.id.entry.0.clone();
             (lion.cover.as_ref().map(entry), lion.behind.iter().map(|(reference, size)| (entry(reference), *size)).collect::<Vec<_>>())
         }
         other => panic!("expected the Lion folder: {other:?}"),
@@ -1697,7 +1697,7 @@ fn nested_folders_show_drawings_and_direct_subfolders_with_subtree_counts_and_le
                 GalleryItem::Stack(stack) => (
                     stack.path.clone(),
                     stack.count,
-                    stack.cover.as_ref().map(|cover| cover.entry.0.clone()),
+                    stack.cover.as_ref().map(|cover| cover.id.entry.0.clone()),
                 ),
                 other => (other.name().to_owned(), 1, None),
             })

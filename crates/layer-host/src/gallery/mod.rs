@@ -635,7 +635,7 @@ pub trait GalleryBackend: GalleryThread {
     fn read_image_source<'a>(&'a self, _id: &'a GalleryRef, _modified_ms: u64, _bytes: u64) -> GalleryFuture<'a, Result<ImageThumbSource, GalleryBackendError>> {
         ready(Ok(ImageThumbSource::Unavailable))
     }
-    fn put_image_thumbnail(&self, _id: &GalleryRef, _modified_ms: u64, _bytes: u64, _preview: &layer_core::package::preview::Preview) {}
+    fn put_image_thumbnail(&self, _id: &GalleryRef, _modified_ms: u64, _bytes: u64, _size: [u32; 2], _image: ThumbImage) {}
     fn open_path(&self, id: &GalleryRef) -> Option<PathBuf>;
     fn folder_path(&self, _folder: &FolderId, _stack: Option<&str>) -> Option<PathBuf> { None }
     fn open_file<'a>(&'a self, id: &'a GalleryRef) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>>;

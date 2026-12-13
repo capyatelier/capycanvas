@@ -1373,6 +1373,20 @@ fn listed_importables(listing: &GalleryListing) -> Vec<(&str, Option<&str>)> {
 }
 
 #[test]
+fn the_memory_thumbnail_cache_limits_payload_bytes_without_hiding_files() {
+    let backend = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let thumbnail = ThumbImage::png(vec![0; 1 << 20].into());
+    for index in 0..20 {
+        let id = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId(format!("{index}.png")) };
+        backend.store().put_file(&id.folder, &id.entry.0, vec![1], 100);
+        backend.put_image_thumbnail(&id, 100, 1, [512, 512], thumbnail.clone());
+    }
+    let files = block(backend.list(100)).unwrap().importables;
+    assert_eq!(files.len(), 20);
+    assert_eq!(files.iter().filter(|file| file.preview_size.is_some()).count(), 16);
+}
+
+#[test]
 fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have_none() {
     let primary = temp_dir("image-thumbs-primary");
     let cache = temp_dir("image-thumbs-cache");
@@ -1392,7 +1406,7 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
     assert!(source(&broken).decode(crate::photo_reader::local_preview).is_none());
     assert_eq!(listed(&block(backend.list(2_000)).unwrap(), "Sky.png").preview_size, None);
 
-    backend.put_image_thumbnail(&sky.id, sky.modified_ms, sky.bytes, &preview);
+    backend.put_image_thumbnail(&sky.id, sky.modified_ms, sky.bytes, preview.size(), ThumbImage::compact(&preview));
     assert_eq!(listed(&block(backend.list(3_000)).unwrap(), "Sky.png").preview_size, Some([512, 256]));
     let ImageThumbSource::Cached(cached) = source(&sky) else { panic!("the decoded thumbnail is served from the cache") };
     assert_eq!([cached.width, cached.height], [512, 256]);
