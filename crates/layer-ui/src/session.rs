@@ -1421,6 +1421,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     && !facts.popup_open
                     && self.divider_drag.is_none()
                     && self.workspace_drag.is_none()
+                    && (self.state.customization.column_drawers.iter().any(|d| d.dismissal == DrawerDismissal::OutsideContact)
+                        || self.state.workspace.layout.column_stacks.iter().any(|stack| stack.auto_hide && stack.open_column.is_some()))
                 {
                     let layout = self.layout(viewport);
                     let outside: Vec<_> = self

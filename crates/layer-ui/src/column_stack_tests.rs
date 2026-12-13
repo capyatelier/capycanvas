@@ -1694,6 +1694,27 @@ fn stack_preferences_and_members_persist_but_open_state_does_not() {
 }
 
 #[test]
+fn a_canvas_contact_resolves_the_layout_only_when_an_open_column_could_close() {
+    let (mut s, left, right) = stack_fixture();
+    stack_move(&mut s, right, left, false);
+    set_drawers(&mut s, left, false);
+    let contact = |s: &mut UiSession<Recorder>| s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact { position: [900., 700.], canvas: true },
+        facts: ChromeFacts::default(),
+        viewport: STACK_VIEW,
+    }).unwrap();
+    let resolves = || test_support::LAYOUT_RESOLVES.with(|count| count.replace(0));
+    resolves();
+    contact(&mut s);
+    assert_eq!(resolves(), 0, "a canvas contact with nothing to close resolves no layout");
+    set_auto_hide(&mut s, left, true);
+    click_column(&mut s, Panel::Brushes);
+    resolves();
+    assert!(contact(&mut s).handled);
+    assert!(resolves() > 0 && s.state.workspace.layout.column_stack(left).open_column.is_none());
+}
+
+#[test]
 fn auto_hide_consumes_canvas_contact_and_preserves_popup_and_nested_drawer_contacts() {
     let (mut s, left, right) = stack_fixture();
     stack_move(&mut s, right, left, false);
