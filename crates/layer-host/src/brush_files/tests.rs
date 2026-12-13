@@ -828,6 +828,22 @@ fn procreate_faint_wet_and_burnt_edges_are_reported() {
 }
 
 #[test]
+fn procreate_size_sits_within_its_saved_range() {
+    let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200; 256]).unwrap();
+    let size = |fields: Vec<(&'static str, f64)>, image: bool| {
+        let files: &[(&str, &[u8])] = if image { &[("Shape.png", &shape)] } else { &[] };
+        (procreate_brush_with(fields, files).settings["size"] * 1000.0).round() / 1000.0
+    };
+    let range = |least: f64, most: f64, current: f64| vec![("minSize", least), ("maxSize", most), ("paintSize", current)];
+    assert_eq!(size(range(0.25, 1.0, 0.5), true), 160.0);
+    assert_eq!(size(range(0.25, 1.0, 0.5), false), 130.512);
+    assert_eq!(size(vec![("minSize", 0.25), ("maxSize", 1.0)], true), 256.0);
+    assert_eq!(size(range(0.8, 0.5, 0.5), true), 64.0);
+    assert_eq!(size(range(0.25, 1.0, 1.0), true), 256.0);
+    assert_eq!(size(range(0.0, 0.10357453, 0.0), true), 1.0);
+}
+
+#[test]
 fn procreate_opacity_stays_under_its_maximum() {
     let opacity = |fields| procreate_brush(fields).settings["opacity"];
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);

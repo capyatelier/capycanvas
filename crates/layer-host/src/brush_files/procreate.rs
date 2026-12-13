@@ -620,9 +620,17 @@ fn import_brush_in<R: Read + Seek>(
     let max_size = f.num("maxSize").unwrap_or(1.0).clamp(0.01, 16.0) as f32;
     let unit = PIXELS_PER_SIZE * if analytic_round { ROUND_TIP_SHARE } else { 1.0 };
     let paint_size = f.num("paintSize").map(|v| v as f32).filter(|v| *v > 0.0);
-    let size = paint_size
-        .map_or(max_size * unit, |s| max_size * unit * s.clamp(0.01, 1.0))
-        .clamp(1.0, 2000.0);
+    let saved_range = match (f.num("minSize"), f.num("maxSize"), f.num("paintSize")) {
+        (Some(least), Some(most), Some(t)) if (0.0..=most).contains(&least) && (0.01..=16.0).contains(&most) && (0.0..=1.0).contains(&t) => {
+            Some((least as f32, most as f32, t as f32))
+        }
+        _ => None,
+    };
+    let size = match saved_range {
+        Some((least, most, t)) if least > 0.0 && t < 1.0 || t < 0.01 => unit * (least + (most - least) * t),
+        _ => paint_size.map_or(max_size * unit, |s| max_size * unit * s.clamp(0.01, 1.0)),
+    }
+    .clamp(1.0, 2000.0);
     settings.insert("size".into(), size);
 
     if let Some(sp) = f.num("plotSpacing") {
