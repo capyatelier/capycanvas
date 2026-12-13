@@ -2,7 +2,8 @@ use crate::{
     adjustments::{serialize_adjustment_or_fill, solid_color_rgba},
     export_report::{
         ExportChangeItem, ExportChangeKind, ExportReport, PSD_MAX_EXTRA_CHANNELS,
-        PSD_MAX_FILE_BYTES, PsdBakeKey, PsdExportAnalysis, PsdExportError, PsdNode,
+        PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeRequest, PsdExportAnalysis, PsdExportError,
+        PsdNode,
     },
 };
 use layer_color::photo::{DeliveryMetadata, ExportMetadata};
@@ -48,10 +49,11 @@ pub struct BakedLayerPixels {
     pub origin: [i64; 2],
 }
 
-#[derive(Clone, Debug)]
-pub struct PsdBakedAssets {
-    pub composite: Arc<SourceImage>,
-    pub layers: BTreeMap<PsdBakeKey, BakedLayerPixels>,
+/// Renders the saved image and each [`PsdBakeRequest`] of the analysis when the export is about to
+/// write it; the export releases each one before asking for the next.
+pub trait PsdBaker {
+    fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError>;
+    fn bake(&mut self, request: &PsdBakeRequest) -> Result<BakedLayerPixels, PsdExportError>;
 }
 
 #[derive(Clone, Debug, Default)]
@@ -127,6 +129,11 @@ impl MemoryTracker {
 
     fn add_committed(&mut self, bytes: u64) -> Result<(), PsdExportError> {
         self.committed = self.committed.saturating_add(bytes);
+        self.sync()
+    }
+
+    fn release(&mut self, bytes: u64) -> Result<(), PsdExportError> {
+        self.committed = self.committed.saturating_sub(bytes);
         self.sync()
     }
 
@@ -310,19 +317,19 @@ impl StreamingChannelEncoder {
 pub fn export_psd_bytes(
     artwork: &Artwork,
     analysis: &PsdExportAnalysis,
-    bakes: &PsdBakedAssets,
+    baker: &mut dyn PsdBaker,
     options: &PsdExportOptions,
     cancelled: &AtomicBool,
 ) -> Result<(Vec<u8>, ExportReport), PsdExportError> {
     let mut cursor = Cursor::new(Vec::new());
-    let report = export_psd_to_writer(artwork, analysis, bakes, options, cancelled, &mut cursor)?;
+    let report = export_psd_to_writer(artwork, analysis, baker, options, cancelled, &mut cursor)?;
     Ok((cursor.into_inner(), report))
 }
 
 pub fn export_psd_to_writer<W: Write + Seek>(
     artwork: &Artwork,
     analysis: &PsdExportAnalysis,
-    bakes: &PsdBakedAssets,
+    baker: &mut dyn PsdBaker,
     options: &PsdExportOptions,
     cancelled: &AtomicBool,
     writer: &mut W,
@@ -374,7 +381,8 @@ pub fn export_psd_to_writer<W: Write + Seek>(
     let mut ctx = ExportCtx {
         artwork,
         scene,
-        bakes,
+        baker,
+        requests: analysis.bakes.iter().map(|request| (request.key, request)).collect(),
         doc_space: comp.color.space,
         doc_depth: comp.color.depth,
         psd_depth,
@@ -393,13 +401,14 @@ pub fn export_psd_to_writer<W: Write + Seek>(
     let records = std::mem::take(&mut ctx.records);
     let has_layers = !records.is_empty();
 
+    let composite = ctx.bake(PsdBakeKey::Composite)?;
     let MergedOutput {
         image_data,
         has_alpha,
         selection_names,
     } = encode_merged_image_data(
         artwork,
-        &bakes.composite,
+        &composite.image,
         &analysis.selections,
         canvas_w,
         canvas_h,
@@ -409,6 +418,9 @@ pub fn export_psd_to_writer<W: Write + Seek>(
         ctx.tracker,
         cancelled,
     )?;
+    let composite_bytes = resident_bytes(&composite);
+    drop(composite);
+    ctx.tracker.release(composite_bytes)?;
 
     let total_channels = 3usize + usize::from(has_alpha) + selection_names.len();
     let header = Header {
@@ -643,6 +655,10 @@ fn decode_tile_blob(blob: &TileBlob) -> Result<Vec<u8>, PsdExportError> {
     }
 }
 
+fn resident_bytes(baked: &BakedLayerPixels) -> u64 {
+    baked.image.resident_bytes() as u64
+}
+
 fn check_cancelled(cancelled: &AtomicBool) -> Result<(), PsdExportError> {
     if cancelled.load(Ordering::Relaxed) {
         Err(PsdExportError::Cancelled)
@@ -654,7 +670,8 @@ fn check_cancelled(cancelled: &AtomicBool) -> Result<(), PsdExportError> {
 struct ExportCtx<'a> {
     artwork: &'a Artwork,
     scene: SceneView<'a>,
-    bakes: &'a PsdBakedAssets,
+    baker: &'a mut dyn PsdBaker,
+    requests: BTreeMap<PsdBakeKey, &'a PsdBakeRequest>,
     doc_space: RgbSpace,
     doc_depth: SampleDepth,
     psd_depth: u16,
@@ -777,17 +794,10 @@ impl ExportCtx<'_> {
             LayerPixels::Empty => (rec.rect, empty_rgba_channels()),
             LayerPixels::Paint(h) => self.encode_paint(h)?,
             LayerPixels::Baked { key, trim_transparent } => {
-                let bakes = self.bakes;
-                let (image, origin) = match key {
-                    PsdBakeKey::Composite => (&bakes.composite, [0, 0]),
-                    other => {
-                        let baked = bakes.layers.get(&other).ok_or(PsdExportError::MissingBake)?;
-                        (&baked.image, baked.origin)
-                    }
-                };
+                let baked = self.bake(key)?;
                 encode_source_image_layer(
-                    image,
-                    origin,
+                    &baked.image,
+                    baked.origin,
                     self.psd_depth,
                     self.compression,
                     self.version,
@@ -848,12 +858,29 @@ impl ExportCtx<'_> {
         )
     }
 
+    fn bake(&mut self, key: PsdBakeKey) -> Result<BakedLayerPixels, PsdExportError> {
+        let baked = match key {
+            PsdBakeKey::Composite => self
+                .baker
+                .composite()
+                .map(|image| BakedLayerPixels { image, origin: [0, 0] }),
+            other => {
+                let request = *self.requests.get(&other).ok_or(PsdExportError::MissingBake)?;
+                self.baker.bake(request)
+            }
+        }?;
+        self.tracker.add_committed(resident_bytes(&baked))?;
+        Ok(baked)
+    }
+
     fn encode_mask(&mut self, h: OccurrenceHandle) -> Result<(Rect, ChannelData, u8), PsdExportError> {
         let mask_use = self
             .occurrence(h)?
             .mask
             .clone()
             .ok_or_else(|| PsdExportError::InvalidArtwork("missing layer mask".into()))?;
+        let mask_key = PsdBakeKey::Mask(mask_use.source);
+        let baked = self.requests.contains_key(&mask_key).then(|| self.bake(mask_key)).transpose()?;
         let cov = self
             .artwork
             .coverage
@@ -862,7 +889,7 @@ impl ExportCtx<'_> {
         encode_mask_channel(
             &mask_use,
             cov,
-            self.bakes.layers.get(&PsdBakeKey::Mask(mask_use.source)),
+            baked.as_ref(),
             self.scene.mask_origin(h).unwrap_or_default(),
             self.psd_depth,
             self.compression,
@@ -897,7 +924,7 @@ impl ExportCtx<'_> {
         mask_merged: bool,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(h)?.clone();
-        if !self.bakes.layers.contains_key(&bake_key) {
+        if !self.requests.contains_key(&bake_key) {
             return Err(PsdExportError::MissingBake);
         }
         let rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
@@ -996,7 +1023,7 @@ impl ExportCtx<'_> {
         .ok_or_else(|| {
             PsdExportError::InvalidArtwork("gradient_fill cannot be serialized".into())
         })?;
-        if !self.bakes.layers.contains_key(&bake_key) {
+        if !self.requests.contains_key(&bake_key) {
             return Err(PsdExportError::MissingBake);
         }
         let mut rec = self.base_layer_record(&occ, clipping, false, false);
@@ -1060,7 +1087,7 @@ impl ExportCtx<'_> {
         visible: bool,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(h)?.clone();
-        if bake_key != PsdBakeKey::Composite && !self.bakes.layers.contains_key(&bake_key) {
+        if bake_key != PsdBakeKey::Composite && !self.requests.contains_key(&bake_key) {
             return Err(PsdExportError::MissingBake);
         }
         let id = self.alloc_layer_id();

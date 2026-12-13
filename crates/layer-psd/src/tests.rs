@@ -1,5 +1,5 @@
 use crate::{
-    DocumentExtrasCounts, ImportReport, PsdBakedAssets, PsdExportOptions, PsdImportError,
+    DocumentExtrasCounts, ImportReport, PsdExportOptions, PsdImportError,
     PsdImportLimits, ReportGroup, ReportKind, StyleKind, SubstitutedBlend, analyze_psd_export,
     export_psd_bytes, import_psd_bytes, import_psd_flattened_image, import_psd_source, sniff_psd,
 };
@@ -1439,7 +1439,7 @@ fn export_and_reimport(outcome: &crate::PsdImportOutcome) -> crate::PsdImportOut
     let artwork = &outcome.document.artwork;
     let comp = outcome.document.composition();
     let analysis = analyze_psd_export(artwork).unwrap();
-    let bakes = PsdBakedAssets {
+    let mut bakes = crate::export_tests::PsdBakedAssets {
         composite: crate::export_tests::solid_source_image(
             comp.size,
             comp.color.space,
@@ -1451,7 +1451,7 @@ fn export_and_reimport(outcome: &crate::PsdImportOutcome) -> crate::PsdImportOut
     let (bytes, _) = export_psd_bytes(
         artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )

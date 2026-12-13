@@ -22,6 +22,8 @@ pub enum PsdExportError {
     InvalidArtwork(String),
     #[error("missing baked pixels for PSD export")]
     MissingBake,
+    #[error("{0}")]
+    Bake(String),
     #[error("PSD export cancelled")]
     Cancelled,
     #[error("memory budget exceeded during PSD export")]

@@ -9,13 +9,13 @@ use layer_core::{
     output_support,
 };
 use layer_psd::{
-    BakedLayerPixels, ExportReport, PsdBakeKind, PsdBakedAssets, PsdExportOptions,
-    analyze_psd_export, export_psd_to_writer,
+    BakedLayerPixels, ExportReport, PsdBakeKind, PsdBakeRequest, PsdBaker, PsdExportError,
+    PsdExportOptions, analyze_psd_export, export_psd_to_writer,
 };
 use layer_render_wgpu::snapshot::SnapshotRenderer;
 use layer_ui::ExportRecipe;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::HashSet,
     io::{Seek, Write},
     sync::Arc,
 };
@@ -26,19 +26,21 @@ pub fn write_psd(
     recipe: &ExportRecipe,
 ) -> Result<(layer_color::OutputStatistics, ExportReport), String> {
     let scene = renderer.scene().clone();
-    let artwork = &scene.artwork;
-    let analysis = analyze_psd_export(artwork).map_err(|e| e.to_string())?;
-    let bakes = bake_psd_assets(renderer, &scene, &analysis)?;
+    let analysis = analyze_psd_export(&scene.artwork).map_err(|e| e.to_string())?;
     let options = PsdExportOptions {
         metadata_policy: recipe.metadata,
         force_psb: false,
         memory_budget: None,
     };
     let control = renderer.control();
+    let mut baker = SnapshotBaker {
+        renderer,
+        scene: &scene,
+    };
     let report = export_psd_to_writer(
-        artwork,
+        &scene.artwork,
         &analysis,
-        &bakes,
+        &mut baker,
         &options,
         control.cancellation_flag(),
         &mut output,
@@ -47,31 +49,25 @@ pub fn write_psd(
     Ok((Default::default(), report))
 }
 
-pub fn bake_psd_assets(
-    renderer: &SnapshotRenderer,
-    scene: &Arc<SceneSnapshot>,
-    analysis: &layer_psd::PsdExportAnalysis,
-) -> Result<PsdBakedAssets, String> {
-    let comp = scene.view().composition();
-    let target_depth = match comp.color.depth {
-        SampleDepth::U8 => SampleDepth::U8,
-        SampleDepth::U16 => SampleDepth::U16,
-        SampleDepth::F16 | SampleDepth::F32 => SampleDepth::F32,
-    };
-    let composite = renderer.render_scoped_source(
-        scene.clone(),
-        SceneScope::All,
-        [0, 0],
-        comp.size,
-        target_depth,
-    )?;
+struct SnapshotBaker<'a> {
+    renderer: &'a SnapshotRenderer,
+    scene: &'a Arc<SceneSnapshot>,
+}
 
-    let mut layers = BTreeMap::new();
-    for req in &analysis.bakes {
-        if renderer.control().is_cancelled() {
-            return Err("Cancelled".into());
+impl SnapshotBaker<'_> {
+    fn refusal(&self, reason: String) -> PsdExportError {
+        if self.renderer.control().is_cancelled() {
+            PsdExportError::Cancelled
+        } else {
+            PsdExportError::Bake(reason)
         }
-        let baked = match &req.kind {
+    }
+
+    fn bake_kind(&self, kind: &PsdBakeKind) -> Result<BakedLayerPixels, String> {
+        let (renderer, scene) = (self.renderer, self.scene);
+        let comp = scene.view().composition();
+        let target_depth = psd_depth(comp.color.depth);
+        match kind {
             PsdBakeKind::SingleLayer {
                 occurrence,
                 canvas_only,
@@ -83,7 +79,7 @@ pub fn bake_psd_assets(
                 comp.size,
                 comp.color,
                 target_depth,
-            )?,
+            ),
             PsdBakeKind::LayerWithAttached {
                 owner,
                 attached,
@@ -97,7 +93,7 @@ pub fn bake_psd_assets(
                 comp.size,
                 comp.color,
                 target_depth,
-            )?,
+            ),
             PsdBakeKind::StackPrefix {
                 through,
                 members,
@@ -111,15 +107,40 @@ pub fn bake_psd_assets(
                 comp.size,
                 comp.color,
                 target_depth,
-            )?,
+            ),
             PsdBakeKind::RawMask { coverage } => {
-                bake_raw_mask(renderer, scene, *coverage, comp.color, target_depth)?
+                bake_raw_mask(renderer, scene, *coverage, comp.color, target_depth)
             }
-        };
-        layers.insert(req.key, baked);
+        }
+    }
+}
+
+impl PsdBaker for SnapshotBaker<'_> {
+    fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError> {
+        let comp = self.scene.view().composition();
+        self.renderer
+            .render_scoped_source(
+                self.scene.clone(),
+                SceneScope::All,
+                [0, 0],
+                comp.size,
+                psd_depth(comp.color.depth),
+            )
+            .map_err(|reason| self.refusal(reason))
     }
 
-    Ok(PsdBakedAssets { composite, layers })
+    fn bake(&mut self, request: &PsdBakeRequest) -> Result<BakedLayerPixels, PsdExportError> {
+        self.bake_kind(&request.kind)
+            .map_err(|reason| self.refusal(reason))
+    }
+}
+
+fn psd_depth(depth: SampleDepth) -> SampleDepth {
+    match depth {
+        SampleDepth::U8 => SampleDepth::U8,
+        SampleDepth::U16 => SampleDepth::U16,
+        SampleDepth::F16 | SampleDepth::F32 => SampleDepth::F32,
+    }
 }
 
 fn empty_transparent_bake(

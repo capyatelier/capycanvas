@@ -1,7 +1,7 @@
 use crate::{
-    BakedLayerPixels, ExportChangeItem, ExportChangeKind, ExportReport, PsdBakedAssets,
-    PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeKind, PsdExportError, PsdExportOptions, PsdImportLimits,
-    analyze_psd_export, export_psd_bytes, import_psd_bytes,
+    BakedLayerPixels, ExportChangeItem, ExportChangeKind, ExportReport, PSD_MAX_FILE_BYTES,
+    PsdBakeKey, PsdBakeKind, PsdBakeRequest, PsdBaker, PsdExportError, PsdExportOptions,
+    PsdImportLimits, analyze_psd_export, export_psd_bytes, export_psd_to_writer, import_psd_bytes,
 };
 use layer_color::photo::{ExportMetadata, MetadataKeep};
 use layer_core::{
@@ -21,6 +21,21 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, atomic::AtomicBool},
 };
+
+pub(crate) struct PsdBakedAssets {
+    pub(crate) composite: Arc<SourceImage>,
+    pub(crate) layers: BTreeMap<PsdBakeKey, BakedLayerPixels>,
+}
+
+impl PsdBaker for PsdBakedAssets {
+    fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError> {
+        Ok(self.composite.clone())
+    }
+
+    fn bake(&mut self, request: &PsdBakeRequest) -> Result<BakedLayerPixels, PsdExportError> {
+        self.layers.get(&request.key).cloned().ok_or(PsdExportError::MissingBake)
+    }
+}
 
 pub(crate) fn solid_source_image(
     extent: [u32; 2],
@@ -248,14 +263,14 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
         );
         assert!(analysis.bakes.is_empty());
 
-        let bakes = PsdBakedAssets {
+        let mut bakes = PsdBakedAssets {
             composite: solid_source_image([8, 8], space, depth, pixel),
             layers: BTreeMap::new(),
         };
         let (bytes, report) = export_psd_bytes(
             &artwork,
             &analysis,
-            &bakes,
+            &mut bakes,
             &PsdExportOptions {
                 metadata_policy: ExportMetadata {
                     keep: MetadataKeep::All,
@@ -352,7 +367,7 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
         let (stripped_bytes, _) = export_psd_bytes(
             &artwork,
             &analysis,
-            &bakes,
+            &mut bakes,
             &PsdExportOptions {
                 metadata_policy: ExportMetadata {
                     keep: MetadataKeep::None,
@@ -473,14 +488,14 @@ fn roundtrip_blends_groups_passthrough_clipping_and_inverted_masks() {
         analysis.report.items[0].layer_name.as_deref(),
         Some("InvertedMask")
     );
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], RgbSpace::Srgb, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
         layers: BTreeMap::new(),
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -674,14 +689,14 @@ fn roundtrip_all_16_adjustments_and_solid_and_gradient_fills() {
             },
         );
     }
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
         layers: layer_bakes,
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -783,14 +798,14 @@ fn non_psd_filters_wrap_originals_hidden_and_attached_filters_merge() {
             },
         );
     }
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], RgbSpace::Srgb, SampleDepth::U8, [0.3, 0.5, 0.7, 1.0]),
         layers: layer_bakes,
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -881,14 +896,14 @@ fn saved_selections_cap_psb_export_again_diff_and_cancellation() {
         ExportChangeKind::AlphaChannelLimitDropped { dropped: 3, dropped_ids } if dropped_ids.len() == 3
     )));
 
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], RgbSpace::Srgb, SampleDepth::U8, [0.5, 0.5, 0.5, 0.5]),
         layers: BTreeMap::new(),
     };
     let (psb_bytes, report) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions {
             metadata_policy: ExportMetadata {
                     keep: MetadataKeep::None,
@@ -927,7 +942,7 @@ fn saved_selections_cap_psb_export_again_diff_and_cancellation() {
     let cancel_err = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(true),
     )
@@ -1178,14 +1193,14 @@ fn b2_moved_groups_and_unlinked_masks_export_in_document_space() {
     artwork.stacks.get_mut(root_stack).unwrap().entries = vec![outer_h];
 
     let analysis = analyze_psd_export(&artwork).unwrap();
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([32, 32], RgbSpace::Srgb, SampleDepth::U8, [0.0, 0.0, 0.0, 1.0]),
         layers: BTreeMap::new(),
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -1334,7 +1349,7 @@ fn b5_sparse_large_layers_choose_psb_stream_bands_and_reject_psd_overflow() {
     band_art.stacks.get_mut(band_root).unwrap().entries = vec![band_oh];
 
     let band_analysis = analyze_psd_export(&band_art).unwrap();
-    let band_bakes = PsdBakedAssets {
+    let mut band_bakes = PsdBakedAssets {
         composite: solid_source_image(
             [4096, 4096],
             RgbSpace::Srgb,
@@ -1346,7 +1361,7 @@ fn b5_sparse_large_layers_choose_psb_stream_bands_and_reject_psd_overflow() {
     let (bytes, _) = export_psd_bytes(
         &band_art,
         &band_analysis,
-        &band_bakes,
+        &mut band_bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -1456,14 +1471,14 @@ fn b6_empty_selection_named_transparency_does_not_become_merged_alpha() {
     artwork.stacks.get_mut(root_stack).unwrap().entries = vec![paint_h, sel_occ_h];
 
     let analysis = analyze_psd_export(&artwork).unwrap();
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], RgbSpace::Srgb, SampleDepth::U16, [0.4, 0.6, 0.8, 1.0]),
         layers: BTreeMap::new(),
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -1555,14 +1570,14 @@ fn sf7_hidden_unattached_filter_keeps_originals_visible() {
             },
         );
     }
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], RgbSpace::Srgb, SampleDepth::U8, [1.0, 0.0, 0.0, 0.5]),
         layers,
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -1779,14 +1794,14 @@ fn sf9_adjustment_fidelity_and_gradient_scale_geometry() {
             },
         );
     }
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([100, 50], color.space, color.depth, [0.5, 0.5, 0.5, 1.0]),
         layers,
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -2053,7 +2068,7 @@ fn sf12_float_solid_fill_linear_merged_alpha_and_16bit_mask_precision() {
     f32_art.stacks.get_mut(f32_root).unwrap().entries = vec![solid_h];
 
     let f32_analysis = analyze_psd_export(&f32_art).unwrap();
-    let f32_bakes = PsdBakedAssets {
+    let mut f32_bakes = PsdBakedAssets {
         composite: solid_source_image(
             [4, 4],
             RgbSpace::Srgb,
@@ -2065,7 +2080,7 @@ fn sf12_float_solid_fill_linear_merged_alpha_and_16bit_mask_precision() {
     let (f32_bytes, _) = export_psd_bytes(
         &f32_art,
         &f32_analysis,
-        &f32_bakes,
+        &mut f32_bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -2118,7 +2133,7 @@ fn sf12_float_solid_fill_linear_merged_alpha_and_16bit_mask_precision() {
     u16_art.stacks.get_mut(u16_root).unwrap().entries = vec![oh];
 
     let u16_analysis = analyze_psd_export(&u16_art).unwrap();
-    let u16_bakes = PsdBakedAssets {
+    let mut u16_bakes = PsdBakedAssets {
         composite: solid_source_image(
             [8, 8],
             RgbSpace::Srgb,
@@ -2130,7 +2145,7 @@ fn sf12_float_solid_fill_linear_merged_alpha_and_16bit_mask_precision() {
     let (u16_bytes, _) = export_psd_bytes(
         &u16_art,
         &u16_analysis,
-        &u16_bakes,
+        &mut u16_bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -2352,7 +2367,7 @@ fn m15_cancellation_aborts_streaming_encode_and_writer() {
     artwork.stacks.get_mut(root_stack).unwrap().entries = vec![oh];
 
     let analysis = analyze_psd_export(&artwork).unwrap();
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image(
             [256, 256],
             RgbSpace::Srgb,
@@ -2370,7 +2385,7 @@ fn m15_cancellation_aborts_streaming_encode_and_writer() {
     let err = crate::export_psd_to_writer(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &cancelled,
         &mut sink,
@@ -2459,14 +2474,14 @@ fn ir1_and_ir2_group_blend_mode_in_record_and_curves_crv_extra_block() {
     artwork.stacks.get_mut(root_stack).unwrap().entries = vec![curves_h, pass_h];
 
     let analysis = analyze_psd_export(&artwork).unwrap();
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([8, 8], RgbSpace::Srgb, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
         layers: BTreeMap::new(),
     };
     let (bytes, _) = export_psd_bytes(
         &artwork,
         &analysis,
-        &bakes,
+        &mut bakes,
         &PsdExportOptions::default(),
         &AtomicBool::new(false),
     )
@@ -2588,11 +2603,11 @@ fn exported_gradients_reimport_and_export_again_unchanged() {
                 (req.key, BakedLayerPixels { image, origin: [0, 0] })
             })
             .collect();
-        let bakes = PsdBakedAssets {
+        let mut bakes = PsdBakedAssets {
             composite: solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
             layers,
         };
-        export_psd_bytes(artwork, &analysis, &bakes, &PsdExportOptions::default(), &AtomicBool::new(false))
+        export_psd_bytes(artwork, &analysis, &mut bakes, &PsdExportOptions::default(), &AtomicBool::new(false))
             .unwrap()
             .0
     };
@@ -2694,11 +2709,11 @@ fn glow_modes_round_trip_as_photoshop_dodges_with_transparency_shapes_off() {
 
     let analysis = analyze_psd_export(&artwork).unwrap();
     assert_eq!(analysis.report.items, []);
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image([4, 4], RgbSpace::Srgb, SampleDepth::U8, [1.0, 0.8, 0.4, 0.5]),
         layers: BTreeMap::new(),
     };
-    let (bytes, _) = export_psd_bytes(&artwork, &analysis, &bakes, &PsdExportOptions::default(), &AtomicBool::new(false)).unwrap();
+    let (bytes, _) = export_psd_bytes(&artwork, &analysis, &mut bakes, &PsdExportOptions::default(), &AtomicBool::new(false)).unwrap();
     let parsed = PsdFile::from_bytes(&bytes).unwrap();
     let saved = |name: &str| {
         let rec = parsed.layers().iter().find(|r| r.name() == name).unwrap();
@@ -2722,14 +2737,7 @@ fn noise_paint_source(domain: [u32; 2], seed: u32) -> PaintSource {
     for ty in 0..domain[1].div_ceil(TILE_SIZE) {
         for tx in 0..domain[0].div_ceil(TILE_SIZE) {
             let mut tile = vec![255u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
-            for pixel in tile.as_chunks_mut::<4>().0 {
-                for sample in &mut pixel[..3] {
-                    state ^= state << 13;
-                    state ^= state >> 17;
-                    state ^= state << 5;
-                    *sample = state as u8;
-                }
-            }
+            fill_noise(&mut state, tile.as_chunks_mut::<4>().0);
             let key = TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] };
             raster.tiles.insert(key, RasterTile::backed(TileBlob::encode(desc, &tile).unwrap()));
         }
@@ -2741,6 +2749,34 @@ fn noise_paint_source(domain: [u32; 2], seed: u32) -> PaintSource {
         base: None,
         operations: Arc::default(),
     }
+}
+
+fn fill_noise(state: &mut u32, pixels: &mut [[u8; 4]]) {
+    for pixel in pixels {
+        for sample in &mut pixel[..3] {
+            *state ^= *state << 13;
+            *state ^= *state >> 17;
+            *state ^= *state << 5;
+            *sample = *state as u8;
+        }
+    }
+}
+
+fn noise_source_image(extent: [u32; 2], seed: u32) -> Arc<SourceImage> {
+    let interpretation = SourceInterpretation {
+        channels: SourceChannels::Rgba,
+        depth: SampleDepth::U8,
+        profile: ColorProfile::Builtin(RgbSpace::Srgb),
+        profile_assumed: false,
+    };
+    let mut builder = SourceBuilder::new(extent, interpretation, 64 * 1024 * 1024).unwrap();
+    let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
+    let mut row = vec![255u8; extent[0] as usize * 4];
+    for _ in 0..extent[1] {
+        fill_noise(&mut state, row.as_chunks_mut::<4>().0);
+        builder.push_row(&row).unwrap();
+    }
+    Arc::new(builder.finish().unwrap())
 }
 
 fn decoded_tile(paint: &PaintSource, coordinate: [u32; 2]) -> Vec<u8> {
@@ -2766,7 +2802,7 @@ fn export_holds_one_layer_of_encoded_pixels_at_a_time() {
     let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
     artwork.stacks.get_mut(root_stack).unwrap().entries = entries;
     let analysis = analyze_psd_export(&artwork).unwrap();
-    let bakes = PsdBakedAssets {
+    let mut bakes = PsdBakedAssets {
         composite: solid_source_image(extent, RgbSpace::Srgb, SampleDepth::U8, [0.0, 0.0, 0.0, 0.0]),
         layers: BTreeMap::new(),
     };
@@ -2776,7 +2812,7 @@ fn export_holds_one_layer_of_encoded_pixels_at_a_time() {
     assert!(layer_bytes < room && u64::from(layers) * layer_bytes > 2 * room);
     let _drain = budget.admit_import(budget.import_headroom_bytes() - room).unwrap();
     let options = PsdExportOptions { memory_budget: Some(budget.clone()), ..PsdExportOptions::default() };
-    let (bytes, _) = export_psd_bytes(&artwork, &analysis, &bakes, &options, &AtomicBool::new(false)).unwrap();
+    let (bytes, _) = export_psd_bytes(&artwork, &analysis, &mut bakes, &options, &AtomicBool::new(false)).unwrap();
     assert_eq!(budget.import_headroom_bytes(), room);
 
     assert_eq!(PsdFile::from_bytes(&bytes).unwrap().layers().len(), layers as usize);
@@ -2791,4 +2827,95 @@ fn export_holds_one_layer_of_encoded_pixels_at_a_time() {
     };
     let expected = noise_paint_source(extent, 4);
     assert_eq!(decoded_tile(artwork.paint.get(ph).unwrap(), [1, 1]), decoded_tile(&expected, [1, 1]));
+}
+
+struct NoiseBaker {
+    composite: Arc<SourceImage>,
+    extent: [u32; 2],
+    baked: Vec<std::sync::Weak<SourceImage>>,
+    most_alive: usize,
+}
+
+impl PsdBaker for NoiseBaker {
+    fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError> {
+        Ok(self.composite.clone())
+    }
+
+    fn bake(&mut self, _: &PsdBakeRequest) -> Result<BakedLayerPixels, PsdExportError> {
+        let image = noise_source_image(self.extent, self.baked.len() as u32 + 1);
+        self.baked.push(Arc::downgrade(&image));
+        let alive = self.baked.iter().filter(|baked| baked.strong_count() > 0).count();
+        self.most_alive = self.most_alive.max(alive);
+        Ok(BakedLayerPixels { image, origin: [0, 0] })
+    }
+}
+
+struct HeadroomWatch<'b> {
+    out: std::io::Cursor<Vec<u8>>,
+    budget: &'b layer_core::MemoryBudget,
+    least: u64,
+}
+
+impl std::io::Write for HeadroomWatch<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.least = self.least.min(self.budget.import_headroom_bytes());
+        self.out.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.out.flush()
+    }
+}
+
+impl std::io::Seek for HeadroomWatch<'_> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.out.seek(pos)
+    }
+}
+
+#[test]
+fn export_bakes_one_layer_at_a_time_within_the_budget() {
+    const MIB: u64 = 1024 * 1024;
+    let extent = [2 * TILE_SIZE, 2 * TILE_SIZE];
+    let filters = 8;
+    let mut artwork = Artwork::new(extent).unwrap();
+    let ph = artwork.paint.insert(PortableId::random(), noise_paint_source(extent, 1)).unwrap();
+    let paint = artwork.occurrences.insert(PortableId::random(), Occurrence::new(OccurrenceContent::Paint(ph), "Paint")).unwrap();
+    let mut entries: Vec<_> = (0..filters)
+        .map(|i| {
+            let mut blur = new_fx("gaussian_blur");
+            blur.set("sigma", EffectValue::Number(2.0)).unwrap();
+            let eh = artwork.effects.insert(PortableId::random(), EffectApplication::new(blur.program, blur.values, extent)).unwrap();
+            let occurrence = Occurrence::new(OccurrenceContent::Effect(eh), format!("Blur {i}"));
+            artwork.occurrences.insert(PortableId::random(), occurrence).unwrap()
+        })
+        .collect();
+    entries.push(paint);
+    let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(root_stack).unwrap().entries = entries;
+    let analysis = analyze_psd_export(&artwork).unwrap();
+    assert_eq!(analysis.bakes.len(), filters);
+    let bake_bytes = noise_source_image(extent, 1).resident_bytes() as u64;
+    let mut baker = NoiseBaker {
+        composite: solid_source_image(extent, RgbSpace::Srgb, SampleDepth::U8, [0.0, 0.0, 0.0, 0.0]),
+        extent,
+        baked: Vec::new(),
+        most_alive: 0,
+    };
+
+    let budget = layer_core::MemoryBudget::new();
+    let room = 5 * MIB;
+    assert!(filters as u64 * bake_bytes > room);
+    let _drain = budget.admit_import(budget.import_headroom_bytes() - room).unwrap();
+    let options = PsdExportOptions { memory_budget: Some(budget.clone()), ..PsdExportOptions::default() };
+    let mut out = HeadroomWatch { out: std::io::Cursor::new(Vec::new()), budget: &budget, least: room };
+    export_psd_to_writer(&artwork, &analysis, &mut baker, &options, &AtomicBool::new(false), &mut out).unwrap();
+    assert_eq!(budget.import_headroom_bytes(), room);
+    assert_eq!((baker.baked.len(), baker.most_alive), (filters, 1));
+
+    let parsed = PsdFile::from_bytes(out.out.get_ref()).unwrap();
+    let blur = parsed.layers().iter().find(|record| record.name() == "Blur 3").unwrap();
+    let blur_bytes: u64 = blur.channels.iter().map(|channel| channel.data.len() as u64).sum();
+    let held = room - out.least;
+    assert!(held >= bake_bytes + blur_bytes, "{held} < {bake_bytes} + {blur_bytes}");
 }
