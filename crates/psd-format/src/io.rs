@@ -352,14 +352,19 @@ impl<'w, W: Write + Seek + ?Sized> Sink<'w, W> {
         } else {
             u32::try_from(n).map_err(|_| PsdError::LimitExceeded("section too large for 32-bit length (use PSB)"))?.to_be_bytes().to_vec()
         };
+        self.patch(at, &bytes)
+    }
+
+    /// Overwrites bytes already appended at stream position `at`.
+    pub(crate) fn patch(&mut self, at: u64, bytes: &[u8]) -> std::io::Result<()> {
         if at >= self.base {
             let i = (at - self.base) as usize;
-            self.buf[i..i + bytes.len()].copy_from_slice(&bytes);
+            self.buf[i..i + bytes.len()].copy_from_slice(bytes);
             return Ok(());
         }
         self.flush()?;
         self.w.seek(SeekFrom::Start(at))?;
-        self.w.write_all(&bytes)?;
+        self.w.write_all(bytes)?;
         self.w.seek(SeekFrom::Start(self.base))?;
         Ok(())
     }

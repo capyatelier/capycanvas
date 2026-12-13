@@ -831,33 +831,57 @@ impl LayerInfo {
 
     /// Serializes the body without any trailing padding (the padding field is ignored).
     pub(crate) fn write_unpadded(&self, out: &mut Vec<u8>, version: Version) -> Result<()> {
-        append_with(out, |s| self.write_unpadded_to(s, version, false))
+        append_with(out, |s| self.write_unpadded_to(s, version, false, None))
     }
 
     /// Serializes the body (without a length field).
     #[cfg(test)]
     pub(crate) fn write_body(&self, out: &mut Vec<u8>, version: Version) -> Result<()> {
-        append_with(out, |s| self.write_body_to(s, version, false))
+        append_with(out, |s| self.write_body_to(s, version, false, None))
     }
 
     /// [`Self::write_unpadded`] to a streaming [`Sink`], widening the RLE count tables of a PSD
     /// model written as PSB (`widen`) on the way out: the records are staged, the channel data
-    /// goes straight through (photocraft#6607).
+    /// goes straight through (photocraft#6607). With `stream`, each record is filled in just
+    /// before its channel data is written and patched over its planned form.
     pub(crate) fn write_unpadded_to<W: std::io::Write + std::io::Seek + ?Sized>(
         &self,
         out: &mut Sink<'_, W>,
         version: Version,
         widen: bool,
+        mut stream: Option<&mut LayerStream<'_>>,
     ) -> std::io::Result<()> {
         let n = i16::try_from(self.layers.len()).map_err(|_| PsdError::LimitExceeded("more than 32767 layers"))?;
         out.small(|o| {
             o.put_i16(if self.merged_alpha { -n } else { n });
             Ok(())
         })?;
+        let mut records = Vec::with_capacity(if stream.is_some() { self.layers.len() } else { 0 });
         for l in &self.layers {
+            let at = out.pos();
             out.small(|o| l.write(o, version, widen))?;
+            if stream.is_some() {
+                records.push((at, out.pos() - at));
+            }
         }
-        for l in &self.layers {
+        for (index, planned) in self.layers.iter().enumerate() {
+            let filled;
+            let l = match stream.as_deref_mut() {
+                Some(stream) => {
+                    let mut record = planned.clone();
+                    (stream.fill)(index, &mut record)?;
+                    let mut bytes = Vec::new();
+                    record.write(&mut bytes, version, widen)?;
+                    let (at, len) = records[index];
+                    if bytes.len() as u64 != len {
+                        return Err(PsdError::invalid("a streamed layer changed the size of its record").into());
+                    }
+                    out.patch(at, &bytes)?;
+                    filled = record;
+                    &filled
+                }
+                None => planned,
+            };
             for c in &l.channels {
                 if let Some(comp) = c.compression {
                     out.small(|o| {
@@ -881,14 +905,26 @@ impl LayerInfo {
         out: &mut Sink<'_, W>,
         version: Version,
         widen: bool,
+        stream: Option<&mut LayerStream<'_>>,
     ) -> std::io::Result<()> {
         let start = out.pos();
-        self.write_unpadded_to(out, version, widen)?;
-        match &self.padding {
-            Some(p) => out.put(p),
-            None => out.zeros(((out.pos() - start) % 2) as usize),
+        let align = stream.as_ref().map(|stream| stream.align.max(1));
+        self.write_unpadded_to(out, version, widen, stream)?;
+        let len = out.pos() - start;
+        match (&self.padding, align) {
+            (_, Some(align)) => out.zeros(((align - len % align) % align) as usize),
+            (Some(p), None) => out.put(p),
+            (None, None) => out.zeros((len % 2) as usize),
         }
     }
+}
+
+/// Fills in each layer record (rectangle, mask and channel data) just before its channel data is
+/// written, so a writer holds one layer's pixels at a time; see
+/// [`PsdFile::write_streaming_to`](crate::PsdFile::write_streaming_to).
+pub(crate) struct LayerStream<'f> {
+    pub(crate) fill: &'f mut dyn FnMut(usize, &mut LayerRecord) -> Result<()>,
+    pub(crate) align: u64,
 }
 
 #[cfg(test)]

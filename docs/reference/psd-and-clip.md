@@ -142,6 +142,10 @@ Compare, flattened-preview, report and layer-note behaviour.
 - **Export Again:** compares affected layers against the previous export,
   surfaces new losses before writing, and replaces the target file atomically so
   a failed export never overwrites the last good file.
+- **Memory:** each layer is encoded, written and released before the next, so
+  an export holds the encoded saved image and one layer at a time, counted
+  against the memory budget; an export that doesn't fit stops with a memory
+  error.
 
 ## Code layout
 

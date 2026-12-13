@@ -32,6 +32,7 @@ pub fn write_psd(
     let options = PsdExportOptions {
         metadata_policy: recipe.metadata,
         force_psb: false,
+        memory_budget: None,
     };
     let control = renderer.control();
     let report = export_psd_to_writer(

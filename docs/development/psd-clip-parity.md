@@ -87,7 +87,6 @@ they matter.
 | Filters Photoshop lacks, vector layers, image layers, Paper layers and wet paint | Baked to pixel layers, listed under Changes in PSD | Live equivalents where Photoshop has one |
 | Gradients whose opacity changes between stops | Guard stops keep each segment's ends exact; between them Photoshop draws a straight line where Capy's curve bends | More sample stops on segments where opacity changes |
 | Clip Studio export | None | Writing `.clip` if painters ask; PSD already opens in Clip Studio |
-| Memory for very large exports | Unmeasured for multi-gigabyte drawings | An export that streams layers within the memory budget |
 
 ## Files that disagree with themselves
 

@@ -58,6 +58,7 @@ pub struct PsdBakedAssets {
 pub struct PsdExportOptions {
     pub metadata_policy: ExportMetadata,
     pub force_psb: bool,
+    pub memory_budget: Option<MemoryBudget>,
 }
 
 struct CancellableWriter<'a, W> {
@@ -98,8 +99,8 @@ struct MemoryTracker {
 }
 
 impl MemoryTracker {
-    fn new() -> Result<Self, PsdExportError> {
-        let reservation = MemoryBudget::process()
+    fn new(budget: &MemoryBudget) -> Result<Self, PsdExportError> {
+        let reservation = budget
             .admit_import(0)
             .ok_or(PsdExportError::MemoryBudgetExceeded)?;
         Ok(Self {
@@ -126,6 +127,11 @@ impl MemoryTracker {
 
     fn add_committed(&mut self, bytes: u64) -> Result<(), PsdExportError> {
         self.committed = self.committed.saturating_add(bytes);
+        self.sync()
+    }
+
+    fn release_to(&mut self, committed: u64) -> Result<(), PsdExportError> {
+        self.committed = committed.min(self.committed);
         self.sync()
     }
 }
@@ -301,30 +307,6 @@ impl StreamingChannelEncoder {
     }
 }
 
-pub fn export_psd_to_writer<W: Write + Seek>(
-    artwork: &Artwork,
-    analysis: &PsdExportAnalysis,
-    bakes: &PsdBakedAssets,
-    options: &PsdExportOptions,
-    cancelled: &AtomicBool,
-    writer: &mut W,
-) -> Result<ExportReport, PsdExportError> {
-    let (file, report) = build_psd_file(artwork, analysis, bakes, options, cancelled)?;
-    validate_file_size(&file)?;
-    check_cancelled(cancelled)?;
-    let mut cw = CancellableWriter {
-        inner: writer,
-        cancelled,
-    };
-    if let Err(err) = file.write_to(&mut cw) {
-        if cancelled.load(Ordering::Relaxed) {
-            return Err(PsdExportError::Cancelled);
-        }
-        return Err(PsdExportError::Io(err));
-    }
-    Ok(report)
-}
-
 pub fn export_psd_bytes(
     artwork: &Artwork,
     analysis: &PsdExportAnalysis,
@@ -337,13 +319,14 @@ pub fn export_psd_bytes(
     Ok((cursor.into_inner(), report))
 }
 
-pub fn build_psd_file(
+pub fn export_psd_to_writer<W: Write + Seek>(
     artwork: &Artwork,
     analysis: &PsdExportAnalysis,
     bakes: &PsdBakedAssets,
     options: &PsdExportOptions,
     cancelled: &AtomicBool,
-) -> Result<(PsdFile, ExportReport), PsdExportError> {
+    writer: &mut W,
+) -> Result<ExportReport, PsdExportError> {
     check_cancelled(cancelled)?;
     let index = Arc::new(SceneIndex::build(artwork).map_err(PsdExportError::InvalidArtwork)?);
     let scene = SceneView::new(artwork, &index);
@@ -382,7 +365,11 @@ pub fn build_psd_file(
         }
     }
 
-    let mut tracker = MemoryTracker::new()?;
+    let budget = options
+        .memory_budget
+        .clone()
+        .unwrap_or_else(MemoryBudget::process);
+    let mut tracker = MemoryTracker::new(&budget)?;
 
     let mut ctx = ExportCtx {
         artwork,
@@ -397,12 +384,13 @@ pub fn build_psd_file(
         canvas_h,
         next_layer_id: 1,
         records: Vec::new(),
+        layers: Vec::new(),
         cancelled,
         tracker: &mut tracker,
     };
 
     ctx.emit_nodes(&analysis.nodes)?;
-    let records = ctx.records;
+    let records = std::mem::take(&mut ctx.records);
     let has_layers = !records.is_empty();
 
     let MergedOutput {
@@ -418,7 +406,7 @@ pub fn build_psd_file(
         psd_depth,
         compression,
         version,
-        &mut tracker,
+        ctx.tracker,
         cancelled,
     )?;
 
@@ -538,18 +526,15 @@ pub fn build_psd_file(
         _ => LayerInfoPlacement::Section,
     };
 
-    let mut layer_info = has_layers.then_some(LayerInfo {
+    let layer_info_align = match placement {
+        LayerInfoPlacement::GlobalBlock { .. } => 1,
+        _ => 4,
+    };
+    let layer_info = has_layers.then_some(LayerInfo {
         merged_alpha: has_alpha,
         layers: records,
         padding: None,
     });
-    if let Some(info) = &mut layer_info {
-        if matches!(placement, LayerInfoPlacement::GlobalBlock { .. }) {
-            info.padding = Some(Vec::new());
-        } else if info.pad_to(version, 4).is_err() {
-            info.padding = None;
-        }
-    }
 
     let file = PsdFile {
         header,
@@ -563,24 +548,64 @@ pub fn build_psd_file(
         image_data,
         write_as_psb: false,
     };
+    check_psd_limits(version, [canvas_w, canvas_h], 0)?;
+    check_cancelled(cancelled)?;
 
-    Ok((file, report))
+    let committed = ctx.tracker.committed;
+    let mut failure = None;
+    let start = writer.stream_position()?;
+    let mut cw = CancellableWriter {
+        inner: &mut *writer,
+        cancelled,
+    };
+    let written = file.write_streaming_to(&mut cw, layer_info_align, &mut |index, record| {
+        ctx.tracker
+            .release_to(committed)
+            .and_then(|()| ctx.fill_layer(index, record))
+            .map_err(|error| {
+                failure = Some(error);
+                psd_format::PsdError::Unsupported("PSD layer".into())
+            })
+    });
+    if let Some(error) = failure {
+        return Err(error);
+    }
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(PsdExportError::Cancelled);
+    }
+    match written {
+        Err(error) if !version.is_psb() && is_limit_exceeded(&error) => {
+            Err(PsdExportError::ExceedsPsdLimit)
+        }
+        Err(error) => Err(PsdExportError::Io(error)),
+        Ok(()) => {
+            let len = writer.stream_position()?.saturating_sub(start);
+            check_psd_limits(version, [canvas_w, canvas_h], len).map(|()| report)
+        }
+    }
 }
 
-pub(crate) fn validate_file_size(file: &PsdFile) -> Result<(), PsdExportError> {
-    if file.header.version.is_psb() {
-        return Ok(());
-    }
-    if file.written_version().is_psb()
-        || file.header.width > crate::PSD_MAX_DIMENSION
-        || file.header.height > crate::PSD_MAX_DIMENSION
+pub(crate) fn check_psd_limits(
+    version: Version,
+    [width, height]: [u32; 2],
+    len: u64,
+) -> Result<(), PsdExportError> {
+    if version.is_psb()
+        || (width <= crate::PSD_MAX_DIMENSION
+            && height <= crate::PSD_MAX_DIMENSION
+            && len <= PSD_MAX_FILE_BYTES)
     {
-        return Err(PsdExportError::ExceedsPsdLimit);
+        Ok(())
+    } else {
+        Err(PsdExportError::ExceedsPsdLimit)
     }
-    match file.encoded_len() {
-        Ok(len) if len <= PSD_MAX_FILE_BYTES => Ok(()),
-        _ => Err(PsdExportError::ExceedsPsdLimit),
-    }
+}
+
+fn is_limit_exceeded(error: &io::Error) -> bool {
+    error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<psd_format::PsdError>())
+        .is_some_and(|inner| matches!(inner, psd_format::PsdError::LimitExceeded(_)))
 }
 
 fn block_signature(version: Version, key: [u8; 4]) -> [u8; 4] {
@@ -639,6 +664,7 @@ struct ExportCtx<'a> {
     canvas_h: u32,
     next_layer_id: u32,
     records: Vec<LayerRecord>,
+    layers: Vec<PlannedLayer>,
     cancelled: &'a AtomicBool,
     tracker: &'a mut MemoryTracker,
 }
@@ -721,14 +747,79 @@ impl ExportCtx<'_> {
             .ok_or_else(|| PsdExportError::InvalidArtwork("missing occurrence".into()))
     }
 
-    fn emit_direct_paint(
+    fn plan_layer(
         &mut self,
-        h: OccurrenceHandle,
-        clipping: bool,
-        isolated_inner: bool,
+        mut rec: LayerRecord,
+        pixels: LayerPixels,
+        mask_of: Option<OccurrenceHandle>,
     ) -> Result<(), PsdExportError> {
-        let occ = self.occurrence(h)?.clone();
-        let OccurrenceContent::Paint(ph) = occ.content else {
+        rec.channels = empty_rgba_channels();
+        let mask = match mask_of {
+            Some(h) => self.occurrence(h)?.mask.as_ref().map(|mask_use| (h, mask_flags(mask_use))),
+            None => None,
+        };
+        if let Some((_, flags)) = mask {
+            rec.mask = MaskData::Mask(LayerMask::new(Rect::default(), 0, flags));
+            rec.channels.push(empty_channel(CHANNEL_USER_MASK));
+        }
+        self.records.push(rec);
+        self.layers.push(PlannedLayer { pixels, mask });
+        Ok(())
+    }
+
+    fn fill_layer(&mut self, index: usize, rec: &mut LayerRecord) -> Result<(), PsdExportError> {
+        check_cancelled(self.cancelled)?;
+        let PlannedLayer { pixels, mask } = *self
+            .layers
+            .get(index)
+            .ok_or_else(|| PsdExportError::InvalidArtwork("unplanned PSD layer".into()))?;
+        let (rect, mut channels) = match pixels {
+            LayerPixels::Empty => (rec.rect, empty_rgba_channels()),
+            LayerPixels::Paint(h) => self.encode_paint(h)?,
+            LayerPixels::Baked { key, trim_transparent } => {
+                let bakes = self.bakes;
+                let (image, origin) = match key {
+                    PsdBakeKey::Composite => (&bakes.composite, [0, 0]),
+                    other => {
+                        let baked = bakes.layers.get(&other).ok_or(PsdExportError::MissingBake)?;
+                        (&baked.image, baked.origin)
+                    }
+                };
+                encode_source_image_layer(
+                    image,
+                    origin,
+                    self.psd_depth,
+                    self.compression,
+                    self.version,
+                    trim_transparent,
+                    self.tracker,
+                    self.cancelled,
+                )?
+            }
+            LayerPixels::SolidFill(rgba) => encode_solid_fill_channels(
+                self.canvas_w,
+                self.canvas_h,
+                rgba,
+                self.doc_space,
+                self.psd_depth,
+                self.compression,
+                self.version,
+                self.tracker,
+                self.cancelled,
+            )?,
+        };
+        rec.rect = rect;
+        if let Some((h, flags)) = mask {
+            let (mask_rect, channel, default_byte) = self.encode_mask(h)?;
+            rec.mask = MaskData::Mask(LayerMask::new(mask_rect, default_byte, flags));
+            channels.push(channel);
+        }
+        rec.channels = channels;
+        Ok(())
+    }
+
+    fn encode_paint(&mut self, h: OccurrenceHandle) -> Result<(Rect, Vec<ChannelData>), PsdExportError> {
+        let OccurrenceContent::Paint(ph) = self.occurrence(h)?.content else {
             return Err(PsdExportError::InvalidArtwork(
                 "expected paint source".into(),
             ));
@@ -743,29 +834,58 @@ impl ExportCtx<'_> {
             .try_data()
             .and_then(Result::ok)
             .ok_or(PsdExportError::MissingBake)?;
-        let doc_origin = self.scene.layer_origin(Some(h));
-
-        let (rect, channels) = encode_paint_tiles(
+        encode_paint_tiles(
             data.as_ref(),
             paint.domain,
             paint.color_mode,
             self.doc_depth,
             self.psd_depth,
-            doc_origin,
+            self.scene.layer_origin(Some(h)),
             self.compression,
             self.version,
             self.tracker,
             self.cancelled,
-        )?;
+        )
+    }
 
-        let mut rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
-        rec.rect = rect;
-        rec.channels = channels;
-        if !isolated_inner {
-            self.attach_mask_if_any(h, &occ, &mut rec)?;
+    fn encode_mask(&mut self, h: OccurrenceHandle) -> Result<(Rect, ChannelData, u8), PsdExportError> {
+        let mask_use = self
+            .occurrence(h)?
+            .mask
+            .clone()
+            .ok_or_else(|| PsdExportError::InvalidArtwork("missing layer mask".into()))?;
+        let cov = self
+            .artwork
+            .coverage
+            .get(mask_use.source)
+            .ok_or_else(|| PsdExportError::InvalidArtwork("missing coverage source".into()))?;
+        encode_mask_channel(
+            &mask_use,
+            cov,
+            self.bakes.layers.get(&PsdBakeKey::Mask(mask_use.source)),
+            self.scene.mask_origin(h).unwrap_or_default(),
+            self.psd_depth,
+            self.compression,
+            self.version,
+            self.tracker,
+            self.cancelled,
+        )
+    }
+
+    fn emit_direct_paint(
+        &mut self,
+        h: OccurrenceHandle,
+        clipping: bool,
+        isolated_inner: bool,
+    ) -> Result<(), PsdExportError> {
+        let occ = self.occurrence(h)?.clone();
+        if !matches!(occ.content, OccurrenceContent::Paint(_)) {
+            return Err(PsdExportError::InvalidArtwork(
+                "expected paint source".into(),
+            ));
         }
-        self.records.push(rec);
-        Ok(())
+        let rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
+        self.plan_layer(rec, LayerPixels::Paint(h), (!isolated_inner).then_some(h))
     }
 
     fn emit_baked_layer(
@@ -777,29 +897,15 @@ impl ExportCtx<'_> {
         mask_merged: bool,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(h)?.clone();
-        let baked = self
-            .bakes
-            .layers
-            .get(&bake_key)
-            .ok_or(PsdExportError::MissingBake)?;
-        let (rect, channels) = encode_source_image_layer(
-            &baked.image,
-            baked.origin,
-            self.psd_depth,
-            self.compression,
-            self.version,
-            true,
-            self.tracker,
-            self.cancelled,
-        )?;
-        let mut rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
-        rec.rect = rect;
-        rec.channels = channels;
-        if !isolated_inner && !mask_merged {
-            self.attach_mask_if_any(h, &occ, &mut rec)?;
+        if !self.bakes.layers.contains_key(&bake_key) {
+            return Err(PsdExportError::MissingBake);
         }
-        self.records.push(rec);
-        Ok(())
+        let rec = self.base_layer_record(&occ, clipping, isolated_inner, false);
+        let pixels = LayerPixels::Baked {
+            key: bake_key,
+            trim_transparent: true,
+        };
+        self.plan_layer(rec, pixels, (!isolated_inner && !mask_merged).then_some(h))
     }
 
     fn emit_adjustment(
@@ -829,14 +935,10 @@ impl ExportCtx<'_> {
             ))
         })?;
         let mut rec = self.base_layer_record(&occ, clipping, false, false);
-        rec.rect = Rect::default();
-        rec.channels = empty_rgba_channels();
         for (key, data) in blocks {
             rec.blocks.push(TaggedBlock::new(key, data));
         }
-        self.attach_mask_if_any(h, &occ, &mut rec)?;
-        self.records.push(rec);
-        Ok(())
+        self.plan_layer(rec, LayerPixels::Empty, Some(h))
     }
 
     fn emit_solid_fill(
@@ -861,26 +963,11 @@ impl ExportCtx<'_> {
         )
         .ok_or_else(|| PsdExportError::InvalidArtwork("solid_color cannot be serialized".into()))?;
         let rgba = solid_color_rgba(app, self.doc_space).unwrap_or([1.0, 1.0, 1.0, 1.0]);
-        let (rect, channels) = encode_solid_fill_channels(
-            self.canvas_w,
-            self.canvas_h,
-            rgba,
-            self.doc_space,
-            self.psd_depth,
-            self.compression,
-            self.version,
-            self.tracker,
-            self.cancelled,
-        )?;
         let mut rec = self.base_layer_record(&occ, clipping, false, false);
-        rec.rect = rect;
-        rec.channels = channels;
         for (key, data) in blocks {
             rec.blocks.push(TaggedBlock::new(key, data));
         }
-        self.attach_mask_if_any(h, &occ, &mut rec)?;
-        self.records.push(rec);
-        Ok(())
+        self.plan_layer(rec, LayerPixels::SolidFill(rgba), Some(h))
     }
 
     fn emit_gradient_fill(
@@ -909,30 +996,18 @@ impl ExportCtx<'_> {
         .ok_or_else(|| {
             PsdExportError::InvalidArtwork("gradient_fill cannot be serialized".into())
         })?;
-        let baked = self
-            .bakes
-            .layers
-            .get(&bake_key)
-            .ok_or(PsdExportError::MissingBake)?;
-        let (rect, channels) = encode_source_image_layer(
-            &baked.image,
-            baked.origin,
-            self.psd_depth,
-            self.compression,
-            self.version,
-            false,
-            self.tracker,
-            self.cancelled,
-        )?;
+        if !self.bakes.layers.contains_key(&bake_key) {
+            return Err(PsdExportError::MissingBake);
+        }
         let mut rec = self.base_layer_record(&occ, clipping, false, false);
-        rec.rect = rect;
-        rec.channels = channels;
         for (key, data) in blocks {
             rec.blocks.push(TaggedBlock::new(key, data));
         }
-        self.attach_mask_if_any(h, &occ, &mut rec)?;
-        self.records.push(rec);
-        Ok(())
+        let pixels = LayerPixels::Baked {
+            key: bake_key,
+            trim_transparent: false,
+        };
+        self.plan_layer(rec, pixels, Some(h))
     }
 
     fn emit_group(
@@ -943,12 +1018,10 @@ impl ExportCtx<'_> {
         isolated_inner: bool,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(h)?.clone();
-        self.push_group_closing_divider();
+        self.push_group_closing_divider()?;
         self.emit_nodes(children)?;
 
         let mut rec = self.base_layer_record(&occ, clipping, isolated_inner, true);
-        rec.rect = Rect::default();
-        rec.channels = empty_rgba_channels();
         let divider_blend = if isolated_inner {
             BlendMode::Normal
         } else {
@@ -956,11 +1029,7 @@ impl ExportCtx<'_> {
         };
         rec.blend_mode = divider_blend;
         rec.blocks.push(section_divider_block(1, Some(divider_blend)));
-        if !isolated_inner {
-            self.attach_mask_if_any(h, &occ, &mut rec)?;
-        }
-        self.records.push(rec);
-        Ok(())
+        self.plan_layer(rec, LayerPixels::Empty, (!isolated_inner).then_some(h))
     }
 
     fn emit_attached_group(
@@ -970,12 +1039,10 @@ impl ExportCtx<'_> {
         clipping: bool,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(owner)?.clone();
-        self.push_group_closing_divider();
+        self.push_group_closing_divider()?;
         self.emit_nodes(children)?;
 
         let mut rec = self.base_layer_record(&occ, clipping, false, true);
-        rec.rect = Rect::default();
-        rec.channels = empty_rgba_channels();
         let group_blend = if occ.blend == LayerBlend::PassThrough {
             BlendMode::Normal
         } else {
@@ -983,9 +1050,7 @@ impl ExportCtx<'_> {
         };
         rec.blend_mode = group_blend;
         rec.blocks.push(section_divider_block(1, Some(group_blend)));
-        self.attach_mask_if_any(owner, &occ, &mut rec)?;
-        self.records.push(rec);
-        Ok(())
+        self.plan_layer(rec, LayerPixels::Empty, Some(owner))
     }
 
     fn emit_merged_filter_result(
@@ -995,35 +1060,15 @@ impl ExportCtx<'_> {
         visible: bool,
     ) -> Result<(), PsdExportError> {
         let occ = self.occurrence(h)?.clone();
-        let (image, origin) = match bake_key {
-            PsdBakeKey::Composite => (&self.bakes.composite, [0, 0]),
-            other => {
-                let baked = self
-                    .bakes
-                    .layers
-                    .get(&other)
-                    .ok_or(PsdExportError::MissingBake)?;
-                (&baked.image, baked.origin)
-            }
-        };
-        let (rect, channels) = encode_source_image_layer(
-            image,
-            origin,
-            self.psd_depth,
-            self.compression,
-            self.version,
-            true,
-            self.tracker,
-            self.cancelled,
-        )?;
+        if bake_key != PsdBakeKey::Composite && !self.bakes.layers.contains_key(&bake_key) {
+            return Err(PsdExportError::MissingBake);
+        }
         let id = self.alloc_layer_id();
         let mut flags = LayerFlags(0);
         if !visible {
             flags.0 |= 0x02;
         }
         let mut rec = LayerRecord {
-            rect,
-            channels,
             blend_mode: BlendMode::Normal,
             opacity: 255,
             clipping: 0,
@@ -1033,8 +1078,11 @@ impl ExportCtx<'_> {
             ..LayerRecord::default()
         };
         rec.blocks.push(TaggedBlock::new(*b"iOpa", vec![255, 0, 0, 0]));
-        self.records.push(rec);
-        Ok(())
+        let pixels = LayerPixels::Baked {
+            key: bake_key,
+            trim_transparent: true,
+        };
+        self.plan_layer(rec, pixels, None)
     }
 
     fn emit_original_group(
@@ -1043,7 +1091,7 @@ impl ExportCtx<'_> {
         children: &[PsdNode],
         visible: bool,
     ) -> Result<(), PsdExportError> {
-        self.push_group_closing_divider();
+        self.push_group_closing_divider()?;
         self.emit_nodes(children)?;
         let id = self.alloc_layer_id();
         let mut blocks = standard_layer_blocks(name, id, 0);
@@ -1053,8 +1101,6 @@ impl ExportCtx<'_> {
             Some(BlendMode::PassThrough),
         ));
         let rec = LayerRecord {
-            rect: Rect::default(),
-            channels: empty_rgba_channels(),
             blend_mode: BlendMode::PassThrough,
             opacity: 255,
             clipping: 0,
@@ -1063,17 +1109,14 @@ impl ExportCtx<'_> {
             blocks,
             ..LayerRecord::default()
         };
-        self.records.push(rec);
-        Ok(())
+        self.plan_layer(rec, LayerPixels::Empty, None)
     }
 
-    fn push_group_closing_divider(&mut self) {
+    fn push_group_closing_divider(&mut self) -> Result<(), PsdExportError> {
         let id = self.alloc_layer_id();
         let mut blocks = standard_layer_blocks("</Layer group>", id, 0);
         blocks.push(section_divider_block(3, None));
-        self.records.push(LayerRecord {
-            rect: Rect::default(),
-            channels: empty_rgba_channels(),
+        let rec = LayerRecord {
             blend_mode: BlendMode::Normal,
             opacity: 255,
             clipping: 0,
@@ -1081,7 +1124,8 @@ impl ExportCtx<'_> {
             name: encode_legacy_name("</Layer group>"),
             blocks,
             ..LayerRecord::default()
-        });
+        };
+        self.plan_layer(rec, LayerPixels::Empty, None)
     }
 
     fn base_layer_record(
@@ -1138,45 +1182,42 @@ impl ExportCtx<'_> {
             ..LayerRecord::default()
         }
     }
+}
 
-    fn attach_mask_if_any(
-        &mut self,
-        h: OccurrenceHandle,
-        occ: &Occurrence,
-        rec: &mut LayerRecord,
-    ) -> Result<(), PsdExportError> {
-        let Some(ref mask_use) = occ.mask else {
-            return Ok(());
-        };
-        let cov = self
-            .artwork
-            .coverage
-            .get(mask_use.source)
-            .ok_or_else(|| PsdExportError::InvalidArtwork("missing coverage source".into()))?;
-        let mask_doc_origin = self.scene.mask_origin(h).unwrap_or_default();
+#[derive(Clone, Copy)]
+enum LayerPixels {
+    Empty,
+    Paint(OccurrenceHandle),
+    Baked {
+        key: PsdBakeKey,
+        trim_transparent: bool,
+    },
+    SolidFill([f32; 4]),
+}
 
-        let (mask_rect, channel, default_byte) = encode_mask_channel(
-            mask_use,
-            cov,
-            self.bakes.layers.get(&PsdBakeKey::Mask(mask_use.source)),
-            mask_doc_origin,
-            self.psd_depth,
-            self.compression,
-            self.version,
-            self.tracker,
-            self.cancelled,
-        )?;
+#[derive(Clone, Copy)]
+struct PlannedLayer {
+    pixels: LayerPixels,
+    mask: Option<(OccurrenceHandle, u8)>,
+}
 
-        let mut flags = 0u8;
-        if !mask_use.linked {
-            flags |= LayerMask::FLAG_RELATIVE;
-        }
-        if !mask_use.enabled {
-            flags |= LayerMask::FLAG_DISABLED;
-        }
-        rec.mask = MaskData::Mask(LayerMask::new(mask_rect, default_byte, flags));
-        rec.channels.push(channel);
-        Ok(())
+fn mask_flags(mask_use: &layer_core::MaskUse) -> u8 {
+    let mut flags = 0u8;
+    if !mask_use.linked {
+        flags |= LayerMask::FLAG_RELATIVE;
+    }
+    if !mask_use.enabled {
+        flags |= LayerMask::FLAG_DISABLED;
+    }
+    flags
+}
+
+fn empty_channel(id: i16) -> ChannelData {
+    ChannelData {
+        id,
+        compression: Some(Compression::Raw),
+        data: Vec::new(),
+        stored: None,
     }
 }
 
@@ -1204,12 +1245,7 @@ fn section_divider_block(section_type: u32, blend: Option<BlendMode>) -> TaggedB
 fn empty_rgba_channels() -> Vec<ChannelData> {
     [CHANNEL_TRANSPARENCY, 0, 1, 2]
         .into_iter()
-        .map(|id| ChannelData {
-            id,
-            compression: Some(Compression::Raw),
-            data: Vec::new(),
-            stored: None,
-        })
+        .map(empty_channel)
         .collect()
 }
 

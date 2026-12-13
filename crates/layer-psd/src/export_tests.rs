@@ -1,6 +1,6 @@
 use crate::{
     BakedLayerPixels, ExportChangeItem, ExportChangeKind, ExportReport, PsdBakedAssets,
-    PsdBakeKey, PsdBakeKind, PsdExportError, PsdExportOptions, PsdImportLimits,
+    PSD_MAX_FILE_BYTES, PsdBakeKey, PsdBakeKind, PsdExportError, PsdExportOptions, PsdImportLimits,
     analyze_psd_export, export_psd_bytes, import_psd_bytes,
 };
 use layer_color::photo::{ExportMetadata, MetadataKeep};
@@ -262,6 +262,7 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
                     remove_location: false,
                 },
                 force_psb: false,
+                memory_budget: None,
             },
             &AtomicBool::new(false),
         )
@@ -358,6 +359,7 @@ fn roundtrip_8bit_16bit_32bit_and_f16_promotion_and_metadata() {
                     remove_location: false,
                 },
                 force_psb: false,
+                memory_budget: None,
             },
             &AtomicBool::new(false),
         )
@@ -893,6 +895,7 @@ fn saved_selections_cap_psb_export_again_diff_and_cancellation() {
                     remove_location: false,
                 },
             force_psb: true,
+            memory_budget: None,
         },
         &AtomicBool::new(false),
     )
@@ -1397,21 +1400,15 @@ fn b5_sparse_large_layers_choose_psb_stream_bands_and_reject_psd_overflow() {
     let br_off = (255 * 256 + 255) * 4;
     assert_eq!(&br[br_off..br_off + 4], &[0, 0, 255, 255]);
 
-    let mut oversized_psd = PsdFile::from_bytes(&bytes).unwrap();
-    oversized_psd.header.version = Version::Psd;
-    oversized_psd.header.width = 30_001;
     assert!(matches!(
-        crate::export::validate_file_size(&oversized_psd),
+        crate::export::check_psd_limits(Version::Psd, [30_001, 4096], 0),
         Err(PsdExportError::ExceedsPsdLimit)
     ));
-    oversized_psd.header.width = 4096;
-    oversized_psd.write_as_psb = true;
     assert!(matches!(
-        crate::export::validate_file_size(&oversized_psd),
+        crate::export::check_psd_limits(Version::Psd, [4096, 4096], PSD_MAX_FILE_BYTES + 1),
         Err(PsdExportError::ExceedsPsdLimit)
     ));
-    oversized_psd.header.version = Version::Psb;
-    assert!(crate::export::validate_file_size(&oversized_psd).is_ok());
+    assert!(crate::export::check_psd_limits(Version::Psb, [30_001, 4096], PSD_MAX_FILE_BYTES + 1).is_ok());
 }
 
 #[test]
@@ -2715,4 +2712,83 @@ fn glow_modes_round_trip_as_photoshop_dodges_with_transparency_shapes_off() {
     let mut layers: Vec<_> = imported.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.blend, o.opacity)).collect();
     layers.sort_by(|a, b| a.0.cmp(&b.0));
     assert_eq!(layers, [("Light".to_string(), LayerBlend::AddGlow, light_opacity), ("Spark".to_string(), LayerBlend::GlowDodge, 1.0)]);
+}
+
+fn noise_paint_source(domain: [u32; 2], seed: u32) -> PaintSource {
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let desc = LayerColorMode::FullColor.descriptor(color);
+    let mut state = seed.wrapping_mul(0x9E37_79B9) | 1;
+    let mut raster = RasterData::default();
+    for ty in 0..domain[1].div_ceil(TILE_SIZE) {
+        for tx in 0..domain[0].div_ceil(TILE_SIZE) {
+            let mut tile = vec![255u8; (TILE_SIZE * TILE_SIZE * 4) as usize];
+            for pixel in tile.as_chunks_mut::<4>().0 {
+                for sample in &mut pixel[..3] {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    *sample = state as u8;
+                }
+            }
+            let key = TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] };
+            raster.tiles.insert(key, RasterTile::backed(TileBlob::encode(desc, &tile).unwrap()));
+        }
+    }
+    PaintSource {
+        color_mode: LayerColorMode::FullColor,
+        domain,
+        raster: RasterRevision::backed(raster),
+        base: None,
+        operations: Arc::default(),
+    }
+}
+
+fn decoded_tile(paint: &PaintSource, coordinate: [u32; 2]) -> Vec<u8> {
+    let data = paint.raster.try_data().unwrap().unwrap();
+    let tile = data.tiles.get(&TileKey { plane: RasterPlane::Color, coordinate }).unwrap();
+    tile.wait_backing_cancellable(&AtomicBool::new(false)).unwrap().decode_on_worker().unwrap()
+}
+
+#[test]
+fn export_holds_one_layer_of_encoded_pixels_at_a_time() {
+    const MIB: u64 = 1024 * 1024;
+    let extent = [2 * TILE_SIZE, 2 * TILE_SIZE];
+    let layer_bytes = u64::from(extent[0] * extent[1]) * 3;
+    let layers = 8u32;
+    let mut artwork = Artwork::new(extent).unwrap();
+    let entries = (0..layers)
+        .map(|i| {
+            let ph = artwork.paint.insert(PortableId::random(), noise_paint_source(extent, i + 1)).unwrap();
+            let occurrence = Occurrence::new(OccurrenceContent::Paint(ph), format!("Noise {i}"));
+            artwork.occurrences.insert(PortableId::random(), occurrence).unwrap()
+        })
+        .collect();
+    let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(root_stack).unwrap().entries = entries;
+    let analysis = analyze_psd_export(&artwork).unwrap();
+    let bakes = PsdBakedAssets {
+        composite: solid_source_image(extent, RgbSpace::Srgb, SampleDepth::U8, [0.0, 0.0, 0.0, 0.0]),
+        layers: BTreeMap::new(),
+    };
+
+    let budget = layer_core::MemoryBudget::new();
+    let room = 2 * MIB;
+    assert!(layer_bytes < room && u64::from(layers) * layer_bytes > 2 * room);
+    let _drain = budget.admit_import(budget.import_headroom_bytes() - room).unwrap();
+    let options = PsdExportOptions { memory_budget: Some(budget.clone()), ..PsdExportOptions::default() };
+    let (bytes, _) = export_psd_bytes(&artwork, &analysis, &bakes, &options, &AtomicBool::new(false)).unwrap();
+    assert_eq!(budget.import_headroom_bytes(), room);
+
+    assert_eq!(PsdFile::from_bytes(&bytes).unwrap().layers().len(), layers as usize);
+    let imported = import_psd_bytes(&bytes, "noise.psd", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap();
+    let artwork = &imported.document.artwork;
+    let mut names: Vec<_> = artwork.occurrences.iter().map(|(_, _, o)| o.name.to_string()).collect();
+    names.sort();
+    assert_eq!(names, (0..layers).map(|i| format!("Noise {i}")).collect::<Vec<_>>());
+    let noise = artwork.occurrences.iter().find(|(_, _, o)| o.name.as_ref() == "Noise 3").unwrap().2;
+    let OccurrenceContent::Paint(ph) = noise.content else {
+        panic!("expected paint");
+    };
+    let expected = noise_paint_source(extent, 4);
+    assert_eq!(decoded_tile(artwork.paint.get(ph).unwrap(), [1, 1]), decoded_tile(&expected, [1, 1]));
 }

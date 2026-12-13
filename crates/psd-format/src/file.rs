@@ -9,7 +9,7 @@ use crate::error::{PsdError, Result};
 use crate::header::{ColorMode, Header, Version};
 use crate::image_data::ImageData;
 use crate::io::{Reader, Sink, WriteExt};
-use crate::layer::{LayerInfo, LayerRecord};
+use crate::layer::{LayerInfo, LayerRecord, LayerStream};
 use crate::resources::{self, ImageResource, ResourceData, ids};
 use crate::source::Stored;
 use crate::tagged::{TaggedBlock, read_blocks_with, uses_long_length, write_blocks_to};
@@ -376,7 +376,24 @@ impl PsdFile {
     /// as `InvalidData` carrying the [`PsdError`]; `w` then holds a partial file.
     pub fn write_to<W: Write + Seek + ?Sized>(&self, w: &mut W) -> std::io::Result<()> {
         let mut out = Sink::new(w)?;
-        self.write_staging(&mut out)?;
+        self.write_staging(&mut out, None)?;
+        out.finish()
+    }
+
+    /// [`Self::write_to`] for a file whose layer pixels are produced while it is written:
+    /// `fill(index, record)` sets the rectangle, mask and channel data of layer `index` just before
+    /// they are written, and the record is dropped once they are, so only one layer's channels are
+    /// held at a time. The layer records are written first as planned and patched afterwards, so a
+    /// filled record must keep its planned size (channel count, mask form, name and blocks). The
+    /// layer-info body is padded to a multiple of `align`; its `padding` field is not used.
+    pub fn write_streaming_to<W: Write + Seek + ?Sized>(
+        &self,
+        w: &mut W,
+        align: u64,
+        fill: &mut dyn FnMut(usize, &mut LayerRecord) -> Result<()>,
+    ) -> std::io::Result<()> {
+        let mut out = Sink::new(w)?;
+        self.write_staging(&mut out, Some(&mut LayerStream { fill, align }))?;
         out.finish()
     }
 
@@ -385,11 +402,11 @@ impl PsdFile {
     #[cfg(test)]
     pub(crate) fn write_to_staging<W: Write + Seek + ?Sized>(&self, w: &mut W, stage: usize) -> std::io::Result<()> {
         let mut out = Sink::staging(w, stage)?;
-        self.write_staging(&mut out)?;
+        self.write_staging(&mut out, None)?;
         out.finish()
     }
 
-    fn write_staging<W: Write + Seek + ?Sized>(&self, out: &mut Sink<'_, W>) -> std::io::Result<()> {
+    fn write_staging<W: Write + Seek + ?Sized>(&self, out: &mut Sink<'_, W>, mut stream: Option<&mut LayerStream<'_>>) -> std::io::Result<()> {
         let (v, widen) = self.write_form();
         let psb = v.is_psb();
         out.small(|o| {
@@ -413,7 +430,7 @@ impl PsdFile {
         if !section_empty {
             let li = out.begin_len(psb)?;
             if let (Some(info), false) = (&self.layer_info, in_block) {
-                info.write_body_to(out, v, widen)?;
+                info.write_body_to(out, v, widen, stream.as_deref_mut())?;
             }
             out.end_len(li, psb)?;
             let need_mask_field = self.global_layer_mask.is_some() || !self.global_blocks.is_empty() || (in_block && self.layer_info.is_some());
@@ -433,7 +450,7 @@ impl PsdFile {
                     let long = uses_long_length(v, key);
                     let at = out.begin_len(long)?;
                     let start = out.pos();
-                    info.write_body_to(out, v, widen)?;
+                    info.write_body_to(out, v, widen, stream)?;
                     let len = out.pos() - start;
                     out.end_len(at, long)?;
                     match padding {
@@ -989,6 +1006,42 @@ mod write_tests {
         let want = file.to_bytes().unwrap_err();
         let e = file.write_to(&mut std::io::Cursor::new(Vec::new())).unwrap_err();
         assert_eq!(PsdError::from_io(e), want);
+    }
+
+    /// Layers filled in while they stream write the bytes of the filled file however little is
+    /// staged, so records are patched through the stream; a fill that resizes a record fails it.
+    #[test]
+    fn streamed_layers_write_the_bytes_of_the_filled_file() {
+        for case in testgen::all_cases() {
+            let mut full = case.file.clone();
+            let Some(info) = full.layer_info.as_mut() else { continue };
+            info.padding = None;
+            let filled = info.layers.clone();
+            let want = full.to_bytes().unwrap();
+            let mut planned = full.clone();
+            for layer in &mut planned.layer_info.as_mut().unwrap().layers {
+                layer.rect = Default::default();
+                layer.channels.iter_mut().for_each(|c| c.data.clear());
+            }
+            for stage in [0, 1, 7, 4096] {
+                let mut w = std::io::Cursor::new(Vec::new());
+                let mut out = Sink::staging(&mut w, stage).unwrap();
+                let mut fill = |index: usize, record: &mut LayerRecord| {
+                    *record = filled[index].clone();
+                    Ok(())
+                };
+                planned.write_staging(&mut out, Some(&mut LayerStream { fill: &mut fill, align: 2 })).unwrap();
+                out.finish().unwrap();
+                assert!(w.into_inner() == want, "{} stage {stage}: streamed layers differ", case.name);
+            }
+        }
+        let file = testgen::small(Version::Psd, Compression::Raw);
+        let mut fill = |_: usize, record: &mut LayerRecord| {
+            record.channels.pop();
+            Ok(())
+        };
+        let e = file.write_streaming_to(&mut std::io::Cursor::new(Vec::new()), 4, &mut fill).unwrap_err();
+        assert_eq!(PsdError::from_io(e), PsdError::invalid("a streamed layer changed the size of its record"));
     }
 
     /// `encoded_len` is exactly what `to_bytes` writes, for every generated file and both layer

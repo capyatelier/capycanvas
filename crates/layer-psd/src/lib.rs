@@ -22,8 +22,7 @@ mod tests;
 
 pub use error::PsdImportError;
 pub use export::{
-    BakedLayerPixels, PsdBakedAssets, PsdExportOptions, build_psd_file, export_psd_bytes,
-    export_psd_to_writer,
+    BakedLayerPixels, PsdBakedAssets, PsdExportOptions, export_psd_bytes, export_psd_to_writer,
 };
 pub use export_report::{
     ExportChangeItem, ExportChangeKind, ExportReport, PSD_MAX_DIMENSION, PSD_MAX_EXTRA_CHANNELS,
