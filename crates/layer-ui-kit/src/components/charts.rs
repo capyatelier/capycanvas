@@ -808,7 +808,7 @@ pub fn properties_swatch_rect(right: f32, y: f32, m: &CapyMetrics) -> Rect {
 
 
 const COMPARE_SPRING: ctk::SpringParams = ctk::SpringParams::new(0.4, 1.0, 1150.0);
-const HELD_THUMB_GROWTH: f32 = 0.2;
+const HELD_THUMB_GROWTH: f32 = 0.4;
 
 #[derive(Clone, Copy)]
 pub struct ColorWheelHold<'a> {
@@ -844,13 +844,10 @@ fn paint_color_wheel_markers<T, O>(
     let mr = geom.marker_radius();
     let at = |p: [f32; 2]| [wheel_r.x + p[0], wheel_r.y + p[1]];
     let (ring, intensity) = (hold.share(ctx, ColorHeld::HueRing), hold.share(ctx, ColorHeld::Intensity));
-    let shares = CompareShares {
-        centered: hold.share(ctx, ColorHeld::Field),
-        finger: hold.share(ctx, ColorHeld::FingerField),
-        ring: ring + intensity,
-    };
+    let shares = CompareShares { centered: hold.share(ctx, ColorHeld::Field), finger: hold.share(ctx, ColorHeld::FingerField) };
     let (center, radius) = geom.compare_circle(colors.wheel_marker(&geom), shares);
-    let before = hold.hold.map_or(live, |held| opaque_linear(held.before));
+    let field_hold = hold.hold.filter(|held| matches!(held.held, ColorHeld::Field | ColorHeld::FingerField));
+    let before = field_hold.map_or(live, |held| opaque_linear(held.before));
     paint_split_marker(ctx, theme, at(center), radius, [live, before], headroom, rendition);
     let (hp, hs) = (colors.wheel_hue_marker(&geom, hue), colors.wheel_hue_color_in(hue, layer_core::color::RgbSpace::Srgb));
     let dec = |v: f32| layer_core::color::RgbSpace::Srgb.decode(f64::from(v)) as f32;
@@ -2276,7 +2273,7 @@ mod tests {
             }).collect::<Vec<_>>()
         };
         let grown = |held| match outline(held)[..] { [radius] => radius / arc.marker_radius, ref other => panic!("{held:?}: {other:?}") };
-        assert!((grown(ColorHeld::HueRing) - 1.).abs() < 1e-4 && (grown(ColorHeld::Intensity) - 1.2).abs() < 1e-4);
+        assert!((grown(ColorHeld::HueRing) - 1.).abs() < 1e-4 && (grown(ColorHeld::Intensity) - 1.4).abs() < 1e-4);
     }
 
     #[test]
@@ -2490,21 +2487,19 @@ mod tests {
         };
         let (idle, thumb) = painted(None);
         assert_eq!((idle.iter().filter(|(center, ..)| near(*center, marker)).count(), thumb), (1, 1.));
-        let inward = geom.compare_circle(marker, CompareShares { ring: 1., ..CompareShares::default() }).0;
-        assert!((inward[0] - marker[0]).hypot(inward[1] - marker[1]) > 1., "the default paint rests by the hue ring: {marker:?}");
-        for (held, at, hue_thumb, arc_thumb) in [
-            (ColorHeld::Field, marker, small, 1.),
-            (ColorHeld::FingerField, [marker[0], marker[1] + small - large], small, 1.),
-            (ColorHeld::HueRing, inward, small * 1.2, 1.),
-            (ColorHeld::Intensity, inward, small, 1.2),
-        ] {
+        for (held, at) in [(ColorHeld::Field, marker), (ColorHeld::FingerField, [marker[0], marker[1] + small - large])] {
             let (fills, thumb) = painted(Some(held));
             let split: Vec<_> = fills.iter().filter(|(center, radius, ..)| near(*center, at) && *radius == large).collect();
             assert_eq!(split.len(), 2, "{held:?}: the paint at press below, the live paint clipped to the top half: {fills:?}");
             assert_eq!(split[0].2, [1., 0., 0., 1.]);
             assert!(split[0].3.is_none() && split[1].3.is_some());
             assert_eq!(fills.len(), 3, "{held:?}: one circle and the hue thumb, no second marker on the pick: {fills:?}");
-            assert_eq!((fills[2].1, thumb), (hue_thumb, arc_thumb), "{held:?}: the hue thumb stays on top and the held thumb grows");
+            assert_eq!((fills[2].1, thumb), (small, 1.), "{held:?}: the hue thumb stays on top at its size");
+        }
+        for (held, hue_thumb, arc_thumb) in [(ColorHeld::HueRing, small * 1.4, 1.), (ColorHeld::Intensity, small, 1.4)] {
+            let (fills, thumb) = painted(Some(held));
+            assert_eq!((fills.len(), fills[0]), (2, idle[0]), "{held:?}: the field marker stays as it rests: {fills:?}");
+            assert_eq!((fills[1].1, thumb), (hue_thumb, arc_thumb), "{held:?}: only the held thumb grows");
         }
     }
 
@@ -2566,7 +2561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_fingers_circle_keeps_its_bottom_edge_and_a_held_ring_grows_its_thumb_with_the_circle_clear_of_it() {
+    fn a_fingers_circle_keeps_its_bottom_edge_and_a_held_ring_grows_only_its_thumb() {
         let geom = layer_ui::ColorWheelGeometry::new(240.).unwrap();
         let (marker, small) = (layer_ui::ColorState::default().wheel_marker(&geom), geom.marker_radius());
         for (ms, fill, _) in held_wheel_frames(false, ColorHeld::FingerField, 600) {
@@ -2574,11 +2569,9 @@ mod tests {
         }
         let ring = held_wheel_frames(false, ColorHeld::HueRing, 600);
         let thumb = |from: u64, to: u64| ring.iter().filter(|(ms, ..)| (from..to).contains(ms)).map(|(.., thumb)| *thumb).collect::<Vec<_>>();
-        assert!(thumb(8, 608).iter().any(|thumb| *thumb > small * 1.22), "the hue thumb bounces");
-        assert!(thumb(450, 608).iter().all(|thumb| (thumb - small * 1.2).abs() < 0.01) && thumb(1050, 1400).iter().all(|thumb| (thumb - small).abs() < 0.01));
-        let clear = |fill: &WheelFill| geom.inner - (fill.0[0] - geom.center[0]).hypot(fill.0[1] - geom.center[1]) - fill.1 - layer_ui::ColorWheelGeometry::MARKER_OUTLINE;
-        let resting: Vec<_> = ring.iter().filter(|(ms, ..)| (450..608).contains(ms)).map(|(_, fill, _)| clear(fill)).collect();
-        assert!(resting.iter().all(|clear| (clear - 4.).abs() < 0.05), "the circle rests 4 px clear of the hue ring: {resting:?}");
+        assert!(thumb(8, 608).iter().any(|thumb| *thumb > small * 1.44), "the hue thumb bounces");
+        assert!(thumb(450, 608).iter().all(|thumb| (thumb - small * 1.4).abs() < 0.01) && thumb(1050, 1400).iter().all(|thumb| (thumb - small).abs() < 0.01));
+        assert!(ring.iter().all(|(_, fill, _)| near(fill.0, marker) && fill.1 == small), "the field marker never moves or grows");
     }
 
     fn paint_with<F: FnOnce(&mut PaintCtx<'_, (), u8>, &CapyTheme)>(f: F) -> Vec<DrawCmd> {

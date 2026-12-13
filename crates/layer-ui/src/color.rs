@@ -153,8 +153,6 @@ impl ColorContactScope {
     }
 }
 
-const COMPARE_RING_MARGIN: f32 = 4.;
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize)]
 pub enum ColorHeld {
     #[default]
@@ -185,7 +183,6 @@ pub struct ColorHold {
 pub struct CompareShares {
     pub centered: f32,
     pub finger: f32,
-    pub ring: f32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1607,14 +1604,8 @@ impl ColorWheelGeometry {
         (self.center[0] * 2. * 0.12).min(24.).max(self.marker_radius() * 1.6)
     }
     pub fn compare_circle(&self, marker: [f32; 2], shares: CompareShares) -> ([f32; 2], f32) {
-        let (small, growth) = (self.marker_radius(), self.compare_radius() - self.marker_radius());
-        let (dx, dy) = (marker[0] - self.center[0], marker[1] - self.center[1]);
-        let reach = dx.hypot(dy);
-        let over = |radius: f32| (reach + radius + Self::MARKER_OUTLINE + COMPARE_RING_MARGIN - self.inner).max(0.);
-        let push = over(small + growth * shares.ring) - over(small) * (1. - shares.ring.clamp(0., 1.));
-        let lifted = [marker[0], marker[1] - growth * shares.finger];
-        let center = if push > 0. && reach > 0. { [lifted[0] - dx / reach * push, lifted[1] - dy / reach * push] } else { lifted };
-        (center, small + growth * (shares.centered + shares.finger + shares.ring))
+        let growth = self.compare_radius() - self.marker_radius();
+        ([marker[0], marker[1] - growth * shares.finger], self.marker_radius() + growth * (shares.centered + shares.finger))
     }
     pub fn disc_radius(&self) -> f32 {
         self.disc_radius
@@ -2206,16 +2197,13 @@ mod tests {
     }
 
     #[test]
-    fn the_comparison_stays_on_the_marker_keeps_a_fingers_bottom_edge_and_clears_the_hue_ring() {
+    fn the_comparison_stays_on_the_marker_and_keeps_a_fingers_bottom_edge() {
         for size in [114., 122., 128., 240., 300.] {
             let g = ColorWheelGeometry::new(size).unwrap();
             let (small, large) = (g.marker_radius(), g.compare_radius());
             assert_eq!(large, (size * 0.12).min(24.));
-            let middle = g.center;
-            let from_middle = |p: [f32; 2]| (p[0] - middle[0]).hypot(p[1] - middle[1]);
-            let gap = |(at, radius): ([f32; 2], f32)| g.inner - from_middle(at) - radius - ColorWheelGeometry::MARKER_OUTLINE;
             let corner = [g.square[0] + g.square[2], g.square[1]];
-            for marker in [middle, g.disc_marker([1., 1.]), g.disc_marker([0.5, 1.]), g.disc_marker([1., 0.25]), corner] {
+            for marker in [g.center, g.disc_marker([1., 1.]), g.disc_marker([0.5, 1.]), g.disc_marker([1., 0.25]), corner] {
                 assert_eq!(g.compare_circle(marker, CompareShares::default()), (marker, small), "{size}: the marker rests where it is");
                 for share in [-0.25, 0.3, 1., 1.25] {
                     let grown = small + (large - small) * share;
@@ -2223,19 +2211,7 @@ mod tests {
                     let (at, radius) = g.compare_circle(marker, CompareShares { finger: share, ..CompareShares::default() });
                     assert!(at[0] == marker[0] && radius == grown && (at[1] + radius - marker[1] - small).abs() < 1e-3, "{size} {share}: a finger's circle keeps its bottom edge one marker radius below the pick");
                 }
-                let mut last = marker;
-                for step in 0..=130 {
-                    let circle = g.compare_circle(marker, CompareShares { ring: step as f32 / 100., ..CompareShares::default() });
-                    assert!((circle.0[0] - last[0]).hypot(circle.0[1] - last[1]) < 0.5, "{size} {marker:?} {step}: no jump");
-                    last = circle.0;
-                    if step < 100 { continue; }
-                    assert!(gap(circle) >= 4. - 1e-3, "{size} {marker:?} {step}: {circle:?} is clear of the hue ring");
-                    let toward = (circle.0[0] - marker[0]) * (middle[1] - marker[1]) - (circle.0[1] - marker[1]) * (middle[0] - marker[0]);
-                    assert!(circle.0 == marker || ((gap(circle) - 4.).abs() < 1e-3 && toward.abs() < 1e-2 && from_middle(circle.0) < from_middle(marker)),
-                        "{size} {marker:?} {step}: it moves straight inward only as far as it takes: {circle:?}");
-                }
             }
-            assert_eq!(g.compare_circle(middle, CompareShares { ring: 1., ..CompareShares::default() }), (middle, large), "{size}");
         }
     }
 

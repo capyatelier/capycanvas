@@ -33,16 +33,15 @@ the wheel shrinks first, down to 128; then Palettes shrink to two rows and
 scroll; then the wheel shrinks to the smallest size it can draw, and Palettes
 take what is left.
 
-While a pen, mouse or finger holds the wheel's field, hue ring or intensity
-arc, the field marker grows into one circle with the paint being chosen on top
-and the paint at the press below. Under a pen or mouse it stays centered on the
-pick. Under a finger its bottom edge stays one marker radius below the pick, so
-it grows upward and shrinks back down without moving that edge. Holding the hue
-ring or intensity arc keeps it on the marker, moved inward only as far as it
-takes to clear the hue ring by 4 px, and grows the held thumb a little. It
-springs open past full size and closes under the marker's size; a contact that
-ends early turns it back from its current size. Lift or cancel shrinks it back
-as one color. The Color panel and the tool bubble's Color ring show it; Edit
+While a pen, mouse or finger holds the wheel's field, the field marker grows
+into one circle with the paint being chosen on top and the paint at the press
+below. Under a pen or mouse it stays centered on the pick. Under a finger its
+bottom edge stays one marker radius below the pick, so it grows upward and
+shrinks back down without moving that edge. It springs open past full size and
+closes under the marker's size; a contact that ends early turns it back from its
+current size. Lift or cancel shrinks it back as one color. Holding the hue ring
+or intensity arc leaves the field marker as it is and grows the held thumb by
+40% with the same spring. The Color panel and the tool bubble's Color ring show it; Edit
 Color already shows Current and New. `ColorHold` records what is held,
 `ColorWheelGeometry::compare_circle` places the circle, and the kit owns the
 spring and draws it.

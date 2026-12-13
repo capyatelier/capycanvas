@@ -433,7 +433,7 @@ mod tests {
                 host.update_snapshot(held.clone(), t);
                 host.build_scene(vp, 1., Some(true), t);
                 let grown = thumb(&host.build_scene(vp, 1., Some(true), t + 500_000_000), &held);
-                assert!(matches!((&resting[..], &grown[..]), ([rest], [grown]) if (grown / rest - 1.2).abs() < 1e-3), "holding the arc grows its thumb: {resting:?} {grown:?}");
+                assert!(matches!((&resting[..], &grown[..]), ([rest], [grown]) if (grown / rest - 1.4).abs() < 1e-3), "holding the arc grows its thumb: {resting:?} {grown:?}");
             }
         }
     }
