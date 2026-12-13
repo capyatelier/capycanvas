@@ -55,6 +55,7 @@ pub enum ClipLayerExtra {
     ToneAsPixels,
     Draft,
     BorderEffect,
+    Border { width: f64, rgb: [f32; 3] },
     DamagedMask,
     DamagedLayer,
     UnreadableLayer,
@@ -513,8 +514,20 @@ fn find_effect_payload<'a>(effect_info: &'a [u8], name: &str) -> Option<BinReade
     Some(BinReader::new(&effect_info[idx + needle.len()..]))
 }
 
-fn has_enabled_effect(effect_info: &[u8], name: &str) -> bool {
-    find_effect_payload(effect_info, name).and_then(|mut r| r.u32()).is_some_and(|v| v != 0)
+fn border_effect(effect_info: &[u8]) -> Option<ClipLayerExtra> {
+    let mut r = find_effect_payload(effect_info, "EffectEdge")?;
+    if r.u32()? == 0 {
+        return None;
+    }
+    let width = r.f64().filter(|w| w.is_finite() && *w > 0.0);
+    let channel = |v: u32| f32::from((v >> 24) as u8) / 255.0;
+    Some(match (width, r.u32(), r.u32(), r.u32()) {
+        (Some(width), Some(red), Some(green), Some(blue)) => ClipLayerExtra::Border {
+            width,
+            rgb: [channel(red), channel(green), channel(blue)],
+        },
+        _ => ClipLayerExtra::BorderEffect,
+    })
 }
 
 fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerExtra>, info: &[u8]) {
@@ -1313,7 +1326,7 @@ fn build_layer_record(
     if glow { blocks.extend([TaggedBlock::transparency_shapes(false), TaggedBlock::fill_opacity(clip_opacity(layer))]); }
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
-        if has_enabled_effect(ei, "EffectEdge") { extras.push(ClipLayerExtra::BorderEffect); }
+        extras.extend(border_effect(ei));
         let area = if flat_fill { fill_area(&mask, &meta.canvas) } else { rect };
         match find_effect_payload(ei, "EffectTone").map(|r| read_tone(r, meta.canvas.dpi)) {
             Some(Tone::Dots(screen)) if (if flat_fill { screen.has_fixed_density() } else { has_pixels && !screen.has_fixed_density() }) && !glow && layer_color(layer).is_none() && screen.draw(area, opacity, &mut channels, admission, cancelled)? => {

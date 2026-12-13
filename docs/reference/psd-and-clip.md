@@ -25,6 +25,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | Pass Through with Fill below 100%, styles, Blend If, or as a clip base holding an adjustment | An isolated group. |
 | Fill layer as a clip base | Wrapped in an isolated group. |
 | Text, smart objects, 3D, video, frames | The stored pixels. A smart object's filter mask is mixed in from the file's `FEid` data. |
+| Drop shadow, color overlay and solid stroke on a pixel, text or shape layer (`lfx2`, `lmfx`) | Pixel layers drawn from the layer's transparency and raster mask, named after the layer and effect, with its visibility and the effect's color, opacity and blend mode. Sizes are used as saved, not multiplied by the style's scale. With Layer Mask Hides Effects (`lmgm`) the mask also hides them. Shadows and outside strokes sit below the layer at the effect's opacity times the layer's, and a shadow leaves out the layer's own shape unless Layer Knocks Out Drop Shadow is off; overlays and inside strokes sit above it, clipped to it (or, on a clipped layer, joining its clipping run); a center stroke splits into both halves. Groups' styles, other styles and gradient or pattern strokes are reported. |
 | Shapes with solid fill and centered stroke | Vector layers, including a lone path set to Exclude Overlapping Shapes when it is a rectangle or has no fill; other shapes become pixels. |
 | Vector mask, density, feather | Painted into the layer mask. A disabled vector mask stays disabled, or reports as unrecognized data beside a pixel mask. |
 | Bitmap, Indexed, Duotone, Multichannel | One layer from the saved image. |
@@ -80,8 +81,11 @@ Compare, flattened-preview, report and layer-note behaviour.
   become live gradient fills, drawn from their settings when the file saved no
   render, while unsupported shapes, repeats or stop curves fall back to rendered
   pixels. A Gradient Map keeps its stops with straight blends between them and
-  reports as a close match. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not
-  imported` + layer note). A raster layer's Tone (`EffectTone`) with round
+  reports as a close match. Border (`EffectEdge`: on flag, width as a double,
+  then red, green and blue in each value's top byte) draws as an outline of
+  every pixel the layer shows at all, a pixel layer below the layer that the
+  layer mask also hides; a border on a folder, or one Capy can't read or draw,
+  reports under Not imported. A raster layer's Tone (`EffectTone`) with round
   dots, density from the layer's brightness, an angle that is a multiple of
   45° and the document's resolution is drawn into the layer's pixels
   (Converted). Each dot cell steps the screen period (resolution ÷ lines per
@@ -129,7 +133,8 @@ Compare, flattened-preview, report and layer-note behaviour.
   saved as pixels; clipped adjustments, fill clip bases and isolated Pass
   Through groups; Fill opacity folded into Opacity in normal modes; artboards as
   groups; Clip Studio draft layers as normal layers; textured Clip Studio vector
-  brushes drawn as plain strokes; color space conversions;
+  brushes drawn as plain strokes; layer styles and Clip Studio borders drawn as
+  separate layers; color space conversions;
   and close-match adjustments (Curves,
   Hue/Saturation, legacy Brightness/Contrast, Posterize, Threshold).
 

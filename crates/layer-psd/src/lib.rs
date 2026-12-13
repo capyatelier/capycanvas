@@ -1,6 +1,7 @@
 pub mod adjustments;
 pub mod clip;
 pub mod color;
+pub mod effects;
 pub mod error;
 pub mod export;
 pub mod export_report;

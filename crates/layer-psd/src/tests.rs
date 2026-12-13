@@ -7,7 +7,7 @@ use layer_core::{
     Attachment, BlendSpace, LayerBlend, MemoryBudget, OccurrenceContent, ResolutionUnit,
     authored::vector::{PaintEntry, ShapeKind},
     color::{ColorProfile, LayerColorMode, RgbSpace, SampleDepth},
-    raster::{RasterPlane, TileKey},
+    raster::{RasterPlane, TILE_SIZE, TileKey},
 };
 use psd_format::{
     BlendMode, ChannelData, ColorMode, Compression, Descriptor, GroupSpec, Header, ImageData,
@@ -1318,6 +1318,135 @@ fn styles_blending_flags_and_fill_opacity_special_modes_are_reported() {
         blend: "Color Burn".into()
     }));
     assert_eq!(outcome.report.marked_occurrence_ids().len(), 1);
+}
+
+#[test]
+fn stroke_drop_shadow_and_color_overlay_draw_as_layers_beside_their_source() {
+    let unit = |unit: &[u8; 4], value: f64| DVal::UnitFloat { unit: *unit, value };
+    let mode = |name: &str| DVal::Enumerated { type_id: Id::new("BlnM"), value: Id::new(name) };
+    let effect = |color: Descriptor, blend: &str, opacity: f64| {
+        Descriptor::new("null")
+            .with("enab", DVal::Boolean(true))
+            .with("present", DVal::Boolean(true))
+            .with("Md  ", mode(blend))
+            .with("Clr ", DVal::Descriptor(color))
+            .with("Opct", unit(b"#Prc", opacity))
+    };
+    let lfx = Descriptor::new("null")
+        .with("Scl ", unit(b"#Prc", 400.0))
+        .with("masterFXSwitch", DVal::Boolean(true))
+        .with(
+            "DrSh",
+            DVal::Descriptor(
+                effect(rgb_desc(0.0, 0.0, 0.0), "Mltp", 50.0)
+                    .with("uglg", DVal::Boolean(true))
+                    .with("lagl", unit(b"#Ang", 0.0))
+                    .with("Dstn", unit(b"#Pxl", 3.0))
+                    .with("Ckmt", unit(b"#Pxl", 0.0))
+                    .with("blur", unit(b"#Pxl", 0.0)),
+            ),
+        )
+        .with("SoFi", DVal::Descriptor(effect(rgb_desc(0.0, 0.0, 255.0), "normal", 100.0)))
+        .with(
+            "FrFX",
+            DVal::Descriptor(
+                effect(rgb_desc(0.0, 255.0, 0.0), "Nrml", 100.0)
+                    .with("Styl", DVal::Enumerated { type_id: Id::new("FStl"), value: Id::new("OutF") })
+                    .with("PntT", DVal::Enumerated { type_id: Id::new("FrFl"), value: Id::new("SClr") })
+                    .with("Sz  ", unit(b"#Pxl", 2.0)),
+            ),
+        );
+    let mut lfx2 = 0u32.to_be_bytes().to_vec();
+    lfx2.extend_from_slice(&VersionedDescriptor::new(lfx).to_bytes());
+
+    let mut builder =
+        PsdBuilder::new(24, 24).resource(ImageResource::new(res_ids::GLOBAL_ANGLE, 90i32.to_be_bytes().to_vec()));
+    let mut shape = LayerSpec::new("Shape", 8, 8, 6, 6, PixelData::Rgba8(vec![200; 6 * 6 * 4]));
+    shape.opacity = 204;
+    shape.extra_blocks.push(TaggedBlock::new(*b"lfx2", lfx2));
+    builder.push_layer(shape);
+    let mut tint = LayerSpec::new("Tint", 8, 8, 6, 6, PixelData::Rgba8(vec![90; 6 * 6 * 4]));
+    tint.clipping = true;
+    builder.push_layer(tint);
+    let source = Source::new(builder.to_bytes().unwrap());
+    let outcome = import_psd_source(source, "test.psd", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap();
+
+    let doc = &outcome.document;
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    let layers: Vec<_> = root.entries.iter().map(|h| doc.artwork.occurrences.get(*h).unwrap()).collect();
+    let summary: Vec<_> = layers.iter().map(|o| (o.name.as_ref(), o.attachment, o.blend)).collect();
+    assert_eq!(
+        summary,
+        [
+            ("Tint", Attachment::Clip, LayerBlend::Normal),
+            ("Shape Color Overlay", Attachment::Clip, LayerBlend::Normal),
+            ("Shape", Attachment::None, LayerBlend::Normal),
+            ("Shape Stroke", Attachment::None, LayerBlend::Normal),
+            ("Shape Drop Shadow", Attachment::None, LayerBlend::Multiply),
+        ]
+    );
+    let opacities: Vec<f32> = layers.iter().map(|o| (o.opacity * 100.0).round() / 100.0).collect();
+    assert_eq!(opacities, [1.0, 1.0, 0.8, 0.8, 0.4]);
+    assert_eq!(layers[3].offset, [4, 4]);
+    assert_eq!(layers[4].offset, [6, 9]);
+    assert_eq!(sample_paint_rgba(doc, layers[4], 10, 15), [0, 0, 0, 200]);
+    assert_eq!(sample_paint_rgba(doc, layers[4], 10, 12)[3], 43);
+
+    let drawn: Vec<_> = outcome
+        .report
+        .items
+        .iter()
+        .map(|i| (&i.kind, i.layer_name.as_deref()))
+        .collect();
+    assert_eq!(
+        drawn,
+        [
+            (&ReportKind::EffectAsLayer { style: StyleKind::DropShadow }, Some("Shape")),
+            (&ReportKind::EffectAsLayer { style: StyleKind::ColorOverlay }, Some("Shape")),
+            (&ReportKind::EffectAsLayer { style: StyleKind::Stroke }, Some("Shape")),
+        ]
+    );
+    assert!(!outcome.report.has_not_imported());
+
+    let reimported = export_and_reimport(&outcome);
+    let names: Vec<_> = root_occurrences(&reimported.document).iter().map(|o| o.name.to_string()).collect();
+    assert_eq!(names, ["Tint", "Shape Color Overlay", "Shape", "Shape Stroke", "Shape Drop Shadow"]);
+}
+
+#[test]
+fn a_raster_mask_shapes_a_stroke_and_hides_it_with_layer_mask_hides_effects() {
+    let unit = |unit: &[u8; 4], value: f64| DVal::UnitFloat { unit: *unit, value };
+    let stroke = Descriptor::new("null")
+        .with("enab", DVal::Boolean(true))
+        .with("Styl", DVal::Enumerated { type_id: Id::new("FStl"), value: Id::new("OutF") })
+        .with("PntT", DVal::Enumerated { type_id: Id::new("FrFl"), value: Id::new("SClr") })
+        .with("Md  ", DVal::Enumerated { type_id: Id::new("BlnM"), value: Id::new("Nrml") })
+        .with("Opct", unit(b"#Prc", 100.0))
+        .with("Sz  ", unit(b"#Pxl", 2.0))
+        .with("Clr ", DVal::Descriptor(rgb_desc(0.0, 255.0, 0.0)));
+    let lfx = Descriptor::new("null")
+        .with("masterFXSwitch", DVal::Boolean(true))
+        .with("FrFX", DVal::Descriptor(stroke));
+    let mut lfx2 = 0u32.to_be_bytes().to_vec();
+    lfx2.extend_from_slice(&VersionedDescriptor::new(lfx).to_bytes());
+    for (hides, alpha) in [(false, 255), (true, 0)] {
+        let mut builder = PsdBuilder::new(24, 24);
+        let mut shape = LayerSpec::new("Shape", 8, 8, 6, 6, PixelData::Rgba8(vec![200; 6 * 6 * 4]));
+        shape.mask = Some(psd_format::MaskSpec {
+            rect: Rect::from_xywh(4, 4, 7, 16),
+            default_color: 0,
+            data: vec![255; 7 * 16],
+            disabled: false,
+        });
+        shape.extra_blocks.push(TaggedBlock::new(*b"lfx2", lfx2.clone()));
+        shape.extra_blocks.push(TaggedBlock::new(*b"lmgm", vec![u8::from(hides), 0, 0, 0]));
+        builder.push_layer(shape);
+        let outcome = default_import(&builder.to_bytes().unwrap());
+        let doc = &outcome.document;
+        let stroke = root_occurrences(doc).into_iter().find(|o| o.name.as_ref() == "Shape Stroke").unwrap();
+        assert_eq!(sample_paint_rgba(doc, stroke, 6, 10), [0, 255, 0, 255]);
+        assert_eq!(sample_paint_rgba(doc, stroke, 12, 10)[3], alpha, "hides {hides}");
+    }
 }
 
 fn centered_stroke_vstk(fill_enabled: bool, width: DVal) -> TaggedBlock {
@@ -3161,6 +3290,26 @@ fn b4_vector_mask_intersect_compound_hole_and_off_canvas_feather_bounds() {
     assert!(sample_mask_u8(&out_off.document, occ_off, -10, 6) > 200);
     let halo = sample_mask_u8(&out_off.document, occ_off, -17, 6);
     assert!(halo > 0 && halo < 255, "expected feathered halo, got {halo}");
+}
+
+pub(crate) fn sample_paint_rgba(doc: &layer_core::Document, occ: &layer_core::Occurrence, doc_x: i64, doc_y: i64) -> [u8; 4] {
+    let OccurrenceContent::Paint(handle) = occ.content else { panic!("expected paint occurrence") };
+    let paint = doc.artwork.paint.get(handle).unwrap();
+    let lx = doc_x - occ.offset[0];
+    let ly = doc_y - occ.offset[1];
+    if lx < 0 || ly < 0 || lx >= i64::from(paint.domain[0]) || ly >= i64::from(paint.domain[1]) {
+        return [0, 0, 0, 0];
+    }
+    let tx = (lx as u32) / TILE_SIZE;
+    let ty = (ly as u32) / TILE_SIZE;
+    let rx = (lx as usize) % (TILE_SIZE as usize);
+    let ry = (ly as usize) % (TILE_SIZE as usize);
+    let key = TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] };
+    let Some(data) = paint.raster.try_data().map(|r| r.unwrap()) else { return [0, 0, 0, 0] };
+    let Some(tile) = data.tiles.get(&key) else { return [0, 0, 0, 0] };
+    let raw = tile.wait_backing().unwrap().decode_on_worker().unwrap();
+    let idx = (ry * (TILE_SIZE as usize) + rx) * 4;
+    [raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]
 }
 
 fn root_occurrences(doc: &layer_core::Document) -> Vec<&layer_core::Occurrence> {

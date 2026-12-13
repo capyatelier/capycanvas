@@ -29,8 +29,10 @@ then the whole corpus; a dash means only real artwork was traced.
 
 | Gap | Capy today | Files | What parity needs |
 | --- | --- | ---: | --- |
-| Photoshop layer styles: drop shadow, color overlay, stroke, gradient overlay, bevel and emboss, pattern overlay, outer and inner glow, inner shadow, satin | Not drawn; reported by name | 6 / 284 | Live layer effects, or baked effect layers that stay in step with their source |
-| Clip Studio Border (`EffectEdge`) | Not drawn; reported | 9 / 11 | The same outline effect as Photoshop's stroke |
+| Photoshop layer styles: gradient overlay, bevel and emboss, pattern overlay, outer and inner glow, inner shadow, satin; gradient and pattern strokes; any style on a group | Not drawn; reported by name | 5 / – | Live layer effects, or baked effect layers that stay in step with their source |
+| Clip Studio Border on a folder | Not drawn; reported | 3 / – | An outline around the folder's merged result |
+| Color overlay or inside stroke on a layer with Fill below 100% or a blend mode other than Normal | Clipped to the layer, so they take its Fill and blend mode | – | Overlays blended on their own, as Photoshop does with Blend Interior Effects as Group off |
+| Photoshop outside stroke around a layer that is only faintly visible over a wide area, such as under a soft mask | Outlined where the layer is at least half visible | 0 / – | Photoshop outlines everything the layer leaves visible at all |
 | Fill below 100% on the eight special modes (Linear Dodge, Linear Burn, Color Dodge, Color Burn, Vivid Light, Linear Light, Hard Mix, Difference) | Folded into opacity; reported | 1 / 166 | A Fill value on layers, separate from Opacity, that scales the source toward the mode's neutral color |
 | Opacity below 100% on Photoshop glow dodges (Transparency Shapes Layer off) | Applied inside the glow, where Photoshop fades after it; reported | 2 / 71 | The same separate Fill |
 | Transparency Shapes Layer off outside Linear Dodge and Color Dodge; knockout; Blend If | Ignored; reported | 1 / 46, 0 / 26, 1 / 9 | Their blending rules |
@@ -60,6 +62,7 @@ These import looking right but lose the ability to edit something.
 | Text layers (PSD and Clip) | Stored pixels, or missing and reported when none were saved | 49 / 211 | Live text, after the [text format](text-format-spec.md) ships; text without pixels then draws |
 | Vector masks | Painted into the layer mask | 150 / 187 | Live vector masks |
 | Smart objects and smart filters | Stored pixels; filter masks mixed in | 4 / 86 | Embedded or linked sources with live filters |
+| Photoshop drop shadow, color overlay and solid stroke; Clip Studio Border | Pixel layers beside their layer, drawn at import, that don't follow later edits | 8 / – | Live layer effects |
 | Clip Studio vector layers with a stored render | Stored pixels | – | Editable Capy vector layers |
 | Clip Studio comic frames | Frame lines as a pixel layer above the panel | 6 / 8 | Editable panels and frame lines, with the comics feature |
 | Clip Studio animation | The saved frame's cel shows and the others are hidden | 48 / 63 | Cels and timing, with the animation feature |

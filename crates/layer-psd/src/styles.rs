@@ -70,40 +70,32 @@ fn has_non_default_blend_if(rec: &LayerRecord) -> bool {
     raw.as_chunks::<8>().0.iter().any(|chunk| chunk != &default_pair)
 }
 
-fn detect_enabled_styles(rec: &LayerRecord) -> Vec<StyleKind> {
-    let mut styles = Vec::new();
+pub(crate) fn object_effects_descriptor(rec: &LayerRecord) -> Option<Descriptor> {
     let limits = ParseLimits {
         max_descriptor_items: MAX_STYLE_DESCRIPTOR_ITEMS,
         max_list_items: MAX_STYLE_DESCRIPTOR_ITEMS,
     };
-
-    let mut found_object_effects = false;
-    for key in [b"lmfx", b"lfx2", b"lfxs"] {
-        let Some(block) = rec.block(key) else {
-            continue;
-        };
-        let desc = parse_lfx_descriptor(&block.data).or_else(|| {
+    [b"lmfx", b"lfx2", b"lfxs"].into_iter().find_map(|key| {
+        let block = rec.block(key)?;
+        parse_lfx_descriptor(&block.data).or_else(|| {
             block
                 .descriptor_prefix_recovering_versions_with_limits(limits)
                 .and_then(Result::ok)
-        });
-        let Some(desc) = desc else {
-            continue;
-        };
-        found_object_effects = true;
-        if desc.get_bool("masterFXSwitch") == Some(false) {
-            return Vec::new();
+        })
+    })
+}
+
+fn detect_enabled_styles(rec: &LayerRecord) -> Vec<StyleKind> {
+    let mut styles = Vec::new();
+    match object_effects_descriptor(rec) {
+        Some(desc) if desc.get_bool("masterFXSwitch") == Some(false) => {}
+        Some(desc) => collect_descriptor_styles(&desc, &mut styles),
+        None => {
+            if let Some(block) = rec.block(b"lrFX") {
+                collect_legacy_lrfx_styles(&block.data, &mut styles);
+            }
         }
-        collect_descriptor_styles(&desc, &mut styles);
-        break;
     }
-
-    if !found_object_effects
-        && let Some(block) = rec.block(b"lrFX")
-    {
-        collect_legacy_lrfx_styles(&block.data, &mut styles);
-    }
-
     styles
 }
 
@@ -160,7 +152,7 @@ fn collect_descriptor_styles(desc: &Descriptor, out: &mut Vec<StyleKind>) {
     }
 }
 
-fn is_effect_enabled(desc: &Descriptor) -> bool {
+pub(crate) fn is_effect_enabled(desc: &Descriptor) -> bool {
     let enabled = desc.get_bool("enab").unwrap_or(false);
     let present = desc.get_bool("present").unwrap_or(true);
     enabled && present

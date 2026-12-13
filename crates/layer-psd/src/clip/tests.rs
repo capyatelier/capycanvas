@@ -10,6 +10,7 @@ use crate::{
     import::import_psd_non_seekable_in,
     import_psd_bytes, import_psd_flattened_image, import_psd_flattened_image_from_reader,
     sqlite::{SqliteLimits, SqliteReadError, Value as SqlValue, has_csp_schema, open, test_database},
+    tests::sample_paint_rgba,
 };
 use layer_core::{
     EffectValue, LayerBlend,
@@ -26,26 +27,6 @@ use std::{
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
 };
-
-fn sample_paint_rgba(doc: &layer_core::Document, occ: &layer_core::Occurrence, doc_x: i64, doc_y: i64) -> [u8; 4] {
-    let OccurrenceContent::Paint(handle) = occ.content else { panic!("expected paint occurrence") };
-    let paint = doc.artwork.paint.get(handle).unwrap();
-    let lx = doc_x - occ.offset[0];
-    let ly = doc_y - occ.offset[1];
-    if lx < 0 || ly < 0 || lx >= i64::from(paint.domain[0]) || ly >= i64::from(paint.domain[1]) {
-        return [0, 0, 0, 0];
-    }
-    let tx = (lx as u32) / TILE_SIZE;
-    let ty = (ly as u32) / TILE_SIZE;
-    let rx = (lx as usize) % (TILE_SIZE as usize);
-    let ry = (ly as usize) % (TILE_SIZE as usize);
-    let key = TileKey { plane: RasterPlane::Color, coordinate: [tx, ty] };
-    let Some(data) = paint.raster.try_data().map(|r| r.unwrap()) else { return [0, 0, 0, 0] };
-    let Some(tile) = data.tiles.get(&key) else { return [0, 0, 0, 0] };
-    let raw = tile.wait_backing().unwrap().decode_on_worker().unwrap();
-    let idx = (ry * (TILE_SIZE as usize) + rx) * 4;
-    [raw[idx], raw[idx + 1], raw[idx + 2], raw[idx + 3]]
-}
 
 fn sample_mask_u8(doc: &layer_core::Document, occ: &layer_core::Occurrence, doc_x: i64, doc_y: i64) -> u8 {
     let mask_use = occ.mask.as_ref().expect("occurrence has mask");
@@ -1149,7 +1130,68 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
         .filter(|i| i.layer_name.as_deref() == Some("Border + Tone"))
         .map(|i| &i.kind)
         .collect();
-    assert_eq!(border_tone_rows, [&ReportKind::BorderEffect, &ReportKind::ToneEffect]);
+    assert_eq!(border_tone_rows, [&ReportKind::ToneEffect]);
+    assert!(outcome.report.items_in(ReportGroup::Converted).any(|i| {
+        i.kind == ReportKind::BorderAsLayer && i.layer_name.as_deref() == Some("Border + Tone")
+    }));
+}
+
+#[test]
+fn clip_border_draws_as_an_outline_layer_below_its_source() {
+    const N: usize = 256 * 256;
+    let mut raw = vec![0u8; 5 * N];
+    for y in 100..110 {
+        for x in 100..110 {
+            raw[y * 256 + x] = 255;
+            let b = N + (y * 256 + x) * 4;
+            raw[b..b + 4].copy_from_slice(&[0, 0, 200, 255]);
+        }
+    }
+    for x in 100..105 {
+        raw[110 * 256 + x] = 40;
+        let b = N + (110 * 256 + x) * 4;
+        raw[b..b + 4].copy_from_slice(&[0, 0, 200, 255]);
+    }
+    let mask: Vec<u8> = (0..N).map(|i| if i % 256 < 105 { 255 } else { 0 }).collect();
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_raster(10, 256, 256, &[Some(zip_compress(&raw))], false, false);
+    b.add_raster(11, 256, 256, &[Some(zip_compress(&mask))], true, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut ink = TestLayer::base(2, "Ink");
+    ink.render_mipmap = 10;
+    ink.mask_mipmap = 11;
+    ink.visibility = 3;
+    ink.opacity = 128;
+    ink.effect_info = Some(make_effect_blob(Some((true, 3.0, [255, 0, 0])), None));
+    b.layers = vec![root, ink];
+    let outcome = import_psd_bytes(&b.build(), "border.clip", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap();
+
+    let doc = &outcome.document;
+    let find = |name: &str| {
+        doc.artwork.occurrences.iter().find_map(|(h, _, o)| (o.name.as_ref() == name).then_some((h, o))).unwrap()
+    };
+    let (ink_handle, ink_occ) = find("Ink");
+    let (border_handle, border) = find("Ink Border");
+    let stack = doc.artwork.stacks.iter().find_map(|(_, _, s)| s.entries.contains(&ink_handle).then_some(s)).unwrap();
+    assert_eq!(stack.entries, [ink_handle, border_handle]);
+    assert_eq!(border.opacity, ink_occ.opacity);
+    assert_eq!(sample_paint_rgba(doc, ink_occ, 104, 104), [200, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(doc, border, 104, 104)[3], 0);
+    assert_eq!(sample_paint_rgba(doc, border, 104, 99), [255, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(doc, border, 104, 97), [255, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(doc, border, 104, 96)[3], 0);
+    assert_eq!(sample_paint_rgba(doc, border, 99, 104), [255, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(doc, border, 106, 104)[3], 0);
+    assert_eq!(sample_paint_rgba(doc, border, 106, 99)[3], 0);
+    assert_eq!(sample_paint_rgba(doc, border, 97, 97)[3], 0);
+    assert_eq!(sample_paint_rgba(doc, border, 104, 113), [255, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(doc, border, 104, 114)[3], 0);
+    assert_eq!(
+        outcome.report.items.iter().map(|i| (&i.kind, i.layer_name.as_deref())).collect::<Vec<_>>(),
+        [(&ReportKind::BorderAsLayer, Some("Ink"))]
+    );
 }
 
 #[test]

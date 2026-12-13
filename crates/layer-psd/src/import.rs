@@ -1,6 +1,10 @@
 use crate::{
     adjustments::{AdjustmentParseResult, find_adjustment_or_fill_key, is_fill_key, parse_adjustment_or_fill},
     color::PsdColorPlan,
+    effects::{
+        EffectPlacement, EffectShape, LayerEffect, OutlinePosition, draw_effect, photoshop_effects,
+        source_alpha,
+    },
     error::PsdImportError,
     inventory::{
         BlendClassification, LayerBlockKind, ResourceKind, SectionClassification,
@@ -16,7 +20,7 @@ use crate::{
         decode_layer_paint_source, decode_saved_composite, layer_has_stored_pixels,
     },
     report::{
-        DocumentExtrasCounts, ImportReport, PsdImportOutcome, ReportKind, SavedComposite,
+        DocumentExtrasCounts, ImportReport, PsdImportOutcome, ReportKind, SavedComposite, StyleKind,
     },
     smart::{SmartFilterCache, SmartFilterMaskLookup},
     styles::{LayerEffectsAndBlendInfo, inspect_layer_effects_and_blending},
@@ -58,8 +62,8 @@ fn keep_import_resource(id: u16, data_len: u64, skipped: &mut SkippedResourceExt
             }
             false
         }
-        1005 | 1006 | 1007 | 1026 | 1028 | 1032 | 1038 | 1039 | 1045 | 1047 | 1050 | 1053
-        | 1057 | 1058 | 1060 | 1065 | 1067 | 1073 | 1077 | 1092 | 1097 => true,
+        1005 | 1006 | 1007 | 1026 | 1028 | 1032 | 1037 | 1038 | 1039 | 1045 | 1047 | 1050
+        | 1053 | 1057 | 1058 | 1060 | 1065 | 1067 | 1073 | 1077 | 1092 | 1097 => true,
         _ => false,
     }
 }
@@ -1600,6 +1604,20 @@ struct BuiltNode {
     is_pass_through_group: bool,
     is_clipped: bool,
     blends_clips_separately: bool,
+    effects: EffectNodes,
+}
+
+#[derive(Default)]
+struct EffectNodes {
+    below: Vec<BuiltNode>,
+    above: Vec<BuiltNode>,
+}
+
+#[derive(Default)]
+struct DrawnLayerEffects {
+    nodes: EffectNodes,
+    styles: Vec<StyleKind>,
+    border: bool,
 }
 
 struct TreeBuildContext<'a> {
@@ -1672,10 +1690,13 @@ impl TreeBuildContext<'_> {
                     }
                 }
                 SectionClassification::Layer | SectionClassification::Unknown(_) => {
-                    if let Some(node) = self.build_leaf_node(rec, layer_idx)?
+                    if let Some(mut node) = self.build_leaf_node(rec, layer_idx)?
                         && let Some(parent) = frame_stack.last_mut()
                     {
+                        let effects = std::mem::take(&mut node.effects);
+                        parent.extend(effects.below);
                         parent.push(node);
+                        parent.extend(effects.above);
                     }
                 }
             }
@@ -1812,7 +1833,7 @@ impl TreeBuildContext<'_> {
         }
 
         self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden, false);
 
         let handle = self
             .artwork
@@ -1830,6 +1851,7 @@ impl TreeBuildContext<'_> {
             is_pass_through_group,
             is_clipped,
             blends_clips_separately: blends_clips_separately(rec),
+            effects: EffectNodes::default(),
         })
     }
 
@@ -1856,6 +1878,7 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::ToneEffect
                     | ClipLayerExtra::ToneAsPixels
                     | ClipLayerExtra::BorderEffect
+                    | ClipLayerExtra::Border { .. }
                     | ClipLayerExtra::DamagedMask
                     | ClipLayerExtra::Draft
                     | ClipLayerExtra::Strokes(_) => None,
@@ -2091,7 +2114,7 @@ impl TreeBuildContext<'_> {
                     }
                     self.report_effects_and_blending(&effects_info, occ_id, &name, hidden);
                     self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden, false);
                     let eff_handle = self
                         .artwork
                         .effects
@@ -2144,6 +2167,7 @@ impl TreeBuildContext<'_> {
                         is_pass_through_group: false,
                         is_clipped: rec.clipping != 0,
                         blends_clips_separately: blends_clips_separately(rec),
+                        effects: EffectNodes::default(),
                     }));
                 }
                 AdjustmentParseResult::FallbackPixels(kind) => {
@@ -2291,9 +2315,7 @@ impl TreeBuildContext<'_> {
             .insert(PortableId::random(), decoded.paint)
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
 
-        self.report_effects_and_blending(effects_info, occ_id, &name, hidden);
-        self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
+        let effects = self.draw_and_report_layer_effects(rec, layer_idx, occ_id, &name, hidden, effects_info)?;
 
         let mut occ = Occurrence::new(OccurrenceContent::Paint(paint_handle), truncate_name(&name));
         occ.visible = !hidden;
@@ -2351,7 +2373,143 @@ impl TreeBuildContext<'_> {
             is_pass_through_group: false,
             is_clipped: rec.clipping != 0,
             blends_clips_separately: blends_clips_separately(rec),
+            effects,
         }))
+    }
+
+    fn draw_and_report_layer_effects(
+        &mut self,
+        rec: &LayerRecord,
+        layer_idx: usize,
+        occ_id: PortableId,
+        name: &str,
+        hidden: bool,
+        effects_info: &LayerEffectsAndBlendInfo,
+    ) -> Result<EffectNodes, PsdImportError> {
+        let drawn = self.draw_layer_effects(rec, layer_idx, occ_id, name, hidden)?;
+        let mut info = effects_info.clone();
+        info.styles.retain(|style| !drawn.styles.contains(style));
+        self.report_effects_and_blending(&info, occ_id, name, hidden);
+        self.report_unknown_blocks_on_kept_layer(rec, occ_id, name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, name, hidden, drawn.border);
+        Ok(drawn.nodes)
+    }
+
+    fn draw_layer_effects(
+        &mut self,
+        rec: &LayerRecord,
+        layer_idx: usize,
+        occ_id: PortableId,
+        name: &str,
+        hidden: bool,
+    ) -> Result<DrawnLayerEffects, PsdImportError> {
+        let mut drawn = DrawnLayerEffects::default();
+        let photoshop = photoshop_effects(rec, self.file, self.color_plan, self.linear_dodge);
+        let mut effects: Vec<(Option<StyleKind>, LayerEffect)> =
+            photoshop.drawable.into_iter().map(|(style, effect)| (Some(style), effect)).collect();
+        let clip_border = self.clip_extras.get(layer_idx).into_iter().flatten().find_map(|extra| match extra {
+            crate::clip::map::ClipLayerExtra::Border { width, rgb } => Some((*width, *rgb)),
+            _ => None,
+        });
+        if let Some((width, rgb)) = clip_border
+            && let Some(color) = self.color_plan.convert_source_rgb_swatch(rgb)
+        {
+            effects.push((
+                None,
+                LayerEffect {
+                    shape: EffectShape::Outline {
+                        position: OutlinePosition::Outside,
+                        size: width,
+                        inside_alpha: crate::effects::ANY_COVERAGE,
+                    },
+                    color,
+                    opacity: 1.0,
+                    blend: LayerBlend::Normal,
+                    mask_hides: true,
+                },
+            ));
+        }
+        if effects.is_empty() {
+            return Ok(drawn);
+        }
+        let source = match source_alpha(rec, self.file, self.budget_bytes, self.cancelled) {
+            Ok(Some(source)) => source,
+            Err(PsdImportError::Cancelled) => return Err(PsdImportError::Cancelled),
+            Ok(None) | Err(_) => return Ok(drawn),
+        };
+        let source_clipped = rec.clipping != 0;
+        let source_opacity = f32::from(rec.opacity) / 255.0;
+        let mut undrawn = photoshop.undrawable;
+        for (style, effect) in effects {
+            let parts = match draw_effect(
+                &effect,
+                &source,
+                source_clipped,
+                self.color_plan,
+                self.max_dim,
+                self.budget_bytes,
+                self.cancelled,
+            ) {
+                Ok(parts) => parts,
+                Err(PsdImportError::Cancelled) => return Err(PsdImportError::Cancelled),
+                Err(_) => Vec::new(),
+            };
+            if parts.is_empty() {
+                undrawn.extend(style);
+                continue;
+            }
+            let label = style.map_or("Border", effect_layer_label);
+            for part in parts {
+                let inside_source = part.placement == EffectPlacement::Above && !source_clipped;
+                let paint = self
+                    .artwork
+                    .paint
+                    .insert(PortableId::random(), part.paint)
+                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+                let effect_name = format!("{name} {label}");
+                let mut occ = Occurrence::new(OccurrenceContent::Paint(paint), truncate_name(&effect_name));
+                occ.visible = !hidden;
+                occ.opacity = if inside_source { effect.opacity } else { effect.opacity * source_opacity };
+                occ.blend = effect.blend;
+                occ.offset = part.offset;
+                let id = PortableId::random();
+                let handle = self
+                    .artwork
+                    .occurrences
+                    .insert(id, occ)
+                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+                let node = BuiltNode {
+                    handle,
+                    id,
+                    name: effect_name,
+                    hidden,
+                    is_adjustment: false,
+                    is_fill_generator: false,
+                    is_pass_through_group: false,
+                    is_clipped: source_clipped || part.placement == EffectPlacement::Above,
+                    blends_clips_separately: false,
+                    effects: EffectNodes::default(),
+                };
+                match part.placement {
+                    EffectPlacement::Below => drawn.nodes.below.push(node),
+                    EffectPlacement::Above => drawn.nodes.above.push(node),
+                }
+            }
+            let kind = match style {
+                Some(style) if !drawn.styles.contains(&style) => {
+                    drawn.styles.push(style);
+                    ReportKind::EffectAsLayer { style }
+                }
+                Some(_) => continue,
+                None => {
+                    drawn.border = true;
+                    ReportKind::BorderAsLayer
+                }
+            };
+            self.report.push_layer(kind, Some(occ_id), name.to_string(), hidden);
+        }
+        drawn.styles.retain(|style| !undrawn.contains(style));
+        Ok(drawn)
     }
 
     fn report_unknown_blocks_on_kept_layer(
@@ -2393,9 +2551,7 @@ impl TreeBuildContext<'_> {
             .vectors
             .insert(PortableId::random(), vector)
             .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-        self.report_effects_and_blending(effects_info, occ_id, &name, hidden);
-        self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
+        let effects = self.draw_and_report_layer_effects(rec, layer_idx, occ_id, &name, hidden, effects_info)?;
         let mut occ = Occurrence::new(OccurrenceContent::Vector(vec_handle), truncate_name(&name));
         occ.visible = !hidden;
         occ.opacity = opacity;
@@ -2438,6 +2594,7 @@ impl TreeBuildContext<'_> {
             is_pass_through_group: false,
             is_clipped: rec.clipping != 0,
             blends_clips_separately: blends_clips_separately(rec),
+            effects,
         })
     }
 
@@ -2447,6 +2604,7 @@ impl TreeBuildContext<'_> {
         occ_id: PortableId,
         name: &str,
         hidden: bool,
+        border_drawn: bool,
     ) {
         use crate::clip::map::ClipLayerExtra;
         let Some(extras) = self.clip_extras.get(layer_idx) else {
@@ -2457,6 +2615,7 @@ impl TreeBuildContext<'_> {
                 ClipLayerExtra::ToneEffect => Some(ReportKind::ToneEffect),
                 ClipLayerExtra::ToneAsPixels => Some(ReportKind::ToneAsPixels),
                 ClipLayerExtra::BorderEffect => Some(ReportKind::BorderEffect),
+                ClipLayerExtra::Border { .. } if !border_drawn => Some(ReportKind::BorderEffect),
                 ClipLayerExtra::DamagedMask => Some(ReportKind::DamagedMaskSkipped),
                 ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 ClipLayerExtra::Draft => Some(ReportKind::DraftLayerShown),
@@ -2722,6 +2881,7 @@ impl TreeBuildContext<'_> {
             is_pass_through_group: false,
             is_clipped: false,
             blends_clips_separately: false,
+            effects: EffectNodes::default(),
         })
     }
 
@@ -2793,7 +2953,23 @@ impl TreeBuildContext<'_> {
             is_pass_through_group: false,
             is_clipped: false,
             blends_clips_separately: false,
+            effects: EffectNodes::default(),
         })
+    }
+}
+
+fn effect_layer_label(style: StyleKind) -> &'static str {
+    match style {
+        StyleKind::DropShadow => "Drop Shadow",
+        StyleKind::InnerShadow => "Inner Shadow",
+        StyleKind::OuterGlow => "Outer Glow",
+        StyleKind::InnerGlow => "Inner Glow",
+        StyleKind::BevelEmboss => "Bevel & Emboss",
+        StyleKind::Satin => "Satin",
+        StyleKind::ColorOverlay => "Color Overlay",
+        StyleKind::GradientOverlay => "Gradient Overlay",
+        StyleKind::PatternOverlay => "Pattern Overlay",
+        StyleKind::Stroke => "Stroke",
     }
 }
 
