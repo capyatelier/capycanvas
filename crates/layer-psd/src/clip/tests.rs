@@ -735,6 +735,13 @@ fn sqlite_reader_overflow_limits_and_cancellation() {
     let tight_value = SqliteLimits { max_rows: 10, max_payload_bytes: 1 << 20, max_value_bytes: 4096, max_live_bytes: 1 << 20 };
     assert_eq!(db.table_limited("Canvas", tight_value, &cancel), Err(SqliteReadError::LimitExceeded));
 
+    let mut looped = db_bytes.clone();
+    let last_overflow_page = looped.len() / 16384;
+    let link_at = (last_overflow_page - 1) * 16384;
+    looped[link_at..link_at + 4].copy_from_slice(&(last_overflow_page as u32).to_be_bytes());
+    let looped_rows = open(&looped).unwrap().table_limited("Canvas", SqliteLimits::with_budget(1 << 20), &cancel).unwrap().unwrap().rows;
+    assert_eq!(looped_rows.len(), 1, "a row whose overflow chain goes on past its payload is dropped");
+
     cancel.store(true, std::sync::atomic::Ordering::Relaxed);
     assert_eq!(db.table_limited("Canvas", SqliteLimits::with_budget(1 << 20), &cancel), Err(SqliteReadError::Cancelled));
 }

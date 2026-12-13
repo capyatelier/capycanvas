@@ -218,6 +218,7 @@ impl Database<'_> {
                 cur = match be32(over, 0) { Some(p) => p, None => return Ok(None) };
                 hops += 1;
             }
+            if cur != 0 { return Ok(None); }
         }
         allowance.live = allowance.live.checked_sub(len).ok_or(SqliteReadError::LimitExceeded)?;
         *payload_budget = payload_budget.saturating_sub(len.max(1));
