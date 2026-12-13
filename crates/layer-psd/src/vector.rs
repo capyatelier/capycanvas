@@ -5,7 +5,7 @@ use crate::{
     limits::{check_cancelled, try_alloc_zeroed},
 };
 use layer_core::authored::vector::{
-    Anchor, AnchorKind, Cap, Fill, FillRule, ItemId, Join, LiveShape, Paint, PaintEntry,
+    Anchor, AnchorKind, Cap, Fill, ItemId, Join, LiveShape, Paint, PaintEntry,
     PathGeometry, PathItem, Record, ShapeKind, Stroke, Style, Subpath, VectorObject,
 };
 use psd_format::{
@@ -128,12 +128,10 @@ pub fn try_build_vector_shape(
     }
 
     let psd_subpaths = vmask.path.subpaths();
-    if psd_subpaths.is_empty() {
-        return None;
-    }
-    if psd_subpaths
-        .iter()
-        .any(|sp| sp.knots.is_empty() || !matches!(sp.operation, -1 | 1))
+    let components = path_components(&psd_subpaths);
+    if components.is_empty()
+        || components.iter().any(|c| c.op != 1)
+        || psd_subpaths.iter().any(|sp| sp.knots.is_empty())
     {
         return None;
     }
@@ -161,6 +159,9 @@ pub fn try_build_vector_shape(
     }
 
     if stroke_enabled {
+        if components.len() > 1 {
+            return None;
+        }
         let stroke_desc = vstk.as_ref()?;
         let stroke = parse_centered_solid_stroke(stroke_desc, color_plan)?;
         entries.push(PaintEntry::Stroke(stroke));
@@ -172,38 +173,39 @@ pub fn try_build_vector_shape(
 
     let width = f64::from(canvas_size[0]);
     let height = f64::from(canvas_size[1]);
-    let mut subpaths = Vec::with_capacity(psd_subpaths.len());
-    for sp in &psd_subpaths {
-        let mut anchors = Vec::with_capacity(sp.knots.len());
-        for knot in &sp.knots {
-            let ax = knot.anchor.0 * width;
-            let ay = knot.anchor.1 * height;
-            let in_dx = knot.pre.0 * width - ax;
-            let in_dy = knot.pre.1 * height - ay;
-            let out_dx = knot.post.0 * width - ax;
-            let out_dy = knot.post.1 * height - ay;
-            let kind = if knot.linked {
-                AnchorKind::SMOOTH
-            } else {
-                AnchorKind::CORNER
-            };
-            anchors.push(Anchor::new([ax, ay], [in_dx, in_dy], [out_dx, out_dy], kind));
-        }
-        subpaths.push(Subpath::new(&anchors, sp.closed));
-    }
-
-    let geometry = Arc::new(PathGeometry::new(subpaths).ok()?);
     let style = Arc::new(Style::new(entries));
-    let mut item = PathItem::new(ItemId(1), geometry, style);
-    item.fill_rule = FillRule::NonZero;
-
-    if psd_subpaths.len() == 1
-        && let Some(live) = try_parse_vogk_live_shape(rec)
-    {
-        item.shape = Some(Arc::new(live));
+    let mut records = Vec::with_capacity(components.len());
+    for (id, component) in (1..).zip(&components) {
+        let mut subpaths = Vec::with_capacity(component.subpaths.len());
+        for sp in &component.subpaths {
+            let mut anchors = Vec::with_capacity(sp.knots.len());
+            for knot in &sp.knots {
+                let ax = knot.anchor.0 * width;
+                let ay = knot.anchor.1 * height;
+                let in_dx = knot.pre.0 * width - ax;
+                let in_dy = knot.pre.1 * height - ay;
+                let out_dx = knot.post.0 * width - ax;
+                let out_dy = knot.post.1 * height - ay;
+                let kind = if knot.linked {
+                    AnchorKind::SMOOTH
+                } else {
+                    AnchorKind::CORNER
+                };
+                anchors.push(Anchor::new([ax, ay], [in_dx, in_dy], [out_dx, out_dy], kind));
+            }
+            subpaths.push(Subpath::new(&anchors, sp.closed));
+        }
+        let geometry = Arc::new(PathGeometry::new(subpaths).ok()?);
+        let mut item = PathItem::new(ItemId(id), geometry, Arc::clone(&style));
+        if psd_subpaths.len() == 1
+            && let Some(live) = try_parse_vogk_live_shape(rec)
+        {
+            item.shape = Some(Arc::new(live));
+        }
+        records.push(Record::Path(item));
     }
 
-    let vector = VectorObject::from_records(vec![Record::Path(item)]);
+    let vector = VectorObject::from_records(records);
     vector.validate().ok()?;
     Some(vector)
 }
@@ -379,6 +381,25 @@ pub fn vector_mask_default_coverage(vmask: &ParsedVectorMask) -> f32 {
     if vmask.inverted { 1.0 - base } else { base }
 }
 
+struct PathComponent<'a> {
+    op: i16,
+    subpaths: Vec<&'a PsdSubpath>,
+}
+
+fn path_components(subpaths: &[PsdSubpath]) -> Vec<PathComponent<'_>> {
+    let mut components: Vec<PathComponent<'_>> = Vec::new();
+    for sp in subpaths {
+        match components.last_mut() {
+            Some(component) if sp.operation == -1 => component.subpaths.push(sp),
+            _ => components.push(PathComponent {
+                op: if sp.operation == -1 { 1 } else { sp.operation },
+                subpaths: vec![sp],
+            }),
+        }
+    }
+    components
+}
+
 struct VectorComponent {
     op: i16,
     contours: Vec<Vec<[f64; 2]>>,
@@ -407,35 +428,27 @@ pub fn rasterize_vector_mask(
     let subpaths = vmask.path.subpaths();
 
     let mut components: Vec<VectorComponent> = Vec::new();
-    for sp in &subpaths {
-        if sp.knots.len() < 2 {
+    for component in path_components(&subpaths) {
+        let contours: Vec<Vec<[f64; 2]>> = component
+            .subpaths
+            .iter()
+            .filter(|sp| sp.knots.len() >= 2)
+            .map(|sp| flatten_psd_subpath(sp, cw, ch))
+            .filter(|pts| pts.len() >= 3)
+            .collect();
+        if contours.is_empty() {
             continue;
         }
-        let pts = flatten_psd_subpath(sp, cw, ch);
-        if pts.len() < 3 {
-            continue;
-        }
-        let mut cmin_y = f64::INFINITY;
-        let mut cmax_y = f64::NEG_INFINITY;
-        for p in &pts {
-            cmin_y = cmin_y.min(p[1]);
-            cmax_y = cmax_y.max(p[1]);
-        }
-        if sp.operation == -1
-            && let Some(prev) = components.last_mut()
-        {
-            prev.min_y = prev.min_y.min(cmin_y);
-            prev.max_y = prev.max_y.max(cmax_y);
-            prev.contours.push(pts);
-        } else {
-            let op = if sp.operation == -1 { 1 } else { sp.operation };
-            components.push(VectorComponent {
-                op,
-                contours: vec![pts],
-                min_y: cmin_y,
-                max_y: cmax_y,
-            });
-        }
+        let (min_y, max_y) = contours
+            .iter()
+            .flatten()
+            .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
+        components.push(VectorComponent {
+            op: component.op,
+            contours,
+            min_y,
+            max_y,
+        });
     }
 
     let mut mask = try_alloc_zeroed::<f32>(pixel_count, budget_bytes)?;

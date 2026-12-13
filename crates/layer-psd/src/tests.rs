@@ -2914,6 +2914,33 @@ fn shape_with_softened_vector_mask_keeps_its_fill_outside_the_path() {
     assert!(edge > 0 && edge < 128, "expected a feathered edge, got {edge}");
 }
 
+fn shape_fill_covers(out: &crate::PsdImportOutcome, point: [f64; 2]) -> bool {
+    let OccurrenceContent::Vector(handle) = root_occurrences(&out.document)[0].content else {
+        panic!("expected a vector shape, report {:?}", out.report.items);
+    };
+    let vector = out.document.artwork.vectors.get(handle).unwrap();
+    vector.paths().any(|(_, item)| item.hit(point, 0.0))
+}
+
+#[test]
+fn combined_shape_components_fill_their_union() {
+    let mut records = make_rect_records(0.125, 0.125, 0.625, 0.625, 1, false);
+    records.extend(make_rect_records(0.375, 0.375, 0.875, 0.875, 1, true));
+    let file = single_layer_file_with_blocks(
+        16,
+        16,
+        "Combined",
+        vec![vmsk_block(&PathData { records }, 0), soco_block(255.0, 0.0, 0.0)],
+        true,
+    );
+    let out = default_import(&file.to_bytes().unwrap());
+    assert!(out.report.is_clean(), "{:?}", out.report.items);
+    for inside in [[4.0, 4.0], [8.0, 8.0], [12.0, 12.0]] {
+        assert!(shape_fill_covers(&out, inside), "{inside:?} should be filled");
+    }
+    assert!(!shape_fill_covers(&out, [2.0, 14.0]));
+}
+
 #[test]
 fn b5_color_lookup_lut3d_fields_grayscale_levels_and_cmyk_adjustments() {
     let cube = b"TITLE \"Real\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
