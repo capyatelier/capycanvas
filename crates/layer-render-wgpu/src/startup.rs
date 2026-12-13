@@ -488,9 +488,10 @@ impl Startup {
 }
 impl WgpuRasterizer {
     pub(crate) fn startup_outstanding(&self) -> Option<frame_demand::Outstanding> {
-        let startup = self.startup.as_ref()
-            .filter(|s| s.brush.is_some() && !s.finished && !(s.brush_ready && s.compiler.pending() == 0))?;
-        Some(if startup.papers.iter().any(|(_, id)| self.papers.work_pending(id, self.image_decode_waiting())) { frame_demand::Outstanding::Runnable }
+        let startup = self.startup.as_ref().filter(|s| s.brush.is_some() && !s.finished)?;
+        let finishable = startup.brush_ready && startup.compiler.pending() == 0;
+        if finishable && startup.host_catalog_pending { return None; }
+        Some(if finishable || startup.papers.iter().any(|(_, id)| self.papers.work_pending(id, self.image_decode_waiting())) { frame_demand::Outstanding::Runnable }
             else { frame_demand::Outstanding::Blocked(frame_demand::Input::Compile) })
     }
     fn scene_scale_pipelines(&self,scene:SceneView<'_>)->impl Iterator<Item=&Deferred<wgpu::ComputePipeline>> {
@@ -2170,6 +2171,19 @@ mod gpu_tests {
                 }
             }
         }
+        r.prepare_startup(&doc,&brush,false).unwrap();
+        let (release,held)=mpsc::channel::<()>();
+        let job=r.startup.as_ref().unwrap().compiler.enqueue(BRUSH,move||held.recv().map_err(|e|e.to_string()));
+        let progress=r.poll_startup().unwrap();
+        assert!(progress.brush_ready && !progress.complete,"only the held job keeps the prepared Pencil startup unfinished: {progress:?}");
+        assert_eq!(r.frame_demand(),layer_render::FrameDemand::Wait,"the host sleeps on the held job: {:?}",r.outstanding_terms());
+        release.send(()).unwrap();
+        while !r.startup.as_ref().unwrap().compiler.job_ready(job) {
+            woken.recv_timeout(deadline.saturating_duration_since(std::time::Instant::now())).expect("the finished startup job wakes the host");
+        }
+        assert!(r.frame_preparation_pending() && r.frame_demand()==layer_render::FrameDemand::Work,
+            "a startup job finishing after brush readiness leaves the woken host a frame that completes startup: {:?}",r.outstanding_terms());
+        assert!(r.poll_startup().unwrap().complete);
         drop(r);drop(reference);finish_shader_compiler_shutdown();
     }
 
