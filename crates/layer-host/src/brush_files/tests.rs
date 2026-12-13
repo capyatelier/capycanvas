@@ -750,17 +750,20 @@ fn procreate_brush_with(fields: Vec<(&'static str, f64)>, files: &[(&str, &[u8])
 }
 
 #[test]
-fn procreate_texturized_grain_keeps_moving_grain_settings_off() {
+fn procreate_moving_grain_turns_with_the_stroke_and_texturized_grain_stays_put() {
     let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
-    let grain_of = |application: f64| {
-        let brush = procreate_brush_with(vec![("textureApplication", application), ("textureZoom", 1.0), ("textureOffsetJitter", 1.0), ("textureRotation", 1.0)], &[("Grain.png", &grain)]);
+    let grain_of = |application: f64, rotation: f64, orientation: f64| {
+        let brush = procreate_brush_with(vec![
+            ("textureApplication", application), ("textureZoom", 1.0), ("textureOffsetJitter", 1.0), ("textureRotation", rotation), ("grainOrientation", orientation),
+        ], &[("Grain.png", &grain)]);
         let base = brush.base_preset().unwrap() as u32;
         let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
         let grain = snap.grain.unwrap();
-        (grain.scale_with_size, grain.offset_jitter, brush.settings.contains_key("grain_rotation"))
+        (grain.scale_with_size, grain.offset_jitter, grain.rotate_with_stroke, brush.settings.get("grain_rotation").map(|r| (r * 1000.0).round() / 1000.0))
     };
-    assert_eq!(grain_of(1.0), (0.0, false, true));
-    assert_eq!(grain_of(0.0), (1.0, true, true));
+    assert_eq!(grain_of(1.0, 1.0, 1.0), (0.0, false, 0.0, Some(1.0)));
+    assert_eq!(grain_of(0.0, 1.0, 1.0), (1.0, true, 1.0, None));
+    assert_eq!(grain_of(0.0, -1.0, 3.0), (1.0, true, -1.0, Some(-1.571)));
 }
 
 #[test]

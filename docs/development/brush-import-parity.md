@@ -89,7 +89,7 @@ also limits what an import can reproduce:
 | Speed effects | **Silent.** Only positive size and opacity speed values import; speed can't change spacing | Signed speed controls and spacing |
 | Separate touch and Apple Pencil settings | **Silent.** Both use one size taper, preferring the Pencil's. When both are complete and each has no size effect or no length, taper stays off. Opacity taper is lost | Separate settings by input |
 | Shape | **Silent.** Randomized turns the tip a random amount for each stroke. Partial or reversed rotation becomes full forward rotation or none. Roll takes precedence over azimuth; lateral and lengthwise jitter import | Each shape setting |
-| Grain movement | **Silent.** Moving and texturized grain keep their scale; only moving grain reads zoom and a new start position. Rotation becomes a fixed angle. Movement strength and filtering are lost | Movement and filtering |
+| Grain movement | **Silent.** Moving and texturized grain keep their scale and orientation; only moving grain turns with or against the stroke and reads zoom and a new start position. Movement strength and filtering are lost | Movement and filtering |
 | Grain depth | **Silent.** Depth jitter imports only on moving grain at full depth with no minimum, tilt or depth pressure curve. Depth minimum and pressure response are lost | Depth controls and minimum |
 | Bleed and pen effects | **Silent.** Bleed is left off. Some pressure, tilt and roll effects import. Size and opacity keep their own shaped pressure curves; other pressure responses use Overall or a straight line, and two curves are never combined | Bleed and each effect |
 | Rendering modes | **Silent.** Six modes become four ways of overlapping dabs | Procreate's rendering modes |

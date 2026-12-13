@@ -896,7 +896,14 @@ fn import_brush_in<R: Read + Seek>(
             4 => FRAC_PI_2,
             _ => 0.0,
         };
-        let grain_rot = f.num("textureRotation").unwrap_or(0.0) as f32 + grain_turn;
+        let turns_with_stroke = (f.num("textureApplication") == Some(0.0) && depth > 0.0)
+            .then(|| f.num("textureRotation"))
+            .flatten()
+            .filter(|v| *v != 0.0 && (-1.0..=1.0).contains(v));
+        if let Some(turns) = turns_with_stroke {
+            settings.insert("grain_turns".into(), turns as f32);
+        }
+        let grain_rot = if turns_with_stroke.is_some() { 0.0 } else { f.num("textureRotation").unwrap_or(0.0) as f32 } + grain_turn;
         if grain_rot.abs() > 1e-4 {
             settings.insert("grain_rotation".into(), normalize_angle_radians(grain_rot));
         }
