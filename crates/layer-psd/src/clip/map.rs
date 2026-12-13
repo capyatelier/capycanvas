@@ -74,7 +74,7 @@ struct ClipLayer {
     render_mipmap: i64, mask_mipmap: i64, use_palette_color: i64, palette_rgb: Option<[i64; 3]>,
     draw_color_enable: i64, draw_color_rgb: [i64; 3],
     filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
-    has_text: bool, has_vector_fields: bool, has_frame: bool, has_3d: bool, shows_black_only: bool,
+    frame_mipmap: i64, has_text: bool, has_vector_fields: bool, has_3d: bool, shows_black_only: bool,
 }
 
 struct ClipMetadata {
@@ -192,6 +192,7 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             mask_offscr_y: col_i(&lt, r, "LayerMaskOffscrOffsetY").unwrap_or(0),
             render_mipmap: col_i(&lt, r, "LayerRenderMipmap").unwrap_or(0),
             mask_mipmap: col_i(&lt, r, "LayerLayerMaskMipmap").unwrap_or(0),
+            frame_mipmap: col_i(&lt, r, "ComicFrameLineMipmap").unwrap_or(0),
             use_palette_color: col_i(&lt, r, "LayerUsePaletteColor").unwrap_or(0),
             palette_rgb,
             draw_color_enable: col_i(&lt, r, "DrawColorEnable").unwrap_or(0),
@@ -203,7 +204,6 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             has_vector_fields: col_i(&lt, r, "VectorNormalStrokeIndex").unwrap_or(0) > 0
                 || col_i(&lt, r, "VectorNormalFillIndex").unwrap_or(0) > 0
                 || col_i(&lt, r, "VectorNormalBalloonIndex").unwrap_or(0) > 0,
-            has_frame: col_i(&lt, r, "ComicFrameLineMipmap").unwrap_or(0) > 0 || col_on(&lt, r, "FrameBorderInfo"),
             has_3d: col_on(&lt, r, "Layer3DObjectInfo") || col_on(&lt, r, "Layer3DModelData") || col_on(&lt, r, "Layer3DLayerInfo"),
             shows_black_only: [col_i(&lt, r, "LayerColorTypeIndex"), col_i(&lt, r, "LayerColorTypeBlackChecked"), col_i(&lt, r, "LayerColorTypeWhiteChecked")] == [Some(1), Some(1), Some(0)],
         };
@@ -788,6 +788,10 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
                     let (rec, extras) = build_layer_record(layer, is_folder, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)?;
                     records.push(rec);
                     layer_extras.push(extras);
+                    if let Some((rec, extras)) = build_frame_line_record(layer, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)? {
+                        records.push(rec);
+                        layer_extras.push(extras);
+                    }
                 }
             }
         }
@@ -834,6 +838,42 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
     Ok(BuiltClipPsd { file, decoded_merged, layer_extras })
 }
 
+fn placed_rect(bmp: &DecodedClipBitmap, dx: i64, dy: i64) -> Rect {
+    let place = |base: i32, delta: i64| i64::from(base).saturating_add(delta).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+    Rect::from_xywh(place(bmp.offset_x, dx), place(bmp.offset_y, dy), bmp.width, bmp.height)
+}
+
+fn is_visible(layer: &ClipLayer) -> bool {
+    (layer.visibility & 1) != 0 && layer.output_attribute == 0
+}
+
+fn clip_opacity(layer: &ClipLayer) -> u8 {
+    ((layer.opacity.clamp(0, 256) * 255 + 128) / 256).clamp(0, 255) as u8
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_frame_line_record(
+    layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt,
+    version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<Option<(LayerRecord, Vec<ClipLayerExtra>)>, PsdImportError> {
+    let (rect, channels, extras) = match resolve_and_decode_bitmap(meta, index, source, layer.frame_mipmap, false, false, version, max_dim, admission, cancelled)? {
+        BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => (placed_rect(&bmp, layer.offset_x, layer.offset_y), bmp.channels, Vec::new()),
+        BitmapLookup::Absent | BitmapLookup::Decoded(_) => return Ok(None),
+        BitmapLookup::Damaged | BitmapLookup::Unreadable => (Rect::default(), blank_channels(), vec![ClipLayerExtra::FrameWithoutPixels]),
+    };
+    let mut flags = LayerFlags(0);
+    flags.set_hidden(!is_visible(layer));
+    Ok(Some((
+        LayerRecord {
+            rect, channels, blend_mode: BlendMode::Normal, opacity: clip_opacity(layer), clipping: 0, flags, filler: 0, mask: MaskData::None,
+            blending_ranges: BlendingRanges::full(4), name: psd_format::resources::encode_legacy_name(&layer.name),
+            blocks: vec![TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)), TaggedBlock::new(*b"frgb", Vec::new())],
+            extra_trailing: Vec::new(),
+        },
+        extras,
+    )))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_layer_record(
     layer: &ClipLayer, is_folder: bool, meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt,
@@ -847,9 +887,7 @@ fn build_layer_record(
     if need_pixels {
         match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, version, max_dim, admission, cancelled)? {
             BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => {
-                let left = i64::from(bmp.offset_x).saturating_add(layer.offset_x).saturating_add(layer.render_offscr_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                let top = i64::from(bmp.offset_y).saturating_add(layer.offset_y).saturating_add(layer.render_offscr_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-                rect = Rect::from_xywh(left, top, bmp.width, bmp.height);
+                rect = placed_rect(&bmp, layer.offset_x.saturating_add(layer.render_offscr_x), layer.offset_y.saturating_add(layer.render_offscr_y));
                 channels = bmp.channels;
                 has_pixels = true;
             }
@@ -862,10 +900,10 @@ fn build_layer_record(
     let mut mask = MaskData::None;
     match resolve_and_decode_bitmap(meta, index, source, layer.mask_mipmap, true, false, version, max_dim, admission, cancelled)? {
         BitmapLookup::Decoded(mbmp) => {
-            let left = i64::from(mbmp.offset_x).saturating_add(layer.mask_offset_x).saturating_add(layer.offset_x).saturating_add(layer.mask_offscr_x).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-            let top = i64::from(mbmp.offset_y).saturating_add(layer.mask_offset_y).saturating_add(layer.offset_y).saturating_add(layer.mask_offscr_y).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
+            let dx = layer.mask_offset_x.saturating_add(layer.offset_x).saturating_add(layer.mask_offscr_x);
+            let dy = layer.mask_offset_y.saturating_add(layer.offset_y).saturating_add(layer.mask_offscr_y);
             let mask_flags = (u8::from((layer.visibility & 2) == 0) << 1) | u8::from((layer.select & 256) == 0);
-            mask = MaskData::Mask(LayerMask::new(Rect::from_xywh(left, top, mbmp.width, mbmp.height), mbmp.default_color, mask_flags));
+            mask = MaskData::Mask(LayerMask::new(placed_rect(&mbmp, dx, dy), mbmp.default_color, mask_flags));
             channels.extend(mbmp.channels);
         }
         BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedMask),
@@ -874,10 +912,10 @@ fn build_layer_record(
     }
 
     let (blend_mode, tsly_off) = map_blend_mode(layer.composite);
-    let opacity = ((layer.opacity.clamp(0, 256) * 255 + 128) / 256).clamp(0, 255) as u8;
-    let (visible, locked_edit, locked_alpha) = ((layer.visibility & 1) != 0 && layer.output_attribute == 0, (layer.lock & 1) != 0, (layer.lock & 16) != 0);
+    let opacity = clip_opacity(layer);
+    let (locked_edit, locked_alpha) = ((layer.lock & 1) != 0, (layer.lock & 16) != 0);
     let mut flags = LayerFlags(0);
-    flags.set_hidden(!visible);
+    flags.set_hidden(!is_visible(layer));
     flags.set_transparency_protected(locked_alpha);
 
     let mut blocks = Vec::new();
@@ -917,12 +955,6 @@ fn build_layer_record(
                 blocks.push(TaggedBlock::new(*b"l3d ", Vec::new()));
             } else {
                 extras.push(ClipLayerExtra::ThreeDWithoutPixels);
-            }
-        } else if layer.has_frame {
-            if has_pixels {
-                blocks.push(TaggedBlock::new(*b"frgb", Vec::new()));
-            } else {
-                extras.push(ClipLayerExtra::FrameWithoutPixels);
             }
         } else if meta.vector_layers.contains(&layer.main_id) || layer.has_vector_fields {
             if has_pixels {

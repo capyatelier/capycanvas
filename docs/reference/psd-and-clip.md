@@ -61,9 +61,11 @@ Compare, flattened-preview, report and layer-note behaviour.
   fills, while unsupported shapes, repeats or stop curves fall back to rendered
   pixels. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not imported` + layer
   note); Tone (`EffectTone`) reports as unrecognized layer data (`cTon`).
-- **Text, vector, frame and 3D layers.** Kept as rendered pixels and reported
-  under Converted when `RenderMipmap` has pixels; reported under Not imported
-  when no rendered pixels exist.
+- **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
+  `RenderMipmap` pixels and report under Converted, or under Not imported when
+  the file saved none. A comic panel's border (`ComicFrameLineMipmap` on its
+  folder) becomes a pixel layer directly above the folder, outside the panel
+  mask, and reports the same way.
 - **Preview image.** `CanvasPreview.ImageData` PNG decodes and scales to canvas
   dimensions as the file's saved composite; when absent, `VersionInfo` marks
   `has_real_merged_data = false`.

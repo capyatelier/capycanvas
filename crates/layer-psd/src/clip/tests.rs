@@ -314,7 +314,7 @@ struct TestLayer {
     gradation_info: Option<Vec<u8>>,
     effect_info: Option<Vec<u8>>,
     has_text: bool,
-    has_frame: bool,
+    frame_mipmap: i64,
     has_3d: bool,
     expression_color: Option<[i64; 3]>,
 }
@@ -346,7 +346,7 @@ impl TestLayer {
             gradation_info: None,
             effect_info: None,
             has_text: false,
-            has_frame: false,
+            frame_mipmap: 0,
             has_3d: false,
             expression_color: None,
         }
@@ -382,7 +382,7 @@ impl TestLayer {
             self.gradation_info.clone().map_or(SqlValue::Null, SqlValue::Blob),
             self.effect_info.clone().map_or(SqlValue::Null, SqlValue::Blob),
             if self.has_text { SqlValue::Text("Hello".into()) } else { SqlValue::Null },
-            SqlValue::Int(i64::from(self.has_frame)),
+            SqlValue::Int(self.frame_mipmap),
             if self.has_3d { SqlValue::Blob(vec![1, 2]) } else { SqlValue::Null },
         ]
         .into_iter()
@@ -965,16 +965,7 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
 
     let mut l_vec_empty = TestLayer::base(18, "Vec Empty");
     b.vector_layer_ids.push(18);
-    l_vec_empty.next = 19;
-
-    let mut l_frame_px = TestLayer::base(19, "Frame Px");
-    l_frame_px.has_frame = true;
-    l_frame_px.render_mipmap = 50;
-    l_frame_px.next = 20;
-
-    let mut l_frame_empty = TestLayer::base(20, "Frame Empty");
-    l_frame_empty.has_frame = true;
-    l_frame_empty.next = 21;
+    l_vec_empty.next = 21;
 
     let mut l_3d_px = TestLayer::base(21, "3D Px");
     l_3d_px.has_3d = true;
@@ -987,7 +978,7 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     b.layers = vec![
         root, l_bc, l_lvl, l_curv, l_hsl, l_inv, l_unsup_flt, l_solid, l_flat_grad, l_lin_grad,
         l_rep_grad, l_bad_grad, l_fx, l_fx_off, l_text_px, l_text_empty, l_vec_px, l_vec_empty,
-        l_frame_px, l_frame_empty, l_3d_px, l_3d_empty,
+        l_3d_px, l_3d_empty,
     ];
     let clip_bytes = b.build();
     let outcome = import_psd_bytes(&clip_bytes, "features.clip", &limits, &cancel).unwrap();
@@ -1077,8 +1068,6 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     assert!(has_kind(&|k| *k == ReportKind::TextWithoutPixels));
     assert!(has_kind(&|k| *k == ReportKind::ShapeAsPixels));
     assert!(has_kind(&|k| *k == ReportKind::VectorWithoutPixels));
-    assert!(has_kind(&|k| *k == ReportKind::FrameAsPixels));
-    assert!(has_kind(&|k| *k == ReportKind::FrameWithoutPixels));
     assert!(has_kind(&|k| *k == ReportKind::ThreeDAsPixels));
     assert!(has_kind(&|k| *k == ReportKind::ThreeDWithoutPixels));
     assert!(!has_kind(&|k| matches!(k, ReportKind::UnrecognizedLayerData { .. } | ReportKind::UnrecognizedLayerDataKeptPixels { .. })));
@@ -1448,6 +1437,49 @@ fn one_bit_monochrome_layers_and_masks_open_with_their_pixels() {
     assert_eq!(sample_mask_u8(&outcome.document, masked, 0, 0), 255);
     assert_eq!(sample_mask_u8(&outcome.document, masked, 1, 0), 0);
     assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+}
+
+#[test]
+fn a_comic_frame_folder_keeps_its_frame_line_above_its_masked_panel() {
+    let cancel = AtomicBool::new(false);
+    let mut frame_planes = vec![0u8; 2 * 8192];
+    frame_planes[0] = 0xff;
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_packed(20, 256, 256, &[Some(zip_compress(&frame_planes))], 1, false, true);
+    b.add_raster(11, 256, 256, &[Some(compress_mask_tile(0))], true, false);
+    b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut panel = TestLayer::base(2, "Panel");
+    panel.folder = 1;
+    panel.first_child = 3;
+    panel.mask_mipmap = 11;
+    panel.frame_mipmap = 20;
+    panel.next = 4;
+    let mut art = TestLayer::base(3, "Art");
+    art.render_mipmap = 12;
+    let mut broken = TestLayer::base(4, "Broken Panel");
+    broken.folder = 1;
+    broken.frame_mipmap = 999;
+    b.layers = vec![root, panel, art, broken];
+
+    let outcome = import_psd_bytes(&b.build(), "page.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    let names: Vec<_> = root.entries.iter().map(|&h| {
+        let occ = doc.artwork.occurrences.get(h).unwrap();
+        (occ.name.to_string(), matches!(occ.content, OccurrenceContent::Stack(_)))
+    }).collect();
+    assert_eq!(names, [("Broken Panel".into(), true), ("Panel".into(), false), ("Panel".into(), true)]);
+    let frame = doc.artwork.occurrences.get(root.entries[1]).unwrap();
+    assert!(frame.visible && frame.mask.is_none());
+    assert_eq!(sample_paint_rgba(doc, frame, 7, 0), [0, 0, 0, 255]);
+    assert_eq!(sample_paint_rgba(doc, frame, 8, 0)[3], 0);
+    let panel = doc.artwork.occurrences.get(root.entries[2]).unwrap();
+    assert_eq!(sample_mask_u8(doc, panel, 7, 0), 0);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(ReportKind::FrameAsPixels, Some("Panel")), (ReportKind::FrameWithoutPixels, Some("Broken Panel"))]);
 }
 
 #[test]
