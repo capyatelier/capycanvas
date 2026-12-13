@@ -423,6 +423,7 @@ documents-import-report-gradient-fill-pixels = グラデーション塗り（ピ
 documents-import-report-clipped-adjustment = クリッピングされた調整（グループ化して再現）
 documents-import-report-fill-base = 塗りつぶしベースのクリッピング（グループ化して再現）
 documents-import-report-pass-through = 通過グループ（通常として描画）
+documents-import-report-clips-blended-as-group = 個別に描画するクリッピングレイヤー（グループとして描画）
 documents-import-report-deep-group = 深いネストのグループ（ピクセルとして保存）
 documents-import-report-fill-opacity-combined = 塗りの不透明度を不透明度に統合
 documents-import-report-artboard = アートボード（グループとして読み込み）

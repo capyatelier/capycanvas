@@ -428,6 +428,7 @@ documents-import-report-gradient-fill-pixels = Preenchimento degradê, salvo com
 documents-import-report-clipped-adjustment = Ajustes cortados, agrupados para corresponder
 documents-import-report-fill-base = Bases de preenchimento cortadas, agrupadas para corresponder
 documents-import-report-pass-through = Grupos Passagem, desenhados como Normal
+documents-import-report-clips-blended-as-group = Camadas cortadas mescladas separadamente, mescladas como grupo
 documents-import-report-deep-group = Grupos muito aninhados, salvos como pixels
 documents-import-report-fill-opacity-combined = Opacidade de preenchimento combinada à Opacidade
 documents-import-report-artboard = Pranchetas, importadas como grupos

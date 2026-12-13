@@ -428,6 +428,7 @@ documents-import-report-gradient-fill-pixels = Relleno de degradado, guardado co
 documents-import-report-clipped-adjustment = Ajustes recortados, agrupados para coincidir
 documents-import-report-fill-base = Bases de relleno recortadas, agrupadas para coincidir
 documents-import-report-pass-through = Grupos Pasar a través, dibujados como Normal
+documents-import-report-clips-blended-as-group = Capas recortadas que se fusionan por separado, fusionadas como grupo
 documents-import-report-deep-group = Grupos muy anidados, guardados como píxeles
 documents-import-report-fill-opacity-combined = Opacidad de relleno combinada con Opacidad
 documents-import-report-artboard = Mesas de trabajo, importadas como grupos

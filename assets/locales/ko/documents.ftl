@@ -423,6 +423,7 @@ documents-import-report-gradient-fill-pixels = 그레이디언트 칠(픽셀로 
 documents-import-report-clipped-adjustment = 클리핑된 조정(일치하도록 그룹화됨)
 documents-import-report-fill-base = 칠 레이어 클립 베이스(일치하도록 그룹화됨)
 documents-import-report-pass-through = 통과 그룹(표준으로 그려짐)
+documents-import-report-clips-blended-as-group = 개별 혼합 클리핑 레이어(그룹으로 혼합됨)
 documents-import-report-deep-group = 깊게 중첩된 그룹(픽셀로 저장됨)
 documents-import-report-fill-opacity-combined = 칠 불투명도가 불투명도에 합쳐짐
 documents-import-report-artboard = 대지(그룹으로 가져옴)

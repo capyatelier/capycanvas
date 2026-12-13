@@ -179,6 +179,7 @@ pub enum ImportReportKind {
     ClippedAdjustmentGrouped,
     FillBaseGrouped,
     PassThroughIsolated,
+    ClippedLayersBlendedAsGroup,
     DeepGroupFlattened,
     FillOpacityCombined,
     ArtboardAsGroup,
@@ -245,6 +246,7 @@ impl ImportReportKind {
             | Self::ClippedAdjustmentGrouped
             | Self::FillBaseGrouped
             | Self::PassThroughIsolated
+            | Self::ClippedLayersBlendedAsGroup
             | Self::DeepGroupFlattened
             | Self::FillOpacityCombined
             | Self::ArtboardAsGroup
@@ -470,6 +472,9 @@ impl ImportReportKind {
             Self::PassThroughIsolated => {
                 map.insert("kind".into(), "pass_through_isolated".into());
             }
+            Self::ClippedLayersBlendedAsGroup => {
+                map.insert("kind".into(), "clipped_layers_blended_as_group".into());
+            }
             Self::DeepGroupFlattened => {
                 map.insert("kind".into(), "deep_group_flattened".into());
             }
@@ -598,6 +603,7 @@ impl ImportReportKind {
             "clipped_adjustment_grouped" => Self::ClippedAdjustmentGrouped,
             "fill_base_grouped" => Self::FillBaseGrouped,
             "pass_through_isolated" => Self::PassThroughIsolated,
+            "clipped_layers_blended_as_group" => Self::ClippedLayersBlendedAsGroup,
             "deep_group_flattened" => Self::DeepGroupFlattened,
             "fill_opacity_combined" => Self::FillOpacityCombined,
             "artboard_as_group" => Self::ArtboardAsGroup,

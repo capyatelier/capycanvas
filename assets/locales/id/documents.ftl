@@ -568,6 +568,7 @@ documents-import-report-gradient-fill-pixels = Isi gradien, disimpan sebagai pik
 documents-import-report-clipped-adjustment = Penyesuaian terklip, dikelompokkan agar sesuai
 documents-import-report-fill-base = Dasar klip lapisan isi, dikelompokkan agar sesuai
 documents-import-report-pass-through = Grup Pass Through, digambar sebagai Normal
+documents-import-report-clips-blended-as-group = Lapisan terklip yang dibaurkan terpisah, dibaurkan sebagai grup
 documents-import-report-deep-group = Grup bersarang dalam, disimpan sebagai piksel
 documents-import-report-fill-opacity-combined = Opasitas isi digabung ke Opasitas
 documents-import-report-artboard = Artboard, diimpor sebagai grup

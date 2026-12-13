@@ -425,6 +425,7 @@ documents-import-report-gradient-fill-pixels = Riempimento sfumatura, salvato co
 documents-import-report-clipped-adjustment = Regolazioni ritagliate, raggruppate per corrispondere
 documents-import-report-fill-base = Basi riempimento ritagliate, raggruppate per corrispondere
 documents-import-report-pass-through = Gruppi Passa attraverso, disegnati come Normale
+documents-import-report-clips-blended-as-group = Livelli ritagliati con fusione separata, fusi come gruppo
 documents-import-report-deep-group = Gruppi molto annidati, salvati come pixel
 documents-import-report-fill-opacity-combined = Opacità riempimento combinata con Opacità
 documents-import-report-artboard = Tavole da disegno, importate come gruppi

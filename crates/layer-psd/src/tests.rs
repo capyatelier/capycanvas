@@ -311,6 +311,36 @@ fn pixel_layers_groups_masks_clipping_and_off_canvas_are_clean() {
 }
 
 #[test]
+fn clipped_layers_on_a_base_that_blends_them_separately_are_reported() {
+    let import_with_base_clbl = |clbl: Option<bool>| {
+        let mut builder = PsdBuilder::new(4, 4);
+        let mut base = LayerSpec::new("Base", 0, 0, 4, 4, PixelData::Rgba8(vec![120; 4 * 4 * 4]));
+        base.blend_mode = BlendMode::Multiply;
+        base.extra_blocks.extend(clbl.map(TaggedBlock::blend_clipped_as_group));
+        builder.push_layer(base);
+        for name in ["Shade", "Light"] {
+            let mut clipped = LayerSpec::new(name, 0, 0, 4, 4, PixelData::Rgba8(vec![200; 4 * 4 * 4]));
+            clipped.clipping = true;
+            builder.push_layer(clipped);
+        }
+        let mut lone = LayerSpec::new("Lone", 0, 0, 4, 4, PixelData::Rgba8(vec![90; 4 * 4 * 4]));
+        lone.extra_blocks.push(TaggedBlock::blend_clipped_as_group(false));
+        builder.push_layer(lone);
+        default_import(&builder.to_bytes().unwrap()).report
+    };
+    let report = import_with_base_clbl(Some(false));
+    let rows: Vec<Option<&str>> = report
+        .items
+        .iter()
+        .filter(|i| i.kind == ReportKind::ClippedLayersBlendedAsGroup)
+        .map(|i| i.layer_name.as_deref())
+        .collect();
+    assert_eq!(rows, [Some("Base")], "{:?}", report.items);
+    assert!(import_with_base_clbl(Some(true)).is_clean());
+    assert!(import_with_base_clbl(None).is_clean());
+}
+
+#[test]
 fn all_24_exact_blend_modes_and_3_substituted_modes_map_accurately() {
     let exact_modes = [
         (BlendMode::Normal, LayerBlend::Normal),

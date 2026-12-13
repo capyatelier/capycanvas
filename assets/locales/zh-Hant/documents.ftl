@@ -422,6 +422,7 @@ documents-import-report-gradient-fill-pixels = 漸層填滿（已存為像素）
 documents-import-report-clipped-adjustment = 剪裁調整（已編組對應）
 documents-import-report-fill-base = 填色剪裁基底（已編組對應）
 documents-import-report-pass-through = 穿透群組（以正常繪製）
+documents-import-report-clips-blended-as-group = 個別混合的剪裁圖層（已混合為群組）
 documents-import-report-deep-group = 過深巢狀群組（已存為像素）
 documents-import-report-fill-opacity-combined = 填滿不透明度已合併至不透明度
 documents-import-report-artboard = 工作區域（已匯入為群組）

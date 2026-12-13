@@ -430,6 +430,7 @@ documents-import-report-gradient-fill-pixels = Градиентная залив
 documents-import-report-clipped-adjustment = Обтравочные коррекции, сгруппированы для совпадения
 documents-import-report-fill-base = Основы заливки для обтравки, сгруппированы для совпадения
 documents-import-report-pass-through = Группы «Пропустить», рисуются как Обычный
+documents-import-report-clips-blended-as-group = Обтравочные слои с отдельным наложением, наложены как группа
 documents-import-report-deep-group = Глубоко вложенные группы, сохранены как пиксели
 documents-import-report-fill-opacity-combined = Непрозрачность заливки объединена с непрозрачностью
 documents-import-report-artboard = Монтажные области, импортированы как группы

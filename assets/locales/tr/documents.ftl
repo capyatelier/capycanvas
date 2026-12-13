@@ -422,6 +422,7 @@ documents-import-report-gradient-fill-pixels = Degrade dolgusu, piksel olarak ka
 documents-import-report-clipped-adjustment = Kırpılmış ayarlamalar, eşleşecek biçimde gruplandı
 documents-import-report-fill-base = Dolgu katmanı kırpma tabanları, eşleşecek biçimde gruplandı
 documents-import-report-pass-through = İçinden Geç grupları, Normal olarak çizildi
+documents-import-report-clips-blended-as-group = Ayrı karıştırılan kırpılmış katmanlar, grup olarak karıştırıldı
 documents-import-report-deep-group = Derin iç içe gruplar, piksel olarak kaydedildi
 documents-import-report-fill-opacity-combined = Dolgu opaklığı Opaklık ile birleştirildi
 documents-import-report-artboard = Çalışma yüzeyleri, grup olarak içe aktarıldı

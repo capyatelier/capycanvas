@@ -419,6 +419,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_PASS_THROUGH),
             String::new(),
         ),
+        ImportReportKind::ClippedLayersBlendedAsGroup => (
+            "clipped_layers_blended_as_group".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLIPS_BLENDED_AS_GROUP),
+            String::new(),
+        ),
         ImportReportKind::DeepGroupFlattened => (
             "deep_group_flattened".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_DEEP_GROUP),

@@ -422,6 +422,7 @@ documents-import-report-gradient-fill-pixels = Tô chuyển sắc, lưu dạng �
 documents-import-report-clipped-adjustment = Điều chỉnh cắt, được nhóm để khớp
 documents-import-report-fill-base = Lớp tô làm nền cắt, được nhóm để khớp
 documents-import-report-pass-through = Nhóm Xuyên qua, vẽ dưới dạng Thường
+documents-import-report-clips-blended-as-group = Lớp cắt hòa trộn riêng, được hòa trộn như một nhóm
 documents-import-report-deep-group = Nhóm lồng sâu, lưu dạng điểm ảnh
 documents-import-report-fill-opacity-combined = Đã gộp độ mờ Fill vào Độ mờ
 documents-import-report-artboard = Artboard, nhập dưới dạng nhóm

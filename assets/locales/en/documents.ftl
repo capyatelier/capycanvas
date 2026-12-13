@@ -428,6 +428,7 @@ documents-import-report-gradient-fill-pixels = Gradient fill, saved as pixels
 documents-import-report-clipped-adjustment = Clipped adjustments, grouped to match
 documents-import-report-fill-base = Fill layer clip bases, grouped to match
 documents-import-report-pass-through = Pass Through groups, drawn as Normal
+documents-import-report-clips-blended-as-group = Clipped layers set to blend separately, blended as a group
 documents-import-report-deep-group = Deeply nested groups, saved as pixels
 documents-import-report-fill-opacity-combined = Fill opacity combined into Opacity
 documents-import-report-artboard = Artboards, imported as groups

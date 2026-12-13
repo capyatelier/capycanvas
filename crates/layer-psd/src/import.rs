@@ -1589,6 +1589,7 @@ struct BuiltNode {
     is_fill_generator: bool,
     is_pass_through_group: bool,
     is_clipped: bool,
+    blends_clips_separately: bool,
 }
 
 struct TreeBuildContext<'a> {
@@ -1798,6 +1799,7 @@ impl TreeBuildContext<'_> {
             is_fill_generator: false,
             is_pass_through_group,
             is_clipped,
+            blends_clips_separately: blends_clips_separately(rec),
         })
     }
 
@@ -2030,6 +2032,7 @@ impl TreeBuildContext<'_> {
                     is_fill_generator: false,
                     is_pass_through_group: false,
                     is_clipped: rec.clipping != 0,
+                    blends_clips_separately: blends_clips_separately(rec),
                 }));
             }
             if has_pixels && !fill_shows_outside_path(rec) {
@@ -2112,6 +2115,7 @@ impl TreeBuildContext<'_> {
                         is_fill_generator: fill,
                         is_pass_through_group: false,
                         is_clipped: rec.clipping != 0,
+                        blends_clips_separately: blends_clips_separately(rec),
                     }));
                 }
                 AdjustmentParseResult::FallbackPixels(kind) => {
@@ -2318,6 +2322,7 @@ impl TreeBuildContext<'_> {
             is_fill_generator: false,
             is_pass_through_group: false,
             is_clipped: rec.clipping != 0,
+            blends_clips_separately: blends_clips_separately(rec),
         }))
     }
 
@@ -2479,6 +2484,17 @@ impl TreeBuildContext<'_> {
                 continue;
             };
 
+            if output[base_idx].blends_clips_separately {
+                let base = &mut output[base_idx];
+                base.blends_clips_separately = false;
+                self.report.push_layer(
+                    ReportKind::ClippedLayersBlendedAsGroup,
+                    Some(base.id),
+                    base.name.clone(),
+                    base.hidden,
+                );
+            }
+
             if output[base_idx].is_pass_through_group {
                 let base = &mut output[base_idx];
                 if let Some(occ) = self.artwork.occurrences.get_mut(base.handle) {
@@ -2603,6 +2619,7 @@ impl TreeBuildContext<'_> {
             is_fill_generator: false,
             is_pass_through_group: false,
             is_clipped: false,
+            blends_clips_separately: false,
         })
     }
 
@@ -2673,6 +2690,7 @@ impl TreeBuildContext<'_> {
             is_fill_generator: false,
             is_pass_through_group: false,
             is_clipped: false,
+            blends_clips_separately: false,
         })
     }
 }
@@ -2685,6 +2703,12 @@ fn is_background_layer(rec: &LayerRecord, layer_idx: usize) -> bool {
                 .block(b"lnsr")
                 .and_then(|b| b.parsed())
                 .is_some_and(|p| matches!(p, Ok(BlockData::NameSource(src)) if &src == b"bgnd")))
+}
+
+fn blends_clips_separately(rec: &LayerRecord) -> bool {
+    rec.block(b"clbl")
+        .and_then(|b| b.parsed())
+        .is_some_and(|p| matches!(p, Ok(BlockData::BlendClippedAsGroup(false))))
 }
 
 fn layer_protection_flags(rec: &LayerRecord) -> u32 {

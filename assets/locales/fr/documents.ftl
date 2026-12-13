@@ -428,6 +428,7 @@ documents-import-report-gradient-fill-pixels = Dégradé, enregistré en pixels
 documents-import-report-clipped-adjustment = Réglages écrêtés, groupés pour correspondre
 documents-import-report-fill-base = Bases de remplissage écrêtées, groupées pour correspondre
 documents-import-report-pass-through = Groupes Transfert, dessinés en Normal
+documents-import-report-clips-blended-as-group = Calques écrêtés fusionnés séparément, fusionnés en groupe
 documents-import-report-deep-group = Groupes très imbriqués, enregistrés en pixels
 documents-import-report-fill-opacity-combined = Opacité du fond combinée à l’opacité
 documents-import-report-artboard = Plans de travail, importés comme groupes

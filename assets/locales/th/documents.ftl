@@ -419,6 +419,7 @@ documents-import-report-gradient-fill-pixels = สีเติมไล่ระ
 documents-import-report-clipped-adjustment = การปรับแต่งที่คลิป (จัดกลุ่มให้ตรงกัน)
 documents-import-report-fill-base = ฐานคลิปเลเยอร์สีเติม (จัดกลุ่มให้ตรงกัน)
 documents-import-report-pass-through = กลุ่ม Pass Through (วาดเป็น Normal)
+documents-import-report-clips-blended-as-group = เลเยอร์ที่คลิปซึ่งผสมแยกกัน (ผสมเป็นกลุ่ม)
 documents-import-report-deep-group = กลุ่มซ้อนลึก (บันทึกเป็นพิกเซล)
 documents-import-report-fill-opacity-combined = รวมความทึบสีเติมเข้ากับความทึบ
 documents-import-report-artboard = อาร์ตบอร์ด (นำเข้าเป็นกลุ่ม)

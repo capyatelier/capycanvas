@@ -428,6 +428,7 @@ documents-import-report-gradient-fill-pixels = Verlaufsfüllung, als Pixel gespe
 documents-import-report-clipped-adjustment = Schnittmasken-Korrekturen, passend gruppiert
 documents-import-report-fill-base = Füllebenen als Schnittbasis, passend gruppiert
 documents-import-report-pass-through = Hindurchwirken-Gruppen als Normal gezeichnet
+documents-import-report-clips-blended-as-group = Einzeln gemischte Schnittmasken-Ebenen, als Gruppe gemischt
 documents-import-report-deep-group = Tief verschachtelte Gruppen, als Pixel gespeichert
 documents-import-report-fill-opacity-combined = Flächendeckkraft mit Deckkraft kombiniert
 documents-import-report-artboard = Zeichenflächen, als Gruppen importiert
