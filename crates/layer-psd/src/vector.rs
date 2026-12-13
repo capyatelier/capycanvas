@@ -1,4 +1,5 @@
 use crate::{
+    adjustments::{find_adjustment_or_fill_key, is_fill_key},
     color::PsdColorPlan,
     error::PsdImportError,
     limits::{check_cancelled, try_alloc_zeroed},
@@ -96,20 +97,33 @@ pub fn is_shape_layer(rec: &LayerRecord) -> bool {
         || rec.block(b"PtFl").is_some()
 }
 
+fn vector_mask_softened(rec: &LayerRecord) -> bool {
+    rec.layer_mask()
+        .and_then(|mask| mask.parameters)
+        .is_some_and(|params| {
+            params.vector_feather.is_some_and(|f| f > 0.0)
+                || params.vector_density.is_some_and(|d| d < 255)
+        })
+}
+
+pub fn fill_shows_outside_path(rec: &LayerRecord) -> bool {
+    let stroke_enabled = rec
+        .block(b"vstk")
+        .and_then(|b| parse_desc_prefix(&b.data))
+        .and_then(|d| d.get_bool("strokeEnabled"))
+        .unwrap_or(false);
+    vector_mask_softened(rec)
+        && !stroke_enabled
+        && find_adjustment_or_fill_key(rec).is_some_and(|key| is_fill_key(&key))
+}
+
 pub fn try_build_vector_shape(
     rec: &LayerRecord,
     canvas_size: [u32; 2],
     color_plan: &PsdColorPlan,
 ) -> Option<VectorObject> {
     let vmask = parse_vector_mask(rec)?;
-    if vmask.disabled || vmask.inverted || vmask.path.initial_fill() {
-        return None;
-    }
-    if let Some(mask) = rec.layer_mask()
-        && let Some(params) = mask.parameters
-        && (params.vector_feather.is_some_and(|f| f > 0.0)
-            || params.vector_density.is_some_and(|d| d < 255))
-    {
+    if vmask.disabled || vmask.inverted || vmask.path.initial_fill() || vector_mask_softened(rec) {
         return None;
     }
 

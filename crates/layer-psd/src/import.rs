@@ -21,7 +21,7 @@ use crate::{
     smart::{SmartFilterCache, SmartFilterMaskLookup},
     styles::inspect_layer_effects_and_blending,
     text::extract_text_fonts,
-    vector::{is_shape_layer, parse_vector_mask, try_build_vector_shape},
+    vector::{fill_shows_outside_path, is_shape_layer, parse_vector_mask, try_build_vector_shape},
 };
 use layer_core::{
     Artwork, Attachment, Document, Guides, ImageResolution, LayerBlend, MAX_NAME_BYTES,
@@ -2024,7 +2024,7 @@ impl TreeBuildContext<'_> {
                     is_clipped: rec.clipping != 0,
                 }));
             }
-            if has_pixels {
+            if has_pixels && !fill_shows_outside_path(rec) {
                 return self.finish_paint_leaf(
                     rec,
                     occ_id,

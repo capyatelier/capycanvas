@@ -2854,6 +2854,66 @@ fn b4_vector_mask_intersect_compound_hole_and_off_canvas_feather_bounds() {
     assert!(halo > 0 && halo < 255, "expected feathered halo, got {halo}");
 }
 
+fn root_occurrences(doc: &layer_core::Document) -> Vec<&layer_core::Occurrence> {
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    root.entries
+        .iter()
+        .map(|&handle| doc.artwork.occurrences.get(handle).unwrap())
+        .collect()
+}
+
+#[test]
+fn shape_with_softened_vector_mask_keeps_its_fill_outside_the_path() {
+    let import_softened = |vector_density: Option<u8>, vector_feather: Option<f64>| {
+        let mut file = single_layer_file_with_blocks(
+            8,
+            8,
+            "Softened",
+            vec![
+                vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), 0),
+                soco_block(255.0, 0.0, 0.0),
+            ],
+            true,
+        );
+        file.layer_info.as_mut().unwrap().layers[0].mask = MaskData::Mask(LayerMask {
+            rect: Rect::default(),
+            default_color: 0,
+            flags: 8 | LayerMask::FLAG_PARAMETERS,
+            parameters: Some(MaskParameters {
+                flags: u8::from(vector_density.is_some()) << 2
+                    | u8::from(vector_feather.is_some()) << 3,
+                user_density: None,
+                user_feather: None,
+                vector_density,
+                vector_feather,
+            }),
+            real: None,
+            trailing: Vec::new(),
+            real_first: true,
+        });
+        let out = default_import(&file.to_bytes().unwrap());
+        let kinds: Vec<_> = out.report.items.iter().map(|i| i.kind.clone()).collect();
+        assert!(!kinds.contains(&ReportKind::ShapeAsPixels), "{kinds:?}");
+        assert!(kinds.contains(&ReportKind::MaskFeatherOrDensityApplied), "{kinds:?}");
+        assert!(matches!(
+            root_occurrences(&out.document)[0].content,
+            OccurrenceContent::Effect(_)
+        ));
+        out
+    };
+
+    let tinted = import_softened(Some(204), None);
+    let occ = root_occurrences(&tinted.document)[0];
+    assert_eq!(sample_mask_u8(&tinted.document, occ, 4, 4), 255);
+    assert_eq!(sample_mask_u8(&tinted.document, occ, 0, 0), 51);
+    assert_eq!(sample_mask_u8(&tinted.document, occ, -40, 30), 51);
+
+    let feathered = import_softened(None, Some(1.0));
+    let occ = root_occurrences(&feathered.document)[0];
+    let edge = sample_mask_u8(&feathered.document, occ, 1, 4);
+    assert!(edge > 0 && edge < 128, "expected a feathered edge, got {edge}");
+}
+
 #[test]
 fn b5_color_lookup_lut3d_fields_grayscale_levels_and_cmyk_adjustments() {
     let cube = b"TITLE \"Real\"\nLUT_3D_SIZE 2\n0 0 0\n1 0 0\n0 1 0\n1 1 0\n0 0 1\n1 0 1\n0 1 1\n1 1 1\n";
