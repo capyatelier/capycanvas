@@ -87,7 +87,7 @@ also limits what an import can reproduce:
 | --- | --- | --- |
 | StreamLine, stabilisation and motion filtering | **Silent.** The strongest one is used | Each smoothing kept separately |
 | Spacing jitter | **Silent.** Imports at a fixed strength; pressure can't vary it | Pressure on spacing jitter |
-| Speed effects | **Silent.** Only positive size and opacity speed values import; speed can't change spacing | Signed speed controls and spacing |
+| Speed effects | **Silent.** Positive size and opacity speed values make faster strokes thinner and fainter, but Capy decides how fast counts as fast. Negative values and speed spacing are lost | Signed speed controls, spacing and Procreate's speed scale |
 | Separate touch and Apple Pencil settings | **Silent.** Both use one size taper, preferring the Pencil's. When both are complete and each has no size effect or no length, taper stays off. Opacity taper is lost | Separate settings by input |
 | Shape | **Silent.** Randomized turns the tip a random amount for each stroke. Partial or reversed rotation becomes full forward rotation or none. Roll takes precedence over azimuth; lateral and lengthwise jitter import | Each shape setting |
 | Grain movement | **Silent.** Moving and texturized grain keep their scale and orientation; only moving grain turns with or against the stroke and reads zoom and a new start position. Movement strength and filtering are lost | Movement and filtering |

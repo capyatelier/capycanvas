@@ -881,6 +881,28 @@ fn procreate_faint_wet_and_burnt_edges_are_reported() {
 }
 
 #[test]
+fn procreate_fast_strokes_get_thinner_and_fainter() {
+    let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget, sensor: layer_core::BrushSensor, at: [f32; 3]| {
+        let brush = procreate_brush(fields);
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        snap.mappings.iter().find(|m| m.target == target && m.sensor == sensor)
+            .map(|m| at.map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
+    };
+    let (speed, fade, pressure) = (layer_core::BrushSensor::Speed, layer_core::BrushSensor::FadeSteps, layer_core::BrushSensor::Pressure);
+    let (diameter, opacity) = (layer_core::BrushTarget::Diameter, layer_core::BrushTarget::Opacity);
+    let both = || vec![("dynamicsSpeedSize", 0.6), ("dynamicsSpeedOpacity", 0.3), ("dynamicsFalloff", 0.5), ("dynamicsPressureSize", 1.0)];
+    assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.7, 0.4]));
+    assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.85, 0.7]));
+    assert_eq!(factors(both(), opacity, fade, [0.0, 0.5, 1.0]), Some([1.0, 0.5, 0.0]));
+    assert_eq!(factors(both(), diameter, pressure, [0.0, 0.5, 1.0]), Some([0.0, 0.5, 1.0]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.7, 0.4]));
+    assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], opacity, speed, [0.0, 0.5, 1.0]), None);
+    assert_eq!(factors(vec![("dynamicsSpeedOpacity", 0.3)], opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 0.85, 0.7]));
+    assert!(curve_keys(&procreate_brush(vec![("dynamicsSpeedSize", -0.5)])).is_empty());
+}
+
+#[test]
 fn procreate_size_sits_within_its_saved_range() {
     let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200; 256]).unwrap();
     let size = |fields: Vec<(&'static str, f64)>, image: bool| {

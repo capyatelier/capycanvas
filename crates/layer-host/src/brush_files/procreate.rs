@@ -1,6 +1,6 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
-    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
+    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     paper_extent, store_texture_asset, store_tip_asset,
 };
@@ -1016,6 +1016,9 @@ fn import_brush_in<R: Read + Seek>(
     let shared = overall.or_else(|| responses.iter().find(|(key, _)| *key == "size@pressure").map(|(_, size)| size.clone())
         .filter(|size| responses.iter().all(|(_, points)| layer_ui::same_curve_points(points, size))));
     curves.extend(input_curves(PenInput::Pressure, Some(shared.as_deref().unwrap_or(&LINEAR_CURVE)), responses.iter().map(|(key, points)| (*key, points.as_slice()))));
+    if ["size@speed", "opacity@speed"].into_iter().any(|key| settings.contains_key(key)) {
+        curves.extend(input_curves(PenInput::Speed, Some(FALLING_CURVE.as_slice()), []));
+    }
 
     let taper_start = f
         .num("pencilTaperStartLength")
