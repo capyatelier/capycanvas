@@ -1182,6 +1182,19 @@ fn layer_color(layer: &ClipLayer) -> Option<LayerColor> {
         .then(|| LayerColor { main: layer.draw_color_rgb.map(byte), sub: layer.draw_color_sub_rgb.map(byte) })
 }
 
+fn fill_area(mask: &MaskData, canvas: &ClipCanvas) -> Rect {
+    let whole = Rect { top: 0, left: 0, bottom: canvas.height as i32, right: canvas.width as i32 };
+    match mask {
+        MaskData::Mask(m) if m.default_color == 0 && m.flags & 2 == 0 => Rect {
+            top: m.rect.top.max(0),
+            left: m.rect.left.max(0),
+            bottom: m.rect.bottom.min(whole.bottom),
+            right: m.rect.right.min(whole.right),
+        },
+        _ => whole,
+    }
+}
+
 fn clip_opacity(layer: &ClipLayer) -> u8 {
     ((layer.opacity.clamp(0, 256) * 255 + 128) / 256).clamp(0, 255) as u8
 }
@@ -1215,7 +1228,8 @@ fn build_layer_record(
     version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<(LayerRecord, Vec<ClipLayerExtra>), PsdImportError> {
     let parsed_grad = layer.gradation_info.as_deref().and_then(parse_gradation_info);
-    let need_pixels = !is_folder && layer.filter_info.is_none() && !is_paper(layer) && !matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
+    let flat_fill = !is_folder && layer.filter_info.is_none() && !is_paper(layer) && matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
+    let need_pixels = !is_folder && layer.filter_info.is_none() && !is_paper(layer) && !flat_fill;
     let is_vector = meta.vector_data.contains_key(&layer.main_id) || layer.has_vector_fields;
     let mut extras = Vec::new();
 
@@ -1284,6 +1298,7 @@ fn build_layer_record(
     flags.set_transparency_protected(locked_alpha);
 
     let mut blocks = Vec::new();
+    let mut toned_fill = false;
     if is_folder {
         let kind = if (layer.layer_folder & 16) != 0 { SectionType::ClosedFolder } else { SectionType::OpenFolder };
         let mut lsct = kind.as_u32().to_be_bytes().to_vec();
@@ -1299,9 +1314,10 @@ fn build_layer_record(
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
         if has_enabled_effect(ei, "EffectEdge") { extras.push(ClipLayerExtra::BorderEffect); }
+        let area = if flat_fill { fill_area(&mask, &meta.canvas) } else { rect };
         match find_effect_payload(ei, "EffectTone").map(|r| read_tone(r, meta.canvas.dpi)) {
-            Some(Tone::Dots(screen)) if has_pixels && !glow && layer_color(layer).is_none() && screen.draw(rect, opacity, &mut channels, admission, cancelled)? => {
-                opacity = 255;
+            Some(Tone::Dots(screen)) if (if flat_fill { screen.has_fixed_density() } else { has_pixels && !screen.has_fixed_density() }) && !glow && layer_color(layer).is_none() && screen.draw(area, opacity, &mut channels, admission, cancelled)? => {
+                (rect, opacity, toned_fill) = (area, 255, flat_fill);
                 extras.push(ClipLayerExtra::ToneAsPixels);
             }
             Some(Tone::Off) | None => {}
@@ -1317,6 +1333,7 @@ fn build_layer_record(
             add_filter_blocks(&mut blocks, &mut extras, fi);
         } else if layer.gradation_info.is_some() {
             match parsed_grad {
+                Some(ParsedGradation::FlatColor(_)) if toned_fill => {}
                 Some(ParsedGradation::FlatColor(rgb)) => blocks.push(solid_color_block(rgb)),
                 Some(ParsedGradation::Gradient(stops, geom)) => blocks.push(build_gradient_block(&stops, &geom, layer, &meta.canvas)),
                 None => blocks.push(TaggedBlock::new(*b"GdFl", Vec::new())),

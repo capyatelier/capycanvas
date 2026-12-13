@@ -12,6 +12,7 @@ use std::sync::atomic::AtomicBool;
 
 const ROUND_DOTS: u32 = 1;
 const DENSITY_FROM_BRIGHTNESS: u32 = 0;
+const FIXED_DENSITY: u32 = 2;
 const MAX_CELL_PIXELS: i64 = 1 << 16;
 
 pub enum Tone {
@@ -26,6 +27,7 @@ pub struct DotScreen {
     cell_shift: i64,
     rows: i64,
     ranks: Vec<u32>,
+    fixed_density: Option<u64>,
 }
 
 pub fn read_tone(mut r: BinReader<'_>, document_dpi: Option<f64>) -> Tone {
@@ -38,7 +40,7 @@ pub fn read_tone(mut r: BinReader<'_>, document_dpi: Option<f64>) -> Tone {
 
 fn read_screen(mut r: BinReader<'_>, document_dpi: Option<f64>) -> Option<DotScreen> {
     let resolution = r.f64()?;
-    let (shape, density_source, _density) = (r.u32()?, r.u32()?, r.u32()?);
+    let (shape, density_source, density) = (r.u32()?, r.u32()?, r.u32()?);
     let frequency = r.f64()?;
     r.slice(8)?;
     let angle = r.i32()?;
@@ -46,10 +48,15 @@ fn read_screen(mut r: BinReader<'_>, document_dpi: Option<f64>) -> Option<DotScr
     let origin = (i64::from(r.i32()?), i64::from(r.i32()?));
     let same_resolution = document_dpi.is_some_and(|dpi| (dpi - resolution).abs() < 1e-6);
     let symmetric_angle = angle.rem_euclid(45) == 0;
-    if shape != ROUND_DOTS || density_source != DENSITY_FROM_BRIGHTNESS || !symmetric_angle || !same_resolution || frequency <= 0.0 {
+    let fixed_density = match density_source {
+        DENSITY_FROM_BRIGHTNESS => None,
+        FIXED_DENSITY if density <= 100 => Some(u64::from(density)),
+        _ => return None,
+    };
+    if shape != ROUND_DOTS || !symmetric_angle || !same_resolution || frequency <= 0.0 {
         return None;
     }
-    DotScreen::new(resolution / frequency, f64::from(angle).to_radians(), origin)
+    DotScreen::new(resolution / frequency, f64::from(angle).to_radians(), origin, fixed_density)
 }
 
 fn extended_gcd(a: i64, b: i64) -> (i64, i64, i64) {
@@ -66,7 +73,7 @@ fn round_dot_spot(u: f64, v: f64) -> f64 {
 }
 
 impl DotScreen {
-    fn new(period: f64, angle: f64, origin: (i64, i64)) -> Option<Self> {
+    fn new(period: f64, angle: f64, origin: (i64, i64), fixed_density: Option<u64>) -> Option<Self> {
         if !(1.0..=256.0).contains(&period) {
             return None;
         }
@@ -92,7 +99,7 @@ impl DotScreen {
         for (rank, &(_, _, index)) in order.iter().enumerate() {
             ranks[index] = rank as u32;
         }
-        Some(Self { origin, cell_width, cell_shift, rows, ranks })
+        Some(Self { origin, cell_width, cell_shift, rows, ranks, fixed_density })
     }
 
     fn rank(&self, x: i64, y: i64) -> u32 {
@@ -106,14 +113,24 @@ impl DotScreen {
         coverage * self.ranks.len() as u64 >= (u64::from(self.rank(x, y)) + 1) * full
     }
 
+    pub fn has_fixed_density(&self) -> bool {
+        self.fixed_density.is_some()
+    }
+
     pub fn draw(&self, rect: Rect, opacity: u8, channels: &mut [ChannelData], admission: &mut ClipAdmission, cancelled: &AtomicBool) -> Result<bool, PsdImportError> {
-        let index_of = |id: i16| channels.iter().position(|ch| ch.id == id && ch.compression == Some(Compression::Rle));
+        let index_of = |id: i16| channels.iter().position(|ch| ch.id == id && (self.has_fixed_density() || ch.compression == Some(Compression::Rle)));
         let Some(slots) = [CHANNEL_TRANSPARENCY, 0, 1, 2].into_iter().map(index_of).collect::<Option<Vec<_>>>() else { return Ok(false) };
+        if rect.is_empty() {
+            return Ok(false);
+        }
         let (width, height) = (rect.width() as usize, rect.height() as usize);
         let plane = (width as u64) * (height as u64);
         admission.check_working(plane.saturating_mul(6))?;
         let layout = PlaneLayout { planes: 1, width, height, depth: 8, version: Version::Psb };
-        let planes = slots.iter().map(|&slot| decode_planes_cancellable(Compression::Rle, &channels[slot].data, &layout, cancelled)).collect::<Result<Vec<_>, _>>().map_err(PsdImportError::Parse)?;
+        let planes = match self.fixed_density {
+            Some(_) => Vec::new(),
+            None => slots.iter().map(|&slot| decode_planes_cancellable(Compression::Rle, &channels[slot].data, &layout, cancelled)).collect::<Result<Vec<_>, _>>().map_err(PsdImportError::Parse)?,
+        };
         let mut covered = try_alloc_zeroed::<u8>(width * height, admission.budget)?;
         let mut gray = try_alloc_zeroed::<u8>(width * height, admission.budget)?;
         for row in 0..height {
@@ -121,11 +138,15 @@ impl DotScreen {
             let y = i64::from(rect.top) + row as i64;
             for col in 0..width {
                 let (i, x) = (row * width + col, i64::from(rect.left) + col as i64);
-                let luma = (299 * u64::from(planes[1][i]) + 587 * u64::from(planes[2][i]) + 114 * u64::from(planes[3][i]) + 500) / 1000;
-                let coverage = u64::from(planes[0][i]) * u64::from(opacity);
-                if self.screened(x, y, coverage, 255 * 255) {
+                let (coverage, ink, full_ink) = match self.fixed_density {
+                    Some(density) => (255 * u64::from(opacity), density, 100),
+                    None => (u64::from(planes[0][i]) * u64::from(opacity), 255 - (299 * u64::from(planes[1][i]) + 587 * u64::from(planes[2][i]) + 114 * u64::from(planes[3][i]) + 500) / 1000, 255),
+                };
+                if self.screened(x, y, coverage * ink, 255 * 255 * full_ink) {
                     covered[i] = 255;
-                    gray[i] = if self.screened(x, y, coverage * (255 - luma), 255 * 255 * 255) { 0 } else { 255 };
+                } else if self.fixed_density.is_none() && self.screened(x, y, coverage, 255 * 255) {
+                    covered[i] = 255;
+                    gray[i] = 255;
                 }
             }
         }

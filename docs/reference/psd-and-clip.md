@@ -89,8 +89,11 @@ Compare, flattened-preview, report and layer-note behaviour.
   origin moved by the tone's position, and its pixels switch on in Euclidean
   round-dot order. A pixel is black where the cell's order is below its
   darkness × alpha × layer opacity, white where it is below alpha × layer
-  opacity, and clear elsewhere; the layer then keeps full opacity. Other tones
-  report under Not imported.
+  opacity, and clear elsewhere; the layer then keeps full opacity. A solid
+  fill's Tone with a set density draws the same dots as pixels over the
+  fill's mask area: black where the cell's order is below the density × layer
+  opacity and clear elsewhere, in place of the fill color. Other tones report
+  under Not imported.
 - **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
   `RenderMipmap` pixels and report under Converted. Text and 3D layers report
   under Not imported when the file saved none. A layer is 3D when it has
