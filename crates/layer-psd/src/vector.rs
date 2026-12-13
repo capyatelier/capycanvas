@@ -5,7 +5,7 @@ use crate::{
     limits::{check_cancelled, try_alloc_zeroed},
 };
 use layer_core::authored::vector::{
-    Anchor, AnchorKind, Cap, Fill, ItemId, Join, LiveShape, Paint, PaintEntry,
+    Anchor, AnchorKind, Cap, Fill, FillRule, ItemId, Join, LiveShape, Paint, PaintEntry,
     PathGeometry, PathItem, Record, ShapeKind, Stroke, Style, Subpath, VectorObject,
 };
 use psd_format::{
@@ -197,6 +197,7 @@ pub fn try_build_vector_shape(
         }
         let geometry = Arc::new(PathGeometry::new(subpaths).ok()?);
         let mut item = PathItem::new(ItemId(id), geometry, Arc::clone(&style));
+        item.fill_rule = component.fill_rule?;
         if psd_subpaths.len() == 1
             && let Some(live) = try_parse_vogk_live_shape(rec)
         {
@@ -383,6 +384,7 @@ pub fn vector_mask_default_coverage(vmask: &ParsedVectorMask) -> f32 {
 
 struct PathComponent<'a> {
     op: i16,
+    fill_rule: Option<FillRule>,
     subpaths: Vec<&'a PsdSubpath>,
 }
 
@@ -393,6 +395,11 @@ fn path_components(subpaths: &[PsdSubpath]) -> Vec<PathComponent<'_>> {
             Some(component) if sp.operation == -1 => component.subpaths.push(sp),
             _ => components.push(PathComponent {
                 op: if sp.operation == -1 { 1 } else { sp.operation },
+                fill_rule: match sp.fill_rule {
+                    1 => Some(FillRule::EvenOdd),
+                    2 => Some(FillRule::NonZero),
+                    _ => None,
+                },
                 subpaths: vec![sp],
             }),
         }
@@ -402,6 +409,7 @@ fn path_components(subpaths: &[PsdSubpath]) -> Vec<PathComponent<'_>> {
 
 struct VectorComponent {
     op: i16,
+    fill_rule: FillRule,
     contours: Vec<Vec<[f64; 2]>>,
     min_y: f64,
     max_y: f64,
@@ -445,6 +453,7 @@ pub fn rasterize_vector_mask(
             .fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), p| (lo.min(p[1]), hi.max(p[1])));
         components.push(VectorComponent {
             op: component.op,
+            fill_rule: component.fill_rule.unwrap_or_default(),
             contours,
             min_y,
             max_y,
@@ -471,6 +480,10 @@ pub fn rasterize_vector_mask(
     let mut cov_row = vec![0.0f32; w];
 
     for comp in &components {
+        let inside = |winding: i32| match comp.fill_rule {
+            FillRule::NonZero => winding != 0,
+            FillRule::EvenOdd => winding % 2 != 0,
+        };
         let y_start = (comp.min_y.floor() as i64 - bounds[1]).clamp(0, h as i64) as usize;
         let y_end = (comp.max_y.ceil() as i64 - bounds[1]).clamp(0, h as i64) as usize;
 
@@ -517,9 +530,9 @@ pub fn rasterize_vector_mask(
                 let mut winding = 0i32;
                 let mut span_start = 0.0f64;
                 for &(x, dir) in &crossings {
-                    let prev_inside = winding != 0;
+                    let prev_inside = inside(winding);
                     winding += dir;
-                    let now_inside = winding != 0;
+                    let now_inside = inside(winding);
                     if !prev_inside && now_inside {
                         span_start = x;
                     } else if prev_inside && !now_inside {

@@ -47,15 +47,22 @@ fn soco_block(r: f64, g: f64, b: f64) -> TaggedBlock {
 }
 
 fn make_rect_path(left: f64, top: f64, right: f64, bottom: f64, operation: i16) -> PathData {
+    PathData {
+        records: make_rect_records(left, top, right, bottom, operation, false),
+    }
+}
+
+fn polygon_records(corners: &[(f64, f64)], operation: i16, fill_rule: u16) -> Vec<PathRecord> {
     let mut records = Vec::new();
     let mut len_data = [0u8; 24];
-    len_data[0..2].copy_from_slice(&4u16.to_be_bytes());
+    len_data[0..2].copy_from_slice(&(corners.len() as u16).to_be_bytes());
     len_data[2..4].copy_from_slice(&(operation as u16).to_be_bytes());
+    len_data[4..6].copy_from_slice(&fill_rule.to_be_bytes());
     records.push(PathRecord {
         selector: selector::CLOSED_LENGTH,
         data: len_data,
     });
-    for (x, y) in [(left, top), (right, top), (right, bottom), (left, bottom)] {
+    for &(x, y) in corners {
         let mut data = [0u8; 24];
         let xf = f64_to_fixed(x).to_be_bytes();
         let yf = f64_to_fixed(y).to_be_bytes();
@@ -68,7 +75,7 @@ fn make_rect_path(left: f64, top: f64, right: f64, bottom: f64, operation: i16) 
             data,
         });
     }
-    PathData { records }
+    records
 }
 
 fn vmsk_block(path: &PathData, flags: u32) -> TaggedBlock {
@@ -2367,33 +2374,12 @@ fn make_rect_records(
     operation: i16,
     ccw: bool,
 ) -> Vec<PathRecord> {
-    let mut records = Vec::new();
-    let mut len_data = [0u8; 24];
-    len_data[0..2].copy_from_slice(&4u16.to_be_bytes());
-    len_data[2..4].copy_from_slice(&(operation as u16).to_be_bytes());
-    records.push(PathRecord {
-        selector: selector::CLOSED_LENGTH,
-        data: len_data,
-    });
     let corners = if ccw {
         [(left, top), (left, bottom), (right, bottom), (right, top)]
     } else {
         [(left, top), (right, top), (right, bottom), (left, bottom)]
     };
-    for (x, y) in corners {
-        let mut data = [0u8; 24];
-        let xf = f64_to_fixed(x).to_be_bytes();
-        let yf = f64_to_fixed(y).to_be_bytes();
-        for k in 0..3 {
-            data[k * 8..k * 8 + 4].copy_from_slice(&yf);
-            data[k * 8 + 4..k * 8 + 8].copy_from_slice(&xf);
-        }
-        records.push(PathRecord {
-            selector: selector::CLOSED_KNOT_UNLINKED,
-            data,
-        });
-    }
-    records
+    polygon_records(&corners, operation, 1)
 }
 
 fn effect_param<'a>(
@@ -2939,6 +2925,46 @@ fn combined_shape_components_fill_their_union() {
         assert!(shape_fill_covers(&out, inside), "{inside:?} should be filled");
     }
     assert!(!shape_fill_covers(&out, [2.0, 14.0]));
+}
+
+#[test]
+fn self_crossing_paths_use_the_recorded_fill_rule() {
+    let star = [(0.5, 0.0), (0.2, 1.0), (1.0, 0.4), (0.0, 0.4), (0.8, 1.0)];
+    let center = [16.0, 18.0];
+    let tip = [16.0, 3.0];
+    let star_file = |fill_rule: u16, blocks: Vec<TaggedBlock>| {
+        let mut all = vec![vmsk_block(
+            &PathData {
+                records: polygon_records(&star, 1, fill_rule),
+            },
+            0,
+        )];
+        all.extend(blocks);
+        default_import(&single_layer_file_with_blocks(32, 32, "Star", all, true).to_bytes().unwrap())
+    };
+
+    let even_odd = star_file(1, vec![soco_block(0.0, 0.0, 0.0)]);
+    assert!(even_odd.report.is_clean(), "{:?}", even_odd.report.items);
+    assert!(shape_fill_covers(&even_odd, tip));
+    assert!(!shape_fill_covers(&even_odd, center));
+
+    let nonzero = star_file(2, vec![soco_block(0.0, 0.0, 0.0)]);
+    assert!(shape_fill_covers(&nonzero, tip));
+    assert!(shape_fill_covers(&nonzero, center));
+
+    let unrecorded = star_file(0, vec![soco_block(0.0, 0.0, 0.0)]);
+    assert!(
+        unrecorded
+            .report
+            .items
+            .iter()
+            .any(|i| i.kind == ReportKind::ShapeAsPixels)
+    );
+
+    let masked = star_file(1, Vec::new());
+    let occ = root_occurrences(&masked.document)[0];
+    assert_eq!(sample_mask_u8(&masked.document, occ, 16, 3), 255);
+    assert_eq!(sample_mask_u8(&masked.document, occ, 16, 18), 0);
 }
 
 #[test]

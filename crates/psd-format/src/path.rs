@@ -10,7 +10,9 @@
 //! Undocumented detail (as documented by the MIT-licensed psd-tools): bytes
 //! 2–3 of a subpath length record's data (after the knot count) hold the
 //! *path operation* of the subpath (`-1` or `1` combine/or, `2` subtract,
-//! `3` intersect, `0` exclude/xor). Everything else is kept raw, so parsing
+//! `3` intersect, `0` exclude/xor). Bytes 4–5 hold the fill rule of the
+//! component the subpath starts, as read by the MIT-licensed ag-psd: `1`
+//! even-odd, `2` nonzero winding. Everything else is kept raw, so parsing
 //! and writing a record list is byte-exact.
 
 use crate::error::{PsdError, Result};
@@ -88,7 +90,7 @@ pub struct PsdKnot {
     pub post: (f64, f64),
 }
 
-/// A subpath: its knots, closed flag and path operation.
+/// A subpath: its knots, closed flag, path operation and fill rule.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PsdSubpath {
     /// Closed subpath.
@@ -96,6 +98,9 @@ pub struct PsdSubpath {
     /// Path operation (bytes 2–3 of the length record data): `-1`/`1`
     /// combine, `2` subtract, `3` intersect, `0` exclude.
     pub operation: i16,
+    /// Fill rule (bytes 4–5 of the length record data): `1` even-odd, `2`
+    /// nonzero winding, `0` on a subpath that continues the previous one.
+    pub fill_rule: u16,
     /// Knots in order.
     pub knots: Vec<PsdKnot>,
 }
@@ -164,13 +169,14 @@ impl PathData {
                 out.push(PsdSubpath {
                     closed: r.selector == selector::CLOSED_LENGTH,
                     operation: r.u16_at(2) as i16,
+                    fill_rule: r.u16_at(4),
                     // No preallocation: the count is untrusted (u16) and PsdKnot is 56 bytes.
                     knots: Vec::new(),
                 });
             } else if let Some(knot) = r.knot() {
                 let closed = r.selector <= 2;
                 if remaining == 0 && out.last().is_none_or(|s| s.closed != closed) {
-                    out.push(PsdSubpath { closed, operation: -1, knots: Vec::new() });
+                    out.push(PsdSubpath { closed, operation: -1, fill_rule: 0, knots: Vec::new() });
                 }
                 remaining = remaining.saturating_sub(1);
                 if let Some(s) = out.last_mut() {
@@ -191,8 +197,7 @@ impl PathData {
             let mut data = [0u8; 24];
             data[..2].copy_from_slice(&(s.knots.len().min(u16::MAX as usize) as u16).to_be_bytes());
             data[2..4].copy_from_slice(&s.operation.to_be_bytes());
-            // Photoshop writes 1 here (psd-tools default); meaning unknown.
-            data[4..6].copy_from_slice(&1u16.to_be_bytes());
+            data[4..6].copy_from_slice(&s.fill_rule.to_be_bytes());
             records.push(PathRecord { selector: if s.closed { selector::CLOSED_LENGTH } else { selector::OPEN_LENGTH }, data });
             for k in s.knots.iter().take(u16::MAX as usize) {
                 let sel = match (s.closed, k.linked) {
@@ -296,6 +301,7 @@ mod tests {
             PsdSubpath {
                 closed: true,
                 operation: 1,
+                fill_rule: 1,
                 knots: vec![
                     PsdKnot { linked: false, pre: (0.25, 0.25), anchor: (0.25, 0.25), post: (0.25, 0.25) },
                     PsdKnot { linked: true, pre: (0.625, 0.125), anchor: (0.75, 0.25), post: (0.875, 0.375) },
@@ -305,6 +311,7 @@ mod tests {
             PsdSubpath {
                 closed: false,
                 operation: 2,
+                fill_rule: 2,
                 knots: vec![PsdKnot { linked: false, pre: (-0.5, 1.5), anchor: (0.0, 1.0), post: (0.0625, 0.9375) }],
             },
         ]
