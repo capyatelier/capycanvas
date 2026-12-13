@@ -84,9 +84,8 @@ async fn admit_brush_assets(services: &dyn HostServices, assets: &[AdmittedBrush
     Ok(())
 }
 
-async fn load_manifest_assets(services: &dyn HostServices, manifest: &layer_ui::brush_pack::BrushArchiveManifest) -> Result<std::collections::BTreeMap<(BrushAssetKind, String), Vec<u8>>, String> {
+async fn load_manifest_assets(services: &dyn HostServices, required: std::collections::BTreeSet<(BrushAssetKind, String)>) -> Result<std::collections::BTreeMap<(BrushAssetKind, String), Vec<u8>>, String> {
     let mut pngs = std::collections::BTreeMap::new();
-    let required = manifest.required_assets();
     if !required.is_empty() {
         let store = services.paper_store().ok().flatten().ok_or("Brush assets are unavailable")?;
         for (k, aid) in required { pngs.insert((k, aid.clone()), store.read_asset_png(k, &aid).await?); }
@@ -1402,7 +1401,7 @@ impl HostRequests {
                             let result = async {
                                 let manifest = tools.capture_brush_pack(&target, &ws_tiles, &loc)?;
                                 name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "capybrushes");
-                                let pngs = load_manifest_assets(services.as_ref(), &manifest).await?;
+                                let pngs = load_manifest_assets(services.as_ref(), manifest.required_assets()).await?;
                                 let mut bytes = Vec::new();
                                 write_capybrushes(&mut bytes, &manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or(BrushImportRefusal::MissingAsset))
                                     .map_err(|e| e.message(&loc))?;
@@ -1420,7 +1419,7 @@ impl HostRequests {
                             let result = async {
                                 let manifest = tools.capture_abr_pack(&target, &loc)?;
                                 name = sanitize_export_filename(manifest.name.as_deref().unwrap_or(fallback), fallback, "abr");
-                                let pngs = load_manifest_assets(services.as_ref(), &manifest).await?;
+                                let pngs = load_manifest_assets(services.as_ref(), manifest.abr_assets()).await?;
                                 export_abr(&manifest, |k, aid| pngs.get(&(k, aid.to_string())).cloned().ok_or(BrushImportRefusal::MissingAsset))
                                     .map_err(|e| e.message(&loc))
                             }.await;
@@ -2506,6 +2505,7 @@ mod tests {
                 colors: BTreeMap::new(),
                 curves: BTreeMap::new(),
                 tip: Some(SavedBrushTip::Image { asset: tip_asset_id(&id) }),
+                second_tip: None,
                 texture: None,
                 brush_type: None,
                 meta: None,

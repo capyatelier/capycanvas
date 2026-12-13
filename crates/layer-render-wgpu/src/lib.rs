@@ -2288,7 +2288,14 @@ impl WgpuRasterizer {
 
     fn missing_brush_texture(&mut self, style: &layer_render::DabStyle) -> Option<AssetId> {
         let key = Self::texture_set_key(style);
-        let missing_tip = style.tip.assets().iter().any(|id| self.texture_view(id).is_err());
+        let tips: Vec<AssetId> = style
+            .tip
+            .assets()
+            .iter()
+            .chain(stamp::second_tip_assets(style))
+            .cloned()
+            .collect();
+        let missing_tip = tips.iter().any(|id| self.texture_view(id).is_err());
         if !missing_tip && self.texture_sets.iter().any(|set| set.key == key) {
             return None;
         }
@@ -2304,11 +2311,7 @@ impl WgpuRasterizer {
         if self.prepare_paper(style, startup::BRUSH).is_err() {
             return None;
         }
-        style
-            .tip
-            .assets()
-            .iter()
-            .cloned()
+        tips.into_iter()
             .chain([key.primary, key.grain, key.transport])
             .find(|id| {
                 self.texture_view(id).is_err()
@@ -2401,6 +2404,14 @@ impl WgpuRasterizer {
                 );
             }
         }
+        for mode in stamp::pipelines::SECOND_MODES {
+            if stamp_reqs.second_modes[mode.index()] {
+                self.require_brush(
+                    self.pipelines.stamp.second_pipelines(mode, include_half, stamp_reqs.second_signed),
+                    &mut compiling.compute,
+                );
+            }
+        }
         if stamp_reqs.promote {
             self.require_brush([&self.pipelines.stamp.promote], &mut compiling.compute);
         }
@@ -2410,15 +2421,9 @@ impl WgpuRasterizer {
         if stamp_reqs.copy_slots {
             self.require_brush([&self.pipelines.stamp.copy_slots], &mut compiling.compute);
         }
-        if stamp_reqs.wet_hdr16 {
+        for (variant, _) in stamp_reqs.wet.iter().enumerate().filter(|(_, used)| **used) {
             self.require_brush(
-                self.pipelines.stamp.wet_pipelines(false, stamp_reqs.wet_blur),
-                &mut compiling.compute,
-            );
-        }
-        if stamp_reqs.wet_f32 {
-            self.require_brush(
-                self.pipelines.stamp.wet_pipelines(true, stamp_reqs.wet_blur),
+                self.pipelines.stamp.wet_pipelines(variant & 1 == 1, stamp_reqs.wet_blur, variant >= 2),
                 &mut compiling.compute,
             );
         }
@@ -5036,8 +5041,9 @@ impl WgpuRasterizer {
             if batch.kind != DabBatchKind::Preview {
                 dirty = dirty.union(visual_dirty);
             }
-            self.metrics.dabs = self.metrics.dabs.saturating_add(dabs.len() as u64);
-            for dab in dabs {
+            let primaries = dabs.iter().filter(|dab| !dab.is_second_tip());
+            self.metrics.dabs = self.metrics.dabs.saturating_add(primaries.clone().count() as u64);
+            for dab in primaries {
                 self.metrics.raster_candidate_pixels = self
                     .metrics
                     .raster_candidate_pixels
@@ -5225,7 +5231,7 @@ impl WgpuRasterizer {
 
         self.validate_raster_outputs()?;
         self.reconcile_stamp_frame();
-        self.stamp.begin_frame(packet.dab_batches);
+        self.stamp.begin_frame(packet.dab_batches, stroke_light(packet.scene));
         let mut stamp_extra_damage: Vec<(SourceTarget, PixelRect)> = Vec::new();
         if settled_commit.is_none() {
             if let Some((target, old_bounds)) = self.stamp.note_preview_clear_damage() {
@@ -6142,6 +6148,15 @@ fn liquify_mode_code(mode: LiquifyMode) -> f32 {
     }
 }
 
+fn stroke_light(scene: layer_core::authored::SceneView<'_>) -> [f32; 2] {
+    scene
+        .children(None)
+        .last()
+        .and_then(|&paper| scene.effect(paper))
+        .and_then(layer_core::paper::light)
+        .map_or_else(stamp::default_light, layer_core::paper::PaperLight::direction)
+}
+
 fn batch_pixel_rect(batch: &DabBatch, extent: [u32; 2]) -> PixelRect {
     pixel_rect(batch.damage, extent)
 }
@@ -6925,6 +6940,8 @@ use layer_render::{DabBatchKind, DabStyle, FramePacket, ViewState};
 
     pub(crate) fn test_style(execution: BrushExecution) -> DabStyle {
         DabStyle {
+            second_tip: None,
+            second_color: [0.; 3],
             diameter: 48.,
             spacing: 0.12,
             opacity: 1.,

@@ -621,9 +621,13 @@ pub(super) fn centre_distance(view:layer_render::ViewState,region:PixelRect)->u6
     (offset[0]*offset[0]+offset[1]*offset[1]) as u64
 }
 fn dab_centre(packet:FramePacket<'_>)->Option<[f32;2]> {
-    let batch=packet.dab_batches.iter().rev().find(|batch|batch.dab_count!=0)?;
+    let (batch,damage)=packet.dab_batches.iter().rev().filter(|batch|batch.dab_count!=0).find_map(|batch| {
+        let dabs=packet.dabs.get(batch.first_dab as usize..).and_then(|dabs|dabs.get(..batch.dab_count as usize)).unwrap_or_default();
+        if !dabs.iter().any(|dab|dab.is_second_tip()) {return Some((batch,batch.damage));}
+        dabs.iter().filter(|dab|!dab.is_second_tip()).map(|dab|dab.bounds()).reduce(layer_core::Rect::union).map(|rect|(batch,rect))
+    })?;
     let offset=layer_core::offsets::point(packet.scene.target_offset(batch.target));
-    Some([(batch.damage.min.x+batch.damage.max.x)*0.5+offset.x,(batch.damage.min.y+batch.damage.max.y)*0.5+offset.y])
+    Some([(damage.min.x+damage.max.x)*0.5+offset.x,(damage.min.y+damage.max.y)*0.5+offset.y])
 }
 fn centred(mut view:layer_render::ViewState,center:[f32;2])->layer_render::ViewState {
     let [a,b,c,d,_,_]=view.document_to_surface;

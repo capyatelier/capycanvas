@@ -140,6 +140,7 @@ fn classify_reduced_plan(
         || style.rendering.wet_edge > 0.0
         || style.rendering.burnt_edge > 0.0
         || needs_per_dab_blend(style, is_mask)
+        || super::second_field(style, is_mask).is_some()
     {
         return None;
     }

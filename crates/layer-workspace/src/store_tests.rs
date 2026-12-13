@@ -210,6 +210,43 @@ fn editing_paths_keep_arrays_and_null_as_leaves_and_remove_map_entries() {
 }
 
 #[test]
+fn first_second_tip_saves_from_two_windows_keep_both_brushes() {
+    let empty = serde_json::to_value(layer_ui::EditingState::default()).unwrap();
+    let mut stored = empty.to_string();
+    for (brush, asset) in [(layer_core::DefaultBrushPreset::Spray, layer_core::LEAF_TIP_ASSET), (layer_core::DefaultBrushPreset::Marker, layer_core::SPLATTER_TIP_ASSET)] {
+        let mut incoming = empty.clone();
+        incoming["tools"]["second_tips"] = serde_json::json!({(brush as u32).to_string(): {"kind": "image", "asset": asset}});
+        let mut batch = CommitBatch::prepare(Owner::fresh(), vec![]).unwrap();
+        batch.editing_fields = Some(crate::store_rules::changed_editing_paths(&empty, &incoming));
+        batch.editing_json = Some(incoming.to_string());
+        stored = crate::store_rules::merge_editing(Some(&stored), &batch).unwrap().unwrap().0;
+    }
+    let merged: serde_json::Value = serde_json::from_str(&stored).unwrap();
+    assert_eq!(merged["tools"]["second_tips"].as_object().map(serde_json::Map::len), Some(2), "{merged}");
+}
+
+#[test]
+fn a_stale_window_choosing_another_tip_image_saves_the_whole_tip() {
+    let brush = (layer_core::DefaultBrushPreset::Spray as u32).to_string();
+    let empty = serde_json::to_value(layer_ui::EditingState::default()).unwrap();
+    for section in ["tips", "second_tips", "textures"] {
+        let (value, other) = if section == "textures" {
+            (serde_json::json!({"kind": "image", "asset": "paper-a"}), serde_json::json!({"kind": "image", "asset": "paper-b"}))
+        } else {
+            (serde_json::json!({"kind": "image", "asset": layer_core::LEAF_TIP_ASSET}), serde_json::json!({"kind": "image", "asset": layer_core::SPLATTER_TIP_ASSET}))
+        };
+        let mut seen = empty.clone();
+        seen["tools"][section] = serde_json::json!({&brush: value});
+        let mut chosen = empty.clone();
+        chosen["tools"][section] = serde_json::json!({&brush: other.clone()});
+        let fields = crate::store_rules::changed_editing_paths(&seen, &chosen);
+        assert_eq!(fields, [format!("/tools/{section}/{brush}")]);
+        let merged = crate::store_rules::overlay_editing(empty.clone(), &chosen, &fields).unwrap();
+        assert_eq!(merged["tools"][section][&brush], other, "{section}");
+    }
+}
+
+#[test]
 fn sqlite_rejects_oversized_values_before_row_materialization() {
     let f = Fixture::new();
     let result = f.store.connection.query_row("SELECT zeroblob(?1)", [MAX_ROW_BYTES as i64 + 1], |row| {

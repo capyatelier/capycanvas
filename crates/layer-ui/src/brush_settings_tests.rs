@@ -538,7 +538,7 @@ fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
 #[test]
 fn the_tip_order_choice_edits_through_the_hosts_toolbar_path() {
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
-    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipShape { shape: crate::BrushTipShape::Images } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: crate::BrushTipShape::Images } }).unwrap();
     let order = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap().order.clone().expect("several images offer an order");
     let ToolOption::Choice { items, .. } = &order.option else { panic!("the order is a choice") };
     s.dispatch(UiAction::ToolbarEdit { context: s.state.toolbar_context(), action: Box::new(items[2].action.clone()) }).unwrap();
@@ -630,6 +630,29 @@ fn the_preview_strip_scales_the_standard_s_stroke_to_fit_from_2px_to_2000px() {
 
     s.dispatch(UiAction::Layer { action: LayerAction::Tool { tool: LayerCanvasTool::Hand } }).unwrap();
     assert!(s.brush_pad_stamp(None).unwrap().is_none(), "non-brush tools emit no preview strip");
+}
+
+#[test]
+fn the_preview_strip_asks_for_colour_when_a_second_tip_shades_dry_paint() {
+    use crate::BrushSettingsAction;
+    use layer_core::SecondTipMode::*;
+    let preset = DefaultBrushPreset::ALL.into_iter()
+        .find(|&preset| {
+            let brush = crate::tools::defaults(crate::tools::preset(preset as u32).unwrap());
+            brush.is_stamp() && !brush.wet_mix.is_active() && crate::tool_settings::paints_color_for(preset as u32, &brush)
+        })
+        .expect("a dry stamp that paints colour");
+    let mut s = pad_session(preset);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::PadSize { size: [536., 64.], scale: 1. } }).unwrap();
+    assert!(!pad_request(&mut s).colored_ground, "a dry stamp keeps its coverage strip");
+    s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(Multiply as u8) }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Second, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
+    for (mode, colored) in [(Multiply, false), (LinearHeight, false), (Lightness, true), (Height, true), (Gloss, true), (Off, false)] {
+        s.dispatch(UiAction::SetToolSetting { id: "second_mode".into(), value: f32::from(mode as u8) }).unwrap();
+        assert_eq!(pad_request(&mut s).colored_ground, colored, "{mode:?}");
+        let tint = if colored { [1.0; 4] } else { s.state.brush.color };
+        assert_eq!(s.state.brush_settings.as_ref().unwrap().pad_color, tint, "{mode:?}: a colour pad shows its own colours");
+    }
 }
 
 #[test]
@@ -834,19 +857,19 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
         assert_eq!(preview.len(), (tip.preview_size * tip.preview_size) as usize);
     }
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { shape: BrushTipShape::Image } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: BrushTipShape::Image } }).unwrap();
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
     assert_eq!(tip.shape, BrushTipShape::Image);
     assert!(tip.changed);
     assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Tip).unwrap().changed);
     assert_eq!(s.engine.configured_brush().tip, layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::ROUGH_BLOB_TIP_ASSET)));
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { asset: layer_core::SPLATTER_TIP_ASSET.into() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SelectTipImage { target: crate::TipTarget::Primary, asset: layer_core::SPLATTER_TIP_ASSET.into() } }).unwrap();
     assert_eq!(s.engine.configured_brush().tip, layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::SPLATTER_TIP_ASSET)));
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { shape: BrushTipShape::Images } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ToggleTipImage { asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipOrder { order: BrushTipOrder::Reverse } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: BrushTipShape::Images } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ToggleTipImage { target: crate::TipTarget::Primary, asset: layer_core::LEAF_TIP_ASSET.into() } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipOrder { target: crate::TipTarget::Primary, order: BrushTipOrder::Reverse } }).unwrap();
     let tip = s.state.brush_settings.as_ref().unwrap().tip_well.as_ref().unwrap();
     assert_eq!(tip.shape, BrushTipShape::Images);
     assert!(tip.order.as_ref().is_some_and(|o| o.changed));
@@ -873,7 +896,7 @@ fn tip_well_round_image_images_import_undo_reset_and_save_work_end_to_end() {
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
     assert_eq!(s.engine.configured_brush().tip.order(), BrushTipOrder::Repeat);
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = s.state.requests.iter().find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id)).expect("ImportTip request");
 
     let custom_pixels = vec![200u8; 32 * 32];
@@ -921,7 +944,7 @@ fn brush_type_switches_families_keeps_shared_notifies_dropped_and_persists() {
 
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 84.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "scatter_along".into(), value: 2.0 }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { shape: BrushTipShape::Image } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: BrushTipShape::Image } }).unwrap();
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::DryMedia } }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
@@ -1879,7 +1902,7 @@ fn async_tip_and_texture_imports_apply_to_captured_brush_after_brush_switch() {
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id))
         .unwrap();
@@ -2006,7 +2029,7 @@ fn tip_import_succeeds_after_brush_type_changes_to_stamp() {
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: BrushType::Stamp } }).unwrap();
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let req = s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id))
         .unwrap();
@@ -2033,7 +2056,7 @@ fn tip_and_texture_load_completion_preserves_active_lasso_gesture() {
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
 
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(r.id))
         .unwrap();
@@ -2664,7 +2687,7 @@ fn brush_settings_search_empty_state_reports_no_match_and_covers_wells_and_pen()
     assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Pen && g.show_well));
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } }).unwrap();
-    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { shape: BrushTipShape::Images } }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetTipShape { target: crate::TipTarget::Primary, shape: BrushTipShape::Images } }).unwrap();
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "repeat".into() } }).unwrap();
     let view = s.state.brush_settings.as_ref().unwrap();
     assert!(view.shown.iter().any(|g| g.section == BrushSettingsSection::Tip && g.show_well));

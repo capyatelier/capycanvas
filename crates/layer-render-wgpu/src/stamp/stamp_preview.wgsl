@@ -121,6 +121,7 @@ fn stamp(@builtin(global_invocation_id) id: vec3<u32>) {
                 alpha = step_rule(rule, alpha, fc.x * m, fc.y);
             }
         }
+        alpha = preview_second(alpha, pixel);
         if !shape_only && per_stroke_grain && alpha > 0.0 {
             alpha = apply_grain_mode(alpha, grain_canvas, stroke_grain_depth, grain_mode);
         }

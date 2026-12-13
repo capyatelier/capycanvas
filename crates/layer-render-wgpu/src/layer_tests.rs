@@ -300,6 +300,8 @@ fn left_mask() -> CoverageSnapshot {
 pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
     let brush = layer_core::default_brush(preset);
     DabStyle {
+        second_tip: None,
+        second_color: [0.; 3],
         diameter: brush.diameter,
         spacing: brush.spacing,
         opacity: brush.opacity,

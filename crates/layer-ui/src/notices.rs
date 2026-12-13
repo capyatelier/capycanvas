@@ -825,7 +825,7 @@ mod localization_tests {
         let mut s = crate::session::test_support::launched(session(Platform::Gtk));
         s.frame(1, 1).unwrap();
         let before = s.last_notice_id();
-        s.engine.backend_mut().memory_refusals = vec![layer_render::Refusal { stroke: layer_core::StrokeId(0), drawn: 0 }; 2];
+        s.engine.backend_mut().memory_refusals = vec![layer_render::Refusal { stroke: layer_core::StrokeId(0), drawn: 0, hits: 0 }; 2];
         s.frame(2, 2).unwrap();
         assert_eq!(s.last_notice_id(), before + 2, "each refused operation is announced once");
         s.frame(3, 3).unwrap();

@@ -179,12 +179,13 @@ fn abr_export_round_trips_folders_tips_settings_loss_notes_and_independent_reade
         name: "Graphite Stamp".into(), set: Some(PortableSetRef::Own(set_uid)), settings: s1,
         colors: BTreeMap::new(), curves: BTreeMap::from([(PenInput::Pressure, vec![[0.0, 0.0], [0.5, 0.8], [1.0, 1.0]])]),
         tip: Some(SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+        second_tip: None,
         texture: None, brush_type: None, meta: None,
     });
     manifest.brushes.push(PackBrush {
         uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Pencil),
         name: "Dry Pencil".into(), set: Some(PortableSetRef::Own(set_uid)), settings: BTreeMap::new(),
-        colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, texture: None, brush_type: None, meta: None,
+        colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
     });
 
     let loc = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
@@ -223,7 +224,7 @@ fn abr_scatter_driven_by_pressure_keeps_its_full_pressure_reach_through_a_round_
         manifest.brushes.push(PackBrush {
             uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
             name: name.into(), set: Some(PortableSetRef::Own(set_uid)), settings,
-            colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, texture: None, brush_type: None, meta: None,
+            colors: BTreeMap::new(), curves: BTreeMap::new(), tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
         });
     }
     let abr_bytes = export_abr(&manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
@@ -447,13 +448,26 @@ fn sut_image_tip_nearly_as_large_as_the_file_keeps_its_image() {
 }
 
 #[test]
+fn writing_a_brush_file_picks_the_version_its_brushes_need() {
+    let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
+        "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});
+    let manifest = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&file).unwrap()).unwrap();
+    assert_eq!(manifest.version, 2);
+    let mut written = Vec::new();
+    write_capybrushes(&mut written, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();
+    let mut budget = BrushJobBudget::for_process();
+    let read = read_capybrushes(&mut Cursor::new(written), &mut budget, &AtomicBool::new(false)).unwrap();
+    assert_eq!(read.manifest.version, 1);
+}
+
+#[test]
 fn fuzz_smoke_mutated_and_truncated_brush_files_never_panic() {
     let cancel = AtomicBool::new(false);
     let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
     manifest.brushes.push(PackBrush {
         uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
         name: "Seed".into(), set: None, settings: BTreeMap::new(), colors: BTreeMap::new(),
-        curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), texture: None, brush_type: None, meta: None,
+        curves: BTreeMap::new(), tip: Some(SavedBrushTip::Round), second_tip: None, texture: None, brush_type: None, meta: None,
     });
     let mut capy_seed = Vec::new();
     write_capybrushes(&mut capy_seed, &manifest, |_, _| Err(BrushImportRefusal::MissingAsset)).unwrap();

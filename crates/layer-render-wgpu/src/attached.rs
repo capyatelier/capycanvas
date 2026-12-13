@@ -72,7 +72,7 @@ impl CanvasRenderer for AttachedRenderer {
         self.0.as_ref().is_some_and(|gpu| gpu.brush_unavailable(document, brush, transform))
     }
     fn submission_turn(&mut self, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
-        self.0.as_mut().map_or(layer_render::SubmissionTurn::Refused(layer_render::Refusal { stroke: packet.operation(), drawn: 0 }, GpuRasterError::AdapterUnavailable), |gpu| gpu.submission_turn(packet, preview))
+        self.0.as_mut().map_or(layer_render::SubmissionTurn::Refused(layer_render::Refusal { stroke: packet.operation(), drawn: 0, hits: 0 }, GpuRasterError::AdapterUnavailable), |gpu| gpu.submission_turn(packet, preview))
     }
     fn submit_ready(&mut self, ready: layer_render::ReadySubmission, packet: FramePacket<'_>) -> Result<(), Self::Error> {
         self.gpu()?.submit_ready(ready, packet)

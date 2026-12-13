@@ -231,13 +231,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         Ok((change, true))
     }
 
+    pub(super) fn eraser_end_tool(&self, event: &layer_engine::PenEvent) -> layer_engine::ToolKind {
+        if event.tool == layer_engine::ToolKind::Eraser && !self.state.settings.eraser_end.erases() { layer_engine::ToolKind::Pen } else { event.tool }
+    }
+
     /// Use the eraser end's tool while that end is in use, then go back.
     pub(super) fn eraser_end(&mut self, event: &mut layer_engine::PenEvent) {
         let eraser = event.tool == layer_engine::ToolKind::Eraser;
         let config = self.state.settings.eraser_end;
-        if eraser && !config.erases() {
-            event.tool = layer_engine::ToolKind::Pen;
-        }
+        event.tool = self.eraser_end_tool(event);
         let target = config.tool.filter(|_| eraser).map(|command| UiAction::Invoke { command });
         match (target, self.interaction.eraser_end) {
             (Some(action), false) => {

@@ -1137,7 +1137,7 @@ mod tests {
         let pb = layer_core::DefaultBrushPreset::Paintbrush as u32;
         host.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
         host.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-        host.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+        host.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } }).unwrap();
 
         let request = host.session.state().requests.iter()
             .find_map(|item| matches!(item.kind, HostRequestKind::Paper { request: PaperRequest::ImportTip }).then_some(item.id))

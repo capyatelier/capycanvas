@@ -94,7 +94,7 @@ pub(crate) fn update_preference(
 pub(crate) const OP_RESULT_MAX_AGE_MS: u64 = 7 * 24 * 60 * 60 * 1000;
 pub(crate) const OP_RESULT_MAX_COUNT: usize = 4096;
 
-const LEAF_BRUSH_SECTIONS: &[&str] = &["overrides", "colors", "curves", "tips", "textures", "brush_types", "panel"];
+pub(crate) const LEAF_BRUSH_SECTIONS: &[&str] = &["overrides", "colors", "curves", "tips", "second_tips", "textures", "brush_types", "panel"];
 const STRUCTURAL_COLLECTION_KEYS: &[&str] = &[
     "brushes", "sets", "layouts", "members", "hidden_sets", "hidden_brushes",
     "pins", "deleted", "deletion_epochs", "deleted_brush_uids", "deleted_set_uids",
@@ -102,6 +102,12 @@ const STRUCTURAL_COLLECTION_KEYS: &[&str] = &[
 const STRUCTURAL_COUNTER_KEYS: &[&str] = &["next_brush", "next_set", "next_deletion"];
 
 fn escape_pointer(segment: &str) -> String { segment.replace('~', "~0").replace('/', "~1") }
+
+fn is_tagged_brush_value(path: &str) -> bool {
+    let mut parts = path.split('/').skip(1);
+    parts.next() == Some("tools") && matches!(parts.next(), Some("tips" | "second_tips" | "textures"))
+        && parts.next().is_some() && parts.next().is_none()
+}
 
 fn is_nested_leaf_tools_map(path: &str) -> bool {
     let mut parts = path.split('/').skip(1);
@@ -165,7 +171,7 @@ pub(crate) fn changed_editing_paths(previous: &serde_json::Value, incoming: &ser
     fn collect(previous: Option<&serde_json::Value>, incoming: Option<&serde_json::Value>, path: String, paths: &mut Vec<String>) {
         if previous == incoming { return; }
         match (previous, incoming) {
-            (Some(serde_json::Value::Object(previous)), Some(serde_json::Value::Object(incoming))) => {
+            (Some(serde_json::Value::Object(previous)), Some(serde_json::Value::Object(incoming))) if !is_tagged_brush_value(&path) => {
                 for key in previous.keys().chain(incoming.keys().filter(|key| !previous.contains_key(*key))) {
                     collect(previous.get(key), incoming.get(key), format!("{path}/{}", escape_pointer(key)), paths);
                 }

@@ -1018,12 +1018,12 @@ identity.
 | Field | Meaning |
 | --- | --- |
 | `format` | Required literal `capy.brushes`. |
-| `version` | Required integer `1`. |
+| `version` | Required integer `1` or `2`. Version 2 is required, and written only, when any brush or override has a `second_tip`, including an explicit round one, or a `second_*` setting; version 1 rejects both, including `"second_tip": null`. Version 2 rejects unknown `second_*` settings, out-of-range values and unknown `second_tip` fields. |
 | `kind` | Required `pack` or `backup`. |
 | `name` | Optional pack name. |
 | `sets` | Own sets with portable `uid`, `tool`, `name` and optional `origin`. |
-| `brushes` | Authored brushes (`uid`, `base` built-in preset, `name`, optional `set`, keyed settings, colors, curves, tip, texture, brush type, `meta`). Packs carry effective authored values; backups carry own brush baselines. |
-| `assets` | Required asset table (`kind`, content-identity `id`, canonical `path`, PNG `sha256`, `bytes`) covering every custom tip and texture referenced by the manifest. |
+| `brushes` | Authored brushes (`uid`, `base` built-in preset, `name`, optional `set`, keyed settings, colors, curves, tip, second tip, texture, brush type, `meta`). Packs carry effective authored values; backups carry own brush baselines. |
+| `assets` | Required asset table (`kind`, content-identity `id`, canonical `path`, PNG `sha256`, `bytes`) covering every custom tip, second tip and texture referenced by the manifest. |
 | `layouts`, `members`, `overrides`, `pins`, `hidden_sets`, `hidden_brushes`, `tiles` | Backup-only library arrangement, live overrides (for built-ins and own brushes), pins, hidden items and per-workspace set tile lists (`pack` leaves these empty except `members`). |
 
 Duplicate brush or set UIDs inside a file, or multiple local items sharing a

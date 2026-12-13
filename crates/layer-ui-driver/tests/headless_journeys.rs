@@ -20,6 +20,32 @@ fn rect_center(rect: [f32; 4]) -> [f32; 2] {
     [rect[0] + rect[2] * 0.5, rect[1] + rect[3] * 0.5]
 }
 
+fn write_window_png(headless: &HeadlessApp, path: &std::path::Path) {
+    let (ext, main_bgra) = headless.readback_main_bgra8().unwrap();
+    let canvas = headless.readback_canvas_bgra8().filter(|(cext, _)| *cext == ext);
+    let mut rgba = Vec::with_capacity(main_bgra.len());
+    if let Some((_, canvas_bgra)) = canvas {
+        for (fg, bg) in main_bgra.as_chunks::<4>().0.iter().zip(canvas_bgra.as_chunks::<4>().0) {
+            let fa = u16::from(fg[3]);
+            let inv = 255 - fa;
+            let r = (u16::from(fg[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
+            let g = (u16::from(fg[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
+            let b = (u16::from(fg[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
+            rgba.extend_from_slice(&[r, g, b, 255]);
+        }
+    } else {
+        for px in main_bgra.as_chunks::<4>().0 {
+            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
+        }
+    }
+    let file = std::fs::File::create(path).unwrap();
+    let mut encoder = png::Encoder::new(file, ext[0], ext[1]);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    writer.write_image_data(&rgba).unwrap();
+}
+
 #[test]
 fn canvas_system_cursor_follows_tools_and_every_input_source() {
     use ctk_headless::{InputPhase, PenPhase, PenTool};
@@ -4408,6 +4434,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             colors: Default::default(),
             curves: Default::default(),
             tip: Some(layer_ui::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_id) }),
+            second_tip: None,
             texture: None,
             brush_type: None,
             meta: Some(BrushMeta { maker: Some("Atelier Capy".into()), pack: Some("Ink Studio".into()), original_name: Some("Sumi Wash".into()), source_file: None, source_uid: None }),
@@ -4503,7 +4530,7 @@ fn brush_library_pack_backup_and_sheets_journey() {
             name: "Dry Reed".into(),
             set: Some(PortableSetRef::Own(backup_set_uid)),
             settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
         });
         backup.members.insert(PortableSetRef::Own(backup_set_uid), vec![PortableBrushRef::Own(backup_brush_uid)]);
         backup.tiles.push(PackWorkspaceTiles { workspace_id: ws_id, workspace_name: "Default".into(), sets: vec![PortableSetRef::Own(backup_set_uid)] });
@@ -4656,6 +4683,213 @@ fn brush_settings_stamp_mixing_section_journey() {
     }
 }
 
+#[derive(Debug)]
+struct SecondTipBlock {
+    rows: Vec<&'static str>,
+    choices: Vec<&'static str>,
+    modes: Vec<(String, bool)>,
+    well: Option<(usize, Vec<String>)>,
+}
+
+fn second_tip_block(view: &layer_ui::BrushSettingsView) -> Option<SecondTipBlock> {
+    let tip = view.shown.iter().find(|group| group.section == layer_ui::BrushSettingsSection::Tip)?;
+    let rows: Vec<_> = tip.rows.iter().map(|row| row.setting.id).collect();
+    let start = rows.iter().position(|id| layer_ui::is_second_tip_setting(id)).unwrap_or(rows.len());
+    assert!(rows[start..].iter().all(|id| layer_ui::is_second_tip_setting(id)), "second tip rows end the Tip section: {rows:?}");
+    let modes = tip.choices.iter().find_map(|choice| match &choice.option {
+        layer_ui::ToolOption::Choice { id: "second_mode", items, .. } => Some(items.iter().map(|item| (item.label.to_string(), item.selected)).collect()),
+        _ => None,
+    })?;
+    Some(SecondTipBlock {
+        rows: rows[start..].to_vec(),
+        choices: tip.choices.iter().filter_map(|choice| choice.id()).filter(|id| layer_ui::is_second_tip_setting(id)).collect(),
+        modes,
+        well: view.second_tip_well.as_ref().filter(|_| tip.show_well).map(|well| {
+            (well.tiles.len(), well.tiles.iter().filter(|tile| tile.selected).map(|tile| tile.label.to_string()).collect())
+        }),
+    })
+}
+
+#[test]
+fn second_tip_block_offers_its_modes_and_paints_in_light_and_dark() {
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, TipTarget, ToolOption};
+
+    let shots = std::env::var_os("LAYER_TEST_ARTIFACTS").map(|dir| std::path::PathBuf::from(dir).join("second-tip"));
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("second-tip-{theme:?}"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_workspaces_dir(dir.clone()),
+        )
+        .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+        let block = || snap().brush_settings.as_deref().and_then(second_tip_block);
+        let wait_for = |what: &str, done: &dyn Fn(&SecondTipBlock) -> bool| {
+            let settled = headless.wait_until(Duration::from_secs(10), || {
+                headless.advance_frame();
+                headless.sync_shell();
+                block().is_some_and(|block| done(&block))
+            });
+            assert!(settled, "{theme:?}: {what}; the Second tip block shows {:?}", block());
+        };
+        let capture = |state: &str| {
+            headless.wait_settled(Duration::from_secs(10)).unwrap();
+            if let Some(body) = snap().brush_settings.as_ref().map(|view| [view.bounds.x + view.bounds.width * 0.75, view.bounds.y + view.bounds.height * 0.75]) {
+                for _ in 0..12 {
+                    headless.scroll(body, [0.0, 240.0]);
+                    headless.advance_ms(16);
+                }
+            }
+            headless.wait_settled(Duration::from_secs(10)).unwrap();
+            if let Some(shots) = &shots {
+                write_window_png(&headless, &shots.join(format!("{}-{state}.png", format!("{theme:?}").to_lowercase())));
+            }
+        };
+        let open_tip = || {
+            app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+            app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Tip } }).unwrap();
+        };
+        let pick_mode = |label: &str| {
+            let view = snap().brush_settings.clone().unwrap();
+            let action = view.shown.iter().flat_map(|group| &group.choices).find_map(|choice| match &choice.option {
+                ToolOption::Choice { id: "second_mode", items, .. } => items.iter().find(|item| &*item.label == label).map(|item| item.action.clone()),
+                _ => None,
+            });
+            app.dispatch(action.unwrap_or_else(|| panic!("{theme:?}: the Second tip menu offers {label}"))).unwrap();
+        };
+        let modes = |block: &SecondTipBlock| block.modes.iter().map(|(label, _)| label.clone()).collect::<Vec<_>>();
+        let selected = |block: &SecondTipBlock| block.modes.iter().find(|(_, selected)| *selected).map(|(label, _)| label.clone());
+
+        app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        app.dispatch(UiAction::SetBrushSize { value: 64.0 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "opacity".into(), value: 1.0 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 1.0 }).unwrap();
+        app.dispatch(UiAction::SetToolSetting { id: "grain_depth".into(), value: 0.0 }).unwrap();
+        app.dispatch(UiAction::SetColor { rgba: [0.05, 0.1, 0.6, 1.0] }).unwrap();
+        let area = headless.wait_idle(Duration::from_secs(10)).unwrap().work_area_logical;
+        let center = rect_center(area.map(|v| v as f32));
+        let stroke = |y: f32| {
+            let (from, to) = ([center[0] - 160.0, y], [center[0] + 160.0, y]);
+            headless.pointer_press(ctk_headless::MouseButton::Primary, from);
+            for i in 1..=16 {
+                let t = i as f32 / 16.0;
+                headless.advance_ms(16);
+                headless.pointer_move([from[0] + (to[0] - from[0]) * t, y]);
+            }
+            headless.advance_ms(16);
+            headless.inject(HeadlessEvent::PointerButton { button: ctk_headless::MouseButton::Primary, pressed: false });
+            headless.wait_idle(Duration::from_secs(10)).unwrap();
+        };
+        let (off_y, mask_y) = (center[1] - 70.0, center[1] + 70.0);
+        stroke(off_y);
+
+        open_tip();
+        wait_for("Paintbrush offers the dry second tip modes", &|block| {
+            modes(block) == ["Off", "Mask", "Wash", "Tone", "Relief", "Gloss"] && selected(block).as_deref() == Some("Off")
+        });
+        let off = block().unwrap();
+        assert_eq!((off.rows.len(), off.choices.as_slice(), off.well.is_some()), (0, ["second_mode"].as_slice(), false), "{theme:?}: only the menu shows while Off");
+        capture("off");
+
+        pick_mode("Mask");
+        wait_for("Mask shows the image picker and the basic second tip rows", &|block| selected(block).as_deref() == Some("Mask") && block.well.is_some());
+        let mask = block().unwrap();
+        assert_eq!(
+            mask.rows,
+            ["second_strength", "second_size", "second_spacing", "second_scatter_across", "second_angle"],
+            "{theme:?}: Mask rows after the image picker"
+        );
+        assert_eq!(mask.choices, ["second_mode", "second_follow"], "{theme:?}: Mask choices");
+        let view = snap().brush_settings.clone().unwrap();
+        let follow = view.shown.iter().flat_map(|group| &group.choices).find(|choice| choice.id() == Some("second_follow")).unwrap();
+        assert_eq!(follow.name(), Some("Second tip follows stroke"));
+        let more = view.more.as_ref().expect("More settings holds the detailed second tip settings");
+        for id in ["second_scatter_along", "second_count", "second_roundness", "second_rotation_jitter"] {
+            let label = &view.row(id).unwrap_or_else(|| panic!("{theme:?}: {id} row")).setting.label;
+            assert!(more.tooltip.contains(&**label), "{theme:?}: More settings lists {label}: {}", more.tooltip);
+        }
+        assert!(view.well(TipTarget::Second).is_some_and(|well| well.shape == layer_ui::BrushTipShape::Round), "{theme:?}: Mask starts with a round second tip");
+        let body = [view.bounds.x + view.bounds.width * 0.75, view.bounds.y + view.bounds.height * 0.75];
+        let second_image = || headless.accessibility().latest_tree().and_then(|tree| tree.nodes.into_iter()
+            .filter(|(_, node)| node.role() == Role::RadioButton && node.label() == Some("Image"))
+            .filter_map(|(id, node)| node.bounds().map(|bounds| (id, bounds)))
+            .filter(|(_, bounds)| bounds.y0 >= f64::from(view.bounds.y) && bounds.y1 <= f64::from(view.bounds.y + view.bounds.height))
+            .max_by(|a, b| a.1.y0.total_cmp(&b.1.y0)));
+        let shown = headless.wait_until(Duration::from_secs(10), || {
+            headless.scroll(body, [0.0, 120.0]);
+            headless.advance_ms(16);
+            headless.wait_settled(Duration::from_secs(10)).unwrap();
+            second_image().is_some_and(|(_, bounds)| bounds.y0 > f64::from(view.bounds.y + view.bounds.height * 0.25))
+        });
+        let (_, image) = second_image().filter(|_| shown).unwrap_or_else(|| panic!("{theme:?}: the Second tip shape row shows Image"));
+        headless.pointer_click([((image.x0 + image.x1) * 0.5) as f32, ((image.y0 + image.y1) * 0.5) as f32]);
+        wait_for("choosing the Image shape picks a second tip image", &|block| block.well.as_ref().is_some_and(|(_, picked)| !picked.is_empty()));
+
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().brush_settings.is_none()
+        }));
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+        stroke(mask_y);
+        let bands = || app.readback_canvas().ok().map(|img| {
+            let pixel = |x: u32, y: u32| {
+                let i = (y * img.stride + x * 4) as usize;
+                [img.bytes[i], img.bytes[i + 1], img.bytes[i + 2]]
+            };
+            let paper = pixel(center[0] as u32, center[1] as u32);
+            let ink = |y: f32| -> u64 {
+                let (x0, y0) = (center[0] as u32 - 100, y as u32 - 28);
+                (y0..y0 + 56).flat_map(|y| (x0..x0 + 200).map(move |x| (x, y)))
+                    .map(|(x, y)| pixel(x, y).iter().zip(paper).map(|(a, b)| u64::from(a.abs_diff(b))).sum::<u64>())
+                    .sum()
+            };
+            (ink(off_y), ink(mask_y))
+        });
+        let mask_band_inked = headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_ms(16);
+            bands().is_some_and(|(plain, masked)| masked > plain / 20)
+        });
+        capture("mask-stroke");
+        assert!(mask_band_inked, "{theme:?}: the Mask band shows no paint: {:?}", bands());
+        let (plain, masked) = bands().unwrap();
+        assert!(masked > plain / 20 && masked * 10 < plain * 9, "{theme:?}: the Mask stroke should carry the second tip's holes, ink {masked} vs {plain} without it");
+
+        open_tip();
+        wait_for("Mask shows again after reopening", &|block| selected(block).as_deref() == Some("Mask") && block.well.is_some());
+        capture("mask");
+
+        app.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
+        wait_for("a wet brush offers Off and Two colors", &|block| modes(block) == ["Off", "Two colors"]);
+        let wet = block().unwrap();
+        assert_eq!(selected(&wet).as_deref(), Some("Off"), "{theme:?}: Mask is unavailable on a wet brush and shows as Off");
+        assert_eq!((wet.rows.len(), wet.choices.as_slice(), wet.well.is_some()), (0, ["second_mode"].as_slice(), false), "{theme:?}: only the menu shows while Off on a wet brush");
+        capture("wet");
+
+        pick_mode("Two colors");
+        wait_for("Two colors shows its strength and image picker", &|block| selected(block).as_deref() == Some("Two colors"));
+        let two = block().unwrap();
+        assert_eq!((two.rows.as_slice(), two.choices.as_slice()), (["second_strength"].as_slice(), ["second_mode"].as_slice()), "{theme:?}: Two colors rows");
+        assert!(two.well.as_ref().is_some_and(|(tiles, picked)| *tiles > 0 && !picked.is_empty()), "{theme:?}: Two colors image picker has an image: {:?}", two.well);
+        capture("two-colors");
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
 #[test]
 fn psd_import_report_compare_flattened_and_layer_notes_in_light_and_dark() {
     use psd_format::{BlendMode, LayerSpec, PixelData, PsdBuilder, TaggedBlock};
@@ -4726,30 +4960,9 @@ fn psd_import_report_compare_flattened_and_layer_notes_in_light_and_dark() {
         let _ = std::fs::create_dir_all(dir);
     }
     let save_shot = |headless: &HeadlessApp, name: &str| {
-        let Some(dir) = shots_dir.as_ref() else { return };
-        let (ext, main_bgra) = headless.readback_main_bgra8().unwrap();
-        let canvas = headless.readback_canvas_bgra8().filter(|(cext, _)| *cext == ext);
-        let mut rgba = Vec::with_capacity(main_bgra.len());
-        if let Some((_, canvas_bgra)) = canvas {
-            for (fg, bg) in main_bgra.as_chunks::<4>().0.iter().zip(canvas_bgra.as_chunks::<4>().0) {
-                let fa = u16::from(fg[3]);
-                let inv = 255 - fa;
-                let r = (u16::from(fg[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
-                let g = (u16::from(fg[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
-                let b = (u16::from(fg[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
-                rgba.extend_from_slice(&[r, g, b, 255]);
-            }
-        } else {
-            for px in main_bgra.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
+        if let Some(dir) = shots_dir.as_ref() {
+            write_window_png(headless, &dir.join(format!("{name}.png")));
         }
-        let file = std::fs::File::create(dir.join(format!("{name}.png"))).unwrap();
-        let mut encoder = png::Encoder::new(file, ext[0], ext[1]);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&rgba).unwrap();
     };
     let sample_doc_rgb = |headless: &HeadlessApp, doc_x: f32, doc_y: f32| -> (u8, u8, u8) {
         let (ext, bgra) = headless.readback_canvas_bgra8().expect("canvas readback");

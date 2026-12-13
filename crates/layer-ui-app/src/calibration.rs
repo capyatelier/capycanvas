@@ -86,7 +86,7 @@ fn form<'a>(calibration: Calibration<'a>) -> Form<'a, DialogItem> {
     let mut controls = vec![cell(item(CalibrationItem::Sensitivity), tilt.map_or("", |tilt| &tilt.sensitivity), FormControl::Actions(sensitivity), caption, grow)];
     if let Some(tilt) = tilt {
         let axes = [(&tilt.reverse_horizontal, tilt.axes.reverse_horizontal), (&tilt.reverse_vertical, tilt.axes.reverse_vertical), (&tilt.swap_axes, tilt.axes.swap)]
-            .into_iter().zip(AXES).map(|((label, selected), icon)| FormOption { label, face: OptionFace::Icon(icon), selected }).collect();
+            .into_iter().zip(AXES).map(|((label, selected), icon)| FormOption { label, face: OptionFace::Icon(icon), selected, enabled: true }).collect();
         controls.push(cell(item(CalibrationItem::Spacer), "", FormControl::Value(""), Caption::Hidden, 1.0));
         controls.push(cell(item(CalibrationItem::Axes), &tilt.direction, FormControl::Options(axes), Caption::Before, 0.0));
     }

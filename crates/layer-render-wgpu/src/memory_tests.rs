@@ -1454,7 +1454,7 @@ fn preview_outputs_the_raster_cannot_hold_keep_the_frame_unready_instead_of_defe
     assert_eq!(r.preview_pages_for(target).len(),held,"a refused preview allocates no pages");
     let error=crate::test_support::submit_ready(&mut r,pressured).unwrap_err();
     assert_eq!(error,GpuRasterError::StrokeMemory,"a prepared terminal result must not defer during submission");
-    assert_eq!(r.take_refused_stroke(),Some(layer_render::Refusal {stroke:pressured.operation(),drawn:0}));
+    assert_eq!(r.take_refused_stroke(),Some(layer_render::Refusal {stroke:pressured.operation(),drawn:0,hits:0}));
     assert!(r.take_refused_stroke().is_none(),"the refused operation delivers one notice");
     assert_eq!(r.preview_pages_for(target).len(),held,"the terminal refusal allocates no pages");
     drop(pressure);budget.set_ram_override(Some(2<<30));budget.flush_reports();r.refresh_memory_limits();

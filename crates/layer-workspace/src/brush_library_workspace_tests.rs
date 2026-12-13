@@ -1226,7 +1226,7 @@ fn drawing_switch_copy_deleted_before_reload_and_queued_selection_tip_undo_drain
     let mut wq = ControllerWindow::open(store_q.clone(), Platform::Gtk, 3_000);
     wq.dispatch(UiAction::SelectBrush { id: spray });
     wq.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open });
-    wq.dispatch_without_pump(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip });
+    wq.dispatch_without_pump(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: layer_ui::TipTarget::Primary } });
     let tip_req = wq.host.session.state().requests.iter()
         .find_map(|r| matches!(r.kind, layer_ui::HostRequestKind::Paper { request: layer_ui::paper_library::PaperRequest::ImportTip }).then_some(r.id))
         .unwrap();

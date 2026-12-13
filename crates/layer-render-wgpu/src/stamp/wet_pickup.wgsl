@@ -10,6 +10,7 @@ struct WetPickupUniform {
     extent_count_flags: vec4<u32>,
     wet_params: vec4<f32>,
     dabs: array<WetPickupDab, 4>,
+    second: vec4<f32>,
 }
 
 @group(0) @binding(1) var<uniform> pickup: WetPickupUniform;
@@ -17,6 +18,7 @@ struct WetPickupUniform {
 @group(0) @binding(3) var<storage, read_write> reservoir_buf: array<vec2<u32>>;
 @group(0) @binding(4) var tip_tex: texture_2d_array<f32>;
 @group(0) @binding(5) var tip_sampler: sampler;
+@group(0) @binding(6) var second_tex: texture_2d_array<f32>;
 
 fn load_raw(slot: u32, lx: u32, ly: u32) -> vec2<u32> {
     return reservoir_buf[slot * 4096u + ly * 64u + lx];
@@ -76,6 +78,11 @@ fn sample_work_touched(dab: WetPickupDab, pos: vec2<f32>, no_aa: bool) -> Donor 
     return Donor(select(vec4<f32>(0.0), sum / weight, weight > 1e-6), weight > 1e-6);
 }
 
+fn two_color_load(fg: vec3<f32>, u: vec2<f32>, mix_space: u32) -> vec3<f32> {
+    let weight = textureSampleLevel(second_tex, tip_sampler, u * 0.5 + vec2<f32>(0.5), 0u, pickup.wet_params.y).r;
+    return stamp_mix_color(fg, pickup.second.rgb, clamp(pickup.second.a * weight, 0.0, 1.0), mix_space);
+}
+
 @compute @workgroup_size(8, 8)
 fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
     if id.x >= 64u || id.y >= 64u { return; }
@@ -96,7 +103,10 @@ fn pickup_main(@builtin(global_invocation_id) id: vec3<u32>) {
         let offset = vec2<f32>(rot.x * local.x - rot.y * local.y, rot.y * local.x + rot.x * local.y);
         let world = dab.center_radii.xy + offset;
         let fresh = dab.rot_fresh_carry.z;
-        let fg = dab.fg_color.rgb;
+        var fg = dab.fg_color.rgb;
+        if TWO_COLOR && fresh > 0.0 {
+            fg = two_color_load(fg, u, mix_space);
+        }
         let tilt = clamp(1.0 - dot(offset, dab.tip_fade.zw), 0.0, 1.0);
         let contact = eval_tip(u, dab.tip_fade.x, dab.tip_fade.y, no_aa) * tilt * brush_selection_at(world);
         var donor = Donor(vec4<f32>(0.0), false);

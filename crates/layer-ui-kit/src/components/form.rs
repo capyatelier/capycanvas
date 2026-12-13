@@ -28,7 +28,7 @@ pub enum FormTarget { Activate, Option(usize), Step(i8), Field, Toggle(usize), G
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct FormPart<I> { pub item: I, pub target: FormTarget }
 
-pub struct FormOption<'a> { pub label: &'a str, pub face: OptionFace, pub selected: bool }
+pub struct FormOption<'a> { pub label: &'a str, pub face: OptionFace, pub selected: bool, pub enabled: bool }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OptionFace { Label, Icon(&'static str), IconLabel(&'static str) }
@@ -1520,7 +1520,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     for (index, (option, &w)) in options.iter().zip(&widths).enumerate() {
                         let cell = Rect::new(x, seg_rect.y, w, seg_rect.height);
                         x += w;
-                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled, MountedFocus::Button, |r| {
+                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, |r| {
                             let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                             node.set_toggled(toggled(option.selected));
                             node
@@ -1537,7 +1537,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let mut items = Vec::with_capacity(options.len());
                     for (index, option) in options.iter().enumerate() {
                         let cell = Rect::new(control.x + index as f32 * width, control.y, width, control.height);
-                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled, MountedFocus::Button, |r| {
+                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, |r| {
                             let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                             node.set_toggled(toggled(option.selected));
                             node
@@ -1814,7 +1814,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 let pitch = m.cell() + m.cell_gap;
                 for (index, option) in options.iter().enumerate() {
                     let cell = Rect::new(control.x + (index % columns) as f32 * pitch, control.y + (index / columns) as f32 * pitch, m.cell(), m.cell());
-                    let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled, MountedFocus::Button, |r| {
+                    let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, |r| {
                         let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                         node.set_toggled(toggled(option.selected));
                         node

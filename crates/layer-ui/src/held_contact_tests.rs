@@ -1033,7 +1033,7 @@ fn first_stroke_on_unloaded_tip_holds_tap_and_lift_until_ready_and_preserves_bru
     let tip_id = layer_core::tip_masks::tip_identity(16, 16, &tip_pixels);
     let tip_asset = layer_core::tip_masks::tip_asset_id(&tip_id);
     s.try_mutate_session(|m| {
-        m.tools.set_tip(pb, crate::brush_settings::SavedBrushTip::Image { asset: tip_asset.clone() })
+        m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::Image { asset: tip_asset.clone() })
     })
     .unwrap();
     s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();
@@ -1074,7 +1074,7 @@ fn first_stroke_waiting_for_tip_handles_cancel_failure_timeout_drawing_switch_an
         let mut s = session(Platform::Gtk);
         s.frame(1_000_000, 1_000_000).unwrap();
         s.try_mutate_session(|m| {
-            m.tools.set_tip(pb, crate::brush_settings::SavedBrushTip::Image { asset: tip_asset.clone() })
+            m.tools.set_tip(pb, crate::TipTarget::Primary, crate::brush_settings::SavedBrushTip::Image { asset: tip_asset.clone() })
         })
         .unwrap();
         s.dispatch(UiAction::SelectBrush { id: pb }).unwrap();

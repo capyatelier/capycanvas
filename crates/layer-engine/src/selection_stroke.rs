@@ -30,6 +30,7 @@ impl SelectionStroke {
         let scale = a.hypot(b).max(c.hypot(d));
         brush.stabilization.strength = 0.;
         brush.stabilization.input_scale = scale.max(f32::EPSILON).recip();
+        brush.second_tip = None;
         let mut generator = DabGenerator::new(layer_core::color::RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(id), &brush);
         let snap = close_distance.unwrap_or(0.) * scale;
@@ -331,6 +332,23 @@ mod tests {
             }}
         }
     }
+    #[test]
+    fn selection_strokes_leave_out_the_second_tip() {
+        let mut brush = layer_core::DefaultBrushPreset::ALL.into_iter().map(layer_core::default_brush)
+            .find(|brush| brush.is_stamp() && !brush.wet_mix.is_active()).unwrap();
+        brush.second_tip = Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, spacing: 0.005, count: 16, ..Default::default() });
+        assert!(brush.active_second_tip().is_some());
+        let mut stroke = SelectionStroke::new(1, brush, ViewTransform::IDENTITY, PressureCurve::default(), None);
+        let mut live = Vec::new();
+        for (sequence, phase, at) in [(1, PenPhase::Down, 32.), (2, PenPhase::Move, 400.), (3, PenPhase::Up, 800.)] {
+            stroke.push(crate::test_support::event(sequence, phase, at), &mut live);
+        }
+        let _ = stroke.cursor(crate::test_support::event(4, PenPhase::Move, 820.));
+        let mut second = Vec::new();
+        stroke.generator.drain_second(&mut second);
+        assert!(!live.is_empty() && second.is_empty() && stroke.style().second_tip.is_none());
+    }
+
     #[test]
     fn masks_replay_at_release_only_when_the_taper_changes_them() {
         for preset in [layer_core::DefaultBrushPreset::GPen, layer_core::DefaultBrushPreset::Pencil] {

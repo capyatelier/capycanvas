@@ -33,11 +33,14 @@ struct WetDepositDabs {
     dabs: array<CompactDab, 4>,
     extras: array<DabExtra, 4>,
     fresh_paint: array<vec4<f32>, 4>,
+    second: vec4<f32>,
+    second_lod: vec4<f32>,
 }
 
 @group(0) @binding(1) var<storage, read> jobs: array<TileJob>;
 @group(0) @binding(2) var<storage, read> reservoir_buf: array<vec2<u32>>;
 @group(0) @binding(3) var<storage, read_write> amount_buf: array<u32>;
+@group(0) @binding(5) var second_tex: texture_2d_array<f32>;
 @group(0) @binding(4) var<uniform> wet_dabs: WetDepositDabs;
 @group(1) @binding(0) var tip_tex: texture_2d_array<f32>;
 @group(1) @binding(1) var grain_tex: texture_2d<f32>;
@@ -224,8 +227,12 @@ fn main(@builtin(workgroup_id) wg: vec3<u32>, @builtin(local_invocation_id) lid:
             let sa = stepped.y;
             if sa > 0.0 {
                 let held = sample_reservoir(plot_idx, lm.xy);
-                let fresh = wet_dabs.fresh_paint[plot_idx];
+                var fresh = wet_dabs.fresh_paint[plot_idx];
                 if !held.found && fresh.a < WET_EMPTY_ALPHA { continue; }
+                if TWO_COLOR && fresh.a > held.paint.a {
+                    let weight = textureSampleLevel(second_tex, tip_sampler, lm.xy * 0.5 + vec2<f32>(0.5), 0u, wet_dabs.second_lod.x).r;
+                    fresh = vec4<f32>(stamp_mix_color(fresh.rgb, wet_dabs.second.rgb, clamp(wet_dabs.second.a * weight, 0.0, 1.0), mix_space), fresh.a);
+                }
                 let src = wet_source(held.paint, fresh);
                 if src.a < WET_EMPTY_ALPHA && transparency != WET_SMEAR { continue; }
                 if !loaded[lane] {

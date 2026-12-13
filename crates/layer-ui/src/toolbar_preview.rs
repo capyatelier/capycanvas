@@ -374,7 +374,7 @@ fn taper_preview_widths(taper: &BrushTaper) -> f32 {
 impl<R: CanvasRenderer> UiSession<R> {
     pub(crate) fn preview_key(&self) -> PreviewKey {
         let purpose = if self.ring_previews_taper() { StampPurpose::Taper } else { StampPurpose::Dab };
-        self.preview_key_with(purpose, self.engine().configured_brush().clone(), None)
+        self.preview_key_with(purpose, self.shown_brush(), None)
     }
     pub(crate) fn preview_key_with(&self, purpose: StampPurpose, brush: BrushSnapshot, pad: Option<PadGeometry>) -> PreviewKey {
         let document = self.engine().document();
@@ -546,8 +546,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             StampPurpose::Swatch(_) => (1., SWATCH_FRAME),
         };
         let colored_ground = matches!(purpose, StampPurpose::Pad)
-            && brush.mixes_stamp_paint()
-            && shape_strength.is_none();
+            && shape_strength.is_none()
+            && brush.previews_in_color();
         Ok((BrushStampRequest { style, dabs, bounds, shape_strength, size, colored_ground }, extent))
     }
 
@@ -587,7 +587,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.brush_editable() { return Ok(None); }
         let Some(pad) = self.brush_pad() else { return Ok(None) };
         let context = self.state().toolbar_context();
-        let key = self.preview_key_with(StampPurpose::Pad, self.engine().configured_brush().clone(), Some(pad));
+        let key = self.preview_key_with(StampPurpose::Pad, self.shown_brush(), Some(pad));
         self.stamp_for(context, key, known_request, self.state().brush.tool)
     }
 

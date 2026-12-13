@@ -37,7 +37,7 @@ impl<'a> ColorForm<'a> {
         self.fade(vec![
             FormBlock::Picker { id: DialogItem::ColorWheel, stage: ColorStage { colors: &view.picker, headroom, rendition, hdr_range: view.hdr_range, label: &copy.wheel } },
             cells(vec![cell(DialogItem::ColorShapes, &copy.wheel, FormControl::Options(view.editor.shapes.iter().map(|shape| FormOption { label: shape.label,
-                face: OptionFace::IconLabel(shape.shape.icon()), selected: shape.selected }).collect()), Caption::Hidden, 1.0)]),
+                face: OptionFace::IconLabel(shape.shape.icon()), selected: shape.selected, enabled: true }).collect()), Caption::Hidden, 1.0)]),
         ])
     }
 

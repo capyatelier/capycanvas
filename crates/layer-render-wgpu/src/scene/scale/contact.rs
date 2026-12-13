@@ -199,7 +199,8 @@ fn painted(packet:FramePacket<'_>,extent:[u32;2],kinds:&[DabBatchKind])->PixelRe
 fn pointwise_reach(packet:FramePacket<'_>,plan:display_mips::Plan,frame:&SignatureFrame,target:SourceTarget,drawn_directly:bool,kinds:&[DabBatchKind])->Option<PixelRect> {
     (plan.level==0 && drawn_directly && !frame.watercolor(target) && frame.preview_for(target).is_none_or(|preview|preview.level()==0)
         && packet.dab_batches.iter().all(|batch|crate::pointwise(&batch.style) && !crate::revisits_stroke(&batch.style)
-            && (!batch.style.is_stamp() || (batch.style.rendering.wet_edge <= 0.0 && batch.style.rendering.burnt_edge <= 0.0))))
+            && (!batch.style.is_stamp() || (batch.style.rendering.wet_edge <= 0.0 && batch.style.rendering.burnt_edge <= 0.0
+                && crate::stamp::second_field(&batch.style, batch.target.is_coverage()).is_none()))))
         .then(||painted(packet,plan.extent,kinds))
 }
 fn draws_directly(root:&graph::Node,target:SourceTarget)->bool {let mut tainted=crate::IdSet::default();reads(root,target,&mut tainted);drawn_directly(root,&tainted)}

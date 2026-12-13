@@ -4294,7 +4294,7 @@ mod tests {
         let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
         seq += 1;
         snap = snap.publish_session(&mut session, c, seq);
-        let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::SetTipShape { shape: layer_ui::BrushTipShape::Image } }).unwrap();
+        let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::SetTipShape { target: layer_ui::TipTarget::Primary, shape: layer_ui::BrushTipShape::Image } }).unwrap();
         seq += 1;
         snap = snap.publish_session(&mut session, c, seq);
 

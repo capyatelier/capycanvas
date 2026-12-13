@@ -160,11 +160,30 @@ pub enum BrushSettingsAction {
     RemovePenBinding { setting: String, input: PenInput },
     OpenPenInput { input: PenInput },
     OpenPenDynamics { setting: String },
-    SetTipShape { shape: BrushTipShape },
-    SelectTipImage { asset: String },
-    ToggleTipImage { asset: String },
-    SetTipOrder { order: layer_core::BrushTipOrder },
-    ImportTip,
+    SetTipShape {
+        #[serde(default)]
+        target: TipTarget,
+        shape: BrushTipShape,
+    },
+    SelectTipImage {
+        #[serde(default)]
+        target: TipTarget,
+        asset: String,
+    },
+    ToggleTipImage {
+        #[serde(default)]
+        target: TipTarget,
+        asset: String,
+    },
+    SetTipOrder {
+        #[serde(default)]
+        target: TipTarget,
+        order: layer_core::BrushTipOrder,
+    },
+    ImportTip {
+        #[serde(default)]
+        target: TipTarget,
+    },
     SelectTextureImage { asset: Option<String> },
     ImportTexture,
     SetType { brush_type: BrushType },
@@ -232,8 +251,23 @@ pub struct BrushFields {
     pub colors: ColorOverrides,
     pub curves: CurveOverrides,
     pub tip: Option<SavedBrushTip>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub second_tip: Option<SavedBrushTip>,
     pub texture: Option<SavedBrushTexture>,
     pub brush_type: Option<BrushType>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SavedBrushImages<'a> {
+    pub tip: Option<&'a SavedBrushTip>,
+    pub second_tip: Option<&'a SavedBrushTip>,
+    pub texture: Option<&'a SavedBrushTexture>,
+}
+
+impl SavedBrushImages<'_> {
+    pub fn is_empty(&self) -> bool {
+        self.tip.is_none() && self.second_tip.is_none() && self.texture.is_none()
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -379,6 +413,7 @@ pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -
         out.path = source.path;
         if source.is_stamp() {
             out.tip = source.tip.clone();
+            out.second_tip = source.second_tip.clone();
         }
         out.rendering.anti_aliasing = source.rendering.anti_aliasing;
     } else {
@@ -423,7 +458,7 @@ pub(crate) fn rebase_brush_for_type(source: &BrushSnapshot, target: BrushType) -
     } else {
         out.taper.mode = layer_core::TaperMode::Off;
     }
-    if out.validate().is_err() {
+    if tool_settings::validate_settled(&out).is_err() {
         out.rendering = template.rendering;
         out.taper = template.taper;
         out.grain = template.grain;
@@ -519,6 +554,40 @@ pub struct BrushTypeOption {
     pub action: crate::UiAction,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TipTarget {
+    #[default]
+    Primary,
+    Second,
+}
+
+impl TipTarget {
+    pub fn setting_id(self) -> &'static str {
+        match self {
+            Self::Primary => "tip",
+            Self::Second => "second_tip",
+        }
+    }
+
+    pub(crate) fn order_id(self) -> &'static str {
+        match self {
+            Self::Primary => "tip_order",
+            Self::Second => "second_tip_order",
+        }
+    }
+
+    pub(crate) fn for_setting(id: &str) -> Option<(Self, bool)> {
+        [Self::Primary, Self::Second].into_iter().find_map(|target| {
+            if id == target.setting_id() {
+                Some((target, false))
+            } else {
+                (id == target.order_id()).then_some((target, true))
+            }
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BrushTipShape {
@@ -540,7 +609,46 @@ pub enum SavedBrushTip {
     },
 }
 
+pub(crate) fn saved_tip<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<Option<SavedBrushTip>, D::Error> {
+    Ok(SavedBrushTip::from_saved(&serde_json::Value::deserialize(deserializer)?))
+}
+
+pub(crate) fn saved_tips<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<std::collections::BTreeMap<u32, SavedBrushTip>, D::Error> {
+    Ok(match serde_json::Value::deserialize(deserializer)? {
+        serde_json::Value::Object(entries) => entries.iter()
+            .filter_map(|(id, tip)| Some((id.parse().ok()?, SavedBrushTip::from_saved(tip)?)))
+            .collect(),
+        _ => std::collections::BTreeMap::new(),
+    })
+}
+
 impl SavedBrushTip {
+    pub(crate) fn with_first_image(self, asset: String) -> Self {
+        match self {
+            Self::Images { mut assets, order } if !assets.is_empty() => {
+                match assets.iter().position(|existing| *existing == asset) {
+                    Some(index) => assets.swap(0, index),
+                    None => assets[0] = asset,
+                }
+                Self::Images { assets, order }
+            }
+            _ => Self::Image { asset },
+        }
+    }
+    fn from_saved(value: &serde_json::Value) -> Option<Self> {
+        let tip = match value.get("kind")?.as_str()? {
+            "round" => Self::Round,
+            "image" => Self::Image { asset: value.get("asset")?.as_str()?.into() },
+            "images" => Self::Images {
+                assets: value.get("assets")?.as_array()?.iter().filter_map(serde_json::Value::as_str)
+                    .filter(|asset| Self::valid_asset(asset)).map(str::to_owned).collect(),
+                order: value.get("order").and_then(|order| serde_json::from_value(order.clone()).ok()).unwrap_or_default(),
+            },
+            _ => return None,
+        };
+        tip.is_valid().then_some(tip)
+    }
+
     pub(crate) fn valid_asset(asset: &str) -> bool {
         layer_core::tip_masks::is_builtin_tip(asset)
             || layer_core::tip_masks::tip_id_from_asset(asset)
@@ -647,6 +755,7 @@ pub struct BrushTipShapeOption {
     pub label: Arc<str>,
     pub tooltip: Arc<str>,
     pub selected: bool,
+    pub enabled: bool,
     pub action: crate::UiAction,
 }
 
@@ -1003,9 +1112,13 @@ fn choice_value(action: &crate::UiAction) -> Option<f32> {
     }
 }
 
-pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, defaults: &BrushSnapshot, localizer: &Localizer) -> Option<(&'static str, bool, Arc<str>)> {
+pub(crate) fn choice_default(option: &ToolOption, brush: &BrushSnapshot, defaults: &BrushSnapshot, overrides: Option<&Overrides>, localizer: &Localizer) -> Option<(&'static str, bool, Arc<str>)> {
     let (ToolOption::Choice { id, .. } | ToolOption::Checklist { id, .. }) = option else { return None };
-    let changed = tool_settings::value(brush, id) != tool_settings::value(defaults, id);
+    let changed = if tool_settings::is_second_tip_setting(id) {
+        overrides.is_some_and(|values| values.contains_key(*id))
+    } else {
+        tool_settings::value(brush, id) != tool_settings::value(defaults, id)
+    };
     let tooltip = default_choice(option, defaults, localizer).map_or_else(|| Arc::from(""), |value| {
         let mut args = FluentArgs::new();
         args.set("value", value.to_string());
@@ -1078,6 +1191,7 @@ pub struct BrushSettingsView {
     pub changes_text: Arc<str>,
     pub brush_type: Option<BrushTypeView>,
     pub tip_well: Option<BrushTipWellView>,
+    pub second_tip_well: Option<BrushTipWellView>,
     pub texture_well: Option<BrushTextureWellView>,
     pub pen: BrushPenSectionView,
     pub section: BrushSettingsSection,
@@ -1119,7 +1233,14 @@ impl BrushSettingsView {
         self.sections.iter().flat_map(|group| &group.choices).find(|choice| choice.id() == Some(id))
     }
     pub fn choice_or_order(&self, id: &str) -> Option<&BrushSettingsChoice> {
-        self.choice(id).or_else(|| self.tip_well.as_ref()?.order.as_ref().filter(|order| order.id() == Some(id)))
+        self.choice(id).or_else(|| [&self.tip_well, &self.second_tip_well].into_iter().flatten()
+            .find_map(|well| well.order.as_ref().filter(|order| order.id() == Some(id))))
+    }
+    pub fn well(&self, target: TipTarget) -> Option<&BrushTipWellView> {
+        match target {
+            TipTarget::Primary => self.tip_well.as_ref(),
+            TipTarget::Second => self.second_tip_well.as_ref(),
+        }
     }
     pub fn color(&self, id: &str) -> Option<&BrushSettingsColor> {
         self.sections.iter().flat_map(|group| &group.colors).find(|color| color.id == id)
@@ -1256,6 +1377,9 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub share_preferred: bool,
     pub space: layer_core::color::RgbSpace,
     pub paints_color: bool,
+    pub stroke: tool_settings::StrokeUse,
+    pub overrides: Option<&'a Overrides>,
+    pub has_changes: bool,
     pub brush: &'a BrushSnapshot,
     pub defaults: &'a BrushSnapshot,
     pub controls: &'a [ToolSetting],
@@ -1265,6 +1389,8 @@ pub(crate) struct BrushSettingsInput<'a> {
     pub default_curves: &'a CurveOverrides,
     pub tip_override: Option<&'a SavedBrushTip>,
     pub default_tip: Option<&'a SavedBrushTip>,
+    pub second_tip_override: Option<&'a SavedBrushTip>,
+    pub default_second_tip: Option<&'a SavedBrushTip>,
     pub texture_override: Option<&'a SavedBrushTexture>,
     pub default_texture: Option<&'a SavedBrushTexture>,
     pub default_brush_type: Option<BrushType>,
@@ -1299,6 +1425,7 @@ pub(crate) fn unavailable_view(
         changes_text: Arc::from(""),
         brush_type: None,
         tip_well: None,
+        second_tip_well: None,
         texture_well: None,
         pen: BrushPenSectionView {
             note: Arc::from(""),
@@ -1328,6 +1455,163 @@ pub(crate) fn unavailable_view(
     }
 }
 
+pub(crate) fn tip_shapes(target: TipTarget, mode: layer_core::SecondTipMode) -> &'static [BrushTipShape] {
+    use BrushTipShape::*;
+    match target {
+        TipTarget::Second if mode.paints_wet() => &[Image],
+        TipTarget::Second if mode.needs_image() => &[Image, Images],
+        _ => &[Round, Image, Images],
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tip_well_view(
+    target: TipTarget,
+    current_tip: &SavedBrushTip,
+    default_tip: &SavedBrushTip,
+    shapes: &[BrushTipShape],
+    input: &BrushSettingsInput<'_>,
+    localizer: &Localizer,
+    about: &dyn Fn(&str) -> Arc<str>,
+    command: &dyn Fn(MessageId, crate::UiAction) -> BrushRowMenuItem,
+) -> BrushTipWellView {
+    let shape = if shapes.contains(&current_tip.shape()) { current_tip.shape() } else { shapes[0] };
+    let tip_changed = current_tip != default_tip;
+    let shape_changed = current_tip.shape() != default_tip.shape() || current_tip.assets() != default_tip.assets();
+    let (shape_label, images_label, order_label) = match target {
+        TipTarget::Primary => (MessageId::BRUSH_SETTINGS_TIP_SHAPE, MessageId::BRUSH_SETTINGS_TIP_IMAGES, MessageId::BRUSH_SETTINGS_TIP_ORDER),
+        TipTarget::Second => (MessageId::BRUSH_SETTINGS_SECOND_TIP_SHAPE, MessageId::BRUSH_SETTINGS_SECOND_TIP_IMAGES, MessageId::BRUSH_SETTINGS_SECOND_TIP_ORDER),
+    };
+    let shape_options = [
+        (BrushTipShape::Round, MessageId::BRUSH_SETTINGS_TIP_SHAPE_ROUND, MessageId::BRUSH_SETTINGS_ABOUT_TIP_ROUND),
+        (BrushTipShape::Image, MessageId::BRUSH_SETTINGS_TIP_SHAPE_IMAGE, MessageId::BRUSH_SETTINGS_ABOUT_TIP_IMAGE),
+        (BrushTipShape::Images, MessageId::BRUSH_SETTINGS_TIP_SHAPE_IMAGES, MessageId::BRUSH_SETTINGS_ABOUT_TIP_IMAGES),
+    ]
+    .into_iter()
+    .filter(|(option_shape, ..)| shapes.contains(option_shape))
+    .map(|(option_shape, label, tooltip)| BrushTipShapeOption {
+        shape: option_shape,
+        label: localizer.text(label),
+        tooltip: localizer.text(tooltip),
+        selected: shape == option_shape,
+        enabled: shapes.len() > 1,
+        action: crate::UiAction::BrushSettings {
+            action: BrushSettingsAction::SetTipShape { target, shape: option_shape },
+        },
+    })
+    .collect();
+    let selected_assets = current_tip.assets();
+    let make_tile = |id: Arc<str>, label: Arc<str>, imported: bool| {
+        let order_index = if shape == BrushTipShape::Images {
+            selected_assets.iter().position(|a| a.as_str() == id.as_ref())
+        } else {
+            None
+        };
+        let selected = match shape {
+            BrushTipShape::Round => false,
+            BrushTipShape::Image => selected_assets.first().is_some_and(|a| a.as_str() == id.as_ref()),
+            BrushTipShape::Images => order_index.is_some(),
+        };
+        let action = crate::UiAction::BrushSettings {
+            action: if shape == BrushTipShape::Images {
+                BrushSettingsAction::ToggleTipImage { target, asset: id.to_string() }
+            } else {
+                BrushSettingsAction::SelectTipImage { target, asset: id.to_string() }
+            },
+        };
+        BrushTipTileView { id, label, selected, order_index, imported, action }
+    };
+    let tiles = BUILTIN_TIP_CATALOG
+        .iter()
+        .map(|&(asset, label)| make_tile(Arc::from(asset), localizer.text(label), false))
+        .chain(input.tip_library.iter().map(|entry| {
+            make_tile(
+                Arc::from(layer_core::tip_masks::tip_asset_id(&entry.id)),
+                Arc::from(entry.name.as_str()),
+                true,
+            )
+        }))
+        .collect();
+    let order = if shape == BrushTipShape::Images {
+        let current_order = current_tip.order().unwrap_or_default();
+        let default_order = default_tip.order().unwrap_or_default();
+        let order_changed = current_order != default_order;
+        let orders = [
+            layer_core::BrushTipOrder::Repeat,
+            layer_core::BrushTipOrder::Reverse,
+            layer_core::BrushTipOrder::Random,
+            layer_core::BrushTipOrder::Once,
+        ];
+        let items = orders
+            .into_iter()
+            .map(|order| crate::ToolSetItem {
+                enabled: true,
+                disabled_reason: None,
+                tooltip: None,
+                label: localizer.text(tip_order_label(order)),
+                icon: "",
+                action: crate::UiAction::BrushSettings {
+                    action: BrushSettingsAction::SetTipOrder { target, order },
+                },
+                tap_action: None,
+                selected: current_order == order,
+                preview: None,
+                changed: false,
+            })
+            .collect();
+        let mut args = FluentArgs::new();
+        args.set("value", localizer.text(tip_order_label(default_order)).to_string());
+        let menu = order_changed
+            .then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: target.order_id().into() }))
+            .into_iter()
+            .collect();
+        Some(BrushSettingsChoice {
+            description: about("tip_order"),
+            option: ToolOption::Choice {
+                id: target.order_id(),
+                label: localizer.text(order_label),
+                segmented: false,
+                labeled: true,
+                columns: None,
+                beside: None,
+                before: None,
+                heading: None,
+                items,
+            },
+            changed: order_changed,
+            basic: true,
+            in_use: order_changed,
+            default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
+            menu,
+        })
+    } else {
+        None
+    };
+    let menu = tip_changed
+        .then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: target.setting_id().into() } }))
+        .into_iter()
+        .collect();
+    BrushTipWellView {
+        shape,
+        shape_label: localizer.text(shape_label),
+        shape_description: about("tip_shape"),
+        shape_options,
+        shape_changed,
+        shape_default_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_TIP_DEFAULT),
+        order,
+        images_label: localizer.text(images_label),
+        images_description: about("tip_images"),
+        tiles,
+        import: Some(BrushTipImportAction {
+            label: localizer.text(MessageId::BRUSH_SETTINGS_TIP_IMPORT),
+            action: crate::UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target } },
+        }),
+        preview_size: layer_core::tip_masks::TIP_PREVIEW_SIZE,
+        changed: tip_changed,
+        menu,
+    }
+}
+
 pub(crate) fn view(
     input: BrushSettingsInput<'_>,
     session: &BrushSettingsSession,
@@ -1347,13 +1631,18 @@ pub(crate) fn view(
         &mut sections[index]
     }
     for option in input.choices {
-        let Some((id, changed, default_tooltip)) = choice_default(option, input.brush, input.defaults, localizer) else { continue };
+        let Some((id, changed, default_tooltip)) = choice_default(option, input.brush, input.defaults, input.overrides, localizer) else { continue };
         let target = group(&mut sections, BrushSettingsSection::of_setting(id, ""), localizer);
         target.changed |= changed;
         let menu = changed.then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: id.into() })).into_iter().collect();
         let basic = tool_settings::choice_basic(id);
         let in_use = tool_settings::choice_in_use(id, input.brush);
-        target.choices.push(BrushSettingsChoice { option: option.clone(), description: about(id), changed, basic, in_use, default_tooltip, menu });
+        let description = if id == "second_mode" && tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke).paints_wet() {
+            localizer.text(MessageId::TOOL_SETTING_ABOUT_SECOND_TIP_TWO_COLORS)
+        } else {
+            about(id)
+        };
+        target.choices.push(BrushSettingsChoice { option: option.clone(), description, changed, basic, in_use, default_tooltip, menu });
     }
     for setting in input.controls {
         if setting.id == "drying_time" { continue; }
@@ -1532,146 +1821,25 @@ pub(crate) fn view(
         active: pen_active,
         unused: pen_unused,
     };
-    let tip_well = if input.brush.is_stamp() {
-        let current_tip = input.tip_override.cloned()
+    let tip_well = input.brush.is_stamp().then(|| {
+        let current = input.tip_override.cloned()
             .or_else(|| input.default_tip.cloned())
             .unwrap_or_else(|| SavedBrushTip::from_tip(&input.brush.tip));
-        let default_tip = input.default_tip.cloned()
-            .unwrap_or_else(|| SavedBrushTip::from_tip(&input.defaults.tip));
-        let shape = current_tip.shape();
-        let tip_changed = current_tip != default_tip;
-        let shape_changed = shape != default_tip.shape() || current_tip.assets() != default_tip.assets();
-        let shape_options = [
-            (BrushTipShape::Round, MessageId::BRUSH_SETTINGS_TIP_SHAPE_ROUND, MessageId::BRUSH_SETTINGS_ABOUT_TIP_ROUND),
-            (BrushTipShape::Image, MessageId::BRUSH_SETTINGS_TIP_SHAPE_IMAGE, MessageId::BRUSH_SETTINGS_ABOUT_TIP_IMAGE),
-            (BrushTipShape::Images, MessageId::BRUSH_SETTINGS_TIP_SHAPE_IMAGES, MessageId::BRUSH_SETTINGS_ABOUT_TIP_IMAGES),
-        ]
-        .into_iter()
-        .map(|(option_shape, label, tooltip)| BrushTipShapeOption {
-            shape: option_shape,
-            label: localizer.text(label),
-            tooltip: localizer.text(tooltip),
-            selected: shape == option_shape,
-            action: crate::UiAction::BrushSettings {
-                action: BrushSettingsAction::SetTipShape { shape: option_shape },
-            },
-        })
-        .collect();
-        let selected_assets = current_tip.assets();
-        let make_tile = |id: Arc<str>, label: Arc<str>, imported: bool| {
-            let order_index = if shape == BrushTipShape::Images {
-                selected_assets.iter().position(|a| a.as_str() == id.as_ref())
-            } else {
-                None
-            };
-            let selected = match shape {
-                BrushTipShape::Round => false,
-                BrushTipShape::Image => selected_assets.first().is_some_and(|a| a.as_str() == id.as_ref()),
-                BrushTipShape::Images => order_index.is_some(),
-            };
-            let action = crate::UiAction::BrushSettings {
-                action: if shape == BrushTipShape::Images {
-                    BrushSettingsAction::ToggleTipImage { asset: id.to_string() }
-                } else {
-                    BrushSettingsAction::SelectTipImage { asset: id.to_string() }
-                },
-            };
-            BrushTipTileView { id, label, selected, order_index, imported, action }
-        };
-        let tiles = BUILTIN_TIP_CATALOG
-            .iter()
-            .map(|&(asset, label)| make_tile(Arc::from(asset), localizer.text(label), false))
-            .chain(input.tip_library.iter().map(|entry| {
-                make_tile(
-                    Arc::from(layer_core::tip_masks::tip_asset_id(&entry.id)),
-                    Arc::from(entry.name.as_str()),
-                    true,
-                )
-            }))
-            .collect();
-        let order = if shape == BrushTipShape::Images {
-            let current_order = current_tip.order().unwrap_or_default();
-            let default_order = default_tip.order().unwrap_or_default();
-            let order_changed = current_order != default_order;
-            let orders = [
-                layer_core::BrushTipOrder::Repeat,
-                layer_core::BrushTipOrder::Reverse,
-                layer_core::BrushTipOrder::Random,
-                layer_core::BrushTipOrder::Once,
-            ];
-            let items = orders
-                .into_iter()
-                .map(|order| crate::ToolSetItem {
-                    enabled: true,
-                    disabled_reason: None,
-                    tooltip: None,
-                    label: localizer.text(tip_order_label(order)),
-                    icon: "",
-                    action: crate::UiAction::BrushSettings {
-                        action: BrushSettingsAction::SetTipOrder { order },
-                    },
-                    tap_action: None,
-                    selected: current_order == order,
-                    preview: None,
-                    changed: false,
-                })
-                .collect();
-            let mut args = FluentArgs::new();
-            args.set("value", localizer.text(tip_order_label(default_order)).to_string());
-            let menu = order_changed
-                .then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::ResetToolSetting { id: "tip_order".into() }))
-                .into_iter()
-                .collect();
-            Some(BrushSettingsChoice {
-                description: about("tip_order"),
-                option: ToolOption::Choice {
-                    id: "tip_order",
-                    label: localizer.text(MessageId::BRUSH_SETTINGS_TIP_ORDER),
-                    segmented: false,
-                    labeled: true,
-                    columns: None,
-                    beside: None,
-                    before: None,
-                    heading: None,
-                    items,
-                },
-                changed: order_changed,
-                basic: true,
-                in_use: order_changed,
-                default_tooltip: localizer.format(MessageId::BRUSH_SETTINGS_DEFAULT, &args).into(),
-                menu,
-            })
-        } else {
-            None
-        };
-        let menu = tip_changed
-            .then(|| command(MessageId::BRUSH_SETTINGS_RESET_SETTING, crate::UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "tip".into() } }))
-            .into_iter()
-            .collect();
-        let tip_group = group(&mut sections, BrushSettingsSection::Tip, localizer);
-        tip_group.changed |= tip_changed;
-        Some(BrushTipWellView {
-            shape,
-            shape_label: localizer.text(MessageId::BRUSH_SETTINGS_TIP_SHAPE),
-            shape_description: about("tip_shape"),
-            shape_options,
-            shape_changed,
-            shape_default_tooltip: localizer.text(MessageId::BRUSH_SETTINGS_TIP_DEFAULT),
-            order,
-            images_label: localizer.text(MessageId::BRUSH_SETTINGS_TIP_IMAGES),
-            images_description: about("tip_images"),
-            tiles,
-            import: Some(BrushTipImportAction {
-                label: localizer.text(MessageId::BRUSH_SETTINGS_TIP_IMPORT),
-                action: crate::UiAction::BrushSettings { action: BrushSettingsAction::ImportTip },
-            }),
-            preview_size: layer_core::tip_masks::TIP_PREVIEW_SIZE,
-            changed: tip_changed,
-            menu,
-        })
-    } else {
-        None
-    };
+        let default_tip = input.default_tip.cloned().unwrap_or_else(|| SavedBrushTip::from_tip(&input.defaults.tip));
+        tip_well_view(TipTarget::Primary, &current, &default_tip, tip_shapes(TipTarget::Primary, layer_core::SecondTipMode::Off), &input, localizer, &about, &command)
+    });
+    let second_mode = tool_settings::shown_second_tip_mode(input.base_preset, input.brush, input.stroke);
+    let second_tip_well = (second_mode != layer_core::SecondTipMode::Off).then(|| {
+        let saved = |brush: &BrushSnapshot| brush.second_tip.as_ref().map_or(SavedBrushTip::Round, |second| SavedBrushTip::from_tip(&second.tip));
+        let current = input.second_tip_override.cloned()
+            .or_else(|| input.default_second_tip.cloned())
+            .unwrap_or_else(|| saved(input.brush));
+        let default_tip = input.default_second_tip.cloned().unwrap_or_else(|| saved(input.defaults));
+        tip_well_view(TipTarget::Second, &current, &default_tip, tip_shapes(TipTarget::Second, second_mode), &input, localizer, &about, &command)
+    });
+    for well in [&tip_well, &second_tip_well].into_iter().flatten() {
+        group(&mut sections, BrushSettingsSection::Tip, localizer).changed |= well.changed;
+    }
     let texture_well = if tool_settings::reads_texture(input.brush) {
         let current_texture = input
             .texture_override
@@ -1802,12 +1970,19 @@ pub(crate) fn view(
         tip_group.rows = working_rows;
         tip_group.leading_rows = leading as u32;
     }
+    let listed = |id: &str| sections.iter().any(|group| group.rows.iter().any(|row| row.setting.id == id) || group.choices.iter().any(|choice| choice.id() == Some(id)));
+    let hidden_second = input.overrides.into_iter().flat_map(|overrides| overrides.keys())
+        .filter(|id| tool_settings::is_second_tip_setting(id) && !listed(id)).count()
+        + usize::from(second_tip_well.is_none() && input.second_tip_override.is_some());
+    if hidden_second > 0 {
+        group(&mut sections, BrushSettingsSection::Tip, localizer).changed = true;
+    }
     sections.sort_by_key(|group| BrushSettingsSection::ALL.iter().position(|section| *section == group.section));
-    let changes = sections.iter().map(|group| group.rows.iter().filter(|row| row.changed).count()
+    let changes = hidden_second + sections.iter().map(|group| group.rows.iter().filter(|row| row.changed).count()
         + group.choices.iter().filter(|choice| choice.changed).count()
         + group.colors.iter().filter(|color| color.changed).count()).sum::<usize>()
         + pen.active.iter().filter(|entry| entry.curve_changed).count()
-        + usize::from(tip_well.as_ref().is_some_and(|well| well.changed))
+        + [&tip_well, &second_tip_well].into_iter().flatten().filter(|well| well.changed).count()
         + usize::from(texture_well.as_ref().is_some_and(|well| well.changed))
         + usize::from(brush_type.as_ref().is_some_and(|kind| kind.changed));
     let changes_text: Arc<str> = if changes == 0 { Arc::from("") } else {
@@ -1895,12 +2070,12 @@ pub(crate) fn view(
     let menu = crate::ContextMenu { title: String::new(), sections: [
         vec![
             item(MessageId::BRUSH_MENU_DUPLICATE, BrushSettingsAction::Duplicate, true),
-            item(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW, BrushSettingsAction::SaveAsNew, changes > 0),
+            item(MessageId::BRUSH_SETTINGS_SAVE_AS_NEW, BrushSettingsAction::SaveAsNew, input.has_changes),
         ],
         if input.own {
             vec![
                 item(MessageId::BRUSH_MENU_RENAME, BrushSettingsAction::BeginRename, true),
-                item(MessageId::BRUSH_SETTINGS_UPDATE_DEFAULT, BrushSettingsAction::UpdateDefault, changes > 0),
+                item(MessageId::BRUSH_SETTINGS_UPDATE_DEFAULT, BrushSettingsAction::UpdateDefault, input.has_changes),
                 item(MessageId::BRUSH_MENU_DELETE, BrushSettingsAction::Delete, true),
             ]
         } else {
@@ -1932,7 +2107,7 @@ pub(crate) fn view(
                 }),
             ),
         ],
-        vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, changes > 0)],
+        vec![item(MessageId::BRUSH_SETTINGS_RESET_ALL, BrushSettingsAction::ResetAll, input.has_changes)],
     ].into_iter().filter(|items: &Vec<_>| !items.is_empty()).collect() };
     let name_tooltip = localizer.text(if input.own { MessageId::BRUSH_SETTINGS_NAME_TOOLTIP } else { MessageId::BRUSH_SETTINGS_NAME_BUILT_IN });
     let empty_message = localizer.text(if session.query.is_empty() { MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH_TO_EDIT } else { MessageId::BRUSH_SETTINGS_NO_MATCH });
@@ -1953,6 +2128,7 @@ pub(crate) fn view(
         changes_text,
         brush_type,
         tip_well,
+        second_tip_well,
         texture_well,
         pen,
         section,

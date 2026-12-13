@@ -1257,7 +1257,7 @@ fn targets_dead_brush(path: &str, tools: &layer_ui::ToolMemory) -> bool {
         return false;
     }
     let Some(section) = segments.next() else { return false };
-    if matches!(section, "overrides" | "colors" | "curves" | "tips" | "textures" | "brush_types" | "panel")
+    if crate::store_rules::LEAF_BRUSH_SECTIONS.contains(&section)
         && let Some(id) = segments.next().and_then(|s| s.parse::<u32>().ok())
     {
         return tools.deleted.contains_key(&id) || !tools.exists(id);

@@ -168,6 +168,7 @@ struct Landing {
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
     preview: Vec<Dab>,
+    path_diameters: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -251,7 +252,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     completed_publication: Option<layer_core::raster::RasterRevision>,
     completed_extra_publications: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
     completed_before: Option<layer_core::raster::RasterRevision>,
-    completed_dab_limit: Option<u32>,
+    completed_dab_limit: Option<(u32, u32)>,
     stamp_journal: crate::stamp_journal::StampJournal,
     recently_published_stamp: Option<StrokeId>,
     stamp_failures: Vec<String>,
@@ -259,7 +260,7 @@ pub struct CanvasEngine<B: CanvasRenderer> {
     late_clone: Option<LateClone>,
     restore_rasters: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
     handed_rasters: (Option<(u64, layer_core::Revision)>, Vec<layer_core::raster::RasterRevision>),
-    admitted_samples: Vec<(u64, usize)>,
+    admitted_samples: Vec<(u64, u64, usize)>,
     pending_frame: Option<PreparedFrame>,
     rebuild_completed: bool,
     estimates: corrections::Estimates,
@@ -2178,8 +2179,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 for restore in layer_render::refuse_wet_restores(&mut self.backend, packet.restore_rasters) { self.wet.acknowledge(restore); }
                 if B::is_memory_refusal(&error) {
                     if let Some(refusal) = refusal { return self.refuse_operation(refusal); }
-                    let drawn = self.admitted_samples.last().filter(|_| self.active_stroke.as_ref().is_some_and(|active| active.id == operation)).map_or(0, |(dabs, _)| *dabs);
-                    let refusal = self.backend.take_refused_stroke().unwrap_or(layer_render::Refusal { stroke: operation, drawn });
+                    let (drawn, hits) = self.admitted_samples.last().filter(|_| self.active_stroke.as_ref().is_some_and(|active| active.id == operation)).map_or((0, 0), |(dabs, hits, _)| (*dabs, *hits));
+                    let refusal = self.backend.take_refused_stroke().unwrap_or(layer_render::Refusal { stroke: operation, drawn, hits });
                     self.refuse_operation(refusal)?;
                     return self.refuse_reported_edits().map(drop);
                 }
@@ -2198,9 +2199,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if result.is_ok() && let Some(active) = &self.active_stroke {
             let own = |batch: &&DabBatch| batch.stroke_id == active.id && batch.target == active.target && batch.kind == DabBatchKind::Persistent;
             if packet.dab_batches.iter().filter(own).any(|batch| batch.stroke_start) { self.admitted_samples.clear(); }
-            let dabs: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.dab_count)).sum();
-            let (total, samples) = self.admitted_samples.last().copied().unwrap_or_default();
-            if dabs != 0 { self.admitted_samples.push((total + dabs, if commit_rasters { self.finalized_real_points } else { samples })); }
+            let dabs: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.primary_count(packet.dabs))).sum();
+            let hits: u64 = packet.dab_batches.iter().filter(own).map(|batch| u64::from(batch.dab_count)).sum::<u64>() - dabs;
+            let (total, total_hits, samples) = self.admitted_samples.last().copied().unwrap_or_default();
+            if dabs + hits != 0 { self.admitted_samples.push((total + dabs, total_hits + hits, if commit_rasters { self.finalized_real_points } else { samples })); }
         }
         if result.is_ok() {
             let active = self.active_stroke.as_ref().map(|active| active.id);
@@ -2276,6 +2278,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         if chunked { self.flush_material_chunks(false); return; }
         if self.admit_stroke_dabs(start) { damage = damage_for_dabs(&self.dabs[start..]); }
+        let damage = damage.union(self.dab_generator.drain_second(&mut self.dabs));
         self.push_persistent_dabs(start, damage);
     }
 
@@ -2340,7 +2343,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     fn refuse_operation(&mut self, refusal: layer_render::Refusal) -> Result<(), EngineError<B::Error>> {
         self.metrics.stroke_memory_refusals = self.metrics.stroke_memory_refusals.saturating_add(1);
         if refusal.drawn == 0 { self.wet.refused(refusal.stroke); }
-        if refusal.drawn == 0 || !self.close_drawn_stroke(refusal.stroke, refusal.drawn)? { self.withdraw_operation(refusal.stroke); }
+        if refusal.drawn == 0 || !self.close_drawn_stroke(refusal)? { self.withdraw_operation(refusal.stroke); }
         if let Some(late) = self.late_clone.take_if(|late| late.stroke == refusal.stroke) && self.settings.clone_source.point == late.shown {
             self.settings.clone_source.point = late.ends.iter().rev().find(|(dabs, _)| *dabs <= refusal.drawn).map_or(late.before, |(_, end)| Some(*end));
         }
@@ -2389,17 +2392,18 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let (stroke, start) = self.completed_stroke.as_ref().zip(self.completed_clone_start)
             .filter(|_| self.completed_publication.as_ref().is_some_and(|publication| publication.try_data().is_none()))?;
         let shift = layer_core::offsets::point(self.editor.document().target_offset(stroke.target));
-        let ends = self.admitted_samples.iter().filter(|(_, samples)| (1..=stroke.points.len()).contains(samples)).filter_map(|(dabs, samples)| {
+        let ends = self.admitted_samples.iter().filter(|(_, _, samples)| (1..=stroke.points.len()).contains(samples)).filter_map(|(dabs, _, samples)| {
             let last = stroke.points[samples - 1].position;
             self.settings.clone_source.source_of(layer_core::Point { x: last.x + shift.x, y: last.y + shift.y }).map(|end| (*dabs, end))
         }).collect();
         Some(LateClone { stroke: stroke.id, ends, shown: self.settings.clone_source.point, before: start.point })
     }
 
-    fn close_drawn_stroke(&mut self, id: StrokeId, drawn: u64) -> Result<bool, EngineError<B::Error>> {
+    fn close_drawn_stroke(&mut self, refusal: layer_render::Refusal) -> Result<bool, EngineError<B::Error>> {
+        let layer_render::Refusal { stroke: id, drawn, hits } = refusal;
         let active = self.active_stroke.as_ref().is_some_and(|active| active.id == id);
         if !active && self.completed_stroke.as_ref().is_none_or(|stroke| stroke.id != id) { return Ok(false); }
-        let samples = self.admitted_samples.iter().rev().find(|(dabs, samples)| *dabs <= drawn && *samples != 0).map_or(usize::MAX, |(_, samples)| *samples);
+        let samples = self.admitted_samples.iter().rev().find(|(dabs, drawn_hits, samples)| *dabs <= drawn && *drawn_hits <= hits && *samples != 0).map_or(usize::MAX, |(_, _, samples)| *samples);
         if !active && self.completed_clone_start.is_some()
             && let Some(stroke) = self.completed_stroke.as_ref().filter(|stroke| samples < stroke.points.len())
         {
@@ -2420,7 +2424,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 (stroke.taper, stroke.retouch_missed) = (None, false);
                 let target = stroke.target;
                 let is_stamp = stroke.brush.is_stamp();
-                let keep = drawn.min(u64::from(u32::MAX)) as u32;
+                let keep = (drawn.min(u64::from(u32::MAX)) as u32, hits.min(u64::from(u32::MAX)) as u32);
                 self.builder.truncate_real(samples);
                 stroke.rests.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
@@ -2759,6 +2763,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     }
                 }
                 let mut style = DabStyle::for_brush(&brush, tool);
+                if style.second_tip.is_none() {
+                    brush.second_tip = None;
+                }
                 style.alpha_locked = alpha_locked;
                 if brush.execution == BrushExecution::Liquify
                     && let SourceTarget::Paint(handle) = target
@@ -3005,8 +3012,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             if input.is_some() && taper.at_cut(end) {
                 taper.seal();
             }
+            let start = self.dabs.len();
+            let damage = self.dab_generator.drain_second(&mut self.dabs);
+            self.push_persistent_dabs(start, damage);
             return;
         }
+        let damage = damage.union(self.dab_generator.drain_second(&mut self.dabs));
         self.push_persistent_dabs(start, damage);
     }
 
@@ -3125,6 +3136,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.finish_contact_dabs();
         let landed = std::mem::replace(&mut self.dabs, dabs);
         let landed_batches = std::mem::replace(&mut self.batches, batches);
+        let path_diameters = self.active_stroke.as_ref().map_or(0., |active| self.dab_generator.path_diameters(&active.brush));
         let after = self.swap_contact_state(before);
         let scale = self.view.document_to_surface[0].hypot(self.view.document_to_surface[1]);
         let active = self.active_stroke.as_mut().expect("stroke is active");
@@ -3133,6 +3145,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             dabs: landed,
             batches: landed_batches,
             after,
+            path_diameters,
         });
     }
 
@@ -3358,7 +3371,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             ending: self.pending_up.and_then(|(_, parked)| self.builder.elapsed_micros_at(parked)),
             boundary,
             held: active.taper.as_ref(),
-            landing: active.landing.as_ref().map(|landing| landing.preview.as_slice()),
+            landing: active.landing.as_ref().map(|landing| (landing.preview.as_slice(), landing.path_diameters)),
         };
         let source = active.tip.build(&self.dab_generator, input, start, &mut self.dabs);
         self.push_active_preview(start);
@@ -3477,16 +3490,34 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 );
             } else {
                 let mut rests: &[_] = &stroke.rests;
+                let mut remaining = self.completed_dab_limit.map(|(dabs, hits)| (dabs as usize, hits as usize));
                 for (point_index, point) in stroke.points.iter().copied().enumerate() {
                     let start = if liquify { 0 } else { self.dabs.len() };
-                    let mut damage = if stroke.pen_up && point_index + 1 == stroke.points.len() {
+                    let last = point_index + 1 == stroke.points.len();
+                    let mut damage = if stroke.pen_up && last {
                         generator.append_end(point, &stroke.brush, &mut self.dabs)
                     } else {
                         generator.append(point, &stroke.brush, &mut self.dabs)
                     };
                     damage = damage.union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &stroke.brush, &mut self.dabs));
-                    if point_index + 1 == stroke.points.len() {
-                        damage = damage.union(generator.finish(&stroke.brush, &mut self.dabs));
+                    match remaining.as_mut() {
+                        Some((dabs, hits)) => {
+                            let kept = (self.dabs.len() - start).min(*dabs);
+                            self.dabs.truncate(start + kept);
+                            *dabs -= kept;
+                            let mut second = Vec::new();
+                            generator.drain_second(&mut second);
+                            second.truncate(*hits);
+                            *hits -= second.len();
+                            self.dabs.append(&mut second);
+                            damage = damage_for_dabs(&self.dabs[start..]);
+                        }
+                        None => {
+                            if last {
+                                damage = damage.union(generator.finish(&stroke.brush, &mut self.dabs));
+                            }
+                            damage = damage.union(generator.drain_second(&mut self.dabs));
+                        }
                     }
                     if liquify {
                         if point_index + 1 != stroke.points.len() { continue; }
@@ -3628,6 +3659,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 replica.release(&generator, &active.brush, Release::First(held.released()), |slice| {
                     push_slice(dabs, batches, slice, active.id, active.target, &active.style, &mut started);
                 });
+                let mut hits = Vec::new();
+                generator.drain_second(&mut hits);
+                push_slice(dabs, batches, &hits, active.id, active.target, &active.style, &mut started);
                 return;
             }
             let mut started = false;
@@ -3639,7 +3673,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             {
                 let start = self.dabs.len();
                 let damage = generator.append(point, &active.brush, &mut self.dabs)
-                    .union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &active.brush, &mut self.dabs));
+                    .union(generator.append_rests_after(point_index as u32 + 1, &mut rests, &active.brush, &mut self.dabs))
+                    .union(generator.drain_second(&mut self.dabs));
                 if self.dabs.len() == start {
                     continue;
                 }
@@ -3847,7 +3882,7 @@ fn replay_tapered(
     stroke: &Stroke,
     generator: &mut DabGenerator,
     style: &DabStyle,
-    dab_limit: Option<u32>,
+    dab_limit: Option<(u32, u32)>,
     dabs: &mut Vec<Dab>,
     batches: &mut Vec<DabBatch>,
 ) {
@@ -3871,7 +3906,7 @@ fn replay_tapered(
     generator.finish(&stroke.brush, &mut fed);
     replica.stage(generator, fed.drain(..), count);
     replica.seal();
-    let mut remaining = dab_limit.map_or(usize::MAX, |limit| limit as usize);
+    let mut remaining = dab_limit.map_or(usize::MAX, |(limit, _)| limit as usize);
     replica.release(generator, &stroke.brush, Release::All, |slice| {
         let take = slice.len().min(remaining);
         if take > 0 {
@@ -3879,6 +3914,10 @@ fn replay_tapered(
             remaining -= take;
         }
     });
+    let mut hits = Vec::new();
+    generator.drain_second(&mut hits);
+    hits.truncate(dab_limit.map_or(usize::MAX, |(_, hits)| hits as usize));
+    push_slice(dabs, batches, &hits, stroke.id, stroke.target, style, &mut started);
 }
 
 fn pending_rasters(document: &Document) -> impl Iterator<Item = &layer_core::raster::RasterRevision> {
@@ -4340,6 +4379,126 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_second_tip_stroke_commits_its_hits_after_the_first_tip_and_predicts_them_too() {
+        let (mut input, mut engine) = engine("second tip", 256, 128);
+        engine.set_brush(BrushSnapshot {
+            diameter: 20.,
+            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, size: 0.5, spacing: 0.5, ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        input.push(event(1, PenPhase::Down, 32.)).unwrap();
+        engine.render_frame_at(1_000_000).unwrap();
+        let mut predicted = 0;
+        for i in 2..12u64 {
+            input.push(event(i, PenPhase::Move, 32. + 16. * (i - 1) as f32)).unwrap();
+            engine.render_frame_for(i * 1_000_000, i * 1_000_000 + 8_000_000).unwrap();
+            predicted += engine.backend.preview.iter().filter(|dab| dab.is_second_tip()).count();
+        }
+        input.push(event(12, PenPhase::Up, 192.)).unwrap();
+        for frame in 13..30u64 {
+            engine.render_frame_at(frame * 8_000_000).unwrap();
+        }
+        let persistent = &engine.backend.persistent;
+        let hits = persistent.iter().filter(|dab| dab.is_second_tip()).count();
+        assert!(hits >= 30, "a hit every 5 px over 160 px, got {hits}");
+        assert!(predicted > 0, "predicted strokes show their second tip too");
+        let mut distances: Vec<_> = persistent.iter().filter(|dab| dab.is_second_tip()).map(|dab| dab.contact[2]).collect();
+        let committed = distances.len();
+        distances.dedup();
+        assert_eq!(distances.len(), committed, "each hit is committed once");
+    }
+
+    #[test]
+    fn a_tapered_second_tip_stroke_counts_and_replays_its_hits_apart_from_its_first_tip() {
+        let (mut input, mut engine) = engine("counted second tip", 256, 128);
+        let brush = BrushSnapshot {
+            diameter: 20.,
+            taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Fixed, fixed_widths: [60., 60.], ..Default::default() },
+            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, size: 0.5, spacing: 0.25, ..Default::default() }),
+            ..Default::default()
+        };
+        engine.set_brush(brush.clone()).unwrap();
+        engine.render_frame().unwrap();
+        input.push(event(1, PenPhase::Down, 32.)).unwrap();
+        engine.render_frame_at(1_000_000_000).unwrap();
+        for (sequence, x) in [(2, 48.), (3, 64.), (4, 80.), (5, 96.)] {
+            input.push(event(sequence, PenPhase::Move, x)).unwrap();
+            engine.render_frame_at(sequence * 1_000_000_000).unwrap();
+        }
+        let count = |dabs: &[Dab]| (dabs.iter().filter(|dab| !dab.is_second_tip()).count() as u64, dabs.iter().filter(|dab| dab.is_second_tip()).count() as u64);
+        let drawn = count(&engine.backend().persistent);
+        assert!(drawn.1 > drawn.0, "hits outpace the held first tip: {drawn:?}");
+        let admitted = engine.admitted_samples.last().map(|(dabs, hits, _)| (*dabs, *hits));
+        assert_eq!(admitted, Some(drawn), "a refusal keeps the first-tip and second-tip prefixes apart");
+        let stroke = layer_core::Stroke {
+            id: StrokeId(77),
+            target: engine.active_stroke.as_ref().unwrap().target,
+            tool: StrokeTool::Brush,
+            brush,
+            points: (0..8).map(|i| crate::test_support::point(32. + 16. * i as f32, 64., 1., i * 8_000)).collect(),
+            pen_up: true,
+            taper_cuts: std::sync::Arc::from([]),
+            rests: std::sync::Arc::from([]),
+            bounds: layer_core::Rect::EMPTY,
+            alpha_locked: false,
+            barrel_twist: false,
+            selection: None,
+            retouch: None,
+            blend_space: Default::default(),
+            paper: None,
+        };
+        let replay = |limit| {
+            let mut generator = DabGenerator::new(engine.document().composition().color.space);
+            generator.reset_for_replay(&stroke);
+            let (mut dabs, mut batches) = (Vec::new(), Vec::new());
+            replay_tapered(&stroke, &mut generator, &DabStyle::for_brush(&stroke.brush, stroke.tool), limit, &mut dabs, &mut batches);
+            count(&dabs)
+        };
+        let whole = replay(None);
+        let limit = (whole.0 / 2, whole.1 / 2 + 1);
+        assert_eq!(replay(Some((limit.0 as u32, limit.1 as u32))), limit, "replay keeps each accepted prefix whole");
+    }
+
+    #[test]
+    fn an_untapered_second_tip_replay_stops_at_both_accepted_counts() {
+        let (_input, mut engine) = engine("capped replay", 256, 128);
+        let stroke = layer_core::Stroke {
+            id: StrokeId(78),
+            target: engine.document().drawing_target().unwrap(),
+            tool: StrokeTool::Brush,
+            brush: BrushSnapshot {
+                diameter: 20.,
+                second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, size: 0.5, spacing: 0.25, ..Default::default() }),
+                ..Default::default()
+            },
+            points: (0..8).map(|i| crate::test_support::point(32. + 16. * i as f32, 64., 1., i * 8_000)).collect(),
+            pen_up: false,
+            taper_cuts: std::sync::Arc::from([]),
+            rests: std::sync::Arc::from([(1, 100_000)]),
+            bounds: layer_core::Rect::EMPTY,
+            alpha_locked: false,
+            barrel_twist: false,
+            selection: None,
+            retouch: None,
+            blend_space: Default::default(),
+            paper: None,
+        };
+        let mut replay = |limit| {
+            (engine.completed_stroke, engine.completed_dab_limit, engine.rebuild_completed) = (Some(stroke.clone()), limit, true);
+            engine.build_full_scene();
+            let count = |second: bool| engine.dabs.iter().filter(|dab| dab.is_second_tip() == second).count() as u32;
+            let replayed = (count(false), count(true));
+            let damage = engine.batches.iter().fold(Rect::EMPTY, |damage, batch| damage.union(batch.damage));
+            (replayed, damage, damage_for_dabs(&engine.dabs))
+        };
+        let (whole, ..) = replay(None);
+        let limit = (whole.0 / 2, whole.1 / 2 + 1);
+        let (capped, damage, inked) = replay(Some(limit));
+        assert_eq!(capped, limit, "replay keeps each accepted prefix and nothing past it");
+        assert_eq!(damage, inked, "replay damage covers only the kept dabs");
     }
 
     #[test]
@@ -5015,7 +5174,7 @@ mod tests {
             }
             let refusal = match self.settling.take() {
                 Some((refusal, roots)) => { for root in roots { let _ = root.publish(Err("settled capture refused".into())); } refusal },
-                None => layer_render::Refusal { stroke: self.operation, drawn: 0 },
+                None => layer_render::Refusal { stroke: self.operation, drawn: 0, hits: 0 },
             };
             self.refusals.push(refusal);
             Err(BackendError(MEMORY_REFUSED))
@@ -5508,6 +5667,29 @@ mod tests {
         engine.apply_edit(mask_target_edit(engine.document(), true)).unwrap();
         let mask = paint(&mut engine, &mut input, 10);
         assert!(mask.iter().all(|s| *s == layer_core::BlendSpace::Linear), "mask coverage blends linearly");
+    }
+
+    #[test]
+    fn a_layer_mask_paints_a_two_tip_stamp_without_its_second_tip() {
+        let (mut input, mut engine) = engine("two tips on a mask", 64, 64);
+        engine.set_brush(BrushSnapshot {
+            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 1., ..Default::default() }),
+            ..Default::default()
+        }).unwrap();
+        let paint = |engine: &mut CanvasEngine<RecordingRenderer>, input: &mut InputProducer<PenEvent>, sequence: u64| {
+            for (i, phase) in [PenPhase::Down, PenPhase::Move, PenPhase::Move, PenPhase::Up].into_iter().enumerate() {
+                input.push(event(sequence + i as u64, phase, 8. + 12. * i as f32)).unwrap();
+                engine.render_frame().unwrap();
+            }
+            let hits = engine.backend().persistent.iter().filter(|dab| dab.is_second_tip()).count();
+            engine.backend.persistent.clear();
+            hits
+        };
+        assert!(paint(&mut engine, &mut input, 1) > 0, "a paint layer takes the second tip");
+        let edit = mask_edit(&mut engine, [0; 2]);
+        engine.apply_edit(edit).unwrap();
+        engine.apply_edit(mask_target_edit(engine.document(), true)).unwrap();
+        assert_eq!(paint(&mut engine, &mut input, 10), 0, "a layer mask paints the first tip alone");
     }
 
     #[test]
@@ -9624,6 +9806,13 @@ mod tests {
     }
 
     fn landing_ink_errors(brush: BrushSnapshot, scale: f32, turn: f32, events: usize) -> Vec<[usize; 2]> {
+        let (ink, frames) = landing_frames(brush, scale, turn, events);
+        landing_frame_errors(&ink, &frames, scale)
+    }
+
+    type LandingFrame = (usize, Vec<Dab>, bool);
+
+    fn landing_frames(brush: BrushSnapshot, scale: f32, turn: f32, events: usize) -> (Vec<Dab>, Vec<LandingFrame>) {
         let (mut input, mut engine) = engine_with(
             RecordingRenderer::default(),
             Document::new(layer_core::authored::PortableId::random(), 9504, 6336, layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() }),
@@ -9645,10 +9834,10 @@ mod tests {
                 clock += 8_333_333;
             }
         }
-        landing_frame_errors(&engine.backend.persistent, &frames, scale)
+        (engine.backend.persistent.clone(), frames)
     }
 
-    fn landing_frame_errors(ink: &[Dab], frames: &[(usize, Vec<Dab>, bool)], scale: f32) -> Vec<[usize; 2]> {
+    fn landing_frame_errors(ink: &[Dab], frames: &[LandingFrame], scale: f32) -> Vec<[usize; 2]> {
         let slack = 0.5 / scale;
         let step = |dabs: &[Dab]| dabs.iter().map(|dab| dab.radii[0].max(dab.previous[0])).fold(0., f32::max) / 16.;
         frames.windows(2).filter(|pair| pair[1].2).map(|pair| {
@@ -9666,6 +9855,42 @@ mod tests {
             }).sum();
             [lost, extra]
         }).collect()
+    }
+
+    #[test]
+    fn a_stabilized_two_tip_landing_never_shows_a_dab_further_along_the_path_than_one_it_hides() {
+        let paintbrush = default_brush(DefaultBrushPreset::Paintbrush);
+        let stabilization = layer_core::BrushStabilization { strength: 1., ..paintbrush.stabilization };
+        let dense = BrushSnapshot {
+            diameter: 40.,
+            stabilization,
+            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 1., count: 2, ..Default::default() }),
+            ..paintbrush.clone()
+        };
+        let sparse = BrushSnapshot {
+            diameter: 10.,
+            spacing: 1.,
+            stabilization,
+            shape: layer_core::BrushShape { count: 2, ..paintbrush.shape },
+            second_tip: Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Multiply, strength: 0.5, size: 4., spacing: 10., ..Default::default() }),
+            ..paintbrush
+        };
+        for (label, brush, turn) in [("dense", &dense, 0.0166), ("dense", &dense, 0.08), ("sparse", &sparse, 0.003)] {
+            let (ink, frames) = landing_frames(brush.clone(), 1., turn, 60);
+            let landing: Vec<_> = frames.iter().filter(|frame| frame.2).collect();
+            assert!(landing.len() > 1, "{label}: the stabilized stroke lands over several frames");
+            for (persistent, preview, _) in landing {
+                let mut unmatched: Vec<&Dab> = ink[..*persistent].iter().chain(preview).collect();
+                let shown: Vec<bool> = ink.iter().map(|dab| {
+                    unmatched.iter().position(|candidate| *candidate == dab).map(|index| unmatched.swap_remove(index)).is_some()
+                }).collect();
+                let edge = |visible: bool, pick: fn(f32, f32) -> f32, start: f32| {
+                    ink.iter().zip(&shown).filter(|(_, shown)| **shown == visible).map(|(dab, _)| dab.contact[2]).fold(start, pick)
+                };
+                let (last_shown, first_hidden) = (edge(true, f32::max, 0.), edge(false, f32::min, f32::INFINITY));
+                assert!(last_shown < first_hidden, "{label} turn {turn}: shown to {last_shown} while hiding from {first_hidden}");
+            }
+        }
     }
 
     #[test]

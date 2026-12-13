@@ -34,20 +34,23 @@ impl ReadySubmission {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Refusal { pub stroke: StrokeId, pub drawn: u64 }
+pub struct Refusal { pub stroke: StrokeId, pub drawn: u64, pub hits: u64 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct DrawnInk { stroke: StrokeId, dabs: u64, generation: u64 }
+pub struct DrawnInk { stroke: StrokeId, dabs: u64, hits: u64, generation: u64 }
 impl DrawnInk {
     pub fn record(&mut self, packet: FramePacket<'_>) {
         for batch in packet.dab_batches.iter().filter(|batch| batch.kind == DabBatchKind::Persistent) {
-            if batch.stroke_start || batch.stroke_id != self.stroke { *self = Self { stroke: batch.stroke_id, dabs: 0, generation: self.generation + 1 }; }
-            self.dabs += u64::from(batch.dab_count);
+            if batch.stroke_start || batch.stroke_id != self.stroke { *self = Self { stroke: batch.stroke_id, dabs: 0, hits: 0, generation: self.generation + 1 }; }
+            let primaries = batch.primary_count(packet.dabs);
+            self.dabs += u64::from(primaries);
+            self.hits += u64::from(batch.dab_count - primaries);
         }
     }
     pub fn prefix(&self) -> Option<(StrokeId, u64)> { (self.stroke.0 != 0 && self.dabs != 0).then_some((self.stroke, self.generation)) }
     pub fn refusal(&self, stroke: StrokeId) -> Refusal {
-        Refusal { stroke, drawn: if stroke == self.stroke && stroke.0 != 0 { self.dabs } else { 0 } }
+        let own = stroke == self.stroke && stroke.0 != 0;
+        Refusal { stroke, drawn: if own { self.dabs } else { 0 }, hits: if own { self.hits } else { 0 } }
     }
 }
 
@@ -147,6 +150,7 @@ pub struct Dab {
     /// poses instead, as angles from the fan's normal. Dry completion contacts
     /// carry code 2 and two outward directions in `previous_contact`. Weight
     /// sets completion exposure. Dry body codes -2 and -3 select LiftOnly and MainOnly.
+    /// Second-tip hits carry code 4.
     pub texture_sign: [f32; 2],
     /// Resolved grain depth, pull, deposit, and deformation strength. A bristle
     /// fan sets grain depth to 2 for the lift that ends its stroke, and pull and
@@ -182,7 +186,7 @@ impl Dab {
     }
 
     pub fn with_preview_tag(mut self, tag: DabPreview) -> Self {
-        if !self.is_completion() {
+        if !self.is_completion() && !self.is_second_tip() {
             self.texture_sign[0] = match tag {
                 DabPreview::Shared => 1.,
                 DabPreview::LiftOnly => -2.,
@@ -193,6 +197,25 @@ impl Dab {
     }
 
     pub fn is_completion(self) -> bool { self.texture_sign[0] == 2. }
+
+    pub fn is_second_tip(self) -> bool { self.texture_sign[0] == 4. }
+
+    pub fn second_tip(center: Point, radii: [f32; 2], rotation: [f32; 2], layer: u32, distance: f32) -> Self {
+        Self {
+            center,
+            radii,
+            rotation,
+            motion: [0.; 2],
+            color_rgba_linear: [0.; 4],
+            flow: 1.,
+            hardness: 1.,
+            texture_sign: [4., 1.],
+            material: [0.; 4],
+            previous: [0., 0., 0., layer as f32],
+            contact: [0., 0., distance, 0.],
+            previous_contact: [0.; 4],
+        }
+    }
 
     pub fn completion(mut self, incoming: [f32; 2], outgoing: [f32; 2], weight: f32) -> Self {
         self.motion = [0.; 2];
@@ -208,6 +231,10 @@ impl Dab {
         let [cos, sin] = self.rotation;
         let mut x = (self.radii[0] * cos).hypot(self.radii[1] * sin) + 1.0;
         let mut y = (self.radii[0] * sin).hypot(self.radii[1] * cos) + 1.0;
+        if self.is_second_tip() {
+            x = (self.radii[0] * cos).abs() + (self.radii[1] * sin).abs() + 2.0;
+            y = (self.radii[0] * sin).abs() + (self.radii[1] * cos).abs() + 2.0;
+        }
         let swept = self.previous[0] > 0.0;
         if swept {
             let radius = self.radii[0]
@@ -301,6 +328,8 @@ pub struct DabStyle {
     /// The space dabs lay over paint in and brush blend modes blend in: the
     /// document's Blending for artwork, Linear for masks and selections.
     pub blend_space: layer_core::BlendSpace,
+    pub second_tip: Option<layer_core::BrushSecondTip>,
+    pub second_color: [f32; 3],
 }
 impl DabStyle {
     pub fn is_stamp(&self) -> bool {
@@ -354,6 +383,8 @@ impl DabStyle {
             contact,
             retouch: None,
             blend_space: layer_core::BlendSpace::Linear,
+            second_tip: brush.second_tip_for(tool, false).cloned(),
+            second_color: std::array::from_fn(|i| brush.color_dynamics.secondary_color_rgba_linear[i]),
         }
     }
 }
@@ -399,6 +430,13 @@ pub struct DabBatch {
     pub first_stroke_dab: u64,
     pub style: DabStyle,
     pub damage: Rect,
+}
+
+impl DabBatch {
+    pub fn primary_count(&self, dabs: &[Dab]) -> u32 {
+        dabs.get(self.first_dab as usize..).and_then(|rest| rest.get(..self.dab_count as usize))
+            .map_or(self.dab_count, |range| range.iter().filter(|dab| !dab.is_second_tip()).count() as u32)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1385,6 +1423,15 @@ impl std::error::Error for BackendError {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_turned_second_tip_hit_reaches_its_image_corners() {
+        let turn = std::f32::consts::FRAC_PI_4;
+        let hit = Dab::second_tip(layer_core::Point { x: 100.0, y: 100.0 }, [20.0, 20.0], [turn.cos(), turn.sin()], 0, 0.0);
+        let bounds = hit.bounds();
+        let corner = 20.0 * std::f32::consts::SQRT_2;
+        assert!(bounds.min.x <= 100.0 - corner && bounds.max.x >= 100.0 + corner, "{bounds:?} misses the corners at ±{corner}");
+    }
 
     #[test]
     fn a_restore_retires_only_earlier_notifications_for_its_layer() {

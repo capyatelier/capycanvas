@@ -1030,6 +1030,7 @@ fn import_brush_in<R: Read + Seek>(
         colors: BTreeMap::new(),
         curves,
         tip: Some(tip),
+        second_tip: None,
         texture,
         brush_type: None,
         meta: Some(meta),

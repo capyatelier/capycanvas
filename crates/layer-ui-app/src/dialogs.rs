@@ -1558,7 +1558,7 @@ fn export_form<'a>(view: &'a layer_ui::ExportDialogView, fields: &'a FormHost<Di
     let (title, blocks): (&str, Vec<Option<FormBlock<'a, DialogItem>>>) = match view.page {
         ExportDialogPage::Root => {
             let preset = view.preset_names.get(view.preset).map_or("", String::as_str);
-            let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, face: OptionFace::Label, selected: choice.value == view.preview_sdr }).collect();
+            let rendition = view.renditions.iter().map(|choice| FormOption { label: &choice.label, face: OptionFace::Label, selected: choice.value == view.preview_sdr, enabled: true }).collect();
             let [width, height] = view.source_extent;
             let mut root_blocks = vec![
                 shown(view.show_output, row(D::ExportOutput, &copy.output, FormControl::MenuBelow(chosen(&view.outputs, &view.output)))),
@@ -1757,7 +1757,7 @@ fn canvas_size_form<'a>(view: &'a CanvasSizeView, fields: &'a FormHost<DialogIte
     let unit = view.units.iter().find(|choice| choice.unit == view.unit).map_or("", |choice| choice.label.as_ref());
     let anchors = view.anchors.iter().map(|choice| {
         let selected = choice.anchor == view.anchor;
-        FormOption { label: &choice.label, face: if selected { OptionFace::Icon("layer-rectangle-fill-symbolic") } else { OptionFace::Label }, selected }
+        FormOption { label: &choice.label, face: if selected { OptionFace::Icon("layer-rectangle-fill-symbolic") } else { OptionFace::Label }, selected, enabled: true }
     }).collect();
     Form { blocks: vec![
         number_row(fields, D::Width, &view.labels[0]),
@@ -1813,7 +1813,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
             let lead = Form { blocks: vec![FormBlock::Preview { id: D::Preview, note: &view.page.capacity, sizes, entry: FormEntry {
                 detail: &view.page.orientation_label, swatch: Some(FormSwatch::rgb(view.sheet.color, sheet(view.sheet.extent))), ..entry(&view.page.preset) } }] };
             let orientation = [(copy.portrait.as_ref(), "layer-portrait-symbolic", Orientation::Portrait), (copy.landscape.as_ref(), "layer-landscape-symbolic", Orientation::Landscape)]
-                .map(|(label, icon, value)| FormOption { label, face: OptionFace::Icon(icon), selected: view.page.orientation == value }).into();
+                .map(|(label, icon, value)| FormOption { label, face: OptionFace::Icon(icon), selected: view.page.orientation == value, enabled: true }).into();
             let link = if view.linked { "layer-link-symbolic" } else { "layer-unlink-symbolic" };
             let attached = |cell: FormCell<'a, DialogItem>| FormCell { attached: true, ..cell };
             let spans = layer_ui::NEW_DRAWING_COLOR_SPANS.map(f32::from);
@@ -1879,7 +1879,7 @@ fn new_drawing_form<'a>(view: &'a NewDrawingDialogView, display: (f32, SdrRendit
         ] }),
         Some(NewDrawingDrawerView::PaperColor(drawer)) => {
             let modes = [(copy.color.as_ref(), "layer-solid-symbolic", false), (copy.transparent.as_ref(), "layer-transparent-symbolic", true)]
-                .map(|(label, icon, transparent)| FormOption { label, face: OptionFace::Icon(icon), selected: drawer.transparent == transparent }).into();
+                .map(|(label, icon, transparent)| FormOption { label, face: OptionFace::Icon(icon), selected: drawer.transparent == transparent, enabled: true }).into();
             let well = cell(D::Transparent, &copy.sheet_mode, FormControl::Options(modes), Caption::Hidden, 0.0);
             let palette = [
                 cells(vec![cell(D::PaperColors, &copy.paper_colors, FormControl::Status { text: &drawer.count, problem: false }, Caption::Before, 1.0)]),

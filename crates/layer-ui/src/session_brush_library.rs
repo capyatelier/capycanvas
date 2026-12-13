@@ -90,8 +90,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.workspace_read_only = was_read_only;
                     result
                 }
-                QueuedBrushInput::TipImported { preset, asset } => self
-                    .apply_imported_tip_to_brush(preset, asset)
+                QueuedBrushInput::TipImported { preset, target, asset, replace_first } => self
+                    .apply_imported_tip_to_brush(preset, target, asset, replace_first)
                     .map(|()| {
                         self.refresh_brush_settings();
                         self.changed(crate::regions::BRUSH | crate::regions::SETTINGS | crate::regions::HOST, true)

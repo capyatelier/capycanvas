@@ -341,6 +341,42 @@ the same state or passes. The
 [painterly paint-state reference](../reference/painterly-paint-state.md) explains
 those distinctions in detail.
 
+## Second tip
+
+A stamp brush can carry a second tip (`BrushSecondTip`), like Procreate's dual
+brush and Clip Studio Paint's second brush tip. `DabGenerator` places its hits
+along the same path by their own spacing, scatter, count and angle, and keeps
+them apart from the first tip's dabs. A frame's hits follow its first-tip dabs
+and are taken only after admission, so a refused frame never charges a hit.
+Each hit (`Dab::second_tip`) records its path distance in nominal diameters.
+The landing reveal and refusal replay use that distance together with the
+separate first-tip and second-tip counts (`Refusal::drawn`, `Refusal::hits`).
+
+The renderer collects a batch's hits into a separate scalar `S`, kept as the
+largest value or, for Tone, the strongest signed value. When the stroke
+resolves, `S` changes the first tip's paint by `SecondTipMode`, scaled by the
+strength `k`:
+
+- **Mask** (`Multiply`) multiplies coverage `p` by `1 − k + k·S`.
+- **Wash** (`LinearHeight`) treats `S` as height. Light coverage reaches only
+  its peaks, and full coverage follows `S`.
+- **Tone** (`Lightness`) lightens or darkens the paint by signed `S` in
+  encoded values.
+- **Relief** (`Height`) and **Gloss** shade the paint from the slope of `S`,
+  lit from the bottom paper's light angle when the stroke starts. Gloss adds a
+  highlight.
+- **Two colors** (`Color`) applies only to wet stamps. It needs no hits. The
+  second image's first layer, read at the tip-local position at the
+  reservoir's scale, mixes fresh paint toward the secondary colour, so one load
+  carries two colours that turn with the tip.
+
+Path modes apply only to dry stamps and Two colors only to wet ones; any other
+combination paints as Off. Off keeps the original pipelines, so a brush without
+a second tip compiles and runs as before. Only the active images are prepared
+(`stamp::second_tip_assets`). `BrushSnapshot::second_tip_for` gives the second
+tip a stroke paints: an eraser keeps only Mask and Wash and a mask stroke paints
+none. A press waits for a second tip image only when its stroke paints it.
+
 ## Feedback and replay
 
 The engine can draw temporary predicted contacts to reduce the apparent gap

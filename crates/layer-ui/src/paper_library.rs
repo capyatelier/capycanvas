@@ -368,17 +368,58 @@ pub(crate) struct PaperLibrary {
     pub uploaded_textures: BTreeSet<String>,
     pub requested_textures: BTreeSet<String>,
     pub active_missing_tips: BTreeSet<String>,
+    pub active_missing_second_tips: BTreeSet<String>,
     pub active_missing_textures: BTreeSet<String>,
     pub active_asset_failed: bool,
-    pub held_asset_wait_since_ns: Option<u64>,
+    pub active_second_tip_failed: bool,
+    pub second_tip_brush: Option<layer_core::BrushSnapshot>,
+    pub held_asset_wait: Option<((u64, u64), u64)>,
     pub stroke_pinned_tips: BTreeSet<String>,
     pub stroke_pinned_textures: BTreeSet<String>,
-    pending_tip_imports: BTreeMap<u32, u32>,
-    latest_tip_import: BTreeMap<u32, u32>,
+    pending_tip_imports: BTreeMap<u32, (u32, crate::TipTarget, bool)>,
+    latest_tip_import: BTreeMap<(u32, crate::TipTarget), u32>,
     pending_texture_imports: BTreeMap<u32, u32>,
     latest_texture_import: BTreeMap<u32, u32>,
 }
 impl PaperLibrary {
+    pub(crate) fn clear_active_assets(&mut self) {
+        self.active_missing_tips.clear();
+        self.active_missing_second_tips.clear();
+        self.active_missing_textures.clear();
+        self.active_asset_failed = false;
+        self.active_second_tip_failed = false;
+        self.second_tip_brush = None;
+    }
+
+    pub(crate) fn note_missing_tip(&mut self, id: &str, second_tip: bool, failed: bool) {
+        if second_tip && !self.active_missing_tips.contains(id) {
+            self.active_missing_second_tips.insert(id.to_owned());
+            self.active_second_tip_failed |= failed;
+        } else {
+            self.active_missing_tips.insert(id.to_owned());
+            self.active_asset_failed |= failed;
+        }
+    }
+
+    pub(crate) fn note_failed_request(&mut self, id: &str, tip: bool) -> bool {
+        let (missing, second) = if tip {
+            (self.active_missing_tips.contains(id), self.active_missing_second_tips.contains(id))
+        } else {
+            (self.active_missing_textures.contains(id), false)
+        };
+        self.active_asset_failed |= missing;
+        self.active_second_tip_failed |= second;
+        missing || second
+    }
+
+    pub(crate) fn active_assets_pending(&self, second_tip: bool) -> bool {
+        !self.active_missing_tips.is_empty() || !self.active_missing_textures.is_empty() || second_tip && !self.active_missing_second_tips.is_empty()
+    }
+
+    pub(crate) fn active_assets_failed(&self, second_tip: bool) -> bool {
+        self.active_asset_failed || second_tip && self.active_second_tip_failed
+    }
+
     pub fn inherit(&mut self, previous: &Self) {
         self.entries.clone_from(&previous.entries);
         self.images.clone_from(&previous.images);
@@ -397,10 +438,8 @@ impl PaperLibrary {
         self.requested_tips.clear();
         self.uploaded_textures.clear();
         self.requested_textures.clear();
-        self.active_missing_tips.clear();
-        self.active_missing_textures.clear();
-        self.active_asset_failed = false;
-        self.held_asset_wait_since_ns = None;
+        self.clear_active_assets();
+        self.held_asset_wait = None;
         self.stroke_pinned_tips.clear();
         self.stroke_pinned_textures.clear();
         self.pending_tip_imports.clone_from(&previous.pending_tip_imports);
@@ -454,27 +493,21 @@ impl PaperLibrary {
             self.merge_tip_entry(entry);
         }
     }
-    pub fn record_tip_import(&mut self, request: u32, brush: u32) {
-        self.pending_tip_imports.insert(request, brush);
-        self.latest_tip_import.insert(brush, request);
+    pub fn record_tip_import(&mut self, request: u32, brush: u32, target: crate::TipTarget, replace_first: bool) {
+        self.pending_tip_imports.insert(request, (brush, target, replace_first));
+        self.latest_tip_import.insert((brush, target), request);
     }
     pub fn record_texture_import(&mut self, request: u32, brush: u32) {
         self.pending_texture_imports.insert(request, brush);
         self.latest_texture_import.insert(brush, request);
     }
-    pub fn take_tip_import(&mut self, request: Option<u32>) -> BrushImportTarget {
-        let Some(request) = request else {
-            return BrushImportTarget::Stale;
-        };
-        let Some(brush) = self.pending_tip_imports.remove(&request) else {
-            return BrushImportTarget::Stale;
-        };
-        if self.latest_tip_import.get(&brush) == Some(&request) {
-            self.latest_tip_import.remove(&brush);
-            BrushImportTarget::Apply(brush)
-        } else {
-            BrushImportTarget::Stale
-        }
+    pub fn take_tip_import(&mut self, request: Option<u32>) -> Option<(u32, crate::TipTarget, bool)> {
+        let request = request?;
+        let (brush, target, replace_first) = self.pending_tip_imports.remove(&request)?;
+        (self.latest_tip_import.get(&(brush, target)) == Some(&request)).then(|| {
+            self.latest_tip_import.remove(&(brush, target));
+            (brush, target, replace_first)
+        })
     }
     pub fn take_texture_import(&mut self, request: Option<u32>) -> BrushImportTarget {
         let Some(request) = request else {
@@ -491,10 +524,10 @@ impl PaperLibrary {
         }
     }
     pub fn retire_import(&mut self, request: u32) {
-        if let Some(brush) = self.pending_tip_imports.remove(&request)
-            && self.latest_tip_import.get(&brush) == Some(&request)
+        if let Some((brush, target, _)) = self.pending_tip_imports.remove(&request)
+            && self.latest_tip_import.get(&(brush, target)) == Some(&request)
         {
-            self.latest_tip_import.remove(&brush);
+            self.latest_tip_import.remove(&(brush, target));
         }
         if let Some(brush) = self.pending_texture_imports.remove(&request)
             && self.latest_texture_import.get(&brush) == Some(&request)

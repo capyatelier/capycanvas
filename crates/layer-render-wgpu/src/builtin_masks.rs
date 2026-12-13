@@ -37,6 +37,7 @@ impl Masks {
             .tip
             .assets()
             .iter()
+            .chain(crate::stamp::second_tip_assets(style))
             .cloned()
             .chain([key.primary, key.grain, key.transport])
         {

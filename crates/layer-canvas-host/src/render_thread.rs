@@ -448,7 +448,7 @@ fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'
     std::task::Poll::Ready(match result {
         Ok(()) => Ok(None),
         Err((refusal, error)) if R::is_memory_refusal(&error) => Ok(Some(refusal.or_else(|| renderer.take_refused_stroke())
-            .unwrap_or(layer_render::Refusal { stroke: packet.operation(), drawn: 0 }))),
+            .unwrap_or(layer_render::Refusal { stroke: packet.operation(), drawn: 0, hits: 0 }))),
         Err((_, error)) => Err(error),
     })
 }
@@ -691,7 +691,7 @@ impl Frame {
         if !retries {
             self.pending_rasters.fail("Not enough memory to submit the raster edit", |owner| owner == refusal.stroke);
         }
-        report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: !self.commit_rasters });
+        report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, hits: refusal.hits, steps: !self.commit_rasters });
         std::task::Poll::Ready(retries)
     }
     fn waits_for_raster(&self) -> bool {
@@ -1020,7 +1020,7 @@ struct FrameReport {
     wet: std::sync::Mutex<layer_render::WetStatus>,
 }
 #[derive(Clone, Copy)]
-struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, steps: bool }
+struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, hits: u64, steps: bool }
 impl FrameReport {
     fn refuse(&self, refusal: Refusal) {
         let mut refusals = self.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1822,7 +1822,7 @@ impl CanvasRenderer for RenderWorker {
     fn take_refused_stroke(&mut self) -> Option<layer_render::Refusal> {
         let next = self.memory_refusals + 1;
         let refusals = self.report.refusals.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let refusal = refusals.iter().find(|refusal| refusal.number == next).map(|refusal| layer_render::Refusal { stroke: refusal.stroke, drawn: refusal.drawn })?;
+        let refusal = refusals.iter().find(|refusal| refusal.number == next).map(|refusal| layer_render::Refusal { stroke: refusal.stroke, drawn: refusal.drawn, hits: refusal.hits })?;
         drop(refusals);
         self.memory_refusals = next;
         if refusal.drawn == 0 && refusal.stroke.0 != 0 {
@@ -2603,7 +2603,7 @@ impl Worker {
                 let had_pending = self.renderer.has_pending_submission();
                 match self.renderer.poll_pending(view) {
                     Err(refused) if WgpuRasterizer::is_memory_refusal(&refused) => while let Some(refusal) = self.renderer.take_refused_stroke() {
-                        report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, steps: false });
+                        report.refuse(Refusal { number: 0, stroke: refusal.stroke, drawn: refusal.drawn, hits: refusal.hits, steps: false });
                     },
                     result => result.map_err(error)?,
                 }

@@ -77,6 +77,13 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   Blending's blend mode, Overlap (Build up, Glaze, Maximum, Gradual), Threshold
   and Smooth edges. Choices and switches are stored as their option's number
   with the brush's other settings.
+- **Second tip.** The Tip page ends with Second tip. Dry stamps offer Off,
+  Mask, Wash, Tone, Relief and Gloss, wet stamps offer Off and Two colors, and
+  dry erasers and dry stamps painting with transparency offer Off, Mask and
+  Wash; wet stamps painting with transparency offer only Off. On a layer or
+  selection mask the brush paints with its first tip alone and the menu offers
+  only Off. Off shows only the menu and keeps every value. A stored mode the
+  brush can't use shows as Off, with the stored value unchanged.
 - **Changes.** A setting that differs from the brush's default has a dot after
   its label; its tooltip gives the default and clicking it, or double-clicking
   the label, resets the setting. Sections with changes carry the dot in the
@@ -140,8 +147,10 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   sample S stroke with a pressure swell through the brush preview renderer
   (`brush_pad_stamp` / `request_brush_stamp`), scaled to fit (~55% of strip
   height) from the size and scale reported with `PadSize`, redrawing whenever a
-  setting changes. It tints with the brush colour, or neutral ink for brushes
-  that only shape or move paint.
+  setting changes. Wet paint renders in colour over a half ground, a second tip
+  that shades (Tone, or Relief and Gloss lit from 225°) renders in colour on a
+  clear strip, and other brushes tint with the brush colour, or neutral ink for
+  brushes that only shape or move paint.
 
 In `layer-ui`,
 `update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them`,

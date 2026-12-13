@@ -34,6 +34,7 @@ pub fn write_capybrushes(
     let required = manifest.required_assets();
     let mut final_manifest = manifest.clone();
     final_manifest.assets.clear();
+    final_manifest.version = manifest.required_version();
     let (mut asset_blobs, mut total_png_bytes) = (Vec::with_capacity(required.len()), 0u64);
     for (kind, id) in required {
         let png = load_asset_png(kind, &id)?;

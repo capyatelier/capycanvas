@@ -144,6 +144,9 @@ pub struct DabGenerator {
     dab_index: u32,
     initial_direction: Option<f32>,
     held_imprint: Option<DynamicPoint>,
+    second_until_next: f32,
+    second_index: u32,
+    second_hits: Vec<Dab>,
     evaluation: Evaluation,
     last_contact: Option<Dab>,
     spray_rest: Option<SprayRest>,
@@ -236,6 +239,9 @@ impl Default for DabGenerator {
             dab_index: 0,
             initial_direction: None,
             held_imprint: None,
+            second_until_next: 0.,
+            second_index: 0,
+            second_hits: Vec::new(),
             evaluation: Evaluation::default(),
             last_contact: None,
             spray_rest: None,
@@ -300,6 +306,7 @@ impl DabGenerator {
 
     pub(crate) fn preview(&self) -> Self {
         let mut preview = self.clone();
+        preview.second_hits.clear();
         preview.dry_completion = None;
         if preview.tap_peak.take().is_some() {
             preview.last_contact = self.pending_contacts.first().copied();
@@ -825,10 +832,11 @@ impl DabGenerator {
                 self.tap_peak = Some(current);
             }
             self.last = Some(current);
-            if brush.is_stamp() && brush.shape.follow_direction != 0.0 {
+            if brush.is_stamp() && (brush.shape.follow_direction != 0.0 || second_path(brush).is_some_and(|second| second.follow != 0.0)) {
                 self.held_imprint = Some(current);
                 return damage;
             }
+            self.open_second(current, brush);
             let evaluated = self.evaluate(current, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
             if !is_swept_contact(brush) {
@@ -884,6 +892,17 @@ impl DabGenerator {
             last.direction_unwrapped = current.direction_unwrapped;
         }
         self.release_imprint(Some(last), brush, output, &mut damage);
+        if let Some(second) = second_path(brush) {
+            let gap = second_gap(second, brush);
+            let mut at = self.second_until_next;
+            let mut placed = 0;
+            while at <= distance && placed < MAX_DABS_PER_SEGMENT {
+                self.emit_second(interpolate(last, current, at / distance), second, brush);
+                at += gap;
+                placed += 1;
+            }
+            self.second_until_next = (at - distance).max(0.0);
+        }
         let mut traveled = self.distance_until_next;
         let mut emitted = 0;
         while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT {
@@ -985,10 +1004,8 @@ impl DabGenerator {
         let start = output.len();
         let damage = generator.append_points_with_rests(&stroke.points, &stroke.rests, &stroke.brush, stroke.pen_up, output);
         let damage = damage.union(generator.finish(&stroke.brush, output));
-        if generator.shape_final(&stroke.brush, output, start) {
-            return damage.union(damage_for_dabs(&output[start..]));
-        }
-        damage
+        let damage = if generator.shape_final(&stroke.brush, output, start) { damage.union(damage_for_dabs(&output[start..])) } else { damage };
+        damage.union(generator.drain_second(output))
     }
 
     /// Close the last sub-spacing segment using the final pressure/pose. This
@@ -1068,10 +1085,53 @@ impl DabGenerator {
                 direction_unwrapped: moving.direction_unwrapped,
                 ..held
             });
+            self.open_second(pose, brush);
             let evaluated = self.evaluate(pose, brush);
             self.emit_contacts(evaluated, brush, output, damage);
             self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
         }
+    }
+
+    fn open_second(&mut self, pose: DynamicPoint, brush: &BrushSnapshot) {
+        if let Some(second) = second_path(brush) {
+            self.emit_second(pose, second, brush);
+            self.second_until_next = second_gap(second, brush);
+        }
+    }
+
+    fn emit_second(&mut self, pose: DynamicPoint, second: &layer_core::BrushSecondTip, brush: &BrushSnapshot) {
+        let width = second.width(brush.diameter);
+        let index = self.second_index;
+        self.second_index = self.second_index.wrapping_add(1);
+        let heading = pose.direction_unwrapped * std::f32::consts::TAU;
+        let (sin, cos) = heading.sin_cos();
+        let position = pose.position();
+        let distance = pose.stroke_distance / brush.diameter.max(0.01);
+        for copy in 0..u32::from(second.count) {
+            let seed = stamp_dab_seed(self.stroke_seed ^ SECOND_TIP_SEED, index, copy);
+            let signed = |salt: u32| hash_to_unit(seed ^ salt) * 2.0 - 1.0;
+            let along = signed(0x616c_6f6e) * second.scatter_along * width;
+            let across = signed(0x6163_726f) * second.scatter_across * width;
+            let angle = second.angle + heading * second.follow + signed(0x616e_676c) * std::f32::consts::PI * second.rotation_jitter;
+            let ordinal = index.wrapping_mul(u32::from(second.count)).wrapping_add(copy);
+            self.second_hits.push(Dab::second_tip(
+                Point { x: position.x + cos * along - sin * across, y: position.y + sin * along + cos * across },
+                [width * 0.5, width * 0.5 * second.roundness],
+                [angle.cos(), angle.sin()],
+                stamp_tip_index(&second.tip, ordinal, 0, seed ^ 0x696d_6167),
+                distance,
+            ));
+        }
+    }
+
+    pub(crate) fn path_diameters(&self, brush: &BrushSnapshot) -> f32 {
+        self.last.map_or(0., |last| last.stroke_distance / brush.diameter.max(0.01))
+    }
+
+    pub(crate) fn drain_second(&mut self, output: &mut Vec<Dab>) -> Rect {
+        let damage = damage_for_dabs(&self.second_hits);
+        output.append(&mut self.second_hits);
+        damage
     }
 
     pub(crate) fn flush_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
@@ -2071,6 +2131,16 @@ pub(super) fn stamp_tip_index(tip: &layer_core::BrushTip, index: u32, particle: 
         layer_core::BrushTipOrder::Random => hash32(variant ^ 0x5f37_59df) % count,
         layer_core::BrushTipOrder::Once => step.min(count - 1),
     }
+}
+
+const SECOND_TIP_SEED: u32 = 0x5345_4332;
+
+pub(crate) fn second_path(brush: &BrushSnapshot) -> Option<&layer_core::BrushSecondTip> {
+    brush.active_second_tip().filter(|second| second.mode.follows_path())
+}
+
+fn second_gap(second: &layer_core::BrushSecondTip, brush: &BrushSnapshot) -> f32 {
+    (second.width(brush.diameter) * second.spacing).max(0.25)
 }
 
 fn stamp_dab_seed(stroke_seed: u32, dab_index: u32, particle_index: u32) -> u32 {
@@ -3581,6 +3651,91 @@ mod tests {
         assert_eq!((dabs[0].center.x, dabs[0].center.y), (100.0, 100.0), "the first dab is the pen-down imprint");
         for dab in &dabs {
             assert!((rotation_degrees(dab) - 45.0).abs() < 0.5, "dab rotated {} degrees on a 45 degree stroke", rotation_degrees(dab));
+        }
+    }
+
+    fn dual_brush(mode: Option<layer_core::SecondTipMode>, follow: f32) -> BrushSnapshot {
+        BrushSnapshot {
+            diameter: 20.0,
+            mappings: std::sync::Arc::from([]),
+            second_tip: mode.map(|mode| layer_core::BrushSecondTip {
+                mode,
+                size: 0.5,
+                spacing: 0.5,
+                follow,
+                tip: layer_core::BrushTip::Mask(layer_core::AssetId::from("test:second")),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn dual_stroke(brush: &BrushSnapshot, step: f32) -> (Vec<Dab>, Vec<Dab>) {
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(7), brush);
+        let (mut dabs, mut hits) = (Vec::new(), Vec::new());
+        let steps = (100.0 / step).round() as u32;
+        for i in 0..=steps {
+            generator.append(crate::test_support::point(10.0 + i as f32 * step, 50.0, 0.8, i * 4_000), brush, &mut dabs);
+            generator.drain_second(&mut hits);
+        }
+        generator.finish(brush, &mut dabs);
+        generator.drain_second(&mut hits);
+        (dabs, hits)
+    }
+
+    #[test]
+    fn a_second_tip_lays_its_own_hits_along_the_path_and_leaves_the_first_tip_unchanged() {
+        let (plain, none) = dual_stroke(&dual_brush(None, 0.0), 10.0);
+        assert!(none.is_empty());
+        for mode in [layer_core::SecondTipMode::Off, layer_core::SecondTipMode::Color] {
+            let (dabs, hits) = dual_stroke(&dual_brush(Some(mode), 0.0), 10.0);
+            assert_eq!(dabs, plain, "{mode:?}");
+            assert!(hits.is_empty(), "{mode:?} lays no path hits");
+        }
+        let (dabs, hits) = dual_stroke(&dual_brush(Some(layer_core::SecondTipMode::Multiply), 0.0), 10.0);
+        assert_eq!(dabs, plain, "the second tip never touches the first tip's dabs or random sequence");
+        assert!(dabs.iter().all(|dab| !dab.is_second_tip()));
+        assert_eq!(hits.len(), 21, "a hit every 5 px over 100 px, starting at pen-down");
+        for (i, hit) in hits.iter().enumerate() {
+            assert!(hit.is_second_tip());
+            assert!((hit.center.x - (10.0 + 5.0 * i as f32)).abs() < 1e-3 && hit.center.y == 50.0, "hit {i} at {:?}", hit.center);
+            assert_eq!(hit.radii, [5.0, 5.0]);
+            assert!((hit.contact[2] - 5.0 * i as f32 / 20.0).abs() < 1e-4, "hit {i} distance {}", hit.contact[2]);
+        }
+    }
+
+    #[test]
+    fn second_tip_hits_do_not_depend_on_how_densely_the_pen_is_sampled() {
+        let brush = dual_brush(Some(layer_core::SecondTipMode::Multiply), 0.0);
+        let (_, coarse) = dual_stroke(&brush, 10.0);
+        let (_, fine) = dual_stroke(&brush, 2.5);
+        assert_eq!(coarse.len(), fine.len());
+        for (a, b) in coarse.iter().zip(&fine) {
+            assert!((a.center.x - b.center.x).abs() < 1e-3 && (a.contact[2] - b.contact[2]).abs() < 1e-4, "{:?} != {:?}", a.center, b.center);
+        }
+    }
+
+    #[test]
+    fn a_direction_following_second_tip_waits_for_a_heading_like_the_first_tip() {
+        let brush = dual_brush(Some(layer_core::SecondTipMode::Multiply), 1.0);
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(8), &brush);
+        let (mut dabs, mut hits) = (Vec::new(), Vec::new());
+        for held in 0..3u32 {
+            generator.append(crate::test_support::point(100.0, 100.0, 0.8, held * 50_000), &brush, &mut dabs);
+            generator.drain_second(&mut hits);
+        }
+        assert!(dabs.is_empty() && hits.is_empty(), "nothing is laid while the pen rests");
+        for step in 1..4u32 {
+            let along = 10.0 * step as f32;
+            generator.append(crate::test_support::point(100.0, 100.0 + along, 0.8, 150_000 + step * 10_000), &brush, &mut dabs);
+            generator.drain_second(&mut hits);
+        }
+        assert_eq!((hits[0].center.x, hits[0].center.y), (100.0, 100.0), "the first hit is at pen-down");
+        for hit in &hits {
+            let degrees = hit.rotation[1].atan2(hit.rotation[0]).to_degrees();
+            assert!((degrees - 90.0).abs() < 0.5, "hit turned {degrees} degrees on a downward stroke");
         }
     }
 

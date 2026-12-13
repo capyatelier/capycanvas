@@ -1289,9 +1289,9 @@ fn an_undrawn_stroke_refused_after_it_lifted_fails_its_root_when_the_ui_takes_th
         composite_all: true, blend_space: Default::default(),
     }).unwrap();
     let carrier = queued_frame(&commands);
-    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, steps: false });
+    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, hits: 0, steps: false });
     assert!(lifted.try_data().is_none(), "the queued stroke end still carries the root");
-    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }));
+    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0, hits: 0 }));
     assert!(lifted.failed(), "the refused stroke's root has failed by the time the UI recovers from the refusal");
     drop(carrier);
 }
@@ -1324,12 +1324,12 @@ fn a_refused_stroke_fails_only_its_own_root_and_not_a_refresh_in_the_same_packet
         composite_all: true, blend_space: Default::default(),
     }).unwrap();
     let carrier = queued_frame(&commands);
-    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, steps: false });
-    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }));
+    worker.report.refuse(Refusal { number: 0, stroke: layer_core::StrokeId(7), drawn: 0, hits: 0, steps: false });
+    assert_eq!(worker.take_refused_stroke(), Some(layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0, hits: 0 }));
     assert!(lifted.failed(), "the refused stroke's own root fails");
     assert!(refresh.try_data().is_none(), "a refresh of another layer in the same packet keeps its own owner");
     let mut carrier = carrier;
-    assert_eq!(carrier.refuse(&worker.report, layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0 }), std::task::Poll::Ready(false));
+    assert_eq!(carrier.refuse(&worker.report, layer_render::Refusal { stroke: layer_core::StrokeId(7), drawn: 0, hits: 0 }), std::task::Poll::Ready(false));
     let mut carrier_roots = PendingRasters::default();
     carrier_roots.0.append(&mut carrier.pending_rasters.0);
     drop(carrier);

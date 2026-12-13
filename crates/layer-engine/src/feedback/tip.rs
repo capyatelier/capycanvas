@@ -1,7 +1,7 @@
 use super::{InstantFeedbackConfig, PredictionState, TipSource};
 use crate::brush::{
     CurvePreview, DabGenerator, HeldStroke, LiftPreview, PositionField, has_completions, lock_dab_tail,
-    taper_prediction,
+    second_path, taper_prediction,
 };
 use layer_core::{BrushSnapshot, StrokePoint};
 use layer_render::Dab;
@@ -27,7 +27,7 @@ pub(crate) struct TipInput<'a> {
     pub ending: Option<u32>,
     pub boundary: bool,
     pub held: Option<&'a HeldStroke>,
-    pub landing: Option<&'a [Dab]>,
+    pub landing: Option<(&'a [Dab], f32)>,
 }
 
 pub(crate) fn tip_times(feedback: InstantFeedbackConfig, latest: StrokePoint, elapsed: impl Fn(u64) -> u32,
@@ -40,12 +40,17 @@ pub(crate) fn tip_times(feedback: InstantFeedbackConfig, latest: StrokePoint, el
 
 impl PreviewTip {
     pub fn build(&mut self, generator: &DabGenerator, input: TipInput<'_>, start: usize, output: &mut Vec<Dab>) -> Option<TipSource> {
-        if let (Some(ready), Some(landing)) = (input.ending, input.landing) {
+        if let (Some(ready), Some((landing, path_diameters))) = (input.ending, input.landing) {
             let hidden = generator.preview_model(input.brush, input.real, true).map_or(0., |model| {
                 self.curve_preview.land(input.now, ready, model);
                 self.curve_preview.remaining()
             });
-            output.extend_from_slice(&landing[..revealed(landing, hidden)]);
+            if second_path(input.brush).is_some() {
+                let reach = path_diameters - hidden / input.brush.diameter.max(0.01);
+                output.extend(landing.iter().filter(|dab| hidden <= 0. || dab.contact[2] <= reach));
+            } else {
+                output.extend_from_slice(&landing[..revealed(landing, hidden)]);
+            }
             return None;
         }
         let now = if input.ending.is_some() {
@@ -68,6 +73,7 @@ impl PreviewTip {
                 if let Some(held) = input.held {
                     held.present(tip, input.brush, input.transform[0].hypot(input.transform[1]), self.real.take(), start, output);
                 }
+                tip.drain_second(output);
                 source
             },
         )

@@ -87,7 +87,7 @@ impl BrushStamps {
         entries.push(wgpu::BindGroupEntry {binding:3,resource:output.as_entire_binding()});
         let binding=r.device.create_bind_group(&wgpu::BindGroupDescriptor {label:Some("brush stamp"),layout:&self.layout,entries:&entries});
         let group1 = r.texture_sets.iter().find(|set|set.key==key).unwrap().bind_group.clone();
-        self.pending = Some(r.dispatch_stamp_readback(id, width, height, "brush stamp", &pipeline, &binding, &group1, &output));
+        self.pending = Some(r.dispatch_stamp_readback(id, [width, height, 1], "brush stamp", &[(&*pipeline, &binding, &group1)], &output));
         Ok(true)
     }
 }
@@ -105,15 +105,12 @@ impl WgpuRasterizer {
     pub(super) fn dispatch_stamp_readback(
         &mut self,
         id: u64,
-        width: u32,
-        height: u32,
+        [width, height, channels]: [u32; 3],
         label: &str,
-        pipeline: &wgpu::ComputePipeline,
-        group0: &wgpu::BindGroup,
-        group1: &wgpu::BindGroup,
+        passes: &[(&wgpu::ComputePipeline, &wgpu::BindGroup, &wgpu::BindGroup)],
         output: &wgpu::Buffer,
     ) -> (wgpu::Buffer, crate::frame_demand::Delivery<ReadbackImage>) {
-        let size = u64::from(width * height);
+        let size = u64::from(width * height * channels);
         let readback_label = format!("{label} readback");
         let readback = self.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some(&readback_label),
@@ -130,10 +127,12 @@ impl WgpuRasterizer {
                 label: Some(label),
                 timestamp_writes: None,
             });
-            pass.set_pipeline(pipeline);
-            pass.set_bind_group(0, group0, &[]);
-            pass.set_bind_group(1, group1, &[]);
-            pass.dispatch_workgroups((width / 4).div_ceil(64), height, 1);
+            for &(pipeline, group0, group1) in passes {
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, group0, &[]);
+                pass.set_bind_group(1, group1, &[]);
+                pass.dispatch_workgroups((width / 4).div_ceil(64), height, 1);
+            }
         }
         encoder.copy_buffer_to_buffer(output, 0, &readback, 0, size);
         self.last_submission = encoder.submit(&self.queue);
@@ -148,7 +147,7 @@ impl WgpuRasterizer {
                     request_id: id,
                     width,
                     height,
-                    stride: width,
+                    stride: width * channels,
                     bytes: data.to_vec(),
                 })
             },

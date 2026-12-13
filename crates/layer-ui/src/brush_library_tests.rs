@@ -719,7 +719,7 @@ fn history_notices_drawing_switch_curve_cancel_id_monotonicity_and_localization(
     let mut curve_s = open_brush_settings(DefaultBrushPreset::Spray);
     let spray = DefaultBrushPreset::Spray as u32;
     let brush_b = DefaultBrushPreset::Paintbrush as u32;
-    curve_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    curve_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = curve_s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::ImportTip }).then_some(r.id)).unwrap();
     curve_s.dispatch(UiAction::SelectBrush { id: brush_b }).unwrap();
@@ -823,7 +823,7 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
     };
 
     let mut cancel_s = open_brush_settings(DefaultBrushPreset::Spray);
-    cancel_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    cancel_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = cancel_s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::ImportTip }).then_some(r.id)).unwrap();
     let before_curve = cancel_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap();
@@ -851,7 +851,7 @@ fn same_brush_curve_drag_with_delayed_tip_import_preserves_independent_undo_on_c
     assert!(cancel_s.tools.tips.contains_key(&spray));
 
     let mut release_s = open_brush_settings(DefaultBrushPreset::Spray);
-    release_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip }).unwrap();
+    release_s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ImportTip { target: crate::TipTarget::Primary } }).unwrap();
     let tip_req = release_s.state.requests.iter().rev()
         .find_map(|r| matches!(r.kind, HostRequestKind::Paper { request: crate::paper_library::PaperRequest::ImportTip }).then_some(r.id)).unwrap();
     let before_curve = release_s.tools.curve_points(spray, crate::PenInput::Pressure).unwrap();
@@ -1115,6 +1115,7 @@ fn group_move_undo_restores_adjacent_order_and_ten_thousand_brush_move_uses_line
             colors: std::collections::BTreeMap::new(),
             curves: std::collections::BTreeMap::new(),
             tip: None,
+            second_tip: None,
             texture: None,
             brush_type: None,
             original: None,
@@ -1208,6 +1209,7 @@ fn large_selection_drop_refusal_and_destination_submenu_stay_linear() {
                 colors: std::collections::BTreeMap::new(),
                 curves: std::collections::BTreeMap::new(),
                 tip: None,
+                second_tip: None,
                 texture: None,
                 brush_type: None,
                 original: None,
@@ -1381,7 +1383,7 @@ fn pack_import_creates_independent_copy_routes_mixed_sets_and_undoes_cleanly() {
                 name: "Pack GPen".into(),
                 set: Some(PortableSetRef::Own(draw_set_uid)),
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
-                tip: None, texture: None, brush_type: None,
+                tip: None, second_tip: None, texture: None, brush_type: None,
                 meta: Some(BrushMeta { maker: Some("Momo".into()), ..Default::default() }),
             },
             PackBrush {
@@ -1390,7 +1392,7 @@ fn pack_import_creates_independent_copy_routes_mixed_sets_and_undoes_cleanly() {
                 name: "Pack Eraser".into(),
                 set: Some(PortableSetRef::Own(erase_set_uid)),
                 settings: Default::default(), colors: Default::default(), curves: Default::default(),
-                tip: None, texture: None, brush_type: None, meta: None,
+                tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
             },
         ],
         assets: Vec::new(), layouts: Default::default(), members: Default::default(),
@@ -1586,12 +1588,14 @@ fn import_sheet_not_fitting_disables_import_until_unchecked_and_restore_button_m
                 uid: uid_a, base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name: "Brush A".into(),
                 set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
                 tip: Some(crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_a) }),
+                second_tip: None,
                 texture: None, brush_type: None, meta: None,
             },
             PackBrush {
                 uid: uid_b, base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name: "Brush B".into(),
                 set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
                 tip: Some(crate::SavedBrushTip::Image { asset: layer_core::tip_masks::tip_asset_id(&tip_b) }),
+                second_tip: None,
                 texture: None, brush_type: None, meta: None,
             },
         ],
@@ -1664,7 +1668,7 @@ fn import_notes_and_abr_export_sheet_surface_loss_notes_and_emit_request() {
         brushes: vec![PackBrush {
             uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush), name: "Imported Ink".into(),
             set: None, settings: Default::default(), colors: Default::default(), curves: Default::default(),
-            tip: None, texture: None, brush_type: None, meta: None,
+            tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
         }],
         ..BrushArchiveManifest::empty(BrushArchiveKind::Pack)
     };
@@ -1730,6 +1734,7 @@ fn swatch_preview_fits_scattered_imported_brush_inside_preview_lane() {
             colors: Default::default(),
             curves: Default::default(),
             tip: Some(crate::SavedBrushTip::Round),
+            second_tip: None,
             texture: None,
             brush_type: None,
             meta: None,

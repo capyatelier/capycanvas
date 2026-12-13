@@ -337,10 +337,20 @@ fn complete_editing(english:&Localizer)->EditingState {
             editing.tools.set_color(id,"secondary_color",color).unwrap();
         }
         if defaults.is_stamp() {
-            editing.tools.set_tip(id, crate::SavedBrushTip::Images {
+            editing.tools.set_tip(id, crate::TipTarget::Primary, crate::SavedBrushTip::Images {
                 assets: vec![layer_core::ROUGH_BLOB_TIP_ASSET.into(), layer_core::LEAF_TIP_ASSET.into()],
                 order: layer_core::BrushTipOrder::Reverse,
             }).unwrap();
+            editing.tools.second_tips.insert(id, crate::SavedBrushTip::Image { asset: layer_core::SPLATTER_TIP_ASSET.into() });
+            let modes = crate::tool_settings::second_tip_modes(id, &defaults, crate::tool_settings::StrokeUse::default());
+            let mode = modes.iter().rev().find(|mode| mode.follows_path()).or(modes.last()).unwrap();
+            editing.tools.set_override(id, "second_mode", f32::from(*mode as u8), english).unwrap();
+            editing.tools.set_override(id, "second_follow", 1.0, english).unwrap();
+            let configured = editing.tools.brush(id).unwrap();
+            for control in crate::tool_settings::controls(id, &configured, english).into_iter().filter(|control| control.id.starts_with("second_")) {
+                let value=if control.numeric.min as f32==control.value {control.numeric.max}else{control.numeric.min} as f32;
+                editing.tools.set_override(id,control.id,value,english).unwrap();
+            }
         }
         if crate::tool_settings::reads_texture(&defaults) {
             editing.tools.set_texture(id, crate::SavedBrushTexture::Image {
@@ -365,6 +375,7 @@ fn complete_editing(english:&Localizer)->EditingState {
             source_file: Some("coverage.capybrushes".into()),
             source_uid: Some(PortableId::random()),
         });
+        brush.second_tip = Some(crate::SavedBrushTip::Round);
     }
     let own2 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();
     let own3 = editing.tools.duplicate(DefaultBrushPreset::Paintbrush as u32,english).unwrap();

@@ -304,7 +304,7 @@ impl Needs {
                     crate::stamp::pool::StorageMode::ColorHdr16
                 };
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, false).cloned());
-                self.compute.extend(r.pipelines.stamp.wet_pipelines(wet_f32, style.wet_mix.blur > 0.0).cloned());
+                self.compute.extend(r.pipelines.stamp.wet_pipelines(wet_f32, style.wet_mix.blur > 0.0, crate::stamp::wet_second(style).is_some()).cloned());
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
                 return;
             }
@@ -320,6 +320,9 @@ impl Needs {
                 crate::stamp::pool::StorageMode::Scalar
             };
             self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, mask).cloned());
+            if let Some(second) = crate::stamp::second_field(style, mask) {
+                self.compute.extend(r.pipelines.stamp.second_pipelines(mode, include_half, second.mode == layer_core::SecondTipMode::Lightness).cloned());
+            }
             if let Some(rmode) = crate::stamp::qualify::static_reduced_mode_for_style(style, mask) {
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(rmode, include_half, mask).cloned());
                 self.compute.push(r.pipelines.stamp.promote_reduced.clone());
@@ -425,6 +428,8 @@ pub struct ShaderBrushKey {
     dry_material: u32,
     blender: destination_material::Blender,
     reach: dry_material::Reach,
+    second: (u8, Vec<layer_core::AssetId>),
+    wet: [bool; 2],
 }
 fn brush_style(document: &Document, brush: &BrushSnapshot, tool: StrokeTool) -> layer_render::DabStyle {
     let target = document.drawing_target().or(document.working.target);
@@ -440,6 +445,7 @@ impl ShaderBrushKey {
     pub fn new(document: &Document, brush: &BrushSnapshot) -> Self {
         let mut style = brush_style(document, brush, StrokeTool::Brush);
         let paint = BrushPassPlan::for_style(&style);
+        let wet = [style.stamp_wet_mix(), style.wet_mix.blur > 0.0];
         style.mode = DabMode::Erase;
         let erase = BrushPassPlan::for_style(&style);
         Self {
@@ -453,6 +459,8 @@ impl ShaderBrushKey {
             dry_material: dry_material::contact_flags(style.contact) | if style.rendering.accumulation == BrushAccumulation::Uniform { 128 } else { 0 },
             blender: if style.execution == BrushExecution::Smudge { destination_material::blender(&style) } else { destination_material::PLAIN },
             reach: if style.is_stamp() { dry_material::Reach::NONE } else { dry_material::Reach::of(brush) },
+            second: (style.second_tip.as_ref().map_or(0, |second| second.mode as u8), crate::stamp::second_tip_assets(&style).to_vec()),
+            wet,
         }
     }
 }
@@ -1079,6 +1087,29 @@ mod tests {
             BrushAccumulation::Uniform
         };
         assert!(key != ShaderBrushKey::new(&document, &brush));
+    }
+
+    #[test]
+    fn brush_shader_key_tracks_the_second_tips_mode_and_images() {
+        let document = Document::new(layer_core::authored::PortableId::random(), 64, 64, layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+        let mut brush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        brush.wet_mix.pull = 0.5;
+        let leaf = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:leaf"));
+        brush.second_tip = Some(layer_core::BrushSecondTip { mode: layer_core::SecondTipMode::Off, strength: 1.0, tip: leaf.clone(), ..Default::default() });
+        let off = ShaderBrushKey::new(&document, &brush);
+        brush.second_tip.as_mut().unwrap().mode = layer_core::SecondTipMode::Color;
+        let two = ShaderBrushKey::new(&document, &brush);
+        assert!(off != two, "turning a wet two-colour load on prepares its pipelines and image");
+        brush.second_tip.as_mut().unwrap().tip = layer_core::BrushTip::Mask(layer_core::AssetId::from("test:splatter"));
+        let splatter = ShaderBrushKey::new(&document, &brush);
+        assert!(two != splatter, "a new second image is prepared");
+        brush.wet_mix.blur = 0.5;
+        assert!(splatter != ShaderBrushKey::new(&document, &brush), "wet blur prepares its passes");
+        let mut plain = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
+        plain.wet_mix = layer_core::BrushWetMix::default();
+        let dry = ShaderBrushKey::new(&document, &plain);
+        plain.wet_mix.dilution = 0.5;
+        assert!(dry != ShaderBrushKey::new(&document, &plain), "wet paint prepares its passes");
     }
 
     #[test]
@@ -2292,6 +2323,27 @@ mod gpu_tests {
             let prediction = pipelines.dry_material.selected_kernel(&style, MaterialOperation::Clone, false,0);
             let commit = pipelines.dry_material.selected_kernel(&style, MaterialOperation::Clone, true,0);
             assert!(prediction.ready() && commit.ready(), "{preset:?} commit and prediction kernels are ready before input");
+        }
+    }
+
+    #[test]
+    fn a_dry_second_tip_brush_prepares_its_second_tip_passes_before_painting() {
+        let reference = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut renderer = crate::test_support::staged_renderer(&reference, Default::default());
+        let document = Document::new(layer_core::authored::PortableId::random(), 128, 128,
+            layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
+        let leaf = layer_core::BrushTip::Mask(layer_core::AssetId::from(layer_core::LEAF_TIP_ASSET));
+        for mode in [layer_core::SecondTipMode::Multiply, layer_core::SecondTipMode::Lightness] {
+            let brush = layer_core::BrushSnapshot {
+                second_tip: Some(layer_core::BrushSecondTip { mode, strength: 1., tip: leaf.clone(), ..Default::default() }),
+                ..Default::default()
+            };
+            renderer.prepare_startup(&document, &brush, false).unwrap();
+            crate::test_support::wait_startup(&mut renderer, std::time::Instant::now() + Duration::from_secs(30),
+                |progress| progress.brush_ready, format_args!("{mode:?} brush preparation timed out"));
+            let signed = mode == layer_core::SecondTipMode::Lightness;
+            assert!(renderer.pipelines.stamp.second_ready(crate::stamp::pool::StorageMode::Scalar, true, signed),
+                "{mode:?}: the second tip's passes are ready before the first preview");
         }
     }
 

@@ -1304,7 +1304,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.reconfigure_active_brush()?;
             if self.papers.active_asset_failed {
                 if self.holding_input() {
-                    self.retire_held_brush_asset_contacts();
+                    self.retire_failed_front_contact();
                 } else {
                     self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
                 }

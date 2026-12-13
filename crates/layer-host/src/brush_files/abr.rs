@@ -322,7 +322,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set: None, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip, texture: None, brush_type: None, meta: None,
+                tip, second_tip: None, texture: None, brush_type: None, meta: None,
             });
         }
     } else {
@@ -539,7 +539,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name, set, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip: Some(tip), texture, brush_type: None, meta: None,
+                tip: Some(tip), second_tip: None, texture, brush_type: None, meta: None,
             });
         }
         for (idx, sample) in abr.samples.iter().enumerate() {
@@ -554,7 +554,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
                 name: format!("Sampled Brush {}", idx + 1), set: None, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
-                tip: Some(SavedBrushTip::Image { asset }), texture: None, brush_type: None, meta: None,
+                tip: Some(SavedBrushTip::Image { asset }), second_tip: None, texture: None, brush_type: None, meta: None,
             });
         }
         if missing_tips > 0 {
@@ -639,7 +639,7 @@ pub fn export_abr(
 
     for b in &manifest.brushes {
         let base = b.base_preset().map_err(|_| BrushImportRefusal::DamagedFile)?;
-        let snap = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.tip.as_ref(), b.texture.as_ref(), b.brush_type).map_err(|_| BrushImportRefusal::DamagedFile)?;
+        let snap = ToolMemory::configured_for_export(base as u32, &b.settings, &b.colors, &b.curves, b.images(), b.brush_type).map_err(|_| BrushImportRefusal::DamagedFile)?;
         let roundness = (if snap.aspect > 1.0 { 1.0 / snap.aspect } else { snap.aspect }).clamp(0.01, 1.0);
         let angle_deg = (-snap.angle_radians).to_degrees();
         let tip_asset = match &snap.tip {

@@ -66,6 +66,9 @@ fn drop_contact(deferred: &mut std::collections::VecDeque<DeferredEdit>, start: 
 fn starts_contact(event: &PenEvent) -> bool {
     event.phase == PenPhase::Down && real(event)
 }
+fn contact_key(event: &PenEvent) -> (u64, u64) {
+    (event.device_id, event.sequence)
+}
 
 fn configures_brush(action: &UiAction) -> bool {
     match action {
@@ -398,7 +401,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.raise_message_notice(MessageId::COMMON_BRUSH_UNAVAILABLE);
             return;
         }
-        if starts_contact(&event) && self.active_brush_assets_failed() {
+        if starts_contact(&event) && self.deferred_edits.is_empty() && self.contact_assets_failed(&event) {
             self.discarded_contacts.push(event.device_id);
             self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
             return;
@@ -406,9 +409,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if starts_contact(&event) && self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.pin_active_brush_masks_for_stroke();
         }
-        let held = starts_contact(&event) && !self.paint_ready();
-        if held && self.active_brush_assets_pending() && self.papers.held_asset_wait_since_ns.is_none() {
-            self.papers.held_asset_wait_since_ns = self.frame_clock.map(|(now, _)| now);
+        let held = starts_contact(&event) && !self.contact_paint_ready(&event);
+        if held && self.deferred_edits.is_empty() && self.contact_assets_pending(&event) {
+            self.papers.held_asset_wait = self.frame_clock.map(|(now, _)| (contact_key(&event), now));
         }
         if !held && self.deferred_edits.is_empty() {
             match self.region_tap_capture(&event) {
@@ -444,48 +447,69 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn holding_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(edit.input, EditInput::Pen { .. }))
     }
-    pub(super) fn active_brush_assets_pending(&self) -> bool {
-        self.layer_interaction.tool == LayerCanvasTool::Paint
-            && (!self.papers.active_missing_tips.is_empty() || !self.papers.active_missing_textures.is_empty())
+    pub(super) fn brush_assets_pending(&self, second_tip: bool) -> bool {
+        self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_assets_pending(second_tip)
     }
-    pub(super) fn active_brush_assets_failed(&self) -> bool {
-        self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_asset_failed
+    fn contact_assets_pending(&self, event: &PenEvent) -> bool {
+        self.brush_assets_pending(self.paints_second_tip(self.contact_stroke_tool(event)))
+    }
+    fn contact_assets_failed(&self, event: &PenEvent) -> bool {
+        self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_assets_failed(self.paints_second_tip(self.contact_stroke_tool(event)))
+    }
+    fn front_held_contact(&self) -> Option<PenEvent> {
+        self.deferred_edits.front().and_then(|edit| match edit.input {
+            EditInput::Pen { event, .. } if starts_contact(&event) => Some(event),
+            _ => None,
+        })
     }
     pub(super) fn brush_asset_hold_deadline(&self) -> Option<Option<u64>> {
-        (self.holding_input() && self.active_brush_assets_pending())
-            .then(|| self.papers.held_asset_wait_since_ns.map(|since| since.saturating_add(BRUSH_ASSET_HOLD_TIMEOUT_NS)))
+        let event = self.front_held_contact()?;
+        if self.contact_assets_failed(&event) {
+            return Some(None);
+        }
+        self.contact_assets_pending(&event).then(|| self.papers.held_asset_wait
+            .filter(|(key, _)| *key == contact_key(&event))
+            .map(|(_, since)| since.saturating_add(BRUSH_ASSET_HOLD_TIMEOUT_NS)))
     }
-    pub(super) fn retire_held_brush_asset_contacts(&mut self) {
-        let mut had_pen = false;
-        while let Some(index) = self.deferred_edits.iter().position(|edit| matches!(edit.input, EditInput::Pen { .. })) {
-            had_pen = true;
-            self.discard_held_contact(index);
-        }
-        self.papers.held_asset_wait_since_ns = None;
+    fn retire_front_contact(&mut self) {
+        self.discard_held_contact(0);
+        self.papers.held_asset_wait = None;
         self.release_stroke_pinned_masks_if_idle();
-        if had_pen {
-            self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
-        }
+        self.raise_message_notice(MessageId::BRUSH_LIBRARY_TIP_LOAD_FAILED);
+    }
+    pub(super) fn retire_failed_front_contact(&mut self) -> bool {
+        let failed = self.front_held_contact().is_some_and(|event| self.contact_assets_failed(&event));
+        if failed { self.retire_front_contact(); }
+        failed
     }
     pub(super) fn poll_brush_asset_hold(&mut self, now_ns: u64) -> u32 {
         self.release_stroke_pinned_masks_if_idle();
-        if !self.holding_input() || !self.active_brush_assets_pending() {
-            self.papers.held_asset_wait_since_ns = None;
-            return 0;
-        }
-        if self.papers.active_asset_failed {
-            self.retire_held_brush_asset_contacts();
+        if self.retire_failed_front_contact() {
             return regions::COMMANDS;
         }
-        let since = *self.papers.held_asset_wait_since_ns.get_or_insert(now_ns);
+        let Some(event) = self.front_held_contact().filter(|event| self.contact_assets_pending(event)) else {
+            self.papers.held_asset_wait = None;
+            return 0;
+        };
+        let key = contact_key(&event);
+        let since = match self.papers.held_asset_wait {
+            Some((waiting, since)) if waiting == key => since,
+            _ => { self.papers.held_asset_wait = Some((key, now_ns)); now_ns }
+        };
         if now_ns.saturating_sub(since) >= BRUSH_ASSET_HOLD_TIMEOUT_NS {
-            self.retire_held_brush_asset_contacts();
+            self.retire_front_contact();
             return regions::COMMANDS;
         }
         0
     }
     pub fn paint_ready(&self) -> bool {
-        if self.active_brush_assets_pending() {
+        self.paint_ready_for(self.paints_second_tip(self.selected_stroke_tool()))
+    }
+    fn contact_paint_ready(&self, event: &PenEvent) -> bool {
+        self.paint_ready_for(self.paints_second_tip(self.contact_stroke_tool(event)))
+    }
+    fn paint_ready_for(&self, second_tip: bool) -> bool {
+        if self.brush_assets_pending(second_tip) {
             return false;
         }
         let engine = &self.engine;
@@ -494,6 +518,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn brush_unavailable(&self) -> bool {
         let engine = &self.engine;
         engine.backend().brush_unavailable(engine.document(), engine.brush(), engine.transform_preview().is_some())
+    }
+    pub(super) fn contact_waits_for_brush_images(&self, id: u64) -> bool {
+        self.held_contact(id).is_some() && self.brush_assets_pending(true)
     }
     fn held_contact(&self, id: u64) -> Option<usize> {
         let index = self.deferred_edits.iter().rposition(|edit| matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && event.device_id == id))?;
@@ -722,7 +749,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(&edit.input, EditInput::Action(action) if configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action))
             && !matches!(&edit.input, EditInput::Pen { event, .. } if event.flags.contains(layer_engine::SampleFlags::CORRECTION))) || self.files.pending.is_some()
             || matches!(&edit.input,EditInput::Action(_)) && self.fill_waits_for_commit()
-            || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && !self.paint_ready() || self.contact_waits_for_raster_backing(event))
+            || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && !self.contact_paint_ready(event) || self.contact_waits_for_raster_backing(event))
             || edit.capture.is_some_and(|(capture, _)| self.engine.wet_capture(capture).is_none())
             || matches!(&edit.input, EditInput::Action(UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }) if self.engine.history_waits_for_wet())
             || (matches!(&edit.input, EditInput::Action(action) if !configures_brush(action))

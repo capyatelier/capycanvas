@@ -373,9 +373,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             let after_brush = self.tools.brush_in(active_preset, color_space).ok();
             let after_tool = self.tools.tool_of(active_preset);
-            if after_brush != before_brush || after_tool.is_some_and(|t| t != active_tool) {
-                let _ = self.activate_brush_keeping_memory(active_preset);
-            }
+            let _ = if after_brush != before_brush || after_tool.is_some_and(|t| t != active_tool) {
+                self.activate_brush_keeping_memory(active_preset)
+            } else {
+                self.reconfigure_active_brush()
+            };
         }
         self.apply_settings(previous.state.settings.clone())?;
         // View orientation/zoom belongs to this drawing; display size and scale

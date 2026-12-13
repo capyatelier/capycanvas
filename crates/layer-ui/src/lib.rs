@@ -137,8 +137,8 @@ pub use brush_settings::{
     BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup, BrushSettingsMore,
     BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
     BrushTextureWellView, BrushTipImportAction, BrushTipShape,
-    BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption,
-    BrushTypeView, BrushValues, PenInput, SavedBrushTexture, SavedBrushTip,
+    BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
+    BrushTypeView, BrushValues, PenInput, SavedBrushImages, SavedBrushTexture, SavedBrushTip,
     BRUSH_SETTINGS_COLUMN_WIDTH, BRUSH_SETTINGS_HEIGHT, BRUSH_SETTINGS_MIN_WIDTH,
     BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION, BRUSH_SETTINGS_SIDEBAR_WIDTH, BRUSH_SETTINGS_STRIP_HEIGHT,
     BRUSH_SETTINGS_WIDTH, DOCUMENT_PAPER_TEXTURE,
@@ -164,7 +164,7 @@ pub use color::{
     ColorSwatchView, PaintPairView, PaintSwatchView, ColorWheelGeometry, ColorWheelPart, okhsv_hue_parameters, render_color_field, render_hue_guide_in, render_hue_ring_f16_in,
 };
 pub use tool_settings::{
-    is_working_setting, ToolActionGroup, ToolActionGroupView, ToolActionRow, ToolActionRowView,
+    is_second_tip_setting, is_working_setting, ToolActionGroup, ToolActionGroupView, ToolActionRow, ToolActionRowView,
     ToolSetting, ToolSettingAction, ToolSettingDetails, WORKING_SETTINGS,
 };
 pub use tools::{

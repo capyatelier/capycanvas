@@ -8,7 +8,7 @@ use ctk_scene::Rect;
 use layer_ui::{
     BrushLibraryAction, BrushRowMenuItem, BrushSettingRow, BrushSettingsAction, BrushSettingsChoice,
     BrushSettingsSection, BrushSettingsView, ContactPhase, ContextMenu, ContextMenuItem,
-    CurveEditorAction, LibraryPage, PenInput, ToolOption, ToolbarContext, UiAction, UiSnapshot,
+    BrushTipWellView, CurveEditorAction, LibraryPage, PenInput, TipTarget, ToolOption, ToolbarContext, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
@@ -33,7 +33,7 @@ use crate::property_nodes::PropertyTarget;
 pub enum BrushItem {
     Grip, Name, Undo, Redo, Import, Menu, Close, Type, Search, Sections, More,
     Section(BrushSettingsSection), PenHeading(PenInput),
-    Setting(&'static str), Choice(&'static str), TipShape, TipImages, Textures,
+    Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
     Library(LibraryItem),
 }
@@ -200,6 +200,7 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
                 label: &item.label,
                 face: if !item.icon.is_empty() { OptionFace::Icon(item.icon) } else { OptionFace::Label },
                 selected: item.selected,
+                enabled: true,
             }).collect(),
         ),
         option => FormControl::Menu(choice_items(option).iter().find(|item| item.selected).map_or("", |item| &item.label)),
@@ -241,6 +242,34 @@ fn rail<'a>(view: &'a BrushSettingsView, field: Option<&'a ctk::TextField>, sear
     Form { blocks }
 }
 
+fn tip_well_blocks<'a>(host: &'a BrushSettingsHost, tip: &'a BrushTipWellView, target: TipTarget, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, face: OptionFace::Label, selected: option.selected, enabled: option.enabled }).collect();
+    blocks.push(FormBlock::Setting(FormSetting {
+        row: FormRow { id: item(BrushItem::TipShape(target)), label: &tip.shape_label, description: &tip.shape_description, control: FormControl::Options(shapes), enabled: true },
+        reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
+    }));
+    if tip.shape != layer_ui::BrushTipShape::Round {
+        let mut entries: Vec<_> = tip.tiles.iter().map(|tile| {
+            let image_key = crate::TileImage::BrushTip.key(&tile.id);
+            FormEntry {
+                selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), mask: true, ..entry(&tile.label)
+            }
+        }).collect();
+        let mut orders: Vec<_> = tip.tiles.iter().map(|tile| tile.order_index).collect();
+        if let Some(import) = &tip.import {
+            entries.push(FormEntry { icon: Some("list-add-symbolic"), ..entry(&import.label) });
+            orders.push(None);
+        }
+        blocks.push(FormBlock::Well {
+            id: item(BrushItem::TipImages(target)),
+            entries,
+            orders,
+            multi_select: tip.shape == layer_ui::BrushTipShape::Images,
+        });
+    }
+    blocks.extend(tip.order.as_ref().and_then(choice_row));
+}
+
 fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a, DialogItem> {
     let form = &host.form;
     let mut blocks = Vec::new();
@@ -263,31 +292,7 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         let (head, tail) = group.rows.split_at((group.leading_rows as usize).min(group.rows.len()));
         blocks.extend(head.iter().map(|row| setting_row(host, row)));
         if group.section == BrushSettingsSection::Tip && group.show_well && let Some(tip) = &view.tip_well {
-            let shapes = tip.shape_options.iter().map(|option| FormOption { label: &option.label, face: OptionFace::Label, selected: option.selected }).collect();
-            blocks.push(FormBlock::Setting(FormSetting {
-                row: FormRow { id: item(BrushItem::TipShape), label: &tip.shape_label, description: &tip.shape_description, control: FormControl::Options(shapes), enabled: true },
-                reset: tip.shape_changed.then_some(&*tip.shape_default_tooltip), toggles: Vec::new(),
-            }));
-            if tip.shape != layer_ui::BrushTipShape::Round {
-                let mut entries: Vec<_> = tip.tiles.iter().map(|tile| {
-                    let image_key = crate::TileImage::BrushTip.key(&tile.id);
-                    FormEntry {
-                        selected: tile.selected, image: host.form.image(image_key), image_key: Some(image_key), mask: true, ..entry(&tile.label)
-                    }
-                }).collect();
-                let mut orders: Vec<_> = tip.tiles.iter().map(|tile| tile.order_index).collect();
-                if let Some(import) = &tip.import {
-                    entries.push(FormEntry { icon: Some("list-add-symbolic"), ..entry(&import.label) });
-                    orders.push(None);
-                }
-                blocks.push(FormBlock::Well {
-                    id: item(BrushItem::TipImages),
-                    entries,
-                    orders,
-                    multi_select: tip.shape == layer_ui::BrushTipShape::Images,
-                });
-            }
-            blocks.extend(tip.order.as_ref().and_then(choice_row));
+            tip_well_blocks(host, tip, TipTarget::Primary, &mut blocks);
         }
         if group.section == BrushSettingsSection::Texture && group.show_well && let Some(texture) = &view.texture_well {
             let mut entries: Vec<_> = texture.tiles.iter().map(|tile| {
@@ -312,10 +317,20 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
             reset: color.changed.then_some(&*color.default_tooltip),
             toggles: Vec::new(),
         })));
-        let (toggles, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| matches!(choice.option, ToolOption::Checklist { .. }));
+        let second = |id: Option<&str>| id.is_some_and(layer_ui::is_second_tip_setting);
+        let (second_choices, choices): (Vec<_>, Vec<_>) = group.choices.iter().partition(|choice| second(choice.id()));
+        let (second_rows, tail): (Vec<_>, Vec<_>) = tail.iter().partition(|row| second(Some(row.setting.id)));
+        let toggle = |choice: &&BrushSettingsChoice| matches!(choice.option, ToolOption::Checklist { .. });
+        let (toggles, choices): (Vec<_>, Vec<_>) = choices.into_iter().partition(toggle);
         blocks.extend(choices.into_iter().filter_map(choice_row));
-        blocks.extend(tail.iter().map(|row| setting_row(host, row)));
-        blocks.extend(toggles.into_iter().filter_map(choice_row));
+        blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
+        let (second_toggles, second_choices): (Vec<_>, Vec<_>) = second_choices.into_iter().partition(toggle);
+        blocks.extend(second_choices.into_iter().filter_map(choice_row));
+        if group.section == BrushSettingsSection::Tip && group.show_well && let Some(tip) = &view.second_tip_well {
+            tip_well_blocks(host, tip, TipTarget::Second, &mut blocks);
+        }
+        blocks.extend(second_rows.into_iter().map(|row| setting_row(host, row)));
+        blocks.extend(toggles.into_iter().chain(second_toggles).filter_map(choice_row));
         if group.section == BrushSettingsSection::Pen && group.show_well {
             blocks.push(FormBlock::Note(&view.pen.note));
             for input in &view.pen.active {
@@ -531,7 +546,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
                 tile_requests.push(crate::TileImageRequest { kind, id: id.clone(), side });
             }
         };
-        if let Some(well) = &view.tip_well {
+        for well in [&view.tip_well, &view.second_tip_well].into_iter().flatten() {
             for tile in &well.tiles { push(crate::TileImage::BrushTip, &tile.id, well.preview_size); }
         }
         if let Some(well) = &view.texture_well {
@@ -611,10 +626,10 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         }
         (B::Color(id), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: id.into() }),
         (B::Color(id), _) => edit(&UiAction::ColorEditor { action: layer_ui::ColorEditorDialogAction::OpenBrush { id: id.into() } }),
-        (B::TipShape, T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: "tip".into() }),
-        (B::TipShape, T::Option(index)) => edit(&view.tip_well.as_ref()?.shape_options.get(index)?.action),
-        (B::TipImages, T::Option(index)) => {
-            let tip = view.tip_well.as_ref()?;
+        (B::TipShape(target), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: target.setting_id().into() }),
+        (B::TipShape(target), T::Option(index)) => edit(&view.well(target)?.shape_options.get(index).filter(|option| option.enabled)?.action),
+        (B::TipImages(target), T::Option(index)) => {
+            let tip = view.well(target)?;
             if index == tip.tiles.len() {
                 edit(&tip.import.as_ref()?.action)
             } else {
@@ -670,14 +685,14 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Color(id), T::Reset) => &view.color(id)?.default_tooltip,
         (B::Color(id), _) => &view.color(id)?.description,
         (B::Choice(id), _) => &view.choice_or_order(id)?.description,
-        (B::TipShape, T::Reset) => &view.tip_well.as_ref()?.shape_default_tooltip,
-        (B::TipShape, T::Option(index)) => &view.tip_well.as_ref()?.shape_options.get(index)?.tooltip,
-        (B::TipShape, _) => &view.tip_well.as_ref()?.shape_description,
-        (B::TipImages, T::Option(index)) => {
-            let tip = view.tip_well.as_ref()?;
+        (B::TipShape(target), T::Reset) => &view.well(target)?.shape_default_tooltip,
+        (B::TipShape(target), T::Option(index)) => &view.well(target)?.shape_options.get(index)?.tooltip,
+        (B::TipShape(target), _) => &view.well(target)?.shape_description,
+        (B::TipImages(target), T::Option(index)) => {
+            let tip = view.well(target)?;
             if index == tip.tiles.len() { &tip.import.as_ref()?.label } else { &tip.tiles.get(index)?.label }
         }
-        (B::TipImages, _) => &view.tip_well.as_ref()?.images_description,
+        (B::TipImages(target), _) => &view.well(target)?.images_description,
         (B::Textures, T::Reset) => &view.texture_well.as_ref()?.default_tooltip,
         (B::Textures, T::Option(index)) => {
             let texture = view.texture_well.as_ref()?;
@@ -710,7 +725,7 @@ fn row_menu(view: &BrushSettingsView, brush_item: BrushItem) -> Option<ContextMe
         BrushItem::Setting(id) => (&view.row(id)?.menu, Some(id)),
         BrushItem::Choice(id) => (&view.choice_or_order(id)?.menu, None),
         BrushItem::Color(id) => (&view.color(id)?.menu, None),
-        BrushItem::TipShape | BrushItem::TipImages => (&view.tip_well.as_ref()?.menu, None),
+        BrushItem::TipShape(target) | BrushItem::TipImages(target) => (&view.well(target)?.menu, None),
         BrushItem::Textures => (&view.texture_well.as_ref()?.menu, None),
         BrushItem::Type => (&view.brush_type.as_ref()?.menu, None),
         _ => return None,

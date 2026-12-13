@@ -4601,7 +4601,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     return Ok(self.dispatch(UiAction::SetToolSetting { id, value: WatercolorDrying::DEFAULT_SECONDS })?);
                 }
-                if id == "tip_order" {
+                if crate::brush_settings::TipTarget::for_setting(&id).is_some_and(|(_, order)| order) {
                     return self.brush_settings_action(crate::BrushSettingsAction::ResetSetting { id });
                 }
                 if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
@@ -4644,9 +4644,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                     } else {
                         self.state.brush.preset
                     };
-                    let brush = self.tools.defaults(preset)?;
+                    let brush = self.tools.type_defaults(preset)?;
                     let id = tool_settings::stored(&id, self.engine.configured_brush()).to_owned();
                     let value = tool_settings::value(&brush, &id).ok_or("This setting has no default")?;
+                    if tool_settings::is_second_tip_setting(&id) {
+                        self.edit_brush([(id.as_str(), value)])?;
+                        return Ok(self.changed(BRUSH, false));
+                    }
                     return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
                 };
                 let value = defaults.iter().find(|f| f.id == id)
@@ -4751,6 +4755,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                     if id.starts_with("crop_") {
                         self.set_crop_control(&id, value)?;
                         return Ok(self.changed(BRUSH | DOCUMENT, true));
+                    }
+                    if id == "second_mode" {
+                        let preset = self.state.brush.preset;
+                        self.try_mutate_session(|m| m.tools.give_second_tip_an_image(preset, value))?;
                     }
                     self.edit_brush([(id.as_str(), value)])?;
                     (BRUSH, false)
@@ -5295,7 +5303,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn stroke_sample(&self, mut contact: PenEvent) -> PenEvent {
-        if contact.phase == PenPhase::Cancel && self.stroke_contact_active() {
+        if contact.phase == PenPhase::Cancel && !self.contact_waits_for_brush_images(contact.device_id) && self.stroke_contact_active() {
             contact.phase = PenPhase::Up;
         }
         contact
@@ -7323,8 +7331,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn smoothing_available(&self) -> bool {
-        self.brush_editable() && self.selection_masks.target().is_none()
-            && !matches!(self.engine.document().working.target, Some(SourceTarget::Coverage(_)))
+        self.brush_editable() && !self.paints_coverage()
     }
 
     fn changed_choices(&self) -> Vec<(&'static str, std::sync::Arc<str>, UiAction)> {
@@ -7334,7 +7341,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mixing = tool_settings::color_mixing_visible_for(self.state.brush.base, brush).then(|| self.color_mixing_choice());
         self.state.tool_extra.iter().chain(&mixing)
             .filter_map(|option| {
-                let (id, changed, tooltip) = crate::brush_settings::choice_default(option, brush, &defaults, &self.state.localization)?;
+                let (id, changed, tooltip) = crate::brush_settings::choice_default(option, brush, &defaults, self.tools.overrides.get(&self.state.brush.preset), &self.state.localization)?;
                 let default = crate::brush_settings::default_item(option, &defaults)?;
                 changed.then(|| (id, tooltip, default.action.clone()))
             })
@@ -7344,7 +7351,43 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn paint_setting_applies(&self, id: &str) -> bool {
         (id != "smoothing_strength" || self.smoothing_available())
             && (self.state.brush.tool != Tool::Eraser || !tool_settings::is_color_setting(id))
+            && self.second_tip_setting_applies(id)
             && self.applies_to_paths(id)
+    }
+
+    pub(super) fn second_tip_setting_applies(&self, id: &str) -> bool {
+        id == "second_mode" || !tool_settings::is_second_tip_setting(id) || !self.paints_coverage()
+    }
+
+    pub(super) fn stroke_use(&self, tool: Tool, colors: &ColorState) -> tool_settings::StrokeUse {
+        tool_settings::StrokeUse { erases: stroke_tool(tool, colors) == StrokeTool::Eraser, coverage: self.paints_coverage() }
+    }
+
+    pub(super) fn shown_brush(&self) -> layer_core::BrushSnapshot {
+        let mut brush = self.engine.configured_brush().clone();
+        tool_settings::settle_for(self.state.brush.base, &mut brush, self.stroke_use(self.state.brush.tool, &self.state.colors));
+        brush
+    }
+
+    pub(super) fn selected_stroke_tool(&self) -> StrokeTool {
+        stroke_tool(self.state.brush.tool, &self.state.colors)
+    }
+
+    pub(super) fn contact_stroke_tool(&self, event: &PenEvent) -> StrokeTool {
+        if self.eraser_end_tool(event) == layer_engine::ToolKind::Eraser || event.flags.contains(layer_engine::SampleFlags::INVERTED) {
+            StrokeTool::Eraser
+        } else {
+            self.selected_stroke_tool()
+        }
+    }
+
+    pub(super) fn paints_second_tip(&self, tool: StrokeTool) -> bool {
+        self.papers.second_tip_brush.as_ref().is_some_and(|brush| brush.second_tip_for(tool, self.paints_coverage()).is_some())
+    }
+
+    pub(super) fn paints_coverage(&self) -> bool {
+        let document = self.engine.document();
+        self.selection_masks.target().is_some() || document.drawing_target().or(document.working.target).is_some_and(SourceTarget::is_coverage)
     }
 
     fn refresh_tools(&mut self) {
@@ -7623,7 +7666,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.painted_selections.has_contact() || (self.layer_interaction.tool==LayerCanvasTool::Paint
             && !self.objects.placing() && !self.operation.active()
             && (self.pen_contact || self.engine.has_active_stroke()
-                || (self.deferred_contact()==Some(true) && !self.active_brush_assets_pending())
+                || (self.deferred_contact()==Some(true) && !self.brush_assets_pending(true))
                 || self.vector_lines.active() || self.vector_lines.erasing()))
     }
     pub fn stroke_lifecycle(&self) -> StrokeLifecycle {
@@ -8406,6 +8449,10 @@ fn valid_viewport(viewport: [f32; 2]) -> Result<(), String> {
         Err("Invalid logical viewport".into())
     }
 }
+fn stroke_tool(tool: Tool, colors: &ColorState) -> StrokeTool {
+    if !tools::is_retouching(tool) && (tool == Tool::Eraser || colors.transparent()) { StrokeTool::Eraser } else { StrokeTool::Brush }
+}
+
 /// The brush color and stroke kind `tool` paints with. A retouching tool
 /// copies pixels, so it has no color of its own and never erases.
 fn stroke_paint(tool: Tool, colors: &ColorState, space: layer_core::color::RgbSpace, brush: &mut layer_core::BrushSnapshot) -> Result<StrokeTool, String> {
@@ -8413,9 +8460,8 @@ fn stroke_paint(tool: Tool, colors: &ColorState, space: layer_core::color::RgbSp
         brush.color_rgba_linear = [0., 0., 0., 1.];
         return Ok(StrokeTool::Brush);
     }
-    let erases = tool == Tool::Eraser || colors.transparent();
     colors.load_paint(brush, space)?;
-    Ok(if erases { StrokeTool::Eraser } else { StrokeTool::Brush })
+    Ok(stroke_tool(tool, colors))
 }
 
 fn pen_phase(phase: ContactPhase) -> PenPhase {
@@ -9092,6 +9138,7 @@ mod tests {
     include!("brush_settings_tests.rs");
     include!("own_brushes_tests.rs");
     include!("brush_library_tests.rs");
+    include!("second_tip_settings_tests.rs");
     include!("blending_tests.rs");
     include!("retouch_layer_tests.rs");
 
