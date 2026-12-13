@@ -88,6 +88,8 @@ replaced.
 - [PSD and Clip Studio parity roadmap](psd-clip-parity.md) lists what still
   looks or edits differently after importing Photoshop and Clip Studio files,
   and after exporting to PSD.
+- [Brush import parity roadmap](brush-import-parity.md) lists what paints
+  differently after importing Photoshop, Clip Studio and Procreate brushes.
 - [Photo editing roadmap](photo-editing-roadmap.md) collects deferred inspection,
   presets, export, masking, retouching and host qualification work. Current
   measurements and remaining targets belong in the
