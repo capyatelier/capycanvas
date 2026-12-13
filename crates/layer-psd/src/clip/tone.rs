@@ -21,6 +21,7 @@ pub enum Tone {
 }
 
 pub struct DotScreen {
+    origin: (i64, i64),
     cell_width: i64,
     cell_shift: i64,
     rows: i64,
@@ -42,13 +43,13 @@ fn read_screen(mut r: BinReader<'_>, document_dpi: Option<f64>) -> Option<DotScr
     r.slice(8)?;
     let angle = r.i32()?;
     r.slice(8)?;
-    let position = (r.i32()?, r.i32()?);
+    let origin = (i64::from(r.i32()?), i64::from(r.i32()?));
     let same_resolution = document_dpi.is_some_and(|dpi| (dpi - resolution).abs() < 1e-6);
     let symmetric_angle = angle.rem_euclid(45) == 0;
-    if shape != ROUND_DOTS || density_source != DENSITY_FROM_BRIGHTNESS || position != (0, 0) || !symmetric_angle || !same_resolution || frequency <= 0.0 {
+    if shape != ROUND_DOTS || density_source != DENSITY_FROM_BRIGHTNESS || !symmetric_angle || !same_resolution || frequency <= 0.0 {
         return None;
     }
-    DotScreen::new(resolution / frequency, f64::from(angle).to_radians())
+    DotScreen::new(resolution / frequency, f64::from(angle).to_radians(), origin)
 }
 
 fn extended_gcd(a: i64, b: i64) -> (i64, i64, i64) {
@@ -65,7 +66,7 @@ fn round_dot_spot(u: f64, v: f64) -> f64 {
 }
 
 impl DotScreen {
-    fn new(period: f64, angle: f64) -> Option<Self> {
+    fn new(period: f64, angle: f64, origin: (i64, i64)) -> Option<Self> {
         if !(1.0..=256.0).contains(&period) {
             return None;
         }
@@ -91,10 +92,11 @@ impl DotScreen {
         for (rank, &(_, _, index)) in order.iter().enumerate() {
             ranks[index] = rank as u32;
         }
-        Some(Self { cell_width, cell_shift, rows, ranks })
+        Some(Self { origin, cell_width, cell_shift, rows, ranks })
     }
 
     fn rank(&self, x: i64, y: i64) -> u32 {
+        let (x, y) = (x - self.origin.0, y - self.origin.1);
         let band = y.div_euclid(self.rows);
         let column = (x - band * self.cell_shift).rem_euclid(self.cell_width);
         self.ranks[((y - band * self.rows) * self.cell_width + column) as usize]

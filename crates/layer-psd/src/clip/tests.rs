@@ -2318,7 +2318,7 @@ fn tiles_that_leave_part_of_the_image_uncovered_are_refused() {
     assert!(decoded.is_err());
 }
 
-fn tone_effect_blob(shape: u32, lines_per_inch: f64, angle: u32) -> Vec<u8> {
+fn tone_effect_blob(shape: u32, lines_per_inch: f64, angle: u32, position: (i32, i32)) -> Vec<u8> {
     let mut out = Vec::new();
     put_utf16be(&mut out, "EffectTone");
     out.extend_from_slice(&1u32.to_be_bytes());
@@ -2327,7 +2327,7 @@ fn tone_effect_blob(shape: u32, lines_per_inch: f64, angle: u32) -> Vec<u8> {
         out.extend_from_slice(&v.to_be_bytes());
     }
     out.extend_from_slice(&lines_per_inch.to_be_bytes());
-    for v in [1, 0, angle, 30, 0, 0, 0, 0, 0, 0, 0] {
+    for v in [1, 0, angle, 30, 0, position.0 as u32, position.1 as u32, 0, 0, 0, 0] {
         out.extend_from_slice(&v.to_be_bytes());
     }
     out
@@ -2338,7 +2338,7 @@ fn round_dot_tones_draw_their_dots_into_the_layer_and_other_tones_are_listed() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 600.0);
     let gray_tile = |gray: u8| -> Vec<u8> { std::iter::repeat_n(255u8, 256 * 256).chain(std::iter::repeat_n(gray, 256 * 256)).collect() };
-    for (id, gray) in [(10, 179), (11, 0), (12, 179), (13, 179)] {
+    for (id, gray) in [(10, 179), (11, 0), (12, 179), (13, 179), (14, 179)] {
         b.add_packed(id, 256, 256, &[Some(zip_compress(&gray_tile(gray)))], 1, false, false);
     }
     let mut root = TestLayer::base(1, "Root");
@@ -2346,21 +2346,25 @@ fn round_dot_tones_draw_their_dots_into_the_layer_and_other_tones_are_listed() {
     root.first_child = 2;
     let mut gray = TestLayer::base(2, "Gray");
     gray.render_mipmap = 10;
-    gray.effect_info = Some(tone_effect_blob(1, 60.0, 45));
+    gray.effect_info = Some(tone_effect_blob(1, 60.0, 45, (0, 0)));
     gray.next = 3;
     let mut faint = TestLayer::base(3, "Faint black");
     faint.render_mipmap = 11;
     faint.opacity = 77;
-    faint.effect_info = Some(tone_effect_blob(1, 60.0, 45));
+    faint.effect_info = Some(tone_effect_blob(1, 60.0, 45, (0, 0)));
     faint.next = 4;
     let mut other = TestLayer::base(4, "Other shape");
     other.render_mipmap = 12;
-    other.effect_info = Some(tone_effect_blob(7, 60.0, 45));
+    other.effect_info = Some(tone_effect_blob(7, 60.0, 45, (0, 0)));
     other.next = 5;
     let mut slanted = TestLayer::base(5, "Other angle");
     slanted.render_mipmap = 13;
-    slanted.effect_info = Some(tone_effect_blob(1, 60.0, 37));
-    b.layers = vec![root, gray, faint, other, slanted];
+    slanted.effect_info = Some(tone_effect_blob(1, 60.0, 37, (0, 0)));
+    slanted.next = 6;
+    let mut shifted = TestLayer::base(6, "Shifted");
+    shifted.render_mipmap = 14;
+    shifted.effect_info = Some(tone_effect_blob(1, 60.0, 45, (8, -3)));
+    b.layers = vec![root, gray, faint, other, slanted, shifted];
 
     let outcome = import_psd_bytes(&b.build(), "tone.clip", &PsdImportLimits::default(), &cancel).unwrap();
     let occurrence = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
@@ -2384,6 +2388,11 @@ fn round_dot_tones_draw_their_dots_into_the_layer_and_other_tones_are_listed() {
             assert_eq!(sample_paint_rgba(&outcome.document, layer, x, y), paper, "{name} paper centre ({x}, {y})");
         }
     }
+    for y in 28..56 {
+        for x in 28..56 {
+            assert_eq!(sample_paint_rgba(&outcome.document, occurrence("Shifted"), x + 8, y - 3), sample_paint_rgba(&outcome.document, occurrence("Gray"), x, y), "Shifted ({x}, {y})");
+        }
+    }
     for name in ["Other shape", "Other angle"] {
         assert_eq!(sample_paint_rgba(&outcome.document, occurrence(name), 30, 30), [179, 179, 179, 255], "{name}");
     }
@@ -2393,6 +2402,7 @@ fn round_dot_tones_draw_their_dots_into_the_layer_and_other_tones_are_listed() {
         (ReportKind::ToneAsPixels, Some("Faint black")),
         (ReportKind::ToneEffect, Some("Other shape")),
         (ReportKind::ToneEffect, Some("Other angle")),
+        (ReportKind::ToneAsPixels, Some("Shifted")),
     ]);
     assert_eq!(ReportKind::ToneAsPixels.group(), ReportGroup::Converted);
 }

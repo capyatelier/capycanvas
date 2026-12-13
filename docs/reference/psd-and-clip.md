@@ -83,10 +83,10 @@ Compare, flattened-preview, report and layer-note behaviour.
   reports as a close match. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not
   imported` + layer note). A raster layer's Tone (`EffectTone`) with round
   dots, density from the layer's brightness, an angle that is a multiple of
-  45°, no position offset and the document's resolution is drawn into the
-  layer's pixels (Converted). Each dot cell steps the screen period
-  (resolution ÷ lines per inch) along the angle, rounded to whole pixels and
-  anchored at the canvas origin, and its pixels switch on in Euclidean
+  45° and the document's resolution is drawn into the layer's pixels
+  (Converted). Each dot cell steps the screen period (resolution ÷ lines per
+  inch) along the angle, rounded to whole pixels and anchored at the canvas
+  origin moved by the tone's position, and its pixels switch on in Euclidean
   round-dot order. A pixel is black where the cell's order is below its
   darkness × alpha × layer opacity, white where it is below alpha × layer
   opacity, and clear elsewhere; the layer then keeps full opacity. Other tones
