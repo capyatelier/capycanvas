@@ -1,4 +1,4 @@
-use crate::pacing::{same_refresh, FrameAim, FrameFeedback, FramePacer, PaceTarget, Scheduled};
+use crate::pacing::{same_refresh, FrameAim, FrameFeedback, FramePacer, PacedFrame, PaceTarget, Scheduled};
 use crate::platform::InkPresentation;
 use std::collections::VecDeque;
 use std::sync::{
@@ -40,7 +40,6 @@ pub struct FrameClock {
     period_ns: AtomicU64,
     pacer: Mutex<FramePacer>,
     leads: [AtomicU64; 2],
-    draw_work_ns: AtomicU64,
     dedicated_owner: AtomicBool,
     timing: AtomicU8,
     latch_lead_ns: AtomicU64,
@@ -160,15 +159,15 @@ impl FrameClock {
     pub fn submitted(&self, now_ns: u64) {
         self.submitted_frames.observe(now_ns);
     }
-    pub fn observe_draw_work(&self, elapsed_ns: u64) {
-        let previous = self.draw_work_ns.load(Ordering::Relaxed);
-        self.draw_work_ns.store(elapsed_ns.max(previous.saturating_sub(previous / 16 + 1)), Ordering::Relaxed);
+    pub fn frame_ready(&self, frame: &PacedFrame, ready_ns: u64) {
+        frame.ready_ns.store(ready_ns, Ordering::Release);
+        self.pacer.lock().unwrap().ready(frame.target, ready_ns);
     }
     pub fn observe_target(&self, expected_present_ns: u64, deadline_ns: u64, period_ns: u64) {
         self.observe(expected_present_ns, period_ns);
         self.latch_lead_ns.store(expected_present_ns.saturating_sub(deadline_ns), Ordering::Relaxed);
     }
-    fn default_lead(&self, period: u64) -> u64 {
+    fn default_lead(&self, period: u64, stroke: bool) -> u64 {
         #[cfg(any(test, feature = "test-support"))]
         {
             static OVERRIDE: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
@@ -180,23 +179,14 @@ impl FrameClock {
             }
         }
         let latch = self.latch_lead_ns.load(Ordering::Relaxed);
+        let work = self.pacer.lock().unwrap().work(period, stroke);
         if latch > 0 {
-            return latch + self.draw_work_ns.load(Ordering::Relaxed).max(period / 4);
+            return latch + work.unwrap_or(period);
         }
-        if self.dedicated_owner.load(Ordering::Relaxed)
-            && self.draw_work_ns.load(Ordering::Relaxed) <= period * 3 / 8
-        {
+        if self.dedicated_owner.load(Ordering::Relaxed) && (stroke || work.unwrap_or(0) <= period * 3 / 8) {
             period * 11 / 16
         } else {
             period * 3 / 4
-        }
-    }
-    fn initial_stroke_lead(&self, period: u64) -> u64 {
-        let fallback = self.default_lead(period);
-        if self.dedicated_owner.load(Ordering::Relaxed) && fallback == period * 3 / 4 {
-            period * 11 / 16
-        } else {
-            fallback
         }
     }
     pub fn presented(&self, time: u64, refresh: u64, frame: &FrameFeedback) {
@@ -256,25 +246,25 @@ impl FrameClock {
         self.pacer.lock().unwrap().catch_up(deadline, self.period())
     }
     pub fn deadline(&self, now: u64) -> Option<u64> {
-        self.deadline_for(now, false)
+        let period = self.period();
+        self.deadline_for(now, period, self.lead(period, false))
     }
     pub fn lead(&self, period: u64, stroke: bool) -> u64 {
+        self.lead_and_learned(period, stroke).0
+    }
+    pub fn lead_and_learned(&self, period: u64, stroke: bool) -> (u64, bool) {
         let learned = self.leads[usize::from(stroke)].load(Ordering::Acquire);
         if same_refresh(learned >> 32, period) {
-            learned & u64::from(u32::MAX)
-        } else if stroke {
-            self.initial_stroke_lead(period)
+            (learned & u64::from(u32::MAX), true)
         } else {
-            self.default_lead(period)
+            (self.default_lead(period, stroke), false)
         }
     }
-    pub fn deadline_for(&self, now: u64, stroke: bool) -> Option<u64> {
+    pub fn deadline_for(&self, now: u64, period: u64, lead: u64) -> Option<u64> {
         let phase = self.phase_ns.load(Ordering::Acquire);
         if phase == 0 {
             return None;
         }
-        let period = self.period();
-        let lead = self.lead(period, stroke);
         let base = phase.saturating_sub(lead);
         Some(if base > now {
             base
@@ -283,9 +273,9 @@ impl FrameClock {
         })
     }
     pub fn aligned(&self, deadline: u64, interval: u64) -> bool {
-        self.aligned_for(deadline, interval, false)
+        self.aligned_for(deadline, interval, self.lead(self.period(), false))
     }
-    pub fn aligned_for(&self, deadline: u64, interval: u64, stroke: bool) -> bool {
+    pub fn aligned_for(&self, deadline: u64, interval: u64, lead: u64) -> bool {
         let phase = self.phase_ns.load(Ordering::Acquire);
         let period = self.period();
         if !same_refresh(interval, period) {
@@ -294,7 +284,7 @@ impl FrameClock {
         if phase == 0 {
             return true;
         }
-        let drift = ((deadline + self.lead(period, stroke)) % period).abs_diff(phase % period);
+        let drift = ((deadline + lead) % period).abs_diff(phase % period);
         drift.min(period - drift) <= period / 16
     }
     pub fn next_presentation(&self, now: u64) -> Option<u64> {
@@ -369,7 +359,7 @@ mod clock_tests {
             for clock in [&mixed, &timed] {
                 let lead = clock.lead(period, true);
                 let frame = FrameFeedback::new(FrameAim { target_ns: vblank, paced: Some(PaceTarget { presentation_ns: vblank, period_ns: period, start_ns: vblank - lead, stroke: true }) });
-                frame.paced.as_ref().unwrap().ready_ns.store(vblank - lead + 2_000_000, Ordering::Release);
+                clock.frame_ready(frame.paced.as_ref().unwrap(), vblank - lead + 2_000_000);
                 let displayed = vblank + period;
                 if shown(index) { clock.reported(displayed, displayed + 1_000_000, period, &frame) }
                 else if std::ptr::eq(clock, &mixed) { clock.reported(0, displayed + 1_000_000, period, &frame) }
@@ -390,7 +380,7 @@ mod clock_tests {
             let vblank = frame * period;
             let lead = clock.lead(period, true);
             let frame = FrameFeedback::new(FrameAim { target_ns: 0, paced: Some(PaceTarget { presentation_ns: vblank, period_ns: period, start_ns: vblank - lead, stroke: true }) });
-            frame.paced.as_ref().unwrap().ready_ns.store(vblank - lead + 2_000_000, Ordering::Release);
+            clock.frame_ready(frame.paced.as_ref().unwrap(), vblank - lead + 2_000_000);
             clock.presented(vblank, period, &frame);
         }
         let learned = clock.lead(period, true);
@@ -444,7 +434,11 @@ mod clock_tests {
         let phase = 10_000_000_000;
         clock.observe(phase, period);
         assert_eq!(clock.lead(period, true), period * 3 / 4);
-        clock.observe_draw_work(2_000_000);
+        let work = |stroke, ns| {
+            let target = PaceTarget { presentation_ns: phase, period_ns: period, start_ns: phase - period, stroke };
+            clock.frame_ready(&PacedFrame::new(target), target.start_ns + ns);
+        };
+        work(false, 2_000_000);
         let gtk_deadline = clock.deadline(phase).unwrap();
         assert_eq!((gtk_deadline + period * 3 / 4 - phase) % period, 0);
 
@@ -454,13 +448,20 @@ mod clock_tests {
         assert_eq!((medium + period * 11 / 16 - phase) % period, 0);
         assert!(clock.aligned(medium, period));
 
-        clock.observe_draw_work(4_000_000);
+        work(false, 4_000_000);
+        work(false, 4_000_000);
         let heavy = clock.deadline(phase).unwrap();
         assert_eq!((heavy + period * 3 / 4 - phase) % period, 0);
         assert!(clock.aligned(heavy, period));
-        let light = clock.deadline_for(phase, true).unwrap();
-        assert_eq!((light + period * 11 / 16 - phase) % period, 0);
-        assert!(clock.aligned_for(light, period, true));
+        let stroke_lead = clock.lead(period, true);
+        assert_eq!(stroke_lead, period * 11 / 16);
+        let light = clock.deadline_for(phase, period, stroke_lead).unwrap();
+        assert_eq!((light + stroke_lead - phase) % period, 0);
+        assert!(clock.aligned_for(light, period, stroke_lead));
+
+        clock.observe_target(phase + period, phase + period - 3_000_000, period);
+        work(true, 3_000_000);
+        assert_eq!(clock.lead(period, true), 6_000_000, "with a deadline the stroke lead is the latch plus measured work");
     }
     #[test]
     fn immediate_clock_presents_now_and_restores_vsync_when_cleared() {
@@ -485,7 +486,7 @@ mod clock_tests {
         let period = 11_111_111;
         let present = 1_000_000_000;
         clock.observe_target(present, present - 13_100_000, period);
-        clock.observe_draw_work(4_000_000);
+        clock.frame_ready(&PacedFrame::new(PaceTarget { presentation_ns: present, period_ns: period, start_ns: present - 20_000_000, stroke: false }), present - 16_000_000);
         let start = clock.deadline(present - period).unwrap();
         assert_eq!((present - start) % period, (13_100_000 + 4_000_000) % period);
         assert!(clock.aligned(start, period));
@@ -501,21 +502,28 @@ mod clock_tests {
         for (refresh, link_period, latch, cutoff, work) in displays {
             for stroke in [false, true] {
                 let clock = FrameClock::default();
-                clock.observe_draw_work(1_900_000);
+                let mut ready_frames: VecDeque<(PacedFrame, u64)> = VecDeque::new();
                 let mut in_flight: VecDeque<(FrameFeedback, u64)> = VecDeque::new();
+                let until = |time: u64, ready_frames: &mut VecDeque<(PacedFrame, u64)>, in_flight: &mut VecDeque<(FrameFeedback, u64)>| {
+                    while let Some((paced, ready)) = ready_frames.pop_front_if(|(_, ready)| *ready <= time) {
+                        clock.frame_ready(&paced, ready);
+                    }
+                    while let Some((feedback, shown)) = in_flight.pop_front_if(|(_, shown)| *shown <= time) {
+                        clock.presented(shown, refresh, &feedback);
+                    }
+                };
                 let (mut now, mut last_shown) = (refresh, 0);
                 for frame in 0..600 {
                     let vsync = (now / refresh + 2) * refresh;
                     clock.observe_target(vsync, vsync - latch, link_period);
-                    let plan = plan_canvas_deadline(&clock, now, !stroke, stroke, 0, 0);
+                    until(now, &mut ready_frames, &mut in_flight);
+                    let plan = plan_canvas_deadline(&clock, now, !stroke, stroke, 0, |_, _| 0);
                     let (start, lead) = (plan.deadline, plan.lead.unwrap());
-                    while let Some((feedback, shown)) = in_flight.pop_front_if(|(_, shown)| *shown <= start) {
-                        clock.presented(shown, refresh, &feedback);
-                    }
+                    until(start, &mut ready_frames, &mut in_flight);
                     let (aim, _) = clock.aim(start, Some(Scheduled { start_ns: start, lead }), stroke);
                     let feedback = FrameFeedback::new(aim);
                     let ready = start + work[frame % work.len()];
-                    feedback.paced.as_ref().unwrap().ready_ns.store(ready, Ordering::Release);
+                    ready_frames.push_back((feedback.paced.clone().unwrap(), ready));
                     let shown = (ready + cutoff).div_ceil(refresh).max(last_shown / refresh + 1) * refresh;
                     if frame >= 60 {
                         let case = format!("frame {frame} at {refresh} ns refresh (stroke {stroke}) started {start}, aimed at {} and was shown at {shown}", aim.target_ns);

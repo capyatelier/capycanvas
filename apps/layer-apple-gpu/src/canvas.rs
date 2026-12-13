@@ -159,10 +159,6 @@ impl CanvasSurface for MetalCanvasSurface {
         false
     }
 
-    fn observe_draw_work(&self, elapsed_ns: u64) {
-        self.clock.lock().unwrap().observe_draw_work(elapsed_ns);
-    }
-
     fn set_clock(&mut self, clock: Arc<FrameClock>) {
         *self.clock.lock().unwrap() = clock;
     }

@@ -55,22 +55,23 @@ pub fn plan_canvas_deadline(
     navigation: bool,
     stroke_pacing: bool,
     fallback_deadline: u64,
-    not_before: u64,
+    not_before: impl FnOnce(u64, bool) -> u64,
 ) -> CanvasDeadlinePlan {
     let period = clock.period();
     if clock.immediate() {
         return CanvasDeadlinePlan {
             period,
-            deadline: now.max(not_before),
+            deadline: now.max(not_before(0, false)),
             lead: None,
         };
     }
     let stroke = !navigation && stroke_pacing;
-    let deadline = clock.deadline_for(now, stroke).unwrap_or(fallback_deadline);
+    let (lead, learned) = clock.lead_and_learned(period, stroke);
+    let deadline = clock.deadline_for(now, period, lead).unwrap_or(fallback_deadline);
     CanvasDeadlinePlan {
         period,
-        deadline: clock.catch_up(clamp_deadline_not_before(deadline, not_before, period)),
-        lead: Some(Lead { stroke, ns: clock.lead(period, stroke) }),
+        deadline: clock.catch_up(clamp_deadline_not_before(deadline, not_before(lead, learned), period)),
+        lead: Some(Lead { stroke, ns: lead }),
     }
 }
 
@@ -86,7 +87,10 @@ pub fn canvas_deadline_aligned(
         return false;
     }
     let stroke = stroke_pacing && !navigating;
-    last_lead == Some(Lead { stroke, ns: clock.lead(period, stroke) }) && clock.aligned_for(next_deadline, period, stroke) && !clock.behind()
+    let lead = clock.lead(period, stroke);
+    last_lead == Some(Lead { stroke, ns: lead })
+        && clock.aligned_for(next_deadline, period, lead)
+        && !clock.behind()
 }
 
 pub fn should_expedite_pen_down(
@@ -160,6 +164,49 @@ struct PeriodLead {
     missed_slack: u64,
 }
 
+struct ReadyWork {
+    period: u64,
+    stroke: bool,
+    work: VecDeque<u64>,
+}
+
+fn entry<T>(entries: &mut Vec<T>, matches: impl Fn(&T) -> bool, new: impl FnOnce() -> T) -> &mut T {
+    let index = match entries.iter().position(matches) {
+        Some(index) => index,
+        None => {
+            if entries.len() == LEARNED_LEADS {
+                entries.remove(0);
+            }
+            entries.push(new());
+            entries.len() - 1
+        }
+    };
+    &mut entries[index]
+}
+
+fn push_work(ring: &mut VecDeque<u64>, work: u64) {
+    if ring.len() == WORK_FRAMES {
+        ring.pop_front();
+    }
+    ring.push_back(work);
+}
+
+fn second_slowest(ring: &VecDeque<u64>) -> Option<u64> {
+    let mut slowest = [0; 2];
+    for &work in ring {
+        if work > slowest[0] {
+            slowest = [work, slowest[0]];
+        } else {
+            slowest[1] = slowest[1].max(work);
+        }
+    }
+    match ring.len() {
+        0 => None,
+        1 => Some(slowest[0]),
+        _ => Some(slowest[1]),
+    }
+}
+
 impl PeriodLead {
     fn new(period: u64, stroke: bool) -> Self {
         Self {
@@ -174,10 +221,7 @@ impl PeriodLead {
         (self.period / 32).max(1)
     }
     fn observe(&mut self, work: u64, made_slack: Option<u64>, missed_slack: Option<u64>) {
-        if self.work.len() == WORK_FRAMES {
-            self.work.pop_front();
-        }
-        self.work.push_back(work);
+        push_work(&mut self.work, work);
         if let Some(slack) = made_slack {
             self.made_slack = self.made_slack.min(slack);
         }
@@ -186,23 +230,8 @@ impl PeriodLead {
         }
         self.made_slack = self.made_slack.max(self.missed_slack + self.step());
     }
-    fn second_slowest_work(&self) -> Option<u64> {
-        let mut slowest = [0; 2];
-        for &work in &self.work {
-            if work > slowest[0] {
-                slowest = [work, slowest[0]];
-            } else {
-                slowest[1] = slowest[1].max(work);
-            }
-        }
-        match self.work.len() {
-            0 => None,
-            1 => Some(slowest[0]),
-            _ => Some(slowest[1]),
-        }
-    }
     fn lead(&self) -> Option<u64> {
-        let work = self.second_slowest_work()?;
+        let work = second_slowest(&self.work)?;
         if self.made_slack == u64::MAX {
             return None;
         }
@@ -219,6 +248,7 @@ impl PeriodLead {
 #[derive(Default)]
 pub struct FramePacer {
     periods: Vec<PeriodLead>,
+    ready: Vec<ReadyWork>,
     discarded: Vec<(PaceTarget, u64)>,
     last_presented_ns: u64,
     behind: Option<(u64, u64)>,
@@ -259,21 +289,20 @@ impl FramePacer {
         if !same_refresh(target.period_ns, refresh) || ready_ns < target.start_ns {
             return;
         }
-        let index = match self.periods.iter().position(|lead| lead.stroke == target.stroke && same_refresh(lead.period, target.period_ns)) {
-            Some(index) => index,
-            None => {
-                if self.periods.len() == LEARNED_LEADS {
-                    self.periods.remove(0);
-                }
-                self.periods.push(PeriodLead::new(target.period_ns, target.stroke));
-                self.periods.len() - 1
-            }
-        };
         let slack = |refresh: u64| refresh.saturating_sub(ready_ns);
-        self.periods[index].observe(ready_ns - target.start_ns, shown.map(slack), free_refresh.map(slack));
+        let lead = entry(&mut self.periods, |lead| lead.stroke == target.stroke && same_refresh(lead.period, target.period_ns), || PeriodLead::new(target.period_ns, target.stroke));
+        lead.observe(ready_ns - target.start_ns, shown.map(slack), free_refresh.map(slack));
+    }
+    pub fn ready(&mut self, target: PaceTarget, ready_ns: u64) {
+        let Some(work) = ready_ns.checked_sub(target.start_ns) else { return };
+        let new = || ReadyWork { period: target.period_ns, stroke: target.stroke, work: VecDeque::with_capacity(WORK_FRAMES) };
+        push_work(&mut entry(&mut self.ready, |ready| ready.stroke == target.stroke && same_refresh(ready.period, target.period_ns), new).work, work);
     }
     pub fn lead(&self, period: u64, stroke: bool) -> Option<u64> {
         self.periods.iter().find(|lead| lead.stroke == stroke && same_refresh(lead.period, period))?.lead()
+    }
+    pub fn work(&self, period: u64, stroke: bool) -> Option<u64> {
+        second_slowest(&self.ready.iter().find(|ready| ready.stroke == stroke && same_refresh(ready.period, period))?.work)
     }
 }
 
@@ -440,6 +469,19 @@ mod tests {
     }
 
     #[test]
+    fn readiness_alone_neither_creates_nor_evicts_a_learned_lead() {
+        let mut pacer = FramePacer::default();
+        let (lead, _) = draw(&mut pacer, HZ60, 3_000_000, 1..100, varied);
+        for period in [HZ120, 12_500_000, 11_111_111, 10_000_000, 9_000_000, 7_000_000, 6_000_000, 5_000_000, 4_000_000] {
+            for stroke in [false, true] {
+                pacer.ready(PaceTarget { presentation_ns: 0, period_ns: period, start_ns: 0, stroke }, 1_000_000);
+            }
+        }
+        assert_eq!(pacer.lead(HZ60, true), Some(lead));
+        assert_eq!((pacer.lead(4_000_000, true), pacer.work(4_000_000, true)), (None, Some(1_000_000)));
+    }
+
+    #[test]
     fn idle_pen_down_expedites_only_when_next_deadline_is_far() {
         let period = 8_333_333;
         let now = 1_000_000_000;
@@ -456,13 +498,13 @@ mod tests {
         let phase = 10_000_000_000;
         clock.observe(phase, period);
 
-        let stroke = plan_canvas_deadline(&clock, phase, false, true, 0, 0);
+        let stroke = plan_canvas_deadline(&clock, phase, false, true, 0, |_, _| 0);
         assert_eq!(stroke.period, period);
         assert_eq!(stroke.lead, Some(Lead { stroke: true, ns: period * 3 / 4 }));
         assert!(canvas_deadline_aligned(&clock, stroke.deadline, period, false, true, stroke.lead));
         assert!(!canvas_deadline_aligned(&clock, stroke.deadline, period, false, false, stroke.lead));
 
-        let nav = plan_canvas_deadline(&clock, phase, true, true, 0, 0);
+        let nav = plan_canvas_deadline(&clock, phase, true, true, 0, |_, _| 0);
         assert_eq!(nav, CanvasDeadlinePlan { period, deadline: clock.deadline(phase).unwrap(), lead: Some(Lead { stroke: false, ns: clock.lead(period, false) }) });
         assert!(canvas_deadline_aligned(&clock, nav.deadline, period, true, true, nav.lead));
         assert!(!canvas_deadline_aligned(&clock, nav.deadline, period, true, true, None));
@@ -493,7 +535,7 @@ mod tests {
 
         let now = phase + 1_000_000;
         assert_eq!(
-            plan_canvas_deadline(&clock, now, false, true, now + period, 0),
+            plan_canvas_deadline(&clock, now, false, true, now + period, |_, _| 0),
             CanvasDeadlinePlan {
                 period,
                 deadline: now,
@@ -501,7 +543,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_canvas_deadline(&clock, now, true, false, now + period, 0),
+            plan_canvas_deadline(&clock, now, true, false, now + period, |_, _| 0),
             CanvasDeadlinePlan {
                 period,
                 deadline: now,
@@ -509,7 +551,7 @@ mod tests {
             }
         );
         assert_eq!(
-            plan_canvas_deadline(&clock, now, false, true, now + period, now + period),
+            plan_canvas_deadline(&clock, now, false, true, now + period, |_, _| now + period),
             CanvasDeadlinePlan {
                 period,
                 deadline: now + period,

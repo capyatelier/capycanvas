@@ -436,10 +436,9 @@ impl CommandInbox {
     }
 }
 fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
-    draw_start: &mut web_time::Instant, report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
-    let checking = web_time::Instant::now();
+    report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     let result = match renderer.submission_turn(packet, preview) {
-        layer_render::SubmissionTurn::Ready(ready) => { *draw_start += checking.elapsed(); renderer.submit_ready(ready, packet).map_err(|error| (None, error)) },
+        layer_render::SubmissionTurn::Ready(ready) => renderer.submit_ready(ready, packet).map_err(|error| (None, error)),
         layer_render::SubmissionTurn::Held => return std::task::Poll::Pending,
         layer_render::SubmissionTurn::Refused(refusal, error) => Err((Some(refusal), error)),
     };
@@ -452,10 +451,10 @@ fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'
         Err((_, error)) => Err(error),
     })
 }
-fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, draw_start: &mut web_time::Instant, report: &FrameReport)
+fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: &FrameReport)
     -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     loop {
-        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), draw_start, report) {
+        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), report) {
             std::task::Poll::Ready(Ok(Some(refusal))) => match frame.refuse(report, refusal) {
                 std::task::Poll::Ready(true) => {},
                 std::task::Poll::Ready(false) => return std::task::Poll::Ready(Ok(Some(refusal))),
@@ -3632,7 +3631,6 @@ impl Worker {
         if let Some(failure) = self.watch.failure() {
             return Err(failure);
         }
-        let mut draw_start = web_time::Instant::now();
         let requested_present = self.pending_present;
         if frame.present {
             self.set_chrome(&frame.chrome)?;
@@ -3655,7 +3653,7 @@ impl Worker {
         self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
         self.renderer.set_fill_reveal(frame.fill_reveal);
         self.renderer.set_canvas_transition(frame.canvas_transition);
-        match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
+        match submit_frame(&mut self.renderer, frame, report) {
             std::task::Poll::Pending => {
                 let blocked = self.renderer.outlook(self.stamp()).blocked;
                 frame.held.held(notices, blocked);
@@ -3692,7 +3690,6 @@ impl Worker {
             )?;
         }
         self.present_navigator()?;
-        self.child.observe_draw_work(draw_start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         Ok(true)
     }
     fn canvas_quiet_after(&self) -> Duration {
@@ -4101,7 +4098,7 @@ impl Worker {
         } else { false };
         let ink = self.presented_view.is_none_or(|presented| presented == camera);
         let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
-        let ready = feedback.paced.as_ref().map(|paced| paced.ready_ns.clone());
+        let paced = feedback.paced.clone();
         #[cfg(any(test, feature = "test-support"))]
         self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
@@ -4114,6 +4111,10 @@ impl Worker {
             self.child.set_viewport_crop([camera.width_px, camera.height_px], geom.scale);
         }
         drop(view);
+        if let Some(paced) = paced {
+            let (clock, now_ns) = (self.clock.clone(), self.platform.monotonic_ns);
+            self.renderer.on_gpu_done(move || clock.frame_ready(&paced, now_ns()));
+        }
         let presented = match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 let mut surface_texture = Some(surface_texture);
@@ -4129,10 +4130,6 @@ impl Worker {
                 if presented {
                     self.presented_view = Some(camera);
                     self.presented_at = Some(web_time::Instant::now());
-                    if let Some(ready) = ready {
-                        let now_ns = self.platform.monotonic_ns;
-                        self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));
-                    }
                 } else {
                     self.surface_configured = false;
                     self.shown_chrome = 0;
