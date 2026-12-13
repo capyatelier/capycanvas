@@ -26,6 +26,9 @@ impl Policy {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Intent { Tap(u8), Drag(Axis), Transform, Hold, QuickPinch { outward: bool }, Scrub }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Joinable { Nothing, Transform, AnyChord }
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum Disposition { #[default] Pending, Accepted(Intent), Rejected }
 
@@ -45,9 +48,8 @@ struct Chord {
 }
 
 impl Chord {
-    fn timely(&self, policy: Policy) -> bool {
-        self.peak == 1 || (self.first_ns != 0 && self.last_down_ns.saturating_sub(self.first_ns) <= policy.tap_ns())
-    }
+    fn timely(&self, policy: Policy) -> bool { self.peak == 1 || self.joins_in_time(self.last_down_ns, policy) }
+    fn joins_in_time(&self, down_ns: u64, policy: Policy) -> bool { self.first_ns != 0 && down_ns.saturating_sub(self.first_ns) <= policy.tap_ns() }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -117,6 +119,11 @@ impl Contacts {
             .then_some((track.id, track.position))
     }
     pub fn repeat_pending(&self) -> bool { self.chord.hold_ns.is_some() }
+    pub fn joinable_at(&self, time_ns: u64, policy: Policy) -> Joinable {
+        let chord = &self.chord;
+        if !self.active() || chord.moved || chord.first_up_ns.is_some() || chord.disposition != Disposition::Pending { return Joinable::Nothing; }
+        if chord.joins_in_time(time_ns, policy) { Joinable::AnyChord } else { Joinable::Transform }
+    }
     pub fn decline_single_hold(&mut self, id: u64) {
         if self.only(id) { self.chord.hold_ns = None; }
     }

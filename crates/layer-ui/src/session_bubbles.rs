@@ -69,6 +69,7 @@ pub(crate) struct Bubbles {
     scroll: Vec<(u32, [f32; 2])>,
     pill: Option<u32>,
     chooser: Option<Chooser>,
+    chooser_press: Option<Chooser>,
     card: Option<u32>,
     card_metrics: Option<(u32, bool, PanelScrollMeasurement, f32)>,
     properties: bool,
@@ -1063,6 +1064,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         let bubble = self.bubble(id)?.clone();
         let (items, actions) = self.chooser_items(&bubble, chooser);
         let hit = items.iter().position(|item| item.contains(position) && item.enabled);
+        let before = match phase { ContactPhase::Down => Some(chooser), ContactPhase::Move => self.bubble_state.chooser_press, _ => None };
+        let pressed = std::mem::replace(&mut self.bubble_state.chooser_press, before);
         let medium = hit.and_then(|i| match actions[i] {
             ChooserAction::Variant(ToolVariant::BrushGroup { group }) => Some(crate::brush_library::SetKey::Builtin(group)),
             ChooserAction::Variant(ToolVariant::BrushSet { set }) => Some(set),
@@ -1104,7 +1107,13 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 None => Ok(UiChange::default()),
             },
-            ContactPhase::Cancel => Ok(UiChange::default()),
+            ContactPhase::Cancel => match pressed.filter(|before| *before != chooser) {
+                Some(before) => {
+                    self.bubble_state.chooser = Some(before);
+                    Ok(self.changed(regions::BUBBLES, false))
+                }
+                None => Ok(UiChange::default()),
+            },
         }
     }
 

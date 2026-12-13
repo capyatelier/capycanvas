@@ -613,6 +613,9 @@ impl<C: Component> Components<C> {
     pub fn has_lane_capture(&self, lane: ContactLane) -> bool {
         self.has_mounted_contact_in(lane) || self.dispatcher.has_lane_capture(lane)
     }
+    pub fn has_lane_contact(&self, lane: ContactLane) -> bool {
+        self.gestures[lane.index()].is_some() || self.dispatcher.has_lane_capture(lane)
+    }
     pub fn has_pointer_lane_capture(&self) -> bool {
         self.has_lane_capture(ContactLane::Mouse) || self.has_lane_capture(ContactLane::Pen)
     }

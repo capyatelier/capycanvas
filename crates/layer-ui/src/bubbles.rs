@@ -1360,6 +1360,7 @@ pub enum BubbleHit {
 
 impl BubbleHit {
     pub fn face_contact(self) -> bool { matches!(self, Self::Card | Self::Face | Self::Half(_)) }
+    pub fn adjusts(self) -> bool { !self.face_contact() && self != Self::Pill }
 
     pub fn reset_action(self, id: u32, position: [f32; 2]) -> Option<BubbleAction> {
         match self {

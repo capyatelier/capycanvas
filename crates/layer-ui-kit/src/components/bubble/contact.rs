@@ -25,7 +25,7 @@ pub trait BubbleBinding: Sized {
 
 #[derive(Clone, Copy, Debug)]
 enum Contact {
-    Face(BubbleHit), Drag, Rim, Adjust(BubbleHit, BubbleAdjustment), Button(BubblePart),
+    Face(BubbleHit), Drag, Rim, Adjust(BubbleHit, BubbleAdjustment), Reset(BubbleHit, [f32; 2]), Button(BubblePart),
     Pair { spread: f32, pinch: Option<f32> }, Pull { grab: BubbleGrab, pull: PullOut },
 }
 impl Contact {
@@ -72,14 +72,13 @@ fn raw_placement(id: u32, placements: &[BubblePlacement]) -> BubblePlacement {
 }
 
 impl BubbleInteraction {
-    pub fn gesture_offers(bubble: &BubblePresentation, source: PointerSource) -> Option<GestureOffers> {
+    pub fn gesture_offers(bubble: &BubblePresentation, hit: BubbleHit, source: PointerSource) -> Option<GestureOffers> {
         use GestureOffers as G;
-        let single = G::TAP | G::DRAG | G::HOLD_DRAG;
+        let chords = if bubble.view.kind == BubbleKind::Color { G::TRANSFORM | G::MULTI_TAP } else { G::TRANSFORM };
         match source {
-            PointerSource::Touch { .. } if bubble.view.kind == BubbleKind::Color => Some(single | G::TRANSFORM | G::MULTI_TAP),
-            PointerSource::Touch { .. } => Some(single | G::TRANSFORM),
-            PointerSource::Pen { .. } => Some(single),
             PointerSource::Mouse { .. } => None,
+            _ if hit.adjusts() => Some(G::DIRECT | chords),
+            _ => Some(G::TAP | G::DRAG | G::HOLD_DRAG | chords),
         }
     }
 
@@ -268,10 +267,10 @@ impl BubbleInteraction {
             let (id, hit) = (part.id(), part.hit());
             self.glides.retain(|key| *key != Some(id));
             let (center, scale) = super::bubble_pose(face, presented);
+            let local = local(pos, center, scale);
             let (contact, update) = if hit.face_contact() { *feedback = BubbleFeedback::BeginFace(id); (Contact::Face(hit), Update::consumed()) }
-                else if hit == BubbleHit::Pill { (Contact::Button(part), Update::consumed()) } else {
-                let local = local(pos, center, scale);
-                if let Some(action) = I::reset(id, hit, local).filter(|_| self.last_adjust_click.record(part, pos, event.now_ns)) { return Update::intent(action); }
+                else if hit == BubbleHit::Pill { (Contact::Button(part), Update::consumed()) }
+                else if I::reset(id, hit, local).is_some() && self.last_adjust_click.record(part, pos, event.now_ns) { (Contact::Reset(hit, local), Update::consumed()) } else {
                 let wheel = if hit == BubbleHit::Wheel {
                     let Some((layout, colors)) = presented.view.color.zip(presented.wheel.as_ref()) else { return Update::ignored(); };
                     layout.wheel_hit(local, colors.shape)
@@ -285,6 +284,7 @@ impl BubbleInteraction {
         let Some(drag) = self.contact.as_mut().filter(|d| d.is_held()) else { return Update::ignored(); };
         let Some(id) = drag.payload.id else { return Update::ignored(); };
         let phase = match event.phase { PointerPhase::Move => C::Move, PointerPhase::Up => C::Up, _ => C::Cancel };
+        if phase == C::Cancel { self.last_adjust_click.clear(); }
         let (press, origin, presented) = (drag.payload, drag.origin(), live.iter().find(|b| b.view.id == id));
         let spec = bubble_glide_spec(presented, self.work_area);
         let update = match press.contact {
@@ -330,6 +330,11 @@ impl BubbleInteraction {
                     _ => Update::intent(I::drag(grab, phase, pos, event.viewport, None)).with_rebuild(),
                 }
             }
+            Contact::Reset(hit, at) => match phase {
+                C::Move => return Update::consumed(),
+                C::Up if event.activation().is_some() => I::reset(id, hit, at).map_or_else(Update::consumed, Update::intent),
+                _ => Update::consumed(),
+            },
             Contact::Button(part) => match (phase, part) {
                 (C::Move, _) => return Update::consumed(),
                 (C::Up, BubblePart::PaletteStep { id, step }) if !event.moved_past(origin) => Update::intent(I::palette(id, step)),

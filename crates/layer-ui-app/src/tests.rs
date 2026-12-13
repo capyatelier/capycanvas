@@ -2837,9 +2837,11 @@ fn mounted_touch_chords_use_the_wheel_and_layer_histories_at_their_down_origins(
     let row = host.target_rect(TargetQuery::LayerRow(layer)).unwrap();
     let row_points = [0.43, 0.57].map(|x| [row.x + x * row.width, row.y + row.height * 0.5]);
     let mut ms = 100;
-    let mut chord = |session: &mut UiSession<DummyRenderer>, points: &[[f32; 2]]| {
+    let mut chord = |session: &mut UiSession<DummyRenderer>, points: &[[f32; 2]], last_lifts_first: bool| {
         for phase in [ContactPhase::Down, ContactPhase::Up] {
-            for (i, &point) in points.iter().enumerate() {
+            let order: Vec<_> = points.iter().copied().enumerate().collect();
+            let order: Vec<_> = if phase == ContactPhase::Up && last_lifts_first { order.into_iter().rev().collect() } else { order };
+            for (i, point) in order {
                 ms += 10;
                 for action in host.touch_event(i as u64 + 1, phase, point, vp, ms * 1_000_000).into_ui_actions() {
                     session.dispatch(action).unwrap();
@@ -2848,16 +2850,18 @@ fn mounted_touch_chords_use_the_wheel_and_layer_histories_at_their_down_origins(
         }
         ms += 900;
     };
-    chord(&mut session, &color_points[..2]);
+    chord(&mut session, &color_points[..2], false);
     assert_eq!(session.state().colors.foreground, original, "two fingers undo the wheel edit");
-    chord(&mut session, &color_points);
+    chord(&mut session, &color_points, false);
     assert_eq!(session.state().colors.foreground, white, "three fingers redo the wheel edit");
-    chord(&mut session, &[color_points[0], stage_corner]);
-    assert_eq!(session.state().colors.foreground, white, "a stage corner cannot join a wheel tap or commit the first pick");
-    chord(&mut session, &[color_points[0], row_points[0]]);
-    assert_eq!(session.state().colors.foreground, white);
-    assert_eq!(session.state().layer_tools.opacity_popup, None);
-    chord(&mut session, &row_points);
+    for last_lifts_first in [false, true] {
+        chord(&mut session, &[color_points[0], stage_corner], last_lifts_first);
+        assert_eq!(session.state().colors.foreground, white, "a stage corner cannot join a wheel tap or commit the first pick");
+        chord(&mut session, &[color_points[0], row_points[0]], last_lifts_first);
+        assert_eq!(session.state().colors.foreground, white);
+        assert_eq!(session.state().layer_tools.opacity_popup, None);
+    }
+    chord(&mut session, &row_points, false);
     assert_eq!(session.state().layer_tools.opacity_popup, Some(layer));
     assert_eq!(session.state().layers.len(), layers, "panel chords do not change drawing history");
 }
@@ -15358,7 +15362,7 @@ enum ClaimDevice { Mouse, Finger, Pen }
 enum ClaimGesture { Tap, DoubleTap, Hold, Secondary, Drag([f32; 2]), Jitter([f32; 2]), Hover([f32; 2]) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, DrawerRail, Drawer, Settings, PhonePage, Sheet, Form(FormScene), Audit(&'static str) }
+enum ClaimScene { Workspace, Roomy, Palettes, PalettesRoomy, Bubble, ColorBubble, DrawerRail, Drawer, ColorDrawer, Settings, PhonePage, Sheet, Form(FormScene), Audit(&'static str) }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum FormScene { Preferences(layer_ui::SettingsPage), BrushSettings, Calibration }
@@ -15386,7 +15390,7 @@ fn form_scene(scene: FormScene) -> (ClaimScene, Arc<UiSnapshot>, [f32; 2]) {
 }
 
 #[derive(Debug, Default)]
-struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, menu: bool, menu_key: String, menu_items: Vec<ctk::PopupItemSpec<UiAction>>, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool, menu_surfaces: Vec<Option<u64>> }
+struct ClaimSeen { down_actions: Vec<String>, actions: Vec<String>, picks: Vec<(bool, ContactPhase)>, menu: bool, menu_key: String, menu_items: Vec<ctk::PopupItemSpec<UiAction>>, scrolled: bool, scroll_travel: f32, dragging: bool, window_move: bool, swipe: bool, down_consumed: bool, held_cursor: Option<ctk_scene::CursorIcon>, settled: bool, menu_surfaces: Vec<Option<u64>> }
 
 impl ClaimSeen {
     fn note_menu(&mut self, host: &WorkspaceHost) {
@@ -15403,6 +15407,7 @@ impl ClaimSeen {
     fn layer_menu(&self) -> bool { self.acted("LayerContextMenu") && !self.menu_key.contains("Context { workspace") }
     fn context_menu(&self, target: &str) -> bool { self.menu_key.contains("Context { workspace") && self.menu_key.contains(target) }
     fn still(&self) -> bool { !self.moved_panel() && !self.window_move && !self.scrolled }
+    fn picked_at_once(&self) -> bool { self.picks == [(true, ContactPhase::Down), (false, ContactPhase::Up)] }
     fn released_once(&self) -> bool {
         let activation = |a: &&String| !a.starts_with("DragWorkspace");
         !self.down_actions.iter().any(|a| activation(&a)) && self.actions.iter().any(|a| activation(&a))
@@ -15451,6 +15456,10 @@ impl ClaimRig {
         let record = |seen: &mut ClaimSeen, out: crate::UiEventOutcome, down: bool| {
             seen.window_move |= out.ops.iter().any(|op| matches!(op, AppOutputOp::WindowCommand(ctk::WindowCommand::StartMove(_))));
             let names: Vec<String> = out.ui_actions().map(|a| format!("{a:?}").chars().take(90).collect()).collect();
+            seen.picks.extend(out.ui_actions().filter_map(|a| match a {
+                UiAction::ScopedColorContact { phase, .. } | UiAction::Bubble { action: layer_ui::BubbleAction::Wheel { phase, .. } } => Some((down, *phase)),
+                _ => None,
+            }));
             if down { seen.down_consumed = out.consumed; seen.down_actions.extend(names.iter().cloned()); }
             seen.actions.extend(names);
         };
@@ -15586,6 +15595,10 @@ fn claim_rig() -> ClaimRig {
         session.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab, phase, position, viewport, velocity: None } }).unwrap();
     }
     scenes.push((Bubble, snap_with_n_layers(&apply_host_measurements(&mut session, viewport, 1., 2), 40), viewport));
+    for (scene, wheel) in [(ClaimScene::ColorDrawer, ColorWheelHost::Drawer), (ClaimScene::ColorBubble, ColorWheelHost::Bubble)] {
+        let mut sketch = color_wheel_session(wheel, viewport);
+        scenes.push((scene, apply_host_measurements(&mut sketch, viewport, 1., 2), viewport));
+    }
     let probe = ClaimRig { scenes: scenes.clone(), scale: 1.0, policy: ctk::GesturePolicy::logical(1.) }.host(Workspace);
     let icon = probe.latest_layout().hits.iter().find_map(|(_, hit)| match probe.latest_layout().parts.workspace(*hit) {
         Some(crate::workspace::WorkspacePart::CollapsedColumnIcon { column, group, panel }) => Some((column, group, panel)),
@@ -15814,6 +15827,13 @@ fn every_container_region_gives_each_device_and_gesture_the_claim_gtk_gives() {
         ("6.6 canvas drag never moves a panel, the window or a list", "canvas.rs", Workspace, Box::new(canvas),
             vec![Mouse, Finger, Pen], Drag([80.0, 60.0]), Box::new(|s| s.still())),
     ];
+    let field = |h: &WorkspaceHost| color_wheel_rect(h).map(|wheel| ctk_scene::Rect::new(wheel.x + wheel.width * 0.4, wheel.y + wheel.height * 0.4, wheel.width * 0.2, wheel.height * 0.2));
+    for scene in [Workspace, ClaimScene::ColorDrawer, ClaimScene::ColorBubble] {
+        rows.push((Box::leak(format!("C-1 {scene:?}: a colour wheel takes the press on the frame the contact lands").into_boxed_str()), "color_wheel.rs",
+            scene, Box::new(field), vec![Mouse, Finger, Pen], Tap, Box::new(ClaimSeen::picked_at_once)));
+        rows.push((Box::leak(format!("C-2 {scene:?}: a still hold on a colour wheel keeps picking and opens nothing").into_boxed_str()), "color_wheel.rs",
+            scene, Box::new(field), vec![Mouse, Finger, Pen], Hold, Box::new(|s| s.picked_at_once() && !s.menu_or_request() && s.still())));
+    }
     fn body(panel: Panel) -> impl Fn(&WorkspaceHost) -> Option<ctk_scene::Rect> {
         move |h| workspace_rect(h, |p| matches!(p, crate::workspace::WorkspacePart::GroupBody { panel: shown, .. } if *shown == panel))
             .map(|r| ctk_scene::Rect::new(r.x, r.y + 40.0, r.width, r.height - 40.0))
@@ -18454,15 +18474,77 @@ fn typed_brush_size_above_slider_max_in_brush_settings_keeps_slider_end_at_2048(
     assert_eq!(session.state().brush.diameter, 2048.0);
 }
 
+#[derive(Clone, Copy, Debug)]
+enum ColorWheelHost { Docked, Drawer, Bubble }
+
+fn color_wheel_session(host: ColorWheelHost, viewport: [f32; 2]) -> UiSession<DummyRenderer> {
+    if let ColorWheelHost::Docked = host {
+        let mut session = test_session();
+        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Color, visible: true } });
+        if let Some(group) = session.state().workspace.layout.panel_group(Panel::Color) { let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color }); }
+        return session;
+    }
+    let mut sketch = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Painter);
+    let _ = apply_host_measurements(&mut sketch, viewport, 1., 1);
+    let color = sketch.state().workspace.layout.header.entries()
+        .find(|e| matches!(e.item, layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Color })).expect("Sketch shows Color in its title bar").id;
+    if let ColorWheelHost::Drawer = host { sketch.dispatch(UiAction::ActivateHeaderItem { id: color }).unwrap(); }
+    else {
+        for (phase, position) in [(ContactPhase::Down, [120., 200.]), (ContactPhase::Move, [700., 400.]), (ContactPhase::Up, [700., 400.])] {
+            sketch.dispatch(UiAction::Bubble { action: layer_ui::BubbleAction::Drag { grab: layer_ui::BubbleGrab::Header { id: color }, phase, position, viewport, velocity: None } }).unwrap();
+        }
+    }
+    sketch
+}
+
+fn color_wheel_rect(host: &WorkspaceHost) -> Option<ctk_scene::Rect> {
+    let layout = host.latest_layout();
+    host.target_rect(TargetQuery::ColorWheel)
+        .or_else(|| layout.hits.iter().find_map(|(r, hit)| (layout.parts.bubble(*hit)?.hit() == layer_ui::BubbleHit::Wheel).then_some(*r)))
+}
+
+#[test]
+fn a_finger_on_every_color_wheel_shows_the_compare_circle_while_it_is_down() {
+    let vp = [1440., 720.];
+    for place in [ColorWheelHost::Docked, ColorWheelHost::Drawer, ColorWheelHost::Bubble] {
+        let mut session = color_wheel_session(place, vp);
+        let mut snap = apply_host_measurements(&mut session, vp, 1., 2);
+        let mut host = WorkspaceHost::new();
+        host.update_snapshot(snap.clone(), 0);
+        for settle in [0, 600_000_000] { host.build_scene(vp, 1., Some(true), settle); }
+        let wheel = color_wheel_rect(&host).unwrap_or_else(|| panic!("{place:?}: a color wheel"));
+        let geom = layer_ui::ColorWheelGeometry::new(wheel.width).unwrap();
+        let (small, large) = (geom.marker_radius(), geom.compare_radius());
+        let compare_circle = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().any(|cmd| match cmd {
+            DrawCmd::QuadSdf { rect, shape: ctk_scene::ShapeKind::Circle, fill, border_width, transform, .. } if fill[3] == 1. && *border_width == 0. => {
+                let (r, radius) = (world_rect_of_cmd(&built.scene, *rect, *transform), wheel.width * 0.5);
+                let off_center = (r.x + r.width * 0.5 - wheel.x - radius).hypot(r.y + r.height * 0.5 - wheel.y - radius);
+                r.width * 0.5 > small + 0.5 && r.width * 0.5 <= large * 2. - small && off_center + r.width * 0.5 <= radius
+            }
+            _ => false,
+        });
+        let held = |snap: &UiSnapshot| snap.color_hold.is_some() || snap.bubbles.iter().any(|bubble| bubble.hold.is_some());
+        let t = 1_000_000_000;
+        assert!(!compare_circle(&host.build_scene(vp, 1., Some(true), t)), "{place:?}: no circle before the press");
+        let press = [wheel.x + wheel.width * 0.45, wheel.y + wheel.height * 0.45];
+        for action in host.touch_event(1, ContactPhase::Down, press, vp, t).into_ui_actions() { session.dispatch(action).unwrap(); }
+        snap = snap_from(&mut session, Some(&snap), 3);
+        host.update_snapshot(snap.clone(), t);
+        assert!(held(&snap), "{place:?}: the press publishes the hold");
+        host.build_scene(vp, 1., Some(true), t);
+        assert!(compare_circle(&host.build_scene(vp, 1., Some(true), t + 100_000_000)), "{place:?}: the circle grows under a still finger");
+        for action in host.touch_event(1, ContactPhase::Up, press, vp, t + 120_000_000).into_ui_actions() { session.dispatch(action).unwrap(); }
+        assert!(!held(&snap_from(&mut session, Some(&snap), 4)), "{place:?}: the lift ends the hold");
+    }
+}
+
 #[test]
 fn holding_the_color_wheel_grows_a_split_marker_on_the_pick_and_lift_shrinks_it_whole() {
     let vp = [1600., 1000.];
     type Fill = ([f32; 2], f32, [f32; 4], Option<f32>);
     let (early, settled) = (30_000_000, 450_000_000);
     for (reduced, pen) in [(false, false), (true, false), (false, true), (true, true)] {
-        let mut session = test_session();
-        let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Color, visible: true } });
-        if let Some(group) = session.state().workspace.layout.panel_group(Panel::Color) { let _ = session.dispatch(UiAction::SelectPanelTab { group, panel: Panel::Color }); }
+        let mut session = color_wheel_session(ColorWheelHost::Docked, vp);
         let mut snap = apply_host_measurements(&mut session, vp, 1., 1);
         let mut host = WorkspaceHost::new();
         host.set_reduced_motion(reduced);

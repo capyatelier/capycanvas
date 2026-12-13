@@ -49,7 +49,7 @@ impl PanelContentContext<'_> {
 enum ColorClick { Intensity(layer_ui::ColorEditContext), Slot(layer_ui::ColorEditContext) }
 
 pub struct ColorPanel {
-    drag: Option<(ColorContactScope, ColorStageContact)>,
+    drag: Option<(ColorContactScope, Option<ColorStageContact>)>,
     last_click: DoubleClickTracker<ColorClick>,
     pressed_slot: Option<(ColorSlot, layer_ui::ColorEditContext)>,
     pending_release_seq: Option<u64>,
@@ -93,7 +93,7 @@ impl ColorPanel {
         Update::intent(menu.open(anchor, Some((ctx.panel_mount, Some(node))))).with_focus(node)
     }
 
-    fn start_drag(&mut self, scope: ColorContactScope, drag: ColorStageContact, action: ColorAction) -> Update<AppIntent> {
+    fn start_drag(&mut self, scope: ColorContactScope, drag: Option<ColorStageContact>, action: ColorAction) -> Update<AppIntent> {
         (self.drag, self.pending_release_seq) = (Some((scope, drag)), None);
         Update::intent(color_contact(scope, ContactPhase::Down, Some(action))).with_capture()
     }
@@ -232,13 +232,12 @@ impl PanelModule for ColorPanel {
                     if !scope.matches(live) { return Update::ignored(); }
                     if drag.kind() == ColorContactKind::Intensity
                         && self.last_click.record(ColorClick::Intensity(context), event.pos, event.now_ns) {
-                        return Update::intent(color_contact(scope, ContactPhase::Down, Some(ColorAction::HdrIntensity { stops: 0.0 })))
-                            .with_intent(color_contact(scope, ContactPhase::Up, None));
+                        return self.start_drag(scope, None, ColorAction::HdrIntensity { stops: 0.0 });
                     }
-                    drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(scope, drag, action))
+                    drag.action(event.pos).map_or_else(Update::consumed, |action| self.start_drag(scope, Some(drag), action))
                 }
                 PointerPhase::Move => match self.drag {
-                    Some((scope, drag)) => drag.action(event.pos).map_or_else(Update::consumed, |action|
+                    Some((scope, drag)) => drag.and_then(|drag| drag.action(event.pos)).map_or_else(Update::consumed, |action|
                         Update::intent(color_contact(scope, ContactPhase::Move, Some(action)))),
                     None => Update::ignored(),
                 },

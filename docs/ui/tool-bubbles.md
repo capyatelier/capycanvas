@@ -184,16 +184,16 @@ everything rests.
   Tapping its center starts or stops the color picker, like its tile.
 - **Undo and redo:** tapping either half undoes or redoes; dragging anywhere on
   it moves it.
-- **Hold** always opens the bubble's menu: a heading that can't be chosen
+- **Hold** on a bubble's face, plate or rim opens its menu: a heading that can't be chosen
   (`ContextMenuItem::heading`) naming the tool, which for a dial or medium is its
   current brush or tool rather than the group, its ring settings or options and
   **Put back**. Checking or unchecking an option keeps the
   menu open; each item changes only its own option (`BubbleAction::Option`), so
-  several changes in one visit never undo each other. On the color ring a hold anywhere opens it;
-  on the wheel's ring and disc it takes twice the usual delay, so a slow pick
-  stays a pick. A hold
-  restores the color or setting its press changed; the menu stays open when the
-  contact lifts, and dragging instead closes it and carries on the drag.
+  several changes in one visit never undo each other. The menu stays open when the
+  contact lifts, and dragging instead closes it and carries on the drag. Parts
+  that change something as they are pressed (`BubbleHit::adjusts`: the wheel,
+  rings, beads and choices) take the press at once and keep it through a hold;
+  a secondary click opens the menu there.
 - **Showing and hiding:** halo arcs grow and fade in, chooser items arrive in a
   short stagger and fade out when it closes, and beads slide to new places; with
   reduced motion they appear at once.
@@ -380,8 +380,8 @@ drag gesture and HDR contacts through `BubbleAction::Intensity`.
 Double-clicking or double-tapping the intensity arc resets it to zero EV;
 keyboard edits use `SetIntensity`. An intensity gesture keeps its starting range
 until release, so repeated input at one point cannot change the selected value.
-A hold or second touch restores the color and
-intensity from before the contact. Shared Rust rejects stale contacts after a
+A second finger that turns the contact into a two-finger gesture restores the
+color and intensity from before the contact. Shared Rust rejects stale contacts after a
 document, paint slot or mask changes.
 
 Shared pickup tests cover every platform, including cancellation and tiles
@@ -417,14 +417,14 @@ panels are absent from the dock.
   bubble, the bubble also takes points within `reach()` plus 90 logical
   pixels so a second finger can land.
 - **Press and hold:** track the first contact (mouse button, pen or finger) in
-  a capture phase. A hold needs a hit, not a layer row or card control, and
-  the platform's long-press delay, doubled on the wheel's ring and disc. Moving
-  more than 8 px first cancels the hold. A hold restores any color or setting
-  the press changed (`Ring` Cancel) and opens the bubble's menu; moving after
-  the hold closes the menu and continues as a drag from the pressed part.
+  a capture phase. Parts that change something as pressed take the press on
+  the frame it lands and never hold. A hold on any other hit, not a layer row
+  or card control, needs the platform's long-press delay; moving more than 8 px
+  first cancels it. It opens the bubble's menu; moving after the hold closes
+  the menu and continues as a drag from the pressed part.
 - **Contacts:** on drag start map the hit: `Ring` sends `Ring` Down, Move, Up
-  (or `ResetRing` when it is the second press within the platform's
-  double-click time and distance, at least 8 px); `Item` sends `Choose` and
+  (or, when it is the second press within the platform's double-click time and
+  distance, at least 8 px, `ResetRing` as it lifts); `Item` sends `Choose` and
   enlarges the item under the contact; `Bead` sends `Beads`; `Face`, `Half`
   and handled `Card` points wait: a release without moving is `Tap`, moving is
   `Drag` with the `Bubble` grab. `Wheel` and `Pill` go to their own widgets; a

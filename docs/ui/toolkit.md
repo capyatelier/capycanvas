@@ -37,7 +37,13 @@ application on one shell each.
   its theme tokens in `layer-ui-kit`.
 - **What a screen contains and how it reacts:** `layer-ui-app`.
 - **Pointer, touch and pen routing and gesture claims:** `ctk` and
-  `ctk-runtime`, never a per-screen branch on the device or phase.
+  `ctk-runtime`, never a per-screen branch on the device or phase. A control
+  that acts on its press, such as the color wheel, offers `GestureOffers::DIRECT`:
+  ctk delivers every press at once and keeps one-finger taps, drags and holds
+  with it. A second finger cancels the press and makes the contacts a chord
+  when it lands within the multi-tap window, or later when both fingers share
+  a target that offers a pinch. What such a control does on press must be
+  undone by Cancel; commits belong to the release.
 - **Windows, surfaces, native input, clipboard, drag and drop, pickers,
   accessibility transport:** the shell.
 

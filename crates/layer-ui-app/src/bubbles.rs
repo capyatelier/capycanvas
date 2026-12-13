@@ -133,7 +133,8 @@ fn bubble_down(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<Bubble
 }
 
 pub(crate) fn gesture_offers(layout: &crate::host::LayoutTree, hit: LocalHit, source: ctk::PointerSource) -> Option<ctk::GestureOffers> {
-    BubbleInteraction::gesture_offers(bubble_down(layout, hit)?.presented, source)
+    let down = bubble_down(layout, hit)?;
+    BubbleInteraction::gesture_offers(down.presented, down.part.hit(), source)
 }
 
 pub(crate) fn additional_contact_reach(layout: &crate::host::LayoutTree, hit: LocalHit) -> Option<ctk_scene::Rect> {
@@ -1003,14 +1004,32 @@ mod tests {
 
         let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_000_000_000);
         let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, p_start, vp, 1_010_000_000);
-        let dbl = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_060_000_000);
-        assert!(dbl.ui_actions().any(|a| matches!(
+        let resets = |actions: &[UiAction]| actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::ResetRing { .. } }));
+        let dbl: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 1_060_000_000).into_ui_actions().collect();
+        assert!(!resets(&dbl), "the second press resets only when it lifts");
+        let lift = host.pointer_event(ContactPhase::Up, PointerButton::Primary, p_start, vp, 1_070_000_000);
+        assert!(lift.ui_actions().any(|a| matches!(
             a,
             UiAction::Bubble { action: BubbleAction::ResetRing { id, position } }
                 if *id == brush_id
                     && (position[0] - p_start_local[0]).abs() < 1.0
                     && (position[1] - p_start_local[1]).abs() < 1.0
         )));
+
+        let touch = |host: &mut WorkspaceHost, finger: u64, phase: ContactPhase, p: [f32; 2], ms: u64| -> Vec<UiAction> {
+            host.touch_event(finger, phase, p, vp, ms * 1_000_000).into_ui_actions().collect()
+        };
+        let tap = |host: &mut WorkspaceHost, ms: u64| [touch(host, 1, ContactPhase::Down, p_start, ms), touch(host, 1, ContactPhase::Up, p_start, ms + 30)].concat();
+        let pinch = |host: &mut WorkspaceHost, ms: u64| [touch(host, 1, ContactPhase::Down, p_start, ms), touch(host, 2, ContactPhase::Down, center, ms + 20),
+            touch(host, 1, ContactPhase::Up, p_start, ms + 60), touch(host, 2, ContactPhase::Up, center, ms + 70)].concat();
+        let pinch_then_tap = [pinch(&mut host, 3_000), tap(&mut host, 3_150)].concat();
+        assert!(!resets(&pinch_then_tap), "a ring press a second finger cancels is not a click");
+        let tap_then_pinch = [tap(&mut host, 6_000), pinch(&mut host, 6_150)].concat();
+        assert!(!resets(&tap_then_pinch), "a second click a second finger cancels does not reset");
+        let away = [p_start[0] + 57., p_start[1]];
+        let wander = [tap(&mut host, 9_000), touch(&mut host, 1, ContactPhase::Down, p_start, 9_150), touch(&mut host, 1, ContactPhase::Move, away, 9_170),
+            touch(&mut host, 1, ContactPhase::Move, p_start, 9_190), touch(&mut host, 1, ContactPhase::Up, p_start, 9_200)].concat();
+        assert!(!resets(&wander), "a second press that strays and comes back does not reset");
     }
 
     #[test]
@@ -1228,8 +1247,10 @@ mod tests {
         }
         assert_eq!(bubble_drag(&pinch, id).first(), Some(&ContactPhase::Down));
         assert_eq!(bubble_drag(&pinch, id).last(), Some(&ContactPhase::Up));
-        assert!(!pinch.iter().any(|a| matches!(a, UiAction::Color { .. } | UiAction::Bubble { action: BubbleAction::Wheel { .. } })), "a pinch picks no color");
+        assert!(!pinch.iter().any(|a| matches!(a, UiAction::Color { .. })), "a pinch runs no color command");
+        let before = session.state().colors.definition();
         for action in pinch { session.dispatch(action).unwrap(); }
+        assert_eq!(session.state().colors.definition(), before, "a pinch picks no color");
         session.step_bubbles(10_000_000_000);
         let after = snap(&mut session, None, 2);
         let view = &after.bubbles.iter().find(|b| b.view.id == id).unwrap().view;
@@ -1300,7 +1321,7 @@ mod tests {
             },
             Gesture::Hold => {
                 actions.extend(send(&mut host, 1, ContactPhase::Down, at, now));
-                let due = host.next_timer_ns().expect("a resting contact arms the hold");
+                let due = host.next_timer_ns().unwrap_or(now).max(now + ctk::LONG_PRESS_NS);
                 actions.extend(host.tick_timers(due).into_ui_actions());
                 let open = open_menu(&host);
                 actions.extend(send(&mut host, 1, ContactPhase::Up, at, due + 1_000_000));
@@ -1334,6 +1355,7 @@ mod tests {
         let wheel: Vec<_> = actions.iter().filter_map(|a| match a {
             UiAction::Bubble { action: BubbleAction::Wheel { id: w, phase, .. } } if *w == id => Some(*phase), _ => None,
         }).collect();
+        let wheel = if wheel.last() == Some(&ContactPhase::Cancel) { Vec::new() } else { wheel };
         let tap = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Tap { id: t, .. } } if *t == id));
         let resize = actions.iter().any(|a| matches!(a, UiAction::Bubble { action: BubbleAction::Resize { id: r, .. } } if *r == id));
         let (moved, rim) = (phases(BubbleGrab::Bubble { id }), phases(BubbleGrab::Rim { id }));
@@ -1480,8 +1502,8 @@ mod tests {
             rows.extend([
                 (device, Tap, wheel, Outcome::Picks), (device, Nudge, wheel, Outcome::Picks), (device, Drag, wheel, Outcome::Picks),
                 (device, DragOut, wheel, Outcome::LiftsByRim), (device, Drag, plate, Outcome::Moves), (device, Tap, plate, Outcome::Taps),
+                (device, Hold, wheel, Outcome::Picks),
             ]);
-            if device != Mouse { rows.push((device, Hold, wheel, Outcome::Menu)); }
         }
         check_rows(control_grab(ToolbarControl::Color), layer_ui::BubbleKind::Color, &rows);
     }

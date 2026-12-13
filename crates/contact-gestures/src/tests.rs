@@ -72,3 +72,34 @@ fn repeated_touch_streams_do_not_allocate_on_contact_samples() {
     });
     assert_eq!(allocations, 0);
 }
+
+#[test]
+fn a_contact_joins_a_chord_only_while_the_recognizer_can_still_make_one() {
+    const T0: u64 = 1_000_000_000;
+    let policy = Policy { tap_ms: 200, slop: 5. };
+    let pressed = || {
+        let mut contacts = Contacts::default();
+        contacts.contact(1, Phase::Down, Some([0., 0.]), T0, policy, true);
+        contacts
+    };
+
+    let mut quick = pressed();
+    assert_eq!(quick.joinable_at(T0 + 150_000_000, policy), Joinable::AnyChord);
+    quick.contact(2, Phase::Down, Some([40., 0.]), T0 + 150_000_000, policy, true);
+    quick.contact(1, Phase::Up, None, T0 + 160_000_000, policy, true);
+    assert_eq!(quick.contact(2, Phase::Up, None, T0 + 170_000_000, policy, true), Some(Intent::Tap(2)));
+
+    let mut late = pressed();
+    assert_eq!(late.joinable_at(T0 + 300_000_000, policy), Joinable::Transform);
+    late.contact(2, Phase::Down, Some([40., 0.]), T0 + 300_000_000, policy, true);
+    assert_eq!(late.contact(2, Phase::Move, Some([80., 0.]), T0 + 310_000_000, policy, true), Some(Intent::Transform));
+
+    let mut dragged = pressed();
+    dragged.contact(1, Phase::Move, Some([20., 0.]), T0 + 10_000_000, policy, true);
+    assert_eq!(dragged.joinable_at(T0 + 20_000_000, policy), Joinable::Nothing);
+
+    let mut held = pressed();
+    assert_eq!(held.advance(T0 + 200_000_000), Some(Intent::Hold));
+    assert_eq!(held.joinable_at(T0 + 210_000_000, policy), Joinable::Nothing);
+    assert_eq!(Contacts::default().joinable_at(0, policy), Joinable::Nothing);
+}

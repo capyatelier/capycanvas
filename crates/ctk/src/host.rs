@@ -979,7 +979,7 @@ where
             return out;
         }
         PointerAdmission::PenCancelTouch => {
-            if components.has_lane_capture(ContactLane::Touch) {
+            if components.has_lane_contact(ContactLane::Touch) {
                 let before_cancel = components.interaction_snapshot();
                 let (cancel_upd, cancel_tr) = {
                     let mut ctx = make_ctx(state, scrolls);

@@ -3680,6 +3680,145 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
 }
 
 #[test]
+fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_chord() {
+    use crate::{CaptureTransition, ClaimProgress, Component, ComponentInput, Components, DirectionalClaim, GestureOffers};
+    use PointerPhase::{Down, Move, Up};
+
+    const BODY: u8 = 1;
+    const DIAL: u8 = 2;
+    const OTHER: u8 = 3;
+    #[derive(Default)]
+    struct Panel { seen: Vec<String> }
+    impl Component for Panel {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0., 0., 300., 200.), None, BODY);
+            let body = out.begin_hit_children(&BODY);
+            out.hit_raw(Rect::new(0., 0., 200., 200.), None, DIAL);
+            out.end_hit_children(body);
+            out.hit_raw(Rect::new(300., 0., 100., 200.), None, OTHER);
+        }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+            Some(match *target {
+                DIAL => GestureOffers::DIRECT | GestureOffers::MULTI_TAP,
+                OTHER => GestureOffers::DIRECT | GestureOffers::MULTI_TAP | GestureOffers::TRANSFORM,
+                _ => GestureOffers::HOLD | GestureOffers::TRANSFORM,
+            })
+        }
+        fn holds_for_context(_: &(), target: &u8) -> bool { *target == DIAL }
+        fn directional_claim(_: &(), hit: &RoutedHit<u8, u8>, _: Rect, event: &PointerEvent) -> Option<DirectionalClaim<Self>> {
+            (hit.target == DIAL && event.pos[1] > 150.).then(|| DirectionalClaim { track: Box::new(|_, _, _| ClaimProgress::Declined) })
+        }
+        fn handle(&mut self, _: &mut (), hit: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let on = match hit.map(|hit| hit.target) { Some(BODY) => "body ", Some(OTHER) => "other ", _ => "" };
+            let (seen, captures) = match input {
+                ComponentInput::Pointer(event, _) => (format!("{on}{:?}", event.phase), event.phase == Down && event.pos[0] >= 20.),
+                ComponentInput::ContactGesture(gesture) => (format!("{on}{:?} {:?}", gesture.intent, gesture.phase), false),
+                ComponentInput::LongPress(_) => (format!("{on}Hold"), false),
+                _ => return Update::ignored(),
+            };
+            self.seen.push(seen);
+            if captures { Update::consumed().with_capture() } else { Update::consumed() }
+        }
+    }
+
+    type Mounted = (Components<Panel>, crate::SceneAssembly<u8, u8>);
+    type Steps = Vec<(u64, PointerPhase, [f32; 2], u64)>;
+    let mount = || {
+        let mut components = Components::new();
+        components.push(Panel::default());
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400., 400.], 1., 0.);
+        components.build_scene(&(), [400., 400.], 1., &mut assembly.splice_target());
+        (components, assembly)
+    };
+    let at = |ms: u64| 1_000_000_000 + ms * 1_000_000;
+    let route = |(components, assembly): &mut Mounted, source: PointerSource, phase, pos: [f32; 2], ms: u64| {
+        let event = PointerEvent::from_source(source, phase, pos, [400., 400.], at(ms));
+        let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);
+        components.route_mounted_pointer(&mut (), &assembly.hits, &[], event, hit).1
+    };
+    let seen = |(components, _): &Mounted| components.iter().next().unwrap().seen.clone();
+    let idle = |(components, _): &Mounted| !components.has_capture() && components.pressed().is_none();
+    let hold = |mounted: &mut Mounted| { let _ = mounted.0.tick_gesture(&mut (), at(2 * crate::LONG_PRESS_NS / 1_000_000)); };
+
+    for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 0 }, PointerSource::Touch { id: 1 }] {
+        let mut dial = mount();
+        assert!(matches!(route(&mut dial, source, Down, [50., 50.], 0), CaptureTransition::Started(..)));
+        assert_eq!(seen(&dial), ["Down"], "{source:?}: the press arrives with the contact");
+        hold(&mut dial);
+        route(&mut dial, source, Up, [50., 50.], 1_100);
+        assert_eq!(seen(&dial), ["Down", "Up"], "{source:?}: a still hold stays with the control, not its context hold or the body's");
+        assert!(idle(&dial));
+
+        let mut dial = mount();
+        route(&mut dial, source, Down, [50., 50.], 0);
+        hold(&mut dial);
+        route(&mut dial, source, Move, [90., 50.], 1_100);
+        route(&mut dial, source, Up, [90., 50.], 1_200);
+        assert_eq!(seen(&dial), ["Down", "Move", "Up"], "{source:?}: a drag after a hold is the same press");
+    }
+
+    let (dial, on_dial, other, margin) = ([50., 50.], [120., 50.], [350., 50.], [10., 50.]);
+    let pinch = |a: [f32; 2], b: [f32; 2], ms: u64| [(1, Move, [a[0] - 30., a[1]], ms), (2, Move, [b[0] + 30., b[1]], ms + 10), (1, Up, a, ms + 20), (2, Up, b, ms + 30)];
+    let quick_pair = |a, b| vec![(1, Down, a, 0), (2, Down, b, 20), (1, Up, a, 60), (2, Up, b, 70)];
+    let rows: Vec<(&str, Steps, Vec<&str>)> = vec![
+        ("a quick second finger cancels the press and the pair taps the control", quick_pair(dial, on_dial), vec!["Down", "Cancel", "Tap(2) Up"]),
+        ("a quick pinch goes to the body that offers it", [(1, Down, dial, 0), (2, Down, on_dial, 20)].into_iter().chain(pinch(dial, on_dial, 40)).collect(),
+            vec!["Down", "Cancel", "body Transform Move", "body Transform Move", "body Transform Up"]),
+        ("a quick finger on another control is a chord attempt that changes nothing", quick_pair(dial, other), vec!["Down", "Cancel"]),
+        ("an uncaptured press still makes the chord", quick_pair(margin, on_dial), vec!["Down", "Tap(2) Up"]),
+        ("whichever finger lands first", quick_pair(on_dial, margin), vec!["Down", "Cancel", "Tap(2) Up"]),
+        ("a late finger where no pinch is shared leaves the press alone", vec![(1, Down, dial, 0), (2, Down, other, 600), (2, Up, other, 650), (1, Up, dial, 700)],
+            vec!["Down", "Up"]),
+        ("a late finger on a shared pinch takes the press", [(1, Down, dial, 0), (2, Down, on_dial, 600)].into_iter().chain(pinch(dial, on_dial, 620)).collect(),
+            vec!["Down", "Cancel", "body Transform Move", "body Transform Move", "body Transform Up"]),
+        ("a late pair that only taps changes nothing", vec![(1, Down, dial, 0), (2, Down, on_dial, 600), (1, Up, dial, 620), (2, Up, on_dial, 630)], vec!["Down", "Cancel"]),
+        ("a finger after the drag starts leaves it alone", vec![(1, Down, dial, 0), (1, Move, [90., 50.], 10), (2, Down, on_dial, 20), (1, Move, [100., 60.], 30),
+            (2, Up, on_dial, 40), (1, Up, [100., 60.], 50)], vec!["Down", "Move", "Move", "Up"]),
+    ];
+    for (row, steps, expected) in rows {
+        let mut mounted = mount();
+        for (i, &(finger, phase, pos, ms)) in steps.iter().enumerate() {
+            let transition = route(&mut mounted, PointerSource::Touch { id: finger }, phase, pos, ms);
+            if i == 0 { assert_eq!(seen(&mounted), ["Down"], "{row}: the press arrives with the contact"); }
+            if i == 1 && expected.get(1) == Some(&"Cancel") {
+                assert_eq!(transition, CaptureTransition::Cancelled(PointerSource::Touch { id: 1 }), "{row}");
+                assert!(mounted.0.captured_owner().is_none() && mounted.0.pressed().is_none(), "{row}: the cancel releases the press");
+            }
+        }
+        assert_eq!(seen(&mounted), expected, "{row}");
+        assert!(idle(&mounted), "{row}: nothing stays captured or pressed");
+    }
+
+    let edge = [50., 180.];
+    for (row, lift, expected) in [("a tap", edge, vec!["Down", "Up"]), ("a drag the claim declines", [90., 180.], vec!["Down", "Move", "Up"])] {
+        let mut mounted = mount();
+        route(&mut mounted, PointerSource::Touch { id: 1 }, Down, edge, 0);
+        if lift != edge { route(&mut mounted, PointerSource::Touch { id: 1 }, Move, lift, 20); }
+        route(&mut mounted, PointerSource::Touch { id: 1 }, Up, lift, 40);
+        assert_eq!(seen(&mounted), expected, "{row} on an edge claim still reaches the control");
+    }
+
+    let (mut components, assembly) = mount();
+    let mut shell: crate::WindowShell<u8, (), u8, u8, u8> = crate::WindowShell::new(0, 0, [90, 91, 92]);
+    for (source, phase, pos, ms) in [(PointerSource::Touch { id: 1 }, Down, margin, 0), (PointerSource::Pen { tool_id: 0 }, Down, dial, 20),
+        (PointerSource::Pen { tool_id: 0 }, Up, dial, 40), (PointerSource::Touch { id: 1 }, Up, margin, 60),
+        (PointerSource::Touch { id: 2 }, Down, dial, 900), (PointerSource::Touch { id: 2 }, Up, dial, 920)] {
+        let _ = crate::dispatch_pointer_event(&mut components, &assembly.hits, &mut shell, &[],
+            PointerEvent::from_source(source, phase, pos, [400., 400.], at(ms)), |_, _, _, _, _| false, |_, _| ());
+    }
+    let mounted = (components, assembly);
+    assert_eq!(seen(&mounted), ["Down", "Down", "Up", "Down", "Up"], "a pen retires a finger's uncaptured press so the next finger presses at once");
+    assert!(!mounted.0.has_capture() && mounted.0.pressed().is_none());
+}
+
+#[test]
 fn a_tapping_control_shows_its_press_at_once_yields_unclaimed_drags_to_its_ancestor_and_keeps_its_taps() {
     use crate::{Component, ComponentInput, Components, GestureOffers};
 

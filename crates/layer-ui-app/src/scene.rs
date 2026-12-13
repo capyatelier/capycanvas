@@ -206,10 +206,10 @@ impl Component for CapyComponent {
                     G::TAP | G::HOLD | if grip { G::DRAG } else { G::HORIZONTAL }
                 }
                 P::LayerSwipeAction { .. } if direct_touch || ev.source.is_pen() => G::TAP | G::HORIZONTAL,
-                P::ColorWheelStage { wheel, stage_size, hdr_range, context, .. } if direct_touch => {
+                P::ColorWheelStage { wheel, stage_size, hdr_range, context, .. } => {
                     if context.is_some() && layer_ui::ColorStageContact::owns_point(wheel.to_array(), *stage_size,
                         hdr_range.is_some(), [ev.pos[0] - rect.x, ev.pos[1] - rect.y]) {
-                        G::TAP | G::DRAG | G::MULTI_TAP
+                        G::DIRECT | G::MULTI_TAP
                     } else { G::NONE }
                 }
                 P::PaletteSwatch { .. } => G::TAP | G::HOLD | G::DRAG,

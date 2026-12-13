@@ -1080,6 +1080,10 @@ fn the_media_ring_shows_a_mediums_brushes_and_a_choice_closes_it() {
     let open = view(&s, id);
     let other = items(&open, ChooserKind::Medium).into_iter().find(|m| !m.shown && m.enabled && several_brushes(&s, m)).unwrap();
     choose(&mut s, id, ContactPhase::Down, other.center);
+    assert!(items(&view(&s, id), ChooserKind::Medium).iter().any(|m| m.shown && m.label == other.label), "a press shows the medium");
+    choose(&mut s, id, ContactPhase::Cancel, other.center);
+    assert_eq!(view(&s, id).chooser, open.chooser, "a cancelled press restores the chooser");
+    choose(&mut s, id, ContactPhase::Down, other.center);
     choose(&mut s, id, ContactPhase::Up, other.center);
     let switched = view(&s, id);
     assert!(items(&switched, ChooserKind::Medium).iter().any(|m| m.shown && m.label == other.label));
