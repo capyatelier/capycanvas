@@ -110,12 +110,37 @@ fn preflight_head_view(view: &HeadView<'_>, limits: &PsdImportLimits) -> Result<
     Ok(())
 }
 
+pub fn read_psd_thumbnail(
+    reader: &mut (impl std::io::Read + std::io::Seek),
+    budget: u64,
+    cancelled: &AtomicBool,
+) -> Option<Vec<u8>> {
+    use psd_format::resources::Thumbnail;
+    let mut header = [0; 26];
+    reader.read_exact(&mut header).ok()?;
+    Header::from_bytes(&header).ok()?;
+    let color_len = read_len_field(reader, false).ok()?;
+    reader.seek(std::io::SeekFrom::Current(color_len as i64)).ok()?;
+    let len = read_len_field(reader, false).ok()?;
+    let resources = read_filtered_resources_from_reader(
+        reader, len, u32::MAX.into(), budget, cancelled, |id| id == res_ids::THUMBNAIL,
+    ).ok()?;
+    let mut data = resources.into_iter().next()?.data;
+    let thumb = Thumbnail::from_bytes(&data).ok()?;
+    if thumb.format != 1 || thumb.bits_per_pixel != 24 || thumb.planes != 1 || !thumb.data.starts_with(b"\xff\xd8") {
+        return None;
+    }
+    data.drain(..Thumbnail::HEADER_LEN);
+    Some(data)
+}
+
 fn read_filtered_resources_from_reader<R: std::io::Read + std::io::Seek>(
     reader: &mut R,
     res_len: u64,
     max_section_bytes: u64,
     budget: u64,
     cancelled: &AtomicBool,
+    keep: impl Fn(u16) -> bool,
 ) -> Result<Vec<ImageResource>, PsdImportError> {
     use std::io::SeekFrom;
     if res_len > max_section_bytes {
@@ -190,7 +215,7 @@ fn read_filtered_resources_from_reader<R: std::io::Read + std::io::Seek>(
                 offset: usize::try_from(data_start).unwrap_or(usize::MAX),
                 needed: usize::try_from(data_len).unwrap_or(usize::MAX),
             }))?;
-        if keep_flattened_resource(id) {
+        if keep(id) {
             let entry_bytes = (std::mem::size_of::<ImageResource>() as u64)
                 .saturating_add(name_len as u64)
                 .saturating_add(data_len);
@@ -1194,6 +1219,7 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
         limits.max_file_bytes,
         buffer_budget.saturating_sub(cm_data.len() as u64),
         cancelled,
+        keep_flattened_resource,
     )?;
     let res_data = encode_resources_section(&kept_resources);
     let kept_res_len_bytes = (res_data.len() as u32).to_be_bytes();

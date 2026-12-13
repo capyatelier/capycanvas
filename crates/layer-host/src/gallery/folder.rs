@@ -740,7 +740,10 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
         Box::pin(async move {
             if let Some(CachedThumbnail { image: Some(image), .. }) = self.thumbs.get_exact(id, modified_ms, bytes) {
                 #[cfg(target_arch = "wasm32")]
-                return Ok(ImageThumbSource::Encoded(super::StoreRead::Bytes(image.bytes.to_vec())));
+                return Ok(ImageThumbSource::Encoded(OpenedGalleryFile {
+                    name: id.entry.0.clone(), uri: String::new(), local_path: None, blob: None,
+                    bytes_data: Some(image.bytes.to_vec()), bytes: image.bytes.len() as u64, modified_ms,
+                }));
                 #[cfg(not(target_arch = "wasm32"))]
                 if let Ok(decoded) = image.decode() {
                     return Ok(ImageThumbSource::Cached(decoded));
@@ -748,12 +751,14 @@ impl<S: GalleryStore> GalleryBackend for FolderGallery<S> {
             }
             id.validate().map_err(GalleryBackendError::Invalid)?;
             self.ensure_readable(&id.folder).await?;
-            let too_large = |len: u64| len > crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES && crate::photo_reader::thumbnail_reads_whole_file(&id.entry.0);
-            if too_large(bytes) || !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
+            if !cloud_state_allows_read(self.store.probe_cloud(&id.folder, &id.entry.0).await) {
                 return Ok(ImageThumbSource::Unavailable);
             }
+            #[cfg(target_arch = "wasm32")]
+            let read = self.store.open_import_file(&id.folder, &id.entry.0).await?;
+            #[cfg(not(target_arch = "wasm32"))]
             let read = self.store.open_read(&id.folder, &id.entry.0).await?;
-            Ok(if too_large(read.len()) { ImageThumbSource::Unavailable } else { ImageThumbSource::Encoded(read) })
+            Ok(ImageThumbSource::Encoded(read))
         })
     }
 

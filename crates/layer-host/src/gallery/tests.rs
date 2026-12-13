@@ -1488,6 +1488,47 @@ fn every_openable_image_format_gets_a_tile_preview_even_past_the_thumbnail_pixel
 }
 
 #[test]
+fn large_photos_use_embedded_jpegs_and_a_bad_preview_falls_back_to_the_original() {
+    use libjpeg_turbo_rs::{Encoder, PixelFormat};
+    use psd_format::{ImageResource, PsdBuilder, Version, resources::{Thumbnail, ids}};
+    let primary = temp_dir("embedded-thumbs");
+    let cache = temp_dir("embedded-cache");
+    let backend = make_backend(&primary, None, &cache);
+    let small = Encoder::new(&[210, 40, 90].repeat(16 * 8), 16, 8, PixelFormat::Rgb).encode().unwrap();
+    let photo = |thumb: &[u8]| {
+        let mut exif = b"II\x2a\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\x1a\0\0\0".to_vec();
+        exif.extend_from_slice(b"\x02\0\x01\x02\x04\0\x01\0\0\0\x38\0\0\0\x02\x02\x04\0\x01\0\0\0");
+        exif.extend_from_slice(&(thumb.len() as u32).to_le_bytes());
+        exif.extend_from_slice(&[0; 4]);
+        exif.extend_from_slice(thumb);
+        Encoder::new(&[30, 90, 160].repeat(48 * 32), 48, 32, PixelFormat::Rgb).exif_data(&exif).encode().unwrap()
+    };
+    let layered = |version| PsdBuilder::new(48, 32).version(version)
+        .resource(ImageResource::new(ids::THUMBNAIL, Thumbnail::jfif_bytes(16, 8, &small).unwrap()))
+        .to_bytes().unwrap();
+    for (name, bytes) in [("Big.jpg", photo(&small)), ("Big.psd", layered(Version::Psd)), ("Big.psb", layered(Version::Psb))] {
+        let mut file = fs::File::create(primary.join(name)).unwrap();
+        file.write_all(&bytes).unwrap();
+        file.set_len(65 << 20).unwrap();
+    }
+    fs::write(primary.join("Fallback.jpg"), photo(&small[..12])).unwrap();
+    let listing = block(backend.list(1_000)).unwrap();
+    assert_eq!(listing.importables.len(), 4);
+    for file in listing.importables {
+        let preview = block(backend.read_image_source(&file.id, file.modified_ms, file.bytes)).unwrap()
+            .decode(crate::photo_reader::local_preview).unwrap_or_else(|| panic!("{}", file.file_name()));
+        let expected = match file.file_name() {
+            "Big.jpg" => [8, 16],
+            "Fallback.jpg" => [32, 48],
+            _ => [16, 8],
+        };
+        assert_eq!(preview.size(), expected, "{}", file.file_name());
+    }
+    let _ = fs::remove_dir_all(primary);
+    let _ = fs::remove_dir_all(cache);
+}
+
+#[test]
 fn clip_thumbnails_come_from_the_embedded_preview_of_large_files_and_large_canvases() {
     use std::io::{Seek, SeekFrom, Write};
     let primary = temp_dir("clip-thumbs-primary");
@@ -1495,7 +1536,7 @@ fn clip_thumbnails_come_from_the_embedded_preview_of_large_files_and_large_canva
     let backend = make_backend(&primary, None, &cache);
     let sample = layer_psd::clip::test_clip_sample();
     let head_end = 40 + u64::from_be_bytes(sample[32..40].try_into().unwrap()) as usize;
-    let padding = crate::photo_reader::THUMBNAIL_MAX_FILE_BYTES;
+    let padding = 256u64 << 20;
     let mut big = fs::File::create(primary.join("Big.clip")).unwrap();
     big.write_all(&sample[..head_end]).unwrap();
     big.write_all(b"CHNKExta").unwrap();

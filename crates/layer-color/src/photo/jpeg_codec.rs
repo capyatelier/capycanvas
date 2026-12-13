@@ -23,11 +23,8 @@ fn remaining(input: &mut impl Seek) -> Result<u64, String> {
     Ok(end.saturating_sub(origin))
 }
 
-pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>, String> {
-    let length = remaining(input)?;
+fn segment(input: &mut impl Read) -> Result<(u8, Vec<u8>), String> {
     let mut byte = [0u8; 2];
-    input.read_exact(&mut byte).map_err(err)?;
-    let mut metadata = 0u64;
     loop {
         input.read_exact(&mut byte[..1]).map_err(err)?;
         if byte[0] != 0xff {
@@ -44,6 +41,33 @@ pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>
         let size = u16::from_be_bytes(byte).checked_sub(2).ok_or("Invalid JPEG marker")? as usize;
         let mut segment = vec![0; size];
         input.read_exact(&mut segment).map_err(err)?;
+        return Ok((code, segment));
+    }
+}
+
+pub fn jpeg_thumbnail(input: impl Read) -> Option<Vec<u8>> {
+    let mut input = input.take(128 << 10);
+    let mut signature = [0; 2];
+    input.read_exact(&mut signature).ok()?;
+    if signature != JPEG_SIGNATURE { return None; }
+    loop {
+        let (code, data) = segment(&mut input).ok()?;
+        match code {
+            0xe1 if data.starts_with(b"Exif\0\0") => return super::metadata::jpeg_thumbnail(&data[6..]),
+            0xda | 0xd9 => return None,
+            _ => {}
+        }
+    }
+}
+
+pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>, String> {
+    let length = remaining(input)?;
+    let mut byte = [0u8; 2];
+    input.read_exact(&mut byte).map_err(err)?;
+    let mut metadata = 0u64;
+    loop {
+        let (code, segment) = segment(input)?;
+        let size = segment.len();
         match code {
             0xe0..=0xef if super::jpeg_markers::gain_map(code, &segment) => return Ok(None),
             0xe0..=0xef => metadata += size as u64,

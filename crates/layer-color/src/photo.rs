@@ -40,6 +40,7 @@ mod orientation;
 mod png_io;
 mod sink;
 pub use sink::PhotoPreview;
+pub use jpeg_codec::jpeg_thumbnail;
 pub(crate) use gainmap::GainMapMetadata;
 pub use gainmap::{GainMapEncodeOptions, GainMapFormat, GainMapPreview, GainMapRender, preview_gainmap_rows, write_gainmap_rows};
 pub use hdr_png::{HdrPreview, preview_hdr_rows, write_hdr_png_rows};

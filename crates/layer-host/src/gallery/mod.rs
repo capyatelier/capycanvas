@@ -436,15 +436,18 @@ pub struct StoreWriteMeta {
 
 pub enum ImageThumbSource {
     Cached(GalleryDecodedThumb),
+    #[cfg(not(target_arch = "wasm32"))]
     Encoded(StoreRead),
+    #[cfg(target_arch = "wasm32")]
+    Encoded(OpenedGalleryFile),
     Unavailable,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl ImageThumbSource {
     pub fn decode(self, decode: crate::photo_reader::PreviewDecoder) -> Option<layer_core::package::preview::Preview> {
         let (limits, cancelled) = (layer_ui::photo_decode_limits(), std::sync::atomic::AtomicBool::new(false));
         match self {
-            #[cfg(not(target_arch = "wasm32"))]
             Self::Encoded(StoreRead::File { mut file, .. }) => crate::photo_reader::thumbnail(&mut file, decode, limits, &cancelled).ok(),
             Self::Encoded(StoreRead::Bytes(encoded)) => crate::photo_reader::thumbnail(&mut std::io::Cursor::new(encoded), decode, limits, &cancelled).ok(),
             Self::Cached(_) | Self::Unavailable => None,

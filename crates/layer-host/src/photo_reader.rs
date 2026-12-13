@@ -22,21 +22,18 @@ pub fn local_preview(input: &mut dyn Input, limits: DecodeLimits, cancelled: &At
     layer_color::photo::read_photo_preview(input, limits, PREVIEW_BOUND, cancelled)
 }
 
-pub const THUMBNAIL_MAX_FILE_BYTES: u64 = 64 << 20;
 const THUMBNAIL_MAX_SOURCE_BYTES: usize = 256 << 20;
 const THUMBNAIL_MAX_JPEG_WORKING_BYTES: usize = 768 << 20;
 const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
 const PREVIEW_BOUND: u32 = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
 
-pub fn thumbnail_reads_whole_file(name: &str) -> bool {
-    cfg!(target_arch = "wasm32") || !name.rsplit_once('.').is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("clip"))
-}
-
 pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
+    active(cancelled)?;
     let mut magic = [0; 8];
     input.read_exact(&mut magic).map_err(|e| e.to_string())?;
     input.rewind().map_err(|e| e.to_string())?;
-    let working = if magic.starts_with(b"\xff\xd8") { THUMBNAIL_MAX_JPEG_WORKING_BYTES } else { THUMBNAIL_MAX_SOURCE_BYTES };
+    let jpeg = magic.starts_with(b"\xff\xd8");
+    let working = if jpeg { THUMBNAIL_MAX_JPEG_WORKING_BYTES } else { THUMBNAIL_MAX_SOURCE_BYTES };
     let limits = DecodeLimits {
         source_bytes: import_limits.source_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
         codec_bytes: import_limits.codec_bytes.min(working),
@@ -46,16 +43,38 @@ pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: D
         let png = layer_psd::clip::read_clip_canvas_preview(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
         return rgba(decode(&mut std::io::Cursor::new(png), limits, cancelled)?);
     }
-    if layer_psd::sniff_psd(&magic) {
+    let psd = layer_psd::sniff_psd(&magic);
+    let embedded = if jpeg {
+        layer_color::photo::jpeg_thumbnail(BufReader::new(&mut *input))
+    } else if psd {
+        let budget = limits.source_bytes.min(layer_core::package::preview::MAX_PREVIEW_BYTES);
+        layer_psd::import::read_psd_thumbnail(&mut &mut *input, budget as u64, cancelled)
+    } else {
+        None
+    };
+    if let Some(bytes) = embedded {
+        let small = DecodeLimits { dimension: limits.dimension.min(PREVIEW_BOUND * 2), ..limits };
+        if let Ok(preview) = decode(&mut std::io::Cursor::new(bytes), small, cancelled) {
+            return rgba(preview);
+        }
+    }
+    active(cancelled)?;
+    if psd {
+        input.rewind().map_err(|e| e.to_string())?;
         let layered_limits = layer_psd::PsdImportLimits {
             project: layer_core::ProjectLimits { dimension: limits.dimension, raster_bytes: limits.source_bytes as u64, ..layer_core::ProjectLimits::for_import() },
             memory_budget: Some(layer_core::MemoryBudget::process()),
-            max_file_bytes: THUMBNAIL_MAX_FILE_BYTES,
+            max_file_bytes: limits.source_bytes as u64,
             ..Default::default()
         };
         let composite = layer_psd::import_psd_flattened_image_from_reader(&mut &mut *input, &layered_limits, cancelled).map_err(|e| e.to_string())?;
         return preview(&composite.image, cancelled);
     }
+    let length = input.seek(std::io::SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    if length > limits.source_bytes.min(limits.codec_bytes) as u64 {
+        return Err("The encoded image exceeds the thumbnail budget".into());
+    }
+    input.rewind().map_err(|e| e.to_string())?;
     rgba(decode(input, limits, cancelled)?)
 }
 pub fn preview(source: &layer_core::color::source::SourceImage, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {

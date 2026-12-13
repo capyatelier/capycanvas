@@ -77,6 +77,39 @@ impl<'a> Tiff<'a> {
         })
     }
 }
+pub(super) fn jpeg_thumbnail(bytes: &[u8]) -> Option<Vec<u8>> {
+    let tiff = Tiff::new(bytes, "Invalid EXIF thumbnail").ok()?;
+    let first = tiff.u32(4).ok()? as usize;
+    let next = first.checked_add(2 + 12 * usize::from(tiff.u16(first).ok()?))?;
+    let second = tiff.u32(next).ok()? as usize;
+    if second == 0 || second == first { return None; }
+    let count = usize::from(tiff.u16(second).ok()?);
+    let entries = second.checked_add(2)?;
+    let (mut offset, mut length, mut orientation) = (None, None, None);
+    for at in (entries..entries.checked_add(count * 12)?).step_by(12) {
+        if tiff.u32(at + 4).ok()? != 1 { continue; }
+        match (tiff.u16(at).ok()?, tiff.u16(at + 2).ok()?) {
+            (0x0201, exif::LONG) => offset = Some(tiff.u32(at + 8).ok()? as usize),
+            (0x0202, exif::LONG) => length = Some(tiff.u32(at + 8).ok()? as usize),
+            (exif::ORIENTATION, exif::SHORT) => orientation = Some(tiff.u16(at + 8).ok()?),
+            _ => {}
+        }
+    }
+    let start = offset?;
+    let jpeg = bytes.get(start..start.checked_add(length?)?)?.strip_prefix(b"\xff\xd8")?;
+    let orientation = orientation.or_else(|| exif(bytes).ok().map(|m| m.orientation))?;
+    let mut out = vec![0xff, 0xd8];
+    if orientation != 1 {
+        let tags = Directories { image: vec![Entry::short(exif::ORIENTATION, orientation)], ..Default::default() }.encode().ok()?;
+        out.extend_from_slice(b"\xff\xe1");
+        out.extend_from_slice(&u16::try_from(tags.len() + 8).ok()?.to_be_bytes());
+        out.extend_from_slice(b"Exif\0\0");
+        out.extend_from_slice(&tags);
+    }
+    out.extend_from_slice(jpeg);
+    Some(out)
+}
+
 pub(super) fn exif(bytes: &[u8]) -> Result<Exif, String> {
     let tiff = Tiff::new(
         bytes.strip_prefix(b"Exif\0\0").unwrap_or(bytes),

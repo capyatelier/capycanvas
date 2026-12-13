@@ -86,10 +86,10 @@ pub(crate) struct LoadedThumb {
 }
 
 #[cfg(any(target_arch = "wasm32", test))]
-fn image_thumbnail_worker_job(mut encoded: Vec<u8>) -> Result<Vec<u8>, String> {
-    let bound = encoded.pop().and_then(|shift| 1u32.checked_shl(shift.into())).ok_or("Invalid thumbnail size")?;
-    let preview = ImageThumbSource::Encoded(layer_host::gallery::StoreRead::Bytes(encoded))
-        .decode(layer_host::photo_reader::local_preview).ok_or("The image could not be read")?;
+fn image_thumbnail_worker_job(mut input: impl layer_host::photo_reader::Input, bound: u32) -> Result<Vec<u8>, String> {
+    let preview = layer_host::photo_reader::thumbnail(
+        &mut input, layer_host::photo_reader::local_preview, layer_ui::photo_decode_limits(), &AtomicBool::new(false),
+    )?;
     let GalleryDecodedThumb { mut rgba, width, height } = fit_thumb(decoded_thumb_from_preview(&preview), bound).ok_or("Invalid thumbnail")?;
     rgba.extend_from_slice(preview.encoded());
     rgba.extend_from_slice(&width.to_le_bytes());
@@ -2850,14 +2850,22 @@ impl OwnerRuntime {
             return;
         }
         #[cfg(target_arch = "wasm32")]
-        if let (Some(worker), ImageThumbSource::Encoded(layer_host::gallery::StoreRead::Bytes(mut encoded))) = (&self.gallery.import_worker, source) {
-            encoded.push(bound.ilog2() as u8);
-            worker.request(|| false, image_thumbnail_worker_job, encoded, move |outcome| {
-                reply(thumb, match outcome {
-                    Outcome::Done(bytes) => worker_thumb(bytes),
+        if let (Some(worker), ImageThumbSource::Encoded(mut opened)) = (&self.gallery.import_worker, source)
+            && let Some(file) = (self.services.gallery_file_handle())(&mut opened).or_else(|| opened_gallery_handle(opened))
+        {
+            worker.request_file(
+                || false,
+                |request, file| {
+                    let bound = u32::from_le_bytes(request.try_into().map_err(|_| "Invalid thumbnail size")?);
+                    let meta = image_thumbnail_worker_job(file, bound)?;
+                    Ok(ctk_runtime::platform::WorkerFileOutput { meta, buffers: Vec::new() })
+                },
+                bound.to_le_bytes().to_vec(), psd_worker::worker_input_file(&file),
+                move |outcome| reply(thumb, match outcome {
+                    Outcome::Done(output) => worker_thumb(output.meta),
                     Outcome::Cancelled | Outcome::Failed(_) => None,
-                });
-            });
+                }),
+            );
             return;
         }
         self.finish_gallery_thumb(thumb, bound, None);
@@ -10804,9 +10812,8 @@ mod tests {
         let preview = Preview::from_rgba([512, 256], [128, 56, 14, 255].repeat(512 * 256).into()).unwrap();
         for count in [1, 96, 97, 260, 512, 10_000] {
             let bound = thumb_bound(count);
-            let mut input = preview.encoded().to_vec();
-            input.push(bound.ilog2() as u8);
-            let loaded = worker_thumb(image_thumbnail_worker_job(input).unwrap()).unwrap();
+            let input = std::io::Cursor::new(preview.encoded().as_ref());
+            let loaded = worker_thumb(image_thumbnail_worker_job(input, bound).unwrap()).unwrap();
             let pixels = loaded.pixels;
             assert_eq!([pixels.width, pixels.height], [bound, bound / 2]);
             assert!(pixels.rgba.len() * count <= THUMB_TEXTURE_BYTES);
