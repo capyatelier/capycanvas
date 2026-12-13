@@ -10,7 +10,7 @@ use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::{
-    BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement,
+    BrushBlendMode, BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement,
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
 };
 use layer_psd::clip::container::parse_exta_blocks;
@@ -561,6 +561,9 @@ pub fn read_sut(
         }
         if let Some(fl) = num("brushflow").filter(|v| (0.0..=100.0).contains(v)) {
             settings.insert("flow".into(), (fl / 100.0) as f32);
+        }
+        if num("compositemode") == Some(2.0) && num("brushusewatercolor") == Some(0.0) && num("brushusewatercolor2").is_none_or(|v| v == 0.0) {
+            settings.insert("blend_mode".into(), BrushBlendMode::Multiply as u8 as f32);
         }
         if ["flickerreduction", "flickerreductionbyspeed", "brushuserevision", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0)) {
             settings.insert("smoothing_strength".into(), 0.0);

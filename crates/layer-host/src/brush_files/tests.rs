@@ -739,6 +739,25 @@ fn clip_studio_ends_that_change_nothing_do_not_taper() {
 }
 
 #[test]
+fn dry_clip_studio_brushes_keep_multiply() {
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Dry", "Mixing", "Other"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, CompositeMode INTEGER, BrushUseWaterColor INTEGER)",
+            [(1, 2, 0), (2, 2, 1), (3, 31, 0)].into_iter().map(|(id, mode, mixing)| vec![SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Int(mode), SqlValue::Int(mixing)]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "blend.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let blend = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        let base = brush.base_preset().unwrap() as u32;
+        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().rendering.blend_mode
+    };
+    assert_eq!((blend("Dry"), blend("Mixing"), blend("Other")), (BrushBlendMode::Multiply, BrushBlendMode::Normal, BrushBlendMode::Normal));
+}
+
+#[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});
