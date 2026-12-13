@@ -1302,6 +1302,7 @@ pub(crate) fn import_built_psd_file(
     limits: &PsdImportLimits,
     decoded_merged: Option<&[u8]>,
     clip_extras: &[Vec<crate::clip::map::ClipLayerExtra>],
+    has_timeline: bool,
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     preflight_header(&file.header, limits)?;
@@ -1318,7 +1319,7 @@ pub(crate) fn import_built_psd_file(
         false,
         decoded_merged,
         false,
-        &SkippedResourceExtras::default(),
+        &SkippedResourceExtras { timeline: has_timeline, ..SkippedResourceExtras::default() },
         clip_extras,
         cancelled,
     )

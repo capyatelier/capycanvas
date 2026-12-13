@@ -319,6 +319,7 @@ struct TestLayer {
     frame_mipmap: i64,
     has_3d: bool,
     expression_color: Option<[i64; 3]>,
+    animation_uuid: Option<&'static str>,
 }
 
 impl TestLayer {
@@ -353,6 +354,7 @@ impl TestLayer {
             frame_mipmap: 0,
             has_3d: false,
             expression_color: None,
+            animation_uuid: None,
         }
     }
 
@@ -395,11 +397,15 @@ impl TestLayer {
         ]
         .into_iter()
         .chain((0..3).map(|i| self.expression_color.map_or(SqlValue::Null, |color| SqlValue::Int(color[i]))))
+        .chain([
+            SqlValue::Int(i64::from(self.animation_uuid.is_some())),
+            self.animation_uuid.map_or(SqlValue::Null, |uuid| SqlValue::Text(uuid.into())),
+        ])
         .collect()
     }
 }
 
-const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER)";
+const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT)";
 
 struct ClipBuilder {
     unit: i64,
@@ -414,6 +420,7 @@ struct ClipBuilder {
     offscreens: Vec<(i64, Vec<u8>, Vec<u8>)>,
     extas: Vec<(Vec<u8>, Vec<u8>)>,
     vector_layer_ids: Vec<i64>,
+    tables: Vec<(&'static str, &'static str, Vec<Vec<SqlValue>>)>,
 }
 
 impl ClipBuilder {
@@ -431,6 +438,7 @@ impl ClipBuilder {
             offscreens: Vec::new(),
             extas: Vec::new(),
             vector_layer_ids: Vec::new(),
+            tables: Vec::new(),
         }
     }
 
@@ -503,10 +511,73 @@ impl ClipBuilder {
                 self.vector_layer_ids.into_iter().map(|id| vec![SqlValue::Int(id)]).collect(),
             ));
         }
+        tables.extend(self.tables);
         let sqli = test_database(&tables);
         let refs: Vec<(&[u8], Vec<u8>)> = self.extas.iter().map(|(k, v)| (k.as_slice(), v.clone())).collect();
         make_clip_file(&sqli, &refs)
     }
+}
+
+fn mixer_string(strings: &mut Vec<String>, text: &str) -> [u8; 4] {
+    let at = strings.iter().position(|s| s == text).unwrap_or_else(|| {
+        strings.push(text.into());
+        strings.len() - 1
+    });
+    (at as u32).to_le_bytes()
+}
+
+fn mixer_node(strings: &mut Vec<String>, name: &str, kind: &str, attrs: &[(&str, &str)], value: Vec<u8>, children: Vec<Vec<u8>>) -> Vec<u8> {
+    let attrs_at = 20 + value.len();
+    let mut out = [16, attrs_at, attrs_at + 4 + 8 * attrs.len()].iter().flat_map(|&v| (v as u32).to_le_bytes()).collect::<Vec<_>>();
+    out.extend(mixer_string(strings, name));
+    out.extend(mixer_string(strings, kind));
+    out.extend(value);
+    out.extend((attrs.len() as u32).to_le_bytes());
+    for (key, val) in attrs {
+        out.extend(mixer_string(strings, key));
+        out.extend(mixer_string(strings, val));
+    }
+    out.extend((children.len() as u32).to_le_bytes());
+    out.extend(children.concat());
+    out
+}
+
+type CelClip<'a> = ([f64; 3], &'a [(f64, &'a str)]);
+
+fn cel_track_mixer(clips: &[CelClip<'_>]) -> Vec<u8> {
+    let mut strings = Vec::new();
+    let number = |strings: &mut Vec<String>, name: &str, v: f64| mixer_node(strings, name, "Double", &[], v.to_le_bytes().to_vec(), Vec::new());
+    let mut clip_nodes = Vec::new();
+    for &([start, end, motion_start], keys) in clips {
+        let span = |strings: &mut Vec<String>, name: &str, from: f64| {
+            let children = vec![number(strings, "Start", from), number(strings, "End", from + end - start), number(strings, "Rate", 60.0)];
+            mixer_node(strings, name, "null", &[], Vec::new(), children)
+        };
+        let (time, motion) = (span(&mut strings, "TimeClip", start), span(&mut strings, "MotionClip", motion_start));
+        let mut frames = (keys.len() as u32).to_le_bytes().to_vec();
+        let mut tags = frames.clone();
+        for &(frame, tag) in keys {
+            frames.extend(frame.to_le_bytes());
+            tags.extend(mixer_string(&mut strings, tag));
+        }
+        let curve_children = vec![mixer_node(&mut strings, "Frame", "Double[]", &[], frames, Vec::new()), mixer_node(&mut strings, "Tag", "String[]", &[], tags, Vec::new())];
+        let curve = mixer_node(&mut strings, "FCurve", "null", &[("Type", "ImageCelName")], Vec::new(), curve_children);
+        let info = mixer_node(&mut strings, "AnimInfo", "null", &[], Vec::new(), vec![curve]);
+        clip_nodes.push(mixer_node(&mut strings, "ActionNodeClip", "null", &[("Name", "")], Vec::new(), vec![time, motion, info]));
+    }
+    let general = mixer_node(&mut strings, "General", "null", &[], Vec::new(), clip_nodes);
+    let root = mixer_node(&mut strings, "celsysdocument", "null", &[], Vec::new(), vec![general]);
+    let mut doc = b"cmt 0110binc\0\0\0\0".to_vec();
+    doc.extend((strings.len() as u32).to_le_bytes());
+    for text in &strings {
+        doc.push(text.len() as u8);
+        doc.extend(text.as_bytes());
+    }
+    doc.extend(root);
+    let zlib = zip_compress(&doc);
+    let mut packed = (zlib.len() as u32).to_le_bytes().to_vec();
+    packed.extend(zlib);
+    packed
 }
 
 fn make_filter_blob(index: u32, payload: &[u8]) -> Vec<u8> {
@@ -1589,6 +1660,48 @@ fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
     let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
     assert_eq!(items, [(ReportKind::UnsupportedLayerPixels, Some("Screentone"))]);
     assert_eq!(ReportKind::UnsupportedLayerPixels.group(), ReportGroup::NotImported);
+}
+
+#[test]
+fn animation_folders_show_the_cel_at_the_saved_frame_and_count_the_timeline() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut walk = TestLayer::base(2, "Walk");
+    walk.folder = 1;
+    walk.first_child = 3;
+    walk.next = 5;
+    walk.animation_uuid = Some("aa-01");
+    let mut walk_a = TestLayer::base(3, "A");
+    walk_a.next = 4;
+    let walk_b = TestLayer::base(4, "B");
+    let mut blink = TestLayer::base(5, "Blink");
+    blink.folder = 1;
+    blink.first_child = 6;
+    blink.animation_uuid = Some("bb-02");
+    let mut open_eyes = TestLayer::base(6, "Open");
+    open_eyes.next = 7;
+    let closed_eyes = TestLayer::base(7, "Closed");
+    b.layers = vec![root, walk, walk_a, walk_b, blink, open_eyes, closed_eyes];
+    let key = b"extrnlid0000000000000000000000000000000a".to_vec();
+    b.extas.push((key.clone(), cel_track_mixer(&[([0.0, 6.0, 0.0], &[(0.0, "A")]), ([6.0, 60.0, 0.0], &[(0.0, "B"), (6.0, "A")])])));
+    b.tables.push(("TimeLine", "CREATE TABLE TimeLine(MainId INTEGER, FrameRate REAL, CurrentFrame REAL)", vec![vec![SqlValue::Int(1), SqlValue::Real(24.0), SqlValue::Real(4.0)]]));
+    b.tables.push((
+        "Track",
+        "CREATE TABLE Track(MainId INTEGER, TrackKind INTEGER, LayerUuidWithTrack BLOB, TrackActionMixer2 BLOB)",
+        vec![vec![SqlValue::Int(1), SqlValue::Int(2000), SqlValue::Blob(vec![0xaa, 0x01]), SqlValue::Blob(key)]],
+    ));
+
+    let outcome = import_psd_bytes(&b.build(), "walk.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let mut visible: Vec<_> = outcome.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.visible)).collect();
+    visible.sort();
+    assert_eq!(visible, [
+        ("A".into(), false), ("B".into(), true), ("Blink".into(), true),
+        ("Closed".into(), false), ("Open".into(), true), ("Walk".into(), true),
+    ]);
+    assert_eq!(outcome.report.extras.timeline, 1);
 }
 
 #[test]

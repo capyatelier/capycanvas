@@ -22,6 +22,7 @@ use psd_format::{
     ImageResource, LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData,
     PsdError, PsdFile, ReadAt, Rect, ResolutionInfo, SectionType, TaggedBlock, Version,
     VersionedDescriptor,
+    compression::zip_decompress_up_to,
     descriptor::{Id, UnicodeString, Value as DescValue},
     layer::CHANNEL_TRANSPARENCY,
     resources::{VersionInfo, ids as res_ids},
@@ -63,6 +64,7 @@ pub struct BuiltClipPsd {
     pub file: PsdFile,
     pub decoded_merged: Option<Vec<u8>>,
     pub layer_extras: Vec<Vec<ClipLayerExtra>>,
+    pub has_timeline: bool,
 }
 
 struct ClipCanvas { width: u32, height: u32, dpi: Option<f64>, root_folder: i64 }
@@ -76,6 +78,7 @@ struct ClipLayer {
     draw_color_enable: i64, draw_color_rgb: [i64; 3], draw_color_sub_rgb: [i64; 3], paper_fill: bool,
     filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
     frame_mipmap: i64, has_text: bool, has_vector_fields: bool, has_3d: bool, shows_black_only: bool,
+    animation_uuid: Option<Vec<u8>>,
 }
 
 struct ClipMetadata {
@@ -86,6 +89,8 @@ struct ClipMetadata {
     mipmap_offscreen: HashMap<i64, i64>,
     offscreen: HashMap<i64, (Vec<u8>, Vec<u8>)>,
     vector_layers: HashSet<i64>,
+    cel_tracks: HashMap<Vec<u8>, Vec<u8>>,
+    saved_seconds: Option<f64>,
     retained_bytes: u64,
 }
 
@@ -209,6 +214,8 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
                 || col_i(&lt, r, "VectorNormalBalloonIndex").unwrap_or(0) > 0,
             has_3d: col_on(&lt, r, "Layer3DObjectInfo") || col_on(&lt, r, "Layer3DModelData") || col_on(&lt, r, "Layer3DLayerInfo"),
             shows_black_only: [col_i(&lt, r, "LayerColorTypeIndex"), col_i(&lt, r, "LayerColorTypeBlackChecked"), col_i(&lt, r, "LayerColorTypeWhiteChecked")] == [Some(1), Some(1), Some(0)],
+            animation_uuid: (col_i(&lt, r, "AnimationFolder").unwrap_or(0) != 0)
+                .then(|| take_s(&lt, r, "LayerUuid").unwrap_or_default().bytes().filter_map(|c| char::from(c).to_digit(16)).map(|d| d as u8).collect::<Vec<_>>().as_chunks::<2>().0.iter().map(|[hi, lo]| (hi << 4) | lo).collect()),
         };
         let kept = [&layer.filter_info, &layer.gradation_info, &layer.effect_info].into_iter().flatten().map(Vec::len).sum::<usize>() + layer.name.len();
         admission.charge_retained(kept as u64)?;
@@ -260,7 +267,107 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
     if let Some(tbl) = db.table_limited("VectorObjectList", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
         for r in &tbl.rows { if let Some(id) = col_i(&tbl, r, "LayerId") { vector_layers.insert(id); } }
     }
-    Ok(ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_layers, retained_bytes })
+    let mut cel_tracks = HashMap::new();
+    if let Some(mut tbl) = db.table_limited("Track", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
+        for mut row in std::mem::take(&mut tbl.rows) {
+            if col_i(&tbl, &row, "TrackKind") != Some(2000) { continue; }
+            if let (Some(uuid), Some(mixer)) = (take_b(&tbl, &mut row, "LayerUuidWithTrack"), take_b(&tbl, &mut row, "TrackActionMixer2")) {
+                admission.charge_retained((uuid.len() + mixer.len()) as u64)?;
+                retained_bytes += (uuid.len() + mixer.len()) as u64;
+                cel_tracks.insert(uuid, mixer);
+            }
+        }
+    }
+    let saved_seconds = db.table_limited("TimeLine", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
+        .and_then(|tbl| tbl.rows.first().map(|r| col_f(&tbl, r, "CurrentFrame").unwrap_or(0.0) / col_f(&tbl, r, "FrameRate").unwrap_or(0.0)))
+        .map(|seconds| if seconds.is_finite() { seconds } else { 0.0 });
+    Ok(ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_layers, cel_tracks, saved_seconds, retained_bytes })
+}
+
+struct MixerNode<'a> { name: &'a [u8], attrs: Vec<(&'a [u8], &'a [u8])>, numbers: Vec<f64>, tags: Vec<&'a [u8]>, children: Vec<MixerNode<'a>> }
+
+impl MixerNode<'_> {
+    fn child(&self, name: &[u8]) -> Option<&Self> { self.children.iter().find(|c| c.name == name) }
+    fn number(&self, name: &[u8]) -> Option<f64> { self.child(name)?.numbers.first().copied() }
+}
+
+fn le_u32(data: &[u8], at: usize) -> Option<usize> { Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize) }
+
+fn parse_mixer_node<'a>(data: &'a [u8], at: usize, strings: &[&'a [u8]], depth: usize) -> Option<(MixerNode<'a>, usize)> {
+    let field = |off: usize| at.checked_add(le_u32(data, at.checked_add(off)?)?);
+    let (kind_at, attrs_at, children_at) = (field(0)?, field(4)?, field(8)?);
+    let string = |bytes: &[u8], at: usize| strings.get(le_u32(bytes, at)?).copied();
+    let (kind, raw) = (string(data, kind_at)?, data.get(kind_at.checked_add(4)?..attrs_at)?);
+    let items = |width: usize| raw.get(4..).unwrap_or_default().chunks_exact(width).take(le_u32(raw, 0).unwrap_or(0));
+    let numbers = match kind {
+        b"Double" => raw.as_chunks::<8>().0.iter().take(1).map(|b| f64::from_le_bytes(*b)).collect(),
+        b"Double[]" => items(8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or_default())).collect(),
+        _ => Vec::new(),
+    };
+    let tags = if kind == b"String[]" { items(4).map(|b| string(b, 0)).collect::<Option<_>>()? } else { Vec::new() };
+    let attrs = data.get(attrs_at.checked_add(4)?..)?.as_chunks::<8>().0.iter().take(le_u32(data, attrs_at)?).map(|p| Some((string(p, 0)?, string(p, 4)?))).collect::<Option<_>>()?;
+    let (mut children, mut end) = (Vec::new(), children_at.checked_add(4)?);
+    for _ in 0..le_u32(data, children_at)? {
+        if depth >= 32 { return None; }
+        let (child, next) = parse_mixer_node(data, end, strings, depth + 1)?;
+        children.push(child);
+        end = next;
+    }
+    Some((MixerNode { name: string(data, at.checked_add(12)?)?, attrs, numbers, tags, children }, end))
+}
+
+fn saved_cel(doc: &[u8], seconds: f64) -> Option<Option<Vec<u8>>> {
+    let data = doc.strip_prefix(b"cmt 0110binc")?;
+    let (mut pos, mut strings) = (8usize, Vec::new());
+    for _ in 0..le_u32(data, 4)? {
+        let len = usize::from(*data.get(pos)?);
+        strings.push(data.get(pos + 1..pos + 1 + len)?);
+        pos += 1 + len;
+    }
+    let (root, _) = parse_mixer_node(data, pos, &strings, 0)?;
+    for clip in root.child(b"General")?.children.iter().filter(|c| c.name == b"ActionNodeClip") {
+        let (time, motion) = (clip.child(b"TimeClip")?, clip.child(b"MotionClip")?);
+        let (start, rate) = (time.number(b"Start")?, time.number(b"Rate")?);
+        let tick = seconds * rate + 1e-6;
+        if tick < start || tick >= time.number(b"End")? { continue; }
+        let local = motion.number(b"Start")? + (tick - start) / rate * motion.number(b"Rate")?;
+        let curve = clip.child(b"AnimInfo")?.children.iter().find(|c| c.name == b"FCurve" && c.attrs.contains(&(b"Type".as_slice(), b"ImageCelName".as_slice())))?;
+        let frames = &curve.child(b"Frame")?.numbers;
+        return Some(curve.child(b"Tag")?.tags.iter().zip(frames).take_while(|(_, frame)| **frame <= local).last().map(|(tag, _)| tag.to_vec()));
+    }
+    Some(None)
+}
+
+fn read_mixer(index: &ClipIndex, source: &dyn ReadAt, key: &[u8], admission: &ClipAdmission, cancelled: &AtomicBool) -> Result<Option<Vec<u8>>, PsdImportError> {
+    let Some(&(offset, len)) = index.exta.get(key) else { return Ok(None) };
+    admission.check_working(len)?;
+    let packed = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
+    let limit = usize::try_from(admission.remaining().saturating_sub(len)).unwrap_or(usize::MAX);
+    Ok(packed.get(4..).and_then(|zlib| zip_decompress_up_to(zlib, limit).ok()))
+}
+
+fn show_one_cel_per_animation_folder(meta: &mut ClipMetadata, index: &ClipIndex, source: &dyn ReadAt, admission: &ClipAdmission, cancelled: &AtomicBool) -> Result<(), PsdImportError> {
+    let folders: Vec<(i64, Option<Vec<u8>>)> = meta.layers.values()
+        .filter_map(|l| l.animation_uuid.as_ref().map(|uuid| (l.first_child, meta.cel_tracks.get(uuid).cloned())))
+        .collect();
+    for (first_child, mixer) in folders {
+        check_cancelled(cancelled)?;
+        let saved = match (mixer, meta.saved_seconds) {
+            (Some(key), Some(seconds)) => read_mixer(index, source, &key, admission, cancelled)?.and_then(|doc| saved_cel(&doc, seconds)),
+            _ => None,
+        };
+        let (mut cur, mut seen, mut shown) = (first_child, HashSet::new(), false);
+        while cur != 0 && seen.insert(cur) {
+            let Some(cel) = meta.layers.get_mut(&cur) else { break };
+            if shown || saved.as_ref().is_some_and(|name| name.as_deref() != Some(cel.name.as_bytes())) {
+                cel.visibility &= !1;
+            } else {
+                shown = true;
+            }
+            cur = cel.next_index;
+        }
+    }
+    Ok(())
 }
 
 fn collect_ordered_layers(meta: &ClipMetadata, max_layers: usize, max_depth: usize) -> Result<Vec<OrderedEntry>, PsdImportError> {
@@ -764,6 +871,8 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
     let mut meta = parse_metadata(&sqli, limits, &mut admission, cancelled)?;
     drop(sqli);
     admission.release_retained(sqli_len);
+    show_one_cel_per_animation_folder(&mut meta, index, source, &admission, cancelled)?;
+    let has_timeline = meta.saved_seconds.is_some();
 
     let ordered = collect_ordered_layers(&meta, limits.project.layers, limits.max_nesting_depth)?;
     let max_dim = limits.project.dimension.min(layer_core::MAX_EXTENT);
@@ -839,7 +948,7 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
         global_layer_mask: None, global_blocks: Vec::new(), layer_mask_trailing: Vec::new(),
         image_data: ImageData::new(Compression::Raw, Vec::new()), write_as_psb: false,
     };
-    Ok(BuiltClipPsd { file, decoded_merged, layer_extras })
+    Ok(BuiltClipPsd { file, decoded_merged, layer_extras, has_timeline })
 }
 
 fn placed_rect(bmp: &DecodedClipBitmap, dx: i64, dy: i64) -> Rect {

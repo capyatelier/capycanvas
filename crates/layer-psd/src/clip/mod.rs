@@ -36,7 +36,7 @@ pub fn import_clip_source(source: Source, source_name: &str, limits: &PsdImportL
 fn import_clip_read_at(source: &dyn ReadAt, source_name: &str, limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<PsdImportOutcome, PsdImportError> {
     let index = container::scan_source(source, limits.max_file_bytes, cancelled)?;
     let built = map::build_psd_from_clip(source, &index, limits, cancelled)?;
-    import_built_psd_file(&built.file, source_name, limits, built.decoded_merged.as_deref(), &built.layer_extras, cancelled)
+    import_built_psd_file(&built.file, source_name, limits, built.decoded_merged.as_deref(), &built.layer_extras, built.has_timeline, cancelled)
 }
 
 pub fn import_clip_flattened_image_bytes(bytes: &[u8], limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {
