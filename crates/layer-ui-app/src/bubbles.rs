@@ -408,15 +408,32 @@ mod tests {
         let center = snap0.bubble_placements.iter().find(|b| b.id == id).unwrap().center;
         let point = [center[0] + local[0], center[1] + local[1]];
         let mut host = WorkspaceHost::new();
-        host.update_snapshot(snap0, 0);
+        host.update_snapshot(snap0.clone(), 0);
         let built = host.build_scene(vp, 1., Some(true), 0);
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Custom(draw) if draw.rect.x < 0. && draw.rect.y < 0.)
             && layer_ui_kit::color_shaders::is_color_control_cmd(c, layer_ui_kit::color_shaders::ColorControlKind::HdrArc)));
-        for phase in [ContactPhase::Down, ContactPhase::Up] {
-            let update = host.pointer_event(phase, PointerButton::Primary, point, vp, 2_000_000);
+        let thumb = |built: &crate::BuiltScene, snapshot: &UiSnapshot| {
+            let at = snapshot.bubbles.iter().find(|b| b.view.id == id).unwrap().color.as_ref().unwrap().intensity.point;
+            built.scene.display_list.commands.iter().filter_map(|c| match c {
+                DrawCmd::QuadSdf { rect, shape: ctk_scene::ShapeKind::Circle, border_width, .. } if *border_width == 2.
+                    && (rect.x + rect.width * 0.5 - at[0]).hypot(rect.y + rect.height * 0.5 - at[1]) < 0.01 => Some(rect.width * 0.5 - 1.),
+                _ => None,
+            }).collect::<Vec<_>>()
+        };
+        let resting = thumb(&built, &snap0);
+        let mut held = snap0.clone();
+        for (phase, t) in [(ContactPhase::Down, 2_000_000), (ContactPhase::Up, 600_000_000)] {
+            let update = host.pointer_event(phase, PointerButton::Primary, point, vp, t);
             assert!(update.ui_actions().any(|action| matches!(action,
                 UiAction::Bubble { action: BubbleAction::Intensity { id: bid, phase: emitted, .. } } if *bid == id && *emitted == phase)));
             for action in update.into_ui_actions() { session.dispatch(action.clone()).unwrap(); }
+            if phase == ContactPhase::Down {
+                held = snap(&mut session, Some(&held), 2);
+                host.update_snapshot(held.clone(), t);
+                host.build_scene(vp, 1., Some(true), t);
+                let grown = thumb(&host.build_scene(vp, 1., Some(true), t + 500_000_000), &held);
+                assert!(matches!((&resting[..], &grown[..]), ([rest], [grown]) if (grown / rest - 1.2).abs() < 1e-3), "holding the arc grows its thumb: {resting:?} {grown:?}");
+            }
         }
     }
 

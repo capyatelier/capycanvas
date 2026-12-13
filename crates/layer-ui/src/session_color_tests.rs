@@ -1488,26 +1488,24 @@ fn history_chords_stay_on_the_pressed_color_surface() {
 }
 
 #[test]
-fn a_held_wheel_contact_publishes_the_paint_at_press_until_it_ends() {
+fn a_held_wheel_contact_publishes_the_paint_at_press_and_what_it_holds_until_it_ends() {
     let mut s = session(Platform::Gtk);
     s.dispatch(UiAction::Color { action: ColorAction::Shape { shape: ColorShape::Circle } }).unwrap();
-    let pick = |point| Some(ColorAction::PickWheel { part: ColorWheelPart::Field, point, size: 160. });
-    for (pointer, x, lift) in [(Some(PointerKind::Mouse), 50., None), (Some(PointerKind::Pen), 58., Some(0.)), (Some(PointerKind::Touch), 70., Some(44.))] {
-        for (end, y) in [(ContactPhase::Up, 88.), (ContactPhase::Cancel, 100.)] {
-            let before = s.state.colors.definition();
-            let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).by(pointer);
-            s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down, action: pick([92., 62.]) }).unwrap();
-            s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Move, action: pick([x, y]) }).unwrap();
-            let (held, hold) = s.scoped_color_hold().expect("a held contact is published");
-            assert_eq!((held, hold.before), (scope, before), "{pointer:?}");
-            let geometry = ColorWheelGeometry::new(160.).unwrap();
-            let clear = |lift: f32| geometry.compare_clear(lift);
-            let expected = lift.map(|lift| [x / 160., (y - clear(lift)) / 160.]);
-            assert!(match (hold.lifted, expected) { (None, None) => true, (Some(a), Some(b)) => (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3, _ => false }, "{pointer:?}: {:?} {expected:?}", hold.lifted);
-            s.dispatch(UiAction::ScopedColorContact { scope, phase: end, action: None }).unwrap();
-            assert_eq!(s.scoped_color_hold(), None, "{end:?} ends the hold");
+    let pick = |part, point| Some(ColorAction::PickWheel { part, point, size: 160. });
+    for (pointer, field) in [(Some(PointerKind::Mouse), ColorHeld::Field), (Some(PointerKind::Pen), ColorHeld::Field), (Some(PointerKind::Touch), ColorHeld::FingerField)] {
+        for (part, held, at) in [(ColorWheelPart::Field, field, [92., 62.]), (ColorWheelPart::Hue, ColorHeld::HueRing, [80., 6.])] {
+            for end in [ContactPhase::Up, ContactPhase::Cancel] {
+                let before = s.state.colors.definition();
+                let scope = ColorContactScope::new(1, s.color_edit_context(), ColorContactKind::Wheel).by(pointer);
+                s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down, action: pick(part, at) }).unwrap();
+                s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Move, action: pick(part, [at[0] - 6., at[1] + 3.]) }).unwrap();
+                assert_eq!(s.scoped_color_hold(), Some((scope, ColorHold { before, held })), "{pointer:?} {part:?}");
+                s.dispatch(UiAction::ScopedColorContact { scope, phase: end, action: None }).unwrap();
+                assert_eq!(s.scoped_color_hold(), None, "{end:?} ends the hold");
+            }
         }
     }
+    let pick = |point| pick(ColorWheelPart::Field, point);
     let scope = ColorContactScope::new(2, s.color_edit_context(), ColorContactKind::Wheel);
     s.dispatch(UiAction::ScopedColorContact { scope, phase: ContactPhase::Down, action: pick([92., 62.]) }).unwrap();
     s.dispatch(UiAction::Color { action: ColorAction::Select { slot: ColorSlot::Background } }).unwrap();

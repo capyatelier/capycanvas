@@ -27,13 +27,18 @@ component values and the selected swatch live in Rust
 ([`color.rs`](../../crates/layer-ui/src/color.rs)).
 
 While a pen, mouse or finger holds the wheel's field, hue ring or intensity
-arc, the field marker grows into a circle with the paint being chosen on top
-and the paint at the press below. It stays inside the hue ring.
-When a pen or finger would cover it, it rises just clear of the nib or above the
-touch; near the ring it slides inward around the contact to the nearest place
-that fits and keeps to that side, and a small marker stays on the exact pick. Lift or cancel shrinks it back as one color. The Color panel and
-the tool bubble's Color ring show it; Edit Color already shows Current and New.
-`ColorHold` and its placement live in Rust; the kit draws and animates it.
+arc, the field marker grows into one circle with the paint being chosen on top
+and the paint at the press below. Under a pen or mouse it stays centered on the
+pick. Under a finger its bottom edge stays one marker radius below the pick, so
+it grows upward and shrinks back down without moving that edge. Holding the hue
+ring or intensity arc keeps it on the marker, moved inward only as far as it
+takes to clear the hue ring by 4 px, and grows the held thumb a little. It
+springs open past full size and closes under the marker's size; a contact that
+ends early turns it back from its current size. Lift or cancel shrinks it back
+as one color. The Color panel and the tool bubble's Color ring show it; Edit
+Color already shows Current and New. `ColorHold` records what is held,
+`ColorWheelGeometry::compare_circle` places the circle, and the kit owns the
+spring and draws it.
 
 Foreground and background swatches use the shared slot context menu for Edit
 Color, Palettes and Swap. A secondary press, touch/pen hold or keyboard menu

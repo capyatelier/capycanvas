@@ -396,7 +396,8 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let (headroom, rendition) = wheel_display;
         let wheel_size = layout.wheel_size() * scale;
         let wheel = square_at([0.; 2], wheel_size);
-        paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition, ColorWheelHold { key: ctk::hash_key(("bubble-wheel", id)), hold: bubble.hold.as_ref() });
+        let hold = ColorWheelHold { key: ctk::hash_key(("bubble-wheel", id)), hold: bubble.hold.as_ref() };
+        let intensity_thumb = paint_color_wheel(ctx, theme, wheel, colors, headroom, rendition, hold);
         ctx.shaped_hit(wheel, ShapeKind::Circle, Radii::uniform(wheel_size * 0.5), idle_cursor, hit(BubblePart::Wheel { id }));
         if let Some(color) = &bubble.color {
             let intensity = &color.intensity;
@@ -411,7 +412,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
                 arc.radius * scale, arc.width * scale, angle, extent, extent, headroom, rendition.headroom]);
             paint_hdr_zero_tick_segment(ctx, theme, sp(intensity.zero[0]), sp(intensity.zero[1]));
             let gain = intensity.stops.exp2();
-            paint_color_marker(ctx, theme, sp(intensity.point), arc.marker_radius * scale,
+            paint_color_marker(ctx, theme, sp(intensity.point), arc.marker_radius * scale * intensity_thumb,
                 [base[0] * gain, base[1] * gain, base[2] * gain, 1.], headroom, rendition);
             let b = layout.bounds();
             bounds = bounds.union(Rect::new(b.x, b.y, b.width, b.height).scale(scale));

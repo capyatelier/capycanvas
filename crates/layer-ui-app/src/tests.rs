@@ -18455,10 +18455,10 @@ fn typed_brush_size_above_slider_max_in_brush_settings_keeps_slider_end_at_2048(
 }
 
 #[test]
-fn holding_the_color_wheel_grows_a_split_marker_and_lift_shrinks_it_whole() {
+fn holding_the_color_wheel_grows_a_split_marker_on_the_pick_and_lift_shrinks_it_whole() {
     let vp = [1600., 1000.];
     type Fill = ([f32; 2], f32, [f32; 4], Option<f32>);
-    let open = layer_ui_kit::CAPY_METRICS.motion.popup().open.as_nanos() as u64;
+    let (early, settled) = (30_000_000, 450_000_000);
     for (reduced, pen) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut session = test_session();
         let _ = session.dispatch(UiAction::Customize { action: CustomizationAction::SetPanelVisible { panel: Panel::Color, visible: true } });
@@ -18476,14 +18476,13 @@ fn holding_the_color_wheel_grows_a_split_marker_and_lift_shrinks_it_whole() {
                 let r = world_rect_of_cmd(&built.scene, *rect, *transform);
                 let center = [r.x + r.width * 0.5, r.y + r.height * 0.5];
                 let inside = (center[0] - wheel[0] - wheel[2] * 0.5).hypot(center[1] - wheel[1] - wheel[3] * 0.5) + r.width * 0.5 <= wheel[2] * 0.5;
-                (inside && r.width * 0.5 <= large + 0.01).then(|| (center, r.width * 0.5, *fill,
+                (inside && r.width * 0.5 <= large * 2. - small).then(|| (center, r.width * 0.5, *fill,
                     clip.and_then(|clip| built.scene.clips.resolved(clip, &built.scene.transforms)).map(|(clip, _)| clip.max_y())))
             }
             _ => None,
         }).collect() };
         let near = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]) < 0.5;
         let press = [wheel[0] + wheel[2] * 0.62, wheel[1] + wheel[3] * 0.4];
-        let lifted = if pen { [press[0], press[1] - large - 4.] } else { press };
         let mut step = |host: &mut WorkspaceHost, session: &mut UiSession<DummyRenderer>, out: crate::UiEventOutcome, t: u64| {
             for action in out.into_ui_actions() { session.dispatch(action).unwrap(); }
             snap = snap_from(session, Some(&snap), t);
@@ -18497,30 +18496,30 @@ fn holding_the_color_wheel_grows_a_split_marker_and_lift_shrinks_it_whole() {
         let marker = held.brush.colors.wheel_marker(&geom);
         let marker = [wheel[0] + marker[0], wheel[1] + marker[1]];
         assert!(near(marker, press), "{marker:?} {press:?}");
-        let [start, mid, end] = [1_000_000, 1_000_000 + open / 2, 1_000_000 + open].map(|t| circles(&host.build_scene(vp, 1., Some(true), t)));
+        let [start, mid, end] = [1_000_000, 1_000_000 + early, 1_000_000 + settled].map(|t| circles(&host.build_scene(vp, 1., Some(true), t)));
         let growing = |fills: &[Fill]| fills.iter().filter(|fill| fill.1 > small + 0.01).map(|fill| (fill.0, fill.1)).next();
-        if reduced { assert!(growing(&start).is_some_and(|(at, radius)| near(at, lifted) && (radius - large).abs() < 0.01), "{pen}: {start:?}"); }
+        if reduced { assert!(growing(&start).is_some_and(|(at, radius)| near(at, press) && (radius - large).abs() < 0.01), "{pen}: {start:?}"); }
         else {
             assert_eq!(growing(&start), None, "{pen}: {start:?}");
             let (at, radius) = growing(&mid).unwrap_or_else(|| panic!("{pen}: {mid:?}"));
-            let (rise, growth) = ((press[1] - at[1]) / (press[1] - lifted[1]).max(1.), (radius - small) / (large - small));
-            assert!(growth > 0.01 && growth < 0.99 && (at[0] - press[0]).abs() < 0.5 && (if pen { (rise - growth).abs() < 0.01 } else { near(at, press) }), "{pen}: it rises as it grows: {rise} {growth} {mid:?}");
+            assert!(near(at, press) && radius < large - 0.5, "{pen}: it grows on the pick: {mid:?}");
         }
-        let split: Vec<_> = end.iter().filter(|fill| near(fill.0, lifted) && (fill.1 - large).abs() < 0.01).collect();
+        let split: Vec<_> = end.iter().filter(|fill| near(fill.0, press) && (fill.1 - large).abs() < 0.05).collect();
         let [&(_, _, below, panel), &(_, _, above, Some(clip))] = split[..] else { panic!("{pen}: the paint at press below the live paint: {end:?}") };
         assert_ne!(below, above);
-        assert!((clip - lifted[1]).abs() < 0.01 && panel.is_none_or(|panel| panel >= lifted[1] + large), "{pen}: the live paint fills the top half: {end:?}");
-        let pick = end.iter().any(|fill| near(fill.0, press) && (fill.1 - small).abs() < 0.01 && fill.2 == above);
-        assert_eq!(pick, pen, "{pen}: only a lifted circle leaves the marker on the pick: {end:?}");
-        let up = contact(&mut host, ContactPhase::Up, 400_000_000);
-        let released = step(&mut host, &mut session, up, 400_000_000);
+        assert!((clip - press[1]).abs() < 0.05 && panel.is_none_or(|panel| panel >= press[1] + large), "{pen}: the live paint fills the top half: {end:?}");
+        assert_eq!(end.iter().filter(|fill| near(fill.0, press)).count(), 2, "{pen}: one circle, no second marker on the pick: {end:?}");
+        let lift = 1_000_000 + settled;
+        let up = contact(&mut host, ContactPhase::Up, lift);
+        let released = step(&mut host, &mut session, up, lift);
         assert!(released.color_hold.is_none());
-        let shrinking = circles(&host.build_scene(vp, 1., Some(true), 400_000_000));
+        let shrinking = circles(&host.build_scene(vp, 1., Some(true), lift));
         let whole: Vec<_> = shrinking.iter().filter(|fill| near(fill.0, press) && fill.1 > small - 0.01).collect();
-        assert!(matches!(whole[..], [&(_, radius, fill, _)] if fill == above && (radius - if reduced { small } else { large }).abs() < 0.01), "{pen}: lift shrinks the kept paint whole on the pick: {shrinking:?}");
-        let settled = circles(&host.build_scene(vp, 1., Some(true), 400_000_000 + open));
-        assert!(growing(&settled).is_none(), "{pen}: {settled:?}");
-        let (again, quick, second) = (600_000_000, 600_000_000 + open / 2, [wheel[0] + wheel[2] * 0.45, wheel[1] + wheel[3] * 0.55]);
+        assert!(matches!(whole[..], [&(_, radius, fill, _)] if fill == above && (radius - if reduced { small } else { large }).abs() < 0.05), "{pen}: lift shrinks the kept paint whole on the pick: {shrinking:?}");
+        let rested = circles(&host.build_scene(vp, 1., Some(true), lift + settled * 2));
+        assert!(growing(&rested).is_none(), "{pen}: {rested:?}");
+        let (again, second) = (lift + settled * 2 + 100_000_000, [wheel[0] + wheel[2] * 0.45, wheel[1] + wheel[3] * 0.55]);
+        let quick = again + early;
         let down = if pen { host.pen_event(ContactPhase::Down, second, vp, again) } else { host.pointer_event(ContactPhase::Down, PointerButton::Primary, second, vp, again) };
         step(&mut host, &mut session, down, again);
         host.build_scene(vp, 1., Some(true), again);

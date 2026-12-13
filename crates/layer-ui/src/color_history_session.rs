@@ -1,5 +1,5 @@
 use super::*;
-use crate::color::{ColorHistory, ColorHold, ColorHoldPlace, PaintPair};
+use crate::color::{ColorHeld, ColorHistory, ColorHold, PaintPair};
 use crate::interaction::{TouchGesture, TouchGestures};
 
 #[derive(Default)]
@@ -15,7 +15,7 @@ struct ColorHistoryContact {
     mask: bool,
     start: ColorState,
     scope: Option<ColorContactScope>,
-    place: ColorHoldPlace,
+    held: ColorHeld,
 }
 
 pub(super) fn paint_edit(action: &UiAction) -> Option<bool> {
@@ -85,29 +85,14 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.apply_brush()?;
         Ok((regions::BRUSH, false))
     }
-    fn hold_place(&self, previous: ColorHoldPlace, pointer: Option<crate::PointerKind>, point: [f32; 2], size: f32) -> ColorHoldPlace {
-        let lift = match pointer {
-            Some(crate::PointerKind::Touch) => self.eyedropper.finger_offset.map_or_else(|| crate::finger_loupe_offset(None, 1.), |offset| offset / self.surface_scale()),
-            Some(crate::PointerKind::Pen) => 0.,
-            _ => return ColorHoldPlace { lifted: None, ..previous },
-        };
-        let Some(geometry) = crate::ColorWheelGeometry::new(size) else { return ColorHoldPlace { lifted: None, ..previous } };
-        geometry.compare_place(self.state.display_colors().wheel_marker(&geometry), point, lift, previous)
-    }
     pub(super) fn track_color_hold(&mut self, action: &ColorAction) {
-        let Some(held) = self.color_history.contact.as_ref() else { return };
-        let place = match *action {
-            ColorAction::PickWheel { point, size, .. } => {
-                let pointer = held.scope.map_or_else(|| self.bubble_wheel_pointer(), ColorContactScope::pointer);
-                self.hold_place(held.place, pointer, point, size)
-            }
-            _ => ColorHoldPlace { lifted: None, ..held.place },
-        };
-        if let Some(held) = self.color_history.contact.as_mut() { held.place = place; }
+        let Some(scope) = self.color_history.contact.as_ref().map(|held| held.scope) else { return };
+        let held = ColorHeld::of(action, scope.map_or_else(|| self.bubble_wheel_pointer(), ColorContactScope::pointer));
+        if let Some(contact) = self.color_history.contact.as_mut() { contact.held = held; }
     }
     pub(crate) fn color_hold(&self, scope: Option<ColorContactScope>) -> Option<ColorHold> {
         let held = self.color_history.contact.as_ref().filter(|held| held.scope == scope && held.mask == self.paint_mask())?;
-        Some(ColorHold { before: held.start.definition(), lifted: held.place.lifted })
+        Some(ColorHold { before: held.start.definition(), held: held.held })
     }
     pub(crate) fn scoped_color_hold(&self) -> Option<(ColorContactScope, ColorHold)> {
         let held = self.color_history.contact.as_ref()?;
@@ -168,7 +153,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.end_color_contact();
                     let _ = self.commit_vector_color_scrub();
                 }
-                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope, place: ColorHoldPlace::default() });
+                self.color_history.contact = Some(ColorHistoryContact { mask, start: self.paints(mask).1.clone(), scope, held: ColorHeld::default() });
                 if !mask { self.begin_vector_color_scrub(); }
                 Ok((0, false))
             }
