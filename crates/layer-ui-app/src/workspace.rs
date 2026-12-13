@@ -1453,7 +1453,7 @@ mod tests {
             assert!(claimed.iter().any(|a| matches!(a, UiAction::Customize { action: CustomizationAction::ToggleColumnDrawer { .. } })), "the swipe opens the drawer");
             frame(&mut host, &mut session, &mut snapshot, claimed, t);
             let full = crate::drawers::find_drawer(&snapshot, id).and_then(|drawer| crate::drawers::resolve_drawer_placement(drawer, &snapshot.layout_input, viewport,
-                snapshot.is_float_document, &layer_ui_kit::CAPY_METRICS)).map(|placement| placement.bounds.width).unwrap();
+                crate::panels::color::hdr_paint(&snapshot), &layer_ui_kit::CAPY_METRICS)).map(|placement| placement.bounds.width).unwrap();
             let mut edges = Vec::new();
             for step in 1..=6 {
                 t += step_ms * 1_000_000;

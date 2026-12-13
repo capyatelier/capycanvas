@@ -26,6 +26,13 @@ are kept per paint, so neutral colors keep their hue. Hit testing, conversions,
 component values and the selected swatch live in Rust
 ([`color.rs`](../../crates/layer-ui/src/color.rs)).
 
+Tablet and desktop color drawers, and phone drawers in landscape, aim for a
+320-point wheel (`ContentDrawer::COLOR_WHEEL`), with Palettes below or beside
+it; portrait phone drawers span the phone's width. When the window is too short,
+the wheel shrinks first, down to 128; then Palettes shrink to two rows and
+scroll; then the wheel shrinks to the smallest size it can draw, and Palettes
+take what is left.
+
 While a pen, mouse or finger holds the wheel's field, hue ring or intensity
 arc, the field marker grows into one circle with the paint being chosen on top
 and the paint at the press below. Under a pen or mouse it stays centered on the

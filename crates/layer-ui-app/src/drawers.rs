@@ -6,7 +6,7 @@ use layer_ui::{
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, DockTabFrame, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_surface_clipped, paint_drawer_columns, panel_grip,
+    GlassState, DockTabFrame, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip,
 };
 use layer_ui_kit::{
     CAPY_METRICS,
@@ -17,6 +17,7 @@ use crate::{
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, HostState},
     panel_ctx::paint_mounted_panel,
+    panels::color::hdr_paint,
     property_nodes::PropertyTarget,
     retained::CapyPaintCtx,
     workspace::{DockTabMount, MountedDockSurface, WorkspacePart, compose_surface, paint_mounted_tabs},
@@ -31,14 +32,14 @@ pub(crate) fn find_drawer(snap: &UiSnapshot, id: DrawerId) -> Option<&ContentDra
 pub(crate) fn panel_body(drawers: &[PresentedDrawer], snap: &UiSnapshot, id: DrawerId, panel: Panel) -> Option<ctk_scene::Rect> {
     let drawer = find_drawer(snap, id)?;
     let frame = drawers.iter().find(|d| d.anchor == drawer.anchor)?;
-    let (_, bodies) = layer_ui_kit::components::surface::drawer_panel_bodies(&layer_ui_kit::CAPY_METRICS, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry);
+    let (_, bodies) = drawer_panel_bodies(&layer_ui_kit::CAPY_METRICS, drawer, &snap.layout.workspace.layout, &frame.placement, &frame.geometry, hdr_paint(snap));
     bodies.into_iter().find_map(|(shown, body)| (shown == panel).then_some(body))
 }
 pub use layer_ui_kit::components::surface::{drawer_slide_progress, resolve_drawer_placement};
 pub fn measure_column_drawers_action(snapshot: &UiSnapshot, viewport: [f32; 2]) -> UiAction {
     let measurements = snapshot.customization.column_drawers.iter().filter_map(|drawer| {
         let DrawerAnchor::Column { group, .. } = drawer.anchor else { return None };
-        let b = resolve_drawer_placement(drawer, &snapshot.layout_input, viewport, snapshot.is_float_document, &CAPY_METRICS)?.bounds;
+        let b = resolve_drawer_placement(drawer, &snapshot.layout_input, viewport, hdr_paint(snapshot), &CAPY_METRICS)?.bounds;
         let ok = [b.x, b.y, b.width, b.height].into_iter().all(f32::is_finite);
         (ok && b.width > 0.0 && b.height > 0.0).then_some(ColumnDrawerMeasurement { group, bounds: b })
     }).collect();
@@ -105,7 +106,7 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
     let torn_away = next.workspace_update.drag.is_some();
     let viewport = state.last_viewport;
     let place = |snap: &UiSnapshot, drawer: &ContentDrawer|
-        resolve_drawer_placement(drawer, &snap.layout_input, viewport, snap.is_float_document, &CAPY_METRICS);
+        resolve_drawer_placement(drawer, &snap.layout_input, viewport, hdr_paint(snap), &CAPY_METRICS);
     let current_swipe = state.drawer_swipe;
     let swiped = |id: DrawerId| current_swipe.filter(|swipe| swipe.id() == id);
     if let Some(snap) = previous.as_ref() {
@@ -182,9 +183,9 @@ pub(crate) fn presented_drawers(state: &HostState, next: Option<&UiSnapshot>, la
     let current = next.layout_input.with_layout(layout.unwrap_or(&next.layout.workspace.layout));
     let retiring = state.drawer_transitions.iter().filter_map(|(id, transition)| {
         let previous = transition.retiring.as_deref()?;
-        Some((find_drawer(previous, *id)?, previous.layout_input.with_layout(&previous.layout.workspace.layout), previous.is_float_document))
+        Some((find_drawer(previous, *id)?, previous.layout_input.with_layout(&previous.layout.workspace.layout), hdr_paint(previous)))
     });
-    all_drawers(next).map(|drawer| (drawer, current.clone(), next.is_float_document)).chain(retiring)
+    all_drawers(next).map(|drawer| (drawer, current.clone(), hdr_paint(next))).chain(retiring)
         .filter_map(|(drawer, input, hdr)| {
             let mut placement = resolve_drawer_placement(drawer, &input, viewport, hdr, &CAPY_METRICS)?;
             let full = placement.bounds;
@@ -260,8 +261,9 @@ impl MountedDockSurface {
                     }
                 }
 
-                paint_drawer_columns(out, theme, drawer, &snapshot.layout.workspace.layout,
-                    placement, geometry, |out, panel, body| {
+                let bodies = drawer_panel_bodies(&theme.metrics, drawer, &snapshot.layout.workspace.layout,
+                    placement, geometry, hdr_paint(snapshot));
+                paint_drawer_columns(out, theme, bodies, |out, panel, body| {
                         self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                         out.with_surface_motion(animating, |out| {
                             paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,

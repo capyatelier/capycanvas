@@ -18,8 +18,8 @@ a divider, and the saved palette. A second divider separates the footer, with th
 the left and the current color’s name, hex preview, and conditional EV on the
 right.
 
-- The minimum width is 242 logical pixels, fitting six 34-pixel swatch targets.
-  They grow to 40 pixels at 280. Wider panels add columns; after four rows, the grid scrolls;
+- Swatch targets stay about 34 logical pixels square. The minimum width of 242
+  fits six, and wider panels add columns; after four rows, the grid scrolls;
   shared sizing reserves two rows of minimum space to keep the in-place chooser usable
   with empty palettes. The saved grid scrolls within its allocated space, leaving
   the recent colors and footer outside that viewport.
@@ -78,7 +78,7 @@ The footer name and selector use the tool panels’ compact 26-pixel controls.
 Search and inline editing share their input background and padding; the + menu
 button is a 26-pixel square. Palette rows, color tiles and the + menu use the
 shared menu rows, separators and disabled states, with the same arrow-free
-presentation as Layers. Swatches grow from 34 to 40 pixels, with gaps of 4. Radius, text, and
+presentation as Layers. Swatches stay about 34 pixels square, with gaps of 4. Radius, text, and
 selection colors use existing panel theme values in both dock and drawer views.
 
 Fitted dock groups reserve the largest measured minimum body height among their

@@ -1161,7 +1161,7 @@ pub struct PanelMeasurement {
     pub scroll: Option<PanelScrollMeasurement>,
 }
 impl PanelMeasurement {
-    fn minimum_content_height(&self) -> f32 {
+    pub fn minimum_content_height(&self) -> f32 {
         self.minimum_height.unwrap_or_else(|| self.content_height_for_rows(1.))
     }
     fn content_height_for_rows(&self, rows: f32) -> f32 {
@@ -1298,7 +1298,7 @@ impl<'a> LayoutResolveInput<'a> {
     fn requests(&self,cache:&crate::panel_measurements::PanelMeasurementCache,result:&ResolvedLayout)->Vec<crate::PanelMeasurementRequest> {
         cache.identities.iter().map(|identity| {
             let width=result.groups.iter().find(|group|group.panels.contains(&identity.panel))
-                .map_or_else(||identity.panel.default_width(result.viewport[0]),|group|group.bounds.width);
+                .map_or_else(||crate::ContentDrawer::column_width(identity.panel,result.viewport[0]),|group|group.bounds.width);
             cache.request(identity,width)
         }).collect()
     }

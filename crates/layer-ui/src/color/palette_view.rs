@@ -8,13 +8,14 @@ pub struct PaletteGridLayout {
 }
 impl PaletteGridLayout {
     pub const GAP: i32 = 4;
+    pub const TILE: i32 = 34;
     pub const VIEWPORT_MIN_ROWS: usize = 2;
     pub const VIEWPORT_MAX_ROWS: usize = 4;
     pub fn new(width: i32) -> Self {
         let width = width.max(1);
-        let columns = ((width + Self::GAP) / (40 + Self::GAP)).max(6)
+        let columns = (((width + Self::GAP) as f32 / (Self::TILE + Self::GAP) as f32).round() as i32).max(6)
             .min(((width + Self::GAP) / (Self::GAP + 1)).max(1));
-        Self { columns, pitch: ((width + Self::GAP) / columns).clamp(Self::GAP + 1, 40 + Self::GAP), width }
+        Self { columns, pitch: ((width + Self::GAP) / columns).max(Self::GAP + 1), width }
     }
     pub fn rows_for_cells(self, cells: usize) -> usize {
         cells.div_ceil(self.columns as usize).max(1)
@@ -456,9 +457,13 @@ mod tests {
                 }
             }
         }
-        for (width, columns, pitch) in [(225, 6, 38), (226, 6, 38), (264, 6, 44), (396, 9, 44)] {
+        for (width, columns, pitch) in [(186, 6, 31), (225, 6, 38), (226, 6, 38), (261, 7, 37), (264, 7, 38), (348, 9, 39), (396, 11, 36)] {
             let grid = PaletteGridLayout::new(width);
             assert_eq!((grid.columns, grid.pitch), (columns, pitch));
+            for index in 0..grid.columns as usize {
+                let cell = grid.cell(index);
+                assert!((cell.width - cell.height).abs() <= 1., "{width}: {cell:?}");
+            }
         }
     }
     #[test]

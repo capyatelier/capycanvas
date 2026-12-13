@@ -561,12 +561,14 @@ impl PalettePanelRects {
     pub fn compute(body: Rect, hist_rows: usize, grid: PaletteGridLayout, swatches: usize, [selector, info]: [f32; 2], m: &CapyMetrics) -> Self {
         let pad = m.spacing.panel_inset;
         let (x, inner_w) = (body.x + pad, (body.width - pad * 2.0).max(crate::metrics::palettes::MIN_INNER_WIDTH));
-        let history = Rect::new(x, body.y + pad, inner_w, grid.height_for_rows(hist_rows) as f32);
-        let sep1_y = history.max_y() + m.spacing.md;
-        let scroll_y = sep1_y + m.spacing.separator + m.spacing.md;
         let footer_height = PaletteInfoRects::height(m);
         let foot_y = body.max_y() - pad - footer_height;
         let sep2_y = foot_y - m.spacing.md - m.spacing.separator;
+        let history_room = sep2_y - 2.0 * m.spacing.md - m.spacing.separator - (body.y + pad);
+        let fitting = ((history_room + PaletteGridLayout::GAP as f32) / grid.pitch as f32).floor().max(1.0) as usize;
+        let history = Rect::new(x, body.y + pad, inner_w, grid.height_for_rows(hist_rows.min(fitting)) as f32);
+        let sep1_y = history.max_y() + m.spacing.md;
+        let scroll_y = sep1_y + m.spacing.separator + m.spacing.md;
         let scroll_height = (sep2_y - m.spacing.md - scroll_y).max(0.).min(grid.preferred_viewport_height(swatches) as f32);
         let scroll_vp = Rect::new(x, scroll_y, inner_w, scroll_height);
         let available = (inner_w - m.spacing.sm).max(0.);
@@ -690,7 +692,8 @@ impl<'a> PalettePanelPaint<'a> {
     pub fn history_cells(&self) -> impl Iterator<Item = (Rect, PaletteCell<'a>)> + '_ {
         let cols = self.grid.columns as usize;
         let expand_index = cols.saturating_sub(1);
-        (0..cols * Self::history_rows(self.expanded)).map(move |slot| {
+        let rows = (self.rects.history.height.round() as i32 + PaletteGridLayout::GAP) / self.grid.pitch;
+        (0..cols * rows.max(1) as usize).map(move |slot| {
             let cell = if slot == expand_index {
                 PaletteCell::Expand { expanded: self.expanded }
             } else {
@@ -2893,6 +2896,18 @@ mod tests {
                 });
             }
         });
+    }
+
+    #[test]
+    fn expanded_recent_colors_stop_above_the_palette_footer() {
+        let m = &CapyTheme::dark_default().metrics;
+        for (height, rows) in [(150.0, 1), (193.0, 2), (400.0, 4)] {
+            let body = Rect::new(0.0, 0.0, 364.0, height);
+            let grid = PalettePanelRects::grid(body.width, m);
+            let rects = PalettePanelRects::compute(body, 4, grid, 18, [80.0, 80.0], m);
+            assert_eq!(rects.history.height, grid.height_for_rows(rows) as f32, "{height}");
+            assert!(rects.history_divider.max_y() + m.spacing.md <= rects.scroll_divider.y || rows == 1, "{height}: {:?} {:?}", rects.history_divider, rects.scroll_divider);
+        }
     }
 
     #[test]

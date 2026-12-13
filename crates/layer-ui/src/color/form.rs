@@ -72,7 +72,7 @@ fn color_ui(request: ColorUiRequest) -> Result<serde_json::Value, String> { colo
 
 #[test]
 fn palette_grid_transport_keeps_native_integer_rows_at_narrow_widths() {
-    for (width, columns, pitch) in [(226, 6, 38), (380, 8, 44)] {
+    for (width, columns, pitch) in [(226, 6, 38), (380, 10, 38)] {
         assert_eq!(color_ui(ColorUiRequest::PaletteGrid { width }).unwrap(),
             serde_json::json!({"columns":columns,"pitch":pitch,"gap":4}));
     }

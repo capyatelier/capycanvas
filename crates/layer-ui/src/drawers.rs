@@ -537,6 +537,18 @@ impl ToolbarControl {
 }
 
 impl ContentDrawer {
+    pub const COLOR_WHEEL: f32 = 320.;
+    fn color_width() -> f32 {
+        crate::ColorPanelLayout::stage_for_wheel(Self::COLOR_WHEEL)
+            .map_or(crate::PANEL_MIN_WIDTH, |stage| stage.ceil() + 2. * crate::PANEL_CONTENT_INSET)
+    }
+    pub(crate) fn column_width(panel: Panel, viewport_width: f32) -> f32 {
+        match panel {
+            Panel::Layers => crate::PANEL_MIN_WIDTH + crate::TILE_SIZE + crate::TILE_GAP,
+            Panel::Color | Panel::Palettes => Self::color_width(),
+            _ => panel.default_width(viewport_width),
+        }
+    }
     pub fn panels(&self) -> impl Iterator<Item = Panel> + '_ {
         self.columns.iter().flatten().copied().chain(self.layer_properties.map(|_| Panel::Properties))
     }
@@ -648,8 +660,7 @@ impl ContentDrawer {
                 if panels.contains(&Panel::ToolSettings) { 240. } else { 184. }
             }).collect();
         }
-        let width=|panel:&Panel| if *panel==Panel::Layers {crate::PANEL_MIN_WIDTH+crate::TILE_SIZE+crate::TILE_GAP}
-            else {panel.default_width(viewport_width)};
+        let width=|panel:&Panel| Self::column_width(*panel, viewport_width);
         if let Some(tabs) = &self.tabs {
             return vec![
                 tabs.panels
@@ -696,14 +707,13 @@ impl ContentDrawer {
             let portrait = phone.edge == Edge::Top;
             let available = if portrait { phone.bars[0].width } else { phone.work_area.width };
             let sets = (available - crate::PANEL_MIN_WIDTH - 8.).clamp(crate::BRUSH_SETS_MIN_WIDTH, 160.);
-            let stage = crate::ColorPanelLayout::stage_for_wheel(if portrait { 300. } else { 312. })?;
             let minimum_color = crate::ColorPanelLayout::stage_for_wheel(128.)?.ceil() + 2. * crate::PANEL_CONTENT_INSET;
             let color = self.columns.iter().position(|panels| panels.contains(&Panel::Color));
             let widths = self.columns.iter().map(|panels| panels.iter().map(|panel| match panel {
                 Panel::BrushSets | Panel::SculptSets | Panel::FilterTypes => sets,
                 Panel::Tools | Panel::Brushes => (available - sets - 8.).clamp(crate::TOOL_PANEL_MIN_WIDTH, crate::PANEL_MIN_WIDTH),
                 Panel::Layers => if portrait { available } else { 280. },
-                Panel::Color => if portrait { available } else { (stage + 2. * crate::PANEL_CONTENT_INSET).min((available - crate::PANEL_MIN_WIDTH - 8.).max(minimum_color)) },
+                Panel::Color => if portrait { available } else { Self::color_width().min((available - crate::PANEL_MIN_WIDTH - 8.).max(minimum_color)) },
                 Panel::Palettes if color.is_some() && portrait => available,
                 Panel::Palettes => crate::PANEL_MIN_WIDTH,
                 _ => panel.default_width(viewport[0]),
@@ -847,7 +857,8 @@ impl ContentDrawer {
                 bounds, anchor, direction, columns,
                 tab_presentations:self.tabs.as_ref().map_or_else(Vec::new,|tabs|layout.tab_presentations(tabs.group,bounds.width)),
             },
-            color: None, phone: None, available, viewport_height:viewport[1], options:options.is_some(),
+            color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
+            phone: None, available, viewport_height:viewport[1], options:options.is_some(),
             fits_content:self.compact || self.layer_properties.is_some(), layer_properties:self.layer_properties.is_some(),
         })
     }
@@ -877,11 +888,13 @@ impl DrawerMeasure {
     pub(crate) fn phone_layout(&self) -> Option<&crate::PhoneLayout> { self.phone.as_ref().map(|(phone, _, _)| phone) }
     pub fn color_fit(&self, heights: &[f32], fixed_height: f32, hdr: bool) -> Option<crate::ColorPanelFit> {
         let color = self.color?;
-        let (phone, viewport, _) = self.phone.as_ref()?;
         if heights.len() != self.placement.columns.len() { return None; }
         let stacked = self.placement.columns.windows(2).any(|pair| pair[1].y > pair[0].y);
         let other = if stacked { heights.iter().enumerate().filter(|(i, _)| *i != color).map(|(_, h)| *h + 8.).sum() } else { 0. };
-        let height = phone.drawer_area(*viewport).height;
+        let height = match &self.phone {
+            Some((phone, viewport, _)) => phone.drawer_area(*viewport).height,
+            None => self.bounds(f32::MAX).height,
+        };
         crate::ColorPanelLayout::fit_wheel(
             (self.placement.columns[color].width - 2. * crate::PANEL_CONTENT_INSET).max(0.),
             height, fixed_height + other, hdr, 128.,
@@ -902,9 +915,15 @@ impl DrawerMeasure {
             return Some(placement);
         }
         if heights.len()!=self.placement.columns.len() || !heights.iter().copied().all(f32::is_finite) {return None;}
+        let bounds = self.bounds(heights.iter().copied().fold(TILE_SIZE, f32::max));
+        let mut placement=self.placement.clone();
+        placement.bounds=bounds;
+        for column in &mut placement.columns {column.height=bounds.height;}
+        Some(placement)
+    }
+    fn bounds(&self, height: f32) -> Bounds {
         let DrawerPlacement {anchor,direction,bounds,..}=&self.placement;
         let anchor=*anchor; let direction=*direction; let width=bounds.width; let available=self.available;
-        let height = heights.iter().copied().fold(TILE_SIZE, f32::max);
         let height = if self.layer_properties { height.min(self.viewport_height * crate::LayerDrawerSizing::MAX_HEIGHT_FRACTION) } else { height };
         let horizontal_x = if self.options { anchor.x + anchor.width - width } else { anchor.x };
         let (x, y, height) = match direction {
@@ -935,16 +954,12 @@ impl DrawerMeasure {
                 )
             }
         };
-        let bounds = Bounds {
+        Bounds {
             x: x.clamp(available.x, available.x + available.width - width),
             y,
             width,
             height,
-        };
-        let mut placement=self.placement.clone();
-        placement.bounds=bounds;
-        for column in &mut placement.columns {column.height=bounds.height;}
-        Some(placement)
+        }
     }
 }
 
@@ -1124,6 +1139,33 @@ mod tests {
             assert_eq!(p.direction, Edge::Bottom);
             assert_eq!(p.bounds.y, height);
             contained(&p, VIEWPORT);
+        }
+    }
+
+    #[test]
+    fn a_color_drawer_aims_for_one_wheel_size_and_shrinks_the_wheel_to_fit() {
+        let mut layout = DockLayout::default();
+        layout.header.add(HeaderZone::Left, None, &[HeaderItem::Tool { control: ToolbarControl::Color }]).unwrap();
+        let id = layout.header.entries().find(|entry| entry.item == HeaderItem::Tool { control: ToolbarControl::Color }).unwrap().id;
+        layout.header_presentation = HeaderPresentation {
+            height: 48., items: vec![HeaderItemBounds { id, bounds: Bounds { x: 600., y: 6., width: 36., height: 36. } }],
+        };
+        let drawer = ContentDrawer::for_header(&layout, id).unwrap();
+        let input = crate::LayoutResolveInput::new(&layout, None);
+        let stage = crate::ColorPanelLayout::stage_for_wheel(ContentDrawer::COLOR_WHEEL).unwrap().ceil();
+        let fixed = 200. + 6. + 2. * crate::PANEL_CONTENT_INSET;
+        for hdr in [false, true] {
+            for (viewport, full) in [([1366., 1024.], true), ([1024., 1366.], true), ([1133., 744.], true), ([1280., 480.], false)] {
+                let measure = CustomizationState::default().drawer_measure(&drawer, &input, viewport).unwrap();
+                let mut heights = vec![240. + fixed];
+                let fit = measure.fit_color(&mut heights, 0, fixed, hdr).unwrap();
+                let p = measure.placement(&heights).unwrap();
+                assert_eq!(p.columns[0].width, stage + 2. * crate::PANEL_CONTENT_INSET, "{viewport:?}");
+                assert_eq!(fit.size == stage, full, "{viewport:?}/{hdr}: {}", fit.size);
+                assert!(fit.layout.wheel[2] >= if full { ContentDrawer::COLOR_WHEEL } else { 128. }, "{viewport:?}/{hdr}");
+                assert!(p.bounds.height + 0.001 >= fit.height + fixed, "{viewport:?}/{hdr}: {p:?}");
+                contained(&p, viewport);
+            }
         }
     }
 
@@ -1396,7 +1438,7 @@ mod tests {
                 .unwrap();
             let mut d = drawer(&layout);
             d.columns = vec![vec![Panel::Sizes, Panel::Layers], vec![Panel::Color]];
-            assert_eq!(d.column_widths(VIEWPORT[0]), [280., 242.]);
+            assert_eq!(d.column_widths(VIEWPORT[0]), [280., 364.]);
             let p = d.placement(&layout, VIEWPORT, &[500.0, 200.0]).unwrap();
             contained(&p, VIEWPORT);
             if matches!(p.direction, Edge::Left | Edge::Top) {

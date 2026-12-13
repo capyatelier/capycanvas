@@ -451,10 +451,15 @@ pub fn drawer_surface_clipped<T, O>(
 }
 
 fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel, metrics: &CapyMetrics) -> f32 {
+    drawer_body_heights(drawer, layout, panel, metrics)[1]
+}
+
+fn drawer_body_heights(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel, metrics: &CapyMetrics) -> [f32; 2] {
     let page = drawer.page_panel(panel);
-    let measured = layout.measurements.iter().find(|m| m.panel == page)
-        .map_or(metrics.drawer_min_body_height, |m| m.content_height);
-    measured.max(drawer.body_minimum_height(panel))
+    let [least, natural] = layout.measurements.iter().find(|m| m.panel == page)
+        .map_or([metrics.drawer_min_body_height; 2], |m| [m.minimum_content_height(), m.content_height]);
+    let floor = drawer.body_minimum_height(panel);
+    [least.min(natural).max(floor), natural.max(floor)]
 }
 
 pub fn resolve_drawer_placement(
@@ -474,7 +479,7 @@ pub fn resolve_drawer_placement(
 }
 
 pub fn drawer_panel_bodies(
-    m: &crate::CapyMetrics, drawer: &ContentDrawer, layout: &DockLayout, placement: &DrawerPlacement, geometry: &DrawerSurfaceGeometry,
+    m: &crate::CapyMetrics, drawer: &ContentDrawer, layout: &DockLayout, placement: &DrawerPlacement, geometry: &DrawerSurfaceGeometry, hdr: bool,
 ) -> (Vec<Rect>, Vec<(Panel, Rect)>) {
     let tab_h = if drawer.tabs.is_some() { m.tab_bar_height } else { 0.0 };
     let (rect, content_rect) = (geometry.rect, geometry.content);
@@ -490,11 +495,24 @@ pub fn drawer_panel_bodies(
         );
         columns.push(col);
         if panels.is_empty() || col.width < 1.0 || col.height < 1.0 { continue; }
-        let total = panels.iter().map(|&p| drawer_body_height(drawer, layout, p, m)).sum::<f32>().max(1.0);
+        let body = |panel| drawer_body_height(drawer, layout, panel, m);
         let available = (col.height - m.spacing.sm * panels.len().saturating_sub(1) as f32).max(0.0);
+        let color = panels.contains(&Panel::Color).then(|| {
+            let [least, beside] = panels.iter().filter(|&&p| p != Panel::Color)
+                .map(|&p| drawer_body_heights(drawer, layout, p, m)).fold([0.0; 2], |sum, h| [sum[0] + h[0], sum[1] + h[1]]);
+            let inset = 2.0 * m.spacing.panel_inset;
+            let wheel = layer_ui::ColorPanelLayout::fit_wheel(0.0, 0.0, 0.0, hdr, 128.0).map_or(0.0, |fit| fit.height.ceil() + inset);
+            let drawable = layer_ui::ColorPanelLayout::height_for_width(0.0, hdr).minimum + inset;
+            (beside, (available - beside).max(wheel.min(available - least)).max(drawable).min(available))
+        });
+        let total = panels.iter().map(|&p| body(p)).sum::<f32>().max(1.0);
         let mut y = col.y;
         for &panel in panels {
-            let height = available * drawer_body_height(drawer, layout, panel, m) / total;
+            let height = match color {
+                None => available * body(panel) / total,
+                Some((_, color)) if panel == Panel::Color => color,
+                Some((beside, color)) => body(panel) * ((available - color) / beside.max(1.0)).min(1.0),
+            };
             if height >= 1.0 { bodies.push((drawer.page_panel(panel), Rect::new(col.x, y, col.width, height))); }
             y += height + m.spacing.sm;
         }
@@ -503,11 +521,9 @@ pub fn drawer_panel_bodies(
 }
 
 pub fn paint_drawer_columns<T, O>(
-    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, drawer: &ContentDrawer, layout: &DockLayout,
-    placement: &DrawerPlacement, geometry: &DrawerSurfaceGeometry,
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, (columns, bodies): (Vec<Rect>, Vec<(Panel, Rect)>),
     mut paint: impl FnMut(&mut PaintCtx<'_, T, O>, Panel, Rect),
 ) {
-    let (columns, bodies) = drawer_panel_bodies(&theme.metrics, drawer, layout, placement, geometry);
     for col in columns.iter().skip(1) { drawer_column_divider(ctx, theme, col.x, col.y, col.height); }
     for (panel, body) in bodies { paint(ctx, panel, body); }
 }
@@ -759,6 +775,50 @@ mod tests {
         assert!(cutout.is_some());
         assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { radii, .. } if radii.has_negative())));
         let _ = (DrawerAnchor::Column { column: 0, group: 0, origin: Panel::Layers },);
+    }
+
+    #[test]
+    fn a_drawer_column_gives_the_wheel_what_palettes_leave_down_to_its_minimum() {
+        let m = &CapyTheme::dark_default().metrics;
+        let mut layout = layer_ui::DockLayout::default();
+        let scroll = layer_ui::PanelScrollMeasurement { fixed_height: 100.0, unit_height: 38.0 };
+        layout.measurements = [(Panel::Color, 240.0, None), (Panel::Palettes, 260.0, Some(scroll))].map(|(panel, content_height, scroll)| layer_ui::PanelMeasurement {
+            panel, tab_widths: [0.0; 2], content_height, minimum_height: None, scroll,
+        }).to_vec();
+        let least = layout.measurements[1].minimum_content_height();
+        assert_eq!(least, 176.0);
+        let drawer = ContentDrawer {
+            layer_properties: None, tool_set: None, sets_column: false, anchor: DrawerAnchor::Header { id: 1 },
+            columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false,
+        };
+        for hdr in [false, true] {
+            let wheel = layer_ui::ColorPanelLayout::fit_wheel(0.0, 0.0, 0.0, hdr, 128.0).unwrap();
+            assert!(wheel.layout.wheel[2] >= 128.0);
+            let wheel = wheel.height.ceil() + 2.0 * m.spacing.panel_inset;
+            let drawable = layer_ui::ColorPanelLayout::height_for_width(0.0, hdr).minimum + 2.0 * m.spacing.panel_inset;
+            for height in [600.0, wheel + 224.0, wheel + 104.0, drawable + least - 20.0, 120.0] {
+                let placement = DrawerPlacement {
+                    bounds: Bounds { x: 400.0, y: 54.0, width: 364.0, height },
+                    anchor: Bounds { x: 400.0, y: 6.0, width: 36.0, height: 36.0 },
+                    direction: Edge::Bottom,
+                    columns: vec![Bounds { x: 0.0, y: 0.0, width: 364.0, height }],
+                    tab_presentations: Vec::new(),
+                };
+                let geometry = DrawerSurfaceGeometry::resolve(&placement, placement.bounds, m).unwrap();
+                let (_, bodies) = drawer_panel_bodies(m, &drawer, &layout, &placement, &geometry, hdr);
+                let body = |panel| bodies.iter().find(|(p, _)| *p == panel).map(|(_, body)| *body);
+                let color = body(Panel::Color).expect("the wheel always keeps a drawable body");
+                let palettes = body(Panel::Palettes).map_or(0.0, |body| body.height);
+                let available = height - m.spacing.sm;
+                assert!(color.height >= drawable.min(available), "{hdr}/{height}: {bodies:?}");
+                assert!((color.height + palettes - available).abs() < 0.001 || palettes == 0.0 && color.height >= available, "{hdr}/{height}: {bodies:?}");
+                assert!(body(Panel::Palettes).is_none_or(|p| p.y >= color.max_y() + m.spacing.sm - 0.001), "{hdr}/{height}: {bodies:?}");
+                assert!(palettes <= 260.0 + 0.001, "{hdr}/{height}: {bodies:?}");
+                if available >= wheel + least { assert!(color.height >= wheel && palettes >= least - 0.001, "{hdr}/{height}: {bodies:?}"); }
+                if available >= wheel + 260.0 { assert_eq!(palettes, 260.0, "{hdr}/{height}"); }
+                if available >= drawable + least { assert!(palettes >= least - 0.001, "{hdr}/{height}: {bodies:?}"); }
+            }
+        }
     }
 
     #[test]
