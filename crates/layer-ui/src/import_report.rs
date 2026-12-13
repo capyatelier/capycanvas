@@ -269,6 +269,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_3D_WITHOUT_PIXELS),
             String::new(),
         ),
+        ImportReportKind::TransformedWithoutPixels => (
+            "transformed_without_pixels".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_TRANSFORMED_WITHOUT_PIXELS),
+            String::new(),
+        ),
         ImportReportKind::UnsupportedAdjustment { key } => (
             "unsupported_adjustment".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_UNSUPPORTED_ADJUSTMENT),
@@ -1249,6 +1254,13 @@ mod tests {
                     fonts: Vec::new(),
                 },
                 ImportReportItem {
+                    kind: ImportReportKind::TransformedWithoutPixels,
+                    occurrence_id: None,
+                    layer_name: Some("Scaled Pattern".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
                     kind: ImportReportKind::UnsupportedAdjustment { key: "blnc".into() },
                     occurrence_id: None,
                     layer_name: Some("Balance".into()),
@@ -1289,6 +1301,7 @@ mod tests {
         assert!(titles.contains(&"Vector layer without stored pixels"));
         assert!(titles.contains(&"Frame layer without stored pixels"));
         assert!(titles.contains(&"3D layer without stored pixels"));
+        assert!(titles.contains(&"Transformed layer without stored pixels"));
         assert!(titles.contains(&"Unsupported adjustment"));
         assert!(titles.contains(&"Unsupported fill layer"));
         for row in &view.sections[0].rows {

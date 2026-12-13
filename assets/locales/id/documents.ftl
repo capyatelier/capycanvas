@@ -617,5 +617,6 @@ documents-import-report-tone-effect = Efek nada layar
 documents-import-report-vector-without-pixels = Lapisan vektor tanpa piksel tersimpan
 documents-import-report-frame-without-pixels = Lapisan bingkai tanpa piksel tersimpan
 documents-import-report-3d-without-pixels = Lapisan 3D tanpa piksel tersimpan
+documents-import-report-transformed-without-pixels = Lapisan yang ditransformasi tanpa piksel tersimpan
 documents-import-error-worker-unavailable = Impor latar belakang tidak tersedia di browser ini
 documents-import-report-fill-pattern = Pola

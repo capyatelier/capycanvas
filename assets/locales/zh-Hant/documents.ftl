@@ -471,5 +471,6 @@ documents-import-report-tone-effect = 網點效果
 documents-import-report-vector-without-pixels = 無已儲存像素的向量圖層
 documents-import-report-frame-without-pixels = 無已儲存像素的圖框圖層
 documents-import-report-3d-without-pixels = 無已儲存像素的 3D 圖層
+documents-import-report-transformed-without-pixels = 無已儲存像素的變形圖層
 documents-import-error-worker-unavailable = 此瀏覽器無法使用背景匯入
 documents-import-report-fill-pattern = 圖樣

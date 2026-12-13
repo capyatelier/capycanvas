@@ -1820,6 +1820,7 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::VectorWithoutPixels => Some(ReportKind::VectorWithoutPixels),
                     ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
                     ClipLayerExtra::ThreeDWithoutPixels => Some(ReportKind::ThreeDWithoutPixels),
+                    ClipLayerExtra::TransformedWithoutPixels => Some(ReportKind::TransformedWithoutPixels),
                     ClipLayerExtra::UnsupportedAdjustment(label) => {
                         Some(ReportKind::UnsupportedAdjustment { key: (*label).into() })
                     }

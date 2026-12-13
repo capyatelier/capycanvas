@@ -471,5 +471,6 @@ documents-import-report-tone-effect = Ton efekti
 documents-import-report-vector-without-pixels = Kayıtlı pikseli olmayan vektör katmanı
 documents-import-report-frame-without-pixels = Kayıtlı pikseli olmayan çerçeve katmanı
 documents-import-report-3d-without-pixels = Kayıtlı pikseli olmayan 3B katman
+documents-import-report-transformed-without-pixels = Kayıtlı pikseli olmayan dönüştürülmüş katman
 documents-import-error-worker-unavailable = Bu tarayıcıda arka planda içe aktarma kullanılamıyor
 documents-import-report-fill-pattern = Desen

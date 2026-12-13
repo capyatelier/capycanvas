@@ -468,5 +468,6 @@ documents-import-report-tone-effect = เอฟเฟกต์โทน
 documents-import-report-vector-without-pixels = เลเยอร์เวกเตอร์ที่ไม่มีพิกเซลบันทึกไว้
 documents-import-report-frame-without-pixels = เลเยอร์กรอบภาพที่ไม่มีพิกเซลบันทึกไว้
 documents-import-report-3d-without-pixels = เลเยอร์ 3D ที่ไม่มีพิกเซลบันทึกไว้
+documents-import-report-transformed-without-pixels = เลเยอร์ที่แปลงรูปแล้วที่ไม่มีพิกเซลบันทึกไว้
 documents-import-error-worker-unavailable = เบราว์เซอร์นี้ไม่รองรับการนำเข้าในพื้นหลัง
 documents-import-report-fill-pattern = ลวดลาย

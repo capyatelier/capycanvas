@@ -507,5 +507,6 @@ documents-import-report-tone-effect = Effetto retino
 documents-import-report-vector-without-pixels = Livello vettoriale senza pixel salvati
 documents-import-report-frame-without-pixels = Livello cornice senza pixel salvati
 documents-import-report-3d-without-pixels = Livello 3D senza pixel salvati
+documents-import-report-transformed-without-pixels = Livello trasformato senza pixel salvati
 documents-import-error-worker-unavailable = L’importazione in background non è disponibile in questo browser
 documents-import-report-fill-pattern = Pattern

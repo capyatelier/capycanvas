@@ -472,5 +472,6 @@ documents-import-report-tone-effect = 톤 효과
 documents-import-report-vector-without-pixels = 저장된 픽셀이 없는 벡터 레이어
 documents-import-report-frame-without-pixels = 저장된 픽셀이 없는 프레임 레이어
 documents-import-report-3d-without-pixels = 저장된 픽셀이 없는 3D 레이어
+documents-import-report-transformed-without-pixels = 저장된 픽셀이 없는 변형된 레이어
 documents-import-error-worker-unavailable = 이 브라우저에서는 백그라운드 가져오기를 사용할 수 없습니다
 documents-import-report-fill-pattern = 패턴

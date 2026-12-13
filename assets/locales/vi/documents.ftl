@@ -471,5 +471,6 @@ documents-import-report-tone-effect = Hiệu ứng tông chấm
 documents-import-report-vector-without-pixels = Lớp vector không có điểm ảnh lưu sẵn
 documents-import-report-frame-without-pixels = Lớp khung không có điểm ảnh lưu sẵn
 documents-import-report-3d-without-pixels = Lớp 3D không có điểm ảnh lưu sẵn
+documents-import-report-transformed-without-pixels = Lớp đã biến đổi không có điểm ảnh lưu sẵn
 documents-import-error-worker-unavailable = Trình duyệt này không hỗ trợ nhập nền
 documents-import-report-fill-pattern = Hoa văn

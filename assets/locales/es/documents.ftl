@@ -510,5 +510,6 @@ documents-import-report-tone-effect = Efecto de trama
 documents-import-report-vector-without-pixels = Capa vectorial sin píxeles guardados
 documents-import-report-frame-without-pixels = Capa de marco sin píxeles guardados
 documents-import-report-3d-without-pixels = Capa 3D sin píxeles guardados
+documents-import-report-transformed-without-pixels = Capa transformada sin píxeles guardados
 documents-import-error-worker-unavailable = La importación en segundo plano no está disponible en este navegador
 documents-import-report-fill-pattern = Motivo

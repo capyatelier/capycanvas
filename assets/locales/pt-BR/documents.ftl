@@ -510,5 +510,6 @@ documents-import-report-tone-effect = Efeito de retícula
 documents-import-report-vector-without-pixels = Camada vetorial sem pixels salvos
 documents-import-report-frame-without-pixels = Camada de quadro sem pixels salvos
 documents-import-report-3d-without-pixels = Camada 3D sem pixels salvos
+documents-import-report-transformed-without-pixels = Camada transformada sem pixels salvos
 documents-import-error-worker-unavailable = A importação em segundo plano não está disponível neste navegador
 documents-import-report-fill-pattern = Padrão

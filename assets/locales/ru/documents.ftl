@@ -479,5 +479,6 @@ documents-import-report-tone-effect = Эффект скринтона
 documents-import-report-vector-without-pixels = Векторный слой без сохранённых пикселей
 documents-import-report-frame-without-pixels = Слой рамки без сохранённых пикселей
 documents-import-report-3d-without-pixels = 3D-слой без сохранённых пикселей
+documents-import-report-transformed-without-pixels = Трансформированный слой без сохранённых пикселей
 documents-import-error-worker-unavailable = Фоновый импорт недоступен в этом браузере
 documents-import-report-fill-pattern = Узор

@@ -510,5 +510,6 @@ documents-import-report-tone-effect = Rasterton-Effekt
 documents-import-report-vector-without-pixels = Vektorebene ohne gespeicherte Pixel
 documents-import-report-frame-without-pixels = Rahmenebene ohne gespeicherte Pixel
 documents-import-report-3d-without-pixels = 3D-Ebene ohne gespeicherte Pixel
+documents-import-report-transformed-without-pixels = Transformierte Ebene ohne gespeicherte Pixel
 documents-import-error-worker-unavailable = Der Hintergrundimport ist in diesem Browser nicht verfügbar
 documents-import-report-fill-pattern = Muster

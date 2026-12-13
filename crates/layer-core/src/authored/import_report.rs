@@ -142,6 +142,7 @@ pub enum ImportReportKind {
     VectorWithoutPixels,
     FrameWithoutPixels,
     ThreeDWithoutPixels,
+    TransformedWithoutPixels,
     UnsupportedAdjustment {
         key: String,
     },
@@ -229,6 +230,7 @@ impl ImportReportKind {
             | Self::VectorWithoutPixels
             | Self::FrameWithoutPixels
             | Self::ThreeDWithoutPixels
+            | Self::TransformedWithoutPixels
             | Self::UnsupportedAdjustment { .. }
             | Self::UnsupportedFillWithoutPixels { .. }
             | Self::UnrecognizedLayerData { .. }
@@ -401,6 +403,9 @@ impl ImportReportKind {
             }
             Self::ThreeDWithoutPixels => {
                 map.insert("kind".into(), "three_d_without_pixels".into());
+            }
+            Self::TransformedWithoutPixels => {
+                map.insert("kind".into(), "transformed_without_pixels".into());
             }
             Self::UnsupportedAdjustment { key } => {
                 map.insert("kind".into(), "unsupported_adjustment".into());
@@ -603,6 +608,7 @@ impl ImportReportKind {
             "vector_without_pixels" => Self::VectorWithoutPixels,
             "frame_without_pixels" => Self::FrameWithoutPixels,
             "three_d_without_pixels" => Self::ThreeDWithoutPixels,
+            "transformed_without_pixels" => Self::TransformedWithoutPixels,
             "unsupported_adjustment" => Self::UnsupportedAdjustment {
                 key: req_str("key")?,
             },

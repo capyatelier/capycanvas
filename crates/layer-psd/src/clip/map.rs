@@ -57,6 +57,7 @@ pub enum ClipLayerExtra {
     VectorWithoutPixels,
     FrameWithoutPixels,
     ThreeDWithoutPixels,
+    TransformedWithoutPixels,
     UnsupportedAdjustment(&'static str),
 }
 
@@ -78,7 +79,7 @@ struct ClipLayer {
     draw_color_enable: i64, draw_color_rgb: [i64; 3], draw_color_sub_rgb: [i64; 3], paper_fill: bool,
     filter_info: Option<Vec<u8>>, gradation_info: Option<Vec<u8>>, effect_info: Option<Vec<u8>>,
     frame_mipmap: i64, has_text: bool, has_vector_fields: bool, has_3d: bool, shows_black_only: bool,
-    animation_uuid: Option<Vec<u8>>,
+    animation_uuid: Option<Vec<u8>>, timeline_mipmap: i64, timeline_offscr_x: i64, timeline_offscr_y: i64, resizable_mipmap: i64,
 }
 
 struct ClipMetadata {
@@ -92,6 +93,17 @@ struct ClipMetadata {
     cel_tracks: HashMap<Vec<u8>, Vec<u8>>,
     saved_seconds: Option<f64>,
     retained_bytes: u64,
+}
+
+impl ClipMetadata {
+    fn offscreen_of(&self, mipmap_id: i64) -> Option<&(Vec<u8>, Vec<u8>)> {
+        self.mipmap_base.get(&mipmap_id).and_then(|base| self.mipmap_offscreen.get(base)).and_then(|offscr| self.offscreen.get(offscr))
+    }
+
+    fn mipmap_extent(&self, mipmap_id: i64) -> Option<(&[u8], (u32, u32))> {
+        let (key, attr) = self.offscreen_of(mipmap_id)?;
+        parse_offscreen_attribute(attr).map(|attr| (key.as_slice(), (attr.width, attr.height)))
+    }
 }
 
 enum OrderedEntry { FolderStart, FolderEnd(i64), Leaf(i64) }
@@ -161,7 +173,7 @@ fn parse_canvas_from_db(db: &Database<'_>, admission: &mut ClipAdmission, cancel
 fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdmission, cancelled: &AtomicBool) -> Result<ClipMetadata, PsdImportError> {
     let budget = admission.budget;
     let db = crate::sqlite::open(sqli).ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio SQLite chunk is invalid".into())))?;
-    let (mut canvas, preview_png) = parse_canvas_from_db(&db, admission, cancelled)?;
+    let (canvas, preview_png) = parse_canvas_from_db(&db, admission, cancelled)?;
     preflight_header(&rgb_header(canvas.width, canvas.height, 3), limits)?;
 
     let mut lt = db.table_limited("Layer", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
@@ -197,6 +209,10 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             mask_offscr_x: col_i(&lt, r, "LayerMaskOffscrOffsetX").unwrap_or(0),
             mask_offscr_y: col_i(&lt, r, "LayerMaskOffscrOffsetY").unwrap_or(0),
             render_mipmap: col_i(&lt, r, "LayerRenderMipmap").unwrap_or(0),
+            timeline_mipmap: col_i(&lt, r, "TimeLineOriginalMipmap").unwrap_or(0),
+            timeline_offscr_x: col_i(&lt, r, "TimeLineRenderOriginalOffsetX").unwrap_or(0),
+            timeline_offscr_y: col_i(&lt, r, "TimeLineRenderOriginalOffsetY").unwrap_or(0),
+            resizable_mipmap: col_i(&lt, r, "ResizableOriginalMipmap").unwrap_or(0),
             mask_mipmap: col_i(&lt, r, "LayerLayerMaskMipmap").unwrap_or(0),
             frame_mipmap: col_i(&lt, r, "ComicFrameLineMipmap").unwrap_or(0),
             use_palette_color: col_i(&lt, r, "LayerUsePaletteColor").unwrap_or(0),
@@ -252,17 +268,6 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             }
         }
     }
-    let root_extent = layers.get(&canvas.root_folder)
-        .and_then(|root| mipmap_base.get(&root.render_mipmap))
-        .and_then(|base| mipmap_offscreen.get(base))
-        .and_then(|offscr| offscreen.get(offscr))
-        .and_then(|(_, attr)| parse_offscreen_attribute(attr))
-        .map(|attr| (attr.width, attr.height))
-        .filter(|&(w, h)| w > 0 && h > 0);
-    if let Some((width, height)) = root_extent && (width, height) != (canvas.width, canvas.height) {
-        preflight_header(&rgb_header(width, height, 3), limits)?;
-        (canvas.width, canvas.height) = (width, height);
-    }
     let mut vector_layers = HashSet::new();
     if let Some(tbl) = db.table_limited("VectorObjectList", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
         for r in &tbl.rows { if let Some(id) = col_i(&tbl, r, "LayerId") { vector_layers.insert(id); } }
@@ -281,7 +286,13 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
     let saved_seconds = db.table_limited("TimeLine", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
         .and_then(|tbl| tbl.rows.first().map(|r| col_f(&tbl, r, "CurrentFrame").unwrap_or(0.0) / col_f(&tbl, r, "FrameRate").unwrap_or(0.0)))
         .map(|seconds| if seconds.is_finite() { seconds } else { 0.0 });
-    Ok(ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_layers, cel_tracks, saved_seconds, retained_bytes })
+    let mut meta = ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_layers, cel_tracks, saved_seconds, retained_bytes };
+    let root_extent = meta.layers.get(&meta.canvas.root_folder).and_then(|root| meta.mipmap_extent(root.render_mipmap)).map(|(_, extent)| extent);
+    if let Some((width, height)) = root_extent.filter(|&(w, h)| w > 0 && h > 0) && (width, height) != (meta.canvas.width, meta.canvas.height) {
+        preflight_header(&rgb_header(width, height, 3), limits)?;
+        (meta.canvas.width, meta.canvas.height) = (width, height);
+    }
+    Ok(meta)
 }
 
 struct MixerNode<'a> { name: &'a [u8], attrs: Vec<(&'a [u8], &'a [u8])>, numbers: Vec<f64>, tags: Vec<&'a [u8]>, children: Vec<MixerNode<'a>> }
@@ -696,9 +707,7 @@ fn resolve_and_decode_bitmap(
     layer_color: Option<LayerColor>, version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<BitmapLookup, PsdImportError> {
     if mipmap_id == 0 { return Ok(BitmapLookup::Absent); }
-    let Some(&base_id) = meta.mipmap_base.get(&mipmap_id) else { return Ok(BitmapLookup::Damaged) };
-    let Some(&offscr_id) = meta.mipmap_offscreen.get(&base_id) else { return Ok(BitmapLookup::Damaged) };
-    let Some((block_key, attr_bytes)) = meta.offscreen.get(&offscr_id) else { return Ok(BitmapLookup::Damaged) };
+    let Some((block_key, attr_bytes)) = meta.offscreen_of(mipmap_id) else { return Ok(BitmapLookup::Damaged) };
     let Some(&(offset, len)) = index.exta.get(block_key) else { return Ok(BitmapLookup::Uncached) };
     let Some(attr) = parse_offscreen_attribute(attr_bytes) else { return Ok(BitmapLookup::Damaged) };
     let Some(packing) = packing(&attr, is_mask, shows_black_only) else { return Ok(BitmapLookup::Unreadable) };
@@ -956,6 +965,15 @@ fn placed_rect(bmp: &DecodedClipBitmap, dx: i64, dy: i64) -> Rect {
     Rect::from_xywh(place(bmp.offset_x, dx), place(bmp.offset_y, dy), bmp.width, bmp.height)
 }
 
+fn original_in_place(layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex) -> Option<bool> {
+    let stored = |mipmap_id| meta.mipmap_extent(mipmap_id).filter(|(key, _)| index.exta.contains_key(*key)).map(|(_, extent)| extent);
+    match (stored(layer.timeline_mipmap), stored(layer.resizable_mipmap)) {
+        (Some(extent), _) => Some((layer.timeline_offscr_x, layer.timeline_offscr_y) == (layer.render_offscr_x, layer.render_offscr_y)
+            && meta.mipmap_extent(layer.render_mipmap).map(|(_, render)| render) == Some(extent)),
+        (None, resizable) => resizable.map(|_| false),
+    }
+}
+
 fn is_visible(layer: &ClipLayer) -> bool {
     (layer.visibility & 1) != 0
 }
@@ -1009,7 +1027,16 @@ fn build_layer_record(
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
     if need_pixels {
-        match resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled)? {
+        let mut lookup = resolve_and_decode_bitmap(meta, index, source, layer.render_mipmap, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled)?;
+        if matches!(lookup, BitmapLookup::Uncached | BitmapLookup::Damaged) && let Some(in_place) = original_in_place(layer, meta, index) {
+            lookup = if in_place {
+                resolve_and_decode_bitmap(meta, index, source, layer.timeline_mipmap, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled)?
+            } else {
+                extras.push(ClipLayerExtra::TransformedWithoutPixels);
+                BitmapLookup::Absent
+            };
+        }
+        match lookup {
             BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => {
                 rect = placed_rect(&bmp, layer.offset_x.saturating_add(layer.render_offscr_x), layer.offset_y.saturating_add(layer.render_offscr_y));
                 channels = bmp.channels;

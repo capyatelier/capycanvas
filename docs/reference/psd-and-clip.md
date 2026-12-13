@@ -45,7 +45,10 @@ Compare, flattened-preview, report and layer-note behaviour.
   `LayerNextIndex`. Raster and mask mipmaps resolve `Mipmap.MainId` →
   `MipmapInfo.MainId` → `Offscreen.MainId` → `Exta` `BlockData` chunks of
   zlib-compressed 256×256 tiles, decoded band-by-band into PackBits RLE channels
-  with empty-block cropping.
+  with empty-block cropping. When a layer's render tiles are missing, a stored
+  `TimeLineOriginalMipmap` of the same size and offset stands in; a stored
+  original that is moved, resized or a `ResizableOriginalMipmap` reports as a
+  transformed layer without stored pixels.
 - **Layer properties and blend modes.** All 28 Clip Studio blend modes map to
   `BlendMode` (Glow Dodge `10` and Add (Glow) `12` map to Color Dodge / Linear
   Dodge with `TransparencyShapesLayerOff` reported; unknown modes substitute

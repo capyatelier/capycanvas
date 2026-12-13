@@ -471,5 +471,6 @@ documents-import-report-tone-effect = 网点效果
 documents-import-report-vector-without-pixels = 无已保存像素的矢量图层
 documents-import-report-frame-without-pixels = 无已保存像素的图框图层
 documents-import-report-3d-without-pixels = 无已保存像素的 3D 图层
+documents-import-report-transformed-without-pixels = 无已保存像素的变形图层
 documents-import-error-worker-unavailable = 此浏览器无法使用后台导入
 documents-import-report-fill-pattern = 图案

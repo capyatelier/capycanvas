@@ -510,5 +510,6 @@ documents-import-report-tone-effect = Effet de trame
 documents-import-report-vector-without-pixels = Calque vectoriel sans pixels enregistrés
 documents-import-report-frame-without-pixels = Calque de cadre sans pixels enregistrés
 documents-import-report-3d-without-pixels = Calque 3D sans pixels enregistrés
+documents-import-report-transformed-without-pixels = Calque transformé sans pixels enregistrés
 documents-import-error-worker-unavailable = L’importation en arrière-plan n’est pas disponible dans ce navigateur
 documents-import-report-fill-pattern = Motif

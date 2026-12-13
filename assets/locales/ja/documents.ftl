@@ -472,5 +472,6 @@ documents-import-report-tone-effect = トーン効果
 documents-import-report-vector-without-pixels = 保存ピクセルのないベクターレイヤー
 documents-import-report-frame-without-pixels = 保存ピクセルのないフレームレイヤー
 documents-import-report-3d-without-pixels = 保存ピクセルのない 3D レイヤー
+documents-import-report-transformed-without-pixels = 保存ピクセルのない変形レイヤー
 documents-import-error-worker-unavailable = このブラウザーではバックグラウンド読み込みを利用できません
 documents-import-report-fill-pattern = パターン

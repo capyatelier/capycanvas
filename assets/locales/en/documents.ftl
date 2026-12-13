@@ -510,5 +510,6 @@ documents-import-report-tone-effect = Tone effect
 documents-import-report-vector-without-pixels = Vector layer without stored pixels
 documents-import-report-frame-without-pixels = Frame layer without stored pixels
 documents-import-report-3d-without-pixels = 3D layer without stored pixels
+documents-import-report-transformed-without-pixels = Transformed layer without stored pixels
 documents-import-error-worker-unavailable = Background import is unavailable in this browser
 documents-import-report-fill-pattern = Pattern

@@ -320,6 +320,9 @@ struct TestLayer {
     has_3d: bool,
     expression_color: Option<[i64; 3]>,
     animation_uuid: Option<&'static str>,
+    timeline_mipmap: i64,
+    timeline_offset_x: i64,
+    resizable_mipmap: i64,
 }
 
 impl TestLayer {
@@ -355,6 +358,9 @@ impl TestLayer {
             has_3d: false,
             expression_color: None,
             animation_uuid: None,
+            timeline_mipmap: 0,
+            timeline_offset_x: 0,
+            resizable_mipmap: 0,
         }
     }
 
@@ -400,12 +406,15 @@ impl TestLayer {
         .chain([
             SqlValue::Int(i64::from(self.animation_uuid.is_some())),
             self.animation_uuid.map_or(SqlValue::Null, |uuid| SqlValue::Text(uuid.into())),
+            SqlValue::Int(self.timeline_mipmap),
+            SqlValue::Int(self.timeline_offset_x),
+            SqlValue::Int(self.resizable_mipmap),
         ])
         .collect()
     }
 }
 
-const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT)";
+const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, DrawColorSubRed INTEGER, DrawColorSubGreen INTEGER, DrawColorSubBlue INTEGER, MonochromeFillInfo BLOB, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER, AnimationFolder INTEGER, LayerUuid TEXT, TimeLineOriginalMipmap INTEGER, TimeLineRenderOriginalOffsetX INTEGER, ResizableOriginalMipmap INTEGER)";
 
 struct ClipBuilder {
     unit: i64,
@@ -1634,6 +1643,39 @@ fn vector_and_text_layers_without_a_saved_render_are_not_called_damaged() {
         (ReportKind::TextWithoutPixels, Some("Caption")),
         (ReportKind::DamagedLayerSkipped, Some("Paint")),
     ]);
+}
+
+#[test]
+fn a_missing_render_uses_the_original_raster_in_place_and_lists_transformed_ones() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.mipmaps.push((30, 30));
+    b.mipmap_infos.push((30, 30));
+    b.offscreens.push((30, b"exta_never_saved".to_vec(), make_offscreen_attr(64, 64, 1, 1, false, 1, 4, false)));
+    b.add_raster(31, 64, 64, &[Some(compress_rgba_tile([200, 40, 60, 255]))], false, false);
+    b.add_raster(32, 32, 32, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut blush = TestLayer::base(2, "Blush");
+    blush.render_mipmap = 30;
+    blush.timeline_mipmap = 31;
+    blush.next = 3;
+    let mut moved = TestLayer::base(3, "Moved");
+    moved.render_mipmap = 30;
+    moved.timeline_mipmap = 31;
+    moved.timeline_offset_x = 5;
+    moved.next = 4;
+    let mut heart = TestLayer::base(4, "Heart");
+    heart.render_mipmap = 30;
+    heart.resizable_mipmap = 32;
+    b.layers = vec![root, blush, moved, heart];
+
+    let outcome = import_psd_bytes(&b.build(), "originals.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let blush = outcome.document.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == "Blush").then_some(o)).unwrap();
+    assert_eq!(sample_paint_rgba(&outcome.document, blush, 10, 10), [200, 40, 60, 255]);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Moved")), (ReportKind::TransformedWithoutPixels, Some("Heart"))]);
 }
 
 #[test]
