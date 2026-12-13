@@ -910,14 +910,16 @@ fn saved_selections_cap_psb_export_again_diff_and_cancellation() {
         &AtomicBool::new(false),
     )
     .unwrap();
-    let sel_count = imported
-        .document
-        .artwork
-        .occurrences
+    let imported_art = &imported.document.artwork;
+    let imported_root = imported_art.stacks.get(imported_art.compositions.get(imported_art.root).unwrap().result).unwrap();
+    let selection_names: Vec<String> = imported_root
+        .entries
         .iter()
-        .filter(|(_, _, o)| matches!(o.content, OccurrenceContent::Selection(_)))
-        .count();
-    assert_eq!(sel_count, 52);
+        .map(|&h| imported_art.occurrences.get(h).unwrap())
+        .filter(|o| matches!(o.content, OccurrenceContent::Selection(_)))
+        .map(|o| o.name.to_string())
+        .collect();
+    assert_eq!(selection_names, (0..52).map(|i| format!("Sel {i}")).collect::<Vec<_>>());
 
     let cancel_err = export_psd_bytes(
         &artwork,

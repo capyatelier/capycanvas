@@ -308,6 +308,7 @@ pub fn analyze_psd_export(artwork: &Artwork) -> Result<PsdExportAnalysis, PsdExp
         });
     }
 
+    state.selections.reverse();
     let extra_channels = state.selections.len().min(PSD_MAX_EXTRA_CHANNELS);
     if extra_channels > 0 {
         state.account_rect_bytes(
