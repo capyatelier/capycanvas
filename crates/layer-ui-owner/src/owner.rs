@@ -1403,7 +1403,7 @@ impl OwnerRuntime {
         }
         let demand = model_demand(self.session.frame_demand(), |deadline| self.session.clock_deadline_ns(deadline, now_ns));
         let view_ui_due = self.view_ui_due_ns(self.view_ui_ns);
-        let demand = if self.view_ui_deferred && view_ui_due > now_ns && !self.session.engine().has_active_stroke() {
+        let demand = if self.view_ui_deferred && !self.session.engine().has_active_stroke() {
             demand.sooner(Demand::WaitUntil(view_ui_due))
         } else {
             demand
@@ -5413,6 +5413,27 @@ mod tests {
             OwnerMsg::DispatchAsync { seq, .. } => *seq, _ => panic!("unexpected owner message"),
         }).collect();
         assert_eq!(seqs, [2, 3, 4, 6]);
+    }
+
+    #[test]
+    fn a_deferred_pinch_readout_is_delivered_when_the_owner_wakes_past_its_deadline() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let pinch = |phase, scale| OwnerMsg::Pinch { phase, origin_physical: [600., 400.], delta_physical: [0.; 2], scale, rotation: 0. };
+        owner.send(pinch(GesturePhase::Begin, 1.));
+        for scale in [1.1, 1.2] {
+            owner.send(pinch(GesturePhase::Update, scale));
+            owner.turn();
+        }
+        assert!(owner.runtime().deferred_ui_snapshot);
+        owner.send(pinch(GesturePhase::End, 1.2));
+        owner.clock.advance_ms(100);
+        owner.turn();
+        assert!(!owner.runtime().deferred_ui_snapshot);
+        assert_eq!(owner.frame_demand(), Demand::Wait);
     }
 
     #[test]
