@@ -3709,6 +3709,41 @@ fn sf9_close_match_bc_posterize_threshold_and_clamped_ranges_reported() {
 }
 
 #[test]
+fn a_layer_with_only_alpha_and_one_color_plane_in_an_rgb_file_opens_as_gray() {
+    let gray_alpha = [(0u8, 255u8), (90, 200), (180, 0), (255, 128), (40, 255), (220, 60)];
+    let pixels: Vec<u8> = gray_alpha.iter().flat_map(|&(g, a)| [g, g, g, a]).collect();
+    let mut b = PsdBuilder::new(3, 2);
+    b.push_layer(LayerSpec::new("Sketch", 0, 0, 3, 2, PixelData::Rgba8(pixels.clone())));
+    b.composite(PixelData::Rgba8(pixels));
+    let rgb = b.build().unwrap();
+    let with_layout = |keep: &[i16]| {
+        let mut file = rgb.clone();
+        file.layer_info.as_mut().unwrap().layers[0].channels.retain(|ch| keep.contains(&ch.id));
+        file
+    };
+    let color_tile = |file: &PsdFile| {
+        let out = default_import(&file.to_bytes().unwrap());
+        let paint = root_occurrences(&out.document).iter().find_map(|occ| match occ.content {
+            OccurrenceContent::Paint(handle) => Some(handle),
+            _ => None,
+        })?;
+        let data = out.document.artwork.paint.get(paint).unwrap().raster.try_data().unwrap().unwrap();
+        let tile = data.tiles.get(&TileKey { plane: RasterPlane::Color, coordinate: [0, 0] })?;
+        let tile = tile.wait_backing().unwrap().decode_on_worker().unwrap();
+        let row_bytes = layer_core::raster::TILE_SIZE as usize * 4;
+        let layer_rows: Vec<u8> = tile.chunks(row_bytes).take(2).flat_map(|row| row[..12].to_vec()).collect();
+        Some((layer_rows, out.report.items.len()))
+    };
+
+    assert_eq!(color_tile(&with_layout(&[-1, 0])), color_tile(&rgb));
+    assert_eq!(color_tile(&with_layout(&[-1, 0, 1])), None);
+    let mut broken = with_layout(&[-1, 0]);
+    let gray_plane = broken.layer_info.as_mut().unwrap().layers[0].channels.iter_mut().find(|ch| ch.id == 0).unwrap();
+    gray_plane.data.pop();
+    assert_eq!(color_tile(&broken), None);
+}
+
+#[test]
 fn sf10_missing_color_plane_damaged_merged_channels_and_unknown_blocks_on_typed_layers() {
     let mut sold_bytes = b"soLD".to_vec();
     sold_bytes.extend_from_slice(&4u32.to_be_bytes());

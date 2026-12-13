@@ -120,8 +120,13 @@ pub fn decode_layer_paint_source(
         });
     }
 
-    let mut color_planes: Vec<Vec<u8>> = Vec::with_capacity(color_count);
-    for c in 0..color_count {
+    let gray_in_rgb = plan.source_mode == ColorMode::Rgb
+        && rec.channels.len() == 2
+        && rec.channel(0).is_some()
+        && rec.channel(CHANNEL_TRANSPARENCY).is_some();
+    let stored_color_count = if gray_in_rgb { 1 } else { color_count };
+    let mut color_planes: Vec<Vec<u8>> = Vec::with_capacity(stored_color_count);
+    for c in 0..stored_color_count {
         check_cancelled(cancelled)?;
         if rec.channel(c as i16).is_none() {
             return Err(PsdImportError::Parse(psd_format::PsdError::Invalid(
@@ -153,7 +158,7 @@ pub fn decode_layer_paint_source(
         });
     }
 
-    let color_slices: Vec<&[u8]> = color_planes.iter().map(Vec::as_slice).collect();
+    let color_slices: Vec<&[u8]> = color_planes.iter().map(Vec::as_slice).cycle().take(color_count).collect();
     let raster = encode_planes_to_raster(
         &color_slices,
         alpha_plane.as_deref(),
