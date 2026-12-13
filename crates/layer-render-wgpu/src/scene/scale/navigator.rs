@@ -85,15 +85,14 @@ impl Navigator {
     fn inherited(&self)->Option<&pages::Inherited> {self.cache.as_ref()?.pixels.inherited()}
     #[cfg(test)]
     fn clear_inherited(&mut self) {if let Some(cache)=&mut self.cache {cache.pixels.clear_inherited();}}
-    fn inherited_since(&self,contact:Option<u64>)->Option<u64> {
+    fn inherited_since(&self)->Option<u64> {
         let cache=self.cache.as_ref()?;
         let earlier=cache.pixels.inherited()?;
         let valid=cache.submission_valid.as_ref().is_none_or(|valid|valid.load(std::sync::atomic::Ordering::Acquire));
         let root=cache.pixels.committed_root()?;
         let matches=valid
             && root.image().texture.format()==cache.precision.format()
-            && root.submission().same(&earlier.submission)
-            && (contact.is_none() || earlier.contact==contact);
+            && root.submission().same(&earlier.submission);
         matches.then_some(earlier.taken)
     }
     pub(crate) fn cache(&self)->Option<&Cache> {self.cache.as_ref()}
@@ -123,13 +122,13 @@ impl Navigator {
             if deferred {
                 self.stale=true;self.contact=Some(contact);return Ok(());
             }
-            let since=self.inherited_since(Some(contact));
+            let since=self.inherited_since();
             let (taken,region)=r.scale_display.as_mut().unwrap().take_window_changes(&source,since);
             if region.is_empty() && self.cache.as_ref().is_some_and(|cache|cache.presented_matches_expected()) {
                 if let Some(earlier)=self.cache.as_mut().and_then(|cache|cache.pixels.inherited_mut()) {earlier.taken=taken;}
                 self.contact=Some(contact);self.stale=false;self.force_refresh=false;return Ok(());
             }
-            candidate=Some((Some(contact),taken));
+            candidate=Some(taken);
             Some((source,Some(contact),region))
         } else if behind && self.view().is_some() {
             self.contact=None;
@@ -148,9 +147,9 @@ impl Navigator {
                 .filter_map(|window|window.current_window(cache).map(|source|(source,window.contact_id()))).max_by_key(|(source,_)|source.level());
             match selected {
                 Some((source,contact))=>{
-                    let since=self.inherited_since(None);
+                    let since=self.inherited_since();
                     let (taken,region)=r.scale_display.as_mut().unwrap().take_window_changes(&source,since);
-                    candidate=Some((None,taken));
+                    candidate=Some(taken);
                     Some((source,contact,region))
                 },
                 None if self.awaits_producer(r)=>{self.stale=true;return Ok(());},
@@ -165,7 +164,7 @@ impl Navigator {
             cache.commit_inherited(encoder.submission(),source);
             if !follows && !cache.presented_matches_expected() {return Ok(());}
             self.contact=contact;
-            if let Some((contact,taken))=candidate {cache.pixels.set_inherited(Some(pages::Inherited {contact,submission:encoder.submission(),taken}));}
+            if let Some(taken)=candidate {cache.pixels.set_inherited(Some(pages::Inherited {submission:encoder.submission(),taken}));}
             self.stale=behind;
             self.force_refresh = false;
             return Ok(());
@@ -205,7 +204,7 @@ impl Navigator {
         }
         cache.submission_valid = Some(write.validity());
         self.contact=contact;
-        if let Some((contact,taken))=candidate {cache.pixels.set_inherited(Some(pages::Inherited {contact,submission:encoder.submission(),taken}));}
+        if let Some(taken)=candidate {cache.pixels.set_inherited(Some(pages::Inherited {submission:encoder.submission(),taken}));}
         write.track(encoder);
         scene_write.track(encoder);
         self.refreshed = packet.time_seconds;self.stale=behind;self.force_refresh=false;
@@ -836,12 +835,14 @@ mod tests {
             assert!(refreshes.len()>=2 && refreshes[0]==released.whole() && refreshes[1..].iter().all(|texels|texels*4<released.whole()),
                 "at {zoom} a released Navigator reduces the whole window once and then part of it: {:?}",released.reduced);
         }
-        for (label,mishap) in [("a second stroke on the next frame",Mishap::Restroked),("a publication whose commands were dropped",Mishap::DroppedPublication)] {
-            let followed=follows_like_a_navigator_that_reduces_the_whole_window(label,1.,GPen,false,mishap);
-            let refreshes=followed.refreshes_from(MISHAP_FRAME);
-            assert!(refreshes[0]==followed.whole() && refreshes[1..].iter().any(|texels|texels*4<followed.whole()),
-                "the first refresh after {label} reduces the whole window, and a later one part of it: {:?}",followed.reduced);
-        }
+        let restroked=follows_like_a_navigator_that_reduces_the_whole_window("a second stroke on the next frame",1.,GPen,false,Mishap::Restroked);
+        let refreshes=restroked.refreshes_from(MISHAP_FRAME);
+        assert!(!refreshes.is_empty() && refreshes.iter().all(|texels|texels*4<restroked.whole()),
+            "a second stroke on the next frame reduces only what it changed: {:?}",restroked.reduced);
+        let dropped=follows_like_a_navigator_that_reduces_the_whole_window("a publication whose commands were dropped",1.,GPen,false,Mishap::DroppedPublication);
+        let refreshes=dropped.refreshes_from(MISHAP_FRAME);
+        assert!(refreshes[0]==dropped.whole() && refreshes[1..].iter().any(|texels|texels*4<dropped.whole()),
+            "the first refresh after a publication whose commands were dropped reduces the whole window, and a later one part of it: {:?}",dropped.reduced);
         for (zoom,at) in [(1.,MISHAP_FRAME+1),(0.25,MISHAP_FRAME+4)] {
             let blocked=follows_like_a_navigator_that_reduces_the_whole_window("a cell blocked on a tile that is not decoded",zoom,GPen,false,Mishap::BlockedCell(at));
             let contacts=[at-1,at,at+1].map(|step|blocked.contacts[step]);
@@ -1603,6 +1604,28 @@ mod tests {
         assert_eq!(twins[0].navigator.view().is_some(),twins[1].navigator.view().is_some(),"{label}: view availability matches");
         assert_twin_bits(label,twins);
         texels
+    }
+
+    #[test]
+    fn each_pen_down_after_pen_up_reduces_only_what_its_dab_changed_into_the_navigator() {
+        let doc=odd_hdr_document();
+        let target=doc.working.target.unwrap();
+        let style=crate::layer_tests::preset_style(layer_core::DefaultBrushPreset::GPen);
+        let fit=view_frame(&doc,0.27,1200,600);
+        let mut twins=[renderer(&doc),renderer(&doc)];
+        settle_twins("fresh destination",&mut twins,fit,0.);
+        let whole=whole_texels(&twins[0]);
+        let mut time=0.06;
+        for (stroke,[x,y]) in [(1,[1960.,960.]),(2,[600.,300.])] {
+            let dab=hdr_dab(x,y,&style,[1.8,0.4,1.2,1.]);
+            let batch=DabBatch {stroke_id:layer_core::StrokeId(stroke),stroke_start:true,stroke_end:false,..crate::test_support::dab_batch(target,style.clone(),dab.bounds())};
+            let (texels,published)=step_twins("pen-down",&mut twins,fit,std::slice::from_ref(&dab),std::slice::from_ref(&batch),time);
+            assert!(published==[true,true] && texels[0]>0 && texels[0]*4<whole && texels[1]==whole,
+                "stroke {stroke}: the pen-down frame reduces only what its dab changed: {texels:?} of {whole}");
+            step_twins("pen-up",&mut twins,fit,&[],&[empty_pen_up(target,&style,stroke)],time+0.06);
+            settle_twins("after pen-up",&mut twins,fit,time+0.12);
+            time+=0.18;
+        }
     }
 
     #[test]

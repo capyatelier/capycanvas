@@ -2,7 +2,6 @@ use super::*;
 use layer_core::raster::ContentVersion;
 
 pub(super) struct Inherited {
-    pub(super) contact: Option<u64>,
     pub(super) submission: submission::Submission,
     pub(super) taken: u64,
 }
