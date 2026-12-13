@@ -357,11 +357,11 @@ documents-import-report-subtitle = «{ $name }» · { $count ->
     }
 documents-import-report-clean-notice = «{ $name }» convertito completamente senza errori.
 documents-import-report-place-no-image = Apri i file Photoshop come disegno oppure trascinali in Disegni per importarli.
-documents-import-report-saved-image = Immagine PSD salvata
+documents-import-report-saved-image = Immagine salvata
 documents-import-report-no-saved-image = Questo file non ha un’immagine salvata
 documents-import-report-compare = Confronta
 documents-import-report-use-flattened = Usa immagine unita
-documents-import-report-comparing = Visualizzazione dell’immagine PSD salvata
+documents-import-report-comparing = Visualizzazione dell’immagine salvata
 documents-import-report-back = Torna al rapporto
 documents-import-report-clear-notes = Cancella note
 documents-import-report-dismiss = Ignora

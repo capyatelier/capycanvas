@@ -1345,6 +1345,13 @@ mod tests {
                 }
             }
         }
+        let comparing = ImportReportState { comparing: true, ..ImportReportState::default() };
+        for language in UiLanguage::ALL {
+            let l = Localizer::shared(language);
+            let labels = [build_import_report_view(&doc, &report, &comparing, true, &l).saved_image_label,
+                build_import_compare_bar(&comparing, &l).expect("Compare shows its bar").label];
+            assert!(labels.iter().all(|label| !label.contains("PSD")), "{language:?} calls the Clip file's saved image a PSD: {labels:?}");
+        }
         let fr = Localizer::shared(UiLanguage::French);
         let fr_view = build_import_report_view(&doc, &report, &state, false, &fr);
         let fr_detail = |layer_name: &str| {

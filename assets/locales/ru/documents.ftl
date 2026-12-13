@@ -361,11 +361,11 @@ documents-import-report-subtitle = «{ $name }» · { $count ->
     }
 documents-import-report-clean-notice = Файл «{ $name }» полностью преобразован без ошибок.
 documents-import-report-place-no-image = Откройте файлы Photoshop как рисунок или перетащите их в Рисунки для импорта.
-documents-import-report-saved-image = Сохранённое изображение PSD
+documents-import-report-saved-image = Сохранённое изображение
 documents-import-report-no-saved-image = В этом файле нет сохранённого изображения
 documents-import-report-compare = Сравнить
 documents-import-report-use-flattened = Использовать сведённое изображение
-documents-import-report-comparing = Показано сохранённое изображение PSD
+documents-import-report-comparing = Показано сохранённое изображение
 documents-import-report-back = Назад к отчёту
 documents-import-report-clear-notes = Очистить заметки
 documents-import-report-dismiss = Скрыть
