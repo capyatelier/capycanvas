@@ -32,11 +32,10 @@ use ctk_runtime::model::{
 };
 use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
-use layer_canvas_host::clock::FRAME_NS;
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
 use layer_canvas_host::pacing::{
-    canvas_deadline_aligned, plan_canvas_deadline, should_expedite_pen_down, stroke_rearm_not_before, Lead, Scheduled,
+    next_refresh, same_refresh, FrameAim, Lead, Scheduled,
 };
 use layer_canvas_host::render_thread::{CanvasTransition, RenderWorker, WakeHost};
 use layer_canvas_host::surface::{CanvasParent, Geometry, OutputScale};
@@ -450,10 +449,12 @@ pub fn start_owner_loop(
         match OwnerRuntime::start(init, shared, owner, wake, signals, ui_tx, comp_tx) {
             Ok(rt) => Some(Box::new(ModelLoop::new(OwnerLoopState {
                 rt,
-                pace: FramePaceState::default(),
+                pace: Pace::Idle,
+                urgency: Urgency::default(),
+                down_expedited: false,
+                ui_deadline_ns: None,
                 last_workspace_tick: web_time::Instant::now(),
                 next_stats_sample_ns: 0,
-                tick: TickFlags::default(),
                 closing_until: None,
                 _exit: exit,
             }, inbox)) as Box<dyn LoopBody>),
@@ -1334,6 +1335,25 @@ impl OwnerRuntime {
         }
     }
 
+    fn view_only_frame(&self, now_ns: u64) -> bool {
+        let engine = self.session.engine();
+        self.navigating_now(now_ns) && !engine.has_active_stroke() && !engine.has_pending_input() && !engine.has_pending_document_edits()
+    }
+
+    fn worker_admits(&mut self, now_ns: u64, expedite: bool) -> bool {
+        let view_only = self.view_only_frame(now_ns);
+        let renderer = self.session.renderer_mut();
+        for registered in [false, true] {
+            if registered {
+                renderer.park();
+            }
+            if renderer.ready_for(view_only).unwrap_or(false) && (expedite || renderer.submit_open()) {
+                return true;
+            }
+        }
+        false
+    }
+
     fn navigating(&self, now_ns: u64, period_ns: u64) -> bool {
         self.navigation_input_ns != 0
             && now_ns.saturating_sub(self.navigation_input_ns) < period_ns * 2
@@ -1353,7 +1373,7 @@ impl OwnerRuntime {
         let has_fresh_input = self.needs_present
             || self.session.engine().has_pending_input()
             || self.session.input_ui_pending();
-        owner_frame_demand(self.waiting_for_worker, navigating, has_fresh_input, self.frame_demand(now_ns))
+        owner_frame_demand(navigating, has_fresh_input, self.frame_demand(now_ns))
     }
 
     fn launch_readiness(&self) -> layer_ui::LaunchReadiness {
@@ -2612,24 +2632,33 @@ impl OwnerRuntime {
         Ok(())
     }
 
-    fn render_frame(&mut self, now_ns: u64, scheduled: Option<Scheduled>) -> Result<(), String> {
+    fn render_frame(&mut self, now_ns: u64, scheduled: Option<Scheduled>) -> Result<FrameOutcome, String> {
         if !self.configured_geometry || self.is_canvas_idle() {
-            return Ok(());
+            return Ok(FrameOutcome::Skipped);
         }
         let extent = self.physical_extent();
         self.prepare_startup()?;
         let geom = self.geometry();
         self.apply_canvas_chrome();
-        let ready = match self.session.renderer_mut().ready() {
+        let view_only = self.view_only_frame(now_ns);
+        let renderer = self.session.renderer_mut();
+        let ready = match renderer.ready_for(view_only) {
+            Ok(false) => {
+                renderer.park();
+                renderer.ready_for(view_only)
+            }
+            ready => ready,
+        };
+        let ready = match ready {
             Ok(ready) => ready,
-            Err(error) => return self.stop_canvas(error),
+            Err(error) => return self.stop_canvas(error).map(|()| FrameOutcome::Skipped),
         };
         self.waiting_for_worker = !ready;
         self.publish_launch_progress();
         let renderer = self.session.renderer_mut();
         if self.waiting_for_worker {
             renderer.present_chrome().map_err(|e| e.to_string())?;
-            return Ok(());
+            return Ok(FrameOutcome::Blocked { engine_ran: false });
         }
         renderer.present_frames = true;
         if self.session.animating_view() {
@@ -2648,6 +2677,9 @@ impl OwnerRuntime {
             extent,
         )?;
         let stroke = self.stroke_pacing() && !self.navigating_now(now_ns);
+        if scheduled.is_none() {
+            self.session.engine().backend().clock.begin_run();
+        }
         let presentation_ns = self.session.renderer_mut().aim_frame(now_ns, scheduled, stroke);
         if let Some(trace) = self.latency_trace.as_ref()
             && !self.pending_pen_sequences.is_empty()
@@ -2703,7 +2735,21 @@ impl OwnerRuntime {
             self.view_ui_ns = now_ns;
         }
         self.view_ui_deferred = !view_due;
-        Ok(())
+        Ok(self.frame_outcome())
+    }
+
+    fn frame_outcome(&mut self) -> FrameOutcome {
+        let renderer = self.session.renderer_mut();
+        let refused = renderer.take_refused();
+        if let Some(aim) = renderer.take_sent() {
+            return FrameOutcome::Sent(aim);
+        }
+        if refused {
+            renderer.park();
+            self.waiting_for_worker = !renderer.submit_open();
+            return FrameOutcome::Blocked { engine_ran: true };
+        }
+        FrameOutcome::Drawn(renderer.aim())
     }
 
     fn sync_pen_side_button(&mut self, button: content_input::PressButton) {
@@ -3160,6 +3206,15 @@ impl OwnerRuntime {
         self.paint_contact(event);
     }
 
+    fn receive_canvas_replies(&mut self) {
+        if !self.is_canvas_idle()
+            && let Err(error) = self.session.renderer_mut().ready()
+            && let Err(stop) = self.stop_canvas(error)
+        {
+            ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
+        }
+    }
+
     fn reply_query(&mut self, reply: mpsc::Sender<OwnerQuery>) {
         self.flush_batch_snapshot();
         let _ = self.session.renderer_mut().ready();
@@ -3446,18 +3501,14 @@ impl OwnerRuntime {
     }
 }
 
-#[derive(Default)]
-struct TickFlags {
-    immediate_expedite: bool,
-    idle_pen_down: bool,
-}
-
 struct OwnerLoopState {
     rt: Box<OwnerRuntime>,
-    pace: FramePaceState,
+    pace: Pace,
+    urgency: Urgency,
+    down_expedited: bool,
+    ui_deadline_ns: Option<u64>,
     last_workspace_tick: web_time::Instant,
     next_stats_sample_ns: u64,
-    tick: TickFlags,
     closing_until: Option<u64>,
     _exit: OwnerExit,
 }
@@ -4138,38 +4189,54 @@ impl OwnerLoopState {
         }
     }
 
-    fn render_if_due(&mut self, now_ns: u64, period_ns: u64, demand: Demand) -> Option<bool> {
-        let pace_ctx = self.rt.pace_context(now_ns, period_ns, self.rt.navigating(now_ns, period_ns));
-        let should_render = self.pace.should_render(
-            &self.rt.session.engine().backend().clock,
-            demand,
-            pace_ctx,
-            self.tick.idle_pen_down,
-            &mut self.tick.immediate_expedite,
-        );
-        let immediate_expedite = self.tick.immediate_expedite;
+    fn render_if_due(&mut self, now_ns: u64, period_ns: u64, demand: Demand) -> Option<Rendered> {
+        self.ui_deadline_ns = wait_deadline(demand);
         if !self.rt.logical_viewport().into_iter().all(|n| n > 1.) {
-            self.pace.clear();
+            self.pace = Pace::Idle;
+            self.ui_deadline_ns = None;
             return None;
         }
-        if !should_render {
-            self.pace.arm_without_render(&self.rt.session.engine().backend().clock, demand, pace_ctx);
-            return None;
-        }
-        let deadline_ns = self.pace.next_deadline_ns;
-        let scheduled = self.pace.last_lead
-            .filter(|_| !immediate_expedite && self.pace.timer_is_frame_pace && deadline_ns != 0 && now_ns >= deadline_ns)
-            .map(|lead| Scheduled { start_ns: deadline_ns + (now_ns - deadline_ns) / period_ns * period_ns, lead });
-        if let Err(err) = self.rt.render_frame(now_ns, scheduled) {
+        let epoch = self.rt.session.engine().backend().clock.grid_epoch();
+        let pace_ctx = self.rt.pace_context(now_ns, period_ns, self.rt.navigating(now_ns, period_ns));
+        let urgent = self.urgency.urgent(self.rt.session.held_input_waits());
+        let scheduled = self.pace.admit(&self.rt.session.engine().backend().clock, demand, pace_ctx, urgent, self.rt.waiting_for_worker)?;
+        let outcome = self.rt.render_frame(now_ns, scheduled).unwrap_or_else(|err| {
             ctk_runtime::platform::report_error(format_args!("capy-owner render_frame error: {err}"));
-        }
+            FrameOutcome::Skipped
+        });
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.maybe_reveal_gallery_canvas();
-        Some(immediate_expedite)
+        let aim = match outcome {
+            FrameOutcome::Sent(aim) | FrameOutcome::Drawn(aim) => aim,
+            FrameOutcome::Blocked { engine_ran } => {
+                self.down_expedited |= engine_ran && self.urgency.down;
+                if !self.rt.waiting_for_worker {
+                    self.rt.signals.waker.wake();
+                }
+                return None;
+            }
+            FrameOutcome::Skipped => {
+                self.pace = Pace::Idle;
+                self.ui_deadline_ns = None;
+                return None;
+            }
+        };
+        let session = &self.rt.session;
+        self.urgency.drawn(session.engine().awaits_contact() || session.holding_input());
+        self.down_expedited = false;
+        Some(Rendered { start_ns: scheduled.map_or(now_ns, |scheduled| scheduled.start_ns), aim, onset: scheduled.is_none(), epoch })
     }
 
-    fn arm_after_frame(&mut self, render_now_ns: u64, immediate_expedite: bool) {
+    fn wake_ns(&self, now_ns: u64) -> Option<u64> {
+        let clock = &self.rt.session.engine().backend().clock;
+        let parked = self.rt.waiting_for_worker || clock.awaiting_update();
+        let expiry = parked.then(|| clock.presentations_expire_at()).flatten();
+        let ui = self.ui_deadline_ns.filter(|&deadline_ns| deadline_ns > now_ns || !parked && !matches!(self.pace, Pace::Active(_)));
+        self.pace.timer(clock, parked).into_iter().chain(ui).chain(expiry).min()
+    }
+
+    fn arm_after_frame(&mut self, rendered: Rendered) {
         let after = self.rt.now_ns();
         let post_period = self.period_ns();
         let post_navigating = self.rt.navigating(after, post_period);
@@ -4177,19 +4244,10 @@ impl OwnerLoopState {
             self.rt.navigation_input_ns = 0;
         }
         let post_demand = self.rt.loop_demand(post_navigating, after);
+        self.ui_deadline_ns = wait_deadline(post_demand);
         let post_ctx = self.rt.pace_context(after, post_period, post_navigating);
-        if self.pace.arm_after_render(
-            &self.rt.session.engine().backend().clock,
-            post_demand,
-            post_ctx,
-            render_now_ns,
-            immediate_expedite,
-        ) {
-            if !self.rt.session.renderer_mut().ready().unwrap_or(false) {
-                self.rt.waiting_for_worker = true;
-            } else {
-                self.rt.signals.waker.wake();
-            }
+        if self.pace.settle(&self.rt.session.engine().backend().clock, post_demand, post_ctx, rendered) {
+            self.rt.signals.waker.wake();
         }
     }
 
@@ -4271,16 +4329,12 @@ impl TurnHandler for OwnerTurn<'_> {
         if !self.state.rt.stroke_pacing() {
             return;
         }
-        self.state.tick = TickFlags {
-            immediate_expedite: self.immediate_expedite,
-            idle_pen_down: self.pen_down_arrived && !self.was_active_stroke,
-        };
+        self.state.urgency.expedite |= std::mem::take(&mut self.immediate_expedite);
+        self.state.urgency.down |= std::mem::take(&mut self.pen_down_arrived) && !self.was_active_stroke;
         let (now_ns, period_ns) = (self.state.now_ns(), self.state.period_ns());
         let demand = self.state.demand(now_ns, period_ns);
-        if let Some(expedited) = self.state.render_if_due(now_ns, period_ns, demand) {
-            self.state.arm_after_frame(now_ns, expedited);
-            self.immediate_expedite = false;
-            self.pen_down_arrived = false;
+        if let Some(started) = self.state.render_if_due(now_ns, period_ns, demand) {
+            self.state.arm_after_frame(started);
         }
     }
 
@@ -4298,22 +4352,15 @@ impl ModelApp for OwnerLoopState {
         let mut turn = OwnerTurn { state: self, was_active_stroke, immediate_expedite: false, pen_down_arrived: false };
         run_turn(&mut turn, batch, &signals);
         let OwnerTurn { immediate_expedite, pen_down_arrived, .. } = turn;
-        self.tick = TickFlags {
-            immediate_expedite,
-            idle_pen_down: pen_down_arrived && !was_active_stroke,
-        };
+        self.urgency.expedite |= immediate_expedite;
+        self.urgency.down |= pen_down_arrived && !was_active_stroke;
         ControlFlow::Continue(())
     }
 
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
         self.rt.publish_language();
-        if !self.rt.is_canvas_idle()
-            && let Err(error) = self.rt.session.renderer_mut().ready()
-            && let Err(stop) = self.rt.stop_canvas(error)
-        {
-            ctk_runtime::platform::report_error(format_args!("capy-owner canvas stop failed: {stop}"));
-        }
+        self.rt.receive_canvas_replies();
         if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4
             || self.rt.sync_acked_seq() != self.rt.snapshot.acked_action_seq
         {
@@ -4336,11 +4383,7 @@ impl ModelApp for OwnerLoopState {
         self.rt.flush_deferred_ui_snapshot(false);
         if self.rt.session.renderer_mut().grant_ready_chrome().unwrap_or(false) {
             self.rt.needs_present = true;
-            self.tick.immediate_expedite = true;
-        }
-        if self.rt.waiting_for_worker && self.rt.session.renderer_mut().ready().unwrap_or(false) {
-            self.rt.waiting_for_worker = false;
-            self.rt.needs_present = true;
+            self.urgency.expedite = true;
         }
         self.rt.publish_launch_progress();
         self.rt.note_gallery_session_state();
@@ -4355,6 +4398,12 @@ impl ModelApp for OwnerLoopState {
     }
 
     fn demand(&mut self, now_ns: u64, period_ns: u64) -> Demand {
+        self.rt.receive_canvas_replies();
+        let expedite = self.urgency.down && !self.down_expedited;
+        if self.rt.waiting_for_worker && self.rt.worker_admits(now_ns, expedite) {
+            self.rt.waiting_for_worker = false;
+            self.rt.needs_present = true;
+        }
         let navigating = self.rt.navigating(now_ns, period_ns);
         if navigating != self.rt.last_camera_moving {
             self.rt.last_camera_moving = navigating;
@@ -4364,9 +4413,9 @@ impl ModelApp for OwnerLoopState {
     }
 
     fn render(&mut self, now_ns: u64, period_ns: u64, demand: Demand, inbox: &mut Inbox<OwnerMsg>) {
-        if let Some(expedited) = self.render_if_due(now_ns, period_ns, demand) {
+        if let Some(started) = self.render_if_due(now_ns, period_ns, demand) {
             self.drain_post_render_batch(inbox);
-            self.arm_after_frame(now_ns, expedited);
+            self.arm_after_frame(started);
         }
     }
 
@@ -4393,8 +4442,8 @@ impl ModelApp for OwnerLoopState {
         let mut next = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: now_wait,
             period_ns,
-            timer_armed: self.pace.timer_armed,
-            next_deadline_ns: self.pace.next_deadline_ns,
+            timer_armed: self.wake_ns(now_wait).is_some(),
+            next_deadline_ns: self.wake_ns(now_wait).unwrap_or(0),
             workspace_due_ns: self.workspace_due_ns(now_wait),
             deferred_ui_snapshot: self.rt.deferred_ui_snapshot,
             active_stroke: self.rt.session.engine().has_active_stroke(),
@@ -4625,15 +4674,19 @@ fn model_demand(demand: layer_render::FrameDemand, deadline_ns: impl FnOnce(web_
     }
 }
 
+fn wait_deadline(demand: Demand) -> Option<u64> {
+    match demand {
+        Demand::WaitUntil(deadline_ns) => Some(deadline_ns),
+        _ => None,
+    }
+}
+
 fn owner_frame_demand(
-    waiting_for_worker: bool,
     navigating: bool,
     has_fresh_input: bool,
     base: Demand,
 ) -> Demand {
-    if waiting_for_worker {
-        Demand::Wait
-    } else if navigating {
+    if navigating {
         if has_fresh_input {
             Demand::Work
         } else {
@@ -4655,161 +4708,162 @@ struct PaceContext {
     fresh_input: bool,
 }
 
-#[derive(Default)]
-struct FramePaceState {
-    next_deadline_ns: u64,
-    timer_armed: bool,
-    timer_is_frame_pace: bool,
-    last_lead: Option<Lead>,
+#[derive(Clone, Copy, Debug)]
+struct Rendered {
+    start_ns: u64,
+    aim: FrameAim,
+    onset: bool,
+    epoch: u64,
 }
 
-impl FramePaceState {
-    fn clear(&mut self) {
-        clear_frame_pace(&mut self.next_deadline_ns, &mut self.last_lead, &mut self.timer_is_frame_pace);
-        self.timer_armed = false;
+#[derive(Clone, Copy, Debug)]
+enum FrameOutcome {
+    Sent(FrameAim),
+    Drawn(FrameAim),
+    Blocked { engine_ran: bool },
+    Skipped,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Urgency {
+    down: bool,
+    expedite: bool,
+}
+
+impl Urgency {
+    fn urgent(self, held: bool) -> bool {
+        self.expedite || self.down && !held
     }
 
-    fn arm_wait_until(&mut self, deadline_ns: u64) {
-        self.next_deadline_ns = deadline_ns;
-        self.timer_armed = true;
-        self.timer_is_frame_pace = false;
-        self.last_lead = None;
+    fn drawn(&mut self, contact_waiting: bool) {
+        self.expedite = false;
+        self.down &= contact_waiting;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Onset {
+    frame_id: u64,
+    latch_ns: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Plan {
+    refresh_ns: u64,
+    epoch: u64,
+    period_ns: u64,
+    lead: Option<Lead>,
+    onset: Option<Onset>,
+}
+
+impl Plan {
+    fn projected(self, clock: &FrameClock) -> Plan {
+        let refresh_ns = if self.lead.is_some() { clock.nearest_refresh(self.refresh_ns) } else { self.refresh_ns };
+        Plan { refresh_ns, ..self }
     }
 
-    fn should_render(
-        &mut self,
-        clock: &FrameClock,
-        demand: Demand,
-        ctx: PaceContext,
-        idle_pen_down: bool,
-        immediate_expedite: &mut bool,
-    ) -> bool {
-        if matches!(demand, Demand::Animate | Demand::Work) && !self.timer_is_frame_pace {
-            self.next_deadline_ns = 0;
-            self.timer_armed = false;
+    fn start(&self) -> u64 {
+        self.refresh_ns.saturating_sub(self.lead.map_or(0, |lead| lead.ns))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+enum Pace {
+    #[default]
+    Idle,
+    Active(Plan),
+    Gap(Plan),
+}
+
+impl Pace {
+    fn timer(&self, clock: &FrameClock, parked: bool) -> Option<u64> {
+        match self {
+            Pace::Active(plan) if !parked => Some(plan.projected(clock).start()),
+            _ => None,
         }
-        match demand {
-            Demand::Animate | Demand::Work => {
-                if *immediate_expedite || (clock.immediate() && demand == Demand::Work) {
-                    return true;
-                }
-                if let Some(due) = clock.input_frame(ctx.fresh_input) {
-                    return due;
-                }
-                if self.next_deadline_ns == 0 {
-                    let plan = plan_canvas_deadline(
-                        clock, ctx.now_ns, ctx.navigating,
-                        ctx.stroke_pacing, ctx.now_ns, 0,
-                    );
-                    if should_expedite_pen_down(idle_pen_down, false, plan.deadline, ctx.now_ns, ctx.period_ns) {
-                        *immediate_expedite = true;
-                        return true;
-                    }
-                    self.next_deadline_ns = plan.deadline;
-                    self.timer_is_frame_pace = true;
-                    self.last_lead = plan.lead;
-                    if plan.deadline <= ctx.now_ns + 300_000 {
-                        true
-                    } else {
-                        self.timer_armed = true;
-                        false
-                    }
-                } else if should_expedite_pen_down(idle_pen_down, false, self.next_deadline_ns, ctx.now_ns, ctx.period_ns) {
-                    *immediate_expedite = true;
-                    true
-                } else {
-                    ctx.now_ns >= self.next_deadline_ns
-                }
-            }
-            Demand::WaitUntil(deadline_ns) => ctx.now_ns >= deadline_ns,
+    }
+
+    fn admit(&mut self, clock: &FrameClock, demand: Demand, ctx: PaceContext, urgent: bool, parked: bool) -> Option<Option<Scheduled>> {
+        let now = ctx.now_ns;
+        let visual = match demand {
+            Demand::Animate | Demand::Work => true,
+            Demand::WaitUntil(deadline_ns) => now >= deadline_ns,
             Demand::Wait => false,
+        };
+        if let Pace::Active(plan) | Pace::Gap(plan) = *self
+            && (plan.epoch != clock.grid_epoch() || !same_refresh(plan.period_ns, clock.period()))
+        {
+            *self = Pace::Idle;
         }
-    }
-
-    fn arm_after_render(
-        &mut self,
-        clock: &FrameClock,
-        demand: Demand,
-        ctx: PaceContext,
-        render_now_ns: u64,
-        immediate_expedite: bool,
-    ) -> bool {
-        match demand {
-            Demand::Work if clock.immediate() => {
-                self.clear();
-                true
+        if let Pace::Active(plan) | Pace::Gap(plan) = self {
+            *plan = plan.projected(clock);
+        }
+        if !visual {
+            if let Pace::Active(plan) = *self && !parked {
+                *self = Pace::Gap(plan);
             }
-            Demand::Animate | Demand::Work => {
-                let stroke = !ctx.navigating && ctx.stroke_pacing;
-                let next_grid = if self.next_deadline_ns == 0 || !self.timer_is_frame_pace || immediate_expedite {
-                    0
-                } else {
-                    self.next_deadline_ns
-                        + ((render_now_ns.saturating_sub(self.next_deadline_ns) / ctx.period_ns) + 1) * ctx.period_ns
-                };
-                let (deadline, lead) = if next_grid != 0
-                    && canvas_deadline_aligned(clock, next_grid, ctx.period_ns, ctx.navigating, stroke, self.last_lead)
-                {
-                    (next_grid, self.last_lead)
-                } else {
-                    let not_before = if clock.immediate() {
-                        ctx.now_ns.saturating_add(ctx.period_ns)
-                    } else {
-                        let stroke_guard = !ctx.navigating && (self.last_lead.is_some_and(|lead| lead.stroke) || stroke);
-                        stroke_rearm_not_before(render_now_ns, ctx.period_ns, immediate_expedite, stroke_guard, clock.presentation(render_now_ns))
-                    };
-                    let plan = plan_canvas_deadline(
-                        clock, ctx.now_ns, ctx.navigating,
-                        stroke, render_now_ns.saturating_add(ctx.period_ns), not_before,
-                    );
-                    (plan.deadline, plan.lead)
-                };
-                self.last_lead = lead;
-                self.next_deadline_ns = deadline;
-                self.timer_armed = true;
-                self.timer_is_frame_pace = true;
-                false
+            return None;
+        }
+        if parked {
+            return None;
+        }
+        if let Pace::Active(plan) | Pace::Gap(plan) = self
+            && now >= plan.start()
+            && let Some(onset) = plan.onset.take()
+            && !clock.ready_for(onset.frame_id).is_some_and(|ready_ns| ready_ns + plan.period_ns + onset.latch_ns <= plan.refresh_ns)
+        {
+            plan.refresh_ns += plan.period_ns;
+        }
+        if urgent || (clock.immediate() && demand == Demand::Work) {
+            return Some(None);
+        }
+        let on_arrival = match clock.input_frame(ctx.fresh_input) {
+            Some(false) => return None,
+            due => due.is_some(),
+        };
+        match *self {
+            Pace::Idle => Some(None),
+            Pace::Gap(plan) if now >= plan.start() => Some(None),
+            Pace::Gap(plan) => {
+                *self = Pace::Active(plan);
+                None
             }
-            Demand::WaitUntil(deadline_ns) => {
-                self.arm_wait_until(deadline_ns);
-                false
-            }
-            Demand::Wait => {
-                self.clear();
-                false
+            Pace::Active(plan) if now < plan.start() => on_arrival.then_some(None),
+            Pace::Active(plan) => {
+                let late = (now - plan.start()) / ctx.period_ns * ctx.period_ns;
+                Some(plan.lead.map(|lead| Scheduled { start_ns: plan.start() + late, lead, refresh_ns: plan.refresh_ns + late }))
             }
         }
     }
 
-    fn arm_without_render(&mut self, clock: &FrameClock, demand: Demand, ctx: PaceContext) {
-        match demand {
-            Demand::Animate | Demand::Work => {
-                if !self.timer_armed || !self.timer_is_frame_pace || self.next_deadline_ns <= ctx.now_ns {
-                    let not_before = if clock.immediate() { ctx.now_ns.saturating_add(ctx.period_ns) } else { 0 };
-                    let plan = plan_canvas_deadline(
-                        clock, ctx.now_ns, ctx.navigating,
-                        ctx.stroke_pacing, ctx.now_ns + FRAME_NS, not_before,
-                    );
-                    self.last_lead = plan.lead;
-                    self.next_deadline_ns = plan.deadline;
-                    self.timer_armed = true;
-                    self.timer_is_frame_pace = true;
-                }
-            }
-            Demand::WaitUntil(deadline_ns) => self.arm_wait_until(deadline_ns),
-            Demand::Wait => self.clear(),
+    fn settle(&mut self, clock: &FrameClock, demand: Demand, ctx: PaceContext, rendered: Rendered) -> bool {
+        let gap = match demand {
+            Demand::Animate | Demand::Work => false,
+            Demand::WaitUntil(deadline_ns) => deadline_ns > ctx.now_ns,
+            Demand::Wait => true,
+        };
+        if rendered.epoch != clock.grid_epoch() || clock.immediate() && (demand == Demand::Work || gap) {
+            *self = Pace::Idle;
+            return !gap;
         }
+        let stroke = !ctx.navigating && ctx.stroke_pacing;
+        let lead = (!clock.immediate()).then(|| Lead { stroke, ns: clock.lead(ctx.period_ns, stroke) });
+        let refresh_ns = next_refresh(clock, rendered.start_ns, rendered.aim, lead);
+        let latch = clock.latch();
+        let aim = rendered.aim;
+        let onset = (rendered.onset && latch > 0 && aim.period_ns != 0 && same_refresh(aim.period_ns, ctx.period_ns)
+            && aim.target_ns.saturating_sub(aim.period_ns + latch) > rendered.start_ns)
+            .then_some(Onset { frame_id: aim.id, latch_ns: latch });
+        let plan = Plan {
+            refresh_ns: if onset.is_some() { refresh_ns - aim.period_ns } else { refresh_ns },
+            epoch: rendered.epoch,
+            period_ns: ctx.period_ns,
+            lead,
+            onset,
+        };
+        *self = if gap { Pace::Gap(plan) } else { Pace::Active(plan) };
+        false
     }
-}
-
-pub fn clear_frame_pace(
-    next_deadline_ns: &mut u64,
-    last_lead: &mut Option<Lead>,
-    timer_is_frame_pace: &mut bool,
-) {
-    *next_deadline_ns = 0;
-    *last_lead = None;
-    *timer_is_frame_pace = false;
 }
 
 fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: &mut u64, batch: &content_input::ContentBatch, info: &layer_ui::PenDeviceInfo) {
@@ -4824,6 +4878,8 @@ fn pen_surface_contact<R: CanvasRenderer>(session: &mut UiSession<R>, sequence: 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use layer_canvas_host::clock::FRAME_NS;
+    use layer_canvas_host::pacing::FrameFeedback;
     use layer_ui::UiLanguage;
     use std::time::Instant;
     use super::requests::{Opened, read_open};
@@ -5437,17 +5493,6 @@ mod tests {
         owner.turn();
         assert!(!owner.runtime().deferred_ui_snapshot);
         assert_eq!(owner.frame_demand(), Demand::Wait);
-    }
-
-    #[test]
-    fn wait_demand_clears_stale_frame_pace_so_worker_wake_repaces_to_clock() {
-        let mut deadline = 1_000_000_000;
-        let mut lead = Some(Lead { stroke: true, ns: 5_000_000 });
-        let mut paced = true;
-        clear_frame_pace(&mut deadline, &mut lead, &mut paced);
-        assert_eq!(deadline, 0);
-        assert_eq!(lead, None);
-        assert!(!paced);
     }
 
     #[derive(Default)]
@@ -6856,76 +6901,118 @@ mod tests {
         }
     }
 
+    fn next(pace: &Pace) -> u64 {
+        match pace {
+            Pace::Active(plan) | Pace::Gap(plan) => plan.refresh_ns - plan.lead.map_or(0, |lead| lead.ns),
+            Pace::Idle => 0,
+        }
+    }
+
+    fn plan(clock: &FrameClock, start_ns: u64, lead: Option<Lead>) -> Plan {
+        Plan { refresh_ns: start_ns + lead.map_or(0, |lead| lead.ns), epoch: clock.grid_epoch(), period_ns: clock.period(), lead, onset: None }
+    }
+
     #[test]
     fn immediate_presentation_renders_work_and_fresh_input_at_once_and_paces_idle_animation() {
-        assert_eq!(owner_frame_demand(true, true, true, Demand::Work), Demand::Wait);
-        assert_eq!(owner_frame_demand(false, true, true, Demand::Wait), Demand::Work);
-        assert_eq!(owner_frame_demand(false, true, false, Demand::Wait), Demand::Animate);
-        assert_eq!(owner_frame_demand(false, false, false, Demand::Work), Demand::Animate);
-        assert_eq!(owner_frame_demand(false, false, true, Demand::Work), Demand::Work);
+        assert_eq!(owner_frame_demand(true, true, Demand::Wait), Demand::Work);
+        assert_eq!(owner_frame_demand(true, false, Demand::Wait), Demand::Animate);
+        assert_eq!(owner_frame_demand(false, false, Demand::Work), Demand::Animate);
+        assert_eq!(owner_frame_demand(false, true, Demand::Work), Demand::Work);
 
         let (period, phase) = (8_000_000, 10_000_000_000);
-        let ctx = |now_ns, stroke_pacing| PaceContext {
-            now_ns, period_ns: period, navigating: false, stroke_pacing, fresh_input: false,
-        };
+        let ctx = |now_ns, stroke_pacing| PaceContext { now_ns, period_ns: period, navigating: false, stroke_pacing, fresh_input: false };
         let clock = FrameClock::default();
         clock.observe(phase, period);
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Immediate);
 
         let now = phase + 2_000_000;
         let after = now + 500_000;
-        let mut pace = FramePaceState::default();
-        let mut expedite = false;
-        assert!(pace.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite));
-        assert_eq!((pace.next_deadline_ns, pace.last_lead), (now, None));
-        assert!(!pace.arm_after_render(&clock, Demand::Animate, ctx(after, true), now, false));
-        assert_eq!((pace.next_deadline_ns, pace.last_lead, pace.timer_armed), (after + period, None, true));
-        assert!(!pace.should_render(&clock, Demand::Animate, ctx(after + period / 2, true), false, &mut expedite));
-        let pen_sample = PaceContext { fresh_input: true, ..ctx(after + period / 4, true) };
-        assert!(pace.should_render(&clock, Demand::Animate, pen_sample, false, &mut expedite),
+        let mut pace = Pace::Idle;
+        assert_eq!(pace.admit(&clock, Demand::Animate, ctx(now, true), false, false), Some(None));
+        assert!(!pace.settle(&clock, Demand::Animate, ctx(after, true), plain(&clock, now)));
+        assert_eq!(pace, Pace::Active(plan(&clock, now + period, None)));
+        assert_eq!(pace.admit(&clock, Demand::Animate, ctx(now + period / 2, true), false, false), None);
+        let pen_sample = PaceContext { fresh_input: true, ..ctx(now + period / 4, true) };
+        assert_eq!(pace.admit(&clock, Demand::Animate, pen_sample, false, false), Some(None),
             "a pen sample during a stroke renders on arrival instead of waiting a refresh after the last frame");
-        assert!(pace.should_render(&clock, Demand::Work, ctx(after + period / 2, false), false, &mut expedite));
-        assert!(pace.arm_after_render(&clock, Demand::Work, ctx(after + period / 2 + 200_000, false), after + period / 2, false));
-        assert_eq!((pace.next_deadline_ns, pace.timer_armed), (0, false));
+        assert_eq!(pace.admit(&clock, Demand::Work, ctx(after + period / 2, false), false, false), Some(None));
+        assert!(pace.settle(&clock, Demand::Work, ctx(after + period / 2 + 200_000, false), plain(&clock, after + period / 2)));
+        assert_eq!(pace, Pace::Idle);
 
-        pace.next_deadline_ns = after + period;
-        pace.timer_armed = true;
-        pace.timer_is_frame_pace = true;
-        assert!(pace.should_render(&clock, Demand::Animate, ctx(after + period, false), false, &mut expedite));
-        let mut forced = true;
-        assert!(pace.should_render(&clock, Demand::Animate, ctx(after + 100_000, false), false, &mut forced));
-        assert!(!pace.should_render(&clock, Demand::Wait, ctx(after + 100_000, false), false, &mut forced));
+        pace = Pace::Active(plan(&clock, after + period, None));
+        assert!(pace.admit(&clock, Demand::Animate, ctx(after + period, false), false, false).is_some());
+        assert!(pace.admit(&clock, Demand::Animate, ctx(after + 100_000, false), true, false).is_some());
+        assert_eq!(pace.admit(&clock, Demand::Wait, ctx(after + 100_000, false), true, false), None);
     }
 
     #[test]
     fn fresh_input_renders_on_arrival_or_at_the_next_display_update() {
         let (period, phase) = (11_111_111, 10_000_000_000);
-        let ctx = |now_ns, fresh_input| PaceContext {
-            now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input,
-        };
+        let ctx = |now_ns, fresh_input| PaceContext { now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input };
         let clock = FrameClock::default();
         clock.observe(phase, period);
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::OnArrival);
         let now = phase + 2_000_000;
-        let mut pace = FramePaceState::default();
-        let mut expedite = false;
-        assert!(pace.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite));
-        assert!(!pace.arm_after_render(&clock, Demand::Animate, ctx(now + 500_000, false), now, false));
-        assert_eq!(pace.next_deadline_ns, now + 500_000 + period);
-        assert!(!pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, false), false, &mut expedite));
-        assert!(pace.should_render(&clock, Demand::Animate, ctx(now + 4_000_000, true), false, &mut expedite));
+        let mut pace = Pace::Idle;
+        assert!(pace.admit(&clock, Demand::Animate, ctx(now, true), false, false).is_some());
+        assert!(!pace.settle(&clock, Demand::Animate, ctx(now + 500_000, false), plain(&clock, now)));
+        assert_eq!(next(&pace), now + period);
+        assert_eq!(pace.admit(&clock, Demand::Animate, ctx(now + 4_000_000, false), false, false), None);
+        assert!(pace.admit(&clock, Demand::Animate, ctx(now + 4_000_000, true), false, false).is_some());
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::VsyncOnArrival);
-        let mut arrival = FramePaceState::default();
-        assert!(!arrival.should_render(&clock, Demand::Work, ctx(now, true), false, &mut expedite), "input waits for the update tick");
+        let mut arrival = Pace::Idle;
+        assert_eq!(arrival.admit(&clock, Demand::Work, ctx(now, true), false, false), None, "input waits for the update tick");
         clock.tick(phase + period, phase + period, period);
-        assert!(arrival.should_render(&clock, Demand::Work, ctx(now + 500_000, true), false, &mut expedite));
+        assert!(arrival.admit(&clock, Demand::Work, ctx(now + 500_000, true), false, false).is_some());
         clock.frame_submitted();
-        assert!(!arrival.should_render(&clock, Demand::Work, ctx(now + 1_000_000, true), false, &mut expedite),
+        assert_eq!(arrival.admit(&clock, Demand::Work, ctx(now + 1_000_000, true), false, false), None,
             "a later batch of the same update waits for the next tick");
         clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::Vsync);
-        let mut paced = FramePaceState::default();
-        paced.should_render(&clock, Demand::Animate, ctx(now, true), false, &mut expedite);
-        assert!(!paced.should_render(&clock, Demand::Animate, ctx(now + 100_000, true), false, &mut expedite));
+        let mut paced = Pace::Idle;
+        assert!(paced.admit(&clock, Demand::Animate, ctx(now, true), false, false).is_some(), "the first frame of a run starts at once");
+        paced.settle(&clock, Demand::Animate, ctx(now + 100_000, true), plain(&clock, now));
+        assert_eq!(paced.admit(&clock, Demand::Animate, ctx(now + 100_000, true), false, false), None);
+    }
+
+    #[test]
+    fn an_ipad_update_lets_fresh_input_start_early_untimed_and_keeps_the_planned_start_once_due() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input: true };
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::VsyncOnArrival);
+        let lead = Lead { stroke: true, ns: clock.lead(period, true) };
+        let start = phase + period - lead.ns;
+        for (now, expected) in [(start - 1, Some(None)), (start, Some(Some(Scheduled { start_ns: start, lead, refresh_ns: start + lead.ns })))] {
+            let mut pace = Pace::Active(plan(&clock, start, Some(lead)));
+            clock.tick(phase + period, phase + period, period);
+            assert_eq!(pace.admit(&clock, Demand::Work, ctx(now), false, false), expected, "fresh input {} ns from the start", now.abs_diff(start));
+        }
+    }
+
+    fn plain(clock: &FrameClock, start_ns: u64) -> Rendered {
+        Rendered { start_ns, aim: FrameAim::default(), onset: false, epoch: clock.grid_epoch() }
+    }
+
+    fn rendered(clock: &FrameClock, now_ns: u64, scheduled: Option<Scheduled>, stroke: bool) -> Rendered {
+        Rendered { start_ns: scheduled.map_or(now_ns, |scheduled| scheduled.start_ns), aim: clock.aim(now_ns, scheduled, stroke).0, onset: scheduled.is_none(), epoch: clock.grid_epoch() }
+    }
+
+    fn paced_run(clock: &FrameClock, period: u64, frames: usize, mut wake: impl FnMut(usize, u64) -> u64, mut before: impl FnMut(usize)) -> Vec<(u64, u64)> {
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        let mut pace = Pace::Idle;
+        let mut starts = Vec::new();
+        let mut now = 10_000_000_000 + period / 3;
+        while starts.len() < frames {
+            before(starts.len());
+            let scheduled = pace.admit(clock, Demand::Work, ctx(now), false, false);
+            assert!(scheduled.is_some(), "frame {} at {now}", starts.len());
+            let frame = rendered(clock, now, scheduled.flatten(), false);
+            starts.push((frame.start_ns, frame.aim.target_ns));
+            pace.settle(clock, Demand::Work, ctx(now + 2_000_000), frame);
+            now = wake(starts.len(), next(&pace));
+        }
+        starts
     }
 
     #[test]
@@ -6933,11 +7020,10 @@ mod tests {
         let (period, phase) = (8_333_333, 10_000_000_000);
         let clock = FrameClock::default();
         clock.observe(phase, period);
-        let grid = clock.deadline(phase).unwrap() % period;
+        let lead = clock.lead(period, false);
         let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
         for touch_offset in [300_000, 2_100_000, 5_700_000] {
-            let mut pace = FramePaceState::default();
-            let mut expedite = false;
+            let mut pace = Pace::Idle;
             let mut renders = Vec::new();
             let mut touches = (0..96).map(|n| phase + touch_offset + n * period / 2).peekable();
             let mut now = phase + touch_offset;
@@ -6948,60 +7034,425 @@ mod tests {
                     fresh = true;
                 }
                 let demand = if fresh { Demand::Work } else { Demand::Animate };
-                if pace.should_render(&clock, demand, ctx(now), false, &mut expedite) {
-                    renders.push(now);
+                if let Some(scheduled) = pace.admit(&clock, demand, ctx(now), false, false) {
+                    let frame = rendered(&clock, now, scheduled, false);
+                    renders.push(frame.start_ns);
                     fresh = false;
-                    pace.arm_after_render(&clock, Demand::Animate, ctx(now + 1_000_000), now, false);
+                    pace.settle(&clock, Demand::Animate, ctx(now + 1_000_000), frame);
                 }
-                now = touches.peek().copied().unwrap_or(u64::MAX).min(pace.next_deadline_ns.max(now + 1));
+                now = touches.peek().copied().unwrap_or(u64::MAX).min(next(&pace).max(now + 1));
             }
             assert!(renders.len() > 40, "{touch_offset}: {} renders", renders.len());
-            assert!(renders.iter().all(|render| render % period == grid), "{touch_offset}: renders off the frame target phase");
-            assert!(renders.windows(2).all(|pair| pair[1] - pair[0] == period), "{touch_offset}: one render per refresh");
+            assert_eq!(renders[0], phase + touch_offset, "the first frame of a gesture starts with its first touch");
+            assert!((period * 15 / 16..period * 31 / 16).contains(&(renders[1] - renders[0])), "{touch_offset}: {renders:?}");
+            assert!(renders[1..].iter().all(|render| (render + lead) % period == phase % period), "{touch_offset}: renders off the frame target phase");
+            assert!(renders[1..].windows(2).all(|pair| pair[1] - pair[0] == period), "{touch_offset}: one render per refresh");
         }
     }
 
     #[test]
-    fn a_frame_lead_that_shrinks_mid_gesture_waits_for_the_next_refresh() {
+    fn a_late_wake_or_a_changing_lead_never_costs_a_refresh() {
+        let period = 16_666_667;
+        let target = |frame: usize, latch: u64| {
+            let present = 10_000_000_000 + (frame as u64 + 2) * period;
+            (present, present - latch)
+        };
+        for (late, latches) in [(5_000_000, [8_333_333, 8_433_333]), (100_000, [11_333_333, 11_333_333]), (8_000_000, [1_000_000, 11_000_000])] {
+            let clock = FrameClock::default();
+            let shrink = std::cell::Cell::new(14_000_000);
+            let starts = paced_run(&clock, period, 600, |_, deadline| deadline + late, |frame| {
+                if frame == 300 { shrink.set(0); }
+                let (present, deadline) = target(frame, latches[frame % 2] + shrink.get());
+                clock.observe_target(present, deadline, period);
+            });
+            let skipped: Vec<_> = starts.windows(2).filter(|pair| pair[1].1 - pair[0].1 != period || pair[1].0 <= pair[0].0).collect();
+            assert!(skipped.is_empty(), "waking {late} ns late with latches {latches:?} and a 14 ms shrink, each frame aims one refresh after the last: {skipped:?}");
+        }
+    }
+
+    #[test]
+    fn a_start_due_after_a_long_frame_keeps_the_next_refresh_and_never_repeats_one() {
+        let period = 8_333_333;
+        let clock = FrameClock::default();
+        clock.observe(10_000_000_000, period);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        let lead = Lead { stroke: false, ns: clock.lead(period, false) };
+        let start = 10_000_000_000 + period - lead.ns;
+        let mut pace = Pace::Active(plan(&clock, start, Some(lead)));
+        let late = start + period * 5 / 2;
+        let scheduled = pace.admit(&clock, Demand::Work, ctx(late), false, false).flatten().unwrap();
+        assert_eq!(scheduled.start_ns, start + 2 * period, "only whole elapsed refreshes expire");
+        pace.settle(&clock, Demand::Work, ctx(late + period), rendered(&clock, late, Some(scheduled), false));
+        assert_eq!(next(&pace), start + 3 * period, "a start already due is taken at once, not skipped");
+    }
+
+    #[test]
+    fn an_idle_pen_down_starts_at_once_however_near_the_next_start_is() {
         let (period, phase) = (8_333_333, 10_000_000_000);
         let clock = FrameClock::default();
-        clock.observe_target(phase, phase - 2_000_000, period);
-        clock.observe_draw_work(5_000_000);
-        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
-        let mut pace = FramePaceState::default();
-        let mut expedite = false;
-        let mut now = phase + 100_000;
-        let mut targets = Vec::new();
-        while targets.len() < 24 {
-            if pace.should_render(&clock, Demand::Work, ctx(now), false, &mut expedite) {
-                targets.push(clock.presentation(now));
-                clock.observe_draw_work(500_000);
-                pace.arm_after_render(&clock, Demand::Work, ctx(now + 200_000), now, false);
-            }
-            now = pace.next_deadline_ns.max(now + 1);
+        clock.observe(phase, period);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input: true };
+        for wait in [5 * period, period / 8] {
+            let now = phase + 1_000_000;
+            let mut pace = Pace::Active(plan(&clock, now + wait, Some(Lead { stroke: true, ns: clock.lead(period, true) })));
+            assert_eq!(pace.admit(&clock, Demand::Work, ctx(now), false, false), None);
+            assert_eq!(pace.admit(&clock, Demand::Work, ctx(now), true, false), Some(None), "a pen-down {wait} ns before the next start starts untimed");
+            let lead = clock.lead(period, true);
+            pace.settle(&clock, Demand::Work, ctx(now + 1_000_000), rendered(&clock, now, None, true));
+            assert_eq!(next(&pace) + lead, clock.next_presentation(now + lead - period / 16).unwrap() + period,
+                "the frame after a pen-down aims at the refresh after the pen-down frame's");
         }
-        assert!(targets.windows(2).all(|pair| pair[1] - pair[0] == period), "frame targets: {targets:?}");
     }
 
     #[test]
-    fn vsync_pacing_arms_aligned_deadlines_on_the_same_path() {
-        let (period, phase) = (8_000_000, 10_000_000_000);
-        let ctx = |now_ns| PaceContext {
-            now_ns, period_ns: period, navigating: false, stroke_pacing: true, fresh_input: true,
-        };
+    fn input_waits_for_the_next_start_and_a_late_one_starts_at_once_or_keeps_the_grid_after_a_busy_worker() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
         let clock = FrameClock::default();
         clock.observe(phase, period);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: true };
+        for busy in [false, true] {
+            let paused = || {
+                let mut pace = Pace::Idle;
+                let now = phase + 1_000_000;
+                let first = rendered(&clock, now, pace.admit(&clock, Demand::Work, ctx(now), false, false).unwrap(), false);
+                pace.settle(&clock, if busy { Demand::Work } else { Demand::Wait }, ctx(now + 500_000), first);
+                assert_eq!(pace.admit(&clock, Demand::Work, ctx(next(&pace) - 1), false, true), None, "a parked owner never starts");
+                pace.admit(&clock, Demand::Wait, ctx(now + 600_000), false, busy);
+                let next = next(&pace);
+                (pace, next)
+            };
+            let (mut pace, next) = paused();
+            let early = next - period / 2;
+            assert_eq!(pace.admit(&clock, Demand::Work, ctx(early), false, false), None, "input {} ns before the next start waits", next - early);
+            assert_eq!(pace.admit(&clock, Demand::Work, ctx(next), false, false).flatten().map(|scheduled| scheduled.start_ns), Some(next));
+            let (mut pace, next) = paused();
+            let late = next + period + period / 3;
+            assert_eq!(pace.admit(&clock, Demand::Work, ctx(late), false, false).flatten().map(|scheduled| scheduled.start_ns), busy.then_some(next + period),
+                "busy {busy}: a worker release keeps the grid, input after a pause starts with its arrival");
+        }
+    }
 
-        let mut pace = FramePaceState::default();
-        let mut expedite = false;
-        let expected = phase + period - period * 3 / 4;
-        assert!(!pace.should_render(&clock, Demand::Work, ctx(phase + 500_000), false, &mut expedite));
-        assert_eq!((pace.next_deadline_ns, pace.last_lead, pace.timer_armed), (expected, Some(Lead { stroke: true, ns: period * 3 / 4 }), true));
-        assert!(pace.should_render(&clock, Demand::Work, ctx(expected), false, &mut expedite));
-        assert!(!pace.arm_after_render(&clock, Demand::Work, ctx(expected + 300_000), expected, false));
-        assert_eq!((pace.next_deadline_ns, pace.last_lead, pace.timer_armed), (expected + period, Some(Lead { stroke: true, ns: period * 3 / 4 }), true));
-        assert!(pace.should_render(&clock, Demand::Animate, ctx(expected + 1_000_000), true, &mut expedite));
-        assert!(expedite);
+    #[test]
+    fn a_rate_or_present_mode_change_ends_the_run_and_a_phase_drift_keeps_its_next_start() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        for change in ["drift", "rate", "mode"] {
+            let clock = FrameClock::default();
+            clock.observe(phase, period);
+            let lead = Some(Lead { stroke: false, ns: clock.lead(period, false) });
+            let mut pace = Pace::Gap(plan(&clock, phase + 5 * period, lead));
+            match change {
+                "drift" => clock.observe(phase + 10 * period + period / 4, period),
+                "rate" => clock.observe(phase + 10 * period, period / 2),
+                _ => clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::OnArrival),
+            }
+            let admitted = pace.admit(&clock, Demand::Animate, ctx(phase + period), false, false);
+            assert_eq!(admitted, (change != "drift").then_some(None), "{change}");
+        }
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        let mut pace = Pace::Idle;
+        let frame = rendered(&clock, phase + 1_000_000, None, false);
+        clock.observe(phase + period, period / 2);
+        assert!(pace.settle(&clock, Demand::Animate, ctx(phase + 2_000_000), frame), "a frame aimed before a rate change restarts the run at once");
+        assert_eq!(pace, Pace::Idle);
+    }
+
+    #[test]
+    fn a_run_follows_a_drifted_grid_to_the_next_refresh_and_the_one_after() {
+        let (period, phase) = (16_666_667, 10_000_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        let mut pace = Pace::Idle;
+        let first = rendered(&clock, phase + 1_000_000, pace.admit(&clock, Demand::Animate, ctx(phase + 1_000_000), false, false).unwrap(), false);
+        pace.settle(&clock, Demand::Animate, ctx(phase + 2_000_000), first);
+        let Pace::Active(planned) = pace else { panic!("{pace:?}") };
+        let planned_start = planned.projected(&clock).start();
+        let drift = 1_200_000;
+        clock.observe(phase - drift, period);
+        let mut targets = vec![first.aim.target_ns];
+        let mut now = planned_start;
+        for _ in 0..2 {
+            let scheduled = pace.admit(&clock, Demand::Animate, ctx(now), false, false).unwrap().expect("a scheduled start");
+            if targets.len() == 1 {
+                assert_eq!(scheduled.start_ns, planned_start - drift, "the start moves with the grid");
+            }
+            let frame = rendered(&clock, now, Some(scheduled), false);
+            targets.push(frame.aim.target_ns);
+            pace.settle(&clock, Demand::Animate, ctx(now + 1_000_000), frame);
+            let Pace::Active(plan) = pace else { panic!("{pace:?}") };
+            now = plan.projected(&clock).start();
+        }
+        assert_eq!(targets[1], targets[0] + period - drift);
+        assert_eq!(targets[2], targets[1] + period);
+    }
+
+    #[test]
+    fn a_grid_move_between_admission_and_aim_keeps_the_next_two_frames_on_consecutive_refreshes() {
+        let (period, base) = (16_666_667, 10_000_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        for (observed, moved_period) in [(base + period, period), (base - 33 * period, 16_600_000)] {
+        let clock = FrameClock::default();
+        clock.observe_target(observed, observed - period, period);
+        clock.begin_run();
+        let mut pace = Pace::Idle;
+        let first = rendered(&clock, base, pace.admit(&clock, Demand::Animate, ctx(base), false, false).unwrap(), false);
+        assert_eq!(first.aim.target_ns, base + 2 * period);
+        pace.settle(&clock, Demand::Animate, ctx(base + 1_000_000), first);
+        let Pace::Active(plan) = pace else { panic!("{pace:?}") };
+        let start = plan.projected(&clock).start();
+        let scheduled = pace.admit(&clock, Demand::Animate, ctx(start), false, false).unwrap();
+        let drift = 1_200_000;
+        clock.observe_target(base + 3 * period - drift, base + 2 * period - drift, moved_period);
+        let second = rendered(&clock, start, scheduled, false);
+        assert_eq!(second.aim.target_ns, base + 3 * period - drift, "the refresh planned for, where the display now shows it");
+        pace.settle(&clock, Demand::Animate, ctx(start + 1_000_000), second);
+        let Pace::Active(plan) = pace else { panic!("{pace:?}") };
+        let start = plan.projected(&clock).start();
+        let third = rendered(&clock, start, pace.admit(&clock, Demand::Animate, ctx(start), false, false).unwrap(), false);
+        assert_eq!(third.aim.target_ns, second.aim.target_ns + moved_period, "period {moved_period}");
+        }
+    }
+
+    #[test]
+    fn a_grid_move_before_or_after_settling_an_onset_moves_its_cutoff_with_its_starts() {
+        let (period, base) = (16_666_667, 10_000_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        for (shift, before_settle) in [(2_000_000i64, true), (2_000_000, false), (-2_000_000, true), (-2_000_000, false)] {
+            let clock = FrameClock::default();
+            clock.observe_target(base + period, base, period);
+            clock.begin_run();
+            let mut pace = Pace::Idle;
+            let start = base + 2_500_000;
+            let onset = rendered(&clock, start, pace.admit(&clock, Demand::Animate, ctx(start), false, false).unwrap(), false);
+            assert_eq!(onset.aim.target_ns, base + 3 * period);
+            let moved = || clock.observe_target((base + 2 * period).saturating_add_signed(shift), (base + period).saturating_add_signed(shift), period);
+            if before_settle {
+                moved();
+            }
+            pace.settle(&clock, Demand::Animate, ctx(start + 1_000_000), onset);
+            if !before_settle {
+                moved();
+            }
+            let feedback = FrameFeedback::new(onset.aim);
+            clock.frame_handed(&feedback, true);
+            clock.frame_ready(&feedback, base + 12_500_000);
+            let first_start = pace.timer(&clock, false).expect("an armed start");
+            assert_eq!(first_start, (base + period).saturating_add_signed(shift), "shift {shift}, before settle: {before_settle}");
+            let next = pace.admit(&clock, Demand::Animate, ctx(first_start), false, false).unwrap();
+            assert_eq!(next.map(|next| next.start_ns), Some(first_start), "shift {shift}, before settle: {before_settle}");
+            let next = rendered(&clock, first_start, next, false);
+            assert_eq!(next.aim.target_ns, (base + 3 * period).saturating_add_signed(shift), "shift {shift}, before settle: {before_settle}");
+        }
+    }
+
+    #[test]
+    fn a_plan_made_with_a_period_from_before_a_rate_change_starts_a_new_run() {
+        let (period, phase) = (16_666_667, 10_000_000_000);
+        let ctx = |now_ns, period_ns| PaceContext { now_ns, period_ns, navigating: true, stroke_pacing: false, fresh_input: false };
+        let clock = FrameClock::default();
+        clock.observe(phase, period / 2);
+        let mut pace = Pace::Idle;
+        let frame = rendered(&clock, phase + 1_000_000, None, false);
+        assert!(!pace.settle(&clock, Demand::Animate, ctx(phase + 2_000_000, period), frame));
+        assert_eq!(pace.admit(&clock, Demand::Animate, ctx(phase + 2_500_000, period / 2), false, false), Some(None));
+    }
+
+    #[test]
+    fn an_owner_waiting_for_an_ipad_update_arms_no_frame_timer() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        clock.set_present_timing(layer_canvas_host::frame_clock::PresentTiming::VsyncOnArrival);
+        let lead = Lead { stroke: true, ns: clock.lead(period, true) };
+        let start = phase + period - lead.ns;
+        let mut pace = Pace::Active(plan(&clock, start, Some(lead)));
+        let ctx = PaceContext { now_ns: phase + period, period_ns: period, navigating: false, stroke_pacing: true, fresh_input: true };
+        assert_eq!(pace.admit(&clock, Demand::Work, ctx, false, false), None);
+        assert_eq!(pace.timer(&clock, clock.awaiting_update()), None, "a due start waiting for its update sleeps until the tick");
+        clock.tick(phase + 2 * period, phase + 2 * period, period);
+        assert_eq!(pace.timer(&clock, clock.awaiting_update()), Some(start));
+    }
+
+    #[test]
+    fn a_pen_down_stays_urgent_until_a_frame_carries_it_and_waits_while_the_ui_holds_it() {
+        let down = Urgency { down: true, expedite: false };
+        assert!(down.urgent(false));
+        assert!(!down.urgent(true), "a down the UI still holds starts nothing");
+        assert!(Urgency { down: true, expedite: true }.urgent(true));
+        for (waiting, kept) in [(true, true), (false, false)] {
+            let mut urgency = Urgency { down: true, expedite: true };
+            urgency.drawn(waiting);
+            assert_eq!(urgency, Urgency { down: kept, expedite: false }, "contact still waiting: {waiting}");
+        }
+    }
+
+    #[test]
+    fn the_frame_after_an_onset_takes_the_earlier_refresh_only_when_the_onset_frame_was_ready_for_the_refresh_before() {
+        let (period, present) = (16_666_667, 10_000_000_000);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: true };
+        for (work, earlier) in [(6_000_000, true), (16_000_000, false)] {
+            for (ready_first, twin_first) in [(false, true), (true, false)] {
+                let clock = FrameClock::default();
+                clock.observe_target(present, present - period, period);
+                clock.begin_run();
+                let mut pace = Pace::Idle;
+                let start = present + 2_000_000;
+                let twin = FrameFeedback::new(clock.aim(start - 500_000, None, false).0);
+                let onset = rendered(&clock, start, pace.admit(&clock, Demand::Work, ctx(start), false, false).unwrap(), false);
+                assert!(onset.onset);
+                pace.settle(&clock, Demand::Animate, ctx(start + 1_000_000), onset);
+                let frame = FrameFeedback::new(onset.aim);
+                assert_eq!(twin.target_ns, frame.target_ns);
+                let twin_done = || {
+                    clock.frame_ready(&twin, start);
+                    clock.frame_handed(&twin, true);
+                };
+                if twin_first {
+                    twin_done();
+                }
+                if ready_first {
+                    clock.frame_ready(&frame, start + work);
+                    clock.frame_handed(&frame, true);
+                } else {
+                    clock.frame_handed(&frame, true);
+                    clock.frame_ready(&frame, start + work);
+                }
+                if !twin_first {
+                    twin_done();
+                }
+                let earlier_start = next(&pace);
+                assert_eq!(earlier_start + clock.lead(period, false), onset.aim.target_ns, "the earlier start aims at the onset frame's own refresh");
+                assert_eq!(pace.admit(&clock, Demand::Animate, ctx(earlier_start), false, false).is_some(), earlier, "onset frame ready after {work} ns");
+                if !earlier {
+                    assert_eq!(next(&pace), earlier_start + period);
+                }
+            }
+        }
+        let clock = FrameClock::default();
+        clock.observe_target(present, present - period, period);
+        clock.begin_run();
+        let mut pace = Pace::Idle;
+        let start = present + 2_000_000;
+        let onset = rendered(&clock, start, pace.admit(&clock, Demand::Work, ctx(start), false, false).unwrap(), false);
+        pace.settle(&clock, Demand::Animate, ctx(start + 1_000_000), onset);
+        let frame = FrameFeedback::new(onset.aim);
+        clock.frame_ready(&frame, start + 1_000_000);
+        clock.frame_handed(&frame, false);
+        let earlier_start = next(&pace);
+        assert_eq!(pace.admit(&clock, Demand::Animate, ctx(earlier_start), false, false), None, "a refused handoff never takes the earlier refresh");
+    }
+
+    #[test]
+    fn a_pen_down_refused_while_a_merge_settles_draws_on_the_turn_the_merge_finishes() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.take_frames();
+        owner.worker.settle_merge(true);
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let mut normalizer = ContactNormalizer::new();
+        let mut contact = |owner: &mut super::fixture::OwnerFixture, phase, x| {
+            let now = owner.clock.now_ns();
+            let batches = normalizer.normalize_real(
+                BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
+                &[Sample { position: [x, 400.0], pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase, estimate: None }],
+            );
+            for batch in batches { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+            owner.turn();
+        };
+        contact(&mut owner, PenPhase::Down, 500.0);
+        contact(&mut owner, PenPhase::Move, 510.0);
+        assert_eq!(owner.take_frames(), 0, "no frame goes out while the merge settles");
+        owner.worker.settle_merge(false);
+        owner.render_now();
+        owner.worker.handle_commands();
+        assert_eq!(owner.take_frames(), 1, "the pen-down is drawn on the wake the merge finishes");
+    }
+
+    #[test]
+    fn a_pen_down_blocked_before_the_engine_saw_it_gets_one_attempt_to_speed_up_the_merge() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.take_frames();
+        owner.worker.settle_merge(true);
+        owner.worker.frames_in_flight().store(usize::MAX / 2, Ordering::Release);
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let now = owner.clock.now_ns();
+        let down = ContactNormalizer::new().normalize_real(
+            BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
+            &[Sample { position: [500.0, 400.0], pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase: PenPhase::Down, estimate: None }],
+        );
+        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        owner.turn();
+        assert!(owner.runtime().waiting_for_worker && !owner.down_expedited(), "full slots stop the down before the engine sees it");
+        owner.worker.frames_in_flight().store(0, Ordering::Release);
+        owner.worker.release_wake();
+        owner.render_now();
+        assert!(owner.down_expedited(), "a freed slot lets the engine see the down once while the merge settles");
+        assert!(owner.runtime().waiting_for_worker);
+        owner.render_now();
+        assert!(owner.runtime().waiting_for_worker, "after that one attempt the owner waits for the merge");
+        assert_eq!(owner.take_frames(), 0);
+    }
+
+    #[test]
+    fn a_held_pen_down_starts_a_frame_as_soon_as_the_brush_is_ready() {
+        use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress { brush_ready: false, complete: false, ..layer_render_wgpu::StartupProgress::COMPLETE });
+        owner.worker.show_drawing();
+        owner.settle(64);
+        let device = Arc::new(InputDevice::pen(1, Axes(Axes::PRESSURE.0), DeviceFeatures::default(), 0));
+        let pen_info = crate::capy_app::headless_pen_device_info(&device);
+        let now = owner.clock.now_ns();
+        let down = ContactNormalizer::new().normalize_real(
+            BatchMeta::new(Arc::clone(&device), 1, ToolKind::Pen, SampleFlags::PRIMARY, now),
+            &[Sample { position: [500.0, 400.0], pressure: 0.5, tilt: [0.0, 0.0], twist: 0.0, distance: 0.0, time_ns: now, phase: PenPhase::Down, estimate: None }],
+        );
+        for batch in down { owner.send(OwnerMsg::Contact { batch, info: Arc::clone(&pen_info) }); }
+        owner.turn();
+        owner.turn();
+        assert!(owner.runtime().session.held_input_waits(), "the down waits for the brush");
+        owner.take_frames();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.render_now();
+        assert!(!owner.runtime().session.holding_input(), "the brush-ready wake carries the down");
+        owner.worker.handle_commands();
+        assert_eq!(owner.take_frames(), 1);
+    }
+
+    #[test]
+    fn a_blocked_owner_registers_again_after_each_wake_that_leaves_it_blocked() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.worker.frames_in_flight().store(usize::MAX / 2, Ordering::Release);
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::AddLayer });
+        owner.settle(64);
+        assert!(owner.runtime().waiting_for_worker);
+        for wake in 0..3 {
+            assert!(owner.worker.release_wake(), "wake {wake} finds the owner registered");
+            owner.render_now();
+            assert!(owner.runtime().waiting_for_worker);
+        }
+        owner.worker.frames_in_flight().store(0, Ordering::Release);
+        assert!(owner.worker.release_wake());
+        owner.render_now();
+        assert!(!owner.runtime().waiting_for_worker, "the release that frees a slot resumes the owner");
     }
 
     #[test]
@@ -7446,17 +7897,16 @@ mod tests {
 
         let follow_up = post_frame_needs_present(&canvas_wake, FrameDemand::Wait, false);
         let follow_up_base = if follow_up { Demand::Work } else { Demand::Wait };
-        let follow_up_demand = owner_frame_demand(false, false, follow_up, follow_up_base);
-        let mut pace = FramePaceState::default();
+        let follow_up_demand = owner_frame_demand(false, follow_up, follow_up_base);
+        let mut pace = Pace::Idle;
         assert_eq!(follow_up_demand, Demand::Work);
-        assert!(pace.arm_after_render(&clock, follow_up_demand, ctx, now, false));
+        assert!(pace.settle(&clock, follow_up_demand, ctx, plain(&clock, now)));
 
         let anim_wake = post_frame_needs_present(&canvas_wake, FrameDemand::Animate, false);
-        let anim_demand = owner_frame_demand(false, false, anim_wake, Demand::Animate);
+        let anim_demand = owner_frame_demand(false, anim_wake, Demand::Animate);
         assert_eq!(anim_demand, Demand::Animate);
-        assert!(!pace.arm_after_render(&clock, anim_demand, ctx, now, false));
-        assert!(pace.timer_armed);
-        assert_eq!(pace.next_deadline_ns, ctx.now_ns + period);
+        assert!(!pace.settle(&clock, anim_demand, ctx, plain(&clock, now)));
+        assert_eq!(pace.timer(&clock, false), Some(now + period));
     }
 
     #[test]
@@ -8882,7 +9332,7 @@ mod tests {
         let period = FRAME_NS;
         let t0 = 1_000_000_000u64;
         let unphased = FrameClock::default();
-        let mut pace = FramePaceState::default();
+        let mut pace = Pace::Idle;
         let ctx_at = |now_ns, stroke_pacing| PaceContext {
             now_ns,
             period_ns: period,
@@ -8890,63 +9340,43 @@ mod tests {
             stroke_pacing,
             fresh_input: false,
         };
-
-        pace.arm_after_render(&unphased, Demand::Animate, ctx_at(t0 + 1_000_000, true), t0, false);
-        pace.arm_after_render(&unphased, Demand::Animate, ctx_at(t0 + period + 1_000_000, false), t0 + period, false);
-        pace.arm_after_render(&unphased, Demand::Animate, ctx_at(t0 + 3 * period + 5_000_000, false), t0 + 3 * period, false);
-        let slow_wait = compute_owner_wait_deadline(&OwnerWaitInput {
-            now_ns: t0 + 3 * period + 6_000_000,
+        let wait = |clock: &FrameClock, pace: &Pace, now_ns| compute_owner_wait_deadline(&OwnerWaitInput {
+            now_ns,
             period_ns: period,
-            timer_armed: pace.timer_armed,
-            next_deadline_ns: pace.next_deadline_ns,
-            ..idle_input(t0 + 3 * period + 6_000_000, period, 0)
+            timer_armed: pace.timer(clock, false).is_some(),
+            next_deadline_ns: pace.timer(clock, false).unwrap_or(0),
+            ..idle_input(now_ns, period, 0)
         });
-        assert!(slow_wait.deadline_ns().is_some(), "unphased slow post-lift frame must keep its armed wake");
+
+        pace.settle(&unphased, Demand::Animate, ctx_at(t0 + 1_000_000, true), plain(&unphased, t0));
+        pace.settle(&unphased, Demand::Animate, ctx_at(t0 + period + 1_000_000, false), plain(&unphased, t0 + period));
+        pace.settle(&unphased, Demand::Animate, ctx_at(t0 + 3 * period + 5_000_000, false), plain(&unphased, t0 + 3 * period));
+        assert!(wait(&unphased, &pace, t0 + 3 * period + 6_000_000).deadline_ns().is_some(), "unphased slow post-lift frame must keep its armed wake");
 
         let phased = FrameClock::default();
         phased.observe(t0 + period, period);
-        let mut phased_pace = FramePaceState::default();
-        let d0 = phased.deadline(t0).unwrap();
-        phased_pace.next_deadline_ns = d0;
-        phased_pace.timer_armed = true;
-        phased_pace.timer_is_frame_pace = true;
+        let lead = Lead { stroke: false, ns: phased.lead(period, false) };
+        let d0 = phased.next_presentation(t0 + lead.ns - period / 16).unwrap() - lead.ns;
+        let mut phased_pace = Pace::Active(plan(&phased, d0, Some(lead)));
         let late_start = d0 + period - 2_000_000;
         let late_after = late_start + 5_000_000;
-        phased_pace.arm_after_render(&phased, Demand::Animate, ctx_at(late_after, false), late_start, false);
-        let phased_wait = compute_owner_wait_deadline(&OwnerWaitInput {
-            now_ns: late_after,
-            period_ns: period,
-            timer_armed: phased_pace.timer_armed,
-            next_deadline_ns: phased_pace.next_deadline_ns,
-            ..idle_input(late_after, period, 0)
-        });
-        assert!(phased_wait.deadline_ns().is_some(), "phased frame finishing past next_grid must keep its armed wake");
+        phased_pace.settle(&phased, Demand::Animate, ctx_at(late_after, false), plain(&phased, late_start));
+        assert!(wait(&phased, &phased_pace, late_after).deadline_ns().is_some(), "phased frame finishing past next_grid must keep its armed wake");
 
-        let mut skip_pace = FramePaceState::default();
         let skip_deadline = t0 + 5_000_000;
-        skip_pace.next_deadline_ns = skip_deadline;
-        skip_pace.timer_armed = true;
-        skip_pace.timer_is_frame_pace = true;
-        let mut expedite = false;
-        assert!(!skip_pace.should_render(&unphased, Demand::Animate, ctx_at(skip_deadline - 200_000, false), false, &mut expedite));
-        skip_pace.arm_without_render(&unphased, Demand::Animate, ctx_at(skip_deadline - 200_000, false));
-        let crossed_wait = compute_owner_wait_deadline(&OwnerWaitInput {
-            now_ns: skip_deadline + 100_000,
-            period_ns: period,
-            timer_armed: skip_pace.timer_armed,
-            next_deadline_ns: skip_pace.next_deadline_ns,
-            ..idle_input(skip_deadline + 100_000, period, 0)
-        });
-        assert!(crossed_wait.deadline_ns().is_some(), "skipped render whose deadline crosses before next_wake must still wake");
+        let mut skip_pace = Pace::Active(plan(&unphased, skip_deadline, None));
+        assert_eq!(skip_pace.admit(&unphased, Demand::Animate, ctx_at(skip_deadline - 200_000, false), false, false), None);
+        assert!(wait(&unphased, &skip_pace, skip_deadline + 100_000).deadline_ns().is_some(), "skipped render whose deadline crosses before next_wake must still wake");
 
-        let mut until_pace = FramePaceState::default();
         let until_deadline = t0 + 10_000_000;
-        until_pace.arm_after_render(&unphased, Demand::WaitUntil(until_deadline), ctx_at(t0 + 9_500_000, false), t0, false);
+        let mut until_pace = Pace::Idle;
+        until_pace.settle(&unphased, Demand::WaitUntil(until_deadline), ctx_at(t0 + 9_500_000, false), plain(&unphased, t0));
+        assert!(matches!(until_pace, Pace::Gap(_)));
         let until_wait = compute_owner_wait_deadline(&OwnerWaitInput {
             now_ns: until_deadline + 100_000,
             period_ns: period,
-            timer_armed: until_pace.timer_armed,
-            next_deadline_ns: until_pace.next_deadline_ns,
+            timer_armed: true,
+            next_deadline_ns: until_deadline,
             ..idle_input(until_deadline + 100_000, period, 0)
         });
         assert!(until_wait.deadline_ns().is_some(), "WaitUntil deadline crossed before next_wake must still wake");

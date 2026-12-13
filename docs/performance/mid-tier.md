@@ -2469,3 +2469,22 @@ gesture.
 
 Pan and pinch miss 90 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/sol/android-bench-f/`.
+
+## Canvas frame pacing
+
+Measured 2026-12-13: `32693ab3d5` → `56c3f8b4ed` (one frame plan per refresh,
+owner parked on the canvas worker). Private tier drawing at Fit, 90 Hz,
+thermal 0, interleaved pairs in alternating order: eight per row, three for
+Huion pan. Rates count SurfaceFlinger presents with artwork; gaps are between
+them.
+
+| Row | Artwork presents/s | Gap p95, ms | Gap p99, ms | Gaps ≥ 3 refreshes per 10 s |
+| --- | ---: | ---: | ---: | ---: |
+| Pan | 69.99 → 88.18 | 44.64 → 11.18 | 52.75 → 11.21 | 52.0 → 1.0 |
+| Pinch | 41.30 → 48.39 | 55.81 → 44.65 | 66.97 → 66.96 | 128.0 → 104.0 |
+| Huion pinch | 43.48 → 48.19 | 54.96 → 42.62 | 65.55 → 58.03 | 124.0 → 107.0 |
+| Huion pan | 72.79 → 86.18 | — | 33.00 → 32.98 | — |
+
+Huion Pencil first ink stays within 0.3 ms. The longest pinch gaps in both
+builds (88–110 ms) come from swapchain re-creation mid-pinch and from one
+frame whose GPU work finished about 110 ms after it was latched.

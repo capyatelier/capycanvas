@@ -460,10 +460,12 @@ impl OwnerFixture {
             (renderer, startup_doc, localization, saved_settings)).unwrap();
         let state = OwnerLoopState {
             rt,
-            pace: FramePaceState::default(),
+            pace: Pace::Idle,
+            urgency: Urgency::default(),
+            down_expedited: false,
+            ui_deadline_ns: None,
             last_workspace_tick: web_time::Instant::now(),
             next_stats_sample_ns: 0,
-            tick: TickFlags::default(),
             closing_until: None,
             _exit: OwnerExit { gate: Arc::clone(&shared.canvas_geometry) },
         };
@@ -518,6 +520,10 @@ impl OwnerFixture {
     pub(super) fn render_wake(&mut self) -> Option<u64> {
         self.clock.advance_frame();
         self.body.render()
+    }
+
+    pub(super) fn down_expedited(&self) -> bool {
+        self.body.app().down_expedited
     }
 
     pub(super) fn render_now(&mut self) -> Option<u64> {

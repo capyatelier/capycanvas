@@ -2011,6 +2011,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.render_frame_inner(Some(timestamp_ns), Some(presentation_timestamp_ns))
     }
 
+    pub fn awaits_contact(&self) -> bool {
+        !self.queued_contacts.is_empty()
+            || self.input.peek().is_some_and(|event| event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION))
+    }
+
     fn render_frame_inner(
         &mut self,
         timestamp_ns: Option<u64>,
@@ -2022,12 +2027,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.frame_clock_ns = timestamp_ns;
         if let Some(presentation_ns) = presentation_timestamp_ns { self.presented(presentation_ns); }
         let view = self.view();
-        if self.stamp_journal.head().is_some()
-            && (!self.queued_contacts.is_empty()
-                || self.input.peek().is_some_and(|event| {
-                    event.phase == PenPhase::Down && !event.flags.contains(SampleFlags::CORRECTION)
-                }))
-        {
+        if self.stamp_journal.head().is_some() && self.awaits_contact() {
             self.backend.expedite_pending_merge();
         }
         match self.backend.poll_pending(view) {

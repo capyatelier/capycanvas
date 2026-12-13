@@ -233,7 +233,7 @@ impl CanvasSurface for Win32CanvasSurface {
             }
         }
         while let Some(frame) = self.pending_feedback.front() {
-            let ready_ns = frame.paced.as_ref().map_or(0, |paced| paced.ready_ns.load(Ordering::Acquire));
+            let ready_ns = frame.ready_ns();
             if ready_ns == 0
                 || (vblank_ns <= ready_ns && now_ns.saturating_sub(ready_ns) < period_ns)
             {
@@ -278,10 +278,6 @@ impl CanvasSurface for Win32CanvasSurface {
 
     fn watching_display(&self) -> bool {
         true
-    }
-
-    fn observe_draw_work(&self, elapsed_ns: u64) {
-        self.clock.observe_draw_work(elapsed_ns);
     }
 
     fn set_clock(&mut self, clock: Arc<FrameClock>) {
@@ -365,17 +361,17 @@ mod tests {
         };
         surface.feedback(1, FrameFeedback::default());
         assert!(!surface.feedback_pending());
-        let frame = FrameFeedback::new(FrameAim { target_ns: 100, paced: Some(PaceTarget {
+        let frame = FrameFeedback::new(FrameAim { id: 1, target_ns: 100, period_ns: 8_333_333, paced: Some(PaceTarget {
             presentation_ns: 100,
             period_ns: 8_333_333,
             start_ns: 0,
             stroke: true,
         }) });
-        let ready = frame.paced.as_ref().unwrap().ready_ns.clone();
+        let handle = frame.clone();
         surface.feedback(2, frame);
         surface.dispatch().unwrap();
         assert!(surface.feedback_pending());
-        ready.store(1, Ordering::Release);
+        surface.clock.frame_ready(&handle, 1);
         surface.dispatch().unwrap();
         assert!(!surface.feedback_pending());
     }

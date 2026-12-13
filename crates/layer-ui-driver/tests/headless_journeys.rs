@@ -2745,6 +2745,7 @@ fn reversing_a_touch_resize_restores_the_visible_dock_from_either_side() {
 fn touch(headless: &HeadlessApp, slot: i32, phase: ctk_headless::InputPhase, position_logical: [f32; 2]) {
     headless.inject(HeadlessEvent::Touch { slot, phase, position_logical });
     headless.sync_shell();
+    headless.app().query_owner().expect("owner query");
     headless.advance_frame();
 }
 

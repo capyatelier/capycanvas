@@ -110,6 +110,12 @@ fn bounding_rect(rects: &[[u32; 4]]) -> [u32; 4] {
     [x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0)]
 }
 
+fn released(report: &FrameReport, wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if report.owner_parked.swap(false, Ordering::SeqCst) {
+        wake_canvas(wake, status);
+    }
+}
 fn wake_canvas(wake: &Arc<dyn WakeHost>, status: &Arc<ChromeStatus>) {
     status.woken();
     if status.accepting.load(Ordering::Acquire) { wake.wake_canvas(); }
@@ -436,10 +442,9 @@ impl CommandInbox {
     }
 }
 fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
-    draw_start: &mut web_time::Instant, report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
-    let checking = web_time::Instant::now();
+    report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     let result = match renderer.submission_turn(packet, preview) {
-        layer_render::SubmissionTurn::Ready(ready) => { *draw_start += checking.elapsed(); renderer.submit_ready(ready, packet).map_err(|error| (None, error)) },
+        layer_render::SubmissionTurn::Ready(ready) => renderer.submit_ready(ready, packet).map_err(|error| (None, error)),
         layer_render::SubmissionTurn::Held => return std::task::Poll::Pending,
         layer_render::SubmissionTurn::Refused(refusal, error) => Err((Some(refusal), error)),
     };
@@ -452,10 +457,10 @@ fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'
         Err((_, error)) => Err(error),
     })
 }
-fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, draw_start: &mut web_time::Instant, report: &FrameReport)
+fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: &FrameReport)
     -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     loop {
-        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), draw_start, report) {
+        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), report) {
             std::task::Poll::Ready(Ok(Some(refusal))) => match frame.refuse(report, refusal) {
                 std::task::Poll::Ready(true) => {},
                 std::task::Poll::Ready(false) => return std::task::Poll::Ready(Ok(Some(refusal))),
@@ -1001,6 +1006,7 @@ struct FrameReport {
     pending_work: AtomicBool,
     due: std::sync::Mutex<Option<web_time::Instant>>,
     settling: AtomicBool,
+    owner_parked: AtomicBool,
     settled: AtomicBool,
     retouch_miss: std::sync::atomic::AtomicU64,
     memory_refusals: std::sync::atomic::AtomicU64,
@@ -1124,6 +1130,8 @@ pub struct RenderWorker {
     snapshot_gpu: Option<layer_render_wgpu::snapshot::SnapshotGpu>,
     pub view_color: crate::display_color::ViewColor,
     first_frame_sent: bool,
+    sent: Option<FrameAim>,
+    submit_refused: AtomicBool,
     launch_requested: Option<LaunchRequest>,
     launch_presented: Vec<LaunchRequest>,
     context_seed: EvaluationContext,
@@ -1176,6 +1184,7 @@ pub struct RenderWorker {
     effect_validation: Option<layer_render::EffectValidationResult>,
     pub geometry: Option<Geometry>,
     pub present_frames: bool,
+    view_only: bool,
     pub surround: [f32; 4],
     pub picker: Option<layer_render::ColorPickerOverlay>,
     pub cursor: Vec<CursorSegment>,
@@ -1474,6 +1483,8 @@ impl RenderWorker {
             snapshot_gpu: None,
             view_color: Default::default(),
             first_frame_sent: false,
+            sent: None,
+            submit_refused: AtomicBool::new(false),
             launch_requested: None,
             launch_presented: Vec::new(),
             settling_roots: Vec::new(),
@@ -1525,6 +1536,7 @@ impl RenderWorker {
             effect_validation: None,
             geometry: None,
             present_frames: true,
+            view_only: false,
             surround: [0.033; 4],
             picker: None,
             cursor: Vec::new(),
@@ -1592,6 +1604,26 @@ impl RenderWorker {
         let (aim, presentation_ns) = self.clock.aim(now_ns, scheduled, stroke);
         self.aim = aim;
         presentation_ns
+    }
+    pub fn aim(&self) -> FrameAim {
+        self.aim
+    }
+    pub fn take_sent(&mut self) -> Option<FrameAim> {
+        self.sent.take()
+    }
+    pub fn submit_open(&self) -> bool {
+        !self.has_pending_submission() && self.slot_free()
+    }
+    pub fn take_refused(&self) -> bool {
+        self.submit_refused.swap(false, Ordering::Relaxed)
+    }
+    pub fn park(&self) {
+        self.report.owner_parked.store(true, Ordering::SeqCst);
+        std::sync::atomic::fence(Ordering::SeqCst);
+    }
+    pub fn ready_for(&mut self, view_only: bool) -> Result<bool, String> {
+        self.view_only = view_only;
+        self.ready()
     }
     pub fn is_retired(&self) -> bool {
         self.retirement.is_some()
@@ -1670,9 +1702,16 @@ impl RenderWorker {
             self.stop();
             return Err("GPU worker stopped".into());
         }
-        Ok(self.initialized
-            && (!self.first_frame_sent || self.startup.canvas_ready)
-            && self.clock.admits_frame(self.in_flight.load(Ordering::Acquire), self.platform.frames_in_flight, (self.platform.monotonic_ns)()))
+        Ok(self.admits())
+    }
+    fn admits(&self) -> bool {
+        self.initialized && (!self.first_frame_sent || self.startup.canvas_ready) && self.slot_free()
+    }
+    fn slot_free(&self) -> bool {
+        self.clock.admits_frame(self.in_flight.load(Ordering::Acquire), self.frame_slots(), (self.platform.monotonic_ns)())
+    }
+    fn frame_slots(&self) -> usize {
+        if self.view_only { 1 } else { self.platform.frames_in_flight }
     }
     #[cfg(any(test, feature = "test-support"))]
     pub fn worker_is_retired(&self) -> bool {
@@ -1867,8 +1906,11 @@ impl CanvasRenderer for RenderWorker {
         }
     }
     fn can_submit(&self) -> bool {
-        !self.has_pending_submission()
-            && self.clock.admits_frame(self.in_flight.load(Ordering::Acquire), self.platform.frames_in_flight, (self.platform.monotonic_ns)())
+        let open = self.submit_open();
+        if !open {
+            self.submit_refused.store(true, Ordering::Relaxed);
+        }
+        open
     }
     fn next_frame(&self) -> FrameDemand {
         if self.has_pending_submission()
@@ -2237,8 +2279,6 @@ impl CanvasRenderer for RenderWorker {
         };
         self.in_flight.fetch_add(1, Ordering::Release);
         self.wake.canvas_frame_queued();
-        self.clock.frame_submitted();
-        self.first_frame_sent = true;
         self.settling_view = None;
         let stamp_end = packet.commit_rasters
             && packet.dab_batches.iter().any(|b| {
@@ -2255,11 +2295,15 @@ impl CanvasRenderer for RenderWorker {
         let presentation = self.present_frames.then(|| Presentation {
             view: packet.view, geometry, cursor: self.cursor.clone(), picker: self.picker,
         });
+        let aim = frame.aim;
         if let Err(e) = self.send(Command::Frame(Box::new(frame), presentation)) {
             self.in_flight.fetch_sub(1, Ordering::Release);
             self.wake.canvas_frames_submitted(1);
             return Err(e);
         }
+        self.clock.frame_submitted();
+        self.first_frame_sent = true;
+        self.sent = Some(aim);
         self.canvas_transition_dirty = false;
         Ok(())
     }
@@ -2324,6 +2368,12 @@ impl DetachedWorker {
         }
         self.report.settled.store(true, Ordering::Release);
         self.report.handled.store(self.report.sent.load(Ordering::Acquire), Ordering::Release);
+    }
+    pub fn release_wake(&self) -> bool {
+        self.report.owner_parked.swap(false, Ordering::SeqCst)
+    }
+    pub fn settle_merge(&self, settling: bool) {
+        self.report.settling.store(settling, Ordering::Release);
     }
     pub fn report_startup(&self, progress: layer_render_wgpu::StartupProgress) {
         let _ = self.replies.send(Reply::Startup(self.startup_generation, progress, HashMap::new()));
@@ -2494,7 +2544,7 @@ impl Worker {
         ),
         worker_telemetry: &std::sync::Mutex<layer_render::RendererTelemetry>,
         count: &Arc<AtomicUsize>,
-        report: &FrameReport,
+        report: &Arc<FrameReport>,
         wait: &WorkerWait,
         #[cfg(any(test, feature = "test-support"))] worker_stats: Arc<std::sync::Mutex<crate::timing::Stats>>,
     ) -> Result<(), String> {
@@ -2622,7 +2672,7 @@ impl Worker {
                 last_canvas_frame = self.runtime.now_ns();
                 document_drawn = true;
                 unsampled_frame = true;
-                self.release_frames(count, admitted);
+                self.release_frames(report, count, admitted);
                 self.check_backing_publications();
             }
             if context_capture.is_some() && pending_frames.is_empty() && !self.renderer.has_pending_submission() {
@@ -3020,7 +3070,7 @@ impl Worker {
                         last_canvas_frame = self.runtime.now_ns();
                         document_drawn = true;
                         unsampled_frame = true;
-                        self.release_frames(count, admitted);
+                        self.release_frames(report, count, admitted);
                     }
                 }
                 Command::Asset(id, asset) => {
@@ -3329,7 +3379,9 @@ impl Worker {
     }
     fn publish_demand(&self, report: &FrameReport, stamp: Stamp) -> Outlook {
         let settling = self.renderer.has_pending_submission();
-        report.settling.store(settling, Ordering::Release);
+        if report.settling.swap(settling, Ordering::AcqRel) && !settling {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
         let outlook = self.renderer.outlook(stamp);
         let demand = WgpuRasterizer::host_demand(outlook, stamp);
         let renderer_settled = demand != FrameDemand::Work && !settling && self.renderer.settled();
@@ -3344,9 +3396,8 @@ impl Worker {
         publish_host_demand(report, demand, &self.wake, &self.presented_chrome);
         outlook
     }
-    fn release_frames(&self, count: &Arc<AtomicUsize>, admitted: usize) {
+    fn release_frames(&self, report: &Arc<FrameReport>, count: &Arc<AtomicUsize>, admitted: usize) {
         self.wake.canvas_frames_submitted(admitted);
-        let frames_in_flight = self.clock.frame_slots(self.platform.frames_in_flight);
         if self.platform.release_after_gpu {
             if admitted > 1 {
                 count.fetch_sub(admitted - 1, Ordering::AcqRel);
@@ -3356,11 +3407,10 @@ impl Worker {
                 let wake = Arc::clone(&self.wake);
                 let presented_chrome = Arc::clone(&self.presented_chrome);
                 let preparation = self.preparation.clone();
+                let report = Arc::clone(report);
                 self.renderer.on_gpu_done(move || {
                     let previous = count.fetch_sub(1, Ordering::AcqRel);
-                    if previous >= frames_in_flight {
-                        wake_canvas(&wake, &presented_chrome);
-                    }
+                    released(&report, &wake, &presented_chrome);
                     if previous == 1
                         && let Some(prep) = &preparation
                     {
@@ -3369,9 +3419,8 @@ impl Worker {
                 });
             }
         } else {
-            if count.fetch_sub(admitted, Ordering::AcqRel) >= frames_in_flight {
-                wake_canvas(&self.wake, &self.presented_chrome);
-            }
+            count.fetch_sub(admitted, Ordering::AcqRel);
+            released(report, &self.wake, &self.presented_chrome);
         }
     }
     fn report_display(&self, reply: &Replies) -> Result<(), String> {
@@ -3632,7 +3681,6 @@ impl Worker {
         if let Some(failure) = self.watch.failure() {
             return Err(failure);
         }
-        let mut draw_start = web_time::Instant::now();
         let requested_present = self.pending_present;
         if frame.present {
             self.set_chrome(&frame.chrome)?;
@@ -3655,7 +3703,7 @@ impl Worker {
         self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
         self.renderer.set_fill_reveal(frame.fill_reveal);
         self.renderer.set_canvas_transition(frame.canvas_transition);
-        match submit_frame(&mut self.renderer, frame, &mut draw_start, report) {
+        match submit_frame(&mut self.renderer, frame, report) {
             std::task::Poll::Pending => {
                 let blocked = self.renderer.outlook(self.stamp()).blocked;
                 frame.held.held(notices, blocked);
@@ -3692,7 +3740,6 @@ impl Worker {
             )?;
         }
         self.present_navigator()?;
-        self.child.observe_draw_work(draw_start.elapsed().as_nanos().min(u64::MAX as u128) as u64);
         Ok(true)
     }
     fn canvas_quiet_after(&self) -> Duration {
@@ -4102,7 +4149,7 @@ impl Worker {
         } else { false };
         let ink = self.presented_view.is_none_or(|presented| presented == camera);
         let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
-        let ready = feedback.paced.as_ref().map(|paced| paced.ready_ns.clone());
+        let readiness = (aim.period_ns != 0).then(|| feedback.clone());
         #[cfg(any(test, feature = "test-support"))]
         self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), self.chrome.requested, queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
@@ -4115,6 +4162,10 @@ impl Worker {
             self.child.set_viewport_crop([camera.width_px, camera.height_px], geom.scale);
         }
         drop(view);
+        if let Some(frame) = readiness.clone() {
+            let (clock, now_ns) = (self.clock.clone(), self.platform.monotonic_ns);
+            self.renderer.on_gpu_done(move || clock.frame_ready(&frame, now_ns()));
+        }
         let presented = match target {
             AcquiredCanvasTarget::Surface(surface_texture) => {
                 let mut surface_texture = Some(surface_texture);
@@ -4130,10 +4181,6 @@ impl Worker {
                 if presented {
                     self.presented_view = Some(camera);
                     self.presented_at = Some(web_time::Instant::now());
-                    if let Some(ready) = ready {
-                        let now_ns = self.platform.monotonic_ns;
-                        self.renderer.on_gpu_done(move || ready.store(now_ns(), Ordering::Release));
-                    }
                 } else {
                     self.surface_configured = false;
                     self.shown_chrome = 0;
@@ -4154,6 +4201,9 @@ impl Worker {
                 true
             }
         };
+        if let Some(frame) = &readiness {
+            self.clock.frame_handed(frame, presented);
+        }
         if presented && self.renderer.showing_drawing() {
             self.presented_document = self.last_document;
             self.presented_whole = self.renderer.showing_whole_drawing();

@@ -447,6 +447,9 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn holding_input(&self) -> bool {
         self.deferred_edits.iter().any(|edit| matches!(edit.input, EditInput::Pen { .. }))
     }
+    pub fn held_input_waits(&self) -> bool {
+        self.holding_input() && !self.deferred_edits_runnable()
+    }
     pub(super) fn brush_assets_pending(&self, second_tip: bool) -> bool {
         self.layer_interaction.tool == LayerCanvasTool::Paint && self.papers.active_assets_pending(second_tip)
     }

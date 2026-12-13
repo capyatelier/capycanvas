@@ -4447,3 +4447,16 @@ an alpha-only blend fix.
 Pan block medians range from 111.8 to 118.1 fps on both builds, so neither
 reliably holds 120 fps; pinch misses on both. Raw runs:
 `/mnt/localssd/titlebar-glass/sol/android-bench-e/`.
+
+## Canvas frame pacing
+
+Measured 2026-12-13: `32693ab3d5` → `56c3f8b4ed` (one frame plan per refresh,
+owner parked on the canvas worker). Private 61 MP drawing at Fit, 120 Hz
+during motion, thermal 0, three interleaved pairs in alternating order. Rates
+count SurfaceFlinger presents with artwork.
+
+| Row | Artwork presents/s | Gap p99, ms |
+| --- | ---: | ---: |
+| Pan | 106.19 → 113.11 | 16.67 → 16.67 |
+| Pinch | 86.57 → 87.39 | 41.67 → 41.67 |
+| Pencil first ink p50, ms | 50.98 → 51.57 | — |
