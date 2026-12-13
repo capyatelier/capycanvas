@@ -419,6 +419,7 @@ documents-import-report-smart-object-pixels = Smart object, saved as pixels
 documents-import-report-shape-pixels = Shape layer, saved as pixels
 documents-import-report-vector-mask-pixels = Vector mask, painted into layer mask
 documents-import-report-mask-feather-density = Mask feather or density, applied to mask
+documents-import-report-vector-brush-simplified = Textured vector brushes, drawn as plain lines
 documents-import-report-3d-pixels = 3D layer, saved as pixels
 documents-import-report-video-pixels = Video layer, saved as pixels
 documents-import-report-frame-pixels = Frame layer, saved as pixels

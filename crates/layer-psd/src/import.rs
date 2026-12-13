@@ -1856,7 +1856,8 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::ToneEffect
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::DamagedMask
-                    | ClipLayerExtra::Draft => None,
+                    | ClipLayerExtra::Draft
+                    | ClipLayerExtra::Strokes(_) => None,
                 };
                 if let Some(kind) = skip_kind {
                     self.report.push_layer(kind, None, name, hidden);
@@ -2007,6 +2008,36 @@ impl TreeBuildContext<'_> {
             );
         }
 
+        let clip_strokes = self.clip_extras.get(layer_idx).and_then(|extras| {
+            extras.iter().find_map(|extra| match extra {
+                crate::clip::map::ClipLayerExtra::Strokes(strokes) => Some(strokes.clone()),
+                _ => None,
+            })
+        });
+        if let Some(strokes) = clip_strokes {
+            if strokes.simplified {
+                self.report.push_layer(
+                    ReportKind::VectorBrushSimplified,
+                    Some(occ_id),
+                    name.clone(),
+                    hidden,
+                );
+            }
+            return self
+                .finish_vector_leaf(
+                    rec,
+                    occ_id,
+                    name,
+                    hidden,
+                    blend,
+                    opacity,
+                    &effects_info,
+                    strokes.vector,
+                    layer_idx,
+                )
+                .map(Some);
+        }
+
         if is_shape {
             let resolution_ppi = self
                 .file
@@ -2017,59 +2048,19 @@ impl TreeBuildContext<'_> {
             if let Some(vector) =
                 try_build_vector_shape(rec, canvas_size, resolution_ppi, self.color_plan)
             {
-                let vec_handle = self
-                    .artwork
-                    .vectors
-                    .insert(PortableId::random(), vector)
-                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-                self.report_effects_and_blending(&effects_info, occ_id, &name, hidden);
-                self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
-                let mut occ =
-                    Occurrence::new(OccurrenceContent::Vector(vec_handle), truncate_name(&name));
-                occ.visible = !hidden;
-                occ.opacity = opacity;
-                occ.blend = blend;
-                occ.locked = is_fully_locked(rec);
-                let mask_outcome = decode_layer_mask(
-                    rec,
-                    self.file,
-                    self.color_plan,
-                    None,
-                    true,
-                    self.budget_bytes,
-                    self.max_dim,
-                    self.cancelled,
-                )?;
-                for note in mask_outcome.notes {
-                    self.report
-                        .push_layer(note, Some(occ_id), name.clone(), hidden);
-                }
-                if let Some(decoded_mask) = mask_outcome.mask {
-                    let cov_handle = self
-                        .artwork
-                        .coverage
-                        .insert(PortableId::random(), decoded_mask.coverage)
-                        .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-                    occ.mask =
-                        Some(decoded_mask.mask_use_template.into_mask_use(cov_handle, [0, 0]));
-                }
-                let handle = self
-                    .artwork
-                    .occurrences
-                    .insert(occ_id, occ)
-                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
-                return Ok(Some(BuiltNode {
-                    handle,
-                    id: occ_id,
-                    name,
-                    hidden,
-                    is_adjustment: false,
-                    is_fill_generator: false,
-                    is_pass_through_group: false,
-                    is_clipped: rec.clipping != 0,
-                    blends_clips_separately: blends_clips_separately(rec),
-                }));
+                return self
+                    .finish_vector_leaf(
+                        rec,
+                        occ_id,
+                        name,
+                        hidden,
+                        blend,
+                        opacity,
+                        &effects_info,
+                        vector,
+                        layer_idx,
+                    )
+                    .map(Some);
             }
             if has_pixels && !fill_shows_outside_path(rec) {
                 return self.finish_paint_leaf(
@@ -2381,6 +2372,72 @@ impl TreeBuildContext<'_> {
                 );
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_vector_leaf(
+        &mut self,
+        rec: &LayerRecord,
+        occ_id: PortableId,
+        name: String,
+        hidden: bool,
+        blend: LayerBlend,
+        opacity: f32,
+        effects_info: &LayerEffectsAndBlendInfo,
+        vector: layer_core::authored::vector::VectorObject,
+        layer_idx: usize,
+    ) -> Result<BuiltNode, PsdImportError> {
+        let vec_handle = self
+            .artwork
+            .vectors
+            .insert(PortableId::random(), vector)
+            .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+        self.report_effects_and_blending(effects_info, occ_id, &name, hidden);
+        self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
+        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden);
+        let mut occ = Occurrence::new(OccurrenceContent::Vector(vec_handle), truncate_name(&name));
+        occ.visible = !hidden;
+        occ.opacity = opacity;
+        occ.blend = blend;
+        occ.locked = is_fully_locked(rec);
+        let mask_outcome = decode_layer_mask(
+            rec,
+            self.file,
+            self.color_plan,
+            None,
+            true,
+            self.budget_bytes,
+            self.max_dim,
+            self.cancelled,
+        )?;
+        for note in mask_outcome.notes {
+            self.report
+                .push_layer(note, Some(occ_id), name.clone(), hidden);
+        }
+        if let Some(decoded_mask) = mask_outcome.mask {
+            let cov_handle = self
+                .artwork
+                .coverage
+                .insert(PortableId::random(), decoded_mask.coverage)
+                .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+            occ.mask = Some(decoded_mask.mask_use_template.into_mask_use(cov_handle, [0, 0]));
+        }
+        let handle = self
+            .artwork
+            .occurrences
+            .insert(occ_id, occ)
+            .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+        Ok(BuiltNode {
+            handle,
+            id: occ_id,
+            name,
+            hidden,
+            is_adjustment: false,
+            is_fill_generator: false,
+            is_pass_through_group: false,
+            is_clipped: rec.clipping != 0,
+            blends_clips_separately: blends_clips_separately(rec),
+        })
     }
 
     fn report_clip_extras_on_kept_layer(

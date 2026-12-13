@@ -413,6 +413,7 @@ documents-import-report-smart-object-pixels = 智慧型物件（已存為像素�
 documents-import-report-shape-pixels = 形狀圖層（已存為像素）
 documents-import-report-vector-mask-pixels = 向量遮色片（已繪入圖層遮色片）
 documents-import-report-mask-feather-density = 已套用遮色片羽化或濃度
+documents-import-report-vector-brush-simplified = 帶紋理的向量筆刷（繪製為普通線條）
 documents-import-report-3d-pixels = 3D 圖層（已存為像素）
 documents-import-report-video-pixels = 視訊圖層（已存為像素）
 documents-import-report-frame-pixels = 圖框圖層（已存為像素）

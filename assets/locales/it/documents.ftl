@@ -416,6 +416,7 @@ documents-import-report-smart-object-pixels = Oggetto avanzato, salvato come pix
 documents-import-report-shape-pixels = Livello forma, salvato come pixel
 documents-import-report-vector-mask-pixels = Maschera vettoriale, dipinta nella maschera di livello
 documents-import-report-mask-feather-density = Sfumatura o densità maschera applicate
+documents-import-report-vector-brush-simplified = Pennelli vettoriali con texture, disegnati come linee semplici
 documents-import-report-3d-pixels = Livello 3D, salvato come pixel
 documents-import-report-video-pixels = Livello video, salvato come pixel
 documents-import-report-frame-pixels = Livello cornice, salvato come pixel

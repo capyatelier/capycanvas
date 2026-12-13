@@ -413,6 +413,7 @@ documents-import-report-smart-object-pixels = 智能对象（已存为像素）
 documents-import-report-shape-pixels = 形状图层（已存为像素）
 documents-import-report-vector-mask-pixels = 矢量蒙版（已绘入图层蒙版）
 documents-import-report-mask-feather-density = 已应用蒙版羽化或浓度
+documents-import-report-vector-brush-simplified = 带纹理的矢量画笔（绘制为普通线条）
 documents-import-report-3d-pixels = 3D 图层（已存为像素）
 documents-import-report-video-pixels = 视频图层（已存为像素）
 documents-import-report-frame-pixels = 图框图层（已存为像素）

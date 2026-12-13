@@ -419,6 +419,7 @@ documents-import-report-smart-object-pixels = Objeto inteligente, salvo como pix
 documents-import-report-shape-pixels = Camada de forma, salva como pixels
 documents-import-report-vector-mask-pixels = Máscara vetorial, pintada na máscara de camada
 documents-import-report-mask-feather-density = Difusão ou densidade de máscara aplicadas
+documents-import-report-vector-brush-simplified = Pincéis vetoriais com textura, desenhados como linhas simples
 documents-import-report-3d-pixels = Camada 3D, salva como pixels
 documents-import-report-video-pixels = Camada de vídeo, salva como pixels
 documents-import-report-frame-pixels = Camada de quadro, salva como pixels

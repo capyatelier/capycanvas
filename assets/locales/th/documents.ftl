@@ -410,6 +410,7 @@ documents-import-report-smart-object-pixels = สมาร์ตอ็อบเ�
 documents-import-report-shape-pixels = เลเยอร์รูปร่าง (บันทึกเป็นพิกเซล)
 documents-import-report-vector-mask-pixels = เวกเตอร์มาสก์ (วาดลงในมาสก์เลเยอร์)
 documents-import-report-mask-feather-density = ใช้ความฟุ้งหรือความหนาแน่นของมาสก์แล้ว
+documents-import-report-vector-brush-simplified = พู่กันเวกเตอร์แบบมีพื้นผิว (วาดเป็นเส้นธรรมดา)
 documents-import-report-3d-pixels = เลเยอร์ 3D (บันทึกเป็นพิกเซล)
 documents-import-report-video-pixels = เลเยอร์วิดีโอ (บันทึกเป็นพิกเซล)
 documents-import-report-frame-pixels = เลเยอร์กรอบภาพ (บันทึกเป็นพิกเซล)

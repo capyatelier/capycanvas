@@ -1,5 +1,6 @@
 pub mod container;
 pub mod map;
+pub mod strokes;
 pub mod tiles;
 
 #[cfg(test)]

@@ -421,6 +421,7 @@ documents-import-report-smart-object-pixels = Смарт-объект, сохр�
 documents-import-report-shape-pixels = Слой-фигура, сохранён как пиксели
 documents-import-report-vector-mask-pixels = Векторная маска, перенесена в маску слоя
 documents-import-report-mask-feather-density = Растушёвка или плотность маски применены
+documents-import-report-vector-brush-simplified = Текстурные векторные кисти, нарисованы простыми линиями
 documents-import-report-3d-pixels = 3D-слой, сохранён как пиксели
 documents-import-report-video-pixels = Видеослой, сохранён как пиксели
 documents-import-report-frame-pixels = Слой рамки, сохранён как пиксели

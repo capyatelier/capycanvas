@@ -559,6 +559,7 @@ documents-import-report-smart-object-pixels = Smart object, disimpan sebagai pik
 documents-import-report-shape-pixels = Lapisan bentuk, disimpan sebagai piksel
 documents-import-report-vector-mask-pixels = Masker vektor, dilukis ke masker lapisan
 documents-import-report-mask-feather-density = Feather atau kepadatan masker diterapkan
+documents-import-report-vector-brush-simplified = Kuas vektor bertekstur, digambar sebagai garis polos
 documents-import-report-3d-pixels = Lapisan 3D, disimpan sebagai piksel
 documents-import-report-video-pixels = Lapisan video, disimpan sebagai piksel
 documents-import-report-frame-pixels = Lapisan bingkai, disimpan sebagai piksel

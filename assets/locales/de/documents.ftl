@@ -419,6 +419,7 @@ documents-import-report-smart-object-pixels = Smartobjekt, als Pixel gespeichert
 documents-import-report-shape-pixels = Formebene, als Pixel gespeichert
 documents-import-report-vector-mask-pixels = Vektormaske, in Ebenenmaske übertragen
 documents-import-report-mask-feather-density = Maskenkante oder -dichte auf Maske angewendet
+documents-import-report-vector-brush-simplified = Strukturierte Vektorpinsel, als einfache Linien gezeichnet
 documents-import-report-3d-pixels = 3D-Ebene, als Pixel gespeichert
 documents-import-report-video-pixels = Videoebene, als Pixel gespeichert
 documents-import-report-frame-pixels = Rahmenebene, als Pixel gespeichert

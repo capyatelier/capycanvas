@@ -47,7 +47,7 @@ then the whole corpus; a dash means only real artwork was traced.
 | Shapes other than a solid fill with a centered stroke; gradient and pattern fills Capy can't draw live | Kept as stored pixels; reported | 14 / 109 | Wider vector and fill support |
 | Gradient and pattern fills with no stored pixels | Dropped; reported | 0 / 14 | Drawing them from their settings |
 | Clip Studio screentones (`EffectTone`) | Tone pattern not drawn; reported | 7 / 8 | Screentones from document resolution, frequency, angle and coverage |
-| Clip Studio vector layers with no stored render | Missing; reported | 22 / 27 | Strokes drawn from their saved geometry, widths and brush |
+| Clip Studio vector layers with no stored render | Round strokes from their points, color, size, pen pressure and speed; tip images, textures, spray and watercolor left out and reported | 22 / 27 | Clip's brush tips and effects, with textured Capy vector brushes |
 | Clip Studio rotated, skewed or meshed layers whose stored render is missing | Missing; reported | 2 / – | Placing the original raster with its full saved transform |
 | Clip Studio comic panels in some files | Frame renders and panel masks missing; reported | 2 / – | With the comics feature |
 | Clip Studio animated position and rotation | **Silent.** Motion tracks aren't read, so the saved frame can show another pose | 1 / – | With the animation feature |
@@ -62,7 +62,7 @@ These import looking right but lose the ability to edit something.
 | Text layers (PSD and Clip) | Stored pixels, or missing and reported when none were saved | 49 / 211 | Live text, after the [text format](text-format-spec.md) ships; text without pixels then draws |
 | Vector masks | Painted into the layer mask | 150 / 187 | Live vector masks |
 | Smart objects and smart filters | Stored pixels; filter masks mixed in | 4 / 86 | Embedded or linked sources with live filters |
-| Clip Studio vector layers | Stored pixels | – | Editable Capy vector layers |
+| Clip Studio vector layers with a stored render | Stored pixels | – | Editable Capy vector layers |
 | Clip Studio comic frames | Frame lines as a pixel layer above the panel | 6 / 8 | Editable panels and frame lines, with the comics feature |
 | Clip Studio animation | The saved frame's cel shows and the others are hidden | 48 / 63 | Cels and timing, with the animation feature |
 | 3D, video and frame layers | Stored pixels | 0 / 6 | None planned |

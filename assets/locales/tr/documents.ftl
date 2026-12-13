@@ -413,6 +413,7 @@ documents-import-report-smart-object-pixels = Akıllı nesne, piksel olarak kayd
 documents-import-report-shape-pixels = Şekil katmanı, piksel olarak kaydedildi
 documents-import-report-vector-mask-pixels = Vektör maskesi, katman maskesine boyandı
 documents-import-report-mask-feather-density = Maske yumuşatma veya yoğunluğu uygulandı
+documents-import-report-vector-brush-simplified = Dokulu vektör fırçalar, düz çizgi olarak çizildi
 documents-import-report-3d-pixels = 3B katman, piksel olarak kaydedildi
 documents-import-report-video-pixels = Video katmanı, piksel olarak kaydedildi
 documents-import-report-frame-pixels = Çerçeve katmanı, piksel olarak kaydedildi

@@ -172,6 +172,7 @@ pub enum ImportReportKind {
     ShapeAsPixels,
     VectorMaskAsPixels,
     MaskFeatherOrDensityApplied,
+    VectorBrushSimplified,
     ThreeDAsPixels,
     VideoAsPixels,
     FrameAsPixels,
@@ -248,6 +249,7 @@ impl ImportReportKind {
             | Self::ShapeAsPixels
             | Self::VectorMaskAsPixels
             | Self::MaskFeatherOrDensityApplied
+            | Self::VectorBrushSimplified
             | Self::ThreeDAsPixels
             | Self::VideoAsPixels
             | Self::FrameAsPixels
@@ -471,6 +473,9 @@ impl ImportReportKind {
             Self::MaskFeatherOrDensityApplied => {
                 map.insert("kind".into(), "mask_feather_or_density_applied".into());
             }
+            Self::VectorBrushSimplified => {
+                map.insert("kind".into(), "vector_brush_simplified".into());
+            }
             Self::ThreeDAsPixels => {
                 map.insert("kind".into(), "three_d_as_pixels".into());
             }
@@ -646,6 +651,7 @@ impl ImportReportKind {
             "shape_as_pixels" => Self::ShapeAsPixels,
             "vector_mask_as_pixels" => Self::VectorMaskAsPixels,
             "mask_feather_or_density_applied" => Self::MaskFeatherOrDensityApplied,
+            "vector_brush_simplified" => Self::VectorBrushSimplified,
             "three_d_as_pixels" => Self::ThreeDAsPixels,
             "video_as_pixels" => Self::VideoAsPixels,
             "frame_as_pixels" => Self::FrameAsPixels,

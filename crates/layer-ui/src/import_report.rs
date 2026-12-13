@@ -384,6 +384,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_MASK_FEATHER_DENSITY),
             String::new(),
         ),
+        ImportReportKind::VectorBrushSimplified => (
+            "vector_brush_simplified".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_VECTOR_BRUSH_SIMPLIFIED),
+            String::new(),
+        ),
         ImportReportKind::ThreeDAsPixels => (
             "three_d_as_pixels".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_3D_PIXELS),

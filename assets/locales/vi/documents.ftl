@@ -413,6 +413,7 @@ documents-import-report-smart-object-pixels = Smart Object, lưu dạng điểm 
 documents-import-report-shape-pixels = Lớp hình dạng, lưu dạng điểm ảnh
 documents-import-report-vector-mask-pixels = Mặt nạ vector, vẽ vào mặt nạ lớp
 documents-import-report-mask-feather-density = Đã áp dụng làm mềm hoặc mật độ mặt nạ
+documents-import-report-vector-brush-simplified = Cọ vector có kết cấu, vẽ thành nét đơn giản
 documents-import-report-3d-pixels = Lớp 3D, lưu dạng điểm ảnh
 documents-import-report-video-pixels = Lớp video, lưu dạng điểm ảnh
 documents-import-report-frame-pixels = Lớp khung, lưu dạng điểm ảnh

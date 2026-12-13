@@ -414,6 +414,7 @@ documents-import-report-smart-object-pixels = スマートオブジェクト（�
 documents-import-report-shape-pixels = シェイプレイヤー（ピクセルとして保存）
 documents-import-report-vector-mask-pixels = ベクトルマスク（レイヤーマスクに描画）
 documents-import-report-mask-feather-density = マスクのぼかし・濃度をマスクに適用
+documents-import-report-vector-brush-simplified = テクスチャのあるベクターブラシ（単純な線で描画）
 documents-import-report-3d-pixels = 3D レイヤー（ピクセルとして保存）
 documents-import-report-video-pixels = ビデオレイヤー（ピクセルとして保存）
 documents-import-report-frame-pixels = フレームレイヤー（ピクセルとして保存）

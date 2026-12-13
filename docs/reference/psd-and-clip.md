@@ -82,11 +82,21 @@ Compare, flattened-preview, report and layer-note behaviour.
   imported` + layer note); Tone (`EffectTone`) reports as unrecognized layer
   data (`cTon`).
 - **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
-  `RenderMipmap` pixels and report under Converted, or under Not imported when
-  the file saved none. A layer is 3D when it has `Layer3D*` data or a positive
-  `Manager3DOd` with a `FirstLayerObject`. A comic panel's border
-  (`ComicFrameLineMipmap` on its folder) becomes a pixel layer directly above
-  the folder, outside the panel mask, and reports the same way.
+  `RenderMipmap` pixels and report under Converted. Text and 3D layers report
+  under Not imported when the file saved none. A layer is 3D when it has
+  `Layer3D*` data or a positive `Manager3DOd` with a `FirstLayerObject`. A
+  vector layer without saved pixels becomes an editable vector layer drawn from
+  `VectorObjectList.VectorData`:
+  each line object with an 88- or 92-byte header becomes a round stroke through
+  its points (straight, spline, quadratic or cubic, from the object's flags),
+  offset by `LayerOffsetX/Y`, in its main color and opacity. Its width is twice
+  the brush radius times each point's width factor, and narrows with pen
+  pressure and speed when its `BrushStyle` `SizeEffector` follows them, through
+  the `BrushEffectorGraphData` curve. Strokes whose brush uses a tip image,
+  texture, spray or watercolor draw the same way and report under Converted.
+  Vector data Capy can't read reports under Not imported. A comic panel's
+  border (`ComicFrameLineMipmap` on its folder) becomes a pixel layer directly
+  above the folder, outside the panel mask, and reports the same way.
 - **Preview image.** `CanvasPreview.ImageData` PNG decodes and scales to canvas
   dimensions as the file's saved composite; when absent, `VersionInfo` marks
   `has_real_merged_data = false`.
@@ -105,7 +115,8 @@ Compare, flattened-preview, report and layer-note behaviour.
   gradient fills, vector masks, mask density and feather, 3D, video and frames
   saved as pixels; clipped adjustments, fill clip bases and isolated Pass
   Through groups; Fill opacity folded into Opacity in normal modes; artboards as
-  groups; Clip Studio draft layers as normal layers; color space conversions;
+  groups; Clip Studio draft layers as normal layers; textured Clip Studio vector
+  brushes drawn as plain strokes; color space conversions;
   and close-match adjustments (Curves,
   Hue/Saturation, legacy Brightness/Contrast, Posterize, Threshold).
 

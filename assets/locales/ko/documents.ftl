@@ -414,6 +414,7 @@ documents-import-report-smart-object-pixels = 스마트 오브젝트(픽셀로 �
 documents-import-report-shape-pixels = 모양 레이어(픽셀로 저장됨)
 documents-import-report-vector-mask-pixels = 벡터 마스크(레이어 마스크에 그려짐)
 documents-import-report-mask-feather-density = 마스크 페더 또는 농도 적용됨
+documents-import-report-vector-brush-simplified = 질감 있는 벡터 브러시(단순한 선으로 그림)
 documents-import-report-3d-pixels = 3D 레이어(픽셀로 저장됨)
 documents-import-report-video-pixels = 비디오 레이어(픽셀로 저장됨)
 documents-import-report-frame-pixels = 프레임 레이어(픽셀로 저장됨)

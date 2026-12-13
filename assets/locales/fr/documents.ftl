@@ -419,6 +419,7 @@ documents-import-report-smart-object-pixels = Objet dynamique, enregistré en pi
 documents-import-report-shape-pixels = Calque de forme, enregistré en pixels
 documents-import-report-vector-mask-pixels = Masque vectoriel, peint dans le masque de calque
 documents-import-report-mask-feather-density = Contour progressif ou densité du masque appliqués
+documents-import-report-vector-brush-simplified = Pinceaux vectoriels texturés, dessinés comme des traits simples
 documents-import-report-3d-pixels = Calque 3D, enregistré en pixels
 documents-import-report-video-pixels = Calque vidéo, enregistré en pixels
 documents-import-report-frame-pixels = Calque de cadre, enregistré en pixels

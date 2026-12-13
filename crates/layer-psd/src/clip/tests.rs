@@ -12,7 +12,7 @@ use crate::{
 };
 use layer_core::{
     EffectValue, LayerBlend,
-    authored::OccurrenceContent,
+    authored::{OccurrenceContent, vector::{Cap, snap}},
     package::storage_budget::{RESERVE_HEADROOM, StorageBudget, StorageFacts},
     raster::{RasterPlane, TILE_SIZE, TileKey},
 };
@@ -1769,6 +1769,115 @@ fn vector_text_and_3d_layers_without_a_saved_render_are_not_called_damaged() {
         (ReportKind::ThreeDWithoutPixels, Some("Pose")),
         (ReportKind::DamagedLayerSkipped, Some("Paint")),
     ]);
+}
+
+type VectorPoint = ([f64; 2], f32, f32, Option<[f64; 2]>);
+
+fn vector_object(header_len: u32, styles: &[u32], radius: f64, rgb: [u8; 3], flags: u32, points: &[VectorPoint]) -> Vec<u8> {
+    let stride = if points.iter().any(|p| p.3.is_some()) { 104 } else { 88 };
+    let mut out = Vec::new();
+    for word in [header_len, 76, stride, 88, points.len() as u32, flags, 0, 0, 0, 0] { out.extend(word.to_be_bytes()); }
+    for channel in rgb.into_iter().chain([255; 3]) { out.extend((u32::from(channel) << 24).to_be_bytes()); }
+    out.extend(1.0f64.to_be_bytes());
+    for style in styles { out.extend(style.to_be_bytes()); }
+    out.extend(radius.to_be_bytes());
+    out.extend(0u32.to_be_bytes());
+    assert_eq!(out.len(), header_len as usize);
+    for &([x, y], pressure, width, control) in points {
+        let start = out.len();
+        out.extend(x.to_be_bytes());
+        out.extend(y.to_be_bytes());
+        out.extend([0; 20]);
+        out.extend(pressure.to_be_bytes());
+        out.extend([0; 16]);
+        out.extend(width.to_be_bytes());
+        out.resize(start + 88, 0);
+        for value in control.into_iter().flatten() { out.extend(value.to_be_bytes()); }
+        out.resize(start + stride as usize, 0);
+    }
+    out
+}
+
+#[test]
+fn vector_lines_without_a_saved_render_open_as_editable_strokes() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.mipmaps.push((30, 30));
+    b.mipmap_infos.push((30, 30));
+    b.offscreens.push((30, b"exta_never_saved".to_vec(), make_offscreen_attr(64, 64, 1, 1, false, 1, 4, false)));
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut ink = TestLayer::base(2, "Ink");
+    ink.render_mipmap = 30;
+    ink.offset_x = -10;
+    ink.offset_y = 5;
+    ink.next = 3;
+    let mut pencil = TestLayer::base(3, "Pencil");
+    pencil.render_mipmap = 30;
+    pencil.next = 4;
+    let mut curve = TestLayer::base(4, "Curve");
+    curve.render_mipmap = 30;
+    curve.next = 5;
+    let mut balloon = TestLayer::base(5, "Balloon");
+    balloon.render_mipmap = 30;
+    b.layers = vec![root, ink, pencil, curve, balloon];
+    let line = [([20.0, 10.0], 0.5, 1.0, None), ([30.0, 20.0], 1.0, 0.5, None), ([40.0, 10.0], 0.5, 1.0, None)];
+    let arc = [([0.0, 0.0], 1.0, 1.0, Some([12.0, 24.0])), ([24.0, 0.0], 1.0, 1.0, Some([0.0; 2]))];
+    let objects = [
+        (2, vector_object(92, &[0, 7], 3.0, [200, 20, 40], 0x2081, &line)),
+        (3, vector_object(88, &[8], 2.0, [0, 0, 0], 0x81, &line[..1])),
+        (4, vector_object(88, &[0], 1.0, [0, 0, 0], 0x21, &arc)),
+        (5, vector_object(96, &[0, 7, 0], 2.0, [0, 0, 0], 0x81, &line)),
+    ];
+    let mut rows = Vec::new();
+    for (main_id, (layer_id, payload)) in (1..).zip(objects) {
+        let key = format!("extrnlid{layer_id:032}").into_bytes();
+        b.extas.push((key.clone(), payload));
+        rows.push(vec![SqlValue::Int(main_id), SqlValue::Int(layer_id), SqlValue::Blob(key)]);
+    }
+    b.tables.push(("VectorObjectList", "CREATE TABLE VectorObjectList(MainId INTEGER, LayerId INTEGER, VectorData BLOB)", rows));
+    let pressure_effector = [0x11u32, 0, 5].iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<_>>();
+    b.tables.push(("BrushStyle", "CREATE TABLE BrushStyle(MainId INTEGER, SizeEffector BLOB, PatternStyle INTEGER)", vec![
+        vec![SqlValue::Int(7), SqlValue::Blob(pressure_effector), SqlValue::Int(0)],
+        vec![SqlValue::Int(8), SqlValue::Blob(0x01u32.to_be_bytes().to_vec()), SqlValue::Int(3)],
+    ]));
+    let graph = [0.0f64, 0.0, 0.5, 0.0, 1.0, 1.0].iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+    b.tables.push(("BrushEffectorGraphData", "CREATE TABLE BrushEffectorGraphData(MainId INTEGER, ControlNumber INTEGER, ControlPoints BLOB)", vec![
+        vec![SqlValue::Int(5), SqlValue::Int(3), SqlValue::Blob(graph)],
+    ]));
+
+    let outcome = import_psd_bytes(&b.build(), "vectors.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(ReportKind::VectorBrushSimplified, Some("Pencil")), (ReportKind::VectorWithoutPixels, Some("Balloon"))]);
+    let artwork = &outcome.document.artwork;
+    let vector_of = |name: &str| {
+        let occ = artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+        let OccurrenceContent::Vector(handle) = occ.content else { panic!("{name} is not a vector layer") };
+        artwork.vectors.get(handle).unwrap().clone()
+    };
+
+    let ink = vector_of("Ink");
+    let (_, item) = ink.paths().next().unwrap();
+    let anchors = item.geometry.subpaths()[0].to_vec();
+    assert_eq!(anchors.iter().map(|a| a.point()).collect::<Vec<_>>(), [[10.0, 15.0], [20.0, 25.0], [30.0, 15.0]]);
+    assert_eq!(anchors[1].out_handle(), [snap(0.7 * 20.0 / 3.0), 0.0]);
+    let stroke = item.style.strokes().next().unwrap();
+    assert_eq!((stroke.width, stroke.cap), (6.0, Cap::Round));
+    assert_eq!(stroke.paint.rgb().unwrap().rgba, [200.0 / 255.0, 20.0 / 255.0, 40.0 / 255.0, 1.0]);
+    let profile = stroke.profile.as_ref().unwrap();
+    assert_eq!([profile.at(0, 0.0), profile.at(1, 0.0), profile.at(1, 1.0)], [[0.25; 2], [0.5; 2], [0.25; 2]]);
+
+    let pencil = vector_of("Pencil");
+    let (_, dot) = pencil.paths().next().unwrap();
+    assert_eq!(dot.geometry.subpaths()[0].to_vec().iter().map(|a| a.point()).collect::<Vec<_>>(), [[20.0, 10.0]]);
+    let stroke = dot.style.strokes().next().unwrap();
+    assert_eq!((stroke.width, stroke.profile.is_none()), (4.0, true));
+
+    let curve = vector_of("Curve");
+    let (_, arc) = curve.paths().next().unwrap();
+    let anchors = arc.geometry.subpaths()[0].to_vec();
+    assert_eq!([anchors[0].out_handle(), anchors[1].in_handle()], [[8.0, 16.0], [-8.0, 16.0]]);
 }
 
 #[test]

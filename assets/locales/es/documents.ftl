@@ -419,6 +419,7 @@ documents-import-report-smart-object-pixels = Objeto inteligente, guardado como 
 documents-import-report-shape-pixels = Capa de forma, guardada como píxeles
 documents-import-report-vector-mask-pixels = Máscara vectorial, pintada en máscara de capa
 documents-import-report-mask-feather-density = Desvanecimiento o densidad de máscara aplicados
+documents-import-report-vector-brush-simplified = Pinceles vectoriales con textura, dibujados como líneas simples
 documents-import-report-3d-pixels = Capa 3D, guardada como píxeles
 documents-import-report-video-pixels = Capa de vídeo, guardada como píxeles
 documents-import-report-frame-pixels = Capa de marco, guardada como píxeles

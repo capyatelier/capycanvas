@@ -1,6 +1,7 @@
 use crate::{
     clip::{
         container::{BinReader, ClipIndex, parse_exta_blocks, read_source_bounded},
+        strokes::{self, ClipBrush, ClipStrokes},
         tiles::{ClipAdmission, DecodedClipBitmap, LayerColor, decode_clip_bitmap, packing, parse_offscreen_attribute},
     },
     error::PsdImportError,
@@ -47,7 +48,7 @@ const DEFAULT_HUE2_RANGES: [u8; 84] = [
     0x00, 0xff, 0x01, 0x1d, 0x01, 0x3b, 0x01, 0x59, 0, 0, 0, 0, 0, 0,
 ];
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub enum ClipLayerExtra {
     ToneEffect,
     Draft,
@@ -60,6 +61,7 @@ pub enum ClipLayerExtra {
     ThreeDWithoutPixels,
     TransformedWithoutPixels,
     UnsupportedAdjustment(&'static str),
+    Strokes(ClipStrokes),
 }
 
 pub struct BuiltClipPsd {
@@ -91,7 +93,8 @@ struct ClipMetadata {
     mipmap_base: HashMap<i64, i64>,
     mipmap_offscreen: HashMap<i64, i64>,
     offscreen: HashMap<i64, (Vec<u8>, Vec<u8>)>,
-    vector_layers: HashSet<i64>,
+    vector_data: HashMap<i64, Vec<Option<Vec<u8>>>>,
+    brushes: HashMap<i64, ClipBrush>,
     cel_tracks: HashMap<Vec<u8>, Vec<u8>>,
     saved_seconds: Option<f64>,
     retained_bytes: u64,
@@ -272,10 +275,29 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
             }
         }
     }
-    let mut vector_layers = HashSet::new();
-    if let Some(tbl) = db.table_limited("VectorObjectList", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
-        for r in &tbl.rows { if let Some(id) = col_i(&tbl, r, "LayerId") { vector_layers.insert(id); } }
+    let mut vector_rows = Vec::new();
+    if let Some(mut tbl) = db.table_limited("VectorObjectList", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
+        for mut row in std::mem::take(&mut tbl.rows) {
+            let Some(layer_id) = col_i(&tbl, &row, "LayerId") else { continue };
+            let order = col_i(&tbl, &row, "MainId").unwrap_or(0);
+            let key = take_b(&tbl, &mut row, "VectorData").or_else(|| take_s(&tbl, &mut row, "VectorData").map(String::into_bytes));
+            let kept = key.as_ref().map_or(0, Vec::len) as u64;
+            admission.charge_retained(kept)?;
+            retained_bytes += kept;
+            vector_rows.push((layer_id, order, key));
+        }
     }
+    vector_rows.sort_by_key(|&(layer_id, order, _)| (layer_id, order));
+    let mut vector_data: HashMap<i64, Vec<Option<Vec<u8>>>> = HashMap::new();
+    for (layer_id, _, key) in vector_rows { vector_data.entry(layer_id).or_default().push(key); }
+    let brushes = {
+        let graphs = db.table_limited("BrushEffectorGraphData", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?;
+        db.table_limited("BrushStyle", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
+            .map(|styles| strokes::brushes(&styles, graphs.as_ref())).unwrap_or_default()
+    };
+    let brush_bytes = brushes.values().map(ClipBrush::retained_bytes).sum::<u64>();
+    admission.charge_retained(brush_bytes)?;
+    retained_bytes += brush_bytes;
     let mut cel_tracks = HashMap::new();
     if let Some(mut tbl) = db.table_limited("Track", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
         for mut row in std::mem::take(&mut tbl.rows) {
@@ -291,7 +313,7 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
     let saved_seconds = db.table_limited("TimeLine", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
         .and_then(|tbl| tbl.rows.first().map(|r| col_f(&tbl, r, "CurrentFrame").unwrap_or(0.0) / col_f(&tbl, r, "FrameRate").unwrap_or(0.0)))
         .map(|seconds| if seconds.is_finite() { seconds } else { 0.0 });
-    let mut meta = ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_layers, cel_tracks, saved_seconds, retained_bytes };
+    let mut meta = ClipMetadata { canvas, preview_png, layers, mipmap_base, mipmap_offscreen, offscreen, vector_data, brushes, cel_tracks, saved_seconds, retained_bytes };
     let root_extent = meta.layers.get(&meta.canvas.root_folder).and_then(|root| meta.mipmap_extent(root.render_mipmap)).map(|(_, extent)| extent);
     if let Some((width, height)) = root_extent.filter(|&(w, h)| w > 0 && h > 0) && (width, height) != (meta.canvas.width, meta.canvas.height) {
         preflight_header(&rgb_header(width, height, 3), limits)?;
@@ -1173,7 +1195,7 @@ fn build_layer_record(
 ) -> Result<(LayerRecord, Vec<ClipLayerExtra>), PsdImportError> {
     let parsed_grad = layer.gradation_info.as_deref().and_then(parse_gradation_info);
     let need_pixels = !is_folder && layer.filter_info.is_none() && !is_paper(layer) && !matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
-    let is_vector = meta.vector_layers.contains(&layer.main_id) || layer.has_vector_fields;
+    let is_vector = meta.vector_data.contains_key(&layer.main_id) || layer.has_vector_fields;
     let mut extras = Vec::new();
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
@@ -1284,7 +1306,11 @@ fn build_layer_record(
                 blocks.push(TaggedBlock::new(*b"vmsk", Vec::new()));
                 blocks.push(TaggedBlock::new(*b"vstk", Vec::new()));
             } else {
-                extras.push(ClipLayerExtra::VectorWithoutPixels);
+                let keys = meta.vector_data.get(&layer.main_id).map_or(&[][..], Vec::as_slice);
+                extras.push(match strokes::layer_strokes(keys, &meta.brushes, [layer.offset_x, layer.offset_y], index, source, admission, cancelled)? {
+                    Some(strokes) => ClipLayerExtra::Strokes(strokes),
+                    None => ClipLayerExtra::VectorWithoutPixels,
+                });
             }
         }
     }
