@@ -570,12 +570,11 @@ fn parse_brightness_contrast(rec: &LayerRecord, canvas_size: [u32; 2]) -> Adjust
         });
     };
 
-    if let Some(block) = rec.block(b"CgEd") {
-        let Some(desc) = parse_versioned_descriptor(&block.data) else {
-            return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
-                key: "CgEd".into(),
-            });
-        };
+    let cged = rec.block(b"CgEd").map(|block| {
+        parse_versioned_descriptor(&block.data)
+            .filter(|desc| ["null", "BrgC"].iter().any(|class| desc.class_id.is(class)))
+    });
+    if let Some(Some(desc)) = &cged {
         let allowed_keys = [
             "Vrsn",
             "Brgh",
@@ -587,11 +586,10 @@ fn parse_brightness_contrast(rec: &LayerRecord, canvas_size: [u32; 2]) -> Adjust
             "presetKind",
             "presetFileName",
         ];
-        if !["null", "BrgC"].iter().any(|class| desc.class_id.is(class))
-            || desc
-                .items
-                .iter()
-                .any(|(id, _)| !allowed_keys.iter().any(|k| id.is(k)))
+        if desc
+            .items
+            .iter()
+            .any(|(id, _)| !allowed_keys.iter().any(|k| id.is(k)))
         {
             return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
                 key: "CgEd".into(),
@@ -647,7 +645,7 @@ fn parse_brightness_contrast(rec: &LayerRecord, canvas_size: [u32; 2]) -> Adjust
     }
 
     AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
-        key: "brit".into(),
+        key: if cged.is_some() { "CgEd" } else { "brit" }.into(),
     })
 }
 

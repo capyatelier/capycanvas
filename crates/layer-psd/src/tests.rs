@@ -1094,6 +1094,25 @@ fn color_lookup_without_a_table_stays_a_color_lookup_through_export() {
 }
 
 #[test]
+fn legacy_brightness_contrast_beside_an_unrelated_cged_descriptor_imports() {
+    let unrelated = VersionedDescriptor::new(Descriptor::new("other").with("Brgh", DVal::Integer(37))).to_bytes();
+    let blocks = vec![psd_format::adjust::brightness_contrast_block(10, -5), TaggedBlock::new(*b"CgEd", unrelated)];
+    let file = single_layer_file_with_blocks(4, 4, "Brightness/Contrast 1", blocks, false);
+    let outcome = default_import(&file.to_bytes().unwrap());
+    assert_eq!(
+        outcome.report.items.iter().map(|i| &i.kind).collect::<Vec<_>>(),
+        [&ReportKind::CloseMatchLegacyBrightnessContrast]
+    );
+    let OccurrenceContent::Effect(eh) = single_root_occurrence(&outcome).content else {
+        panic!("expected brightness and contrast");
+    };
+    let eff = outcome.document.artwork.effects.get(eh).unwrap();
+    assert_eq!(eff.program.id.as_ref(), "brightness_contrast");
+    assert_eq!(effect_param(eff, "brightness"), Some(&layer_core::EffectValue::Number(10.0)));
+    assert_eq!(effect_param(eff, "contrast"), Some(&layer_core::EffectValue::Number(-5.0)));
+}
+
+#[test]
 fn clipped_adjustment_fill_base_and_passthrough_isolation_produce_valid_groups() {
     let mut base = LayerRecord {
         name: b"Base".to_vec(),
