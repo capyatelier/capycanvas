@@ -89,6 +89,11 @@ fn parse_effector(blob: &[u8]) -> Option<Effector> {
     })
 }
 
+fn varies_evenly_at_random(blob: &[u8]) -> bool {
+    let word = |at: usize| blob.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
+    parse_effector(blob).is_some() && word(8) == Some(BY_CHANCE) && word(24).map(|w| w as i32) == Some(-100)
+}
+
 fn parse_curve(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f32, f32)>> {
     let word = |p: usize| blob.get(p..p.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
     let (kind, count, stride) = (word(at)?, word(at.checked_add(4)?)?, word(at.checked_add(8)?)?);
@@ -564,6 +569,18 @@ pub fn read_sut(
         }
         if num("compositemode") == Some(2.0) && num("brushusewatercolor") == Some(0.0) && num("brushusewatercolor2").is_none_or(|v| v == 0.0) {
             settings.insert("blend_mode".into(), BrushBlendMode::Multiply as u8 as f32);
+        }
+        if num("brushsubcolor") == Some(0.0) && num("brushstrokesubcolor") == Some(0.0) {
+            let turn = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 180.0).map(|v| (v / 360.0) as f32);
+            if num("brushchangestrokecolor") == Some(1.0) && let Some(hue) = turn("brushstrokehuechange") {
+                settings.insert("stroke_hue_jitter".into(), hue);
+            }
+            if num("brushchangepatterncolor") == Some(1.0)
+                && blob("brushhuechangeeffector").is_some_and(varies_evenly_at_random)
+                && let Some(hue) = turn("brushhuechange")
+            {
+                settings.insert("stamp_hue_jitter".into(), hue);
+            }
         }
         if ["flickerreduction", "flickerreductionbyspeed", "brushuserevision", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0)) {
             settings.insert("smoothing_strength".into(), 0.0);

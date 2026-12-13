@@ -758,6 +758,29 @@ fn dry_clip_studio_brushes_keep_multiply() {
 }
 
 #[test]
+fn clip_studio_hue_variation_imports_by_stroke_and_by_tip() {
+    let random = |least: i32| SqlValue::Blob(make_effector(0x80, [0, 0, 0, least as u32], &[]));
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Even", "Raised", "Two colours"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSubColor INTEGER, BrushStrokeSubColor INTEGER, BrushChangeStrokeColor INTEGER, BrushStrokeHueChange REAL, BrushChangePatternColor INTEGER, BrushHueChange REAL, BrushHueChangeEffector BLOB)",
+            [(1, -100, 0), (2, 10, 0), (3, -100, 50)].into_iter().map(|(id, least, sub)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Int(sub), SqlValue::Int(1), SqlValue::Real(90.0), SqlValue::Int(1), SqlValue::Real(18.0), random(least),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "hue.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let hue = |name: &str| {
+        let settings = &read.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings;
+        (settings.get("stroke_hue_jitter").copied(), settings.get("stamp_hue_jitter").copied())
+    };
+    assert_eq!(hue("Even"), (Some(0.25), Some(0.05)));
+    assert_eq!(hue("Raised"), (Some(0.25), None));
+    assert_eq!(hue("Two colours"), (None, None));
+}
+
+#[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});
