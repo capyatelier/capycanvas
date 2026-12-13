@@ -170,6 +170,7 @@ pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]
 }
 
 pub(super) const LINEAR_CURVE: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
+pub(super) const FALLING_CURVE: [[f32; 2]; 2] = [[0.0, 1.0], [1.0, 0.0]];
 
 pub(super) fn largest_brush_size() -> f32 {
     layer_ui::NumericControl::brush_size().max as f32
@@ -313,7 +314,7 @@ pub(super) fn store_texture_asset(
 }
 
 pub(super) fn fade_out_curve() -> CurveOverrides {
-    CurveOverrides::from([(BrushCurveKey::Input(PenInput::Fade), CurveChoice::Points(vec![[0.0, 1.0], [1.0, 0.0]]))])
+    CurveOverrides::from([(BrushCurveKey::Input(PenInput::Fade), CurveChoice::Points(FALLING_CURVE.to_vec()))])
 }
 
 pub(super) fn finalize_pack(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {

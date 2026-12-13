@@ -702,6 +702,35 @@ fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
 }
 
 #[test]
+fn clip_studio_fast_strokes_fall_to_the_velocity_minimum() {
+    let speed_flow = make_effector(0x50, [0, 0, 30, 0], &[]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Fixed", "Off", "Full", "Auto"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushIntervalEffector BLOB, BrushFlowEffector BLOB)",
+            [(1, 0x40, 42, 0), (2, 0x00, 42, 0), (3, 0x40, 100, 0), (4, 0x40, 42, 2)].into_iter().map(|(id, on, least, auto)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Real(25.0), SqlValue::Int(auto),
+                SqlValue::Blob(make_effector(on, [0, 0, least, 0], &[])), SqlValue::Blob(speed_flow.clone()),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "speed.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let factors = |name: &str, target: layer_core::BrushTarget| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Speed)
+            .map(|m| [0.0, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0))
+    };
+    assert_eq!(factors("Fixed", layer_core::BrushTarget::Spacing), Some([1.0, 0.42]));
+    assert_eq!(factors("Fixed", layer_core::BrushTarget::Flow), Some([1.0, 0.3]));
+    assert_eq!(factors("Off", layer_core::BrushTarget::Spacing), None);
+    assert_eq!(factors("Full", layer_core::BrushTarget::Spacing), None);
+    assert_eq!(factors("Auto", layer_core::BrushTarget::Spacing), None);
+}
+
+#[test]
 fn clip_studio_tip_sequences_keep_repeated_slots() {
     let slot = |key: &str| {
         let path = utf16le(key);

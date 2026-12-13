@@ -1,6 +1,6 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
+    BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
     largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     paper_extent, store_texture_asset, store_tip_asset,
 };
@@ -484,7 +484,12 @@ fn apply_effector(
         }
     }
     if let Some(s) = eff.speed {
-        settings.insert(format!("{base}@speed"), (1.0 - s).clamp(0.0, 1.0));
+        let key = format!("{base}@speed");
+        let amount = (1.0 - s).clamp(0.0, 1.0);
+        settings.insert(key.clone(), amount);
+        if amount > 0.0 && let Some(layer_ui::BrushCurveKey::Setting(key)) = layer_ui::BrushCurveKey::parse(&key) {
+            responses.push((priority, PenInput::Speed, key, FALLING_CURVE.to_vec()));
+        }
     }
     if let Some(r) = eff.random {
         let amt = (1.0 - r).clamp(0.0, 1.0);
@@ -821,7 +826,7 @@ pub fn read_sut(
             }
         }
         responses.sort_by_key(|response| response.0);
-        let curves = [PenInput::Pressure, PenInput::Tilt].into_iter()
+        let curves = [PenInput::Pressure, PenInput::Tilt, PenInput::Speed].into_iter()
             .flat_map(|input| input_curves(input, None, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice()))))
             .collect();
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);

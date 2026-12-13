@@ -63,6 +63,7 @@ also limits what an import can reproduce:
 | Colour tips and main and sub colour channels | **Silent.** Collapsed to darkness times alpha, or alpha | Coloured tips and both colour channels |
 | Tilt range | **Silent.** Tilt can't raise a setting above its full value | Tilt gain above full value |
 | Auto spacing | **Silent.** Outside ribbons, the three automatic gaps become 25%, 10% or 5% of tip size. A fixed gap keeps its pressure, tilt, speed and random variation outside spray and ribbon strokes | Clip Studio's spacing law |
+| Speed | **Silent.** Faster strokes lower a setting toward its minimum, but Capy decides how fast counts as fast | Clip Studio's speed scale |
 | Random angle | **Silent.** Outside spray and ribbons, 50% random rotation turns the tip up to a quarter turn either way. Spray and ribbon rotation still differ | Separate tip and particle angles |
 | Ribbon strokes | **Silent.** Rotated, spaced stamps | Ribbon rendering |
 | Spray | **Silent.** Particle size becomes the tip size; spread, count and bias import, and brush size controls act on the particles. A fixed particle angle imports as the tip angle; other particle directions are lost. Particles don't turn toward the centre and don't spray at rest | Independent spray and particle controls, direction and spraying at rest |
