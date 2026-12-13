@@ -1565,6 +1565,7 @@ struct RawAlphaStop {
 const GRADIENT_LOCATIONS: usize = 4096;
 const GRADIENT_MAX_STOPS: usize = 32;
 const GRADIENT_RAMP_TOLERANCE: f64 = 0.5 / 255.0;
+const GRADIENT_FIT_TOLERANCE: f64 = GRADIENT_RAMP_TOLERANCE / 10.0;
 
 fn gradient_method(code: Option<&str>) -> (ColorMixSpace, bool) {
     match code {
@@ -1678,29 +1679,36 @@ fn bake_gradient_stops(
     knots.sort_unstable();
     knots.dedup();
     if knots.len() > GRADIENT_MAX_STOPS {
-        knots = (0..GRADIENT_MAX_STOPS)
-            .map(|i| i * GRADIENT_LOCATIONS / (GRADIENT_MAX_STOPS - 1))
-            .collect();
+        knots = vec![0, GRADIENT_LOCATIONS];
     }
-    let target = &target;
-    let error = loop {
-        let (worst, error) = knots
-            .windows(2)
-            .flat_map(|w| {
-                let (k0, k1) = (w[0], w[1]);
-                (k0..=k1).map(move |k| {
-                    let f = (k - k0) as f64 / (k1 - k0) as f64;
-                    let line: [f64; 4] =
-                        std::array::from_fn(|c| target[k0][c] + (target[k1][c] - target[k0][c]) * f);
-                    (k, distance(&line, &target[k]))
-                })
+    let worse = |worst: (usize, f64), item: (usize, f64)| if item.1 > worst.1 { item } else { worst };
+    let span_error = |k0: usize, k1: usize| {
+        (k0..=k1)
+            .map(|k| {
+                let f = (k - k0) as f64 / (k1 - k0).max(1) as f64;
+                let line: [f64; 4] =
+                    std::array::from_fn(|c| target[k0][c] + (target[k1][c] - target[k0][c]) * f);
+                (k, distance(&line, &target[k]))
             })
-            .fold((0, 0.0), |worst, item| if item.1 > worst.1 { item } else { worst });
-        if error <= f64::EPSILON || knots.len() >= GRADIENT_MAX_STOPS {
-            break error;
+            .fold((k0, 0.0), worse)
+    };
+    let fit = |knots: &[usize]| knots.windows(2).map(|w| span_error(w[0], w[1])).fold((0, 0.0), worse);
+    loop {
+        let (worst, error) = fit(&knots);
+        if error <= GRADIENT_FIT_TOLERANCE || knots.len() >= GRADIENT_MAX_STOPS {
+            break;
         }
         knots.insert(knots.partition_point(|&k| k < worst), worst);
-    };
+    }
+    let mut i = 1;
+    while i + 1 < knots.len() {
+        if span_error(knots[i - 1], knots[i + 1]).1 <= GRADIENT_FIT_TOLERANCE {
+            knots.remove(i);
+        } else {
+            i += 1;
+        }
+    }
+    let error = fit(&knots).1;
 
     let stops = knots
         .iter()
@@ -2589,6 +2597,35 @@ fn encode_threshold(view: &EffectView<'_>) -> Option<Vec<u8>> {
     Some(out)
 }
 
+fn photoshop_gradient_stops(grad: &GradientDefinition, doc_space: RgbSpace) -> Vec<(u32, [f32; 3], f32)> {
+    let full = GRADIENT_LOCATIONS as u32;
+    let stops: Vec<(u32, [f32; 3], f32)> = grad
+        .stops
+        .iter()
+        .map(|s| {
+            let at = (f64::from(s.position.clamp(0.0, 1.0)) * f64::from(full)).round() as u32;
+            (at, convert_rgb_to_space(s.color, doc_space), s.color.rgba[3])
+        })
+        .collect();
+    let offsets: &[u32] = if grad.interpolation == ColorMixSpace::Classic { &[1, 64] } else { &[] };
+    let mut guards: Vec<u32> = stops
+        .iter()
+        .flat_map(|&(at, ..)| offsets.iter().flat_map(move |&d| [at.saturating_sub(d), (at + d).min(full)]))
+        .filter(|&g| stops.iter().all(|s| s.0 != g))
+        .collect();
+    guards.sort_unstable();
+    guards.dedup();
+    let mut out = stops.clone();
+    for g in guards {
+        let next = stops.partition_point(|s| s.0 <= g);
+        let (a, b) = (stops[next - 1], stops[next]);
+        let f = (g - a.0) as f32 / (b.0 - a.0) as f32;
+        out.push((g, std::array::from_fn(|c| a.1[c] + (b.1[c] - a.1[c]) * f), a.2 + (b.2 - a.2) * f));
+    }
+    out.sort_by_key(|s| s.0);
+    out
+}
+
 fn encode_gradient_map(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec<u8>> {
     let amount = effect_number(view, "amount").unwrap_or(100.0);
     if (amount - 100.0).abs() > 0.5 {
@@ -2616,10 +2653,11 @@ fn encode_gradient_map(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec
     for u in name {
         put_u16(&mut out, u);
     }
-    put_u16(&mut out, grad.stops.len().min(usize::from(u16::MAX)) as u16);
-    for stop in grad.stops.iter().take(usize::from(u16::MAX)) {
-        let rgb = convert_rgb_to_space(stop.color, doc_space);
-        out.extend_from_slice(&((stop.position.clamp(0.0, 1.0) * 4096.0).round() as u32).to_be_bytes());
+    let stops = photoshop_gradient_stops(grad, doc_space);
+    let count = u16::try_from(stops.len()).ok()?;
+    put_u16(&mut out, count);
+    for &(location, rgb, _) in &stops {
+        out.extend_from_slice(&location.to_be_bytes());
         out.extend_from_slice(&50u32.to_be_bytes());
         put_u16(&mut out, 0);
         for c in rgb {
@@ -2628,14 +2666,14 @@ fn encode_gradient_map(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec
         put_u16(&mut out, 0);
         put_u16(&mut out, 0);
     }
-    put_u16(&mut out, grad.stops.len().min(usize::from(u16::MAX)) as u16);
-    for stop in grad.stops.iter().take(usize::from(u16::MAX)) {
-        out.extend_from_slice(&((stop.position.clamp(0.0, 1.0) * 4096.0).round() as u32).to_be_bytes());
+    put_u16(&mut out, count);
+    for &(location, _, alpha) in &stops {
+        out.extend_from_slice(&location.to_be_bytes());
         out.extend_from_slice(&50u32.to_be_bytes());
-        put_u16(&mut out, q255_u16(stop.color.rgba[3]));
+        put_u16(&mut out, q255_u16(alpha));
     }
     put_u16(&mut out, 2);
-    put_u16(&mut out, 0);
+    put_u16(&mut out, GRADIENT_LOCATIONS as u16);
     put_u16(&mut out, 32);
     put_u16(&mut out, 0);
     out.extend_from_slice(&0u32.to_be_bytes());
@@ -2780,14 +2818,14 @@ fn serialize_gradient_fill(
         ColorMixSpace::Paint => "Gcls",
     };
 
-    let mut clrs = Vec::with_capacity(grad.stops.len());
-    let mut trns = Vec::with_capacity(grad.stops.len());
-    for stop in &grad.stops {
-        let rgb = convert_rgb_to_space(stop.color, doc_space);
+    let stops = photoshop_gradient_stops(grad, doc_space);
+    let mut clrs = Vec::with_capacity(stops.len());
+    let mut trns = Vec::with_capacity(stops.len());
+    for (location, rgb, alpha) in stops {
         if rgb.iter().any(|&v| !v.is_finite() || !(0.0..=1.0).contains(&v)) {
             return None;
         }
-        let loc = (stop.position.clamp(0.0, 1.0) * 4096.0).round() as i32;
+        let loc = location as i32;
         clrs.push(DescriptorValue::Descriptor(
             Descriptor::new("Clrt")
                 .with("Clr ", DescriptorValue::Descriptor(rgb_descriptor(rgb)))
@@ -2807,7 +2845,7 @@ fn serialize_gradient_fill(
                     "Opct",
                     DescriptorValue::UnitFloat {
                         unit: *b"#Prc",
-                        value: f64::from(stop.color.rgba[3].clamp(0.0, 1.0) * 100.0),
+                        value: f64::from(alpha.clamp(0.0, 1.0) * 100.0),
                     },
                 )
                 .with("Lctn", DescriptorValue::Integer(loc))

@@ -5,7 +5,7 @@ use crate::{
 };
 use layer_color::photo::{ExportMetadata, MetadataKeep};
 use layer_core::{
-    Affine, Artwork, Attachment, BlendSpace, CoverageSource, EffectApplication, EffectInstance,
+    Affine, Artwork, Attachment, BlendSpace, ColorMixSpace, CoverageSource, EffectApplication, EffectInstance,
     EffectValue, GradientDefinition, GradientStop, Guides, ImageResolution, LayerBlend, Lut3d,
     MaskUse, Occurrence, OccurrenceContent, PaintSource, Point, PortableId, ResolutionUnit,
     RulerGeometry, SavedSelection, Selection, SelectionPixels, SelectionShape, Stack,
@@ -2530,4 +2530,102 @@ fn ir1_and_ir2_group_blend_mode_in_record_and_curves_crv_extra_block() {
             .iter()
             .any(|(_, _, o)| o.name.as_ref() == "CurvesAdj")
     );
+}
+
+#[test]
+fn exported_gradients_reimport_with_the_same_straight_ramp() {
+    let space = RgbSpace::Srgb;
+    let gradient = |stops: &[(f32, [f32; 4])]| {
+        let mut ramp = GradientDefinition::new(
+            stops
+                .iter()
+                .map(|&(position, rgba)| GradientStop { position, color: RgbColor::new(space, rgba).unwrap() })
+                .collect(),
+        );
+        ramp.interpolation = ColorMixSpace::Classic;
+        ramp
+    };
+    let fill_ramp = gradient(&[
+        (0.0, [0.1, 0.2, 0.9, 1.0]),
+        (0.375, [0.9, 0.3, 0.1, 0.6]),
+        (1.0, [1.0, 0.9, 0.4, 1.0]),
+    ]);
+    let map_ramp = gradient(
+        &(0..12)
+            .map(|i| {
+                let t = if i == 11 { 1.0 } else { i as f32 / 16.0 };
+                (t, [t, (i % 2) as f32, 1.0 - t, 1.0])
+            })
+            .collect::<Vec<_>>(),
+    );
+    let mut fill = new_fx("gradient_fill");
+    fill.set_choice("style", "linear").unwrap();
+    fill.set("angle", EffectValue::Number(90.0)).unwrap();
+    fill.set("gradient", EffectValue::Gradient(fill_ramp.clone())).unwrap();
+    let mut map = new_fx("gradient_map");
+    map.set("gradient", EffectValue::Gradient(map_ramp.clone())).unwrap();
+
+    let mut artwork = Artwork::new([8, 8]).unwrap();
+    let mut entries = Vec::new();
+    for (name, inst) in [("Map", map), ("Fill", fill)] {
+        let app = EffectApplication::new(inst.program, inst.values, [8, 8]);
+        let eh = artwork.effects.insert(PortableId::random(), app).unwrap();
+        let oh = artwork
+            .occurrences
+            .insert(PortableId::random(), Occurrence::new(OccurrenceContent::Effect(eh), name))
+            .unwrap();
+        entries.push(oh);
+    }
+    let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
+    artwork.stacks.get_mut(root_stack).unwrap().entries = entries;
+
+    let analysis = analyze_psd_export(&artwork).unwrap();
+    let layers = analysis
+        .bakes
+        .iter()
+        .map(|req| {
+            let image = solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]);
+            (req.key, BakedLayerPixels { image, origin: [0, 0] })
+        })
+        .collect();
+    let bakes = PsdBakedAssets {
+        composite: solid_source_image([8, 8], space, SampleDepth::U8, [0.5, 0.5, 0.5, 1.0]),
+        layers,
+    };
+    let (bytes, _) = export_psd_bytes(
+        &artwork,
+        &analysis,
+        &bakes,
+        &PsdExportOptions::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    let imported =
+        import_psd_bytes(&bytes, "gradients.psd", &PsdImportLimits::default(), &AtomicBool::new(false))
+            .unwrap();
+
+    let artwork = &imported.document.artwork;
+    let root = artwork.stacks.get(imported.document.composition().result).unwrap();
+    for (&handle, original) in root.entries.iter().zip([&map_ramp, &fill_ramp]) {
+        let occurrence = artwork.occurrences.get(handle).unwrap();
+        let OccurrenceContent::Effect(eh) = occurrence.content else {
+            panic!("{} did not import live: {:?}", occurrence.name, imported.report.items);
+        };
+        let effect = artwork.effects.get(eh).unwrap();
+        let index = effect.program.parameters.iter().position(|p| p.key.as_ref() == "gradient").unwrap();
+        let Some(EffectValue::Gradient(ramp)) = effect.values.get(index) else {
+            panic!("{} has no gradient", occurrence.name);
+        };
+        assert_eq!(ramp.stops.len(), original.stops.len(), "{}: {:?}", occurrence.name, ramp.stops);
+        for k in 0..=4096 {
+            let t = k as f32 / 4096.0;
+            let got = ramp.sample(t, space).unwrap().rgba;
+            let saved = original.sample(t, space).unwrap().rgba;
+            assert!(
+                got.iter().zip(saved).all(|(g, s)| (g - s).abs() * 255.0 <= 0.5),
+                "{} at {t}: {got:?} vs {saved:?}",
+                occurrence.name
+            );
+        }
+    }
 }
