@@ -264,7 +264,11 @@ fn glass_mode(cmd: &DrawCmd) -> Option<GlassMode> {
     }
 }
 
-pub(super) fn owns_blur_without_plane(tx: &SceneTransaction, cmd: &DrawCmd) -> bool {
+pub(crate) fn contrast_glass(cmd: &DrawCmd) -> bool {
+    matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. })
+}
+
+pub(crate) fn owns_blur_without_plane(tx: &SceneTransaction, cmd: &DrawCmd) -> bool {
     match glass_mode(cmd) {
         Some(GlassMode::MovingOwnsBlur | GlassMode::ElevatedMovingBlur) => true,
         Some(GlassMode::StillContentBlur | GlassMode::ElevatedBlur) => tx.transforms.is_moving(cmd.transform()),

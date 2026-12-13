@@ -43,7 +43,7 @@ fn present(r: &WgpuRasterizer, presenter: &mut ViewportPresenter, surface: &wgpu
 }
 
 fn region(bounds: [f32; 4], radii: [f32; 4]) -> BackdropRegion {
-    BackdropRegion { bounds, radii, shape: BackdropRegion::SQUIRCLE }
+    BackdropRegion { bounds, radii, shape: BackdropRegion::SQUIRCLE, ..Default::default() }
 }
 
 #[test]
@@ -228,9 +228,61 @@ fn zero_strength_regions_keep_blur_demand_without_composite_draws() {
     uploads.finish_raw(&encoder);
     r.queue().submit([encoder.finish()]);
     assert!(blur.cached().is_some() && blur.frames()[0]==1,"panel consumers retain a prepared backdrop");
-    assert_eq!(blur.edges,0,"zero-alpha composites must not shade a bounding rectangle");
+    assert!(blur.edge_areas.is_empty(),"zero-alpha composites must not shade a bounding rectangle");
     assert!(blur.interiors().is_empty(),"blur demand is not an opaque occluder");
     assert!(!repaint.is_empty());
+}
+
+#[test]
+fn opaque_contrast_pills_skip_the_artwork_under_their_straight_band() {
+    let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut blur=BackdropBlur::new(&r.device,FORMAT);
+    pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
+    let pill=region([16.,8.,160.,48.],[24.;4]).with_contrast(LIGHT,0.6);
+    blur.set_regions(&[pill,region([200.,8.,48.,48.],[24.;4]).with_contrast(LIGHT,0.6),pill.with_strength(0.5)]);
+    let mut encoder=r.device().create_command_encoder(&Default::default());
+    let mut uploads=crate::Uploads::new(&r.device,4096);
+    blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,false,None,|_|{},None,&mut Vec::new()).unwrap();
+    uploads.finish_raw(&encoder);
+    r.queue().submit([encoder.finish()]);
+    assert_eq!(blur.solid(),[PixelRect::new(41,10,151,54)],"only the opaque pill's straight band hides the artwork; the circle and the fading pill do not");
+}
+
+#[test]
+fn a_round_contrast_pill_shows_its_body_across_the_band_that_skips_the_artwork() {
+    let size = [128, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let surround = [200u8, 40, 30].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_backdrop(&r, &[region([8., 8., 112., 48.], [24.; 4]).with_contrast(LIGHT, 0.6)], Default::default(), false);
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+    let bytes = crate::layer_tests::page_bytes(&r, &surface);
+    for (x, y) in [(32, 32), (33, 10), (94, 53), (95, 32), (64, 32)] {
+        let got = &bytes[((y * size[0] + x) * 4) as usize..][..3];
+        assert!(got.iter().zip([218, 85, 71]).all(|(g, w)| g.abs_diff(w) <= 2), "({x}, {y}): {got:?}");
+    }
+}
+
+#[test]
+fn a_contrast_pill_moved_over_a_window_corner_keeps_its_alpha_on_a_retained_target() {
+    let size = [128, 64];
+    let r = document(size);
+    let corner = |retention| {
+        let surface = texture(&r, size);
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_target_retention(retention);
+        presenter.set_corner_radius(12.);
+        let mut bytes = Vec::new();
+        for bounds in [[8., 8., 112., 48.], [-24., 0., 112., 48.]] {
+            presenter.set_backdrop(&r, &[region(bounds, [24.; 4]).with_contrast(LIGHT, 0.6)], Default::default(), false);
+            bytes = present(&r, &mut presenter, &surface, 0.);
+        }
+        bytes[((2 * size[0] + 4) * 4) as usize..][..4].to_vec()
+    };
+    let (kept, fresh) = (corner(crate::TargetRetention::Kept), corner(crate::TargetRetention::Discarded));
+    assert!(kept.iter().zip(&fresh).all(|(k, f)| k.abs_diff(*f) <= 1), "kept {kept:?}, fresh {fresh:?}");
 }
 
 #[test]
@@ -293,6 +345,153 @@ fn local_refresh_matches_a_full_blur() {
         assert!(worst <= 1, "{style:?}: local refresh differs from a full blur by {worst}");
         let at = |bytes: &[u8]| bytes[((64 * 256 + 144) * 4) as usize];
         assert!(at(&local) < at(&before), "{style:?}: the nearby dab darkens the glass");
+    }
+}
+
+const LIGHT: [f32; 4] = [0.302748, 0.32, 0.32, 0.];
+const DARK: [f32; 4] = [0.985383, -0.32, 0.32, 0.];
+
+#[test]
+fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
+    let size = [128, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    for (backdrop, rule, want) in [
+        ([200, 40, 30], LIGHT, [218, 85, 71]),
+        ([30, 40, 220], LIGHT, [88, 126, 241]),
+        ([255, 255, 255], LIGHT, [255, 255, 255]),
+        ([230, 220, 200], DARK, [153, 147, 136]),
+        ([200, 40, 30], [0.302748, 0.32, 0.32, 0.0438], [228, 105, 90]),
+        ([230, 220, 200], [0.302748, 0.32, 0.32, 0.0438], [215, 206, 188]),
+        ([230, 220, 200], [0.985383, -0.32, 0.32, -0.0149], [148, 143, 132]),
+    ] {
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, &[region([16., 8., 96., 48.], [12.; 4]).with_contrast(rule, 0.6)], Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        let surround = backdrop.map(decode);
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+        let bytes = crate::layer_tests::page_bytes(&r, &surface);
+        let got = &bytes[((32 * size[0] + 64) * 4) as usize..][..3];
+        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "{backdrop:?} under {rule:?}: {got:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn plain_and_contrast_glass_keep_their_order_when_they_overlap() {
+    let size = [128, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let surround = [200u8, 40, 30].map(decode);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_backdrop(&r, &[
+        region([4., 8., 36., 48.], [12.; 4]),
+        region([4., 8., 120., 48.], [12.; 4]).with_contrast(LIGHT, 0.6),
+        region([88., 8., 36., 48.], [12.; 4]),
+    ], Default::default(), false);
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+    let bytes = crate::layer_tests::page_bytes(&r, &surface);
+    let at = |x: u32, y: u32| &bytes[((y * size[0] + x) * 4) as usize..][..3];
+    for (name, (x, y), want) in [("contrast over the left plain edge", (22, 9), [218, 85, 71]), ("right plain edge over the contrast", (106, 9), [200, 40, 30])] {
+        let got = at(x, y);
+        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "{name}: {got:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn contrast_glass_and_its_fallback_keep_their_color_on_every_float_output() {
+    use crate::SdrSurfaceColor::*;
+    let size = [64, 32];
+    let raster = document(size);
+    let format = wgpu::TextureFormat::Rgba16Float;
+    let (target, view_target) = crate::create_target(raster.device(), size, format, "contrast glass output");
+    for (color, body, fallback) in [(ExtendedLinearSrgb, 0.2415, 0.2140), (WindowsScrgb, 0.6128, 0.5431),
+        (Bt2100Pq, 0.4384, 0.4270), (ExtendedSrgb, 0.5286, 0.5), (DisplayP3, 0.5286, 0.5)] {
+        let mut presenter = ViewportPresenter::for_surface(&raster, format, color).unwrap();
+        presenter.set_backdrop(&raster, &[region([8., 4., 48., 24.], [8.; 4]).with_contrast(LIGHT, 0.6)], Default::default(), false);
+        pollster::block_on(presenter.prepare(&raster)).unwrap();
+        presenter.present(&raster, &view_target, view(size, -4096.), [0., 0., 0., 1.]).unwrap();
+        let glass = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
+        assert!(glass[..3].iter().all(|v| (v - body).abs() < 0.003), "{color:?}: glass {glass:?}, want {body}");
+        let mut encoder = raster.device().create_command_encoder(&Default::default());
+        presenter.encode_ui(&raster, &mut encoder, &view_target, view(size, 0.), false, None,
+            &[(region([8., 4., 48., 24.], [8.; 4]), [0.5, 0.5, 0.5, 1.])]).unwrap();
+        raster.queue().submit([encoder.finish()]);
+        let held = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
+        assert!(held[..3].iter().all(|v| (v - fallback).abs() < 0.003), "{color:?}: fallback {held:?}, want {fallback}");
+    }
+}
+
+#[test]
+fn a_change_under_stepped_glass_repaints_the_whole_glass() {
+    let rect = |x, y, w, h| PixelRect::new(x, y, x + w, y + h);
+    let plain = region([0., 0., 100., 40.], [8.; 4]);
+    let stepped = region([0., 50., 100., 40.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, 0.0438], 0.6);
+    let resting = region([0., 100., 100., 40.], [8.; 4]).with_contrast(LIGHT, 0.6);
+    let drawn = [(plain, rect(0, 0, 100, 40)), (stepped, rect(0, 50, 100, 40)), (resting, rect(0, 100, 100, 40))];
+    let per_region: Vec<_> = drawn.iter().map(|(_, b)| *b).collect();
+    for (cached, want) in [
+        (per_region, vec![rect(80, 0, 20, 40), rect(80, 50, 20, 40), rect(80, 100, 20, 40), rect(0, 50, 100, 40)]),
+        (vec![rect(0, 0, 200, 200)], vec![rect(80, 0, 40, 140), rect(0, 50, 100, 40)]),
+    ] {
+        let mut repaint = Vec::new();
+        repaint_changed_glass(&drawn, &cached, &[rect(80, 0, 40, 140)], &mut repaint);
+        assert_eq!(repaint, want, "a step chosen over the whole glass changes everywhere when any of its backdrop changes");
+    }
+}
+
+#[test]
+fn reordering_overlapping_glass_repaints_both() {
+    let rect = |x, y, w, h| PixelRect::new(x, y, x + w, y + h);
+    let pill = (region([0., 0., 100., 40.], [8.; 4]).with_contrast(LIGHT, 0.6), rect(0, 0, 100, 40));
+    let well = (region([10., 5., 60., 30.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, -0.0611], 0.6), rect(10, 5, 60, 30));
+    let other = (region([0., 60., 100., 40.], [8.; 4]), rect(0, 60, 100, 40));
+    let mut repaint = Vec::new();
+    repaint_changed_regions(&[pill, well, other], &[well, pill, other], &mut repaint);
+    assert_eq!(repaint, [rect(10, 5, 60, 30)], "the glass now on top shows where the two overlap");
+    let mut repaint = Vec::new();
+    repaint_changed_regions(&[pill, well, pill], &[pill, pill, well], &mut repaint);
+    assert_eq!(repaint, [rect(10, 5, 60, 30)], "a well raised above one of two identical pills shows where they overlap");
+}
+
+#[test]
+fn removing_the_last_contrast_glass_shows_the_artwork_under_it_again() {
+    let size = [128, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    let bare = present(&r, &mut presenter, &surface, 0.);
+    presenter.set_backdrop(&r, &[region([8., 8., 96., 48.], [12.; 4]).with_contrast(DARK, 0.6)], Default::default(), false);
+    let glass = present(&r, &mut presenter, &surface, 0.);
+    presenter.set_backdrop(&r, &[], Default::default(), false);
+    let removed = present(&r, &mut presenter, &surface, 0.);
+    assert_ne!(glass, bare);
+    assert_eq!(removed, bare, "the artwork returns under the former glass");
+}
+
+#[test]
+fn ui_alone_frames_draw_still_glass_fallbacks_on_rotated_surfaces() {
+    let size = [64, 32];
+    let r = document(size);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.prepare_chrome(&r);
+    pollster::block_on(presenter.prepare(&r)).unwrap();
+    let fallback = [(region([8., 8., 24., 16.], [4.; 4]), [0.8, 0.4, 0.2, 1.])];
+    for turns in 0..4 {
+        let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
+        let surface = texture(&r, buffer);
+        presenter.set_surface_rotation(turns);
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        presenter.encode_ui(&r, &mut encoder, &surface.create_view(&Default::default()), view(size, 0.), false, None, &fallback).unwrap();
+        r.queue().submit([encoder.finish()]);
+        let bytes = crate::layer_tests::page_bytes(&r, &surface);
+        let at = |[x, y]: [f32; 2]| {
+            let [x, y] = region([x, y, 0., 0.], [0.; 4]).rotated(turns, size.map(|v| v as f32)).bounds.map(|v| v as u32)[..2].try_into().unwrap();
+            bytes[((y * buffer[0] + x) * 4) as usize..][..3].to_vec()
+        };
+        assert_eq!((at([20., 16.]), at([48., 16.])), (vec![204, 102, 51], vec![0, 0, 0]), "turn {turns}");
     }
 }
 

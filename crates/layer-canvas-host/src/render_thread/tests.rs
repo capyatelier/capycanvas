@@ -3107,6 +3107,7 @@ const COMPOSED_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHME
 #[derive(Default)]
 struct PublishedLayer {
     idle: AtomicBool,
+    fallbacks: std::sync::Mutex<Vec<(layer_render_wgpu::BackdropRegion, [f32; 4])>>,
     frame: std::sync::Mutex<Option<ComposedFrame>>,
     present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
 }
@@ -3120,7 +3121,8 @@ impl PublishedLayer {
         {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
-            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), feedback: 0, lease: None });
+            let glass_fallbacks = self.fallbacks.lock().unwrap().clone();
+            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), glass_fallbacks, feedback: 0, lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3204,7 +3206,7 @@ fn a_composed_canvas_shows_the_ui_before_its_first_document_frame() {
 }
 
 #[test]
-fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent() {
+fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent_and_draws_still_glass_fallbacks() {
     struct Idle;
     impl WakeHost for Idle {
         fn wake_canvas(&self) {}
@@ -3227,12 +3229,14 @@ fn a_composed_ui_alone_frame_keeps_the_rounded_window_corners_transparent() {
     let chrome = Arc::new(PublishedLayer::default());
     let mut worker = RenderWorker::new_with_host(&ctk_loop::ThreadLoopHost::with_condvars(Arc::new(platform.monotonic_ns)), ctk_loop::LoopStage(0),
         platform, QuietParent(presented, Arc::default(), Arc::default(), false, Arc::default(), texels.clone()), None, Arc::new(Idle), Default::default(), localization, None, Some(chrome.clone())).unwrap();
+    *chrome.fallbacks.lock().unwrap() = vec![(layer_render_wgpu::BackdropRegion::rounded([8., 16., 48., 32.], [4.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE), [0.5, 0.5, 0.5, 1.])];
     chrome.publish(&texture, 0);
     assert!(presented_rx.recv_timeout(Duration::from_secs(30)).is_ok(), "the first UI frame presents before the canvas has a document");
     drop(worker.stop());
     let [corner, inside] = texels.lock().unwrap().take().unwrap()[0];
     assert_eq!(corner[3], 0, "the first frame of a floating window leaves the area outside its rounded corner transparent: {corner:?}");
-    assert_eq!(inside, [0, 0, 0, 255], "the first frame stays opaque inside the window where no UI or canvas is drawn yet");
+    assert!(inside[..3].iter().all(|v| v.abs_diff(128) <= 1) && inside[3] == 255,
+        "the first frame already shows the body of still glass whose canvas is not drawn yet: {inside:?}");
 }
 
 #[test]

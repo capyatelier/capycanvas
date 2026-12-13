@@ -2152,7 +2152,7 @@ mod tests {
             if format==wgpu::TextureFormat::Rgba8UnormSrgb {
                 let gpu=host.session.engine().backend().0.as_ref().unwrap();
                 presenter.set_backdrop(gpu,&[layer_render_wgpu::BackdropRegion {
-                    bounds:[4.,4.,32.,32.],radii:[2.;4],shape:layer_render_wgpu::BackdropRegion::SQUIRCLE,
+                    bounds:[4.,4.,32.,32.],radii:[2.;4],shape:layer_render_wgpu::BackdropRegion::SQUIRCLE,..Default::default()
                 }],Default::default(),false);
                 assert!(!host.prepare_canvas_presentation(&presenter));
                 let gpu=host.session.engine().backend().0.as_ref().unwrap();
@@ -2379,7 +2379,7 @@ mod tests {
             let mut presenter=layer_render_wgpu::ViewportPresenter::for_surface(gpu,wgpu::TextureFormat::Rgba8UnormSrgb,
                 layer_render_wgpu::SdrSurfaceColor::Srgb).map_err(|e|e.to_string())?;
             host.compose_scene(&mut presenter,&mut Default::default(),&Navigators::new(SlotUnits::Physical),
-                &[layer_render_wgpu::BackdropRegion {bounds:[0.,0.,32.,32.],radii:[4.;4],shape:layer_render_wgpu::BackdropRegion::SQUIRCLE}],None,
+                &[layer_render_wgpu::BackdropRegion {bounds:[0.,0.,32.,32.],radii:[4.;4],shape:layer_render_wgpu::BackdropRegion::SQUIRCLE,..Default::default()}],None,
                 SceneDisplay {scale:1.,headroom:1.,blank_presented:false,compositor_hdr:false})?;
             Ok((presenter,before))
         }).unwrap();

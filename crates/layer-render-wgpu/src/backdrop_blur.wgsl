@@ -112,24 +112,100 @@ struct Region {
     @location(2) @interpolate(flat) shape: vec4<f32>,
 };
 
+struct ContrastRegion {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) bounds: vec4<f32>,
+    @location(1) @interpolate(flat) radii: vec4<f32>,
+    @location(2) @interpolate(flat) shape: vec4<f32>,
+    @location(3) @interpolate(flat) contrast: vec4<f32>,
+    @location(4) @interpolate(flat) contrast_options: vec4<f32>,
+};
+
+const CONTRAST_TAP_STRIDE: f32 = 8.0;
+
+fn backdrop_uv(p: vec2<f32>) -> vec2<f32> {
+    return pass_data.reprojection * vec3<f32>(p, 1.) * pass_data.surface_uv;
+}
+
+fn backdrop_linear_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    if OUTPUT_PQ {
+        return view_bt2020_srgb(vec3<f32>(hdr_sdr_pq_decode(rgb.r), hdr_sdr_pq_decode(rgb.g), hdr_sdr_pq_decode(rgb.b)) / 203.);
+    }
+    if OUTPUT_LINEAR { return view_ui_srgb(rgb / OUTPUT_WHITE_SCALE); }
+    return view_ui_srgb(sdr_decode(rgb, 0u));
+}
+
+fn backdrop_from_linear_srgb(linear_rgb: vec3<f32>) -> vec3<f32> {
+    if OUTPUT_PQ {
+        let nits = max(view_srgb_bt2020(linear_rgb) * 203., vec3<f32>(0.));
+        return vec3<f32>(hdr_sdr_pq_encode(nits.r), hdr_sdr_pq_encode(nits.g), hdr_sdr_pq_encode(nits.b));
+    }
+    let rgb = view_ui_rgb(linear_rgb);
+    if OUTPUT_LINEAR { return rgb * OUTPUT_WHITE_SCALE; }
+    return sdr_encode(clamp(rgb, vec3<f32>(0.), vec3<f32>(1.)), 0u);
+}
+
+fn contrast_direction(bounds: vec4<f32>, radii: vec4<f32>, n: f32, rule: vec4<f32>) -> f32 {
+    if rule.w == 0. {
+        return 0.;
+    }
+    if glass_contrast_always_toward(rule) {
+        return 1.;
+    }
+    let size = max(bounds.zw, vec2<f32>(1.));
+    let grid = select(vec2<f32>(16., 8.), vec2<f32>(8., 16.), (u32(pass_data.turns) & 1u) == 1u);
+    let counts = clamp(ceil(size / CONTRAST_TAP_STRIDE), vec2<f32>(1.), grid);
+    var spread = glass_contrast_spread();
+    for (var row = 0.; row < counts.y; row += 1.) {
+        for (var column = 0.; column < counts.x; column += 1.) {
+            let p = bounds.xy + (vec2<f32>(column, row) + .5) / counts * size;
+            if convex_coverage(p, bounds, radii, n) < 1. {
+                continue;
+            }
+            let blurred = tap(backdrop_uv(p));
+            let lightness = dot(glass_contrast_roots(backdrop_linear_srgb(blurred.rgb / max(blurred.a, 1e-4))), GLASS_CONTRAST_L);
+            let resting = glass_contrast_resting(lightness, rule);
+            let settled = glass_contrast_settled(resting, rule);
+            if settled != 0.0 {
+                return settled;
+            }
+            spread = glass_contrast_include(spread, resting, rule);
+        }
+    }
+    return glass_contrast_direction(spread, rule);
+}
+
+fn region_position(index: u32, area: vec4<f32>) -> vec4<f32> {
+    let quad = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
+    let c = vec2<f32>(f32(quad[index] & 1u), f32((quad[index] >> 1u) & 1u));
+    let pixel = area.xy + c * area.zw;
+    return vec4<f32>(pixel * pass_data.inverse_target * vec2<f32>(2., -2.) + vec2<f32>(-1., 1.), 0., 1.);
+}
+
 @vertex
 fn region_vertex(
     @builtin(vertex_index) index: u32,
     @location(0) bounds: vec4<f32>,
     @location(1) radii: vec4<f32>,
     @location(2) shape: vec4<f32>,
-    @location(3) area: vec4<f32>,
+    @location(5) area: vec4<f32>,
 ) -> Region {
-    let quad = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
-    let c = vec2<f32>(f32(quad[index] & 1u), f32((quad[index] >> 1u) & 1u));
-    let pixel = area.xy + c * area.zw;
-    let ndc = pixel * pass_data.inverse_target * vec2<f32>(2., -2.) + vec2<f32>(-1., 1.);
-    var out: Region;
-    out.position = vec4<f32>(ndc, 0., 1.);
-    out.bounds = bounds;
-    out.radii = radii;
-    out.shape = shape;
-    return out;
+    return Region(region_position(index, area), bounds, radii, shape);
+}
+
+@vertex
+fn region_contrast_vertex(
+    @builtin(vertex_index) index: u32,
+    @location(0) bounds: vec4<f32>,
+    @location(1) radii: vec4<f32>,
+    @location(2) shape: vec4<f32>,
+    @location(3) contrast: vec4<f32>,
+    @location(4) contrast_options: vec4<f32>,
+    @location(5) area: vec4<f32>,
+) -> ContrastRegion {
+    let direction = contrast_direction(bounds, radii, shape.x, contrast);
+    return ContrastRegion(region_position(index, area), bounds, radii, shape, contrast,
+        vec4<f32>(contrast_options.xy, direction, contrast_options.w));
 }
 
 fn superellipse(v: vec2<f32>, n: f32) -> f32 {
@@ -179,14 +255,11 @@ fn color_bubble_coverage(p: vec2<f32>, bounds: vec4<f32>, radii: vec4<f32>, axis
     return clamp(.5 - distance, 0., 1.);
 }
 
-@fragment
-fn region_fragment(in: Region) -> @location(0) vec4<f32> {
-    let p = in.position.xy;
-    let b = in.bounds;
-    let n = in.shape.x;
+fn region_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, shape: vec4<f32>) -> f32 {
+    let n = shape.x;
     var coverage: f32;
     if n <= -2. {
-        let points=array<vec2<f32>,3>(in.radii.xy,in.radii.zw,in.shape.zw);
+        let points=array<vec2<f32>,3>(radii.xy,radii.zw,shape.zw);
         let flags=u32(round((-n-2.)*8.));
         coverage=1.;
         for (var i=0u;i<3u;i++) {
@@ -200,17 +273,73 @@ fn region_fragment(in: Region) -> @location(0) vec4<f32> {
             }
         }
     } else if n == -1. {
-        coverage = color_bubble_coverage(p, b, in.radii, in.shape.zw);
+        coverage = color_bubble_coverage(p, b, radii, shape.zw);
     } else if n == 0. {
-        coverage = arc_coverage(p, in.radii, in.shape);
+        coverage = arc_coverage(p, radii, shape);
     } else {
-        coverage = convex_coverage(p, b, in.radii, n);
-        coverage *= concave_coverage(p, b.xy, in.radii.x, n);
-        coverage *= concave_coverage(p, b.xy + vec2<f32>(b.z, 0.), in.radii.y, n);
-        coverage *= concave_coverage(p, b.xy + b.zw, in.radii.z, n);
-        coverage *= concave_coverage(p, b.xy + vec2<f32>(0., b.w), in.radii.w, n);
+        coverage = rounded_coverage(p, b, radii, n);
     }
-    let blurred = tap(pass_data.reprojection * vec3<f32>(p, 1.) * pass_data.surface_uv);
+    return coverage;
+}
+
+fn rounded_coverage(p: vec2<f32>, b: vec4<f32>, radii: vec4<f32>, n: f32) -> f32 {
+    return convex_coverage(p, b, radii, n)
+        * concave_coverage(p, b.xy, radii.x, n)
+        * concave_coverage(p, b.xy + vec2<f32>(b.z, 0.), radii.y, n)
+        * concave_coverage(p, b.xy + b.zw, radii.z, n)
+        * concave_coverage(p, b.xy + vec2<f32>(0., b.w), radii.w, n);
+}
+
+@fragment
+fn region_fragment(in: Region) -> @location(0) vec4<f32> {
+    let p = in.position.xy;
+    let coverage = region_coverage(p, in.bounds, in.radii, in.shape);
+    let blurred = tap(backdrop_uv(p));
     let color = dither_backdrop(blurred.rgb / max(blurred.a, 1e-4), p);
     return vec4<f32>(color, 1.) * coverage * in.shape.y;
+}
+
+@fragment
+fn region_contrast_fragment(in: ContrastRegion) -> @location(0) vec4<f32> {
+    let p = in.position.xy;
+    let coverage = rounded_coverage(p, in.bounds, in.radii, in.shape.x);
+    let blurred = tap(backdrop_uv(p));
+    let linear = backdrop_linear_srgb(blurred.rgb / max(blurred.a, 1e-4));
+    let rgb = backdrop_from_linear_srgb(glass_contrast_body(linear, in.contrast, in.contrast_options.x, in.contrast_options.z));
+    return vec4<f32>(dither_backdrop(rgb, p), 1.) * coverage * in.shape.y;
+}
+
+struct Fallback {
+    @builtin(position) position: vec4<f32>,
+    @location(0) @interpolate(flat) bounds: vec4<f32>,
+    @location(1) @interpolate(flat) radii: vec4<f32>,
+    @location(2) @interpolate(flat) shape: vec4<f32>,
+    @location(3) @interpolate(flat) color: vec4<f32>,
+};
+
+@vertex
+fn fallback_vertex(
+    @builtin(vertex_index) index: u32,
+    @location(0) bounds: vec4<f32>,
+    @location(1) radii: vec4<f32>,
+    @location(2) shape: vec4<f32>,
+    @location(5) color: vec4<f32>,
+    @location(6) target_size: vec4<f32>,
+) -> Fallback {
+    let quad = array<u32, 6>(0u, 1u, 2u, 2u, 1u, 3u);
+    let c = vec2<f32>(f32(quad[index] & 1u), f32((quad[index] >> 1u) & 1u));
+    let pixel = bounds.xy - vec2<f32>(1.) + c * (bounds.zw + vec2<f32>(2.));
+    var out: Fallback;
+    out.position = vec4<f32>(pixel * target_size.xy * vec2<f32>(2., -2.) + vec2<f32>(-1., 1.), 0., 1.);
+    out.bounds = bounds;
+    out.radii = radii;
+    out.shape = shape;
+    out.color = color;
+    return out;
+}
+
+@fragment
+fn fallback_fragment(in: Fallback) -> @location(0) vec4<f32> {
+    let coverage = convex_coverage(in.position.xy, in.bounds, in.radii, in.shape.x) * in.shape.y;
+    return vec4<f32>(backdrop_from_linear_srgb(sdr_decode(in.color.rgb, 0u)), 1.) * in.color.a * coverage;
 }

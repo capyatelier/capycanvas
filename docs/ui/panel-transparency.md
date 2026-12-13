@@ -53,17 +53,17 @@ artwork beneath them:
   shared `DrawerConnection::glass` geometry.
 
 The presenter renders the artwork again at quarter resolution, with a camera of
-four times the pixel footprint, into a dual-Kawase pyramid (Low and Medium go
-down to 1/8, High to 1/16). The last upsample writes the finished
-quarter-resolution blur straight into a cache, over the glass interiors only.
-Stopping at quarter resolution rather than half removes the most expensive
-pass and a copy; Low and Medium use Kawase offsets of 2.9 and 3.4 so the blur
-keeps its earlier width. It draws the glass in its own pass, above the
+four times the pixel footprint, into a dual-Kawase pyramid down to 1/8 at every
+level. The last upsample writes the finished quarter-resolution blur straight
+into a cache, over the glass interiors only. Stopping at quarter resolution
+rather than half removes the most expensive pass and a copy; a Kawase offset
+of 3.4 keeps the blur's earlier width. It draws the glass in its own pass, above the
 cursor and color picker and below Navigator overviews, which are neither blurred
 nor used as blur input. Each region's fully covered interior (the cross of a
 5×5 grid through its corners) takes one texture tap, and the viewport skips
 those pixels. Corner blocks and the antialiased outline are drawn with the
-region's superellipse or concave coverage.
+region's superellipse or concave coverage. Title-bar glass is drawn whole by
+that pass, which sets its body as described under Colors.
 The HDR color bubble uses one shared mask combining its
 circle and lower intensity arc at equal edge clearance. Its blur strength
 applies once across the whole plate, including while the bubble fades during painting.
@@ -89,9 +89,26 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   surface.
 - Dark themes use about two thirds of the light theme's transparency at each
   level.
-- Title-bar chips, the zoom readout and the workspace switcher are filled with
-  the base color, so they stay invisible over the canvas surround in every
-  level. Their per-level alpha is tuned separately from the panels':
+- Title-bar pills, the Zen button and the workspace switcher set their own body
+  from the blurred artwork behind them (`GlassContrast`), so their text stays
+  readable over any artwork:
+  - Each pixel keeps the backdrop's hue. Its OKLab lightness moves just far
+    enough from the text's to keep the level's gap: light .21, .32 and .44
+    for High, Medium and Low, dark .26, .32 and .40.
+  - Chroma fades as the lightness moves, reaching grey after 0.6. Colors
+    outside sRGB lose chroma until they fit.
+  - Hover steps a control's whole body toward the text, and the switcher well
+    steps away from it, by fixed amounts that give today's colors over the
+    base. One direction holds for the whole control: it takes the other when
+    its own would pass the .32 floor or the color range at any of up to 16 × 8
+    probes of the blurred artwork under it. Each pixel then clamps its own
+    step to that floor and range, so a dip between probes keeps the floor
+    without reversing the step.
+  - Without a canvas behind them they show the base color, and the switcher
+    shows the tab bar a quarter of the way to the base.
+- The zoom readout and window control discs are filled with the base color, so
+  they stay invisible over the canvas surround in every level. Their per-level
+  alpha is tuned separately from the panels':
   - Dark alphas match the panel's perceived visibility. That is the mean
     OKLab-lightness deviation from what lies behind, over one third white paper
     and two thirds grey artwork tones.

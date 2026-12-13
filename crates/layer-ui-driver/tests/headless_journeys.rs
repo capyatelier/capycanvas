@@ -21,23 +21,8 @@ fn rect_center(rect: [f32; 4]) -> [f32; 2] {
 }
 
 fn write_window_png(headless: &HeadlessApp, path: &std::path::Path) {
-    let (ext, main_bgra) = headless.readback_main_bgra8().unwrap();
-    let canvas = headless.readback_canvas_bgra8().filter(|(cext, _)| *cext == ext);
-    let mut rgba = Vec::with_capacity(main_bgra.len());
-    if let Some((_, canvas_bgra)) = canvas {
-        for (fg, bg) in main_bgra.as_chunks::<4>().0.iter().zip(canvas_bgra.as_chunks::<4>().0) {
-            let fa = u16::from(fg[3]);
-            let inv = 255 - fa;
-            let r = (u16::from(fg[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
-            let g = (u16::from(fg[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
-            let b = (u16::from(fg[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
-            rgba.extend_from_slice(&[r, g, b, 255]);
-        }
-    } else {
-        for px in main_bgra.as_chunks::<4>().0 {
-            rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-        }
-    }
+    let (ext, bgra) = headless.readback_composed_bgra8().unwrap();
+    let rgba: Vec<u8> = bgra.as_chunks::<4>().0.iter().flat_map(|px| [px[2], px[1], px[0], px[3]]).collect();
     let file = std::fs::File::create(path).unwrap();
     let mut encoder = png::Encoder::new(file, ext[0], ext[1]);
     encoder.set_color(png::ColorType::Rgba);
@@ -2665,7 +2650,7 @@ fn theme_switch_coalesced_before_present_repaints_header_and_panels() {
     let left_panel_rect = app.target_rect(TargetQuery::SizeSlider).expect("SizeSlider rect");
     let panel_rect = app.target_rect(TargetQuery::LayersList).expect("LayersList rect");
     let expect_theme = |theme: Theme, when: &str| {
-        let (ext, bgra) = headless.readback_main_bgra8().expect("main readback");
+        let (ext, bgra) = headless.readback_composed_bgra8().expect("composed readback");
         let (header, header_min, header_max) = luma_stats(ext, &bgra, header_rect);
         let left = luma_stats(ext, &bgra, left_panel_rect).0;
         let panel = luma_stats(ext, &bgra, panel_rect).0;
@@ -5474,30 +5459,9 @@ fn psd_gallery_import_summary_tile_marks_first_open_and_first_save_in_light_and_
         let _ = std::fs::create_dir_all(shots);
     }
     let save_shot = |headless: &HeadlessApp, name: &str| {
-        let Some(shots) = shots_dir.as_ref() else { return };
-        let (ext, main_bgra) = headless.readback_main_bgra8().unwrap();
-        let canvas = headless.readback_canvas_bgra8().filter(|(cext, _)| *cext == ext);
-        let mut rgba = Vec::with_capacity(main_bgra.len());
-        if let Some((_, canvas_bgra)) = canvas {
-            for (fg, bg) in main_bgra.as_chunks::<4>().0.iter().zip(canvas_bgra.as_chunks::<4>().0) {
-                let fa = u16::from(fg[3]);
-                let inv = 255 - fa;
-                let r = (u16::from(fg[2]) + (u16::from(bg[2]) * inv + 127) / 255).min(255) as u8;
-                let g = (u16::from(fg[1]) + (u16::from(bg[1]) * inv + 127) / 255).min(255) as u8;
-                let b = (u16::from(fg[0]) + (u16::from(bg[0]) * inv + 127) / 255).min(255) as u8;
-                rgba.extend_from_slice(&[r, g, b, 255]);
-            }
-        } else {
-            for px in main_bgra.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[px[2], px[1], px[0], px[3]]);
-            }
+        if let Some(shots) = shots_dir.as_ref() {
+            write_window_png(headless, &shots.join(format!("{name}.png")));
         }
-        let file = std::fs::File::create(shots.join(format!("{name}.png"))).unwrap();
-        let mut encoder = png::Encoder::new(file, ext[0], ext[1]);
-        encoder.set_color(png::ColorType::Rgba);
-        encoder.set_depth(png::BitDepth::Eight);
-        let mut writer = encoder.write_header().unwrap();
-        writer.write_image_data(&rgba).unwrap();
     };
 
     for (phone, form, size, scale) in [

@@ -203,11 +203,11 @@ impl AcquiredCompositorFrame {
         slot: Option<PopupSlot>,
         physical_extent: [u32; 2],
         damage: &[wgpu::SurfaceDamageRect],
-        (geometry, scale, corner_radius, configure, ui_damage, coverage): (u64, f64, f32, Option<ctk_render::ChromeConfigure>, &[PixelRect], Vec<PixelRect>),
+        (geometry, scale, corner_radius, configure, ui_damage, coverage, fallbacks): ChromePublish<'_>,
     ) -> bool {
         match self {
             Self::Composed(texture, _, chrome) => {
-                chrome.publish(&texture, geometry, physical_extent, scale, corner_radius, configure, ui_damage, coverage);
+                chrome.publish(&texture, geometry, physical_extent, scale, corner_radius, configure, ui_damage, coverage, fallbacks);
                 true
             }
             Self::Surface(frame) => {
@@ -225,6 +225,8 @@ impl AcquiredCompositorFrame {
         }
     }
 }
+
+type ChromePublish<'a> = (u64, f64, f32, Option<ctk_render::ChromeConfigure>, &'a [PixelRect], Vec<PixelRect>, Vec<ctk_render::GlassFallback>);
 
 impl CompositorTarget {
     fn quarter_turns(&self, shell_turns: u32) -> u32 {
@@ -692,7 +694,7 @@ impl PooledPopupState {
             Some(self.slot),
             extent.physical,
             &damage,
-            (0, 1.0, 0.0, None, &[], Vec::new()),
+            (0, 1.0, 0.0, None, &[], Vec::new(), Vec::new()),
         );
         platform.flush();
 
@@ -1831,6 +1833,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             true if self.motion.cross_fade_opacity(frame_start_ns).is_some() => vec![PixelRect::full(extent.swapchain)],
             true => ctk_render::chrome_coverage(active_scene, extent.swapchain),
         };
+        let fallbacks = if composed { ctk_render::glass_fallbacks(active_scene) } else { Vec::new() };
         let ui_damage = if profile.full_redraw { vec![PixelRect::full(extent.swapchain)] } else { profile.present_damage.clone() };
         let composed_configure = composed.then_some(()).and(configure_serial).map(|serial| ctk_render::ChromeConfigure {
             generation: cfg.generation,
@@ -1886,7 +1889,7 @@ impl<App: CtkApp> CompositorLoop<App> {
                 None,
                 extent.physical,
                 &present_damage,
-                (cfg.generation, scale, corner_radius, composed_configure, &ui_damage, coverage),
+                (cfg.generation, scale, corner_radius, composed_configure, &ui_damage, coverage, fallbacks),
             );
             self.platform.finish_main_viewport(extent.viewport_source(), extent.viewport_destination());
             self.platform.flush_main_commit();

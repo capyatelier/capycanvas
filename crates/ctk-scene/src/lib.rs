@@ -10,11 +10,11 @@ pub mod property;
 pub use cursor::CursorIcon;
 pub use damage::DamageTracker;
 pub use display::{
-    BackgroundClip, Color, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DEFAULT_BACKDROP_BLUR_LEVELS,
+    BackgroundClip, Color, ContrastSide, ContrastStep, CustomDraw, CustomNodeId, CustomParamData, CustomParams, DEFAULT_BACKDROP_BLUR_LEVELS,
     DEFAULT_BACKDROP_BLUR_OFFSET, DisplayList, DrawCmd, FillQuad,
-    FillStyle, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
+    FillStyle, GlassContrast, GlassMode, GradientStop, GradientStops, HitArc, HitMask, HitRegion, HitRegionBuilder, HitTestRegions, NonmodalTransient, PopupOutline, PopupPointer,
     IconId, MAX_CUSTOM_PARAM_BYTES, RetainedLayer, MAX_GRADIENT_STOPS, ParamReader, ParamWriter, PolylineVertex,
-    SceneTransaction, ShadowCutout, ShapeKind, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
+    SceneTransaction, ShadowCutout, ShapeKind, StepDirection, StrokeAlign, TextAlign, TextBaseline, TextRun, TextTruncate,
     WHITE_TEXTURE, WindowPart, f32_key, rect_contains_shape,
 };
 pub use extract::SceneExtract;

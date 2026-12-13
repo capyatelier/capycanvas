@@ -3453,3 +3453,22 @@ Medians of eight pairs; Marker has sixteen.
 - No row loses rate. Marker spends 0.19 ms more canvas-thread CPU per frame in
   15 of 16 pairs; it stays GPU-bound.
 - G-Pen and Marker 1024 px miss 60 fps on both builds.
+
+## Title-bar contrast glass
+
+Measured 2026-12-13 on TCL TAB 11 Gen 2: control `7bf2c38057` → candidate
+`83d7e8f36c`, dev-perf APKs, ABBA with three 6-second gestures per block,
+thermal status 0. Medium transparency, light theme, tier photo at Fit,
+Navigator closed. Rates are medians of six gestures per build; p99 is the worst
+gesture.
+
+| Row | Presented fps, control → candidate | p99 ms, control → candidate |
+| --- | ---: | ---: |
+| Pan | 47.82 → 48.47 | 33 → 33 |
+| Pinch | 23.66 → 24.41 | 86 → 86 |
+| Airbrush under the title bar | 60.47 → 60.48 | 16 → 16 |
+
+The Airbrush row pools two ABBA runs, 12 gestures per build. Pan and pinch
+miss 60 fps on both builds. Raw runs:
+`/mnt/localssd/titlebar-glass/sol/android-bench-f/` and
+`/mnt/localssd/titlebar-glass/sol/android-bench-f-stroke/`.

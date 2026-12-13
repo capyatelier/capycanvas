@@ -8928,6 +8928,17 @@ pub(crate) fn world_rect_of_cmd(
     rect.translate(tx[0], tx[1])
 }
 
+fn hover_glass_at(scene: &ctk_scene::SceneTransaction, target: ctk_scene::Rect) -> Option<f32> {
+    scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
+        DrawCmd::GlassPanel { rect, tint, contrast: Some(contrast), transform, .. } if contrast.step.is_some() => {
+            let wr = world_rect_of_cmd(scene, *rect, *transform);
+            ((wr.x - target.x).abs() < 1.0 && (wr.y - target.y).abs() < 1.0 && (wr.width - target.width).abs() < 1.0
+                && (wr.height - target.height).abs() < 1.0).then_some(tint[3])
+        }
+        _ => None,
+    })
+}
+
 fn find_quad_at(
     scene: &ctk_scene::SceneTransaction,
     target: ctk_scene::Rect,
@@ -8975,22 +8986,22 @@ fn live_button_transition_samples_start_midpoint_end_and_emits_zero_transparent_
 
     let zen = host.target_rect(TargetQuery::Zen).expect("zen button");
     let zc = [zen.x + zen.width * 0.5, zen.y + zen.height * 0.5];
-    assert!(find_quad_at(&rest.scene, zen).is_none());
+    assert!(find_quad_at(&rest.scene, zen).is_none() && hover_glass_at(&rest.scene, zen).is_none());
 
     let hover_out = host.pointer_hover(Some(zc), 10_000_000);
     assert!(hover_out.needs_rebuild);
     let start = host.build_scene(viewport, 1.0, Some(true), 10_000_000);
     assert!(start.animating);
-    let start_a = find_quad_at(&start.scene, zen).map_or(0.0, |(f, _)| f[3]);
+    let start_a = hover_glass_at(&start.scene, zen).unwrap_or(0.0);
 
     let state = control_state_ns();
     let mid = host.build_scene(viewport, 1.0, Some(true), 10_000_000 + state / 2);
     assert!(mid.animating);
-    let mid_a = find_quad_at(&mid.scene, zen).expect("mid hover quad").0[3];
+    let mid_a = hover_glass_at(&mid.scene, zen).expect("mid hover glass");
 
     let end = host.build_scene(viewport, 1.0, Some(true), 10_000_000 + state + 1_000_000);
     assert!(!end.animating);
-    let end_a = find_quad_at(&end.scene, zen).expect("end hover quad").0[3];
+    let end_a = hover_glass_at(&end.scene, zen).expect("end hover glass");
 
     assert!(start_a < mid_a && mid_a < end_a, "expected {start_a} < {mid_a} < {end_a}");
 
@@ -9000,12 +9011,12 @@ fn live_button_transition_samples_start_midpoint_end_and_emits_zero_transparent_
     assert!(fade_start.animating);
     let fade_mid = host.build_scene(viewport, 1.0, Some(true), leave + state / 2);
     assert!(fade_mid.animating);
-    let fade_mid_a = find_quad_at(&fade_mid.scene, zen).expect("fade mid quad").0[3];
+    let fade_mid_a = hover_glass_at(&fade_mid.scene, zen).expect("fade mid glass");
     assert!(fade_mid_a > 0.0 && fade_mid_a < end_a);
 
     let fade_end = host.build_scene(viewport, 1.0, Some(true), leave + state + 1_000_000);
     assert!(!fade_end.animating);
-    assert!(find_quad_at(&fade_end.scene, zen).is_none());
+    assert!(hover_glass_at(&fade_end.scene, zen).is_none());
 
     let _ = session.dispatch(UiAction::SystemMotionChanged { reduced: true });
     let snap_rm = snap_from(&mut session, Some(host.snapshot().unwrap()), 2);
@@ -9014,7 +9025,7 @@ fn live_button_transition_samples_start_midpoint_end_and_emits_zero_transparent_
     let _ = host.pointer_hover(Some(zc), settled + 10_000_000);
     let instant = host.build_scene(viewport, 1.0, Some(true), settled + 10_000_000);
     assert!(!instant.animating);
-    let instant_a = find_quad_at(&instant.scene, zen).expect("instant reduced-motion quad").0[3];
+    let instant_a = hover_glass_at(&instant.scene, zen).expect("instant reduced-motion glass");
     assert!((instant_a - end_a).abs() < 1e-4);
 }
 

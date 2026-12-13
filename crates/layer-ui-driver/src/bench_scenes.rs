@@ -95,6 +95,7 @@ pub fn g0_benchmark_scene(
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
+        contrast: None,
     });
     hit_regions.push(header_rect, true, None);
 
@@ -225,6 +226,7 @@ pub fn g0_benchmark_scene(
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
+        contrast: None,
     });
     hit_regions.push(strip_rect, true, None);
 
@@ -292,6 +294,7 @@ pub fn g0_benchmark_scene(
         transform: moving_tx,
         clip: None,
         effect: EffectId::ROOT,
+        contrast: None,
     });
     hit_regions.push(transforms.transform_rect(moving_tx, layers_rect), true, None);
 
@@ -438,6 +441,7 @@ pub fn g0_benchmark_scene(
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
+        contrast: None,
     });
     hit_regions.push(props_rect, true, None);
 
@@ -598,6 +602,7 @@ pub fn l1_benchmark_scene(
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,
+            contrast: None,
         });
         list.push(DrawCmd::Icon {
             rotation: ctk_scene::Rotation::IDENTITY,

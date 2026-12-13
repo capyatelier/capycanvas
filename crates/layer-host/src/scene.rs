@@ -247,6 +247,7 @@ impl Glass {
                         bounds: bounds.map(|v| v * scale),
                         radii: radii.map(|v| v * scale),
                         shape: BackdropRegion::SQUIRCLE,
+                        ..Default::default()
                     }.with_strength(c.strength)));
             let arcs = self.layout.arcs.iter().map(|a| BackdropRegion::arc(
                 [a[0] * scale, a[1] * scale], a[2] * scale, a[3] * scale, a[4], a[5],

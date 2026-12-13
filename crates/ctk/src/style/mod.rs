@@ -587,7 +587,7 @@ pub trait WindowControlsCatalog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassSurfaceStyle { pub tint: Color, pub border: Border, pub shadow: Shadow, pub radius: f32 }
+pub struct GlassSurfaceStyle { pub tint: Color, pub border: Border, pub shadow: Shadow, pub radius: f32, pub contrast: Option<ctk_scene::GlassContrast> }
 
 pub trait SurfaceCatalog {
     type Class: Copy + Default;

@@ -1292,31 +1292,34 @@ impl ViewportPresenter {
         if regions.is_empty() && self.backdrop.is_none() {
             return;
         }
-        let backdrop = self
-            .backdrop
-            .get_or_insert_with(|| crate::backdrop_blur::BackdropBlur::from_recipes(&renderer.device, self.format, self.recipes.backdrop.get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format, self.color))));
-        self.overlays_changed |= backdrop.regions() != regions || backdrop.style() != style;
+        let backdrop = self.backdrop_blur(renderer);
+        let changed = backdrop.regions() != regions || backdrop.style() != style;
         backdrop.set_style(style);
         backdrop.set_regions(regions);
         backdrop.set_hold(hold);
+        self.overlays_changed |= changed;
         self.pipelines_ready(renderer);
+    }
+
+    fn backdrop_blur(&mut self, renderer: &WgpuRasterizer) -> &mut crate::backdrop_blur::BackdropBlur {
+        let (device, format, color, recipes) = (&renderer.device, self.format, self.color, &self.recipes);
+        self.backdrop.get_or_insert_with(|| crate::backdrop_blur::BackdropBlur::from_recipes(device, format,
+            recipes.backdrop.get_or_init(|| crate::backdrop_blur::Recipes::new(device, format, color))))
+    }
+
+    pub fn glass_fallbacks_ready(&mut self, renderer: &WgpuRasterizer) -> bool {
+        let fallback = self.backdrop_blur(renderer).fallback().clone();
+        renderer.compilation.require([&fallback], crate::startup::DOCUMENT)
     }
 
     pub fn set_backdrop_full_cache(&mut self, renderer: &WgpuRasterizer, full: bool) {
         if !full && self.backdrop.is_none() {
             return;
         }
-        let backdrop = self.backdrop.get_or_insert_with(|| {
-            crate::backdrop_blur::BackdropBlur::from_recipes(
-                &renderer.device,
-                self.format,
-                self.recipes
-                    .backdrop
-                    .get_or_init(|| crate::backdrop_blur::Recipes::new(&renderer.device, self.format, self.color)),
-            )
-        });
-        self.overlays_changed |= backdrop.full_cache() != full;
+        let backdrop = self.backdrop_blur(renderer);
+        let changed = backdrop.full_cache() != full;
         backdrop.set_full_cache(full);
+        self.overlays_changed |= changed;
         self.pipelines_ready(renderer);
     }
 
@@ -1336,7 +1339,7 @@ impl ViewportPresenter {
 
     pub fn prepare_chrome(&mut self, renderer: &WgpuRasterizer) -> bool {
         self.prepare_overviews(renderer);
-        self.backdrop.get_or_insert_with(||crate::backdrop_blur::BackdropBlur::from_recipes(&renderer.device,self.format,self.recipes.backdrop.get_or_init(||crate::backdrop_blur::Recipes::new(&renderer.device,self.format,self.color))));
+        self.backdrop_blur(renderer);
         self.panels.get_or_insert_with(||crate::panel_surface::PanelSurfaces::from_recipes(&renderer.device,&self.uniform,self.recipes.panels.get_or_init(|| crate::panel_surface::Recipes::new(&renderer.device,&self.shader,self.format))));
         if !self.pipelines_ready(renderer) {return false;}
         self.chrome_ready()
@@ -1883,8 +1886,9 @@ impl ViewportPresenter {
             self.held=None;self.held_draw=None;
         }
     }
+    #[allow(clippy::too_many_arguments)]
     pub fn encode_ui(&mut self, renderer:&WgpuRasterizer, encoder:&mut wgpu::CommandEncoder, target:&wgpu::TextureView, view:ViewState,
-        canvas:bool, overlay:Option<(&wgpu::RenderPipeline,&wgpu::BindGroup)>)->Result<(),GpuRasterError> {
+        canvas:bool, overlay:Option<(&wgpu::RenderPipeline,&wgpu::BindGroup)>, glass_fallbacks:&[(BackdropRegion,[f32;4])])->Result<(),GpuRasterError> {
         let held=if canvas {self.prepare_held(renderer,encoder,view)?} else {None};
         let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:Some("UI over the held canvas"),color_attachments:&[Some(wgpu::RenderPassColorAttachment {
             view:target,depth_slice:None,resolve_target:None,ops:wgpu::Operations {load:wgpu::LoadOp::Clear(wgpu::Color::BLACK),store:wgpu::StoreOp::Store}})],
@@ -1897,6 +1901,10 @@ impl ViewportPresenter {
                 let size=target.texture().size();
                 pass.set_scissor_rect(0,0,size.width,size.height);
             }
+        }
+        if let Some(backdrop)=&self.backdrop {
+            let size=target.texture().size();
+            backdrop.draw_fallbacks(renderer.device(),&mut pass,glass_fallbacks,self.quarter_turns,[size.width,size.height]);
         }
         if let Some((pipeline,group))=overlay {
             pass.set_pipeline(pipeline);
@@ -2529,7 +2537,7 @@ impl ViewportPresenter {
             let mut fused_interiors = Vec::new();
             if !overview_only {
                 let mut visible = vec![*repaint];
-                for hole in self.backdrop.iter().flat_map(|b| b.interiors()) {
+                for hole in self.backdrop.iter().flat_map(|b| b.interiors().iter().chain(b.solid())) {
                     visible = visible.into_iter().flat_map(|r| r.subtract(*hole)).filter(|r| !r.is_empty()).collect();
                 }
                 for area in visible {
@@ -2566,6 +2574,9 @@ impl ViewportPresenter {
                         .flat_map(|interior| coverage.iter().map(move |covered| interior.intersect(*covered)))
                         .filter(|rect| !rect.is_empty())
                         .collect();
+                    for adaptive in backdrop.contrast_bounds() {
+                        fused_interiors = fused_interiors.into_iter().flat_map(|r| r.subtract(adaptive)).filter(|r| !r.is_empty()).collect();
+                    }
                     for o in &self.overviews {
                         let pad = o[16] * 3. + 2.;
                         let cutout = crate::present_damage::surface_bounds(
@@ -2932,7 +2943,7 @@ mod tests {
             check(frame, Some(ui));
         }
         let mut encoder = device.create_command_encoder(&Default::default());
-        presenter.encode_ui(&renderer, &mut encoder, &target, view, false, Some((&pipeline, &group))).unwrap();
+        presenter.encode_ui(&renderer, &mut encoder, &target, view, false, Some((&pipeline, &group)), &[]).unwrap();
         renderer.submit_commands([encoder.finish()]);
         check("UI alone", Some(ui));
     }

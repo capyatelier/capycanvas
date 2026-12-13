@@ -27,8 +27,8 @@ use crate::text::GlyphAtlas;
 mod retained_layers;
 mod ui_backdrop;
 use retained_layers::{LayerBlit, RetainedLayerState, blit_covers};
-pub(crate) use ui_backdrop::blur_owners;
-use ui_backdrop::{UiBackdropCache, own_shadow, owns_blur_without_plane, plane_id_in};
+pub(crate) use ui_backdrop::{blur_owners, owns_blur_without_plane};
+use ui_backdrop::{UiBackdropCache, contrast_glass, own_shadow, plane_id_in};
 
 const INITIAL_INSTANCE_BYTES: u64 = 16 * 1024;
 const SHADOW_ATLAS_SIZE: u32 = 512;
@@ -2021,7 +2021,7 @@ impl UiRenderer {
                 .any(|prev| !own_shadow(prev, cmd) && !prev.world_bounds(&tx.transforms).intersect(bounds).is_empty())
         };
         let commands = tx.display_list.commands[slice_start..slice_end].iter().enumerate().map(|(i, cmd)| (slice_start + i, cmd));
-        let backdrops = commands.clone().filter(|&(idx, cmd)| owns_canvas_blur(idx, cmd) && has_underlay(idx, cmd));
+        let backdrops = commands.clone().filter(|&(idx, cmd)| owns_canvas_blur(idx, cmd) && !contrast_glass(cmd) && has_underlay(idx, cmd));
         for (backdrop_pass, (cmd_idx, cmd)) in backdrops.map(|c| (true, c)).chain(commands.map(|c| (false, c))) {
             while let Some(blit) = pending_blits.next_if(|blit| !backdrop_pass && blit.end <= cmd_idx) {
                 self.emit_layer_blit(blit, tx, target_extent, damage_cull);
@@ -2030,7 +2030,7 @@ impl UiRenderer {
                 continue;
             }
             let ui_plane_id = if backdrop_pass { 0 } else { plane_id_in(&cmd_planes, cmd_idx) };
-            let fused = !backdrop_pass && owns_canvas_blur(cmd_idx, cmd) && !has_underlay(cmd_idx, cmd);
+            let fused = !backdrop_pass && owns_canvas_blur(cmd_idx, cmd) && (contrast_glass(cmd) || !has_underlay(cmd_idx, cmd));
             let sample_glass_backdrop = backdrop_pass || fused || ui_plane_id != 0;
             match cmd {
                 DrawCmd::QuadSdf {
@@ -2281,7 +2281,7 @@ impl UiRenderer {
                     for &(bounds, coverage) in spans.iter() {
                         self.glasses.push(GlassInstance { bounds: bounds.translate(crop.x,crop.y).to_array(),
                             radii: [0.; 4], tint, border_color: [0.; 4], clip_rect, clip_radii,
-                            params: [0., blur, opacity * coverage, 0.] });
+                            params: [0., blur, opacity * coverage, 0.], ..Default::default() });
                     }
                     if !spans.is_empty() { self.push_batch(PipelineKind::Glass, ui_plane_id, start, spans.len() as u32, visible); }
                 }
@@ -2292,6 +2292,7 @@ impl UiRenderer {
                     tint,
                     border_color,
                     border_width,
+                    contrast,
                     transform,
                     clip,
                     effect,
@@ -2314,7 +2315,10 @@ impl UiRenderer {
                     let has_neg = radii.has_negative();
                     let sample_backdrop = sample_glass_backdrop;
                     let blur_mode = if sample_backdrop { 1.0 } else { 0.0 };
-                    let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) } else { (tint, border_color) };
+                    let delegated = contrast.is_some() && !sample_backdrop && !owns_blur_without_plane(tx, cmd);
+                    let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) }
+                        else if delegated { (&[0.0; 4], border_color) } else { (tint, border_color) };
+                    let (contrast, contrast_options) = contrast.map_or(([0.0; 4], [0.0; 4]), |c| (c.rule(), [c.chroma_falloff, 1.0, 0.0, 0.0]));
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
                         let fill_rgba = scale_alpha(*tint, opacity);
                         let border_rgba = scale_alpha(*border_color, opacity);
@@ -2375,7 +2379,7 @@ impl UiRenderer {
                     else {
                         continue;
                     };
-                    let hollow = if !has_neg && clip_rect[2] < 0.0 {
+                    let hollow = if !has_neg && clip_rect[2] < 0.0 && contrast_options[1] == 0.0 {
                         hollow_interior_rect(px_bounds, r_px, bw_px, is_circle, 12.0, 512.0)
                     } else {
                         None
@@ -2399,6 +2403,9 @@ impl UiRenderer {
                             opacity,
                             circle_flag,
                         ],
+                        contrast,
+                        contrast_options,
+                        probe: tx.transforms.transform_rect(*transform, *rect).scale(scale).to_array(),
                     });
                     if let Some(inner) = hollow {
                         self.push_batch(PipelineKind::GlassHollow, ui_plane_id, start, 1, px_rect);
@@ -2436,6 +2443,7 @@ impl UiRenderer {
                                         opacity,
                                         circle_flag,
                                     ],
+                                    ..Default::default()
                                 });
                                 idx
                             };

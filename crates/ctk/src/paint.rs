@@ -5,7 +5,7 @@ use std::sync::Arc;
 use accesskit::{Node, NodeId};
 use ctk_scene::{
     ClipId, ClipNode, Color, CursorIcon, CustomDraw, DrawCmd, EffectId, FillQuad, FillStyle,
-    FontFamilyKind, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
+    FontFamilyKind, GlassContrast, GlassMode, IconId, PolylineVertex, Radii, Rect, ScrollId, ScrollNode,
     ShadowCutout, ShapeKind, Size, StrokeAlign, SyncedScrollOffset, TextAlign, TextMeasureRequest,
     TextRun, TextTruncate, TextWrap, TransformId,
 };
@@ -441,8 +441,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.elevated = elevated;
     }
     pub fn record_damage(&mut self, rect: Rect) { self.out.content_damage_base.push(rect); }
-    pub fn push_still_backdrop(&mut self, rect: Rect, radii: Radii, shape: ShapeKind) {
-        self.out.still_backdrops.push(StillBackdropRect { rect, radii, shape });
+    pub fn push_still_backdrop(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, contrast: Option<GlassContrast>) {
+        self.out.still_backdrops.push(StillBackdropRect { rect, radii, shape, contrast });
     }
     pub fn stamp_owner(&mut self, owner: O) where O: Clone { self.out.stamp_owner(owner); }
     pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
@@ -968,10 +968,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape); }
+        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, style.contrast); }
         self.declare(rect)
             .shape(shape).radii(radii).shadow(style.shadow)
-            .glass(style.tint, mode).border(style.border)
+            .glass(style.tint, mode).contrast(style.contrast).border(style.border)
             .finish();
     }
 
@@ -981,9 +981,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
         cutouts: &[ShadowCutout],
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape); }
+        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, style.contrast); }
         cutouts.iter().fold(self.declare(rect).shape(shape).radii(radii).shadow(style.shadow), |d, c| d.shadow_cutout(*c))
-            .glass(style.tint, mode).border(style.border)
+            .glass(style.tint, mode).contrast(style.contrast).border(style.border)
             .finish();
     }
 
@@ -995,7 +995,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         if let Some(cr) = conn_rect {
             outer = outer.union(cr);
             self.declare(cr).glass(style.tint, mode).finish();
-            if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO, ShapeKind::Squircle); }
+            if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO, ShapeKind::Squircle, None); }
             let cutout = ShadowCutout { rect: cr, radii: Radii::ZERO, shape: ShapeKind::Squircle };
             self.glass_surface_with_cutout(
                 rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops, &[cutout],
@@ -1055,7 +1055,7 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             fill: None, fill_style: None, concave_fillet: false,
             border: None, stroke: None, focus_ring: None,
             shadow: None, shadow_spread: 0.0, shadow_cutouts: Vec::new(),
-            glass: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
+            glass: None, contrast: None, image: None, icon: None, hit: None, cursor: CursorIcon::Default,
             atlas_rotation: ctk_scene::Rotation::IDENTITY, text_baseline: None, glyph_fragment: false,
             text: None, text_family: FontFamilyKind::SansSerif, text_wrap: TextWrap::Word,
             text_tabular_nums: false, text_truncate: TextTruncate::None, max_lines: None,
@@ -1113,6 +1113,7 @@ pub struct Element<'p, 'a, T = (), O = ()> {
     shadow_spread: f32,
     shadow_cutouts: Vec<ShadowCutout>,
     glass: Option<(Color, GlassMode)>,
+    contrast: Option<GlassContrast>,
     image: Option<(u64, [f32; 4], Color)>,
     text: Option<(Arc<str>, TypeStyle, Color, TextAlign)>,
     atlas_rotation: ctk_scene::Rotation,
@@ -1161,6 +1162,10 @@ impl<T, O> Element<'_, '_, T, O> {
     }
     pub fn glass(mut self, tint: Color, mode: GlassMode) -> Self {
         self.glass = Some((tint, mode));
+        self
+    }
+    pub fn contrast(mut self, contrast: Option<GlassContrast>) -> Self {
+        self.contrast = contrast;
         self
     }
     pub fn image(mut self, texture_id: u64, uv: [f32; 4], tint: Color) -> Self {
@@ -1250,7 +1255,7 @@ impl<T, O> Element<'_, '_, T, O> {
         if let Some((tint, mode)) = self.glass {
             list.push(DrawCmd::GlassPanel {
                 rect: world, radii: self.radii, shape: self.shape,
-                tint: tint.0, border_color, border_width, mode,
+                tint: tint.0, border_color, border_width, mode, contrast: self.contrast,
                 transform: tx, clip, effect,
             });
         } else if self.concave_fillet {

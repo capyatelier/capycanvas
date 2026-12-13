@@ -115,5 +115,5 @@ pub(crate) fn hdr_shader(source: RgbSpace, destination: RgbSpace) -> String {
         transform("hdr_to_output",source,destination),
         transform("hdr_from_output",destination,source),
         luma(source), luma(destination),
-        include_str!("hdr_mapping.wgsl"))
+        concat!(include_str!("pq.wgsl"), "\n", include_str!("hdr_mapping.wgsl")))
 }

@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::hash::Hash;
 
-use ctk_scene::{Color, GlassMode, Radii, Rect, ShapeKind};
+use ctk_scene::{Color, GlassContrast, GlassMode, Radii, Rect, ShapeKind};
 
 use crate::paint::PaintCtx;
 use crate::window_chrome::concentric_window_radii;
@@ -25,7 +25,7 @@ impl SignedGlass {
         }
         ctx.record_damage(self.rect);
         if self.include_in_backdrops {
-            ctx.push_still_backdrop(self.rect, backdrop_radii(self.radii), ShapeKind::Squircle);
+            ctx.push_still_backdrop(self.rect, backdrop_radii(self.radii), ShapeKind::Squircle, None);
         }
         ctx.declare(self.rect)
             .radii(self.radii)
@@ -60,6 +60,7 @@ pub struct StillBackdropRect {
     pub rect: Rect,
     pub radii: Radii,
     pub shape: ShapeKind,
+    pub contrast: Option<GlassContrast>,
 }
 
 pub fn clip_concentric_backdrops(backdrops: &mut Vec<StillBackdropRect>, viewport: [f32; 2], outer_corner_radius: f32) {

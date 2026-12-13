@@ -209,7 +209,7 @@ impl ChromePixels {
         self.surround == next.surround && self.blur == next.blur && self.full_cache == next.full_cache
             && self.backdrops.triangles == next.backdrops.triangles
             && self.backdrops.scale == next.backdrops.scale && self.backdrops.rects.len() == next.backdrops.rects.len()
-            && self.backdrops.rects.iter().zip(&next.backdrops.rects).all(|(a, b)| same_size(a.rect, b.rect) && a.radii == b.radii)
+            && self.backdrops.rects.iter().zip(&next.backdrops.rects).all(|(a, b)| same_size(a.rect, b.rect) && a.radii == b.radii && a.contrast == b.contrast)
     }
 }
 
@@ -583,6 +583,8 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
     fn latest(&self) -> Option<layer_canvas_host::composed::ComposedFrame> {
         self.0.latest().map(|frame| layer_canvas_host::composed::ComposedFrame {
             coverage: pixel_rects(&frame.coverage),
+            glass_fallbacks: frame.glass_fallbacks.iter().map(|fallback| (BackdropRegion::rounded(fallback.bounds, fallback.radii,
+                if fallback.circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE }), fallback.color)).collect(),
             texture: frame.texture.clone(),
             geometry: frame.geometry,
             physical: frame.physical,
@@ -650,7 +652,8 @@ pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegi
                 ShapeKind::Squircle => BackdropRegion::SQUIRCLE,
                 ShapeKind::Circle => BackdropRegion::CIRCULAR,
             };
-            BackdropRegion::rounded([px.x, px.y, px.width, px.height], r, shape)
+            let region = BackdropRegion::rounded([px.x, px.y, px.width, px.height], r, shape);
+            entry.contrast.map_or(region, |contrast| region.with_contrast(contrast.rule(), contrast.chroma_falloff))
         })
         .chain(backdrops.triangles.iter().copied())
         .collect()
@@ -1763,11 +1766,13 @@ mod tests {
     }
 
     #[test]
-    fn still_backdrop_regions_keep_the_glass_corner_shape() {
-        let backdrop = |shape| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape };
-        let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle), backdrop(ShapeKind::Squircle)], triangles: vec![] };
-        let shapes: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| region.shape).collect();
-        assert_eq!(shapes, [BackdropRegion::CIRCULAR, BackdropRegion::SQUIRCLE]);
+    fn still_backdrop_regions_keep_the_glass_corner_shape_and_contrast() {
+        let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, chroma_falloff: 0.6,
+            step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk }) };
+        let backdrop = |shape, contrast| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape, contrast };
+        let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle, None), backdrop(ShapeKind::Squircle, Some(contrast))], triangles: vec![] };
+        let regions: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| (region.shape, region.contrast, region.contrast_options)).collect();
+        assert_eq!(regions, [(BackdropRegion::CIRCULAR, [0.; 4], [0.; 4]), (BackdropRegion::SQUIRCLE, [0.3, 0.32, 0.32, -0.06], [0.6, 1., 0., 0.])]);
     }
 
     #[test]

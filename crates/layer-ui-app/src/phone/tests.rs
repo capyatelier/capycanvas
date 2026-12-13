@@ -339,6 +339,11 @@ fn capy_menu_pages_open_in_place_go_back_by_swipe_and_keep_the_strip_beside_capy
         assert_eq!(phone.tap([choice.x + choice.width * 0.5, choice.y + choice.height * 0.5]), [switcher.choices[other].action.clone().unwrap()]);
         assert_eq!(phone.tap([options.x + options.width * 0.5, options.y + options.height * 0.5]), [switcher.options.action.clone().unwrap()]);
         let menu = menu_rect(&phone, M::Page).expect("the menu is presented");
+        let scene = phone.host.build_scene(phone.viewport, 1., Some(false), phone.now).scene;
+        let in_menu = |r: &ctk_scene::Rect| r.x >= menu.x && r.max_x() <= menu.max_x() && r.y >= menu.y && r.max_y() <= menu.max_y();
+        let glass: Vec<_> = scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            ctk_scene::DrawCmd::GlassPanel { rect, contrast, .. } if in_menu(rect) => Some(contrast.is_some()), _ => None }).collect();
+        assert!(!glass.is_empty() && !glass.contains(&true), "{viewport:?}: glass inside the menu keeps the menu's look: {glass:?}");
         let strip = menu_rect(&phone, M::Strip(0)).unwrap();
         assert!(menu.max_y() <= layout.capy.y && (strip.y - menu.y) > menu.height * 0.5, "{viewport:?}: the strip sits beside the Capy bar: {strip:?} in {menu:?}");
         let row = menu_rect(&phone, M::Row(position)).expect("File is a row");

@@ -58,7 +58,7 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
     let width = header_workspace_switcher_width(choices.iter().map(|choice| header_workspace_item_width(&choice.name, m)), true, m).min(row.width - 2.0 * m.form.phone_switcher_pad);
     let height = (m.control_height + 2. * m.spacing.pad_compact).min(row.height);
     let well = Rect::new(row.x + (row.width - width) * 0.5, row.y + (row.height - height) * 0.5, width, height);
-    header_pill(out, theme, CapySurface::HeaderWorkspaces, well, Radii::uniform(height * 0.5), glass);
+    header_pill(out, theme, CapySurface::MenuWorkspaces, well, Radii::uniform(height * 0.5), glass);
     let active_idx = switcher.choices.iter().position(|choice| choice.selected == Some(true));
     let spec = WorkspaceSwitcherSpec { rect: well, compact: false, choices: &choices, active_idx, ready: true, fallback_title: &switcher.label, has_options: true, inherited_ink: Some(style.text_color) };
     paint_workspace_switcher(out, theme, &spec, |out, target, rect| {
@@ -195,7 +195,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
             }).with(Interaction::SELECTED, selected).with(Interaction::DISABLED, !item.enabled);
             paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
                 rect, glyph: ControlGlyph::Symbol(item.icon.as_deref().unwrap_or("")), icon_size: geometry.icon, state,
-                drawer_source: None, group_marker_content: None,
+                drawer_source: None, group_marker_content: None, on_title_bar: false,
             });
         }
         paint_separator(out, theme, origin(geometry.separator), CapySeparator::Border);
@@ -239,7 +239,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                             || ctk::a11y::labeled_button(format!("phone-menu-close-{}-{}", position[0], position[1]), close_label, target));
                         paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
                             rect: target, glyph: ControlGlyph::Symbol(CLOSE_ICON), icon_size: theme.metrics.icon.sm, state,
-                            drawer_source: None, group_marker_content: None,
+                            drawer_source: None, group_marker_content: None, on_title_bar: false,
                         });
                     }
                 }

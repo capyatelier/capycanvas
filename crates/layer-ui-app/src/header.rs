@@ -1054,10 +1054,12 @@ mod tests {
         let _ = frame(&mut host, 1_000);
         let r = host.target_rect(TargetQuery::Menu(ApplicationMenu::File)).unwrap();
         let file = [r.x + r.width * 0.5, r.y + r.height * 0.5];
-        let fill = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
-            DrawCmd::QuadSdf { rect, fill, .. } if (rect.x - r.x).abs() < 0.01 && (rect.width - r.width).abs() < 0.01 => Some(fill[3]),
-            _ => None,
-        }).fold(0.0f32, f32::max);
+        let at = |rect: &ctk_scene::Rect| (rect.x - r.x).abs() < 0.01 && (rect.width - r.width).abs() < 0.01;
+        let fill = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter().fold([0.0f32; 2], |[tint, glass], cmd| match cmd {
+            DrawCmd::QuadSdf { rect, fill, .. } if at(rect) => [tint.max(fill[3]), glass],
+            DrawCmd::GlassPanel { rect, tint: body, contrast: Some(c), .. } if at(rect) && c.step.is_some() => [tint, glass.max(body[3])],
+            _ => [tint, glass],
+        });
         let mouse = ctk::PointerSource::Mouse { button: MouseButton::Primary };
         let _ = host.pointer_hover(Some(file), 2_000);
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, file, vp, 2_010));
@@ -1073,9 +1075,9 @@ mod tests {
             let _ = host.presented_hover(Some((file, mouse, Default::default())), now);
             lit.push(fill(&frame(&mut host, now)));
         }
-        let hover = *lit.last().unwrap();
-        assert!(open > hover && hover > 0.0, "open {open} is darker than hover {hover}, and hover is not blank");
-        assert!(lit.iter().all(|alpha| *alpha >= hover - 0.001), "no frame between open and hover is blank: {lit:?}");
+        assert!(open[0] > 0.0 && open[1] == 0.0, "an open title shows the pressed tint without hover glass: {open:?}");
+        assert_eq!(lit.last().unwrap()[1], 1.0, "the closed title under the pointer shows hover glass: {lit:?}");
+        assert!(lit.iter().all(|[tint, glass]| tint.max(*glass) > 0.0), "no frame between open and hover is blank: {lit:?}");
     }
 
     #[test]

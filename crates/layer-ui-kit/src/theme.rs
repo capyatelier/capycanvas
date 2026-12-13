@@ -15,7 +15,7 @@ use ctk::{
     ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, hash_key,
 };
-use ctk_scene::{Color, Rect, ShapeKind};
+use ctk_scene::{Color, ContrastSide, ContrastStep, GlassContrast, Rect, ShapeKind, StepDirection};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct ProgressStyle {
@@ -252,6 +252,44 @@ fn alpha_over(dst: Color, src: Color, alpha: f32) -> Color {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub struct HeaderGlass {
+    pub pill: GlassContrast,
+    pub hover: GlassContrast,
+    pub switcher: GlassContrast,
+    pub hover_fallback: Color,
+    pub switcher_fallback: Color,
+}
+
+impl HeaderGlass {
+    fn new(contrast: layer_ui::GlassContrast, surround: Color, tabbar: Color, text: Color) -> Self {
+        let pill = GlassContrast {
+            ink: contrast.ink,
+            side: if contrast.lighter { ContrastSide::Lighter } else { ContrastSide::Darker },
+            gap: contrast.gap,
+            floor: contrast.floor,
+            chroma_falloff: contrast.chroma_falloff,
+            step: None,
+        };
+        let stepped = |magnitude, prefer| GlassContrast { step: Some(ContrastStep { magnitude, prefer }), ..pill };
+        Self {
+            pill,
+            hover: stepped(contrast.hover, StepDirection::TowardInk),
+            switcher: stepped(contrast.switcher, StepDirection::AwayFromInk),
+            hover_fallback: alpha_over(surround, text, HEADER_HOVER_TINT),
+            switcher_fallback: ctk::Lerp::lerp(tabbar, surround, 0.25),
+        }
+    }
+
+    fn key(&self) -> [[u32; 4]; 6] {
+        let bits = |values: [f32; 4]| values.map(f32::to_bits);
+        [bits(self.pill.rule()), bits(self.hover.rule()), bits(self.switcher.rule()),
+            bits([self.pill.chroma_falloff; 4]), bits(self.hover_fallback.0), bits(self.switcher_fallback.0)]
+    }
+}
+
+pub const HEADER_HOVER_TINT: f32 = 0.10;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CapyPalette {
     pub dark: bool,
     pub surround: Color,
@@ -333,6 +371,7 @@ pub struct CapyPalette {
     pub card_shadow: Color,
     pub card_far_shadow: Color,
     pub dialog_highlight: Color,
+    pub header_glass: Option<HeaderGlass>,
     pub blur_levels: u32,
     pub blur_offset: f32,
 }
@@ -440,6 +479,8 @@ impl CapyPalette {
             card_shadow: color_from_glass(palette.lines.settings.card_shadow),
             card_far_shadow: color_from_glass(palette.lines.settings.card_far_shadow),
             dialog_highlight: color_from_glass(palette.lines.settings.highlight),
+            header_glass: palette.glass.contrast.map(|contrast| HeaderGlass::new(
+                contrast, color_from_hex(palette.bg, 1.0), color_from_hex(palette.tabbar, 1.0), color_from_hex(palette.text, 1.0))),
             blur_levels: palette.glass.blur.levels,
             blur_offset: palette.glass.blur.offset,
         }
@@ -528,6 +569,7 @@ impl CapyPalette {
             card_shadow: c.shadow,
             card_far_shadow: c.shadow,
             dialog_highlight: Color::TRANSPARENT,
+            header_glass: None,
             blur_levels: ctk_scene::DEFAULT_BACKDROP_BLUR_LEVELS,
             blur_offset: ctk_scene::DEFAULT_BACKDROP_BLUR_OFFSET,
         }
@@ -575,7 +617,7 @@ impl CapyPalette {
             self.brush_ink, self.brush_pad_border, self.pickup_accent, self.pickup_removal, self.calibration_curve, self.header_zone,
             self.proof_arcs[0], self.proof_arcs[1],
         ];
-        hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits))))
+        hash_key((self.dark, colors.map(|c| c.0.map(f32::to_bits)), self.header_glass.map(|glass| glass.key())))
     }
 }
 
@@ -1221,6 +1263,7 @@ pub enum CapySurface {
     HeaderBar,
     HeaderDocumentTab,
     HeaderWorkspaces,
+    MenuWorkspaces,
     CollapsedColumn,
     ZenButton,
     Sheet,
@@ -2480,6 +2523,7 @@ impl SurfaceCatalog for CapyTheme {
             border: hc_border,
             shadow: self.shadow(false),
             radius: m.radius.surface,
+            contrast: None,
         };
         match class {
             CapySurface::Panel | CapySurface::CollapsedColumn | CapySurface::Sheet
@@ -2488,14 +2532,20 @@ impl SurfaceCatalog for CapyTheme {
             CapySurface::HeaderBar | CapySurface::ZenButton => {
                 s.tint = c.surface_subtle;
                 s.shadow = NO_SHADOW;
+                if let Some(glass) = c.header_glass {
+                    (s.tint, s.contrast) = (c.surround, Some(glass.pill));
+                }
             }
             CapySurface::HeaderDocumentTab => {
                 s.tint = c.document_tab_glass;
                 s.shadow = NO_SHADOW;
             }
-            CapySurface::HeaderWorkspaces => {
+            CapySurface::HeaderWorkspaces | CapySurface::MenuWorkspaces => {
                 s.tint = c.switcher_glass;
                 s.shadow = NO_SHADOW;
+                if class == CapySurface::HeaderWorkspaces && let Some(glass) = c.header_glass {
+                    (s.tint, s.contrast) = (glass.switcher_fallback, Some(glass.switcher));
+                }
             }
             CapySurface::Bridge => {
                 s.shadow = NO_SHADOW;

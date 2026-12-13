@@ -252,11 +252,11 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         out.with_effect(f.zen_effect, |o| header_pill(o, theme, cls, r,
             ctk::connected_radii(pill_r.min(r.height * 0.5), content.drawer.map_or([false; 4], |(_, s)| s.corners(crate::theme::rect_to_bounds(r)))), glass))
     };
-    let paint_zen = |out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect, glass: GlassState| {
+    let paint_zen = |out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, HeaderPart>, b: &mut Rect, ch: &mut Vec<NodeId>, r: Rect, content_opacity: f32| {
         *b = b.union(r); out.record_damage(r);
         let hit = controls.hit(P::ZenButton);
         let st = out.interaction_for_owned(&controls.owner, &hit, Some(ZEN_NODE_ID));
-        paint_zen_button(out, theme, r, content.zen_icon, size.capy_icon() as f32, st, glass);
+        paint_zen_button(out, theme, r, content.zen_icon, size.capy_icon() as f32, st, GlassState::STILL, content_opacity);
         if editing { return; }
         let shape = theme.button_style(CapyButton::Header, out.tone, st).shape;
         out.shaped_hit(r, shape, Radii::uniform(r.width.min(r.height) * 0.5), ctk_scene::CursorIcon::Default, hit);
@@ -298,7 +298,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
             out.hit_unconditional_cursor(rect, ctk_scene::CursorIcon::Grab, controls.hit(P::Item { id, item }));
         }
         'item: {
-        if item == I::Capy { out.with_opacity(dim, |out| paint_zen(out, controls, &mut union_bounds, ch, rect, GlassState::STILL)); break 'item; }
+        if item == I::Capy { paint_zen(out, controls, &mut union_bounds, ch, rect, dim); break 'item; }
         if matches!(item, I::Clock | I::Battery) && !fullscreen && !editing { break 'item; }
         if (item == I::Clock && !editing && f.system_status.clock_text.is_none())
             || (item == I::Battery && !editing && f.system_status.battery.is_none()) { break 'item; }
@@ -414,6 +414,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
                     rect, glyph, icon_size: size.icon() as f32, state: st, drawer_source: content.drawer.filter(|_| drawer_open).map(|(_, source)| source),
                     group_marker_content: has_variants.then(|| if grouped { rect } else { rect.inset(ctk_scene::Edges::all(m.spacing.sm)) }),
+                    on_title_bar: true,
                 });
             }
             I::Space | I::Capy => {}
@@ -431,7 +432,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         let st = controls.bind_header(out, P::Overflow { zone }, rect, (!zen).then_some(true), ch, || popup_button(
             format!("header-overflow-{zone}"), layer_ui::HeaderZone::ALL[zone].overflow_label(loc).as_ref(), rect));
         out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-            rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None,
+            rect, glyph: ControlGlyph::Symbol(HEADER_OVERFLOW_ICON), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
         }));
     }
     if let Some(bounds) = geom.recovery {
@@ -443,13 +444,13 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 MENU_IDS[menu_idx(AM::Primary)], loc.text(MessageId::NATIVE_HEADER_RECOVERY_HELP).as_ref(), rect))
                 .with(Interaction::SELECTED, selected);
             out.with_effect(f.zen_effect, |out| paint_header_tool_tile(out, theme, &HeaderToolTileSpec {
-                rect, glyph: ControlGlyph::Symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None,
+                rect, glyph: ControlGlyph::Symbol(icon), icon_size: size.icon() as f32, state: st, drawer_source: None, group_marker_content: None, on_title_bar: true,
             }));
         }
     }
     if geom.capy_item.is_none() {
         let zr = bounds_to_rect(geom.zen_button);
-        if !zr.is_empty() { paint_zen(out, controls, &mut union_bounds, ch, zr, GlassState::STILL); }
+        if !zr.is_empty() { paint_zen(out, controls, &mut union_bounds, ch, zr, 1.0); }
     }
     if editing {
         let target = held.and_then(|(_, preview)| preview.target).map(|(zone, _)| zone.index());

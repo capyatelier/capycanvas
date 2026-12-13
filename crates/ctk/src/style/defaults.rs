@@ -504,7 +504,7 @@ impl SurfaceCatalog for DefaultTheme {
         let (t, c) = (&self.tokens, &self.tokens.color);
         GlassSurfaceStyle {
             tint: c.surface, border: Border::NONE,
-            shadow: t.shadow(class == DefaultSurfaceClass::Sheet), radius: t.radius.surface,
+            shadow: t.shadow(class == DefaultSurfaceClass::Sheet), radius: t.radius.surface, contrast: None,
         }
     }
 }

@@ -384,7 +384,7 @@ impl Settings {
             checker_dark: TRANSPARENCY_CHECKER[1],
             lines: Lines::new(dark, [settings, bg, panel, sidebar], text),
             surround_linear: bg.linear(),
-            glass: crate::GlassPalette::new(self.transparency, dark, bg, panel, tabbar, selection, header_selection),
+            glass: crate::GlassPalette::new(self.transparency, dark, bg, panel, tabbar, selection, header_selection, text),
         }
     }
 }

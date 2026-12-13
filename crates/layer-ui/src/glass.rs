@@ -39,11 +39,35 @@ impl Transparency {
     pub const fn blur(self) -> BlurStyle {
         match self {
             Self::Off => BlurStyle { levels: 0, offset: 0. },
-            Self::Low => BlurStyle { levels: 3, offset: 2.9 },
-            Self::Medium => BlurStyle { levels: 3, offset: 3.4 },
-            Self::High => BlurStyle { levels: 4, offset: 2.5 },
+            Self::Low | Self::Medium | Self::High => BlurStyle { levels: 3, offset: 3.4 },
         }
     }
+    const fn contrast_gap(self, dark: bool) -> Option<f32> {
+        match (self, dark) {
+            (Self::Off, _) => None,
+            (Self::Low, false) => Some(0.44),
+            (Self::Low, true) => Some(0.40),
+            (Self::Medium, _) => Some(0.32),
+            (Self::High, false) => Some(0.21),
+            (Self::High, true) => Some(0.26),
+        }
+    }
+}
+
+const CONTRAST_FLOOR: f32 = 0.32;
+const CHROMA_FALLOFF: f32 = 0.6;
+const HOVER_STEP: [f32; 2] = [0.0438, 0.0765];
+const SWITCHER_STEP: [f32; 2] = [0.0611, 0.0149];
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize)]
+pub struct GlassContrast {
+    pub ink: f32,
+    pub lighter: bool,
+    pub gap: f32,
+    pub floor: f32,
+    pub chroma_falloff: f32,
+    pub hover: f32,
+    pub switcher: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -68,6 +92,7 @@ pub struct GlassPalette {
     pub header_selection: GlassColor,
     pub switcher_selection: GlassColor,
     pub document_tab: GlassColor,
+    pub contrast: Option<GlassContrast>,
 }
 
 fn rgb(color: HexColor) -> [f32; 3] {
@@ -116,6 +141,7 @@ fn distinct(target: [f32; 3], opaque_parent: [f32; 3], parent: GlassColor, base:
 }
 
 impl GlassPalette {
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
         transparency: Transparency,
         dark: bool,
@@ -124,6 +150,7 @@ impl GlassPalette {
         tabbar: HexColor,
         selection: HexColor,
         header_selection: HexColor,
+        text: HexColor,
     ) -> Self {
         let [surface, strip, inner, floating] = transparency.alphas(dark);
         let joined = if strip < 1. { 1. - (1. - surface) / (1. - strip) } else { 1. };
@@ -148,6 +175,15 @@ impl GlassPalette {
             header_selection: distinct(header_selection, bg, chip, bg, inner),
             switcher_selection: distinct(header_selection, switcher, glass_switcher, bg, inner),
             document_tab: distinct(panel, bg, chip, bg, inner),
+            contrast: transparency.contrast_gap(dark).map(|gap| GlassContrast {
+                ink: text.oklab()[0] as f32,
+                lighter: !dark,
+                gap,
+                floor: CONTRAST_FLOOR,
+                chroma_falloff: CHROMA_FALLOFF,
+                hover: HOVER_STEP[usize::from(dark)],
+                switcher: SWITCHER_STEP[usize::from(dark)],
+            }),
         }
     }
     pub fn surfaces(&self) -> [GlassColor; 5] {
@@ -276,6 +312,28 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn every_enabled_level_blurs_alike_and_steps_match_todays_default_colors() {
+        let oklab_l = |c: [f32; 3]| layer_core::color::oklab::to_lab(c.map(|v| RgbSpace::Srgb.decode(f64::from(v))))[0];
+        for theme in [Theme::Light, Theme::Dark] {
+            let p = Settings::default().palette(theme, Platform::Gtk, None);
+            let [bg, text, tabbar] = [p.bg, p.text, p.tabbar].map(rgb);
+            let contrast = p.glass.contrast.unwrap();
+            let step = |target: [f32; 3]| ((oklab_l(target) - oklab_l(bg)).abs() * 1e4).round() as f32 / 1e4;
+            assert_eq!(contrast.hover, step(mix(bg, text, 0.10)), "{theme:?} hover");
+            assert_eq!(contrast.switcher, step(mix(tabbar, bg, 0.25)), "{theme:?} switcher");
+            assert_eq!(contrast.ink, p.text.oklab()[0] as f32);
+            assert_eq!(contrast.lighter, theme == Theme::Light);
+            for transparency in [Transparency::Low, Transparency::Medium, Transparency::High] {
+                let g = Settings { transparency, ..Settings::default() }.palette(theme, Platform::Gtk, None).glass;
+                assert_eq!(g.blur, Transparency::Medium.blur());
+                assert!(g.contrast.is_some_and(|c| c.gap > 0.2 && c.floor == 0.32));
+            }
+            let off = Settings { transparency: Transparency::Off, ..Settings::default() }.palette(theme, Platform::Gtk, None);
+            assert_eq!(off.glass.contrast, None);
         }
     }
 

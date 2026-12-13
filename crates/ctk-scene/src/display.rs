@@ -72,6 +72,48 @@ impl GlassMode {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContrastSide {
+    Lighter,
+    Darker,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum StepDirection {
+    TowardInk,
+    AwayFromInk,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContrastStep {
+    pub magnitude: f32,
+    pub prefer: StepDirection,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassContrast {
+    pub ink: f32,
+    pub side: ContrastSide,
+    pub gap: f32,
+    pub floor: f32,
+    pub chroma_falloff: f32,
+    pub step: Option<ContrastStep>,
+}
+
+impl GlassContrast {
+    pub fn rule(&self) -> [f32; 4] {
+        let side = match self.side {
+            ContrastSide::Lighter => 1.0,
+            ContrastSide::Darker => -1.0,
+        };
+        let step = self.step.map_or(0.0, |step| match step.prefer {
+            StepDirection::TowardInk => step.magnitude,
+            StepDirection::AwayFromInk => -step.magnitude,
+        });
+        [self.ink, side * self.gap, self.floor, step]
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CustomNodeId(u32);
 
 impl CustomNodeId {
@@ -527,6 +569,7 @@ pub enum DrawCmd {
         border_color: [f32; 4],
         border_width: f32,
         mode: GlassMode,
+        contrast: Option<GlassContrast>,
         transform: TransformId,
         clip: Option<ClipId>,
         effect: EffectId,

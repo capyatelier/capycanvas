@@ -599,7 +599,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         ctx.declare(stamp_rect).image(texture_id, [0.0, 0.0, 1.0, 1.0], tint).finish();
         bounds = bounds.union(stamp_rect);
     }
-    if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii, shape); }
+    if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii, shape, None); }
     ctx.end_hit_container(bubble_parts);
     BubblePaintResult { bounds, face_rect, clip: (face_rect, radii) }
 }

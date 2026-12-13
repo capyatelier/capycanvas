@@ -427,7 +427,8 @@ mod tests {
             assert!(hc_panel.border.width > 0.0);
 
             let header = theme.surface_style(CapySurface::HeaderBar, SurfaceTone::Glass);
-            assert_eq!(header.tint, theme.palette.surface_subtle);
+            assert_eq!(header.tint, theme.palette.surround);
+            assert!(header.contrast.is_some_and(|contrast| contrast.step.is_none()));
             assert_eq!(header.border.width, 0.0);
 
             let slider = theme.slider_style(CapySlider::Labeled, SurfaceTone::Opaque, Interaction::NONE);

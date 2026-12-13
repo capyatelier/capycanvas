@@ -4428,3 +4428,22 @@ its near wetness band on every pixel, which the wet-edge fix requires. A tiled
 composite that shared those reads was 22–47% slower on these tablets and is
 parked in `artifacts/wide-pen-stale-cells/parked-lane-g/`. Gouache now reads
 paint the control left out beyond the pages around its last contact.
+
+## Title-bar contrast glass
+
+Measured 2026-12-13 on MovinkPad Pro 14: control `7bf2c38057` → candidate
+`cf91dfe068`, dev-perf APKs, ABBA with three 6-second gestures per block,
+thermal status 0. Medium transparency, light theme, tier photo at Fit,
+Navigator closed. Rates are medians of six gestures per build; p99 is the worst
+gesture. The landed change adds an exact early exit to the direction probes and
+an alpha-only blend fix.
+
+| Row | Presented fps, control → candidate | p99 ms, control → candidate |
+| --- | ---: | ---: |
+| Pan | 113.14 → 117.62 | 16 → 16 |
+| Pinch | 75.07 → 76.91 | 78 → 78 |
+| Airbrush under the title bar | 120.80 → 120.81 | 8 → 8 |
+
+Pan block medians range from 111.8 to 118.1 fps on both builds, so neither
+reliably holds 120 fps; pinch misses on both. Raw runs:
+`/mnt/localssd/titlebar-glass/sol/android-bench-e/`.

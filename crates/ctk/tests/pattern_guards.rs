@@ -19,7 +19,7 @@ const CURSOR_WRITER_ALLOW: [(&str, usize, &str); 6] = [
 
 const STORED_INTERACTION: [&str; 10] = ["hover", "hovered", "pressed", "armed", "inside", "entered", "over", "dragging", "highlight", "highlighted"];
 
-const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 14] = [
+const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 15] = [
     ("ctk-apple/src/shell.rs", 1, "P2-7: pointer_inside, use the capture-lost input"),
     ("ctk-runtime/src/router.rs", 5, "INP-2 next: pointer_over_chrome, content_hover, pen_over_chrome and pinch_over_ui from the sample and presented hits; RouterInput::PointerButton.pressed is input"),
     ("ctk-runtime/src/state.rs", 2, "P7-4: the one pointer sample; ctk's copy goes"),
@@ -33,6 +33,7 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 14] = [
     ("layer-ui-app/src/panels/color.rs", 1, "P1-2: press tracker onto ctk button press"),
     ("layer-ui-kit/src/components/layer_row.rs", 1, "presentation input: drag flag passed into paint"),
     ("layer-ui-kit/src/components/surface.rs", 1, "presentation input: drag flag passed into paint"),
+    ("layer-ui-kit/src/theme.rs", 1, "not interaction state: the title bar's hover glass material"),
     ("layer-ui-owner/src/owner_state.rs", 1, "input, not state: OwnerMsg::Key carries whether the key is pressed"),
 ];
 

@@ -878,7 +878,7 @@ mod overlay_surface_tests {
         let cmd = &mut Arc::make_mut(&mut parent.display_list).commands[1];
         *cmd = DrawCmd::GlassPanel { rect: Rect::new(73., 7., 6., 12.), radii: Radii::ZERO, shape: ctk_scene::ShapeKind::Squircle,
             tint: [0.; 4], border_color: [0.; 4], border_width: 0., mode: ctk_scene::GlassMode::MovingOwnsBlur,
-            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT };
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: None };
         let before = parent.clone();
         assert!(components.take_overlay_surface(10, &mut parent).is_none());
         assert_eq!(parent, before);

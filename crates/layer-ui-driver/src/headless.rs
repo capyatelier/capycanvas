@@ -1025,6 +1025,20 @@ impl HeadlessApp {
         self.canvas().readback_bgra8()
     }
 
+    pub fn readback_composed_bgra8(&self) -> Option<([u32; 2], Vec<u8>)> {
+        let (extent, mut bgra) = self.readback_main_bgra8()?;
+        if let Some((_, canvas)) = self.readback_canvas_bgra8().filter(|(canvas, _)| *canvas == extent) {
+            for (ui, below) in bgra.as_chunks_mut::<4>().0.iter_mut().zip(canvas.as_chunks::<4>().0) {
+                let uncovered = 255 - u16::from(ui[3]);
+                for channel in 0..3 {
+                    ui[channel] = (u16::from(ui[channel]) + (u16::from(below[channel]) * uncovered + 127) / 255).min(255) as u8;
+                }
+                ui[3] = 255;
+            }
+        }
+        Some((extent, bgra))
+    }
+
     pub fn into_parts(self) -> (GpuApp, HeadlessController) {
         (self.app, self.controller)
     }

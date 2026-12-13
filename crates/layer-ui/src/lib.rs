@@ -212,7 +212,7 @@ mod shortcut_page;
 mod shortcuts;
 mod theme;
 mod glass;
-pub use glass::{BlurStyle, GlassColor, GlassPalette, Transparency};
+pub use glass::{BlurStyle, GlassColor, GlassContrast, GlassPalette, Transparency};
 mod workspace;
 mod workspace_manager_ui;
 mod workspace_manager_view;

@@ -561,6 +561,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
                     border: crate::Border::new(ctk_scene::Color([1.0, 1.0, 1.0, 0.1]), 1.0),
                     shadow: tokens.shadow(false),
                     radius: 8.0,
+                    contrast: None,
                 },
                 GlassMode::StillContentBlur,
                 true,
@@ -2286,11 +2287,13 @@ fn scene_assembly_finalizes_backdrops_damage_and_effects() {
         rect: Rect::new(-10.0, 0.0, 110.0, 100.0),
         radii: Radii::uniform(12.0),
         shape: ShapeKind::Squircle,
+        contrast: None,
     });
     assembly.still_backdrops.push(crate::StillBackdropRect {
         rect: Rect::new(500.0, 0.0, 50.0, 50.0),
         radii: Radii::uniform(12.0),
         shape: ShapeKind::Squircle,
+        contrast: None,
     });
     assembly.hits.push(Rect::new(10.0, 10.0, 80.0, 40.0), true, None, 1u8, 42u32);
 

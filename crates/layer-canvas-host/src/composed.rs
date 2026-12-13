@@ -11,6 +11,7 @@ pub struct ComposedFrame {
     pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<[u32; 4]>,
+    pub glass_fallbacks: Vec<(layer_render_wgpu::BackdropRegion, [f32; 4])>,
     pub feedback: u64,
     pub lease: Option<Arc<dyn FrameLease>>,
 }

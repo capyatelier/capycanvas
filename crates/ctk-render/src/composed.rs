@@ -1,8 +1,8 @@
-use crate::compositor::blur_owners;
+use crate::compositor::{blur_owners, owns_blur_without_plane};
 use crate::pipeline_host::{CompiledPipeline, PipelineCompiler, PipelineHost};
 use crate::presentation::TexelPipeline;
 use crate::SurfaceColorSpace;
-use ctk_scene::{PixelRect, Rect, SceneTransaction};
+use ctk_scene::{DrawCmd, PixelRect, Rect, SceneTransaction, ShapeKind};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -29,6 +29,7 @@ pub struct ChromeFrame {
     pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<PixelRect>,
+    pub glass_fallbacks: Vec<GlassFallback>,
     pub feedback: u64,
     lease: Option<Arc<ChromeLease>>,
 }
@@ -283,6 +284,7 @@ impl ComposedChrome {
         configure: Option<ChromeConfigure>,
         damage: &[PixelRect],
         coverage: Vec<PixelRect>,
+        glass_fallbacks: Vec<GlassFallback>,
     ) {
         {
             if let Some(next) = configure { self.queue_configure(next); }
@@ -291,7 +293,7 @@ impl ComposedChrome {
             let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
             let feedback = self.next_feedback.swap(0, Ordering::AcqRel);
-            slots.frame = Some((generation, ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage, feedback, lease: None }));
+            slots.frame = Some((generation, ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage, glass_fallbacks, feedback, lease: None }));
             slots.newest = slots.textures.iter().position(|slot| slot == texture);
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
             if slots.damage.len() == DAMAGE_HISTORY { slots.damage.pop_front(); }
@@ -376,8 +378,36 @@ pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> 
     blur_owners(scene)
         .flat_map(|cmd| {
             let bounds = cmd.world_bounds(&scene.transforms);
-            damage.iter().map(move |d| d.intersect(bounds))
+            let whole = matches!(cmd, DrawCmd::GlassPanel { contrast: Some(contrast), .. } if contrast.step.is_some());
+            damage.iter().map(move |d| match d.intersect(bounds) {
+                hit if whole && !hit.is_empty() => bounds.expand(1.0),
+                hit => hit,
+            })
         })
         .filter(|r| !r.is_empty())
         .collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassFallback {
+    pub bounds: [f32; 4],
+    pub radii: [f32; 4],
+    pub circle: bool,
+    pub color: [f32; 4],
+}
+
+pub fn glass_fallbacks(scene: &SceneTransaction) -> Vec<GlassFallback> {
+    let scale = scene.display_list.scale;
+    scene.display_list.commands.iter().filter_map(|cmd| {
+        let DrawCmd::GlassPanel { radii, shape, tint, contrast: Some(_), transform, effect, .. } = cmd else { return None };
+        let opacity = scene.effects.effective_opacity(*effect);
+        if opacity <= 0.0 || tint[3] <= 0.0 || owns_blur_without_plane(scene, cmd) { return None; }
+        let [sx, sy] = scene.transforms.world_scale(*transform);
+        Some(GlassFallback {
+            bounds: cmd.world_bounds(&scene.transforms).scale(scale).to_array(),
+            radii: radii.scale(scale * (sx + sy) * 0.5).0,
+            circle: *shape == ShapeKind::Circle,
+            color: [tint[0], tint[1], tint[2], tint[3] * opacity],
+        })
+    }).collect()
 }

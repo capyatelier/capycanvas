@@ -238,7 +238,7 @@ pub fn dock_panel_shell<T, O>(
     let body_rect = Rect::new(rect.x, rect.y + tab_bar_height, rect.width, (rect.height - tab_bar_height).max(0.));
     ctx.record_damage(rect);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, backdrop_radii(radii), ShapeKind::Squircle);
+        ctx.push_still_backdrop(rect, backdrop_radii(radii), ShapeKind::Squircle, None);
     }
     if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {
         let shadow = ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).shadow(style.shadow);
@@ -297,6 +297,28 @@ pub fn header_pill<T, O>(
     Some(rect)
 }
 
+pub fn header_hover_tint(theme: &CapyTheme) -> f32 {
+    if theme.palette.header_glass.is_some() { 0.0 } else { crate::theme::HEADER_HOVER_TINT }
+}
+
+pub fn header_hover_glass<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect, radii: Radii, shape: ShapeKind,
+    state: Interaction, transition: Option<ctk::Transition>,
+) {
+    let Some(glass) = theme.palette.header_glass else { return };
+    let hovered = state.is_hovered() && !state.is_pressed() && !state.is_selected() && !state.is_disabled();
+    let progress = ctx.transition_control_value("glass hover", if hovered { 1.0 } else { 0.0 }, transition);
+    if progress <= 0.0 {
+        return;
+    }
+    ctx.declare(rect)
+        .shape(shape)
+        .radii(radii)
+        .glass(glass.hover_fallback.with_alpha(progress), GlassMode::MovingOwnsBlur)
+        .contrast(Some(glass.hover))
+        .finish();
+}
+
 pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, rect: Rect) {
     let style = theme.surface_style(CapySurface::HeaderBar, ctx.tone);
     if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 {
@@ -306,9 +328,10 @@ pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyT
     ctx.declare(rect)
         .radii(radii)
         .glass(style.tint, GlassMode::StillContentBlur)
+        .contrast(style.contrast)
         .border(style.border)
         .finish();
-    ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle);
+    ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle, style.contrast);
     ctx.record_damage(rect);
 }
 
@@ -687,7 +710,7 @@ pub fn status_bubble_pill<T, O>(
     let fill = theme.state_tint(c.surface_subtle, state, 0.10, 0.16);
     ctx.record_damage(rect);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle);
+        ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle, None);
     }
     ctx.declare(rect)
         .radii(radii)

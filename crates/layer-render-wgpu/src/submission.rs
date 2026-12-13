@@ -917,7 +917,7 @@ mod tests {
         let target = surface.create_view(&Default::default());
         let mut retained = ViewportPresenter::for_renderer(&r, wgpu::TextureFormat::Rgba8Unorm);
         let mut reference = ViewportPresenter::for_renderer(&r, wgpu::TextureFormat::Rgba8Unorm);
-        let region = BackdropRegion { bounds: [32., 16., 64., 96.], radii: [12.; 4], shape: BackdropRegion::SQUIRCLE };
+        let region = BackdropRegion { bounds: [32., 16., 64., 96.], radii: [12.; 4], shape: BackdropRegion::SQUIRCLE, ..Default::default() };
         let surround = [0., 0., 0., 1.];
         for presenter in [&mut retained, &mut reference] {
             presenter.set_backdrop(&r, &[region], Default::default(), false);
