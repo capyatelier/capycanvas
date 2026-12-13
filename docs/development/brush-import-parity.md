@@ -71,7 +71,7 @@ also limits what an import can reproduce:
 | View-linked size | **Silent.** The size stays fixed in drawing pixels as you zoom | Size linked to the view |
 | Random size | **Silent.** On brushes with taper or spray, random size makes tips both larger and smaller than the chosen size | Random size up to the chosen size on every brush |
 | Start and end | **Silent.** Only size taper is read, and only eligible brushes use it. A brush with both ends off, or whose ends change nothing, has no taper | Taper on opacity, flow and other targets |
-| Other settings | **Silent.** Brush blend modes other than Multiply on brushes without colour mixing, anti-aliasing level, colour jitter other than even hue variation on one-colour brushes, and the sub tool's own pressure graph don't import | Each setting |
+| Other settings | **Silent.** Brush blend modes other than Multiply on brushes without colour mixing, anti-aliasing level, colour jitter other than even hue variation on one-colour brushes and blending with the secondary colour, and the sub tool's own pressure graph don't import | Each setting |
 | Missing materials | Missing images are skipped: without a tip image the brush is round, and without a texture the stroke is plain. Failed lookups are reported | — |
 | Preview images | A preview stands in for a tip or texture only when the material's own image can't be read; reported | — |
 | Millimetre sizes | The document's resolution when available, otherwise 350 PPI; reported | — |

@@ -584,6 +584,16 @@ pub fn read_sut(
                 settings.insert("stamp_hue_jitter".into(), hue);
             }
         }
+        let share = |k: &str| num(k).filter(|v| *v > 0.0 && *v <= 100.0).map(|v| (v / 100.0) as f32);
+        if !["brushchangepatterncolor", "brushchangestrokecolor"].into_iter().any(|k| vc.0.contains_key(k))
+            && blob("brushsubcoloreffector").and_then(random_minimum) == Some((BY_CHANCE, 0))
+            && let Some(amount) = share("brushsubcolor")
+        {
+            settings.insert("stamp_secondary_jitter".into(), amount);
+        }
+        if num("brushchangestrokecolor") == Some(1.0) && num("brushsubcolor") == Some(0.0) && let Some(amount) = share("brushstrokesubcolor") {
+            settings.insert("stroke_secondary_jitter".into(), amount);
+        }
         if ["flickerreduction", "flickerreductionbyspeed", "brushuserevision", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0)) {
             settings.insert("smoothing_strength".into(), 0.0);
         }

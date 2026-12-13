@@ -888,6 +888,35 @@ fn clip_studio_hue_variation_imports_by_stroke_and_by_tip() {
 }
 
 #[test]
+fn clip_studio_sub_colour_blends_with_the_secondary_colour() {
+    let random = |on: u32, least: u32| SqlValue::Blob(make_effector(on, [0, 0, 0, least], &[]));
+    let secondary = |db: Vec<u8>| {
+        let read = read_sut(&db, "sub.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        read.manifest.brushes.iter().map(|b| ["stamp_secondary_jitter", "stroke_secondary_jitter", "stroke_hue_jitter"].map(|k| b.settings.get(k).copied())).collect::<Vec<_>>()
+    };
+    let older = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", (1..=3).map(|id| vec![SqlValue::Text(format!("Old {id}")), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSubColor REAL, BrushSubColorEffector BLOB)",
+            [(1, random(0x80, 0)), (2, random(0, 0)), (3, random(0x80, 10))].into_iter().map(|(id, eff)| vec![SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Real(27.0), eff]).collect(),
+        ),
+    ]);
+    assert_eq!(secondary(older), [[Some(0.27), None, None], [None, None, None], [None, None, None]]);
+    let newer = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", (1..=2).map(|id| vec![SqlValue::Text(format!("New {id}")), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSubColor REAL, BrushStrokeSubColor REAL, BrushChangeStrokeColor INTEGER, BrushChangePatternColor INTEGER, BrushStrokeHueChange REAL, BrushSubColorEffector BLOB)",
+            [(1, 0.0, 77.0, 1, 0), (2, 27.0, 0.0, 0, 0)].into_iter().map(|(id, tip, stroke, by_stroke, by_tip)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Real(tip), SqlValue::Real(stroke), SqlValue::Int(by_stroke), SqlValue::Int(by_tip), SqlValue::Real(90.0), random(0x80, 0),
+            ]).collect(),
+        ),
+    ]);
+    assert_eq!(secondary(newer), [[None, Some(0.77), None], [None, None, None]]);
+}
+
+#[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});
