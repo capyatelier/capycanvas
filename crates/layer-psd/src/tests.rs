@@ -1066,6 +1066,34 @@ fn rgb_channel_mixer_ignores_the_black_ink_row_and_column() {
 }
 
 #[test]
+fn color_lookup_without_a_table_stays_a_color_lookup_through_export() {
+    let clrl = |desc: Descriptor| {
+        let mut data = 1u16.to_be_bytes().to_vec();
+        data.extend_from_slice(&VersionedDescriptor::new(desc).to_bytes());
+        TaggedBlock::new(*b"clrL", data)
+    };
+    let file = single_layer_file_with_blocks(4, 4, "Color Lookup 1", vec![clrl(Descriptor::new("null"))], false);
+    let imported = default_import(&file.to_bytes().unwrap());
+    assert!(imported.report.is_clean(), "{:?}", imported.report.items);
+    for outcome in [&imported, &export_and_reimport(&imported)] {
+        let OccurrenceContent::Effect(eh) = single_root_occurrence(outcome).content else {
+            panic!("expected a color lookup");
+        };
+        let eff = outcome.document.artwork.effects.get(eh).unwrap();
+        assert_eq!(eff.program.id.as_ref(), "color_lookup");
+        assert_eq!(effect_param(eff, "resource"), Some(&layer_core::EffectValue::Lut3d(None)));
+    }
+
+    let named_only = Descriptor::new("colorLookup").with("LUT3DFileName", DVal::Text(UnicodeString::new("Matrix.cube")));
+    let file = single_layer_file_with_blocks(4, 4, "Color Lookup 2", vec![clrl(named_only)], false);
+    let outcome = default_import(&file.to_bytes().unwrap());
+    assert_eq!(
+        outcome.report.items.iter().map(|i| &i.kind).collect::<Vec<_>>(),
+        [&ReportKind::UnsupportedAdjustment { key: "clrL".into() }]
+    );
+}
+
+#[test]
 fn clipped_adjustment_fill_base_and_passthrough_isolation_produce_valid_groups() {
     let mut base = LayerRecord {
         name: b"Base".to_vec(),

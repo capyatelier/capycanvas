@@ -1120,27 +1120,30 @@ fn parse_color_lookup(
             key: "clrL".into(),
         });
     };
-    let Some(lut_bytes) = desc.get_raw_data("LUT3DFileData").filter(|b| !b.is_empty()) else {
-        return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
-            key: "clrL".into(),
-        });
-    };
     let name = desc
         .get_text("LUT3DFileName")
         .or_else(|| desc.get_text("NM  "))
         .or_else(|| desc.get_text("Nm  "))
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "LUT".into());
-    let looks_xml = lut_bytes
-        .iter()
-        .position(|b| !b.is_ascii_whitespace())
-        .is_some_and(|i| lut_bytes[i..].starts_with(b"<"));
-    let format = desc.get_enum("LUTFormat");
-    let parsed = match format.as_deref() {
-        Some("LUTFormat3DL") => parse_3dl_lut(lut_bytes, &name),
-        Some("LUTFormatLOOK") => parse_look_lut(lut_bytes, &name).map(|l| (l, false)),
-        _ if looks_xml => parse_look_lut(lut_bytes, &name).map(|l| (l, false)),
-        _ => Lut3d::parse_cube_named(lut_bytes, &name).ok().map(|l| (l, false)),
+        .filter(|s| !s.is_empty());
+    let lut_bytes = desc.get_raw_data("LUT3DFileData").filter(|b| !b.is_empty());
+    let profile = desc.get_raw_data("profile").filter(|b| !b.is_empty());
+    let parsed = match (lut_bytes, &name, profile) {
+        (Some(lut_bytes), _, _) => {
+            let name = name.as_deref().unwrap_or("LUT");
+            let looks_xml = lut_bytes
+                .iter()
+                .position(|b| !b.is_ascii_whitespace())
+                .is_some_and(|i| lut_bytes[i..].starts_with(b"<"));
+            match desc.get_enum("LUTFormat").as_deref() {
+                Some("LUTFormat3DL") => parse_3dl_lut(lut_bytes, name),
+                Some("LUTFormatLOOK") => parse_look_lut(lut_bytes, name).map(|l| (l, false)),
+                _ if looks_xml => parse_look_lut(lut_bytes, name).map(|l| (l, false)),
+                _ => Lut3d::parse_cube_named(lut_bytes, name).ok().map(|l| (l, false)),
+            }
+            .map(|(lut, close_match)| (Some(Arc::new(lut)), close_match))
+        }
+        (None, None, None) => Some((None, false)),
+        _ => None,
     };
     let Some((lut, close_match)) = parsed else {
         return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
@@ -1152,10 +1155,7 @@ fn parse_color_lookup(
             key: "clrL".into(),
         });
     };
-    if fx
-        .set("resource", EffectValue::Lut3d(Some(Arc::new(lut))))
-        .is_err()
-    {
+    if fx.set("resource", EffectValue::Lut3d(lut)).is_err() {
         return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
             key: "clrL".into(),
         });
@@ -2632,7 +2632,22 @@ fn serialize_lut_cube(lut: &Lut3d) -> Option<Vec<u8>> {
 }
 
 fn encode_color_lookup(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec<u8>> {
-    let lut = view.lut3d()?;
+    let desc = match view.lut3d() {
+        Some(lut) => color_lookup_table_descriptor(view, lut, doc_space)?,
+        None => Descriptor::new("null"),
+    };
+    let mut out = Vec::new();
+    put_u16(&mut out, 1);
+    out.extend_from_slice(&VersionedDescriptor::new(desc).to_bytes());
+    pad_to_4(&mut out);
+    Some(out)
+}
+
+fn color_lookup_table_descriptor(
+    view: &EffectView<'_>,
+    lut: &Lut3d,
+    doc_space: RgbSpace,
+) -> Option<Descriptor> {
     let intensity = effect_number(view, "intensity").unwrap_or(100.0);
     if (intensity - 100.0).abs() > 0.5 {
         return None;
@@ -2653,21 +2668,18 @@ fn encode_color_lookup(view: &EffectView<'_>, doc_space: RgbSpace) -> Option<Vec
         type_id: Id::new(t),
         value: Id::new(v),
     };
-    let desc = Descriptor::new("null")
-        .with("lookupType", en("colorLookupType", "3DLUT"))
-        .with("NM  ", DescriptorValue::Text(UnicodeString::new_nul(&name)))
-        .with("Dthr", DescriptorValue::Boolean(false))
-        .with("profile", DescriptorValue::RawData(Vec::new()))
-        .with("LUTFormat", en("LUTFormatType", "LUTFormatCUBE"))
-        .with("dataOrder", en("colorLookupOrder", "rgbOrder"))
-        .with("tableOrder", en("colorLookupOrder", "bgrOrder"))
-        .with("LUT3DFileData", DescriptorValue::RawData(cube_bytes))
-        .with("LUT3DFileName", DescriptorValue::Text(UnicodeString::new_nul(&name)));
-    let mut out = Vec::new();
-    put_u16(&mut out, 1);
-    out.extend_from_slice(&VersionedDescriptor::new(desc).to_bytes());
-    pad_to_4(&mut out);
-    Some(out)
+    Some(
+        Descriptor::new("null")
+            .with("lookupType", en("colorLookupType", "3DLUT"))
+            .with("NM  ", DescriptorValue::Text(UnicodeString::new_nul(&name)))
+            .with("Dthr", DescriptorValue::Boolean(false))
+            .with("profile", DescriptorValue::RawData(Vec::new()))
+            .with("LUTFormat", en("LUTFormatType", "LUTFormatCUBE"))
+            .with("dataOrder", en("colorLookupOrder", "rgbOrder"))
+            .with("tableOrder", en("colorLookupOrder", "bgrOrder"))
+            .with("LUT3DFileData", DescriptorValue::RawData(cube_bytes))
+            .with("LUT3DFileName", DescriptorValue::Text(UnicodeString::new_nul(&name))),
+    )
 }
 
 fn encode_posterize(view: &EffectView<'_>) -> Option<Vec<u8>> {
