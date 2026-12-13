@@ -268,6 +268,7 @@ resources-blend-normal = 正常
 resources-blend-multiply = 正片叠底
 resources-blend-screen = 滤色
 resources-blend-add = 相加
+resources-blend-add-glow = 相加（发光）
 resources-blend-overlay = 叠加
 resources-blend-soft-light = 柔光
 resources-blend-color = 颜色

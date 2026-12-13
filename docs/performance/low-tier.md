@@ -3416,3 +3416,21 @@ fix requires. A tiled composite that shared those reads was 22–47% slower on
 these tablets and is parked in `artifacts/wide-pen-stale-cells/parked-lane-g/`.
 Gouache now reads paint the control left out beyond the pages around its last
 contact.
+
+## Blend modes with Add (Glow) and Glow Dodge
+
+Measured 2026-12-12 against `ad2ceba538`: dev-perf APKs in ABBA order,
+candidate `1699ae22a7`. 12 MP photo at Fit under an empty paint layer, 10 s
+gestures, thermal status 0. Medians of eight pairs; Paintbrush has sixteen.
+
+| Row | Presents/s, control → candidate | Renderer GPU p50 ms | App GPU busy % |
+| --- | ---: | ---: | ---: |
+| Two-finger pan | 59.49 → 59.49 | — | 95.08 → 94.83 |
+| Pinch zoom | 51.79 → 51.64 | — | 82.07 → 81.85 |
+| G-Pen 1024 px | 51.76 → 51.68 | 15.55 → 15.73 | 89.47 → 90.34 |
+| Paintbrush 1024 px | 58.99 → 58.94 | 6.73 → 6.98 | 80.71 → 80.66 |
+| Marker 1024 px | 33.29 → 33.39 | 14.59 → 14.52 | 97.16 → 97.19 |
+
+- No row changes rate. G-Pen GPU busy is higher in all eight pairs, by 1.25
+  points.
+- Pinch zoom, G-Pen and Marker 1024 px miss 60 fps on both builds.

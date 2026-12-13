@@ -268,6 +268,7 @@ resources-blend-normal = Normal
 resources-blend-multiply = Produit
 resources-blend-screen = Écran
 resources-blend-add = Ajouter
+resources-blend-add-glow = Ajouter (lueur)
 resources-blend-overlay = Superposition
 resources-blend-soft-light = Lumière tamisée
 resources-blend-color = Couleur

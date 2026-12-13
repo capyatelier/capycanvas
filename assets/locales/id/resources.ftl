@@ -545,6 +545,7 @@ resources-blend-multiply = Perkalian
 resources-blend-screen = Layar
 
 resources-blend-add = Tambah
+resources-blend-add-glow = Tambah (Pendar)
 
 resources-blend-overlay = Hamparan
 

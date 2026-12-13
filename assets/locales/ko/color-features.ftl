@@ -421,6 +421,7 @@ color-features-export-psd-filter-below = { $layer }의 { $effect }은(는) 아�
 color-features-export-psd-filter-below-same = { $effect }은(는) 아래 레이어와 병합됩니다. 원본은 숨겨진 상태로 유지됩니다.
 color-features-export-psd-close-match = { $layer }의 { $adjustment }은(는) Photoshop에서 거의 비슷하게 보입니다.
 color-features-export-psd-close-match-same = { $adjustment }은(는) Photoshop에서 거의 비슷하게 보입니다.
+color-features-export-psd-add-glow = { $layer }의 더하기(발광)는 선형 닷지(추가)로 저장되며 Photoshop에서 더 어둡게 보일 수 있습니다.
 color-features-export-psd-linear-blend = 8비트 및 16비트 PSD 레이어는 Photoshop에서 다르게 혼합됩니다. 색상이 약간 달라질 수 있습니다.
 color-features-export-psd-float16 = 16비트 부동소수점은 32비트 부동소수점으로 저장됩니다.
 color-features-export-psd-large-psb = 대형 문서(.psb)로 저장됩니다.

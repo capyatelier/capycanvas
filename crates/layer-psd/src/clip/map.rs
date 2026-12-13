@@ -60,6 +60,7 @@ pub enum ClipLayerExtra {
     ThreeDWithoutPixels,
     TransformedWithoutPixels,
     UnsupportedAdjustment(&'static str),
+    AddGlow,
 }
 
 pub struct BuiltClipPsd {
@@ -420,7 +421,7 @@ fn map_blend_mode(composite: i64) -> (BlendMode, bool) {
         25 => BlendMode::Color, 26 => BlendMode::Luminosity, 30 => BlendMode::PassThrough, 36 => BlendMode::Divide,
         _ => BlendMode::Unknown(*b"csp?"),
     };
-    (mode, matches!(composite, 10 | 12))
+    (mode, composite == 10)
 }
 
 fn utf16be_prefixed(name: &str) -> Vec<u8> {
@@ -1043,6 +1044,7 @@ fn build_layer_record(
     }
 
     let (blend_mode, tsly_off) = map_blend_mode(layer.composite);
+    if layer.composite == 12 { extras.push(ClipLayerExtra::AddGlow); }
     let opacity = clip_opacity(layer);
     let (locked_edit, locked_alpha) = ((layer.lock & 1) != 0, (layer.lock & 16) != 0);
     let mut flags = LayerFlags(0);

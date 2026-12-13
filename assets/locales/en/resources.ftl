@@ -268,6 +268,7 @@ resources-blend-normal = Normal
 resources-blend-multiply = Multiply
 resources-blend-screen = Screen
 resources-blend-add = Add
+resources-blend-add-glow = Add (Glow)
 resources-blend-overlay = Overlay
 resources-blend-soft-light = Soft Light
 resources-blend-color = Color

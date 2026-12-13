@@ -268,6 +268,7 @@ resources-blend-normal = Normal
 resources-blend-multiply = Çarp
 resources-blend-screen = Ekran
 resources-blend-add = Ekle
+resources-blend-add-glow = Ekle (parlama)
 resources-blend-overlay = Kaplama
 resources-blend-soft-light = Yumuşak ışık
 resources-blend-color = Renk

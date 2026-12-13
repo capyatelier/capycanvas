@@ -30,7 +30,7 @@ mod exr_io;
 pub use exr_io::write_exr_rows;
 mod exif;
 mod metadata;
-pub use metadata::{DeliveryMetadata, ExportMetadata, MetadataKeep, collect_metadata_blocks};
+pub use metadata::{DeliveryMetadata, ExportMetadata, MetadataKeep, collect_metadata_blocks, exif_software};
 #[cfg(test)]
 mod delivery_tests;
 #[cfg(test)]

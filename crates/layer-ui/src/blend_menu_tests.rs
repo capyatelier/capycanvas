@@ -63,7 +63,7 @@ fn blend_menu_groups_every_mode_by_code_and_sets_it_in_one_step() {
         assert_eq!(checked, std::slice::from_ref(&item.label));
     }
     layer(&mut s, LayerAction::Blend { id, value: layer_core::LayerBlend::Luminosity.code() });
-    assert!(s.dispatch(UiAction::Layer { action: LayerAction::Blend { id, value: 25 } }).is_err());
+    assert!(s.dispatch(UiAction::Layer { action: LayerAction::Blend { id, value: layer_core::LayerBlend::ALL.len() as u32 } }).is_err());
     let blend = |s: &UiSession<Recorder>| s.engine.document().scene().occurrence(occurrence_handle(id).unwrap()).unwrap().blend;
     invoke(&mut s, CommandId::Undo);
     assert_eq!(blend(&s), layer_core::LayerBlend::Color, "each choice is one step; the current mode adds none");
@@ -134,6 +134,12 @@ fn only_groups_offer_pass_through_and_choosing_it_is_one_step() {
         other => panic!("{other:?}"),
     };
     assert!(!choices(&s).contains(&"Pass Through".to_string()));
+    let glow = choices(&s).iter().position(|label| label == "Add (Glow)").unwrap() as u32;
+    let set = EffectAction::Set { layer: occurrence_token(paint), key: "blend".into(), value: layer_core::EffectValue::Choice(glow) };
+    s.dispatch(UiAction::Effect { action: set }).unwrap();
+    assert_eq!(blend_of(&s, paint), layer_core::LayerBlend::AddGlow, "a layer's choices skip Pass Through without shifting later modes");
+    let control = s.state.layer_properties.controls.iter().find(|c| c.key == "blend").unwrap();
+    assert_eq!(control.value, layer_core::EffectValue::Choice(glow));
 
     s.dispatch(UiAction::Layer { action: LayerAction::New { group: true, clipped: false } }).unwrap();
     let group = s.engine.document().working.occurrence.unwrap();
@@ -144,7 +150,7 @@ fn only_groups_offer_pass_through_and_choosing_it_is_one_step() {
         [("Pass Through".to_string(), layer_core::LayerBlend::PassThrough.code(), false), ("Normal".to_string(), 0, true)],
         "Pass Through leads the group's first section, as in Photoshop"
     );
-    assert_eq!(choices(&s).last().map(String::as_str), Some("Pass Through"));
+    assert_eq!(choices(&s)[layer_core::LayerBlend::PassThrough.code() as usize], "Pass Through");
     s.dispatch(menu.sections[0][0].action.clone().unwrap()).unwrap();
     assert_eq!(blend_of(&s, group), layer_core::LayerBlend::PassThrough);
     assert_eq!(s.state.layer_tools.editing_layer.as_ref().unwrap().blend_label, "Pass Through");

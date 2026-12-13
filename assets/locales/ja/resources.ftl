@@ -268,6 +268,7 @@ resources-blend-normal = 通常
 resources-blend-multiply = 乗算
 resources-blend-screen = スクリーン
 resources-blend-add = 加算
+resources-blend-add-glow = 加算（発光）
 resources-blend-overlay = オーバーレイ
 resources-blend-soft-light = ソフトライト
 resources-blend-color = カラー

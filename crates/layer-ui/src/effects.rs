@@ -24,6 +24,12 @@ enum FilterInsertion {
 pub(crate) fn blend_label(blend: layer_core::LayerBlend, l: &Localizer) -> Arc<str> {
     l.text(blend_message(blend))
 }
+fn blend_choices(layer: &Occurrence) -> Vec<layer_core::LayerBlend> {
+    layer_core::LayerBlend::ALL
+        .into_iter()
+        .filter(|b| *b != layer_core::LayerBlend::PassThrough || matches!(layer.content, OccurrenceContent::Stack(_)))
+        .collect()
+}
 pub(crate) fn blend_message(blend: layer_core::LayerBlend) -> MessageId {
     match blend {
         layer_core::LayerBlend::Normal => MessageId::RESOURCES_BLEND_NORMAL,
@@ -51,6 +57,7 @@ pub(crate) fn blend_message(blend: layer_core::LayerBlend) -> MessageId {
         layer_core::LayerBlend::Saturation => MessageId::RESOURCES_BLEND_SATURATION,
         layer_core::LayerBlend::Luminosity => MessageId::RESOURCES_BLEND_LUMINOSITY,
         layer_core::LayerBlend::PassThrough => MessageId::RESOURCES_BLEND_PASS_THROUGH,
+        layer_core::LayerBlend::AddGlow => MessageId::RESOURCES_BLEND_ADD_GLOW,
     }
 }
 pub(crate) fn resource_label(label: &ResourceLabel, l: &Localizer) -> Arc<str> {
@@ -821,13 +828,11 @@ pub(super) fn properties(doc: &Document, painting: layer_core::SelectionPaintBeh
         numeric.default_value = Some(1.);
         controls.push(PropertyControl::new("opacity", &l.text(MessageId::RESOURCES_OPACITY), PropertyKind::Number { numeric },
             EffectValue::Number(layer.opacity), EffectValue::Number(1.)));
-        let options = layer_core::LayerBlend::ALL
-            .iter()
-            .filter(|b| **b != layer_core::LayerBlend::PassThrough || matches!(layer.content, OccurrenceContent::Stack(_)))
-            .map(|b| blend_label(*b, l))
-            .collect();
+        let choices = blend_choices(layer);
+        let options = choices.iter().map(|b| blend_label(*b, l)).collect();
+        let value = choices.iter().position(|b| *b == layer.blend).unwrap_or_default() as u32;
         controls.push(PropertyControl::new("blend", &l.text(MessageId::RESOURCES_BLEND_MODE), PropertyKind::Choice { options },
-            EffectValue::Choice(layer.blend.code()), EffectValue::Choice(0)));
+            EffectValue::Choice(value), EffectValue::Choice(0)));
         if let Some(source) = scene.paint_source(handle)
             && doc.working.inspect_mask != Some(handle)
             && !matches!(doc.working.target, Some(SourceTarget::Coverage(_))) {
@@ -1707,17 +1712,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             } => {
                 let handle = occurrence_handle(id)?;
                 let document = self.engine.document();
-                document.scene().occurrence(handle).ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_LAYER).to_string())?;
+                let layer = document.scene().occurrence(handle).ok_or_else(|| self.state.localization.text(MessageId::RESOURCES_ERROR_UNKNOWN_LAYER).to_string())?;
                 if super::vector_properties::is_path_property(&key) {
                     return self.set_path_property(handle, &key, &value);
                 }
                 if document.scene().effect(handle).is_none() {
+                    let blends = blend_choices(layer);
                     return match (key.as_str(), value) {
                         ("opacity", EffectValue::Number(opacity)) => {
                             self.set_layer_opacity(Some(id), opacity).map(|_| ())
                         }
-                        ("blend", EffectValue::Choice(value)) => {
-                            self.layer_action(LayerAction::Blend { id, value })
+                        ("blend", EffectValue::Choice(value)) if blends.get(value as usize).is_some() => {
+                            self.layer_action(LayerAction::Blend { id, value: blends[value as usize].code() })
                         }
                         ("color_mode", EffectValue::Choice(value)) if LAYER_COLOR_MODES.get(value as usize).is_some() => {
                             self.layer_action(LayerAction::ColorMode { id, epoch: self.state.document_file.epoch, mode: LAYER_COLOR_MODES[value as usize] })

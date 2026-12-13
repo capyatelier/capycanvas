@@ -268,6 +268,7 @@ resources-blend-normal = Обычный
 resources-blend-multiply = Умножение
 resources-blend-screen = Экран
 resources-blend-add = Добавить
+resources-blend-add-glow = Добавить (свечение)
 resources-blend-overlay = Перекрытие
 resources-blend-soft-light = Мягкий свет
 resources-blend-color = Цвет

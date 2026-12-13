@@ -356,7 +356,7 @@ never Rust discriminants or GPU blend codes. Blend names are `normal`,
 `multiply`, `screen`, `add`, `overlay`, `soft_light`, `color`, `darken`, `lighten`,
 `color_burn`, `linear_burn`, `color_dodge`, `hard_light`, `vivid_light`,
 `linear_light`, `pin_light`, `hard_mix`, `difference`, `exclusion`, `subtract`,
-`divide`, `hue`, `saturation`, `luminosity`, `pass_through`. This version admits
+`divide`, `hue`, `saturation`, `luminosity`, `pass_through`, `add_glow`. This version admits
 pass-through only on stack occurrences. Attachment relationships resolve from stack order at admission:
 `clip` content shares an eligible unclipped base, while `effect` adjustments belong
 to the eligible content below their contiguous chain. Direct targets are paint, image

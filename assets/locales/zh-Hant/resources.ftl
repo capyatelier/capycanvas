@@ -268,6 +268,7 @@ resources-blend-normal = 正常
 resources-blend-multiply = 色彩增值
 resources-blend-screen = 濾色
 resources-blend-add = 相加
+resources-blend-add-glow = 相加（發光）
 resources-blend-overlay = 覆蓋
 resources-blend-soft-light = 柔光
 resources-blend-color = 色彩

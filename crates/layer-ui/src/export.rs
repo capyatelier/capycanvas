@@ -723,6 +723,7 @@ pub fn format_psd_export_change(
         K::Float16PromotedTo32 => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_FLOAT16).to_string(),
         K::LinearBlendSpace => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_LINEAR_BLEND).to_string(),
         K::LargeDocumentPsb => localizer.text(M::COLOR_FEATURES_EXPORT_PSD_LARGE_PSB).to_string(),
+        K::AddGlowAsLinearDodge => with_layer(M::COLOR_FEATURES_EXPORT_PSD_ADD_GLOW),
         K::AlphaChannelLimitDropped { dropped, .. } => {
             let mut args = crate::FluentArgs::new();
             args.set("count", *dropped);

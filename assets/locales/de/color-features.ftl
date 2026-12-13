@@ -424,6 +424,7 @@ color-features-export-psd-filter-below = { $effect } auf { $layer } wird mit den
 color-features-export-psd-filter-below-same = { $effect } wird mit den Ebenen darunter zusammengeführt. Die Originale bleiben ausgeblendet erhalten.
 color-features-export-psd-close-match = { $adjustment } auf { $layer } entspricht dem Ergebnis in Photoshop annähernd.
 color-features-export-psd-close-match-same = { $adjustment } entspricht dem Ergebnis in Photoshop annähernd.
+color-features-export-psd-add-glow = Hinzufügen (Leuchten) auf { $layer } wird als Linear abwedeln (Addieren) gespeichert und kann in Photoshop dunkler wirken.
 color-features-export-psd-linear-blend = 8- und 16-Bit-PSD-Ebenen mischen in Photoshop anders. Farben können leicht abweichen.
 color-features-export-psd-float16 = 16-Bit-Gleitkomma wird als 32-Bit-Gleitkomma gespeichert.
 color-features-export-psd-large-psb = Als Großdokument (.psb) gespeichert.

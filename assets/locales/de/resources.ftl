@@ -268,6 +268,7 @@ resources-blend-normal = Normal
 resources-blend-multiply = Multiplizieren
 resources-blend-screen = Negativ multiplizieren
 resources-blend-add = Hinzufügen
+resources-blend-add-glow = Hinzufügen (Leuchten)
 resources-blend-overlay = Überlagerung
 resources-blend-soft-light = Weiches Licht
 resources-blend-color = Farbe

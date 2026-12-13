@@ -268,6 +268,7 @@ resources-blend-normal = 표준
 resources-blend-multiply = 곱하기
 resources-blend-screen = 스크린
 resources-blend-add = 더하기
+resources-blend-add-glow = 더하기(발광)
 resources-blend-overlay = 오버레이
 resources-blend-soft-light = 소프트 라이트
 resources-blend-color = 색상

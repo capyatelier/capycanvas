@@ -424,6 +424,7 @@ color-features-export-psd-filter-below = { $effect } trên { $layer } được g
 color-features-export-psd-filter-below-same = { $effect } được gộp với các lớp bên dưới. Bản gốc được giữ lại và ẩn đi.
 color-features-export-psd-close-match = { $adjustment } trên { $layer } hiển thị gần giống trong Photoshop.
 color-features-export-psd-close-match-same = { $adjustment } hiển thị gần giống trong Photoshop.
+color-features-export-psd-add-glow = Thêm (phát sáng) trên { $layer } được lưu thành Linear Dodge (Add) và có thể trông tối hơn trong Photoshop.
 color-features-export-psd-linear-blend = Các lớp PSD 8 bit và 16 bit hòa trộn khác đi trong Photoshop. Màu sắc có thể thay đổi nhẹ.
 color-features-export-psd-float16 = Dấu phẩy động 16 bit được lưu thành dấu phẩy động 32 bit.
 color-features-export-psd-large-psb = Được lưu thành Tài liệu lớn (.psb).

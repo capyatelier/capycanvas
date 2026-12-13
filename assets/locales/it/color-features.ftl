@@ -412,6 +412,7 @@ color-features-export-psd-filter-below = { $effect } su { $layer } viene unito a
 color-features-export-psd-filter-below-same = { $effect } viene unito ai livelli sottostanti. Gli originali restano nascosti.
 color-features-export-psd-close-match = { $adjustment } su { $layer } è una corrispondenza ravvicinata in Photoshop.
 color-features-export-psd-close-match-same = { $adjustment } è una corrispondenza ravvicinata in Photoshop.
+color-features-export-psd-add-glow = Aggiungi (bagliore) su { $layer } viene salvato come Scherma lineare (aggiungi) e può apparire più tenue in Photoshop.
 color-features-export-psd-linear-blend = I livelli PSD a 8 e 16 bit si fondono diversamente in Photoshop. I colori possono variare leggermente.
 color-features-export-psd-float16 = La virgola mobile a 16 bit viene salvata a 32 bit.
 color-features-export-psd-large-psb = Salvato come documento grande (.psb).

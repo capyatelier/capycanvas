@@ -846,8 +846,8 @@ Photoshop; another layer refuses it with a reason. Choosing the current mode add
 no undo step. The ctk layer rows read `UiSession::layer_blend_menu` when the
 menu opens.
 `UiCatalog.layer_blends` stays a flat list in code order, so a host that shows a
-plain list sends its index as the code; Pass Through has the last code, and the
-Properties panel's list leaves it out for layers other than groups.
+plain list sends its index as the code; the Properties panel's list leaves out
+Pass Through for layers other than groups.
 
 ## Settings and native flows
 

@@ -281,6 +281,13 @@ pub struct DeliveryMetadataBlocks {
     pub xmp: Option<Vec<u8>>,
 }
 
+pub fn exif_software(exif_bytes: &[u8]) -> Option<String> {
+    let found = exif::read_block(exif_bytes).ok()?;
+    let entry = found.directories.image.into_iter().find(|e| e.tag == exif::SOFTWARE)?;
+    let text = entry.value.split(|b| *b == 0).next()?;
+    Some(String::from_utf8_lossy(text).into_owned())
+}
+
 pub fn collect_metadata_blocks(
     exif_bytes: Option<&[u8]>,
     xmp: Option<Vec<u8>>,

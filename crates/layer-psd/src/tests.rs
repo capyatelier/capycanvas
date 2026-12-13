@@ -430,6 +430,43 @@ fn all_24_exact_blend_modes_and_3_substituted_modes_map_accurately() {
     }));
 }
 
+pub(crate) fn exif_software_block(software: &str) -> Vec<u8> {
+    let text = [software.as_bytes(), b"\0"].concat();
+    let mut exif = b"II*\0\x08\0\0\0\x01\0\x31\x01\x02\0".to_vec();
+    exif.extend_from_slice(&(text.len() as u32).to_le_bytes());
+    exif.extend_from_slice(&26u32.to_le_bytes());
+    exif.extend_from_slice(&0u32.to_le_bytes());
+    exif.extend_from_slice(&text);
+    exif
+}
+
+#[test]
+fn linear_dodge_is_add_glow_only_in_files_paint_tool_sai_saved_last() {
+    let mut builder = PsdBuilder::new(2, 2);
+    builder.begin_group(GroupSpec { blend_mode: BlendMode::LinearDodge, ..GroupSpec::new("Lights") });
+    let mut light = LayerSpec::new("Light", 0, 0, 2, 2, PixelData::Rgba8(vec![128; 16]));
+    light.blend_mode = BlendMode::LinearDodge;
+    builder.push_layer(light);
+    builder.end_group().unwrap();
+    builder.composite(PixelData::Rgba8(vec![128; 16]));
+    let photoshop = PsdFile::from_bytes(&builder.to_bytes().unwrap()).unwrap();
+    let mut sai = photoshop.clone();
+    sai.resources.retain(|r| r.id != res_ids::VERSION_INFO);
+    sai.resources.push(ImageResource::new(res_ids::EXIF, exif_software_block("PaintTool SAI 1.0")));
+    let mut resaved = sai.clone();
+    resaved.resources.push(psd_format::resources::version_info_resource(true));
+    let mut other = photoshop.clone();
+    other.resources.retain(|r| r.id != res_ids::VERSION_INFO);
+    other.resources.push(ImageResource::new(res_ids::EXIF, exif_software_block("GIMP 2.10")));
+    for (file, expected) in [(&photoshop, LayerBlend::Add), (&sai, LayerBlend::AddGlow), (&resaved, LayerBlend::Add), (&other, LayerBlend::Add)] {
+        let outcome = default_import(&file.to_bytes().unwrap());
+        assert!(outcome.report.is_clean());
+        let mut blends: Vec<_> = outcome.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.blend)).collect();
+        blends.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(blends, [("Light".to_string(), expected), ("Lights".to_string(), expected)]);
+    }
+}
+
 #[test]
 fn depths_16bit_full_range_gray_and_32bit_float_hdr_preserve_values() {
     let mut b16 = PsdBuilder::new(2, 1).depth(16);

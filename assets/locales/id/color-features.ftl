@@ -787,6 +787,7 @@ color-features-export-psd-filter-below = { $effect } pada { $layer } digabungkan
 color-features-export-psd-filter-below-same = { $effect } digabungkan dengan lapisan di bawahnya. Aslinya tetap disimpan dalam keadaan tersembunyi.
 color-features-export-psd-close-match = { $adjustment } pada { $layer } sangat mirip di Photoshop.
 color-features-export-psd-close-match-same = { $adjustment } sangat mirip di Photoshop.
+color-features-export-psd-add-glow = Tambah (Pendar) pada { $layer } disimpan sebagai Linear Dodge (Add) dan bisa tampak lebih redup di Photoshop.
 color-features-export-psd-linear-blend = Lapisan PSD 8-bit dan 16-bit bercampur secara berbeda di Photoshop. Warna dapat sedikit bergeser.
 color-features-export-psd-float16 = Float 16-bit disimpan sebagai float 32-bit.
 color-features-export-psd-large-psb = Disimpan sebagai Dokumen Besar (.psb).

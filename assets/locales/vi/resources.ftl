@@ -268,6 +268,7 @@ resources-blend-normal = Bình thường
 resources-blend-multiply = Nhân
 resources-blend-screen = Màn hình
 resources-blend-add = Thêm
+resources-blend-add-glow = Thêm (phát sáng)
 resources-blend-overlay = Lớp phủ
 resources-blend-soft-light = Ánh sáng mềm
 resources-blend-color = Màu

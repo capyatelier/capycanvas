@@ -9,6 +9,7 @@ pub(super) const ORIENTATION: u16 = 0x0112;
 pub(super) const X_RESOLUTION: u16 = 0x011a;
 pub(super) const Y_RESOLUTION: u16 = 0x011b;
 pub(super) const RESOLUTION_UNIT: u16 = 0x0128;
+pub(super) const SOFTWARE: u16 = 0x0131;
 pub(super) const ARTIST: u16 = 0x013b;
 pub(super) const COPYRIGHT: u16 = 0x8298;
 pub(super) const PIXEL_X: u16 = 0xa002;
@@ -21,7 +22,7 @@ const GPS_IFD: u16 = 0x8825;
 const INTEROP_IFD: u16 = 0xa005;
 const MAKER_NOTE: u16 = 0x927c;
 /// Description, make, model, software, date and time, artist and copyright.
-const TEXT_TAGS: [u16; 7] = [0x010e, 0x010f, 0x0110, 0x0131, 0x0132, ARTIST, COPYRIGHT];
+const TEXT_TAGS: [u16; 7] = [0x010e, 0x010f, 0x0110, SOFTWARE, 0x0132, ARTIST, COPYRIGHT];
 const MAX_ENTRIES: usize = 1024;
 const INVALID: &str = "Invalid Exif directory";
 

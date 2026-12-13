@@ -1,6 +1,6 @@
 use crate::report::SubstitutedBlend;
 use layer_core::LayerBlend;
-use psd_format::{BlendMode, ColorMode, SectionType};
+use psd_format::{BlendMode, ColorMode, PsdFile, SectionType, resources::ids as res_ids};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlendClassification {
@@ -9,7 +9,16 @@ pub enum BlendClassification {
     Substituted { fallback: LayerBlend, original: SubstitutedBlend },
 }
 
-pub fn classify_blend_mode(mode: BlendMode) -> BlendClassification {
+pub fn linear_dodge_blend(file: &PsdFile) -> LayerBlend {
+    let paint_tool_sai = file.resource(res_ids::VERSION_INFO).is_none()
+        && file
+            .resource(res_ids::EXIF)
+            .and_then(|exif| layer_color::photo::exif_software(&exif.data))
+            .is_some_and(|software| software.starts_with("PaintTool SAI"));
+    if paint_tool_sai { LayerBlend::AddGlow } else { LayerBlend::Add }
+}
+
+pub fn classify_blend_mode(mode: BlendMode, linear_dodge: LayerBlend) -> BlendClassification {
     match mode {
         BlendMode::PassThrough => BlendClassification::PassThrough,
         BlendMode::Normal => BlendClassification::Exact(LayerBlend::Normal),
@@ -28,7 +37,7 @@ pub fn classify_blend_mode(mode: BlendMode) -> BlendClassification {
         BlendMode::Lighten => BlendClassification::Exact(LayerBlend::Lighten),
         BlendMode::Screen => BlendClassification::Exact(LayerBlend::Screen),
         BlendMode::ColorDodge => BlendClassification::Exact(LayerBlend::ColorDodge),
-        BlendMode::LinearDodge => BlendClassification::Exact(LayerBlend::Add),
+        BlendMode::LinearDodge => BlendClassification::Exact(linear_dodge),
         BlendMode::LighterColor => BlendClassification::Substituted {
             fallback: LayerBlend::Lighten,
             original: SubstitutedBlend::LighterColor,
@@ -81,7 +90,8 @@ pub fn is_special_fill_opacity_blend(blend: LayerBlend) -> bool {
         | LayerBlend::Hue
         | LayerBlend::Saturation
         | LayerBlend::Luminosity
-        | LayerBlend::PassThrough => false,
+        | LayerBlend::PassThrough
+        | LayerBlend::AddGlow => false,
     }
 }
 
@@ -112,6 +122,7 @@ pub fn blend_display_name(blend: LayerBlend) -> &'static str {
         LayerBlend::Saturation => "Saturation",
         LayerBlend::Luminosity => "Luminosity",
         LayerBlend::PassThrough => "Pass Through",
+        LayerBlend::AddGlow => "Add (Glow)",
     }
 }
 

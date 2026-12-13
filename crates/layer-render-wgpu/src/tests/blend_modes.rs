@@ -59,7 +59,7 @@ pub(super) fn blend(s: Rgb, d: Rgb, mode: LayerBlend, float: bool, w: Rgb, space
         B::Normal => s,
         B::Multiply => each(&|s, d| s * d),
         B::Screen => each(&|s, d| if float { s + d - s.min(1.) * d.min(1.) } else { s + d - s * d }),
-        B::Add => each(&|s, d| if float { s + d } else { (s + d).min(1.) }),
+        B::Add | B::AddGlow => each(&|s, d| if float { s + d } else { (s + d).min(1.) }),
         B::Overlay => each(&|s, d| hard_light(d, s)),
         B::SoftLight if space == BlendSpace::Perceptual => each(&|s, d| {
             if s > 0.5 { 2. * d * (1. - s) + d.sqrt() * (2. * s - 1.) } else { 2. * d * s + d * d * (1. - 2. * s) }
@@ -116,10 +116,24 @@ pub(super) fn combine(form: Form, s: Rgb, sa: f64, dst: Rgba, b: Rgb) -> Rgba {
         }
     }
 }
+fn add_glow(form: Form, s: Rgb, sa: f64, dst: Rgba, float: bool) -> Rgba {
+    let (a, weight) = match form {
+        Form::Composite => ((sa + dst[3]).min(1.), 1.),
+        Form::Clip => (dst[3], dst[3]),
+    };
+    let rgb: Rgb = std::array::from_fn(|i| {
+        let sum = dst[i] + s[i] * sa * weight;
+        if float { sum } else { sum.min(a) }
+    });
+    [rgb[0], rgb[1], rgb[2], a]
+}
 /// The reference result and its range under operand perturbations of a few
 /// f32 ulps, which is where branches and divisions are ill-conditioned.
 #[allow(clippy::too_many_arguments)] // The reference's operands.
 fn expected(form: Form, s: Rgb, sa: f64, dst: Rgba, mode: LayerBlend, float: bool, w: Rgb, space: BlendSpace) -> [Rgba; 2] {
+    if mode == LayerBlend::AddGlow {
+        return [add_glow(form, s, sa, dst, float); 2];
+    }
     let d = straight(dst);
     let nudge = |c: Rgb, k: f64| c.map(|v| v + k * (v.abs() * 2e-6 + 1e-7));
     let mut range = [[f64::INFINITY; 4], [f64::NEG_INFINITY; 4]];
@@ -467,6 +481,30 @@ fn reduced_blend_modes_match_the_reference_at_every_depth() {
             }
         }
     }
+}
+
+#[test]
+fn add_glow_adds_a_light_at_its_coverage_like_paint_tool_sai() {
+    let byte = |c: [u8; 4]| c.map(|v| f32::from(v) / 255.);
+    let mut document = drawing(SampleDepth::U8, BlendSpace::Perceptual);
+    let light = paint(&mut document, "Light", source(SampleDepth::U8, |_, _| byte([255, 219, 93, 131])));
+    let panel = paint(&mut document, "Panel", source(SampleDepth::U8, |x, _| byte([124, 24, 59, if x < 32 { 255 } else { 128 }])));
+    let paper = *document.scene().order().last().unwrap();
+    document.artwork.occurrences.get_mut(paper).unwrap().visible = false;
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    let mut check = |blend, attachment, expected: [[f64; 4]; 2]| {
+        let occurrence = document.artwork.occurrences.get_mut(light).unwrap();
+        (occurrence.blend, occurrence.attachment) = (blend, attachment);
+        set_entries(&mut document, vec![light, panel, paper]);
+        let pixels = crate::test_support::settled_pixels(&mut r, &document);
+        for (x, expected) in [8, 40].into_iter().zip(expected) {
+            let actual = pixels[8 * EXTENT[0] as usize + x].map(|v| v * 255.);
+            assert!(actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= 1.), "{blend:?} {attachment:?} at x={x}: {actual:?} is not {expected:?}");
+        }
+    };
+    check(LayerBlend::Add, layer_core::Attachment::None, [[191.3, 136.51, 106.78, 255.], [161.27, 124.55, 77.39, 193.24]]);
+    check(LayerBlend::AddGlow, layer_core::Attachment::None, [[255., 136.51, 106.78, 255.], [193.24, 124.55, 77.39, 255.]]);
+    check(LayerBlend::AddGlow, layer_core::Attachment::Clip, [[255., 136.51, 106.78, 255.], [128., 68.52, 53.6, 128.]]);
 }
 
 #[test]

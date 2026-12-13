@@ -14,6 +14,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | Source | Drawing |
 | --- | --- |
 | Pixel layers, groups, Pass Through, opacity, 24 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. |
+| Linear Dodge (Add) in a file PaintTool SAI saved last (EXIF Software, no Photoshop version record) | Add (Glow). |
 | 8- and 16-bit RGB or Gray | Perceptual documents of the same depth. 16-bit samples are stored 0–65535. |
 | 32-bit | Float, Linear light. |
 | Adobe RGB, sRGB, Display P3, ProPhoto, no profile | The same working space; RGB with no profile is sRGB. |
@@ -50,12 +51,12 @@ Compare, flattened-preview, report and layer-note behaviour.
   original that is moved, resized or a `ResizableOriginalMipmap` reports as a
   transformed layer without stored pixels.
 - **Layer properties and blend modes.** All 28 Clip Studio blend modes map to
-  `BlendMode` (Glow Dodge `10` and Add (Glow) `12` map to Color Dodge / Linear
-  Dodge with `TransparencyShapesLayerOff` reported; unknown modes substitute
-  with a report item). Opacity (`0..=256` scaled to `0..=255`), clipping,
-  visibility, full and alpha locks (`LayerLock`), linked/disabled masks and
-  palette color (`lclr`) carry over. Draft layers (`OutputAttribute != 0`) keep
-  their visibility and report under Converted.
+  Capy blend modes (Glow Dodge `10` maps to Color Dodge with
+  `TransparencyShapesLayerOff` reported, Add (Glow) `12` to Add (Glow); unknown
+  modes substitute with a report item). Opacity (`0..=256` scaled to `0..=255`),
+  clipping, visibility, full and alpha locks (`LayerLock`), linked/disabled masks
+  and palette color (`lclr`) carry over. Draft layers (`OutputAttribute != 0`)
+  keep their visibility and report under Converted.
 - **Animation.** Each animation folder shows one cel and hides the rest: the
   cel its `TrackActionMixer2` cel curve exposes at `TimeLine.CurrentFrame`, or
   its first cel when the track can't be read. The timeline itself counts in the
@@ -103,7 +104,7 @@ Compare, flattened-preview, report and layer-note behaviour.
 
 - **Dialog:** the Size, Color and Comparison pages hide for PSD. **Changes in
   PSD** lists what is merged, saved as pixels or blends differently, or reports
-  "Everything is kept as layers."
+  "Everything is kept as layers." Add (Glow) saves as Linear Dodge (Add).
 - **Depth and PSB:** 16-bit float writes as 32-bit float. Drawings exceeding
   30,000 pixels on a side or an estimated 2 GB choose `.psb` before the save
   dialog opens so the suggested extension matches.

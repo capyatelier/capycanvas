@@ -268,6 +268,7 @@ resources-blend-normal = ปกติ
 resources-blend-multiply = คูณ
 resources-blend-screen = สกรีน
 resources-blend-add = เพิ่ม
+resources-blend-add-glow = เพิ่ม (เรืองแสง)
 resources-blend-overlay = ซ้อนทับ
 resources-blend-soft-light = แสงนุ่ม
 resources-blend-color = สี

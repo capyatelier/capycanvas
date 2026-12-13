@@ -38,10 +38,11 @@ fn nondefault(mut instance: EffectInstance) -> EffectInstance {
     instance
 }
 
-fn occurrence(artwork: &mut Artwork, content: OccurrenceContent, name: &str) {
+fn occurrence(artwork: &mut Artwork, content: OccurrenceContent, name: &str) -> OccurrenceHandle {
     let handle = artwork.occurrences.insert(PortableId::random(), Occurrence::new(content, name)).unwrap();
     let stack = artwork.compositions.get(artwork.root).unwrap().result;
     artwork.stacks.get_mut(stack).unwrap().entries.push(handle);
+    handle
 }
 
 fn effect(artwork: &mut Artwork, instance: EffectInstance, name: &str) {
@@ -114,7 +115,8 @@ pub(super) fn generate(directory: &Path) {
         let mut path = PathItem::new(ItemId(1), Arc::new(shape.geometry().unwrap()), Arc::new(Style::new(vec![PaintEntry::Stroke(stroke)])));
         path.shape = Some(Arc::new(shape));
         let vector = layers.vectors.insert(PortableId::random(), VectorObject::from_records(vec![Record::Path(path)])).unwrap();
-        occurrence(&mut layers, OccurrenceContent::Vector(vector), "Live shape and miter limit");
+        let shape = occurrence(&mut layers, OccurrenceContent::Vector(vector), "Live shape, miter limit and Add (Glow)");
+        layers.occurrences.get_mut(shape).unwrap().blend = crate::LayerBlend::AddGlow;
     }
     let selection = layers.selections.insert(PortableId::random(), SavedSelection {selection:Selection::pixels(Arc::new(SelectionPixels::new([8,1], [0,0,8,1], vec![0x43214321]).unwrap()))}).unwrap();
     occurrence(&mut layers, OccurrenceContent::Selection(selection), "Packed coverage");

@@ -1,6 +1,6 @@
 use crate::adjustments::{ExportCloseMatch, ExportEffectClassification, classify_export_effect};
 use layer_core::{
-    Artwork, BlendSpace, CoverageHandle, OccurrenceContent, OccurrenceHandle, PortableId, Reach,
+    Artwork, BlendSpace, CoverageHandle, LayerBlend, OccurrenceContent, OccurrenceHandle, PortableId, Reach,
     RulerGeometry, SceneIndex, SceneView, StackHandle,
     color::{LayerColorMode, SampleDepth},
     output_support,
@@ -61,6 +61,7 @@ pub enum ExportChangeKind {
     Float16PromotedTo32,
     LinearBlendSpace,
     LargeDocumentPsb,
+    AddGlowAsLinearDodge,
     AlphaChannelLimitDropped {
         dropped: usize,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -672,6 +673,14 @@ impl<'a> Analyzer<'a> {
             if matches!(occ.content, OccurrenceContent::Selection(_)) {
                 self.selections.push(h);
                 continue;
+            }
+
+            if occ.blend == LayerBlend::AddGlow {
+                self.items.push(ExportChangeItem {
+                    kind: ExportChangeKind::AddGlowAsLinearDodge,
+                    layer_id: self.layer_id(h),
+                    layer_name: Some(occ.name.to_string()),
+                });
             }
 
             if occ.attachment == layer_core::Attachment::Effect {

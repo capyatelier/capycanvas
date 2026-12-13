@@ -421,6 +421,7 @@ color-features-export-psd-filter-below = { $layer } の { $effect } は下のレ
 color-features-export-psd-filter-below-same = { $effect } は下のレイヤーと統合されます。元のレイヤーは非表示で残ります。
 color-features-export-psd-close-match = { $layer } の { $adjustment } は Photoshop で近い見た目になります。
 color-features-export-psd-close-match-same = { $adjustment } は Photoshop で近い見た目になります。
+color-features-export-psd-add-glow = { $layer } の加算（発光）は覆い焼き（リニア）- 加算として保存され、Photoshop では暗く見えることがあります。
 color-features-export-psd-linear-blend = 8 / 16 ビット PSD レイヤーは Photoshop で合成方法が異なるため、色がわずかに変化することがあります。
 color-features-export-psd-float16 = 16 ビット浮動小数点は 32 ビット浮動小数点として保存されます。
 color-features-export-psd-large-psb = ビッグドキュメント（.psb）として保存されます。

@@ -424,6 +424,7 @@ color-features-export-psd-filter-below = { $effect } em { $layer } é mesclado c
 color-features-export-psd-filter-below-same = { $effect } é mesclado com as camadas abaixo. Os originais permanecem ocultos.
 color-features-export-psd-close-match = { $adjustment } em { $layer } é uma correspondência próxima no Photoshop.
 color-features-export-psd-close-match-same = { $adjustment } é uma correspondência próxima no Photoshop.
+color-features-export-psd-add-glow = Adicionar (brilho) em { $layer } é salvo como Subexposição linear (adicionar) e pode parecer mais fraco no Photoshop.
 color-features-export-psd-linear-blend = Camadas PSD de 8 e 16 bits se mesclam de forma diferente no Photoshop. As cores podem variar um pouco.
 color-features-export-psd-float16 = Ponto flutuante de 16 bits é salvo como ponto flutuante de 32 bits.
 color-features-export-psd-large-psb = Salvo como Documento Grande (.psb).

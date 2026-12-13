@@ -5,7 +5,7 @@ use crate::{
     inventory::{
         BlendClassification, LayerBlockKind, ResourceKind, SectionClassification,
         blend_display_name, classify_blend_mode, classify_layer_block, classify_resource,
-        classify_section_type, is_special_fill_opacity_blend,
+        classify_section_type, is_special_fill_opacity_blend, linear_dodge_blend,
     },
     limits::{
         PsdImportLimits, check_cancelled, effective_memory_budget, estimate_merged_working_bytes, max_kept_group_depth,
@@ -1506,6 +1506,7 @@ fn import_parsed_file_with_clip_extras(
             artwork: &mut artwork,
             report: &mut report,
             clip_extras,
+            linear_dodge: linear_dodge_blend(file),
             max_depth: max_kept_group_depth(limits),
             budget_bytes,
             max_dim,
@@ -1608,6 +1609,7 @@ struct TreeBuildContext<'a> {
     artwork: &'a mut Artwork,
     report: &'a mut ImportReport,
     clip_extras: &'a [Vec<crate::clip::map::ClipLayerExtra>],
+    linear_dodge: LayerBlend,
     max_depth: usize,
     budget_bytes: u64,
     max_dim: u32,
@@ -1615,6 +1617,14 @@ struct TreeBuildContext<'a> {
 }
 
 impl TreeBuildContext<'_> {
+    fn classify_blend(&self, mode: psd_format::BlendMode, layer_idx: usize) -> BlendClassification {
+        let add_glow = self
+            .clip_extras
+            .get(layer_idx)
+            .is_some_and(|extras| extras.contains(&crate::clip::map::ClipLayerExtra::AddGlow));
+        classify_blend_mode(mode, if add_glow { LayerBlend::AddGlow } else { self.linear_dodge })
+    }
+
     fn build_root_layers(&mut self) -> Result<Vec<OccurrenceHandle>, PsdImportError> {
         let mut frame_stack: Vec<Vec<BuiltNode>> = vec![Vec::new()];
 
@@ -1692,7 +1702,7 @@ impl TreeBuildContext<'_> {
             .section_divider()
             .and_then(|sd| sd.blend_mode)
             .unwrap_or(rec.blend_mode);
-        let (mut blend, is_pass_through) = match classify_blend_mode(divider_blend) {
+        let (mut blend, is_pass_through) = match self.classify_blend(divider_blend, layer_idx) {
             BlendClassification::PassThrough => (LayerBlend::PassThrough, true),
             BlendClassification::Exact(b) => (b, false),
             BlendClassification::Substituted { fallback, original } => {
@@ -1839,7 +1849,8 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::ToneEffect
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::DamagedMask
-                    | ClipLayerExtra::Draft => None,
+                    | ClipLayerExtra::Draft
+                    | ClipLayerExtra::AddGlow => None,
                 };
                 if let Some(kind) = skip_kind {
                     self.report.push_layer(kind, None, name, hidden);
@@ -1851,7 +1862,7 @@ impl TreeBuildContext<'_> {
         let canvas_size = [self.file.header.width, self.file.header.height];
         let has_pixels = layer_has_stored_pixels(rec);
 
-        let blend = match classify_blend_mode(rec.blend_mode) {
+        let blend = match self.classify_blend(rec.blend_mode, layer_idx) {
             BlendClassification::Exact(b) => b,
             BlendClassification::PassThrough => LayerBlend::Normal,
             BlendClassification::Substituted { fallback, original } => {

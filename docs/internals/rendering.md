@@ -745,9 +745,10 @@ profiled delivery is a separate output conversion and is still being integrated.
 
 ## Blend modes
 
-`LayerBlend` has 24 pixel blend modes and Pass Through for groups. Each variant's discriminant is its *code*: Normal,
-Multiply, Screen, Add, Overlay, Soft Light and Color are 0 to 6, and Darken to
-Luminosity follow from 7. Documents store the variant name, not the code.
+`LayerBlend` has 25 pixel blend modes and Pass Through for groups. Each variant's discriminant is its *code*: Normal,
+Multiply, Screen, Add, Overlay, Soft Light and Color are 0 to 6, Darken to
+Luminosity follow from 7, Pass Through is 24 and Add (Glow) 25. Documents store
+the variant name, not the code.
 `LayerBlend::MENU` groups the modes as Photoshop does (Normal, darken, lighten,
 contrast, inversion and component modes) for the menus described in
 [shared UI](../ui/shared-ui.md#layer-blend-menu).
@@ -792,6 +793,7 @@ documents leave them out of their menus; a layer that already uses one keeps it.
 | --- | --- | --- |
 | Normal, Multiply, Darken, Lighten, Difference | Unbounded | Unbounded |
 | Add | At most 1 | Unbounded |
+| Add (Glow) | At most the result's coverage | Unbounded |
 | Subtract, Linear Burn | At least 0 | At least 0 |
 | Linear Light | Clamped to [0, 1] | At least 0 |
 | Pin Light | Clamped to [0, 1] | Unbounded |
@@ -807,6 +809,11 @@ Photoshop's threshold of Vivid Light. The component modes use W3C `SetLum`,
 `SetSat` and `ClipColor` with the luma weights of the document's primaries (the Y
 row of their XYZ matrix). Bit 8 selects Rec. 601 weights, for Photoshop parity
 on encoded values in the Perceptual space.
+
+Add (Glow) is PaintTool SAI's and Clip Studio's additive light: it adds the
+source's premultiplied color, so a faint light still brightens fully where it
+is painted. Over a backdrop the coverages add, at most 1; clipped, the source
+adds `s·sa·da` to the base and keeps the base's coverage.
 
 **Existing documents.** These rules change how some saved documents look:
 - Color layers weigh luminance by the document's primaries instead of Rec. 601,
