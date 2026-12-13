@@ -468,6 +468,31 @@ fn linear_dodge_is_add_glow_only_in_files_paint_tool_sai_saved_last() {
 }
 
 #[test]
+fn dodges_with_transparency_shapes_off_import_as_glow_modes_with_fill_as_opacity() {
+    let mut builder = PsdBuilder::new(2, 2);
+    for (name, blend_mode, opacity, fill) in
+        [("Light", BlendMode::LinearDodge, 255, Some(128)), ("Spark", BlendMode::ColorDodge, 200, None)]
+    {
+        let mut layer = LayerSpec::new(name, 0, 0, 2, 2, PixelData::Rgba8(vec![128; 16]));
+        layer.blend_mode = blend_mode;
+        layer.opacity = opacity;
+        layer.fill_opacity = fill;
+        layer.extra_blocks.push(TaggedBlock::transparency_shapes(false));
+        builder.push_layer(layer);
+    }
+    builder.composite(PixelData::Rgba8(vec![128; 16]));
+    let outcome = default_import(&builder.to_bytes().unwrap());
+    assert!(outcome.report.is_clean(), "{:?}", outcome.report.items);
+    let mut layers: Vec<_> =
+        outcome.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.blend, o.opacity)).collect();
+    layers.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(layers, [
+        ("Light".to_string(), LayerBlend::AddGlow, f32::from(128u8) / 255.0),
+        ("Spark".to_string(), LayerBlend::GlowDodge, f32::from(200u8) / 255.0),
+    ]);
+}
+
+#[test]
 fn depths_16bit_full_range_gray_and_32bit_float_hdr_preserve_values() {
     let mut b16 = PsdBuilder::new(2, 1).depth(16);
     let px16 = vec![65535u16, 32768, 0, 65535, 1000, 2000, 3000, 65535];

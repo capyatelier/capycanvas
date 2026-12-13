@@ -10,7 +10,7 @@ use crate::{
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::{
-    BlendSpace, LayerBlend,
+    BlendSpace,
     raster::TILE_SIZE,
     color::{
         ColorProfile, DocumentColor, RgbSpace, SampleDepth,
@@ -60,7 +60,6 @@ pub enum ClipLayerExtra {
     ThreeDWithoutPixels,
     TransformedWithoutPixels,
     UnsupportedAdjustment(&'static str),
-    Blend(LayerBlend),
 }
 
 pub struct BuiltClipPsd {
@@ -410,8 +409,8 @@ fn collect_ordered_layers(meta: &ClipMetadata, max_layers: usize) -> Result<Vec<
     Ok(out)
 }
 
-fn map_blend_mode(composite: i64) -> BlendMode {
-    match composite {
+fn map_blend_mode(composite: i64) -> (BlendMode, bool) {
+    let mode = match composite {
         0 => BlendMode::Normal, 1 => BlendMode::Darken, 2 => BlendMode::Multiply, 3 => BlendMode::ColorBurn,
         4 => BlendMode::LinearBurn, 5 => BlendMode::Subtract, 6 => BlendMode::DarkerColor, 7 => BlendMode::Lighten,
         8 => BlendMode::Screen, 9 | 10 => BlendMode::ColorDodge, 11 | 12 => BlendMode::LinearDodge,
@@ -420,7 +419,8 @@ fn map_blend_mode(composite: i64) -> BlendMode {
         21 => BlendMode::Difference, 22 => BlendMode::Exclusion, 23 => BlendMode::Hue, 24 => BlendMode::Saturation,
         25 => BlendMode::Color, 26 => BlendMode::Luminosity, 30 => BlendMode::PassThrough, 36 => BlendMode::Divide,
         _ => BlendMode::Unknown(*b"csp?"),
-    }
+    };
+    (mode, matches!(composite, 10 | 12))
 }
 
 fn utf16be_prefixed(name: &str) -> Vec<u8> {
@@ -1042,12 +1042,7 @@ fn build_layer_record(
         BitmapLookup::Absent => {}
     }
 
-    let blend_mode = map_blend_mode(layer.composite);
-    match layer.composite {
-        10 => extras.push(ClipLayerExtra::Blend(LayerBlend::GlowDodge)),
-        12 => extras.push(ClipLayerExtra::Blend(LayerBlend::AddGlow)),
-        _ => {}
-    }
+    let (blend_mode, tsly_off) = map_blend_mode(layer.composite);
     let opacity = clip_opacity(layer);
     let (locked_edit, locked_alpha) = ((layer.lock & 1) != 0, (layer.lock & 16) != 0);
     let mut flags = LayerFlags(0);
@@ -1066,6 +1061,7 @@ fn build_layer_record(
     let lspf = (u32::from(locked_edit) << 31) | u32::from(locked_alpha);
     blocks.push(TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec()));
     blocks.push(TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)));
+    if tsly_off { blocks.push(TaggedBlock::new(*b"tsly", vec![0, 0, 0, 0])); }
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
         if has_enabled_effect(ei, "EffectEdge") { extras.push(ClipLayerExtra::BorderEffect); }

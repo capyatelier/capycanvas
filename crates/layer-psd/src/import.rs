@@ -19,7 +19,7 @@ use crate::{
         DocumentExtrasCounts, ImportReport, PsdImportOutcome, ReportKind, SavedComposite,
     },
     smart::{SmartFilterCache, SmartFilterMaskLookup},
-    styles::inspect_layer_effects_and_blending,
+    styles::{LayerEffectsAndBlendInfo, inspect_layer_effects_and_blending},
     text::extract_text_fonts,
     vector::{fill_shows_outside_path, is_shape_layer, parse_vector_mask, try_build_vector_shape},
 };
@@ -1617,12 +1617,17 @@ struct TreeBuildContext<'a> {
 }
 
 impl TreeBuildContext<'_> {
-    fn classify_blend(&self, mode: psd_format::BlendMode, layer_idx: usize) -> BlendClassification {
-        let clip_blend = self.clip_extras.get(layer_idx).into_iter().flatten().find_map(|extra| match extra {
-            crate::clip::map::ClipLayerExtra::Blend(blend) => Some(*blend),
-            _ => None,
-        });
-        clip_blend.map_or_else(|| classify_blend_mode(mode, self.linear_dodge), BlendClassification::Exact)
+    fn classify_blend(&self, mode: psd_format::BlendMode, info: &mut LayerEffectsAndBlendInfo) -> BlendClassification {
+        let glow = match mode {
+            psd_format::BlendMode::LinearDodge => LayerBlend::AddGlow,
+            psd_format::BlendMode::ColorDodge => LayerBlend::GlowDodge,
+            _ => return classify_blend_mode(mode, self.linear_dodge),
+        };
+        if std::mem::take(&mut info.transparency_shapes_layer_off) {
+            BlendClassification::Exact(glow)
+        } else {
+            classify_blend_mode(mode, self.linear_dodge)
+        }
     }
 
     fn build_root_layers(&mut self) -> Result<Vec<OccurrenceHandle>, PsdImportError> {
@@ -1702,7 +1707,8 @@ impl TreeBuildContext<'_> {
             .section_divider()
             .and_then(|sd| sd.blend_mode)
             .unwrap_or(rec.blend_mode);
-        let (mut blend, is_pass_through) = match self.classify_blend(divider_blend, layer_idx) {
+        let mut effects_info = inspect_layer_effects_and_blending(rec);
+        let (mut blend, is_pass_through) = match self.classify_blend(divider_blend, &mut effects_info) {
             BlendClassification::PassThrough => (LayerBlend::PassThrough, true),
             BlendClassification::Exact(b) => (b, false),
             BlendClassification::Substituted { fallback, original } => {
@@ -1716,7 +1722,6 @@ impl TreeBuildContext<'_> {
             }
         };
 
-        let effects_info = inspect_layer_effects_and_blending(rec);
         let fill_opacity = f32::from(rec.fill_opacity()) / 255.0;
         let base_opacity = f32::from(rec.opacity) / 255.0;
 
@@ -1849,8 +1854,7 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::ToneEffect
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::DamagedMask
-                    | ClipLayerExtra::Draft
-                    | ClipLayerExtra::Blend(_) => None,
+                    | ClipLayerExtra::Draft => None,
                 };
                 if let Some(kind) = skip_kind {
                     self.report.push_layer(kind, None, name, hidden);
@@ -1862,7 +1866,8 @@ impl TreeBuildContext<'_> {
         let canvas_size = [self.file.header.width, self.file.header.height];
         let has_pixels = layer_has_stored_pixels(rec);
 
-        let blend = match self.classify_blend(rec.blend_mode, layer_idx) {
+        let mut effects_info = inspect_layer_effects_and_blending(rec);
+        let blend = match self.classify_blend(rec.blend_mode, &mut effects_info) {
             BlendClassification::Exact(b) => b,
             BlendClassification::PassThrough => LayerBlend::Normal,
             BlendClassification::Substituted { fallback, original } => {
@@ -1879,7 +1884,6 @@ impl TreeBuildContext<'_> {
         let base_opacity = f32::from(rec.opacity) / 255.0;
         let fill_opacity = f32::from(rec.fill_opacity()) / 255.0;
         let opacity = self.resolve_opacity(base_opacity, fill_opacity, blend, occ_id, &name, hidden);
-        let effects_info = inspect_layer_effects_and_blending(rec);
 
         let has_text = rec.block(b"TySh").is_some() || rec.block(b"tySh").is_some();
         let has_smart = rec.block(b"SoLd").is_some()
@@ -2413,6 +2417,9 @@ impl TreeBuildContext<'_> {
     ) -> f32 {
         if fill_opacity >= 1.0 - 1e-4 {
             return base_opacity.clamp(0.0, 1.0);
+        }
+        if matches!(blend, LayerBlend::AddGlow | LayerBlend::GlowDodge) && base_opacity >= 1.0 - 1e-4 {
+            return fill_opacity.clamp(0.0, 1.0);
         }
         if is_special_fill_opacity_blend(blend) {
             self.report.push_layer(

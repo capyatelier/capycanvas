@@ -2633,31 +2633,40 @@ fn exported_gradients_reimport_with_the_same_straight_ramp() {
 }
 
 #[test]
-fn glow_modes_save_as_photoshop_dodges_and_say_so() {
+fn glow_modes_round_trip_as_photoshop_dodges_with_transparency_shapes_off() {
     let mut artwork = Artwork::new([4, 4]).unwrap();
     artwork.compositions.get_mut(artwork.root).unwrap().blend = BlendSpace::Perceptual;
     let color = artwork.compositions.get(artwork.root).unwrap().color;
-    let mut layer = |name: &str, blend| {
+    let light_opacity = f32::from(102u8) / 255.0;
+    let mut layer = |name: &str, blend, opacity| {
         let ph = artwork.paint.insert(PortableId::random(), solid_paint_source([4, 4], color, [1.0, 0.8, 0.4, 0.5])).unwrap();
         let mut occurrence = Occurrence::new(OccurrenceContent::Paint(ph), name);
         occurrence.blend = blend;
+        occurrence.opacity = opacity;
         artwork.occurrences.insert(PortableId::random(), occurrence).unwrap()
     };
-    let (light, spark) = (layer("Light", LayerBlend::AddGlow), layer("Spark", LayerBlend::GlowDodge));
+    let (light, spark) = (layer("Light", LayerBlend::AddGlow, light_opacity), layer("Spark", LayerBlend::GlowDodge, 1.0));
     let root_stack = artwork.compositions.get(artwork.root).unwrap().result;
     artwork.stacks.get_mut(root_stack).unwrap().entries = vec![light, spark];
 
     let analysis = analyze_psd_export(&artwork).unwrap();
-    assert_eq!(analysis.report.items, [
-        ExportChangeItem { kind: ExportChangeKind::GlowDodgeAsColorDodge, layer_id: artwork.occurrences.id(spark), layer_name: Some("Spark".into()) },
-        ExportChangeItem { kind: ExportChangeKind::AddGlowAsLinearDodge, layer_id: artwork.occurrences.id(light), layer_name: Some("Light".into()) },
-    ]);
+    assert_eq!(analysis.report.items, []);
     let bakes = PsdBakedAssets {
         composite: solid_source_image([4, 4], RgbSpace::Srgb, SampleDepth::U8, [1.0, 0.8, 0.4, 0.5]),
         layers: BTreeMap::new(),
     };
     let (bytes, _) = export_psd_bytes(&artwork, &analysis, &bakes, &PsdExportOptions::default(), &AtomicBool::new(false)).unwrap();
     let parsed = PsdFile::from_bytes(&bytes).unwrap();
-    let blend = |name: &str| parsed.layers().iter().find(|r| r.name() == name).unwrap().blend_mode;
-    assert_eq!([blend("Light"), blend("Spark")], [psd_format::BlendMode::LinearDodge, psd_format::BlendMode::ColorDodge]);
+    let saved = |name: &str| {
+        let rec = parsed.layers().iter().find(|r| r.name() == name).unwrap();
+        (rec.blend_mode, rec.opacity, rec.fill_opacity(), rec.block(b"tsly").map(|block| block.data.clone()))
+    };
+    assert_eq!(saved("Light"), (psd_format::BlendMode::LinearDodge, 255, 102, Some(vec![0, 0, 0, 0])));
+    assert_eq!(saved("Spark"), (psd_format::BlendMode::ColorDodge, 255, 255, Some(vec![0, 0, 0, 0])));
+
+    let imported = import_psd_bytes(&bytes, "glow.psd", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap();
+    assert!(imported.report.is_clean(), "{:?}", imported.report.items);
+    let mut layers: Vec<_> = imported.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.blend, o.opacity)).collect();
+    layers.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(layers, [("Light".to_string(), LayerBlend::AddGlow, light_opacity), ("Spark".to_string(), LayerBlend::GlowDodge, 1.0)]);
 }

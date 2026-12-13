@@ -1098,6 +1098,8 @@ impl ExportCtx<'_> {
         } else {
             (occ.opacity.clamp(0.0, 1.0) * 255.0).round() as u8
         };
+        let glow = !isolated_inner && matches!(occ.blend, LayerBlend::AddGlow | LayerBlend::GlowDodge);
+        let (opacity, fill) = if glow { (255, opacity) } else { (opacity, 255) };
         let blend_mode = if isolated_inner {
             BlendMode::Normal
         } else {
@@ -1120,7 +1122,10 @@ impl ExportCtx<'_> {
             protection |= 0x8000_0000;
         }
         let mut blocks = standard_layer_blocks(&occ.name, id, protection);
-        blocks.push(TaggedBlock::new(*b"iOpa", vec![255, 0, 0, 0]));
+        blocks.push(TaggedBlock::new(*b"iOpa", vec![fill, 0, 0, 0]));
+        if glow {
+            blocks.push(TaggedBlock::new(*b"tsly", vec![0, 0, 0, 0]));
+        }
         LayerRecord {
             rect: Rect::default(),
             channels: Vec::new(),
