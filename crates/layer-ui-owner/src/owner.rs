@@ -3047,7 +3047,7 @@ impl OwnerRuntime {
                 engine.transform_preview().is_some(),
             ),
             frames_rendered: engine.metrics().frames,
-            frames_idle: engine.backend().frames_idle() && !self.needs_present,
+            frames_idle: engine.backend().frames_idle() && !self.needs_present && !matches!(self.frame_demand(now_ns), Demand::Work | Demand::Animate),
             frames_drawn: engine.backend().frames_drawn(),
             region_cache_prepared: engine.backend().region_cache_prepared(),
             compiling_shaders: engine.backend().compiling_shaders(),
@@ -5138,6 +5138,20 @@ mod tests {
         assert!(!owner.runtime().query().frames_idle, "the owner is not idle while that frame is pending");
         owner.settle(64);
         assert!(owner.runtime().query().frames_idle, "the frame that carries the chrome leaves the owner idle");
+    }
+
+    #[test]
+    fn owner_query_reports_frames_busy_while_the_drawing_fades_in() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.turn();
+        owner.turn();
+        assert_eq!(owner.frame_demand(), Demand::Animate, "the drawing fades in");
+        assert!(!owner.runtime().query().frames_idle, "the owner is not idle while the drawing fades in");
+        owner.settle(64);
+        assert!(owner.runtime().query().frames_idle, "the finished fade leaves the owner idle");
     }
 
     #[test]
