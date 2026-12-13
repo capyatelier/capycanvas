@@ -641,6 +641,28 @@ fn photoshop_texture_depth_varies_only_with_texture_each_tip() {
 }
 
 #[test]
+fn brush_sizes_given_in_pixels_import_past_the_slider_limit() {
+    let configured = |brush: &PackBrush| {
+        let base = brush.base_preset().unwrap() as u32;
+        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().diameter
+    };
+    let sample = AbrSample { id: "tip".into(), width: 64, height: 64, depth: 8, data: vec![200; 64 * 64] };
+    let preset = |name: &str, class: &str, px: f64| Descriptor::new("brushPreset")
+        .with("Nm  ", txt(name))
+        .with("Brsh", Value::Descriptor(Descriptor::new(class).with("Dmtr", unit_f(b"#Pxl", px)).with("sampledData", txt("tip"))));
+    let abr = write_v6_folders(2, &[sample], &[], &[preset("Large", "sampledBrush", 3072.0), preset("Huge", "computedBrush", 12000.0)], &[], true).unwrap();
+    let parsed = read_abr(&abr, "large.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(parsed.manifest.brushes.iter().map(configured).collect::<Vec<_>>(), [3072.0, 10000.0]);
+
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", ["Large", "Huge"].iter().zip(1..).map(|(name, id)| vec![SqlValue::Text((*name).into()), SqlValue::Int(id)]).collect()),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER)", [(1, 3072.0), (2, 12000.0)].into_iter().map(|(id, px)| vec![SqlValue::Int(id), SqlValue::Real(px), SqlValue::Int(0)]).collect()),
+    ]);
+    let read = read_sut(&db, "large.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(read.manifest.brushes.iter().map(configured).collect::<Vec<_>>(), [3072.0, 10000.0]);
+}
+
+#[test]
 fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
     let (firm, soft) = ([(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)], [(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)]);
     let db = test_database(&[

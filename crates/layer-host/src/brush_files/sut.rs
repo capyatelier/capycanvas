@@ -1,7 +1,7 @@
 use super::sqlite::{self, Table, Value};
 use super::{
     BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
-    manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
+    largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     paper_extent, store_texture_asset, store_tip_asset,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
@@ -559,7 +559,8 @@ pub fn read_sut(
             } else { return None };
             (px > 0.0).then_some(px as f32)
         };
-        let brush_size = length("brushsize", "brushsizeunit").unwrap_or(24.0).clamp(0.5, 2048.0);
+        let in_pixels = num("brushusespray").is_none_or(|v| v == 0.0) && num("brushsizeunit").unwrap_or(0.0) == 0.0;
+        let brush_size = length("brushsize", "brushsizeunit").unwrap_or(24.0).clamp(0.5, if in_pixels { largest_brush_size() } else { 2048.0 });
         settings.insert("size".into(), brush_size);
         if let Some(op) = num("opacity").filter(|v| (0.0..=100.0).contains(v)) {
             settings.insert("opacity".into(), (op / 100.0) as f32);

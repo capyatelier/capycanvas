@@ -1,6 +1,6 @@
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, fade_out_curve, finalize_pack,
-    manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_texture_asset,
+    largest_brush_size, manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_texture_asset,
     store_tip_asset,
 };
 use layer_core::authored::PortableId;
@@ -29,6 +29,10 @@ fn desc_obj<'a>(d: &'a Descriptor, key: &str) -> Option<&'a Descriptor> {
         Value::Descriptor(o) | Value::GlobalObject(o) => Some(o),
         _ => None,
     }
+}
+
+fn pixel_size_limit(brsh: &Descriptor) -> f32 {
+    if matches!(brsh.get("Dmtr"), Some(Value::UnitFloat { unit, .. }) if unit == b"#Pxl") { largest_brush_size() } else { 2048.0 }
 }
 
 fn desc_num(d: &Descriptor, key: &str) -> Option<f64> {
@@ -293,7 +297,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             settings.insert("spacing".into(), spacing);
             let (name, tip) = match &lb.tip {
                 LegacyTip::Computed { diameter, hardness, angle, roundness } => {
-                    settings.insert("size".into(), f32::from((*diameter).max(1)).clamp(0.5, 2048.0));
+                    settings.insert("size".into(), f32::from((*diameter).max(1)).clamp(0.5, largest_brush_size()));
                     settings.insert("hardness".into(), (f32::from(*hardness) / 100.0).clamp(0.0, 1.0));
                     settings.insert("roundness".into(), (f32::from(*roundness).max(2.0) / 100.0).clamp(0.02, 1.0));
                     settings.insert("angle".into(), normalize_angle_radians(-f32::from(*angle).to_radians()));
@@ -348,7 +352,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     };
                     any_downsampled |= ds;
                     let diam = desc_num(brsh, "Dmtr").map(|v| v as f32).unwrap_or_else(|| sample.width.max(sample.height) as f32);
-                    settings.insert("size".into(), diam.clamp(0.5, 2048.0));
+                    settings.insert("size".into(), diam.clamp(0.5, pixel_size_limit(brsh)));
                     SavedBrushTip::Image { asset }
                 } else {
                     missing_tips += 1;
@@ -359,7 +363,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     push_note(&mut notes, BrushImportNote::AbrBristleTipsRound);
                 }
                 let diam = desc_num(brsh, "Dmtr").unwrap_or(24.0) as f32;
-                settings.insert("size".into(), diam.clamp(0.5, 2048.0));
+                settings.insert("size".into(), diam.clamp(0.5, pixel_size_limit(brsh)));
                 if let Some(h) = desc_pct(brsh, "Hrdn") { settings.insert("hardness".into(), h.clamp(0.0, 1.0)); }
                 SavedBrushTip::Round
             };

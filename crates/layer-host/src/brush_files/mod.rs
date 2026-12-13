@@ -171,6 +171,10 @@ pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]
 
 pub(super) const LINEAR_CURVE: [[f32; 2]; 2] = [[0.0, 0.0], [1.0, 1.0]];
 
+pub(super) fn largest_brush_size() -> f32 {
+    layer_ui::NumericControl::brush_size().max as f32
+}
+
 pub(super) fn input_curves<'a>(
     input: PenInput,
     shared: Option<&'a [[f32; 2]]>,
