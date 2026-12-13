@@ -100,7 +100,7 @@ retaining inactive range settings.
 
 Selective Color interpolates between adjacent cyclic hue centers. Their total
 weight is encoded chroma `c=max(u)-min(u)`, where `u=clamp(encoded_rgb,0,1)`.
-Remaining weight `1-c` is partitioned by Color Balance's tonal weights:
+Remaining weight `1-c` is partitioned by tonal weights:
 Shadows `1-smoothstep(0,.5,Y)`, Highlights `smoothstep(.5,1,Y)` and the residual
 Midtones, with `Y` encoded document luminance. Accumulate normalized CMY/K
 corrections before applying them once:

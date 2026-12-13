@@ -1252,6 +1252,29 @@ fn report_kinds(outcome: &crate::PsdImportOutcome) -> Vec<&ReportKind> {
 }
 
 #[test]
+fn clip_color_balance_imports_at_face_value_and_follows_clip_studio_pixels() {
+    let mut payload = 1u32.to_be_bytes().to_vec();
+    for level in [0i32, 0, 0, 13, -4, 3, 0, 0, 0] {
+        payload.extend_from_slice(&level.to_be_bytes());
+    }
+    let outcome = import_clip_filter(make_filter_blob(5, &payload));
+    let fx = effect_layer(&outcome, "Correction");
+    assert_eq!(fx.program.id.as_ref(), "color_balance");
+    assert_eq!(*effect_param(fx, "preserve_luminance"), EffectValue::Toggle(true));
+    let levels = ["shadows", "midtones", "highlights"].map(|tone| ["red", "green", "blue"].map(|channel| effect_number(fx, &format!("{tone}_{channel}"))));
+    assert_eq!(levels, [[0.0, 0.0, 0.0], [13.0, -4.0, 3.0], [0.0, 0.0, 0.0]]);
+    let midtones = levels[1];
+    let center = (midtones.iter().copied().fold(f32::MIN, f32::max) + midtones.iter().copied().fold(f32::MAX, f32::min)) / 2.0;
+    for (input, clip_studio) in [([39.0f32, 37.0, 81.0], [42.0f32, 33.0, 79.0]), ([70.0, 54.0, 91.0], [75.0, 49.0, 90.0]), ([153.0, 110.0, 130.0], [158.0, 105.0, 129.0])] {
+        for channel in 0..3 {
+            let got = (input[channel] / 255.0).powf(((center - midtones[channel]) / 100.0).exp2()) * 255.0;
+            assert!((got - clip_studio[channel]).abs() <= 2.0, "{input:?} channel {channel} gives {got}, Clip Studio draws {clip_studio:?}");
+        }
+    }
+    assert_eq!(report_kinds(&outcome), [&ReportKind::CloseMatchColorBalance]);
+}
+
+#[test]
 fn clip_posterize_and_threshold_import_as_live_filters() {
     let posterize = import_clip_filter(make_filter_blob(7, &5i32.to_be_bytes()));
     let fx = effect_layer(&posterize, "Correction");
@@ -1271,6 +1294,8 @@ fn clip_corrections_with_malformed_payloads_report_unsupported() {
     let mut undeclared = make_filter_blob(7, &5i32.to_be_bytes());
     undeclared[4..8].copy_from_slice(&0u32.to_be_bytes());
     for (filter_info, key) in [
+        (make_filter_blob(5, &[0; 36]), "blnc"),
+        (make_filter_blob(5, &[0; 44]), "blnc"),
         (make_filter_blob(7, &[0; 8]), "post"),
         (undeclared, "post"),
         (make_filter_blob(8, &[]), "thrs"),

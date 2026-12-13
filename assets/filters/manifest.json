@@ -384,6 +384,7 @@
         "abi": 5,
         "entry": "capy_color_balance",
         "id": "color_balance",
+        "lookups": [{"dependencies":["shadows_red","shadows_green","shadows_blue","midtones_red","midtones_green","midtones_blue","highlights_red","highlights_green","highlights_blue","preserve_luminance"],"entry":"capy_prepare_color_balance","values":3,"wgsl":["color-balance-prepare.wgsl"],"workgroup_size":[1,1,1],"workgroups":[1,1,1]}],
         "resolution": "display",
         "kind": "adjustment",
         "label": {"message":"resources-filter-color-balance"},

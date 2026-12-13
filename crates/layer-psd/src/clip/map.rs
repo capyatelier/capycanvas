@@ -572,7 +572,7 @@ fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerEx
                 extras.push(ClipLayerExtra::UnsupportedAdjustment("hue2"));
             }
         }
-        5 => extras.push(ClipLayerExtra::UnsupportedAdjustment("blnc")),
+        5 => push_or_skip(sized(40).and_then(clip_color_balance_block), "blnc"),
         6 => blocks.push(TaggedBlock::new(*b"nvrt", vec![0u8; 4])),
         7 => push_or_skip(sized(4).and_then(|mut r| r.i32()).map(|level| level_block(*b"post", level)), "post"),
         8 => push_or_skip(sized(4).and_then(|mut r| r.i32()).map(|level| level_block(*b"thrs", level)), "thrs"),
@@ -588,6 +588,16 @@ fn level_block(key: [u8; 4], level: i32) -> TaggedBlock {
     let mut data = (level.clamp(0, i32::from(u16::MAX)) as u16).to_be_bytes().to_vec();
     data.extend_from_slice(&[0, 0]);
     TaggedBlock::new(key, data)
+}
+
+fn clip_color_balance_block(mut r: BinReader<'_>) -> Option<TaggedBlock> {
+    let preserve = r.u32()? != 0;
+    let mut data = Vec::with_capacity(20);
+    for _ in 0..9 {
+        data.extend_from_slice(&(r.i32()?.clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16).to_be_bytes());
+    }
+    data.extend_from_slice(&[u8::from(preserve), 0]);
+    Some(TaggedBlock::new(*b"blnc", data))
 }
 
 fn quad_bezier_y_for_x(p0: (f64, f64), p1: (f64, f64), p2: (f64, f64), x: f64) -> f64 {

@@ -1349,10 +1349,11 @@ mod tests {
         let fx = EffectInstance::new(program);
         assert_eq!(
             fx.gpu_parameters(RgbSpace::Srgb).unwrap(),
-            [[11., 0., 0., 0.]]
+            [[11., 1., 0., 0.]]
                 .into_iter()
                 .chain(vec![[0., 0., 0., 0.]; 9])
-                .chain([[1., 0., 0., 0.]])
+                .chain([[1., 0., 0., 0.], [12., 3., 0., 0.]])
+                .chain(vec![[0., 0., 0., 0.]; 3])
                 .collect::<Vec<_>>()
         );
     }

@@ -3472,3 +3472,22 @@ The Airbrush row pools two ABBA runs, 12 gestures per build. Pan and pinch
 miss 60 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/sol/android-bench-f/` and
 `/mnt/localssd/titlebar-glass/sol/android-bench-f-stroke/`.
+
+## Color Balance as per-channel Levels
+
+Measured 2026-12-13 on TCL TAB 11 Gen 2 with the brush benchmark from
+`8234d63c2f`, the last tree that has it: control unchanged, candidate with this
+filter's shader, manifest and preparation pass applied. 4248 × 2832 photo under
+an empty paint layer under a non-neutral Color Balance, factory density,
+thermal status 0, four ABBA/BAAB rounds. Absolute rates come from this fixture,
+not the earlier adjustment row's.
+
+| Row | Rate, control → candidate | p99 gap ms, control → candidate |
+| --- | ---: | ---: |
+| 9 px Pencil at 25%, completed updates/s, median of 24 strokes | 97.01 → 100.28 | 19.50 → 19.14 |
+| Pinch at Fit, presented fps, median of 8 gestures | 47.35 → 47.35 | 86 → 86 |
+
+Both differences are inside run-to-run spread (stroke rank-sum p = 0.80).
+Composed texels per moving frame are unchanged in the renderer contact scene
+(69,888 at 25%). Pinch misses 60 fps on both builds. Raw runs:
+`/mnt/localssd/cbperf-evidence/`.

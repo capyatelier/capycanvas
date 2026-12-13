@@ -260,11 +260,7 @@ fn native_hue_vibrance_and_balance_preserve_extended_color_with_document_tone_co
             for key in ["shadows_red", "midtones_red", "highlights_red"] {
                 set(&mut balance, key, EffectValue::Number(20.));
             }
-            let y = space.to_xyz()[1];
-            let correction = -y[0] * 0.1;
-            let expected = std::array::from_fn(|c| {
-                space.decode(encoded[c] + if c == 0 { 0.1 + correction } else { correction }) as f32
-            });
+            let expected = color_balance_reference(encoded, [[20., 0., 0.]; 3], true).map(|v| space.decode(v) as f32);
             close(
                 frame(&mut r, &[balance, source(rgb, 0.37)]),
                 expected,
@@ -273,6 +269,19 @@ fn native_hue_vibrance_and_balance_preserve_extended_color_with_document_tone_co
             );
         }
     }
+}
+
+pub(super) fn color_balance_reference(encoded: [f64; 3], tones: [[f64; 3]; 3], preserve: bool) -> [f64; 3] {
+    let [shadows, midtones, highlights] = tones;
+    let most = |v: [f64; 3]| v.into_iter().fold(f64::NEG_INFINITY, f64::max);
+    let least = |v: [f64; 3]| v.into_iter().fold(f64::INFINITY, f64::min);
+    let center = if preserve { (most(midtones) + least(midtones)) / 2. } else { 0. };
+    std::array::from_fn(|c| {
+        let black = (most(shadows) - shadows[c]) / 255.;
+        let white = 1. + (least(highlights) - highlights[c]) / 255.;
+        let u = (encoded[c] - black) / (white - black);
+        u.signum() * u.abs().powf(((center - midtones[c]) / 100.).exp2())
+    })
 }
 
 #[test]

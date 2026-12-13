@@ -252,26 +252,27 @@ fn mixer_masks_opacity_and_clipping_preserve_original_input() {
 }
 
 #[test]
-fn shared_tonal_weights_preserve_color_balance_output() {
+fn color_balance_follows_photoshop_levels_model() {
+    let tones = [[20., -10., 0.], [-15., 10., 30.], [0., 0., -20.]];
+    assert_eq!(super::super::tone::color_balance_reference([31. / 255.; 3], tones, true).map(|v| (v * 255.).round()), [24., 1., 19.]);
     for space in RgbSpace::ALL {
         let mut renderer = WgpuRasterizer::new_native_headless(DocumentColor { space, depth: SampleDepth::F32 }).unwrap();
         for image in [false, true] {
-            let mut adjustment = effect(2, "color_balance", image);
-            let values = [[25., -20., 40.], [-30., 35., 15.], [45., -15., -20.]];
-            for (tone, values) in ["shadows", "midtones", "highlights"].into_iter().zip(values) {
-                for (channel, value) in ["red", "green", "blue"].into_iter().zip(values) {
-                    set(&mut adjustment, &format!("{tone}_{channel}"), EffectValue::Number(value as f32));
+            for preserve in [true, false] {
+                let mut adjustment = effect(2, "color_balance", image);
+                for (tone, values) in ["shadows", "midtones", "highlights"].into_iter().zip(tones) {
+                    for (channel, value) in ["red", "green", "blue"].into_iter().zip(values) {
+                        set(&mut adjustment, &format!("{tone}_{channel}"), EffectValue::Number(value as f32));
+                    }
                 }
-            }
-            set(&mut adjustment, "preserve_luminance", EffectValue::Toggle(false));
-            for encoded in [[-0.2; 3], [0.; 3], [0.25; 3], [0.5; 3], [0.75; 3], [1.4; 3], [0.1, 0.7, 0.3]] {
-                let rgb = encoded.map(|v| space.decode(v) as f32);
-                let linear = input_reference(rgb, 8e-8); let encoded = linear.map(|v| space.encode(v));
-                let luma: f64 = encoded.into_iter().zip(space.to_xyz()[1]).map(|(a, b)| a * b).sum();
-                let shadow = 1. - smooth(0., 0.5, luma); let high = smooth(0.5, 1., luma);
-                let weights = [shadow, 1. - shadow - high, high];
-                let expected = std::array::from_fn(|c| space.decode(encoded[c] + (0..3).map(|tone| values[tone][c] * weights[tone] / 200.).sum::<f64>()));
-                assert_color_bound(frame(&mut renderer, &[adjustment.clone(), source(rgb, 8e-8)]), expected, 8e-8, 2e-6, "factored Color Balance tones");
+                set(&mut adjustment, "preserve_luminance", EffectValue::Toggle(preserve));
+                for encoded in [[-0.2; 3], [0.; 3], [31. / 255.; 3], [0.5; 3], [0.75; 3], [1.4; 3], [0.1, 0.7, 0.3]] {
+                    let rgb = encoded.map(|v| space.decode(v) as f32);
+                    let linear = input_reference(rgb, 8e-8); let encoded = linear.map(|v| space.encode(v));
+                    let expected = super::super::tone::color_balance_reference(encoded, tones, preserve).map(|v| space.decode(v));
+                    assert_color_bound(frame(&mut renderer, &[adjustment.clone(), source(rgb, 8e-8)]), expected, 8e-8, 2e-6,
+                        &format!("Color Balance {space:?} image={image} preserve={preserve} {encoded:?}"));
+                }
             }
         }
     }

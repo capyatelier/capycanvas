@@ -195,15 +195,12 @@ fn capy_channel_mixer(c:vec4<f32>,position:vec2<f32>,base:u32)->vec4<f32> {
     return fx_rgba(result,c.a);
 }
 fn capy_color_balance(c:vec4<f32>,position:vec2<f32>,base:u32) -> vec4<f32> {
-    let rgb=fx_rgb(c);let l=fx_luma(rgb);let weights=fx_tonal_weights(l);
-    let shadow=weights.x;let mid=weights.y;let high=weights.z;
-    let s=vec3<f32>(fx_parameter(base,0u).x,fx_parameter(base,1u).x,fx_parameter(base,2u).x);
-    let m=vec3<f32>(fx_parameter(base,3u).x,fx_parameter(base,4u).x,fx_parameter(base,5u).x);
-    let h=vec3<f32>(fx_parameter(base,6u).x,fx_parameter(base,7u).x,fx_parameter(base,8u).x);
-    if FX_EXTENDED && all(s==vec3<f32>(0.)) && all(m==vec3<f32>(0.)) && all(h==vec3<f32>(0.)) {return c;}
-    var out=rgb+(s*shadow+m*mid+h*high)/200.;
-    if fx_parameter(base,9u).x>.5 { out=fx_preserve_luma(out,l); }
-    return fx_rgba(out,c.a);
+    let black=fx_lookup(base,0u,0u);
+    if FX_EXTENDED && black.w==0. {return c;}
+    let u=(fx_rgb(c)-black.xyz)*fx_lookup(base,0u,1u).xyz;
+    let exponent=fx_lookup(base,0u,2u).xyz;
+    let curved=sign(u)*min(pow(abs(u),exponent),vec3(FX_FINITE));
+    return fx_rgba(select(curved,u,exponent==vec3(1.)),c.a);
 }
 // Exposure is scene-linear; unlike artistic tone controls it must not operate
 // on encoded sRGB. +1 EV doubles linear radiance, not the byte value.

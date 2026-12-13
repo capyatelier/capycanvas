@@ -55,8 +55,8 @@ resolution because thresholding averaged colors loses narrow black/white edges.
 Selective Color has nine pages: six hue families, Whites, Neutrals and Blacks.
 Each page contributes Cyan, Magenta, Yellow and Black corrections. Relative
 scales the changes by existing ink; Absolute applies them directly. Membership
-uses original physical Oklab hue and bounded encoded chroma, with Color Balance's
-shared tonal weights for the remaining membership. Corrections combine once;
+uses original physical Oklab hue and bounded encoded chroma, with shared tonal
+weights for the remaining membership. Corrections combine once;
 Black uses the original color and extended RGB residuals remain intact. A small
 GPU preparation packs the corrections once per edit; unchanged hue or tonal
 sections skip their pixel calculations. This is
@@ -460,8 +460,13 @@ filter implementation.
 
 Native hue/saturation and vibrance use encoded document RGB. For extended
 values, their HSL interval contains both the input and [0,1], matching the
-document-aware brush policy. Color Balance preserves weighted encoded-domain
-luminosity without silently clipping native RGB. Neutral native tone controls
+document-aware brush policy. Color Balance is Photoshop's per-channel Levels in
+encoded RGB: Shadows set each black point to `(max(S)-S)/255`, Highlights each
+white point to `1+(min(H)-H)/255`, and Midtones each gamma to `2^((M-c)/100)`,
+where `c` is the midpoint of the largest and smallest Midtones value with
+Preserve Luminosity on and `0` with it off. Like Levels, it extends gamma
+with a signed power and does not clip native RGB. A one-workgroup preparation
+works out the points and exponents once per edit. Neutral native tone controls
 bypass their nonlinear round trips. CPU/GPU arithmetic remains independent of
 integer storage depth; output/export quantization is a separate boundary.
 
