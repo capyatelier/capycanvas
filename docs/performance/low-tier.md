@@ -3435,3 +3435,21 @@ gestures, thermal status 0. Medians of eight pairs; Paintbrush has sixteen.
 - No row changes rate. G-Pen GPU busy is higher in all eight pairs, by 1.25
   points.
 - Pinch zoom, G-Pen and Marker 1024 px miss 60 fps on both builds.
+
+## Frame planner without recursion
+
+Measured 2026-12-13 against `d55225ada5`: dev-perf APKs in ABBA order,
+candidate `bd91b2749f`. 12 MP photo at Fit under an empty paint layer; heavy pan
+uses the 32-layer `heavy.capy` bench scene. 10 s gestures, thermal status 0.
+Medians of eight pairs; Marker has sixteen.
+
+| Row | Presents/s, control → candidate | Canvas-thread CPU p50 ms per frame |
+| --- | ---: | ---: |
+| Two-finger pan | 59.54 → 59.59 | 1.19 → 1.19 |
+| Heavy pan | 59.04 → 59.09 | 3.30 → 3.19 |
+| G-Pen 1024 px | 51.84 → 52.48 | 10.95 → 10.80 |
+| Marker 1024 px | 33.49 → 33.49 | 6.66 → 6.84 |
+
+- No row loses rate. Marker spends 0.19 ms more canvas-thread CPU per frame in
+  15 of 16 pairs; it stays GPU-bound.
+- G-Pen and Marker 1024 px miss 60 fps on both builds.

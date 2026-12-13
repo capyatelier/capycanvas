@@ -25,13 +25,7 @@ impl Footprint {
     pub(super) fn approximate(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Display) }
     pub(super) fn captures(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool) -> bool { Self::resolves(node, scene, level, at_rest, Resolution::Native) }
     fn resolves(node: &Expression, scene: SceneView<'_>, level: i32, at_rest: bool, wanted: Resolution) -> bool {
-        match node {
-            Expression::Opacity { input, .. } => Self::resolves(input, scene, level, at_rest, wanted),
-            Expression::Combine { front, back, .. } => Self::resolves(front, scene, level, at_rest, wanted) || Self::resolves(back, scene, level, at_rest, wanted),
-            Expression::Effect { input, chain, masks, .. } => chain_resolution(scene, chain, level, at_rest) == wanted
-                || Self::resolves(input, scene, level, at_rest, wanted) || masks.iter().flatten().any(|mask| Self::resolves(mask, scene, level, at_rest, wanted)),
-            _ => false,
-        }
+        node.descendants().any(|node| matches!(node, Expression::Effect { chain, .. } if chain_resolution(scene, chain, level, at_rest) == wanted))
     }
     pub(super) fn of(node: &Expression, scene: SceneView<'_>, region: impl Into<Damage>, extent: [u32; 2], level: i32, at_rest: bool) -> Self {
         let mut footprint = Self::default();
@@ -40,31 +34,31 @@ impl Footprint {
     }
     #[expect(clippy::too_many_arguments, reason = "The walk carries the region, grid and domain of each node it visits")]
     fn visit(&mut self, node: &Expression, scene: SceneView<'_>, region: Vec<DocRect>, extent: [u32; 2], level: i32, at_rest: bool, native: bool) {
-        if region.iter().all(|area| area.is_empty()) { return; }
-        match node {
-            Expression::Source { id, .. } => {
-                let domain = if native { &mut self.native } else { &mut self.reduced };
-                let areas = domain.entry(*id).or_default();
-                for area in region { if !area.is_empty() && !areas.contains(&area) { areas.push(area); } }
+        let mut pending = vec![(node, region, native)];
+        while let Some((node, region, native)) = pending.pop() {
+            if region.iter().all(|area| area.is_empty()) { continue; }
+            match node {
+                Expression::Source { id, .. } => {
+                    let domain = if native { &mut self.native } else { &mut self.reduced };
+                    let areas = domain.entry(*id).or_default();
+                    for area in region { if !area.is_empty() && !areas.contains(&area) { areas.push(area); } }
+                }
+                Expression::Opacity { input, .. } => pending.push((input, region, native)),
+                Expression::Combine { front, back, .. } => pending.extend([(back.as_ref(), region.clone(), native), (front, region, native)]),
+                Expression::Effect { input, chain, masks, .. } => {
+                    let captured = chain_resolution(scene, chain, level, at_rest) == Resolution::Native;
+                    let grid = if captured { 0 } else { level.max(0) as u32 };
+                    let output: Vec<DocRect> = if captured { region.iter().map(|area| area.aligned(display_mips::doc_align(level))).collect() } else { region };
+                    let spatial: Vec<_> = chain.iter().map(|(handle, ..)| scene.effect(*handle).unwrap()).filter(|effect| !effect.program.passes.is_empty()).collect();
+                    let reads = if spatial.is_empty() { output.clone() } else {
+                        let support = input.support(scene, extent, level.max(0) as u32);
+                        output.iter().map(|area| spatial.iter().fold(*area, |area, effect| crate::effects::document_pass_regions(*effect, area, support, grid)[0])).collect()
+                    };
+                    pending.extend(masks.iter().flatten().rev().map(|mask| (mask.as_ref(), output.clone(), native || captured)));
+                    pending.push((input, reads, native || captured));
+                }
+                Expression::Color(_) | Expression::Objects { .. } | Expression::Vector { .. } | Expression::VectorPreview { .. } | Expression::VectorMotion { .. } => {}
             }
-            Expression::Opacity { input, .. } => self.visit(input, scene, region, extent, level, at_rest, native),
-            Expression::Combine { front, back, .. } => {
-                self.visit(front, scene, region.clone(), extent, level, at_rest, native);
-                self.visit(back, scene, region, extent, level, at_rest, native);
-            }
-            Expression::Effect { input, chain, masks, .. } => {
-                let captured = chain_resolution(scene, chain, level, at_rest) == Resolution::Native;
-                let grid = if captured { 0 } else { level.max(0) as u32 };
-                let output: Vec<DocRect> = if captured { region.iter().map(|area| area.aligned(display_mips::doc_align(level))).collect() } else { region };
-                let spatial: Vec<_> = chain.iter().map(|(handle, ..)| scene.effect(*handle).unwrap()).filter(|effect| !effect.program.passes.is_empty()).collect();
-                let reads = if spatial.is_empty() { output.clone() } else {
-                    let support = input.support(scene, extent, level.max(0) as u32);
-                    output.iter().map(|area| spatial.iter().fold(*area, |area, effect| crate::effects::document_pass_regions(*effect, area, support, grid)[0])).collect()
-                };
-                self.visit(input, scene, reads, extent, level, at_rest, native || captured);
-                for mask in masks.iter().flatten() { self.visit(mask, scene, output.clone(), extent, level, at_rest, native || captured); }
-            }
-            Expression::Color(_) | Expression::Objects { .. } | Expression::Vector { .. } | Expression::VectorPreview { .. } | Expression::VectorMotion { .. } => {}
         }
     }
 }

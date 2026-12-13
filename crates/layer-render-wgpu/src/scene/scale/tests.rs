@@ -949,11 +949,55 @@ fn rotated_reduced_stacks_admit_bounded_source_working_storage() {
 }
 
 #[test]
-fn streamed_sources_match_cached_pixels_through_masks_paint_and_admission_changes() {
-    std::thread::Builder::new().stack_size(8 << 20).spawn(streamed_sources_match_cached_pixels).unwrap().join().unwrap();
+fn deep_multiply_clip_and_adjustment_chains_render_on_a_small_stack() {
+    let extent = [16, 16];
+    let mut doc = document_at(extent);
+    let ink = doc.scene().order()[0];
+    let base = paint_occurrence(&mut doc, "Clip base", Some(rgba8_source(extent, |x, y| [(x * 16) as u8, 200, (y * 16) as u8, 128])));
+    set_root_entries(&mut doc, vec![base, ink]);
+    let mut reference = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+    submit_published(&mut reference, packet(doc.scene(), extent));
+    let expected = display_pixels(&reference);
+    let mut entries = vec![ink];
+    for layer in 0..512 {
+        let white = paint_occurrence(&mut doc, "Multiply", Some(rgba8_source(extent, |_, _| [255; 4])));
+        doc.artwork.occurrences.get_mut(white).unwrap().blend = layer_core::LayerBlend::Multiply;
+        entries.insert(0, white);
+        if layer % 2 == 0 {
+            entries.insert(0, effect_occurrence(&mut doc, layer_core::EffectInstance::new(crate::tests::fixture("exposure").program()), "Exposure"));
+        }
+    }
+    entries.insert(0, base);
+    for _ in 0..512 {
+        let clear = paint_occurrence(&mut doc, "Clipped", Some(rgba8_source(extent, |x, y| [(x * 9) as u8, (y * 13) as u8, 40, 0])));
+        doc.artwork.occurrences.get_mut(clear).unwrap().attachment = Attachment::Clip;
+        entries.insert(0, clear);
+    }
+    set_root_entries(&mut doc, entries);
+    let mut r = Box::new(WgpuRasterizer::new_native_headless(doc.composition().color).unwrap());
+    let doc = Box::new(doc);
+    let actual = std::thread::Builder::new().stack_size(512 << 10).spawn(move || {
+        submit_published(&mut r, packet(doc.scene(), extent));
+        display_pixels(&r)
+    }).unwrap().join().unwrap();
+    assert!(crate::test_support::max_error(&actual, &expected) < 1e-3);
 }
 
-fn streamed_sources_match_cached_pixels() {
+#[test]
+fn expressions_sharing_a_deep_front_hash_apart_by_their_backs() {
+    use std::hash::{Hash, Hasher};
+    let color = |value: [u32; 4]| Arc::new(graph::Expression::Color(value));
+    let front = (1..32).fold(color([0; 4]), |back, k| Arc::new(graph::Expression::Combine { front: color([k, 0, 0, 0]), back, blend: 3, flags: 0 }));
+    let hash = |back: u32| {
+        let mut state = std::hash::DefaultHasher::new();
+        graph::Expression::Combine { front: front.clone(), back: color([0, 0, 0, back]), blend: 3, flags: 0 }.hash(&mut state);
+        state.finish()
+    };
+    assert_eq!((0..64).map(hash).collect::<BTreeSet<_>>().len(), 64);
+}
+
+#[test]
+fn streamed_sources_match_cached_pixels_through_masks_paint_and_admission_changes() {
     let mut doc = document_at([2053, 1541]);
     let extent = doc.composition().size;
     for _ in 0..63 {

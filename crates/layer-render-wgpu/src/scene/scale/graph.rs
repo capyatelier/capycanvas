@@ -4,7 +4,6 @@ use super::super::vectors::Moving;
 
 pub(super) type Node = Arc<Expression>;
 
-#[derive(PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(super) enum Expression {
     Color([u32; 4]),
     Objects {content:object_spatial::Content,preview:bool},
@@ -16,23 +15,133 @@ pub(super) enum Expression {
     Combine { front: Node, back: Node, blend: u32, flags: u32 },
     Effect { input: Node, chain: Vec<(OccurrenceHandle, u64, u32)>, masks: Vec<Option<Node>>, radius: Option<u32> },
 }
+#[derive(PartialEq, Eq, Hash)]
+enum Fields<'a> {
+    Color(&'a [u32; 4]),
+    Objects(&'a object_spatial::Content, bool),
+    Vector(OccurrenceHandle, &'a [u64; 2], &'a Option<Moving>),
+    VectorPreview(OccurrenceHandle),
+    VectorMotion(OccurrenceHandle),
+    Source(SourceTarget, SourceFrame, [u32; 2], u32, bool),
+    Opacity(u32),
+    Combine(u32, u32),
+    Effect(&'a [(OccurrenceHandle, u64, u32)], usize, Option<u32>),
+}
+static DETACHED: std::sync::LazyLock<Node> = std::sync::LazyLock::new(|| Arc::new(Expression::Color([0; 4])));
+impl PartialEq for Expression {
+    fn eq(&self, other: &Self) -> bool {
+        let mut pending = vec![(self, other)];
+        while let Some((a, b)) = pending.pop() {
+            if std::ptr::eq(a, b) { continue; }
+            if a.fields() != b.fields() { return false; }
+            for pair in a.links().zip(b.links()) {
+                match pair {
+                    (Some(a), Some(b)) => pending.push((a.as_ref(), b.as_ref())),
+                    (None, None) => {}
+                    _ => return false,
+                }
+            }
+        }
+        true
+    }
+}
+impl Eq for Expression {}
+const HASHED_NODES: usize = 16;
+impl std::hash::Hash for Expression {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        let mut pending = std::collections::VecDeque::from([self]);
+        for _ in 0..HASHED_NODES {
+            let Some(node) = pending.pop_front() else { break };
+            node.fields().hash(state);
+            pending.extend(node.children().map(AsRef::as_ref));
+        }
+    }
+}
+impl Drop for Expression {
+    fn drop(&mut self) {
+        let mut orphans = Vec::new();
+        self.detach(&mut orphans);
+        while let Some(node) = orphans.pop() {
+            if let Some(mut owned) = Arc::into_inner(node) { owned.detach(&mut orphans); }
+        }
+    }
+}
 impl Expression {
+    fn fields(&self) -> Fields<'_> {
+        match self {
+            Self::Color(color) => Fields::Color(color),
+            Self::Objects { content, preview } => Fields::Objects(content, *preview),
+            Self::Vector { owner, offset, moving } => Fields::Vector(*owner, offset, moving),
+            Self::VectorPreview { owner } => Fields::VectorPreview(*owner),
+            Self::VectorMotion { owner } => Fields::VectorMotion(*owner),
+            Self::Source { id, frame, extent, outside, pigment_only } => Fields::Source(*id, *frame, *extent, *outside, *pigment_only),
+            Self::Opacity { opacity, .. } => Fields::Opacity(*opacity),
+            Self::Combine { blend, flags, .. } => Fields::Combine(*blend, *flags),
+            Self::Effect { chain, masks, radius, .. } => Fields::Effect(chain, masks.len(), *radius),
+        }
+    }
+    fn links(&self) -> impl DoubleEndedIterator<Item = Option<&Node>> {
+        let (first, second, masks): (Option<&Node>, Option<&Node>, &[Option<Node>]) = match self {
+            Self::Opacity { input, .. } => (Some(input), None, &[]),
+            Self::Combine { front, back, .. } => (Some(front), Some(back), &[]),
+            Self::Effect { input, masks, .. } => (Some(input), None, masks),
+            _ => (None, None, &[]),
+        };
+        first.into_iter().chain(second).map(Some).chain(masks.iter().map(Option::as_ref))
+    }
+    pub(super) fn children(&self) -> impl DoubleEndedIterator<Item = &Node> { self.links().flatten() }
+    fn detach(&mut self, orphans: &mut Vec<Node>) {
+        let detach = |node: &mut Node| std::mem::replace(node, DETACHED.clone());
+        match self {
+            Self::Opacity { input, .. } => orphans.push(detach(input)),
+            Self::Combine { front, back, .. } => orphans.extend([detach(front), detach(back)]),
+            Self::Effect { input, masks, .. } => {
+                orphans.push(detach(input));
+                orphans.extend(masks.iter_mut().filter_map(Option::take));
+            }
+            _ => {}
+        }
+    }
+    pub(super) fn descendants(&self) -> impl Iterator<Item = &Expression> {
+        let mut pending = vec![self];
+        std::iter::from_fn(move || {
+            let node = pending.pop()?;
+            pending.extend(node.children().rev().map(AsRef::as_ref));
+            Some(node)
+        })
+    }
+    pub(super) fn post_order<T>(&self, mut fold: impl FnMut(&Expression, &[T]) -> T) -> T {
+        let mut values = Vec::new();
+        let mut pending = vec![(self, false)];
+        while let Some((node, ready)) = pending.pop() {
+            if ready {
+                let at = values.len() - node.children().count();
+                let value = fold(node, &values[at..]);
+                values.truncate(at);
+                values.push(value);
+            } else {
+                pending.push((node, true));
+                pending.extend(node.children().rev().map(|child| (child.as_ref(), false)));
+            }
+        }
+        values.pop().unwrap()
+    }
     fn color(value: [f32; 4]) -> Node { Arc::new(Self::Color(value.map(f32::to_bits))) }
     fn content(node:&Node)->Node {
-        match node.as_ref() {
-            Self::Opacity {input,opacity}=>{
-                let normalized=Self::content(input);
-                if Arc::ptr_eq(input,&normalized) {node.clone()}else {Arc::new(Self::Opacity {input:normalized,opacity:*opacity})}
+        node.post_order(|node, content: &[Option<Node>]| {
+            let normal = |child: &Node, content: &Option<Node>| content.clone().unwrap_or_else(|| child.clone());
+            match node {
+                Self::Opacity {opacity,..}=>content[0].as_ref().map(|input|Arc::new(Self::Opacity {input:input.clone(),opacity:*opacity})),
+                Self::Combine {front,back,blend,flags}=>(content[0].is_some() || content[1].is_some())
+                    .then(||Arc::new(Self::Combine {front:normal(front,&content[0]),back:normal(back,&content[1]),blend:*blend,flags:*flags})),
+                Self::Effect {input,chain,masks,..}=>{
+                    let mut content=content.iter();
+                    let input=normal(input,content.next().unwrap());
+                    Some(Arc::new(Self::Effect {input,chain:chain.clone(),masks:masks.iter().map(|mask|mask.as_ref().map(|mask|normal(mask,content.next().unwrap()))).collect(),radius:None}))
+                }
+                _=>None,
             }
-            Self::Combine {front,back,blend,flags}=>{
-                let a=Self::content(front);let b=Self::content(back);
-                if Arc::ptr_eq(front,&a) && Arc::ptr_eq(back,&b) {node.clone()}
-                else {Arc::new(Self::Combine {front:a,back:b,blend:*blend,flags:*flags})}
-            }
-            Self::Effect {input,chain,masks,..}=>Arc::new(Self::Effect {input:Self::content(input),chain:chain.clone(),
-                masks:masks.iter().map(|mask|mask.as_ref().map(Self::content)).collect(),radius:None}),
-            _=>node.clone(),
-        }
+        }).unwrap_or_else(|| node.clone())
     }
 
     pub(super) fn is_clear(node: &Node) -> bool { matches!(node.as_ref(), Self::Color(c) if *c == [0; 4]) }
@@ -54,26 +163,27 @@ impl Expression {
         if opacity == 1. { input } else { Arc::new(Self::Opacity { input, opacity: opacity.to_bits() }) }
     }
     pub(super) fn support(&self, scene: SceneView<'_>, extent: [u32; 2], level:u32) -> DocRect {
-        match self {
+        self.post_order(|node, inputs: &[DocRect]| match node {
             Self::Color(color) => if color[3] == 0 { DocRect::default() } else { PixelRect::full(extent).into() },
             Self::Source { frame, extent, .. } => DocRect::from(PixelRect::full(*extent)).translated(frame.origin()),
             Self::Objects {content,..} => content.bounds_at(level),
             Self::Vector { owner, .. } => super::super::vectors::Vectors::bounds(scene, *owner),
             Self::VectorPreview { .. } | Self::VectorMotion { .. } => DocRect::from(PixelRect::full(extent)),
-            Self::Opacity { input, .. } => input.support(scene, extent,level),
-            Self::Combine { front, back, flags, .. } => {
-                if flags & 32 != 0 { front.support(scene, extent,level) }
-                else if flags & 16 != 0 { back.support(scene, extent,level) }
-                else { front.support(scene, extent,level).union(back.support(scene, extent,level)) }
+            Self::Opacity { .. } => inputs[0],
+            Self::Combine { flags, .. } => {
+                if flags & 32 != 0 { inputs[0] }
+                else if flags & 16 != 0 { inputs[1] }
+                else { inputs[0].union(inputs[1]) }
             },
-            Self::Effect { input, chain, .. } => chain.iter().fold(input.support(scene, extent,level), |support, (handle, _, _)| {
+            Self::Effect { chain, .. } => chain.iter().fold(inputs[0], |support, (handle, _, _)| {
                 let effect = scene.effect(*handle).unwrap();
                 if effect.program.kind == layer_core::EffectKind::Generator { PixelRect::full(extent).into() }
                 else { crate::effects::pass_input_support(effect, effect.program.passes.len(), support, level).unwrap_or(support) }
             }),
-        }
+        })
     }
-    pub(super) fn cost(&self) -> (u32, u32) {
+    pub(super) fn cost(&self) -> (u32, u32) { self.post_order(Self::cost_of) }
+    fn cost_of(&self, inputs: &[(u32, u32)]) -> (u32, u32) {
         match self {
             Self::Color(_) => (0, 0),
             Self::Objects {content,..} => (content.len() as u32*2, 3),
@@ -82,71 +192,61 @@ impl Expression {
                 let work = u32::from(!frame.aligned());
                 (work, work)
             }
-            Self::Opacity { input, .. } => input.cost(),
-            Self::Combine { front, back, .. } => {
-                let (a, x) = front.cost();
-                let (b, y) = back.cost();
+            Self::Opacity { .. } => inputs[0],
+            Self::Combine { .. } => {
+                let [(a, x), (b, y)] = [inputs[0], inputs[1]];
                 (a + b + 1, x.max(y).max(x.min(y) + 1).max(3))
             }
-            Self::Effect { input, masks, .. } => {
-                let (work, scratch) = input.cost();
-                let (mask_work, mask_scratch, count) = masks.iter().flatten().fold((0, 0, 0), |(w, s, n), mask| {
-                    let (work, scratch) = mask.cost();
-                    (w + work, s.max(scratch), n + 1)
-                });
-                (work + 1 + mask_work, scratch.max(mask_scratch + count + 3))
+            Self::Effect { .. } => {
+                let (work, scratch) = inputs[0];
+                let masks = &inputs[1..];
+                let (mask_work, mask_scratch) = masks.iter().fold((0, 0), |(w, s), (work, scratch)| (w + work, s.max(*scratch)));
+                (work + 1 + mask_work, scratch.max(mask_scratch + masks.len() as u32 + 3))
             }
         }
     }
     pub(super) fn reads(&self) -> (BTreeSet<SourceTarget>, BTreeSet<OccurrenceHandle>) {
-        fn visit(node: &Expression, reads: &mut (BTreeSet<SourceTarget>, BTreeSet<OccurrenceHandle>)) {
+        let mut reads: (BTreeSet<SourceTarget>, BTreeSet<OccurrenceHandle>) = Default::default();
+        for node in self.descendants() {
             match node {
-                Expression::Source { id, .. } => { reads.0.insert(*id); }
-                Expression::Opacity { input, .. } => visit(input, reads),
-                Expression::Combine { front, back, .. } => { visit(front, reads); visit(back, reads); }
-                Expression::Effect { input, chain, masks, .. } => {
-                    reads.1.extend(chain.iter().map(|(handle, ..)| *handle));
-                    visit(input, reads);
-                    for mask in masks.iter().flatten() { visit(mask, reads); }
-                }
-                Expression::Color(_) | Expression::Objects {..} | Expression::Vector { .. } | Expression::VectorPreview { .. } | Expression::VectorMotion { .. } => {}
+                Self::Source { id, .. } => { reads.0.insert(*id); }
+                Self::Effect { chain, .. } => reads.1.extend(chain.iter().map(|(handle, ..)| *handle)),
+                _ => {}
             }
         }
-        let mut reads = Default::default();
-        visit(self, &mut reads);
         reads
     }
     pub(super) fn moves_other_than(node: &Node, live: &[Moving]) -> bool {
-        match node.as_ref() {
-            Self::Vector { moving: Some(moving), .. } => !live.contains(moving),
-            Self::Opacity { input, .. } => Self::moves_other_than(input, live),
-            Self::Combine { front, back, .. } => Self::moves_other_than(front, live) || Self::moves_other_than(back, live),
-            Self::Effect { input, masks, .. } => Self::moves_other_than(input, live) || masks.iter().flatten().any(|mask| Self::moves_other_than(mask, live)),
-            _ => false,
-        }
+        node.descendants().any(|node| matches!(node, Self::Vector { moving: Some(moving), .. } if !live.contains(moving)))
     }
     fn visit(node: &Node, all: &mut HashSet<Node>) {
-        if !all.insert(node.clone()) { return; }
-        match node.as_ref() {
-            Self::Opacity { input, .. } => Self::visit(input, all),
-            Self::Combine { front, back, .. } => { Self::visit(front, all); Self::visit(back, all); }
-            Self::Effect { input, masks, .. } => {
-                Self::visit(input, all);
-                for mask in masks.iter().flatten() { Self::visit(mask, all); }
-            }
-            _ => {}
+        let mut pending = vec![node];
+        while let Some(node) = pending.pop() {
+            if all.insert(node.clone()) { pending.extend(node.children()); }
         }
     }
     fn intern(node:&Node,table:&mut HashSet<Node>)->Node {
-        if let Some(existing)=table.get(node) {return existing.clone();}
-        let interned=match node.as_ref() {
-            Self::Opacity {input,opacity}=>Arc::new(Self::Opacity {input:Self::intern(input,table),opacity:*opacity}),
-            Self::Combine {front,back,blend,flags}=>Arc::new(Self::Combine {front:Self::intern(front,table),back:Self::intern(back,table),blend:*blend,flags:*flags}),
-            Self::Effect {input,chain,masks,radius}=>Arc::new(Self::Effect {input:Self::intern(input,table),chain:chain.clone(),
-                masks:masks.iter().map(|mask|mask.as_ref().map(|mask|Self::intern(mask,table))).collect(),radius:*radius}),
-            _=>node.clone(),
-        };
-        table.insert(interned.clone());interned
+        let mut interned:Vec<Node>=Vec::new();
+        let mut pending=vec![(node,false)];
+        while let Some((node,ready))=pending.pop() {
+            if !ready {
+                if let Some(existing)=table.get(node) {interned.push(existing.clone());}
+                else {pending.push((node,true));pending.extend(node.children().rev().map(|child|(child,false)));}
+                continue;
+            }
+            let at=interned.len()-node.children().count();
+            let mut children=interned.split_off(at).into_iter();
+            let rebuilt=match node.as_ref() {
+                Self::Opacity {opacity,..}=>Arc::new(Self::Opacity {input:children.next().unwrap(),opacity:*opacity}),
+                Self::Combine {blend,flags,..}=>Arc::new(Self::Combine {front:children.next().unwrap(),back:children.next().unwrap(),blend:*blend,flags:*flags}),
+                Self::Effect {chain,masks,radius,..}=>Arc::new(Self::Effect {input:children.next().unwrap(),chain:chain.clone(),
+                    masks:masks.iter().map(|mask|mask.as_ref().map(|_|children.next().unwrap())).collect(),radius:*radius}),
+                _=>node.clone(),
+            };
+            table.insert(rebuilt.clone());
+            interned.push(rebuilt);
+        }
+        interned.pop().unwrap()
     }
 }
 
@@ -312,18 +412,17 @@ impl Graph {
         Ok(())
     }
     pub fn caches(&self, node: &Node) -> bool { self.cached.contains(node) }
-    pub(super) fn fused_transform(&self, r: &WgpuRasterizer, node: &Node) -> bool {
-        fn uncached(graph: &Graph, r: &WgpuRasterizer, node: &Node, is_root: bool) -> bool {
-            if !is_root && graph.caches(node) { return false; }
-            match node.as_ref() {
-                Expression::Source { id, .. } => r.transforms.as_ref().is_some_and(|t| t.display_source(*id)),
-                Expression::Opacity { input, .. } => uncached(graph, r, input, false),
-                Expression::Combine { front, back, blend: 0, flags: 0 } if matches!(back.as_ref(), Expression::Color(_)) =>
-                    !graph.caches(back) && uncached(graph, r, front, false),
-                _ => false,
-            }
+    pub(super) fn fused_transform(&self, r: &WgpuRasterizer, root: &Node) -> bool {
+        let mut node = root;
+        loop {
+            if !Arc::ptr_eq(node, root) && self.caches(node) { return false; }
+            node = match node.as_ref() {
+                Expression::Source { id, .. } => return r.transforms.as_ref().is_some_and(|t| t.display_source(*id)),
+                Expression::Opacity { input, .. } => input,
+                Expression::Combine { front, back, blend: 0, flags: 0 } if matches!(back.as_ref(), Expression::Color(_)) && !self.caches(back) => front,
+                _ => return false,
+            };
         }
-        uncached(self, r, node, true)
     }
     pub fn active(&self) -> Option<OccurrenceHandle> { self.parts.as_ref().and(self.active) }
     pub fn storage_bytes(&self) -> u64 { self.objects.storage_bytes() }
@@ -478,7 +577,15 @@ impl Evaluator<'_> {
         Ok(value)
     }
     fn evaluate_page(&mut self,node:&Node,class:Class)->Result<Result<Value,crate::residency::Blocked>,GpuRasterError> {
-        if self.accepted.declaring() {return self.evaluate_uncached(node,None).map(Ok);}
+        match self.begin_page(node,class)? {
+            PageStart::Ready(value)=>Ok(Ok(value)),
+            PageStart::Blocked(blocked)=>Ok(Err(blocked)),
+            PageStart::Uncached=>self.evaluate_uncached(node,None).map(Ok),
+            PageStart::Evaluate(page,direct)=>{let value=self.evaluate_uncached(node,direct)?;self.end_page(*page,value).map(Ok)},
+        }
+    }
+    fn begin_page(&mut self,node:&Node,class:Class)->Result<PageStart,GpuRasterError> {
+        if self.accepted.declaring() {return Ok(PageStart::Uncached);}
         let region=self.region.in_frame(self.cache.plan.extent);
         let required_input_level=self.cache.required_input_level();
         let mut key=self.cache.page_key(node.clone(),region);
@@ -488,13 +595,13 @@ impl Evaluator<'_> {
         if let Some((image,exact))=self.cache.pages.lock().unwrap().get_with_accuracy(&key,region,required_input_level,presented,self.class,mark_visible) {
             self.approximate|=!exact;
             self.unit.reads.push(image.clone());
-            return Ok(Ok(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
+            return Ok(PageStart::Ready(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
         }
         let reduction=self.cache.pages.lock().unwrap().reduction(&key,required_input_level,self.class)
             .map(|(inputs,accuracy)|(inputs,if exact_at_view {pages::Accuracy::Display}else {accuracy}))
             .filter(|(_,accuracy)|*accuracy==pages::Accuracy::Exact || presented==pages::Accuracy::Display);
         if matches!(&reduction,Some((_,pages::Accuracy::Exact))) {key.format=wgpu::TextureFormat::Rgba32Float;}
-        let image=match self.cache.claim_page(self.scene,self.r,key.clone(),class)? {Ok(image)=>image,Err(blocked)=>return Ok(Err(blocked))};
+        let image=match self.cache.claim_page(self.scene,self.r,key.clone(),class)? {Ok(image)=>image,Err(blocked)=>return Ok(PageStart::Blocked(blocked))};
         self.unit.reads.push(image.clone());
         if let Some((inputs,accuracy))=reduction {
             let write=self.cache.pages.lock().unwrap().prepare_write(key.clone(),image.plan.bounds,accuracy,required_input_level)?;
@@ -510,42 +617,24 @@ impl Evaluator<'_> {
             }
             self.approximate|=accuracy==pages::Accuracy::Display;
             self.unit.pages.push(write);
-            return Ok(Ok(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
+            return Ok(PageStart::Ready(Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan}.value()));
         }
-        let mut write=self.cache.pages.lock().unwrap().prepare_write(key.clone(),region,pages::Accuracy::Display,required_input_level)?;
+        let write=self.cache.pages.lock().unwrap().prepare_write(key.clone(),region,pages::Accuracy::Display,required_input_level)?;
         let output=Target {view:image.view.clone(),slot:Some(Slot::Root),plan:image.plan};
         let direct=(image.texture.format()==wgpu::TextureFormat::Rgba32Float || matches!(node.as_ref(),Expression::Vector {..} | Expression::Combine {..})).then(||output.clone());
         let outer=std::mem::replace(&mut self.approximate,false);
-        let value=self.evaluate_uncached(node,direct)?;
-        if exact_at_view && !self.approximate && !self.approximates(node) {write.accuracy=pages::Accuracy::Exact;}
+        Ok(PageStart::Evaluate(Box::new(PageWrite {node:node.clone(),write,output,exact_at_view,outer}),direct))
+    }
+    fn end_page(&mut self,page:PageWrite,value:Value)->Result<Value,GpuRasterError> {
+        let PageWrite {node,mut write,output,exact_at_view,outer}=page;
+        if exact_at_view && !self.approximate && !self.approximates(&node) {write.accuracy=pages::Accuracy::Exact;}
         self.approximate|=outer;
         let value=self.materialize(value,Some(output))?;
         self.unit.pages.push(write);
-        Ok(Ok(value))
+        Ok(value)
     }
 
     fn approximates(&self,node:&Node)->bool {super::cell_plan::Footprint::approximate(node,self.packet.scene,self.cache.plan.level,self.cache.at_rest(self.r,self.packet))}
-    fn combine(&mut self, front: &Node, back: &Node, blend: u32, flags: u32, output: Option<Target>) -> Result<Value, GpuRasterError> {
-        let (front, back) = if front.cost().1 >= back.cost().1 {
-            let front = self.evaluate(front)?;
-            (front, self.evaluate(back)?)
-        } else {
-            let back = self.evaluate(back)?;
-            (self.evaluate(front)?, back)
-        };
-        if blend == 0 && flags == 0 && matches!(front, Value::Color(c) if c == [0.; 4]) { self.materialize(back, output) }
-        else { self.draw(front, back, layer_core::LayerBlend::ALL[blend as usize], flags, output) }
-    }
-    pub(super) fn evaluate(&mut self, node: &Node) -> Result<Value, GpuRasterError> {
-        self.evaluate_into(node, None)
-    }
-    fn evaluate_into(&mut self, node: &Node, output: Option<Target>) -> Result<Value, GpuRasterError> {
-        let region=self.region.in_frame(self.cache.plan.extent);
-        if output.is_none() && self.cache.graph.caches(node) && !self.cache.contact_reads(node)
-            && DocRect::from(region)==self.region && self.cache.page_key(node.clone(),region).plan().bounds==region
-            && let Ok(value)=self.evaluate_page(node,self.class.max(Class::Prefetch))? {return Ok(value);}
-        self.evaluate_uncached(node,output)
-    }
     fn repaints(&mut self,node:&Node,owner:OccurrenceHandle,output:&Target)->bool {
         let region=self.region.in_frame(self.cache.plan.extent);
         let key=self.cache.page_key(node.clone(),region);
@@ -555,26 +644,102 @@ impl Evaluator<'_> {
         self.approximate|=continues && !exact;
         continues
     }
-    fn evaluate_uncached(&mut self,node:&Node,output:Option<Target>)->Result<Value,GpuRasterError> {
-        let outer_approximate=std::mem::replace(&mut self.approximate,false);
-        let result=match node.as_ref() {
-            Expression::Color(c)=>Ok(Value::Color(c.map(f32::from_bits))),
-            Expression::Objects {content,preview}=>self.objects(content,*preview,output),
-            Expression::Vector {owner,moving,..}=>{let append=output.as_ref().is_some_and(|output|self.repaints(node,*owner,output));self.vector(*owner,moving.as_ref(),output,append)},
-            Expression::VectorPreview {owner}=>self.vector_preview(*owner,output),
-            Expression::VectorMotion {owner}=>self.vector_motion(*owner,output),
-            Expression::Source {id,frame,extent,outside,..}=>self.source(*id,*frame,*extent,f32::from_bits(*outside)),
-            Expression::Opacity {input,opacity}=>self.evaluate(input).map(|value|value.with_opacity(f32::from_bits(*opacity))),
-            Expression::Combine {front,back,blend,flags}=>self.combine(front,back,*blend,*flags,output),
-            Expression::Effect {input,chain,masks,..}=>self.effect(input,chain,masks,output),
-        };
-        self.approximate|=outer_approximate;
-        match result {
-            Err(GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished)=>{self.unit.waiting=true;Ok(Value::Color([0.;4]))},
-            result=>result,
+    pub(super) fn evaluate_uncached(&mut self,node:&Node,output:Option<Target>)->Result<Value,GpuRasterError> {
+        let mut scratch=HashMap::new();
+        node.post_order(|node,inputs|{let cost=node.cost_of(inputs);scratch.insert(std::ptr::from_ref(node),cost.1);cost});
+        let mut steps=vec![Step::Uncached(node.clone(),output)];
+        let mut values=Vec::new();
+        while let Some(step)=steps.pop() {
+            if let Err(error)=self.step(step,&mut steps,&mut values,&scratch) {self.unwind(error,&mut steps,&mut values)?;}
         }
+        Ok(values.pop().unwrap())
     }
+    fn step(&mut self,step:Step,steps:&mut Vec<Step>,values:&mut Vec<Value>,scratch:&HashMap<*const Expression,u32>)->Result<(),GpuRasterError> {
+        match step {
+            Step::Into(node)=>{
+                let region=self.region.in_frame(self.cache.plan.extent);
+                if self.cache.graph.caches(&node) && !self.cache.contact_reads(&node)
+                    && DocRect::from(region)==self.region && self.cache.page_key(node.clone(),region).plan().bounds==region {
+                    match self.begin_page(&node,self.class.max(Class::Prefetch))? {
+                        PageStart::Ready(value)=>{values.push(value);return Ok(());},
+                        PageStart::Evaluate(page,direct)=>{steps.extend([Step::Page(page),Step::Uncached(node,direct)]);return Ok(());},
+                        PageStart::Blocked(_)|PageStart::Uncached=>{},
+                    }
+                }
+                steps.push(Step::Uncached(node,None));
+            }
+            Step::Uncached(node,output)=>{
+                steps.push(Step::Finish {outer:std::mem::replace(&mut self.approximate,false),values:values.len()});
+                match node.as_ref() {
+                    Expression::Color(c)=>values.push(Value::Color(c.map(f32::from_bits))),
+                    Expression::Objects {content,preview}=>values.push(self.objects(content,*preview,output)?),
+                    Expression::Vector {owner,moving,..}=>{let append=output.as_ref().is_some_and(|output|self.repaints(&node,*owner,output));values.push(self.vector(*owner,moving.as_ref(),output,append)?)},
+                    Expression::VectorPreview {owner}=>values.push(self.vector_preview(*owner,output)?),
+                    Expression::VectorMotion {owner}=>values.push(self.vector_motion(*owner,output)?),
+                    Expression::Source {id,frame,extent,outside,..}=>values.push(self.source(*id,*frame,*extent,f32::from_bits(*outside))?),
+                    Expression::Opacity {input,opacity}=>steps.extend([Step::Opacity(f32::from_bits(*opacity)),Step::Into(input.clone())]),
+                    Expression::Combine {front,back,blend,flags}=>{
+                        let back_first=scratch[&Arc::as_ptr(front)]<scratch[&Arc::as_ptr(back)];
+                        let (first,second)=if back_first {(back,front)}else {(front,back)};
+                        steps.extend([Step::Operand {second:second.clone(),back_first,blend:*blend,flags:*flags,output},Step::Into(first.clone())]);
+                    }
+                    Expression::Effect {input,chain,masks,..}=>match self.begin_effect(input,chain,masks,output)? {
+                        Ok(value)=>values.push(value),
+                        Err(pending)=>steps.extend([Step::Effect(pending),Step::Into(input.clone())]),
+                    },
+                }
+            }
+            Step::Finish {outer,..}=>self.approximate|=outer,
+            Step::Page(page)=>{let value=values.pop().unwrap();values.push(self.end_page(*page,value)?);},
+            Step::Opacity(opacity)=>{let value=values.pop().unwrap();values.push(value.with_opacity(opacity));},
+            Step::Operand {second,back_first,blend,flags,output}=>steps.extend([Step::Combine {back_first,blend,flags,output},Step::Into(second)]),
+            Step::Combine {back_first,blend,flags,output}=>{
+                let second=values.pop().unwrap();let first=values.pop().unwrap();
+                let (front,back)=if back_first {(second,first)}else {(first,second)};
+                values.push(if blend==0 && flags==0 && matches!(front,Value::Color(c) if c==[0.;4]) {self.materialize(back,output)?}
+                    else {self.draw(front,back,layer_core::LayerBlend::ALL[blend as usize],flags,output)?});
+            }
+            Step::Effect(mut pending)=>{
+                self.effect_operand(&mut pending,values.pop().unwrap())?;
+                match Self::next_mask(&mut pending) {
+                    Some(mask)=>steps.extend([Step::Effect(pending),Step::Into(mask)]),
+                    None=>values.push(self.finish_effect(*pending)?),
+                }
+            }
+        }
+        Ok(())
+    }
+    fn unwind(&mut self,error:GpuRasterError,steps:&mut Vec<Step>,values:&mut Vec<Value>)->Result<(),GpuRasterError> {
+        while let Some(step)=steps.pop() {
+            match step {
+                Step::Effect(pending) if pending.awaits_input()=>self.region=pending.region(),
+                Step::Finish {outer,values:depth}=>{
+                    values.truncate(depth);
+                    self.approximate|=outer;
+                    if matches!(error,GpuRasterError::NotReady|GpuRasterError::Waiting(_)|GpuRasterError::NotPublished) {
+                        self.unit.waiting=true;
+                        values.push(Value::Color([0.;4]));
+                        return Ok(());
+                    }
+                }
+                _=>{}
+            }
+        }
+        Err(error)
+    }
+}
 
+enum PageStart {Ready(Value),Blocked(crate::residency::Blocked),Uncached,Evaluate(Box<PageWrite>,Option<Target>)}
+struct PageWrite {node:Node,write:pages::Write,output:Target,exact_at_view:bool,outer:bool}
+enum Step {
+    Into(Node),
+    Uncached(Node,Option<Target>),
+    Finish {outer:bool,values:usize},
+    Page(Box<PageWrite>),
+    Opacity(f32),
+    Operand {second:Node,back_first:bool,blend:u32,flags:u32,output:Option<Target>},
+    Combine {back_first:bool,blend:u32,flags:u32,output:Option<Target>},
+    Effect(Box<super::effects::PendingEffect>),
 }
 
 

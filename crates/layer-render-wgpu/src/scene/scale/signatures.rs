@@ -204,12 +204,6 @@ impl Keys {
         if let Some((id,local))=read {self.readers.entry(id).or_default().insert(request.clone(),local);}
         self.entries.insert(request,Entry {version,dependents:parent.into_iter().cloned().collect(),used:self.epoch});
     }
-    fn kept<'a>(entries:&'a IdMap<Request,Entry>,request:&'a Request,epoch:u64,kept:&mut IdMap<&'a Request,bool>)->bool {
-        if let Some(keep)=kept.get(request) {return *keep;}
-        let keep=entries.get(request).is_some_and(|entry|entry.used==epoch
-            || entry.dependents.iter().any(|parent|Self::kept(entries,parent,epoch,kept)));
-        kept.insert(request,keep);keep
-    }
     fn invalidate(&mut self,id:SourceTarget,changed:impl Fn(PixelRect)->bool,regions:&mut Vec<(i32,DocRect)>) {
         let Some(readers)=self.readers.get_mut(&id) else {return;};
         let mut stale=readers.iter().filter(|(_,local)|changed(**local)).map(|(request,_)|request.clone()).collect::<Vec<_>>();
@@ -223,9 +217,12 @@ impl Keys {
     }
     fn advance(&mut self,regions:&mut Vec<(i32,DocRect)>) {
         if self.entries.len()>2*self.kept+256 {
-            let mut kept=IdMap::with_capacity_and_hasher(self.entries.len(),Default::default());
-            for request in self.entries.keys() {Self::kept(&self.entries,request,self.epoch,&mut kept);}
-            let dropped=kept.into_iter().filter(|(_,keep)|!keep).map(|(request,_)|request.clone()).collect::<Vec<_>>();
+            let mut children:IdMap<&Request,Vec<&Request>>=IdMap::default();
+            for (request,entry) in &self.entries {for parent in &entry.dependents {children.entry(parent).or_default().push(request);}}
+            let mut kept=IdSet::default();
+            let mut pending:Vec<&Request>=self.entries.iter().filter(|(_,entry)|entry.used==self.epoch).map(|(request,_)|request).collect();
+            while let Some(request)=pending.pop() {if kept.insert(request) {pending.extend(children.get(request).into_iter().flatten());}}
+            let dropped=self.entries.keys().filter(|request|!kept.contains(request)).cloned().collect::<Vec<_>>();
             for request in &dropped {if self.entries.remove(request).is_some() && !request.source_chunk {regions.push((request.level,request.region()));}}
             let entries=&self.entries;
             self.readers.retain(|_,readers| {readers.retain(|request,_|entries.contains_key(request));!readers.is_empty()});
@@ -495,8 +492,21 @@ impl Prepared {
     pub(super) fn authored_revision(&self,node:&graph::Node)->Result<ContentStamp,GpuRasterError> {Ok(self.authored_version(node)?.authored())}
     fn evaluate(&self,request:Request,parent:Option<&Request>)->Result<ContentVersion,GpuRasterError> {
         if let Some(version)=self.memo.lock().unwrap().get(&request,parent) {return Ok(version);}
-        let (version,read)=self.compute(&request)?;
-        self.memo.lock().unwrap().insert(request,version.clone(),parent,read);Ok(version)
+        let mut pending=vec![(request,parent.cloned())];
+        let mut version=None;
+        while let Some((request,parent))=pending.last() {
+            if let Some(found)=self.memo.lock().unwrap().get(request,parent.as_ref()) {version=Some(found);pending.pop();continue;}
+            match self.compute(request) {
+                Ok((computed,read))=>{
+                    let (request,parent)=pending.pop().unwrap();
+                    self.memo.lock().unwrap().insert(request,computed.clone(),parent.as_ref(),read);
+                    version=Some(computed);
+                }
+                Err(Missing::Needs(children))=>{let parent=request.clone();pending.extend(children.into_iter().rev().map(|child|(child,Some(parent.clone()))));}
+                Err(Missing::Failed(error))=>return Err(error),
+            }
+        }
+        Ok(version.unwrap())
     }
     fn source_versions(&self,id:SourceTarget)->Result<&raster::contents::Versions,GpuRasterError> {
         self.snapshot.effective_versions(id).ok_or(if self.snapshot.scene.view().source_owner(id).is_some() {GpuRasterError::NotReady}else {GpuRasterError::StaleExpression})
@@ -539,11 +549,15 @@ impl Prepared {
         }
         Ok(Some(name.0))
     }
-    fn compute(&self,request:&Request)->Result<(ContentVersion,Option<(SourceTarget,PixelRect)>),GpuRasterError> {
+    fn compute(&self,request:&Request)->Result<(ContentVersion,Option<(SourceTarget,PixelRect)>),Missing> {
         use graph::Expression as E;
         let Request {node:Expression(node),level,input_level,global,source_chunk,..}=request;let (level,input_level,global,source_chunk)=(*level,*input_level,*global,*source_chunk);
         let region=request.region();let mut read=None;
-        let child=|node:&graph::Node,region:DocRect,global:bool|self.evaluate(Request::new(node,region,level,input_level,global,false),Some(request));
+        let missing=std::cell::RefCell::new(Vec::new());
+        let child=|node:&graph::Node,region:DocRect,global:bool| {
+            let child=Request::new(node,region,level,input_level,global,false);
+            self.memo.lock().unwrap().get(&child,Some(request)).unwrap_or_else(||{missing.borrow_mut().push(child);ContentVersion::derive(0,&[])})
+        };
         let s=&self.snapshot;let scene=s.scene.view();let mut inputs=Vec::new();let mut name=Recipe::new();name.add(&(s.context,level,input_level,global));
         if !source_chunk {name.add(&self.selected_placement(node)?);}
         match node.as_ref() {
@@ -566,31 +580,46 @@ impl Prepared {
             },
             E::VectorPreview {owner}=>{name.add(&(4,owner,scene.visible(*owner)));inputs.push(s.vector_preview.as_ref().filter(|(preview,_)|preview.owner==*owner).map_or_else(||ContentVersion::derive(0,&[]),|(_,version)|version.clone()));},
             E::VectorMotion {owner}=>{name.add(&(5,owner,scene.visible(*owner)));if let Some((_,version))=s.vector_motion.as_ref().filter(|(motion,_)|motion.owner==*owner) {inputs.push(version.clone());inputs.push(scene.vector_layer(*owner).ok_or(GpuRasterError::StaleExpression)?.content_version());}},
-            E::Opacity {input,opacity}=>{name.add(&(6,opacity));inputs.push(child(input,region,global)?);},
+            E::Opacity {input,opacity}=>{name.add(&(6,opacity));inputs.push(child(input,region,global));},
             E::Combine {blend:0,flags:0,..}=>{
                 let mut operands=Vec::new();over_operands(node,&mut operands);
-                if let [operand]=operands[..] {return Ok((child(operand,region,global)?,None));}
-                name.add(&(7,0u32,0u32));for operand in operands {inputs.push(child(operand,region,global)?);}
+                if let [operand]=operands[..] {let version=child(operand,region,global);return Missing::check(missing).map(|()|(version,None));}
+                name.add(&(7,0u32,0u32));for operand in operands {inputs.push(child(operand,region,global));}
             },
-            E::Combine {front,back,blend,flags}=>{name.add(&(7,blend,flags));inputs.push(child(front,region,global)?);inputs.push(child(back,region,global)?);},
+            E::Combine {front,back,blend,flags}=>{name.add(&(7,blend,flags));inputs.push(child(front,region,global));inputs.push(child(back,region,global));},
             E::Effect {input,chain,masks,..}=>{
                 name.add(&8);let mut footprint=region;let mut entire=global;
                 for (handle,_,flags) in chain {
                     let effect=scene.effect(*handle).ok_or(GpuRasterError::StaleExpression)?;let definition=s.effects.get(handle).ok_or(GpuRasterError::Invariant("effect signature definition is missing"))?;name.add(&(handle,flags,scene.visible(*handle)));inputs.push(definition.version.clone());entire|=definition.global;
                     if !entire && !effect.program.passes.is_empty() {footprint=crate::effects::document_pass_regions(effect,footprint,input.support(scene,scene.composition().size,input_level),input_level).first().copied().ok_or(GpuRasterError::Invariant("effect footprint is missing"))?;}
                 }
-                inputs.push(child(input,footprint,entire)?);
-                for mask in masks {inputs.push(match mask {Some(mask)=>child(mask,region,global)?,None=>ContentVersion::derive(0,&[])});}
+                inputs.push(child(input,footprint,entire));
+                for mask in masks {inputs.push(match mask {Some(mask)=>child(mask,region,global),None=>ContentVersion::derive(0,&[])});}
             },
         }
+        Missing::check(missing)?;
         Ok((ContentVersion::derive(name.0,&inputs),read))
     }
     fn authored_version(&self,node:&graph::Node)->Result<ContentVersion,GpuRasterError> {self.authored_entry(node).map(|entry|entry.version)}
     fn authored_entry(&self,node:&graph::Node)->Result<Authored,GpuRasterError> {
+        let mut pending=vec![(node.clone(),false)];
+        while let Some((node,ready))=pending.pop() {
+            if self.authored.lock().unwrap().contains_key(&Expression(node.clone())) {continue;}
+            if ready {self.authored_from_inputs(&node)?;continue;}
+            let mut inputs=Vec::new();
+            if matches!(node.as_ref(),graph::Expression::Combine {blend:0,flags:0,..}) {over_operands(&node,&mut inputs);} else {inputs.extend(node.children());}
+            let inputs:Vec<_>=inputs.into_iter().cloned().map(|input|(input,false)).collect();
+            pending.push((node,true));
+            pending.extend(inputs);
+        }
+        self.authored_from_inputs(node)
+    }
+    fn authored_from_inputs(&self,node:&graph::Node)->Result<Authored,GpuRasterError> {
         let key=Expression(node.clone());if let Some(entry)=self.authored.lock().unwrap().get(&key) {return Ok(entry.clone());}
+        let input=|node:&graph::Node|self.authored.lock().unwrap().get(&Expression(node.clone())).cloned().ok_or(GpuRasterError::Invariant("authored input is missing"));
         use graph::Expression as E;let s=&self.snapshot;let scene=s.scene.view();let mut name=Recipe::new();name.add(&s.context);name.add(&self.selected_placement(node)?);let mut inputs=Vec::new();
         let mut reads:Arc<[SourceTarget]>=Arc::from([]);
-        let mut child=|node:&graph::Node,inputs:&mut Vec<ContentVersion>|->Result<(),GpuRasterError> {let child=self.authored_entry(node)?;read_together(&mut reads,&child.reads);inputs.push(child.version);Ok(())};
+        let mut child=|node:&graph::Node,inputs:&mut Vec<ContentVersion>|->Result<(),GpuRasterError> {let child=input(node)?;read_together(&mut reads,&child.reads);inputs.push(child.version);Ok(())};
         match node.as_ref() {
             E::Color(color)=>name.add(&(0,color)),
             E::Source {id,outside,pigment_only,..}=>{
@@ -613,7 +642,7 @@ impl Prepared {
             E::Opacity {input,opacity}=>{name.add(&(6,opacity));child(input,&mut inputs)?;},
             E::Combine {blend:0,flags:0,..}=>{
                 let mut operands=Vec::new();over_operands(node,&mut operands);
-                if let [operand]=operands[..] {let entry=self.authored_entry(operand)?;self.authored.lock().unwrap().insert(key,entry.clone());return Ok(entry);}
+                if let [operand]=operands[..] {let entry=input(operand)?;self.authored.lock().unwrap().insert(key,entry.clone());return Ok(entry);}
                 name.add(&(7,0u32,0u32));for operand in operands {child(operand,&mut inputs)?;}
             },
             E::Combine {front,back,blend,flags}=>{name.add(&(7,blend,flags));child(front,&mut inputs)?;child(back,&mut inputs)?;},
@@ -633,12 +662,23 @@ fn vector_reach(region:DocRect,offset:[u64;2],level:i32,global:bool)->[f64;4] {
     [region.min[0] as f64-x-pad,region.min[1] as f64-y-pad,region.max[0] as f64-x+pad,region.max[1] as f64-y+pad]
 }
 fn over_operands<'a>(node:&'a graph::Node,operands:&mut Vec<&'a graph::Node>) {
-    match node.as_ref() {
-        graph::Expression::Combine {front,back,blend:0,flags:0}=>{over_operands(front,operands);over_operands(back,operands);},
-        _ if graph::Expression::is_clear(node)=>{},
-        _=>operands.push(node),
+    let mut pending=vec![node];
+    while let Some(node)=pending.pop() {
+        match node.as_ref() {
+            graph::Expression::Combine {front,back,blend:0,flags:0}=>pending.extend([back,front]),
+            _ if graph::Expression::is_clear(node)=>{},
+            _=>operands.push(node),
+        }
     }
 }
+enum Missing {Needs(Vec<Request>),Failed(GpuRasterError)}
+impl Missing {
+    fn check(missing:std::cell::RefCell<Vec<Request>>)->Result<(),Self> {
+        let missing=missing.into_inner();
+        if missing.is_empty() {Ok(())} else {Err(Self::Needs(missing))}
+    }
+}
+impl From<GpuRasterError> for Missing {fn from(error:GpuRasterError)->Self {Self::Failed(error)}}
 fn source_plane(target:SourceTarget)->RasterPlane {if matches!(target,SourceTarget::Paint(_)) {RasterPlane::Color}else {RasterPlane::Mask}}
 fn source_footprint(region:DocRect,frame:SourceFrame,extent:[u32;2],level:u32,halo:u32)->PixelRect {
     let phased=frame.local(region,extent).expand(halo,frame.extent(extent));

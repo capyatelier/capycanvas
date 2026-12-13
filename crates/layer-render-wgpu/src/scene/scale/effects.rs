@@ -31,42 +31,82 @@ pub(super) fn capture_native_effect(
     result
 }
 
+pub(super) struct PendingEffect {
+    handles: Vec<OccurrenceHandle>,
+    boundary: bool,
+    plan: display_mips::Plan,
+    effect_level: u32,
+    input_support: DocRect,
+    regions: Vec<DocRect>,
+    region: DocRect,
+    masks: Vec<Option<graph::Node>>,
+    output: Option<Target>,
+    input: Option<Value>,
+    views: Box<[wgpu::TextureView; crate::effects::MASK_SLOTS]>,
+    slots: Vec<Slot>,
+    present: u32,
+    next: usize,
+}
+
+impl PendingEffect {
+    pub(super) fn awaits_input(&self) -> bool { self.input.is_none() }
+    pub(super) fn region(&self) -> DocRect { self.region }
+}
+
 impl Evaluator<'_> {
-    pub(super) fn effect(
+    pub(super) fn begin_effect(
         &mut self, input: &graph::Node, chain: &[(OccurrenceHandle, u64, u32)], masks: &[Option<graph::Node>],
         output: Option<Target>,
-    ) -> Result<Value, GpuRasterError> {
+    ) -> Result<Result<Value, Box<PendingEffect>>, GpuRasterError> {
         let handles: Vec<_> = chain.iter().map(|(handle, _, _)| *handle).collect();
         let effect = self.packet.scene.effect(handles[0]).unwrap();
         if super::cell_plan::resolution(self.packet.scene, &handles, self.cache.plan.level, self.cache.at_rest(self.r, self.packet)) == super::cell_plan::Resolution::Native {
-            return self.native_effect(&handles, output);
+            return self.native_effect(&handles, output).map(Ok);
         }
         let boundary = !effect.program.passes.is_empty();
         let plan = self.working_plan();
         let region = self.region;
         let effect_level = plan.level.max(0) as u32;
-        let input_node_support = input.support(self.packet.scene, self.packet.document_extent, self.input.level.max(0) as u32);
-        let regions = if boundary { crate::effects::document_pass_regions(effect, region, input_node_support, effect_level).into_iter().map(|region| region.intersect(plan.doc_bounds)).collect() } else { vec![region; 2] };
-        let input = self.with_region(regions[0], |compositor| {
-            let value = compositor.evaluate(input)?;
-            let value = compositor.effect_input(value)?;
-            if boundary && Convert::filter_input(compositor.packet, effect.program.space) == Convert::Decode {
-                compositor.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 4096, None)
-            } else { Ok(value) }
-        })?;
-        let mut views = Box::new(std::array::from_fn(|_| self.r.empty_view.clone()));
-        let mut slots = Vec::new();
-        let mut present = 0u32;
-        for (i, mask) in masks.iter().enumerate() {
-            let Some(mask) = mask else { continue; };
-            let value = self.evaluate(mask)?;
+        let input_support = input.support(self.packet.scene, self.packet.document_extent, self.input.level.max(0) as u32);
+        let regions = if boundary { crate::effects::document_pass_regions(effect, region, input_support, effect_level).into_iter().map(|region| region.intersect(plan.doc_bounds)).collect() } else { vec![region; 2] };
+        self.region = regions[0];
+        Ok(Err(Box::new(PendingEffect {
+            handles, boundary, plan, effect_level, input_support, regions, region, masks: masks.to_vec(), output, input: None,
+            views: Box::new(std::array::from_fn(|_| self.r.empty_view.clone())), slots: Vec::new(), present: 0, next: 0,
+        })))
+    }
+
+    pub(super) fn effect_operand(&mut self, pending: &mut PendingEffect, value: Value) -> Result<(), GpuRasterError> {
+        if pending.input.is_some() {
             let value = self.effect_input(value)?;
-            views[i] = value.view().unwrap().clone();
-            present |= 1 << i;
-            slots.extend(value.slot());
+            pending.views[pending.next] = value.view().unwrap().clone();
+            pending.present |= 1 << pending.next;
+            pending.slots.extend(value.slot());
+            pending.next += 1;
+            return Ok(());
         }
+        let effect = self.packet.scene.effect(pending.handles[0]).unwrap();
+        let input = self.effect_input(value).and_then(|value| {
+            if pending.boundary && Convert::filter_input(self.packet, effect.program.space) == Convert::Decode {
+                self.draw(value, Value::Color([0.; 4]), layer_core::LayerBlend::Normal, 4096, None)
+            } else { Ok(value) }
+        });
+        self.region = pending.region;
+        pending.input = Some(input?);
+        Ok(())
+    }
+
+    pub(super) fn next_mask(pending: &mut PendingEffect) -> Option<graph::Node> {
+        let (index, mask) = pending.masks.iter().enumerate().skip(pending.next).find_map(|(index, mask)| Some((index, mask.clone()?)))?;
+        pending.next = index;
+        Some(mask)
+    }
+
+    pub(super) fn finish_effect(&mut self, pending: PendingEffect) -> Result<Value, GpuRasterError> {
+        let PendingEffect { handles, boundary, plan, effect_level, input_support, regions, output, input, views, slots, present, .. } = pending;
+        let effect = self.packet.scene.effect(handles[0]).unwrap();
+        let input = input.unwrap();
         let Target { view, slot, plan } = match output.as_ref().filter(|target| target.plan == plan).cloned() { Some(target) => target, None => self.target()? };
-        let input_support = input_node_support;
         let mut previous = input.view().unwrap().clone();
         let mut previous_slot = None;
         for (pass, &region) in regions[1..].iter().enumerate() {
@@ -160,13 +200,6 @@ impl Evaluator<'_> {
         self.scene.images.doc_bounds = previous;
         self.scene.placement_display = display;
         result
-    }
-
-    pub(super) fn with_region<T>(&mut self, region: DocRect, evaluate: impl FnOnce(&mut Self) -> Result<T, GpuRasterError>) -> Result<T, GpuRasterError> {
-        let previous = std::mem::replace(&mut self.region, region);
-        let value = evaluate(self);
-        self.region = previous;
-        value
     }
 
     fn effect_input(&mut self, value: Value) -> Result<Value, GpuRasterError> {

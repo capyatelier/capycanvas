@@ -82,13 +82,17 @@ impl Patch {
     }
 }
 fn drawn_directly(node:&graph::Node,tainted:&crate::IdSet<usize>)->bool {
-    if !tainted.contains(&(Arc::as_ptr(node) as *const () as usize)) {return true;}
-    match node.as_ref() {
-        graph::Expression::Source {..}=>true,
-        graph::Expression::Opacity {input,..}=>drawn_directly(input,tainted),
-        graph::Expression::Combine {front,back,flags,..}=>flags&64==0 && drawn_directly(front,tainted) && drawn_directly(back,tainted),
-        _=>false,
+    let mut pending=vec![node.as_ref()];
+    while let Some(node)=pending.pop() {
+        if !tainted.contains(&(std::ptr::from_ref(node) as *const () as usize)) {continue;}
+        match node {
+            graph::Expression::Source {..}=>{},
+            graph::Expression::Opacity {input,..}=>pending.push(input),
+            graph::Expression::Combine {front,back,flags,..} if flags&64==0=>pending.extend([back.as_ref(),front]),
+            _=>return false,
+        }
     }
+    true
 }
 fn descriptions(witness:&crate::resident::Input)->Vec<Description> {
     let mut known=vec![(witness.clone(),PixelRect::EMPTY)];
@@ -128,15 +132,11 @@ impl Guard {
     }
 }
 fn reads(node:&graph::Node,target:SourceTarget,tainted:&mut crate::IdSet<usize>)->bool {
-    let read=match node.as_ref() {
-        graph::Expression::Source {id,..}=>*id==target,
-        graph::Expression::Opacity {input,..}=>reads(input,target,tainted),
-        graph::Expression::Combine {front,back,..}=>reads(front,target,tainted) | reads(back,target,tainted),
-        graph::Expression::Effect {input,masks,..}=>masks.iter().flatten().fold(reads(input,target,tainted),|read,mask|reads(mask,target,tainted) | read),
-        _=>false,
-    };
-    if read {tainted.insert(Arc::as_ptr(node) as *const () as usize);}
-    read
+    node.post_order(|node,inputs:&[bool]| {
+        let read=matches!(node,graph::Expression::Source {id,..} if *id==target) || inputs.contains(&true);
+        if read {tainted.insert(std::ptr::from_ref(node) as *const () as usize);}
+        read
+    })
 }
 
 fn phased_tiles(tile:[u32;2],phase:[u32;2])->impl Iterator<Item=[u32;2]> {page_coordinates(page_rect(tile).translated(phase))}

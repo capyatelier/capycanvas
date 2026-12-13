@@ -174,7 +174,6 @@ fn native_level_pointwise_writes_branch_without_materialization_and_initializes_
         let mut scene = r.scene.take().unwrap(); let mut cache = r.scale_display.take().unwrap();
         assert_eq!(cache.plan.level, 0); assert!(cache.evaluation == Evaluation::Display);
         let node = effect_node(cache.graph.root.as_ref().unwrap());
-        let graph::Expression::Effect { input, chain, masks, .. } = node.as_ref() else { unreachable!() };
         let plan = input_plan(cache.plan, frame.scene,Some(cache.graph.objects()));
         let destination = Image::new(&r, plan, "native branch direct write oracle");
         let reference = Image::new(&r, plan, "native branch full reference");
@@ -190,10 +189,10 @@ fn native_level_pointwise_writes_branch_without_materialization_and_initializes_
             let target=Target { view: destination.view.clone(), slot: None, plan };
             let held=scene.scale_pages.lock().unwrap().expected().cloned().unwrap();
             let mut accepted=cache.declare_unit(&mut scene,&mut r,frame,held,region,plan,true,false,0,crate::residency::Class::Visible,&mut encoder,
-                |evaluator|evaluator.effect(input,chain,masks,Some(target.clone())).map(drop)).unwrap().accept_query(&mut r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).unwrap();
+                |evaluator|evaluator.evaluate_uncached(&node,Some(target.clone())).map(drop)).unwrap().accept_query(&mut r,Some(&scene),crate::residency::Class::Visible,crate::frame_demand::Allowance::Fresh).unwrap();
             let mut evaluator = Evaluator {class:crate::residency::Class::Visible, accepted:&mut accepted, cache: &mut cache, scene: &mut scene, packet: frame,
                 r: &mut r, encoder: &mut encoder, region: region.into(), declared: region.into(), input: plan, tiled: true, unit: &mut unit, previous_motion:None,retained:0, approximate:false,preview:false };
-            let output = evaluator.effect(input, chain, masks, Some(Target { view: destination.view.clone(), slot: None, plan })).unwrap();
+            let output = evaluator.evaluate_uncached(&node, Some(Target { view: destination.view.clone(), slot: None, plan })).unwrap();
             assert_eq!(output.view(), Some(&destination.view));
             let initialized = paint_transform::aligned(region, PAGE_SIZE, extent).intersect(plan.bounds);
             assert_eq!(scene.jobs.iter().filter(|job|matches!(job,Job::Effect {..})).count(),page_coordinates(initialized).count(),"native branch stages one effect job per covered page");
