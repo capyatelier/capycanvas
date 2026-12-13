@@ -100,6 +100,7 @@ also limits what an import can reproduce:
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
 | Large tip images | Images over 512 px on the long side are reduced; reported. Non-square tips keep their proportions | Larger tip images |
+| Large textures | **Silent.** Textures over 4096 px on the long side are reduced; they keep their repeat but lose fine detail | Larger textures |
 | Settings the file doesn't set | **Silent.** Opacity and smoothing take Paintbrush values when a brush doesn't set them, as in most Photoshop presets | A neutral base for imports |
 | Partial files | Damaged sections, non-brush tools, unreadable entries and images, and sets past 256 brushes or the memory limit are skipped; reported | — |
 

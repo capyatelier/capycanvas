@@ -2,7 +2,7 @@ use super::sqlite::{self, Table, Value};
 use super::{
     BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
     manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    store_texture_asset, store_tip_asset,
+    paper_extent, store_texture_asset, store_tip_asset,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -212,7 +212,7 @@ fn scan_pngs(bytes: &[u8]) -> Vec<(u64, &[u8])> {
 type InkImage = (u32, u32, Vec<u8>);
 type MaterialInk = (u32, u32, Vec<u8>, Option<u32>, bool);
 type TipCacheEntry = (String, u32, u32, bool);
-type TexCacheEntry = (String, u32, Option<u32>, bool);
+type TexCacheEntry = (String, u32, u32, bool);
 
 fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
     let blobs: Vec<&[u8]> = table.rows.iter()
@@ -727,15 +727,15 @@ pub fn read_sut(
                 check_cancelled(cancelled)?;
                 let Some((w, h, pixels, own_w, is_thumb)) = found else { return Ok(None); };
                 let asset = store_texture_asset(w, h, &pixels, &mut assets, budget)?;
-                Ok(Some((asset, w, own_w, is_thumb)))
+                Ok(Some((asset, paper_extent(w, h).0, own_w.unwrap_or(w), is_thumb)))
             })?.cloned();
-            if let Some((asset, w, own_w, is_thumb)) = loaded {
+            if let Some((asset, stored_w, own_w, is_thumb)) = loaded {
                 any_thumb_tip |= is_thumb;
                 texture = Some(SavedBrushTexture::Image { asset });
                 let em = num("texturestressdensity").is_some_and(|v| v != 0.0);
                 let density = num("texturedensity").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / 100.0) as f32);
                 settings.insert("grain_depth".into(), (density * if em { 2.0 } else { 1.0 }).clamp(0.0, 1.0));
-                let own_scale = own_w.filter(|&ow| ow > 0).map_or(1.0, |ow| ow as f32 / w.max(1) as f32);
+                let own_scale = own_w as f32 / stored_w.max(1) as f32;
                 let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
                 settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
                 if num("texturereversedensity").is_some_and(|v| v != 0.0) { settings.insert("grain_invert".into(), 1.0); }

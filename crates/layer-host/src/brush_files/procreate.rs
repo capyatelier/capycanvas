@@ -2,7 +2,7 @@ use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
     BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    store_texture_asset, store_tip_asset,
+    paper_extent, store_texture_asset, store_tip_asset,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -516,7 +516,7 @@ impl ProcreateNotes {
 #[derive(Default)]
 struct ImageCaches {
     tips: HashMap<(usize, bool), (String, bool)>,
-    textures: HashMap<usize, String>,
+    textures: HashMap<usize, (String, f32)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -817,17 +817,18 @@ fn import_brush_in<R: Read + Seek>(
     let embedded_grain = grain_candidates
         .iter()
         .find_map(|cand| zip.entry_index(cand).map(|idx| (idx, cand.clone())));
-    let mut texture: Option<SavedBrushTexture> = None;
+    let (mut texture, mut reduced): (Option<SavedBrushTexture>, f32) = (None, 1.0);
     if let Some((idx, cand)) = embedded_grain {
-        if let Some(asset) = caches.textures.get(&idx).cloned() {
-            texture = Some(SavedBrushTexture::Image { asset });
+        if let Some((asset, ratio)) = caches.textures.get(&idx).cloned() {
+            (texture, reduced) = (Some(SavedBrushTexture::Image { asset }), ratio);
         } else {
             match read_zip_member(zip, input, &cand, MAX_IMAGE_BYTES, budget) {
                 Ok(Some((_, img_bytes))) => {
                     if let Some((w, h, pixels)) = decode_procreate_gray(&img_bytes, false, cancelled) {
                         match store_texture_asset(w, h, &pixels, assets, budget) {
                             Ok(asset) => {
-                                caches.textures.insert(idx, asset.clone());
+                                reduced = w as f32 / paper_extent(w, h).0.max(1) as f32;
+                                caches.textures.insert(idx, (asset.clone(), reduced));
                                 texture = Some(SavedBrushTexture::Image { asset });
                             }
                             Err(BrushImportRefusal::MemoryBudget) => return Err(BrushEntryError::MemoryBudget),
@@ -852,8 +853,9 @@ fn import_brush_in<R: Read + Seek>(
     if texture.is_some() {
         let depth = f.num("grainDepth").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         settings.insert("grain_depth".into(), depth);
-        if let Some(sc) = f.num("textureScale").filter(|&v| v > 0.0) {
-            settings.insert("grain_scale".into(), (sc as f32).clamp(0.05, 16.0));
+        let scale = f.num("textureScale").filter(|&v| v > 0.0).map(|v| v as f32);
+        if scale.is_some() || reduced != 1.0 {
+            settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
         }
         let placement = match f.num("textureApplication").map(|v| v.round() as i64) {
             Some(1) => GrainPlacement::CanvasFixed,

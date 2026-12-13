@@ -487,18 +487,23 @@ fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables
     ].concat()
 }
 
-fn sut_with_material(layer: &[u8]) -> Vec<u8> {
+fn sut_with_material(layer: &[u8], texture: bool) -> Vec<u8> {
     let preview = layer_core::tip_masks::encode_tip_png(16, 16, &[40; 256]).unwrap();
     let material = make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", layer)]);
     let mut pattern = vec![0u8; 6];
     pattern.extend(utf16le("0:data:full-tip"));
     pattern.extend([0, 0]);
+    let variant = if texture {
+        vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Null, SqlValue::Blob(pattern), SqlValue::Real(50.0)]
+    } else {
+        vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(pattern), SqlValue::Null, SqlValue::Null]
+    };
     test_database(&[
         ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Full".into()), SqlValue::Int(1)]]),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
-            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(pattern)]],
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, TextureImage BLOB, TextureScale2 REAL)",
+            vec![variant],
         ),
         (
             "MaterialFile",
@@ -518,7 +523,7 @@ fn imported_tip(sut: &[u8], budget: &mut BrushJobBudget) -> (u32, Vec<u8>, bool)
 #[test]
 fn clip_studio_tips_come_from_the_full_size_material_behind_the_preview() {
     let layer = clip_material_layer(300, 200, 100, 0);
-    let sut = sut_with_material(&layer);
+    let sut = sut_with_material(&layer, false);
     let (side, mask, preview) = imported_tip(&sut, &mut BrushJobBudget::for_process());
     assert_eq!(side, 300, "the tip keeps the material's own size, not the preview's");
     let at = |x: usize, y: usize| mask[(50 + y) * 300 + x];
@@ -532,12 +537,12 @@ fn clip_studio_tips_come_from_the_full_size_material_behind_the_preview() {
 
 #[test]
 fn clip_studio_materials_are_found_behind_many_metadata_rows() {
-    assert_eq!(imported_tip(&sut_with_material(&clip_material_layer(300, 200, 100, 8)), &mut BrushJobBudget::for_process()).0, 300);
+    assert_eq!(imported_tip(&sut_with_material(&clip_material_layer(300, 200, 100, 8), false), &mut BrushJobBudget::for_process()).0, 300);
 }
 
 #[test]
 fn clip_studio_materials_wider_than_a_texture_still_become_full_detail_tips() {
-    let (side, mask, preview) = imported_tip(&sut_with_material(&clip_material_layer(4400, 8, 8, 0)), &mut BrushJobBudget::for_process());
+    let (side, mask, preview) = imported_tip(&sut_with_material(&clip_material_layer(4400, 8, 8, 0), false), &mut BrushJobBudget::for_process());
     assert_eq!(side, 512);
     assert!(!preview);
     assert!(mask[255 * 512 + 10] > 0 && mask[255 * 512 + 500] > 0, "the thin line spans the reduced tip");
@@ -548,7 +553,7 @@ fn clip_studio_materials_with_a_damaged_chunk_keep_their_preview() {
     let mut layer = clip_material_layer(300, 200, 100, 0);
     let width_at = layer.windows(4).position(|w| w == 300u32.to_be_bytes()).unwrap();
     layer[width_at + 3] = 40;
-    let (side, _, preview) = imported_tip(&sut_with_material(&layer), &mut BrushJobBudget::for_process());
+    let (side, _, preview) = imported_tip(&sut_with_material(&layer, false), &mut BrushJobBudget::for_process());
     assert_eq!((side, preview), (16, true));
 }
 
@@ -579,6 +584,39 @@ fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off
     assert_eq!(unsaid.taper.for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
     assert_eq!(starts.stabilization.strength, unsaid.stabilization.strength);
     assert_eq!((starts.taper.mode, starts.taper.fixed_widths[0]), (TaperMode::Fixed, 0.75));
+}
+
+#[test]
+fn textures_reduced_to_fit_keep_their_repeat() {
+    let pattern = PsdPattern {
+        mode: 1, width: 8192, height: 64, name: "Wide".into(), id: "wide".into(), palette: None, depth: 8,
+        channels: vec![vec![128; 8192 * 64]], alpha: None,
+    };
+    let preset = |name: &str, scale: f64| Descriptor::new("brushPreset")
+        .with("Nm  ", txt(name))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+        .with("useTexture", Value::Boolean(true))
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("wide"))))
+        .with("textureScale", unit_f(b"#Prc", scale));
+    let abr = write_v6_folders(2, &[], &[pattern], &[preset("Half", 50.0), preset("Full", 100.0)], &[], true).unwrap();
+    let parsed = read_abr(&abr, "wide.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(parsed.manifest.brushes.iter().map(|b| b.settings["grain_scale"]).collect::<Vec<_>>(), [1.0, 2.0]);
+    let Some(SavedBrushTexture::Image { asset }) = &parsed.manifest.brushes[1].texture else { panic!() };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    assert_eq!(stored_paper(id, &parsed.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [4096, 32]);
+    assert_eq!(parsed.assets.keys().filter(|(kind, _)| *kind == BrushAssetKind::Texture).count(), 1);
+
+    let read = read_sut(&sut_with_material(&clip_material_layer(4400, 8, 8, 0), true), "wide.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!((read.manifest.brushes[0].settings["grain_scale"] - 0.5 * 4400.0 / 4096.0).abs() < 1e-6);
+
+    let gray = SourceInterpretation { channels: SourceChannels::Gray, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false };
+    let mut grain = SourceBuilder::new([8192, 16], gray, 1 << 26).unwrap();
+    for _ in 0..16 { grain.push_row(&[128; 8192]).unwrap(); }
+    let grain_png = encode_paper_png(&grain.finish().unwrap()).unwrap();
+    let archive = build_procreate_archive(|b| vec![("name", b.string("Wide")), ("textureScale", super::plist::Value::Real(0.5))], 100_000);
+    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain_png, 0, grain_png.len() as u64)]);
+    let read = read_brush_file(&mut Cursor::new(&zip), "wide.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(read.manifest.brushes[0].settings["grain_scale"], 1.0);
 }
 
 #[test]

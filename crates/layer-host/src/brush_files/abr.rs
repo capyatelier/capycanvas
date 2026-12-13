@@ -1,6 +1,6 @@
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, fade_out_curve, finalize_pack,
-    manifest_refusal, normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset,
+    manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_texture_asset,
     store_tip_asset,
 };
 use layer_core::authored::PortableId;
@@ -9,7 +9,6 @@ use layer_core::tip_masks::{decode_tip_png, tip_id_from_asset};
 use layer_core::{
     BrushAccumulation, BrushBlendMode, BrushSensor, BrushSnapshot, BrushTarget,
     BrushTip, DefaultBrushPreset, GrainBlendMode, GrainPlacement, MAX_BRUSH_SCATTER_DIAMETERS, SCATTER_DYNAMIC_DIAMETERS,
-    MAX_PAPER_IMAGE_EXTENT,
 };
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
@@ -192,16 +191,7 @@ pub(super) fn pattern_to_gray(p: &PsdPattern) -> Option<(u32, u32, Vec<u8>)> {
         return None;
     }
     if p.mode == 2 && p.palette.as_deref().is_none_or(|pal| pal.len() < 3) { return None; }
-    let max_dim = p.width.max(p.height);
-    let (dw, dh) = if max_dim > MAX_PAPER_IMAGE_EXTENT {
-        let scale = f64::from(MAX_PAPER_IMAGE_EXTENT) / f64::from(max_dim);
-        (
-            (f64::from(p.width) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32,
-            (f64::from(p.height) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32,
-        )
-    } else {
-        (p.width, p.height)
-    };
+    let (dw, dh) = paper_extent(p.width, p.height);
     let sample_plane = |ch: &[u8], sx: usize, sy: usize| -> f32 {
         let idx = sy * sw + sx;
         match p.depth {
@@ -291,7 +281,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
     let mut assets = BTreeMap::new();
     let mut sets_by_path = HashMap::new();
     let mut tip_cache: HashMap<(String, bool, bool), (String, bool)> = HashMap::new();
-    let mut pat_cache: HashMap<String, String> = HashMap::new();
+    let mut pat_cache: HashMap<String, (String, f32)> = HashMap::new();
     let mut any_downsampled = false;
 
     if !abr.legacy.is_empty() {
@@ -435,16 +425,17 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     let tex_asset = if let Some(hit) = pat_cache.get(&pid) {
                         Some(hit.clone())
                     } else if let Some((w, h, gray)) = pattern_to_gray(pat) {
-                        let stored = store_texture_asset(w, h, &gray, &mut assets, budget)?;
+                        let stored = (store_texture_asset(w, h, &gray, &mut assets, budget)?, pat.width as f32 / w.max(1) as f32);
                         pat_cache.insert(pid, stored.clone());
                         Some(stored)
                     } else { None };
-                    if let Some(asset) = tex_asset {
+                    if let Some((asset, reduced)) = tex_asset {
                         texture = Some(SavedBrushTexture::Image { asset });
                         let depth = desc_pct(preset, "textureDepth").unwrap_or(1.0).clamp(0.0, 1.0);
                         settings.insert("grain_depth".into(), depth);
-                        if let Some(scale) = desc_pct(preset, "textureScale") {
-                            settings.insert("grain_scale".into(), scale.clamp(0.05, 16.0));
+                        let scale = desc_pct(preset, "textureScale");
+                        if scale.is_some() || reduced != 1.0 {
+                            settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
                         }
                         if desc_bool(preset, "InvT") == Some(true) { settings.insert("grain_invert".into(), 1.0); }
                         if let Some(b) = desc_num(preset, "textureBrightness") {

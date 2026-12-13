@@ -273,6 +273,14 @@ pub(super) fn store_tip_asset(
     Ok((tip_asset_id(&id), downsampled))
 }
 
+pub(super) fn paper_extent(w: u32, h: u32) -> (u32, u32) {
+    let max_dim = w.max(h);
+    if max_dim <= MAX_PAPER_IMAGE_EXTENT { return (w, h); }
+    let scale = f64::from(MAX_PAPER_IMAGE_EXTENT) / f64::from(max_dim);
+    let side = |v: u32| (f64::from(v) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32;
+    (side(w), side(h))
+}
+
 pub(super) fn store_texture_asset(
     w: u32, h: u32, pixels: &[u8],
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,
@@ -281,15 +289,8 @@ pub(super) fn store_texture_asset(
     if w == 0 || h == 0 || pixels.len() < (w as usize).saturating_mul(h as usize) {
         return Err(BrushImportRefusal::InvalidImage);
     }
-    let max_dim = w.max(h);
-    let (tw, th, gray) = if max_dim > MAX_PAPER_IMAGE_EXTENT {
-        let scale = f64::from(MAX_PAPER_IMAGE_EXTENT) / f64::from(max_dim);
-        let nw = (f64::from(w) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32;
-        let nh = (f64::from(h) * scale).round().clamp(1.0, f64::from(MAX_PAPER_IMAGE_EXTENT)) as u32;
-        (nw, nh, box_resize_gray(w, h, pixels, nw, nh))
-    } else {
-        (w, h, pixels[..(w as usize) * (h as usize)].to_vec())
-    };
+    let (tw, th) = paper_extent(w, h);
+    let gray = if (tw, th) == (w, h) { pixels[..(w as usize) * (h as usize)].to_vec() } else { box_resize_gray(w, h, pixels, tw, th) };
     let interp = SourceInterpretation {
         channels: SourceChannels::Gray, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false,
     };
