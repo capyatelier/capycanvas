@@ -575,6 +575,7 @@ fn build_gradient_block(stops: &[GradientStop], geom: &GradientGeometry, layer: 
 enum BitmapLookup {
     Absent,
     Decoded(DecodedClipBitmap),
+    Uncached,
     Damaged,
     Unreadable,
 }
@@ -588,7 +589,7 @@ fn resolve_and_decode_bitmap(
     let Some(&base_id) = meta.mipmap_base.get(&mipmap_id) else { return Ok(BitmapLookup::Damaged) };
     let Some(&offscr_id) = meta.mipmap_offscreen.get(&base_id) else { return Ok(BitmapLookup::Damaged) };
     let Some((block_key, attr_bytes)) = meta.offscreen.get(&offscr_id) else { return Ok(BitmapLookup::Damaged) };
-    let Some(&(offset, len)) = index.exta.get(block_key) else { return Ok(BitmapLookup::Damaged) };
+    let Some(&(offset, len)) = index.exta.get(block_key) else { return Ok(BitmapLookup::Uncached) };
     let Some(attr) = parse_offscreen_attribute(attr_bytes) else { return Ok(BitmapLookup::Damaged) };
     let Some(packing) = packing(&attr, is_mask, shows_black_only) else { return Ok(BitmapLookup::Unreadable) };
     admission.check_working(len)?;
@@ -859,7 +860,7 @@ fn build_frame_line_record(
     let (rect, channels, extras) = match resolve_and_decode_bitmap(meta, index, source, layer.frame_mipmap, false, false, version, max_dim, admission, cancelled)? {
         BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => (placed_rect(&bmp, layer.offset_x, layer.offset_y), bmp.channels, Vec::new()),
         BitmapLookup::Absent | BitmapLookup::Decoded(_) => return Ok(None),
-        BitmapLookup::Damaged | BitmapLookup::Unreadable => (Rect::default(), blank_channels(), vec![ClipLayerExtra::FrameWithoutPixels]),
+        BitmapLookup::Uncached | BitmapLookup::Damaged | BitmapLookup::Unreadable => (Rect::default(), blank_channels(), vec![ClipLayerExtra::FrameWithoutPixels]),
     };
     let mut flags = LayerFlags(0);
     flags.set_hidden(!is_visible(layer));
@@ -881,6 +882,7 @@ fn build_layer_record(
 ) -> Result<(LayerRecord, Vec<ClipLayerExtra>), PsdImportError> {
     let parsed_grad = layer.gradation_info.as_deref().and_then(parse_gradation_info);
     let need_pixels = !is_folder && layer.filter_info.is_none() && layer.draw_color_enable == 0 && !matches!(parsed_grad, Some(ParsedGradation::FlatColor(_)));
+    let is_vector = meta.vector_layers.contains(&layer.main_id) || layer.has_vector_fields;
     let mut extras = Vec::new();
 
     let (mut rect, mut channels, mut has_pixels) = (Rect::default(), blank_channels(), false);
@@ -891,7 +893,8 @@ fn build_layer_record(
                 channels = bmp.channels;
                 has_pixels = true;
             }
-            BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
+            BitmapLookup::Uncached if layer.has_text || is_vector => {}
+            BitmapLookup::Uncached | BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
             BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
             BitmapLookup::Absent | BitmapLookup::Decoded(_) => {}
         }
@@ -906,7 +909,7 @@ fn build_layer_record(
             mask = MaskData::Mask(LayerMask::new(placed_rect(&mbmp, dx, dy), mbmp.default_color, mask_flags));
             channels.extend(mbmp.channels);
         }
-        BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedMask),
+        BitmapLookup::Uncached | BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedMask),
         BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
         BitmapLookup::Absent => {}
     }
@@ -956,7 +959,7 @@ fn build_layer_record(
             } else {
                 extras.push(ClipLayerExtra::ThreeDWithoutPixels);
             }
-        } else if meta.vector_layers.contains(&layer.main_id) || layer.has_vector_fields {
+        } else if is_vector {
             if has_pixels {
                 blocks.push(TaggedBlock::new(*b"vmsk", Vec::new()));
                 blocks.push(TaggedBlock::new(*b"vstk", Vec::new()));

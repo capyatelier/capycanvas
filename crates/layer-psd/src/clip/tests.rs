@@ -1483,6 +1483,37 @@ fn a_comic_frame_folder_keeps_its_frame_line_above_its_masked_panel() {
 }
 
 #[test]
+fn vector_and_text_layers_without_a_saved_render_are_not_called_damaged() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.mipmaps.push((30, 30));
+    b.mipmap_infos.push((30, 30));
+    b.offscreens.push((30, b"exta_never_saved".to_vec(), make_offscreen_attr(64, 64, 1, 1, false, 1, 4, false)));
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut strokes = TestLayer::base(2, "Strokes");
+    strokes.render_mipmap = 30;
+    strokes.next = 3;
+    b.vector_layer_ids.push(2);
+    let mut caption = TestLayer::base(3, "Caption");
+    caption.render_mipmap = 30;
+    caption.has_text = true;
+    caption.next = 4;
+    let mut paint = TestLayer::base(4, "Paint");
+    paint.render_mipmap = 30;
+    b.layers = vec![root, strokes, caption, paint];
+
+    let outcome = import_psd_bytes(&b.build(), "uncached.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [
+        (ReportKind::VectorWithoutPixels, Some("Strokes")),
+        (ReportKind::TextWithoutPixels, Some("Caption")),
+        (ReportKind::DamagedLayerSkipped, Some("Paint")),
+    ]);
+}
+
+#[test]
 fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 72.0);
