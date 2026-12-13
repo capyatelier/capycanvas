@@ -2,7 +2,8 @@ use super::{
     container::{CLIP_MAGIC, parse_exta_blocks, parse_exta_blocks_with, scan_source},
     map::{build_psd_from_clip, preview_rgba_to_planes_with},
     sniff_clip,
-    tiles::{ClipAdmission, Packing, decode_clip_bitmap, parse_offscreen_attribute},
+    test_support::{make_block_stream, make_offscreen_attr, put_utf16be},
+    tiles::{ClipAdmission, Packing, decode_clip_bitmap, decode_clip_tiles, packing, parse_offscreen_attribute},
 };
 use crate::{
     PsdImportError, PsdImportLimits, ReportGroup, ReportKind, SubstitutedBlend,
@@ -71,13 +72,6 @@ fn sample_mask_u8(doc: &layer_core::Document, occ: &layer_core::Occurrence, doc_
     raw[ry * (TILE_SIZE as usize) + rx]
 }
 
-fn put_utf16be(out: &mut Vec<u8>, s: &str) {
-    let units: Vec<u16> = s.encode_utf16().collect();
-    out.extend_from_slice(&(units.len() as u32).to_be_bytes());
-    for u in units {
-        out.extend_from_slice(&u.to_be_bytes());
-    }
-}
 
 fn make_chunk(tag: &[u8; 4], body: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(16 + body.len());
@@ -110,79 +104,7 @@ fn make_clip_file(sqli: &[u8], extas: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     out
 }
 
-#[allow(clippy::too_many_arguments)]
-fn make_offscreen_attr(
-    width: u32,
-    height: u32,
-    grid_w: u32,
-    grid_h: u32,
-    default_white: bool,
-    first_channels: u32,
-    second_channels: u32,
-    bit_packed: bool,
-) -> Vec<u8> {
-    let mut out = Vec::new();
-    out.extend_from_slice(&16u32.to_be_bytes());
-    out.extend_from_slice(&102u32.to_be_bytes());
-    out.extend_from_slice(&42u32.to_be_bytes());
-    out.extend_from_slice(&0u32.to_be_bytes());
-    put_utf16be(&mut out, "Parameter");
-    for v in [width, height, grid_w, grid_h] {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-    let mut params = [0u32; 16];
-    params[1] = first_channels;
-    params[2] = second_channels;
-    params[8] = if bit_packed { 32 } else { 0 };
-    for v in params {
-        out.extend_from_slice(&v.to_be_bytes());
-    }
-    put_utf16be(&mut out, "InitColor");
-    out.extend_from_slice(&0u32.to_be_bytes());
-    out.extend_from_slice(&u32::from(default_white).to_be_bytes());
-    out
-}
 
-fn make_block_stream(blocks: &[Option<Vec<u8>>], with_status_and_checksum: bool) -> Vec<u8> {
-    let mut out = Vec::new();
-    for block in blocks {
-        let mut inner = Vec::new();
-        inner.extend_from_slice(&[0u8; 16]);
-        match block {
-            None => inner.extend_from_slice(&0u32.to_be_bytes()),
-            Some(compressed) => {
-                inner.extend_from_slice(&1u32.to_be_bytes());
-                inner.extend_from_slice(&((compressed.len() + 4) as u32).to_be_bytes());
-                inner.extend_from_slice(&0u32.to_be_bytes());
-                inner.extend_from_slice(compressed);
-            }
-        }
-        let mut begin = Vec::new();
-        put_utf16be(&mut begin, "BlockDataBeginChunk");
-        let mut end = Vec::new();
-        put_utf16be(&mut end, "BlockDataEndChunk");
-        let total = 4 + begin.len() + inner.len() + end.len();
-        out.extend_from_slice(&(total as u32).to_be_bytes());
-        out.extend_from_slice(&begin);
-        out.extend_from_slice(&inner);
-        out.extend_from_slice(&end);
-    }
-    if with_status_and_checksum {
-        put_utf16be(&mut out, "BlockStatus");
-        out.extend_from_slice(&0u32.to_be_bytes());
-        out.extend_from_slice(&(blocks.len() as u32).to_be_bytes());
-        out.extend_from_slice(&0u32.to_be_bytes());
-        for b in blocks {
-            out.extend_from_slice(&u32::from(b.is_some()).to_be_bytes());
-        }
-        put_utf16be(&mut out, "BlockCheckSum");
-        out.extend_from_slice(&[0u8; 12]);
-        for _ in blocks {
-            out.extend_from_slice(&0u32.to_be_bytes());
-        }
-    }
-    out
-}
 
 fn compress_rgba_tile(rgba: [u8; 4]) -> Vec<u8> {
     const N: usize = 256 * 256;
@@ -2375,4 +2297,23 @@ fn clip_limits_budget_cancellation_and_bad_tiles() {
     bit_packed.layers = vec![br, bl];
     let mono = import_psd_bytes(&bit_packed.build(), "mono.clip", &PsdImportLimits::default(), &cancel).unwrap();
     assert!(mono.report.items.iter().any(|i| i.kind == ReportKind::UnsupportedLayerPixels && i.layer_name.as_deref() == Some("Mono")));
+}
+
+#[test]
+fn material_attributes_with_fourteen_parameter_words_are_read() {
+    let mut attr = make_offscreen_attr(1000, 1000, 4, 4, false, 1, 0, false);
+    attr[4..8].copy_from_slice(&94u32.to_be_bytes());
+    let params_end = 16 + 22 + 16 + 64;
+    attr.drain(params_end - 8..params_end);
+    let parsed = parse_offscreen_attribute(&attr).unwrap();
+    assert_eq!((parsed.width, parsed.height, parsed.grid_w, parsed.grid_h), (1000, 1000, 4, 4));
+    assert!(matches!(packing(&parsed, false, true), Some(Packing::Ink)));
+}
+
+#[test]
+fn tiles_that_leave_part_of_the_image_uncovered_are_refused() {
+    let tile = zip_compress(&vec![255u8; 2 * 256 * 256]);
+    let attr = parse_offscreen_attribute(&make_offscreen_attr(300, 200, 1, 1, false, 1, 1, false)).unwrap();
+    let decoded = decode_clip_tiles(&attr, &[Some(tile.as_slice())], Packing::Gray, &AtomicBool::new(false), |_, _, _, _, _| {});
+    assert!(decoded.is_err());
 }

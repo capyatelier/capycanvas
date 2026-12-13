@@ -6,12 +6,15 @@ use super::{
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
+use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::{
     BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement,
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
 };
+use layer_psd::clip::container::parse_exta_blocks;
+use layer_psd::clip::tiles::{OffscreenAttr, Packing, TILE_SIDE, decode_clip_tiles, packing, parse_offscreen_attribute};
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
     BrushArchiveKind, BrushArchiveManifest, BrushImportNote, BrushImportRefusal, PackBrush,
@@ -31,6 +34,8 @@ const MAX_FOLDER_DEPTH: usize = 32;
 const MAX_KEY_LEN: usize = 512;
 const DEFAULT_CSP_PPI: f64 = 350.0;
 const PNG_MAGIC: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+const C2F_MAGIC: [u8; 8] = [0x89, b'C', b'2', b'F', 0x0D, 0x0A, 0x1A, 0x0A];
+const MATERIAL_SCRATCH: u64 = 1 << 20;
 
 const TURNS_WITH_TILT: i64 = 0x20;
 const TURNS_WITH_STROKE: i64 = 0x40;
@@ -204,11 +209,12 @@ fn scan_pngs(bytes: &[u8]) -> Vec<(u64, &[u8])> {
     out
 }
 
-type MaterialPng = (Vec<u8>, Option<(u32, u32)>, bool);
+type InkImage = (u32, u32, Vec<u8>);
+type MaterialInk = (u32, u32, Vec<u8>, Option<u32>, bool);
 type TipCacheEntry = (String, u32, u32, bool);
 type TexCacheEntry = (String, u32, Option<u32>, bool);
 
-fn material_png(table: &Table, key: &str) -> Option<MaterialPng> {
+fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
     let blobs: Vec<&[u8]> = table.rows.iter()
         .filter(|r| r.iter().any(|v| v.as_text().is_some_and(|t| t.contains(key))))
         .flat_map(|r| r.iter().filter_map(Value::as_blob))
@@ -217,24 +223,31 @@ fn material_png(table: &Table, key: &str) -> Option<MaterialPng> {
     let (mut thumb, mut layer_size) = (None, None);
     for files in blobs.iter().filter_map(|b| tar_files(b)) {
         for (name, file) in files {
-            if thumb.is_none() && name.ends_with(b".png") && file.starts_with(&PNG_MAGIC) {
+            if name.ends_with(b".layer") {
+                let (width, decoded) = layer_ink(file, headroom, cancelled);
+                if let Some((w, h, pixels)) = decoded { return Some((w, h, pixels, Some(w), false)); }
+                layer_size = layer_size.or(width).or_else(|| png_size(file).map(|(w, _)| w));
+            } else if thumb.is_none() && name.ends_with(b".png") && file.starts_with(&PNG_MAGIC) {
                 thumb = Some(file.to_vec());
-            } else if name.ends_with(b".layer") {
-                layer_size = layer_size.or_else(|| png_size(file));
             }
         }
     }
-    if let Some(png) = thumb {
-        let is_thumb = layer_size.is_some() || png_size(&png).is_some_and(|(w, h)| w.max(h) <= 300);
-        return Some((png, layer_size, is_thumb));
-    }
-    let mut found: Vec<(u64, &[u8])> = blobs.into_iter().flat_map(scan_pngs).take(MOST_PNGS).collect();
-    found.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
-    let png = found.first()?.1.to_vec();
-    Some((png, layer_size, false))
+    let (png, is_thumb) = match thumb {
+        Some(png) => {
+            let is_thumb = layer_size.is_some() || png_size(&png).is_some_and(|(w, h)| w.max(h) <= 300);
+            (png, is_thumb)
+        }
+        None => {
+            let mut found: Vec<(u64, &[u8])> = blobs.into_iter().flat_map(scan_pngs).take(MOST_PNGS).collect();
+            found.sort_by_key(|(area, _)| std::cmp::Reverse(*area));
+            (found.first()?.1.to_vec(), false)
+        }
+    };
+    let (w, h, pixels) = decode_csp_ink(&png, cancelled)?;
+    Some((w, h, pixels, layer_size, is_thumb))
 }
 
-fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<(u32, u32, Vec<u8>)> {
+fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<InkImage> {
     let limits = DecodeLimits { source_bytes: 32 << 20, codec_bytes: 64 << 20, dimension: 4096 };
     let source = read_photo_detailed_with_cancel(Cursor::new(png), limits, cancelled).ok()?.source;
     let [w, h] = source.extent;
@@ -243,8 +256,7 @@ fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<(u32, u32, Vec<u
     let depth = source.interpretation.depth;
     let mut rows = source.rows();
     let mut buf = vec![0u8; source.row_bytes()];
-    let mut dark = Vec::with_capacity((w as usize).saturating_mul(h as usize));
-    let mut cover = Vec::with_capacity((w as usize).saturating_mul(h as usize));
+    let mut ink = Ink::filled((w as usize).saturating_mul(h as usize), 255, 0);
     for y in 0..h {
         rows.read(y, &mut buf).ok()?;
         let at_u8 = |idx: usize| -> u32 {
@@ -259,16 +271,89 @@ fn decode_csp_ink(png: &[u8], cancelled: &AtomicBool) -> Option<(u32, u32, Vec<u
             let (grey, alpha) = match channels {
                 1 => (at_u8(base), 255),
                 2 => (at_u8(base), at_u8(base + 1)),
-                3 => ((at_u8(base) * 299 + at_u8(base + 1) * 587 + at_u8(base + 2) * 114) / 1000, 255),
-                _ => ((at_u8(base) * 299 + at_u8(base + 1) * 587 + at_u8(base + 2) * 114) / 1000, at_u8(base + 3)),
+                3 => (luma(at_u8(base), at_u8(base + 1), at_u8(base + 2)), 255),
+                _ => (luma(at_u8(base), at_u8(base + 1), at_u8(base + 2)), at_u8(base + 3)),
             };
-            dark.push(((255 - grey.min(255)) * alpha.min(255) / 255) as u8);
-            cover.push(alpha.min(255) as u8);
+            ink.set(y as usize * w as usize + x, grey, alpha);
         }
     }
-    let sum = |v: &[u8]| v.iter().map(|&x| u64::from(x)).sum::<u64>();
-    let pixels = if sum(&dark) * 50 < sum(&cover) { cover } else { dark };
-    pixels.iter().any(|&v| v > 0).then_some((w, h, pixels))
+    ink.finish(w, h)
+}
+
+fn luma(red: u32, green: u32, blue: u32) -> u32 { (red * 299 + green * 587 + blue * 114) / 1000 }
+
+struct Ink {
+    dark: Vec<u8>,
+    cover: Vec<u8>,
+}
+
+impl Ink {
+    fn filled(len: usize, grey: u8, alpha: u8) -> Self {
+        Self { dark: vec![((255 - u32::from(grey)) * u32::from(alpha) / 255) as u8; len], cover: vec![alpha; len] }
+    }
+
+    fn set(&mut self, at: usize, grey: u32, alpha: u32) {
+        let (grey, alpha) = (grey.min(255), alpha.min(255));
+        self.dark[at] = ((255 - grey) * alpha / 255) as u8;
+        self.cover[at] = alpha as u8;
+    }
+
+    fn finish(self, w: u32, h: u32) -> Option<InkImage> {
+        let sum = |v: &[u8]| v.iter().map(|&x| u64::from(x)).sum::<u64>();
+        let pixels = if sum(&self.dark) * 50 < sum(&self.cover) { self.cover } else { self.dark };
+        pixels.iter().any(|&v| v > 0).then_some((w, h, pixels))
+    }
+}
+
+fn c2f_database(layer: &[u8]) -> Option<Vec<u8>> {
+    let mut rest = layer.strip_prefix(C2F_MAGIC.as_slice())?;
+    let mut out = Vec::new();
+    while let Some((len, tail)) = rest.split_first_chunk::<4>() {
+        let len = usize::try_from(u32::from_le_bytes(*len)).ok()?.checked_add(4)?;
+        let (body, tail) = (tail.get(..len)?, tail.get(len..)?);
+        let (crc, tail) = tail.split_first_chunk::<4>()?;
+        if crc32(body) != u32::from_le_bytes(*crc) { return None; }
+        rest = tail;
+        let (kind, data) = body.split_at(4);
+        if kind == b"dATA" {
+            match data.split_first_chunk::<2>()? {
+                ([0, 0], plain) => out.extend_from_slice(plain),
+                (_, sealed) => out.resize(out.len() + sealed.len().checked_sub(8)?, 0),
+            }
+        }
+    }
+    Some(out)
+}
+
+fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenAttr, Vec<Option<&'a [u8]>>)> {
+    let attr = row.iter().filter_map(Value::as_blob).find_map(parse_offscreen_attribute)?;
+    let blocks = row.iter().filter_map(Value::as_blob)
+        .find_map(|blob| parse_exta_blocks(blob, cancelled).ok().flatten().filter(|blocks| !blocks.is_empty()))?;
+    Some((attr, blocks))
+}
+
+fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<u32>, Option<InkImage>) {
+    let working = 3 * layer.len() as u64 + MATERIAL_SCRATCH;
+    let Some(bytes) = (working <= headroom).then(|| c2f_database(layer)).flatten() else { return (None, None) };
+    let Some(db) = sqlite::open_without_header(&bytes) else { return (None, None) };
+    let mut best: Option<((usize, u64), Vec<Value>)> = None;
+    db.scan_leaf_rows(cancelled, |row| {
+        let Some(rank) = offscreen(&row, cancelled).map(|(attr, blocks)| (blocks.iter().flatten().count(), u64::from(attr.width) * u64::from(attr.height))) else { return };
+        if best.as_ref().is_none_or(|(most, _)| rank > *most) { best = Some((rank, row)); }
+    });
+    let Some((attr, blocks)) = best.as_ref().and_then(|(_, row)| offscreen(row, cancelled)) else { return (None, None) };
+    let pixels = u64::from(attr.width) * u64::from(attr.height);
+    let Some(packing) = packing(&attr, false, true).filter(|_| working + 3 * pixels <= headroom) else { return (Some(attr.width), None) };
+    let mut ink = Ink::filled(pixels as usize, if packing == Packing::Ink { 0 } else { attr.default_fill }, attr.default_fill);
+    let stride = attr.width as usize;
+    let decoded = decode_clip_tiles(&attr, &blocks, packing, cancelled, |x, y, cols, rows, planes| {
+        let [alpha, red, green, blue] = planes else { return };
+        for (row, col) in (0..rows).flat_map(|row| (0..cols).map(move |col| (row, col))) {
+            let at = row * TILE_SIDE + col;
+            ink.set((y + row) * stride + x + col, luma(red[at].into(), green[at].into(), blue[at].into()), alpha[at].into());
+        }
+    });
+    (Some(attr.width), decoded.ok().and_then(|()| ink.finish(attr.width, attr.height)))
 }
 
 fn csp_grain_mode(n: i64) -> GrainBlendMode {
@@ -477,8 +562,9 @@ pub fn read_sut(
                 for key in &keys {
                     let hit = lookup_cached(&mut tip_cache, key, || -> Result<_, BrushImportRefusal> {
                         let Some(mats) = materials.as_ref() else { return Ok(None); };
-                        let Some((png, _, is_thumb)) = material_png(mats, key) else { return Ok(None); };
-                        let Some((w, h, pixels)) = decode_csp_ink(&png, cancelled) else { return Ok(None); };
+                        let found = material_ink(mats, key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
+                        check_cancelled(cancelled)?;
+                        let Some((w, h, pixels, _, is_thumb)) = found else { return Ok(None); };
                         let (asset, ds) = store_tip_asset(w, h, &pixels, &mut assets, budget)?;
                         any_downsampled |= ds;
                         Ok(Some((asset, w, h, is_thumb)))
@@ -632,10 +718,11 @@ pub fn read_sut(
         if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {
             let loaded = lookup_cached(&mut tex_cache, &tex_key, || -> Result<_, BrushImportRefusal> {
                 let Some(mats) = materials.as_ref() else { return Ok(None); };
-                let Some((png, layer_size, is_thumb)) = material_png(mats, &tex_key) else { return Ok(None); };
-                let Some((w, h, pixels)) = decode_csp_ink(&png, cancelled) else { return Ok(None); };
+                let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
+                check_cancelled(cancelled)?;
+                let Some((w, h, pixels, own_w, is_thumb)) = found else { return Ok(None); };
                 let asset = store_texture_asset(w, h, &pixels, &mut assets, budget)?;
-                Ok(Some((asset, w, layer_size.map(|(lw, _)| lw), is_thumb)))
+                Ok(Some((asset, w, own_w, is_thumb)))
             })?.cloned();
             if let Some((asset, w, own_w, is_thumb)) = loaded {
                 any_thumb_tip |= is_thumb;

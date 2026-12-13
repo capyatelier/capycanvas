@@ -77,6 +77,12 @@ pub fn open(bytes: &[u8]) -> Option<Database<'_>> {
     Some(Database { bytes, page_size, usable, utf16 })
 }
 
+pub fn open_without_header(bytes: &[u8]) -> Option<Database<'_>> {
+    (9..=16).map(|shift| Database { bytes, page_size: 1 << shift, usable: 1 << shift, utf16: None })
+        .max_by_key(Database::btree_pages)
+        .filter(|db| db.btree_pages() > 0)
+}
+
 pub fn has_csp_schema(bytes: &[u8]) -> bool {
     if let Some(db) = open(bytes) {
         let schema = db.rows(1);
@@ -108,6 +114,31 @@ impl Database<'_> {
 
     pub(crate) fn table_limited_with(&self, name: &str, limits: SqliteLimits, poll: &mut dyn FnMut() -> bool) -> Result<Option<Table>, SqliteReadError> {
         self.table_inner(name, limits, true, poll)
+    }
+
+    pub fn scan_leaf_rows(&self, cancelled: &AtomicBool, mut visit: impl FnMut(Vec<Value>)) {
+        let limits = self.default_limits();
+        let leaves = (2..=self.page_count()).filter_map(|n| self.page(n)).filter(|page| page.first() == Some(&0x0D));
+        for page in leaves {
+            for at in (0..be16(page, 3).unwrap_or(0)).map_while(|i| be16(page, 8 + 2 * usize::from(i))) {
+                let (mut payload, mut allowance) = (limits.max_payload_bytes, Allowance { values: limits.max_value_bytes, live: limits.max_live_bytes });
+                match self.cell(page, usize::from(at), limits.max_payload_bytes, &mut payload, &mut allowance, &mut || cancelled.load(Ordering::Relaxed)) {
+                    Ok(Some((_, row))) => visit(row),
+                    Err(SqliteReadError::Cancelled) => return,
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    fn page_count(&self) -> u32 { u32::try_from(self.bytes.len() / self.page_size).unwrap_or(u32::MAX) }
+
+    fn btree_pages(&self) -> usize {
+        (2..=self.page_count()).filter_map(|n| self.page(n)).filter(|page| {
+            let (Some(&kind), Some(cells), Some(start)) = (page.first(), be16(page, 3), be16(page, 5)) else { return false };
+            let start = if start == 0 { 65536 } else { usize::from(start) };
+            matches!(kind, 0x02 | 0x05 | 0x0A | 0x0D) && cells > 0 && 8 + 2 * usize::from(cells) <= start && start <= page.len()
+        }).count()
     }
 
     fn table_inner(&self, name: &str, limits: SqliteLimits, strict: bool, poll: &mut dyn FnMut() -> bool) -> Result<Option<Table>, SqliteReadError> {

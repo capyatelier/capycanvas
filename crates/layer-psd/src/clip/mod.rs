@@ -3,6 +3,8 @@ pub mod map;
 pub mod strokes;
 pub mod tiles;
 
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support;
 #[cfg(test)]
 mod tests;
 

@@ -453,6 +453,105 @@ fn sut_image_tip_nearly_as_large_as_the_file_keeps_its_image() {
     assert!(!read.notes.contains(&BrushImportNote::SutMissingMaterials));
 }
 
+fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables: usize) -> Vec<u8> {
+    use layer_psd::clip::test_support::{make_block_stream, make_offscreen_attr};
+    let grid_w = width.div_ceil(256);
+    let tiles: Vec<_> = (0..grid_w as usize).map(|tile| {
+        let mut planes = vec![0u8; 2 * 256 * 256];
+        for y in 0..inked_rows {
+            let inked = (width as usize - tile * 256).min(256);
+            planes[y * 256..y * 256 + inked].fill(255);
+        }
+        Some(psd_format::compression::zip_compress(&planes))
+    }).collect();
+    let attribute = make_offscreen_attr(width, height, grid_w, height.div_ceil(256), false, 1, 1, false);
+    let names: Vec<_> = (0..filler_tables).map(|n| format!("Meta{n}")).collect();
+    let mut tables: Vec<_> = names.iter().map(|name| (name.as_str(), "", (0..1200).map(|n| vec![SqlValue::Int(n)]).collect())).collect();
+    tables.push((
+        "Offscreen",
+        "CREATE TABLE Offscreen(_PW_ID INTEGER PRIMARY KEY, Attribute BLOB, BlockData BLOB)",
+        vec![vec![SqlValue::Int(1), SqlValue::Blob(attribute), SqlValue::Blob(make_block_stream(&tiles, true))]],
+    ));
+    let mut database = test_database(&tables);
+    database[..5120].fill(0xA5);
+    let chunk = |kind: &[u8; 4], data: &[u8]| {
+        let body = [&kind[..], data].concat();
+        [&(data.len() as u32).to_le_bytes()[..], &body, &layer_core::package::archive::crc32(&body).to_le_bytes()].concat()
+    };
+    [
+        &b"\x89C2F\r\n\x1a\n"[..],
+        &chunk(b"HEAD", &[]),
+        &chunk(b"dATA", &[&[1, 0][..], &[7; 8], &database[..5120]].concat()),
+        &chunk(b"dATA", &[&[0, 0][..], &database[5120..]].concat()),
+        &chunk(b"TAIL", &[]),
+    ].concat()
+}
+
+fn sut_with_material(layer: &[u8]) -> Vec<u8> {
+    let preview = layer_core::tip_masks::encode_tip_png(16, 16, &[40; 256]).unwrap();
+    let material = make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", layer)]);
+    let mut pattern = vec![0u8; 6];
+    pattern.extend(utf16le("0:data:full-tip"));
+    pattern.extend([0, 0]);
+    test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Full".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Int(1), SqlValue::Blob(pattern)]],
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            vec![vec![SqlValue::Text("0:data:full-tip".into()), SqlValue::Blob(material)]],
+        ),
+    ])
+}
+
+fn imported_tip(sut: &[u8], budget: &mut BrushJobBudget) -> (u32, Vec<u8>, bool) {
+    let read = read_sut(sut, "full.sut", None, budget, &AtomicBool::new(false)).unwrap();
+    let Some(SavedBrushTip::Image { asset }) = &read.manifest.brushes[0].tip else { panic!("{:?}", read.manifest.brushes[0].tip) };
+    let (side, _, mask) = decode_tip_png(&read.assets[&(BrushAssetKind::Tip, tip_id_from_asset(asset).unwrap().into())]).unwrap();
+    (side, mask, read.notes.contains(&BrushImportNote::SutPreviewTips))
+}
+
+#[test]
+fn clip_studio_tips_come_from_the_full_size_material_behind_the_preview() {
+    let layer = clip_material_layer(300, 200, 100, 0);
+    let sut = sut_with_material(&layer);
+    let (side, mask, preview) = imported_tip(&sut, &mut BrushJobBudget::for_process());
+    assert_eq!(side, 300, "the tip keeps the material's own size, not the preview's");
+    let at = |x: usize, y: usize| mask[(50 + y) * 300 + x];
+    assert_eq!((at(10, 10), at(290, 99), at(10, 100), at(290, 190)), (255, 255, 0, 0), "the inked top half fills the tip, centred in its square");
+    assert!(!preview);
+
+    let tight = sut.len() as u64 + 3 * layer.len() as u64 + (1 << 20) + 3 * 300 * 200 - 1;
+    assert_eq!(imported_tip(&sut, &mut BrushJobBudget::for_process().with_max_bytes(tight)).0, 16, "a material too large for the job's memory keeps its preview");
+    assert_eq!(imported_tip(&sut, &mut BrushJobBudget::for_process().with_max_bytes(tight + 1)).0, 300);
+}
+
+#[test]
+fn clip_studio_materials_are_found_behind_many_metadata_rows() {
+    assert_eq!(imported_tip(&sut_with_material(&clip_material_layer(300, 200, 100, 8)), &mut BrushJobBudget::for_process()).0, 300);
+}
+
+#[test]
+fn clip_studio_materials_wider_than_a_texture_still_become_full_detail_tips() {
+    let (side, mask, preview) = imported_tip(&sut_with_material(&clip_material_layer(4400, 8, 8, 0)), &mut BrushJobBudget::for_process());
+    assert_eq!(side, 512);
+    assert!(!preview);
+    assert!(mask[255 * 512 + 10] > 0 && mask[255 * 512 + 500] > 0, "the thin line spans the reduced tip");
+}
+
+#[test]
+fn clip_studio_materials_with_a_damaged_chunk_keep_their_preview() {
+    let mut layer = clip_material_layer(300, 200, 100, 0);
+    let width_at = layer.windows(4).position(|w| w == 300u32.to_be_bytes()).unwrap();
+    layer[width_at + 3] = 40;
+    let (side, _, preview) = imported_tip(&sut_with_material(&layer), &mut BrushJobBudget::for_process());
+    assert_eq!((side, preview), (16, true));
+}
+
 #[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{

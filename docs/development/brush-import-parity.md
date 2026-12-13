@@ -72,7 +72,7 @@ also limits what an import can reproduce:
 | Start and end | **Silent.** Only size taper is read, and only eligible brushes use it | Taper on opacity, flow and other targets |
 | Other settings | **Silent.** Brush blend mode, anti-aliasing level, colour jitter and the sub tool's own pressure graph don't import | Each setting |
 | Missing materials | Missing images are skipped: without a tip image the brush is round, and without a texture the stroke is plain. Failed lookups are reported | — |
-| Preview images | A preview can stand in for a tip or texture; reported | — |
+| Preview images | A preview stands in for a tip or texture only when the material's own image can't be read; reported | — |
 | Millimetre sizes | The document's resolution when available, otherwise 350 PPI; reported | — |
 
 ## Procreate brushes

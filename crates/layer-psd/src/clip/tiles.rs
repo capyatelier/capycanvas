@@ -10,7 +10,7 @@ use psd_format::{
 };
 use std::sync::atomic::AtomicBool;
 
-const TILE_SIDE: usize = 256;
+pub const TILE_SIDE: usize = 256;
 const TILE_PIXELS: usize = TILE_SIDE * TILE_SIDE;
 const TILE_BIT_ROW: usize = TILE_SIDE / 8;
 const TILE_BIT_PLANE: usize = TILE_PIXELS / 8;
@@ -119,6 +119,74 @@ fn apply_layer_color(color: LayerColor, [red, green, blue]: [&mut [u8]; 3]) {
     }
 }
 
+fn tile_bytes(packing: Packing) -> usize {
+    match packing {
+        Packing::Mask | Packing::Ink => TILE_PIXELS,
+        Packing::Gray => 2 * TILE_PIXELS,
+        Packing::Color => 5 * TILE_PIXELS,
+        Packing::MaskBits => TILE_BIT_PLANE,
+        Packing::Monochrome => 2 * TILE_BIT_PLANE,
+    }
+}
+
+fn write_tile(packing: Packing, tile: &[u8], planes: &mut [Vec<u8>], stride: usize, at: usize, rows: usize, cols: usize) {
+    for y in 0..rows {
+        let (src_row, dst_row) = (y * TILE_SIDE, at + y * stride);
+        match packing {
+            Packing::MaskBits | Packing::Monochrome => expand_bits(bit_plane_row(tile, y), &mut planes[0][dst_row..dst_row + cols]),
+            _ => planes[0][dst_row..dst_row + cols].copy_from_slice(&tile[src_row..src_row + cols]),
+        }
+        match packing {
+            Packing::Mask | Packing::Ink | Packing::MaskBits => {}
+            Packing::Monochrome => {
+                let (gray, rest) = planes[1..].split_at_mut(1);
+                expand_bits(bit_plane_row(&tile[TILE_BIT_PLANE..], y), &mut gray[0][dst_row..dst_row + cols]);
+                for plane in rest { plane[dst_row..dst_row + cols].copy_from_slice(&gray[0][dst_row..dst_row + cols]); }
+            }
+            Packing::Gray => {
+                let gray = &tile[TILE_PIXELS + src_row..TILE_PIXELS + src_row + cols];
+                for plane in &mut planes[1..] { plane[dst_row..dst_row + cols].copy_from_slice(gray); }
+            }
+            Packing::Color => {
+                let bgrx = &tile[TILE_PIXELS..];
+                for x in 0..cols {
+                    let (s, d) = ((src_row + x) * 4, dst_row + x);
+                    planes[3][d] = bgrx[s];
+                    planes[2][d] = bgrx[s + 1];
+                    planes[1][d] = bgrx[s + 2];
+                }
+            }
+        }
+    }
+}
+
+pub fn decode_clip_tiles(
+    attr: &OffscreenAttr,
+    blocks: &[Option<&[u8]>],
+    packing: Packing,
+    cancelled: &AtomicBool,
+    mut visit: impl FnMut(usize, usize, usize, usize, &[Vec<u8>]),
+) -> Result<(), PsdImportError> {
+    let invalid = || PsdImportError::Parse(PsdError::Invalid("Clip Studio tiles do not cover the image".into()));
+    let (w, h, grid_w, grid_h) = (attr.width as usize, attr.height as usize, attr.grid_w as usize, attr.grid_h as usize);
+    if w == 0 || h == 0 || grid_w < w.div_ceil(TILE_SIDE) || grid_h < h.div_ceil(TILE_SIDE) || grid_w.checked_mul(grid_h) != Some(blocks.len()) {
+        return Err(invalid());
+    }
+    let count = if matches!(packing, Packing::Mask | Packing::MaskBits) { 1 } else { 4 };
+    let mut planes = vec![vec![0u8; TILE_PIXELS]; count];
+    for (at, compressed) in blocks.iter().enumerate().filter_map(|(at, block)| Some((at, (*block)?))) {
+        check_cancelled(cancelled)?;
+        let (x, y) = (at % grid_w * TILE_SIDE, at / grid_w * TILE_SIDE);
+        if x >= w || y >= h { return Err(invalid()); }
+        let tile = zip_decompress(compressed, tile_bytes(packing)).map_err(PsdImportError::Parse)?;
+        if tile.len() < tile_bytes(packing) { return Err(invalid()); }
+        let (cols, rows) = ((w - x).min(TILE_SIDE), (h - y).min(TILE_SIDE));
+        write_tile(packing, &tile, &mut planes, TILE_SIDE, 0, rows, cols);
+        visit(x, y, cols, rows, &planes);
+    }
+    Ok(())
+}
+
 pub struct DecodedClipBitmap {
     pub offset_x: i32,
     pub offset_y: i32,
@@ -131,12 +199,13 @@ pub struct DecodedClipBitmap {
 pub fn parse_offscreen_attribute(attr: &[u8]) -> Option<OffscreenAttr> {
     let mut r = BinReader::new(attr);
     let (hdr, info, extra, _) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
-    if hdr != 16 || info != 102 || !matches!(extra, 42 | 58) || r.utf16be()? != "Parameter" {
+    let words = match info { 102 => 16, 94 => 14, _ => return None };
+    if hdr != 16 || !matches!(extra, 42 | 58) || r.utf16be()? != "Parameter" {
         return None;
     }
     let (width, height, grid_w, grid_h) = (r.u32()?, r.u32()?, r.u32()?, r.u32()?);
     let mut params = [0u32; 16];
-    for slot in &mut params { *slot = r.u32()?; }
+    for slot in params.iter_mut().take(words) { *slot = r.u32()?; }
     if r.utf16be()? != "InitColor" { return None; }
     let _ = r.u32()?;
     let default_flag = r.u32()?;
@@ -210,13 +279,7 @@ pub fn decode_clip_bitmap(
 
     let channel_ids: &[i16] = if is_mask { &[CHANNEL_USER_MASK] } else { &[CHANNEL_TRANSPARENCY, 0, 1, 2] };
     let ch_count = channel_ids.len();
-    let expected_tile = match packing {
-        Packing::Mask | Packing::Ink => TILE_PIXELS,
-        Packing::Gray => 2 * TILE_PIXELS,
-        Packing::Color => 5 * TILE_PIXELS,
-        Packing::MaskBits => TILE_BIT_PLANE,
-        Packing::Monochrome => 2 * TILE_BIT_PLANE,
-    };
+    let expected_tile = tile_bytes(packing);
     let decoded_bytes = (out_w as u64)
         .checked_mul(out_h as u64)
         .and_then(|px| px.checked_mul(ch_count as u64))
@@ -257,35 +320,7 @@ pub fn decode_clip_bitmap(
                 return Err(PsdImportError::Parse(PsdError::Invalid("Clip Studio tile payload truncated".into())));
             }
             let tile_x0 = (bj - j_start) * TILE_SIDE;
-            let tile_w = (out_w - tile_x0).min(TILE_SIDE);
-            for y in 0..band_h {
-                let (src_row, dst_row) = (y * TILE_SIDE, y * out_w + tile_x0);
-                match packing {
-                    Packing::MaskBits | Packing::Monochrome => expand_bits(bit_plane_row(&tile, y), &mut bands[0][dst_row..dst_row + tile_w]),
-                    _ => bands[0][dst_row..dst_row + tile_w].copy_from_slice(&tile[src_row..src_row + tile_w]),
-                }
-                match packing {
-                    Packing::Mask | Packing::Ink | Packing::MaskBits => {}
-                    Packing::Monochrome => {
-                        let (gray, rest) = bands[1..].split_at_mut(1);
-                        expand_bits(bit_plane_row(&tile[TILE_BIT_PLANE..], y), &mut gray[0][dst_row..dst_row + tile_w]);
-                        for band in rest { band[dst_row..dst_row + tile_w].copy_from_slice(&gray[0][dst_row..dst_row + tile_w]); }
-                    }
-                    Packing::Gray => {
-                        let gray = &tile[TILE_PIXELS + src_row..TILE_PIXELS + src_row + tile_w];
-                        for band in &mut bands[1..] { band[dst_row..dst_row + tile_w].copy_from_slice(gray); }
-                    }
-                    Packing::Color => {
-                        let bgrx = &tile[TILE_PIXELS..];
-                        for x in 0..tile_w {
-                            let (s, d) = ((src_row + x) * 4, dst_row + x);
-                            bands[3][d] = bgrx[s];
-                            bands[2][d] = bgrx[s + 1];
-                            bands[1][d] = bgrx[s + 2];
-                        }
-                    }
-                }
-            }
+            write_tile(packing, &tile, &mut bands, out_w, tile_x0, band_h, (out_w - tile_x0).min(TILE_SIDE));
         }
 
         if let (Some(color), [_, red, green, blue]) = (layer_color, bands.as_mut_slice()) {
