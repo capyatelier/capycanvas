@@ -844,6 +844,38 @@ fn all_16_adjustments_and_fills_map_with_expected_report_kinds() {
 }
 
 #[test]
+fn adjustment_presets_stored_in_cged_keep_their_adjustment_through_export() {
+    let preset = |file_name: &str| {
+        let desc = Descriptor::new("null")
+            .with("Vrsn", DVal::Integer(1))
+            .with("presetKind", DVal::Integer(1))
+            .with("presetFileName", DVal::Text(UnicodeString::new(file_name)));
+        TaggedBlock::new(*b"CgEd", VersionedDescriptor::new(desc).to_bytes())
+    };
+    let cases = [
+        ("Exposure 1", psd_format::adjust::exposure_block(-2.0, 0.0, 1.0), "Minus 2.0", "exposure", "exposure", -2.0),
+        ("Hue/Saturation 1", psd_format::adjust::hue_saturation_block(15, 20, -5), "Old Style", "hue_saturation", "hue", 15.0),
+    ];
+    for (name, block, preset_name, effect_id, key, value) in cases {
+        let file = single_layer_file_with_blocks(4, 4, name, vec![block, preset(preset_name)], false);
+        let imported = default_import(&file.to_bytes().unwrap());
+        for outcome in [&imported, &export_and_reimport(&imported)] {
+            let occ = single_root_occurrence(outcome);
+            let OccurrenceContent::Effect(eh) = occ.content else {
+                panic!("{name}: expected an adjustment");
+            };
+            let eff = outcome.document.artwork.effects.get(eh).unwrap();
+            assert_eq!(eff.program.id.as_ref(), effect_id, "{name}");
+            assert_eq!(
+                effect_param(eff, key),
+                Some(&layer_core::EffectValue::Number(value)),
+                "{name}"
+            );
+        }
+    }
+}
+
+#[test]
 fn clipped_adjustment_fill_base_and_passthrough_isolation_produce_valid_groups() {
     let mut base = LayerRecord {
         name: b"Base".to_vec(),

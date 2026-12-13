@@ -21,9 +21,9 @@ pub enum AdjustmentParseResult {
 
 pub fn find_adjustment_or_fill_key(rec: &LayerRecord) -> Option<[u8; 4]> {
     const ADJUSTMENT_KEYS: &[[u8; 4]] = &[
-        *b"levl", *b"curv", *b"CgEd", *b"brit", *b"expA", *b"vibA", *b"hue2", *b"hue ",
-        *b"blnc", *b"blwh", *b"phfl", *b"mixr", *b"clrL", *b"nvrt", *b"post", *b"thrs",
-        *b"grdm", *b"selc",
+        *b"levl", *b"curv", *b"brit", *b"expA", *b"vibA", *b"hue2", *b"hue ", *b"blnc",
+        *b"blwh", *b"phfl", *b"mixr", *b"clrL", *b"nvrt", *b"post", *b"thrs", *b"grdm",
+        *b"selc", *b"CgEd",
     ];
     for key in ADJUSTMENT_KEYS {
         if rec.block(key).is_some() {
