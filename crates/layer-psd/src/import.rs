@@ -2,8 +2,8 @@ use crate::{
     adjustments::{AdjustmentParseResult, find_adjustment_or_fill_key, is_fill_key, parse_adjustment_or_fill},
     color::PsdColorPlan,
     effects::{
-        EffectPlacement, EffectShape, LayerEffect, OutlinePosition, draw_effect, photoshop_effects,
-        source_alpha,
+        EffectPaint, EffectPlacement, EffectShape, LayerEffect, OutlinePosition, draw_effect,
+        photoshop_effects, source_alpha,
     },
     error::PsdImportError,
     inventory::{
@@ -2422,7 +2422,7 @@ impl TreeBuildContext<'_> {
                         size: width,
                         inside_alpha: crate::effects::ANY_COVERAGE,
                     },
-                    color,
+                    paint: EffectPaint::Color(color),
                     opacity: 1.0,
                     blend: LayerBlend::Normal,
                     mask_hides: true,
@@ -2441,7 +2441,16 @@ impl TreeBuildContext<'_> {
         let source_opacity = f32::from(rec.opacity) / 255.0;
         let mut undrawn = photoshop.undrawable;
         for (style, effect) in effects {
-            let parts = match draw_effect(
+            let mut parts = Vec::new();
+            if let EffectPaint::Gradient(application) = &effect.paint {
+                let handle = self
+                    .artwork
+                    .effects
+                    .insert(PortableId::random(), (**application).clone())
+                    .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+                parts.push((OccurrenceContent::Effect(handle), [0, 0], EffectPlacement::Above));
+            }
+            let drawn_parts = match draw_effect(
                 &effect,
                 &source,
                 source_clipped,
@@ -2454,24 +2463,28 @@ impl TreeBuildContext<'_> {
                 Err(PsdImportError::Cancelled) => return Err(PsdImportError::Cancelled),
                 Err(_) => Vec::new(),
             };
-            if parts.is_empty() {
-                undrawn.extend(style);
-                continue;
-            }
-            let label = style.map_or("Border", effect_layer_label);
-            for part in parts {
-                let inside_source = part.placement == EffectPlacement::Above && !source_clipped;
+            for part in drawn_parts {
                 let paint = self
                     .artwork
                     .paint
                     .insert(PortableId::random(), part.paint)
                     .map_err(|e| PsdImportError::DocumentValidation(e.to_string()))?;
+                parts.push((OccurrenceContent::Paint(paint), part.offset, part.placement));
+            }
+            if parts.is_empty() {
+                undrawn.extend(style);
+                continue;
+            }
+            let label = style.map_or("Border", effect_layer_label);
+            for (content, offset, placement) in parts {
+                let inside_source = placement == EffectPlacement::Above && !source_clipped;
+                let is_fill_generator = matches!(content, OccurrenceContent::Effect(_));
                 let effect_name = format!("{name} {label}");
-                let mut occ = Occurrence::new(OccurrenceContent::Paint(paint), truncate_name(&effect_name));
+                let mut occ = Occurrence::new(content, truncate_name(&effect_name));
                 occ.visible = !hidden;
                 occ.opacity = if inside_source { effect.opacity } else { effect.opacity * source_opacity };
                 occ.blend = effect.blend;
-                occ.offset = part.offset;
+                occ.offset = offset;
                 let id = PortableId::random();
                 let handle = self
                     .artwork
@@ -2484,13 +2497,13 @@ impl TreeBuildContext<'_> {
                     name: effect_name,
                     hidden,
                     is_adjustment: false,
-                    is_fill_generator: false,
+                    is_fill_generator,
                     is_pass_through_group: false,
-                    is_clipped: source_clipped || part.placement == EffectPlacement::Above,
+                    is_clipped: source_clipped || placement == EffectPlacement::Above,
                     blends_clips_separately: false,
                     effects: EffectNodes::default(),
                 };
-                match part.placement {
+                match placement {
                     EffectPlacement::Below => drawn.nodes.below.push(node),
                     EffectPlacement::Above => drawn.nodes.above.push(node),
                 }

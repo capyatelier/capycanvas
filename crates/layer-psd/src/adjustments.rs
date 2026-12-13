@@ -2034,62 +2034,57 @@ fn parse_gradient_fill(
     canvas_size: [u32; 2],
     color_plan: &PsdColorPlan,
 ) -> AdjustmentParseResult {
-    let Some(block) = rec.block(b"GdFl") else {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    };
-    let Some(desc) = parse_versioned_descriptor(&block.data) else {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    };
-    let style_str = desc.get_enum("Type").unwrap_or_else(|| "Lnr ".into());
-    let capy_style = match style_str.as_str() {
+    let canvas = [0.0, 0.0, f64::from(canvas_size[0]), f64::from(canvas_size[1])];
+    match rec
+        .block(b"GdFl")
+        .and_then(|block| parse_versioned_descriptor(&block.data))
+        .and_then(|desc| gradient_fill_instance(&desc, canvas, canvas_size, color_plan))
+    {
+        Some(fx) => finish_effect(fx, canvas_size, Vec::new(), b"GdFl"),
+        None => AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels),
+    }
+}
+
+pub(crate) fn gradient_fill_instance(
+    desc: &Descriptor,
+    frame: [f64; 4],
+    canvas_size: [u32; 2],
+    color_plan: &PsdColorPlan,
+) -> Option<EffectInstance> {
+    let capy_style = match desc.get_enum("Type").as_deref().unwrap_or("Lnr ") {
         "Lnr " => "linear",
         "Rdl " => "radial",
         "Rflc" => "reflected",
-        _ => return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels),
+        _ => return None,
     };
     let reverse = desc.get_bool("Rvrs").unwrap_or(false);
     let raw_scale = desc.get_number("Scl ").unwrap_or(100.0);
     let angle = (desc.get_number("Angl").unwrap_or(90.0) as f32).clamp(-180.0, 180.0);
     let offset = desc.get_object("Ofst");
     let offset = ["Hrzn", "Vrtc"].map(|key| offset.and_then(|o| o.get_number(key)).unwrap_or(0.0));
-    let Some([angle, scale, cx, cy]) = gradient_fill_on_pixel_grid(
+    let [angle, scale, cx, cy] = gradient_fill_on_pixel_grid(
         capy_style,
         angle,
         raw_scale,
         offset.map(|o| 50.0 + o),
+        frame,
         canvas_size,
-    ) else {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    };
-    if !(10.0..=400.0).contains(&scale)
-        || !(0.0..=100.0).contains(&cx)
-        || !(0.0..=100.0).contains(&cy)
-    {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
+    )?;
+    if !(10.0..=400.0).contains(&scale) || !(0.0..=100.0).contains(&cx) || !(0.0..=100.0).contains(&cy) {
+        return None;
     }
-    let Some(grad_desc) = desc.get_object("Grad") else {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    };
-    let Some((gradient, exact)) = parse_gradient_descriptor(grad_desc, reverse, color_plan)
-    else {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    };
+    let (gradient, exact) = parse_gradient_descriptor(desc.get_object("Grad")?, reverse, color_plan)?;
     if !exact {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
+        return None;
     }
-
-    let Some(mut fx) = new_effect("gradient_fill") else {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    };
+    let mut fx = new_effect("gradient_fill")?;
     let _ = fx.set_choice("style", capy_style);
     let _ = fx.set("angle", EffectValue::Number(angle));
     let _ = fx.set("scale", EffectValue::Number(scale));
     let _ = fx.set("center_x", EffectValue::Number(cx));
     let _ = fx.set("center_y", EffectValue::Number(cy));
-    if fx.set("gradient", EffectValue::Gradient(gradient)).is_err() {
-        return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
-    }
-    finish_effect(fx, canvas_size, Vec::new(), b"GdFl")
+    fx.set("gradient", EffectValue::Gradient(gradient)).ok()?;
+    Some(fx)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2832,18 +2827,20 @@ fn gradient_fill_on_pixel_grid(
     angle_deg: f32,
     psd_scale: f64,
     center_percent: [f64; 2],
+    frame: [f64; 4],
     canvas_size: [u32; 2],
 ) -> Option<[f32; 4]> {
-    let ratio = gradient_fill_psd_scale_ratio(style, angle_deg, canvas_size)?;
+    let frame_size = [frame[2].max(1.0), frame[3].max(1.0)];
+    let ratio = gradient_fill_psd_scale_ratio(style, angle_deg, frame_size.map(|v| v.round() as u32))?;
     let extent = canvas_size.map(|v| f64::from(v.max(1)));
-    let span = |direction: [f64; 2]| match style {
-        "radial" => 0.5 * extent[0].hypot(extent[1]),
-        _ => direction[0].abs() * extent[0] + direction[1].abs() * extent[1],
+    let span = |direction: [f64; 2], size: [f64; 2]| match style {
+        "radial" => 0.5 * size[0].hypot(size[1]),
+        _ => direction[0].abs() * size[0] + direction[1].abs() * size[1],
     };
     let (sin, cos) = f64::from(angle_deg).to_radians().sin_cos();
     let axis = [cos, -sin];
-    let length = psd_scale / ratio / 100.0 * span(axis);
-    let center = [0, 1].map(|i| extent[i] * center_percent[i] / 100.0);
+    let length = psd_scale / ratio / 100.0 * span(axis, frame_size);
+    let center = [0, 1].map(|i| frame[i] + frame_size[i] * center_percent[i] / 100.0);
     let lead = if style == "linear" { 0.5 } else { 0.0 };
     let snap = |p: f64| (p + 1e-6).floor() + 0.5;
     let start = [0, 1].map(|i| snap(center[i] - axis[i] * length * lead));
@@ -2856,7 +2853,7 @@ fn gradient_fill_on_pixel_grid(
     let direction = [0, 1].map(|i| (end[i] - start[i]) / length);
     let angle = (-direction[1]).atan2(direction[0]).to_degrees();
     let center = [0, 1].map(|i| 100.0 * (start[i] + (end[i] - start[i]) * lead) / extent[i]);
-    let scale = 100.0 * length / span(direction);
+    let scale = 100.0 * length / span(direction, extent);
     let values = [angle, scale, center[0], center[1]].map(|v| v as f32);
     values.iter().all(|v| v.is_finite()).then_some(values)
 }

@@ -29,7 +29,7 @@ then the whole corpus; a dash means only real artwork was traced.
 
 | Gap | Capy today | Files | What parity needs |
 | --- | --- | ---: | --- |
-| Photoshop layer styles: gradient overlay, bevel and emboss, pattern overlay, outer and inner glow, inner shadow, satin; gradient and pattern strokes; any style on a group | Not drawn; reported by name | 5 / – | Live layer effects, or baked effect layers that stay in step with their source |
+| Photoshop layer styles: bevel and emboss, pattern overlay, outer and inner glow, inner shadow, satin; gradient and pattern strokes; gradient overlays a gradient fill can't hold; any style on a group | Not drawn; reported by name | 4 / – | Live layer effects, or baked effect layers that stay in step with their source |
 | Clip Studio Border on a folder | Not drawn; reported | 3 / – | An outline around the folder's merged result |
 | Color overlay or inside stroke on a layer with Fill below 100% or a blend mode other than Normal | Clipped to the layer, so they take its Fill and blend mode | – | Overlays blended on their own, as Photoshop does with Blend Interior Effects as Group off |
 | Photoshop outside stroke around a layer that is only faintly visible over a wide area, such as under a soft mask | Outlined where the layer is at least half visible | 0 / – | Photoshop outlines everything the layer leaves visible at all |
@@ -63,6 +63,7 @@ These import looking right but lose the ability to edit something.
 | Vector masks | Painted into the layer mask | 150 / 187 | Live vector masks |
 | Smart objects and smart filters | Stored pixels; filter masks mixed in | 4 / 86 | Embedded or linked sources with live filters |
 | Photoshop drop shadow, color overlay and solid stroke; Clip Studio Border | Pixel layers beside their layer, drawn at import, that don't follow later edits | 8 / – | Live layer effects |
+| Photoshop gradient overlay | A gradient fill clipped to the layer, laid out at import, that doesn't follow later moves of the layer | 1 / – | A live layer effect |
 | Clip Studio vector layers with a stored render | Stored pixels | – | Editable Capy vector layers |
 | Clip Studio comic frames | Frame lines as a pixel layer above the panel | 6 / 8 | Editable panels and frame lines, with the comics feature |
 | Clip Studio animation | The saved frame's cel shows and the others are hidden | 48 / 63 | Cels and timing, with the animation feature |

@@ -1,4 +1,5 @@
 use crate::{
+    adjustments::gradient_fill_instance,
     color::PsdColorPlan,
     error::PsdImportError,
     inventory::{BlendClassification, classify_blend_mode},
@@ -7,7 +8,7 @@ use crate::{
     styles::{is_effect_enabled, object_effects_descriptor},
 };
 use layer_core::{
-    LayerBlend, PaintSource,
+    EffectApplication, LayerBlend, PaintSource,
     color::{RgbColor, SampleDepth},
     offsets,
     raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TILE_SIZE, TileBlob, TileKey},
@@ -40,9 +41,15 @@ pub enum EffectShape {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+pub enum EffectPaint {
+    Color(RgbColor),
+    Gradient(Box<EffectApplication>),
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub struct LayerEffect {
     pub shape: EffectShape,
-    pub color: RgbColor,
+    pub paint: EffectPaint,
     pub opacity: f32,
     pub blend: LayerBlend,
     pub mask_hides: bool,
@@ -72,8 +79,8 @@ pub fn photoshop_effects(
     let kinds: [(&str, &str, StyleKind); 4] = [
         ("DrSh", "dropShadowMulti", StyleKind::DropShadow),
         ("SoFi", "solidFillMulti", StyleKind::ColorOverlay),
-        ("FrFX", "frameFXMulti", StyleKind::Stroke),
         ("GrFl", "gradientFillMulti", StyleKind::GradientOverlay),
+        ("FrFX", "frameFXMulti", StyleKind::Stroke),
     ];
     for (single, multi, kind) in kinds {
         let instances: Vec<&Descriptor> = match desc.get(multi) {
@@ -87,16 +94,20 @@ pub fn photoshop_effects(
             _ => desc.get_object(single).into_iter().collect(),
         };
         for fx in instances.into_iter().filter(|fx| is_effect_enabled(fx)).rev() {
-            let paint = parse_effect_paint(fx, plan, linear_dodge);
+            let paint = match kind {
+                StyleKind::GradientOverlay => gradient_paint(fx, rec, file, plan),
+                _ => effect_color(fx, plan).map(EffectPaint::Color),
+            };
             let shape = match kind {
                 StyleKind::DropShadow => drop_shadow_shape(fx, global_angle),
-                StyleKind::ColorOverlay => Some(EffectShape::Overlay),
+                StyleKind::ColorOverlay | StyleKind::GradientOverlay => Some(EffectShape::Overlay),
                 StyleKind::Stroke => stroke_shape(fx),
                 _ => None,
             };
-            let parsed = paint.zip(shape).map(|((color, opacity, blend), shape)| LayerEffect {
+            let blending = effect_blending(fx, linear_dodge);
+            let parsed = paint.zip(shape).zip(blending).map(|((paint, shape), (opacity, blend))| LayerEffect {
                 shape,
-                color,
+                paint,
                 opacity,
                 blend,
                 mask_hides,
@@ -118,16 +129,29 @@ fn global_angle(file: &PsdFile) -> f64 {
     }
 }
 
-fn parse_effect_paint(
-    fx: &Descriptor,
-    plan: &PsdColorPlan,
-    linear_dodge: LayerBlend,
-) -> Option<(RgbColor, f32, LayerBlend)> {
+fn effect_color(fx: &Descriptor, plan: &PsdColorPlan) -> Option<RgbColor> {
     let mut color = plan.descriptor_color(fx.get_object("Clr ")?)?;
     color.rgba[3] = 1.0;
+    Some(color)
+}
+
+fn gradient_paint(fx: &Descriptor, rec: &LayerRecord, file: &PsdFile, plan: &PsdColorPlan) -> Option<EffectPaint> {
+    let canvas = [file.header.width, file.header.height];
+    let frame = if fx.get_bool("Algn").unwrap_or(true) {
+        let (width, height) = rec.rect.size().ok()?;
+        [f64::from(rec.rect.left), f64::from(rec.rect.top), width as f64, height as f64]
+    } else {
+        [0.0, 0.0, f64::from(canvas[0]), f64::from(canvas[1])]
+    };
+    let instance = gradient_fill_instance(fx, frame, canvas, plan)?;
+    let application = EffectApplication::new(instance.program, instance.values, canvas);
+    application.validate().is_ok().then(|| EffectPaint::Gradient(Box::new(application)))
+}
+
+fn effect_blending(fx: &Descriptor, linear_dodge: LayerBlend) -> Option<(f32, LayerBlend)> {
     let opacity = (fx.get_number("Opct").unwrap_or(100.0) / 100.0).clamp(0.0, 1.0) as f32;
     let blend = descriptor_blend(fx.get_enum("Md  ").as_deref().unwrap_or("Nrml"), linear_dodge)?;
-    Some((color, opacity, blend))
+    Some((opacity, blend))
 }
 
 fn effect_size(fx: &Descriptor, key: &str) -> Option<f64> {
@@ -352,6 +376,9 @@ pub fn draw_effect(
         EffectShape::Outline { size, .. } | EffectShape::DropShadow { size, .. } => pad_for(size),
     };
     let fits = |extent: usize| extent + 2 * reach <= max_dim as usize;
+    let EffectPaint::Color(color) = &effect.paint else {
+        return Ok(Vec::new());
+    };
     if plan.document_color.depth == SampleDepth::F16 || !fits(source.width) || !fits(source.height) {
         return Ok(Vec::new());
     }
@@ -404,7 +431,7 @@ pub fn draw_effect(
         .into_iter()
         .map(|(plane, placement)| {
             Ok(DrawnEffect {
-                paint: encode_coverage(&plane, &effect.color, plan, cancelled)?,
+                paint: encode_coverage(&plane, color, plan, cancelled)?,
                 offset: plane.origin,
                 placement,
             })

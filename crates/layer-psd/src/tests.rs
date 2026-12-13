@@ -1,5 +1,5 @@
 use crate::{
-    DocumentExtrasCounts, ImportReport, PsdExportOptions, PsdImportError,
+    BakedLayerPixels, DocumentExtrasCounts, ImportReport, PsdExportOptions, PsdImportError,
     PsdImportLimits, ReportGroup, ReportKind, StyleKind, SubstitutedBlend, analyze_psd_export,
     export_psd_bytes, import_psd_bytes, import_psd_flattened_image, import_psd_source, sniff_psd,
 };
@@ -22,7 +22,7 @@ use psd_format::{
     path::{PathData, PathRecord, f64_to_fixed, selector},
     resources::ids as res_ids,
 };
-use std::{collections::BTreeMap, sync::atomic::AtomicBool};
+use std::sync::atomic::AtomicBool;
 
 fn default_import(bytes: &[u8]) -> crate::PsdImportOutcome {
     import_psd_bytes(
@@ -1449,6 +1449,72 @@ fn a_raster_mask_shapes_a_stroke_and_hides_it_with_layer_mask_hides_effects() {
     }
 }
 
+#[test]
+fn a_gradient_overlay_becomes_a_gradient_fill_clipped_above_its_layer() {
+    let stop = |loc: i32, value: f64| {
+        DVal::Descriptor(
+            Descriptor::new("Clrt")
+                .with("Lctn", DVal::Integer(loc))
+                .with("Mdpn", DVal::Integer(50))
+                .with("Clr ", DVal::Descriptor(rgb_desc(value, value, value))),
+        )
+    };
+    let grad = Descriptor::new("Grdn")
+        .with("GrdF", DVal::Enumerated { type_id: Id::new("GrdF"), value: Id::new("CstS") })
+        .with("Intr", DVal::Double(4096.0))
+        .with("Clrs", DVal::List(vec![stop(0, 0.0), stop(4096, 255.0)]));
+    for (aligned, center, scale) in [(true, 25.78, 25.0), (false, 50.78, 100.0)] {
+        let overlay = Descriptor::new("null")
+            .with("enab", DVal::Boolean(true))
+            .with("Md  ", DVal::Enumerated { type_id: Id::new("BlnM"), value: Id::new("multiply") })
+            .with("Opct", DVal::UnitFloat { unit: *b"#Prc", value: 50.0 })
+            .with("Type", DVal::Enumerated { type_id: Id::new("GrdT"), value: Id::new("Lnr ") })
+            .with("Angl", DVal::UnitFloat { unit: *b"#Ang", value: 90.0 })
+            .with("Algn", DVal::Boolean(aligned))
+            .with("Grad", DVal::Descriptor(grad.clone()));
+        let lfx = Descriptor::new("null")
+            .with("masterFXSwitch", DVal::Boolean(true))
+            .with("GrFl", DVal::Descriptor(overlay));
+        let mut lfx2 = 0u32.to_be_bytes().to_vec();
+        lfx2.extend_from_slice(&VersionedDescriptor::new(lfx).to_bytes());
+        let mut builder = PsdBuilder::new(64, 64);
+        let mut shape = LayerSpec::new("Shape", 8, 8, 16, 16, PixelData::Rgba8(vec![255; 16 * 16 * 4]));
+        shape.extra_blocks.push(TaggedBlock::new(*b"lfx2", lfx2));
+        builder.push_layer(shape);
+        let outcome = default_import(&builder.to_bytes().unwrap());
+
+        let doc = &outcome.document;
+        let layers = root_occurrences(doc);
+        let summary: Vec<_> = layers.iter().map(|o| (o.name.as_ref(), o.attachment, o.blend, o.opacity)).collect();
+        assert_eq!(
+            summary,
+            [
+                ("Shape Gradient Overlay", Attachment::Clip, LayerBlend::Multiply, 0.5),
+                ("Shape", Attachment::None, LayerBlend::Normal, 1.0),
+            ]
+        );
+        let OccurrenceContent::Effect(handle) = layers[0].content else {
+            panic!("expected a gradient fill");
+        };
+        let fill = doc.artwork.effects.get(handle).unwrap();
+        assert_eq!(fill.program.id.as_ref(), "gradient_fill");
+        let number = |key: &str| match effect_param(fill, key) {
+            Some(layer_core::EffectValue::Number(v)) => *v,
+            other => panic!("{key}: {other:?}"),
+        };
+        for (key, expected) in [("center_x", center), ("center_y", center), ("scale", scale)] {
+            assert!((number(key) - expected).abs() < 0.01, "aligned {aligned}: {key} {}", number(key));
+        }
+        assert_eq!(
+            outcome.report.items.iter().map(|i| &i.kind).collect::<Vec<_>>(),
+            [&ReportKind::EffectAsLayer { style: StyleKind::GradientOverlay }]
+        );
+        let reimported = export_and_reimport(&outcome);
+        let names: Vec<_> = root_occurrences(&reimported.document).iter().map(|o| (o.name.to_string(), o.attachment)).collect();
+        assert_eq!(names, [("Shape Gradient Overlay".into(), Attachment::Clip), ("Shape".into(), Attachment::None)]);
+    }
+}
+
 fn centered_stroke_vstk(fill_enabled: bool, width: DVal) -> TaggedBlock {
     let vstk = Descriptor::new("strokeStyle")
         .with("fillEnabled", DVal::Boolean(fill_enabled))
@@ -1568,14 +1634,21 @@ fn export_and_reimport(outcome: &crate::PsdImportOutcome) -> crate::PsdImportOut
     let artwork = &outcome.document.artwork;
     let comp = outcome.document.composition();
     let analysis = analyze_psd_export(artwork).unwrap();
-    let mut bakes = crate::export_tests::PsdBakedAssets {
-        composite: crate::export_tests::solid_source_image(
+    let solid = || {
+        crate::export_tests::solid_source_image(
             comp.size,
             comp.color.space,
             comp.color.depth,
             [0.5, 0.5, 0.5, 1.0],
-        ),
-        layers: BTreeMap::new(),
+        )
+    };
+    let mut bakes = crate::export_tests::PsdBakedAssets {
+        composite: solid(),
+        layers: analysis
+            .bakes
+            .iter()
+            .map(|req| (req.key, BakedLayerPixels { image: solid(), origin: [0, 0] }))
+            .collect(),
     };
     let (bytes, _) = export_psd_bytes(
         artwork,
