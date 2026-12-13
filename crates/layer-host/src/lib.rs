@@ -3667,7 +3667,8 @@ mod tests {
         assert!(host.query(json!({"type":"drawer","heights":[],"progress":1})).unwrap().is_null());
         let open = host.query(json!({"type":"drawer","heights":[360],"progress":1})).unwrap();
         let placement = open["placement"].clone();
-        assert_eq!(placement["bounds"]["width"], 280.);
+        let width = host.session.state().customization.drawer.as_ref().unwrap().column_widths(1600.)[0];
+        assert_eq!(placement["bounds"]["width"], width);
         assert_eq!(placement["bounds"]["height"], 360.);
         assert!(open["connection"].is_object());
         let revision = host.session.engine().document().revision;
