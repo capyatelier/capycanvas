@@ -3004,6 +3004,59 @@ fn refresh(headless: &HeadlessApp, vblank: u64) -> (u64, layer_ui_owner::owner_s
 }
 
 #[test]
+fn quick_pinch_presents_the_turn_to_fit_and_back_after_both_fingers_lift() {
+    use ctk_headless::InputPhase;
+    let config = HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_refresh_hz(60.)
+        .with_presentation_mode(PresentationMode::Manual).with_stepped_loops();
+    let headless = HeadlessApp::launch(config).unwrap();
+    let ready = headless.wait_ready(Duration::from_secs(30)).unwrap();
+    let [x, y] = rect_center(ready.work_area_logical.map(|v| v as f32));
+    let app = headless.app();
+    let mut vblank = headless.tick_vblank();
+    for theme in [Theme::Light, Theme::Dark] {
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        app.dispatch(UiAction::SetRotation { rotation: std::f32::consts::FRAC_PI_2 }).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::FitCanvas }).unwrap();
+        let fit = quiesce(&headless);
+        app.dispatch(UiAction::SetRotation { rotation: 1.1 }).unwrap();
+        app.dispatch(UiAction::SetZoom { zoom: fit.camera_zoom * 6. }).unwrap();
+        let prior = quiesce(&headless);
+        for (from, to, target) in [(100., 50., &fit), (50., 100., &prior)] {
+            for (phase, spread) in [(InputPhase::Down, from), (InputPhase::Move, to), (InputPhase::Up, to)] {
+                for (slot, side) in [(0, -1.), (1, 1.)] {
+                    headless.inject(HeadlessEvent::Touch { slot, phase, position_logical: [x + side * spread, y] });
+                }
+                vblank = refresh(&headless, vblank).0;
+            }
+            let first = ready.stats.lock().unwrap().camera_views.len();
+            let mut readouts = Vec::new();
+            for _ in 0..28 {
+                vblank = refresh(&headless, vblank).0;
+                let tree = headless.accessibility().latest_tree().unwrap();
+                let (_, camera) = tree.nodes.iter().find(|(_, n)| n.author_id() == Some("canvas-camera")).unwrap();
+                readouts.push(camera.label().unwrap().to_owned());
+            }
+            readouts.dedup();
+            let settled = quiesce(&headless);
+            assert!(!settled.ui_snapshot_deferred);
+            let mut angles: Vec<_> = ready.stats.lock().unwrap().camera_views[first..].iter()
+                .map(|(_, [a, b, ..], _)| b.atan2(*a)).collect();
+            angles.dedup();
+            assert!(angles.len() >= 20, "{theme:?} presented turns: {angles:?}");
+            assert!(angles.windows(2).all(|pair| (pair[1] - pair[0]) * (from - to) > 0.), "{angles:?}");
+            let readout_changes = readouts.len() - 1;
+            assert!((2..=angles.len() / 2).contains(&readout_changes),
+                "{theme:?} camera readouts for {} presented turns: {readouts:?}", angles.len());
+            assert_eq!(settled.camera_zoom, target.camera_zoom);
+            assert_eq!(settled.camera_translation, target.camera_translation);
+            assert_eq!(settled.camera_json["rotation"], target.camera_json["rotation"]);
+            assert_eq!(settled.document_revision, prior.document_revision);
+        }
+    }
+    headless.close();
+}
+
+#[test]
 fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_per_refresh() {
     use ctk_headless::InputPhase;
     let config = HeadlessAppConfig::default().with_initial_size([1600, 1000]).with_refresh_hz(120.0)

@@ -524,7 +524,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn chrome_in_motion(&self, native_animation_active: bool) -> bool {
         native_animation_active || self.workspace_transition
             || self.workspace_interaction_active() || self.bubble_state.chrome_in_motion()
-            || self.interaction.axes.active()
+            || self.interaction.axes.active() || self.animating_view()
             || self.interaction.pointer.is_some_and(|pointer| pointer.navigation.is_some_and(|contact| contact.dragged))
     }
 
@@ -1954,8 +1954,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.touch.clear();
             }
         }
-        if let Some(gesture) = gesture {
-            self.perform_touch_gesture(gesture, &mut reply)?;
+        if let Some((gesture, time_ns)) = gesture {
+            self.perform_touch_gesture(gesture, time_ns, &mut reply)?;
         }
         reply.change.canvas_wake |= self.touch_repeat_pending();
         self.settle_holds_into(&mut reply)?;
@@ -5266,7 +5266,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         if event.tool == layer_engine::ToolKind::Finger && self.finger.withdrawn { return; }
         let Some(event)=self.filter_pen(event) else {return;};
         if event.flags.contains(layer_engine::SampleFlags::CORRECTION) { return self.admit_pen(event); }
-        if event.phase==PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED){self.finish_fill_reveal();self.finish_launch_reveal();}
+        if event.phase == PenPhase::Down && !event.flags.contains(layer_engine::SampleFlags::PREDICTED) {
+            self.navigation.pinch = None;
+            self.finish_fill_reveal();
+            self.finish_launch_reveal();
+        }
         if event.tool == layer_engine::ToolKind::Finger {
             self.finger.raw = (!matches!(event.phase, PenPhase::Up | PenPhase::Cancel)).then_some(event.device_id);
             if matches!(event.phase, PenPhase::Down | PenPhase::Move) && !event.flags.contains(layer_engine::SampleFlags::PREDICTED)
@@ -5652,7 +5656,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if !self.initial_fit || self.logical_viewport.is_none()
             || self.workspace_read_only && !self.state.workspace_ready { return false; }
         self.initial_fit = false;
-        self.state.camera.fit(self.engine.document().composition().size);
+        let fit = self.canvas_fit();
+        self.state.camera.fit_document(self.engine.document().composition().size, fit);
         true
     }
 
@@ -5672,6 +5677,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             b.height * scale[1],
         ];
         let changed = self.state.camera.work_area != bounds;
+        if changed { self.navigation.pinch = None; }
         self.state.camera.work_area = bounds;
         (changed, changed && self.follow_restored_view())
     }
@@ -5700,7 +5706,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     pub fn input_ui_pending(&self)->bool {self.pressure_meter_changed || self.tilt_meter_changed}
 
     fn ui_animating(&self) -> bool {
-        self.canvas_transition.running() || self.edge_catching_up() || self.interaction.axes.active() || self.paper_preview.active()
+        self.canvas_transition.running() || self.edge_catching_up() || self.interaction.axes.active()
+            || self.animating_view() || self.paper_preview.active()
     }
     pub fn frame_demand(&self) -> FrameDemand {
         if self.window_hidden { return FrameDemand::Wait; }
@@ -5783,6 +5790,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.update_shader_idle();
         let mut changed = stamp_changed | fill_changed | self.poll_brush_asset_hold(now_ns) | self.poll_deferred_edits() | self.apply_loaded_paper() | self.take_bubble_changes()
             | self.advance_edge_contact(now_ns)?.regions;
+        let pinch = self.advance_pinch(now_ns);
         if std::mem::take(&mut self.pressure_meter_changed) { changed |= regions::PRESSURE_CALIBRATION; }
         if std::mem::take(&mut self.tilt_meter_changed) { changed |= regions::TILT_CALIBRATION; }
         let revision = self.engine.document().revision;
@@ -5934,14 +5942,15 @@ impl<R: CanvasRenderer> UiSession<R> {
         let analyses_changed = self.poll_effect_analyses(now_ns)?;
         changed |= analyses_changed;
         let (undo_after, redo_after, _) = self.provisional_history_state();
-        let commands_changed = commands_pending || changed != 0 || pending_edits != self.engine.has_pending_document_edits()
+        let commands_changed = commands_pending || changed != 0 || (pinch != 0 && !self.animating_view())
+            || pending_edits != self.engine.has_pending_document_edits()
             || command_activity != (self.canvas_idle(), undo_after, redo_after);
         if commands_changed && self.refresh_commands() {
             changed |= regions::COMMANDS;
         }
         self.frame_commands_pending = false;
         let mut change = settled.merged(self.changed(
-            changed,
+            changed | pinch,
             analyses_changed != 0 || tonal_changed || self.engine.document().working.generation != working_generation
                 || matches!(self.frame_demand(), FrameDemand::Animate | FrameDemand::Work),
         ));
@@ -7668,6 +7677,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.canvas_idle().then_some(()).ok_or_else(|| "Finish the canvas interaction first".into())
     }
     fn sync_camera(&mut self) {
+        self.navigation.pinch = None;
+        self.apply_camera();
+    }
+    fn apply_camera(&mut self) {
         self.sync_ruler_snapping();
         self.engine.set_view(
             self.state.camera.view(),
@@ -14043,7 +14056,7 @@ mod tests {
                 s.adopt_workspace(crate::PreparedWorkspace::new(crate::WorkspaceCapture::from_template(&layout).unwrap()).unwrap()).unwrap();
                 if navigate { s.gesture([100.; 2], [120.; 2], 1.2, 0.).unwrap(); }
                 let mut expected = s.state.camera.clone();
-                if !navigate { expected.fit(s.engine.document().composition().size); }
+                if !navigate { expected.fit_document(s.engine.document().composition().size, crate::camera::Fit::Screen); }
                 let change = s.finish_workspace_startup();
                 assert!(!s.initial_fit);
                 assert_eq!(s.state.camera.zoom, expected.zoom);

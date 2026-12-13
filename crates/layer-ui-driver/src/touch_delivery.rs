@@ -199,6 +199,9 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
         assert!(ready.elapsed() < Duration::from_secs(60), "startup");
         std::thread::sleep(Duration::from_millis(5));
     }
+    smoke.app.dispatch(UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CreateQuick { preset: None } }).unwrap();
+    crate::protocol::wait_owner_idle_stepping(&smoke.app, Duration::from_secs(30),
+        |q| q.paint_ready && smoke.app.target_rect(TargetQuery::MainMenu).is_some(), "opening the canvas", &|| {}).unwrap();
     smoke.app.dispatch(UiAction::Preferences { action: PreferenceAction::Edit { id: PreferenceId::FingerDrawing, value: PreferenceValue::Choice(1) } }).unwrap();
     smoke.input.ready();
     smoke.settle();
@@ -209,6 +212,30 @@ pub fn run_native_touch_delivery(launch_app: AppLauncher) {
     smoke.drag(canvas(0.3, 0.6), canvas(0.5, 0.7));
     smoke.lands("a canvas stroke commits", |app| app.query_owner().is_ok_and(|q| q.document_revision != revision && !q.pending_document_edits));
     smoke.settle();
+
+    let [x, y] = canvas(0.5, 0.5);
+    smoke.app.dispatch(UiAction::SetRotation { rotation: 1.1 }).unwrap();
+    smoke.app.dispatch(UiAction::SetZoom { zoom: smoke.query().camera_zoom * 4. }).unwrap();
+    smoke.settle();
+    let before = smoke.query();
+    let painted = smoke.app.readback_canvas().unwrap();
+    for (from, to, angle) in [(100., 50., std::f32::consts::FRAC_PI_2), (50., 100., 1.1)] {
+        smoke.input.perform(json!([
+            { "touch": "down", "slot": 0, "point": [x - from, y] },
+            { "touch": "down", "slot": 1, "point": [x + from, y] },
+            { "touch": "move", "slot": 0, "point": [x - to, y] },
+            { "touch": "move", "slot": 1, "point": [x + to, y] },
+            { "touch": "up", "slot": 0 },
+            { "touch": "up", "slot": 1 },
+        ]));
+        let after = crate::protocol::wait_owner_idle_stepping(&smoke.app, Duration::from_secs(2),
+            |q| q.camera_json["rotation"] == json!(angle), "quick pinch did not settle", &|| {}).unwrap();
+        if to > from {
+            assert_eq!(after.camera_zoom, before.camera_zoom);
+            assert_eq!(after.camera_translation, before.camera_translation);
+            assert!(smoke.app.readback_canvas().unwrap().bytes == painted.bytes, "the returned canvas must match the painted view");
+        }
+    }
 
     let zoom = smoke.query().camera_zoom;
     smoke.tap(smoke.target(TargetQuery::Menu(ApplicationMenu::View)));

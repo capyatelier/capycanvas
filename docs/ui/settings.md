@@ -320,12 +320,18 @@ Releasing a repeated hold does not also invoke a tap. Other tap bindings do not
 repeat. Indirect trackpad contacts support these holds and quick pinches while
 leaving taps with the operating system.
 
-A quick inward pinch followed by lifting both fingers fits the canvas upright and
-keeps its reflection. An outward quick pinch from that fitted view restores the
-preceding view, including zoom, rotation and reflection. Other navigation leaves
-outward pinches as ordinary zoom. Both fingers must move, finish the pinch within
-300 ms and lift within 100 ms of each other; pans, cancellation and extra contacts
-cannot reset the view. Slow pinches retain ordinary navigation.
+A quick inward pinch fits the canvas at the nearest quarter turn to the angle
+when you lift your fingers. It keeps any reflection. A quick outward pinch
+returns to the view you had before pinching in. The turn follows the center
+of the visible part of the drawing from its starting view to its final view.
+Most of the turn happens late during fit and early on return. The largest
+change in zoom, rotation or position sets the base duration. Fit runs a
+little faster so both moves settle at about the same time. Both take
+100 to 400 ms. Reduced motion makes both moves instant.
+Other navigation leaves outward pinches as ordinary zoom. Both fingers must
+move, finish the pinch within 300 ms and lift within 100 ms of each other.
+Pans, cancellation and extra contacts cannot reset the view. Slow pinches
+retain ordinary navigation.
 
 Touch → Fingers includes separate **Quick pinch to fit** and
 **Reverse pinch to restore view** switches. Both start on and are saved with the

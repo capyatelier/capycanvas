@@ -29,12 +29,15 @@ impl<R: CanvasRenderer> UiSession<R> {
             || !self.layer_interaction.path.is_empty())
     }
 
-    pub(super) fn recognize_touch_gesture(&mut self, input: &UiInput) -> Option<TouchGesture> {
+    pub(super) fn recognize_touch_gesture(&mut self, input: &UiInput) -> Option<(TouchGesture, u64)> {
         match *input {
             UiInput::Pointer { id, phase, kind: PointerKind::Touch, position, time_ns, .. }
             | UiInput::TrackpadTouch { id, phase, position, time_ns } => {
                 let indirect = matches!(input, UiInput::TrackpadTouch { .. });
                 if phase == ContactPhase::Down && !self.touch.contacts.active() {
+                    if self.navigation.pinch.take().is_some() && let Some((_, fit)) = &mut self.navigation.quick_fit {
+                        *fit = self.state.camera.view();
+                    }
                     self.interaction.gesture_camera = Some(self.state.camera.clone());
                 }
                 let eligible = !self.workspace_transition
@@ -50,8 +53,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let policy = self.interaction.touch_policy;
                 self.touch.sample(id, phase, position, time_ns, policy, eligible)
                     .filter(|gesture| !indirect || matches!(gesture, TouchGesture::Scrub | TouchGesture::QuickPinch { .. }))
+                    .map(|gesture| (gesture, time_ns))
             }
             UiInput::Pointer { phase: ContactPhase::Down, .. } => {
+                self.navigation.pinch = None;
                 self.touch.contacts.cancel();
                 None
             }
@@ -63,19 +68,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    pub(super) fn perform_touch_gesture(&mut self, gesture: TouchGesture, reply: &mut InputReply) -> Result<(), String> {
-        if let TouchGesture::QuickPinch { outward } = gesture {
-            let enabled = if outward { self.state.settings.quick_pinch_restore } else { self.state.settings.quick_pinch_fit };
-            if !enabled { return Ok(()); }
-        }
-        if matches!(gesture, TouchGesture::QuickPinch { outward: true })
-            && !self.navigation.quick_fit.as_ref().is_some_and(|(_, fit)| self.interaction.gesture_camera.as_ref().is_some_and(|camera| camera.view() == *fit)) {
-            return Ok(());
-        }
+    pub(super) fn perform_touch_gesture(&mut self, gesture: TouchGesture, time_ns: u64, reply: &mut InputReply) -> Result<(), String> {
         let action = match gesture {
             TouchGesture::Drag(_) | TouchGesture::Transform => return Ok(()),
             TouchGesture::Scrub => UiAction::Invoke { command: CommandId::ClearLayer },
-            TouchGesture::QuickPinch { .. } => UiAction::Invoke { command: CommandId::ResetView },
+            TouchGesture::QuickPinch { outward } => {
+                if let Some(change) = self.quick_pinch(outward, time_ns) {
+                    reply.handled = true;
+                    reply.change = reply.change.merged(change);
+                }
+                return Ok(());
+            }
             TouchGesture::Hold => {
                 let Some(command) = self.touch_repeat_command() else { return Ok(()); };
                 UiAction::Invoke { command }
@@ -96,19 +99,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.camera = Camera { revision, ..camera };
             self.sync_camera();
             reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
-        }
-        if let TouchGesture::QuickPinch { outward } = gesture {
-            if outward {
-                if let Some((previous, _)) = self.navigation.quick_fit.take() { previous.restore(&mut self.state.camera); }
-                self.initial_fit = false;
-                self.sync_camera();
-            } else {
-                let previous = super::navigation::ViewPosition::capture(&self.state.camera);
-                self.fit_upright();
-                self.navigation.quick_fit = Some((previous, self.state.camera.view()));
-            }
-            reply.change = reply.change.merged(self.changed(regions::CAMERA, true));
-            return Ok(());
         }
         if !matches!(action, UiAction::Invoke { command } if !self.command(command).enabled) {
             let change = self.dispatch(action)?;
@@ -147,7 +137,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             if let Some((id, position)) = single {
                 return self.hold_finger_picker(id, position, now_ns);
             }
-            self.perform_touch_gesture(gesture, &mut reply)?;
+            self.perform_touch_gesture(gesture, now_ns, &mut reply)?;
         }
         Ok(reply.change)
     }

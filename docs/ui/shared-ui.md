@@ -170,9 +170,11 @@ destination bodies, including inactive tabs, at their requested widths first.
 A `DockLayout` is an ordered list of `DockBand`s, outermost first. Each band
 consumes a strip at an `Edge`: top, bottom, left, or right. Earlier bands own
 shared corners. Multiple bands on the same edge form adjacent rows or columns.
-The canvas covers the entire window, underneath native chrome. The unoccupied
-rectangle is `work_area`, used for initial/explicit Fit Canvas; it is not the GPU
-viewport. Open drawings appear as drawing tabs in the [title bar](window-bar.md).
+The canvas covers the entire window, underneath native chrome. With full-edge
+docks, Fit Canvas leaves a margin inside the unoccupied rectangle, `work_area`.
+With only compact toolbars, floating panels or no panels, the drawing fits the
+full window, meeting the top and bottom or both sides. Open drawings appear as
+drawing tabs in the [title bar](window-bar.md).
 
 A band contains `DockNode::Split` or `DockNode::Tabs`. Splits specify an axis
 and fraction. Tab groups contain semantic `Panel` IDs and an active panel.
@@ -267,7 +269,8 @@ are no panel move menus.
 
 The phone presentation uses one shared threshold in either orientation:
 the window's short side is below 480 logical pixels. It keeps the canvas at the
-full window size and publishes the space between the bars for Fit Canvas.
+full window size and publishes the space between the bars as `work_area`.
+Fit Canvas uses the full screen because the phone bars float over the drawing.
 Crossing the threshold or rotating closes drawers and menus and cancels chrome
 drags without saving; an active painting stroke continues.
 
@@ -421,8 +424,7 @@ choice changes, so iOS never shows its icon-change alert at launch.
 Fading does not change allocation, camera or viewport. Zen is the sole global
 controls-visibility toggle; the Window menu still manages individual panels.
 Dock moves, resizes, hiding and Zen do not request brush/render frames. Window
-resize still resizes the full GPU viewport; Fit Canvas explicitly uses updated
-work-area bounds.
+resize still resizes the full GPU viewport. Fit Canvas uses the current layout.
 
 ## Actions and observation
 

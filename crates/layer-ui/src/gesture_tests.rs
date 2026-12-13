@@ -34,8 +34,186 @@ fn quick_pinch(s: &mut UiSession<Recorder>, outward: bool, start: u64, duration:
     for id in 0..2 { finger(s, 10 + id, ContactPhase::Up, [to[id as usize], 400.], start + duration + 30 + id * 10); }
 }
 
+fn pinch_frame(s: &mut UiSession<Recorder>, ms: u64) {
+    let now = 1_000_000_000 + ms * 1_000_000;
+    s.frame(now, now).unwrap();
+    assert_eq!(s.engine.view(), s.state.camera.view());
+}
+
 #[test]
-fn quick_pinch_fits_upright_keeping_reflection_and_reverse_restores_the_view_on_every_host() {
+fn sketch_fits_to_the_first_screen_edge_in_either_orientation() {
+    let document = Document::new(layer_core::PortableId::random(), 2000, 1000,
+        layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() });
+    let mut s = UiSession::new(Recorder::default(), document, [2400, 1600], Platform::Android).unwrap();
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Android)).unwrap();
+    s.set_viewport([1200., 800.], [2400, 1600]).unwrap();
+    assert_eq!(s.state.camera.zoom, 1.2);
+    assert_eq!(s.state.camera.translation, [0., 200.]);
+    let work_area = s.state.camera.work_area;
+    s.gesture([400.; 2], [500.; 2], 3., 1.35).unwrap();
+    quick_pinch(&mut s, false, 0, 80);
+    pinch_frame(&mut s, 620);
+    let fitted = s.state.camera.clone();
+    assert_eq!(fitted.rotation, std::f32::consts::FRAC_PI_2);
+    assert!((fitted.zoom - 0.8).abs() < 1e-6);
+    assert!((fitted.translation[0] - 1600.).abs() < 0.001 && fitted.translation[1].abs() < 0.001);
+    assert_eq!(fitted.work_area, work_area);
+    invoke(&mut s, CommandId::ZoomOut);
+    invoke(&mut s, CommandId::FitCanvas);
+    assert_eq!(s.state.camera.view(), fitted.view());
+    invoke(&mut s, CommandId::ResetView);
+    assert_eq!(s.state.camera.zoom, 1.2);
+    assert_eq!(s.state.camera.translation, [0., 200.]);
+}
+
+#[test]
+fn phone_fit_ignores_docks_from_the_tablet_layout() {
+    let mut s = session(Platform::Android);
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Illustrator.layout(Platform::Android)).unwrap();
+    s.set_viewport([400., 800.], [800, 1600]).unwrap();
+    assert!(s.phone_layout().is_some());
+    invoke(&mut s, CommandId::FitCanvas);
+    assert_eq!(s.state.camera.zoom, 0.8);
+    assert_eq!(s.state.camera.translation, [0., 400.]);
+}
+
+#[test]
+fn quick_pinch_rounds_the_lift_angle_and_returns_across_the_rotation_seam() {
+    for (degrees, sign, quarter) in [(39_f32, 1., 1.), (-39., -1., -1.), (170., 1., -2.)] {
+        let mut s = painted_session();
+        s.dispatch(UiAction::SetRotation { rotation: degrees.to_radians() }).unwrap();
+        let before = s.state.camera.view();
+        let tips = [[352., 400. - sign * 15.], [448., 400. + sign * 15.]];
+        for (phase, points, ms) in [(ContactPhase::Down, [[300., 400.], [500., 400.]], 0), (ContactPhase::Move, tips, 80)] {
+            for (id, point) in points.into_iter().enumerate() { finger(&mut s, id as u64, phase, point, ms); }
+        }
+        let lift = s.state.camera.clone();
+        finger(&mut s, 0, ContactPhase::Up, tips[0], 110);
+        assert!(finger(&mut s, 1, ContactPhase::Up, tips[1], 120).change.canvas_wake);
+        assert_eq!(s.state.camera.view(), lift.view());
+        let target = quarter * std::f32::consts::FRAC_PI_2;
+        assert!((target - lift.rotation).abs() < std::f32::consts::FRAC_PI_4);
+        pinch_frame(&mut s, 201);
+        let turn = Camera::wrapped_angle(s.state.camera.rotation - lift.rotation)
+            / Camera::wrapped_angle(target - lift.rotation);
+        assert!((0.07..0.13).contains(&turn), "{turn}");
+        pinch_frame(&mut s, 520);
+        assert_eq!(s.state.camera.rotation, target);
+        quick_pinch(&mut s, true, 700, 80);
+        pinch_frame(&mut s, 1020);
+        let remaining = Camera::wrapped_angle(s.state.camera.rotation - degrees.to_radians())
+            / Camera::wrapped_angle(target - degrees.to_radians());
+        assert!(remaining > 0. && remaining < 0.5, "{remaining}");
+        pinch_frame(&mut s, 1220);
+        assert_eq!(s.state.camera.view(), before);
+    }
+}
+
+#[test]
+fn quick_pinch_keeps_the_camera_focus_on_a_straight_path_through_zoom_and_rotation() {
+    let mut s = painted_session();
+    let fit = s.state.camera.clone();
+    let focus = [650., 230.];
+    s.gesture(focus, fit.work_area_center(), 8., 0.6).unwrap();
+    let before = s.state.camera.clone();
+    for (outward, lift, target, duration) in [(false, 120, &fit, 327), (true, 820, &before, 400)] {
+        quick_pinch(&mut s, outward, lift - 120, 80);
+        let start = s.state.camera.clone();
+        let center = start.work_area_center().map(f64::from);
+        let from = start.surface_to_document64(center);
+        let to = target.surface_to_document64(center);
+        assert_eq!(start.zoom < target.zoom, outward);
+        let mut last_zoom = 0.;
+        for percent in [5, 10, 25, 50, 75, 80, 90, 95, 100] {
+            assert_eq!(s.frame_demand(), FrameDemand::Animate);
+            pinch_frame(&mut s, lift + (duration * percent + 50) / 100);
+            let camera = &s.state.camera;
+            let zoom = (camera.zoom - start.zoom) / (target.zoom - start.zoom);
+            assert!(zoom > last_zoom && zoom <= 1.);
+            last_zoom = zoom;
+            let turn = (camera.rotation - start.rotation) / (target.rotation - start.rotation);
+            let progress = (camera.zoom / start.zoom).ln() / (target.zoom / start.zoom).ln();
+            if percent == 50 {
+                let expected = if outward { 0.88..0.91 } else { 0.26..0.29 };
+                assert!(expected.contains(&turn), "{turn}");
+            }
+            let current = camera.surface_to_document64(center);
+            let travel = f64::from(zoom * target.zoom / camera.zoom);
+            for axis in 0..2 {
+                assert!((current[axis] - from[axis] - travel * (to[axis] - from[axis])).abs() < 0.002);
+            }
+            let expected = match (outward, percent) {
+                (false, 25) => 0.63..0.65,
+                (false, 50) => 0.86..0.88,
+                (false, 75) => 0.95..0.97,
+                (true, 25) => 0.56..0.60,
+                (true, 50) => 0.86..0.89,
+                (true, 75) => 0.98..0.99,
+                (_, 80) => 0.95..0.995,
+                (_, 90) => 0.98..1.,
+                _ => continue,
+            };
+            assert!(expected.contains(&progress), "{progress}");
+        }
+        assert_ne!(s.frame_demand(), FrameDemand::Animate);
+        assert_eq!(s.state.camera.view(), target.view());
+    }
+}
+
+#[test]
+fn quick_pinch_turns_early_even_when_restoring_a_smaller_view() {
+    let mut s = painted_session();
+    let fit = s.state.camera.zoom;
+    s.gesture([400.; 2], [400.; 2], 1.5, 0.6).unwrap();
+    let before = s.state.camera.clone();
+    for (outward, start, target) in [(false, 0, fit), (true, 700, before.zoom)] {
+        quick_pinch(&mut s, outward, start, 80);
+        let from = s.state.camera.zoom;
+        assert_eq!(from > target, outward);
+        if outward {
+            pinch_frame(&mut s, start + 220);
+            assert!((0.62..0.65).contains(&(s.state.camera.rotation / before.rotation)));
+        }
+        pinch_frame(&mut s, start + 120 + if outward { 200 } else { 162 });
+        let progress = (s.state.camera.zoom / from).ln() / (target / from).ln();
+        assert!((0.86..0.89).contains(&progress), "{progress}");
+        pinch_frame(&mut s, start + 520);
+    }
+    assert_eq!(s.state.camera.view(), before.view());
+}
+
+#[test]
+fn quick_pinch_yields_to_drawing_navigation_and_reduced_motion() {
+    for case in 0..4 {
+        let mut s = painted_session();
+        s.gesture([400.; 2], [350.; 2], 4., 0.3).unwrap();
+        let before = s.state.camera.view();
+        quick_pinch(&mut s, false, 0, 80);
+        pinch_frame(&mut s, 270);
+        match case {
+            0 => s.pen(PenEvent { timestamp_ns: 1_300_000_000, ..event(&s, 4, PenPhase::Down, 1.) }),
+            1 => { s.gesture([200.; 2], [250.; 2], 1., 0.).unwrap(); }
+            2 => {
+                quick_pinch(&mut s, true, 300, 80);
+                pinch_frame(&mut s, 920);
+                assert_eq!(s.state.camera.view(), before);
+            }
+            _ => {
+                s.dispatch(UiAction::SystemMotionChanged { reduced: true }).unwrap();
+                pinch_frame(&mut s, 280);
+                assert_eq!(s.state.camera.rotation, 0.);
+                quick_pinch(&mut s, true, 300, 80);
+                assert_eq!(s.state.camera.view(), before);
+            }
+        }
+        let stopped = s.state.camera.view();
+        pinch_frame(&mut s, 1000);
+        assert_eq!(s.state.camera.view(), stopped);
+    }
+}
+
+#[test]
+fn quick_pinch_keeps_reflection_and_reverse_restores_the_view_on_every_host() {
     for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Mac, Platform::Ios, Platform::Windows] {
         for flipped in [[true, false], [false, true], [true, true]] {
             let mut s = painted_session();
@@ -45,15 +223,15 @@ fn quick_pinch_fits_upright_keeping_reflection_and_reverse_restores_the_view_on_
             let before = s.state.camera.view();
             let checkpoint = s.engine.checkpoint();
             quick_pinch(&mut s, false, 0, 80);
+            pinch_frame(&mut s, 620);
             assert_eq!(s.state.camera.rotation, 0., "{platform:?}");
             assert_eq!(s.state.camera.flipped, flipped, "{platform:?}: {flipped:?}");
             let mut fitted = s.state.camera.clone();
             fitted.fit(s.engine.document().composition().size);
             assert_eq!(s.state.camera.view(), fitted.view());
-            quick_pinch(&mut s, true, 500, 80);
-            for (actual, expected) in s.state.camera.view().document_to_surface.into_iter().zip(before.document_to_surface) {
-                assert!((actual - expected).abs() < 0.001, "{platform:?}: {actual} != {expected}");
-            }
+            quick_pinch(&mut s, true, 700, 80);
+            pinch_frame(&mut s, 1320);
+            assert_eq!(s.state.camera.view(), before, "{platform:?}");
             assert_eq!(s.engine.checkpoint(), checkpoint);
         }
     }
@@ -74,6 +252,7 @@ fn quick_pinch_preferences_leave_disabled_directions_as_navigation_on_every_host
                 let zoom = s.state.camera.zoom;
                 let checkpoint = s.engine.checkpoint();
                 quick_pinch(&mut s, false, 0, 80);
+                pinch_frame(&mut s, 620);
                 if fit {
                     assert_eq!(s.state.camera.rotation, 0.);
                     assert!(s.navigation.quick_fit.is_some());
@@ -85,11 +264,10 @@ fn quick_pinch_preferences_leave_disabled_directions_as_navigation_on_every_host
                 }
                 let outward_zoom = s.state.camera.zoom;
                 let outward_rotation = s.state.camera.rotation;
-                quick_pinch(&mut s, true, 500, 80);
+                quick_pinch(&mut s, true, 700, 80);
+                pinch_frame(&mut s, 1320);
                 if fit && restore {
-                    for (actual, expected) in s.state.camera.view().document_to_surface.into_iter().zip(previous.document_to_surface) {
-                        assert!((actual - expected).abs() < 0.001, "{platform:?}: restore works independently of fit");
-                    }
+                    assert_eq!(s.state.camera.view(), previous, "{platform:?}: restore works independently of fit");
                 } else {
                     assert!((s.state.camera.zoom / outward_zoom - 2.).abs() < 0.001, "{platform:?}: disabled direction keeps zoom");
                     assert!((s.state.camera.rotation - outward_rotation).abs() < 0.001);
@@ -112,9 +290,11 @@ fn slow_pinches_and_outward_pinches_without_a_fitted_view_keep_navigation() {
     }
     let mut s = painted_session();
     quick_pinch(&mut s, false, 0, 80);
+    pinch_frame(&mut s, 620);
     s.gesture([400., 300.], [450., 300.], 1., 0.).unwrap();
     let zoom = s.state.camera.zoom;
-    quick_pinch(&mut s, true, 500, 80);
+    quick_pinch(&mut s, true, 700, 80);
+    pinch_frame(&mut s, 1320);
     assert!((s.state.camera.zoom / zoom - 2.).abs() < 0.001, "navigation invalidates quick-fit restoration");
 }
 
@@ -131,6 +311,7 @@ fn quick_pinch_rejects_cancellation_extra_contacts_pan_and_staggered_release() {
         finger(&mut s, 11, ContactPhase::Move, [450. + delta, 400.], 90);
         finger(&mut s, 10, if case == 0 { ContactPhase::Cancel } else { ContactPhase::Up }, [350. + delta, 400.], 110);
         finger(&mut s, 11, ContactPhase::Up, [450. + delta, 400.], if case == 3 { 250 } else { 120 });
+        assert_ne!(s.frame_demand(), FrameDemand::Animate);
         assert!((s.state.camera.rotation - 0.7).abs() < 0.001, "case {case}");
     }
 }
@@ -209,16 +390,40 @@ fn trackpad_quick_pinches_and_history_holds_keep_taps_native() {
     assert_eq!(s.engine.checkpoint(), checkpoint, "trackpad taps remain native");
     s.gesture([400., 300.], [350., 280.], 2., 0.7).unwrap();
     let previous = s.state.camera.view();
-    for (outward, start) in [(false, 2000), (true, 2500)] {
+    let document = s.engine.document().composition().size;
+    let fit = s.canvas_fit();
+    let focus = |camera: &Camera| {
+        let [x, y] = camera.visible_document_center(document, fit);
+        let point = layer_core::Affine(camera.document_to_surface()).map(Point { x, y });
+        ([x, y], [point.x, point.y])
+    };
+    for (outward, start) in [(false, 2000), (true, 2700)] {
         let (from, to) = if outward { ([350., 450.], [300., 500.]) } else { ([300., 500.], [350., 450.]) };
         for i in 0..2 { raw(&mut s, 10 + i, ContactPhase::Down, [from[i as usize], 400.], start + i * 10); }
         for i in 0..2 { raw(&mut s, 10 + i, ContactPhase::Move, [to[i as usize], 400.], start + 80 + i * 10); }
         for i in 0..2 { raw(&mut s, 10 + i, ContactPhase::Up, [to[i as usize], 400.], start + 110 + i * 10); }
+        let from = s.state.camera.clone();
+        let samples = [100, 200, 300].map(|elapsed| {
+            pinch_frame(&mut s, start + 120 + elapsed);
+            s.state.camera.clone()
+        });
+        pinch_frame(&mut s, start + 520);
+        let to = &s.state.camera;
+        let (a, p) = focus(&from);
+        let (b, q) = focus(to);
+        if outward { assert!(samples[0].rotation > 0.5 * to.rotation); }
+        for sample in samples {
+            let pan = (sample.zoom - from.zoom) / (to.zoom - from.zoom);
+            let travel = pan * to.zoom / sample.zoom;
+            let screen = std::array::from_fn(|i| f64::from(p[i] + pan * (q[i] - p[i])));
+            let current = sample.surface_to_document64(screen);
+            for axis in 0..2 {
+                assert!((current[axis] - f64::from(a[axis] + travel * (b[axis] - a[axis]))).abs() < 0.001);
+            }
+        }
         if !outward { assert_eq!(s.state.camera.rotation, 0.); }
     }
-    for (actual, expected) in s.state.camera.view().document_to_surface.into_iter().zip(previous.document_to_surface) {
-        assert!((actual - expected).abs() < 0.001);
-    }
+    assert_eq!(s.state.camera.view(), previous);
 }
 
 #[test]
@@ -258,11 +463,11 @@ fn coalesced_finger_histories_keep_quick_fit_and_reverse_eligible() {
     }
     finger(&mut s, 10, ContactPhase::Up, [350., 400.], 110);
     finger(&mut s, 11, ContactPhase::Up, [450., 400.], 120);
+    pinch_frame(&mut s, 620);
     assert_eq!(s.state.camera.rotation, 0.);
-    quick_pinch(&mut s, true, 500, 80);
-    for (actual, expected) in s.state.camera.view().document_to_surface.into_iter().zip(previous.document_to_surface) {
-        assert!((actual - expected).abs() < 0.001);
-    }
+    quick_pinch(&mut s, true, 700, 80);
+    pinch_frame(&mut s, 1320);
+    assert_eq!(s.state.camera.view(), previous);
 }
 
 #[test]
@@ -1177,6 +1382,8 @@ fn tap_slop_keeps_the_live_camera_still_and_exact_boundary_excludes_history() {
             assert_eq!(s.state.camera, camera);
         } else {
             assert_eq!(s.engine.checkpoint(), checkpoint, "exactly one slop is motion");
+            assert!(s.animating_view());
+            pinch_frame(&mut s, 592);
             assert_eq!(s.state.camera.rotation, 0., "the inward pair fits the canvas");
         }
     }

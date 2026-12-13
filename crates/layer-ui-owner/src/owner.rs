@@ -2632,6 +2632,9 @@ impl OwnerRuntime {
             return Ok(());
         }
         renderer.present_frames = true;
+        if self.session.animating_view() {
+            self.navigation_input_ns = now_ns;
+        }
         let view_due = !self.navigating_now(now_ns) || now_ns >= self.view_ui_due_ns(self.view_ui_ns);
         if view_due {
             self.sync_navigator(now_ns)?;

@@ -8,6 +8,9 @@ use serde::{Deserialize, Serialize};
 pub const MIN_ZOOM: f32 = 0.01;
 pub const MAX_ZOOM: f32 = 16.0;
 
+#[derive(Clone, Copy)]
+pub(crate) enum Fit { WorkArea, Screen, Width, Fill }
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Camera {
     pub revision: u64,
@@ -42,18 +45,54 @@ impl Camera {
     }
 
     pub fn fit(&mut self, document: [u32; 2]) {
-        self.fit_bounds([0., 0., document[0] as f32, document[1] as f32], false, false);
+        self.fit_document(document, Fit::WorkArea);
     }
 
-    pub(crate) fn fit_bounds(&mut self, bounds: [f32; 4], width_only: bool, fill: bool) {
-        let [_, _, width, height] = self.work_area;
+    pub(crate) fn fit_document(&mut self, document: [u32; 2], fit: Fit) {
+        self.fit_bounds([0., 0., document[0] as f32, document[1] as f32], fit);
+    }
+
+    fn fit_area(&self, fit: Fit) -> [f32; 4] {
+        match fit {
+            Fit::Screen => [0., 0., self.viewport[0] as f32, self.viewport[1] as f32],
+            _ => self.work_area,
+        }
+    }
+
+    pub(crate) fn visible_document_center(&self, document: [u32; 2], fit: Fit) -> [f32; 2] {
+        let [x, y, w, h] = self.fit_area(fit).map(f64::from);
+        let mut polygon = [[x, y], [x + w, y], [x + w, y + h], [x, y + h]]
+            .map(|point| self.surface_to_document64(point)).to_vec();
+        for (axis, size) in document.into_iter().enumerate() {
+            polygon = layer_core::clip_convex(&polygon, |p| p[axis]);
+            polygon = layer_core::clip_convex(&polygon, |p| f64::from(size) - p[axis]);
+        }
+        let mut moment = [0.; 2];
+        let mut area = 0.;
+        for pair in polygon.windows(2).skip(1) {
+            let [a, b, c] = [polygon[0], pair[0], pair[1]];
+            let weight = ((b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])).abs();
+            area += weight;
+            for axis in 0..2 { moment[axis] += weight * (a[axis] + b[axis] + c[axis]); }
+        }
+        if area == 0. { return document.map(|size| size as f32 * 0.5); }
+        moment.map(|value| (value / (3. * area)) as f32)
+    }
+
+    pub(crate) fn fit_bounds(&mut self, bounds: [f32; 4], fit: Fit) {
+        let [left, top, width, height] = self.fit_area(fit);
         let (sin, cos) = self.rotation.sin_cos();
         let [w, h] = [bounds[2].max(1.), bounds[3].max(1.)];
         let x = width / (cos.abs() * w + sin.abs() * h);
         let y = height / (sin.abs() * w + cos.abs() * h);
-        self.zoom = (if width_only { x * 0.9 } else if fill { x.max(y) } else { x.min(y) * 0.9 })
-            .clamp(MIN_ZOOM, MAX_ZOOM);
-        self.center_on([bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5]);
+        self.zoom = match fit {
+            Fit::Width => x * 0.9,
+            Fit::Fill => x.max(y),
+            Fit::WorkArea => x.min(y) * 0.9,
+            Fit::Screen => x.min(y),
+        }.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.place([bounds[0] + bounds[2] * 0.5, bounds[1] + bounds[3] * 0.5],
+            [left + width * 0.5, top + height * 0.5]);
     }
 
     pub fn resize(&mut self, viewport: [u32; 2]) {
@@ -192,8 +231,11 @@ impl Camera {
     }
 
     pub fn center_on(&mut self, point: [f32; 2]) {
+        self.place(point, self.work_area_center());
+    }
+
+    pub(crate) fn place(&mut self, point: [f32; 2], [x, y]: [f32; 2]) {
         let [a, b, c, d, _, _] = self.document_to_surface();
-        let [x, y] = self.work_area_center();
         self.translation = [
             x - a * point[0] - c * point[1],
             y - b * point[0] - d * point[1],
@@ -243,16 +285,18 @@ impl Camera {
         if !rotation.is_finite() {
             return Err("Invalid rotation".into());
         }
-        let rotation = if rotation.abs() <= std::f32::consts::PI { rotation } else {
-            let turn = rotation.rem_euclid(std::f32::consts::TAU);
-            if turn > std::f32::consts::PI { turn - std::f32::consts::TAU } else { turn }
-        };
+        let rotation = Self::wrapped_angle(rotation);
         let center = self.work_area_center();
-        let delta = rotation - self.rotation;
-        let delta = if delta.abs() > std::f32::consts::PI { delta - delta.signum() * std::f32::consts::TAU } else { delta };
-        self.transform(center, center, 1.0, delta)?;
+        self.transform(center, center, 1.0, Self::wrapped_angle(rotation - self.rotation))?;
         self.rotation = rotation;
         Ok(())
+    }
+
+    pub(crate) fn wrapped_angle(rotation: f32) -> f32 {
+        use std::f32::consts::{PI, TAU};
+        if rotation.abs() <= PI { return rotation; }
+        let turn = rotation.rem_euclid(TAU);
+        if turn > PI { turn - TAU } else { turn }
     }
 
     pub fn view(&self) -> ViewState {

@@ -1,4 +1,5 @@
 use super::*;
+use crate::camera::Fit;
 use crate::interaction::NavigationContact;
 
 #[derive(Clone, Copy, PartialEq)]
@@ -21,11 +22,111 @@ impl ViewPosition {
         camera.center_on(self.center);
     }
 }
+
+struct PinchFocus {
+    document: [f32; 2],
+    surface: [f32; 2],
+}
+
+impl PinchFocus {
+    fn project(camera: &Camera, [x, y]: [f32; 2]) -> [f32; 2] {
+        let point = layer_core::Affine(camera.document_to_surface()).map(layer_core::Point { x, y });
+        [point.x, point.y]
+    }
+
+    fn new(camera: &Camera, size: [u32; 2], fit: Fit) -> Self {
+        let document = camera.visible_document_center(size, fit);
+        Self { document, surface: Self::project(camera, document) }
+    }
+}
+
+pub(super) struct PinchAnimation {
+    start_ns: u64,
+    duration_ns: u64,
+    restoring: bool,
+    from_zoom: f32,
+    from_rotation: f32,
+    from_focus: PinchFocus,
+    to_focus: PinchFocus,
+    rotation_delta: f32,
+    to: Camera,
+}
+
+impl PinchAnimation {
+    fn new(start_ns: u64, from: &Camera, to: Camera, restoring: bool, document: [u32; 2], fit: Fit) -> Self {
+        let rotation_delta = Camera::wrapped_angle(to.rotation - from.rotation);
+        let zoom = (to.zoom.log2() - from.zoom.log2()).abs() / 2.5_f32.log2();
+        let turn = rotation_delta.abs() / std::f32::consts::FRAC_PI_6;
+        let from_focus = PinchFocus::new(from, document, fit);
+        let to_focus = PinchFocus::new(&to, document, fit);
+        let (pan_from, pan_to) = if restoring {
+            (PinchFocus::project(from, to_focus.document), to_focus.surface)
+        } else {
+            (from_focus.surface, PinchFocus::project(&to, from_focus.document))
+        };
+        let [width, height] = from.viewport.map(|v| v.max(1) as f32);
+        let pan = ((pan_to[0] - pan_from[0]).abs() / width).max((pan_to[1] - pan_from[1]).abs() / height);
+        let pan_zoom = zoom.max(3. * pan);
+        let distance = f64::from(pan_zoom.max(turn).min(1.));
+        let mut duration = 200. * distance * (3. - distance);
+        if !restoring && duration > 100. {
+            duration *= Self::settling_fraction(true, pan_zoom, turn) / Self::settling_fraction(false, pan_zoom, turn);
+        }
+        let duration_ms = duration.clamp(100., 400.).round() as u64;
+        Self { start_ns, duration_ns: duration_ms * 1_000_000, restoring, from_zoom: from.zoom,
+            from_rotation: from.rotation, from_focus, to_focus, rotation_delta, to }
+    }
+
+    fn settling_fraction(restoring: bool, pan_zoom: f32, turn: f32) -> f64 {
+        let threshold = 0.01 * f64::from(pan_zoom.max(turn));
+        let (mut moving, mut settled) = (0., 1.);
+        for _ in 0..12 {
+            let t = (moving + settled) * 0.5;
+            let (position, angle) = Self::progress(t, restoring);
+            let remaining = (f64::from(pan_zoom) * (1. - position)).max(f64::from(turn) * (1. - angle));
+            if remaining > threshold { moving = t; } else { settled = t; }
+        }
+        settled
+    }
+
+    fn progress(t: f64, restoring: bool) -> (f64, f64) {
+        let remaining = 1. - t;
+        let progress = if restoring {
+            1. - remaining.powi(3)
+        } else {
+            1. - remaining.powi(2) * (1. - 1.9 * t * remaining)
+        };
+        let turn = if restoring {
+            progress + t * remaining.powi(5)
+        } else {
+            0.25 * t + t.powi(4) * (4. - 3.25 * t)
+        };
+        (progress, turn)
+    }
+
+    fn sample(&self, camera: &mut Camera, elapsed: u64) {
+        let (progress, turn) = Self::progress(elapsed as f64 / self.duration_ns as f64, self.restoring);
+        let start_depth = f64::from(self.from_zoom).recip();
+        let end_depth = f64::from(self.to.zoom).recip();
+        let depth = start_depth * (end_depth / start_depth).powf(progress);
+        let travel = if start_depth == end_depth { progress } else { (depth - start_depth) / (end_depth - start_depth) };
+        let projected = travel * end_depth / depth;
+        let lerp = |from: [f32; 2], to: [f32; 2], fraction: f64| {
+            std::array::from_fn(|i| (f64::from(from[i]) * (1. - fraction) + f64::from(to[i]) * fraction) as f32)
+        };
+        camera.rotation = Camera::wrapped_angle(self.from_rotation + self.rotation_delta * turn as f32);
+        camera.zoom = depth.recip() as f32;
+        camera.place(lerp(self.from_focus.document, self.to_focus.document, travel),
+            lerp(self.from_focus.surface, self.to_focus.surface, projected));
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Navigation {
     pub previous: Option<ViewPosition>,
     pub saved: Option<ViewPosition>,
-    pub quick_fit: Option<(ViewPosition, layer_render::ViewState)>,
+    pub quick_fit: Option<(Camera, layer_render::ViewState)>,
+    pub pinch: Option<PinchAnimation>,
     pub rotation_snap: layer_core::RotationSnap,
 }
 
@@ -172,12 +273,70 @@ impl<R: CanvasRenderer> UiSession<R> {
         reply.navigation_cursor = Some(NavigationMode::Pan);
         Ok(true)
     }
-    pub(super) fn fit_upright(&mut self) {
-        self.remember_view();
-        self.state.camera.rotation = 0.;
-        self.state.camera.fit(self.engine.document().composition().size);
+    pub(super) fn canvas_fit(&self) -> Fit {
+        if self.state.workspace.layout.bands.iter().any(|band| band.alignment.is_none()) && self.phone_layout().is_none() {
+            Fit::WorkArea
+        } else {
+            Fit::Screen
+        }
+    }
+
+    pub(super) fn quick_pinch(&mut self, outward: bool, start_ns: u64) -> Option<UiChange> {
+        let before = self.interaction.gesture_camera.take()?;
+        let document = self.engine.document().composition().size;
+        let fit = self.canvas_fit();
+        let mut target = self.state.camera.clone();
+        if outward {
+            if !self.state.settings.quick_pinch_restore
+                || !self.navigation.quick_fit.as_ref().is_some_and(|(_, fit)| before.view() == *fit) {
+                return None;
+            }
+            let (previous, _) = self.navigation.quick_fit.take()?;
+            target.zoom = previous.zoom;
+            target.rotation = previous.rotation;
+            target.translation = previous.translation;
+            target.flipped = previous.flipped;
+        } else {
+            if !self.state.settings.quick_pinch_fit { return None; }
+            let quarter = std::f32::consts::FRAC_PI_2;
+            target.rotation = (target.rotation / quarter).round() * quarter;
+            target.fit_document(document, fit);
+            self.navigation.previous = Some(ViewPosition::capture(&before));
+            self.navigation.quick_fit = Some((before, target.view()));
+        }
         self.initial_fit = false;
-        self.sync_camera();
+        self.navigation.rotation_snap.reset();
+        if self.state.reduced_motion || target.view() == self.state.camera.view() {
+            target.revision = self.state.camera.revision + 1;
+            self.state.camera = target;
+            self.sync_camera();
+        } else {
+            self.navigation.pinch = Some(PinchAnimation::new(start_ns, &self.state.camera, target, outward, document, fit));
+        }
+        Some(self.changed(regions::CAMERA, true))
+    }
+
+    pub fn animating_view(&self) -> bool {
+        self.navigation.pinch.is_some()
+    }
+
+    pub(super) fn advance_pinch(&mut self, now_ns: u64) -> u32 {
+        let Some(pinch) = &self.navigation.pinch else { return 0; };
+        let elapsed = now_ns.saturating_sub(pinch.start_ns);
+        let camera = &mut self.state.camera;
+        if self.state.reduced_motion || elapsed >= pinch.duration_ns {
+            camera.zoom = pinch.to.zoom;
+            camera.rotation = pinch.to.rotation;
+            camera.flipped = pinch.to.flipped;
+            camera.translation = pinch.to.translation;
+            camera.revision += 1;
+            self.sync_camera();
+        } else {
+            if elapsed == 0 { return 0; }
+            pinch.sample(camera, elapsed);
+            self.apply_camera();
+        }
+        regions::CAMERA
     }
     pub(super) fn navigate_command(&mut self, command: CommandId) -> Result<(), String> {
         use CommandId as C;
@@ -189,16 +348,17 @@ impl<R: CanvasRenderer> UiSession<R> {
         let selection = self.engine.document().working.selection.as_ref().map(|selection| {
             if selection.inverted { layer_core::Rect::from_extent(size) } else { selection.bounds() }
         }).filter(|bounds| !bounds.is_empty());
+        let fit = self.canvas_fit();
         let camera = &mut self.state.camera;
         if let Some(position) = restored { position.restore(camera); }
         else {
             match command {
-                C::ResetView => { camera.rotation = 0.; camera.flipped = [false; 2]; camera.fit(size); }
-                C::FitCanvas | C::FitWidth | C::FillView => {
-                    camera.fit_bounds([0., 0., size[0] as f32, size[1] as f32], command == C::FitWidth, command == C::FillView);
-                }
+                C::ResetView => { camera.rotation = 0.; camera.flipped = [false; 2]; camera.fit_document(size, fit); }
+                C::FitCanvas => camera.fit_document(size, fit),
+                C::FitWidth => camera.fit_document(size, Fit::Width),
+                C::FillView => camera.fit_document(size, Fit::Fill),
                 C::ZoomSelection => if let Some(bounds) = selection {
-                    camera.fit_bounds([bounds.min.x, bounds.min.y, bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y], false, false);
+                    camera.fit_bounds([bounds.min.x, bounds.min.y, bounds.max.x - bounds.min.x, bounds.max.y - bounds.min.y], Fit::WorkArea);
                 },
                 C::ActualPixels => camera.zoom_to(1.)?,
                 C::ResetRotation => camera.rotate_to(0.)?,
@@ -216,5 +376,82 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.initial_fit = false;
         self.sync_camera();
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quick_pinch_keeps_a_centered_drawing_still_during_zoom_and_rotation() {
+        let document = [2000, 1000];
+        let mut fit = Camera::new(document, [1600, 1200]);
+        fit.work_area = [60., 40., 1200., 1000.];
+        fit.flipped = [true, false];
+        fit.fit(document);
+        let center = fit.work_area_center();
+        for angle in [0., 0.6] {
+            let mut enlarged = fit.clone();
+            enlarged.gesture(center, center, 5., angle).unwrap();
+            for (from, to, restoring) in [(&fit, &enlarged, true), (&enlarged, &fit, false)] {
+                let animation = PinchAnimation::new(0, from, to.clone(), restoring, document, Fit::WorkArea);
+                let mut camera = from.clone();
+                for frame in 1..36 {
+                    animation.sample(&mut camera, animation.duration_ns * frame / 36);
+                    let point = camera.surface_to_document64(center.map(f64::from));
+                    assert!((point[0] - 1000.).abs() < 0.001 && (point[1] - 500.).abs() < 0.001, "{point:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn quick_pinch_never_reverses_an_off_center_pan_with_or_without_zoom() {
+        let fit = Camera::new([900, 900], [1000, 1000]);
+        let detail = layer_core::Point { x: 700., y: 450. };
+        for zoom in [1., 1. + f32::EPSILON, 8.] {
+            let mut saved = fit.clone();
+            saved.gesture([750., 500.], [500., 500.], zoom, 0.).unwrap();
+            for (from, to, restoring) in [(&saved, &fit, false), (&fit, &saved, true)] {
+                let animation = PinchAnimation::new(0, from, to.clone(), restoring, [900, 900], Fit::WorkArea);
+                let mut camera = from.clone();
+                let mut last = layer_core::Affine(camera.document_to_surface()).map(detail).x;
+                for frame in 1..=48 {
+                    animation.sample(&mut camera, animation.duration_ns * frame / 48);
+                    let point = layer_core::Affine(camera.document_to_surface()).map(detail);
+                    assert!((point.y - 500.).abs() < 0.001);
+                    assert!(if restoring { point.x <= last + 0.001 } else { point.x >= last - 0.001 });
+                    last = point.x;
+                }
+                assert!((last - if restoring { 500. } else { 750. }).abs() < 0.001);
+            }
+        }
+    }
+
+    #[test]
+    fn quick_pinch_matches_settling_time_for_the_largest_motion_in_either_direction() {
+        let document = [1000, 500];
+        let mut from = Camera::new(document, [2000, 1000]);
+        let center = from.work_area_center();
+        from.rotate_to(170_f32.to_radians()).unwrap();
+        let duration = |zoom: f32, degrees: f32, dx: f32, dy: f32| {
+            let mut to = from.clone();
+            to.gesture(center, [center[0] + dx, center[1] + dy], zoom, degrees.to_radians()).unwrap();
+            let forward = PinchAnimation::new(0, &from, to.clone(), false, document, Fit::WorkArea);
+            let reverse = PinchAnimation::new(0, &to, from.clone(), true, document, Fit::WorkArea);
+            (forward.duration_ns / 1_000_000, reverse.duration_ns / 1_000_000)
+        };
+        assert_eq!(duration(1., 0., 1., 0.), (100, 100));
+        assert_eq!(duration(1., 5., 0., 0.), (100, 100));
+        assert_eq!(duration(1., 0., 200., 0.), (143, 162));
+        assert_eq!(duration(1.25, 5., 200., 100.), (134, 162));
+        assert_eq!(duration(1., 15., 0., 0.), (203, 250));
+        assert_eq!(duration(1.5, 15., 200., 100.), (203, 250));
+        assert_eq!(duration(2., 0., 0., 0.), (300, 339));
+        assert_eq!(duration(2., 15., 200., 100.), (279, 339));
+        assert_eq!(duration(1., 30., 0., 0.), (324, 400));
+        assert_eq!(duration(1., 0., 0., 334.), (353, 400));
+        assert_eq!(duration(2.5, 0., 0., 0.), (353, 400));
     }
 }

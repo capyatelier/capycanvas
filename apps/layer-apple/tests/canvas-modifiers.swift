@@ -770,9 +770,9 @@ private final class NativeRotation: UIRotationGestureRecognizer {
             let priorView = store.state["camera"]
             try require(!recalledCamera(fitted), "Quick pinch needs a distinct prior view in \(theme)")
             try await quickPinch(outward: false)
-            try require(recalledCamera(fitted), "Quick inward pinch must fit the canvas in \(theme)")
+            try await wait("Quick inward pinch must fit the canvas in \(theme)") { recalledCamera(fitted) }
             try await quickPinch(outward: true)
-            try require(recalledCamera(priorView), "Reverse quick pinch must restore the prior view in \(theme)")
+            try await wait("Reverse quick pinch must restore the prior view in \(theme)") { recalledCamera(priorView) }
             try await invoke("fit_canvas")
             try require(try await pixels() == gesturePainted, "Consecutive direct-touch pinches preserve every authored pixel")
             for mode in ["pinch", "rotation", "combined"] {
