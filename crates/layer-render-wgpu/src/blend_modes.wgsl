@@ -59,7 +59,8 @@ fn blend(s: vec3<f32>, d: vec3<f32>, code: u32) -> vec3<f32> {
         case 11u, 26u: { return blend_color_dodge(su,du); }
         case 12u: { return blend_hard_light(su,du,su); }
         case 13u: {
-            return select(blend_color_dodge(2.*su-1.,du),blend_color_burn(2.*su,du),su<vec3<f32>(.5));
+            let r = select(blend_color_dodge(2.*su-1.,du),blend_color_burn(2.*su,du),su<vec3<f32>(.5));
+            return select(select(r,one,su>=one),zero,su<=zero);
         }
         case 14u: {
             let r = d+2.*s-1.;
@@ -71,7 +72,7 @@ fn blend(s: vec3<f32>, d: vec3<f32>, code: u32) -> vec3<f32> {
             if extended { return r; }
             return clamp(r,zero,one);
         }
-        case 16u: { return select(zero,one,su+du>=one); }
+        case 16u: { return select(zero,one,(su+du>one)|(du>=one)); }
         case 17u: { return abs(d-s); }
         case 18u: { return su+du-2.*su*du; }
         case 19u: { return max(d-s,zero); }

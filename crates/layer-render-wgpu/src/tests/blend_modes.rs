@@ -75,10 +75,10 @@ pub(super) fn blend(s: Rgb, d: Rgb, mode: LayerBlend, float: bool, w: Rgb, space
         B::LinearBurn => each(&|s, d| (s + d - 1.).max(0.)),
         B::ColorDodge | B::GlowDodge => each(&dodge),
         B::HardLight => each(&hard_light),
-        B::VividLight => each(&|s, d| if s < 0.5 { burn(2. * s, d) } else { dodge(2. * s - 1., d) }),
+        B::VividLight => each(&|s, d| if s <= 0. { 0. } else if s >= 1. { 1. } else if s < 0.5 { burn(2. * s, d) } else { dodge(2. * s - 1., d) }),
         B::LinearLight => each(&|s, d| bounded((d + 2. * s - 1.).max(0.))),
         B::PinLight => each(&|s, d| bounded(if s < 0.5 { d.min(2. * s) } else { d.max(2. * s - 1.) })),
-        B::HardMix => each(&|s, d| if s + d >= 1. { 1. } else { 0. }),
+        B::HardMix => each(&|s, d| if s + d > 1. || d >= 1. { 1. } else { 0. }),
         B::Difference => each(&|s, d| (d - s).abs()),
         B::Exclusion => each(&|s, d| s + d - 2. * s * d),
         B::Subtract => each(&|s, d| (d - s).max(0.)),
@@ -521,6 +521,21 @@ fn glow_modes_add_and_dodge_a_light_at_its_coverage_like_paint_tool_sai_and_clip
     check(LayerBlend::AddGlow, layer_core::Attachment::Clip, [[255., 136.51, 106.78, 255.], [128., 68.52, 53.6, 128.]]);
     check(LayerBlend::GlowDodge, layer_core::Attachment::None, [[255., 42.95, 72.6, 255.], [193.24, 77.59, 60.24, 193.24]]);
     check(LayerBlend::GlowDodge, layer_core::Attachment::Clip, [[255., 42.95, 72.6, 255.], [128., 21.56, 36.44, 128.]]);
+}
+
+#[test]
+fn hard_mix_and_vivid_light_endpoints_match_photoshop_and_clip_studio() {
+    let mut document = drawing(SampleDepth::U8, BlendSpace::Perceptual);
+    let top = paint(&mut document, "Top", source(SampleDepth::U8, |_, _| [1., 0., 0.4, 1.]));
+    let base = paint(&mut document, "Base", source(SampleDepth::U8, |_, _| [0., 1., 0.6, 1.]));
+    let paper = *document.scene().order().last().unwrap();
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    for (blend, expected) in [(LayerBlend::HardMix, [0., 1., 0., 1.]), (LayerBlend::VividLight, [1., 0., 0.5, 1.])] {
+        document.artwork.occurrences.get_mut(top).unwrap().blend = blend;
+        set_entries(&mut document, vec![top, base, paper]);
+        let actual = crate::test_support::settled_pixels(&mut r, &document)[0];
+        assert!(actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= 1. / 255.), "{blend:?}: {actual:?} is not {expected:?}");
+    }
 }
 
 #[test]

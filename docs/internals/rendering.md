@@ -804,8 +804,9 @@ documents leave them out of their menus; a layer that already uses one keeps it.
 
 Soft Light is the W3C formula in Linear documents and Photoshop's in Perceptual
 ones: with backdrop `a` and source `b`, `2ab + a²(1 − 2b)` where `b ≤ 0.5`, else
-`2a(1 − b) + √a(2b − 1)`. Hard Mix is 1 where `s + d ≥ 1`, which matches
-Photoshop's threshold of Vivid Light. The component modes use W3C `SetLum`,
+`2a(1 − b) + √a(2b − 1)`. As in Photoshop and Clip Studio, Hard Mix is 1 where
+`s + d > 1` or the backdrop is 1, and Vivid Light keeps a source of 0 or 1
+before its backdrop's exceptions. The component modes use W3C `SetLum`,
 `SetSat` and `ClipColor` with the luma weights of the document's primaries (the Y
 row of their XYZ matrix). Bit 8 selects Rec. 601 weights, for Photoshop parity
 on encoded values in the Perceptual space.
