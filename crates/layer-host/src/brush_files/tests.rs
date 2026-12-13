@@ -819,6 +819,8 @@ fn procreate_brushes_without_taper_stay_untapered() {
     let lengths = |length: f64| [zeros(&["pencilTaperStartLength", "taperEndLength"]), vec![("pencilTaperStartLength", length), ("taperEndLength", length)]].concat();
     assert_eq!(taper(lengths(0.2)).for_input(false).lengths(), None);
     assert_eq!(taper(lengths(1.5)).for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
+    let sizeless = [zeros(&["pencilTaperSize", "taperOpacity", "taperStartLength"]), vec![("pencilTaperSize", 1.0), ("taperOpacity", 1.0), ("taperStartLength", 0.2)]].concat();
+    assert_eq!(taper(sizeless).for_input(false).lengths(), None);
     let pencil = [zeros(&["pencilTaperStartLength", "pencilTaperSize"]), vec![("pencilTaperStartLength", 0.2), ("pencilTaperSize", 1.0)]].concat();
     assert_eq!(taper(pencil).mode, TaperMode::Proportional);
 }
