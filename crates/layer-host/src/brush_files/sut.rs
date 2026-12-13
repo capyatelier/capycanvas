@@ -1,6 +1,6 @@
 use super::sqlite::{self, Table, Value};
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack_assets,
+    BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack,
     manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     store_texture_asset, store_tip_asset,
 };
@@ -544,6 +544,13 @@ pub fn read_sut(
             settings.insert("spacing".into(), sp);
         } else if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
+            if !ribbon
+                && num("brushusespray").is_none_or(|v| v == 0.0)
+                && let Some(least) = blob("brushintervaleffector").and_then(parse_effector).and_then(|eff| eff.random)
+                && least < 1.0
+            {
+                settings.insert("spacing@random".into(), (1.0 - least).clamp(0.0, 1.0));
+            }
         } else {
             let auto_sp = match num("brushautointervaltype").map(|v| v as i64) {
                 Some(1) => 0.25, Some(2) => 0.10, Some(3) => 0.05, _ => 0.12,
@@ -695,7 +702,7 @@ pub fn read_sut(
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
-    finalize_pack_assets(&mut manifest, &assets);
+    finalize_pack(&mut manifest, &assets);
     manifest.validate().map_err(manifest_refusal)?;
     Ok(ReadBrushArchive { manifest, assets, notes })
 }

@@ -1,6 +1,6 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, finalize_pack_assets, manifest_refusal,
+    BrushJobBudget, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     store_texture_asset, store_tip_asset,
 };
@@ -645,21 +645,18 @@ fn import_brush_in<R: Read + Seek>(
     if let Some(j) = along && j > 0.0 {
         settings.insert("scatter_along".into(), j);
     }
-    let smooth = [
-        f.num("plotSmoothing").unwrap_or(0.0),
-        f.num("plotMovingAverageStabilization").unwrap_or(0.0),
-        f.num("plotFFTSmoothingAmount").unwrap_or(0.0),
-    ]
-    .into_iter()
-    .fold(0.0f64, f64::max)
-    .clamp(0.0, 1.0) as f32;
-    if smooth > 0.0 {
-        settings.insert("smoothing_strength".into(), smooth);
+    let smoothing = ["plotSmoothing", "plotMovingAverageStabilization", "plotFFTSmoothingAmount"]
+        .into_iter()
+        .filter_map(|key| f.num(key))
+        .reduce(f64::max);
+    if let Some(smooth) = smoothing {
+        settings.insert("smoothing_strength".into(), smooth.clamp(0.0, 1.0) as f32);
     }
     if let Some(falloff) = f.num("dynamicsFalloff").filter(|&v| v > 0.0) {
         let steps = (1.0 / falloff.clamp(0.001, 1.0) * 10.0).round().clamp(1.0, 10_000.0) as f32;
         settings.insert("fade_steps".into(), steps);
         settings.insert("opacity@fade".into(), 1.0);
+        curves.extend(fade_out_curve());
     }
 
     let roundness = f.num("shapeRoundness").unwrap_or(1.0).clamp(0.02, 1.0) as f32;
@@ -895,10 +892,10 @@ fn import_brush_in<R: Read + Seek>(
         if f.num("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
             settings.insert("grain_new_position".into(), 1.0);
         }
-        if let Some(br) = f.num("textureBrightness").filter(|v| v.abs() > 1e-4) {
+        if let Some(br) = f.num("textureBrightness") {
             settings.insert("grain_brightness".into(), (br as f32).clamp(-1.0, 1.0));
         }
-        if let Some(ct) = f.num("textureContrast").filter(|v| v.abs() > 1e-4) {
+        if let Some(ct) = f.num("textureContrast") {
             settings.insert("grain_contrast".into(), (ct as f32).clamp(-1.0, 1.0));
         }
         if let Some(gm) = ["grainBlendModeExtended", "grainBlendMode"].iter().find_map(|k| f.num(k)) {
@@ -1225,7 +1222,7 @@ pub fn read_procreate<R: Read + Seek>(
         push_note(&mut notes, BrushImportNote::ProcreateBrushLimit { limit: MAX_BRUSHES_PER_FILE });
     }
 
-    finalize_pack_assets(&mut manifest, &assets);
+    finalize_pack(&mut manifest, &assets);
     let required = manifest.required_assets();
     assets.retain(|k, _| required.contains(k));
     manifest.validate().map_err(manifest_refusal)?;

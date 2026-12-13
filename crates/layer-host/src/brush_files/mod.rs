@@ -22,7 +22,7 @@ use layer_ui::brush_pack::{
 use layer_ui::paper_library::{
     BRUSH_ASSET_BYTES, BRUSH_ASSET_ENTRIES, BrushAssetKind, paper_identity, sha256_hex,
 };
-use layer_ui::Tool;
+use layer_ui::{PenInput, Tool};
 use std::collections::{BTreeMap, HashMap};
 use std::io::{Read, Seek, SeekFrom};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -282,7 +282,16 @@ pub(super) fn store_texture_asset(
     Ok(paper_asset_id(&id))
 }
 
-pub(super) fn finalize_pack_assets(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {
+pub(super) fn fade_out_curve() -> BTreeMap<PenInput, Vec<[f32; 2]>> {
+    BTreeMap::from([(PenInput::Fade, vec![[0.0, 1.0], [1.0, 0.0]])])
+}
+
+pub(super) fn finalize_pack(manifest: &mut BrushArchiveManifest, assets: &BTreeMap<(BrushAssetKind, String), Vec<u8>>) {
+    for brush in manifest.brushes.iter_mut().filter(|brush| brush.texture.is_some()) {
+        for key in ["grain_brightness", "grain_contrast"] {
+            brush.settings.entry(key.into()).or_insert(0.0);
+        }
+    }
     manifest.assets.clear();
     for (kind, id) in manifest.required_assets() {
         if let Some(png) = assets.get(&(kind, id.clone())) {

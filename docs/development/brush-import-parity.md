@@ -42,7 +42,7 @@ also limits what an import can reproduce:
 | --- | --- | --- |
 | Pen controls without a Capy sensor | Left off. The sheet gives a general warning for the controls the reader checks | A sensor for each control |
 | Tilt and projection | **Silent.** No true projection or separate tilt scale | Photoshop's tilt projection and scale |
-| Several fade lengths | **Silent.** All controls share the longest fade, up to 10,000 steps. Size, flow and opacity can rise where they should fade | A fade length and direction per control |
+| Several fade lengths | **Silent.** All controls share the longest fade, up to 10,000 steps | A fade length per control |
 | Scatter and count | **Silent.** Both Axes sets equal ranges along and across the stroke. Scatter stops at five tip widths and count at 16 | Photoshop's scatter range, and counts up to Capy's limit |
 | Wet and Mix jitter in the mixer brush | **Silent.** The larger jitter controls wetness; separate controls and fades are lost | Separate jitters |
 | Texture Each Tip | **Silent.** Depth can vary by dab; other textures apply once to the stroke. Some modes share a result and unknown modes use Multiply | Each texture mode with its own maths |
@@ -82,7 +82,6 @@ also limits what an import can reproduce:
 | --- | --- | --- |
 | StreamLine, stabilisation and motion filtering | **Silent.** The strongest one is used | Each smoothing kept separately |
 | Spacing jitter | **Silent.** Imports at a fixed strength; pressure can't vary it | Pressure on spacing jitter |
-| Fall-off | **Silent.** A positive fall-off makes opacity rise over its dabs instead of falling | Fall-off that fades |
 | Speed effects | **Silent.** Negative values, which thin or lighten fast strokes, are skipped | Keep speed effects that reduce size or opacity |
 | Separate touch and Apple Pencil settings | **Silent.** One set, preferring the Pencil's taper | Separate settings by input |
 | Shape | **Silent.** Random start sets the initial stroke direction. Partial or reversed rotation becomes full rotation or none. Roll and azimuth can turn the tip; lateral and lengthwise jitter import | Each shape setting |
@@ -102,7 +101,7 @@ also limits what an import can reproduce:
 | Gap | Capy today | What parity needs |
 | --- | --- | --- |
 | Large tip images | Images over 512 px on the long side are reduced; reported. Non-square tips keep their proportions | Larger tip images |
-| Settings the file doesn't set | **Silent.** They take Paintbrush values. A brush with smoothing off can still inherit smoothing, and a texture can inherit brightness and contrast | A neutral base for imports |
+| Settings the file doesn't set | **Silent.** Opacity and smoothing take Paintbrush values when a brush doesn't set them, as in most Photoshop presets | A neutral base for imports |
 | Partial files | Damaged sections, non-brush tools, unreadable entries and images, and sets past 256 brushes or the memory limit are skipped; reported | — |
 
 ## Engine gaps for planned brushes

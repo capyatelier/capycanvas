@@ -321,7 +321,7 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
         ),
         (
             "Variant",
-            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER, BrushHardness REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushThickness REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushSizeEffector BLOB, BrushUseIn INTEGER, BrushInLength REAL, BrushInLengthUnit INTEGER, BrushInOutType INTEGER, BrushInOutTarget BLOB, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSprayDensity INTEGER, BrushSprayBias INTEGER, TextureImage BLOB, TextureDensity REAL, TextureCompositeMode INTEGER, TextureForPlot INTEGER)",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER, BrushHardness REAL, BrushInterval REAL, BrushAutoIntervalType INTEGER, BrushThickness REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushSizeEffector BLOB, BrushUseIn INTEGER, BrushInLength REAL, BrushInLengthUnit INTEGER, BrushInOutType INTEGER, BrushInOutTarget BLOB, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSprayDensity INTEGER, BrushSprayBias INTEGER, TextureImage BLOB, TextureDensity REAL, TextureCompositeMode INTEGER, TextureForPlot INTEGER, BrushIntervalEffector BLOB)",
             vec![
                 vec![
                     SqlValue::Int(10), SqlValue::Real(2.0), SqlValue::Int(2), SqlValue::Real(80.0), SqlValue::Real(15.0), SqlValue::Int(0), SqlValue::Real(140.0),
@@ -329,6 +329,7 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
                     SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Blob(make_taper_targets(&[(1001, 1, 75)])),
                     SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
                     SqlValue::Blob(tex_blob), SqlValue::Real(50.0), SqlValue::Int(4), SqlValue::Int(1),
+                    SqlValue::Blob(make_effector(0x80, [0, 0, 0, 60], &[])),
                 ],
                 vec![
                     SqlValue::Int(11), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Real(90.0), SqlValue::Real(20.0), SqlValue::Int(0), SqlValue::Real(100.0),
@@ -336,20 +337,21 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
                     SqlValue::Int(1), SqlValue::Real(10.0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Blob(make_taper_targets(&[(1001, 0, 100)])),
                     SqlValue::Int(1), SqlValue::Real(8.0), SqlValue::Int(0), SqlValue::Int(12), SqlValue::Int(50),
                     SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
+                    SqlValue::Blob(make_effector(0x80, [0, 0, 0, 60], &[])),
                 ],
                 vec![
                     SqlValue::Int(12), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
                     SqlValue::Null, SqlValue::Null, SqlValue::Null,
                     SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
                     SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
-                    SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
+                    SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
                 ],
                 vec![
                     SqlValue::Int(13), SqlValue::Real(20.0), SqlValue::Int(0), SqlValue::Real(50.0), SqlValue::Real(10.0), SqlValue::Int(0), SqlValue::Real(100.0),
                     SqlValue::Int(1), SqlValue::Blob(pat_missing), SqlValue::Null,
                     SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
                     SqlValue::Int(0), SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
-                    SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
+                    SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null, SqlValue::Null,
                 ],
             ],
         ),
@@ -381,12 +383,16 @@ fn sutg_reads_folders_mm_ppi_curves_taper_spray_texture_missing_material_non_bru
     assert_eq!(gpen.settings.get("grain_placement"), Some(&(GrainPlacement::CanvasFixed as u8 as f32)));
     assert!(gpen.curves.contains_key(&PenInput::Pressure));
     assert!(matches!(gpen.tip, Some(SavedBrushTip::Image { .. })));
+    assert!((gpen.settings["spacing@random"] - 0.4).abs() < 1e-6);
+    assert_eq!(gpen.settings.get("grain_brightness"), Some(&0.0));
+    assert_eq!(gpen.settings.get("grain_contrast"), Some(&0.0));
 
     let spray = &at_default.manifest.brushes[1];
     assert_eq!(spray.settings.get("size"), Some(&8.0));
     assert_eq!(spray.settings.get("count"), Some(&12.0));
     assert_eq!(spray.settings.get("scatter_bias"), Some(&0.5));
     assert!(!spray.settings.contains_key("taper"));
+    assert!(!spray.settings.contains_key("spacing@random"));
     assert_eq!(spray.tip, Some(SavedBrushTip::Round));
 
     let missing = &at_default.manifest.brushes[2];
@@ -1374,4 +1380,81 @@ fn procreate_fuzz_smoke_handles_damaged_plist_nested_zip_bad_lengths_and_excess_
         let mut budget = BrushJobBudget::for_process().with_max_bytes(2 << 20);
         let _ = read_procreate(&mut Cursor::new(&data), "fuzz.brushset", &mut budget, &cancel);
     }
+}
+
+fn fade_multiplier(brush: &PackBrush, target: layer_core::BrushTarget, progress: f32) -> f32 {
+    let base = brush.base_preset().unwrap() as u32;
+    let snapshot = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    let mapping = snapshot.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::FadeSteps).unwrap();
+    mapping.output_bias + mapping.output_scale * mapping.curve.sample(progress)
+}
+
+#[test]
+fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_saved() {
+    use super::plist::Value as PVal;
+    let cancel = AtomicBool::new(false);
+    let grain_png = layer_core::tip_masks::encode_tip_png(8, 8, &[90; 64]).unwrap();
+    let procreate = |fields: Vec<(&'static str, PVal)>| {
+        let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields].concat(), 100_000);
+        let zip = build_zip(&[
+            ("Brush.archive", &archive, 0, archive.len() as u64),
+            ("Grain.png", &grain_png, 0, grain_png.len() as u64),
+        ]);
+        let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &cancel).unwrap();
+        read.manifest.brushes.into_iter().next().unwrap()
+    };
+
+    let fading = procreate(vec![
+        ("dynamicsFalloff", PVal::Real(0.1)),
+        ("plotSmoothing", PVal::Real(0.0)),
+        ("plotMovingAverageStabilization", PVal::Real(0.0)),
+        ("grainDepth", PVal::Real(0.5)),
+        ("textureBrightness", PVal::Real(0.0)),
+        ("textureContrast", PVal::Real(0.0)),
+    ]);
+    assert_eq!(fading.settings.get("fade_steps"), Some(&100.0));
+    let opacity = |progress| fade_multiplier(&fading, layer_core::BrushTarget::Opacity, progress);
+    assert!((opacity(0.0) - 1.0).abs() < 1e-4);
+    assert!((opacity(0.5) - 0.5).abs() < 0.05);
+    assert!(opacity(1.0).abs() < 1e-4);
+    assert_eq!(fading.settings.get("smoothing_strength"), Some(&0.0));
+    assert_eq!(fading.settings.get("grain_brightness"), Some(&0.0));
+    assert_eq!(fading.settings.get("grain_contrast"), Some(&0.0));
+
+    let smoothed = procreate(vec![("plotSmoothing", PVal::Real(0.0)), ("plotFFTSmoothingAmount", PVal::Real(0.3))]);
+    assert!((smoothed.settings["smoothing_strength"] - 0.3).abs() < 1e-6);
+    let unset = procreate(vec![("grainDepth", PVal::Real(0.5)), ("textureContrast", PVal::Real(0.4))]);
+    assert_eq!(unset.settings.get("smoothing_strength"), None);
+    assert!(unset.curves.is_empty());
+    assert_eq!(unset.settings.get("grain_brightness"), Some(&0.0));
+    assert!((unset.settings["grain_contrast"] - 0.4).abs() < 1e-6);
+
+    let pat = PsdPattern {
+        mode: 1, width: 8, height: 8, name: "Paper".into(), id: "pat-paper".into(), palette: None, depth: 8,
+        channels: vec![vec![128; 64]], alpha: None,
+    };
+    let round = |name: &str| Descriptor::new("brushPreset")
+        .with("Nm  ", txt(name))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))));
+    let photoshop_fade = round("Fade")
+        .with("useTipDynamics", Value::Boolean(true))
+        .with("szVr", Value::Descriptor(Descriptor::new("brVr").with("bVTy", Value::Integer(1)).with("fStp", Value::Integer(40)).with("Mnm ", unit_f(b"#Prc", 0.0))))
+        .with("useTexture", Value::Boolean(true))
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("pat-paper"))))
+        .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("smoothing", Value::Boolean(false)).with("smoothingValue", unit_f(b"#Prc", 60.0))));
+    let photoshop_smooth = round("Smooth")
+        .with("toolOptions", Value::Descriptor(Descriptor::new("PbTl").with("smoothing", Value::Boolean(true)).with("smoothingValue", unit_f(b"#Prc", 60.0))));
+    let abr = write_v6_folders(2, &[], &[pat], &[photoshop_fade, photoshop_smooth, round("Bare")], &[vec![], vec![], vec![]], true).unwrap();
+    let parsed = read_abr(&abr, "fade.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
+    let [faded, smooth, bare] = &parsed.manifest.brushes[..] else { panic!("three brushes expected") };
+    assert_eq!(faded.settings.get("fade_steps"), Some(&40.0));
+    let size = |progress| fade_multiplier(faded, layer_core::BrushTarget::Diameter, progress);
+    assert!((size(0.0) - 1.0).abs() < 1e-4);
+    assert!(size(1.0).abs() < 1e-4);
+    assert_eq!(faded.settings.get("smoothing_strength"), Some(&0.0));
+    assert_eq!(faded.settings.get("grain_brightness"), Some(&0.0));
+    assert_eq!(faded.settings.get("grain_contrast"), Some(&0.0));
+    assert!((smooth.settings["smoothing_strength"] - 0.6).abs() < 1e-6);
+    assert_eq!(bare.settings.get("smoothing_strength"), None);
+    assert!(bare.curves.is_empty());
 }

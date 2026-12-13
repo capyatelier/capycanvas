@@ -1,5 +1,5 @@
 use super::{
-    BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack_assets,
+    BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, fade_out_curve, finalize_pack,
     manifest_refusal, normalize_angle_radians, push_note, stamp_brush_base, store_texture_asset,
     store_tip_asset,
 };
@@ -521,8 +521,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                 }
                 if desc_bool(to, "usePressureOverridesSize") == Some(true) { settings.insert("size@pressure".into(), 1.0); }
                 if desc_bool(to, "usePressureOverridesOpacity") == Some(true) { settings.insert("opacity@pressure".into(), 1.0); }
-                if desc_bool(to, "smoothing") == Some(true) && let Some(sv) = desc_pct(to, "smoothingValue") {
-                    settings.insert("smoothing_strength".into(), sv.clamp(0.0, 1.0));
+                if let Some(smoothing) = desc_bool(to, "smoothing")
+                    && let Some(strength) = if smoothing { desc_pct(to, "smoothingValue") } else { Some(0.0) }
+                {
+                    settings.insert("smoothing_strength".into(), strength.clamp(0.0, 1.0));
                 }
                 if let Some(code) = desc_enum(to, "Md  ") {
                     if let Some(mode) = abr_blend_mode(&code) {
@@ -536,9 +538,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             let name = if raw_name.trim().is_empty() { format!("Brush {}", idx + 1) } else { raw_name.trim().to_string() };
             let set = abr.folders.get(idx).and_then(|path| ensure_folder_set(path, &mut manifest.sets, &mut sets_by_path));
             budget.charge_brushes(1)?;
+            let curves = if settings.keys().any(|key| key.ends_with("@fade")) { fade_out_curve() } else { BTreeMap::new() };
             manifest.brushes.push(PackBrush {
                 uid: PortableId::random(), base: PortableBrushRef::Builtin(DefaultBrushPreset::Paintbrush),
-                name, set, settings, colors: BTreeMap::new(), curves: BTreeMap::new(),
+                name, set, settings, colors: BTreeMap::new(), curves,
                 tip: Some(tip), second_tip: None, texture, brush_type: None, meta: None,
             });
         }
@@ -570,7 +573,7 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
     if manifest.brushes.is_empty() {
         return Err(BrushImportRefusal::NoImportableBrushes);
     }
-    finalize_pack_assets(&mut manifest, &assets);
+    finalize_pack(&mut manifest, &assets);
     manifest.validate().map_err(manifest_refusal)?;
     Ok(ReadBrushArchive { manifest, assets, notes })
 }
