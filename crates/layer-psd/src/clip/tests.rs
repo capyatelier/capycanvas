@@ -667,6 +667,41 @@ fn make_gradation_blob(
     out
 }
 
+fn import_clip_filter(index: u32, payload: &[u8]) -> crate::PsdImportOutcome {
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut filter = TestLayer::base(2, "Correction");
+    filter.filter_info = Some(make_filter_blob(index, payload));
+    let mut b = ClipBuilder::new(8, 8, 72.0);
+    b.layers = vec![root, filter];
+    import_psd_bytes(&b.build(), "correction.clip", &PsdImportLimits::default(), &AtomicBool::new(false)).unwrap()
+}
+
+fn effect_layer<'a>(outcome: &'a crate::PsdImportOutcome, name: &str) -> &'a layer_core::EffectApplication {
+    let occ = outcome
+        .document
+        .artwork
+        .occurrences
+        .iter()
+        .find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o))
+        .unwrap_or_else(|| panic!("missing layer {name}"));
+    let OccurrenceContent::Effect(eh) = occ.content else {
+        panic!("expected effect layer for {name}");
+    };
+    outcome.document.artwork.effects.get(eh).unwrap()
+}
+
+fn effect_param<'a>(eff: &'a layer_core::EffectApplication, key: &str) -> &'a EffectValue {
+    let idx = eff.program.parameters.iter().position(|p| p.key.as_ref() == key).unwrap();
+    &eff.values[idx]
+}
+
+fn effect_number(eff: &layer_core::EffectApplication, key: &str) -> f32 {
+    let EffectValue::Number(v) = *effect_param(eff, key) else { panic!("expected number {key}") };
+    v
+}
+
 #[test]
 fn sqlite_reader_overflow_limits_and_cancellation() {
     let big_blob: Vec<u8> = (0..22_000usize).map(|i| (i % 251) as u8).collect();
@@ -1075,24 +1110,7 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     let clip_bytes = b.build();
     let outcome = import_psd_bytes(&clip_bytes, "features.clip", &limits, &cancel).unwrap();
 
-    let effect_by_name = |name: &str| {
-        let occ = outcome
-            .document
-            .artwork
-            .occurrences
-            .iter()
-            .find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o))
-            .unwrap_or_else(|| panic!("missing layer {name}"));
-        let OccurrenceContent::Effect(eh) = occ.content else {
-            panic!("expected effect layer for {name}");
-        };
-        outcome.document.artwork.effects.get(eh).unwrap()
-    };
-
-    fn effect_param<'a>(eff: &'a layer_core::EffectApplication, key: &str) -> &'a EffectValue {
-        let idx = eff.program.parameters.iter().position(|p| p.key.as_ref() == key).unwrap();
-        &eff.values[idx]
-    }
+    let effect_by_name = |name: &str| effect_layer(&outcome, name);
 
     let bc_fx = effect_by_name("BC");
     assert_eq!(bc_fx.program.id.as_ref(), "brightness_contrast");
@@ -1148,7 +1166,7 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     assert_eq!(grad_fx.program.id.as_ref(), "gradient_fill");
 
     let has_kind = |pred: &dyn Fn(&ReportKind) -> bool| outcome.report.items.iter().any(|i| pred(&i.kind));
-    assert!(has_kind(&|k| *k == ReportKind::CloseMatchLegacyBrightnessContrast));
+    assert!(has_kind(&|k| *k == ReportKind::CloseMatchBrightnessContrast));
     assert!(has_kind(&|k| *k == ReportKind::CloseMatchCurves));
     assert!(has_kind(&|k| *k == ReportKind::CloseMatchHueSaturation));
     assert!(has_kind(&|k| matches!(k, ReportKind::UnsupportedAdjustment { key } if key == "blnc")));
@@ -1169,6 +1187,24 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
         .map(|i| &i.kind)
         .collect();
     assert_eq!(border_tone_rows, [&ReportKind::BorderEffect, &ReportKind::ToneEffect]);
+}
+
+#[test]
+fn clip_brightness_contrast_follows_clip_studio_response() {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&(-47i32).to_be_bytes());
+    payload.extend_from_slice(&(-36i32).to_be_bytes());
+    let outcome = import_clip_filter(1, &payload);
+    let fx = effect_layer(&outcome, "Correction");
+    assert_eq!(fx.program.id.as_ref(), "brightness_contrast");
+    let (brightness, contrast) = (effect_number(fx, "brightness"), effect_number(fx, "contrast"));
+    let capy = |x: f32| ((x / 255.0 - 0.5) * (contrast / 50.0).exp2() + 0.5 + brightness / 100.0) * 255.0;
+    for (input, clip_studio) in [(48.0, 29.0), (60.0, 37.0), (100.0, 62.0), (128.0, 80.0), (152.0, 96.0), (158.0, 100.0)] {
+        let got = capy(input);
+        assert!((got - clip_studio).abs() <= 1.0, "{input} gives {got}, Clip Studio draws {clip_studio}");
+    }
+    let kinds: Vec<&ReportKind> = outcome.report.items.iter().map(|i| &i.kind).collect();
+    assert_eq!(kinds, [&ReportKind::CloseMatchBrightnessContrast]);
 }
 
 #[test]

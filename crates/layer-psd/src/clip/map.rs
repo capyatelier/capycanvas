@@ -467,12 +467,11 @@ fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerEx
         1 => {
             let mut pr = BinReader::new(payload);
             if let (Some(b), Some(c)) = (pr.i32(), pr.i32()) {
-                blocks.push(TaggedBlock::new(*b"brit", vec![0u8; 8]));
                 let desc = Descriptor::new("null")
-                    .with("Vrsn", DescValue::Integer(1)).with("Brgh", DescValue::Integer(b))
-                    .with("Cntr", DescValue::Integer(c)).with("means", DescValue::Integer(127))
-                    .with("Lab ", DescValue::Boolean(false)).with("useLegacy", DescValue::Boolean(true))
-                    .with("Auto", DescValue::Boolean(false));
+                    .with("Vrsn", DescValue::Integer(1))
+                    .with("Brgh", DescValue::Double(f64::from(b) * 100.0 / 255.0))
+                    .with("Cntr", DescValue::Double(50.0 * (1.0 + f64::from(c) / 100.0).log2()))
+                    .with("useLegacy", DescValue::Boolean(false));
                 blocks.push(TaggedBlock::new(*b"CgEd", VersionedDescriptor::new(desc).to_bytes()));
             } else {
                 extras.push(ClipLayerExtra::UnsupportedAdjustment("brit"));
