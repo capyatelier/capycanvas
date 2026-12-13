@@ -58,10 +58,11 @@ Compare, flattened-preview, report and layer-note behaviour.
   clipping, visibility, full and alpha locks (`LayerLock`), linked/disabled masks
   and palette color (`lclr`) carry over. Draft layers (`OutputAttribute != 0`)
   keep their visibility and report under Converted.
-- **Animation.** Each animation folder shows one cel and hides the rest: the
-  cel its `TrackActionMixer2` cel curve exposes at `TimeLine.CurrentFrame`, or
-  its first cel when the track can't be read. The timeline itself counts in the
-  report's extras line.
+- **Animation.** Each animation folder shows the cel its cel curve exposes at
+  `TimeLine.CurrentFrame` and hides the rest; the curve comes from
+  `TrackActionMixer2` (`cmt 0110binc`) or the older `TrackActionMixer`
+  (`cmt 0100binc`). A folder whose track can't be read keeps every cel's
+  visibility. The timeline itself counts in the report's extras line.
 - **Correction, fill and effect layers.** `FilterLayerInfo` maps Brightness/Contrast
   (`1`), Levels (`2`), Tone Curve (`3`, quadratic Bezier LUT), Hue/Saturation
   (`4`) and Invert (`6`) to live filters; unsupported correction kinds report

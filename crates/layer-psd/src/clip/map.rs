@@ -277,7 +277,8 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
     if let Some(mut tbl) = db.table_limited("Track", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
         for mut row in std::mem::take(&mut tbl.rows) {
             if col_i(&tbl, &row, "TrackKind") != Some(2000) { continue; }
-            if let (Some(uuid), Some(mixer)) = (take_b(&tbl, &mut row, "LayerUuidWithTrack"), take_b(&tbl, &mut row, "TrackActionMixer2")) {
+            let mixer = take_b(&tbl, &mut row, "TrackActionMixer2").or_else(|| take_b(&tbl, &mut row, "TrackActionMixer"));
+            if let (Some(uuid), Some(mixer)) = (take_b(&tbl, &mut row, "LayerUuidWithTrack"), mixer) {
                 admission.charge_retained((uuid.len() + mixer.len()) as u64)?;
                 retained_bytes += (uuid.len() + mixer.len()) as u64;
                 cel_tracks.insert(uuid, mixer);
@@ -305,13 +306,38 @@ impl MixerNode<'_> {
 
 fn le_u32(data: &[u8], at: usize) -> Option<usize> { Some(u32::from_le_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?) as usize) }
 
-fn parse_mixer_node<'a>(data: &'a [u8], at: usize, strings: &[&'a [u8]], depth: usize) -> Option<(MixerNode<'a>, usize)> {
-    let field = |off: usize| at.checked_add(le_u32(data, at.checked_add(off)?)?);
-    let (kind_at, attrs_at, children_at) = (field(0)?, field(4)?, field(8)?);
+fn mixer_value_width(kind: &[u8]) -> Option<usize> {
+    Some(match kind.strip_suffix(b"[]").unwrap_or(kind) {
+        b"null" => 0,
+        b"Byte" | b"SByte" => 1,
+        b"UInt16" | b"Int16" => 2,
+        b"UInt32" | b"Int32" | b"Single" | b"String" => 4,
+        b"Double" | b"Float2" => 8,
+        b"Float3" => 12,
+        b"Quat" => 16,
+        b"Matrix44" => 64,
+        _ => return None,
+    })
+}
+
+fn parse_mixer_node<'a>(data: &'a [u8], at: usize, strings: &[&'a [u8]], sequential: bool, depth: usize) -> Option<(MixerNode<'a>, usize)> {
     let string = |bytes: &[u8], at: usize| strings.get(le_u32(bytes, at)?).copied();
+    let (name_at, kind_at, attrs_at, children_at) = if sequential {
+        let (kind_at, value_at) = (at.checked_add(4)?, at.checked_add(8)?);
+        let kind = string(data, kind_at)?;
+        let width = mixer_value_width(kind)?;
+        let value_len = if kind.ends_with(b"[]") { le_u32(data, value_at)?.checked_mul(width)?.checked_add(4)? } else { width };
+        let attrs_at = value_at.checked_add(value_len)?;
+        (at, kind_at, attrs_at, attrs_at.checked_add(le_u32(data, attrs_at)?.checked_mul(8)?.checked_add(4)?)?)
+    } else {
+        let field = |off: usize| at.checked_add(le_u32(data, at.checked_add(off)?)?);
+        (at.checked_add(12)?, field(0)?, field(4)?, field(8)?)
+    };
     let (kind, raw) = (string(data, kind_at)?, data.get(kind_at.checked_add(4)?..attrs_at)?);
     let items = |width: usize| raw.get(4..).unwrap_or_default().chunks_exact(width).take(le_u32(raw, 0).unwrap_or(0));
     let numbers = match kind {
+        b"Single" => raw.as_chunks::<4>().0.iter().take(1).map(|b| f64::from(f32::from_le_bytes(*b))).collect(),
+        b"Single[]" => items(4).map(|b| f64::from(f32::from_le_bytes(b.try_into().unwrap_or_default()))).collect(),
         b"Double" => raw.as_chunks::<8>().0.iter().take(1).map(|b| f64::from_le_bytes(*b)).collect(),
         b"Double[]" => items(8).map(|b| f64::from_le_bytes(b.try_into().unwrap_or_default())).collect(),
         _ => Vec::new(),
@@ -321,22 +347,26 @@ fn parse_mixer_node<'a>(data: &'a [u8], at: usize, strings: &[&'a [u8]], depth: 
     let (mut children, mut end) = (Vec::new(), children_at.checked_add(4)?);
     for _ in 0..le_u32(data, children_at)? {
         if depth >= 32 { return None; }
-        let (child, next) = parse_mixer_node(data, end, strings, depth + 1)?;
+        let (child, next) = parse_mixer_node(data, end, strings, sequential, depth + 1)?;
         children.push(child);
         end = next;
     }
-    Some((MixerNode { name: string(data, at.checked_add(12)?)?, attrs, numbers, tags, children }, end))
+    Some((MixerNode { name: string(data, name_at)?, attrs, numbers, tags, children }, end))
 }
 
 fn saved_cel(doc: &[u8], seconds: f64) -> Option<Option<Vec<u8>>> {
-    let data = doc.strip_prefix(b"cmt 0110binc")?;
+    let (sequential, data) = match doc.split_at_checked(12)? {
+        (b"cmt 0100binc", data) => (true, data),
+        (b"cmt 0110binc", data) => (false, data),
+        _ => return None,
+    };
     let (mut pos, mut strings) = (8usize, Vec::new());
     for _ in 0..le_u32(data, 4)? {
         let len = usize::from(*data.get(pos)?);
         strings.push(data.get(pos + 1..pos + 1 + len)?);
         pos += 1 + len;
     }
-    let (root, _) = parse_mixer_node(data, pos, &strings, 0)?;
+    let (root, _) = parse_mixer_node(data, pos, &strings, sequential, 0)?;
     for clip in root.child(b"General")?.children.iter().filter(|c| c.name == b"ActionNodeClip") {
         let (time, motion) = (clip.child(b"TimeClip")?, clip.child(b"MotionClip")?);
         let (start, rate) = (time.number(b"Start")?, time.number(b"Rate")?);
@@ -368,10 +398,11 @@ fn show_one_cel_per_animation_folder(meta: &mut ClipMetadata, index: &ClipIndex,
             (Some(key), Some(seconds)) => read_mixer(index, source, &key, admission, cancelled)?.and_then(|doc| saved_cel(&doc, seconds)),
             _ => None,
         };
+        let Some(saved) = saved else { continue };
         let (mut cur, mut seen, mut shown) = (first_child, HashSet::new(), false);
         while cur != 0 && seen.insert(cur) {
             let Some(cel) = meta.layers.get_mut(&cur) else { break };
-            if shown || saved.as_ref().is_some_and(|name| name.as_deref() != Some(cel.name.as_bytes())) {
+            if shown || saved.as_deref() != Some(cel.name.as_bytes()) {
                 cel.visibility &= !1;
             } else {
                 shown = true;

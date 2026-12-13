@@ -18,6 +18,7 @@ use layer_core::{
 };
 use psd_format::{ReadAt, Source, Version, compression::zip_compress};
 use std::{
+    collections::HashMap,
     io::Cursor,
     sync::{
         Arc,
@@ -535,9 +536,17 @@ fn mixer_string(strings: &mut Vec<String>, text: &str) -> [u8; 4] {
     (at as u32).to_le_bytes()
 }
 
-fn mixer_node(strings: &mut Vec<String>, name: &str, kind: &str, attrs: &[(&str, &str)], value: Vec<u8>, children: Vec<Vec<u8>>) -> Vec<u8> {
+#[derive(Clone, Copy, PartialEq)]
+enum MixerLayout { Sequential, Offsets }
+
+type MixerAttrs<'a> = &'a [(&'a str, &'a str)];
+
+fn mixer_node(strings: &mut Vec<String>, layout: MixerLayout, name: &str, kind: &str, attrs: MixerAttrs<'_>, value: Vec<u8>, children: Vec<Vec<u8>>) -> Vec<u8> {
     let attrs_at = 20 + value.len();
-    let mut out = [16, attrs_at, attrs_at + 4 + 8 * attrs.len()].iter().flat_map(|&v| (v as u32).to_le_bytes()).collect::<Vec<_>>();
+    let mut out = match layout {
+        MixerLayout::Sequential => Vec::new(),
+        MixerLayout::Offsets => [16, attrs_at, attrs_at + 4 + 8 * attrs.len()].iter().flat_map(|&v| (v as u32).to_le_bytes()).collect(),
+    };
     out.extend(mixer_string(strings, name));
     out.extend(mixer_string(strings, kind));
     out.extend(value);
@@ -553,30 +562,36 @@ fn mixer_node(strings: &mut Vec<String>, name: &str, kind: &str, attrs: &[(&str,
 
 type CelClip<'a> = ([f64; 3], &'a [(f64, &'a str)]);
 
-fn cel_track_mixer(clips: &[CelClip<'_>]) -> Vec<u8> {
+fn cel_track_mixer(layout: MixerLayout, clips: &[CelClip<'_>]) -> Vec<u8> {
     let mut strings = Vec::new();
-    let number = |strings: &mut Vec<String>, name: &str, v: f64| mixer_node(strings, name, "Double", &[], v.to_le_bytes().to_vec(), Vec::new());
+    let node = |strings: &mut Vec<String>, name: &str, kind: &str, attrs: MixerAttrs<'_>, value: Vec<u8>, children: Vec<Vec<u8>>| mixer_node(strings, layout, name, kind, attrs, value, children);
+    let sequential = layout == MixerLayout::Sequential;
+    let (scalar, array, magic) = if sequential { ("Single", "Single[]", b"cmt 0100binc") } else { ("Double", "Double[]", b"cmt 0110binc") };
+    let real = |v: f64| if sequential { (v as f32).to_le_bytes().to_vec() } else { v.to_le_bytes().to_vec() };
+    let number = |strings: &mut Vec<String>, name: &str, v: f64| node(strings, name, scalar, &[], real(v), Vec::new());
     let mut clip_nodes = Vec::new();
     for &([start, end, motion_start], keys) in clips {
         let span = |strings: &mut Vec<String>, name: &str, from: f64| {
             let children = vec![number(strings, "Start", from), number(strings, "End", from + end - start), number(strings, "Rate", 60.0)];
-            mixer_node(strings, name, "null", &[], Vec::new(), children)
+            node(strings, name, "null", &[], Vec::new(), children)
         };
         let (time, motion) = (span(&mut strings, "TimeClip", start), span(&mut strings, "MotionClip", motion_start));
+        let blend = node(&mut strings, "BlendEnable", "Byte", &[], vec![0], Vec::new());
         let mut frames = (keys.len() as u32).to_le_bytes().to_vec();
         let mut tags = frames.clone();
         for &(frame, tag) in keys {
-            frames.extend(frame.to_le_bytes());
+            frames.extend(real(frame));
             tags.extend(mixer_string(&mut strings, tag));
         }
-        let curve_children = vec![mixer_node(&mut strings, "Frame", "Double[]", &[], frames, Vec::new()), mixer_node(&mut strings, "Tag", "String[]", &[], tags, Vec::new())];
-        let curve = mixer_node(&mut strings, "FCurve", "null", &[("Type", "ImageCelName")], Vec::new(), curve_children);
-        let info = mixer_node(&mut strings, "AnimInfo", "null", &[], Vec::new(), vec![curve]);
-        clip_nodes.push(mixer_node(&mut strings, "ActionNodeClip", "null", &[("Name", "")], Vec::new(), vec![time, motion, info]));
+        let curve_children = vec![node(&mut strings, "Frame", array, &[], frames, Vec::new()), node(&mut strings, "Tag", "String[]", &[], tags, Vec::new())];
+        let curve = node(&mut strings, "FCurve", "null", &[("Type", "ImageCelName")], Vec::new(), curve_children);
+        let info = node(&mut strings, "AnimInfo", "null", &[], Vec::new(), vec![curve]);
+        clip_nodes.push(node(&mut strings, "ActionNodeClip", "null", &[("Name", "")], Vec::new(), vec![time, motion, blend, info]));
     }
-    let general = mixer_node(&mut strings, "General", "null", &[], Vec::new(), clip_nodes);
-    let root = mixer_node(&mut strings, "celsysdocument", "null", &[], Vec::new(), vec![general]);
-    let mut doc = b"cmt 0110binc\0\0\0\0".to_vec();
+    let general = node(&mut strings, "General", "null", &[], Vec::new(), clip_nodes);
+    let root = node(&mut strings, "celsysdocument", "null", &[], Vec::new(), vec![general]);
+    let mut doc = magic.to_vec();
+    doc.extend([0; 4]);
     doc.extend((strings.len() as u32).to_le_bytes());
     for text in &strings {
         doc.push(text.len() as u8);
@@ -1789,44 +1804,45 @@ fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
 }
 
 #[test]
-fn animation_folders_show_the_cel_at_the_saved_frame_and_count_the_timeline() {
+fn animation_folders_show_the_saved_cel_from_either_track_layout_and_keep_unreadable_ones_as_authored() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(64, 64, 72.0);
     let mut root = TestLayer::base(1, "Root");
     root.folder = 1;
     root.first_child = 2;
-    let mut walk = TestLayer::base(2, "Walk");
-    walk.folder = 1;
-    walk.first_child = 3;
-    walk.next = 5;
-    walk.animation_uuid = Some("aa-01");
-    let mut walk_a = TestLayer::base(3, "A");
-    walk_a.next = 4;
-    let walk_b = TestLayer::base(4, "B");
-    let mut blink = TestLayer::base(5, "Blink");
-    blink.folder = 1;
-    blink.first_child = 6;
-    blink.animation_uuid = Some("bb-02");
-    let mut open_eyes = TestLayer::base(6, "Open");
-    open_eyes.next = 7;
-    let closed_eyes = TestLayer::base(7, "Closed");
-    b.layers = vec![root, walk, walk_a, walk_b, blink, open_eyes, closed_eyes];
-    let key = b"extrnlid0000000000000000000000000000000a".to_vec();
-    b.extas.push((key.clone(), cel_track_mixer(&[([0.0, 6.0, 0.0], &[(0.0, "A")]), ([6.0, 60.0, 0.0], &[(0.0, "B"), (6.0, "A")])])));
+    b.layers.push(root);
+    let folders = [("Walk", "aa-01", ["A", "B"]), ("Blink", "bb-02", ["Open", "Closed"]), ("Pause", "cc-03", ["Still", "Moving"]), ("Wave", "dd-04", ["Up", "Down"])];
+    for (i, (name, uuid, cels)) in folders.into_iter().enumerate() {
+        let id = 2 + 3 * i as i64;
+        let mut folder = TestLayer::base(id, name);
+        folder.folder = 1;
+        folder.first_child = id + 1;
+        folder.next = if i + 1 < folders.len() { id + 3 } else { 0 };
+        folder.animation_uuid = Some(uuid);
+        let mut first = TestLayer::base(id + 1, cels[0]);
+        first.next = id + 2;
+        b.layers.extend([folder, first, TestLayer::base(id + 2, cels[1])]);
+    }
+    let tracks: [([u8; 2], MixerLayout, &[CelClip<'_>]); 3] = [
+        ([0xaa, 0x01], MixerLayout::Offsets, &[([0.0, 6.0, 0.0], &[(0.0, "A")]), ([6.0, 60.0, 0.0], &[(0.0, "B"), (6.0, "A")])]),
+        ([0xbb, 0x02], MixerLayout::Sequential, &[([0.0, 60.0, 0.0], &[(0.0, "Open"), (8.0, "Closed")])]),
+        ([0xcc, 0x03], MixerLayout::Sequential, &[([0.0, 6.0, 0.0], &[(0.0, "Still")])]),
+    ];
+    let mut rows = Vec::new();
+    for (i, (uuid, layout, clips)) in tracks.into_iter().enumerate() {
+        let key = format!("extrnlid{i:032}").into_bytes();
+        b.extas.push((key.clone(), cel_track_mixer(layout, clips)));
+        let (old, new) = match layout { MixerLayout::Sequential => (SqlValue::Blob(key), SqlValue::Null), MixerLayout::Offsets => (SqlValue::Null, SqlValue::Blob(key)) };
+        rows.push(vec![SqlValue::Int(i as i64 + 1), SqlValue::Int(2000), SqlValue::Blob(uuid.to_vec()), old, new]);
+    }
     b.tables.push(("TimeLine", "CREATE TABLE TimeLine(MainId INTEGER, FrameRate REAL, CurrentFrame REAL)", vec![vec![SqlValue::Int(1), SqlValue::Real(24.0), SqlValue::Real(4.0)]]));
-    b.tables.push((
-        "Track",
-        "CREATE TABLE Track(MainId INTEGER, TrackKind INTEGER, LayerUuidWithTrack BLOB, TrackActionMixer2 BLOB)",
-        vec![vec![SqlValue::Int(1), SqlValue::Int(2000), SqlValue::Blob(vec![0xaa, 0x01]), SqlValue::Blob(key)]],
-    ));
+    b.tables.push(("Track", "CREATE TABLE Track(MainId INTEGER, TrackKind INTEGER, LayerUuidWithTrack BLOB, TrackActionMixer BLOB, TrackActionMixer2 BLOB)", rows));
 
     let outcome = import_psd_bytes(&b.build(), "walk.clip", &PsdImportLimits::default(), &cancel).unwrap();
-    let mut visible: Vec<_> = outcome.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.visible)).collect();
-    visible.sort();
-    assert_eq!(visible, [
-        ("A".into(), false), ("B".into(), true), ("Blink".into(), true),
-        ("Closed".into(), false), ("Open".into(), true), ("Walk".into(), true),
-    ]);
+    let visible: HashMap<_, _> = outcome.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.visible)).collect();
+    let cels = ["A", "B", "Open", "Closed", "Still", "Moving", "Up", "Down"];
+    assert_eq!(cels.map(|cel| visible[cel]), [false, true, false, true, false, false, true, true]);
+    assert!(outcome.report.items.is_empty());
     assert_eq!(outcome.report.extras.timeline, 1);
 }
 
