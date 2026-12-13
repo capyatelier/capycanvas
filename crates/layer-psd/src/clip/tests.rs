@@ -394,6 +394,7 @@ impl TestLayer {
 const LAYER_SCHEMA: &str = "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerClip INTEGER, LayerVisibility INTEGER, LayerLock INTEGER, LayerSelect INTEGER, OutputAttribute INTEGER, LayerOffsetX INTEGER, LayerOffsetY INTEGER, LayerRenderMipmap INTEGER, LayerLayerMaskMipmap INTEGER, LayerUsePaletteColor INTEGER, LayerPaletteRed INTEGER, LayerPaletteGreen INTEGER, LayerPaletteBlue INTEGER, DrawColorEnable INTEGER, DrawColorMainRed INTEGER, DrawColorMainGreen INTEGER, DrawColorMainBlue INTEGER, FilterLayerInfo BLOB, GradationFillInfo BLOB, LayerEffectInfo BLOB, TextLayerString TEXT, ComicFrameLineMipmap INTEGER, Layer3DObjectInfo BLOB, LayerColorTypeIndex INTEGER, LayerColorTypeBlackChecked INTEGER, LayerColorTypeWhiteChecked INTEGER)";
 
 struct ClipBuilder {
+    unit: i64,
     width: f64,
     height: f64,
     dpi: f64,
@@ -410,6 +411,7 @@ struct ClipBuilder {
 impl ClipBuilder {
     fn new(width: u32, height: u32, dpi: f64) -> Self {
         Self {
+            unit: 0,
             width: f64::from(width),
             height: f64::from(height),
             dpi,
@@ -452,8 +454,9 @@ impl ClipBuilder {
         let mut tables: Vec<(&str, &str, Vec<Vec<SqlValue>>)> = vec![
             (
                 "Canvas",
-                "CREATE TABLE Canvas(CanvasWidth REAL, CanvasHeight REAL, CanvasResolution REAL, CanvasRootFolder INTEGER)",
+                "CREATE TABLE Canvas(CanvasUnit INTEGER, CanvasWidth REAL, CanvasHeight REAL, CanvasResolution REAL, CanvasRootFolder INTEGER)",
                 vec![vec![
+                    SqlValue::Int(self.unit),
                     SqlValue::Real(self.width),
                     SqlValue::Real(self.height),
                     SqlValue::Real(self.dpi),
@@ -799,6 +802,46 @@ fn clip_raster_tiles_masks_folders_blends_locks_and_preview_import() {
     assert!(matches!(
         import_psd_flattened_image(&no_preview_bytes, &limits, &cancel),
         Err(PsdImportError::NoMergedImage)
+    ));
+}
+
+#[test]
+fn a_page_measured_in_millimetres_or_inches_opens_at_its_pixel_size() {
+    let cancel = AtomicBool::new(false);
+    let limits = PsdImportLimits::default();
+    let page = |unit: i64, width: f64, height: f64, root_extent: Option<(u32, u32)>| {
+        let mut b = ClipBuilder::new(1, 1, 254.0);
+        (b.unit, b.width, b.height) = (unit, width, height);
+        b.preview_png = Some(make_png_rgba(4, 4, [10, 20, 30, 255]));
+        let mut root = TestLayer::base(1, "Root");
+        root.folder = 1;
+        root.first_child = 2;
+        if let Some((w, h)) = root_extent {
+            b.add_raster(9, w, h, &[None], false, false);
+            root.render_mipmap = 9;
+        }
+        b.layers = vec![root, TestLayer::base(2, "Ink")];
+        b.build()
+    };
+    for (unit, width, height, root_extent, expected) in [
+        (2, 10.0, 20.0, None, [100, 200]),
+        (1, 1.0, 2.0, None, [100, 200]),
+        (3, 0.5, 1.0, None, [127, 254]),
+        (2, 10.0, 20.0, Some((100, 201)), [100, 201]),
+    ] {
+        let bytes = page(unit, width, height, root_extent);
+        let outcome = import_psd_bytes(&bytes, "page.clip", &limits, &cancel).unwrap();
+        let comp = outcome.document.composition();
+        assert_eq!(comp.size, expected, "unit {unit}");
+        assert_eq!(comp.resolution.map(|r| r.pixels_per_inch()[0].round() as u32), Some(254));
+        assert_eq!(outcome.saved_composite.unwrap().image.extent, expected);
+        if root_extent.is_none() {
+            assert_eq!(import_psd_flattened_image(&bytes, &limits, &cancel).unwrap().image.extent, expected);
+        }
+    }
+    assert!(matches!(
+        import_psd_bytes(&page(9, 10.0, 20.0, None), "page.clip", &limits, &cancel),
+        Err(PsdImportError::Parse(_))
     ));
 }
 

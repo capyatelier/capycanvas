@@ -122,15 +122,27 @@ fn parse_canvas_from_db(db: &Database<'_>, admission: &mut ClipAdmission, cancel
     let tbl = db.table_limited("Canvas", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
         .ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio file has no Canvas table".into())))?;
     let row = tbl.rows.first().ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio Canvas table is empty".into())))?;
-    let (raw_w, raw_h) = (col_f(&tbl, row, "CanvasWidth").unwrap_or(0.0), col_f(&tbl, row, "CanvasHeight").unwrap_or(0.0));
-    if !raw_w.is_finite() || !raw_h.is_finite() || raw_w <= 0.0 || raw_h <= 0.0 {
+    let dpi = col_f(&tbl, row, "CanvasResolution").filter(|v| v.is_finite() && *v > 0.0);
+    let pixels_per_unit = match col_i(&tbl, row, "CanvasUnit").unwrap_or(0) {
+        0 => Some(1.0),
+        1 => dpi.map(|d| d / 2.54),
+        2 => dpi.map(|d| d / 25.4),
+        3 => dpi,
+        _ => None,
+    };
+    let Some(scale) = pixels_per_unit else {
+        return Err(PsdImportError::Parse(PsdError::Invalid("Unsupported Clip Studio canvas unit".into())));
+    };
+    let px_w = col_f(&tbl, row, "CanvasWidth").unwrap_or(0.0) * scale;
+    let px_h = col_f(&tbl, row, "CanvasHeight").unwrap_or(0.0) * scale;
+    if !px_w.is_finite() || !px_h.is_finite() || px_w.round() < 1.0 || px_h.round() < 1.0 {
         return Err(PsdImportError::Parse(PsdError::Invalid("Invalid Clip Studio canvas dimensions".into())));
     }
     let to_u32 = |v: f64| if v.round() > f64::from(u32::MAX) { u32::MAX } else { v.round() as u32 };
     let canvas = ClipCanvas {
-        width: to_u32(raw_w),
-        height: to_u32(raw_h),
-        dpi: col_f(&tbl, row, "CanvasResolution").filter(|v| v.is_finite() && *v > 0.0),
+        width: to_u32(px_w),
+        height: to_u32(px_h),
+        dpi,
         root_folder: col_i(&tbl, row, "CanvasRootFolder").unwrap_or(0),
     };
     drop(tbl);
@@ -143,7 +155,7 @@ fn parse_canvas_from_db(db: &Database<'_>, admission: &mut ClipAdmission, cancel
 fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdmission, cancelled: &AtomicBool) -> Result<ClipMetadata, PsdImportError> {
     let budget = admission.budget;
     let db = crate::sqlite::open(sqli).ok_or_else(|| PsdImportError::Parse(PsdError::Invalid("Clip Studio SQLite chunk is invalid".into())))?;
-    let (canvas, preview_png) = parse_canvas_from_db(&db, admission, cancelled)?;
+    let (mut canvas, preview_png) = parse_canvas_from_db(&db, admission, cancelled)?;
     preflight_header(&rgb_header(canvas.width, canvas.height, 3), limits)?;
 
     let mut lt = db.table_limited("Layer", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))?
@@ -229,6 +241,17 @@ fn parse_metadata(sqli: &[u8], limits: &PsdImportLimits, admission: &mut ClipAdm
                 offscreen.insert(id, (key, attr));
             }
         }
+    }
+    let root_extent = layers.get(&canvas.root_folder)
+        .and_then(|root| mipmap_base.get(&root.render_mipmap))
+        .and_then(|base| mipmap_offscreen.get(base))
+        .and_then(|offscr| offscreen.get(offscr))
+        .and_then(|(_, attr)| parse_offscreen_attribute(attr))
+        .map(|attr| (attr.width, attr.height))
+        .filter(|&(w, h)| w > 0 && h > 0);
+    if let Some((width, height)) = root_extent && (width, height) != (canvas.width, canvas.height) {
+        preflight_header(&rgb_header(width, height, 3), limits)?;
+        (canvas.width, canvas.height) = (width, height);
     }
     let mut vector_layers = HashSet::new();
     if let Some(tbl) = db.table_limited("VectorObjectList", SqliteLimits::with_budget(admission.remaining()), cancelled).map_err(|e| map_sqlite_error(e, budget))? {
