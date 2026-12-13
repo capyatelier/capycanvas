@@ -1562,94 +1562,158 @@ struct RawAlphaStop {
     alpha: f64,
 }
 
+const GRADIENT_LOCATIONS: usize = 4096;
+const GRADIENT_MAX_STOPS: usize = 32;
+const GRADIENT_RAMP_TOLERANCE: f64 = 0.5 / 255.0;
+
+fn gradient_method(code: Option<&str>) -> (ColorMixSpace, bool) {
+    match code {
+        None | Some("Gcls") => (ColorMixSpace::Classic, true),
+        Some("Lnr ") => (ColorMixSpace::LinearRgb, true),
+        Some("Perc") => (ColorMixSpace::Oklab, true),
+        Some(_) => (ColorMixSpace::Classic, false),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum RampShape {
+    Linear,
+    Smooth { weighted: bool },
+}
+
+fn sample_ramp(stops: &[(f64, f64, f64)], t: f64, shape: RampShape) -> f64 {
+    let last = stops.len() - 1;
+    if t <= stops[0].0 {
+        return stops[0].2;
+    }
+    if t >= stops[last].0 {
+        return stops[last].2;
+    }
+    let i = stops.partition_point(|s| s.0 <= t).saturating_sub(1).min(last - 1);
+    let (p0, mid, a) = stops[i];
+    let (p1, _, b) = stops[i + 1];
+    let span = p1 - p0;
+    if span <= 0.0 {
+        return b;
+    }
+    let u = (t - p0) / span;
+    let RampShape::Smooth { weighted } = shape else {
+        return a + (b - a) * midpoint_warp(u, mid);
+    };
+    let interval = |k: usize| stops[k + 1].0 - stops[k].0;
+    let secant = |k: usize| {
+        let h = interval(k);
+        if h > 0.0 { (stops[k + 1].2 - stops[k].2) / h } else { 0.0 }
+    };
+    let tangent = |k: usize| {
+        let (before, before_span) =
+            if k == 0 { (0.0, interval(0)) } else { (secant(k - 1), interval(k - 1)) };
+        let (after, after_span) =
+            if k == last { (0.0, interval(last - 1)) } else { (secant(k), interval(k)) };
+        if weighted && before_span + after_span > 0.0 {
+            (before * before_span + after * after_span) / (before_span + after_span)
+        } else {
+            0.5 * (before + after)
+        }
+    };
+    let (u2, u3) = (u * u, u * u * u);
+    let value = (2.0 * u3 - 3.0 * u2 + 1.0) * a
+        + (u3 - 2.0 * u2 + u) * span * tangent(i)
+        + (3.0 * u2 - 2.0 * u3) * b
+        + (u3 - u2) * span * tangent(i + 1);
+    value.clamp(a.min(b), a.max(b))
+}
+
 fn bake_gradient_stops(
     color_stops: &[RawColorStop],
     alpha_stops: &[RawAlphaStop],
     reverse: bool,
-    mix_space: ColorMixSpace,
+    (mix_space, method_known): (ColorMixSpace, bool),
+    smoothness: Option<f64>,
     space: RgbSpace,
-) -> Option<GradientDefinition> {
+) -> Option<(GradientDefinition, bool)> {
     if color_stops.is_empty() {
         return None;
     }
-    let has_midpoints = color_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01)
+    let midpoints = color_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01)
         || alpha_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01);
-
-    let sample_at = |t: f64| -> [f32; 4] {
-        let eval_t = if reverse { 1.0 - t } else { t };
-        let rgb = sample_color_stops(color_stops, eval_t);
-        let alpha = sample_alpha_stops(alpha_stops, eval_t);
-        [
-            rgb[0].clamp(0.0, 1.0) as f32,
-            rgb[1].clamp(0.0, 1.0) as f32,
-            rgb[2].clamp(0.0, 1.0) as f32,
-            alpha.clamp(0.0, 1.0) as f32,
-        ]
+    let known = method_known && !midpoints && smoothness.is_some_and(|s| (s - 4096.0).abs() <= 1.0);
+    let smooth = known && mix_space == ColorMixSpace::Classic;
+    let channels: [Vec<(f64, f64, f64)>; 4] = [
+        color_stops.iter().map(|s| (s.pos, s.mid, s.rgb[0])).collect(),
+        color_stops.iter().map(|s| (s.pos, s.mid, s.rgb[1])).collect(),
+        color_stops.iter().map(|s| (s.pos, s.mid, s.rgb[2])).collect(),
+        alpha_stops.iter().map(|s| (s.pos, s.mid, s.alpha)).collect(),
+    ];
+    let sample = |location: usize, shape: RampShape| -> [f64; 4] {
+        let t = location as f64 / GRADIENT_LOCATIONS as f64;
+        let t = if reverse { 1.0 - t } else { t };
+        std::array::from_fn(|c| {
+            if channels[c].is_empty() {
+                1.0
+            } else {
+                sample_ramp(&channels[c], t, shape).clamp(0.0, 1.0)
+            }
+        })
+    };
+    let distance =
+        |a: &[f64; 4], b: &[f64; 4]| (0..4).map(|c| (a[c] - b[c]).abs()).fold(0.0, f64::max);
+    let shape = if smooth { RampShape::Smooth { weighted: false } } else { RampShape::Linear };
+    let target: Vec<[f64; 4]> = (0..=GRADIENT_LOCATIONS).map(|k| sample(k, shape)).collect();
+    let ambiguity = if smooth {
+        (0..=GRADIENT_LOCATIONS)
+            .map(|k| distance(&target[k], &sample(k, RampShape::Smooth { weighted: true })))
+            .fold(0.0, f64::max)
+    } else {
+        0.0
     };
 
-    let mut positions: Vec<f64> = Vec::new();
-    if has_midpoints || color_stops.len() + alpha_stops.len() > 30 {
-        for i in 0..32 {
-            positions.push(f64::from(i) / 31.0);
-        }
-    } else {
-        positions.push(0.0);
-        positions.push(1.0);
-        for s in color_stops {
-            positions.push(if reverse { 1.0 - s.pos } else { s.pos });
-        }
-        for s in alpha_stops {
-            positions.push(if reverse { 1.0 - s.pos } else { s.pos });
-        }
-        positions.sort_by(f64::total_cmp);
-        let mut dedup: Vec<f64> = Vec::new();
-        for p in positions {
-            let clamped = p.clamp(0.0, 1.0);
-            if dedup.last().is_none_or(|&prev| (clamped - prev).abs() > 1e-4) {
-                dedup.push(clamped);
-            }
-        }
-        if dedup.len() > 32 {
-            dedup = (0..32).map(|i| f64::from(i) / 31.0).collect();
-        }
-        positions = dedup;
+    let mut knots: Vec<usize> = color_stops
+        .iter()
+        .map(|s| s.pos)
+        .chain(alpha_stops.iter().map(|s| s.pos))
+        .map(|p| ((if reverse { 1.0 - p } else { p }) * GRADIENT_LOCATIONS as f64).round() as usize)
+        .chain([0, GRADIENT_LOCATIONS])
+        .collect();
+    knots.sort_unstable();
+    knots.dedup();
+    if knots.len() > GRADIENT_MAX_STOPS {
+        knots = (0..GRADIENT_MAX_STOPS)
+            .map(|i| i * GRADIENT_LOCATIONS / (GRADIENT_MAX_STOPS - 1))
+            .collect();
     }
+    let target = &target;
+    let error = loop {
+        let (worst, error) = knots
+            .windows(2)
+            .flat_map(|w| {
+                let (k0, k1) = (w[0], w[1]);
+                (k0..=k1).map(move |k| {
+                    let f = (k - k0) as f64 / (k1 - k0) as f64;
+                    let line: [f64; 4] =
+                        std::array::from_fn(|c| target[k0][c] + (target[k1][c] - target[k0][c]) * f);
+                    (k, distance(&line, &target[k]))
+                })
+            })
+            .fold((0, 0.0), |worst, item| if item.1 > worst.1 { item } else { worst });
+        if error <= f64::EPSILON || knots.len() >= GRADIENT_MAX_STOPS {
+            break error;
+        }
+        knots.insert(knots.partition_point(|&k| k < worst), worst);
+    };
 
-    if positions.len() < 2 {
-        positions = vec![0.0, 1.0];
-    }
-    positions[0] = 0.0;
-    let last = positions.len() - 1;
-    positions[last] = 1.0;
-
-    let mut stops = Vec::with_capacity(positions.len());
-    let mut prev_pos = -1.0f32;
-    for (idx, pos) in positions.into_iter().enumerate() {
-        let p = if idx == 0 {
-            0.0
-        } else if idx == last {
-            1.0
-        } else {
-            (pos as f32).max(prev_pos.next_up()).min(1.0f32.next_down())
-        };
-        if p <= prev_pos {
-            continue;
-        }
-        prev_pos = p;
-        let rgba = sample_at(f64::from(p));
-        let color = RgbColor::new(space, rgba).ok()?;
-        stops.push(GradientStop { position: p, color });
-    }
-    if stops.len() < 2 {
-        return None;
-    }
-    if stops.last()?.position != 1.0 {
-        stops.last_mut()?.position = 1.0;
-    }
+    let stops = knots
+        .iter()
+        .map(|&k| {
+            let color = RgbColor::new(space, target[k].map(|v| v as f32)).ok()?;
+            Some(GradientStop { position: k as f32 / GRADIENT_LOCATIONS as f32, color })
+        })
+        .collect::<Option<Vec<_>>>()?;
     let mut def = GradientDefinition::new(stops);
     def.interpolation = mix_space;
     def.validate().ok()?;
-    Some(def)
+    let exact = known && error <= GRADIENT_RAMP_TOLERANCE && ambiguity <= GRADIENT_RAMP_TOLERANCE;
+    Some((def, exact))
 }
 
 fn midpoint_warp(t: f64, midpoint: f64) -> f64 {
@@ -1659,41 +1723,6 @@ fn midpoint_warp(t: f64, midpoint: f64) -> f64 {
     }
     let exp = 0.5f64.ln() / m.ln();
     t.clamp(0.0, 1.0).powf(exp)
-}
-
-fn sample_color_stops(stops: &[RawColorStop], t: f64) -> [f64; 3] {
-    if t <= stops[0].pos {
-        return stops[0].rgb;
-    }
-    for w in stops.windows(2) {
-        if t <= w[1].pos {
-            let span = (w[1].pos - w[0].pos).max(1e-6);
-            let frac = midpoint_warp((t - w[0].pos) / span, w[0].mid);
-            return [
-                w[0].rgb[0] + (w[1].rgb[0] - w[0].rgb[0]) * frac,
-                w[0].rgb[1] + (w[1].rgb[1] - w[0].rgb[1]) * frac,
-                w[0].rgb[2] + (w[1].rgb[2] - w[0].rgb[2]) * frac,
-            ];
-        }
-    }
-    stops[stops.len() - 1].rgb
-}
-
-fn sample_alpha_stops(stops: &[RawAlphaStop], t: f64) -> f64 {
-    if stops.is_empty() {
-        return 1.0;
-    }
-    if t <= stops[0].pos {
-        return stops[0].alpha;
-    }
-    for w in stops.windows(2) {
-        if t <= w[1].pos {
-            let span = (w[1].pos - w[0].pos).max(1e-6);
-            let frac = midpoint_warp((t - w[0].pos) / span, w[0].mid);
-            return w[0].alpha + (w[1].alpha - w[0].alpha) * frac;
-        }
-    }
-    stops[stops.len() - 1].alpha
 }
 
 fn parse_gradient_descriptor(
@@ -1706,13 +1735,7 @@ fn parse_gradient_descriptor(
         return None;
     }
     let method = grad.get_enum("gradientInterpolationMethodType");
-    let mix_space = match method.as_deref() {
-        Some("Lnr ") => ColorMixSpace::LinearRgb,
-        Some("Perc") => ColorMixSpace::Oklab,
-        _ => ColorMixSpace::Classic,
-    };
     let smoothness = grad.get_number("Intr").unwrap_or(4096.0);
-    let has_smooth_or_mid = (smoothness - 4096.0).abs() > 1.0;
 
     let mut color_stops = Vec::new();
     if let Some(DescriptorValue::List(list)) = grad.get("Clrs") {
@@ -1753,19 +1776,14 @@ fn parse_gradient_descriptor(
         }
     }
     alpha_stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
-
-    let has_mid = has_smooth_or_mid
-        || color_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01)
-        || alpha_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01);
-
-    let def = bake_gradient_stops(
+    bake_gradient_stops(
         &color_stops,
         &alpha_stops,
         reverse,
-        mix_space,
+        gradient_method(method.as_deref()),
+        Some(smoothness),
         color_plan.document_color.space,
-    )?;
-    Some((def, has_mid))
+    )
 }
 
 fn parse_gradient_map(
@@ -1788,19 +1806,15 @@ fn parse_gradient_map(
     let version = u16::from_be_bytes([d[0], d[1]]);
 
     let gradient = match version {
-        1 => parse_binary_grdm(d, 4, reverse, ColorMixSpace::Classic, color_plan),
+        1 => parse_binary_grdm(d, 4, reverse, gradient_method(None), color_plan),
         3 if d.len() >= 8 => {
-            let mix_space = match &d[4..8] {
-                b"Lnr " => ColorMixSpace::LinearRgb,
-                b"Perc" => ColorMixSpace::Oklab,
-                _ => ColorMixSpace::Classic,
-            };
-            parse_binary_grdm(d, 8, reverse, mix_space, color_plan)
+            let method = gradient_method(Some(std::str::from_utf8(&d[4..8]).unwrap_or("")));
+            parse_binary_grdm(d, 8, reverse, method, color_plan)
         }
         _ => None,
     };
 
-    let Some(gradient) = gradient else {
+    let Some((gradient, exact)) = gradient else {
         return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
             key: "grdm".into(),
         });
@@ -1816,16 +1830,21 @@ fn parse_gradient_map(
             key: "grdm".into(),
         });
     }
-    finish_effect(fx, canvas_size, vec![ReportKind::CloseMatchGradientMap], b"grdm")
+    let notes = if exact && color_plan.source_mode == ColorMode::Grayscale {
+        Vec::new()
+    } else {
+        vec![ReportKind::CloseMatchGradientMap]
+    };
+    finish_effect(fx, canvas_size, notes, b"grdm")
 }
 
 fn parse_binary_grdm(
     d: &[u8],
     start: usize,
     reverse: bool,
-    mix_space: ColorMixSpace,
+    method: (ColorMixSpace, bool),
     color_plan: &PsdColorPlan,
-) -> Option<GradientDefinition> {
+) -> Option<(GradientDefinition, bool)> {
     let mut pos = start;
     if pos + 4 > d.len() {
         return None;
@@ -1886,13 +1905,17 @@ fn parse_binary_grdm(
             alpha: (f64::from(op) / 255.0).clamp(0.0, 1.0),
         });
     }
+    let smoothness = d
+        .get(pos + 2..pos + 4)
+        .map(|v| f64::from(u16::from_be_bytes([v[0], v[1]])));
     color_stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
     alpha_stops.sort_by(|a, b| a.pos.total_cmp(&b.pos));
     bake_gradient_stops(
         &color_stops,
         &alpha_stops,
         reverse,
-        mix_space,
+        method,
+        smoothness,
         color_plan.document_color.space,
     )
 }
@@ -1938,11 +1961,11 @@ fn parse_gradient_fill(
     let Some(grad_desc) = desc.get_object("Grad") else {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     };
-    let Some((gradient, has_mid)) = parse_gradient_descriptor(grad_desc, reverse, color_plan)
+    let Some((gradient, exact)) = parse_gradient_descriptor(grad_desc, reverse, color_plan)
     else {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     };
-    if has_mid {
+    if !exact {
         return AdjustmentParseResult::FallbackPixels(ReportKind::GradientFillAsPixels);
     }
 

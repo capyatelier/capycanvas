@@ -5340,3 +5340,142 @@ fn cancel_while_a_large_merged_image_is_read_stops_the_import() {
         merged.len
     );
 }
+
+fn smooth_grdm_block(stops: &[(u32, [u16; 3])]) -> TaggedBlock {
+    let mut data = vec![0, 1, 0, 0];
+    data.extend_from_slice(&0u32.to_be_bytes());
+    data.extend_from_slice(&(stops.len() as u16).to_be_bytes());
+    for (loc, rgb) in stops {
+        data.extend_from_slice(&loc.to_be_bytes());
+        data.extend_from_slice(&50u32.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        for c in rgb {
+            data.extend_from_slice(&c.to_be_bytes());
+        }
+        data.extend_from_slice(&[0; 4]);
+    }
+    data.extend_from_slice(&0u16.to_be_bytes());
+    data.extend_from_slice(&2u16.to_be_bytes());
+    data.extend_from_slice(&4096u16.to_be_bytes());
+    TaggedBlock::new(*b"grdm", data)
+}
+
+fn first_effect_gradient(outcome: &crate::PsdImportOutcome) -> layer_core::GradientDefinition {
+    let artwork = &outcome.document.artwork;
+    let root = artwork.stacks.get(outcome.document.composition().result).unwrap();
+    let occ = artwork.occurrences.get(root.entries[0]).unwrap();
+    let OccurrenceContent::Effect(eh) = occ.content else {
+        panic!("expected a live effect, got {:?}", outcome.report.items);
+    };
+    let Some(layer_core::EffectValue::Gradient(grad)) =
+        effect_param(artwork.effects.get(eh).unwrap(), "gradient")
+    else {
+        panic!("missing gradient");
+    };
+    grad.clone()
+}
+
+fn gradient_bytes(grad: &layer_core::GradientDefinition, t: f32) -> [f32; 4] {
+    grad.sample(t, layer_core::color::RgbSpace::Srgb).unwrap().rgba.map(|v| v * 255.0)
+}
+
+#[test]
+fn gradient_map_follows_photoshop_smooth_ramp_and_is_exact_on_gray_documents() {
+    let chart = [
+        (0, [5140, 2570, 20560]),
+        (2048, [56539, 15420, 15420]),
+        (4096, [65535, 61679, 41119]),
+    ];
+    let rgb = default_import(
+        &single_layer_file_with_blocks(4, 4, "Map", vec![smooth_grdm_block(&chart)], false)
+            .to_bytes()
+            .unwrap(),
+    );
+    let ramp = first_effect_gradient(&rgb);
+    for (t, saved) in [(0.30, [142.0, 28.0, 60.0]), (63.0 / 255.0, [116.0, 24.0, 64.0])] {
+        let got = gradient_bytes(&ramp, t);
+        for c in 0..3 {
+            assert!((got[c] - saved[c]).abs() <= 1.0, "t {t}: {got:?} vs saved {saved:?}");
+        }
+    }
+    assert!(rgb.report.items.iter().any(|i| i.kind == ReportKind::CloseMatchGradientMap));
+
+    let neutral = [(0, [0; 3]), (2048, [40000; 3]), (4096, [65535; 3])];
+    let gray_file = PsdFile {
+        header: Header {
+            version: Version::Psd,
+            reserved: [0; 6],
+            channels: 1,
+            height: 4,
+            width: 4,
+            depth: 8,
+            color_mode: ColorMode::Grayscale,
+        },
+        color_mode_data: Vec::new(),
+        resources: Vec::new(),
+        layer_info: Some(LayerInfo {
+            layers: vec![LayerRecord {
+                name: b"Map".to_vec(),
+                blocks: vec![TaggedBlock::unicode_name("Map"), smooth_grdm_block(&neutral)],
+                ..LayerRecord::default()
+            }],
+            merged_alpha: false,
+            padding: None,
+        }),
+        layer_info_placement: psd_format::LayerInfoPlacement::Section,
+        global_layer_mask: None,
+        global_blocks: Vec::new(),
+        layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, vec![128; 16]),
+        write_as_psb: false,
+    };
+    let gray = default_import(&gray_file.to_bytes().unwrap());
+    first_effect_gradient(&gray);
+    assert!(gray.report.is_clean(), "{:?}", gray.report.items);
+}
+
+#[test]
+fn color_to_transparent_fill_keeps_photoshop_smooth_opacity() {
+    let stop = |loc: i32| {
+        DVal::Descriptor(
+            Descriptor::new("Clrt")
+                .with("Lctn", DVal::Integer(loc))
+                .with("Mdpn", DVal::Integer(50))
+                .with("Clr ", DVal::Descriptor(rgb_desc(255.0, 0.0, 0.0))),
+        )
+    };
+    let opacity = |loc: i32, value: f64| {
+        DVal::Descriptor(
+            Descriptor::new("TrnS")
+                .with("Lctn", DVal::Integer(loc))
+                .with("Mdpn", DVal::Integer(50))
+                .with("Opct", DVal::UnitFloat { unit: *b"#Prc", value }),
+        )
+    };
+    let grad = Descriptor::new("Grdn")
+        .with("GrdF", DVal::Enumerated { type_id: Id::new("GrdF"), value: Id::new("CstS") })
+        .with("Intr", DVal::Double(4096.0))
+        .with("Clrs", DVal::List(vec![stop(0), stop(4096)]))
+        .with("Trns", DVal::List(vec![opacity(0, 100.0), opacity(4096, 0.0)]));
+    let fill = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with("Type", DVal::Enumerated { type_id: Id::new("GrdT"), value: Id::new("Lnr ") })
+            .with("Angl", DVal::UnitFloat { unit: *b"#Ang", value: 90.0 })
+            .with("Grad", DVal::Descriptor(grad)),
+    )
+    .to_bytes();
+    let outcome = default_import(
+        &single_layer_file_with_blocks(32, 32, "Fill", vec![TaggedBlock::new(*b"GdFl", fill)], false)
+            .to_bytes()
+            .unwrap(),
+    );
+    let ramp = first_effect_gradient(&outcome);
+    for (row, saved) in [(0.0, 0.0), (8.0, 52.0), (16.0, 128.0), (30.0, 246.0)] {
+        let t: f32 = 1.0 - row / 32.0;
+        let photoshop = 255.0 * (1.0 - (0.5 * t + 1.5 * t * t - t * t * t));
+        let alpha = gradient_bytes(&ramp, t)[3];
+        assert_eq!(photoshop.round(), saved);
+        assert!((alpha - photoshop).abs() <= 0.1, "row {row}: {alpha} vs {photoshop}");
+    }
+    assert!(outcome.report.is_clean(), "{:?}", outcome.report.items);
+}
