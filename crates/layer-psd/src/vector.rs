@@ -120,6 +120,7 @@ pub fn fill_shows_outside_path(rec: &LayerRecord) -> bool {
 pub fn try_build_vector_shape(
     rec: &LayerRecord,
     canvas_size: [u32; 2],
+    resolution_ppi: f64,
     color_plan: &PsdColorPlan,
 ) -> Option<VectorObject> {
     let vmask = parse_vector_mask(rec)?;
@@ -163,7 +164,7 @@ pub fn try_build_vector_shape(
             return None;
         }
         let stroke_desc = vstk.as_ref()?;
-        let stroke = parse_centered_solid_stroke(stroke_desc, color_plan)?;
+        let stroke = parse_centered_solid_stroke(stroke_desc, resolution_ppi, color_plan)?;
         entries.push(PaintEntry::Stroke(stroke));
     }
 
@@ -237,8 +238,11 @@ fn parse_solid_shape_fill(
     None
 }
 
+const POINTS: [u8; 4] = *b"#Pnt";
+
 fn parse_centered_solid_stroke(
     vstk: &Descriptor,
+    resolution_ppi: f64,
     color_plan: &PsdColorPlan,
 ) -> Option<Stroke> {
     let alignment = vstk.get_enum("strokeStyleLineAlignment")?;
@@ -259,7 +263,10 @@ fn parse_centered_solid_stroke(
     if let Some(opacity_pct) = vstk.get_number("strokeStyleOpacity") {
         color.rgba[3] = ((opacity_pct / 100.0).clamp(0.0, 1.0)) as f32;
     }
-    let width = vstk.get_number("strokeStyleLineWidth")?;
+    let width = match vstk.get("strokeStyleLineWidth")? {
+        DescriptorValue::UnitFloat { unit: POINTS, value } => value * resolution_ppi / 72.0,
+        value => value.as_number()?,
+    };
     if !width.is_finite() || width <= 0.0 {
         return None;
     }

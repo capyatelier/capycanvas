@@ -1090,30 +1090,31 @@ fn styles_blending_flags_and_fill_opacity_special_modes_are_reported() {
     assert_eq!(outcome.report.marked_occurrence_ids().len(), 1);
 }
 
+fn centered_stroke_vstk(width: DVal) -> TaggedBlock {
+    let vstk = Descriptor::new("strokeStyle")
+        .with("fillEnabled", DVal::Boolean(true))
+        .with("strokeEnabled", DVal::Boolean(true))
+        .with("strokeStyleLineWidth", width)
+        .with(
+            "strokeStyleLineAlignment",
+            DVal::Enumerated {
+                type_id: Id::new("strokeStyleLineAlignment"),
+                value: Id::new("strokeStyleAlignCenter"),
+            },
+        )
+        .with(
+            "strokeStyleContent",
+            DVal::Descriptor(
+                Descriptor::new("solidColorLayer")
+                    .with("Clr ", DVal::Descriptor(rgb_desc(0.0, 0.0, 0.0))),
+            ),
+        );
+    TaggedBlock::new(*b"vstk", VersionedDescriptor::new(vstk).to_bytes())
+}
+
 #[test]
 fn shapes_become_native_vectors_with_live_shapes_or_fall_back_to_pixels() {
     let rect_path = make_rect_path(0.25, 0.25, 0.75, 0.75, 1);
-    let vstk = VersionedDescriptor::new(
-        Descriptor::new("strokeStyle")
-            .with("fillEnabled", DVal::Boolean(true))
-            .with("strokeEnabled", DVal::Boolean(true))
-            .with("strokeStyleLineWidth", DVal::Double(2.0))
-            .with(
-                "strokeStyleLineAlignment",
-                DVal::Enumerated {
-                    type_id: Id::new("strokeStyleLineAlignment"),
-                    value: Id::new("strokeStyleAlignCenter"),
-                },
-            )
-            .with(
-                "strokeStyleContent",
-                DVal::Descriptor(
-                    Descriptor::new("solidColorLayer")
-                        .with("Clr ", DVal::Descriptor(rgb_desc(0.0, 0.0, 0.0))),
-                ),
-            ),
-    )
-    .to_bytes();
 
     let vogk_desc = Descriptor::new("null").with(
         "keyDescriptorList",
@@ -1142,7 +1143,7 @@ fn shapes_become_native_vectors_with_live_shapes_or_fall_back_to_pixels() {
         vec![
             vmsk_block(&rect_path, 0),
             soco_block(255.0, 0.0, 0.0),
-            TaggedBlock::new(*b"vstk", vstk),
+            centered_stroke_vstk(DVal::Double(2.0)),
             TaggedBlock::new(*b"vogk", vogk),
         ],
         true,
@@ -2925,6 +2926,37 @@ fn combined_shape_components_fill_their_union() {
         assert!(shape_fill_covers(&out, inside), "{inside:?} should be filled");
     }
     assert!(!shape_fill_covers(&out, [2.0, 14.0]));
+}
+
+#[test]
+fn shape_stroke_widths_in_points_follow_the_document_resolution() {
+    let stroke_width = |width: DVal| {
+        let mut file = single_layer_file_with_blocks(
+            16,
+            16,
+            "Outlined",
+            vec![
+                vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), 0),
+                soco_block(255.0, 0.0, 0.0),
+                centered_stroke_vstk(width),
+            ],
+            true,
+        );
+        file.resources.push(ImageResource::new(
+            res_ids::RESOLUTION_INFO,
+            ResolutionInfo::from_dpi(300.0).to_bytes(),
+        ));
+        let out = default_import(&file.to_bytes().unwrap());
+        let OccurrenceContent::Vector(handle) = root_occurrences(&out.document)[0].content else {
+            panic!("expected a vector shape, report {:?}", out.report.items);
+        };
+        let vector = out.document.artwork.vectors.get(handle).unwrap();
+        let (_, item) = vector.paths().next().unwrap();
+        item.style.strokes().next().unwrap().width
+    };
+    let points = stroke_width(DVal::UnitFloat { unit: *b"#Pnt", value: 6.0 });
+    assert!((points - 25.0).abs() < 1e-9, "{points}");
+    assert_eq!(stroke_width(DVal::UnitFloat { unit: *b"#Pxl", value: 6.0 }), 6.0);
 }
 
 #[test]

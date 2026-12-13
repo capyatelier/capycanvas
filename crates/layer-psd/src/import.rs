@@ -1970,7 +1970,15 @@ impl TreeBuildContext<'_> {
         }
 
         if is_shape {
-            if let Some(vector) = try_build_vector_shape(rec, canvas_size, self.color_plan) {
+            let resolution_ppi = self
+                .file
+                .resolution()
+                .map(|info| info.h_res())
+                .filter(|ppi| ppi.is_finite() && *ppi > 0.0)
+                .unwrap_or(72.0);
+            if let Some(vector) =
+                try_build_vector_shape(rec, canvas_size, resolution_ppi, self.color_plan)
+            {
                 let vec_handle = self
                     .artwork
                     .vectors
