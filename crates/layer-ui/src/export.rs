@@ -382,28 +382,23 @@ impl ExportRecipe {
         master: Option<layer_core::ImageResolution>,
     ) -> Result<Option<layer_core::ImageResolution>, ColorFeatureError> {
         let value = match self.resolution {
-            ExportResolution::Master => master,
+            ExportResolution::Master => return Ok(master.filter(|value| self.density_fits(*value).is_ok())),
             ExportResolution::Ppi(value) => Some(layer_core::ImageResolution::ppi(value)),
             ExportResolution::Omit => None,
         };
         if let Some(value) = value {
-            match self.format {
-                ExportFormat::Png | ExportFormat::PngHdr | ExportFormat::PngHdrMapped => {
-                    value.png_density()?;
-                }
-                ExportFormat::Tiff | ExportFormat::Webp => {
-                    value.tiff_density()?;
-                }
-                ExportFormat::Exr | ExportFormat::AvifHdr | ExportFormat::AvifHdrMapped | ExportFormat::Psd => (),
-                ExportFormat::Svg => {
-                    value.validate()?;
-                }
-                ExportFormat::Jpeg | ExportFormat::JpegHdr | ExportFormat::JpegHdrMapped => {
-                    value.jfif_density()?;
-                }
-            }
+            self.density_fits(value)?;
         }
         Ok(value)
+    }
+    fn density_fits(&self, value: layer_core::ImageResolution) -> Result<(), String> {
+        match self.format {
+            ExportFormat::Png | ExportFormat::PngHdr | ExportFormat::PngHdrMapped => value.png_density().map(drop),
+            ExportFormat::Tiff | ExportFormat::Webp => value.tiff_density().map(drop),
+            ExportFormat::Exr | ExportFormat::AvifHdr | ExportFormat::AvifHdrMapped | ExportFormat::Psd => Ok(()),
+            ExportFormat::Svg => value.validate(),
+            ExportFormat::Jpeg | ExportFormat::JpegHdr | ExportFormat::JpegHdrMapped => value.jfif_density().map(drop),
+        }
     }
     /// The resolution and photo metadata this recipe writes for `document`.
     pub fn delivery_metadata(&self, document: &layer_core::Document) -> Result<DeliveryMetadata, ColorFeatureError> {
@@ -859,6 +854,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn kept_resolution_a_format_cannot_hold_is_left_out_of_that_export() {
+        let tiny = layer_core::ImageResolution { unit: layer_core::ResolutionUnit::Inch, density: [[1, 65536]; 2] };
+        let mut artwork = layer_core::authored::Artwork::new([4, 4]).unwrap();
+        let root = artwork.root;
+        artwork.compositions.get_mut(root).unwrap().resolution = Some(tiny);
+        let png = ExportRecipe::web_share();
+        assert_eq!(png.delivery_metadata_for_artwork(&artwork).unwrap().resolution, None);
+        png.validate_for_composition(artwork.compositions.get(root).unwrap()).unwrap();
+        assert_eq!(artwork.compositions.get(root).unwrap().resolution, Some(tiny));
+        let tiff = ExportRecipe { format: ExportFormat::Tiff, ..ExportRecipe::web_share() };
+        assert_eq!(tiff.delivery_metadata_for_artwork(&artwork).unwrap().resolution, Some(tiny));
+        let ppi = layer_core::ImageResolution::ppi(300);
+        assert_eq!(png.output_resolution(Some(ppi)).unwrap(), Some(ppi));
     }
 
     #[test]
