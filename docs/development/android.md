@@ -96,9 +96,9 @@ The Gradle wrapper supplies Gradle and builds the Rust library through
   "-PcapyApplicationId=$(python3 ../../tools/devices/devices.py appid)")
 ```
 
-Debug APKs use the `dev-perf` Rust profile: release optimization level 3,
-incremental compilation, 16 codegen units and line tables for source-level
-profiling. Release APKs use `release`. Set `CAPY_RUST_PROFILE` or pass
+Debug APKs use the [`dev-perf` Rust profile](environment.md) with optimization
+level 3, incremental compilation and line tables for source-level profiling.
+Release APKs use `release`. Set `CAPY_RUST_PROFILE` or pass
 `-PcapyRustProfile=release` to Gradle to override the selection; the Gradle
 property takes precedence.
 

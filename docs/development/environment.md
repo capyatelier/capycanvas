@@ -47,8 +47,10 @@ repeated edit/run builds.
 `-PcapyRustProfile`. Windows `run.cmd` and `build.ps1` accept `-RustProfile dev-perf`,
 and VM fixtures accept `--profile dev-perf`, without changing their Release defaults.
 Compare performance only between builds of the same profile.
-`dev-perf` keeps release optimization and 16 codegen units while caching
-incremental workspace compilation. A shared crate edit still recompiles its
+`dev-perf` keeps release optimization and caches incremental workspace builds.
+It uses 128 codegen units for `layer-ui` and 16 elsewhere. The small
+`layer-build-info` crate supplies the revision shown in About and diagnostics.
+A shared crate edit still recompiles its
 consumers. `cargo check --locked -p layer-linux-gpu` avoids code generation and linking
 when checking Rust changes. `CAPY_RUST_PROFILE=dev` selects an unoptimized app for
 UI development; use the required optimized profile for frame measurements.
