@@ -45,7 +45,10 @@ pub fn write_psd(
         control.cancellation_flag(),
         &mut output,
     )
-    .map_err(|e| e.to_string())?;
+    .map_err(|error| match error {
+        PsdExportError::MemoryBudgetExceeded => layer_ui::DRAWING_MEMORY_EXCEEDED.to_string(),
+        other => other.to_string(),
+    })?;
     Ok((Default::default(), report))
 }
 

@@ -32,7 +32,13 @@ impl ColorFeatureError {
         match self { Self::Diagnostic(detail) => detail.clone(), _ => format!("{self:?}") }
     }
     fn operation_message(&self, localizer: &Localizer, context: MessageId) -> String {
-        match self { Self::Diagnostic(detail) => format!("{}\n{}", localizer.text(context), detail), _ => self.message(localizer) }
+        match self {
+            Self::Diagnostic(detail) => {
+                let reason = crate::refusal_message(detail).map_or_else(|| detail.clone(), |id| localizer.text(id).to_string());
+                format!("{}\n{reason}", localizer.text(context))
+            }
+            _ => self.message(localizer),
+        }
     }
     pub fn profile_message(&self, localizer: &Localizer) -> String { self.operation_message(localizer, MessageId::COLOR_PROFILE_OPERATION_FAILED) }
     pub fn preset_message(&self, localizer: &Localizer) -> String { self.operation_message(localizer, MessageId::COLOR_PRESET_OPERATION_FAILED) }
@@ -105,5 +111,18 @@ impl ColorFeatureError {
             Self::Diagnostic(_) => return self.operation_message(localizer, MessageId::COLOR_EXPORT_OPERATION_FAILED),
         };
         localizer.text(id).to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_export_that_does_not_fit_in_memory_says_so_in_plain_words() {
+        let localizer = Localizer::new(crate::UiLanguage::English);
+        let refusal = ColorFeatureError::from(crate::DRAWING_MEMORY_EXCEEDED).message(&localizer);
+        assert_eq!(refusal, "Could not export the image.\nToo large for this device’s available memory");
+        assert_eq!(ColorFeatureError::from("disk full").message(&localizer), "Could not export the image.\ndisk full");
     }
 }
