@@ -778,6 +778,22 @@ fn procreate_grain_depth_jitter_varies_depth_at_random() {
 }
 
 #[test]
+fn procreate_randomized_shapes_start_each_stroke_at_a_random_turn() {
+    let turn = |randomised: f64| {
+        let brush = procreate_brush(vec![("shapeRandomise", randomised), ("shapeRotation", 1.0), ("shapeScatter", 0.2)]);
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let turns: Vec<_> = snap.mappings.iter().filter(|m| m.sensor == layer_core::BrushSensor::StrokeRandom && m.target == layer_core::BrushTarget::Rotation)
+            .map(|m| (m.combine, m.curve.sample(0.0) * m.output_scale + m.output_bias, m.curve.sample(1.0) * m.output_scale + m.output_bias)).collect();
+        (turns, brush.settings.get("angle_follow").copied(), brush.settings.contains_key("initial_direction"), brush.settings.get("rotation_jitter").copied())
+    };
+    let (turns, follow, initial, jitter) = turn(1.0);
+    assert!(matches!(turns[..], [(layer_core::BrushCombine::Add, low, high)] if low.abs() < 1e-4 && (high - std::f32::consts::TAU).abs() < 1e-3), "{turns:?}");
+    assert_eq!((follow, initial, jitter), (Some(1.0), false, Some(0.1)));
+    assert!(turn(0.0).0.is_empty());
+}
+
+#[test]
 fn procreate_opacity_stays_under_its_maximum() {
     let opacity = |fields| procreate_brush(fields).settings["opacity"];
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);

@@ -703,7 +703,7 @@ fn import_brush_in<R: Read + Seek>(
     };
     settings.insert("angle_follow".into(), follow);
     if f.flag("shapeRandomise") {
-        settings.insert("initial_direction".into(), 1.0);
+        settings.insert("angle@stroke_random".into(), 1.0);
     }
 
     let ceiling = f.num("maxOpacity").filter(|&max| (0.01..=1.0).contains(&max) && (0.0..=max).contains(&f.num("minOpacity").unwrap_or(0.0)));
