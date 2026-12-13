@@ -762,8 +762,32 @@ fn procreate_moving_grain_turns_with_the_stroke_and_texturized_grain_stays_put()
         (grain.scale_with_size, grain.offset_jitter, grain.rotate_with_stroke, brush.settings.get("grain_rotation").map(|r| (r * 1000.0).round() / 1000.0))
     };
     assert_eq!(grain_of(1.0, 1.0, 1.0), (0.0, false, 0.0, Some(1.0)));
-    assert_eq!(grain_of(0.0, 1.0, 1.0), (1.0, true, 1.0, None));
-    assert_eq!(grain_of(0.0, -1.0, 3.0), (1.0, true, -1.0, Some(-1.571)));
+    assert_eq!(grain_of(0.0, 1.0, 1.0), (0.0, true, 1.0, None));
+    assert_eq!(grain_of(0.0, -1.0, 3.0), (0.0, true, -1.0, Some(-1.571)));
+}
+
+#[test]
+fn procreate_moving_grain_zoom_runs_from_following_size_to_cropped() {
+    let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
+    let grows = |mut fields: Vec<(&'static str, f64)>| {
+        fields.push(("textureApplication", 0.0));
+        let brush = procreate_brush_with(fields, &[("Grain.png", &grain)]);
+        let base = brush.base_preset().unwrap() as u32;
+        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().grain.unwrap().scale_with_size
+    };
+    assert_eq!([1.0, 0.0, 0.25].map(|zoom| grows(vec![("textureZoom", zoom)])), [0.0, 1.0, 0.75]);
+    assert_eq!(grows(vec![("textureZoom", 0.25), ("grainDepth", 0.0)]), 0.25);
+    let archive = build_procreate_archive(|b| {
+        let points = ["{0, 0}", "{1, 1}"].iter().map(|p| b.string(p)).collect();
+        let points = b.array(points);
+        vec![
+            ("name", b.string("Graph")), ("textureApplication", super::plist::Value::Real(0.0)), ("textureZoom", super::plist::Value::Real(0.25)),
+            ("dynamicsPressureGrainZoomCurve", b.object(&["SilicaCurve", "NSObject"], vec![("points", points)])),
+        ]
+    }, 100_000);
+    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain, 0, grain.len() as u64)]);
+    let read = read_brush_file(&mut Cursor::new(&zip), "graph.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(read.manifest.brushes[0].settings.get("grain_grows"), Some(&0.25));
 }
 
 #[test]

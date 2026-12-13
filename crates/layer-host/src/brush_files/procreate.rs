@@ -882,7 +882,15 @@ fn import_brush_in<R: Read + Seek>(
         {
             settings.insert("grain_depth@random".into(), jitter as f32);
         }
-        if moving && let Some(zoom) = f.num("textureZoom").filter(|&v| v > 0.0) {
+        let follows_size = (f.num("textureApplication") == Some(0.0) && depth > 0.0 && f.curve("dynamicsPressureGrainZoomCurve").is_none())
+            .then(|| f.num("textureZoom"))
+            .flatten()
+            .filter(|z| (0.0..=1.0).contains(z));
+        if let Some(zoom) = follows_size {
+            if zoom < 1.0 {
+                settings.insert("grain_grows".into(), (1.0 - zoom) as f32);
+            }
+        } else if moving && let Some(zoom) = f.num("textureZoom").filter(|&v| v > 0.0) {
             settings.insert("grain_grows".into(), (zoom as f32).clamp(0.0, 1.0));
         }
         let grain_orient = if older_grain {
