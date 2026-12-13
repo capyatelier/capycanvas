@@ -749,6 +749,20 @@ fn procreate_texturized_grain_keeps_moving_grain_settings_off() {
 }
 
 #[test]
+fn procreate_grain_depth_jitter_varies_depth_at_random() {
+    let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
+    let random_depth = |minimum: f64| {
+        let brush = procreate_brush_with(vec![("textureApplication", 0.0), ("grainDepth", 1.0), ("grainDepthMinimum", minimum), ("textureDepthTilt", 0.0), ("grainDepthJitter", 0.25)], &[("Grain.png", &grain)]);
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        snap.mappings.iter().find(|m| m.target == layer_core::BrushTarget::GrainDepth && m.sensor == layer_core::BrushSensor::Random).map(|m| (m.curve.sample(0.0) * m.output_scale + m.output_bias, m.curve.sample(1.0) * m.output_scale + m.output_bias))
+    };
+    let (low, high) = random_depth(0.0).unwrap();
+    assert!((low - 0.75).abs() < 1e-4 && (high - 1.0).abs() < 1e-4, "{low} {high}");
+    assert_eq!(random_depth(0.2), None);
+}
+
+#[test]
 fn procreate_opacity_stays_under_its_maximum() {
     let opacity = |fields| procreate_brush(fields).settings["opacity"];
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);

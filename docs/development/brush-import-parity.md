@@ -84,7 +84,7 @@ also limits what an import can reproduce:
 | Speed effects | **Silent.** Negative values, which thin or lighten fast strokes, are skipped | Keep speed effects that reduce size or opacity |
 | Separate touch and Apple Pencil settings | **Silent.** One set, preferring the Pencil's taper | Separate settings by input |
 | Shape | **Silent.** Random start sets the initial stroke direction. Partial or reversed rotation becomes full rotation or none. Roll and azimuth can turn the tip; lateral and lengthwise jitter import | Each shape setting |
-| Grain | **Silent.** Moving and fixed grain, scale, zoom, rotation and a new start position import. Filtering, finer movement settings and depth jitter are lost | Each grain setting |
+| Grain | **Silent.** Moving and fixed grain, scale, zoom, rotation and a new start position import. Filtering, finer movement settings and depth jitter, except on moving grain at full depth, are lost | Each grain setting |
 | Bleed and pen effects | **Silent.** Bleed is left off. Some pressure, tilt and roll effects on size, opacity and colour import; size and opacity keep their own pressure curves | Bleed and each effect |
 | Rendering modes | **Silent.** Six modes become four ways of overlapping dabs | Procreate's rendering modes |
 | Wet mix | Grade becomes charge depletion; reported. Blur jitter is dropped, **silent** | Procreate's wet mix |

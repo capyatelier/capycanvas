@@ -865,6 +865,15 @@ fn import_brush_in<R: Read + Seek>(
         };
         settings.insert("grain_placement".into(), placement as u8 as f32);
         let moving = placement == GrainPlacement::Moving;
+        if f.num("textureApplication") == Some(0.0)
+            && f.num("grainDepth") == Some(1.0)
+            && f.num("grainDepthMinimum") == Some(0.0)
+            && f.num("textureDepthTilt") == Some(0.0)
+            && f.curve("dynamicsPressureGrainDepthCurve").is_none()
+            && let Some(jitter) = f.num("grainDepthJitter").filter(|v| *v > 0.0 && *v <= 1.0)
+        {
+            settings.insert("grain_depth@random".into(), jitter as f32);
+        }
         if moving && let Some(zoom) = f.num("textureZoom").filter(|&v| v > 0.0) {
             settings.insert("grain_grows".into(), (zoom as f32).clamp(0.0, 1.0));
         }
