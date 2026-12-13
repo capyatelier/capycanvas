@@ -15,7 +15,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | --- | --- |
 | Pixel layers, groups, Pass Through, opacity, 24 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. |
 | Linear Dodge (Add) in a file PaintTool SAI saved last (EXIF Software, no Photoshop version record) | Add (Glow). |
-| Linear Dodge (Add) or Color Dodge with Transparency Shapes Layer off | Add (Glow) or Glow Dodge, with Fill folded into opacity. |
+| Linear Dodge (Add) or Color Dodge with Transparency Shapes Layer off | Add (Glow) or Glow Dodge with Fill as opacity; Opacity below 100% is folded in and reported. |
 | 8- and 16-bit RGB or Gray | Perceptual documents of the same depth. 16-bit samples are stored 0–65535. |
 | 32-bit | Float, Linear light. |
 | Adobe RGB, sRGB, Display P3, ProPhoto, no profile | The same working space; RGB with no profile is sRGB. |
@@ -53,8 +53,8 @@ Compare, flattened-preview, report and layer-note behaviour.
   transformed layer without stored pixels.
 - **Layer properties and blend modes.** All 28 Clip Studio blend modes map to
   Capy blend modes; Glow Dodge `10` and Add (Glow) `12` are written as Color
-  Dodge and Linear Dodge with Transparency Shapes Layer off, which import as
-  Glow Dodge and Add (Glow); unknown modes substitute with a report item. Opacity (`0..=256` scaled to `0..=255`),
+  Dodge and Linear Dodge with Transparency Shapes Layer off and their opacity
+  as Fill, which import as Glow Dodge and Add (Glow); unknown modes substitute with a report item. Opacity (`0..=256` scaled to `0..=255`),
   clipping, visibility, full and alpha locks (`LayerLock`), linked/disabled masks
   and palette color (`lclr`) carry over. Draft layers (`OutputAttribute != 0`)
   keep their visibility and report under Converted.

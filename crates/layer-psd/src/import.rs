@@ -1708,6 +1708,7 @@ impl TreeBuildContext<'_> {
             .and_then(|sd| sd.blend_mode)
             .unwrap_or(rec.blend_mode);
         let mut effects_info = inspect_layer_effects_and_blending(rec);
+        let transparency_shapes_off = effects_info.transparency_shapes_layer_off;
         let (mut blend, is_pass_through) = match self.classify_blend(divider_blend, &mut effects_info) {
             BlendClassification::PassThrough => (LayerBlend::PassThrough, true),
             BlendClassification::Exact(b) => (b, false),
@@ -1745,6 +1746,7 @@ impl TreeBuildContext<'_> {
             base_opacity,
             fill_opacity,
             blend,
+            transparency_shapes_off,
             occ_id,
             &name,
             hidden,
@@ -1867,6 +1869,7 @@ impl TreeBuildContext<'_> {
         let has_pixels = layer_has_stored_pixels(rec);
 
         let mut effects_info = inspect_layer_effects_and_blending(rec);
+        let transparency_shapes_off = effects_info.transparency_shapes_layer_off;
         let blend = match self.classify_blend(rec.blend_mode, &mut effects_info) {
             BlendClassification::Exact(b) => b,
             BlendClassification::PassThrough => LayerBlend::Normal,
@@ -1883,7 +1886,8 @@ impl TreeBuildContext<'_> {
 
         let base_opacity = f32::from(rec.opacity) / 255.0;
         let fill_opacity = f32::from(rec.fill_opacity()) / 255.0;
-        let opacity = self.resolve_opacity(base_opacity, fill_opacity, blend, occ_id, &name, hidden);
+        let opacity =
+            self.resolve_opacity(base_opacity, fill_opacity, blend, transparency_shapes_off, occ_id, &name, hidden);
 
         let has_text = rec.block(b"TySh").is_some() || rec.block(b"tySh").is_some();
         let has_smart = rec.block(b"SoLd").is_some()
@@ -2406,20 +2410,23 @@ impl TreeBuildContext<'_> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn resolve_opacity(
         &mut self,
         base_opacity: f32,
         fill_opacity: f32,
         blend: LayerBlend,
+        transparency_shapes_off: bool,
         occ_id: PortableId,
         name: &str,
         hidden: bool,
     ) -> f32 {
-        if fill_opacity >= 1.0 - 1e-4 {
-            return base_opacity.clamp(0.0, 1.0);
-        }
-        if matches!(blend, LayerBlend::AddGlow | LayerBlend::GlowDodge) && base_opacity >= 1.0 - 1e-4 {
+        let glow = matches!(blend, LayerBlend::AddGlow | LayerBlend::GlowDodge);
+        if glow && base_opacity >= 1.0 - 1e-4 {
             return fill_opacity.clamp(0.0, 1.0);
+        }
+        if fill_opacity >= 1.0 - 1e-4 && !(glow && transparency_shapes_off) {
+            return base_opacity.clamp(0.0, 1.0);
         }
         if is_special_fill_opacity_blend(blend) {
             self.report.push_layer(

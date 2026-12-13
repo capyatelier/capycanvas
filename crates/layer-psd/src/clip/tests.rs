@@ -839,6 +839,7 @@ fn clip_raster_tiles_masks_folders_blends_locks_and_preview_import() {
 
     let mut glow = TestLayer::base(5, "Glow Dodge");
     glow.composite = 10;
+    glow.opacity = 128;
     glow.render_mipmap = 12;
 
     let mut add_glow = TestLayer::base(6, "Add Glow");
@@ -885,7 +886,8 @@ fn clip_raster_tiles_masks_folders_blends_locks_and_preview_import() {
     }));
 
     let glow_occ = occs.iter().find(|o| o.name.as_ref() == "Glow Dodge").unwrap();
-    assert_eq!(glow_occ.blend, LayerBlend::GlowDodge);
+    assert_eq!((glow_occ.blend, glow_occ.opacity), (LayerBlend::GlowDodge, 128.0 / 255.0));
+    assert!(!outcome.report.items.iter().any(|i| i.kind == ReportKind::FillOpacityCombined));
     let add_occ = occs.iter().find(|o| o.name.as_ref() == "Add Glow").unwrap();
     assert_eq!(add_occ.blend, LayerBlend::AddGlow);
 

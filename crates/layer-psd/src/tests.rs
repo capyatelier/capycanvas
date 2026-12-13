@@ -446,6 +446,7 @@ fn linear_dodge_is_add_glow_only_in_files_paint_tool_sai_saved_last() {
     builder.begin_group(GroupSpec { blend_mode: BlendMode::LinearDodge, ..GroupSpec::new("Lights") });
     let mut light = LayerSpec::new("Light", 0, 0, 2, 2, PixelData::Rgba8(vec![128; 16]));
     light.blend_mode = BlendMode::LinearDodge;
+    light.opacity = 128;
     builder.push_layer(light);
     builder.end_group().unwrap();
     builder.composite(PixelData::Rgba8(vec![128; 16]));
@@ -468,7 +469,7 @@ fn linear_dodge_is_add_glow_only_in_files_paint_tool_sai_saved_last() {
 }
 
 #[test]
-fn dodges_with_transparency_shapes_off_import_as_glow_modes_with_fill_as_opacity() {
+fn dodges_with_transparency_shapes_off_import_as_glow_modes_with_fill_as_opacity_and_report_partial_opacity() {
     let mut builder = PsdBuilder::new(2, 2);
     for (name, blend_mode, opacity, fill) in
         [("Light", BlendMode::LinearDodge, 255, Some(128)), ("Spark", BlendMode::ColorDodge, 200, None)]
@@ -482,7 +483,8 @@ fn dodges_with_transparency_shapes_off_import_as_glow_modes_with_fill_as_opacity
     }
     builder.composite(PixelData::Rgba8(vec![128; 16]));
     let outcome = default_import(&builder.to_bytes().unwrap());
-    assert!(outcome.report.is_clean(), "{:?}", outcome.report.items);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (&i.kind, i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(&ReportKind::FillOpacityCombined, Some("Spark"))]);
     let mut layers: Vec<_> =
         outcome.document.artwork.occurrences.iter().map(|(_, _, o)| (o.name.to_string(), o.blend, o.opacity)).collect();
     layers.sort_by(|a, b| a.0.cmp(&b.0));

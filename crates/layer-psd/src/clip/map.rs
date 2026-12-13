@@ -1073,8 +1073,8 @@ fn build_layer_record(
         BitmapLookup::Absent => {}
     }
 
-    let (blend_mode, tsly_off) = map_blend_mode(layer.composite);
-    let opacity = clip_opacity(layer);
+    let (blend_mode, glow) = map_blend_mode(layer.composite);
+    let opacity = if glow { 255 } else { clip_opacity(layer) };
     let (locked_edit, locked_alpha) = ((layer.lock & 1) != 0, (layer.lock & 16) != 0);
     let mut flags = LayerFlags(0);
     flags.set_hidden(!is_visible(layer));
@@ -1092,7 +1092,7 @@ fn build_layer_record(
     let lspf = (u32::from(locked_edit) << 31) | u32::from(locked_alpha);
     blocks.push(TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec()));
     blocks.push(TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)));
-    if tsly_off { blocks.push(TaggedBlock::new(*b"tsly", vec![0, 0, 0, 0])); }
+    if glow { blocks.extend([TaggedBlock::transparency_shapes(false), TaggedBlock::fill_opacity(clip_opacity(layer))]); }
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
         if has_enabled_effect(ei, "EffectEdge") { extras.push(ClipLayerExtra::BorderEffect); }
