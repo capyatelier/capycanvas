@@ -35,6 +35,7 @@ pub trait PopupAck: Send + 'static {
 
 pub use ctk_render::{
     ChromeConfigure, ChromeOutput, CommitConfigure, CompiledPipeline, DevicePipelineCompiler, OutputPrimaries, OutputTransfer, PendingPipeline, PipelineCompiler,
+    RequestFeedback,
 };
 
 pub type DescribeSurface = std::sync::Arc<dyn Fn() + Send + Sync>;
@@ -54,6 +55,9 @@ pub trait CompositorPlatform: Send + 'static {
         false
     }
     fn composed_configure_committer(&self) -> Option<Arc<dyn ctk_render::CommitConfigure>> {
+        None
+    }
+    fn composed_presentation_feedback(&self) -> Option<Arc<dyn ctk_render::RequestFeedback>> {
         None
     }
     fn on_offscreen_present(

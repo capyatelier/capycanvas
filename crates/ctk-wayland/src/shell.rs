@@ -1663,6 +1663,14 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         }))
     }
 
+    fn composed_presentation_feedback(&self) -> Option<Arc<dyn ctk_runtime::platform::RequestFeedback>> {
+        let presentation = self.presentation.clone()?;
+        let (surface, qh) = (self.surface.clone(), self.qh.clone());
+        Some(Arc::new(move |seq| {
+            let _ = presentation.feedback(&surface, &qh, FeedbackTag { seq, popup_slot: None });
+        }))
+    }
+
     fn create_main_surface(&self, _instance: &wgpu::Instance) -> Result<wgpu::Surface<'static>, String> {
         Err("The canvas composes the UI into the window surface".into())
     }
@@ -1700,19 +1708,8 @@ impl CompositorPlatform for WaylandCompositorPlatform {
         let _ = self.surface.frame(&self.qh, ());
     }
 
-    fn request_main_presentation_feedback(&self, seq: u64) -> bool {
-        let Some(pres) = &self.presentation else {
-            return false;
-        };
-        let _ = pres.feedback(
-            &self.surface,
-            &self.qh,
-            FeedbackTag {
-                seq,
-                popup_slot: None,
-            },
-        );
-        true
+    fn request_main_presentation_feedback(&self, _seq: u64) -> bool {
+        false
     }
 
     fn set_popup_viewport(
@@ -3255,49 +3252,16 @@ impl Dispatch<WpPresentationFeedback, FeedbackTag> for ShellState {
                     }
                     return;
                 }
-                let pending = state
+                state.shared.main_frame_presented(tag.seq, presented_ns, u64::from(refresh), state.presentation_monotonic);
+            }
+            wp_presentation_feedback::Event::Discarded if tag.popup_slot.is_some() => {
+                state
                     .shared
                     .telemetry
-                    .pending_feedback
+                    .pending_popup_feedback
                     .lock()
                     .unwrap()
                     .remove(&tag.seq);
-                if state.presentation_monotonic {
-                    let target_present_ns = pending.as_ref().map_or(0, |m| m.target_present_ns);
-                    state.shared.compositor.observe_ui_presentation(
-                        presented_ns,
-                        u64::from(refresh),
-                        target_present_ns,
-                    );
-                }
-                if let Some(meta) = pending {
-                    state
-                        .shared
-                        .telemetry
-                        .window_frames
-                        .lock()
-                        .unwrap()
-                        .push(meta.into_sample(presented_ns));
-                }
-            }
-            wp_presentation_feedback::Event::Discarded => {
-                if tag.popup_slot.is_some() {
-                    state
-                        .shared
-                        .telemetry
-                        .pending_popup_feedback
-                        .lock()
-                        .unwrap()
-                        .remove(&tag.seq);
-                } else {
-                    state
-                        .shared
-                        .telemetry
-                        .pending_feedback
-                        .lock()
-                        .unwrap()
-                        .remove(&tag.seq);
-                }
             }
             _ => {}
         }

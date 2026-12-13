@@ -589,6 +589,7 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
             scale: frame.scale,
             corner_radius: frame.corner_radius,
             revision: frame.revision,
+            feedback: frame.feedback,
             lease: Some(Arc::new(frame)),
         })
     }
@@ -597,8 +598,9 @@ impl layer_canvas_host::composed::ComposedLayer for ComposedUi {
         pixel_rects(&self.0.damage_since(shown, frame.revision, [frame.texture.width(), frame.texture.height()]))
     }
 
-    fn commit_configure(&self, generation: u64, physical: [u32; 2]) {
-        self.0.commit_configure(generation, physical);
+    fn commit(&self, frame: &layer_canvas_host::composed::ComposedFrame, physical: [u32; 2]) {
+        self.0.commit_configure(frame.geometry, physical);
+        self.0.request_feedback(frame.feedback);
     }
 
     fn present_with(&self, present: Arc<dyn layer_canvas_host::composed::PresentLayer>) {

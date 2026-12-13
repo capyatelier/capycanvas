@@ -4,7 +4,7 @@ use crate::presentation::TexelPipeline;
 use crate::SurfaceColorSpace;
 use ctk_scene::{PixelRect, Rect, SceneTransaction};
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const CHROME_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
@@ -29,6 +29,7 @@ pub struct ChromeFrame {
     pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<PixelRect>,
+    pub feedback: u64,
     lease: Option<Arc<ChromeLease>>,
 }
 
@@ -122,8 +123,13 @@ pub trait CommitConfigure: Fn(u32, [u32; 2]) + ctk_loop::MaybeSend + ctk_loop::M
 
 impl<F: Fn(u32, [u32; 2]) + ctk_loop::MaybeSend + ctk_loop::MaybeSync> CommitConfigure for F {}
 
+pub trait RequestFeedback: Fn(u64) + ctk_loop::MaybeSend + ctk_loop::MaybeSync {}
+
+impl<F: Fn(u64) + ctk_loop::MaybeSend + ctk_loop::MaybeSync> RequestFeedback for F {}
+
 type Present = Arc<dyn PresentChrome>;
 type Committer = Arc<dyn CommitConfigure>;
+type FeedbackRequester = Arc<dyn RequestFeedback>;
 
 #[derive(Clone)]
 pub struct CanvasGpu {
@@ -153,6 +159,8 @@ pub struct ComposedChrome {
     present: Mutex<Option<Present>>,
     pending_configure: Mutex<Option<ChromeConfigure>>,
     configure_committer: Mutex<Option<Committer>>,
+    feedback_requester: Mutex<Option<FeedbackRequester>>,
+    next_feedback: AtomicU64,
     canvas_gpu: Mutex<CanvasGpuOpening>,
 }
 
@@ -192,6 +200,19 @@ impl ComposedChrome {
     pub fn set_canvas_hidden(&self, hidden: bool) { self.canvas_hidden.store(hidden, Ordering::Release); }
     pub fn canvas_hidden(&self) -> bool { self.canvas_hidden.load(Ordering::Acquire) }
     pub fn set_configure_committer(&self, committer: Committer) { *self.configure_committer.lock().unwrap() = Some(committer); }
+    pub fn set_feedback_requester(&self, requester: FeedbackRequester) { *self.feedback_requester.lock().unwrap() = Some(requester); }
+
+    pub fn time_next_publish(&self, seq: u64) -> bool {
+        let timed = self.feedback_requester.lock().unwrap().is_some();
+        if timed { self.next_feedback.store(seq, Ordering::Release); }
+        timed
+    }
+
+    pub fn request_feedback(&self, seq: u64) {
+        if seq == 0 { return; }
+        let requester = self.feedback_requester.lock().unwrap().clone();
+        if let Some(request) = requester { request(seq); }
+    }
 
     pub fn commit_configure(&self, generation: u64, physical: [u32; 2]) -> bool {
         let ready = {
@@ -269,7 +290,8 @@ impl ComposedChrome {
             let generation = slots.generation;
             let resized = slots.frame.as_ref().is_none_or(|(shown, frame)| *shown != generation || frame.physical != physical);
             let revision = slots.frame.as_ref().map_or(1, |(_, frame)| frame.revision + 1);
-            slots.frame = Some((generation, ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage, lease: None }));
+            let feedback = self.next_feedback.swap(0, Ordering::AcqRel);
+            slots.frame = Some((generation, ChromeFrame { texture: texture.clone(), geometry, physical, scale, corner_radius, revision, coverage, feedback, lease: None }));
             slots.newest = slots.textures.iter().position(|slot| slot == texture);
             let full = PixelRect { x: 0, y: 0, width: texture.width(), height: texture.height() };
             if slots.damage.len() == DAMAGE_HISTORY { slots.damage.pop_front(); }

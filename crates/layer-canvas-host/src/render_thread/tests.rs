@@ -3120,7 +3120,7 @@ impl PublishedLayer {
         {
             let mut frame = self.frame.lock().unwrap();
             let revision = frame.as_ref().map_or(1, |frame| frame.revision + 1);
-            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), lease: None });
+            *frame = Some(ComposedFrame { texture: texture.clone(), geometry, physical, scale, corner_radius: 15.0, revision, coverage: Vec::new(), feedback: 0, lease: None });
         }
         let present = self.present.lock().unwrap().clone();
         if let Some(present) = present { present(); }
@@ -3286,8 +3286,8 @@ fn a_composed_canvas_crops_bucketed_ui_alone_and_waits_before_presenting_resized
         fn composes(&self) -> bool { true }
         fn latest(&self) -> Option<ComposedFrame> { self.inner.latest() }
         fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
-        fn commit_configure(&self, generation: u64, physical: [u32; 2]) {
-            self.events.lock().unwrap().push(format!("ack:{generation}:{physical:?}"));
+        fn commit(&self, frame: &ComposedFrame, physical: [u32; 2]) {
+            self.events.lock().unwrap().push(format!("ack:{}:{physical:?}", frame.geometry));
         }
         fn present_with(&self, present: Arc<dyn PresentLayer>) { self.inner.present_with(present); }
         fn overlay(&self, d: &wgpu::Device, f: wgpu::TextureFormat, c: layer_render_wgpu::SdrSurfaceColor, t: u32) -> Box<dyn ComposedOverlay> {

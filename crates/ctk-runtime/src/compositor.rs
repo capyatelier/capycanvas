@@ -244,7 +244,8 @@ impl CompositorTarget {
     fn time_next_present(&self, seq: u64) -> bool {
         match self {
             Self::Surface(surface) => time_hal_ui_present(surface, seq),
-            Self::Offscreen { .. } | Self::Composed { .. } => false,
+            Self::Composed { chrome } => chrome.time_next_publish(seq),
+            Self::Offscreen { .. } => false,
         }
     }
 
@@ -1094,6 +1095,9 @@ impl<App: CtkApp> CompositorLoop<App> {
             if platform.composes_chrome() {
                 if let Some(committer) = platform.composed_configure_committer() {
                     shared.composed_chrome.set_configure_committer(committer);
+                }
+                if let Some(request) = platform.composed_presentation_feedback() {
+                    shared.composed_chrome.set_feedback_requester(request_until_presented(&shared.telemetry, request));
                 }
                 (
                     canvas_gpu.ok_or("The canvas GPU is not open")?,
@@ -1976,6 +1980,15 @@ fn register_main_presentation_feedback(
     }
 }
 
+fn request_until_presented(telemetry: &Arc<SharedTelemetry>, request: Arc<dyn ctk_render::RequestFeedback>) -> Arc<dyn ctk_render::RequestFeedback> {
+    let telemetry = Arc::clone(telemetry);
+    Arc::new(move |seq| {
+        if telemetry.pending_feedback.lock().unwrap().contains_key(&seq) {
+            request(seq);
+        }
+    })
+}
+
 fn register_popup_presentation_feedback(
     telemetry: &SharedTelemetry,
     platform: &dyn CompositorPlatform,
@@ -2577,6 +2590,51 @@ mod tests {
         shared.record_presented(11_111_111, [presented], []);
         assert!(shared.telemetry.pending_feedback.lock().unwrap().is_empty());
         assert_eq!(shared.telemetry.window_frames.lock().unwrap().last().map(|frame| frame.presented_ns), Some(90_000_000));
+    }
+
+    #[test]
+    fn a_composed_ui_frame_is_timed_by_the_first_commit_that_presents_it() {
+        let shared = crate::state::RuntimeCore::default();
+        let requested = Arc::new(std::sync::Mutex::new(Vec::new()));
+        shared.composed_chrome.set_feedback_requester(request_until_presented(&shared.telemetry, {
+            let requested = Arc::clone(&requested);
+            Arc::new(move |seq| requested.lock().unwrap().push(seq))
+        }));
+        let untracked = ScriptedFeedbackPlatform {
+            telemetry: shared.telemetry.clone(),
+            register: false,
+            deliver_immediately_at: None,
+        };
+        let register = |input_ns: u64| {
+            let mut timed = 0;
+            register_main_presentation_feedback(&shared.telemetry, &untracked, sample_meta(input_ns, input_ns + 1_000_000), |seq| {
+                timed = seq;
+                shared.composed_chrome.time_next_publish(seq)
+            });
+            timed
+        };
+
+        let samples = || shared.telemetry.window_frames.lock().unwrap().iter().map(|frame| (frame.newest_input_ns, frame.presented_ns)).collect::<Vec<_>>();
+        let first = register(10_000_000);
+        assert!(requested.lock().unwrap().is_empty(), "rendering a UI frame requests no feedback before a commit shows it");
+        shared.composed_chrome.request_feedback(first);
+        shared.composed_chrome.request_feedback(first);
+        let second = register(20_000_000);
+        shared.composed_chrome.request_feedback(second);
+        shared.composed_chrome.request_feedback(second);
+        shared.main_frame_presented(first, 30_000_000, 8_333_333, true);
+        shared.composed_chrome.request_feedback(first);
+        shared.main_frame_presented(second, 40_000_000, 8_333_333, true);
+        assert_eq!(*requested.lock().unwrap(), [first, first, second, second], "every commit asks until one presents the frame");
+        assert_eq!(samples(), [(10_000_000, 30_000_000), (20_000_000, 40_000_000)], "a replaced commit loses neither frame");
+
+        let superseded = register(50_000_000);
+        let shown = register(0);
+        shared.composed_chrome.request_feedback(shown);
+        shared.main_frame_presented(shown, 60_000_000, 8_333_333, true);
+        assert!(!requested.lock().unwrap().contains(&superseded));
+        assert!(shared.telemetry.pending_feedback.lock().unwrap().is_empty(), "a presented frame retires every older one");
+        assert_eq!(samples().last(), Some(&(50_000_000, 60_000_000)), "the shown frame carries the input of the frame it replaced");
     }
 
     #[test]

@@ -11,6 +11,7 @@ pub struct ComposedFrame {
     pub corner_radius: f32,
     pub revision: u64,
     pub coverage: Vec<[u32; 4]>,
+    pub feedback: u64,
     pub lease: Option<Arc<dyn FrameLease>>,
 }
 
@@ -34,7 +35,7 @@ pub trait ComposedLayer: MaybeSend + MaybeSync {
     fn canvas_hidden(&self) -> bool { false }
     fn latest(&self) -> Option<ComposedFrame>;
     fn damage_since(&self, shown: u64, frame: &ComposedFrame) -> Vec<[u32; 4]>;
-    fn commit_configure(&self, _generation: u64, _physical: [u32; 2]) {}
+    fn commit(&self, _frame: &ComposedFrame, _physical: [u32; 2]) {}
     fn present_with(&self, present: Arc<dyn PresentLayer>);
     fn overlay(&self, device: &wgpu::Device, format: wgpu::TextureFormat, color: SdrSurfaceColor, quarter_turns: u32) -> Box<dyn ComposedOverlay>;
     fn canvas_gpu_opened(&self, adapter: &wgpu::Adapter, device: &wgpu::Device, queue: &wgpu::Queue);

@@ -665,6 +665,21 @@ impl Default for SharedTelemetry {
     }
 }
 
+impl SharedTelemetry {
+    fn take_presented_frame(&self, seq: u64) -> Option<PendingFrameMeta> {
+        let mut pending = self.pending_feedback.lock().unwrap();
+        let mut meta = pending.remove(&seq)?;
+        pending.retain(|&queued, superseded| {
+            if queued > seq {
+                return true;
+            }
+            meta.newest_input_ns = meta.newest_input_ns.max(superseded.newest_input_ns);
+            false
+        });
+        Some(meta)
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct DirectScrollState {
     scene_seq: u64,
@@ -1019,6 +1034,16 @@ impl RuntimeCore {
 
     pub fn record_frame_target(&self, target: FrameTarget) {
         self.compositor.ui_clock.observe_target(target);
+    }
+
+    pub fn main_frame_presented(&self, seq: u64, presented_ns: u64, refresh_ns: u64, monotonic: bool) {
+        let meta = self.telemetry.take_presented_frame(seq);
+        if monotonic {
+            self.compositor.observe_ui_presentation(presented_ns, refresh_ns, meta.as_ref().map_or(0, |meta| meta.target_present_ns));
+        }
+        if let Some(meta) = meta {
+            self.telemetry.window_frames.lock().unwrap().push(meta.into_sample(presented_ns));
+        }
     }
 
     pub fn record_presented(
