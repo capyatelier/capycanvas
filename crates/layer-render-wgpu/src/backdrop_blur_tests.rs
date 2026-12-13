@@ -342,6 +342,31 @@ fn published_blur_maps_unrotated_chrome_pixels_on_rotated_surfaces() {
 }
 
 #[test]
+fn published_blur_changes_use_unrotated_chrome_pixels() {
+    let size = [512, 256];
+    let r = document(size);
+    let logical = region([16., 16., 48., 32.], [4.; 4]);
+    for turns in 0..4 {
+        let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
+        let surface = texture(&r, buffer);
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_surface_rotation(turns);
+        presenter.set_backdrop(&r, std::slice::from_ref(&logical), Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, 0.), [0., 0., 0., 1.]).unwrap();
+        let changes = presenter.take_backdrop_changes();
+        assert!(!changes.is_empty(), "turn {turns}: the first blur publishes its work");
+        let [x, y, w, h] = logical.bounds;
+        for [cx, cy, cw, ch] in &changes {
+            assert!(cx + cw <= size[0] && cy + ch <= size[1], "turn {turns}: change {:?} leaves the unrotated chrome", [cx, cy, cw, ch]);
+        }
+        assert!(changes.iter().any(|&[cx, cy, cw, ch]| {
+            (cx as f32) < x + w && x < (cx + cw) as f32 && (cy as f32) < y + h && y < (cy + ch) as f32
+        }), "turn {turns}: no change {changes:?} reaches the glass at {:?}", logical.bounds);
+    }
+}
+
+#[test]
 fn regions_follow_the_surface_rotation() {
     let logical = region([10., 5., 20., 10.], [1., 2., 3., 4.]);
     let size = [100., 50.];

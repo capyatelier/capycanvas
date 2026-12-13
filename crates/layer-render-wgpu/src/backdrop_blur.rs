@@ -391,7 +391,14 @@ impl BackdropBlur {
     }
 
     pub fn take_changes(&mut self) -> Vec<PixelRect> {
-        std::mem::take(&mut self.changed)
+        let (turns, [width, height]) = (self.turns, self.extent);
+        std::mem::take(&mut self.changed).into_iter().map(|r| match turns {
+            1 => PixelRect::new(r.min_y(), width.saturating_sub(r.max_x()), r.max_y(), width.saturating_sub(r.min_x())),
+            2 => PixelRect::new(width.saturating_sub(r.max_x()), height.saturating_sub(r.max_y()),
+                width.saturating_sub(r.min_x()), height.saturating_sub(r.min_y())),
+            3 => PixelRect::new(height.saturating_sub(r.max_y()), r.min_x(), height.saturating_sub(r.min_y()), r.max_x()),
+            _ => r,
+        }).collect()
     }
 
     pub fn cached(&self) -> Option<(&wgpu::Texture, Affine)> {
