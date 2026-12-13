@@ -18,7 +18,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | 32-bit | Float, Linear light. |
 | Adobe RGB, sRGB, Display P3, ProPhoto, no profile | The same working space; RGB with no profile is sRGB. |
 | Other RGB profiles, CMYK and Lab with a profile | Converted ("colors may shift"). CMYK without a profile is refused per the [color policy](../ui/color-management.md). |
-| Adjustment layers | The Capy filter of the same kind, with converted settings. Curves, Hue/Saturation and legacy Brightness/Contrast are reported as close matches. |
+| Adjustment layers | The Capy filter of the same kind, with converted settings. Curves, Hue/Saturation, Brightness/Contrast, Posterize, Threshold, Color Lookup, Exposure, Vibrance, Color Balance, tinted Black & White, Photo Filter, Selective Color and Gradient Map are reported as close matches. |
 | An adjustment clipped to a run | Isolated groups: the base and members below it, then the adjustment, with later members clipped to the outer group. |
 | Pass Through with Fill below 100%, styles, Blend If, or as a clip base holding an adjustment | An isolated group. |
 | Fill layer as a clip base | Wrapped in an isolated group. |

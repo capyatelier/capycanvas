@@ -502,6 +502,41 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_COLOR_LOOKUP),
             String::new(),
         ),
+        ImportReportKind::CloseMatchExposure => (
+            "close_match_exposure".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_EXPOSURE),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchVibrance => (
+            "close_match_vibrance".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_VIBRANCE),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchColorBalance => (
+            "close_match_color_balance".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_COLOR_BALANCE),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchBlackWhite => (
+            "close_match_black_white".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_BLACK_WHITE),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchPhotoFilter => (
+            "close_match_photo_filter".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_PHOTO_FILTER),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchGradientMap => (
+            "close_match_gradient_map".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_GRADIENT_MAP),
+            String::new(),
+        ),
+        ImportReportKind::CloseMatchSelectiveColor => (
+            "close_match_selective_color".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_SELECTIVE_COLOR),
+            String::new(),
+        ),
         ImportReportKind::AdjustmentRangeClamped { adjustment } => (
             "adjustment_range_clamped".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_ADJUSTMENT_CLAMPED),

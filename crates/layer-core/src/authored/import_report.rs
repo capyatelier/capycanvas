@@ -200,6 +200,13 @@ pub enum ImportReportKind {
     CloseMatchPosterize,
     CloseMatchThreshold,
     CloseMatchColorLookup,
+    CloseMatchExposure,
+    CloseMatchVibrance,
+    CloseMatchColorBalance,
+    CloseMatchBlackWhite,
+    CloseMatchPhotoFilter,
+    CloseMatchGradientMap,
+    CloseMatchSelectiveColor,
     AdjustmentRangeClamped {
         adjustment: String,
     },
@@ -260,6 +267,13 @@ impl ImportReportKind {
             | Self::CloseMatchPosterize
             | Self::CloseMatchThreshold
             | Self::CloseMatchColorLookup
+            | Self::CloseMatchExposure
+            | Self::CloseMatchVibrance
+            | Self::CloseMatchColorBalance
+            | Self::CloseMatchBlackWhite
+            | Self::CloseMatchPhotoFilter
+            | Self::CloseMatchGradientMap
+            | Self::CloseMatchSelectiveColor
             | Self::AdjustmentRangeClamped { .. }
             | Self::DamagedLayersSalvaged => ImportReportGroup::Converted,
         }
@@ -518,6 +532,27 @@ impl ImportReportKind {
             Self::CloseMatchColorLookup => {
                 map.insert("kind".into(), "close_match_color_lookup".into());
             }
+            Self::CloseMatchExposure => {
+                map.insert("kind".into(), "close_match_exposure".into());
+            }
+            Self::CloseMatchVibrance => {
+                map.insert("kind".into(), "close_match_vibrance".into());
+            }
+            Self::CloseMatchColorBalance => {
+                map.insert("kind".into(), "close_match_color_balance".into());
+            }
+            Self::CloseMatchBlackWhite => {
+                map.insert("kind".into(), "close_match_black_white".into());
+            }
+            Self::CloseMatchPhotoFilter => {
+                map.insert("kind".into(), "close_match_photo_filter".into());
+            }
+            Self::CloseMatchGradientMap => {
+                map.insert("kind".into(), "close_match_gradient_map".into());
+            }
+            Self::CloseMatchSelectiveColor => {
+                map.insert("kind".into(), "close_match_selective_color".into());
+            }
             Self::AdjustmentRangeClamped { adjustment } => {
                 map.insert("kind".into(), "adjustment_range_clamped".into());
                 map.insert("adjustment".into(), adjustment.clone().into());
@@ -624,6 +659,13 @@ impl ImportReportKind {
             "close_match_posterize" => Self::CloseMatchPosterize,
             "close_match_threshold" => Self::CloseMatchThreshold,
             "close_match_color_lookup" => Self::CloseMatchColorLookup,
+            "close_match_exposure" => Self::CloseMatchExposure,
+            "close_match_vibrance" => Self::CloseMatchVibrance,
+            "close_match_color_balance" => Self::CloseMatchColorBalance,
+            "close_match_black_white" => Self::CloseMatchBlackWhite,
+            "close_match_photo_filter" => Self::CloseMatchPhotoFilter,
+            "close_match_gradient_map" => Self::CloseMatchGradientMap,
+            "close_match_selective_color" => Self::CloseMatchSelectiveColor,
             "adjustment_range_clamped" => Self::AdjustmentRangeClamped {
                 adjustment: req_str("adjustment")?,
             },
@@ -1677,6 +1719,25 @@ mod tests {
             open(backing, ProjectLimits::default(), &AtomicBool::new(false)).unwrap(),
             OpenOutcome::Candidate { .. }
         ));
+    }
+
+    #[test]
+    fn adjustment_close_matches_keep_their_wire_ids() {
+        for (kind, wire) in [
+            (ImportReportKind::CloseMatchExposure, "close_match_exposure"),
+            (ImportReportKind::CloseMatchVibrance, "close_match_vibrance"),
+            (ImportReportKind::CloseMatchColorBalance, "close_match_color_balance"),
+            (ImportReportKind::CloseMatchBlackWhite, "close_match_black_white"),
+            (ImportReportKind::CloseMatchPhotoFilter, "close_match_photo_filter"),
+            (ImportReportKind::CloseMatchGradientMap, "close_match_gradient_map"),
+            (ImportReportKind::CloseMatchSelectiveColor, "close_match_selective_color"),
+        ] {
+            let mut map = Map::new();
+            kind.encode_into(&mut map);
+            assert_eq!(map["kind"], wire);
+            assert_eq!(kind.group(), ImportReportGroup::Converted);
+            assert_eq!(ImportReportKind::decode_from_map(&map).unwrap(), Some(kind));
+        }
     }
 
     #[test]

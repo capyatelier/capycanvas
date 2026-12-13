@@ -700,6 +700,12 @@ fn all_16_adjustments_and_fills_map_with_expected_report_kinds() {
             .with("tintColor", DVal::Descriptor(rgb_desc(225.0, 211.0, 179.0))),
     )
     .to_bytes();
+    let blwh_untinted = VersionedDescriptor::new(
+        Descriptor::new("null")
+            .with("Rd  ", DVal::Integer(50))
+            .with("useTint", DVal::Boolean(false)),
+    )
+    .to_bytes();
 
     let mut phfl_data = vec![0, 3];
     for v in [15548i32, 12029, 0] {
@@ -826,19 +832,21 @@ fn all_16_adjustments_and_fills_map_with_expected_report_kinds() {
         ("BCModern", TaggedBlock::new(*b"CgEd", cged_modern), Some("brightness_contrast"), Some(ReportKind::CloseMatchBrightnessContrast), false),
         ("BCLegacy", psd_format::adjust::brightness_contrast_block(10, 5), Some("brightness_contrast"), Some(ReportKind::CloseMatchLegacyBrightnessContrast), false),
         ("BCExtended", TaggedBlock::new(*b"CgEd", cged_extended), None, Some(ReportKind::UnsupportedAdjustment { key: "CgEd".into() }), false),
-        ("Exposure", psd_format::adjust::exposure_block(1.0, 0.05, 1.2), Some("exposure"), None, false),
-        ("Vibrance", TaggedBlock::new(*b"vibA", vib_data), Some("vibrance"), None, false),
+        ("Exposure", psd_format::adjust::exposure_block(1.0, 0.05, 1.2), Some("exposure"), Some(ReportKind::CloseMatchExposure), false),
+        ("ExposureNeutral", psd_format::adjust::exposure_block(0.0, 0.0, 1.0), Some("exposure"), None, false),
+        ("Vibrance", TaggedBlock::new(*b"vibA", vib_data), Some("vibrance"), Some(ReportKind::CloseMatchVibrance), false),
         ("HueSat", psd_format::adjust::hue_saturation_block(15, 20, -5), Some("hue_saturation"), Some(ReportKind::CloseMatchHueSaturation), false),
-        ("ColorBalance", TaggedBlock::new(*b"blnc", blnc_data), Some("color_balance"), None, false),
-        ("BlackWhite", TaggedBlock::new(*b"blwh", blwh_data), Some("black_white"), None, false),
-        ("PhotoFilter", TaggedBlock::new(*b"phfl", phfl_data), Some("photo_filter"), None, false),
+        ("ColorBalance", TaggedBlock::new(*b"blnc", blnc_data), Some("color_balance"), Some(ReportKind::CloseMatchColorBalance), false),
+        ("BlackWhite", TaggedBlock::new(*b"blwh", blwh_data), Some("black_white"), Some(ReportKind::CloseMatchBlackWhite), false),
+        ("BlackWhiteUntinted", TaggedBlock::new(*b"blwh", blwh_untinted), Some("black_white"), None, false),
+        ("PhotoFilter", TaggedBlock::new(*b"phfl", phfl_data), Some("photo_filter"), Some(ReportKind::CloseMatchPhotoFilter), false),
         ("ChannelMixer", TaggedBlock::new(*b"mixr", mixr_data), Some("channel_mixer"), None, false),
         ("ColorLookup", TaggedBlock::new(*b"clrL", clrl_data), Some("color_lookup"), None, false),
         ("Invert", TaggedBlock::new(*b"nvrt", Vec::new()), Some("invert"), None, false),
         ("Posterize", TaggedBlock::new(*b"post", 4u16.to_be_bytes().to_vec()), Some("posterize"), Some(ReportKind::CloseMatchPosterize), false),
         ("Threshold", TaggedBlock::new(*b"thrs", 128u16.to_be_bytes().to_vec()), Some("threshold"), Some(ReportKind::CloseMatchThreshold), false),
-        ("GradientMap", TaggedBlock::new(*b"grdm", grdm_data), Some("gradient_map"), None, false),
-        ("SelectiveColor", TaggedBlock::new(*b"selc", selc_data), Some("selective_color"), None, false),
+        ("GradientMap", TaggedBlock::new(*b"grdm", grdm_data), Some("gradient_map"), Some(ReportKind::CloseMatchGradientMap), false),
+        ("SelectiveColor", TaggedBlock::new(*b"selc", selc_data), Some("selective_color"), Some(ReportKind::CloseMatchSelectiveColor), false),
         ("SolidColor", soco_block(255.0, 128.0, 0.0), Some("solid_color"), None, false),
         ("GradientLinear", TaggedBlock::new(*b"GdFl", gdfl_linear), Some("gradient_fill"), None, false),
         ("GradientAngle", TaggedBlock::new(*b"GdFl", gdfl_angle), None, Some(ReportKind::GradientFillAsPixels), true),

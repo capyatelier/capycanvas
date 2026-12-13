@@ -683,6 +683,9 @@ fn parse_exposure(rec: &LayerRecord, canvas_size: [u32; 2]) -> AdjustmentParseRe
     let _ = fx.set("offset", EffectValue::Number(offset));
     let _ = fx.set("gamma", EffectValue::Number(gamma));
     let mut notes = Vec::new();
+    if exposure != 0.0 || offset != 0.0 || gamma != 1.0 {
+        notes.push(ReportKind::CloseMatchExposure);
+    }
     if clamped {
         notes.push(ReportKind::AdjustmentRangeClamped {
             adjustment: "Exposure".into(),
@@ -724,6 +727,9 @@ fn parse_vibrance(rec: &LayerRecord, canvas_size: [u32; 2]) -> AdjustmentParseRe
     let _ = fx.set("saturation", EffectValue::Number(saturation));
     let _ = fx.set("protect_skin", EffectValue::Toggle(true));
     let mut notes = Vec::new();
+    if vibrance != 0.0 || saturation != 0.0 {
+        notes.push(ReportKind::CloseMatchVibrance);
+    }
     if clamped {
         notes.push(ReportKind::AdjustmentRangeClamped {
             adjustment: "Vibrance".into(),
@@ -826,6 +832,7 @@ fn parse_color_balance(rec: &LayerRecord, canvas_size: [u32; 2]) -> AdjustmentPa
         });
     };
     let mut clamped = false;
+    let mut neutral = true;
     let keys = [
         "shadows_red",
         "shadows_green",
@@ -840,10 +847,14 @@ fn parse_color_balance(rec: &LayerRecord, canvas_size: [u32; 2]) -> AdjustmentPa
     for (idx, key) in keys.iter().enumerate() {
         let raw = f32::from(i16::from_be_bytes([d[idx * 2], d[idx * 2 + 1]]));
         let val = clamp_track(raw, -100.0, 100.0, &mut clamped);
+        neutral &= val == 0.0;
         let _ = fx.set(key, EffectValue::Number(val));
     }
     let _ = fx.set("preserve_luminance", EffectValue::Toggle(d[18] != 0));
     let mut notes = Vec::new();
+    if !neutral {
+        notes.push(ReportKind::CloseMatchColorBalance);
+    }
     if clamped {
         notes.push(ReportKind::AdjustmentRangeClamped {
             adjustment: "Color Balance".into(),
@@ -894,6 +905,9 @@ fn parse_black_white(
         let _ = fx.set("tint_color", EffectValue::Color(color));
     }
     let mut notes = Vec::new();
+    if use_tint {
+        notes.push(ReportKind::CloseMatchBlackWhite);
+    }
     if clamped {
         notes.push(ReportKind::AdjustmentRangeClamped {
             adjustment: "Black & White".into(),
@@ -987,6 +1001,9 @@ fn parse_photo_filter(
     let _ = fx.set("density", EffectValue::Number(density));
     let _ = fx.set("preserve_luminance", EffectValue::Toggle(preserve));
     let mut notes = Vec::new();
+    if density > 0.0 {
+        notes.push(ReportKind::CloseMatchPhotoFilter);
+    }
     if clamped {
         notes.push(ReportKind::AdjustmentRangeClamped {
             adjustment: "Photo Filter".into(),
@@ -1473,16 +1490,21 @@ fn parse_selective_color(rec: &LayerRecord, canvas_size: [u32; 2]) -> Adjustment
     ];
     let inks = ["cyan", "magenta", "yellow", "black"];
     let mut clamped = false;
+    let mut neutral = true;
     for (page_idx, page) in pages.iter().enumerate() {
         let base = 4 + (page_idx + 1) * 8;
         for (ink_idx, ink) in inks.iter().enumerate() {
             let off = base + ink_idx * 2;
             let raw = f32::from(i16::from_be_bytes([d[off], d[off + 1]]));
             let val = clamp_track(raw, -100.0, 100.0, &mut clamped);
+            neutral &= val == 0.0;
             let _ = fx.set(&format!("{page}_{ink}"), EffectValue::Number(val));
         }
     }
     let mut notes = Vec::new();
+    if !neutral {
+        notes.push(ReportKind::CloseMatchSelectiveColor);
+    }
     if clamped {
         notes.push(ReportKind::AdjustmentRangeClamped {
             adjustment: "Selective Color".into(),
@@ -1794,7 +1816,7 @@ fn parse_gradient_map(
             key: "grdm".into(),
         });
     }
-    finish_effect(fx, canvas_size, Vec::new(), b"grdm")
+    finish_effect(fx, canvas_size, vec![ReportKind::CloseMatchGradientMap], b"grdm")
 }
 
 fn parse_binary_grdm(
