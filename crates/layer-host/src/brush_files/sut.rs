@@ -232,10 +232,16 @@ type TipCacheEntry = (String, u32, u32, bool);
 type TexCacheEntry = (String, u32, u32, bool);
 
 fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
-    let blobs: Vec<&[u8]> = table.rows.iter()
-        .filter(|r| r.iter().any(|v| v.as_text().is_some_and(|t| t.contains(key))))
-        .flat_map(|r| r.iter().filter_map(Value::as_blob))
-        .collect();
+    let column = |name: &str| table.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
+    let exact: Vec<&[u8]> = column("OriginalPath").zip(column("FileData")).map_or_else(Vec::new, |(path, data)| {
+        table.rows.iter().filter(|r| r.get(path).and_then(Value::as_text) == Some(key)).filter_map(|r| r.get(data).and_then(Value::as_blob)).collect()
+    });
+    let blobs: Vec<&[u8]> = if exact.is_empty() {
+        table.rows.iter()
+            .filter(|r| r.iter().any(|v| v.as_text().is_some_and(|t| t.contains(key))))
+            .flat_map(|r| r.iter().filter_map(Value::as_blob))
+            .collect()
+    } else { exact };
     if blobs.is_empty() { return None; }
     let (mut thumb, mut layer_size) = (None, None);
     for files in blobs.iter().filter_map(|b| tar_files(b)) {

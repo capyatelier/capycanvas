@@ -488,8 +488,12 @@ fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables
 }
 
 fn sut_with_material(layer: &[u8], texture: bool) -> Vec<u8> {
+    sut_with_materials(&[("0:data:full-tip", layer)], texture)
+}
+
+fn sut_with_materials(layers: &[(&str, &[u8])], texture: bool) -> Vec<u8> {
     let preview = layer_core::tip_masks::encode_tip_png(16, 16, &[40; 256]).unwrap();
-    let material = make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", layer)]);
+    let materials = layers.iter().map(|&(path, layer)| vec![SqlValue::Text(path.into()), SqlValue::Blob(make_tar(&[("thumbnail/thumbnail.png", &preview), ("data/material_0.layer", layer)]))]).collect();
     let mut pattern = vec![0u8; 6];
     pattern.extend(utf16le("0:data:full-tip"));
     pattern.extend([0, 0]);
@@ -508,7 +512,7 @@ fn sut_with_material(layer: &[u8], texture: bool) -> Vec<u8> {
         (
             "MaterialFile",
             "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
-            vec![vec![SqlValue::Text("0:data:full-tip".into()), SqlValue::Blob(material)]],
+            materials,
         ),
     ])
 }
@@ -533,6 +537,17 @@ fn clip_studio_tips_come_from_the_full_size_material_behind_the_preview() {
     let tight = sut.len() as u64 + 3 * layer.len() as u64 + (1 << 20) + 3 * 300 * 200 - 1;
     assert_eq!(imported_tip(&sut, &mut BrushJobBudget::for_process().with_max_bytes(tight)).0, 16, "a material too large for the job's memory keeps its preview");
     assert_eq!(imported_tip(&sut, &mut BrushJobBudget::for_process().with_max_bytes(tight + 1)).0, 300);
+}
+
+#[test]
+fn clip_studio_materials_come_from_their_own_path() {
+    let (longer, own) = (clip_material_layer(64, 64, 64, 0), clip_material_layer(128, 128, 128, 0));
+    let layers: [(&str, &[u8]); 2] = [("0:data:full-tip-2", &longer), ("0:data:full-tip", &own)];
+    assert_eq!(imported_tip(&sut_with_materials(&layers, false), &mut BrushJobBudget::for_process()).0, 128);
+    let read = read_sut(&sut_with_materials(&layers, true), "paper.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let Some(SavedBrushTexture::Image { asset }) = &read.manifest.brushes[0].texture else { panic!() };
+    let id = layer_core::paper::paper_id_from_asset(asset).unwrap();
+    assert_eq!(stored_paper(id, &read.assets[&(BrushAssetKind::Texture, id.into())]).unwrap().extent, [128, 128]);
 }
 
 #[test]
