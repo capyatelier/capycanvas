@@ -149,7 +149,7 @@ impl PsdFile {
                 image_data: ImageData::new(Compression::Raw, Vec::new()),
                 write_as_psb: false,
             };
-            file.read_merged_section(&mut r, false, None, |_| false, &NOT_CANCELLED)?;
+            file.read_merged_section(&mut r, false, true, None, |_| false, &NOT_CANCELLED)?;
             Ok(file)
         })();
         match flattened {
@@ -276,7 +276,7 @@ impl PsdFile {
         };
         let compression = r.clone().u16().ok().map(Compression::from_u16);
         let want = want(&file, compression, r.remaining().saturating_sub(2) as u64)?;
-        let merged = file.read_merged_section(&mut r, want, None, recover, &NOT_CANCELLED)?;
+        let merged = file.read_merged_section(&mut r, want, false, None, recover, &NOT_CANCELLED)?;
         Ok((file, merged))
     }
 
@@ -284,13 +284,22 @@ impl PsdFile {
     /// [`Self::from_bytes_and_merged_recovering`] does, decoding it. `rest` holds the bytes of
     /// `stored`, which the merged image then refers to instead of a copy.
     pub(crate) fn read_merged_recovering(&mut self, rest: &[u8], stored: &Stored, recover: impl FnOnce(&PsdFile) -> bool, cancelled: &AtomicBool) -> Result<Option<Result<Vec<u8>>>> {
-        self.read_merged_section(&mut Reader::new(rest), true, Some(stored), recover, cancelled)
+        self.read_merged_section(&mut Reader::new(rest), true, false, Some(stored), recover, cancelled)
     }
 
-    fn read_merged_section(&mut self, r: &mut Reader<'_>, want: bool, stored: Option<&Stored>, recover: impl FnOnce(&PsdFile) -> bool, cancelled: &AtomicBool) -> Result<Option<Result<Vec<u8>>>> {
+    /// Reads the merged image. Where its start is uncertain, when `salvaging` or when the layer
+    /// and mask section ends inside the global layer mask's length field, a raw image must fill
+    /// the rest of the file exactly.
+    fn read_merged_section(&mut self, r: &mut Reader<'_>, want: bool, salvaging: bool, stored: Option<&Stored>, recover: impl FnOnce(&PsdFile) -> bool, cancelled: &AtomicBool) -> Result<Option<Result<Vec<u8>>>> {
         let file = self;
         let mut encoded = r.clone();
-        let merged = if want {
+        let mut probe = r.clone();
+        let start_uncertain = salvaging || (file.global_layer_mask.is_none() && !file.layer_mask_trailing.is_empty());
+        let inexact_raw = start_uncertain
+            && !ImageData::raw_len_is_exact(Compression::from_u16(probe.u16()?), probe.remaining() as u64, &file.header)?;
+        let merged = if inexact_raw {
+            Err(PsdError::invalid("the raw merged image does not fill the rest of the file"))
+        } else if want {
             file.read_merged_decoded(r, stored, cancelled).map(Some)
         } else {
             ImageData::read(r, &file.header).map(|image| {
@@ -756,6 +765,32 @@ mod write_tests {
         let mut header = good;
         header[0] = b'X';
         assert!(PsdFile::from_bytes_salvaging(&header).is_err());
+    }
+
+    #[test]
+    fn a_raw_merged_image_must_fill_the_file_where_its_start_is_uncertain() {
+        let noise: Vec<u8> = (0u32..16 * 16 * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+        let mut b = crate::PsdBuilder::new(16, 16);
+        b.push_layer(crate::LayerSpec::new("l", 0, 0, 16, 16, crate::PixelData::Rgba8(noise.clone())));
+        b.composite(crate::PixelData::Rgba8(noise));
+        let mut file = b.build().unwrap();
+        file.global_blocks.clear();
+        let mut cut = file.to_bytes().unwrap();
+        let lm_at = crate::Head::from_bytes(&cut).unwrap().layer_section_offset as usize;
+        let lm_len = u32::from_be_bytes(cut[lm_at..lm_at + 4].try_into().unwrap());
+        cut[lm_at..lm_at + 4].copy_from_slice(&(lm_len - 1).to_be_bytes());
+        let (parsed, merged) = PsdFile::from_bytes_and_merged_recovering(&cut, |_| true, |_| true).unwrap();
+        assert_eq!(parsed.layers().len(), 1);
+        assert!(matches!(merged, Some(Err(_))), "the misaligned RLE image is not read as raw");
+        assert!(PsdFile::from_bytes_salvaging(&cut).is_err());
+
+        file.image_data = ImageData::encode(Compression::Raw, &file.decode_merged().unwrap(), &file.header).unwrap();
+        let mut damaged = file.to_bytes().unwrap();
+        let at = first_layer_signature(&damaged);
+        damaged[at] = b'X';
+        assert!(PsdFile::from_bytes_salvaging(&damaged).unwrap().1.is_some());
+        damaged.push(0);
+        assert!(PsdFile::from_bytes_salvaging(&damaged).is_err(), "a salvaged raw image one byte long is refused");
     }
     use crate::{Compression, testgen};
     use std::io::{Seek, Write};

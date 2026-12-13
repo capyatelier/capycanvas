@@ -4885,6 +4885,28 @@ fn a_resource_missing_its_odd_pad_byte_imports_with_the_resources_after_it() {
 }
 
 #[test]
+fn a_layer_section_cut_inside_the_global_mask_length_leaves_no_raw_merged_image() {
+    let noise: Vec<u8> = (0u32..16 * 16 * 4).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let mut b = PsdBuilder::new(16, 16);
+    b.push_layer(LayerSpec::new("Layer", 0, 0, 16, 16, PixelData::Rgba8(noise.clone())));
+    b.composite(PixelData::Rgba8(noise));
+    let mut file = b.build().unwrap();
+    file.global_blocks.clear();
+    let mut bytes = file.to_bytes().unwrap();
+    let lm_at = psd_format::Head::from_bytes(&bytes).unwrap().layer_section_offset as usize;
+    let lm_len = u32::from_be_bytes(bytes[lm_at..lm_at + 4].try_into().unwrap());
+    bytes[lm_at..lm_at + 4].copy_from_slice(&(lm_len - 1).to_be_bytes());
+
+    let out = default_import(&bytes);
+    assert_eq!(root_occurrences(&out.document).len(), 1);
+    assert!(out.report.items.iter().any(|i| matches!(i.kind, ReportKind::DamagedChannelsSkipped { .. })), "{:?}", out.report.items);
+    let cancel = AtomicBool::new(false);
+    let place = crate::import_psd_flattened_image_from_reader(&mut std::io::Cursor::new(&bytes), &PsdImportLimits::default(), &cancel);
+    assert!(matches!(place, Err(PsdImportError::Parse(_))), "{:?}", place.map(|c| c.image.extent));
+    assert!(import_psd_flattened_image(&bytes, &PsdImportLimits::default(), &cancel).is_err());
+}
+
+#[test]
 fn memory_admission_covers_psd_head_and_seeks_past_unused_resources() {
     use std::sync::{
         Arc,

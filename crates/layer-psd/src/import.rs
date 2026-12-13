@@ -29,7 +29,7 @@ use layer_core::{
     RulerGeometry, Stack,
 };
 use psd_format::{
-    BlockData, Head, HeadReadLimits, HeadView, Header, ImageResource, LayerRecord, PsdFile,
+    BlockData, Compression, Head, HeadReadLimits, HeadView, Header, ImageData, ImageResource, LayerRecord, PsdFile,
     Source, VersionedDescriptor, annotations,
     descriptor::Value as DescriptorValue,
     guides as psd_guides,
@@ -973,6 +973,7 @@ struct ScannedLayerTransparency {
     merged_alpha: bool,
     has_marker: bool,
     in_global_block: bool,
+    mask_length_cut: bool,
 }
 
 fn scan_layer_section_transparency(
@@ -988,6 +989,7 @@ fn scan_layer_section_transparency(
         merged_alpha: false,
         has_marker: false,
         in_global_block: false,
+        mask_length_cut: false,
     };
     let section_end = section_start
         .checked_add(section_len)
@@ -1040,6 +1042,8 @@ fn scan_layer_section_transparency(
         reader
             .seek(SeekFrom::Start(after_mask))
             .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    } else {
+        result.mask_length_cut = pos < section_end;
     }
 
     loop {
@@ -1248,6 +1252,15 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
     let image_len = total_end.saturating_sub(image_pos);
     let remaining_budget = buffer_budget.saturating_sub(head_buf.len() as u64);
     let image_data = read_section_bounded(reader, image_len, remaining_budget, cancelled)?;
+    if transparency.mask_length_cut
+        && let [high, low, planes @ ..] = image_data.as_slice()
+        && !ImageData::raw_len_is_exact(Compression::from_u16(u16::from_be_bytes([*high, *low])), planes.len() as u64, &head.header)
+            .map_err(PsdImportError::Parse)?
+    {
+        return Err(PsdImportError::Parse(psd_format::PsdError::Invalid(
+            "the raw merged image does not fill the rest of the file".into(),
+        )));
+    }
 
     let mut synthetic_layer = Vec::new();
     if transparency.has_marker || transparency.merged_alpha {

@@ -77,6 +77,13 @@ impl ImageData {
         }
     }
 
+    /// `false` when a raw merged image of `encoded_len` bytes after its compression word holds
+    /// more or fewer bytes than the planes of `header`. Readers require that exact length where
+    /// the merged image's start is not certain.
+    pub fn raw_len_is_exact(compression: Compression, encoded_len: u64, header: &Header) -> Result<bool> {
+        Ok(compression != Compression::Raw || encoded_len == Self::layout(header).total_bytes()?)
+    }
+
     /// Encodes planar data (`channels × height × row_bytes`).
     pub fn encode(compression: Compression, decoded: &[u8], header: &Header) -> Result<Self> {
         Ok(ImageData::new(compression, encode_planes(compression, decoded, &Self::layout(header))?))
