@@ -434,6 +434,7 @@ documents-import-report-clips-blended-as-group = Обтравочные слои
 documents-import-report-deep-group = Глубоко вложенные группы, сохранены как пиксели
 documents-import-report-fill-opacity-combined = Непрозрачность заливки объединена с непрозрачностью
 documents-import-report-artboard = Монтажные области, импортированы как группы
+documents-import-report-draft-layer = Черновые слои, импортированы как обычные слои
 documents-import-report-color-converted = Цвет преобразован ({ $from } → { $to }); оттенки могут отличаться
 documents-import-report-hdr-lut-approx = 32-битный цветовой профиль приближён ({ $profile }); оттенки могут отличаться
 documents-import-report-flattened-mode = Файл { $mode }, импортирован одним слоем

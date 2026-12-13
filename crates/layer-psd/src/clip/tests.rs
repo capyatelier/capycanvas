@@ -742,7 +742,10 @@ fn clip_raster_tiles_masks_folders_blends_locks_and_preview_import() {
     assert_eq!(sample_mask_u8(&outcome.document, tiled, 280, 270), 255);
 
     let draft_occ = occs.iter().find(|o| o.name.as_ref() == "Draft Notes").unwrap();
-    assert!(!draft_occ.visible);
+    assert!(draft_occ.visible);
+    assert!(outcome.report.items_in(ReportGroup::Converted).any(|i| {
+        i.kind == ReportKind::DraftLayerShown && i.layer_name.as_deref() == Some("Draft Notes") && !i.hidden
+    }));
 
     let glow_occ = occs.iter().find(|o| o.name.as_ref() == "Glow Dodge").unwrap();
     assert_eq!(glow_occ.blend, LayerBlend::ColorDodge);

@@ -432,6 +432,7 @@ documents-import-report-clips-blended-as-group = Calques écrêtés fusionnés s
 documents-import-report-deep-group = Groupes très imbriqués, enregistrés en pixels
 documents-import-report-fill-opacity-combined = Opacité du fond combinée à l’opacité
 documents-import-report-artboard = Plans de travail, importés comme groupes
+documents-import-report-draft-layer = Calques de brouillon, importés comme calques normaux
 documents-import-report-color-converted = Couleur convertie ({ $from } vers { $to }) ; les couleurs peuvent varier
 documents-import-report-hdr-lut-approx = Profil colorimétrique 32 bits approximé ({ $profile }) ; les couleurs peuvent varier
 documents-import-report-flattened-mode = Fichier { $mode }, importé sur un seul calque

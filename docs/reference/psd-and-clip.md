@@ -50,9 +50,9 @@ Compare, flattened-preview, report and layer-note behaviour.
   `BlendMode` (Glow Dodge `10` and Add (Glow) `12` map to Color Dodge / Linear
   Dodge with `TransparencyShapesLayerOff` reported; unknown modes substitute
   with a report item). Opacity (`0..=256` scaled to `0..=255`), clipping,
-  visibility, Draft (`OutputAttribute != 0` imported hidden), full and alpha
-  locks (`LayerLock`), linked/disabled masks and palette color (`lclr`) carry
-  over.
+  visibility, full and alpha locks (`LayerLock`), linked/disabled masks and
+  palette color (`lclr`) carry over. Draft layers (`OutputAttribute != 0`) keep
+  their visibility and report under Converted.
 - **Correction, fill and effect layers.** `FilterLayerInfo` maps Brightness/Contrast
   (`1`), Levels (`2`), Tone Curve (`3`, quadratic Bezier LUT), Hue/Saturation
   (`4`) and Invert (`6`) to live filters; unsupported correction kinds report
@@ -86,7 +86,8 @@ Compare, flattened-preview, report and layer-note behaviour.
   gradient fills, vector masks, mask density and feather, 3D, video and frames
   saved as pixels; clipped adjustments, fill clip bases and isolated Pass
   Through groups; Fill opacity folded into Opacity in normal modes; artboards as
-  groups; color space conversions; and close-match adjustments (Curves,
+  groups; Clip Studio draft layers as normal layers; color space conversions;
+  and close-match adjustments (Curves,
   Hue/Saturation, legacy Brightness/Contrast, Posterize, Threshold).
 
 ## PSD and PSB export

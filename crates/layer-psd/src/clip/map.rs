@@ -49,6 +49,7 @@ const DEFAULT_HUE2_RANGES: [u8; 84] = [
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ClipLayerExtra {
     ToneEffect,
+    Draft,
     DamagedMask,
     DamagedLayer,
     UnreadableLayer,
@@ -847,7 +848,7 @@ fn placed_rect(bmp: &DecodedClipBitmap, dx: i64, dy: i64) -> Rect {
 }
 
 fn is_visible(layer: &ClipLayer) -> bool {
-    (layer.visibility & 1) != 0 && layer.output_attribute == 0
+    (layer.visibility & 1) != 0
 }
 
 fn is_paper(layer: &ClipLayer) -> bool {
@@ -941,6 +942,7 @@ fn build_layer_record(
         lsct.extend_from_slice(&blend_mode.key());
         blocks.push(TaggedBlock::new(*b"lsct", lsct));
     }
+    if layer.output_attribute != 0 { extras.push(ClipLayerExtra::Draft); }
     let lspf = (u32::from(locked_edit) << 31) | u32::from(locked_alpha);
     blocks.push(TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec()));
     blocks.push(TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)));

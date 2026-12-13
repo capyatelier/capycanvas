@@ -426,6 +426,7 @@ documents-import-report-clips-blended-as-group = Ayrı karıştırılan kırpıl
 documents-import-report-deep-group = Derin iç içe gruplar, piksel olarak kaydedildi
 documents-import-report-fill-opacity-combined = Dolgu opaklığı Opaklık ile birleştirildi
 documents-import-report-artboard = Çalışma yüzeyleri, grup olarak içe aktarıldı
+documents-import-report-draft-layer = Taslak katmanlar, normal katman olarak içe aktarıldı
 documents-import-report-color-converted = Renk dönüştürüldü ({ $from } → { $to }); renkler değişebilir
 documents-import-report-hdr-lut-approx = 32 bit renk profili yakınsandı ({ $profile }); renkler değişebilir
 documents-import-report-flattened-mode = { $mode } dosyası, tek katman olarak içe aktarıldı

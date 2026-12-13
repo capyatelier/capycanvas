@@ -427,6 +427,7 @@ documents-import-report-clips-blended-as-group = 개별 혼합 클리핑 레이�
 documents-import-report-deep-group = 깊게 중첩된 그룹(픽셀로 저장됨)
 documents-import-report-fill-opacity-combined = 칠 불투명도가 불투명도에 합쳐짐
 documents-import-report-artboard = 대지(그룹으로 가져옴)
+documents-import-report-draft-layer = 밑그림 레이어(일반 레이어로 가져옴)
 documents-import-report-color-converted = 색상 변환({ $from } → { $to }), 색상이 달라질 수 있음
 documents-import-report-hdr-lut-approx = 32비트 색상 프로필 근사({ $profile }), 색상이 달라질 수 있음
 documents-import-report-flattened-mode = { $mode } 파일(단일 레이어로 가져옴)

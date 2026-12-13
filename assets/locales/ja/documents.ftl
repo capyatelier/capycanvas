@@ -427,6 +427,7 @@ documents-import-report-clips-blended-as-group = 個別に描画するクリッ�
 documents-import-report-deep-group = 深いネストのグループ（ピクセルとして保存）
 documents-import-report-fill-opacity-combined = 塗りの不透明度を不透明度に統合
 documents-import-report-artboard = アートボード（グループとして読み込み）
+documents-import-report-draft-layer = 下描きレイヤー（通常のレイヤーとして読み込み）
 documents-import-report-color-converted = 色を変換（{ $from } → { $to }）、色が変わる場合があります
 documents-import-report-hdr-lut-approx = 32 ビットカラープロファイルを近似（{ $profile }）、色が変わる場合があります
 documents-import-report-flattened-mode = { $mode } ファイル（1 レイヤーとして読み込み）

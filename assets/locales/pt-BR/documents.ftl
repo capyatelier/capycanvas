@@ -432,6 +432,7 @@ documents-import-report-clips-blended-as-group = Camadas cortadas mescladas sepa
 documents-import-report-deep-group = Grupos muito aninhados, salvos como pixels
 documents-import-report-fill-opacity-combined = Opacidade de preenchimento combinada à Opacidade
 documents-import-report-artboard = Pranchetas, importadas como grupos
+documents-import-report-draft-layer = Camadas de rascunho, importadas como camadas normais
 documents-import-report-color-converted = Cor convertida ({ $from } para { $to }); as cores podem mudar
 documents-import-report-hdr-lut-approx = Perfil de cor 32 bits aproximado ({ $profile }); as cores podem mudar
 documents-import-report-flattened-mode = Arquivo { $mode }, importado como uma camada

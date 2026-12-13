@@ -183,6 +183,7 @@ pub enum ImportReportKind {
     DeepGroupFlattened,
     FillOpacityCombined,
     ArtboardAsGroup,
+    DraftLayerShown,
     ColorConverted {
         from: String,
         to: String,
@@ -257,6 +258,7 @@ impl ImportReportKind {
             | Self::DeepGroupFlattened
             | Self::FillOpacityCombined
             | Self::ArtboardAsGroup
+            | Self::DraftLayerShown
             | Self::ColorConverted { .. }
             | Self::HdrLutProfileApproximated { .. }
             | Self::FlattenedColorMode { .. }
@@ -498,6 +500,9 @@ impl ImportReportKind {
             Self::ArtboardAsGroup => {
                 map.insert("kind".into(), "artboard_as_group".into());
             }
+            Self::DraftLayerShown => {
+                map.insert("kind".into(), "draft_layer_shown".into());
+            }
             Self::ColorConverted { from, to } => {
                 map.insert("kind".into(), "color_converted".into());
                 map.insert("from".into(), from.clone().into());
@@ -642,6 +647,7 @@ impl ImportReportKind {
             "deep_group_flattened" => Self::DeepGroupFlattened,
             "fill_opacity_combined" => Self::FillOpacityCombined,
             "artboard_as_group" => Self::ArtboardAsGroup,
+            "draft_layer_shown" => Self::DraftLayerShown,
             "color_converted" => Self::ColorConverted {
                 from: req_str("from")?,
                 to: req_str("to")?,

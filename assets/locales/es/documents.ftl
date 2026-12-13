@@ -432,6 +432,7 @@ documents-import-report-clips-blended-as-group = Capas recortadas que se fusiona
 documents-import-report-deep-group = Grupos muy anidados, guardados como píxeles
 documents-import-report-fill-opacity-combined = Opacidad de relleno combinada con Opacidad
 documents-import-report-artboard = Mesas de trabajo, importadas como grupos
+documents-import-report-draft-layer = Capas de borrador, importadas como capas normales
 documents-import-report-color-converted = Color convertido ({ $from } a { $to }); los colores pueden variar
 documents-import-report-hdr-lut-approx = Perfil de color de 32 bits aproximado ({ $profile }); los colores pueden variar
 documents-import-report-flattened-mode = Archivo { $mode }, importado como una capa

@@ -572,6 +572,7 @@ documents-import-report-clips-blended-as-group = Lapisan terklip yang dibaurkan 
 documents-import-report-deep-group = Grup bersarang dalam, disimpan sebagai piksel
 documents-import-report-fill-opacity-combined = Opasitas isi digabung ke Opasitas
 documents-import-report-artboard = Artboard, diimpor sebagai grup
+documents-import-report-draft-layer = Lapisan draf, diimpor sebagai lapisan biasa
 documents-import-report-color-converted = Warna dikonversi ({ $from } ke { $to }); warna dapat bergeser
 documents-import-report-hdr-lut-approx = Profil warna 32-bit diperkirakan ({ $profile }); warna dapat bergeser
 documents-import-report-flattened-mode = File { $mode }, diimpor sebagai satu lapisan

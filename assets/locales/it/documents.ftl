@@ -429,6 +429,7 @@ documents-import-report-clips-blended-as-group = Livelli ritagliati con fusione 
 documents-import-report-deep-group = Gruppi molto annidati, salvati come pixel
 documents-import-report-fill-opacity-combined = Opacità riempimento combinata con Opacità
 documents-import-report-artboard = Tavole da disegno, importate come gruppi
+documents-import-report-draft-layer = Livelli bozza, importati come livelli normali
 documents-import-report-color-converted = Colore convertito ({ $from } in { $to }); i colori possono variare
 documents-import-report-hdr-lut-approx = Profilo colore a 32 bit approssimato ({ $profile }); i colori possono variare
 documents-import-report-flattened-mode = File { $mode }, importato come un solo livello

@@ -439,6 +439,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_ARTBOARD),
             String::new(),
         ),
+        ImportReportKind::DraftLayerShown => (
+            "draft_layer_shown".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_DRAFT_LAYER),
+            String::new(),
+        ),
         ImportReportKind::ColorConverted { from, to } => {
             let mut args = FluentArgs::new();
             args.set("from", from.as_str());

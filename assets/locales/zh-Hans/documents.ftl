@@ -426,6 +426,7 @@ documents-import-report-clips-blended-as-group = 单独混合的剪贴图层（�
 documents-import-report-deep-group = 过深嵌套组（已存为像素）
 documents-import-report-fill-opacity-combined = 填充不透明度已合并到不透明度
 documents-import-report-artboard = 画板（已导入为组）
+documents-import-report-draft-layer = 草稿图层（已导入为普通图层）
 documents-import-report-color-converted = 已转换颜色（{ $from } 至 { $to }），色彩可能略有偏差
 documents-import-report-hdr-lut-approx = 已近似 32 位色彩配置文件（{ $profile }），色彩可能略有偏差
 documents-import-report-flattened-mode = { $mode } 文件（已导入为单图层）

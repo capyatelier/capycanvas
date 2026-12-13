@@ -423,6 +423,7 @@ documents-import-report-clips-blended-as-group = เลเยอร์ที่�
 documents-import-report-deep-group = กลุ่มซ้อนลึก (บันทึกเป็นพิกเซล)
 documents-import-report-fill-opacity-combined = รวมความทึบสีเติมเข้ากับความทึบ
 documents-import-report-artboard = อาร์ตบอร์ด (นำเข้าเป็นกลุ่ม)
+documents-import-report-draft-layer = เลเยอร์ร่าง (นำเข้าเป็นเลเยอร์ปกติ)
 documents-import-report-color-converted = แปลงสี ({ $from } เป็น { $to }) สีอาจคลาดเคลื่อน
 documents-import-report-hdr-lut-approx = ประมาณโปรไฟล์สี 32 บิต ({ $profile }) สีอาจคลาดเคลื่อน
 documents-import-report-flattened-mode = ไฟล์ { $mode } นำเข้าเป็นหนึ่งเลเยอร์

@@ -432,6 +432,7 @@ documents-import-report-clips-blended-as-group = Einzeln gemischte Schnittmasken
 documents-import-report-deep-group = Tief verschachtelte Gruppen, als Pixel gespeichert
 documents-import-report-fill-opacity-combined = Flächendeckkraft mit Deckkraft kombiniert
 documents-import-report-artboard = Zeichenflächen, als Gruppen importiert
+documents-import-report-draft-layer = Entwurfsebenen, als normale Ebenen importiert
 documents-import-report-color-converted = Farbe konvertiert ({ $from } zu { $to }); Farben können abweichen
 documents-import-report-hdr-lut-approx = 32-Bit-Farbprofil angenähert ({ $profile }); Farben können abweichen
 documents-import-report-flattened-mode = { $mode }-Datei, als eine Ebene importiert

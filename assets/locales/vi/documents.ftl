@@ -426,6 +426,7 @@ documents-import-report-clips-blended-as-group = Lớp cắt hòa trộn riêng,
 documents-import-report-deep-group = Nhóm lồng sâu, lưu dạng điểm ảnh
 documents-import-report-fill-opacity-combined = Đã gộp độ mờ Fill vào Độ mờ
 documents-import-report-artboard = Artboard, nhập dưới dạng nhóm
+documents-import-report-draft-layer = Lớp phác thảo, nhập dưới dạng lớp thường
 documents-import-report-color-converted = Đã chuyển màu ({ $from } sang { $to }); màu có thể lệch
 documents-import-report-hdr-lut-approx = Xấp xỉ cấu hình màu 32 bit ({ $profile }); màu có thể lệch
 documents-import-report-flattened-mode = Tệp { $mode }, nhập thành một lớp

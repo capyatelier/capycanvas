@@ -432,6 +432,7 @@ documents-import-report-clips-blended-as-group = Clipped layers set to blend sep
 documents-import-report-deep-group = Deeply nested groups, saved as pixels
 documents-import-report-fill-opacity-combined = Fill opacity combined into Opacity
 documents-import-report-artboard = Artboards, imported as groups
+documents-import-report-draft-layer = Draft layers, imported as normal layers
 documents-import-report-color-converted = Color converted ({ $from } to { $to }); colors may shift
 documents-import-report-hdr-lut-approx = 32-bit color profile approximated ({ $profile }); colors may shift
 documents-import-report-flattened-mode = { $mode } file, imported as one layer
