@@ -769,7 +769,7 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert("alpha_threshold".into(), amt);
         }
     }
-    if f.num("wetEdgesAmount").is_some_and(|v| v > 0.01) || f.num("burntEdgesAmount").is_some_and(|v| v > 0.01) {
+    if ["wetEdgesAmount", "burntEdgesAmount"].into_iter().any(|k| f.num(k).is_some_and(|v| v > 0.0)) {
         flags.edges_approx = true;
     }
 

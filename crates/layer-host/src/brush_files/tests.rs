@@ -812,6 +812,19 @@ fn procreate_lighter_only_jitter_never_darkens() {
 }
 
 #[test]
+fn procreate_faint_wet_and_burnt_edges_are_reported() {
+    let edge_notes = |fields: Vec<(&'static str, f64)>| {
+        let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat(), 100_000);
+        let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+        let read = read_brush_file(&mut Cursor::new(&zip), "edges.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+        read.notes.iter().filter(|n| **n == BrushImportNote::ProcreateEdgesLeftOut).count()
+    };
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.005)]), 1);
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.005), ("burntEdgesAmount", 0.005)]), 1);
+    assert_eq!(edge_notes(vec![("wetEdgesAmount", 0.0), ("burntEdgesAmount", 0.0)]), 0);
+}
+
+#[test]
 fn procreate_opacity_stays_under_its_maximum() {
     let opacity = |fields| procreate_brush(fields).settings["opacity"];
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);
