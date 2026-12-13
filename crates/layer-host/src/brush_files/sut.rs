@@ -663,7 +663,10 @@ pub fn read_sut(
         } else if turns & TURNS_WITH_TILT != 0 {
             settings.insert("angle_follow".into(), 2.0);
         }
-        let raw_angle = num("brushrotation").map_or(0.0, |v| (v as f32).to_radians());
+        let fixed_particles = num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0) && num("brushrotation") == Some(0.0)
+            && turns == 3 && num("brushrotationeffectorinspray") == Some(1.0);
+        let particle_angle = num("brushrotationinspray").filter(|v| fixed_particles && (0.0..=360.0).contains(v));
+        let raw_angle = particle_angle.or_else(|| num("brushrotation")).map_or(0.0, |v| (v as f32).to_radians());
         let adj_angle = raw_angle - if follows { FRAC_PI_2 } else { 0.0 };
         settings.insert("angle".into(), normalize_angle_radians(adj_angle));
         if turns & TURNS_AT_RANDOM != 0 {

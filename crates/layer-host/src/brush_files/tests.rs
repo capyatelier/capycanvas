@@ -907,6 +907,28 @@ fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
 }
 
 #[test]
+fn clip_studio_fixed_spray_particle_angles_turn_the_tip() {
+    let rows = [(1, 3, 1, 1), (2, 0x81, 1, 1), (3, 3, 0, 1), (4, 3, 1, 0)];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().map(|r| vec![SqlValue::Text(format!("Spray {}", r.0)), SqlValue::Int(r.0)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSprayDensity INTEGER, BrushRibbon INTEGER, BrushRotation REAL, BrushRotationEffector INTEGER, BrushRotationRandomScale REAL, BrushRotationEffectorInSpray INTEGER, BrushRotationInSpray REAL)",
+            rows.iter().map(|&(id, turns, spray, fixed)| vec![
+                SqlValue::Int(id), SqlValue::Real(60.0), SqlValue::Int(spray), SqlValue::Real(10.0), SqlValue::Int(12), SqlValue::Int(0), SqlValue::Real(0.0),
+                SqlValue::Int(turns), SqlValue::Real(100.0), SqlValue::Int(fixed), SqlValue::Real(90.0),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "particles.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let turn = |k: usize| (read.manifest.brushes[k].settings["angle"], read.manifest.brushes[k].settings.get("rotation_jitter").copied());
+    assert!((turn(0).0 - std::f32::consts::FRAC_PI_2).abs() < 1e-6 && turn(0).1.is_none(), "{:?}", turn(0));
+    assert_eq!([turn(1), turn(2), turn(3)], [(0.0, Some(1.0)), (0.0, None), (0.0, None)]);
+    let without_angle = |k: usize| read.manifest.brushes[k].settings.iter().filter(|(key, _)| key.as_str() != "angle").map(|(k, v)| (k.clone(), *v)).collect::<Vec<_>>();
+    assert_eq!(without_angle(0), without_angle(3));
+}
+
+#[test]
 fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
     let nothing = make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]);

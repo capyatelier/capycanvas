@@ -64,7 +64,7 @@ also limits what an import can reproduce:
 | Auto spacing | **Silent.** The three automatic gaps become 25%, 10% or 5% of tip size | Clip Studio's spacing law |
 | Random angle | **Silent.** Outside spray and ribbons, 50% random rotation turns the tip up to a quarter turn either way. Spray and ribbon rotation still differ | Separate tip and particle angles |
 | Ribbon strokes | **Silent.** Rotated, spaced stamps | Ribbon rendering |
-| Spray | **Silent.** Particle size becomes the tip size; spread, count and bias import. Particles don't turn toward the centre and don't spray at rest | Both behaviours |
+| Spray | **Silent.** Particle size becomes the tip size; spread, count and bias import. A fixed particle angle imports as the tip angle; other particle directions are lost. Particles don't turn toward the centre and don't spray at rest | Both behaviours |
 | Texture emphasis | **Silent.** Doubles texture depth, up to 100% | Clip Studio's emphasis |
 | Watercolor edge | **Silent.** Skipped | Its blur, brightness and texture modes |
 | Ink amount, density, running colour and colour stretch | **Silent.** Paint amount sets charge and dilution, stretch sets Pull, running colour can add blur and some mixing settings select Paint. Separate density, blur radius and brightness correction are lost | Clip Studio's mixing model |
