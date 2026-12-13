@@ -230,9 +230,13 @@ impl FramePacer {
         self.discarded.push((target, ready_ns));
     }
     pub fn presented(&mut self, presented_ns: u64, refresh: u64, paced: Option<(PaceTarget, u64)>) {
-        let free_refresh = ((presented_ns.saturating_sub(self.last_presented_ns) + refresh / 2) / refresh == 2).then(|| presented_ns - refresh);
         let previous_ns = std::mem::replace(&mut self.last_presented_ns, presented_ns);
-        for (target, ready_ns) in std::mem::take(&mut self.discarded) {
+        let discarded = std::mem::take(&mut self.discarded);
+        if refresh == 0 {
+            return;
+        }
+        let free_refresh = ((presented_ns.saturating_sub(previous_ns) + refresh / 2) / refresh == 2).then(|| presented_ns - refresh);
+        for (target, ready_ns) in discarded {
             self.observe(target, ready_ns, refresh, None, free_refresh);
         }
         if let Some((target, ready_ns)) = paced {
@@ -315,6 +319,17 @@ mod tests {
 
     fn varied(frame: u64) -> u64 {
         2_000_000 + frame % 5 * 250_000
+    }
+
+    #[test]
+    fn a_presentation_with_an_unknown_refresh_keeps_what_the_pacer_learned() {
+        let mut pacer = FramePacer::default();
+        draw(&mut pacer, HZ60, 3_000_000, 1..25, varied);
+        let learned = (pacer.lead(HZ60, true), pacer.behind());
+        let target = PaceTarget { presentation_ns: 26 * HZ60, period_ns: HZ60, start_ns: 26 * HZ60 - 6_000_000, stroke: true };
+        pacer.discarded(target, 26 * HZ60 - 1_000_000);
+        pacer.presented(28 * HZ60, 0, Some((target, 26 * HZ60 - 1_000_000)));
+        assert_eq!((pacer.lead(HZ60, true), pacer.behind()), learned);
     }
 
     #[test]
