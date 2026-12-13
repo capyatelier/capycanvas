@@ -8,6 +8,7 @@ pub fn assert_maximize_reaches_quiet(app: &GpuApp, step: &dyn Fn(), advance: &dy
     assert!(wait_until(deadline, step, || app.layout().configured && app.ui_presents() > 0), "initial configure");
     assert!(wait_until(deadline, step, || app.target_rect(layer_ui_app::TargetQuery::LaunchCover).is_none()),
         "the launch cover never revealed the workspace");
+    assert!(!app.layout().maximized, "the window must start unmaximized");
     let before = app.ui_presents();
     let scene = app.shared.ui.presented_scene_seq();
     app.maximize();

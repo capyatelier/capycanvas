@@ -185,7 +185,7 @@ fn layer_id(app: &GpuApp, label: &str) -> u64 {
 #[ignore = "private Mutter; workspace-motion.sh gpu-wayland --native-test=native_multilayer_transform_and_merge_smoke"]
 fn native_multilayer_transform_and_merge_smoke() {
     let theme = std::env::var("CAPY_NATIVE_TEST_THEME").unwrap_or_else(|_| "dark".into());
-    let app = crate::launch_app("art.capycanvas.MultiLayerSmoke", [1280, 800]).unwrap();
+    let app = crate::launch_drawing("art.capycanvas.MultiLayerSmoke", [1280, 800]).unwrap();
     app.wait_configured(Duration::from_secs(30)).unwrap();
     wait_ready(&app);
     app.open_project(multilayer_project()).unwrap();
@@ -360,7 +360,7 @@ fn native_brush_library_and_stroke() {
     use layer_ui::{ApplicationMenu, LibraryPage};
     use layer_ui_app::TargetQuery;
 
-    let app = crate::launch_app("art.capycanvas.BrushLibrarySmoke", [1400, 900]).unwrap();
+    let app = crate::launch_drawing("art.capycanvas.BrushLibrarySmoke", [1400, 900]).unwrap();
     app.wait_configured(Duration::from_secs(30)).unwrap();
     app.maximize();
     wait_ready(&app);

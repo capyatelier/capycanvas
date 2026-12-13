@@ -10,7 +10,7 @@ fn native_window_resize_presentations() {
     let output = PathBuf::from(std::env::var_os("LAYER_TEST_ARTIFACTS").expect("LAYER_TEST_ARTIFACTS"));
     std::fs::create_dir_all(&output).unwrap();
 
-    let app = crate::launch_app("art.capycanvas.WindowResizeGpu", [1100, 760]).unwrap();
+    let app = crate::launch_drawing("art.capycanvas.WindowResizeGpu", [1100, 760]).unwrap();
     app.wait_configured(Duration::from_secs(30)).unwrap();
     let ready_deadline = Instant::now() + Duration::from_secs(60);
     while Instant::now() < ready_deadline {
@@ -268,7 +268,7 @@ fn native_window_resize_presentations() {
 #[test]
 #[ignore = "private Mutter; workspace-motion.sh gpu-wayland --native-test=native_maximize_without_input_reaches_quiet"]
 fn native_maximize_without_input_reaches_quiet() {
-    let app = crate::launch_app("art.capycanvas.MaximizeQuiet", [1440, 900]).unwrap();
+    let app = crate::launch_drawing("art.capycanvas.MaximizeQuiet", [1100, 760]).unwrap();
     layer_ui_driver::resize::assert_maximize_reaches_quiet(&app, &|| {}, &std::thread::sleep);
     app.close();
 }

@@ -186,6 +186,13 @@ mod desktop_entry_tests {
 }
 
 #[cfg(test)]
+fn launch_drawing(app_id: &str, initial_size: [u32; 2]) -> Result<GpuApp, String> {
+    let app = launch_app(app_id, initial_size)?;
+    layer_ui_driver::protocol::open_new_drawing(&app, std::time::Duration::from_secs(60))?;
+    Ok(app)
+}
+
+#[cfg(test)]
 mod a11y_tests;
 #[cfg(test)]
 mod multilayer_smoke_tests;
@@ -196,7 +203,7 @@ mod resize_tests;
 #[test]
 #[ignore = "private Mutter; workspace-motion.sh gpu-wayland --native-test=native_touch_delivery"]
 fn native_touch_delivery() {
-    layer_ui_driver::touch_delivery::run_native_touch_delivery(launch_app);
+    layer_ui_driver::touch_delivery::run_native_touch_delivery(launch_drawing);
 }
 
 #[cfg(test)]
@@ -206,7 +213,7 @@ mod bench_chain_tests {
     #[test]
     #[ignore = "bench_gtk.py: private 120 Hz Wayland display and hardware GPU"]
     fn native_bench_chain() {
-        bench_chain::run_native_bench_chain(layer_linux_common::storage::APP_ID, crate::launch_app);
+        bench_chain::run_native_bench_chain(layer_linux_common::storage::APP_ID, crate::launch_drawing);
     }
 
     #[test]
@@ -214,7 +221,7 @@ mod bench_chain_tests {
     fn native_pen_contact_crosses_panel_without_stall() {
         bench_chain::run_native_pen_contact_crosses_panel_without_stall(
             layer_linux_common::storage::APP_ID,
-            crate::launch_app,
+            crate::launch_drawing,
         );
     }
 
@@ -223,7 +230,7 @@ mod bench_chain_tests {
     fn native_l1a_workspace_motion() {
         bench_chain::run_native_l1a_workspace_motion(
             layer_linux_common::storage::APP_ID,
-            crate::launch_app,
+            crate::launch_drawing,
         );
     }
 
@@ -232,25 +239,25 @@ mod bench_chain_tests {
     fn native_l1b_widgets_motion() {
         bench_chain::run_native_l1b_widgets_motion(
             layer_linux_common::storage::APP_ID,
-            crate::launch_app,
+            crate::launch_drawing,
         );
     }
 
     #[test]
     #[ignore = "isolated 120 Hz Mutter L1e GPU inventory and side-by-side capture"]
     fn native_l1e_gpu_inventory_and_captures() {
-        bench_chain::run_native_l1e_gpu_inventory_and_captures(crate::launch_app);
+        bench_chain::run_native_l1e_gpu_inventory_and_captures(crate::launch_drawing);
     }
 
     #[test]
     #[ignore = "Wayland/GPU; private 120 Hz Mutter display with RemoteInput"]
     fn native_hdr_picker_intensity_shape_and_input() {
-        bench_chain::run_native_hdr_picker_intensity_shape_and_input(crate::launch_app);
+        bench_chain::run_native_hdr_picker_intensity_shape_and_input(crate::launch_drawing);
     }
 
     #[test]
     #[ignore = "Wayland/GPU; private 120 Hz Mutter L1d popup, tooltip, IBus CJK rename, curves scrub, 10x CPU"]
     fn native_l1d_popup_ime_ibus_and_scrub() {
-        bench_chain::run_native_l1d_popup_ime_ibus_and_scrub(crate::launch_app);
+        bench_chain::run_native_l1d_popup_ime_ibus_and_scrub(crate::launch_drawing);
     }
 }

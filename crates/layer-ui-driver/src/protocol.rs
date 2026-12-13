@@ -115,6 +115,21 @@ pub trait InputDriver {
     fn finish(&self) {}
 }
 
+pub fn open_new_drawing(app: &GpuApp, timeout: Duration) -> Result<OwnerQuery, String> {
+    use layer_ui::gallery::{GalleryAction, ScreenMode};
+    let screen = || app.shared.model.snapshot.load().as_ref().as_ref().map(|snap| snap.gallery.screen);
+    app.wait_configured(timeout)?;
+    if !crate::wait::wait_until(timeout, &|| {}, || screen() == Some(ScreenMode::Gallery)
+        && app.query_owner().is_ok_and(|q| q.startup_complete && q.workspace_ready && !q.workspace_busy)) {
+        return Err("the launch gallery never opened".into());
+    }
+    app.dispatch(UiAction::Gallery { action: GalleryAction::CreateQuick { preset: None } })?;
+    if !crate::wait::wait_until(timeout, &|| {}, || screen() == Some(ScreenMode::Canvas)) {
+        return Err("a new drawing never left the gallery".into());
+    }
+    wait_owner_idle_stepping(app, timeout, |_| app.ui_settled(), "the new drawing never settled", &|| {})
+}
+
 pub fn wait_owner_idle_stepping(app: &GpuApp, timeout: Duration, settled: impl Fn(&OwnerQuery) -> bool, timed_out: &str,
     step: &dyn Fn()) -> Result<OwnerQuery, String> {
     let deadline = Instant::now() + timeout;
