@@ -24,6 +24,7 @@ pub fn local_preview(input: &mut dyn Input, limits: DecodeLimits, cancelled: &At
 
 pub const THUMBNAIL_MAX_FILE_BYTES: u64 = 64 << 20;
 const THUMBNAIL_MAX_SOURCE_BYTES: usize = 256 << 20;
+const THUMBNAIL_MAX_JPEG_WORKING_BYTES: usize = 768 << 20;
 const THUMBNAIL_MAX_DIMENSION: u32 = 16_384;
 const PREVIEW_BOUND: u32 = layer_core::package::preview::MAX_PREVIEW_DIMENSION;
 
@@ -32,14 +33,15 @@ pub fn thumbnail_reads_whole_file(name: &str) -> bool {
 }
 
 pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: DecodeLimits, cancelled: &AtomicBool) -> Result<layer_core::package::preview::Preview, String> {
+    let mut magic = [0; 8];
+    input.read_exact(&mut magic).map_err(|e| e.to_string())?;
+    input.rewind().map_err(|e| e.to_string())?;
+    let working = if magic.starts_with(b"\xff\xd8") { THUMBNAIL_MAX_JPEG_WORKING_BYTES } else { THUMBNAIL_MAX_SOURCE_BYTES };
     let limits = DecodeLimits {
         source_bytes: import_limits.source_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
-        codec_bytes: import_limits.codec_bytes.min(THUMBNAIL_MAX_SOURCE_BYTES),
+        codec_bytes: import_limits.codec_bytes.min(working),
         dimension: import_limits.dimension.min(THUMBNAIL_MAX_DIMENSION),
     };
-    let mut magic = Vec::with_capacity(8);
-    Read::take(&mut *input, 8).read_to_end(&mut magic).map_err(|e| e.to_string())?;
-    input.rewind().map_err(|e| e.to_string())?;
     if layer_psd::sniff_clip(&magic) {
         let png = layer_psd::clip::read_clip_canvas_preview(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
         return rgba(decode(&mut std::io::Cursor::new(png), limits, cancelled)?);
@@ -197,6 +199,23 @@ pub fn serve(input: File, output: &mut impl Write, limits: DecodeLimits, preview
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progressive_wallpaper_thumbnails_respect_the_available_decode_budget() {
+        fn admit(input: &mut dyn Input, limits: DecodeLimits, _: &AtomicBool) -> Result<PhotoPreview, String> {
+            let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+                total_bytes: Some(4 << 30), available_bytes: Some(2 << 30), ..Default::default()
+            });
+            let (admitted, _working) = layer_color::photo::admit_decode(&mut BufReader::new(input), limits, &budget)?;
+            assert!(admitted.codec_bytes < limits.codec_bytes);
+            Ok(PhotoPreview { extent: [1, 1], rgba: vec![255; 4] })
+        }
+        let frame = b"\xff\xd8\xff\xc2\0\x11\x08\x15\x80\x20\x40\x03\x01\x22\0\x02\x11\x01\x03\x11\x01";
+        let preview = |bytes| thumbnail(&mut std::io::Cursor::new(frame), admit,
+            DecodeLimits { source_bytes: bytes, codec_bytes: bytes, dimension: 16384 }, &AtomicBool::new(false));
+        preview(640 << 20).unwrap();
+        assert!(preview(256 << 20).unwrap_err().contains("estimated decode memory"));
+    }
 
     #[test]
     fn helper_discovery_supports_installed_and_cargo_artifacts() {
