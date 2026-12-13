@@ -864,7 +864,8 @@ fn import_brush_in<R: Read + Seek>(
             _ => GrainPlacement::Moving,
         };
         settings.insert("grain_placement".into(), placement as u8 as f32);
-        if let Some(zoom) = f.num("textureZoom").filter(|&v| v > 0.0) {
+        let moving = placement == GrainPlacement::Moving;
+        if moving && let Some(zoom) = f.num("textureZoom").filter(|&v| v > 0.0) {
             settings.insert("grain_grows".into(), (zoom as f32).clamp(0.0, 1.0));
         }
         let grain_orient = if older_grain {
@@ -893,7 +894,7 @@ fn import_brush_in<R: Read + Seek>(
         if f.flag("textureInverted") && !older_grain {
             settings.insert("grain_invert".into(), 1.0);
         }
-        if f.num("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
+        if moving && f.num("textureOffsetJitter").is_none_or(|v| v >= 0.5) {
             settings.insert("grain_new_position".into(), 1.0);
         }
         if let Some(br) = f.num("textureBrightness") {

@@ -723,10 +723,29 @@ fn clip_studio_tip_sequences_keep_repeated_slots() {
 }
 
 fn procreate_brush(fields: Vec<(&'static str, f64)>) -> PackBrush {
+    procreate_brush_with(fields, &[])
+}
+
+fn procreate_brush_with(fields: Vec<(&'static str, f64)>, files: &[(&str, &[u8])]) -> PackBrush {
     let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat(), 100_000);
-    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+    let entries: Vec<_> = [("Brush.archive", &archive[..])].into_iter().chain(files.iter().copied()).map(|(name, bytes)| (name, bytes, 0, bytes.len() as u64)).collect();
+    let zip = build_zip(&entries);
     let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     read.manifest.brushes.into_iter().next().unwrap()
+}
+
+#[test]
+fn procreate_texturized_grain_keeps_moving_grain_settings_off() {
+    let grain = layer_core::tip_masks::encode_tip_png(16, 16, &[128; 256]).unwrap();
+    let grain_of = |application: f64| {
+        let brush = procreate_brush_with(vec![("textureApplication", application), ("textureZoom", 1.0), ("textureOffsetJitter", 1.0), ("textureRotation", 1.0)], &[("Grain.png", &grain)]);
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let grain = snap.grain.unwrap();
+        (grain.scale_with_size, grain.offset_jitter, brush.settings.contains_key("grain_rotation"))
+    };
+    assert_eq!(grain_of(1.0), (0.0, false, true));
+    assert_eq!(grain_of(0.0), (1.0, true, true));
 }
 
 #[test]
