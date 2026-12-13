@@ -151,7 +151,7 @@ pub(super) fn normalize_capy_curve(points: &[(f32, f32)]) -> Option<Vec<[f32; 2]
     out.sort_by(|a, b| a[0].total_cmp(&b[0]));
     if out.first().is_some_and(|p| p[0] > 0.0) { out.insert(0, [0.0, out[0][1]]); }
     if out.last().is_some_and(|p| p[0] < 1.0) { let y = out[out.len() - 1][1]; out.push([1.0, y]); }
-    out.dedup_by(|later, earlier| (later[0] - earlier[0]).abs() < 1e-4);
+    out.dedup_by(|later, earlier| later[0] == earlier[0]);
     if out.len() > 32 {
         let last = *out.last()?;
         let step = (out.len() - 1) as f32 / 31.0;

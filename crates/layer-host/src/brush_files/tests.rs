@@ -1818,6 +1818,28 @@ fn curve_keys(brush: &PackBrush) -> Vec<&'static str> {
 }
 
 #[test]
+fn pressure_curves_keep_points_close_to_full_pressure() {
+    use super::plist::Value as PVal;
+    let steep = [(0.0, 0.0), (0.999995, 0.2), (1.0, 1.0)];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Steep".into()), SqlValue::Int(1)]]),
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB)", vec![vec![SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &steep))]]),
+    ]);
+    let clip = read_sut(&db, "steep.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
+    let archive = build_procreate_archive(|b| {
+        let points = steep.iter().map(|(x, y)| b.string(&format!("{{{x}, {y}}}"))).collect();
+        let points = b.array(points);
+        vec![("name", b.string("Steep")), ("dynamicsPressureSize", PVal::Real(0.9)), ("dynamicsPressureSizeCurve", b.object(&["SilicaCurve", "NSObject"], vec![("points", points)]))]
+    }, 100_000);
+    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64)]);
+    let procreate = read_brush_file(&mut Cursor::new(&zip), "steep.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest;
+    for manifest in [clip, procreate] {
+        let saved = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+        assert!((pressure_response(&saved.brushes[0], layer_core::BrushTarget::Diameter, 1.0) - 1.0).abs() < 1e-3);
+    }
+}
+
+#[test]
 fn imported_pressure_curves_stay_with_the_setting_they_shape() {
     use super::plist::Value as PVal;
     use layer_core::BrushTarget::{Diameter, Flow, Opacity};

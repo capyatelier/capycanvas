@@ -109,7 +109,7 @@ fn parse_curve(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f32, f32)>> 
         pts.push((x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32));
     }
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
-    pts.dedup_by(|later, earlier| (later.0 - earlier.0).abs() < 1e-5);
+    pts.dedup_by(|later, earlier| later.0 == earlier.0);
     (pts.len() >= 2).then_some(pts)
 }
 
