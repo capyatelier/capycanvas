@@ -28,7 +28,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 | Shapes with solid fill and centered stroke | Vector layers, including a lone path set to Exclude Overlapping Shapes when it is a rectangle or has no fill; other shapes become pixels. |
 | Vector mask, density, feather | Painted into the layer mask. A disabled vector mask stays disabled, or reports as unrecognized data beside a pixel mask. |
 | Bitmap, Indexed, Duotone, Multichannel | One layer from the saved image. |
-| Saved image with transparency | Read without Photoshop's white matte. An 8-bit RGB image keeps its colors as stored when a partly transparent pixel is darker than the matte allows, or when the file has no version record (resource 1057) and at least 16 partly transparent pixels next to opaque ones match those neighbors better, taken together, as stored. |
+| Saved image with transparency | Read without Photoshop's white matte. An 8-bit RGB image keeps its colors as stored when a partly transparent pixel is darker than the matte allows, or when the file has no version record (resource 1057) and at least 16 partly transparent pixels next to opaque ones match those neighbors better, taken together, as stored. A lone fourth channel in an 8-bit RGB file without channel names or other channel records is its transparency, not a saved selection, when every clear pixel holds the same color. |
 | Guides, alpha channels, resolution, transparency and full locks, XMP, EXIF | Guides, saved selections and the same metadata values. |
 
 ## Clip Studio `.clip` import mapping

@@ -612,7 +612,9 @@ fn split_merged_planes<'a>(
     let color: Vec<&[u8]> = (0..color_channels)
         .map(|c| &merged[c * plane_bytes..(c + 1) * plane_bytes])
         .collect();
-    let alpha = (file.merged_has_alpha() && usize::from(file.header.channels) > color_channels)
+    let has_alpha = usize::from(file.header.channels) > color_channels
+        && merged_has_alpha(file, Some(merged), cancelled)?;
+    let alpha = has_alpha
         .then(|| merged.get(color_channels * plane_bytes..(color_channels + 1) * plane_bytes))
         .flatten();
     let unmatte_white = match alpha {
@@ -630,6 +632,64 @@ fn split_merged_planes<'a>(
         alpha,
         unmatte_white,
     })
+}
+
+fn merged_has_alpha(
+    file: &PsdFile,
+    merged: Option<&[u8]>,
+    cancelled: &AtomicBool,
+) -> Result<bool, PsdImportError> {
+    if file.merged_has_alpha() {
+        return Ok(true);
+    }
+    match merged {
+        Some(merged) => unmarked_fourth_plane_is_transparency(file, merged, cancelled),
+        None => Ok(false),
+    }
+}
+
+const CHANNEL_RESOURCES: [u16; 6] = [
+    res_ids::ALPHA_NAMES,
+    1007,
+    res_ids::UNICODE_ALPHA_NAMES,
+    1053,
+    1067,
+    1077,
+];
+
+fn unmarked_fourth_plane_is_transparency(
+    file: &PsdFile,
+    merged: &[u8],
+    cancelled: &AtomicBool,
+) -> Result<bool, PsdImportError> {
+    let header = &file.header;
+    let width = header.width as usize;
+    let pixels = width.saturating_mul(header.height as usize);
+    if header.color_mode != ColorMode::Rgb
+        || header.depth != 8
+        || header.channels != 4
+        || width == 0
+        || CHANNEL_RESOURCES.iter().any(|&id| file.resource(id).is_some())
+    {
+        return Ok(false);
+    }
+    let Some(alpha) = merged.get(3 * pixels..4 * pixels) else {
+        return Ok(false);
+    };
+    let mut color_under_clear = None;
+    for (y, row) in alpha.chunks_exact(width).enumerate() {
+        if y % 64 == 0 {
+            check_cancelled(cancelled)?;
+        }
+        for (x, _) in row.iter().enumerate().filter(|&(_, &a)| a == 0) {
+            let i = y * width + x;
+            let rgb = [merged[i], merged[pixels + i], merged[2 * pixels + i]];
+            if *color_under_clear.get_or_insert(rgb) != rgb {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(color_under_clear.is_some())
 }
 
 const MIN_EDGE_PIXELS_FOR_STRAIGHT: usize = 16;
@@ -1702,7 +1762,7 @@ pub fn decode_alpha_channels_as_selections(
     };
     let cc = usize::from(color_channels);
     let total_channels = usize::from(file.header.channels);
-    let has_merged_alpha = file.merged_has_alpha();
+    let has_merged_alpha = merged_has_alpha(file, decoded_merged, cancelled)?;
     let extra_start = cc + usize::from(has_merged_alpha);
     if total_channels <= extra_start {
         return Ok(DecodedAlphaChannels {

@@ -3588,6 +3588,54 @@ fn rgb8_merge_removes_white_matte_only_when_its_pixels_show_one() {
 }
 
 #[test]
+fn unmarked_fourth_plane_reads_as_transparency_only_without_channel_metadata() {
+    let import = |planes: [[u8; 2]; 4], resources: Vec<ImageResource>| {
+        let layer = LayerRecord {
+            rect: Rect::from_xywh(1, 0, 1, 1),
+            channels: [0i16, 1, 2, CHANNEL_TRANSPARENCY]
+                .map(|id| ChannelData::encode(id, Compression::Raw, &[255], 1, 1, 8, Version::Psd).unwrap())
+                .to_vec(),
+            name: b"Sprite".to_vec(),
+            blocks: vec![TaggedBlock::unicode_name("Sprite")],
+            ..LayerRecord::default()
+        };
+        let file = PsdFile {
+            header: Header {
+                version: Version::Psd,
+                reserved: [0; 6],
+                channels: 4,
+                height: 1,
+                width: 2,
+                depth: 8,
+                color_mode: ColorMode::Rgb,
+            },
+            color_mode_data: Vec::new(),
+            resources,
+            layer_info: Some(LayerInfo {
+                layers: vec![layer],
+                merged_alpha: false,
+                padding: None,
+            }),
+            layer_info_placement: psd_format::LayerInfoPlacement::Section,
+            global_layer_mask: None,
+            global_blocks: Vec::new(),
+            layer_mask_trailing: Vec::new(),
+            image_data: ImageData::new(Compression::Raw, planes.concat()),
+            write_as_psb: false,
+        };
+        let out = default_import(&file.to_bytes().unwrap());
+        let saved = out.saved_composite.expect("has saved composite").image.tiles.get(&[0, 0]).unwrap().decode_on_worker().unwrap();
+        (saved[3], out.document.artwork.selections.len())
+    };
+    let sprite = [[0, 200], [0, 10], [0, 10], [0, 255]];
+    let named = || vec![ImageResource::new(res_ids::ALPHA_NAMES, b"\x07Alpha 1".to_vec())];
+    assert_eq!(import(sprite, Vec::new()), (0, 0));
+    assert_eq!(import(sprite, named()), (255, 1));
+    assert_eq!(import([[30, 0], [0, 0], [0, 0], [0, 0]], Vec::new()), (255, 1));
+    assert_eq!(import([[0, 200], [0, 10], [0, 10], [255, 255]], Vec::new()), (255, 1));
+}
+
+#[test]
 fn sf7_f32_preserves_values_above_65504_and_rejects_nonlinear_32bit_lut_profile() {
     let mut planes = Vec::new();
     for val in [100_000.0f32, 2.5, 0.5] {

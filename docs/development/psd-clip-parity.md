@@ -81,15 +81,6 @@ Unrecognized layer data keeps its layer's pixels and reports the key. The most
 common are `vowv` (53 layers) and `priv`; identify them before deciding whether
 they matter.
 
-## The saved image
-
-**Compare** and **Use Flattened Image** read the image the file saved. One
-decoding gap changes what they show:
-
-- A fourth channel holding unmarked transparency is read as a saved selection,
-  so the flattened image is opaque (1 real file). A fourth channel alone can't
-  prove transparency; the decoder needs a reliable sign before trusting it.
-
 ## Export
 
 | Gap | Capy today | What parity needs |
