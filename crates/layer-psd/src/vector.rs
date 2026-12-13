@@ -91,7 +91,6 @@ pub fn is_shape_layer(rec: &LayerRecord) -> bool {
     }
     rec.block(b"vstk").is_some()
         || rec.block(b"vscg").is_some()
-        || rec.block(b"vogk").is_some()
         || rec.block(b"SoCo").is_some()
         || rec.block(b"GdFl").is_some()
         || rec.block(b"PtFl").is_some()

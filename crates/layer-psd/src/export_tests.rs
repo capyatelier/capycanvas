@@ -22,7 +22,7 @@ use std::{
     sync::{Arc, atomic::AtomicBool},
 };
 
-fn solid_source_image(
+pub(crate) fn solid_source_image(
     extent: [u32; 2],
     space: RgbSpace,
     depth: SampleDepth,

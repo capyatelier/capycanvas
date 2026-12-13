@@ -1,7 +1,7 @@
 use crate::{
-    DocumentExtrasCounts, ImportReport, PsdImportError, PsdImportLimits, ReportGroup, ReportKind,
-    StyleKind, SubstitutedBlend, import_psd_bytes, import_psd_flattened_image, import_psd_source,
-    sniff_psd,
+    DocumentExtrasCounts, ImportReport, PsdBakedAssets, PsdExportOptions, PsdImportError,
+    PsdImportLimits, ReportGroup, ReportKind, StyleKind, SubstitutedBlend, analyze_psd_export,
+    export_psd_bytes, import_psd_bytes, import_psd_flattened_image, import_psd_source, sniff_psd,
 };
 use layer_core::{
     Attachment, BlendSpace, LayerBlend, MemoryBudget, OccurrenceContent, ResolutionUnit,
@@ -22,7 +22,7 @@ use psd_format::{
     path::{PathData, PathRecord, f64_to_fixed, selector},
     resources::ids as res_ids,
 };
-use std::sync::atomic::AtomicBool;
+use std::{collections::BTreeMap, sync::atomic::AtomicBool};
 
 fn default_import(bytes: &[u8]) -> crate::PsdImportOutcome {
     import_psd_bytes(
@@ -1163,6 +1163,72 @@ fn shapes_become_native_vectors_with_live_shapes_or_fall_back_to_pixels() {
             .iter()
             .any(|i| i.kind == ReportKind::ShapeAsPixels)
     );
+}
+
+fn export_and_reimport(outcome: &crate::PsdImportOutcome) -> crate::PsdImportOutcome {
+    let artwork = &outcome.document.artwork;
+    let comp = outcome.document.composition();
+    let analysis = analyze_psd_export(artwork).unwrap();
+    let bakes = PsdBakedAssets {
+        composite: crate::export_tests::solid_source_image(
+            comp.size,
+            comp.color.space,
+            comp.color.depth,
+            [0.5, 0.5, 0.5, 1.0],
+        ),
+        layers: BTreeMap::new(),
+    };
+    let (bytes, _) = export_psd_bytes(
+        artwork,
+        &analysis,
+        &bakes,
+        &PsdExportOptions::default(),
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    default_import(&bytes)
+}
+
+fn single_root_occurrence(outcome: &crate::PsdImportOutcome) -> &layer_core::Occurrence {
+    let doc = &outcome.document;
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    assert_eq!(root.entries.len(), 1);
+    doc.artwork.occurrences.get(root.entries[0]).unwrap()
+}
+
+#[test]
+fn vector_mask_drawn_with_a_shape_tool_on_a_pixel_layer_survives_export() {
+    let mut vogk = 1u32.to_be_bytes().to_vec();
+    vogk.extend_from_slice(&VersionedDescriptor::new(Descriptor::new("null")).to_bytes());
+    let mut file = single_layer_file_with_blocks(
+        8,
+        8,
+        "Masked pixels",
+        vec![
+            vmsk_block(&make_rect_path(0.25, 0.25, 0.75, 0.75, 1), 0),
+            TaggedBlock::new(*b"vogk", vogk),
+        ],
+        true,
+    );
+    let rec = &mut file.layer_info.as_mut().unwrap().layers[0];
+    let user_mask_from_render = 1 << 3;
+    rec.mask = MaskData::Mask(LayerMask::new(Rect::from_xywh(2, 2, 4, 4), 0, user_mask_from_render));
+    rec.channels.push(
+        ChannelData::encode(CHANNEL_USER_MASK, Compression::Raw, &[255u8; 16], 4, 4, 8, Version::Psd)
+            .unwrap(),
+    );
+
+    let imported = default_import(&file.to_bytes().unwrap());
+    let kinds: Vec<_> = imported.report.items.iter().map(|i| &i.kind).collect();
+    assert_eq!(kinds, [&ReportKind::VectorMaskAsPixels]);
+    for outcome in [&imported, &export_and_reimport(&imported)] {
+        let occ = single_root_occurrence(outcome);
+        assert!(matches!(occ.content, OccurrenceContent::Paint(_)));
+        let mask = occ.mask.as_ref().expect("the vector mask is kept as a layer mask");
+        assert!(mask.enabled && !mask.inverted);
+        assert_eq!(sample_mask_u8(&outcome.document, occ, 1, 1), 0);
+        assert_eq!(sample_mask_u8(&outcome.document, occ, 4, 4), 255);
+    }
 }
 
 #[test]
