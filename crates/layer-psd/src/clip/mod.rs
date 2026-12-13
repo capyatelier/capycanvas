@@ -111,7 +111,7 @@ pub fn test_clip_sample_with_canvas(width: u32, height: u32) -> Vec<u8> {
         ("CanvasPreview", "CREATE TABLE CanvasPreview(ImageData BLOB)", vec![vec![SqlValue::Blob(preview)]]),
         ("Layer", "CREATE TABLE Layer(MainId INTEGER, LayerName TEXT, LayerFolder INTEGER, LayerFirstChildIndex INTEGER, LayerNextIndex INTEGER, LayerComposite INTEGER, LayerOpacity INTEGER, LayerVisibility INTEGER)", vec![
             vec![SqlValue::Int(1), SqlValue::Text("Root".into()), SqlValue::Int(1), SqlValue::Int(2), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(256), SqlValue::Int(1)],
-            vec![SqlValue::Int(2), SqlValue::Text("Glow".into()), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(10), SqlValue::Int(256), SqlValue::Int(1)],
+            vec![SqlValue::Int(2), SqlValue::Text("Darker Color".into()), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(6), SqlValue::Int(256), SqlValue::Int(1)],
         ]),
     ]);
 
