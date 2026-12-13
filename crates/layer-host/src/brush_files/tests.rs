@@ -794,6 +794,24 @@ fn procreate_randomized_shapes_start_each_stroke_at_a_random_turn() {
 }
 
 #[test]
+fn procreate_lighter_only_jitter_never_darkens() {
+    use layer_core::{BrushSensor, BrushTarget};
+    let lightness = |darker: f64| {
+        let brush = procreate_brush(vec![
+            ("dynamicsJitterLightness", 0.25), ("dynamicsJitterDarkness", darker), ("dynamicsJitterStrokeLightness", 0.1), ("dynamicsJitterStrokeDarkness", darker), ("dynamicsPressureBrightness", 0.5),
+        ]);
+        let base = brush.base_preset().unwrap() as u32;
+        let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let range = |sensor: BrushSensor| snap.mappings.iter().find(|m| m.target == BrushTarget::Lightness && m.sensor == sensor)
+            .map(|m| (m.combine, ((m.curve.sample(0.0) * m.output_scale + m.output_bias) * 100.0).round() / 100.0, ((m.curve.sample(1.0) * m.output_scale + m.output_bias) * 100.0).round() / 100.0));
+        (range(BrushSensor::Random), range(BrushSensor::StrokeRandom), range(BrushSensor::Pressure).is_some(), snap.color_dynamics.stamp_lightness_jitter, snap.color_dynamics.stroke_lightness_jitter)
+    };
+    let add = layer_core::BrushCombine::Add;
+    assert_eq!(lightness(0.0), (Some((add, 0.0, 0.25)), Some((add, 0.0, 0.1)), true, 0.0, 0.0));
+    assert_eq!(lightness(0.05), (None, None, true, 0.25, 0.1));
+}
+
+#[test]
 fn procreate_opacity_stays_under_its_maximum() {
     let opacity = |fields| procreate_brush(fields).settings["opacity"];
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);

@@ -89,7 +89,7 @@ also limits what an import can reproduce:
 | Bleed and pen effects | **Silent.** Bleed is left off. Some pressure, tilt and roll effects on size, opacity and colour import; size and opacity keep their own pressure curves | Bleed and each effect |
 | Rendering modes | **Silent.** Six modes become four ways of overlapping dabs | Procreate's rendering modes |
 | Wet mix | Grade becomes charge depletion; reported. Blur jitter is dropped, **silent** | Procreate's wet mix |
-| Lighter and darker jitter | **Silent.** The larger amount is used, once per dab and once per stroke | Each jitter |
+| Lighter and darker jitter | **Silent.** Lighter-only jitter only lightens, per stroke and on dabs with one copy; otherwise the larger amount lightens and darkens | Each jitter |
 | Blend modes | **Silent.** Unrecognised brush modes keep Normal; unrecognised grain modes use Multiply | The missing modes |
 | Brush size | **Silent.** Estimated in pixels from the relative size and maximum, with its own scale for round tips | Procreate's size law |
 | Wet and burnt edges | Left out; reported when either is above 1% | Both edges |

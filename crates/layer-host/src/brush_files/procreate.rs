@@ -953,20 +953,17 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert(dst.into(), (v as f32).clamp(0.0, 1.0));
         }
     }
-    let stamp_lit = f
-        .num("dynamicsJitterLightness")
-        .unwrap_or(0.0)
-        .max(f.num("dynamicsJitterDarkness").unwrap_or(0.0))
-        .clamp(0.0, 1.0) as f32;
-    if stamp_lit > 0.0 {
+    let lighter_only = |light: &str, dark: &str| (f.num(dark) == Some(0.0)).then(|| f.num(light)).flatten().filter(|v| *v > 0.0 && *v <= 1.0).map(|v| v as f32);
+    let either = |light: &str, dark: &str| Some(f.num(light).unwrap_or(0.0).max(f.num(dark).unwrap_or(0.0)).clamp(0.0, 1.0) as f32).filter(|v| *v > 0.0);
+    let one_copy = settings.get("count").is_none_or(|&count| count <= 1.0);
+    if one_copy && f.curve("dynamicsPressureLightnessJitterCurve").is_none() && let Some(light) = lighter_only("dynamicsJitterLightness", "dynamicsJitterDarkness") {
+        settings.insert("stamp_lightness_jitter@random".into(), light);
+    } else if let Some(stamp_lit) = either("dynamicsJitterLightness", "dynamicsJitterDarkness") {
         settings.insert("stamp_lightness_jitter".into(), stamp_lit);
     }
-    let stroke_lit = f
-        .num("dynamicsJitterStrokeLightness")
-        .unwrap_or(0.0)
-        .max(f.num("dynamicsJitterStrokeDarkness").unwrap_or(0.0))
-        .clamp(0.0, 1.0) as f32;
-    if stroke_lit > 0.0 {
+    if let Some(light) = lighter_only("dynamicsJitterStrokeLightness", "dynamicsJitterStrokeDarkness") {
+        settings.insert("stamp_lightness_jitter@stroke_random".into(), light);
+    } else if let Some(stroke_lit) = either("dynamicsJitterStrokeLightness", "dynamicsJitterStrokeDarkness") {
         settings.insert("stroke_lightness_jitter".into(), stroke_lit);
     }
     if let Some(min_r) = f.num("dynamicsPressureShapeRoundnessMinimum") {
