@@ -4714,6 +4714,15 @@ fn f10_zero_area_smart_object_and_named_lost_channels() {
             .any(|i| i.kind == ReportKind::SmartObjectAsPixels)
     );
 
+    let sold = zero_smart.layers()[0].blocks.clone();
+    let mut uncached = single_layer_file_with_blocks(4, 4, "Uncached", sold.clone(), false);
+    uncached.layer_info.as_mut().unwrap().layers[0].rect = Rect::from_xywh(0, 0, 4, 4);
+    let kinds = |file: &PsdFile| default_import(&file.to_bytes().unwrap()).report.items.into_iter().map(|i| i.kind).collect::<Vec<_>>();
+    assert_eq!(kinds(&uncached), [ReportKind::SmartObjectWithoutPixels]);
+    let mut partial = single_layer_file_with_blocks(4, 4, "Partial", sold, true);
+    partial.layer_info.as_mut().unwrap().layers[0].channels.truncate(1);
+    assert_eq!(kinds(&partial), [ReportKind::DamagedLayerSkipped]);
+
     let mut unicode_alpha = Vec::new();
     let sky_units: Vec<u16> = "Sky".encode_utf16().collect();
     unicode_alpha.extend_from_slice(&(sky_units.len() as u32).to_be_bytes());

@@ -2200,36 +2200,36 @@ impl TreeBuildContext<'_> {
         layer_idx: usize,
         drop_rendered_vector_mask: bool,
     ) -> Result<Option<BuiltNode>, PsdImportError> {
-        let decoded = match decode_layer_paint_source(
-            rec,
-            self.file,
-            self.color_plan,
-            smart_mix,
-            self.budget_bytes,
-            self.max_dim,
-            self.cancelled,
-        ) {
-            Ok(d) => d,
-            Err(PsdImportError::Cancelled) => return Err(PsdImportError::Cancelled),
-            Err(err @ PsdImportError::MemoryLimitExceeded { .. }) => return Err(err),
-            Err(err @ PsdImportError::UnsupportedDimension { .. }) => return Err(err),
-            Err(_) => {
-                self.report.push_layer(
-                    ReportKind::DamagedLayerSkipped,
-                    None,
-                    name,
-                    hidden,
-                );
-                return Ok(None);
+        let is_smart_object = matches!(&converted_notice, Some((ReportKind::SmartObjectAsPixels, _)));
+        let decoded = if is_smart_object && !layer_has_stored_pixels(rec) {
+            None
+        } else {
+            match decode_layer_paint_source(
+                rec,
+                self.file,
+                self.color_plan,
+                smart_mix,
+                self.budget_bytes,
+                self.max_dim,
+                self.cancelled,
+            ) {
+                Ok(d) => Some(d),
+                Err(PsdImportError::Cancelled) => return Err(PsdImportError::Cancelled),
+                Err(err @ PsdImportError::MemoryLimitExceeded { .. }) => return Err(err),
+                Err(err @ PsdImportError::UnsupportedDimension { .. }) => return Err(err),
+                Err(_) => {
+                    self.report.push_layer(
+                        ReportKind::DamagedLayerSkipped,
+                        None,
+                        name,
+                        hidden,
+                    );
+                    return Ok(None);
+                }
             }
         };
 
-        if !decoded.had_pixels
-            && matches!(
-                &converted_notice,
-                Some((ReportKind::SmartObjectAsPixels, _))
-            )
-        {
+        let Some(decoded) = decoded.filter(|d| d.had_pixels || !is_smart_object) else {
             self.report.push_layer(
                 ReportKind::SmartObjectWithoutPixels,
                 None,
@@ -2237,7 +2237,7 @@ impl TreeBuildContext<'_> {
                 hidden,
             );
             return Ok(None);
-        }
+        };
 
         if let Some((kind, fonts)) = converted_notice {
             if matches!(kind, ReportKind::TextAsPixels) || !fonts.is_empty() {
