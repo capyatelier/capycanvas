@@ -696,6 +696,24 @@ fn procreate_opacity_stays_under_its_maximum() {
 }
 
 #[test]
+fn procreate_brushes_without_taper_stay_untapered() {
+    let taper = |mut fields: Vec<(&'static str, f64)>| {
+        fields.push(("dynamicsPressureSize", 1.0));
+        let brush = procreate_brush(fields);
+        let base = brush.base_preset().unwrap() as u32;
+        layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap().taper
+    };
+    let zeros = |except: &[&str]| [
+        "pencilTaperStartLength", "pencilTaperEndLength", "pencilTaperOpacity", "pencilTaperSize",
+        "taperStartLength", "taperEndLength", "taperOpacity", "taperSize",
+    ].into_iter().filter(|key| !except.contains(key)).map(|key| (key, 0.0)).collect::<Vec<_>>();
+    assert_eq!(taper(zeros(&[])).for_input(false).lengths(), None);
+    assert_eq!(taper(zeros(&["taperOpacity"])).for_input(false).lengths(), Some([BrushTaper::AUTO_WIDTHS; 2]));
+    let pencil = [zeros(&["pencilTaperStartLength", "pencilTaperSize"]), vec![("pencilTaperStartLength", 0.2), ("pencilTaperSize", 1.0)]].concat();
+    assert_eq!(taper(pencil).mode, TaperMode::Proportional);
+}
+
+#[test]
 fn writing_a_brush_file_picks_the_version_its_brushes_need() {
     let file = serde_json::json!({"format": "capy.brushes", "version": 2, "kind": "pack", "brushes": [{
         "uid": PortableId::random(), "base": "builtin:Paintbrush", "name": "Plain", "second_tip": null}]});

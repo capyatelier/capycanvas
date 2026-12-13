@@ -1007,6 +1007,8 @@ fn import_brush_in<R: Read + Seek>(
         settings.insert("taper_start_share".into(), taper_start);
         settings.insert("taper_end_share".into(), taper_end);
         settings.insert("taper_pointiness".into(), taper_size);
+    } else if ["pencilTaper", "taper"].into_iter().all(|prefix| ["StartLength", "EndLength", "Opacity", "Size"].into_iter().all(|field| f.num(&format!("{prefix}{field}")) == Some(0.0))) {
+        settings.insert("taper".into(), TaperMode::Off as u8 as f32);
     }
 
     if zip.entry_index(&format!("{prefix}Sub01/Brush.archive")).is_some() {
