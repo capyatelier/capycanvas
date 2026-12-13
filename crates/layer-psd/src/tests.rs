@@ -2083,6 +2083,45 @@ fn damaged_layer_section_salvages_and_deep_groups_flatten() {
 }
 
 #[test]
+fn groups_nested_past_the_graph_depth_splice_their_contents_into_the_deepest_kept_group() {
+    let layer = |name: &str| LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(vec![9, 8, 7, 255]));
+    let mut b = PsdBuilder::new(1, 1);
+    for level in 1..=130 {
+        b.begin_group(GroupSpec::new(format!("G{level}")));
+        if level == 70 {
+            b.push_layer(layer("Mid"));
+        }
+    }
+    b.push_layer(layer("A"));
+    b.push_layer(layer("B"));
+    for _ in 0..130 {
+        b.end_group().unwrap();
+    }
+    b.push_layer(layer("Outside"));
+    b.composite(PixelData::Rgba8(vec![9, 8, 7, 255]));
+
+    let out = default_import(&b.to_bytes().unwrap());
+    assert!(out.report.items.iter().any(|i| i.kind == ReportKind::DeepGroupFlattened));
+    let doc = &out.document;
+    let entries = |stack| {
+        doc.artwork.stacks.get(stack).unwrap().entries.iter().map(|&h| doc.artwork.occurrences.get(h).unwrap()).collect::<Vec<_>>()
+    };
+    let names = |stack| entries(stack).iter().map(|occ| occ.name.to_string()).collect::<Vec<_>>();
+    assert_eq!(names(doc.composition().result), ["Outside", "G1"]);
+    let mut stack = doc.composition().result;
+    let mut depth = 0;
+    while let Some(inner) = entries(stack).iter().find_map(|occ| match occ.content {
+        OccurrenceContent::Stack(inner) => Some(inner),
+        _ => None,
+    }) {
+        stack = inner;
+        depth += 1;
+    }
+    assert_eq!(depth, crate::limits::max_kept_group_depth(&PsdImportLimits::default()));
+    assert_eq!(names(stack), ["B", "A", "Mid"]);
+}
+
+#[test]
 fn artboards_psb_damaged_layer_lut_formats_and_txt2_fonts_work() {
     let artboard_end = LayerRecord {
         name: b"</Layer group>".to_vec(),

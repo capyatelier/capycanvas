@@ -1652,6 +1652,49 @@ fn a_comic_frame_folder_keeps_its_frame_line_above_its_masked_panel() {
 }
 
 #[test]
+fn folders_nested_past_the_depth_limit_keep_their_deepest_layer() {
+    let cancel = AtomicBool::new(false);
+    let limits = PsdImportLimits { max_nesting_depth: 16, ..PsdImportLimits::default() };
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    b.add_raster(13, 256, 256, &[Some(compress_rgba_tile([40, 50, 60, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    b.layers.push(root);
+    for id in 2..=21 {
+        let mut folder = TestLayer::base(id, "Folder");
+        folder.folder = 1;
+        folder.first_child = if id == 21 { 300 } else { id + 1 };
+        folder.next = if id == 2 { 400 } else { 0 };
+        b.layers.push(folder);
+    }
+    let mut deep = TestLayer::base(300, "Deep");
+    deep.render_mipmap = 12;
+    let mut outside = TestLayer::base(400, "Outside");
+    outside.render_mipmap = 13;
+    b.layers.extend([deep, outside]);
+
+    let outcome = import_psd_bytes(&b.build(), "nested.clip", &limits, &cancel).unwrap();
+    assert!(outcome.report.items.iter().any(|i| i.kind == ReportKind::DeepGroupFlattened));
+    let doc = &outcome.document;
+    let entries = |stack| doc.artwork.stacks.get(stack).unwrap().entries.iter().map(|&h| doc.artwork.occurrences.get(h).unwrap()).collect::<Vec<_>>();
+    let root_entries = entries(doc.composition().result);
+    assert_eq!(root_entries.iter().map(|occ| occ.name.to_string()).collect::<Vec<_>>(), ["Outside", "Folder"]);
+    assert_eq!(sample_paint_rgba(doc, root_entries[0], 0, 0), [40, 50, 60, 255]);
+    let mut stack = doc.composition().result;
+    while let Some(inner) = entries(stack).iter().find_map(|occ| match occ.content {
+        OccurrenceContent::Stack(inner) => Some(inner),
+        _ => None,
+    }) {
+        stack = inner;
+    }
+    let deepest = entries(stack);
+    assert_eq!(deepest.iter().map(|occ| occ.name.to_string()).collect::<Vec<_>>(), ["Deep"]);
+    assert_eq!(sample_paint_rgba(doc, deepest[0], 0, 0), [10, 20, 30, 255]);
+}
+
+#[test]
 fn vector_and_text_layers_without_a_saved_render_are_not_called_damaged() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(64, 64, 72.0);

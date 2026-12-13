@@ -382,29 +382,30 @@ fn show_one_cel_per_animation_folder(meta: &mut ClipMetadata, index: &ClipIndex,
     Ok(())
 }
 
-fn collect_ordered_layers(meta: &ClipMetadata, max_layers: usize, max_depth: usize) -> Result<Vec<OrderedEntry>, PsdImportError> {
-    #[allow(clippy::too_many_arguments)]
-    fn walk(meta: &ClipMetadata, folder_id: i64, depth: usize, max_layers: usize, max_depth: usize, visited: &mut HashSet<i64>, count: &mut usize, out: &mut Vec<OrderedEntry>) -> Result<(), PsdImportError> {
-        if depth > max_depth || !visited.insert(folder_id) { return Ok(()); }
-        let Some(folder) = meta.layers.get(&folder_id) else { return Ok(()); };
-        let (mut cur, mut sib) = (folder.first_child, HashSet::new());
-        while cur != 0 && sib.insert(cur) {
-            let Some(layer) = meta.layers.get(&cur) else { break };
-            *count += 1;
-            if *count > max_layers { return Err(PsdImportError::UnsupportedLayerCount { count: *count, max: max_layers }); }
-            if layer.layer_folder != 0 {
-                out.push(OrderedEntry::FolderStart);
-                walk(meta, cur, depth + 1, max_layers, max_depth, visited, count, out)?;
-                out.push(OrderedEntry::FolderEnd(cur));
-            } else {
-                out.push(OrderedEntry::Leaf(cur));
-            }
-            cur = layer.next_index;
-        }
-        Ok(())
-    }
+fn collect_ordered_layers(meta: &ClipMetadata, max_layers: usize) -> Result<Vec<OrderedEntry>, PsdImportError> {
+    let first_child = |folder_id: i64, visited: &mut HashSet<i64>| {
+        if visited.insert(folder_id) { meta.layers.get(&folder_id).map_or(0, |folder| folder.first_child) } else { 0 }
+    };
     let (mut out, mut visited, mut count) = (Vec::new(), HashSet::new(), 0usize);
-    walk(meta, meta.canvas.root_folder, 0, max_layers, max_depth, &mut visited, &mut count, &mut out)?;
+    let root = meta.canvas.root_folder;
+    let mut open = vec![(root, first_child(root, &mut visited), HashSet::new())];
+    while let Some((folder_id, cur, siblings)) = open.last_mut() {
+        let Some(layer) = (*cur != 0 && siblings.insert(*cur)).then(|| meta.layers.get(cur)).flatten() else {
+            let folder_id = *folder_id;
+            open.pop();
+            if !open.is_empty() { out.push(OrderedEntry::FolderEnd(folder_id)); }
+            continue;
+        };
+        let id = std::mem::replace(cur, layer.next_index);
+        count += 1;
+        if count > max_layers { return Err(PsdImportError::UnsupportedLayerCount { count, max: max_layers }); }
+        if layer.layer_folder != 0 {
+            out.push(OrderedEntry::FolderStart);
+            open.push((id, first_child(id, &mut visited), HashSet::new()));
+        } else {
+            out.push(OrderedEntry::Leaf(id));
+        }
+    }
     Ok(out)
 }
 
@@ -861,7 +862,7 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
     show_one_cel_per_animation_folder(&mut meta, index, source, &admission, cancelled)?;
     let has_timeline = meta.saved_seconds.is_some();
 
-    let ordered = collect_ordered_layers(&meta, limits.project.layers, limits.max_nesting_depth)?;
+    let ordered = collect_ordered_layers(&meta, limits.project.layers)?;
     let max_dim = limits.project.dimension.min(layer_core::MAX_EXTENT);
     let mut records = Vec::with_capacity(ordered.len());
     let mut layer_extras = Vec::with_capacity(ordered.len());

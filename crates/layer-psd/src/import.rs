@@ -8,7 +8,7 @@ use crate::{
         classify_section_type, is_special_fill_opacity_blend,
     },
     limits::{
-        PsdImportLimits, check_cancelled, effective_memory_budget, estimate_merged_working_bytes,
+        PsdImportLimits, check_cancelled, effective_memory_budget, estimate_merged_working_bytes, max_kept_group_depth,
         preflight_file, preflight_flattened_bytes, preflight_header,
     },
     pixels::{
@@ -1493,7 +1493,7 @@ fn import_parsed_file_with_clip_extras(
             artwork: &mut artwork,
             report: &mut report,
             clip_extras,
-            max_depth: limits.max_nesting_depth.saturating_sub(4).max(1),
+            max_depth: max_kept_group_depth(limits),
             budget_bytes,
             max_dim,
             cancelled,

@@ -3,7 +3,7 @@ use crate::{
     smart::{SmartFilterCache, SmartFilterMaskLookup},
     vector::{parse_vector_mask, vector_mask_pixel_bounds},
 };
-use layer_core::{MemoryBudget, ProjectLimits, raster::TILE_SIZE};
+use layer_core::{MemoryBudget, ProjectLimits, authored::GraphLimits, raster::TILE_SIZE};
 use psd_format::{Header, PsdFile, Rect};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -27,6 +27,18 @@ impl Default for PsdImportLimits {
             max_nesting_depth: DEFAULT_MAX_NESTING_DEPTH,
         }
     }
+}
+
+pub(crate) fn max_kept_group_depth(limits: &PsdImportLimits) -> usize {
+    const ROOT_AND_LEAF_GRAPH_NODES: usize = 4;
+    const GRAPH_NODES_PER_GROUP: usize = 2;
+    const GENERATED_WRAPPER_LEVELS: usize = 1;
+    let graph_levels = GraphLimits::default().depth.saturating_sub(ROOT_AND_LEAF_GRAPH_NODES) / GRAPH_NODES_PER_GROUP;
+    limits
+        .max_nesting_depth
+        .saturating_sub(4)
+        .min(graph_levels.saturating_sub(GENERATED_WRAPPER_LEVELS))
+        .max(1)
 }
 
 pub fn effective_memory_budget(limits: &PsdImportLimits) -> u64 {
