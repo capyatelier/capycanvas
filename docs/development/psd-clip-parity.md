@@ -41,12 +41,11 @@ then the whole corpus; a dash means only real artwork was traced.
 | Photoshop text edges | **Silent.** Stored text pixels blend as ordinary paint, so antialiased edges come out darker | 1 / – | Blend text coverage the way Photoshop does, in a gamma near 1.45 |
 | Stroked shapes whose path uses combine operation 0, with no stored pixels | **Silent.** The fill and mask draw; the stroke is lost | 2 / – | Accept operation 0 on native shapes |
 | Adjustment models: Curves, Hue/Saturation, Brightness/Contrast, Posterize, Threshold, Exposure, Vibrance, Color Balance, tinted Black & White, Photo Filter, Selective Color, Gradient Map (luma weights and stop interpolation), Color Lookup | Capy's filter with converted settings; reported as close matches | 5 / 202 | Photoshop's transfer functions, one filter at a time |
-| Unsupported adjustments: Channel Mixer, Gradient Map in Gray documents, some Levels, Curves and Color Lookup variants, and Clip Studio Color Balance, Gradient Map and Posterize | Dropped; reported | 10 / 31 | The missing filters and variants |
+| Unsupported adjustments: Channel Mixer, Gradient Map in Gray documents, some Levels, Curves and Color Lookup variants, and Clip Studio Color Balance and Posterize | Dropped; reported | 10 / 31 | The missing filters and variants |
 | Clip Studio Hue/Saturation and Tone Curve | Mapped to Capy's filters; reported | 4 / 8 | Clip's own responses |
 | Vector shape edges | Curves flattened coarsely, so ellipse edges differ by a pixel | test files | Exact curve coverage in the vector kernel; flattening finer cost 2.5–3× the derive time |
 | Shapes other than a solid fill with a centered stroke; gradient and pattern fills Capy can't draw live | Kept as stored pixels; reported | 14 / 109 | Wider vector and fill support |
 | Gradient and pattern fills with no stored pixels | Dropped; reported | 0 / 14 | Drawing them from their settings |
-| Clip Studio gradient fills with no stored render | Dropped and reported as damaged, though their stops and geometry read | 2 / – | Drawing them from their settings |
 | Clip Studio screentones (`EffectTone`) | Tone pattern not drawn; reported | 7 / 8 | Screentones from document resolution, frequency, angle and coverage |
 | Clip Studio vector layers with no stored render | Missing; reported | 22 / 27 | Strokes drawn from their saved geometry, widths and brush |
 | Clip Studio transformed layers whose stored render is missing | Missing; reported | 12 / 12 | Placing the original raster with its saved transform and tiling |

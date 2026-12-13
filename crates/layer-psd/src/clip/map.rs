@@ -108,7 +108,7 @@ impl ClipMetadata {
 }
 
 enum OrderedEntry { FolderStart, FolderEnd(i64), Leaf(i64) }
-struct GradientStop { rgb: [f64; 3], opacity_pct: f64, position: u32, has_curve: bool }
+struct GradientStop { rgb: [u32; 3], opacity: f64, position: f64, curved: bool }
 struct GradientGeometry { repeat_mode: u32, shape: u32, start_x: f64, start_y: f64, end_x: f64, end_y: f64 }
 enum ParsedGradation { FlatColor([f64; 3]), Gradient(Vec<GradientStop>, GradientGeometry) }
 
@@ -547,7 +547,10 @@ fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerEx
         6 => blocks.push(TaggedBlock::new(*b"nvrt", vec![0u8; 4])),
         7 => extras.push(ClipLayerExtra::UnsupportedAdjustment("post")),
         8 => extras.push(ClipLayerExtra::UnsupportedAdjustment("thrs")),
-        9 => extras.push(ClipLayerExtra::UnsupportedAdjustment("grdm")),
+        9 => match BinReader::new(payload).slice_prefixed().and_then(read_gradient_stops).filter(|stops| stops.len() >= 2) {
+            Some(stops) => blocks.push(gradient_map_block(&stops)),
+            None => extras.push(ClipLayerExtra::UnsupportedAdjustment("grdm")),
+        },
         _ => extras.push(ClipLayerExtra::UnsupportedAdjustment("")),
     }
 }
@@ -625,6 +628,52 @@ fn encode_curve_block(payload: &[u8]) -> Option<TaggedBlock> {
     Some(TaggedBlock::new(*b"curv", data))
 }
 
+fn read_gradient_stops(data: &[u8]) -> Option<Vec<GradientStop>> {
+    let mut r = BinReader::new(data);
+    let (header, stride, count) = (r.u32()? as usize, r.u32()?, r.u32()? as usize);
+    if !matches!(header, 16 | 24) || stride != 28 || count > 1024 { return None; }
+    r.slice(header - 12)?;
+    let (mut stops, mut curve_points) = (Vec::with_capacity(count), Vec::with_capacity(count));
+    for _ in 0..count {
+        let rgb = [r.u32()?, r.u32()?, r.u32()?];
+        let (opacity, _, position) = (r.u32()?, r.u32()?, r.u32()?);
+        curve_points.push(r.u32()?);
+        stops.push(GradientStop { rgb, opacity: f64::from(opacity) / f64::from(u32::MAX), position: (f64::from(position) / 32768.0).min(1.0), curved: false });
+    }
+    for (stop, points) in stops.iter_mut().zip(curve_points) {
+        for _ in 0..points { stop.curved |= (r.f64()? - r.f64()?).abs() > 1e-6; }
+    }
+    let visible: Vec<(f64, [u32; 3])> = stops.iter().filter(|s| s.opacity > 0.0).map(|s| (s.position, s.rgb)).collect();
+    for stop in stops.iter_mut().filter(|s| s.opacity == 0.0) {
+        if let Some(&(_, rgb)) = visible.iter().min_by(|a, b| (a.0 - stop.position).abs().total_cmp(&(b.0 - stop.position).abs())) { stop.rgb = rgb; }
+    }
+    Some(stops)
+}
+
+fn gradient_location(stop: &GradientStop) -> u32 {
+    (stop.position * 4096.0).round() as u32
+}
+
+fn gradient_map_block(stops: &[GradientStop]) -> TaggedBlock {
+    let mut data = vec![0, 1, 0, 0, 0, 0, 0, 0];
+    data.extend_from_slice(&(stops.len() as u16).to_be_bytes());
+    for stop in stops {
+        data.extend_from_slice(&gradient_location(stop).to_be_bytes());
+        data.extend_from_slice(&50u32.to_be_bytes());
+        data.extend_from_slice(&0u16.to_be_bytes());
+        for c in stop.rgb { data.extend_from_slice(&((c >> 16) as u16).to_be_bytes()); }
+        data.extend_from_slice(&[0; 4]);
+    }
+    data.extend_from_slice(&(stops.len() as u16).to_be_bytes());
+    for stop in stops {
+        data.extend_from_slice(&gradient_location(stop).to_be_bytes());
+        data.extend_from_slice(&50u32.to_be_bytes());
+        data.extend_from_slice(&((stop.opacity * 255.0).round() as u16).to_be_bytes());
+    }
+    data.extend_from_slice(&[0; 4]);
+    TaggedBlock::new(*b"grdm", data)
+}
+
 fn parse_gradation_info(blob: &[u8]) -> Option<ParsedGradation> {
     let mut r = BinReader::new(blob);
     let (_, _) = (r.u32()?, r.u32()?);
@@ -632,18 +681,7 @@ fn parse_gradation_info(blob: &[u8]) -> Option<ParsedGradation> {
     while r.remaining() > 0 {
         let Some(name) = r.utf16be() else { break };
         match name.as_str() {
-            "GradationData" => {
-                let mut sr = BinReader::new(r.slice_prefixed()?);
-                let (_, _, n, _) = (sr.u32()?, sr.u32()?, (sr.u32()? as usize).min(1024), sr.u32()?);
-                let mut list = Vec::with_capacity(n);
-                for _ in 0..n {
-                    let rgb = [f64::from(sr.u32()? >> 24), f64::from(sr.u32()? >> 24), f64::from(sr.u32()? >> 24)];
-                    let (op, _, position, curves) = (sr.u32()?, sr.u32()?, sr.u32()?, sr.u32()? as usize);
-                    sr.slice(curves.checked_mul(16)?)?;
-                    list.push(GradientStop { rgb, opacity_pct: (f64::from(op) / f64::from(u32::MAX) * 100.0).clamp(0.0, 100.0), position, has_curve: curves > 0 });
-                }
-                stops = Some(list);
-            }
+            "GradationData" => stops = Some(read_gradient_stops(r.slice_prefixed()?)?),
             "GradationSettingAdd0001" => {
                 let mut sr = BinReader::new(r.slice_prefixed()?);
                 if sr.u32()? != 0 {
@@ -667,7 +705,7 @@ fn parse_gradation_info(blob: &[u8]) -> Option<ParsedGradation> {
 }
 
 fn build_gradient_block(stops: &[GradientStop], geom: &GradientGeometry, layer: &ClipLayer, canvas: &ClipCanvas) -> TaggedBlock {
-    if stops.len() < 2 || geom.repeat_mode != 0 || !matches!(geom.shape, 0 | 1) || stops.iter().any(|s| s.has_curve) {
+    if stops.len() < 2 || geom.repeat_mode != 0 || !matches!(geom.shape, 0 | 1) || stops.iter().any(|s| s.curved) {
         return TaggedBlock::new(*b"GdFl", Vec::new());
     }
     let (sx, sy) = (geom.start_x + layer.offset_x as f64, geom.start_y + layer.offset_y as f64);
@@ -684,13 +722,13 @@ fn build_gradient_block(stops: &[GradientStop], geom: &GradientGeometry, layer: 
     };
     let (mut clrs, mut trns) = (Vec::with_capacity(stops.len()), Vec::with_capacity(stops.len()));
     for stop in stops {
-        let lctn = ((f64::from(stop.position) / 32768.0) * 4096.0).round().clamp(0.0, 4096.0) as i32;
+        let lctn = gradient_location(stop) as i32;
         clrs.push(DescValue::Descriptor(
-            Descriptor::new("Clrt").with("Clr ", rgb_desc(stop.rgb)).with("Type", en("Clry", "UsrS"))
+            Descriptor::new("Clrt").with("Clr ", rgb_desc(stop.rgb.map(|c| f64::from(c >> 24)))).with("Type", en("Clry", "UsrS"))
                 .with("Lctn", DescValue::Integer(lctn)).with("Mdpn", DescValue::Integer(50)),
         ));
         trns.push(DescValue::Descriptor(
-            Descriptor::new("TrnS").with("Opct", untf(b"#Prc", stop.opacity_pct))
+            Descriptor::new("TrnS").with("Opct", untf(b"#Prc", stop.opacity * 100.0))
                 .with("Lctn", DescValue::Integer(lctn)).with("Mdpn", DescValue::Integer(50)),
         ));
     }
@@ -1053,7 +1091,7 @@ fn build_layer_record(
                 channels = bmp.channels;
                 has_pixels = true;
             }
-            BitmapLookup::Uncached if layer.has_text || layer.has_3d || is_vector => {}
+            BitmapLookup::Uncached if layer.has_text || layer.has_3d || is_vector || matches!(parsed_grad, Some(ParsedGradation::Gradient(..))) => {}
             BitmapLookup::Uncached | BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedLayer),
             BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
             BitmapLookup::Absent | BitmapLookup::Decoded(_) => {}

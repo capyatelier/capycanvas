@@ -633,33 +633,44 @@ fn make_effect_blob(edge: Option<(bool, f64, [u8; 3])>, tone: Option<bool>) -> V
     out
 }
 
+type ClipGradientStop = ([u8; 3], u32, u32, bool);
+
+fn gradient_stop_data(header: u32, stops: &[ClipGradientStop]) -> Vec<u8> {
+    let mut out = Vec::new();
+    for v in [header, 28, stops.len() as u32, 16] {
+        out.extend_from_slice(&v.to_be_bytes());
+    }
+    out.resize(header as usize, 0);
+    for &(rgb, op, pos, curved) in stops {
+        for c in rgb {
+            out.extend_from_slice(&(u32::from(c) * 0x0101_0101).to_be_bytes());
+        }
+        out.extend_from_slice(&op.to_be_bytes());
+        out.extend_from_slice(&0u32.to_be_bytes());
+        out.extend_from_slice(&pos.to_be_bytes());
+        out.extend_from_slice(&(if curved { 4u32 } else { 2 }).to_be_bytes());
+    }
+    for &(_, _, _, curved) in stops {
+        let points: &[(f64, f64)] = if curved { &[(0.0, 0.0), (0.25, 0.1), (0.75, 0.9), (1.0, 1.0)] } else { &[(0.0, 0.0), (1.0, 1.0)] };
+        for (x, y) in points {
+            out.extend_from_slice(&x.to_be_bytes());
+            out.extend_from_slice(&y.to_be_bytes());
+        }
+    }
+    out
+}
+
 fn make_gradation_blob(
     flat: Option<[u8; 3]>,
-    stops: &[([u8; 3], u32, u32, bool)],
+    header: u32,
+    stops: &[ClipGradientStop],
     geom: Option<(u32, u32, f64, f64, f64, f64)>,
 ) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&0u32.to_be_bytes());
     out.extend_from_slice(&0u32.to_be_bytes());
     if !stops.is_empty() {
-        let mut sec = Vec::new();
-        sec.extend_from_slice(&0u32.to_be_bytes());
-        sec.extend_from_slice(&0u32.to_be_bytes());
-        sec.extend_from_slice(&(stops.len() as u32).to_be_bytes());
-        sec.extend_from_slice(&0u32.to_be_bytes());
-        for &(rgb, op, pos, has_curve) in stops {
-            for c in rgb {
-                sec.extend_from_slice(&(u32::from(c) << 24).to_be_bytes());
-            }
-            sec.extend_from_slice(&op.to_be_bytes());
-            sec.extend_from_slice(&0u32.to_be_bytes());
-            sec.extend_from_slice(&pos.to_be_bytes());
-            let curves = u32::from(has_curve);
-            sec.extend_from_slice(&curves.to_be_bytes());
-            if has_curve {
-                sec.extend_from_slice(&[0u8; 16]);
-            }
-        }
+        let sec = gradient_stop_data(header, stops);
         put_utf16be(&mut out, "GradationData");
         out.extend_from_slice(&(sec.len() as u32).to_be_bytes());
         out.extend_from_slice(&sec);
@@ -1067,12 +1078,13 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     l_solid.next = 9;
 
     let mut l_flat_grad = TestLayer::base(9, "Flat Grad");
-    l_flat_grad.gradation_info = Some(make_gradation_blob(Some([10, 200, 30]), &[], None));
+    l_flat_grad.gradation_info = Some(make_gradation_blob(Some([10, 200, 30]), 16, &[], None));
     l_flat_grad.next = 10;
 
     let mut l_lin_grad = TestLayer::base(10, "Linear Grad");
     l_lin_grad.gradation_info = Some(make_gradation_blob(
         None,
+        16,
         &[([255, 0, 0], u32::MAX, 0, false), ([0, 0, 255], u32::MAX / 2, 32768, false)],
         Some((0, 0, 0.0, 0.0, 128.0, 128.0)),
     ));
@@ -1081,6 +1093,7 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     let mut l_rep_grad = TestLayer::base(11, "Repeat Grad");
     l_rep_grad.gradation_info = Some(make_gradation_blob(
         None,
+        16,
         &[([255, 0, 0], u32::MAX, 0, false), ([0, 255, 0], u32::MAX, 32768, false)],
         Some((1, 0, 0.0, 0.0, 64.0, 0.0)),
     ));
@@ -1753,6 +1766,66 @@ fn vector_text_and_3d_layers_without_a_saved_render_are_not_called_damaged() {
         (ReportKind::ThreeDWithoutPixels, Some("Pose")),
         (ReportKind::DamagedLayerSkipped, Some("Paint")),
     ]);
+}
+
+#[test]
+fn gradient_fills_without_a_saved_render_draw_from_their_stops() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.mipmaps.push((30, 30));
+    b.mipmap_infos.push((30, 30));
+    b.offscreens.push((30, b"exta_never_saved".to_vec(), make_offscreen_attr(64, 64, 1, 1, false, 1, 4, false)));
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut short = TestLayer::base(2, "Short header");
+    short.render_mipmap = 30;
+    short.gradation_info = Some(make_gradation_blob(
+        None,
+        16,
+        &[([0, 0, 0], u32::MAX, 0, false), ([255, 255, 255], 0, 32768, false)],
+        Some((0, 0, 0.0, 0.0, 64.0, 0.0)),
+    ));
+    short.next = 3;
+    let mut long = TestLayer::base(3, "Long header");
+    long.render_mipmap = 30;
+    long.gradation_info = Some(make_gradation_blob(
+        None,
+        24,
+        &[([237, 194, 148], u32::MAX, 0, false), ([149, 123, 95], u32::MAX, 32768, false)],
+        Some((0, 0, 0.0, 0.0, 0.0, 64.0)),
+    ));
+    b.layers = vec![root, short, long];
+
+    let outcome = import_psd_bytes(&b.build(), "gradients.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+    for (name, first, last) in [("Short header", [0.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]), ("Long header", [237.0 / 255.0, 194.0 / 255.0, 148.0 / 255.0, 1.0], [149.0 / 255.0, 123.0 / 255.0, 95.0 / 255.0, 1.0])] {
+        let fill = effect_layer(&outcome, name);
+        assert_eq!(fill.program.id.as_ref(), "gradient_fill");
+        let EffectValue::Gradient(ref gradient) = *effect_param(fill, "gradient") else { panic!("expected gradient") };
+        let close = |a: [f32; 4], b: [f32; 4]| a.iter().zip(b).all(|(x, y)| (x - y).abs() < 0.01);
+        assert!(close(gradient.stops[0].color.rgba, first), "{name}: {:?}", gradient.stops[0]);
+        assert!(close(gradient.stops.last().unwrap().color.rgba, last), "{name}: {:?}", gradient.stops.last());
+    }
+}
+
+#[test]
+fn clip_gradient_maps_become_gradient_map_filters_with_linear_stops() {
+    let stops = gradient_stop_data(16, &[([14, 0, 40], u32::MAX, 0, true), ([89, 36, 102], u32::MAX, 0x5A00, false), ([145, 75, 123], u32::MAX, 0x7F80, false)]);
+    let mut payload = (stops.len() as u32).to_be_bytes().to_vec();
+    payload.extend_from_slice(&stops);
+    let outcome = import_clip_filter(9, &payload);
+    let map = effect_layer(&outcome, "Correction");
+    assert_eq!(map.program.id.as_ref(), "gradient_map");
+    let EffectValue::Gradient(ref gradient) = *effect_param(map, "gradient") else { panic!("expected gradient") };
+    let stops: Vec<_> = gradient.stops.iter().map(|s| (s.position, s.color.rgba.map(|c| (c * 255.0).round() as u8))).collect();
+    assert_eq!(stops, [(0.0, [14, 0, 40, 255]), (0.703125, [89, 36, 102, 255]), (0.99609375, [145, 75, 123, 255]), (1.0, [145, 75, 123, 255])]);
+    let kinds: Vec<_> = outcome.report.items.iter().map(|i| i.kind.clone()).collect();
+    assert_eq!(kinds, [ReportKind::CloseMatchGradientMap]);
+
+    let truncated = import_clip_filter(9, &payload[..payload.len() - 8]);
+    let kinds: Vec<_> = truncated.report.items.iter().map(|i| i.kind.clone()).collect();
+    assert_eq!(kinds, [ReportKind::UnsupportedAdjustment { key: "grdm".into() }]);
 }
 
 #[test]

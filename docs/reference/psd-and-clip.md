@@ -65,15 +65,19 @@ Compare, flattened-preview, report and layer-note behaviour.
   visibility. The timeline itself counts in the report's extras line.
 - **Correction, fill and effect layers.** `FilterLayerInfo` maps Brightness/Contrast
   (`1`), Levels (`2`), Tone Curve (`3`, quadratic Bezier LUT), Hue/Saturation
-  (`4`) and Invert (`6`) to live filters; unsupported correction kinds report
-  under Not imported. Paper (`DrawColorEnable` with `MonochromeFillInfo`) and
-  flat `GradationFillInfo` become solid color fills. A layer color
-  (`DrawColorEnable` without `MonochromeFillInfo`) recolors the layer's pixels,
-  black to the main color and white to the sub color. Linear and radial
-  `GradationFillInfo` become live gradient
-  fills, while unsupported shapes, repeats or stop curves fall back to rendered
-  pixels. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not imported` + layer
-  note); Tone (`EffectTone`) reports as unrecognized layer data (`cTon`).
+  (`4`), Invert (`6`) and Gradient Map (`9`) to live filters; unsupported
+  correction kinds report under Not imported. Paper (`DrawColorEnable` with
+  `MonochromeFillInfo`) and flat `GradationFillInfo` become solid color fills.
+  A layer color (`DrawColorEnable` without `MonochromeFillInfo`) recolors the
+  layer's pixels, black to the main color and white to the sub color. Gradient
+  fills and Gradient Maps share one stop reader: a 16- or 24-byte header, 28-byte
+  stops, then each stop's curve points. Linear and radial `GradationFillInfo`
+  become live gradient fills, drawn from their settings when the file saved no
+  render, while unsupported shapes, repeats or stop curves fall back to rendered
+  pixels. A Gradient Map keeps its stops with straight blends between them and
+  reports as a close match. Border (`EffectEdge`) maps to `lfx2` Stroke (`Not
+  imported` + layer note); Tone (`EffectTone`) reports as unrecognized layer
+  data (`cTon`).
 - **Text, vector, frame and 3D layers.** Text, vector and 3D layers keep their
   `RenderMipmap` pixels and report under Converted, or under Not imported when
   the file saved none. A layer is 3D when it has `Layer3D*` data or a positive
