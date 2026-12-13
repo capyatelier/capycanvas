@@ -9,6 +9,7 @@ use crate::image_data::ImageData;
 use crate::io::{Reader, Sink, WriteExt};
 use crate::layer::{LayerInfo, LayerRecord};
 use crate::resources::{self, ImageResource, ResourceData, ids};
+use crate::source::Stored;
 use crate::tagged::{TaggedBlock, read_blocks_with, uses_long_length, write_blocks_to};
 
 /// The name the reference editor gives the merged transparency among the alpha channel names.
@@ -146,7 +147,7 @@ impl PsdFile {
                 image_data: ImageData::new(Compression::Raw, Vec::new()),
                 write_as_psb: false,
             };
-            file.read_merged_section(&mut r, false, |_| false)?;
+            file.read_merged_section(&mut r, false, None, |_| false)?;
             Ok(file)
         })();
         match flattened {
@@ -273,21 +274,22 @@ impl PsdFile {
         };
         let compression = r.clone().u16().ok().map(Compression::from_u16);
         let want = want(&file, compression, r.remaining().saturating_sub(2) as u64)?;
-        let merged = file.read_merged_section(&mut r, want, recover)?;
+        let merged = file.read_merged_section(&mut r, want, None, recover)?;
         Ok((file, merged))
     }
 
     /// Reads the merged image section from `rest` (the bytes after the layer and mask section) as
-    /// [`Self::from_bytes_and_merged_recovering`] does, decoding it.
-    pub(crate) fn read_merged_recovering(&mut self, rest: &[u8], recover: impl FnOnce(&PsdFile) -> bool) -> Result<Option<Result<Vec<u8>>>> {
-        self.read_merged_section(&mut Reader::new(rest), true, recover)
+    /// [`Self::from_bytes_and_merged_recovering`] does, decoding it. `rest` holds the bytes of
+    /// `stored`, which the merged image then refers to instead of a copy.
+    pub(crate) fn read_merged_recovering(&mut self, rest: &[u8], stored: &Stored, recover: impl FnOnce(&PsdFile) -> bool) -> Result<Option<Result<Vec<u8>>>> {
+        self.read_merged_section(&mut Reader::new(rest), true, Some(stored), recover)
     }
 
-    fn read_merged_section(&mut self, r: &mut Reader<'_>, want: bool, recover: impl FnOnce(&PsdFile) -> bool) -> Result<Option<Result<Vec<u8>>>> {
+    fn read_merged_section(&mut self, r: &mut Reader<'_>, want: bool, stored: Option<&Stored>, recover: impl FnOnce(&PsdFile) -> bool) -> Result<Option<Result<Vec<u8>>>> {
         let file = self;
         let mut encoded = r.clone();
         let merged = if want {
-            file.read_merged_decoded(r).map(Some)
+            file.read_merged_decoded(r, stored).map(Some)
         } else {
             ImageData::read(r, &file.header).map(|image| {
                 file.image_data = image;
@@ -301,11 +303,7 @@ impl PsdFile {
                     return Err(error);
                 }
                 let compression = Compression::from_u16(encoded.u16()?);
-                let source = encoded.peek_rest();
-                let mut data = Vec::new();
-                data.try_reserve_exact(source.len()).map_err(|_| PsdError::OutOfMemory("not enough memory to retain the damaged merged image"))?;
-                data.extend_from_slice(source);
-                file.image_data = ImageData::new(compression, data);
+                file.image_data = retained_merged(compression, encoded.peek_rest(), stored)?;
                 Some(Err(error))
             }
         };
@@ -316,18 +314,19 @@ impl PsdFile {
     /// decode limit is inflated once: by the decode, whose stream check is the one
     /// [`ImageData::read`] makes. Only when the decode fails is that check run on its own, to
     /// tell a file the parse rejects (the outer `Err`) from one it accepts (the inner `Err`).
-    fn read_merged_decoded(&mut self, r: &mut Reader<'_>) -> Result<Result<Vec<u8>>> {
+    fn read_merged_decoded(&mut self, r: &mut Reader<'_>, stored: Option<&Stored>) -> Result<Result<Vec<u8>>> {
         let layout = ImageData::layout(&self.header);
-        let compression = Compression::from_u16(r.clone().u16()?);
+        let compression = Compression::from_u16(r.u16()?);
+        let data = r.peek_rest();
         let zip = matches!(compression, Compression::Zip | Compression::ZipPrediction);
         if !zip || layout.total_bytes()? > MAX_DECODED_BYTES {
             // Nothing is inflated twice here: the parse's check reads sizes only (or skips an
             // over-limit stream, which the decode then refuses).
-            self.image_data = ImageData::read(r, &self.header)?;
-            return Ok(self.decode_merged());
+            validate_planes(compression, data, &layout)?;
+            self.image_data = retained_merged(compression, data, stored)?;
+            r.skip(data.len())?;
+            return Ok(decode_planes(compression, data, &layout));
         }
-        r.u16()?;
-        let data = r.peek_rest();
         let decoded = decode_planes(compression, data, &layout);
         // An allocation failure is the open's, before the encoded image is copied under the same
         // memory pressure.
@@ -337,10 +336,7 @@ impl PsdFile {
         if decoded.is_err() {
             validate_planes(compression, data, &layout)?;
         }
-        let mut copy = Vec::new();
-        copy.try_reserve_exact(data.len()).map_err(|_| PsdError::OutOfMemory("not enough memory to retain the merged image"))?;
-        copy.extend_from_slice(data);
-        self.image_data = ImageData::new(compression, copy);
+        self.image_data = retained_merged(compression, data, stored)?;
         r.skip(data.len())?;
         Ok(decoded)
     }
@@ -701,6 +697,20 @@ impl PsdFile {
         let b = self.to_bytes().map_err(std::io::Error::other)?;
         std::fs::write(path, b)
     }
+}
+
+/// The merged image's encoded `data`: the matching tail of `stored` when it came from a source,
+/// otherwise a copy.
+fn retained_merged(compression: Compression, data: &[u8], stored: Option<&Stored>) -> Result<ImageData> {
+    if let Some(stored) = stored {
+        let len = data.len() as u64;
+        let range = Stored { source: stored.source.clone(), offset: stored.offset + stored.len - len, len };
+        return Ok(ImageData { compression, data: Vec::new(), stored: Some(range) });
+    }
+    let mut copy = Vec::new();
+    copy.try_reserve_exact(data.len()).map_err(|_| PsdError::OutOfMemory("not enough memory to retain the merged image"))?;
+    copy.extend_from_slice(data);
+    Ok(ImageData::new(compression, copy))
 }
 
 #[cfg(test)]

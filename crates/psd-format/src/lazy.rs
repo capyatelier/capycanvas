@@ -300,8 +300,9 @@ impl PsdFile {
             return Ok((file, None));
         }
         // The merged image is wanted: read it and decode it as `from_bytes` does.
-        let rest = c.rest()?;
-        let merged = file.read_merged_recovering(&rest, recover)?;
+        let stored = c.stored_rest();
+        let rest = stored.read()?;
+        let merged = file.read_merged_recovering(&rest, &stored, recover)?;
         Ok((file, merged))
     }
 }
