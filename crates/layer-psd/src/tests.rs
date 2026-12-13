@@ -441,6 +441,54 @@ pub(crate) fn exif_software_block(software: &str) -> Vec<u8> {
 }
 
 #[test]
+fn clipped_group_keeps_its_leading_clipped_children_independent() {
+    let attachments = |group_clipped: bool| {
+        let layer = |name: &str, clipping: bool| LayerSpec {
+            clipping,
+            ..LayerSpec::new(name, 0, 0, 2, 2, PixelData::Rgba8(vec![128; 16]))
+        };
+        let mut builder = PsdBuilder::new(2, 2);
+        builder.push_layer(layer("Base", false));
+        builder.begin_group(GroupSpec::new("Hair"));
+        builder.push_layer(layer("Light", true));
+        builder.push_layer(layer("Shadow", true));
+        builder.push_layer(layer("Paint", false));
+        builder.push_layer(layer("Shine", true));
+        builder.end_group().unwrap();
+        builder.push_layer(layer("Light", true));
+        builder.push_layer(layer("Shadow", true));
+        builder.composite(PixelData::Rgba8(vec![128; 16]));
+        let mut file = builder.build().unwrap();
+        for rec in &mut file.layer_info.as_mut().unwrap().layers {
+            if rec.name == b"Hair" {
+                rec.clipping = u8::from(group_clipped);
+            }
+        }
+        let out = default_import(&file.to_bytes().unwrap());
+        let dropped = out.report.items.iter().filter(|i| i.kind == ReportKind::ClippingDropped).count();
+        let doc = &out.document.artwork;
+        let stack = |handle| {
+            doc.stacks.get(handle).unwrap().entries.iter().rev().map(|&h| doc.occurrences.get(h).unwrap()).collect::<Vec<_>>()
+        };
+        let root = stack(out.document.composition().result);
+        let OccurrenceContent::Stack(group) = root[1].content else {
+            panic!("expected the group second from the bottom");
+        };
+        let names = |occs: Vec<&layer_core::Occurrence>| occs.iter().map(|o| (o.name.to_string(), o.attachment)).collect::<Vec<_>>();
+        (dropped, names(root), names(stack(group)))
+    };
+    let named = |entries: &[(&str, Attachment)]| entries.iter().map(|&(n, a)| (n.to_string(), a)).collect::<Vec<_>>();
+    let root = named(&[("Base", Attachment::None), ("Hair", Attachment::Clip), ("Light", Attachment::Clip), ("Shadow", Attachment::Clip)]);
+    let inside = [("Paint", Attachment::None), ("Shine", Attachment::Clip)];
+    let (dropped, outer, children) = attachments(true);
+    assert_eq!((dropped, outer), (0, root));
+    assert_eq!(children, named(&[[("Light", Attachment::None), ("Shadow", Attachment::None)].as_slice(), &inside].concat()));
+    let (dropped, _, children) = attachments(false);
+    assert_eq!(dropped, 1);
+    assert_eq!(children, named(&[[("Light", Attachment::None), ("Shadow", Attachment::Clip)].as_slice(), &inside].concat()));
+}
+
+#[test]
 fn linear_dodge_is_add_glow_only_in_files_paint_tool_sai_saved_last() {
     let mut builder = PsdBuilder::new(2, 2);
     builder.begin_group(GroupSpec { blend_mode: BlendMode::LinearDodge, ..GroupSpec::new("Lights") });

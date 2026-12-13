@@ -1689,7 +1689,7 @@ impl TreeBuildContext<'_> {
         }
 
         let root_bottom_to_top = frame_stack.pop().unwrap_or_default();
-        self.finalize_stack_entries(root_bottom_to_top)
+        self.finalize_stack_entries(root_bottom_to_top, false)
     }
 
     fn build_group_node(
@@ -1774,7 +1774,7 @@ impl TreeBuildContext<'_> {
             );
         }
 
-        let entries = self.finalize_stack_entries(children_bottom_to_top)?;
+        let entries = self.finalize_stack_entries(children_bottom_to_top, is_clipped)?;
         let stack_handle = self
             .artwork
             .stacks
@@ -2550,20 +2550,19 @@ impl TreeBuildContext<'_> {
     fn finalize_stack_entries(
         &mut self,
         nodes_bottom_to_top: Vec<BuiltNode>,
+        clipped_group: bool,
     ) -> Result<Vec<OccurrenceHandle>, PsdImportError> {
         let mut output: Vec<BuiltNode> = Vec::with_capacity(nodes_bottom_to_top.len());
         let mut current_base: Option<usize> = None;
+        let mut leading_clipped_run = clipped_group;
 
         for mut node in nodes_bottom_to_top {
-            if !node.is_clipped {
+            leading_clipped_run &= node.is_clipped;
+            if !node.is_clipped || leading_clipped_run {
                 if let Some(occ) = self.artwork.occurrences.get_mut(node.handle) {
                     occ.attachment = Attachment::None;
                 }
-                if node.is_adjustment {
-                    current_base = None;
-                } else {
-                    current_base = Some(output.len());
-                }
+                current_base = (!node.is_adjustment && !leading_clipped_run).then_some(output.len());
                 output.push(node);
                 continue;
             }

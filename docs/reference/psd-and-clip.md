@@ -13,7 +13,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 
 | Source | Drawing |
 | --- | --- |
-| Pixel layers, groups, Pass Through, opacity, 24 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. |
+| Pixel layers, groups, Pass Through, opacity, 24 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. Clipped layers at the bottom of a clipped group stay unclipped inside it. |
 | Linear Dodge (Add) in a file PaintTool SAI saved last (EXIF Software, no Photoshop version record) | Add (Glow). |
 | Linear Dodge (Add) or Color Dodge with Transparency Shapes Layer off | Add (Glow) or Glow Dodge with Fill as opacity; Opacity below 100% is folded in and reported. |
 | 8- and 16-bit RGB or Gray | Perceptual documents of the same depth. 16-bit samples are stored 0–65535. |
