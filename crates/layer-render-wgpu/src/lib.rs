@@ -5225,7 +5225,7 @@ impl WgpuRasterizer {
 
         self.validate_raster_outputs()?;
         self.reconcile_stamp_frame();
-        self.stamp.begin_frame();
+        self.stamp.begin_frame(packet.dab_batches);
         let mut stamp_extra_damage: Vec<(SourceTarget, PixelRect)> = Vec::new();
         if settled_commit.is_none() {
             if let Some((target, old_bounds)) = self.stamp.note_preview_clear_damage() {

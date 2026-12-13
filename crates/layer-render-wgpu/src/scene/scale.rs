@@ -673,7 +673,7 @@ fn dab_reach(r: &WgpuRasterizer, packet: FramePacket<'_>) -> Vec<DocRect> {
     let mut out = Vec::new();
     let mut stamp_targets = BTreeSet::new();
     for batch in packet.dab_batches {
-        if is_stamp_batch(batch) {
+        if is_stamp_batch(batch) && batch.kind != DabBatchKind::Preview {
             if stamp_targets.insert(batch.target) {
                 let offset = packet.scene.target_offset(batch.target);
                 for rect in r.stamp_frame_damage_regions(batch.target) {

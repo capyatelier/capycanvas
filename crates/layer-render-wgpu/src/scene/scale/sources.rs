@@ -81,7 +81,8 @@ impl Sources {
         for &handle in packet.scene.order() {
             let occurrence = packet.scene.occurrence(handle).unwrap();
             let visible = packet.scene.visible(handle);
-            if visible && occurrence.kind() == LayerKind::Paint && occurrence.is_artwork() && stack::has_content(r, packet.scene, handle) {
+            let stroked = packet.scene.source_target(handle).is_some_and(|id| packet.dab_batches.iter().any(|batch| batch.target == id));
+            if visible && occurrence.kind() == LayerKind::Paint && occurrence.is_artwork() && (stroked || stack::has_content(r, packet.scene, handle)) {
                 let id = packet.scene.source_target(handle).unwrap();
                 if wanted.insert(id) { self.update(r, packet, handle, false); }
                 let source = self.entries.get_mut(&id).unwrap();

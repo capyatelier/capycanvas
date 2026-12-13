@@ -143,6 +143,7 @@ pub struct DabGenerator {
     stroke_seed: u32,
     dab_index: u32,
     initial_direction: Option<f32>,
+    held_imprint: Option<DynamicPoint>,
     evaluation: Evaluation,
     last_contact: Option<Dab>,
     spray_rest: Option<SprayRest>,
@@ -234,6 +235,7 @@ impl Default for DabGenerator {
             stroke_seed: 1,
             dab_index: 0,
             initial_direction: None,
+            held_imprint: None,
             evaluation: Evaluation::default(),
             last_contact: None,
             spray_rest: None,
@@ -572,6 +574,7 @@ impl DabGenerator {
             stroke_distance: self.last.map_or(0., |last| last.stroke_distance),
         };
         let mut damage = Rect::EMPTY;
+        self.release_imprint(None, brush, output, &mut damage);
         for _ in 0..count {
             let dab_index = self.dab_index;
             let variant = if brush.is_stamp() {
@@ -821,9 +824,13 @@ impl DabGenerator {
                 self.touchdown = current.position();
                 self.tap_peak = Some(current);
             }
+            self.last = Some(current);
+            if brush.is_stamp() && brush.shape.follow_direction != 0.0 {
+                self.held_imprint = Some(current);
+                return damage;
+            }
             let evaluated = self.evaluate(current, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
-            self.last = Some(current);
             if !is_swept_contact(brush) {
                 self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
             }
@@ -850,6 +857,11 @@ impl DabGenerator {
                 current.point.elapsed_micros.saturating_sub(emitted.point.elapsed_micros) >= 4_000
             });
         if distance <= f32::EPSILON {
+            if let Some(held) = &mut self.held_imprint
+                && current.point.pressure > held.point.pressure
+            {
+                *held = current;
+            }
             if brush.contact.is_some_and(|c| c.bristles.is_some()) {
                 self.append_swept(last, current, brush, output, &mut damage);
             } else if watercolor_due {
@@ -871,6 +883,7 @@ impl DabGenerator {
             last.direction_turns = current.direction_turns;
             last.direction_unwrapped = current.direction_unwrapped;
         }
+        self.release_imprint(Some(last), brush, output, &mut damage);
         let mut traveled = self.distance_until_next;
         let mut emitted = 0;
         while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT {
@@ -1048,14 +1061,28 @@ impl DabGenerator {
         damage
     }
 
+    fn release_imprint(&mut self, moving: Option<DynamicPoint>, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
+        if let Some(held) = self.held_imprint.take() {
+            let pose = moving.map_or(held, |moving| DynamicPoint {
+                direction_turns: moving.direction_turns,
+                direction_unwrapped: moving.direction_unwrapped,
+                ..held
+            });
+            let evaluated = self.evaluate(pose, brush);
+            self.emit_contacts(evaluated, brush, output, damage);
+            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
+        }
+    }
+
     pub(crate) fn flush_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
+        let mut damage = Rect::EMPTY;
+        self.release_imprint(None, brush, output, &mut damage);
         let Some(contact) = brush.contact.filter(|_| is_swept_contact(brush)) else {
-            return Rect::EMPTY;
+            return damage;
         };
         let (Some(last), Some(dab)) = (self.last, self.last_contact) else {
-            return Rect::EMPTY;
+            return damage;
         };
-        let mut damage = Rect::EMPTY;
         if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001 {
             let evaluated = self.evaluate(last, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
@@ -3534,7 +3561,7 @@ mod tests {
     }
 
     #[test]
-    fn a_direction_following_stamp_paints_at_pen_down_and_turns_along_its_first_movement_after_a_rest() {
+    fn a_direction_following_stamp_shows_its_pen_down_imprint_and_lays_it_along_its_first_movement() {
         let brush = heading_brush(1.0);
         let mut generator = DabGenerator::new(RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(92), &brush);
@@ -3542,13 +3569,17 @@ mod tests {
         for held in 0..4u32 {
             generator.append(crate::test_support::point(100.0, 100.0, 0.8, held * 50_000), &brush, &mut dabs);
         }
-        assert_eq!(dabs.len(), 1, "pen-down paints once while the pen rests");
+        assert!(dabs.is_empty(), "the imprint waits for a heading while the pen rests");
+        let mut shown = Vec::new();
+        generator.preview().flush_contact(&brush, &mut shown);
+        assert_eq!(shown.len(), 1, "the waiting imprint still shows at pen-down");
         for step in 1..6u32 {
             let along = 20.0 * step as f32;
             generator.append(crate::test_support::point(100.0 + along, 100.0 + along, 0.8, 150_000 + step * 10_000), &brush, &mut dabs);
         }
         assert!(dabs.len() > 4, "expected a run of dabs, got {}", dabs.len());
-        for dab in &dabs[1..] {
+        assert_eq!((dabs[0].center.x, dabs[0].center.y), (100.0, 100.0), "the first dab is the pen-down imprint");
+        for dab in &dabs {
             assert!((rotation_degrees(dab) - 45.0).abs() < 0.5, "dab rotated {} degrees on a 45 degree stroke", rotation_degrees(dab));
         }
     }
@@ -3561,7 +3592,48 @@ mod tests {
         let mut dabs = Vec::new();
         generator.append(crate::test_support::point(100.0, 100.0, 0.8, 0), &brush, &mut dabs);
         generator.append_end(crate::test_support::point(100.0, 100.0, 0.8, 30_000), &brush, &mut dabs);
+        generator.finish(&brush, &mut dabs);
         assert_eq!(dabs.len(), 1);
+        assert!(rotation_degrees(&dabs[0]).abs() < 0.5, "a tap keeps the tip's own angle");
+    }
+
+    #[test]
+    fn a_resting_pen_lays_its_first_dab_with_its_firmest_pose_whether_it_lifts_or_moves() {
+        let mut brush = heading_brush(1.0);
+        brush.mappings = std::sync::Arc::from([BrushMapping {
+            sensor: BrushSensor::Pressure,
+            target: BrushTarget::Diameter,
+            combine: BrushCombine::Multiply,
+            input_min: 0.0,
+            input_max: 1.0,
+            output_scale: 1.0,
+            output_bias: 0.0,
+            curve: BrushCurve::LINEAR,
+        }]);
+        let tap = |pressures: &[f32]| {
+            let mut generator = DabGenerator::new(RgbSpace::Srgb);
+            generator.reset_for_stroke(StrokeId(94), &brush);
+            let mut dabs = Vec::new();
+            for (i, pressure) in pressures.iter().enumerate() {
+                generator.append(crate::test_support::point(100.0, 100.0, *pressure, i as u32 * 20_000), &brush, &mut dabs);
+            }
+            generator.append_end(crate::test_support::point(100.0, 100.0, 0.0, 200_000), &brush, &mut dabs);
+            generator.finish(&brush, &mut dabs);
+            assert_eq!(dabs.len(), 1);
+            dabs[0].radii[0]
+        };
+        let firm = tap(&[0.9]);
+        assert!((tap(&[0.9, 0.05]) - firm).abs() < 1e-3, "a softening lift keeps the tap's firmest size");
+        assert!(tap(&[0.3, 0.9, 0.2]) > tap(&[0.3]) + 1.0, "pressing harder while resting lays a firmer dab");
+        let mut generator = DabGenerator::new(RgbSpace::Srgb);
+        generator.reset_for_stroke(StrokeId(95), &brush);
+        let mut dabs = Vec::new();
+        for (i, pressure) in [0.9, 0.2].into_iter().enumerate() {
+            generator.append(crate::test_support::point(100.0, 100.0, pressure, i as u32 * 20_000), &brush, &mut dabs);
+        }
+        generator.append(crate::test_support::point(140.0, 100.0, 0.2, 60_000), &brush, &mut dabs);
+        assert!((dabs[0].radii[0] - firm).abs() < 1e-3, "moving off a softened rest lays the firmest size");
+        assert!(dabs[0].rotation[1].abs() < 1e-3, "and turns it with the first movement");
     }
 
     #[test]

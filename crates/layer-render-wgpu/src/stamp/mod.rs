@@ -949,6 +949,7 @@ pub(crate) struct StampEngine {
     preview_tier: Arc<residency::Tier>,
     dummy_copy_src: Option<wgpu::Buffer>,
     active: Option<StrokeResources>,
+    opening: Option<(SourceTarget, StrokeId)>,
     merging: Option<MergingStampStroke>,
     merge_urgent: bool,
     predecessor: Option<PredecessorPages>,
@@ -998,6 +999,7 @@ impl StampEngine {
             preview_tier: residency::Tier::within(display_tier),
             dummy_copy_src: None,
             active: None,
+            opening: None,
             merging: None,
             merge_urgent: false,
             predecessor: None,
@@ -1017,7 +1019,16 @@ impl StampEngine {
         self.preview_tier = residency::Tier::within(display_tier);
     }
 
-    pub fn begin_frame(&mut self) {
+    pub fn begin_frame(&mut self, batches: &[DabBatch]) {
+        self.opening = batches
+            .iter()
+            .find(|batch| {
+                batch.kind == DabBatchKind::Preview
+                    && batch.stroke_start
+                    && batch.style.is_stamp()
+                    && !batches.iter().any(|other| other.kind == DabBatchKind::Persistent && other.stroke_id == batch.stroke_id)
+            })
+            .map(|batch| (batch.target, batch.stroke_id));
         self.frame_page_damage.clear();
         self.frame_page_slots.clear();
         self.resolve_staging.begin_frame();
@@ -1836,8 +1847,10 @@ impl StampEngine {
     pub fn active_stroke(&self, target: SourceTarget) -> Option<StrokeId> {
         self.active
             .as_ref()
-            .filter(|s| s.target == target)
-            .map(|s| s.stroke_id)
+            .map(|s| (s.target, s.stroke_id))
+            .or(self.opening)
+            .filter(|(stroke_target, _)| *stroke_target == target)
+            .map(|(_, id)| id)
     }
 
     pub fn has_pending_wet_dabs(&self, target: SourceTarget, stroke_id: StrokeId) -> bool {
