@@ -49,7 +49,7 @@ Custom base and accent color editors slide open when Custom is selected. A
 collapsed editor occupies no space; the accent editor's 12-pixel top gap opens
 and closes with the field.
 
-About ends with a read-only two-column row, Dedicated to / Nagu, after Source
+About ends with a read-only two-column row, Inspired by / Nagu, after Source
 code. Application license shows its value without a description.
 
 **Cursor shape** and **Brush outline**, in Input's Pointer group, are shared

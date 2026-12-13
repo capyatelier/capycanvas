@@ -93,7 +93,7 @@ settings-change-icon = Ubah ikon…
 settings-website = Situs web
 
 settings-source-code = Kode sumber
-settings-dedicated-to = Dipersembahkan untuk
+settings-inspired-by = Terinspirasi oleh
 
 settings-custom = Khusus
 

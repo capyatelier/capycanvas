@@ -1535,7 +1535,7 @@ impl Settings {
                     ),
                     row(
                         Dedication,
-                        &localizer.text(MessageId::SETTINGS_DEDICATED_TO),
+                        &localizer.text(MessageId::SETTINGS_INSPIRED_BY),
                         "",
                         PreferenceKind::Info {
                             value: "Nagu".into(),
