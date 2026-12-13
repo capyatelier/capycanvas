@@ -587,10 +587,11 @@ fn parse_brightness_contrast(rec: &LayerRecord, canvas_size: [u32; 2]) -> Adjust
             "presetKind",
             "presetFileName",
         ];
-        if desc
-            .items
-            .iter()
-            .any(|(id, _)| !allowed_keys.iter().any(|k| id.is(k)))
+        if !["null", "BrgC"].iter().any(|class| desc.class_id.is(class))
+            || desc
+                .items
+                .iter()
+                .any(|(id, _)| !allowed_keys.iter().any(|k| id.is(k)))
         {
             return AdjustmentParseResult::Unsupported(ReportKind::UnsupportedAdjustment {
                 key: "CgEd".into(),

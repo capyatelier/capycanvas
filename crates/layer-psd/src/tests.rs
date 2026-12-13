@@ -675,6 +675,9 @@ fn all_16_adjustments_and_fills_map_with_expected_report_kinds() {
     )
     .to_bytes();
 
+    let cged_named_class = VersionedDescriptor::new(Descriptor::new("BrgC").with("Brgh", DVal::Integer(20)).with("Cntr", DVal::Integer(15))).to_bytes();
+    let cged_unrelated_class = VersionedDescriptor::new(Descriptor::new("other").with("Brgh", DVal::Integer(20)).with("Cntr", DVal::Integer(15))).to_bytes();
+
     let vib_data = VersionedDescriptor::new(
         Descriptor::new("null")
             .with("vibrance", DVal::Integer(35))
@@ -832,6 +835,8 @@ fn all_16_adjustments_and_fills_map_with_expected_report_kinds() {
         ("BCModern", TaggedBlock::new(*b"CgEd", cged_modern), Some("brightness_contrast"), Some(ReportKind::CloseMatchBrightnessContrast), false),
         ("BCLegacy", psd_format::adjust::brightness_contrast_block(10, 5), Some("brightness_contrast"), Some(ReportKind::CloseMatchLegacyBrightnessContrast), false),
         ("BCExtended", TaggedBlock::new(*b"CgEd", cged_extended), None, Some(ReportKind::UnsupportedAdjustment { key: "CgEd".into() }), false),
+        ("BCNamedClass", TaggedBlock::new(*b"CgEd", cged_named_class), Some("brightness_contrast"), Some(ReportKind::CloseMatchBrightnessContrast), false),
+        ("BCUnrelatedClass", TaggedBlock::new(*b"CgEd", cged_unrelated_class), None, Some(ReportKind::UnsupportedAdjustment { key: "CgEd".into() }), false),
         ("Exposure", psd_format::adjust::exposure_block(1.0, 0.05, 1.2), Some("exposure"), Some(ReportKind::CloseMatchExposure), false),
         ("ExposureNeutral", psd_format::adjust::exposure_block(0.0, 0.0, 1.0), Some("exposure"), None, false),
         ("Vibrance", TaggedBlock::new(*b"vibA", vib_data), Some("vibrance"), Some(ReportKind::CloseMatchVibrance), false),
