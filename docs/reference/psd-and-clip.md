@@ -1,6 +1,6 @@
 # PSD and Clip Studio interchange
 
-[Implementation references](README.md) · [Open, import and drop](../ui/open-and-import.md) · [Capy package contract](capy-package.md)
+[Implementation references](README.md) · [Open, import and drop](../ui/open-and-import.md) · [Capy package contract](capy-package.md) · [Parity roadmap](../development/psd-clip-parity.md)
 
 Capy Canvas imports layered Photoshop (`.psd`, `.psb`) and Clip Studio Paint
 (`.clip`) files into Drawings and exports layered `.psd` and `.psb` files from
