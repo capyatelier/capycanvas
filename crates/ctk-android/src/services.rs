@@ -1,6 +1,6 @@
 use ctk_runtime::services::{AppData, DataKinds, FileChooserMode, FileChooserRequest, SystemSettings};
 
-const CUSTOM_TYPES_ALSO_OFFERED_AS: &str = "application/octet-stream";
+const UNKNOWN_TYPE: &str = "application/octet-stream";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ChooserIntent {
@@ -15,15 +15,8 @@ pub(crate) struct ChooserIntent {
 pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
     let extensions = request.filters.iter().flat_map(|filter| filter.extensions.iter().copied());
     let mut mime_types = Vec::new();
-    for mime in extensions.map(mime_type) {
-        let offered: &[&'static str] = if mime.starts_with("application/vnd.") || mime.starts_with("application/x-") {
-            &[mime, CUSTOM_TYPES_ALSO_OFFERED_AS]
-        } else {
-            &[mime]
-        };
-        for mime in offered {
-            if !mime_types.contains(mime) { mime_types.push(*mime); }
-        }
+    for mime in extensions.flat_map(reported_types) {
+        if !mime_types.contains(mime) { mime_types.push(*mime); }
     }
     let (save, folder, multiple, name) = match &request.mode {
         FileChooserMode::Open { multiple } => (false, false, *multiple, String::new()),
@@ -32,7 +25,7 @@ pub(crate) fn chooser_intent(request: &FileChooserRequest) -> ChooserIntent {
     };
     if save { mime_types.truncate(1); }
     if folder { mime_types.clear(); }
-    if !folder && mime_types.is_empty() { mime_types.push(if save { CUSTOM_TYPES_ALSO_OFFERED_AS } else { "*/*" }); }
+    if !folder && mime_types.is_empty() { mime_types.push(if save { UNKNOWN_TYPE } else { "*/*" }); }
     let initial_uri = request.folder.as_ref().map(|folder| folder.uri()).filter(|uri| uri.starts_with("content://")).map(str::to_owned);
     ChooserIntent { save, folder, multiple, name, mime_types, initial_uri }
 }
@@ -69,24 +62,27 @@ fn taken_stamp(local_ms: i64) -> String {
     format!("{year:04}-{month:02}-{day:02} {:02}.{:02}.{:02}", time / 3600, time / 60 % 60, time % 60)
 }
 
-pub(crate) fn mime_type(extension: &str) -> &'static str {
+fn reported_types(extension: &str) -> &'static [&'static str] {
     match extension.trim_start_matches('.').to_ascii_lowercase().as_str() {
-        "png" => "image/png",
-        "jpg" | "jpeg" => "image/jpeg",
-        "webp" => "image/webp",
-        "gif" => "image/gif",
-        "bmp" => "image/bmp",
-        "tif" | "tiff" => "image/tiff",
-        "heic" | "heif" => "image/heif",
-        "avif" => "image/avif",
-        "jxl" => "image/jxl",
-        "psd" => "image/vnd.adobe.photoshop",
-        "clip" => "application/x-clip-studio-paint",
-        "ora" => "image/openraster",
-        "icc" | "icm" => "application/vnd.iccprofile",
-        "json" => "application/json",
-        "txt" => "text/plain",
-        _ => CUSTOM_TYPES_ALSO_OFFERED_AS,
+        "png" => &["image/png"],
+        "jpg" | "jpeg" | "jpe" => &["image/jpeg"],
+        "webp" => &["image/webp"],
+        "gif" => &["image/gif"],
+        "bmp" => &["image/bmp", "image/x-ms-bmp", "image/x-bmp"],
+        "tif" | "tiff" => &["image/tiff"],
+        "heic" | "heif" | "hif" => &["image/heif", "image/heic"],
+        "avif" => &["image/avif"],
+        "jxl" => &["image/jxl"],
+        "psd" => &["image/vnd.adobe.photoshop", "image/x-photoshop", "image/photoshop", "image/psd", "application/photoshop",
+            "application/x-photoshop", "application/psd", UNKNOWN_TYPE],
+        "psb" => &[UNKNOWN_TYPE, "image/vnd.adobe.photoshop", "image/x-photoshop", "image/photoshop", "image/psd",
+            "application/photoshop", "application/x-photoshop", "application/psd"],
+        "clip" => &["application/x-clip-studio-paint", UNKNOWN_TYPE],
+        "ora" => &["image/openraster"],
+        "icc" | "icm" => &["application/vnd.iccprofile", UNKNOWN_TYPE],
+        "json" => &["application/json"],
+        "txt" => &["text/plain"],
+        _ => &[UNKNOWN_TYPE],
     }
 }
 
@@ -336,10 +332,24 @@ mod tests {
         assert_eq!((remembered.mime_types, remembered.initial_uri), (vec!["*/*"], None), "a file path is not a storage access location");
         assert_eq!(chooser_intent(&request(FileChooserMode::Save { name: "a.capystrokes".into() }, vec!["capystrokes"], None)).mime_types,
             ["application/octet-stream"]);
-        let layered = chooser_intent(&request(FileChooserMode::Open { multiple: true }, vec!["capy", "psd", "psb", "clip"], None));
-        assert!(layered.mime_types.contains(&"image/vnd.adobe.photoshop"));
-        assert!(layered.mime_types.contains(&"application/x-clip-studio-paint"));
-        assert!(layered.mime_types.contains(&"application/octet-stream"));
+    }
+
+    #[test]
+    fn opening_offers_every_type_a_document_provider_reports_for_the_extension() {
+        let offered = |extension| chooser_intent(&request(FileChooserMode::Open { multiple: false }, vec![extension], None)).mime_types;
+        for (extension, reported) in [
+            ("psd", "image/x-photoshop"), ("psd", "image/vnd.adobe.photoshop"), ("psd", "image/photoshop"), ("psd", "image/psd"),
+            ("psd", "application/photoshop"), ("psd", "application/x-photoshop"), ("psd", "application/psd"),
+            ("psd", "application/octet-stream"), ("PSB", "application/octet-stream"), ("psb", "image/x-photoshop"),
+            ("clip", "application/octet-stream"), ("clip", "application/x-clip-studio-paint"),
+            ("bmp", "image/x-ms-bmp"), ("heic", "image/heic"), ("hif", "image/heif"), ("jpe", "image/jpeg"),
+            ("dib", "application/octet-stream"), ("exr", "application/octet-stream"), ("icc", "application/octet-stream"),
+        ] {
+            assert!(offered(extension).contains(&reported), "{extension} reported as {reported} is not offered: {:?}", offered(extension));
+        }
+        let created = |extension| chooser_intent(&request(FileChooserMode::Save { name: format!("Drawing.{extension}") }, vec![extension], None)).mime_types;
+        assert_eq!(created("psd"), ["image/vnd.adobe.photoshop"]);
+        assert_eq!(created("psb"), ["application/octet-stream"], "a type Android names .psd would rename the file");
     }
 
     #[test]
