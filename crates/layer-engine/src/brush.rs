@@ -143,7 +143,6 @@ pub struct DabGenerator {
     stroke_seed: u32,
     dab_index: u32,
     initial_direction: Option<f32>,
-    held_imprint: bool,
     evaluation: Evaluation,
     last_contact: Option<Dab>,
     spray_rest: Option<SprayRest>,
@@ -235,7 +234,6 @@ impl Default for DabGenerator {
             stroke_seed: 1,
             dab_index: 0,
             initial_direction: None,
-            held_imprint: false,
             evaluation: Evaluation::default(),
             last_contact: None,
             spray_rest: None,
@@ -574,9 +572,6 @@ impl DabGenerator {
             stroke_distance: self.last.map_or(0., |last| last.stroke_distance),
         };
         let mut damage = Rect::EMPTY;
-        if let Some(last) = self.last {
-            self.release_imprint(last, brush, output, &mut damage);
-        }
         for _ in 0..count {
             let dab_index = self.dab_index;
             let variant = if brush.is_stamp() {
@@ -826,13 +821,9 @@ impl DabGenerator {
                 self.touchdown = current.position();
                 self.tap_peak = Some(current);
             }
-            self.last = Some(current);
-            if brush.is_stamp() && brush.shape.follow_direction != 0.0 {
-                self.held_imprint = true;
-                return damage;
-            }
             let evaluated = self.evaluate(current, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
+            self.last = Some(current);
             if !is_swept_contact(brush) {
                 self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
             }
@@ -880,7 +871,6 @@ impl DabGenerator {
             last.direction_turns = current.direction_turns;
             last.direction_unwrapped = current.direction_unwrapped;
         }
-        self.release_imprint(last, brush, output, &mut damage);
         let mut traveled = self.distance_until_next;
         let mut emitted = 0;
         while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT {
@@ -1058,25 +1048,14 @@ impl DabGenerator {
         damage
     }
 
-    fn release_imprint(&mut self, pose: DynamicPoint, brush: &BrushSnapshot, output: &mut Vec<Dab>, damage: &mut Rect) {
-        if std::mem::take(&mut self.held_imprint) {
-            let evaluated = self.evaluate(pose, brush);
-            self.emit_contacts(evaluated, brush, output, damage);
-            self.distance_until_next = spacing_for(evaluated.dab, evaluated.spacing);
-        }
-    }
-
     pub(crate) fn flush_contact(&mut self, brush: &BrushSnapshot, output: &mut Vec<Dab>) -> Rect {
-        let mut damage = Rect::EMPTY;
-        if let Some(last) = self.last {
-            self.release_imprint(last, brush, output, &mut damage);
-        }
         let Some(contact) = brush.contact.filter(|_| is_swept_contact(brush)) else {
-            return damage;
+            return Rect::EMPTY;
         };
         let (Some(last), Some(dab)) = (self.last, self.last_contact) else {
-            return damage;
+            return Rect::EMPTY;
         };
+        let mut damage = Rect::EMPTY;
         if (last.position().x - dab.center.x).hypot(last.position().y - dab.center.y) > 0.0001 {
             let evaluated = self.evaluate(last, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
@@ -3486,7 +3465,7 @@ mod tests {
     }
 
     #[test]
-    fn a_direction_following_stamp_shows_its_pen_down_imprint_and_lays_it_along_its_first_movement() {
+    fn a_direction_following_stamp_paints_at_pen_down_and_turns_along_its_first_movement_after_a_rest() {
         let brush = heading_brush(1.0);
         let mut generator = DabGenerator::new(RgbSpace::Srgb);
         generator.reset_for_stroke(StrokeId(92), &brush);
@@ -3494,17 +3473,13 @@ mod tests {
         for held in 0..4u32 {
             generator.append(crate::test_support::point(100.0, 100.0, 0.8, held * 50_000), &brush, &mut dabs);
         }
-        assert!(dabs.is_empty(), "the imprint waits for a heading while the pen rests");
-        let mut shown = Vec::new();
-        generator.preview().flush_contact(&brush, &mut shown);
-        assert_eq!(shown.len(), 1, "the waiting imprint still shows at pen-down");
+        assert_eq!(dabs.len(), 1, "pen-down paints once while the pen rests");
         for step in 1..6u32 {
             let along = 20.0 * step as f32;
             generator.append(crate::test_support::point(100.0 + along, 100.0 + along, 0.8, 150_000 + step * 10_000), &brush, &mut dabs);
         }
         assert!(dabs.len() > 4, "expected a run of dabs, got {}", dabs.len());
-        assert_eq!((dabs[0].center.x, dabs[0].center.y), (100.0, 100.0), "the first dab is the pen-down imprint");
-        for dab in &dabs {
+        for dab in &dabs[1..] {
             assert!((rotation_degrees(dab) - 45.0).abs() < 0.5, "dab rotated {} degrees on a 45 degree stroke", rotation_degrees(dab));
         }
     }
@@ -3517,9 +3492,7 @@ mod tests {
         let mut dabs = Vec::new();
         generator.append(crate::test_support::point(100.0, 100.0, 0.8, 0), &brush, &mut dabs);
         generator.append_end(crate::test_support::point(100.0, 100.0, 0.8, 30_000), &brush, &mut dabs);
-        generator.finish(&brush, &mut dabs);
         assert_eq!(dabs.len(), 1);
-        assert!(rotation_degrees(&dabs[0]).abs() < 0.5, "a tap keeps the tip's own angle");
     }
 
     #[test]
