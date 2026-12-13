@@ -620,6 +620,27 @@ fn textures_reduced_to_fit_keep_their_repeat() {
 }
 
 #[test]
+fn photoshop_texture_depth_varies_only_with_texture_each_tip() {
+    let pattern = PsdPattern {
+        mode: 1, width: 16, height: 16, name: "Grain".into(), id: "grain".into(), palette: None, depth: 8,
+        channels: vec![vec![128; 256]], alpha: None,
+    };
+    let preset = |name: &str, each_tip: bool| Descriptor::new("brushPreset")
+        .with("Nm  ", txt(name))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+        .with("useTexture", Value::Boolean(true))
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("grain"))))
+        .with("TxtC", Value::Boolean(each_tip))
+        .with("minimumDepth", unit_f(b"#Prc", 25.0))
+        .with("textureDepthDynamics", brvr(2, 40.0, 0.0));
+    let abr = write_v6_folders(2, &[], &[pattern], &[preset("Off", false), preset("On", true)], &[], true).unwrap();
+    let parsed = read_abr(&abr, "depth.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let depth = |k: usize| ["grain_depth@pressure", "grain_depth@random"].map(|key| parsed.manifest.brushes[k].settings.get(key).copied());
+    assert_eq!(depth(0), [None, None]);
+    assert_eq!(depth(1), [Some(0.75), Some(0.4)]);
+}
+
+#[test]
 fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
     let (firm, soft) = ([(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)], [(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)]);
     let db = test_database(&[

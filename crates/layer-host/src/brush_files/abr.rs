@@ -444,14 +444,17 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                         if let Some(c) = desc_num(preset, "textureContrast") {
                             settings.insert("grain_contrast".into(), ((c / 100.0) as f32).clamp(-1.0, 1.0));
                         }
-                        let placement = if desc_bool(preset, "TxtC") == Some(true) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
+                        let each_tip = desc_bool(preset, "TxtC");
+                        let placement = if each_tip == Some(true) { GrainPlacement::CanvasFixed } else { GrainPlacement::PerStroke };
                         settings.insert("grain_placement".into(), placement as u8 as f32);
                         let mode = abr_grain_mode(desc_enum(preset, "textureBlendMode").as_deref());
                         settings.insert("grain_mode".into(), mode as u8 as f32);
-                        let min_d = desc_pct(preset, "minimumDepth").unwrap_or(0.0).clamp(0.0, 1.0);
-                        let (dc, dj, _, df) = dynamic_spec(desc_obj(preset, "textureDepthDynamics"));
-                        apply_control(&mut settings, "grain_depth", dc, 1.0 - min_d, df, &mut notes);
-                        if dj > 0.0 { settings.insert("grain_depth@random".into(), dj); }
+                        if each_tip != Some(false) {
+                            let min_d = desc_pct(preset, "minimumDepth").unwrap_or(0.0).clamp(0.0, 1.0);
+                            let (dc, dj, _, df) = dynamic_spec(desc_obj(preset, "textureDepthDynamics"));
+                            apply_control(&mut settings, "grain_depth", dc, 1.0 - min_d, df, &mut notes);
+                            if dj > 0.0 { settings.insert("grain_depth@random".into(), dj); }
+                        }
                     }
                 } else {
                     missing_patterns += 1;
