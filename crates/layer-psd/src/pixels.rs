@@ -122,6 +122,7 @@ pub fn decode_layer_paint_source(
 
     let mut color_planes: Vec<Vec<u8>> = Vec::with_capacity(color_count);
     for c in 0..color_count {
+        check_cancelled(cancelled)?;
         if rec.channel(c as i16).is_none() {
             return Err(PsdImportError::Parse(psd_format::PsdError::Invalid(
                 "layer missing required color channel".into(),
@@ -132,6 +133,7 @@ pub fn decode_layer_paint_source(
             .map_err(PsdImportError::Parse)?;
         color_planes.push(decoded);
     }
+    check_cancelled(cancelled)?;
     let alpha_plane = if rec.channel(CHANNEL_TRANSPARENCY).is_some() {
         Some(
             rec.decode_channel(CHANNEL_TRANSPARENCY, file.header.depth, file.header.version)

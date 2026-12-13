@@ -2,7 +2,9 @@
 
 use std::io::{Seek, Write};
 
-use crate::compression::{Compression, MAX_DECODED_BYTES, decode_planes, rle_widening_len, validate_planes};
+use std::sync::atomic::AtomicBool;
+
+use crate::compression::{Compression, MAX_DECODED_BYTES, NOT_CANCELLED, decode_planes_cancellable, rle_widening_len, validate_planes};
 use crate::error::{PsdError, Result};
 use crate::header::{ColorMode, Header, Version};
 use crate::image_data::ImageData;
@@ -147,7 +149,7 @@ impl PsdFile {
                 image_data: ImageData::new(Compression::Raw, Vec::new()),
                 write_as_psb: false,
             };
-            file.read_merged_section(&mut r, false, None, |_| false)?;
+            file.read_merged_section(&mut r, false, None, |_| false, &NOT_CANCELLED)?;
             Ok(file)
         })();
         match flattened {
@@ -274,22 +276,22 @@ impl PsdFile {
         };
         let compression = r.clone().u16().ok().map(Compression::from_u16);
         let want = want(&file, compression, r.remaining().saturating_sub(2) as u64)?;
-        let merged = file.read_merged_section(&mut r, want, None, recover)?;
+        let merged = file.read_merged_section(&mut r, want, None, recover, &NOT_CANCELLED)?;
         Ok((file, merged))
     }
 
     /// Reads the merged image section from `rest` (the bytes after the layer and mask section) as
     /// [`Self::from_bytes_and_merged_recovering`] does, decoding it. `rest` holds the bytes of
     /// `stored`, which the merged image then refers to instead of a copy.
-    pub(crate) fn read_merged_recovering(&mut self, rest: &[u8], stored: &Stored, recover: impl FnOnce(&PsdFile) -> bool) -> Result<Option<Result<Vec<u8>>>> {
-        self.read_merged_section(&mut Reader::new(rest), true, Some(stored), recover)
+    pub(crate) fn read_merged_recovering(&mut self, rest: &[u8], stored: &Stored, recover: impl FnOnce(&PsdFile) -> bool, cancelled: &AtomicBool) -> Result<Option<Result<Vec<u8>>>> {
+        self.read_merged_section(&mut Reader::new(rest), true, Some(stored), recover, cancelled)
     }
 
-    fn read_merged_section(&mut self, r: &mut Reader<'_>, want: bool, stored: Option<&Stored>, recover: impl FnOnce(&PsdFile) -> bool) -> Result<Option<Result<Vec<u8>>>> {
+    fn read_merged_section(&mut self, r: &mut Reader<'_>, want: bool, stored: Option<&Stored>, recover: impl FnOnce(&PsdFile) -> bool, cancelled: &AtomicBool) -> Result<Option<Result<Vec<u8>>>> {
         let file = self;
         let mut encoded = r.clone();
         let merged = if want {
-            file.read_merged_decoded(r, stored).map(Some)
+            file.read_merged_decoded(r, stored, cancelled).map(Some)
         } else {
             ImageData::read(r, &file.header).map(|image| {
                 file.image_data = image;
@@ -299,7 +301,7 @@ impl PsdFile {
         let merged = match merged {
             Ok(merged) => merged,
             Err(error) => {
-                if matches!(error, PsdError::LimitExceeded(_) | PsdError::OutOfMemory(_)) || !recover(file) {
+                if matches!(error, PsdError::LimitExceeded(_) | PsdError::OutOfMemory(_) | PsdError::Cancelled) || !recover(file) {
                     return Err(error);
                 }
                 let compression = Compression::from_u16(encoded.u16()?);
@@ -314,7 +316,7 @@ impl PsdFile {
     /// decode limit is inflated once: by the decode, whose stream check is the one
     /// [`ImageData::read`] makes. Only when the decode fails is that check run on its own, to
     /// tell a file the parse rejects (the outer `Err`) from one it accepts (the inner `Err`).
-    fn read_merged_decoded(&mut self, r: &mut Reader<'_>, stored: Option<&Stored>) -> Result<Result<Vec<u8>>> {
+    fn read_merged_decoded(&mut self, r: &mut Reader<'_>, stored: Option<&Stored>, cancelled: &AtomicBool) -> Result<Result<Vec<u8>>> {
         let layout = ImageData::layout(&self.header);
         let compression = Compression::from_u16(r.u16()?);
         let data = r.peek_rest();
@@ -325,12 +327,16 @@ impl PsdFile {
             validate_planes(compression, data, &layout)?;
             self.image_data = retained_merged(compression, data, stored)?;
             r.skip(data.len())?;
-            return Ok(decode_planes(compression, data, &layout));
+            let decoded = decode_planes_cancellable(compression, data, &layout, cancelled);
+            if matches!(decoded, Err(PsdError::Cancelled)) {
+                return decoded.map(Ok);
+            }
+            return Ok(decoded);
         }
-        let decoded = decode_planes(compression, data, &layout);
+        let decoded = decode_planes_cancellable(compression, data, &layout, cancelled);
         // An allocation failure is the open's, before the encoded image is copied under the same
         // memory pressure.
-        if matches!(decoded, Err(PsdError::OutOfMemory(_))) {
+        if matches!(decoded, Err(PsdError::OutOfMemory(_) | PsdError::Cancelled)) {
             return decoded.map(Ok);
         }
         if decoded.is_err() {

@@ -451,6 +451,7 @@ pub fn import_psd_source(
             Ok(need_merged(parsed))
         },
         |parsed| !parsed.layers().is_empty(),
+        cancelled,
     ) {
         Ok((file, Some(Ok(buf)))) => (file, Some(buf), false),
         Ok((file, Some(Err(_)))) => (file, None, true),
@@ -459,6 +460,7 @@ pub fn import_psd_source(
             if let Some(preflight) = preflight_error.take() {
                 return Err(preflight);
             }
+            check_cancelled(cancelled)?;
             let budget = preflight_flattened_bytes(source_len, &header, limits)?;
             let combined = source_len.saturating_add(estimate_merged_working_bytes(&header));
             if combined > budget {
@@ -1563,11 +1565,13 @@ fn import_parsed_file_with_clip_extras(
             .insert(sel_occ, false);
     }
 
+    check_cancelled(cancelled)?;
     document
         .validate(limits.project)
         .map_err(PsdImportError::DocumentValidation)?;
     layer_color::validate_document_color(&document)
         .map_err(PsdImportError::DocumentValidation)?;
+    check_cancelled(cancelled)?;
 
     Ok(PsdImportOutcome {
         document,

@@ -9,6 +9,7 @@
 use std::borrow::Cow;
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use crate::error::{PsdError, Result};
 
@@ -222,6 +223,24 @@ impl Stored {
     /// Reads the bytes.
     pub fn read(&self) -> Result<Vec<u8>> {
         self.source.read_vec(self.offset, self.len)
+    }
+
+    /// [`Self::read`] a step at a time, failing with [`PsdError::Cancelled`] once `cancelled`
+    /// is set.
+    pub fn read_cancellable(&self, cancelled: &AtomicBool) -> Result<Vec<u8>> {
+        let n = usize::try_from(self.len).map_err(|_| PsdError::LimitExceeded("length exceeds address space"))?;
+        if self.offset.checked_add(self.len).is_none_or(|end| end > self.source.0.len()) {
+            return Err(out_of_range(self.offset, n, self.source.0.len()));
+        }
+        let mut out = Vec::new();
+        out.try_reserve_exact(n).map_err(|_| PsdError::OutOfMemory("not enough memory to read the data"))?;
+        while out.len() < n {
+            crate::compression::check_cancelled(cancelled)?;
+            let start = out.len();
+            out.resize(n.min(start + crate::compression::CANCEL_STEP), 0);
+            self.source.0.read_at(self.offset + start as u64, &mut out[start..])?;
+        }
+        Ok(out)
     }
 
     /// Reads `len` bytes starting `at` bytes into the range.

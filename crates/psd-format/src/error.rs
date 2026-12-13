@@ -47,6 +47,9 @@ pub enum PsdError {
     /// An operation is not supported for this data (e.g. unknown compression).
     #[error("unsupported: {0}")]
     Unsupported(String),
+    /// The caller's cancel flag was set while reading or decoding.
+    #[error("cancelled")]
+    Cancelled,
 }
 
 impl PsdError {

@@ -5071,3 +5071,59 @@ fn pipe_psd_longer_than_reserved_space_refused_before_eof_and_leaves_no_temp_fil
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cancel_while_a_large_merged_image_is_read_stops_the_import() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    };
+
+    struct CancelOnReadPast {
+        data: Vec<u8>,
+        at: u64,
+        cancel: Arc<AtomicBool>,
+        requested: Arc<AtomicU64>,
+    }
+    impl psd_format::ReadAt for CancelOnReadPast {
+        fn len(&self) -> u64 {
+            self.data.len() as u64
+        }
+        fn read_at(&self, offset: u64, buf: &mut [u8]) -> psd_format::Result<()> {
+            if offset >= self.at {
+                self.cancel.store(true, Ordering::Release);
+                self.requested.fetch_add(buf.len() as u64, Ordering::Relaxed);
+            }
+            self.data.as_slice().read_at(offset, buf)
+        }
+    }
+
+    let (w, h) = (2400u32, 2400u32);
+    let mut b = PsdBuilder::new(w, h)
+        .version(Version::Psb)
+        .compression(Compression::Raw);
+    b.composite(PixelData::Rgba8([30, 180, 90, 255].repeat((w * h) as usize)));
+    let bytes = b.to_bytes().unwrap();
+    let merged = PsdFile::from_source(Source::new(bytes.clone()))
+        .unwrap()
+        .image_data
+        .stored
+        .unwrap();
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let requested = Arc::new(AtomicU64::new(0));
+    let source = Source::new(CancelOnReadPast {
+        data: bytes,
+        at: merged.offset,
+        cancel: Arc::clone(&cancel),
+        requested: Arc::clone(&requested),
+    });
+    let result = import_psd_source(source, "large.psb", &PsdImportLimits::default(), &cancel);
+    assert!(matches!(result, Err(PsdImportError::Cancelled)), "{:?}", result.map(drop));
+    assert!(
+        requested.load(Ordering::Relaxed) < merged.len,
+        "read {} bytes of the {}-byte merged image after cancel",
+        requested.load(Ordering::Relaxed),
+        merged.len
+    );
+}

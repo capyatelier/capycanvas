@@ -5,6 +5,7 @@
 //! (depth 1 packs 8 pixels per byte, MSB first).
 
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::error::{PsdError, Result};
 use crate::header::{Version, row_bytes};
@@ -368,8 +369,23 @@ impl PlaneLayout {
     }
 }
 
+/// A cancel flag nothing sets, for work that cannot be cancelled.
+pub(crate) static NOT_CANCELLED: AtomicBool = AtomicBool::new(false);
+
+/// Bytes read or decoded between checks of a cancel flag.
+pub(crate) const CANCEL_STEP: usize = 16 << 20;
+
+pub(crate) fn check_cancelled(cancelled: &AtomicBool) -> Result<()> {
+    if cancelled.load(Ordering::Relaxed) { Err(PsdError::Cancelled) } else { Ok(()) }
+}
+
 /// Decodes planar data (excluding the 2-byte compression field).
 pub fn decode_planes(compression: Compression, data: &[u8], layout: &PlaneLayout) -> Result<Vec<u8>> {
+    decode_planes_cancellable(compression, data, layout, &NOT_CANCELLED)
+}
+
+/// [`decode_planes`] that fails with [`PsdError::Cancelled`] once `cancelled` is set.
+pub fn decode_planes_cancellable(compression: Compression, data: &[u8], layout: &PlaneLayout, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     let total = layout.decoded_len()?;
     match compression {
         Compression::Raw => {
@@ -378,13 +394,16 @@ pub fn decode_planes(compression: Compression, data: &[u8], layout: &PlaneLayout
             }
             let mut out = Vec::new();
             out.try_reserve_exact(total).map_err(|_| PsdError::OutOfMemory("not enough memory for the decoded channel data"))?;
-            out.extend_from_slice(&data[..total]);
+            for step in data[..total].chunks(CANCEL_STEP) {
+                check_cancelled(cancelled)?;
+                out.extend_from_slice(step);
+            }
             Ok(out)
         }
-        Compression::Rle => decode_rle(data, layout, total),
-        Compression::Zip => inflate_checked(data, total as u64, true),
+        Compression::Rle => decode_rle(data, layout, total, cancelled),
+        Compression::Zip => inflate_checked(data, total as u64, true, cancelled),
         Compression::ZipPrediction => {
-            let mut v = inflate_checked(data, total as u64, true)?;
+            let mut v = inflate_checked(data, total as u64, true, cancelled)?;
             unpredict(&mut v, layout)?;
             Ok(v)
         }
@@ -462,7 +481,7 @@ pub(crate) fn validate_planes(compression: Compression, data: &[u8], layout: &Pl
             Ok(())
         }
         Compression::Zip | Compression::ZipPrediction if total > MAX_DECODED_BYTES => Ok(()),
-        Compression::Zip | Compression::ZipPrediction => inflate_checked(data, total, false).map(|_| ()),
+        Compression::Zip | Compression::ZipPrediction => inflate_checked(data, total, false, &NOT_CANCELLED).map(|_| ()),
         Compression::Unknown(_) => Ok(()),
     }
 }
@@ -475,7 +494,7 @@ thread_local! {
 
 // Keep only the requested pixels, but consume the trailer to verify Adler-32.
 // A bounded surplus tolerates padding without unbounded decompression work.
-fn inflate_checked(data: &[u8], expected: u64, keep: bool) -> Result<Vec<u8>> {
+fn inflate_checked(data: &[u8], expected: u64, keep: bool, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     const OOM: PsdError = PsdError::OutOfMemory("not enough memory for the decoded channel data");
     #[cfg(test)]
     INFLATES.with(|n| n.set(n.get() + 1));
@@ -486,6 +505,7 @@ fn inflate_checked(data: &[u8], expected: u64, keep: bool) -> Result<Vec<u8>> {
     }
     let mut buf = vec![0; expected.saturating_add(1).clamp(8192, 1 << 20) as usize];
     loop {
+        check_cancelled(cancelled)?;
         let before = (decoder.total_in(), decoder.total_out());
         let input = data.get(before.0 as usize..).ok_or_else(|| PsdError::Decompress("zlib input overflow".into()))?;
         let status = decoder.decompress(input, &mut buf, flate2::FlushDecompress::None).map_err(|e| PsdError::Decompress(e.to_string()))?;
@@ -527,7 +547,7 @@ pub fn read_rle_row_counts(data: &[u8], rows: usize, version: Version) -> Result
     Ok((counts, r.peek_rest()))
 }
 
-fn decode_rle(data: &[u8], layout: &PlaneLayout, total: usize) -> Result<Vec<u8>> {
+fn decode_rle(data: &[u8], layout: &PlaneLayout, total: usize, cancelled: &AtomicBool) -> Result<Vec<u8>> {
     let rows = layout.rows()?;
     let rb = layout.row_bytes();
     let (counts, rest) = read_rle_row_counts(data, rows, layout.version)?;
@@ -539,7 +559,12 @@ fn decode_rle(data: &[u8], layout: &PlaneLayout, total: usize) -> Result<Vec<u8>
     // Up to MAX_DECODED_BYTES: report a machine without that much memory instead of aborting.
     let mut out = Vec::new();
     out.try_reserve_exact(total).map_err(|_| PsdError::OutOfMemory("not enough memory for the decoded channel data"))?;
+    let mut next_check = 0;
     for c in counts {
+        if out.len() >= next_check {
+            check_cancelled(cancelled)?;
+            next_check = out.len() + CANCEL_STEP;
+        }
         let row = r.bytes(c)?;
         packbits::decode_into(row, rb, &mut out)?;
     }

@@ -7,7 +7,9 @@
 //! (the parse tests hold the two to that), with one difference: a merged image the caller does
 //! not ask for is not read, so it is not checked either.
 
-use crate::compression::Compression;
+use std::sync::atomic::AtomicBool;
+
+use crate::compression::{Compression, NOT_CANCELLED};
 use crate::error::{PsdError, Result};
 use crate::file::{GlobalLayerMask, LayerInfoPlacement, PsdFile};
 use crate::head::Head;
@@ -181,7 +183,7 @@ impl PsdFile {
         recover: impl FnOnce(&PsdFile) -> bool,
     ) -> Result<(Self, Option<Result<Vec<u8>>>)> {
         let head = Head::from_source(&source)?;
-        Self::from_source_with_head_deferring_info(source, head, defer, want, recover)
+        Self::from_source_with_head_deferring_info(source, head, defer, want, recover, &NOT_CANCELLED)
     }
 
     #[allow(missing_docs)]
@@ -190,6 +192,7 @@ impl PsdFile {
         head: Head,
         want: impl FnOnce(&PsdFile) -> Result<bool>,
         recover: impl FnOnce(&PsdFile) -> bool,
+        cancelled: &AtomicBool,
     ) -> Result<(Self, Option<Result<Vec<u8>>>)> {
         Self::from_source_with_head_deferring_info(
             source,
@@ -197,6 +200,7 @@ impl PsdFile {
             |_, _| false,
             |file, _, _| want(file),
             recover,
+            cancelled,
         )
     }
 
@@ -207,6 +211,7 @@ impl PsdFile {
         defer: impl Fn(&[u8; 4], u64) -> bool,
         want: impl FnOnce(&PsdFile, Option<Compression>, u64) -> Result<bool>,
         recover: impl FnOnce(&PsdFile) -> bool,
+        cancelled: &AtomicBool,
     ) -> Result<(Self, Option<Result<Vec<u8>>>)> {
         let mut c = Cursor::new(&source);
         c.skip(head.layer_section_offset)?;
@@ -301,8 +306,8 @@ impl PsdFile {
         }
         // The merged image is wanted: read it and decode it as `from_bytes` does.
         let stored = c.stored_rest();
-        let rest = stored.read()?;
-        let merged = file.read_merged_recovering(&rest, &stored, recover)?;
+        let rest = stored.read_cancellable(cancelled)?;
+        let merged = file.read_merged_recovering(&rest, &stored, recover, cancelled)?;
         Ok((file, merged))
     }
 }
