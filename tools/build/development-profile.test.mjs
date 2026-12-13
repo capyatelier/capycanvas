@@ -25,9 +25,17 @@ for (const [target, profile, args] of [
     const bin = mkdtempSync(join(tmpdir(), "capy-profile-"));
     t.after(() => rmSync(bin, { recursive: true, force: true }));
     const log = join(bin, "command.json");
+    const editor = join(bin, "test editor");
+    writeFileSync(editor, `#!${process.execPath}
+console.log(JSON.stringify(process.argv.slice(2)));
+`, { mode: 0o755 });
     writeFileSync(join(bin, "cargo"), `#!${process.execPath}
 require("node:fs").writeFileSync(process.env.COMMAND_LOG,
-  JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), target: process.env.CARGO_TARGET_DIR }));
+  JSON.stringify({ args: process.argv.slice(2), cwd: process.cwd(), target: process.env.CARGO_TARGET_DIR }), { flag: "wx" });
+for (const [name, executable] of [["layer-linux-gpu", ${JSON.stringify(editor)}], ["capy-photo-reader", "helper"]]) {
+  console.log(JSON.stringify({ reason: "compiler-artifact", target: { name }, executable }));
+}
+console.log(JSON.stringify({ reason: "build-finished", success: true }));
 `, { mode: 0o755 });
     const env = { ...process.env, PATH: `${bin}:/usr/bin:/bin`, COMMAND_LOG: log };
     delete env.CARGO_TARGET_DIR;
@@ -41,7 +49,10 @@ require("node:fs").writeFileSync(process.env.COMMAND_LOG,
     const command = JSON.parse(readFileSync(log, "utf8"));
     assert.equal(command.cwd, resolve(root));
     assert.equal(command.target, target ?? defaultLinuxTarget);
-    assert.deepEqual(command.args, ["run", "--locked", "--profile", profile || "dev-perf", "-p", "layer-linux-gpu", "--", ...args]);
+    assert.deepEqual(command.args, ["build", "--locked", "--profile", profile || "dev-perf",
+      "-p", "layer-linux-gpu", "-p", "layer-linux-common", "--bin", "layer-linux-gpu", "--bin", "capy-photo-reader",
+      "--message-format=json-render-diagnostics"]);
+    assert.deepEqual(JSON.parse(result.stdout), args);
   });
 }
 for (const [platform, profile, explicit, expected] of [

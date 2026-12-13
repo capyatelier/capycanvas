@@ -4,5 +4,14 @@ cd -- "$(dirname -- "$0")/../.."
 if [[ -z ${CARGO_TARGET_DIR:-} && -d /mnt/localssd && -w /mnt/localssd ]]; then
     export CARGO_TARGET_DIR="/mnt/localssd/${PWD##*/}-target"
 fi
-cargo build --locked --profile "${CAPY_RUST_PROFILE:-dev-perf}" -p layer-linux-common --bin capy-photo-reader
-exec cargo run --locked --profile "${CAPY_RUST_PROFILE:-dev-perf}" -p layer-linux-gpu -- "$@"
+editor=$(
+    cargo build --locked --profile "${CAPY_RUST_PROFILE:-dev-perf}" \
+        -p layer-linux-gpu -p layer-linux-common --bin layer-linux-gpu --bin capy-photo-reader \
+        --message-format=json-render-diagnostics | python3 -c '
+import json, sys
+for artifact in map(json.loads, sys.stdin):
+    if artifact.get("executable") and artifact["target"]["name"] == "layer-linux-gpu":
+        print(artifact["executable"])
+'
+)
+exec "$editor" "$@"

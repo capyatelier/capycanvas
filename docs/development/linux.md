@@ -11,8 +11,8 @@ For the Flatpak runtime, signed downloads and update repository, see
 
 ## Prerequisites
 
-Install Rust 1.99.0 or newer, a C/C++ toolchain, `pkg-config`, and the Wayland
-and xkbcommon development packages. On Arch Linux or Omarchy,
+Install Rust 1.99.0 or newer, Python 3, a C/C++ toolchain, `pkg-config`, and
+the Wayland and xkbcommon development packages. On Arch Linux or Omarchy,
 `bash tools/build/arch-setup.sh` updates the system and installs the complete
 dependency set plus the private-display test tools; pacman shows the transaction
 before installing. Keep the system on one coherent repository snapshot: partial
@@ -36,8 +36,10 @@ Card" does, it uses the first GPU Vulkan lists instead.
 apps/layer-linux-gpu/run.sh
 ```
 
-The script uses `/mnt/localssd/<checkout-name>-target` when the SSD is writable,
-unless `CARGO_TARGET_DIR` is set, and otherwise uses Cargo's normal build directory.
+The script builds the editor and photo reader together and launches the editor
+from the path Cargo reports. It honors `CARGO_TARGET_DIR` when set. Otherwise,
+it uses `/mnt/localssd/<checkout-name>-target` when the SSD is writable and
+Cargo's normal build directory when it isn't.
 
 `--window-size=412x891` opens a phone-sized window. Sizes are logical pixels;
 both dimensions must be at least 280. The option sets the initial size and is
