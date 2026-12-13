@@ -468,6 +468,7 @@ documents-import-report-note-blend-unknown = Desteklenmeyen karışım modu Norm
 documents-psd-first-save-notice = Çizimler ({ $location }) içine kaydedildi. PSD dosyası değiştirilmedi.
 documents-export-psd-action = PSD Dışa Aktar…
 documents-import-report-tone-effect = Ton efekti
+documents-import-report-border-effect = Kenar efekti
 documents-import-report-vector-without-pixels = Kayıtlı pikseli olmayan vektör katmanı
 documents-import-report-frame-without-pixels = Kayıtlı pikseli olmayan çerçeve katmanı
 documents-import-report-3d-without-pixels = Kayıtlı pikseli olmayan 3B katman

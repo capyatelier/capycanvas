@@ -614,6 +614,7 @@ documents-import-report-note-blend-unknown = Mode pencampuran yang tidak didukun
 documents-psd-first-save-notice = Disimpan ke Gambar ({ $location }). File PSD tidak diubah.
 documents-export-psd-action = Ekspor PSD…
 documents-import-report-tone-effect = Efek nada layar
+documents-import-report-border-effect = Efek garis tepi
 documents-import-report-vector-without-pixels = Lapisan vektor tanpa piksel tersimpan
 documents-import-report-frame-without-pixels = Lapisan bingkai tanpa piksel tersimpan
 documents-import-report-3d-without-pixels = Lapisan 3D tanpa piksel tersimpan

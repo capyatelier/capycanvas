@@ -507,6 +507,7 @@ documents-import-report-note-blend-unknown = Modo de fusión no compatible se im
 documents-psd-first-save-notice = Guardado en Dibujos ({ $location }). El archivo PSD no se modificó.
 documents-export-psd-action = Exportar PSD…
 documents-import-report-tone-effect = Efecto de trama
+documents-import-report-border-effect = Efecto de borde
 documents-import-report-vector-without-pixels = Capa vectorial sin píxeles guardados
 documents-import-report-frame-without-pixels = Capa de marco sin píxeles guardados
 documents-import-report-3d-without-pixels = Capa 3D sin píxeles guardados

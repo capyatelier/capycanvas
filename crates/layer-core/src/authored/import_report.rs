@@ -139,6 +139,7 @@ pub enum ImportReportKind {
     TextWithoutPixels,
     SmartObjectWithoutPixels,
     ToneEffect,
+    BorderEffect,
     VectorWithoutPixels,
     FrameWithoutPixels,
     ThreeDWithoutPixels,
@@ -227,6 +228,7 @@ impl ImportReportKind {
             | Self::TextWithoutPixels
             | Self::SmartObjectWithoutPixels
             | Self::ToneEffect
+            | Self::BorderEffect
             | Self::VectorWithoutPixels
             | Self::FrameWithoutPixels
             | Self::ThreeDWithoutPixels
@@ -394,6 +396,9 @@ impl ImportReportKind {
             }
             Self::ToneEffect => {
                 map.insert("kind".into(), "tone_effect".into());
+            }
+            Self::BorderEffect => {
+                map.insert("kind".into(), "border_effect".into());
             }
             Self::VectorWithoutPixels => {
                 map.insert("kind".into(), "vector_without_pixels".into());
@@ -605,6 +610,7 @@ impl ImportReportKind {
             "text_without_pixels" => Self::TextWithoutPixels,
             "smart_object_without_pixels" => Self::SmartObjectWithoutPixels,
             "tone_effect" => Self::ToneEffect,
+            "border_effect" => Self::BorderEffect,
             "vector_without_pixels" => Self::VectorWithoutPixels,
             "frame_without_pixels" => Self::FrameWithoutPixels,
             "three_d_without_pixels" => Self::ThreeDWithoutPixels,

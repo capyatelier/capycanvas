@@ -468,6 +468,7 @@ documents-import-report-note-blend-unknown = 不支持的混合模式已作为�
 documents-psd-first-save-notice = 已保存到作品（{ $location }）。原 PSD 文件未作修改。
 documents-export-psd-action = 导出 PSD…
 documents-import-report-tone-effect = 网点效果
+documents-import-report-border-effect = 边界效果（描边）
 documents-import-report-vector-without-pixels = 无已保存像素的矢量图层
 documents-import-report-frame-without-pixels = 无已保存像素的图框图层
 documents-import-report-3d-without-pixels = 无已保存像素的 3D 图层

@@ -254,6 +254,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_TONE_EFFECT),
             String::new(),
         ),
+        ImportReportKind::BorderEffect => (
+            "border_effect".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_BORDER_EFFECT),
+            String::new(),
+        ),
         ImportReportKind::VectorWithoutPixels => (
             "vector_without_pixels".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_VECTOR_WITHOUT_PIXELS),
@@ -1233,6 +1238,13 @@ mod tests {
                     fonts: Vec::new(),
                 },
                 ImportReportItem {
+                    kind: ImportReportKind::BorderEffect,
+                    occurrence_id: Some(occ_id),
+                    layer_name: Some("Lettering".into()),
+                    hidden: false,
+                    fonts: Vec::new(),
+                },
+                ImportReportItem {
                     kind: ImportReportKind::VectorWithoutPixels,
                     occurrence_id: None,
                     layer_name: Some("Ink Vector".into()),
@@ -1298,6 +1310,7 @@ mod tests {
         assert_eq!(view.sections[0].group, ImportReportGroup::NotImported);
         let titles: Vec<&str> = view.sections[0].rows.iter().map(|r| r.title.as_str()).collect();
         assert!(titles.contains(&"Tone effect"));
+        assert!(titles.contains(&"Border effect"));
         assert!(titles.contains(&"Vector layer without stored pixels"));
         assert!(titles.contains(&"Frame layer without stored pixels"));
         assert!(titles.contains(&"3D layer without stored pixels"));

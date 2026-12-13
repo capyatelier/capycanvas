@@ -504,6 +504,7 @@ documents-import-report-note-blend-unknown = Metodo di fusione non supportato im
 documents-psd-first-save-notice = Salvato in Disegni ({ $location }). Il file PSD non è stato modificato.
 documents-export-psd-action = Esporta PSD…
 documents-import-report-tone-effect = Effetto retino
+documents-import-report-border-effect = Effetto bordo
 documents-import-report-vector-without-pixels = Livello vettoriale senza pixel salvati
 documents-import-report-frame-without-pixels = Livello cornice senza pixel salvati
 documents-import-report-3d-without-pixels = Livello 3D senza pixel salvati

@@ -468,6 +468,7 @@ documents-import-report-note-blend-unknown = Chế độ hòa trộn không đư
 documents-psd-first-save-notice = Đã lưu vào Bản vẽ ({ $location }). Tệp PSD gốc không thay đổi.
 documents-export-psd-action = Xuất PSD…
 documents-import-report-tone-effect = Hiệu ứng tông chấm
+documents-import-report-border-effect = Hiệu ứng viền
 documents-import-report-vector-without-pixels = Lớp vector không có điểm ảnh lưu sẵn
 documents-import-report-frame-without-pixels = Lớp khung không có điểm ảnh lưu sẵn
 documents-import-report-3d-without-pixels = Lớp 3D không có điểm ảnh lưu sẵn

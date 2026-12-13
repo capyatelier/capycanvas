@@ -51,6 +51,7 @@ const DEFAULT_HUE2_RANGES: [u8; 84] = [
 pub enum ClipLayerExtra {
     ToneEffect,
     Draft,
+    BorderEffect,
     DamagedMask,
     DamagedLayer,
     UnreadableLayer,
@@ -453,30 +454,8 @@ fn find_effect_payload<'a>(effect_info: &'a [u8], name: &str) -> Option<BinReade
     Some(BinReader::new(&effect_info[idx + needle.len()..]))
 }
 
-fn parse_border_effect_block(effect_info: &[u8]) -> Option<TaggedBlock> {
-    let mut r = find_effect_payload(effect_info, "EffectEdge")?;
-    if r.u32()? == 0 { return None; }
-    let thickness = r.f64()?;
-    let rgb = [f64::from(r.u32()? >> 24), f64::from(r.u32()? >> 24), f64::from(r.u32()? >> 24)];
-    let stroke = Descriptor::new("FrFX")
-        .with("enab", DescValue::Boolean(true))
-        .with("Styl", en("FStl", "OutF"))
-        .with("PntT", en("FrFl", "SClr"))
-        .with("Md  ", en("BlnM", "Nrml"))
-        .with("Opct", untf(b"#Prc", 100.0))
-        .with("Sz  ", untf(b"#Pxl", if thickness.is_finite() { thickness + 0.5 } else { 1.0 }))
-        .with("Clr ", rgb_desc(rgb));
-    let root = Descriptor::new("null")
-        .with("Scl ", untf(b"#Prc", 100.0))
-        .with("masterFXSwitch", DescValue::Boolean(true))
-        .with("FrFX", DescValue::Descriptor(stroke));
-    let mut data = 0u32.to_be_bytes().to_vec();
-    data.extend_from_slice(&VersionedDescriptor::new(root).to_bytes());
-    Some(TaggedBlock::new(*b"lfx2", data))
-}
-
-fn has_enabled_tone_effect(effect_info: &[u8]) -> bool {
-    find_effect_payload(effect_info, "EffectTone").and_then(|mut r| r.u32()).is_some_and(|v| v != 0)
+fn has_enabled_effect(effect_info: &[u8], name: &str) -> bool {
+    find_effect_payload(effect_info, name).and_then(|mut r| r.u32()).is_some_and(|v| v != 0)
 }
 
 fn add_filter_blocks(blocks: &mut Vec<TaggedBlock>, extras: &mut Vec<ClipLayerExtra>, info: &[u8]) {
@@ -1085,8 +1064,8 @@ fn build_layer_record(
     if tsly_off { blocks.push(TaggedBlock::new(*b"tsly", vec![0, 0, 0, 0])); }
     if layer.use_palette_color != 0 && let Some(rgb) = layer.palette_rgb { blocks.push(palette_color_block(rgb)); }
     if let Some(ei) = layer.effect_info.as_deref() {
-        if let Some(stroke) = parse_border_effect_block(ei) { blocks.push(stroke); }
-        if has_enabled_tone_effect(ei) { extras.push(ClipLayerExtra::ToneEffect); }
+        if has_enabled_effect(ei, "EffectEdge") { extras.push(ClipLayerExtra::BorderEffect); }
+        if has_enabled_effect(ei, "EffectTone") { extras.push(ClipLayerExtra::ToneEffect); }
     }
 
     if !is_folder {

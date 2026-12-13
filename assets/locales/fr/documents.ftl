@@ -507,6 +507,7 @@ documents-import-report-note-blend-unknown = Un mode de fusion non pris en charg
 documents-psd-first-save-notice = Enregistré dans Dessins ({ $location }). Le fichier PSD n’a pas été modifié.
 documents-export-psd-action = Exporter en PSD…
 documents-import-report-tone-effect = Effet de trame
+documents-import-report-border-effect = Effet de bordure
 documents-import-report-vector-without-pixels = Calque vectoriel sans pixels enregistrés
 documents-import-report-frame-without-pixels = Calque de cadre sans pixels enregistrés
 documents-import-report-3d-without-pixels = Calque 3D sans pixels enregistrés

@@ -469,6 +469,7 @@ documents-import-report-note-blend-unknown = 지원하지 않는 혼합 모드�
 documents-psd-first-save-notice = 작품({ $location })에 저장했습니다. 원본 PSD 파일은 변경되지 않았습니다.
 documents-export-psd-action = PSD 내보내기…
 documents-import-report-tone-effect = 톤 효과
+documents-import-report-border-effect = 경계 효과(테두리)
 documents-import-report-vector-without-pixels = 저장된 픽셀이 없는 벡터 레이어
 documents-import-report-frame-without-pixels = 저장된 픽셀이 없는 프레임 레이어
 documents-import-report-3d-without-pixels = 저장된 픽셀이 없는 3D 레이어

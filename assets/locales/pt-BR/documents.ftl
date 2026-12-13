@@ -507,6 +507,7 @@ documents-import-report-note-blend-unknown = Modo de mesclagem não suportado fo
 documents-psd-first-save-notice = Salvo em Desenhos ({ $location }). O arquivo PSD não foi alterado.
 documents-export-psd-action = Exportar PSD…
 documents-import-report-tone-effect = Efeito de retícula
+documents-import-report-border-effect = Efeito de borda
 documents-import-report-vector-without-pixels = Camada vetorial sem pixels salvos
 documents-import-report-frame-without-pixels = Camada de quadro sem pixels salvos
 documents-import-report-3d-without-pixels = Camada 3D sem pixels salvos

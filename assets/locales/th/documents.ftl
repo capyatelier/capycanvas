@@ -465,6 +465,7 @@ documents-import-report-note-blend-unknown = นำเข้าโหมดก�
 documents-psd-first-save-notice = บันทึกไปยังภาพวาด ({ $location }) แล้ว ไฟล์ PSD เดิมไม่เปลี่ยนแปลง
 documents-export-psd-action = ส่งออก PSD…
 documents-import-report-tone-effect = เอฟเฟกต์โทน
+documents-import-report-border-effect = เอฟเฟกต์ขอบ
 documents-import-report-vector-without-pixels = เลเยอร์เวกเตอร์ที่ไม่มีพิกเซลบันทึกไว้
 documents-import-report-frame-without-pixels = เลเยอร์กรอบภาพที่ไม่มีพิกเซลบันทึกไว้
 documents-import-report-3d-without-pixels = เลเยอร์ 3D ที่ไม่มีพิกเซลบันทึกไว้

@@ -507,6 +507,7 @@ documents-import-report-note-blend-unknown = Unsupported blend mode was imported
 documents-psd-first-save-notice = Saved to Drawings ({ $location }). The PSD file is unchanged.
 documents-export-psd-action = Export PSD…
 documents-import-report-tone-effect = Tone effect
+documents-import-report-border-effect = Border effect
 documents-import-report-vector-without-pixels = Vector layer without stored pixels
 documents-import-report-frame-without-pixels = Frame layer without stored pixels
 documents-import-report-3d-without-pixels = 3D layer without stored pixels

@@ -469,6 +469,7 @@ documents-import-report-note-blend-unknown = 非対応の描画モードは通�
 documents-psd-first-save-notice = 作品（{ $location }）に保存しました。元の PSD ファイルは変更されていません。
 documents-export-psd-action = PSD を書き出す…
 documents-import-report-tone-effect = トーン効果
+documents-import-report-border-effect = 境界効果（フチ）
 documents-import-report-vector-without-pixels = 保存ピクセルのないベクターレイヤー
 documents-import-report-frame-without-pixels = 保存ピクセルのないフレームレイヤー
 documents-import-report-3d-without-pixels = 保存ピクセルのない 3D レイヤー

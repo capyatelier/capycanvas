@@ -1824,7 +1824,10 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::UnsupportedAdjustment(label) => {
                         Some(ReportKind::UnsupportedAdjustment { key: (*label).into() })
                     }
-                    ClipLayerExtra::ToneEffect | ClipLayerExtra::DamagedMask | ClipLayerExtra::Draft => None,
+                    ClipLayerExtra::ToneEffect
+                    | ClipLayerExtra::BorderEffect
+                    | ClipLayerExtra::DamagedMask
+                    | ClipLayerExtra::Draft => None,
                 };
                 if let Some(kind) = skip_kind {
                     self.report.push_layer(kind, None, name, hidden);
@@ -2363,6 +2366,7 @@ impl TreeBuildContext<'_> {
         for extra in extras {
             let kind = match extra {
                 ClipLayerExtra::ToneEffect => Some(ReportKind::ToneEffect),
+                ClipLayerExtra::BorderEffect => Some(ReportKind::BorderEffect),
                 ClipLayerExtra::DamagedMask => Some(ReportKind::DamagedMaskSkipped),
                 ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 ClipLayerExtra::Draft => Some(ReportKind::DraftLayerShown),

@@ -507,6 +507,7 @@ documents-import-report-note-blend-unknown = Nicht unterstützter Mischmodus wur
 documents-psd-first-save-notice = In Zeichnungen ({ $location }) gespeichert. Die PSD-Datei blieb unverändert.
 documents-export-psd-action = Als PSD exportieren…
 documents-import-report-tone-effect = Rasterton-Effekt
+documents-import-report-border-effect = Randeffekt
 documents-import-report-vector-without-pixels = Vektorebene ohne gespeicherte Pixel
 documents-import-report-frame-without-pixels = Rahmenebene ohne gespeicherte Pixel
 documents-import-report-3d-without-pixels = 3D-Ebene ohne gespeicherte Pixel

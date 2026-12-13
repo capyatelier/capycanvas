@@ -476,6 +476,7 @@ documents-import-report-note-blend-unknown = Неподдерживаемый р
 documents-psd-first-save-notice = Сохранено в «Рисунки» ({ $location }). Файл PSD не изменён.
 documents-export-psd-action = Экспортировать PSD…
 documents-import-report-tone-effect = Эффект скринтона
+documents-import-report-border-effect = Эффект обводки
 documents-import-report-vector-without-pixels = Векторный слой без сохранённых пикселей
 documents-import-report-frame-without-pixels = Слой рамки без сохранённых пикселей
 documents-import-report-3d-without-pixels = 3D-слой без сохранённых пикселей

@@ -5,7 +5,7 @@ use super::{
     tiles::{ClipAdmission, Packing, decode_clip_bitmap, parse_offscreen_attribute},
 };
 use crate::{
-    PsdImportError, PsdImportLimits, ReportGroup, ReportKind, StyleKind, SubstitutedBlend,
+    PsdImportError, PsdImportLimits, ReportGroup, ReportKind, SubstitutedBlend,
     import::import_psd_non_seekable_in,
     import_psd_bytes, import_psd_flattened_image, import_psd_flattened_image_from_reader,
     sqlite::{SqliteLimits, SqliteReadError, Value as SqlValue, has_csp_schema, open, test_database},
@@ -1154,7 +1154,6 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     assert!(has_kind(&|k| matches!(k, ReportKind::UnsupportedAdjustment { key } if key == "blnc")));
     assert!(has_kind(&|k| *k == ReportKind::GradientFillAsPixels));
     assert!(has_kind(&|k| matches!(k, ReportKind::UnsupportedFillWithoutPixels { key } if key == "GdFl")));
-    assert!(has_kind(&|k| *k == ReportKind::LayerStyle { style: StyleKind::Stroke }));
     assert!(has_kind(&|k| *k == ReportKind::ToneEffect));
     assert!(has_kind(&|k| *k == ReportKind::TextAsPixels));
     assert!(has_kind(&|k| *k == ReportKind::TextWithoutPixels));
@@ -1165,9 +1164,11 @@ fn clip_corrections_fills_gradients_effects_and_non_raster_layers() {
     assert!(!has_kind(&|k| matches!(k, ReportKind::UnrecognizedLayerData { .. } | ReportKind::UnrecognizedLayerDataKeptPixels { .. })));
 
     assert!(!outcome.report.items.iter().any(|i| i.layer_name.as_deref() == Some("Border Off")));
-    assert!(outcome.report.items_in(ReportGroup::NotImported).any(|i| {
-        i.layer_name.as_deref() == Some("Border + Tone") && i.kind == ReportKind::ToneEffect
-    }));
+    let border_tone_rows: Vec<&ReportKind> = outcome.report.items_in(ReportGroup::NotImported)
+        .filter(|i| i.layer_name.as_deref() == Some("Border + Tone"))
+        .map(|i| &i.kind)
+        .collect();
+    assert_eq!(border_tone_rows, [&ReportKind::BorderEffect, &ReportKind::ToneEffect]);
 }
 
 #[test]
