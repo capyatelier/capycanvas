@@ -1170,6 +1170,37 @@ fn clip_studio_ribbons_take_their_size_across_the_stroke() {
 }
 
 #[test]
+fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
+    let rows = [
+        ("Darken", 1, 1, 0, 0, 0),
+        ("Plain", 0, 1, 0, 0, 0),
+        ("Round", 1, 0, 0, 0, 0),
+        ("Spray", 1, 1, 1, 0, 0),
+        ("Wet", 1, 1, 0, 1, 0),
+        ("Shifting", 1, 1, 0, 0, 1),
+    ];
+    let pattern = [vec![0u8; 6], utf16le("0:data:block"), vec![0, 0]].concat();
+    let tip = layer_core::tip_masks::encode_tip_png(64, 64, &[255; 64 * 64]).unwrap();
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushBlendPatternByDarken INTEGER, CompositeMode INTEGER, \
+             BrushUseVectorEraser INTEGER, BrushEraseAllLayer INTEGER, BrushUseWaterColor INTEGER, BrushUseWaterEdge INTEGER, BrushUseSpray INTEGER, BrushRibbon INTEGER, BrushChangePatternColor INTEGER)",
+            rows.iter().zip(1..).map(|(row, id)| vec![
+                SqlValue::Int(id), SqlValue::Real(40.0), SqlValue::Int(row.2), SqlValue::Blob(pattern.clone()), SqlValue::Int(row.1), SqlValue::Int(0),
+                SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(row.4), SqlValue::Int(0), SqlValue::Int(row.3), SqlValue::Int(0), SqlValue::Int(row.5),
+            ]).collect(),
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:block".into()), SqlValue::Blob(tip)]]),
+    ]);
+    let read = read_sut(&db, "darken.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let overlap = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap().settings.get("overlap").copied();
+    let (max, uniform) = (Some(layer_core::BrushAccumulation::Max as u8 as f32), Some(layer_core::BrushAccumulation::Uniform as u8 as f32));
+    assert_eq!(rows.map(|row| overlap(row.0)), [max, uniform, uniform, uniform, uniform, uniform]);
+}
+
+#[test]
 fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
     let rows = [(1, 0xc3, 50.0, 0, 0), (2, 0xc3, 100.0, 0, 0), (3, 0x43, 50.0, 0, 0), (4, 0xc3, 50.0, 1, 0), (5, 0xc3, 50.0, 0, 1)];
     let db = test_database(&[

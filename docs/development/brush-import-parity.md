@@ -77,6 +77,7 @@ also limits what an import can reproduce:
 | Light pressure | **Silent.** Capy's pen pressure setting applies before the brush's own pressure curve, so some brushes widen sooner under light pressure | Clip Studio's pressure response with the pen setting kept |
 | Mixing markers | **Silent.** Markers that mix paint can draw a narrower dark line with gaps | Clip Studio's edge softness and paint coverage |
 | Spray particle count | **Silent.** A random particle count can leave fewer separate marks | Clip Studio's particle counts and overlap |
+| Blend tips with Darken | **Silent.** Plain stamped tips with this switch stop building up within a stroke. Spray, ribbon, watercolor, mixing, colour-changing and erasing brushes still build up | The switch on every brush |
 | Random size | **Silent.** With spray and taper off, size varies from the random minimum up to the chosen size. Other random size settings can make tips larger as well as smaller | Random size up to the chosen size on every brush |
 | Start and end | **Silent.** Only size taper imports, and only eligible brushes use it. Taper stays off when both ends are off, or when an end is on but changes nothing | Taper on opacity, flow and other targets |
 | Blend modes | **Silent.** Multiply imports when colour mixing is off; other blend modes become Normal | The remaining modes |

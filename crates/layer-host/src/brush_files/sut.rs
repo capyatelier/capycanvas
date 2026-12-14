@@ -10,7 +10,7 @@ use layer_core::package::archive::crc32;
 use layer_core::color::SampleDepth;
 use layer_core::color::source::SourceChannels;
 use layer_core::{
-    BrushBlendMode, BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement,
+    BrushAccumulation, BrushBlendMode, BrushTaper, BrushTipOrder, DefaultBrushPreset, GrainBlendMode, GrainPlacement,
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
 };
 use layer_psd::clip::container::parse_exta_blocks;
@@ -824,6 +824,15 @@ pub fn read_sut(
             if swing > 0.0 {
                 settings.insert("scatter_across@random".into(), swing);
             }
+        }
+        let darkens_once = num("brushblendpatternbydarken") == Some(1.0)
+            && num("brushusepatternimage") == Some(1.0)
+            && matches!(tip, SavedBrushTip::Image { .. } | SavedBrushTip::Images { .. })
+            && ["compositemode", "brushusevectoreraser", "brusherasealllayer", "brushusewatercolor", "brushusewateredge", "brushusespray", "brushribbon"].into_iter().all(|k| num(k) == Some(0.0))
+            && ["brushusewatercolor2", "usedualbrush", "brushchangepatterncolor"].into_iter().all(|k| num(k).is_none_or(|v| v == 0.0))
+            && !["stamp_hue_jitter", "stamp_secondary_jitter"].into_iter().any(|k| settings.get(k).is_some_and(|v| *v != 0.0));
+        if darkens_once {
+            settings.insert("overlap".into(), BrushAccumulation::Max as u8 as f32);
         }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
