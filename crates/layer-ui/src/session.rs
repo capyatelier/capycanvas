@@ -2003,6 +2003,34 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut cache=self.panel_measurements.clone();
         cache.identities=crate::measurement_shape::identities(&self.state);cache
     }
+    fn panel_identities_changed(&self, regions: u32) -> bool {
+        if !crate::measurement_shape::affects_any_panel(regions) {
+            return false;
+        }
+        let mut changed = |panel: Panel| {
+            if !crate::measurement_shape::panel_affected_by(panel, regions) {
+                return false;
+            }
+            let Ok(config) = self.state.workspace.layout.panel(panel) else {
+                return false;
+            };
+            self.panel_measurements.identities.iter()
+                .find(|id| id.panel == panel)
+                .is_none_or(|prev| !crate::measurement_shape::panel_identity_matches(&self.state, config, prev))
+        };
+        let mut drawer_changed = |drawer: &ContentDrawer| {
+            drawer.panels().any(&mut changed)
+                || drawer.tabs.iter().flat_map(|t| t.panels.iter().copied()).any(&mut changed)
+        };
+        if self.state.customization.drawer.as_ref().is_some_and(&mut drawer_changed)
+            || self.state.customization.column_drawers.iter().any(&mut drawer_changed)
+            || self.state.customization.expanded.is_some_and(&mut changed)
+        {
+            return true;
+        }
+        self.phone_layout().is_none()
+            && self.state.workspace.layout.any_presented_panel(changed)
+    }
     fn surface_scale(&self) -> f32 {
         self.logical_viewport.map_or(1., |v| (self.state.camera.viewport[0] as f32 / v[0]).max(f32::EPSILON))
     }
@@ -7815,6 +7843,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             presentation_wake = self.state.palette != palette;
             self.state.palette = palette;
         }
+        if regions & (regions::LAYOUT|regions::CUSTOMIZATION|regions::SETTINGS) == 0
+            && self.panel_measurements.context.is_some()
+            && self.panel_identities_changed(regions)
+        {
+            regions |= regions::LAYOUT;
+        }
         if regions & (regions::LAYOUT|regions::CUSTOMIZATION|regions::SETTINGS) != 0 {
             let viewport=self.workspace_viewport();
             let cache=self.panel_measurement_cache();
@@ -7822,6 +7856,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let grid = context.layout_grid;
                 self.mutate_runtime_layout(|rt| *rt.layout_grid = grid);
             }
+            self.panel_measurements.identities = cache.identities.clone();
             let measurements = crate::LayoutResolveInput::new(&self.state.workspace.layout,None)
                 .with_cache(cache).measured_layout(viewport).measurements;
             self.mutate_runtime_layout(|rt| *rt.measurements = measurements);

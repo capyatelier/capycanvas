@@ -1,80 +1,98 @@
 use crate::*;
 use serde::Serialize;
-use serde_json::{Value,json};
+use std::io::Write;
 use layer_core::package::HashWriter;
 
-fn key(value:&impl Serialize)->String {
-    let mut hash=HashWriter::default();serde_json::to_writer(&mut hash,value).unwrap();hash.hex()
+fn write(out:&mut Vec<u8>,value:&impl Serialize) {serde_json::to_writer(out,value).unwrap();}
+fn key(parts:impl FnOnce(&mut Vec<u8>))->String {
+    let mut bytes=Vec::with_capacity(1024);parts(&mut bytes);
+    let mut hash=HashWriter::default();hash.write_all(&bytes).unwrap();hash.hex()
 }
-fn setting(value:&ToolSetting)->Value {json!([value.id,value.label,value.group_id,value.group,value.numeric,value.preview])}
-fn tools(value:&ToolSetView)->Value {
-    let items=|items:&[ToolSetItem]|items.iter().map(|item|json!([item.label,item.icon,item.preview.is_some()])).collect::<Vec<_>>();
-    json!([items(&value.groups),items(&value.subtools)])
+fn setting(value:&ToolSetting)->impl Serialize+'_ {(value.id,&value.label,value.group_id,&value.group,&value.numeric,value.preview)}
+fn tool_items(items:&[ToolSetItem])->impl Serialize+'_ {items.iter().map(|item|(&item.label,item.icon,item.preview.is_some())).collect::<Vec<_>>()}
+fn tools(value:&ToolSetView)->impl Serialize+'_ {(tool_items(&value.groups),tool_items(&value.subtools))}
+fn property(value:&PropertyControl)->impl Serialize+'_ {
+    let curve=value.curve.as_ref().map(|curve|(curve.coordinate_readouts,curve.control_polygon,&curve.numeric,&curve.domain,&curve.help,&curve.reset_label,
+        curve.axes.iter().map(|axis|&axis.label).collect::<Vec<_>>()));
+    let gradient=value.gradient.as_ref().map(|gradient|(&gradient.interpolation_label,&gradient.interpolations,&gradient.reverse_label));
+    let paper=value.paper.as_ref().map(|paper|(paper.tiles.iter().map(|tile|(&tile.label,tile.actions.len())).collect::<Vec<_>>(),paper.import.is_some()));
+    (&value.key,&value.label,&value.page,&value.section,&value.section_id,&value.kind,value.color_action.is_some(),curve,gradient,paper)
 }
-fn property(value:&PropertyControl)->Value {
-    let curve=value.curve.as_ref().map(|curve|json!({"readouts":curve.coordinate_readouts,"polygon":curve.control_polygon,
-        "numeric":curve.numeric,"domain":curve.domain,"help":curve.help,"reset":curve.reset_label,
-        "axes":curve.axes.iter().map(|axis|&axis.label).collect::<Vec<_>>() }));
-    let gradient=value.gradient.as_ref().map(|gradient|json!([gradient.interpolation_label,gradient.interpolations,gradient.reverse_label]));
-    let paper=value.paper.as_ref().map(|paper|json!([paper.tiles.iter().map(|tile|(&tile.label,tile.actions.len())).collect::<Vec<_>>(),paper.import.is_some()]));
-    json!({"key":value.key,"label":value.label,"page":value.page,"section":value.section,"section_id":value.section_id,"kind":value.kind,
-        "color_action":value.color_action.is_some(),"curve":curve,"gradient":gradient,"paper":paper})
-}
-fn option(value:&ToolOption)->Value {
+fn option(out:&mut Vec<u8>,value:&ToolOption) {
     match value {
-        ToolOption::Checklist {id,label,items}=>json!([id,label,items.iter().map(|item|&item.label).collect::<Vec<_>>()]),
-        ToolOption::Numeric(value)=>setting(value),
-        ToolOption::Range {id,label,bounds}=>json!([id,label,bounds.iter().map(setting).collect::<Vec<_>>()]),
-        ToolOption::Gradient(value)=>property(value),
-        ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items}=>json!([id,label,labeled,segmented,columns,beside,before,heading,
-            items.iter().map(|item|json!([item.label,item.icon,item.preview.is_some()])).collect::<Vec<_>>()]),
-        ToolOption::Action {state,checkable}=>json!([state.id,state.label,state.icon,checkable]),
+        ToolOption::Checklist {id,label,items}=>write(out,&(id,label,items.iter().map(|item|&item.label).collect::<Vec<_>>())),
+        ToolOption::Numeric(value)=>write(out,&setting(value)),
+        ToolOption::Range {id,label,bounds}=>write(out,&(id,label,bounds.iter().map(setting).collect::<Vec<_>>())),
+        ToolOption::Gradient(value)=>write(out,&property(value)),
+        ToolOption::Choice {id,label,labeled,segmented,columns,beside,before,heading,items}=>
+            write(out,&(id,label,labeled,segmented,columns,beside,before,heading,tool_items(items))),
+        ToolOption::Action {state,checkable}=>write(out,&(state.id,&state.label,state.icon,checkable)),
     }
 }
-fn scope(value:&HistogramView)->Value {json!([value.sources,value.channels,value.labels])}
-fn body(state:&UiState,panel:Panel)->(Value,bool) {
-    let value=match panel {
-        Panel::Brushes|Panel::BrushSets|Panel::SculptSets|Panel::Tools=>json!([tools(state.tool_panel(panel)),
-            state.tool_extra.iter().any(|extra|matches!(extra,ToolOption::Choice {id:"tonal-tones",..}))]),
-        Panel::ToolSettings=>json!({"picker":state.layer_tools.tool.picks_color(),
-            "calibrating":state.color_picker.calibrating,"can_sample_layer":state.color_picker.can_sample_layer,"sample_sizes":state.color_picker.sample_sizes,
-            "settings":state.tool_settings.iter().map(setting).collect::<Vec<_>>(),"actions":state.tool_actions,
-            "extra":state.tool_extra.iter().map(option).collect::<Vec<_>>() }),
-        Panel::Color=>json!(state.display_colors().has_hdr_picker()),
-        Panel::Palettes=>json!([state.color_library.palettes.iter().find(|p|p.id==state.color_library.active).map(|p|p.swatches.len()),
-            state.display_colors().hdr_intensity()!=0.]),
-        Panel::Layers=>json!([state.layers.iter().map(|layer|(&layer.label,layer.depth,layer.collapsed,!layer.description.is_empty())).collect::<Vec<_>>(),
-            state.layer_tools.add_paper.is_some(),state.layer_tools.footer.iter().map(|slot|(&slot.button,slot.min_width,&slot.item.label)).collect::<Vec<_>>()]),
-        Panel::Adjustments=>json!([state.adjustments.iter().map(|choice|(&choice.label,&choice.category,&choice.category_label)).collect::<Vec<_>>(),
-            state.filter_picker.search.is_some(),state.filter_picker.empty_label]),
-        Panel::FilterTypes=>json!(state.filter_categories.iter().map(|category|&category.label).collect::<Vec<_>>()),
+fn scope(value:&HistogramView)->impl Serialize+'_ {(&value.sources,&value.channels,&value.labels)}
+fn body(out:&mut Vec<u8>,state:&UiState,panel:Panel) {
+    match panel {
+        Panel::Brushes|Panel::BrushSets|Panel::SculptSets|Panel::Tools=>write(out,&(tools(state.tool_panel(panel)),
+            state.tool_extra.iter().any(|extra|matches!(extra,ToolOption::Choice {id:"tonal-tones",..})))),
+        Panel::ToolSettings=>{
+            write(out,&(state.layer_tools.tool.picks_color(),state.color_picker.calibrating,state.color_picker.can_sample_layer,
+                &state.color_picker.sample_sizes,state.tool_settings.iter().map(setting).collect::<Vec<_>>(),&state.tool_actions));
+            state.tool_extra.iter().for_each(|extra|option(out,extra));
+        },
+        Panel::Color=>write(out,&state.display_colors().has_hdr_picker()),
+        Panel::Palettes=>write(out,&(state.color_library.palettes.iter().find(|p|p.id==state.color_library.active).map(|p|p.swatches.len()),
+            state.display_colors().hdr_intensity()!=0.)),
+        Panel::Layers=>write(out,&(state.layers.iter().map(|layer|(&layer.label,layer.depth,layer.collapsed,!layer.description.is_empty())).collect::<Vec<_>>(),
+            state.layer_tools.add_paper.is_some(),state.layer_tools.footer.iter().map(|slot|(&slot.button,slot.min_width,&slot.item.label)).collect::<Vec<_>>())),
+        Panel::Adjustments=>write(out,&(state.adjustments.iter().map(|choice|(&choice.label,&choice.category,&choice.category_label)).collect::<Vec<_>>(),
+            state.filter_picker.search.is_some(),&state.filter_picker.empty_label)),
+        Panel::FilterTypes=>write(out,&state.filter_categories.iter().map(|category|&category.label).collect::<Vec<_>>()),
         Panel::Properties=>{
             let view=&state.layer_properties;
-            json!({"title":view.title,"layer_type":view.layer_type,"filter":view.add_filter.as_ref().map(|menu|&menu.title),
-                "histogram":view.histogram,"pages":view.pages,"page":view.page,"resource":view.resource_label,
-                "actions":view.actions.iter().map(|action|(&action.label,&action.icon,&action.group)).collect::<Vec<_>>(),
-                "controls":view.controls.iter().map(property).collect::<Vec<_>>()})
+            write(out,&(&view.title,&view.layer_type,view.add_filter.as_ref().map(|menu|&menu.title),&view.histogram,&view.pages,&view.page,&view.resource_label,
+                view.actions.iter().map(|action|(&action.label,&action.icon,&action.group)).collect::<Vec<_>>(),
+                view.controls.iter().map(property).collect::<Vec<_>>()))
         },
-        Panel::Navigator=>json!(state.tabs.first().map(|tab|(tab.width,tab.height))),
-        Panel::Histogram=>scope(&state.histogram),Panel::Waveform=>scope(&state.waveform),
-        Panel::Proof=>json!([state.soft_proof,state.preview_sdr,state.display_colors().has_hdr_picker()]),
-        Panel::Toolbar|Panel::Commands|Panel::Sizes|Panel::Stats|Panel::CustomToolbar(_)=>Value::Null,
+        Panel::Navigator=>write(out,&state.tabs.first().map(|tab|(tab.width,tab.height))),
+        Panel::Histogram=>write(out,&scope(&state.histogram)),Panel::Waveform=>write(out,&scope(&state.waveform)),
+        Panel::Proof=>write(out,&(&state.soft_proof,state.preview_sdr,state.display_colors().has_hdr_picker())),
+        Panel::Toolbar|Panel::Commands|Panel::Sizes|Panel::Stats|Panel::CustomToolbar(_)=>{},
+    }
+}
+fn panel_identity(state:&UiState,panel:&PanelConfig)->PanelMeasurementIdentity {
+    let style=(state.theme,state.localization.language());
+    let tab=key(|out|write(out,&(panel.title_localized(&state.localization),panel.icon(),style)));
+    let body=key(|out|{write(out,&(&panel.content,panel.tile_style,style));body(out,state,panel.id)});
+    let height_for_width = match &panel.content {
+        PanelContent::Controls { visible } if visible.as_slice() == [PanelControl::ColorWheel] =>
+            Some(PanelHeightForWidth::ColorWheel { hdr: state.display_colors().has_hdr_picker() }),
+        _ => None,
     };
-    (value,!matches!(panel,Panel::Stats|Panel::Proof))
+    PanelMeasurementIdentity {panel:panel.id,tab,body,cacheable:!matches!(panel.id,Panel::Stats|Panel::Proof),height_for_width}
 }
 pub(crate) fn identities(state:&UiState)->Vec<PanelMeasurementIdentity> {
-    state.workspace.layout.panels.iter().map(|panel| {
-        let style=(state.theme,state.localization.language());
-        let tab=key(&(panel.title_localized(&state.localization),panel.icon(),style));
-        let (body,cacheable)=body(state,panel.id);
-        let body=key(&(&panel.content,panel.tile_style,style,body));
-        let height_for_width = match &panel.content {
-            PanelContent::Controls { visible } if visible.as_slice() == [PanelControl::ColorWheel] =>
-                Some(PanelHeightForWidth::ColorWheel { hdr: state.display_colors().has_hdr_picker() }),
-            _ => None,
-        };
-        PanelMeasurementIdentity {panel:panel.id,tab,body,cacheable,height_for_width}
-    }).collect()
+    state.workspace.layout.panels.iter().map(|panel|panel_identity(state,panel)).collect()
+}
+pub(crate) fn panel_identity_matches(state:&UiState,panel:&PanelConfig,prev:&PanelMeasurementIdentity)->bool {
+    panel_identity(state,panel)==*prev
+}
+pub(crate) fn affects_any_panel(regions: u32) -> bool {
+    regions & (regions::BRUSH | regions::DOCUMENT | regions::COMMANDS | regions::HISTOGRAM) != 0
+}
+
+pub(crate) fn panel_affected_by(panel: Panel, regions: u32) -> bool {
+    match panel {
+        Panel::Brushes | Panel::BrushSets | Panel::SculptSets | Panel::Tools | Panel::ToolSettings => {
+            regions & regions::BRUSH != 0
+        }
+        Panel::Color | Panel::Palettes => regions & (regions::BRUSH | regions::DOCUMENT) != 0,
+        Panel::Layers | Panel::Properties | Panel::Navigator | Panel::Proof => {
+            regions & regions::DOCUMENT != 0
+        }
+        Panel::Histogram | Panel::Waveform => regions & (regions::DOCUMENT | regions::HISTOGRAM) != 0,
+        Panel::Adjustments | Panel::FilterTypes => regions & (regions::COMMANDS | regions::DOCUMENT) != 0,
+        Panel::Toolbar | Panel::Commands | Panel::Sizes | Panel::Stats | Panel::CustomToolbar(_) => false,
+    }
 }
 
 #[cfg(test)]
@@ -164,5 +182,72 @@ mod tests {
         assert_ne!(before.body,identity(&state,Panel::Properties).body);
         let before=identity(&state,Panel::Properties);state.layer_properties.controls[0].value=EffectValue::Toggle(true);
         assert_eq!(before.body,identity(&state,Panel::Properties).body);
+    }
+    #[test]
+    fn identity_matcher_matches_full_identities_and_skips_unpresented_panels() {
+        let mut session = crate::session::test_support::session(Platform::Gtk);
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState {
+                layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+                ..WorkspaceState::default()
+            }),
+        }).unwrap();
+        let all = identities(session.state());
+        for panel in &session.state().workspace.layout.panels {
+            let prev = all.iter().find(|id| id.panel == panel.id).unwrap();
+            assert!(panel_identity_matches(session.state(), panel, prev));
+        }
+        let ctx = PanelMetricContext { generation: 1, scale: 1.0, layout_grid: 1.0, text_scale: 1.0, style: "test".into() };
+        let reqs = session.layout_resolve_input().panel_measurement_requests([1400.0, 900.0], &ctx).unwrap();
+        let reports = reqs.into_iter().map(|request| PanelMeasurementReport {
+            request,
+            context: ctx.clone(),
+            tab_widths: Some([80.0, 36.0]),
+            body: Some(PanelBodyMeasurement { actual_width: 240.0, content_height: 200.0, scroll: None }),
+        }).collect();
+        session.dispatch(UiAction::MeasurePanels { measurements: PanelMeasurementBatch { context: ctx, reports } }).unwrap();
+
+        let change = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        assert_eq!(change.regions & regions::LAYOUT, 0, "unpresented Layers must not request layout");
+
+        let layers_id = session.state().workspace.layout.header.entries()
+            .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Panel { panel: Panel::Layers } })
+            .unwrap().id;
+        session.dispatch(UiAction::MeasureHeader {
+            height: 48.0,
+            items: vec![HeaderItemBounds { id: layers_id, bounds: Bounds { x: 900.0, y: 4.0, width: 40.0, height: 40.0 } }],
+        }).unwrap();
+        session.dispatch(UiAction::ActivateHeaderItem { id: layers_id }).unwrap();
+        let open_change = session.dispatch(UiAction::Invoke { command: CommandId::AddLayer }).unwrap();
+        assert_ne!(open_change.regions & regions::LAYOUT, 0, "open Layers drawer must request layout when layers change");
+    }
+
+    #[test]
+    fn docked_layout_with_open_collapsed_stack_column_detects_changes_without_looping() {
+        let mut layout = WorkspacePreset::Illustrator.layout(Platform::Gtk);
+        layout.open_default_columns(Platform::Gtk);
+        assert!(
+            layout.column_stacks.iter().any(|s| s.open_column.is_some() && layout.is_collapsed(s.column)),
+            "Illustrator preset with open default columns must have an open collapsed stack column",
+        );
+        let mut session = crate::session::test_support::session(Platform::Gtk);
+        session.set_viewport([1400.0, 900.0], [1400, 900]).unwrap();
+        session.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState { layout, ..WorkspaceState::default() }),
+        }).unwrap();
+        let ctx = PanelMetricContext { generation: 1, scale: 1.0, layout_grid: 1.0, text_scale: 1.0, style: "test".into() };
+        let reqs = session.layout_resolve_input().panel_measurement_requests([1400.0, 900.0], &ctx).unwrap();
+        let reports = reqs.into_iter().map(|request| PanelMeasurementReport {
+            request,
+            context: ctx.clone(),
+            tab_widths: Some([80.0, 36.0]),
+            body: Some(PanelBodyMeasurement { actual_width: 240.0, content_height: 200.0, scroll: None }),
+        }).collect();
+        session.dispatch(UiAction::MeasurePanels { measurements: PanelMeasurementBatch { context: ctx, reports } }).unwrap();
+
+        let described = session.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.5 }).unwrap();
+        assert_ne!(described.regions & regions::LAYOUT, 0, "visible Layers in open collapsed stack must request layout when description appears");
+        let steady = session.dispatch(UiAction::SetLayerOpacity { id: None, opacity: 0.75 }).unwrap();
+        assert_eq!(steady.regions & regions::LAYOUT, 0, "steady Layers identity must not request layout");
     }
 }

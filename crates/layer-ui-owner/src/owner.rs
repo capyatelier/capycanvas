@@ -9693,6 +9693,48 @@ mod tests {
     }
 
     #[test]
+    fn switching_brush_set_in_open_drawer_remeasures_panel_height() {
+        use layer_ui::{CommandId, Panel, ToolGroup, ToolbarControl, UiAction};
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().workspace_ready));
+
+        let tile = owner.runtime().session.state().workspace.layout.panels.iter()
+            .find_map(|p| p.tiles().iter().find(|t| matches!(
+                t.control,
+                ToolbarControl::ToolSlot { slot: layer_ui::ToolSlotId::Paint }
+                    | ToolbarControl::Command { command: CommandId::Brush }
+            )).map(|t| (p.id, t.id)))
+            .expect("Paint Brush tile");
+
+        owner.dispatch(UiAction::SelectBrushSet { group: ToolGroup::Oil });
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush.tool == layer_ui::Tool::Brush));
+        owner.dispatch(UiAction::ActivateTile { panel: tile.0, tile: tile.1 });
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().customization.drawer.is_some()));
+
+        let measured_brushes = |o: &super::fixture::OwnerFixture| {
+            o.runtime().session.state().workspace.layout.measurements.iter()
+                .find(|m| m.panel == Panel::Brushes)
+                .map(|m| m.content_height)
+                .unwrap_or(0.0)
+        };
+        let oil_preset = owner.runtime().session.state().brush.preset;
+        let oil_height = measured_brushes(&owner);
+        assert!(oil_height > 0.0, "open drawer measured Oil set: {oil_height}");
+
+        owner.dispatch(UiAction::SelectBrushSet { group: ToolGroup::Paint });
+        assert!(settle_until(&mut owner, |o| o.runtime().session.state().brush.preset != oil_preset));
+        owner.turn();
+        let paint_height = measured_brushes(&owner);
+        assert!(
+            paint_height > oil_height + 40.0,
+            "switching from Oil ({oil_height}) to Paint ({paint_height}) in open drawer must re-measure Panel::Brushes",
+        );
+    }
+
+    #[test]
     fn sketch_pencil_stroke_with_resting_palm_switches_to_paint_without_canvas_busy_refusal() {
         use content_input::{Axes, BatchMeta, ContactNormalizer, DeviceFeatures, Estimate, InputDevice, PenPhase, Sample, SampleFlags, ToolKind};
         use ctk::{KeyModifiers, PointerPhase};

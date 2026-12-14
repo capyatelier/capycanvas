@@ -810,7 +810,7 @@ impl UiSnapshot {
         {
             next.workspace_update = Arc::new(session.workspace_update());
         }
-        if (mask & (regions::LAYOUT | regions::BUBBLES)) != 0 || self.revision == 0 {
+        if (mask & (regions::LAYOUT | regions::CUSTOMIZATION | regions::SETTINGS | regions::BUBBLES)) != 0 || self.revision == 0 {
             next.layout_input = Arc::new(session.layout_resolve_input().into_owned());
         }
         let has_bubbles = !session.state().workspace.layout.bubbles.bubbles.is_empty();

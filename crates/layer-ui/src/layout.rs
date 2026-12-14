@@ -2426,6 +2426,33 @@ impl DockLayout {
         )
     }
 
+    pub(crate) fn any_presented_panel(&self, mut predicate: impl FnMut(Panel) -> bool) -> bool {
+        fn visit_open(node: &DockNode, predicate: &mut impl FnMut(Panel) -> bool) -> bool {
+            match node {
+                DockNode::Tabs { panels, .. } => panels.iter().copied().any(predicate),
+                DockNode::Split { first, second, .. } => {
+                    visit_open(first, predicate) || visit_open(second, predicate)
+                }
+            }
+        }
+        fn visit(layout: &DockLayout, node: &DockNode, predicate: &mut impl FnMut(Panel) -> bool) -> bool {
+            if layout.is_collapsed(node.id()) {
+                return layout
+                    .open_stack_column(node.id())
+                    .and_then(|open| node.find(open))
+                    .is_some_and(|member| visit_open(member, predicate));
+            }
+            match node {
+                DockNode::Tabs { panels, .. } => panels.iter().copied().any(predicate),
+                DockNode::Split { first, second, .. } => {
+                    visit(layout, first, predicate) || visit(layout, second, predicate)
+                }
+            }
+        }
+        self.bands.iter().any(|band| visit(self, &band.root, &mut predicate))
+            || self.floating.iter().any(|group| visit(self, &group.root, &mut predicate))
+    }
+
     pub fn panel(&self, id: Panel) -> Result<&PanelConfig, String> {
         self.panels
             .iter()
