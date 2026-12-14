@@ -20,7 +20,7 @@ pub(super) fn viewport_shader(device: &crate::PipelineDevice, format: wgpu::Text
         }),
         source: wgpu::ShaderSource::Wgsl(
             format!(
-                "const PAPER:bool={};\nconst PLAIN:bool={};\nconst VIEW_8BIT:bool={};\nconst VIEW_SRGB_ATTACHMENT:bool={};\nconst VIEW_FLOAT16:bool={};\nconst VIEW_WHITE_SCALE:f32={};\nconst VIEW_PQ:bool={};\nconst VIEW_EXTENDED_SRGB:bool={};\nconst SCREEN_SAMPLE_STRIDE:u32={}u;\nconst CANVAS_SPACE:u32={}u;\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
+                "const PAPER:bool={};\nconst PLAIN:bool={};\nconst VIEW_8BIT:bool={};\nconst VIEW_SRGB_ATTACHMENT:bool={};\nconst VIEW_FLOAT16:bool={};\nconst VIEW_WHITE_SCALE:f32={};\nconst VIEW_PQ:bool={};\nconst VIEW_EXTENDED_SRGB:bool={};\nconst SCREEN_SAMPLE_STRIDE:u32={}u;\nconst CANVAS_SPACE:u32={}u;\nconst VIEW_SRGB:bool={};\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}",
                 paper,
                 plain,
                 matches!(format,wgpu::TextureFormat::Rgba8Unorm|wgpu::TextureFormat::Bgra8Unorm|wgpu::TextureFormat::Rgba8UnormSrgb|wgpu::TextureFormat::Bgra8UnormSrgb),
@@ -31,6 +31,7 @@ pub(super) fn viewport_shader(device: &crate::PipelineDevice, format: wgpu::Text
                 color == SdrSurfaceColor::ExtendedSrgb,
                 crate::present_screen::SAMPLE_STRIDE,
                 crate::working_color::space_id(device.working_space()),
+                color.primaries() == layer_core::color::RgbSpace::Srgb,
                 crate::view_color::matrix_shader("view_bt2020", layer_core::color::hdr::srgb_to_bt2020()),
                 crate::view_color::shader(device.working_space(), color.primaries()),
                 concat!(include_str!("sdr_color.wgsl"), "\n", include_str!("dither.wgsl")),

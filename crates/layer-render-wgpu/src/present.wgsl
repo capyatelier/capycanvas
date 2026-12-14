@@ -173,10 +173,9 @@ fn paper_composite(composite: vec4<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f
     let weight = select(1., 1. - composite.a * (1. - paper_shade.light.w), paper_shade.state.y != 0.);
     return paper_relief(canvas_linear(paper_backed(composite)), weight, p, dx, dy);
 }
-fn source_at(stand_in: bool, written: bool, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, linear: bool) -> vec4<f32> {
-    var grid = grid_artwork_at(p, dx, dy, stand_in, written);
-    if !stand_in || written { grid = moving_between(p, grid); }
-    if linear { return canvas_linear(grid); }
+fn source_at(stand_in: bool, written: bool, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
+    let grid = grid_artwork_at(p, dx, dy, stand_in, written);
+    if !stand_in || written { return moving_between(p, grid); }
     return grid;
 }
 fn artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
@@ -350,14 +349,26 @@ fn view_store(original:vec4<f32>)->vec4<f32> {
 fn view_quantize(original:vec4<f32>,surface:vec2<f32>,enabled:bool)->vec4<f32> {
     let stored=view_store(original);
     if !VIEW_8BIT || !enabled || stored.a!=1. {return stored;}
+    if VIEW_SRGB_ATTACHMENT {return vec4(dithered(sdr_encode(stored.rgb,0u),stored.rgb,surface),1.);}
+    return vec4(dithered(stored.rgb,stored.rgb,surface),1.);
+}
+fn dithered(encoded:vec3<f32>,stored:vec3<f32>,surface:vec2<f32>)->vec3<f32> {
     let noise=quantization_noise(surface,0x3c6ef372u)/255.;
-    var encoded=stored.rgb;
-    if VIEW_SRGB_ATTACHMENT {encoded=sdr_encode(encoded,0u);}
     let interior=vec3<bool>((encoded.r > 0. && encoded.r < 1.),(encoded.g > 0. && encoded.g < 1.),(encoded.b > 0. && encoded.b < 1.));
-    encoded=select(encoded,clamp(encoded+noise,vec3(0.),vec3(1.)),interior);
-    encoded=select(encoded,round(clamp(encoded,vec3(0.),vec3(1.))*255.)/255.,interior);
-    if VIEW_SRGB_ATTACHMENT {encoded=select(stored.rgb,sdr_decode(clamp(encoded,vec3(0.),vec3(1.)),0u),interior);}
-    return vec4(encoded,stored.a);
+    let code=round(clamp(encoded+noise,vec3(0.),vec3(1.))*255.)/255.;
+    if VIEW_SRGB_ATTACHMENT {return select(stored,srgb_code_decode(code),interior);}
+    return select(stored,code,interior);
+}
+fn srgb_code_decode(x:vec3<f32>)->vec3<f32> {
+    let curve=(((-0.109082609*x+0.514303133)*x+0.566202747)*x+0.0274925613)*x+0.00108416697;
+    return select(curve,x/12.92,x<=vec3(0.04045));
+}
+fn unmarked(shielded:bool)->bool {
+    return camera.composite.z==0. && camera.composite.w==0. && camera.selection.z<.5 && camera.rotation.z<.5 && !shielded;
+}
+fn encoded_view(shielded:bool)->bool {
+    return VIEW_8BIT && VIEW_SRGB && CANVAS_SPACE==0u && !PAPER && camera.composite.x!=0. && hdr_view.rendition.w==0. && hdr_view.headroom.x<=1.
+        && !proofing() && !marking_screen() && unmarked(shielded);
 }
 @fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex);}
 @fragment fn fs_surround(vertex: Vertex) -> @location(0) vec4<f32> {
@@ -382,13 +393,17 @@ fn surface_color(vertex:Vertex)->vec4<f32> {
     let p = vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy;
     let extent = camera.offset_document.zw;
     let cropping = !PLAIN && camera.crop_offset.w > .5;
+    let shielded = cropping && !inside_crop(p);
     if any(p < vec2<f32>(0.)) || any(p >= extent) { return surround_color(p); }
     let written = grid_written(p);
     if !written && !stand_in {return surround_color(p);}
     // Explicit LOD keeps sampling valid across the finite-canvas boundary.
     let dx = camera.inverse.xy * footprint;
     let dy = camera.inverse.zw * footprint;
-    let sampled = source_at(stand_in, written, p, dx, dy, !PAPER || paper_shade.state.y == 0.);
+    let blended = source_at(stand_in, written, p, dx, dy);
+    if blended.a == 1. && encoded_view(shielded) { return vec4(dithered(blended.rgb, blended.rgb, surface), 1.); }
+    var sampled = blended;
+    if !PAPER || paper_shade.state.y == 0. { sampled = canvas_linear(blended); }
     var artwork = sampled;
     if PAPER && paper_shade.state.y != 0. { artwork = paper_composite(sampled, p, dx, dy); }
     else if PAPER { artwork = paper_relief(sampled, 1., p, dx, dy); }
@@ -426,12 +441,11 @@ fn surface_color(vertex:Vertex)->vec4<f32> {
             rgb = vec3<f32>(select(0., 1., (surface.x+surface.y) % 6. < 3.));
         }
     }
-    let shielded = cropping && !inside_crop(p);
     if shielded {
         let keep = 1. - camera.crop_offset.z;
         rgb = select(rgb * keep, sdr_encode(sdr_decode(rgb, 0u) * keep, 0u), camera.viewport.z > .5);
     }
-    let quantize=paint.a>0. && camera.composite.z==0. && camera.composite.w==0. && camera.selection.z<.5 && camera.rotation.z<.5 && !shielded;
+    let quantize=paint.a>0. && unmarked(shielded);
     return view_quantize(vec4<f32>(rgb, 1.),surface,quantize);
 }
 

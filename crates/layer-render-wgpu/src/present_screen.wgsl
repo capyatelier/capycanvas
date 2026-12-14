@@ -17,8 +17,9 @@ fn screen_clipped(paint: vec4<f32>) -> bool {
     let screen = vec3<f32>(dot(screen_check.red.xyz, rgb), dot(screen_check.green.xyz, rgb), dot(screen_check.blue.xyz, rgb));
     return screen_beyond(screen, screen_check.options.w > .5);
 }
+fn marking_screen() -> bool { return !PLAIN && screen_check.options.z >= .5; }
 fn screen_marked(paint: vec4<f32>, rgb: vec3<f32>, checker: f32) -> vec3<f32> {
-    if PLAIN || screen_check.options.z < .5 || !screen_clipped(paint) { return rgb; }
+    if !marking_screen() || !screen_clipped(paint) { return rgb; }
     return view_ui_rgb(SCREEN_MARK) * paint.a + vec3<f32>(checker) * (1. - paint.a);
 }
 

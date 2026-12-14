@@ -9,8 +9,9 @@ fn proof_at(p: vec3<u32>) -> ProofPoint {
     return ProofPoint(vec3(proof_samples[i], proof_samples[i+1u], proof_samples[i+2u]),
         vec2(proof_samples[i+3u], proof_samples[i+4u]));
 }
+fn proofing()->bool {return !PLAIN && proof_options.x>=2u && (proof_options.z!=0u || proof_options.w!=0u);}
 fn proof_artwork(source: vec4<f32>, position: vec2<f32>) -> vec4<f32> {
-    let proof=!PLAIN && proof_options.x>=2u && (proof_options.z!=0u || proof_options.w!=0u);
+    let proof=proofing();
     var paint=source;
     if hdr_view.rendition.w!=0. && ((hdr_view.headroom.x<=1. && !compositor_hdr()) || proof) {
         let toned=local_tone_artwork(source,position);

@@ -1163,13 +1163,13 @@ fn surface_quantization_matches_every_code_with_independent_spatial_noise() {
     insert_source(&mut document,"all quantized codes",image);
     let mut r=WgpuRasterizer::new_native_headless(color).unwrap();
     let camera=crate::test_support::view(size);
-    crate::test_support::submit_settled(&mut r, FramePacket {view:camera,..crate::test_support::packet(document.scene(),size)});
     let hash=|mut v:u32| {
         v=(v^(v>>16)).wrapping_mul(0x7feb352d);
         v=(v^(v>>15)).wrapping_mul(0x846ca68b);
         v^(v>>16)
     };
-    for format in [wgpu::TextureFormat::Rgba8UnormSrgb,wgpu::TextureFormat::Bgra8UnormSrgb,wgpu::TextureFormat::Rgba8Unorm,wgpu::TextureFormat::Bgra8Unorm] {
+    for (blend_space,format) in [layer_core::BlendSpace::Linear,layer_core::BlendSpace::Perceptual].into_iter().flat_map(|space|[wgpu::TextureFormat::Rgba8UnormSrgb,wgpu::TextureFormat::Bgra8UnormSrgb,wgpu::TextureFormat::Rgba8Unorm,wgpu::TextureFormat::Bgra8Unorm].map(|format|(space,format))) {
+        crate::test_support::submit_settled(&mut r, FramePacket {view:camera,reset_layers:true,blend_space,..crate::test_support::packet(document.scene(),size)});
         let (texture,target)=crate::create_target(r.device(),size,format,"every quantized code");
         let mut presenter=ViewportPresenter::for_surface(&r,format,SdrSurfaceColor::Srgb).unwrap();
         pollster::block_on(presenter.prepare(&r)).unwrap();
@@ -1181,7 +1181,7 @@ fn surface_quantization_matches_every_code_with_independent_spatial_noise() {
             let order=if matches!(format,wgpu::TextureFormat::Bgra8UnormSrgb|wgpu::TextureFormat::Bgra8Unorm) {[2,1,0]}else{[0,1,2]};
             for (channel,code) in codes(x,y).into_iter().enumerate() {
                 let expected=if code==0. || code==255. {code}else{(code+f64::from(noise)).clamp(0.,255.).round()} as u8;
-                assert_eq!(pixel[order[channel]],expected,"{format:?} pixel ({x},{y}) channel {channel} code {code}");
+                assert_eq!(pixel[order[channel]],expected,"{blend_space:?} {format:?} pixel ({x},{y}) channel {channel} code {code}");
             }
             assert_eq!(pixel[3],255);
         }
