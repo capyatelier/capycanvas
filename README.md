@@ -137,18 +137,22 @@ without the all of the basics (proofing, effect chains, the whole enchilada)
   </a>
 </p>
 
-## Tools
+## Features
 
-| Area | Tools and operations |
+| Area | Features |
 | --- | --- |
-| [Brushes](https://capycanvas.art/docs/drawing/brush-tools/) | Pencil, charcoal, ink, bristle, watercolor, oil and airbrush; pressure and tilt, paper grain, textured tips and color mixing. |
-| [Layers](https://capycanvas.art/docs/layers/types/) | Groups, clipping layers, layer masks, blend modes, editable color and gradient fills, and selection layers. |
-| [Selections](https://capycanvas.art/docs/selections/tools/) | Rectangle, ellipse, lasso, polygon, contiguous color and tonal range; Quick Mask, feathering and saved selections. |
-| [Effects](https://capycanvas.art/docs/filters/how-filters-apply/) | Linked non-destructive effect chains, adjustment layers and effect masks; Curves, Levels, color grading, blur, sharpening, halftone and painterly effects. |
-| [Retouching](https://capycanvas.art/docs/retouch/clone-heal/) | Clone Stamp, Healing and Spot Healing, dodge and burn, blending and liquify. |
-| [Color](https://capycanvas.art/docs/color-management/color-spaces/) | sRGB, Display P3, Adobe RGB and ProPhoto RGB; ICC profiles, 8/16-bit SDR, 16/32-bit float HDR, print proofing and gamut warnings. |
-| [Drawing](https://capycanvas.art/docs/drawing/fill/) and [transforms](https://capycanvas.art/docs/transform/move-transform/) | Reference-layer fills, Enclose and Fill, gradients, rulers, crop, resize, perspective and mesh warp. |
-| [Workspace](https://capycanvas.art/docs/customize/workspaces/) | Docked or floating panels, tab groups, configurable toolbars and shortcuts, saved layouts and Zen mode. |
+| [Watercolor](https://capycanvas.art/docs/brushes/wet-media/) and [blending](https://capycanvas.art/docs/drawing/blend-liquify/) | Live watercolor with wet and dry bleed, edge darkening and lifting; oil paint with paint load, color pickup and spectral mixing. |
+| [Graphite and dry media](https://capycanvas.art/docs/brushes/dry-media/) | Pencil, charcoal, chalk, pastel and crayon on 38 papers, with tilt shading. |
+| [Inking](https://capycanvas.art/docs/illustration/ink/) | Custom taper, smoothing, lasso fill, Flat All Areas, Enclose and Fill, and reference layers. |
+| [Vector](https://capycanvas.art/docs/layers/vector/) | Pressure-sensitive vector lines, shape snapping, live shapes, editable points, vector fills and SVG export. |
+| [Custom brushes](https://capycanvas.art/docs/brushes/tip-texture/) | Brush Settings with grain texture, color jitter and tilt dynamics; brushes up to 10,000 px. |
+| [Layers](https://capycanvas.art/docs/layers/types/) and [selections](https://capycanvas.art/docs/selections/tools/) | Groups, clipping, masks, blend modes, fill layers and selection layers; lasso, color and tonal range selections and Quick Mask. |
+| [Effects](https://capycanvas.art/docs/filters/adding/) | 57 live GPU effects, including halftone, crosshatch and painterly; gradient maps, .cube LUTs and multi-layer Liquify. |
+| [Photo retouching](https://capycanvas.art/docs/retouch/dodge-burn/) | Frequency separation, dodge and burn, Healing Brush, Spot Healing Brush, Clone Stamp and on-image Curves. |
+| [HDR color](https://capycanvas.art/docs/color-management/hdr/) | sRGB to ProPhoto RGB, 16-bit and 32-bit float, HDR gain maps, EXR, Proof Colors and CMYK export. |
+| [Files from other apps](https://capycanvas.art/docs/files/open-save/) | Opens Photoshop (.psd, .psb) and Clip Studio (.clip) files with layers, masks and blend modes, and saves PSD. Imports brushes from Photoshop (.abr), Clip Studio (.sut, .sutg) and Procreate (.brush, .brushset). |
+| [Workspace](https://capycanvas.art/docs/customize/workspaces/) | Zen mode, movable panels and buttons, workspaces you can export, shortcut presets from Photoshop, Clip Studio, Procreate, Krita, GIMP and Affinity, and a gallery for drawings and PSDs. |
+| [Devices](https://capycanvas.art/docs/start/device-support/) | GPU-accelerated on iPad, Android, Windows, Mac, Linux and the web; pen buttons, drawing tablets and gamepads. |
 
 ## Building the engine
 
