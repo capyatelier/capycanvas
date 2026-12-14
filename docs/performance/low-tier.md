@@ -3543,3 +3543,22 @@ Both differences are inside run-to-run spread (stroke rank-sum p = 0.80).
 Composed texels per moving frame are unchanged in the renderer contact scene
 (69,888 at 25%). Pinch misses 60 fps on both builds. Raw runs:
 `/mnt/localssd/cbperf-evidence/`.
+
+## Gallery open and close
+
+Measured 2026-12-14 on TCL TAB 11 Gen 2: control `f8aa6d714e` → candidate:
+this change with `4f2edce8c1`, dev-perf APKs, blocks A B B A with eight
+opens and eight closes each, thermal status 0, light theme, Medium transparency, the
+official `Tier-24MP.capy` tapped from the gallery and closed with the header's
+Gallery button. Rates count the app layer's SurfaceFlinger presents from the
+first to the last present after release. `4f2edce8c1` alone shaded whole panel
+interiors on the dissolve frames and cost one present per open (40.29 → 39.47).
+Close varies by one refresh between runs of the same build; per-trial present
+counts match. Both builds miss the 57 presents/s floor.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms |
+| --- | --- | --- |
+| Open | 40.29 → 40.29 | 116.62 → 116.62 |
+| Close | 47.04 → 46.17 | 49.95 → 49.98 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/cheaper-dissolve/`.

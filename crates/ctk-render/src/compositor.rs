@@ -1002,12 +1002,14 @@ impl UiRenderer {
         fill_rgba: [f32; 4],
         target_extent: [u32; 2],
         damage_cull: Option<PixelRect>,
+        replace: bool,
     ) {
-        if fill_rgba[3] <= 0.0 {
+        let fill = if replace { scale_alpha(fill_rgba, self.glass_fallback_weight) } else { fill_rgba };
+        if fill[3] <= 0.0 {
             return;
         }
         let (pieces, count) = subtract_occluders(inner, cmd_idx, &self.occluders);
-        let pipe = if fill_rgba[3] >= 0.999 {
+        let pipe = if replace || fill[3] >= 0.999 {
             PipelineKind::QuadSolidOpaque
         } else {
             PipelineKind::QuadSolid
@@ -1030,7 +1032,7 @@ impl UiRenderer {
             }
             let start = self.quads.len() as u32;
             self.quads.push(QuadInstance {
-                fill: fill_rgba,
+                fill,
                 draw_rect: *piece,
                 ..Default::default()
             });
@@ -1068,8 +1070,7 @@ impl UiRenderer {
             ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r, [0.0; 4]),
         };
 
-        if !replace
-            && !has_border
+        if !has_border
             && max_r <= 0.0
             && is_int_rect(px_bounds)
             && !matches!(resolved_clip, ResolvedClip::Rounded(_, _, _))
@@ -1084,7 +1085,7 @@ impl UiRenderer {
                 solid = intersect_box(solid, aabb);
             }
             if solid[2] > solid[0] && solid[3] > solid[1] {
-                self.emit_quad_solid_pieces(cmd_idx, solid, fill_rgba, target_extent, damage_cull);
+                self.emit_quad_solid_pieces(cmd_idx, solid, fill_rgba, target_extent, damage_cull, replace);
             }
             return;
         }
@@ -1126,7 +1127,6 @@ impl UiRenderer {
             12.0,
             512.0,
         )
-        .filter(|_| !replace)
         .and_then(|inner| resolved_clip.clip_inner_box(inner))
         .filter(|inner| {
             let iw = inner[2] - inner[0];
@@ -1152,8 +1152,9 @@ impl UiRenderer {
                 draw_rect: inner,
                 aabb_clip,
             });
-            self.push_batch(PipelineKind::QuadHollow, 0, start, 1, px_rect);
-            self.emit_quad_solid_pieces(cmd_idx, inner, fill_rgba, target_extent, damage_cull);
+            let pipe = if replace { PipelineKind::QuadHollowReplace } else { PipelineKind::QuadHollow };
+            self.push_batch(pipe, 0, start, 1, px_rect);
+            self.emit_quad_solid_pieces(cmd_idx, inner, fill_rgba, target_extent, damage_cull, replace);
         } else {
             let start = self.quads.len() as u32;
             self.quads.push(QuadInstance {
@@ -3087,7 +3088,12 @@ impl UiRenderer {
         for idx in 0..self.merged_batch_count {
             let batch = &self.merged_batches[idx];
             let (start, count) = match batch.pipeline {
-                PipelineKind::QuadSdf | PipelineKind::QuadSdfReplace | PipelineKind::QuadHollow | PipelineKind::QuadSolid | PipelineKind::QuadSolidOpaque => {
+                PipelineKind::QuadSdf
+                | PipelineKind::QuadSdfReplace
+                | PipelineKind::QuadHollow
+                | PipelineKind::QuadHollowReplace
+                | PipelineKind::QuadSolid
+                | PipelineKind::QuadSolidOpaque => {
                     self.quads.compact(&batch.slices)
                 }
                 PipelineKind::ShadowSdf => self.shadows.compact(&batch.slices),
@@ -3259,7 +3265,7 @@ impl UiRenderer {
                     PipelineKind::Concave => 12,
                     PipelineKind::Polyline => 13,
                     PipelineKind::GlassArc => 14,
-                    PipelineKind::QuadSdfReplace => 15,
+                    PipelineKind::QuadSdfReplace | PipelineKind::QuadHollowReplace => 15,
                     PipelineKind::ConcaveReplace => 16,
                     PipelineKind::CustomDirect(_) => unreachable!(),
                 };
@@ -3348,6 +3354,7 @@ impl UiRenderer {
                 let verts = match batch.pipeline {
                     PipelineKind::ShadowSdf
                     | PipelineKind::QuadHollow
+                    | PipelineKind::QuadHollowReplace
                     | PipelineKind::GlassHollow => 0..24,
                     _ => 0..6,
                 };

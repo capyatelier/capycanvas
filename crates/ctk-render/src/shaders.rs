@@ -33,6 +33,7 @@ pub(crate) enum PipelineKind {
     QuadSdf,
     QuadSdfReplace,
     QuadHollow,
+    QuadHollowReplace,
     QuadSolid,
     QuadSolidOpaque,
     ShadowSdf,
