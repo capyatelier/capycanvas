@@ -1604,6 +1604,43 @@ mod tests {
     }
 
     #[test]
+    fn a_report_holding_only_damaged_groups_skipped_survives_a_package_round_trip() {
+        let mut doc = Document::new(
+            PortableId::random(),
+            32,
+            24,
+            DocumentNames {
+                paint: "Ink".into(),
+                paper: "Paper".into(),
+            },
+        );
+        let item = ImportReportItem {
+            kind: ImportReportKind::DamagedGroupsSkipped,
+            occurrence_id: None,
+            layer_name: None,
+            hidden: false,
+            fonts: Vec::new(),
+        };
+        let report = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "Sketch.procreate".into(),
+            items: vec![item.clone()],
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        doc.artwork.import_reports.insert(PortableId::random(), report).unwrap();
+        let bytes = serialize_package(&doc.artwork);
+        let backing = ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(bytes))).unwrap();
+        let OpenOutcome::Candidate { artwork, .. } =
+            open(backing, ProjectLimits::default(), &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("Expected editable package");
+        };
+        let reopened = Document::from_artwork(artwork).unwrap();
+        assert_eq!(reopened.import_report().unwrap().items, [item]);
+    }
+
+    #[test]
     fn future_fields_and_unknown_kinds_in_import_records_stay_editable() {
         let (doc, _, _) = sample_imported_document();
         let bytes = serialize_package(&doc.artwork);

@@ -2550,6 +2550,21 @@ fn a_group_without_its_divider_keeps_its_clipped_layers_off_the_layer_below() {
     assert_eq!(shown, [("Light".to_string(), Attachment::None, false), ("Landscape".to_string(), Attachment::None, true)]);
     let reported: Vec<_> = out.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.clone().unwrap_or_default())).collect();
     assert_eq!(reported, [(ReportKind::DamagedLayerSkipped, "Group".to_string()), (ReportKind::ClippingDropped, "Light".to_string())]);
+
+    for rec in &mut file.layer_info.as_mut().unwrap().layers {
+        if rec.name() == "Group" {
+            rec.clipping = 1;
+        }
+    }
+    let out = default_import(&file.to_bytes().unwrap());
+    let root = root_occurrences(&out.document);
+    let shown: Vec<_> = root.iter().map(|occ| (occ.name.to_string(), occ.attachment, occ.visible)).collect();
+    assert_eq!(shown, [("Light".to_string(), Attachment::Clip, true), ("Landscape".to_string(), Attachment::None, true)]);
+    let light = out.document.artwork.occurrences.iter().find_map(|(h, _, occ)| (occ.name.as_ref() == "Light").then_some(h)).unwrap();
+    let landscape = out.document.artwork.occurrences.iter().find_map(|(h, _, occ)| (occ.name.as_ref() == "Landscape").then_some(h));
+    assert_eq!(out.document.clipping_base(light), landscape);
+    let reported: Vec<_> = out.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.clone().unwrap_or_default())).collect();
+    assert_eq!(reported, [(ReportKind::DamagedLayerSkipped, "Group".to_string())]);
 }
 
 #[test]
