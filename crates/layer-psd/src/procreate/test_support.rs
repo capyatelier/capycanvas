@@ -36,6 +36,7 @@ pub struct TestDocument {
     pub items: Vec<TestItem>,
     pub thumbnail: Option<Vec<u8>>,
     pub composite: Option<Vec<TestTile>>,
+    pub primary: Option<usize>,
 }
 
 pub const COMPOSITE_UUID: &str = "C0000000-0000-0000-0000-000000000001";
@@ -168,10 +169,12 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     let mut members = Vec::new();
     let mut leaves = Vec::new();
     let items: Vec<Value> = doc.items.iter().map(|item| archive_item(&mut b, item, doc.codec, &mut members, &mut leaves)).collect();
+    let primary = doc.primary.map(|at| leaves[at].clone());
     let (tree, flat) = (b.array(items), b.array(leaves));
     let size = b.string(&format!("{{{}, {}}}", doc.size.0, doc.size.1));
     let mut fields = vec![("size", size), ("tileSize", Value::Int(i64::from(doc.tile))), ("unwrappedLayers", tree), ("layers", flat)];
     fields.extend(doc.fields.iter().cloned());
+    fields.extend(primary.map(|item| ("primaryItem", item)));
     for (key, object) in &doc.objects {
         fields.push((key, b.object(&["NSObject"], object.clone())));
     }
@@ -202,5 +205,6 @@ pub fn test_procreate_sample() -> Vec<u8> {
         items: vec![TestItem::Layer(ink), TestItem::Layer(title)],
         thumbnail: Some(crate::clip::test_support::solid_png(16, 16, [30, 140, 220, 255])),
         composite: None,
+        primary: None,
     })
 }

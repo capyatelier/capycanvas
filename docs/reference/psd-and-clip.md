@@ -146,7 +146,11 @@ through the `layer-psd` importer, limits and cancellation path.
   below it. Text layers keep their pixels and report under Converted, named
   after their text when unnamed.
 - **Extras.** Animation, drawing guides and a reference layer count in the
-  report's extras line; frames stay layers. The timelapse video is ignored.
+  report's extras line. Frames stay layers: with Animation Assist on, the
+  frame holding `primaryItem` shows, with the first frame when it is the
+  background and the last when it is the foreground, and the other frames are
+  hidden. A clipped layer belongs to the frame it clips to. The timelapse
+  video is ignored.
 - **Preview image.** The root `composite` tiles, turned and mirrored like the
   layers, are the file's saved composite in the canvas colour profile. When
   they are absent or a tile won't decode, `QuickLook/Thumbnail.png` scales to

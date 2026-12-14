@@ -191,13 +191,14 @@ impl<R: Read + Seek> Builder<'_, R> {
         decode_layer(canvas, tiles, plane, &mut read, &mut self.admission, self.cancelled)
     }
 
-    fn add_items(&mut self, items: &[Option<KeyedObject<'_>>]) -> Result<(), PsdImportError> {
-        for item in items.iter().rev() {
+    fn add_items(&mut self, items: &[Option<KeyedObject<'_>>], other_frames: &[bool]) -> Result<(), PsdImportError> {
+        for (at, item) in items.iter().enumerate().rev() {
             check_cancelled(self.cancelled)?;
+            let other_frame = other_frames.get(at).copied().unwrap_or(false);
             match item {
                 None => self.add_unreadable("", false, false),
-                Some(item) if is_group(item) => self.add_group(item)?,
-                Some(item) => self.add_layer(item)?,
+                Some(item) if is_group(item) => self.add_group(item, other_frame)?,
+                Some(item) => self.add_layer(item, other_frame)?,
             }
         }
         Ok(())
@@ -211,9 +212,9 @@ impl<R: Read + Seek> Builder<'_, R> {
         self.push(rec, vec![ClipLayerExtra::DamagedLayer]);
     }
 
-    fn add_group(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
+    fn add_group(&mut self, item: &KeyedObject<'_>, other_frame: bool) -> Result<(), PsdImportError> {
         let name = item.string("name").unwrap_or_default();
-        let hidden = item.bool("isHidden").unwrap_or(false);
+        let hidden = other_frame || item.bool("isHidden").unwrap_or(false);
         let clipped = item.bool("isClipped").unwrap_or(false);
         let Some(Ok(children)) = item.list("children") else {
             self.add_unreadable(&name, hidden, clipped);
@@ -221,7 +222,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         };
         let divider = record("</Layer set>", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 0, LayerFlags(LayerFlags::HIDDEN), vec![section_block(SectionType::BoundingDivider, BlendMode::Normal)]);
         self.push(divider, Vec::new());
-        self.add_items(&children)?;
+        self.add_items(&children, &[])?;
         let mut flags = LayerFlags(0);
         flags.set_hidden(hidden);
         let kind = if item.bool("isCollapsed").unwrap_or(false) { SectionType::ClosedFolder } else { SectionType::OpenFolder };
@@ -233,12 +234,12 @@ impl<R: Read + Seek> Builder<'_, R> {
         Ok(())
     }
 
-    fn add_layer(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
+    fn add_layer(&mut self, item: &KeyedObject<'_>, other_frame: bool) -> Result<(), PsdImportError> {
         let text = item.object("text");
         let name = item.string("name").filter(|n| !n.trim().is_empty())
             .or_else(|| text.as_ref().and_then(|t| t.object("attributedString")).and_then(|s| s.string("NSString")))
             .unwrap_or_default();
-        let hidden = item.bool("hidden").unwrap_or(false);
+        let hidden = other_frame || item.bool("hidden").unwrap_or(false);
         let clipped = item.bool("clipped").unwrap_or(false);
         let Some(uuid) = item.string("UUID").filter(|uuid| !uuid.is_empty()) else {
             self.add_unreadable(&name, hidden, clipped);
@@ -318,6 +319,25 @@ fn animated(root: &KeyedObject<'_>) -> bool {
     })
 }
 
+fn other_frames(root: &KeyedObject<'_>, items: &[Option<KeyedObject<'_>>]) -> Vec<bool> {
+    let Some(shown) = root.object("primaryItem").filter(|_| animated(root)) else { return Vec::new() };
+    let Some(current) = items.iter().position(|item| item.as_ref().is_some_and(|item| holds(item, &shown))) else { return Vec::new() };
+    let mut frame = 0;
+    let mut frames: Vec<usize> = items.iter().rev().map(|item| {
+        frame += usize::from(!item.as_ref().is_some_and(|item| item.bool("clipped").or_else(|| item.bool("isClipped")).unwrap_or(false)));
+        frame
+    }).collect();
+    frames.reverse();
+    let ends = [("isFirstItemAnimationForeground", 0), ("isLastItemAnimationBackground", items.len() - 1)];
+    let kept: Vec<usize> = ends.into_iter().filter(|(key, _)| root.bool(key).unwrap_or(false)).map(|(_, at)| frames[at]).chain([frames[current]]).collect();
+    frames.iter().map(|frame| !kept.contains(frame)).collect()
+}
+
+fn holds(item: &KeyedObject<'_>, target: &KeyedObject<'_>) -> bool {
+    item.is(target)
+        || (is_group(item) && item.list("children").and_then(Result::ok).is_some_and(|children| children.iter().flatten().any(|child| holds(child, target))))
+}
+
 fn drawing_guides(root: &KeyedObject<'_>) -> u32 {
     u32::from(root.object("drawingguide").is_some_and(|g| g.bool("active").unwrap_or(false)) || root.bool("SilicaPerspectiveVisibilityKey").unwrap_or(false))
 }
@@ -340,7 +360,7 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     };
     if let Some((items, _)) = &tree {
         builder.push(background_record(&root), Vec::new());
-        builder.add_items(items)?;
+        builder.add_items(items, &other_frames(&root, items))?;
     }
 
     let extras = SkippedResourceExtras {

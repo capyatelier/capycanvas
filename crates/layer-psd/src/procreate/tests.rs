@@ -23,7 +23,7 @@ fn occurrence<'a>(outcome: &'a crate::PsdImportOutcome, name: &str) -> &'a Occur
 }
 
 fn doc(size: (u32, u32), codec: TestCodec, items: Vec<TestItem>) -> TestDocument {
-    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None }
+    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None, primary: None }
 }
 
 fn place(bytes: &[u8]) -> Result<SavedComposite, PsdImportError> {
@@ -426,6 +426,25 @@ fn animation_guides_and_reference_layers_are_named_in_the_report_extras() {
     assert_eq!(outcome.report.extras.timeline, 1);
     assert_eq!(outcome.report.extras.drawing_guides, 1);
     assert_eq!(outcome.report.extras.reference_layers, 1);
+}
+
+#[test]
+fn an_animation_shows_its_current_frame_and_keeps_the_other_frames_as_hidden_layers() {
+    let frame = |i: u32, name: &str| layer(&format!("F0000000-0000-0000-0000-{i:012}"), name, vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]);
+    for (primary, ends, shown) in [(3, false, [false, false, false, true, true, false]), (1, true, [true, true, true, false, true, true])] {
+        let mut tint = frame(5, "Tint");
+        tint.fields = vec![("clipped", Value::Bool(true))];
+        let current = TestItem::Group { name: "Frame 2".into(), fields: Vec::new(), children: vec![TestItem::Layer(frame(2, "Ink"))] };
+        let items = vec![TestItem::Layer(frame(4, "Frame 4")), TestItem::Layer(tint), TestItem::Layer(frame(3, "Frame 3")), current, TestItem::Layer(frame(1, "Frame 1"))];
+        let mut document = doc((8, 8), TestCodec::Lzo, items);
+        document.objects = vec![("animation", vec![("animationMode", Value::Int(1))])];
+        document.fields = vec![("isFirstItemAnimationForeground", Value::Bool(ends)), ("isLastItemAnimationBackground", Value::Bool(ends))];
+        document.primary = Some(primary);
+        let outcome = import(&procreate_file(&document));
+        let visible = ["Frame 4", "Tint", "Frame 3", "Frame 2", "Ink", "Frame 1"].map(|name| occurrence(&outcome, name).visible);
+        assert_eq!(visible, shown, "primary {primary}");
+        assert_eq!(outcome.report.extras.timeline, 1);
+    }
 }
 
 #[test]

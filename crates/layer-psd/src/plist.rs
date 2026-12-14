@@ -415,6 +415,10 @@ impl<'a> KeyedObject<'a> {
         self.archive.object(self.fields.get(key)?.as_uid()?)
     }
 
+    pub fn is(&self, other: &KeyedObject<'_>) -> bool {
+        std::ptr::eq(self.fields, other.fields)
+    }
+
     pub fn real(&self, key: &str) -> Option<f64> {
         self.raw(key)?.as_real()
     }
