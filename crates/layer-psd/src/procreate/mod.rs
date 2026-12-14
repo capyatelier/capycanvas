@@ -27,6 +27,7 @@ const ZIP_MAGIC: &[u8] = b"PK\x03\x04";
 const CAPY_FIRST_MEMBER: &[u8] = b"mimetype";
 const ARCHIVE_MEMBER: &str = "Document.archive";
 const THUMBNAIL_MEMBER: &str = "QuickLook/Thumbnail.png";
+const REFERENCE_IMAGE_MEMBER: &str = "ReferenceImage/ReferenceImage.png";
 const MAX_MEMBERS: usize = 1 << 20;
 const MAX_DIRECTORY_BYTES: u64 = 128 << 20;
 const MAX_ARCHIVE_BYTES: usize = 64 << 20;

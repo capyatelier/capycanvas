@@ -508,6 +508,10 @@ documents-import-extra-reference-layers = { $count ->
     [one] { $count } ajuste de capa de referencia
    *[other] { $count } ajustes de capa de referencia
     }
+documents-import-extra-reference-images = { $count ->
+    [one] { $count } imagen de referencia
+   *[other] { $count } imágenes de referencia
+    }
 documents-import-error-too-large = Demasiado grande para este dispositivo
 documents-import-error-damaged = El archivo está dañado
 documents-import-error-cmyk-untagged = Archivo CMYK sin perfil de color

@@ -37,6 +37,7 @@ pub struct TestDocument {
     pub thumbnail: Option<Vec<u8>>,
     pub composite: Option<Vec<TestTile>>,
     pub primary: Option<usize>,
+    pub reference_image: Option<Vec<u8>>,
 }
 
 pub const COMPOSITE_UUID: &str = "C0000000-0000-0000-0000-000000000001";
@@ -188,6 +189,9 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     if let Some(png) = &doc.thumbnail {
         members.push(("QuickLook/Thumbnail.png".into(), png.clone()));
     }
+    if let Some(png) = &doc.reference_image {
+        members.push(("ReferenceImage/ReferenceImage.png".into(), png.clone()));
+    }
     stored_zip(&members)
 }
 
@@ -206,5 +210,6 @@ pub fn test_procreate_sample() -> Vec<u8> {
         thumbnail: Some(crate::clip::test_support::solid_png(16, 16, [30, 140, 220, 255])),
         composite: None,
         primary: None,
+        reference_image: None,
     })
 }

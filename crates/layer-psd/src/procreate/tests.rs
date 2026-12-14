@@ -23,7 +23,7 @@ fn occurrence<'a>(outcome: &'a crate::PsdImportOutcome, name: &str) -> &'a Occur
 }
 
 fn doc(size: (u32, u32), codec: TestCodec, items: Vec<TestItem>) -> TestDocument {
-    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None, primary: None }
+    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None, primary: None, reference_image: None }
 }
 
 fn place(bytes: &[u8]) -> Result<SavedComposite, PsdImportError> {
@@ -426,6 +426,16 @@ fn animation_guides_and_reference_layers_are_named_in_the_report_extras() {
     assert_eq!(outcome.report.extras.timeline, 1);
     assert_eq!(outcome.report.extras.drawing_guides, 1);
     assert_eq!(outcome.report.extras.reference_layers, 1);
+}
+
+#[test]
+fn an_embedded_reference_image_is_named_in_the_report_extras_and_adds_no_layer() {
+    let mut document = doc((8, 8), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]))]);
+    document.reference_image = Some(crate::clip::test_support::solid_png(4, 4, THUMBNAIL_BLUE));
+    let outcome = import(&procreate_file(&document));
+    assert_eq!(outcome.report.extras.reference_images, 1);
+    let names: Vec<_> = outcome.document.artwork.occurrences.iter().map(|(_, _, o)| o.name.to_string()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
 }
 
 #[test]

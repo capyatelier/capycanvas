@@ -471,6 +471,7 @@ documents-import-extra-linked = связанных слоёв: { $count }
 documents-import-extra-guides = лишних направляющих: { $count }
 documents-import-extra-drawing-guides = направляющих рисования: { $count }
 documents-import-extra-reference-layers = настроек опорного слоя: { $count }
+documents-import-extra-reference-images = опорных изображений: { $count }
 documents-import-error-too-large = Слишком большой файл для этого устройства
 documents-import-error-damaged = Файл повреждён
 documents-import-error-cmyk-untagged = Файл CMYK без цветового профиля

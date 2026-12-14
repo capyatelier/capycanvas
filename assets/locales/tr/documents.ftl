@@ -463,6 +463,7 @@ documents-import-extra-linked = { $count } bağlı katman
 documents-import-extra-guides = { $count } fazladan kılavuz
 documents-import-extra-drawing-guides = { $count } çizim kılavuzu
 documents-import-extra-reference-layers = { $count } referans katman ayarı
+documents-import-extra-reference-images = { $count } referans görseli
 documents-import-error-too-large = Bu aygıt için çok büyük
 documents-import-error-damaged = Dosya hasarlı
 documents-import-error-cmyk-untagged = Renk profili olmayan CMYK dosyası

@@ -7,7 +7,7 @@ use crate::{
     pixels::decode_saved_composite,
     plist::{ArchiveError, KeyedArchive, KeyedObject, Value},
     procreate::{
-        ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES, Package, THUMBNAIL_MEMBER, damaged,
+        ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES, Package, REFERENCE_IMAGE_MEMBER, THUMBNAIL_MEMBER, damaged,
         tiles::{Canvas, DecodedLayer, Orientation, Plane, TileEntry, decode_composite, decode_layer, decode_tile, empty_channels},
     },
     report::SavedComposite,
@@ -368,6 +368,7 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
         drawing_guides: drawing_guides(&root),
         reference_layers: u32::from(root.object("selectedSamplerLayer").is_some_and(|l| l.string("UUID").is_some())),
         groups: tree.as_ref().is_some_and(|(_, ungrouped)| *ungrouped),
+        reference_images: u32::from(package.zip.entry_index(REFERENCE_IMAGE_MEMBER).is_some()),
         ..SkippedResourceExtras::default()
     };
     let Builder { input, mut admission, records, layer_extras, .. } = builder;

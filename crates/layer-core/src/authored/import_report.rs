@@ -778,6 +778,8 @@ pub struct ImportDocumentExtras {
     pub drawing_guides: u32,
     #[serde(default)]
     pub reference_layers: u32,
+    #[serde(default)]
+    pub reference_images: u32,
 }
 
 impl ImportDocumentExtras {
@@ -799,6 +801,7 @@ impl ImportDocumentExtras {
             .saturating_add(self.dropped_guides)
             .saturating_add(self.drawing_guides)
             .saturating_add(self.reference_layers)
+            .saturating_add(self.reference_images)
     }
 }
 
@@ -914,6 +917,7 @@ pub(crate) fn encode_extras(extras: &ImportDocumentExtras) -> Map<String, Value>
         ("dropped_guides", extras.dropped_guides),
         ("drawing_guides", extras.drawing_guides),
         ("reference_layers", extras.reference_layers),
+        ("reference_images", extras.reference_images),
     ] {
         if value != 0 {
             out.insert(key.into(), value.into());
@@ -943,6 +947,7 @@ pub(crate) fn decode_extras(value: &Value) -> DecodeResult<ImportDocumentExtras>
         dropped_guides: opt("dropped_guides")?,
         drawing_guides: opt("drawing_guides")?,
         reference_layers: opt("reference_layers")?,
+        reference_images: opt("reference_images")?,
     })
 }
 

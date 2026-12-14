@@ -463,6 +463,7 @@ documents-import-extra-linked = { $count } lớp liên kết
 documents-import-extra-guides = { $count } đường dẫn hướng thừa
 documents-import-extra-drawing-guides = { $count } hướng dẫn vẽ
 documents-import-extra-reference-layers = { $count } cài đặt lớp tham chiếu
+documents-import-extra-reference-images = { $count } hình ảnh tham chiếu
 documents-import-error-too-large = Quá lớn đối với thiết bị này
 documents-import-error-damaged = Tệp bị hỏng
 documents-import-error-cmyk-untagged = Tệp CMYK không có cấu hình màu

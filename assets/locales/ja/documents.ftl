@@ -464,6 +464,7 @@ documents-import-extra-linked = リンクレイヤー { $count }
 documents-import-extra-guides = 追加ガイド { $count }
 documents-import-extra-drawing-guides = 描画ガイド { $count }
 documents-import-extra-reference-layers = 参照レイヤー設定 { $count }
+documents-import-extra-reference-images = 参照画像 { $count }
 documents-import-error-too-large = このデバイスには大きすぎます
 documents-import-error-damaged = ファイルが破損しています
 documents-import-error-cmyk-untagged = カラープロファイルのない CMYK ファイル

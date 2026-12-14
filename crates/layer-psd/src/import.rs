@@ -40,7 +40,6 @@ use psd_format::{
     resources::{ids as res_ids, is_resource_signature, next_resource_offset},
 };
 use crate::procreate::SNIFF_PREFIX_BYTES;
-use std::io::Read as _;
 use std::sync::{Arc, atomic::AtomicBool};
 
 const PSD_HEADER_BYTES: usize = 26;
@@ -54,6 +53,7 @@ pub(crate) struct SkippedResourceExtras {
     pub(crate) drawing_guides: u32,
     pub(crate) reference_layers: u32,
     pub(crate) groups: bool,
+    pub(crate) reference_images: u32,
 }
 
 fn keep_import_resource(id: u16, data_len: u64, skipped: &mut SkippedResourceExtras) -> bool {
@@ -288,6 +288,7 @@ fn encode_resources_section(resources: &[ImageResource]) -> Vec<u8> {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn read_sniff_prefix(reader: &mut impl std::io::Read) -> Result<Vec<u8>, PsdImportError> {
+    use std::io::Read as _;
     let mut prefix = Vec::with_capacity(SNIFF_PREFIX_BYTES);
     std::io::Read::take(&mut *reader, PSD_HEADER_BYTES as u64)
         .read_to_end(&mut prefix)
@@ -1485,6 +1486,7 @@ fn import_parsed_file_with_clip_extras(
     }
     report.extras.drawing_guides = report.extras.drawing_guides.saturating_add(skipped_extras.drawing_guides);
     report.extras.reference_layers = report.extras.reference_layers.saturating_add(skipped_extras.reference_layers);
+    report.extras.reference_images = report.extras.reference_images.saturating_add(skipped_extras.reference_images);
 
     let max_source_bytes =
         usize::try_from(limits.project.asset_bytes.min(budget_bytes)).unwrap_or(usize::MAX);

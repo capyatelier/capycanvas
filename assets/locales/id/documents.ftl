@@ -609,6 +609,7 @@ documents-import-extra-linked = { $count } lapisan tertaut
 documents-import-extra-guides = { $count } panduan tambahan
 documents-import-extra-drawing-guides = { $count } panduan menggambar
 documents-import-extra-reference-layers = { $count } pengaturan lapisan referensi
+documents-import-extra-reference-images = { $count } gambar referensi
 documents-import-error-too-large = Terlalu besar untuk perangkat ini
 documents-import-error-damaged = File rusak
 documents-import-error-cmyk-untagged = File CMYK tanpa profil warna

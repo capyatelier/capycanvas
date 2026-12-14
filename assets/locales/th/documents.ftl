@@ -460,6 +460,7 @@ documents-import-extra-linked = เลเยอร์ที่ลิงก์ { 
 documents-import-extra-guides = เส้นไกด์เพิ่มเติม { $count } เส้น
 documents-import-extra-drawing-guides = ไกด์การวาด { $count } รายการ
 documents-import-extra-reference-layers = การตั้งค่าเลเยอร์อ้างอิง { $count } รายการ
+documents-import-extra-reference-images = ภาพอ้างอิง { $count } รายการ
 documents-import-error-too-large = ใหญ่เกินไปสำหรับอุปกรณ์นี้
 documents-import-error-damaged = ไฟล์เสียหาย
 documents-import-error-cmyk-untagged = ไฟล์ CMYK ที่ไม่มีโปรไฟล์สี

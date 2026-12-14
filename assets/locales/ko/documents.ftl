@@ -464,6 +464,7 @@ documents-import-extra-linked = 연결된 레이어 { $count }개
 documents-import-extra-guides = 추가 안내선 { $count }개
 documents-import-extra-drawing-guides = 그리기 가이드 { $count }개
 documents-import-extra-reference-layers = 참조 레이어 설정 { $count }개
+documents-import-extra-reference-images = 참조 이미지 { $count }개
 documents-import-error-too-large = 이 기기에서 열기에는 너무 큽니다
 documents-import-error-damaged = 파일이 손상되었습니다
 documents-import-error-cmyk-untagged = 색상 프로필이 없는 CMYK 파일

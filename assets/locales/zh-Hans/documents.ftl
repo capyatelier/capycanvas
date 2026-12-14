@@ -463,6 +463,7 @@ documents-import-extra-linked = { $count } 个链接图层
 documents-import-extra-guides = { $count } 条额外参考线
 documents-import-extra-drawing-guides = { $count } 个绘图指引
 documents-import-extra-reference-layers = { $count } 个参考图层设置
+documents-import-extra-reference-images = { $count } 张参考图像
 documents-import-error-too-large = 此文件超出当前设备限制
 documents-import-error-damaged = 文件已损坏
 documents-import-error-cmyk-untagged = 缺少色彩配置文件的 CMYK 文件
