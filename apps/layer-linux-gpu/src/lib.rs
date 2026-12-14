@@ -179,8 +179,10 @@ mod desktop_entry_tests {
         assert_eq!(mime, entry(include_str!("../art.capycanvas.CapyCanvas.desktop"), "MimeType="));
         assert!(mime.contains("image/vnd.adobe.photoshop;"));
         assert!(mime.contains("application/x-clip-studio-paint;"));
+        assert!(mime.contains("application/x-procreate;"));
         assert!(include_str!("../art.capycanvas.CapyCanvas.xml").contains("*.psb"));
         assert!(include_str!("../art.capycanvas.CapyCanvas.xml").contains("*.clip"));
+        assert!(include_str!("../art.capycanvas.CapyCanvas.xml").contains("*.procreate"));
         assert!(entry(gpu, "Exec=").ends_with(" %F"));
     }
 }

@@ -712,6 +712,8 @@ pub fn format_extras_line(extras: &ImportDocumentExtras, l: &Localizer) -> Optio
         ),
         (extras.linked_layers, MessageId::DOCUMENTS_IMPORT_EXTRA_LINKED),
         (extras.dropped_guides, MessageId::DOCUMENTS_IMPORT_EXTRA_GUIDES),
+        (extras.drawing_guides, MessageId::DOCUMENTS_IMPORT_EXTRA_DRAWING_GUIDES),
+        (extras.reference_layers, MessageId::DOCUMENTS_IMPORT_EXTRA_REFERENCE_LAYERS),
     ] {
         if count > 0 {
             let mut args = FluentArgs::new();

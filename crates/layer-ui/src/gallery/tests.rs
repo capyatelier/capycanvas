@@ -889,6 +889,7 @@ fn listed_import_kind_matches_the_import_picker_by_name() {
     assert_eq!(listed_import_kind("Harbour.psd"), Some(GalleryImportFileKind::Psd));
     assert_eq!(listed_import_kind("Poster.PSB"), Some(GalleryImportFileKind::Psd));
     assert_eq!(listed_import_kind("Panel.clip"), Some(GalleryImportFileKind::Psd));
+    assert_eq!(listed_import_kind("Sketch.procreate"), Some(GalleryImportFileKind::Psd));
     assert_eq!(listed_import_kind("Sky.jpeg"), Some(GalleryImportFileKind::Image));
     assert_eq!(listed_import_kind("Leaf.png"), Some(GalleryImportFileKind::Image));
     for hidden in ["Drawing.capy", "notes.txt", "Pencils.brushset", "Inks.abr", "Pack.sut", "Workspace.zip", ".Leaf.png", "._Leaf.png", "Thumbs.db", "Leaf"] {
@@ -1365,6 +1366,11 @@ fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
     assert_eq!(classify_import_file_kind("big.PSB", b""), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("comic.clip", b""), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("comic.CLIP", b""), GalleryImportFileKind::Psd);
+    assert_eq!(classify_import_file_kind("Sketch.procreate", b""), GalleryImportFileKind::Psd);
+    let krita = layer_psd::procreate::test_support::stored_zip(&[("mimetype".into(), b"application/x-krita".to_vec())]);
+    let plain = layer_psd::procreate::test_support::stored_zip(&[("notes.txt".into(), b"hello".to_vec())]);
+    assert_eq!(classify_import_file_kind("Painting", &krita), GalleryImportFileKind::Capy);
+    assert_eq!(classify_import_file_kind("Notes", &plain), GalleryImportFileKind::Capy);
     assert_eq!(classify_import_file_kind("sketch.capy", b""), GalleryImportFileKind::Capy);
     assert_eq!(classify_import_file_kind("photo.png", b""), GalleryImportFileKind::Image);
     assert_eq!(classify_import_file_kind("mystery", b"8BPS\x00\x01"), GalleryImportFileKind::Psd);

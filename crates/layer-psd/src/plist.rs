@@ -413,6 +413,32 @@ impl<'a> KeyedObject<'a> {
         self.raw(key)?.as_real()
     }
 
+    pub fn int(&self, key: &str) -> Option<i64> {
+        self.raw(key)?.as_int()
+    }
+
+    pub fn class_name(&self) -> Option<&'a str> {
+        self.archive.object(self.fields.get("$class")?.as_uid()?)?.fields.get("$classname")?.as_str()
+    }
+
+    pub fn data(&self, key: &str) -> Option<&'a [u8]> {
+        match self.raw(key)? {
+            Value::Data(d) => Some(d),
+            Value::Dict(_) => match self.object(key)?.fields.get("NS.data")? {
+                Value::Data(d) => Some(d),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    pub fn objects(&self, key: &str) -> Vec<KeyedObject<'a>> {
+        let Some(list) = self.object(key).and_then(|o| o.fields.get("NS.objects")?.as_array()) else {
+            return Vec::new();
+        };
+        list.iter().filter_map(|v| self.archive.object(v.as_uid()?)).collect()
+    }
+
     pub fn bool(&self, key: &str) -> Option<bool> {
         self.raw(key)?.as_bool()
     }
@@ -438,8 +464,8 @@ impl<'a> KeyedObject<'a> {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod writer {
+#[cfg(any(test, feature = "test-support"))]
+pub mod writer {
     use super::Value;
     use std::collections::HashMap;
 
@@ -591,9 +617,15 @@ pub(crate) mod writer {
         classes: HashMap<String, u64>,
     }
 
+    impl Default for ArchiveBuilder {
+        fn default() -> Self {
+            Self { objects: vec![Value::String("$null".into())], classes: HashMap::new() }
+        }
+    }
+
     impl ArchiveBuilder {
         pub fn new() -> Self {
-            Self { objects: vec![Value::String("$null".into())], classes: HashMap::new() }
+            Self::default()
         }
 
         pub fn add(&mut self, v: Value) -> Value {

@@ -31,6 +31,7 @@ consumers must assess their actual dependency graph. See
 | `crates/layer-ui-kit/fonts/adwaita-sans/` | GNOME Adwaita Sans 50.0 upright and italic variable fonts, unmodified, SIL OFL 1.1. The upstream license is beside the faces. Release provenance, hashes and the complete notice are in `THIRD_PARTY_NOTICES.md`. |
 | `crates/layer-ui-kit/fonts/noto-sans-*/` | Fallback faces for the shipped languages' scripts, SIL OFL 1.1: a Noto Sans CJK JP variable subset, Noto Sans Thai unmodified and a Noto Sans Math symbol subset, from Fedora 44 packages. Each license is beside its face. Regenerate the subsets with `python3 tools/build/ui_fonts.py` (needs `fonttools`). Provenance, changes and hashes are in `THIRD_PARTY_NOTICES.md`. |
 | Oklab conversion functions | Adaptation of Björn Ottosson's MIT reference; exact notice and local modifications are recorded in `THIRD_PARTY_NOTICES.md`. |
+| `crates/layer-psd/src/procreate/lzo.rs` | Adaptation of ProCraft's MIT OR Apache-2.0 LZO1X decoder; the notice is in `THIRD_PARTY_NOTICES.md`. |
 
 The GPU UI embeds Adwaita Sans and the Noto faces that cover every shipped
 language; native hosts use system fonts for other scripts. Ship the complete

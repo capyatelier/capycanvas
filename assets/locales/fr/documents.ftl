@@ -498,6 +498,14 @@ documents-import-extra-guides = { $count ->
     [one] { $count } repère supplémentaire
    *[other] { $count } repères supplémentaires
     }
+documents-import-extra-drawing-guides = { $count ->
+    [one] { $count } guide de dessin
+   *[other] { $count } guides de dessin
+    }
+documents-import-extra-reference-layers = { $count ->
+    [one] { $count } réglage de calque de référence
+   *[other] { $count } réglages de calque de référence
+    }
 documents-import-error-too-large = Trop volumineux pour cet appareil
 documents-import-error-damaged = Le fichier est endommagé
 documents-import-error-cmyk-untagged = Fichier CMJN sans profil colorimétrique

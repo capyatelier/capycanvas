@@ -889,7 +889,7 @@ fn sample_bilinear(rgba: &[u8], sw: usize, y_tap: (usize, usize, f64), x: usize,
     px
 }
 
-fn decode_preview_to_planes(
+pub(crate) fn decode_preview_to_planes(
     png: Vec<u8>, target_w: u32, target_h: u32, limits: &PsdImportLimits,
     admission: &mut ClipAdmission, cancelled: &AtomicBool,
 ) -> Result<Option<(Vec<u8>, bool)>, PsdImportError> {
@@ -1400,18 +1400,24 @@ pub fn decode_flattened_preview_from_sqli(sqli: Vec<u8>, limits: &PsdImportLimit
     };
     drop(sqli);
     admission.release_retained(sqli_len);
-    preflight_header(&rgb_header(canvas.width, canvas.height, 4), limits)?;
-    let png = preview_png.ok_or(PsdImportError::NoMergedImage)?;
+    saved_composite_from_png(preview_png.ok_or(PsdImportError::NoMergedImage)?, canvas.width, canvas.height, limits, cancelled)
+}
+
+pub(crate) fn saved_composite_from_png(png: Vec<u8>, width: u32, height: u32, limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let mut admission = ClipAdmission::new(budget);
+    preflight_header(&rgb_header(width, height, 4), limits)?;
     let png_len = png.len() as u64;
+    admission.charge_retained(png_len)?;
     let decoded = decode_preview_source_rgba(&png, limits, admission.remaining(), cancelled);
     drop(png);
     admission.release_retained(png_len);
     let (sw, sh, src_rgba) = decoded?.ok_or(PsdImportError::NoMergedImage)?;
 
-    let out_bytes = (canvas.width as u64).checked_mul(canvas.height as u64).and_then(|n| n.checked_mul(4))
+    let out_bytes = (width as u64).checked_mul(height as u64).and_then(|n| n.checked_mul(4))
         .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: budget })?;
-    let same_size = sw == canvas.width && sh == canvas.height;
-    let row_bytes = u64::from(canvas.width) * 4;
+    let same_size = sw == width && sh == height;
+    let row_bytes = u64::from(width) * 4;
     let band_and_tile = (row_bytes + u64::from(TILE_SIZE) * 4) * u64::from(TILE_SIZE);
     let resampled_row = if same_size { 0 } else { row_bytes };
     admission.check_working((src_rgba.len() as u64).saturating_add(out_bytes).saturating_add(band_and_tile).saturating_add(resampled_row))?;
@@ -1419,8 +1425,8 @@ pub fn decode_flattened_preview_from_sqli(sqli: Vec<u8>, limits: &PsdImportLimit
     let interpretation = SourceInterpretation {
         channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false,
     };
-    let mut builder = SourceBuilder::new([canvas.width, canvas.height], interpretation, max_bytes).map_err(PsdImportError::DocumentValidation)?;
-    let (tw, th) = (canvas.width as usize, canvas.height as usize);
+    let mut builder = SourceBuilder::new([width, height], interpretation, max_bytes).map_err(PsdImportError::DocumentValidation)?;
+    let (tw, th) = (width as usize, height as usize);
     if same_size {
         for (y, row) in src_rgba.chunks_exact(tw * 4).enumerate() {
             if y & 63 == 0 { check_cancelled(cancelled)?; }
@@ -1429,7 +1435,7 @@ pub fn decode_flattened_preview_from_sqli(sqli: Vec<u8>, limits: &PsdImportLimit
     } else {
         let mut row_buf = try_alloc_zeroed::<u8>(tw * 4, budget)?;
         let (sw_u, max_sy) = (sw as usize, (sh - 1) as usize);
-        let (sh_f, tw_f, th_f) = (f64::from(sh), f64::from(canvas.width), f64::from(canvas.height));
+        let (sh_f, tw_f, th_f) = (f64::from(sh), f64::from(width), f64::from(height));
         for y in 0..th {
             if y & 63 == 0 { check_cancelled(cancelled)?; }
             let fy = ((y as f64 + 0.5) * sh_f / th_f - 0.5).clamp(0.0, max_sy as f64);

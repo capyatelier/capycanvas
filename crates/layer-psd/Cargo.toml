@@ -11,6 +11,7 @@ test-support = []
 [dependencies]
 layer-color = { path = "../layer-color" }
 layer-core = { path = "../layer-core" }
+lz4_flex = { version = "=0.14.0", default-features = false, features = ["std", "safe-encode", "safe-decode", "checked-decode"] }
 psd-format = { path = "../psd-format" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"

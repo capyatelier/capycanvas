@@ -1,6 +1,6 @@
 use super::{Opened, OpenedDrawing, OpenedPsd};
 use ctk_runtime::platform::{
-    TurnYielder, WorkerBlob, WorkerBuffer, WorkerFileOutput, WorkerInputFile, WorkerReadAt,
+    Outcome, TurnYielder, WorkerBlob, WorkerBuffer, WorkerFileOutput, WorkerInputFile, WorkerLane, WorkerReadAt,
 };
 use ctk_runtime::services::{FileHandle, ReadSeek};
 use layer_core::{
@@ -534,9 +534,32 @@ async fn decode_saved_composite_async(
     })
 }
 
-pub(in crate::owner) async fn is_psd_file_async(file: &FileHandle) -> Result<bool, String> {
-    let prefix = file.read_prefix(8).await.map_err(|e| e.to_string())?;
-    Ok(prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK"))
+pub(in crate::owner) async fn is_psd_file_async(file: &FileHandle, lane: Option<&WorkerLane>) -> Result<bool, String> {
+    let prefix = file.read_prefix(layer_psd::procreate::SNIFF_PREFIX_BYTES).await.map_err(|e| e.to_string())?;
+    if prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
+        return Ok(true);
+    }
+    match is_procreate_file_async(file, &prefix, lane).await {
+        Outcome::Done(procreate) => Ok(procreate),
+        Outcome::Cancelled => Err("Image import cancelled".into()),
+        Outcome::Failed(error) => Err(error),
+    }
+}
+
+pub(in crate::owner) async fn is_procreate_file_async(file: &FileHandle, prefix: &[u8], lane: Option<&WorkerLane>) -> Outcome<bool> {
+    if !layer_psd::may_be_procreate(prefix) {
+        return Outcome::Done(false);
+    }
+    let Some(lane) = lane else { return Outcome::Done(true) };
+    match lane.call_file(procreate_probe_file_worker_job, Vec::new(), worker_input_file(file)).await {
+        Outcome::Done(output) => Outcome::Done(output.meta == [1]),
+        Outcome::Cancelled => Outcome::Cancelled,
+        Outcome::Failed(error) => Outcome::Failed(error),
+    }
+}
+
+fn procreate_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
+    Ok(WorkerFileOutput { meta: vec![u8::from(layer_psd::is_procreate(&mut file))], buffers: Vec::new() })
 }
 
 pub(in crate::owner) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
@@ -1230,7 +1253,7 @@ mod tests {
     fn psd_open_worker_job_round_trips_document_report_notes_and_saved_composite() {
         let (file, read_calls) = BytesFile::new("Poster.psd", sample_psd(true));
         let handle = FileHandle::new(file);
-        assert!(pollster::block_on(is_psd_file_async(&handle)).unwrap());
+        assert!(pollster::block_on(is_psd_file_async(&handle, None)).unwrap());
         assert_eq!(read_calls.load(Ordering::Relaxed), 0);
         let req = encode_open_request("Poster.psd").unwrap();
         let lane = ThreadLoopHost::default().worker_lane("test-psd-open").unwrap();
@@ -1690,63 +1713,84 @@ mod tests {
     }
 
     #[test]
-    fn clip_studio_open_and_place_worker_jobs_route_by_signature() {
-        let clip_bytes = layer_psd::clip::test_clip_sample();
-        let (clip_file, _) = BytesFile::new("misnamed.sut", clip_bytes.clone());
-        let clip_handle = FileHandle::new(clip_file);
-        assert!(pollster::block_on(is_psd_file_async(&clip_handle)).unwrap());
-
+    fn clip_studio_and_procreate_open_and_place_worker_jobs_route_by_signature() {
+        let lane = ThreadLoopHost::default().worker_lane("test-layered-open").unwrap();
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let open = |name: &str, bytes: Vec<u8>, lane: Option<WorkerLane>| {
+            let (file, _) = BytesFile::new(name, bytes);
+            pollster::block_on(crate::owner::requests::open_file_async(FileHandle::new(file), layer_host::photo_reader::local,
+                layer_ui::PhotoOpenPolicy::default(), &loc, CaptureControl::default(), false, lane, false, TurnYielder::immediate())).err()
+        };
         let (sut_file, _) = BytesFile::new("real.sut", b"SQLite format 3\0".to_vec());
-        let sut_handle = FileHandle::new(sut_file);
-        assert!(!pollster::block_on(is_psd_file_async(&sut_handle)).unwrap());
+        assert!(!pollster::block_on(is_psd_file_async(&FileHandle::new(sut_file), Some(&lane))).unwrap());
+        let zip = layer_psd::procreate::test_support::stored_zip;
+        for (name, bytes) in [
+            ("misnamed.procreate", zip(&[("mimetype".into(), layer_core::package::archive::MIMETYPE.to_vec())])),
+            ("Painting.kra", zip(&[("mimetype".into(), b"application/x-krita".to_vec()), ("maindoc.xml".into(), b"<DOC/>".to_vec())])),
+            ("Notes.zip", zip(&[("notes.txt".into(), b"hello".to_vec())])),
+        ] {
+            let (file, _) = BytesFile::new(name, bytes.clone());
+            assert!(!pollster::block_on(is_psd_file_async(&FileHandle::new(file), Some(&lane))).unwrap(), "{name}");
+            let refusal = open(name, bytes.clone(), Some(lane.clone())).expect("refused");
+            assert_ne!(refusal, layer_ui::encode_psd_import_error(&layer_psd::PsdImportError::NotPsd, false), "{name}");
+            assert_eq!(Some(refusal), open(name, bytes, None), "{name}");
+        }
 
-        let lane = ThreadLoopHost::default().worker_lane("test-clip-open").unwrap();
-        let req = encode_open_request("Comic.clip").unwrap();
-        let out = match pollster::block_on(lane.call_file(
-            psd_open_file_worker_job,
-            req,
-            worker_input_file(&clip_handle),
-        )) {
-            Outcome::Done(output) => output,
-            other => panic!("expected clip worker open success, got {other:?}"),
-        };
-        let opened = pollster::block_on(decode_open_response_async(
-            out,
-            "Comic.clip".into(),
-            CaptureControl::default(),
-            TurnYielder::immediate(),
-        ))
-        .unwrap();
-        assert_eq!(opened.project.composition().size, [16, 16]);
-        let report = opened.project.import_report().expect("clip report preserved");
-        assert_eq!(report.source_name, "Comic.clip");
-        assert!(opened.project.has_import_notes());
-        let composite = opened.psd.unwrap().saved_composite.expect("clip preview preserved");
-        assert_eq!(composite.image.extent, [16, 16]);
+        for (bytes, name, place_name) in [
+            (layer_psd::clip::test_clip_sample(), "Comic.clip", "panel.clip"),
+            (layer_psd::procreate::test_support::test_procreate_sample(), "Sketch.procreate", "panel.procreate"),
+        ] {
+            let (file, _) = BytesFile::new("misnamed.sut", bytes.clone());
+            let handle = FileHandle::new(file);
+            assert!(pollster::block_on(is_psd_file_async(&handle, Some(&lane))).unwrap(), "{name}");
 
-        let (place_file, _) = BytesFile::new("panel.clip", clip_bytes);
-        let place_handle = FileHandle::new(place_file);
-        let batch = layer_ui::ImageImportBatch::new(
-            Default::default(),
-            RgbSpace::Srgb,
-            layer_ui::photo_decode_limits(),
-        );
-        let placed = pollster::block_on(read_images_async(
-            batch,
-            vec![ImageSource::File(place_handle)],
-            Some(lane),
-            false,
-            Localizer::shared(layer_ui::UiLanguage::English),
-            CaptureControl::default(),
-            TurnYielder::immediate(),
-        ))
-        .unwrap();
-        let Imported::Ready(prepared) = placed else {
-            panic!("expected ready placed clip preview");
-        };
-        assert_eq!(prepared.len(), 1);
-        assert_eq!(prepared[0].0, "panel");
-        assert_eq!(prepared[0].1.extent, [16, 16]);
+            let req = encode_open_request(name).unwrap();
+            let out = match pollster::block_on(lane.call_file(
+                psd_open_file_worker_job,
+                req,
+                worker_input_file(&handle),
+            )) {
+                Outcome::Done(output) => output,
+                other => panic!("expected {name} worker open success, got {other:?}"),
+            };
+            let opened = pollster::block_on(decode_open_response_async(
+                out,
+                name.into(),
+                CaptureControl::default(),
+                TurnYielder::immediate(),
+            ))
+            .unwrap();
+            assert_eq!(opened.project.composition().size, [16, 16]);
+            let report = opened.project.import_report().expect("report preserved");
+            assert_eq!(report.source_name, name);
+            assert!(opened.project.has_import_notes(), "{name}");
+            let composite = opened.psd.unwrap().saved_composite.expect("preview preserved");
+            assert_eq!(composite.image.extent, [16, 16]);
+
+            let (place_file, _) = BytesFile::new(place_name, bytes);
+            let place_handle = FileHandle::new(place_file);
+            let batch = layer_ui::ImageImportBatch::new(
+                Default::default(),
+                RgbSpace::Srgb,
+                layer_ui::photo_decode_limits(),
+            );
+            let placed = pollster::block_on(read_images_async(
+                batch,
+                vec![ImageSource::File(place_handle)],
+                Some(lane.clone()),
+                false,
+                Localizer::shared(layer_ui::UiLanguage::English),
+                CaptureControl::default(),
+                TurnYielder::immediate(),
+            ))
+            .unwrap();
+            let Imported::Ready(prepared) = placed else {
+                panic!("expected ready placed {name} preview");
+            };
+            assert_eq!(prepared.len(), 1);
+            assert_eq!(prepared[0].0, "panel");
+            assert_eq!(prepared[0].1.extent, [16, 16]);
+        }
     }
 
     #[test]
@@ -1757,6 +1801,7 @@ mod tests {
         for (name, bytes) in [
             ("Poster.psd", sample_psd(true)),
             ("Comic.clip", layer_psd::clip::test_clip_sample()),
+            ("Sketch.procreate", layer_psd::procreate::test_support::test_procreate_sample()),
         ] {
             let (open_file, open_reads) = BytesFile::new(name, bytes.clone());
             let open_err = match pollster::block_on(crate::owner::requests::open_file_async(

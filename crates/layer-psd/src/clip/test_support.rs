@@ -79,3 +79,38 @@ pub fn make_block_stream(blocks: &[Option<Vec<u8>>], with_status_and_checksum: b
     }
     out
 }
+
+pub fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    use psd_format::compression::zip_compress;
+
+    fn png_chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in tag.iter().chain(data.iter()) {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+            }
+        }
+        let mut out = Vec::with_capacity(12 + data.len());
+        out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(data);
+        out.extend_from_slice(&(!crc).to_be_bytes());
+        out
+    }
+
+    let mut ihdr = Vec::with_capacity(13);
+    ihdr.extend_from_slice(&width.to_be_bytes());
+    ihdr.extend_from_slice(&height.to_be_bytes());
+    ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
+    let mut scanline = Vec::with_capacity(1 + width as usize * 4);
+    scanline.push(0);
+    for _ in 0..width { scanline.extend_from_slice(&rgba); }
+    let mut raw_png = Vec::with_capacity(height as usize * scanline.len());
+    for _ in 0..height { raw_png.extend_from_slice(&scanline); }
+    let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
+    png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
+    png.extend_from_slice(&png_chunk(b"IDAT", &zip_compress(&raw_png)));
+    png.extend_from_slice(&png_chunk(b"IEND", &[]));
+    png
+}

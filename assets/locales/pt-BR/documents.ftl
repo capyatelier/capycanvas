@@ -498,6 +498,14 @@ documents-import-extra-guides = { $count ->
     [one] { $count } guia extra
    *[other] { $count } guias extras
     }
+documents-import-extra-drawing-guides = { $count ->
+    [one] { $count } guia de desenho
+   *[other] { $count } guias de desenho
+    }
+documents-import-extra-reference-layers = { $count ->
+    [one] { $count } ajuste de camada de referência
+   *[other] { $count } ajustes de camada de referência
+    }
 documents-import-error-too-large = Grande demais para este dispositivo
 documents-import-error-damaged = O arquivo está danificado
 documents-import-error-cmyk-untagged = Arquivo CMYK sem perfil de cor

@@ -56,6 +56,7 @@ pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImpor
     if ext.eq_ignore_ascii_case("psd")
         || ext.eq_ignore_ascii_case("psb")
         || ext.eq_ignore_ascii_case("clip")
+        || ext.eq_ignore_ascii_case("procreate")
     {
         return GalleryImportFileKind::Psd;
     }

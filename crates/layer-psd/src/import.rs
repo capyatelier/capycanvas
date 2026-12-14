@@ -39,15 +39,20 @@ use psd_format::{
     guides as psd_guides,
     resources::{ids as res_ids, is_resource_signature, next_resource_offset},
 };
+use crate::procreate::SNIFF_PREFIX_BYTES;
+use std::io::Read as _;
 use std::sync::{Arc, atomic::AtomicBool};
 
+const PSD_HEADER_BYTES: usize = 26;
 const MAX_RULERS: usize = 1024;
 const MAX_RESOURCE_RECORDS: usize = 65_536;
 
 #[derive(Default)]
-struct SkippedResourceExtras {
-    paths: u32,
-    timeline: bool,
+pub(crate) struct SkippedResourceExtras {
+    pub(crate) paths: u32,
+    pub(crate) timeline: bool,
+    pub(crate) drawing_guides: u32,
+    pub(crate) reference_layers: u32,
 }
 
 fn keep_import_resource(id: u16, data_len: u64, skipped: &mut SkippedResourceExtras) -> bool {
@@ -280,6 +285,23 @@ fn encode_resources_section(resources: &[ImageResource]) -> Vec<u8> {
     out
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+fn read_sniff_prefix(reader: &mut impl std::io::Read) -> Result<Vec<u8>, PsdImportError> {
+    let mut prefix = Vec::with_capacity(SNIFF_PREFIX_BYTES);
+    std::io::Read::take(&mut *reader, PSD_HEADER_BYTES as u64)
+        .read_to_end(&mut prefix)
+        .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    if prefix.len() < PSD_HEADER_BYTES {
+        return Err(PsdImportError::NotPsd);
+    }
+    if crate::procreate::is_zip(&prefix) {
+        std::io::Read::take(reader, (SNIFF_PREFIX_BYTES - PSD_HEADER_BYTES) as u64)
+            .read_to_end(&mut prefix)
+            .map_err(|e| PsdImportError::Io(e.to_string()))?;
+    }
+    Ok(prefix)
+}
+
 pub fn sniff_psd(bytes: &[u8]) -> bool {
     bytes.len() >= 6
         && &bytes[0..4] == b"8BPS"
@@ -295,6 +317,9 @@ pub fn import_psd_bytes(
     check_cancelled(cancelled)?;
     if crate::clip::sniff_clip(bytes) {
         return crate::clip::import_clip_bytes(bytes, source_name, limits, cancelled);
+    }
+    if crate::procreate::may_be_procreate(bytes) {
+        return crate::procreate::import_procreate_bytes(bytes, source_name, limits, cancelled);
     }
     if !sniff_psd(bytes) {
         return Err(PsdImportError::NotPsd);
@@ -386,14 +411,25 @@ pub fn import_psd_source(
     if source_len < 6 {
         return Err(PsdImportError::NotPsd);
     }
-    let probe_len = source_len.min(8) as usize;
-    let mut magic = [0u8; 8];
+    let mut probe_len = source_len.min(PSD_HEADER_BYTES as u64) as usize;
+    let mut magic = [0u8; SNIFF_PREFIX_BYTES];
     source
         .get()
         .read_at(0, &mut magic[..probe_len])
         .map_err(PsdImportError::Parse)?;
+    if crate::procreate::is_zip(&magic[..probe_len]) {
+        let header_len = probe_len;
+        probe_len = source_len.min(SNIFF_PREFIX_BYTES as u64) as usize;
+        source
+            .get()
+            .read_at(header_len as u64, &mut magic[header_len..probe_len])
+            .map_err(PsdImportError::Parse)?;
+    }
     if crate::clip::sniff_clip(&magic[..probe_len]) {
         return crate::clip::import_clip_source(source, source_name, limits, cancelled);
+    }
+    if crate::procreate::may_be_procreate(&magic[..probe_len]) {
+        return crate::procreate::import_procreate_source(source, source_name, limits, cancelled);
     }
     if !sniff_psd(&magic[..probe_len]) {
         return Err(PsdImportError::NotPsd);
@@ -580,20 +616,18 @@ fn import_psd_seekable_reader<R: std::io::Read + std::io::Seek>(
     reader
         .seek(std::io::SeekFrom::Start(0))
         .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
-    let probe_len = (len as usize).min(26);
-    let mut probe = [0u8; 26];
-    reader.read_exact(&mut probe[..probe_len]).map_err(|err| {
+    let probe = read_sniff_prefix(&mut reader).map_err(|err| {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             PsdImportError::Cancelled
         } else {
-            PsdImportError::Parse(psd_format::PsdError::Read(err.to_string()))
+            err
         }
     })?;
-    let is_clip = crate::clip::sniff_clip(&probe[..probe_len]);
-    if !is_clip && !sniff_psd(&probe[..probe_len]) {
+    let is_clip = crate::clip::sniff_clip(&probe) || crate::procreate::may_be_procreate(&probe);
+    if !is_clip && !sniff_psd(&probe) {
         return Err(PsdImportError::NotPsd);
     }
-    if !is_clip && probe_len >= 26 {
+    if !is_clip {
         let header = Header::from_bytes(&probe).map_err(PsdImportError::Parse)?;
         preflight_header(&header, limits)?;
     }
@@ -716,17 +750,14 @@ pub(crate) fn import_psd_non_seekable_in<R: std::io::Read, E: std::fmt::Display>
         &std::path::Path,
     ) -> Result<layer_core::package::storage_budget::StorageFacts, E>,
 ) -> Result<PsdImportOutcome, PsdImportError> {
-    let mut header_bytes = [0u8; 26];
-    reader.read_exact(&mut header_bytes).map_err(|err| {
+    let header_bytes = read_sniff_prefix(&mut reader).map_err(|err| {
         if cancelled.load(std::sync::atomic::Ordering::Relaxed) {
             PsdImportError::Cancelled
-        } else if err.kind() == std::io::ErrorKind::UnexpectedEof {
-            PsdImportError::NotPsd
         } else {
-            PsdImportError::Io(err.to_string())
+            err
         }
     })?;
-    let is_clip = crate::clip::sniff_clip(&header_bytes);
+    let is_clip = crate::clip::sniff_clip(&header_bytes) || crate::procreate::may_be_procreate(&header_bytes);
     if !is_clip && !sniff_psd(&header_bytes) {
         return Err(PsdImportError::NotPsd);
     }
@@ -806,6 +837,9 @@ pub fn import_psd_flattened_image(
     check_cancelled(cancelled)?;
     if crate::clip::sniff_clip(bytes) {
         return crate::clip::import_clip_flattened_image_bytes(bytes, limits, cancelled);
+    }
+    if crate::procreate::may_be_procreate(bytes) {
+        return crate::procreate::import_procreate_flattened_image_bytes(bytes, limits, cancelled);
     }
     if !sniff_psd(bytes) {
         return Err(PsdImportError::NotPsd);
@@ -1125,15 +1159,8 @@ pub fn import_psd_flattened_image_from_reader<R: std::io::Read + std::io::Seek>(
             #[cfg(any(unix, windows))]
             {
                 let _ = seek_err;
-                let mut header_bytes = [0u8; 26];
-                reader.read_exact(&mut header_bytes).map_err(|err| {
-                    if err.kind() == std::io::ErrorKind::UnexpectedEof {
-                        PsdImportError::NotPsd
-                    } else {
-                        PsdImportError::Io(err.to_string())
-                    }
-                })?;
-                let is_clip = crate::clip::sniff_clip(&header_bytes);
+                let header_bytes = read_sniff_prefix(reader)?;
+                let is_clip = crate::clip::sniff_clip(&header_bytes) || crate::procreate::may_be_procreate(&header_bytes);
                 if !is_clip && !sniff_psd(&header_bytes) {
                     return Err(PsdImportError::NotPsd);
                 }
@@ -1183,13 +1210,18 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
 ) -> Result<SavedComposite, PsdImportError> {
     check_cancelled(cancelled)?;
     let total_len = total_end.saturating_sub(start);
-    if total_len < 26 {
+    if total_len < PSD_HEADER_BYTES as u64 {
         return Err(PsdImportError::NotPsd);
     }
-    let mut header_bytes = [0u8; 26];
+    let mut header_bytes = [0u8; PSD_HEADER_BYTES];
     read_exact_checked(reader, &mut header_bytes)?;
     if crate::clip::sniff_clip(&header_bytes) {
         return crate::clip::import_clip_flattened_image_from_seekable(
+            reader, start, total_end, limits, cancelled,
+        );
+    }
+    if crate::procreate::is_zip(&header_bytes) {
+        return crate::procreate::import_procreate_flattened_image_from_seekable(
             reader, start, total_end, limits, cancelled,
         );
     }
@@ -1314,7 +1346,7 @@ pub(crate) fn import_built_psd_file(
     limits: &PsdImportLimits,
     decoded_merged: Option<&[u8]>,
     clip_extras: &[Vec<crate::clip::map::ClipLayerExtra>],
-    has_timeline: bool,
+    skipped_extras: &SkippedResourceExtras,
     cancelled: &AtomicBool,
 ) -> Result<PsdImportOutcome, PsdImportError> {
     preflight_header(&file.header, limits)?;
@@ -1331,7 +1363,7 @@ pub(crate) fn import_built_psd_file(
         false,
         decoded_merged,
         false,
-        &SkippedResourceExtras { timeline: has_timeline, ..SkippedResourceExtras::default() },
+        skipped_extras,
         clip_extras,
         cancelled,
     )
@@ -1445,6 +1477,8 @@ fn import_parsed_file_with_clip_extras(
     if skipped_extras.timeline {
         report.extras.timeline = report.extras.timeline.max(1);
     }
+    report.extras.drawing_guides = report.extras.drawing_guides.saturating_add(skipped_extras.drawing_guides);
+    report.extras.reference_layers = report.extras.reference_layers.saturating_add(skipped_extras.reference_layers);
 
     let max_source_bytes =
         usize::try_from(limits.project.asset_bytes.min(budget_bytes)).unwrap_or(usize::MAX);

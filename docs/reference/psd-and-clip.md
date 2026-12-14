@@ -2,8 +2,8 @@
 
 [Implementation references](README.md) · [Open, import and drop](../ui/open-and-import.md) · [Capy package contract](capy-package.md) · [Parity roadmap](../development/psd-clip-parity.md)
 
-Capy Canvas imports layered Photoshop (`.psd`, `.psb`) and Clip Studio Paint
-(`.clip`) files into Drawings and exports layered `.psd` and `.psb` files from
+Capy Canvas imports layered Photoshop (`.psd`, `.psb`), Clip Studio Paint
+(`.clip`) and Procreate (`.procreate`) files into Drawings and exports layered `.psd` and `.psb` files from
 **Export image**. User-facing open, drop, batch-import, report and layer-note
 rules live in [open and import](../ui/open-and-import.md); persisted report and
 note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
@@ -119,6 +119,34 @@ Compare, flattened-preview, report and layer-note behaviour.
   dimensions as the file's saved composite; when absent, `VersionInfo` marks
   `has_real_merged_data = false`.
 
+## Procreate `.procreate` import mapping
+
+A Procreate file is a ZIP holding `Document.archive` (an NSKeyedArchiver binary
+plist), one folder of tiles per layer and `QuickLook/Thumbnail.png`. Like Clip
+Studio files it decodes into an in-memory `psd_format::PsdFile` and runs
+through the `layer-psd` importer, limits and cancellation path.
+
+- **Tiles.** `col~row.chunk` (LZO1X) and `col~row.lz4` (Apple LZ4 `bv41`
+  blocks) tiles of `tileSize` pixels hold premultiplied RGBA, rows counted from
+  the bottom; masks hold one grey byte. Edge tiles are cropped and missing tiles
+  are clear, or white in a mask. Each layer is decoded band by band into
+  PackBits RLE channels. A tile that won't decode skips its layer, or drops its
+  mask, with a report item.
+- **Canvas.** `orientation` 1–4 turns the canvas upright and
+  `flippedHorizontally` and `flippedVertically` mirror it before the turn. The
+  background colour becomes a solid fill at the bottom, hidden when
+  `backgroundHidden` is set. A Display P3 or embedded ICC `colorProfile` is
+  kept; no profile is sRGB.
+- **Layers.** Layers and groups keep name, visibility, opacity, blend mode,
+  `clipped`, `preserve` (alpha lock), `locked` and `mask`. `extendedBlend2`,
+  else `extendedBlend` or `blend`, picks the mode; Lighter Color, Darker Color
+  and modes Capy lacks substitute with a report item. Text layers keep their
+  pixels and report under Converted, named after their text when unnamed.
+- **Extras.** Animation, drawing guides and a reference layer count in the
+  report's extras line; frames stay layers. The timelapse video is ignored.
+- **Preview image.** `QuickLook/Thumbnail.png` scales to the canvas as the
+  file's saved composite.
+
 ## Import report categories
 
 - **Not imported (picture changes):** layer styles by name, Blend If, knockout,
@@ -170,7 +198,7 @@ Compare, flattened-preview, report and layer-note behaviour.
 | Path | Responsibility |
 | --- | --- |
 | `crates/psd-format` | PSD/PSB binary reader and writer adapted from `craft-psd` (see [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)). |
-| `crates/layer-psd` | Pure shared Rust (no GPU or UI): `sqlite.rs` shared SQLite reader, `clip/` `.clip`-to-`PsdFile` decoder, PSD/PSB import with `ImportReport`, and PSD/PSB export with `ExportReport`. Checks dimensions, layer count and memory budget before decoding and honours `&AtomicBool` cancellation. |
+| `crates/layer-psd` | Pure shared Rust (no GPU or UI): `sqlite.rs` shared SQLite reader, `clip/` `.clip`-to-`PsdFile` and `procreate/` `.procreate`-to-`PsdFile` decoders, PSD/PSB import with `ImportReport`, and PSD/PSB export with `ExportReport`. Checks dimensions, layer count and memory budget before decoding and honours `&AtomicBool` cancellation. |
 | `crates/layer-render-wgpu` | Snapshot baking for PSD export (including off-canvas layer bounds) and gallery previews on worker lanes. |
 | `crates/layer-host` | `export_worker`: the browser reads export pixels on the UI thread's GPU and encodes PNG, JPEG, PSD and other raster formats on a worker; `gpu_worker_exports_write_the_bytes_of_native_exports` checks the bytes match native export. |
 | `crates/layer-core` | Registered ancillary, copy-safe `capy.import-report/1` and `capy.import-note/1` package records. |

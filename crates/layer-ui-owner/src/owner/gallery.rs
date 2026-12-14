@@ -967,7 +967,7 @@ fn gallery_file_location(path: &std::path::Path, entry: &GalleryRef) -> Document
 }
 
 fn gallery_import_chooser(localization: &Localizer) -> FileChooserRequest {
-    let mut extensions = vec!["capy", "psd", "psb", "clip"];
+    let mut extensions = vec!["capy", "psd", "psb", "clip", "procreate"];
     extensions.extend(layer_color::photo::extensions());
     let title = localization.text(MessageId::GALLERY_IMPORT);
     FileChooserRequest {

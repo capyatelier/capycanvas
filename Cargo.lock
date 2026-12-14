@@ -2047,6 +2047,7 @@ version = "1.2.0"
 dependencies = [
  "layer-color",
  "layer-core",
+ "lz4_flex",
  "psd-format",
  "serde",
  "serde_json",

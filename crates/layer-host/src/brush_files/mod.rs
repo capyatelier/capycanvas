@@ -1,7 +1,7 @@
 pub mod abr;
 pub mod capybrushes;
 pub mod classify;
-pub mod plist;
+pub use layer_psd::plist;
 pub mod procreate;
 pub use layer_psd::sqlite;
 pub mod sut;

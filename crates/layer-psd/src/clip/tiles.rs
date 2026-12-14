@@ -187,6 +187,58 @@ pub fn decode_clip_tiles(
     Ok(())
 }
 
+pub(crate) struct RleRows {
+    count_width: usize,
+    encoded: Vec<Vec<u8>>,
+    next_row: usize,
+}
+
+impl RleRows {
+    pub(crate) fn new(channels: usize, height: usize, version: Version, transient_work: u64, admission: &mut ClipAdmission) -> Result<Self, PsdImportError> {
+        let count_width = if version.is_psb() { 4usize } else { 2usize };
+        let count_table_bytes = height.checked_mul(count_width).ok_or(PsdImportError::Parse(PsdError::LimitExceeded("RLE count table overflow")))?;
+        let count_tables_total = (count_table_bytes as u64).saturating_mul(channels as u64);
+        admission.check_working(transient_work.saturating_add(count_tables_total))?;
+        admission.charge_retained(count_tables_total)?;
+        let mut encoded = Vec::with_capacity(channels);
+        for _ in 0..channels { encoded.push(try_alloc_zeroed::<u8>(count_table_bytes, admission.budget)?); }
+        Ok(Self { count_width, encoded, next_row: 0 })
+    }
+
+    pub(crate) fn push_band(&mut self, bands: &[Vec<u8>], width: usize, band_h: usize, transient_work: u64, admission: &mut ClipAdmission) -> Result<(), PsdImportError> {
+        for (plane, encoded) in bands.iter().zip(&mut self.encoded) {
+            for y in 0..band_h {
+                let row = &plane[y * width..(y + 1) * width];
+                let exact = packbits::encoded_len(row);
+                admission.check_working(transient_work.saturating_add(exact as u64))?;
+                encoded.try_reserve(exact).map_err(|_| PsdImportError::MemoryLimitExceeded {
+                    estimated_bytes: admission.retained.saturating_add(exact as u64),
+                    budget_bytes: admission.budget,
+                })?;
+                let start = encoded.len();
+                packbits::encode(row, encoded);
+                let encoded_len = encoded.len() - start;
+                admission.charge_retained(encoded_len as u64)?;
+                let off = (self.next_row + y) * self.count_width;
+                let count = encoded.get_mut(off..off + self.count_width)
+                    .ok_or(PsdImportError::Parse(PsdError::LimitExceeded("RLE rows exceed count table")))?;
+                if self.count_width == 4 {
+                    count.copy_from_slice(&(encoded_len as u32).to_be_bytes());
+                } else {
+                    let len16 = u16::try_from(encoded_len).map_err(|_| PsdImportError::Parse(PsdError::LimitExceeded("RLE row exceeds 65535")))?;
+                    count.copy_from_slice(&len16.to_be_bytes());
+                }
+            }
+        }
+        self.next_row += band_h;
+        Ok(())
+    }
+
+    pub(crate) fn into_channels(self, ids: &[i16]) -> Vec<ChannelData> {
+        ids.iter().zip(self.encoded).map(|(&id, data)| ChannelData::new(id, Some(Compression::Rle), data)).collect()
+    }
+}
+
 pub struct DecodedClipBitmap {
     pub offset_x: i32,
     pub offset_y: i32,
@@ -286,21 +338,15 @@ pub fn decode_clip_bitmap(
         .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget })?;
     admission.charge_decoded(decoded_bytes)?;
 
-    let count_width = if version.is_psb() { 4usize } else { 2usize };
-    let count_table_bytes = out_h.checked_mul(count_width).ok_or(PsdImportError::Parse(PsdError::LimitExceeded("RLE count table overflow")))?;
     let band_plane_bytes = out_w.checked_mul(out_h.min(TILE_SIDE))
         .ok_or(PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget })?;
     let bands_total = (band_plane_bytes as u64).saturating_mul(ch_count as u64);
-    let count_tables_total = (count_table_bytes as u64).saturating_mul(ch_count as u64);
     let inflate_scratch = (expected_tile as u64).saturating_add((expected_tile.min(1 << 20)) as u64);
     let transient_work = raw_exta_bytes.saturating_add(bands_total).saturating_add(inflate_scratch);
-    admission.check_working(transient_work.saturating_add(count_tables_total))?;
-    admission.charge_retained(count_tables_total)?;
+    let mut rows = RleRows::new(ch_count, out_h, version, transient_work, admission)?;
 
     let mut bands = Vec::with_capacity(ch_count);
     for _ in 0..ch_count { bands.push(try_alloc_zeroed::<u8>(band_plane_bytes, admission.budget)?); }
-    let mut encoded: Vec<Vec<u8>> = Vec::with_capacity(ch_count);
-    for _ in 0..ch_count { encoded.push(try_alloc_zeroed::<u8>(count_table_bytes, admission.budget)?); }
 
     let fill_byte = attr.default_fill;
 
@@ -328,36 +374,10 @@ pub fn decode_clip_bitmap(
             apply_layer_color(color, [&mut red[..n], &mut green[..n], &mut blue[..n]]);
         }
 
-        for ch in 0..ch_count {
-            for y in 0..band_h {
-                let row = &bands[ch][y * out_w..(y + 1) * out_w];
-                let exact = packbits::encoded_len(row);
-                admission.check_working(transient_work.saturating_add(exact as u64))?;
-                encoded[ch].try_reserve(exact).map_err(|_| PsdImportError::MemoryLimitExceeded {
-                    estimated_bytes: admission.retained.saturating_add(exact as u64),
-                    budget_bytes: admission.budget,
-                })?;
-                let start = encoded[ch].len();
-                packbits::encode(row, &mut encoded[ch]);
-                let encoded_len = encoded[ch].len() - start;
-                admission.charge_retained(encoded_len as u64)?;
-                let row_idx = band_y0 + y;
-                let off = row_idx * count_width;
-                if count_width == 4 {
-                    encoded[ch][off..off + 4].copy_from_slice(&(encoded_len as u32).to_be_bytes());
-                } else {
-                    let len16 = u16::try_from(encoded_len).map_err(|_| PsdImportError::Parse(PsdError::LimitExceeded("RLE row exceeds 65535")))?;
-                    encoded[ch][off..off + 2].copy_from_slice(&len16.to_be_bytes());
-                }
-            }
-        }
+        rows.push_band(&bands, out_w, band_h, transient_work, admission)?;
     }
 
-    let channels = channel_ids
-        .iter()
-        .zip(encoded)
-        .map(|(&id, data)| ChannelData::new(id, Some(Compression::Rle), data))
-        .collect();
+    let channels = rows.into_channels(channel_ids);
 
     Ok(DecodedClipBitmap {
         offset_x: i32::try_from(offset_x).unwrap_or(i32::MAX),

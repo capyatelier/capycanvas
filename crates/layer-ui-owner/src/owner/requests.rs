@@ -2073,8 +2073,13 @@ pub(super) async fn open_file_async(
     yielder: ctk_runtime::platform::TurnYielder,
 ) -> Result<Opened, String> {
     let source = if require_worker_for_layered || psd_worker.is_some() {
-        let prefix = file.read_prefix(8).await.map_err(|e| e.to_string())?;
-        layer_ui::ImportSource::identify(&prefix, layer_ui::ImportIntent::Open).ok()
+        let prefix = file.read_prefix(layer_psd::procreate::SNIFF_PREFIX_BYTES).await.map_err(|e| e.to_string())?;
+        let procreate = match psd_worker::is_procreate_file_async(&file, &prefix, psd_worker.as_ref()).await {
+            Outcome::Done(procreate) => procreate,
+            Outcome::Cancelled => return Err("The file was not opened".into()),
+            Outcome::Failed(error) => return Err(error),
+        };
+        layer_ui::ImportSource::identify(&prefix, procreate, layer_ui::ImportIntent::Open).ok()
     } else {
         None
     };

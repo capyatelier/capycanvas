@@ -153,6 +153,7 @@ impl ImportIntent {
                 || extension.eq_ignore_ascii_case("psd")
                 || extension.eq_ignore_ascii_case("psb")
                 || extension.eq_ignore_ascii_case("clip")
+                || extension.eq_ignore_ascii_case("procreate")
         })
     }
     pub fn is_brush_path(path: &std::path::Path) -> bool {
@@ -208,11 +209,11 @@ impl ImportSource {
             Self::Psd => crate::import_report::PSD_ERROR_TOO_LARGE,
         }.into())
     }
-    pub fn identify(prefix: &[u8], intent: ImportIntent) -> Result<Self, String> {
-        let source = if prefix.starts_with(b"PK\x03\x04") {
-            Self::Master
-        } else if prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
+    pub fn identify(prefix: &[u8], procreate: bool, intent: ImportIntent) -> Result<Self, String> {
+        let source = if procreate || prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
             Self::Psd
+        } else if prefix.starts_with(b"PK\x03\x04") {
+            Self::Master
         } else {
             Self::Photo
         };
@@ -480,7 +481,8 @@ fn read_import_input<R:Read+Seek>(
         return Err("Image import cancelled".into());
     }
     let mut reader = BufReader::new(input.reader);
-    let source = ImportSource::identify(reader.fill_buf().map_err(|e| e.to_string())?, intent)?;
+    let procreate = layer_psd::may_be_procreate(reader.fill_buf().map_err(|e| e.to_string())?) && layer_psd::is_procreate(&mut reader);
+    let source = ImportSource::identify(reader.fill_buf().map_err(|e| e.to_string())?, procreate, intent)?;
     if let Some(backing)=&input.backing {source.admit_input_bytes(backing.byte_len(),project_limits,photo_limits)?;}
     let mut native = None;
     let mut saved_composite = None;
@@ -779,8 +781,9 @@ impl ImageImportBatch {
         #[cfg(target_arch="wasm32")]
         let limits=self.limits;
         let mut reader = BufReader::new(input);
+        let procreate = layer_psd::may_be_procreate(reader.fill_buf().map_err(|e| e.to_string())?) && layer_psd::is_procreate(&mut reader);
         let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
-        if prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
+        if procreate || prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
             let psd_limits = layer_psd::PsdImportLimits {
                 memory_budget: Some(self.budget.clone()),
                 ..layer_psd::PsdImportLimits::default()
@@ -1889,16 +1892,28 @@ mod tests {
     }
 
     #[test]
-    fn clip_studio_routes_by_magic_and_extension_for_open_drop_and_place() {
+    fn clip_studio_and_procreate_route_by_magic_and_extension_for_open_drop_and_place() {
         assert!(ImportIntent::is_drawing_path(std::path::Path::new("illustration.clip")));
         assert!(ImportIntent::is_drawing_path(std::path::Path::new("ILLUSTRATION.CLIP")));
+        assert!(ImportIntent::is_drawing_path(std::path::Path::new("Sketch.procreate")));
+        let zip = layer_psd::procreate::test_support::stored_zip;
+        let place = |bytes: Vec<u8>| read_import(std::io::Cursor::new(bytes), ImportIntent::Place, Default::default(), "Drawing".into(),
+            Default::default(), photo_limits(), &AtomicBool::new(false)).err();
+        assert_eq!(place(layer_psd::procreate::test_support::test_procreate_sample()), None);
+        for (name, bytes) in [
+            ("Drawing.capy", zip(&[("mimetype".into(), layer_core::package::archive::MIMETYPE.to_vec())])),
+            ("Painting.kra", zip(&[("mimetype".into(), b"application/x-krita".to_vec()), ("maindoc.xml".into(), b"<DOC/>".to_vec())])),
+            ("Notes.zip", zip(&[("notes.txt".into(), b"hello".to_vec())])),
+        ] {
+            assert_eq!(place(bytes).as_deref(), Some("Choose a supported photo to place"), "{name}");
+        }
         assert_eq!(FileDropTarget::Canvas.intent(Some(&["illustration.clip"])), Ok(ImportIntent::Open));
         assert_eq!(
             FileDropTarget::Layer { id: 1, fraction: 0.5 }.intent(Some(&["illustration.clip"])),
             Err(FileDropRefusal::DrawingOnLayer),
         );
-        assert_eq!(ImportSource::identify(b"CSFCHUNK\0\0\0\0", ImportIntent::Open), Ok(ImportSource::Psd));
-        assert_eq!(ImportSource::identify(b"CSFCHUNK\0\0\0\0", ImportIntent::Place), Ok(ImportSource::Psd));
+        assert_eq!(ImportSource::identify(b"CSFCHUNK\0\0\0\0", false, ImportIntent::Open), Ok(ImportSource::Psd));
+        assert_eq!(ImportSource::identify(b"CSFCHUNK\0\0\0\0", false, ImportIntent::Place), Ok(ImportSource::Psd));
         assert_eq!(FileDropTarget::Canvas.intent_for_kinds(&[DropFileKind::Drawing]), Ok(ImportIntent::Open));
         assert_eq!(FileDropTarget::Canvas.intent_for_kinds(&[DropFileKind::Brush]), Ok(ImportIntent::Brushes { destination: None }));
         assert_eq!(FileDropTarget::Canvas.intent_for_kinds(&[DropFileKind::Image]), Ok(ImportIntent::Place));

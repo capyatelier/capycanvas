@@ -49,7 +49,7 @@ pub(super) async fn read_images_async(
             ImageSource::File(file) => {
                 let name = std::path::Path::new(file.name()).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
                 if (require_worker_for_layered || psd_worker.is_some())
-                    && psd_worker::is_psd_file_async(&file).await?
+                    && psd_worker::is_psd_file_async(&file, psd_worker.as_ref()).await?
                 {
                     let Some(lane) = psd_worker.as_ref() else {
                         return Err(localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string());

@@ -498,6 +498,14 @@ documents-import-extra-guides = { $count ->
     [one] { $count } zusätzliche Hilfslinie
    *[other] { $count } zusätzliche Hilfslinien
     }
+documents-import-extra-drawing-guides = { $count ->
+    [one] { $count } Zeichenhilfe
+   *[other] { $count } Zeichenhilfen
+    }
+documents-import-extra-reference-layers = { $count ->
+    [one] { $count } Referenzebenen-Einstellung
+   *[other] { $count } Referenzebenen-Einstellungen
+    }
 documents-import-error-too-large = Zu groß für dieses Gerät
 documents-import-error-damaged = Die Datei ist beschädigt
 documents-import-error-cmyk-untagged = CMYK-Datei ohne Farbprofil

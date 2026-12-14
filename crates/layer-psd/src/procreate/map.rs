@@ -1,0 +1,331 @@
+use crate::{
+    clip::{map::{ClipLayerExtra, decode_preview_to_planes}, tiles::ClipAdmission},
+    error::PsdImportError,
+    import::SkippedResourceExtras,
+    limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header},
+    plist::{KeyedArchive, KeyedObject},
+    procreate::{
+        ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES, Package, THUMBNAIL_MEMBER, damaged,
+        tiles::{Canvas, DecodedLayer, Orientation, Plane, TileEntry, decode_layer, decode_tile, empty_channels},
+    },
+};
+use layer_core::color::{ColorProfile, RgbSpace};
+use psd_format::{
+    BlendMode, BlendingRanges, ColorMode, Compression, Descriptor, Header, ImageData, ImageResource,
+    LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData, PsdFile, Rect,
+    ResolutionInfo, SectionType, TaggedBlock, Version, VersionedDescriptor,
+    descriptor::{UnicodeString, Value as DescValue},
+    resources::{VersionInfo, encode_legacy_name, ids as res_ids},
+};
+use std::{io::{Read, Seek}, sync::atomic::AtomicBool};
+
+const DEFAULT_TILE: u32 = 256;
+
+pub struct BuiltProcreatePsd {
+    pub file: PsdFile,
+    pub decoded_merged: Option<Vec<u8>>,
+    pub layer_extras: Vec<Vec<ClipLayerExtra>>,
+    pub(crate) extras: SkippedResourceExtras,
+}
+
+fn parse_size(text: &str) -> Option<(u32, u32)> {
+    let (a, b) = text.trim().strip_prefix('{')?.strip_suffix('}')?.split_once(',')?;
+    let (w, h) = (a.trim().parse::<f64>().ok()?, b.trim().parse::<f64>().ok()?);
+    let fits = |v: f64| v.is_finite() && v >= 1.0 && v <= f64::from(u32::MAX);
+    (fits(w) && fits(h)).then(|| (w.round() as u32, h.round() as u32))
+}
+
+fn read_archive(package: &Package, input: &mut (impl Read + Seek)) -> Result<KeyedArchive, PsdImportError> {
+    let bytes = package.read_named(input, ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES)?.ok_or(PsdImportError::NotPsd)?;
+    KeyedArchive::read(&bytes, MAX_ARCHIVE_BYTES).map_err(|_| damaged("document"))
+}
+
+fn canvas_of(root: &KeyedObject<'_>) -> Result<Canvas, PsdImportError> {
+    let (width, height) = root.string("size").as_deref().and_then(parse_size).ok_or_else(|| damaged("canvas size"))?;
+    let tile = root.int("tileSize").and_then(|t| u32::try_from(t).ok()).filter(|t| (16..=4096).contains(t)).unwrap_or(DEFAULT_TILE);
+    let orientation = Orientation::from_archive(
+        root.int("orientation").unwrap_or(1),
+        root.bool("flippedHorizontally").unwrap_or(false),
+        root.bool("flippedVertically").unwrap_or(false),
+    );
+    Ok(Canvas { width, height, tile, orientation })
+}
+
+pub(crate) fn read_canvas(package: &Package, input: &mut (impl Read + Seek)) -> Result<Canvas, PsdImportError> {
+    let archive = read_archive(package, input)?;
+    canvas_of(&archive.root().ok_or_else(|| damaged("document"))?)
+}
+
+fn rgb_header(width: u32, height: u32, channels: u16) -> Header {
+    Header { version: Version::Psb, reserved: [0; 6], channels, height, width, depth: 8, color_mode: ColorMode::Rgb }
+}
+
+fn utf16be_prefixed(name: &str) -> Vec<u8> {
+    let units: Vec<u16> = name.encode_utf16().collect();
+    let mut out = Vec::with_capacity(4 + units.len() * 2);
+    out.extend_from_slice(&(units.len() as u32).to_be_bytes());
+    for u in units { out.extend_from_slice(&u.to_be_bytes()); }
+    out
+}
+
+fn section_block(kind: SectionType, blend: BlendMode) -> TaggedBlock {
+    let mut lsct = kind.as_u32().to_be_bytes().to_vec();
+    lsct.extend_from_slice(b"8BIM");
+    lsct.extend_from_slice(&blend.key());
+    TaggedBlock::new(*b"lsct", lsct)
+}
+
+fn record(name: &str, rect: Rect, channels: Vec<psd_format::ChannelData>, blend_mode: BlendMode, opacity: u8, flags: LayerFlags, blocks: Vec<TaggedBlock>) -> LayerRecord {
+    let mut all = vec![TaggedBlock::new(*b"luni", utf16be_prefixed(name))];
+    all.extend(blocks);
+    LayerRecord {
+        rect, channels, blend_mode, opacity, clipping: 0, flags, filler: 0, mask: MaskData::None,
+        blending_ranges: BlendingRanges::full(4), name: encode_legacy_name(name), blocks: all, extra_trailing: Vec::new(),
+    }
+}
+
+fn opacity_byte(value: Option<f64>) -> u8 {
+    (value.filter(|v| v.is_finite()).unwrap_or(1.0).clamp(0.0, 1.0) * 255.0).round() as u8
+}
+
+pub fn map_blend(item: &KeyedObject<'_>) -> BlendMode {
+    match item.int("extendedBlend2") {
+        Some(mode) => blend_from_number(mode, true),
+        None => blend_from_number(item.int("extendedBlend").or_else(|| item.int("blend")).unwrap_or(0), false),
+    }
+}
+
+fn blend_from_number(mode: i64, extended2: bool) -> BlendMode {
+    match mode {
+        0 => BlendMode::Normal,
+        1 => BlendMode::Multiply,
+        2 => BlendMode::Screen,
+        3 => BlendMode::LinearDodge,
+        4 => BlendMode::Lighten,
+        5 => BlendMode::Exclusion,
+        6 => BlendMode::Difference,
+        7 => BlendMode::Subtract,
+        8 => BlendMode::LinearBurn,
+        9 => BlendMode::ColorDodge,
+        10 => BlendMode::ColorBurn,
+        11 => BlendMode::Overlay,
+        12 => BlendMode::HardLight,
+        13 => BlendMode::Color,
+        14 => BlendMode::Luminosity,
+        15 => BlendMode::Hue,
+        16 => BlendMode::Saturation,
+        17 => BlendMode::SoftLight,
+        19 if !extended2 => BlendMode::Darken,
+        20 => BlendMode::HardMix,
+        21 => BlendMode::VividLight,
+        22 => BlendMode::LinearLight,
+        23 => BlendMode::PinLight,
+        24 => BlendMode::LighterColor,
+        25 => BlendMode::DarkerColor,
+        26 => BlendMode::Divide,
+        34 => BlendMode::Darken,
+        _ => BlendMode::Unknown(*b"pcr?"),
+    }
+}
+
+struct Builder<'a, R> {
+    package: &'a Package,
+    input: &'a mut R,
+    canvas: &'a Canvas,
+    limits: &'a PsdImportLimits,
+    admission: ClipAdmission,
+    records: Vec<LayerRecord>,
+    layer_extras: Vec<Vec<ClipLayerExtra>>,
+    layers: usize,
+    cancelled: &'a AtomicBool,
+}
+
+impl<R: Read + Seek> Builder<'_, R> {
+    fn push(&mut self, rec: LayerRecord, extras: Vec<ClipLayerExtra>) -> Result<(), PsdImportError> {
+        self.layers += 1;
+        if self.layers > self.limits.project.layers {
+            return Err(PsdImportError::UnsupportedLayerCount { count: self.layers, max: self.limits.project.layers });
+        }
+        self.records.push(rec);
+        self.layer_extras.push(extras);
+        Ok(())
+    }
+
+    fn decode(&mut self, uuid: Option<&str>, plane: Plane) -> Result<DecodedLayer, PsdImportError> {
+        let Some(tiles) = uuid.and_then(|u| self.package.tiles.get(u)) else {
+            return Ok(DecodedLayer { rect: Rect::default(), channels: empty_channels(plane), damaged_tiles: 0 });
+        };
+        let (package, input, canvas) = (self.package, &mut *self.input, self.canvas);
+        let bpp = match plane { Plane::Color => 4, Plane::Mask => 1 };
+        let mut read = |entry: &TileEntry, admission: &mut ClipAdmission| -> Result<Option<Vec<u8>>, PsdImportError> {
+            let tile = canvas.tile as usize;
+            let raw = tile * tile * bpp;
+            let packed_len = package.member_length(entry.member);
+            admission.check_working(packed_len.saturating_add(raw as u64).saturating_mul(2))?;
+            let Ok(packed) = package.read_member(input, entry.member, raw.saturating_mul(2).max(1 << 20)) else { return Ok(None) };
+            let (cols, rows) = (canvas.width.saturating_sub(entry.col * canvas.tile).min(canvas.tile), canvas.height.saturating_sub(entry.row * canvas.tile).min(canvas.tile));
+            Ok(decode_tile(&packed, entry.codec, cols as usize * rows as usize * bpp))
+        };
+        decode_layer(canvas, tiles, plane, &mut read, &mut self.admission, self.cancelled)
+    }
+
+    fn add_items(&mut self, items: &[KeyedObject<'_>], depth: usize) -> Result<(), PsdImportError> {
+        if depth > self.limits.max_nesting_depth {
+            return Err(PsdImportError::Parse(psd_format::PsdError::LimitExceeded("Procreate groups nest too deeply")));
+        }
+        for item in items.iter().rev() {
+            check_cancelled(self.cancelled)?;
+            match item.class_name() {
+                Some("SilicaGroup" | "ValkyrieGroup") => self.add_group(item, depth)?,
+                _ => self.add_layer(item)?,
+            }
+        }
+        Ok(())
+    }
+
+    fn add_group(&mut self, item: &KeyedObject<'_>, depth: usize) -> Result<(), PsdImportError> {
+        let divider = record("</Layer set>", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 0, LayerFlags(LayerFlags::HIDDEN), vec![section_block(SectionType::BoundingDivider, BlendMode::Normal)]);
+        self.push(divider, Vec::new())?;
+        self.add_items(&item.objects("children"), depth + 1)?;
+        let name = item.string("name").unwrap_or_default();
+        let mut flags = LayerFlags(0);
+        flags.set_hidden(item.bool("isHidden").unwrap_or(false));
+        let kind = if item.bool("isCollapsed").unwrap_or(false) { SectionType::ClosedFolder } else { SectionType::OpenFolder };
+        let lspf = u32::from(item.bool("isLocked").unwrap_or(false)) << 31;
+        let mut rec = record(&name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, opacity_byte(item.real("opacity")), flags,
+            vec![section_block(kind, BlendMode::Normal), TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())]);
+        rec.clipping = u8::from(item.bool("isClipped").unwrap_or(false));
+        self.push(rec, Vec::new())
+    }
+
+    fn add_layer(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
+        let uuid = item.string("UUID");
+        let text = item.object("text");
+        let name = item.string("name").filter(|n| !n.trim().is_empty())
+            .or_else(|| text.as_ref().and_then(|t| t.object("attributedString")).and_then(|s| s.string("NSString")))
+            .unwrap_or_default();
+        let mut extras = Vec::new();
+        let decoded = self.decode(uuid.as_deref(), Plane::Color)?;
+        if decoded.damaged_tiles > 0 { extras.push(ClipLayerExtra::DamagedLayer); }
+        let mut channels = decoded.channels;
+        let mut mask = MaskData::None;
+        if let Some(mask_item) = item.object("mask") {
+            let decoded_mask = self.decode(mask_item.string("UUID").as_deref(), Plane::Mask)?;
+            if decoded_mask.damaged_tiles > 0 {
+                extras.push(ClipLayerExtra::DamagedMask);
+            } else {
+                let flags = u8::from(mask_item.bool("hidden").unwrap_or(false)) << 1;
+                mask = MaskData::Mask(LayerMask::new(decoded_mask.rect, 255, flags));
+                channels.extend(decoded_mask.channels);
+            }
+        }
+        let mut flags = LayerFlags(0);
+        flags.set_hidden(item.bool("hidden").unwrap_or(false));
+        let preserve = item.bool("preserve").unwrap_or(false);
+        flags.set_transparency_protected(preserve);
+        let lspf = (u32::from(item.bool("locked").unwrap_or(false)) << 31) | u32::from(preserve);
+        let mut blocks = vec![TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())];
+        if text.is_some() { blocks.push(TaggedBlock::new(*b"TySh", Vec::new())); }
+        let mut rec = record(&name, decoded.rect, channels, map_blend(item), opacity_byte(item.real("opacity")), flags, blocks);
+        rec.clipping = u8::from(item.bool("clipped").unwrap_or(false));
+        rec.mask = mask;
+        self.push(rec, extras)
+    }
+}
+
+fn background_record(root: &KeyedObject<'_>) -> LayerRecord {
+    let rgb = root.data("backgroundColor")
+        .map(|d| [0, 1, 2].map(|i| d.get(i * 4..i * 4 + 4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))))
+        .and_then(|c| Some([c[0]?, c[1]?, c[2]?]))
+        .unwrap_or([1.0; 3])
+        .map(|c| f64::from(if c.is_finite() { c.clamp(0.0, 1.0) } else { 1.0 }) * 255.0);
+    let color = Descriptor::new("RGBC").with("Rd  ", DescValue::Double(rgb[0])).with("Grn ", DescValue::Double(rgb[1])).with("Bl  ", DescValue::Double(rgb[2]));
+    let soco = TaggedBlock::new(*b"SoCo", VersionedDescriptor::new(Descriptor::new("null").with("Clr ", DescValue::Descriptor(color))).to_bytes());
+    let mut flags = LayerFlags(0);
+    flags.set_hidden(root.bool("backgroundHidden").unwrap_or(false));
+    record("Background color", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, vec![soco])
+}
+
+fn icc_profile(root: &KeyedObject<'_>) -> Option<Vec<u8>> {
+    let profile = root.object("colorProfile")?;
+    if let Some(icc) = profile.data("SiColorProfileArchiveICCDataKey").filter(|d| !d.is_empty()) {
+        return Some(icc.to_vec());
+    }
+    profile.string("SiColorProfileArchiveICCNameKey").filter(|name| name.contains("P3"))
+        .and_then(|_| layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).ok())
+}
+
+fn animated(root: &KeyedObject<'_>) -> bool {
+    root.object("animation").is_some_and(|a| {
+        let mode = a.bool("enabled").map_or_else(|| a.int("animationMode").unwrap_or(0), i64::from);
+        matches!(mode, 1 | 2)
+    })
+}
+
+fn drawing_guides(root: &KeyedObject<'_>) -> u32 {
+    u32::from(root.object("drawingguide").is_some_and(|g| g.bool("active").unwrap_or(false)) || root.bool("SilicaPerspectiveVisibilityKey").unwrap_or(false))
+}
+
+pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek), limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<BuiltProcreatePsd, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let archive = read_archive(package, input)?;
+    let root = archive.root().ok_or_else(|| damaged("document"))?;
+    let canvas = canvas_of(&root)?;
+    let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
+    preflight_header(&rgb_header(width, height, 4), limits)?;
+    let mut items = root.objects("unwrappedLayers");
+    if items.is_empty() { items = root.objects("layers"); }
+
+    let mut builder = Builder {
+        package, input, canvas: &canvas, limits, admission: ClipAdmission::new(budget),
+        records: Vec::with_capacity(items.len() + 1), layer_extras: Vec::with_capacity(items.len() + 1), layers: 0, cancelled,
+    };
+    builder.push(background_record(&root), Vec::new())?;
+    builder.add_items(&items, 0)?;
+
+    let mut resources = Vec::new();
+    if let Some(dpi) = root.real("SilicaDocumentArchiveDPIKey").filter(|d| d.is_finite() && *d > 0.0) {
+        let fixed = (dpi * 65536.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
+        resources.push(ImageResource {
+            signature: *b"8BIM", id: res_ids::RESOLUTION_INFO, name: Vec::new(),
+            data: ResolutionInfo { h_res_fixed: fixed, h_res_unit: 1, width_unit: 2, v_res_fixed: fixed, v_res_unit: 1, height_unit: 2 }.to_bytes(),
+        });
+    }
+    if let Some(icc) = icc_profile(&root) {
+        resources.push(ImageResource { signature: *b"8BIM", id: res_ids::ICC_PROFILE, name: Vec::new(), data: icc });
+    }
+    let extras = SkippedResourceExtras {
+        timeline: animated(&root),
+        drawing_guides: drawing_guides(&root),
+        reference_layers: u32::from(root.object("selectedSamplerLayer").is_some_and(|l| l.string("UUID").is_some())),
+        ..SkippedResourceExtras::default()
+    };
+    let Builder { input, mut admission, records, layer_extras, .. } = builder;
+    let png = package.read_named(input, THUMBNAIL_MEMBER, usize::try_from(admission.remaining()).unwrap_or(usize::MAX)).ok().flatten();
+    if let Some(png) = &png { admission.charge_retained(png.len() as u64)?; }
+    let preview_planes = match png {
+        Some(png) => decode_preview_to_planes(png, width, height, limits, &mut admission, cancelled)?,
+        None => None,
+    };
+    resources.push(ImageResource {
+        signature: *b"8BIM", id: res_ids::VERSION_INFO, name: Vec::new(),
+        data: VersionInfo {
+            version: 1, has_real_merged_data: preview_planes.is_some(),
+            writer: UnicodeString::new("Procreate"), reader: UnicodeString::new("Procreate"), file_version: 1,
+        }.to_bytes(),
+    });
+    let (channels, merged_alpha, decoded_merged) = match preview_planes {
+        Some((planes, has_alpha)) => (if has_alpha { 4u16 } else { 3u16 }, has_alpha, Some(planes)),
+        None => (3u16, false, None),
+    };
+    let file = PsdFile {
+        header: rgb_header(width, height, channels),
+        color_mode_data: Vec::new(), resources,
+        layer_info: Some(LayerInfo { layers: records, merged_alpha, padding: None }),
+        layer_info_placement: LayerInfoPlacement::Section,
+        global_layer_mask: None, global_blocks: Vec::new(), layer_mask_trailing: Vec::new(),
+        image_data: ImageData::new(Compression::Raw, Vec::new()), write_as_psb: false,
+    };
+    Ok(BuiltProcreatePsd { file, decoded_merged, layer_extras, extras })
+}

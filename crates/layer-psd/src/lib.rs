@@ -8,6 +8,8 @@ pub mod export_report;
 pub mod import;
 pub mod inventory;
 pub mod limits;
+pub mod plist;
+pub mod procreate;
 pub mod pixels;
 pub mod report;
 pub mod smart;
@@ -31,6 +33,7 @@ pub use export_report::{
     analyze_psd_export,
 };
 pub use clip::sniff_clip;
+pub use procreate::{is_procreate, may_be_procreate};
 pub use import::{
     import_psd_bytes, import_psd_flattened_image, import_psd_flattened_image_from_reader,
     import_psd_reader, import_psd_source, sniff_psd,

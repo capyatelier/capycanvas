@@ -43,6 +43,10 @@ pub fn thumbnail(input: &mut dyn Input, decode: PreviewDecoder, import_limits: D
         let png = layer_psd::clip::read_clip_canvas_preview(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
         return rgba(decode(&mut std::io::Cursor::new(png), limits, cancelled)?);
     }
+    if magic.starts_with(b"PK\x03\x04") && layer_psd::is_procreate(&mut &mut *input) {
+        let png = layer_psd::procreate::read_procreate_thumbnail(&mut &mut *input, limits.source_bytes as u64, cancelled).map_err(|e| e.to_string())?;
+        return rgba(decode(&mut std::io::Cursor::new(png), limits, cancelled)?);
+    }
     let psd = layer_psd::sniff_psd(&magic);
     let embedded = if jpeg {
         layer_color::photo::jpeg_thumbnail(BufReader::new(&mut *input))

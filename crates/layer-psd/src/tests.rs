@@ -2255,6 +2255,8 @@ fn guides_resolution_metadata_locks_alpha_selections_and_all_extras_counts_work(
             pixel_and_position_locks: 1,
             linked_layers: 2,
             dropped_guides: 0,
+            drawing_guides: 0,
+            reference_layers: 0,
         }
     );
 }

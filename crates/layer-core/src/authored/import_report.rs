@@ -762,6 +762,10 @@ pub struct ImportDocumentExtras {
     pub linked_layers: u32,
     #[serde(default)]
     pub dropped_guides: u32,
+    #[serde(default)]
+    pub drawing_guides: u32,
+    #[serde(default)]
+    pub reference_layers: u32,
 }
 
 impl ImportDocumentExtras {
@@ -781,6 +785,8 @@ impl ImportDocumentExtras {
             .saturating_add(self.pixel_and_position_locks)
             .saturating_add(self.linked_layers)
             .saturating_add(self.dropped_guides)
+            .saturating_add(self.drawing_guides)
+            .saturating_add(self.reference_layers)
     }
 }
 
@@ -894,6 +900,8 @@ pub(crate) fn encode_extras(extras: &ImportDocumentExtras) -> Map<String, Value>
         ("pixel_and_position_locks", extras.pixel_and_position_locks),
         ("linked_layers", extras.linked_layers),
         ("dropped_guides", extras.dropped_guides),
+        ("drawing_guides", extras.drawing_guides),
+        ("reference_layers", extras.reference_layers),
     ] {
         if value != 0 {
             out.insert(key.into(), value.into());
@@ -921,6 +929,8 @@ pub(crate) fn decode_extras(value: &Value) -> DecodeResult<ImportDocumentExtras>
         pixel_and_position_locks: opt("pixel_and_position_locks")?,
         linked_layers: opt("linked_layers")?,
         dropped_guides: opt("dropped_guides")?,
+        drawing_guides: opt("drawing_guides")?,
+        reference_layers: opt("reference_layers")?,
     })
 }
 
