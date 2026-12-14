@@ -2592,6 +2592,31 @@ fn groups_nested_past_the_graph_depth_splice_their_contents_into_the_deepest_kep
 }
 
 #[test]
+fn a_hidden_group_nested_past_the_depth_limit_keeps_its_layers_hidden() {
+    let layer = |name: &str| LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(vec![9, 8, 7, 255]));
+    let mut b = PsdBuilder::new(1, 1);
+    b.begin_group(GroupSpec::new("Outer"));
+    b.begin_group(GroupSpec::new("Kept"));
+    b.begin_group(GroupSpec { visible: false, ..GroupSpec::new("Hidden") });
+    b.begin_group(GroupSpec::new("Deepest"));
+    b.push_layer(layer("Inside"));
+    for _ in 0..4 {
+        b.end_group().unwrap();
+    }
+    b.push_layer(layer("Beside"));
+    b.composite(PixelData::Rgba8(vec![9, 8, 7, 255]));
+    let limits = PsdImportLimits { max_nesting_depth: 6, ..PsdImportLimits::default() };
+    assert_eq!(crate::limits::max_kept_group_depth(&limits), 2);
+
+    let out = import_psd_bytes(&b.to_bytes().unwrap(), "deep.psd", &limits, &AtomicBool::new(false)).unwrap();
+    let visible = |name: &str| out.document.artwork.occurrences.iter().find_map(|(_, _, occ)| (occ.name.as_ref() == name).then_some(occ.visible)).unwrap();
+    assert!(!visible("Inside"));
+    assert!(visible("Beside") && visible("Kept"));
+    let flattened: Vec<_> = out.report.items.iter().filter(|i| i.kind == ReportKind::DeepGroupFlattened).map(|i| (i.layer_name.clone().unwrap_or_default(), i.hidden)).collect();
+    assert_eq!(flattened, [("Deepest".to_string(), false), ("Hidden".to_string(), true)]);
+}
+
+#[test]
 fn artboards_psb_damaged_layer_lut_formats_and_txt2_fonts_work() {
     let artboard_end = LayerRecord {
         name: b"</Layer group>".to_vec(),

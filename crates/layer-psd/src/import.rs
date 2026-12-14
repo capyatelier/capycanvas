@@ -1717,7 +1717,7 @@ impl TreeBuildContext<'_> {
                     mark_skipped_base(&mut frame_stack, rec);
                 }
                 SectionClassification::OpenGroup | SectionClassification::ClosedGroup => {
-                    let children = frame_stack.pop().unwrap_or_default();
+                    let mut children = frame_stack.pop().unwrap_or_default();
                     let current_depth = frame_stack.len();
                     let is_artboard = rec.block(b"artb").is_some()
                         || rec.block(b"artd").is_some()
@@ -1729,6 +1729,14 @@ impl TreeBuildContext<'_> {
                             rec.name(),
                             !rec.is_visible(),
                         );
+                        if !rec.is_visible() {
+                            for child in children.iter_mut().flatten() {
+                                child.hidden = true;
+                                if let Some(occ) = self.artwork.occurrences.get_mut(child.handle) {
+                                    occ.visible = false;
+                                }
+                            }
+                        }
                         if let Some(parent) = frame_stack.last_mut() {
                             parent.extend(children);
                         }
