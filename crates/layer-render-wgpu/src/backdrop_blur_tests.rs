@@ -264,7 +264,7 @@ fn a_round_contrast_pill_shows_its_body_across_the_band_that_skips_the_artwork()
     let bytes = crate::layer_tests::page_bytes(&r, &surface);
     for (x, y) in [(32, 32), (33, 10), (94, 53), (95, 32), (64, 32)] {
         let got = &bytes[((y * size[0] + x) * 4) as usize..][..3];
-        assert!(got.iter().zip([218, 85, 71]).all(|(g, w)| g.abs_diff(w) <= 2), "({x}, {y}): {got:?}");
+        assert!(got.iter().zip([228, 73, 58]).all(|(g, w)| g.abs_diff(w) <= 2), "({x}, {y}): {got:?}");
     }
 }
 
@@ -365,13 +365,13 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
     let surface = texture(&r, size);
     let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
     for (backdrop, rule, want) in [
-        ([200, 40, 30], LIGHT, [218, 85, 71]),
-        ([30, 40, 220], LIGHT, [88, 126, 241]),
+        ([200, 40, 30], LIGHT, [228, 73, 58]),
+        ([30, 40, 220], LIGHT, [97, 121, 248]),
         ([255, 255, 255], LIGHT, [255, 255, 255]),
-        ([230, 220, 200], DARK, [153, 147, 136]),
-        ([200, 40, 30], [0.302748, 0.32, 0.32, 0.0438], [228, 105, 90]),
-        ([230, 220, 200], [0.302748, 0.32, 0.32, 0.0438], [215, 206, 188]),
-        ([230, 220, 200], [0.985383, -0.32, 0.32, -0.0149], [148, 143, 132]),
+        ([230, 220, 200], DARK, [151, 147, 140]),
+        ([200, 40, 30], [0.302748, 0.32, 0.32, 0.0438], [242, 91, 75]),
+        ([230, 220, 200], [0.302748, 0.32, 0.32, 0.0438], [214, 206, 189]),
+        ([230, 220, 200], [0.985383, -0.32, 0.32, -0.0149], [146, 143, 136]),
     ] {
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
         presenter.set_backdrop(&r, &[region([16., 8., 96., 48.], [12.; 4]).with_contrast(rule, PROBED)], Default::default(), false);
@@ -415,22 +415,28 @@ fn a_chroma_cut_greys_glass_alike_whether_precomputed_or_per_pixel() {
     let size = [128, 64];
     let r = document(size);
     let surface = texture(&r, size);
-    let surround = [230u8, 180, 60].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
-    let centre = |cut: f32, larger: usize| {
-        let regions: Vec<_> = std::iter::once(region([16., 8., 96., 48.], [12.; 4]).with_contrast(LIGHT, [0.6, 1., cut, 0.]))
+    let page = |surround: [u8; 3], rule: [f32; 4], options: [f32; 4], larger: usize| {
+        let surround = surround.map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+        let regions: Vec<_> = std::iter::once(region([16., 8., 96., 48.], [12.; 4]).with_contrast(rule, options))
             .chain((0..larger).map(|i| region([200., 0., 400., 400.], [8.; 4]).with_contrast(LIGHT, [0.6 + 0.01 * i as f32, 1., 0., 0.])))
             .collect();
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
         presenter.set_backdrop(&r, &regions, Default::default(), false);
         pollster::block_on(presenter.prepare(&r)).unwrap();
         presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
-        crate::layer_tests::page_bytes(&r, &surface)[((32 * size[0] + 64) * 4) as usize..][..3].to_vec()
+        crate::layer_tests::page_bytes(&r, &surface)
     };
+    let centre = |bytes: Vec<u8>| bytes[((32 * size[0] + 64) * 4) as usize..][..3].to_vec();
     let spread = |rgb: &[u8]| f32::from(rgb.iter().max().unwrap() - rgb.iter().min().unwrap());
-    let full = centre(0., 0);
-    let [precomputed, per_pixel] = [0, BODY_LAYERS].map(|larger| centre(0.65, larger));
+    let full = centre(page([230, 180, 60], LIGHT, [0.6, 1., 0., 0.], 0));
+    let [precomputed, per_pixel] = [0, BODY_LAYERS].map(|larger| centre(page([230, 180, 60], LIGHT, [0.6, 1., 0.65, 0.], larger)));
     assert!(spread(&precomputed) < 0.5 * spread(&full), "a cut keeps under half the colour: {precomputed:?} from {full:?}");
     assert!(precomputed.iter().zip(&per_pixel).all(|(a, b)| a.abs_diff(*b) <= 2), "precomputed {precomputed:?}, per pixel {per_pixel:?}");
+    for larger in [0, BODY_LAYERS] {
+        let cream = page([240, 190, 90], [0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04], larger);
+        let interior = (16..48).flat_map(|y| (32..96).map(move |x| ((y * size[0] + x) * 4) as usize));
+        assert!(interior.clone().any(|i| cream[i] < 255), "cream on light panel glass flattens against the edge beside {larger} larger rules: {:?}", centre(cream.clone()));
+    }
 }
 
 #[test]

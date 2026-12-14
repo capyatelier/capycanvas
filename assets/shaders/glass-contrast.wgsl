@@ -1,6 +1,9 @@
 const GLASS_CONTRAST_L: vec3<f32> = vec3<f32>(0.2104542553, 0.7936177850, -0.0040720468);
 const GLASS_CONTRAST_A: vec3<f32> = vec3<f32>(1.9779984951, -2.4285922050, 0.4505937099);
 const GLASS_CONTRAST_B: vec3<f32> = vec3<f32>(0.0259040371, 0.7827717662, -0.8086757660);
+const GLASS_CONTRAST_GAMUT_KNEE: f32 = 0.8;
+const GLASS_CONTRAST_GAMUT_LIMIT: f32 = 0.95;
+const GLASS_CONTRAST_MAX_GAIN: f32 = 1.5;
 
 fn glass_contrast_roots(linear_srgb: vec3<f32>) -> vec3<f32> {
     let rgb = clamp(linear_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
@@ -79,16 +82,6 @@ fn glass_contrast_fixed_direction(rule: vec4<f32>, kind: f32) -> f32 {
     return 0.0;
 }
 
-fn glass_contrast_clears(rgb: vec3<f32>, rule: vec4<f32>) -> bool {
-    let edge = rule.x + glass_contrast_side(rule) * abs(rule.y);
-    if rule.y > 0.0 {
-        let low = (edge + 0.0040720468) / 1.0040720403;
-        return min(min(rgb.r, rgb.g), rgb.b) >= low * low * low;
-    }
-    let high = max(edge, 0.0) / 1.0040720403;
-    return max(max(rgb.r, rgb.g), rgb.b) <= high * high * high;
-}
-
 fn glass_contrast_direction(spread: GlassContrastSpread, rule: vec4<f32>, limit: f32) -> f32 {
     if rule.w == 0.0 || spread.low > spread.high {
         return 0.0;
@@ -106,27 +99,22 @@ fn glass_contrast_direction(spread: GlassContrastSpread, rule: vec4<f32>, limit:
 }
 
 fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: f32, chroma_cut: f32, direction: f32, limit: f32) -> vec3<f32> {
-    let rgb = clamp(linear_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
-    if direction == 0.0 && chroma_cut == 0.0 && glass_contrast_clears(rgb, rule) {
-        return rgb;
-    }
-    let roots = glass_contrast_roots(rgb);
+    let roots = glass_contrast_roots(linear_srgb);
     let base = dot(roots, GLASS_CONTRAST_L);
     let side = glass_contrast_side(rule);
-    let own = side * (base - rule.x);
-    var depth = max(own, abs(rule.y));
+    var depth = glass_contrast_resting(base, rule);
     if direction != 0.0 {
         depth = glass_contrast_moved(depth, rule, direction > 0.0, limit);
     }
-    if depth == own && chroma_cut == 0.0 {
-        return rgb;
-    }
     let lightness = rule.x + side * depth;
-    let keep = min(clamp(1.0 - abs(lightness - base) / chroma_falloff, 0.0, 1.0), 1.0 - chroma_cut);
+    let ratio = lightness / max(base, 1e-4);
+    let keep = min(clamp(1.0 - abs(lightness - base) / chroma_falloff, 0.0, 1.0), 1.0 - chroma_cut) * min(ratio, GLASS_CONTRAST_MAX_GAIN) * min(0.5 + 0.5 * ratio, 1.0);
     let a = dot(roots, GLASS_CONTRAST_A) * keep;
     let b = dot(roots, GLASS_CONTRAST_B) * keep;
     let grey = vec3<f32>(lightness * lightness * lightness);
     let reach = glass_contrast_linear(lightness, a, b) - grey;
     let room = select(grey / max(-reach, vec3<f32>(1e-6)), (vec3<f32>(1.0) - grey) / max(reach, vec3<f32>(1e-6)), reach > vec3<f32>(0.0));
-    return clamp(grey + reach * clamp(min(min(room.x, room.y), room.z), 0.0, 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
+    let fit = min(min(room.x, room.y), room.z);
+    let over = max(1.0 - GLASS_CONTRAST_GAMUT_KNEE * fit, 0.0);
+    return clamp(grey + reach * (1.0 - over * over / (over + (GLASS_CONTRAST_GAMUT_LIMIT - GLASS_CONTRAST_GAMUT_KNEE) * fit)), vec3<f32>(0.0), vec3<f32>(1.0));
 }

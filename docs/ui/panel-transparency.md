@@ -99,8 +99,12 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
   - Each pixel keeps the backdrop's hue. Its OKLab lightness moves just far
     enough from the text's to keep the level's gap: light .21, .32 and .44
     for High, Medium and Low, dark .26, .32 and .40.
-  - Chroma fades as the lightness moves, reaching grey after 0.6. Colors
-    outside sRGB lose chroma until they fit.
+  - Each pixel keeps the backdrop's chroma for its lightness, fading it by
+    half as much again as the glass darkens it, raising it at most one and
+    a half times as the glass lightens it, and fading to grey once the
+    lightness moves 0.6. Colors ease off from four fifths of the way to the
+    edge of sRGB and stop at .95 of it, so the strongest never flatten
+    against it.
   - Hover steps a title-bar control's whole body toward the text, and the
     switcher well steps away from it, by fixed amounts that give the hover and
     tab bar colors over the base. One direction holds for the whole control: it
@@ -113,11 +117,12 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     always in that direction, so they take no probes and repaint only the
     damaged part.
   - Panel bodies and selected tabs stay within .10, .06 and .02 of their
-    color's lightness for High, Medium and Low, and keep at most .50, .35 and
-    .16 of the artwork's chroma. Tab strips and hovered tabs show more of it:
-    .20, .14 and .08 on the side away from the panel, and .80, .65 and .40 of
-    its chroma. Panels stop .04 short of white and black, so bright color
-    behind them stays tinted.
+    color's lightness for High, Medium and Low. Dark glass keeps at most .50,
+    .35 and .16 of that chroma; light glass keeps one and a half times as
+    much, up to all of it. Tab strips and hovered tabs show more: .20, .14
+    and .08 on the side away from the panel, and .80, .65 and .40 of the
+    chroma on dark glass. Panels stop .04 short of white and black, so
+    bright color behind them stays tinted.
   - Hovered and selected panel tabs each stay at least as far from their tab
     strip as over the base at every lightness behind them, through a floor
     and a cap on each.

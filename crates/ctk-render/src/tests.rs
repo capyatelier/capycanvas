@@ -2525,13 +2525,13 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
     let mut driver = CompositorDriver::new(&device, &queue, renderer);
     let (light, dark) = (contrast(0.302748, Lighter, None), contrast(0.985383, Darker, None));
     for (sample, rule, want) in [
-        ([200, 40, 30], light, [218, 85, 71]),
-        ([30, 40, 220], light, [88, 126, 241]),
+        ([200, 40, 30], light, [229, 73, 59]),
+        ([30, 40, 220], light, [98, 121, 248]),
         ([255, 255, 255], light, [255, 255, 255]),
-        ([230, 220, 200], dark, [153, 147, 136]),
-        ([200, 40, 30], contrast(0.302748, Lighter, Some((0.0438, TowardInk))), [228, 105, 90]),
-        ([230, 220, 200], contrast(0.302748, Lighter, Some((0.0438, TowardInk))), [215, 206, 188]),
-        ([230, 220, 200], contrast(0.985383, Darker, Some((0.0149, AwayFromInk))), [148, 143, 132]),
+        ([230, 220, 200], dark, [151, 148, 140]),
+        ([200, 40, 30], contrast(0.302748, Lighter, Some((0.0438, TowardInk))), [242, 91, 76]),
+        ([230, 220, 200], contrast(0.302748, Lighter, Some((0.0438, TowardInk))), [215, 206, 189]),
+        ([230, 220, 200], contrast(0.985383, Darker, Some((0.0149, AwayFromInk))), [146, 143, 136]),
         ([255, 255, 255], ctk_scene::GlassContrast { headroom: 0.0823, step: Some(ctk_scene::ContrastStep { magnitude: 0.1635, prefer: AwayFromInk, fixed: true }), ..light }, [228; 3]),
         ([255, 255, 255], ctk_scene::GlassContrast { headroom: 0.0823, step: Some(ctk_scene::ContrastStep { magnitude: 0., prefer: AwayFromInk, fixed: true }), ..light }, [228; 3]),
     ] {
@@ -2565,6 +2565,45 @@ fn contrast_glass_keeps_only_its_share_of_the_backdrop_colour() {
     };
     let [full, cut] = [spread(0.), spread(0.65)];
     assert!(full > 150. && cut < 0.5 * full, "a cut keeps under half the colour: {cut} of {full}");
+}
+
+#[test]
+fn panel_glass_colour_is_stronger_on_light_glass_and_never_flattens_or_jumps() {
+    use ctk_scene::{ContrastSide::*, StepDirection::*};
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let saturation = |rgb: [u8; 4]| {
+        let linear = rgb.map(|v| { let v = f32::from(v) / 255.; if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) } });
+        let lms = [[0.4122215, 0.5363325, 0.051446], [0.2119035, 0.6806995, 0.107397], [0.0883025, 0.2817188, 0.6299787]]
+            .map(|row| (row[0] * linear[0] + row[1] * linear[1] + row[2] * linear[2]).cbrt());
+        let lab = [[0.2104543, 0.7936178, -0.004072], [1.9779985, -2.4285922, 0.4505937], [0.025904, 0.7827718, -0.8086758]]
+            .map(|row| row[0] * lms[0] + row[1] * lms[1] + row[2] * lms[2]);
+        (lab[0], lab[1].hypot(lab[2]) / lab[0])
+    };
+    let mut glass = |artwork: [u8; 4], rule: ctk_scene::GlassContrast| {
+        queue.write_texture(blur.as_image_copy(), &artwork.repeat(16), wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(16), rows_per_image: None }, blur.size());
+        let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+        list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::MovingOwnsBlur, [0.5, 0.5, 0.5, 1.], rule));
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+        readback_rgba8(&device, &queue, &texture, extent)
+    };
+    let stepped = |rule, chroma_cut| ctk_scene::GlassContrast { chroma_cut, step: Some(ctk_scene::ContrastStep { magnitude: 0.1, prefer: AwayFromInk, fixed: true }), ..rule };
+    let [light_rule, dark_rule] = [stepped(contrast(0.302748, Lighter, None), 0.475), stepped(contrast(0.985383, Darker, None), 0.65)];
+    let sand = [230, 200, 110, 255];
+    let [(light_l, light), (dark_l, dark)] = [light_rule, dark_rule].map(|rule| saturation(px_at(&glass(sand, rule), extent[0], 32, 32)));
+    assert!(light_l > 0.9 && dark_l < 0.6, "the rules land far apart: {light_l} and {dark_l}");
+    assert!((1.5..2.2).contains(&(light / dark)), "light glass shows {light} colour per lightness, dark glass {dark}");
+    let panel = ctk_scene::GlassContrast { floor: 0.583357, headroom: 0.04, chroma_cut: 0.475, step: Some(ctk_scene::ContrastStep { magnitude: 0.163502, prefer: AwayFromInk, fixed: true }), ..contrast(0.302748, Lighter, None) };
+    let cream = glass([240, 190, 90, 255], panel);
+    assert!(cream.chunks(4).any(|px| px[0] < 255) && saturation(px_at(&cream, extent[0], 32, 32)).1 > 0.03, "cream on light panel glass flattens against the edge of the range: {:?}", px_at(&cream, extent[0], 32, 32));
+    let dark_panel = ctk_scene::GlassContrast { floor: 0.550084, headroom: 0.315299, chroma_cut: 0.65, step: Some(ctk_scene::ContrastStep { magnitude: 0.054207, prefer: TowardInk, fixed: true }), ..contrast(0.985383, Darker, None) };
+    let [black, blue] = [[0, 0, 0, 255], [0, 0, 1, 255]].map(|artwork| px_at(&glass(artwork, dark_panel), extent[0], 32, 32));
+    assert!(black.iter().zip(blue).all(|(a, b)| a.abs_diff(b) <= 8), "the faintest blue tint lifts into a strong blue on dark panel glass: {black:?} and {blue:?}");
 }
 
 #[test]

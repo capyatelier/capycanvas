@@ -66,6 +66,7 @@ const CHROMA_FALLOFF: f32 = 0.6;
 const HOVER_STEP: [f32; 2] = [0.0438, 0.0765];
 const SWITCHER_STEP: [f32; 2] = [0.0812, 0.0199];
 const END_MARGIN: f32 = 0.04;
+const LIGHT_CHROMA_SHARE: f32 = 1.5;
 
 struct Shading {
     panel_reach: f32,
@@ -210,6 +211,7 @@ impl GlassPalette {
                 let separation = (panel_toward + switcher).abs();
                 let [panel, strip] = [resting - panel_toward, resting + switcher];
                 let Shading { panel_reach, strip_reach, panel_chroma_cut, strip_chroma_cut } = transparency.shading();
+                let [panel_chroma_cut, strip_chroma_cut] = [panel_chroma_cut, strip_chroma_cut].map(|cut| if dark { cut } else { (1. - (1. - cut) * LIGHT_CHROMA_SHARE).max(0.) });
                 let (strip_floor, panel_floor, strip_cap, panel_cap) = if panel < strip {
                     let panel_floor = (panel - panel_reach).max(CONTRAST_FLOOR);
                     let panel_cap = (panel + panel_reach).min(limit - separation.max(END_MARGIN));
@@ -396,6 +398,16 @@ mod tests {
                 assert!(c.panel_chroma_cut > c.strip_chroma_cut && limit - c.panel_headroom - c.panel_floor < limit - c.strip_headroom - c.strip_floor,
                     "{theme:?} {transparency:?}: panels show less of the painting than their strips");
                 assert!(c.panel_headroom >= END_MARGIN, "{theme:?} {transparency:?}: panels stop short of white and black, so bright colour behind them stays tinted");
+                let cuts = match (c.lighter, transparency) {
+                    (false, Transparency::Low) => [0.84, 0.6],
+                    (false, Transparency::Medium) => [0.65, 0.35],
+                    (false, _) => [0.5, 0.2],
+                    (true, Transparency::Low) => [0.76, 0.4],
+                    (true, Transparency::Medium) => [0.475, 0.025],
+                    (true, _) => [0.25, 0.],
+                };
+                assert!([c.panel_chroma_cut, c.strip_chroma_cut].iter().zip(cuts).all(|(got, want)| (got - want).abs() < 1e-5),
+                    "{theme:?} {transparency:?}: light glass keeps one and a half times dark glass's share of the colour: {:?}", [c.panel_chroma_cut, c.strip_chroma_cut]);
                 let separation = (strip(own) - panel(own)).abs();
                 for depth in (0..=100).map(|i| c.gap + (limit - c.gap) * i as f32 / 100.) {
                     assert!((strip(depth) - panel(depth)).abs() >= separation - 1e-5,

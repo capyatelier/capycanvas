@@ -3494,17 +3494,35 @@ Pan and pinch miss 60 fps on both builds. Raw runs:
 Measured 2026-12-13 on TCL TAB 11 Gen 2: control `a02dbac217` → candidate: this
 change on `a02dbac217`, dev-perf APKs, ABBA, thermal status 0, Medium
 transparency, light theme. The rapid pinch is `GateInput pinch`, about two
-cycles a second. GPU times come from the viewport probe at mask 0, with the
+cycles a second. Stock rows open `capy-tier-12mp.jpg` as a drawing with one
+empty layer, Hand tool, Fit at 14%, Navigator and Diagnostics closed. Probe
+rows use the viewport probe at mask 0 on `Tier-24MP.capy`, Pencil tool,
 Navigator and Diagnostics open.
 
 | Row | Control → candidate |
 | --- | ---: |
-| Rapid pinch at Fit, Navigator and Diagnostics closed, presents/s | 58.38 → 58.68 |
-| Rapid pinch with Navigator and Diagnostics open, presents/s | 51.28 → 55.39 |
-| GPU ms per frame reusing the blur, median | 12.76 → 10.59 |
-| GPU ms per frame recomputing the blur, median | 16.25 → 14.01 |
+| Stock rapid pinch, presents/s | 58.38 → 58.68 |
+| Probe rapid pinch, presents/s | 51.28 → 55.39 |
+| Probe GPU ms per frame reusing the blur, median | 12.76 → 10.59 |
+| Probe GPU ms per frame recomputing the blur, median | 16.25 → 14.01 |
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/sol-dither/revised/`.
+
+## Contrast glass color model
+
+Measured 2026-12-14 on TCL TAB 11 Gen 2: control `a7216045bb` → candidate:
+this change on `a7216045bb` before its gain cap, one `min` per pixel less,
+dev-perf APKs, ABBA, thermal status 0, Medium transparency, light theme, in
+the scenes of the dither rows above.
+
+| Row | Control → candidate |
+| --- | ---: |
+| Stock rapid pinch, presents/s | 58.79 → 58.78 |
+| Probe rapid pinch, presents/s | 54.78 → 55.19 |
+| Probe GPU ms per frame reusing the blur, median | 10.68 → 10.55 |
+| Probe GPU ms per frame recomputing the blur, median | 14.09 → 14.21 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/sol-dither/colour6/`.
 
 ## Color Balance as per-channel Levels
 

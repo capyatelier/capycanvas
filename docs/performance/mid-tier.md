@@ -2492,8 +2492,9 @@ Pan and pinch miss 90 fps on both builds. Raw runs:
 Measured 2026-12-13 on XP-Pen MNP1095 (MovinkPad 11's Mali-G57; MovinkPad 11
 was in use): control `a02dbac217` → candidate: this change on `a02dbac217`,
 dev-perf APKs, ABBA with six gestures per build, thermal status 0, Medium
-transparency, light theme, tier photo at Fit, Navigator closed. Rapid pinch
-(`GateInput pinch`, about two cycles a second): 88.19 → 87.59 presents/s.
+transparency, light theme, `capy-tier-24mp.jpg` opened as a drawing with one
+empty layer, Hand tool, Fit, Navigator closed. Rapid pinch (`GateInput
+pinch`, about two cycles a second): 88.19 → 87.59 presents/s.
 Raw runs: `/mnt/localssd/titlebar-glass/r2/sol-dither/revised/stock/`.
 
 ## Canvas frame pacing
