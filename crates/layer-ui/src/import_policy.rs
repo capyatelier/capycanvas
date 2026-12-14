@@ -437,7 +437,7 @@ pub fn read_import_with_decoder<R:Read+Seek>(
         cancelled,
         move |r, l, c| decode(r, l, c).map(PhotoDecoded::Single),
         package_backing,
-        layer_psd::import_psd_reader,
+        |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
     )
 }
 #[expect(clippy::too_many_arguments,reason="The decoder supplies transport while import policy stays shared")]
@@ -457,7 +457,7 @@ pub fn read_import_with_layered_decoder<R:Read+Seek>(
         cancelled,
         move |r, l, c| decode(r, l, c).map(PhotoDecoded::Layered),
         package_backing,
-        layer_psd::import_psd_reader,
+        |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
     )
 }
 pub fn read_import_backing(
@@ -591,7 +591,7 @@ fn read_import_input<R:Read+Seek>(
     cancelled:&AtomicBool,
     decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<PhotoDecoded,String>,
     spool_master:impl FnOnce(&mut BufReader<SniffedReader<R>>,u64,&AtomicBool)->Result<layer_core::package::ImmutableBacking,String>,
-    open_psd:impl FnOnce(BufReader<SniffedReader<R>>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
+    open_psd:impl FnOnce(&mut BufReader<SniffedReader<R>>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
 ) -> Result<ImportOutcome, String> {
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("Image import cancelled".into());
@@ -603,8 +603,35 @@ fn read_import_input<R:Read+Seek>(
         return read_import_backing(backing, intent, policy, name, project_limits, photo_limits, cancelled);
     }
     let procreate = zip && layer_psd::is_procreate(&mut reader);
-    let source = ImportSource::identify(&reader.get_ref().head, procreate, intent)?;
+    let layered_tiff = intent == ImportIntent::Open
+        && layer_psd::sniff_tiff(&reader.get_ref().head)
+        && layer_psd::is_layered_tiff(&mut reader, cancelled);
+    if cancelled.load(std::sync::atomic::Ordering::Acquire) {
+        return Err("Image import cancelled".into());
+    }
+    let mut source = ImportSource::identify(&reader.get_ref().head, procreate || layered_tiff, intent)?;
     if let Some(backing)=&input.backing {source.admit_input_bytes(backing.byte_len(),project_limits,photo_limits)?;}
+    let mut psd_outcome = None;
+    if source == ImportSource::Psd && intent != ImportIntent::Place {
+        let mut psd_limits = layer_psd::PsdImportLimits {
+            project: project_limits,
+            memory_budget: Some(layer_core::MemoryBudget::process()),
+            ..layer_psd::PsdImportLimits::default()
+        };
+        let limit = source.input_bytes_limit(project_limits, photo_limits);
+        psd_limits.max_file_bytes = psd_limits.max_file_bytes.min(limit);
+        match open_psd(&mut reader, name.as_ref(), &psd_limits, cancelled) {
+            Ok(outcome) => psd_outcome = Some(outcome),
+            Err(layer_psd::PsdImportError::NotPsd) if layered_tiff => {
+                reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+                source = ImportSource::Photo;
+                if let Some(backing) = &input.backing {
+                    source.admit_input_bytes(backing.byte_len(), project_limits, photo_limits)?;
+                }
+            }
+            Err(err) => return Err(crate::import_report::encode_psd_import_error(&err, false)),
+        }
+    }
     let mut native = None;
     let mut saved_composite = None;
     let mut psd_source_name = None;
@@ -658,14 +685,14 @@ fn read_import_input<R:Read+Seek>(
             }
         }
         ImportSource::Psd => {
-            let mut psd_limits = layer_psd::PsdImportLimits {
-                project: project_limits,
-                memory_budget: Some(layer_core::MemoryBudget::process()),
-                ..layer_psd::PsdImportLimits::default()
-            };
-            let limit = source.input_bytes_limit(project_limits, photo_limits);
-            psd_limits.max_file_bytes = psd_limits.max_file_bytes.min(limit);
             if intent == ImportIntent::Place {
+                let mut psd_limits = layer_psd::PsdImportLimits {
+                    project: project_limits,
+                    memory_budget: Some(layer_core::MemoryBudget::process()),
+                    ..layer_psd::PsdImportLimits::default()
+                };
+                let limit = source.input_bytes_limit(project_limits, photo_limits);
+                psd_limits.max_file_bytes = psd_limits.max_file_bytes.min(limit);
                 let composite = layer_psd::import_psd_flattened_image_from_reader(&mut reader, &psd_limits, cancelled)
                     .map_err(|err| crate::import_report::encode_psd_import_error(&err, true))?;
                 let stem = name.rsplit_once('.').map_or(name.as_ref(), |(stem, _)| stem);
@@ -673,8 +700,7 @@ fn read_import_input<R:Read+Seek>(
                 document.reserve_import()?;
                 document
             } else {
-                let outcome = open_psd(reader, name.as_ref(), &psd_limits, cancelled)
-                    .map_err(|err| crate::import_report::encode_psd_import_error(&err, false))?;
+                let outcome = psd_outcome.ok_or_else(|| crate::import_report::PSD_ERROR_DAMAGED.to_owned())?;
                 saved_composite = outcome.saved_composite;
                 psd_source_name = Some(name.to_string());
                 outcome.document
@@ -1961,7 +1987,7 @@ mod tests {
                     cancel,
                 )
             },
-            layer_psd::import_psd_reader,
+            |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
         )
         .err()
         .expect("streamed .capy open exceeding reserved space must fail");
@@ -2010,7 +2036,7 @@ mod tests {
                     cancel,
                 )
             },
-            layer_psd::import_psd_reader,
+            |r, n, l, c| layer_psd::import_psd_reader(r, n, l, c),
         )
         .expect("streamed .capy within reserved space must open");
         let ImportOutcome::Editable(imported) = ok_outcome else {
@@ -2381,5 +2407,234 @@ mod tests {
         assert!(incompat_imported.interpret(rgb_icc).is_err());
         assert_eq!(incompat_imported.project.composition().color.space, before_space);
         assert!(incompat_imported.interpretation_required(ask).is_some());
+    }
+
+    #[test]
+    fn layered_tiff_open_place_fallback_and_dng_refusal() {
+        use layer_psd::tiff_layered::test_support::{
+            test_corrupt_layered_tiff_sample, test_dng_with_isd_sample, test_layered_tiff_sample,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cancel = AtomicBool::new(false);
+        let layered = test_layered_tiff_sample();
+        let photo_calls = AtomicUsize::new(0);
+        let opened = read_import_with_decoder(
+            std::io::Cursor::new(&layered),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("Scene.tiff"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &cancel,
+            |r, l, c| {
+                photo_calls.fetch_add(1, Ordering::Relaxed);
+                read_photo_reserved(r, l, c)
+            },
+        )
+        .unwrap();
+        let ImportOutcome::Editable(imported) = opened else {
+            panic!("expected editable layered TIFF");
+        };
+        assert_eq!(photo_calls.load(Ordering::Relaxed), 0);
+        assert_eq!(imported.source, ImportSource::Psd);
+        assert_eq!(imported.project.scene().order().len(), 2);
+        assert!(imported.project.import_report().is_some_and(|r| !r.is_clean()));
+
+        let placed = read_import_with_decoder(
+            std::io::Cursor::new(&layered),
+            ImportIntent::Place,
+            PhotoOpenPolicy::default(),
+            Arc::from("Scene.tiff"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &cancel,
+            |r, l, c| {
+                photo_calls.fetch_add(1, Ordering::Relaxed);
+                read_photo_reserved(r, l, c)
+            },
+        )
+        .unwrap();
+        let ImportOutcome::Editable(placed_doc) = placed else {
+            panic!("expected editable placed TIFF");
+        };
+        assert_eq!(photo_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(placed_doc.source, ImportSource::Photo);
+        assert_eq!(placed_doc.project.scene().order().len(), 1);
+
+        let corrupt = test_corrupt_layered_tiff_sample();
+        let fallback = read_import_with_decoder(
+            std::io::Cursor::new(&corrupt),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("Corrupt.tiff"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &cancel,
+            |r, l, c| {
+                photo_calls.fetch_add(1, Ordering::Relaxed);
+                read_photo_reserved(r, l, c)
+            },
+        )
+        .unwrap();
+        let ImportOutcome::Editable(fallback_doc) = fallback else {
+            panic!("expected flat photo fallback");
+        };
+        assert_eq!(photo_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(fallback_doc.source, ImportSource::Photo);
+        assert_eq!(fallback_doc.project.scene().order().len(), 1);
+
+        let dng = test_dng_with_isd_sample();
+        let err = read_import_with_decoder(
+            std::io::Cursor::new(&dng),
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("Shot.dng"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &cancel,
+            read_photo_reserved,
+        )
+        .err()
+        .expect("DNG must be refused as camera raw");
+        assert_eq!(err, layer_color::photo::CAMERA_RAW_UNSUPPORTED);
+    }
+
+    #[test]
+    fn layered_tiff_damaged_channel_falls_back_to_composite() {
+        use layer_psd::tiff_layered::test_support::test_damaged_channel_layered_tiff_sample;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let cancel = AtomicBool::new(false);
+        for damage_all in [false, true] {
+            let damaged = test_damaged_channel_layered_tiff_sample(damage_all);
+            let photo_calls = AtomicUsize::new(0);
+            let opened = read_import_with_decoder(
+                std::io::Cursor::new(&damaged),
+                ImportIntent::Open,
+                PhotoOpenPolicy::default(),
+                Arc::from("Damaged.tiff"),
+                ProjectLimits::default(),
+                photo_limits(),
+                &cancel,
+                |r, l, c| {
+                    photo_calls.fetch_add(1, Ordering::Relaxed);
+                    read_photo_reserved(r, l, c)
+                },
+            )
+            .unwrap();
+            let ImportOutcome::Editable(imported) = opened else {
+                panic!("expected flat photo fallback on damaged layer channel");
+            };
+            assert_eq!(photo_calls.load(Ordering::Relaxed), 1);
+            assert_eq!(imported.source, ImportSource::Photo);
+            assert_eq!(imported.project.scene().order().len(), 1);
+        }
+    }
+
+    #[test]
+    fn layered_tiff_cancel_stops_probe() {
+        use layer_psd::tiff_layered::test_support::test_multipage_probe_tiff;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CancelAfterChunkReader {
+            inner: std::io::Cursor<Vec<u8>>,
+            cancel: Arc<AtomicBool>,
+            reads_after_cancel: Arc<AtomicUsize>,
+        }
+        impl Read for CancelAfterChunkReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.cancel.load(Ordering::Acquire) {
+                    self.reads_after_cancel.fetch_add(1, Ordering::Relaxed);
+                }
+                let n = self.inner.read(buf)?;
+                if n >= 4096 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CancelAfterChunkReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+
+        let probe_cancel = Arc::new(AtomicBool::new(false));
+        let reads_after = Arc::new(AtomicUsize::new(0));
+        let reader = CancelAfterChunkReader {
+            inner: std::io::Cursor::new(test_multipage_probe_tiff(64)),
+            cancel: Arc::clone(&probe_cancel),
+            reads_after_cancel: Arc::clone(&reads_after),
+        };
+        let err = read_import(
+            reader,
+            ImportIntent::Open,
+            PhotoOpenPolicy::default(),
+            Arc::from("Pages.tiff"),
+            ProjectLimits::default(),
+            photo_limits(),
+            &probe_cancel,
+        )
+        .err()
+        .expect("cancelled TIFF probe must fail");
+        assert!(err.to_ascii_lowercase().contains("cancel"), "{err}");
+        assert_eq!(reads_after.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn layered_tiff_over_budget_and_bad_signature_fall_back_to_composite() {
+        use layer_psd::tiff_layered::test_support::tiff_from_psd;
+        use psd_format::{Compression, LayerSpec, PixelData, PsdBuilder};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut builder = PsdBuilder::new(256, 256).compression(Compression::Raw);
+        for i in 0..4 {
+            builder.push_layer(LayerSpec::new(
+                format!("Layer {i}"),
+                0,
+                0,
+                256,
+                256,
+                PixelData::Rgba8([0, 255, 0, 255].repeat(256 * 256)),
+            ));
+        }
+        let valid_tiff = tiff_from_psd(&builder.to_bytes().unwrap(), true, None, None);
+        let cancel = AtomicBool::new(false);
+        let tags = layer_color::photo::scan_layered_tiff(&mut std::io::Cursor::new(&valid_tiff), &cancel)
+            .unwrap()
+            .unwrap();
+        let (isd_off, isd_len) = tags.image_source_data;
+        let mut bad_sig_tiff = valid_tiff.clone();
+        bad_sig_tiff[isd_off as usize] = 0;
+
+        let tight_project = ProjectLimits {
+            raster_bytes: isd_len * 2,
+            ..ProjectLimits::default()
+        };
+        for (name, bytes) in [("OverBudget.tiff", valid_tiff), ("BadSig.tiff", bad_sig_tiff)] {
+            let photo_calls = AtomicUsize::new(0);
+            let opened = read_import_with_decoder(
+                std::io::Cursor::new(&bytes),
+                ImportIntent::Open,
+                PhotoOpenPolicy::default(),
+                Arc::from(name),
+                tight_project,
+                photo_limits(),
+                &cancel,
+                |r, l, c| {
+                    photo_calls.fetch_add(1, Ordering::Relaxed);
+                    read_photo_reserved(r, l, c)
+                },
+            )
+            .unwrap_or_else(|e| panic!("{name}: expected flat fallback, got {e}"));
+            let ImportOutcome::Editable(imported) = opened else {
+                panic!("{name}: expected editable photo fallback");
+            };
+            assert_eq!(photo_calls.load(Ordering::Relaxed), 1, "{name}");
+            assert_eq!(imported.source, ImportSource::Photo, "{name}");
+            assert_eq!(imported.project.composition().size, [256, 256], "{name}");
+            assert_eq!(imported.project.scene().order().len(), 1, "{name}");
+        }
     }
 }

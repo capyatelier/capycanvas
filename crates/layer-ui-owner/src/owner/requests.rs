@@ -2295,27 +2295,28 @@ pub(super) async fn open_file_async(
     require_worker_for_layered: bool,
     yielder: ctk_runtime::platform::TurnYielder,
 ) -> Result<Opened, String> {
-    let source = if require_worker_for_layered || psd_worker.is_some() {
+    let (mut source, layered_tiff) = if require_worker_for_layered || psd_worker.is_some() {
         let prefix = file.read_prefix(layer_psd::procreate::SNIFF_PREFIX_BYTES).await.map_err(|e| e.to_string())?;
         let procreate = match psd_worker::is_procreate_file_async(&file, &prefix, psd_worker.as_ref()).await {
             Outcome::Done(procreate) => procreate,
             Outcome::Cancelled => return Err("The file was not opened".into()),
             Outcome::Failed(error) => return Err(error),
         };
-        layer_ui::ImportSource::identify(&prefix, procreate, layer_ui::ImportIntent::Open).ok()
+        let layered_tiff = !procreate
+            && match psd_worker::is_layered_tiff_file_async(&file, &prefix, psd_worker.as_ref(), control.cancellation_flag()).await {
+                Outcome::Done(layered) => layered,
+                Outcome::Cancelled => return Err("The file was not opened".into()),
+                Outcome::Failed(_) => false,
+            };
+        (
+            layer_ui::ImportSource::identify(&prefix, procreate || layered_tiff, layer_ui::ImportIntent::Open).ok(),
+            layered_tiff,
+        )
     } else {
-        None
+        (None, false)
     };
-    if let (Some(layer_ui::ImportSource::Photo), Some(lane)) = (source, &psd_worker) {
-        let req = psd_worker::encode_picture_request(&open_name(&file, localization), policy)?;
-        return match lane.call_file(psd_worker::picture_package_file_worker_job, req, psd_worker::worker_input_file(&file)).await {
-            Outcome::Done(output) => psd_worker::decode_picture_open_response_async(output, policy, ask, control, yielder).await,
-            Outcome::Cancelled => Err("The file was not opened".into()),
-            Outcome::Failed(error) => Err(error),
-        };
-    }
     if source == Some(layer_ui::ImportSource::Psd) {
-        let Some(lane) = psd_worker else {
+        let Some(lane) = psd_worker.as_ref() else {
             return Err(localization.text(layer_ui::MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE).to_string());
         };
         let source_name = if file.name().is_empty() {
@@ -2325,12 +2326,23 @@ pub(super) async fn open_file_async(
         };
         let req = psd_worker::encode_open_request(&source_name)?;
         let input_file = psd_worker::worker_input_file(&file);
-        return match lane.call_file(psd_worker::psd_open_file_worker_job, req, input_file).await {
+        match lane.call_file(psd_worker::psd_open_file_worker_job, req, input_file).await {
             Outcome::Done(output) => {
-                psd_worker::decode_open_response_async(output, source_name, control, yielder)
+                return psd_worker::decode_open_response_async(output, source_name, control, yielder)
                     .await
-                    .map(|drawing| Opened::Drawing(Box::new(drawing)))
+                    .map(|drawing| Opened::Drawing(Box::new(drawing)));
             }
+            Outcome::Cancelled => return Err("The file was not opened".into()),
+            Outcome::Failed(error) if layered_tiff && error == psd_worker::LAYERED_TIFF_FALLBACK => {
+                source = Some(layer_ui::ImportSource::Photo);
+            }
+            Outcome::Failed(error) => return Err(error),
+        }
+    }
+    if let (Some(layer_ui::ImportSource::Photo), Some(lane)) = (source, &psd_worker) {
+        let req = psd_worker::encode_picture_request(&open_name(&file, localization), policy)?;
+        return match lane.call_file(psd_worker::picture_package_file_worker_job, req, psd_worker::worker_input_file(&file)).await {
+            Outcome::Done(output) => psd_worker::decode_picture_open_response_async(output, policy, ask, control, yielder).await,
             Outcome::Cancelled => Err("The file was not opened".into()),
             Outcome::Failed(error) => Err(error),
         };

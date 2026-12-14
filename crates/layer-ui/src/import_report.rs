@@ -1559,4 +1559,15 @@ mod tests {
         let headings: Vec<&str> = summary_view.groups.iter().map(|g| g.heading.as_ref()).collect();
         assert_eq!(headings, vec!["Imported with changes", "Imported", "Couldn’t import"]);
     }
+
+    #[test]
+    fn layered_tiff_import_report_has_saved_image_without_in_memory_actions() {
+        let tiff = layer_psd::tiff_layered::test_support::test_layered_tiff_sample();
+        let session = open_psd_session(&tiff, "Scene.tiff");
+        let report = session.import_report_view().expect("layered TIFF report opens");
+        assert!(report.file_had_saved_image);
+        assert!(!report.has_saved_image_actions);
+        assert!(report.saved_image_applicable);
+        assert!(!report.sections.is_empty());
+    }
 }

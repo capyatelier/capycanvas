@@ -16,6 +16,7 @@ pub mod smart;
 pub mod sqlite;
 pub mod styles;
 pub mod text;
+pub mod tiff_layered;
 pub mod vector;
 
 #[cfg(test)]
@@ -34,6 +35,7 @@ pub use export_report::{
 };
 pub use clip::sniff_clip;
 pub use procreate::{is_procreate, may_be_procreate};
+pub use tiff_layered::{is_layered_tiff, sniff_tiff};
 pub use import::{
     import_psd_bytes, import_psd_flattened_image, import_psd_flattened_image_from_reader,
     import_psd_reader, import_psd_source, sniff_psd,

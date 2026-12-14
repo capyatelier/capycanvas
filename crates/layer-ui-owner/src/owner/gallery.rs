@@ -5436,7 +5436,15 @@ async fn classify_gallery_import_file_async(
             }
             class => class,
         };
-        return Ok((gallery_import_kind(class, file_name, &prefix), None));
+        let mut kind = gallery_import_kind(class, file_name, &prefix);
+        if class == layer_host::brush_files::PrefixClass::Image && layer_psd::sniff_tiff(&prefix) {
+            match psd_worker::is_layered_tiff_file_async(file, &prefix, worker, cancelled).await {
+                Outcome::Done(true) => kind = GalleryImportFileKind::Psd,
+                Outcome::Done(false) | Outcome::Failed(_) => {}
+                Outcome::Cancelled => return Err(ImportFileError::Cancelled),
+            }
+        }
+        return Ok((kind, None));
     }
     let mut reader = file.read().map_err(|e| ImportFileError::File(e.to_string()))?;
     let mut buf = [0u8; IMPORT_SNIFF_PREFIX_BYTES];
@@ -5463,7 +5471,20 @@ async fn classify_gallery_import_file_async(
         }
         class => class,
     };
-    Ok((gallery_import_kind(class, file_name, &buf[..filled]), Some((buf[..filled].to_vec(), reader))))
+    let mut kind = gallery_import_kind(class, file_name, &buf[..filled]);
+    if class == layer_host::brush_files::PrefixClass::Image
+        && layer_psd::sniff_tiff(&buf[..filled])
+        && let Ok(at) = reader.stream_position()
+    {
+        if reader.seek(SeekFrom::Start(0)).is_ok() && layer_psd::is_layered_tiff(&mut reader, cancelled) {
+            kind = GalleryImportFileKind::Psd;
+        }
+        if cancelled.load(Ordering::Acquire) {
+            return Err(ImportFileError::Cancelled);
+        }
+        let _ = reader.seek(SeekFrom::Start(at));
+    }
+    Ok((kind, Some((buf[..filled].to_vec(), reader))))
 }
 
 fn layered_input_limit(project_limits: layer_core::ProjectLimits) -> u64 {
@@ -5894,6 +5915,11 @@ impl ImportedGalleryCapy {
     }
 }
 
+enum PsdGalleryImport {
+    Imported(Box<ImportedGalleryPsd>),
+    FallbackToPhoto(Option<PrefetchedReader>),
+}
+
 struct ImportedGalleryPsd {
     saved: GallerySaveResult,
     document: Option<Box<layer_core::Document>>,
@@ -5990,7 +6016,7 @@ async fn import_single_gallery_file_classified(
     }
     let file_name = file.name().to_owned();
     let desired = import_desired_name(&file_name, localization);
-    let (kind, prefetched) = match preclassified {
+    let (mut kind, mut prefetched) = match preclassified {
         Some(kind) => (kind, None),
         None => match classify_gallery_import_file_async(file, runtime.worker, backend, &desired, localization, cancelled).await {
             Ok(classified) => classified,
@@ -6003,8 +6029,61 @@ async fn import_single_gallery_file_classified(
             }
         },
     };
+    if kind == GalleryImportFileKind::Psd {
+        match import_psd_as_capy_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            gpu,
+            runtime,
+            true,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(PsdGalleryImport::FallbackToPhoto(recovered)) => {
+                kind = GalleryImportFileKind::Image;
+                prefetched = recovered;
+            }
+            Ok(PsdGalleryImport::Imported(imported)) => {
+                let Some(document) = imported.document else {
+                    return SingleGalleryImportResult::Failed {
+                        reason: localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
+                        access_banner: None,
+                    };
+                };
+                return SingleGalleryImportResult::Psd {
+                    saved: imported.saved,
+                    document,
+                    source_name: imported.source_name,
+                    saved_composite: imported.saved_composite,
+                    preview_thumb: imported.preview_thumb,
+                    canvas_size: imported.canvas_size,
+                    has_import_report: imported.has_import_report,
+                    has_import_notes: imported.has_import_notes,
+                };
+            }
+            Err(ImportFileError::Storage { reason, access }) => {
+                return SingleGalleryImportResult::Failed {
+                    reason,
+                    access_banner: access,
+                };
+            }
+            Err(ImportFileError::File(reason)) => {
+                return SingleGalleryImportResult::Failed {
+                    reason,
+                    access_banner: None,
+                };
+            }
+            Err(ImportFileError::Cancelled) => return SingleGalleryImportResult::Cancelled,
+        }
+    }
     match kind {
-        GalleryImportFileKind::Unsupported => SingleGalleryImportResult::Failed {
+        GalleryImportFileKind::Unsupported | GalleryImportFileKind::Psd => SingleGalleryImportResult::Failed {
             reason: localization
                 .text(MessageId::GALLERY_IMPORT_REASON_UNSUPPORTED)
                 .to_string(),
@@ -6057,49 +6136,6 @@ async fn import_single_gallery_file_classified(
             Ok(imported) => {
                 let (drawing, preview_thumb) = imported.into_drawing();
                 SingleGalleryImportResult::Drawing { drawing, preview_thumb }
-            }
-            Err(ImportFileError::Storage { reason, access }) => SingleGalleryImportResult::Failed {
-                reason,
-                access_banner: access,
-            },
-            Err(ImportFileError::File(reason)) => SingleGalleryImportResult::Failed {
-                reason,
-                access_banner: None,
-            },
-            Err(ImportFileError::Cancelled) => SingleGalleryImportResult::Cancelled,
-        },
-        GalleryImportFileKind::Psd => match import_psd_as_capy_with_prefetched(
-            backend,
-            file,
-            prefetched,
-            folder,
-            stack,
-            &desired,
-            gpu,
-            runtime,
-            true,
-            localization,
-            cancelled,
-        )
-        .await
-        {
-            Ok(imported) => {
-                let Some(document) = imported.document else {
-                    return SingleGalleryImportResult::Failed {
-                        reason: localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
-                        access_banner: None,
-                    };
-                };
-                SingleGalleryImportResult::Psd {
-                    saved: imported.saved,
-                    document,
-                    source_name: imported.source_name,
-                    saved_composite: imported.saved_composite,
-                    preview_thumb: imported.preview_thumb,
-                    canvas_size: imported.canvas_size,
-                    has_import_report: imported.has_import_report,
-                    has_import_notes: imported.has_import_notes,
-                }
             }
             Err(ImportFileError::Storage { reason, access }) => SingleGalleryImportResult::Failed {
                 reason,
@@ -6171,7 +6207,7 @@ async fn import_batch_gallery_file_classified(
 ) -> BatchFileStep {
     let file_name = file.name().to_owned();
     let desired = import_desired_name(&file_name, localization);
-    let (kind, prefetched) = match preclassified {
+    let (mut kind, mut prefetched) = match preclassified {
         Some(kind) => (kind, None),
         None => match classify_gallery_import_file_async(file, runtime.worker, backend, &desired, localization, cancelled).await {
             Ok(classified) => classified,
@@ -6192,8 +6228,71 @@ async fn import_batch_gallery_file_classified(
             Err(ImportFileError::Storage { reason, access }) => return BatchFileStep::StopBatch { file_name, reason, access },
         },
     };
+    if kind == GalleryImportFileKind::Psd {
+        match import_psd_as_capy_with_prefetched(
+            backend,
+            file,
+            prefetched,
+            folder,
+            stack,
+            &desired,
+            gpu,
+            runtime,
+            false,
+            localization,
+            cancelled,
+        )
+        .await
+        {
+            Ok(PsdGalleryImport::FallbackToPhoto(recovered)) => {
+                kind = GalleryImportFileKind::Image;
+                prefetched = recovered;
+            }
+            Ok(PsdGalleryImport::Imported(imported)) => {
+                let drawing = gallery_drawing_from_save(
+                    &imported.saved,
+                    Some(imported.canvas_size),
+                    imported.has_import_report,
+                    imported.has_import_notes,
+                );
+                let outcome = gallery_import_outcome(
+                    imported.saved.id,
+                    imported.saved.name,
+                    imported.has_import_report,
+                    imported.has_import_notes,
+                    imported.short_summary,
+                );
+                return BatchFileStep::Done {
+                    outcome,
+                    drawing: Some(Box::new(drawing)),
+                    preview_thumb: imported.preview_thumb,
+                };
+            }
+            Err(ImportFileError::Cancelled) => {
+                return BatchFileStep::Done {
+                    outcome: GalleryImportFileOutcome::Cancelled { file_name },
+                    drawing: None,
+                    preview_thumb: None,
+                };
+            }
+            Err(ImportFileError::File(reason)) => {
+                return BatchFileStep::Done {
+                    outcome: GalleryImportFileOutcome::Failed { file_name, reason },
+                    drawing: None,
+                    preview_thumb: None,
+                };
+            }
+            Err(ImportFileError::Storage { reason, access }) => {
+                return BatchFileStep::StopBatch {
+                    file_name,
+                    reason,
+                    access,
+                };
+            }
+        }
+    }
     match kind {
-        GalleryImportFileKind::Unsupported => BatchFileStep::Done {
+        GalleryImportFileKind::Unsupported | GalleryImportFileKind::Psd => BatchFileStep::Done {
             outcome: GalleryImportFileOutcome::Unsupported { file_name },
             drawing: None,
             preview_thumb: None,
@@ -6269,57 +6368,6 @@ async fn import_batch_gallery_file_classified(
                     outcome,
                     drawing: Some(Box::new(drawing)),
                     preview_thumb,
-                }
-            }
-            Err(ImportFileError::Cancelled) => BatchFileStep::Done {
-                outcome: GalleryImportFileOutcome::Cancelled { file_name },
-                drawing: None,
-                preview_thumb: None,
-            },
-            Err(ImportFileError::File(reason)) => BatchFileStep::Done {
-                outcome: GalleryImportFileOutcome::Failed { file_name, reason },
-                drawing: None,
-                preview_thumb: None,
-            },
-            Err(ImportFileError::Storage { reason, access }) => BatchFileStep::StopBatch {
-                file_name,
-                reason,
-                access,
-            },
-        },
-        GalleryImportFileKind::Psd => match import_psd_as_capy_with_prefetched(
-            backend,
-            file,
-            prefetched,
-            folder,
-            stack,
-            &desired,
-            gpu,
-            runtime,
-            false,
-            localization,
-            cancelled,
-        )
-        .await
-        {
-            Ok(imported) => {
-                let drawing = gallery_drawing_from_save(
-                    &imported.saved,
-                    Some(imported.canvas_size),
-                    imported.has_import_report,
-                    imported.has_import_notes,
-                );
-                let outcome = gallery_import_outcome(
-                    imported.saved.id,
-                    imported.saved.name,
-                    imported.has_import_report,
-                    imported.has_import_notes,
-                    imported.short_summary,
-                );
-                BatchFileStep::Done {
-                    outcome,
-                    drawing: Some(Box::new(drawing)),
-                    preview_thumb: imported.preview_thumb,
                 }
             }
             Err(ImportFileError::Cancelled) => BatchFileStep::Done {
@@ -6740,7 +6788,7 @@ fn import_psd_as_capy(
         memory_budget: &memory_budget,
     };
     let cancel_arc = Arc::new(AtomicBool::new(cancelled.load(Ordering::Acquire)));
-    pollster::block_on(import_psd_as_capy_with_prefetched(
+    match pollster::block_on(import_psd_as_capy_with_prefetched(
         backend,
         file,
         None,
@@ -6752,7 +6800,12 @@ fn import_psd_as_capy(
         true,
         localization,
         &cancel_arc,
-    ))
+    ))? {
+        PsdGalleryImport::Imported(imported) => Ok(*imported),
+        PsdGalleryImport::FallbackToPhoto(_) => Err(ImportFileError::File(
+            localization.text(MessageId::COMMON_ACTION_FAILED).to_string(),
+        )),
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -6768,7 +6821,7 @@ async fn import_psd_as_capy_with_prefetched(
     need_document: bool,
     localization: &Localizer,
     cancelled: &Arc<AtomicBool>,
-) -> Result<ImportedGalleryPsd, ImportFileError> {
+) -> Result<PsdGalleryImport, ImportFileError> {
     if cancelled.load(Ordering::Acquire) {
         return Err(ImportFileError::Cancelled);
     }
@@ -6808,10 +6861,13 @@ async fn import_psd_as_capy_with_prefetched(
             source_name.clone()
         };
         let req = psd_worker::encode_open_request(&worker_name).map_err(ImportFileError::File)?;
-        let output = map_worker_call_outcome(
-            worker.call_file(psd_worker::psd_open_file_worker_job, req, psd_worker::worker_input_file(file)).await,
-            desired_name, localization, cancelled,
-        )?;
+        let worker_outcome = worker
+            .call_file(psd_worker::psd_open_file_worker_job, req, psd_worker::worker_input_file(file))
+            .await;
+        if matches!(&worker_outcome, Outcome::Failed(err) if err == psd_worker::LAYERED_TIFF_FALLBACK) {
+            return Ok(PsdGalleryImport::FallbackToPhoto(prefetched));
+        }
+        let output = map_worker_call_outcome(worker_outcome, desired_name, localization, cancelled)?;
         let decoded = psd_worker::decode_gallery_psd_response_async(
             output, need_document, budget.package_limit, budget.storage_available, runtime.memory_budget, localization, cancelled, runtime.yielder,
         ).await.map_err(|err| map_worker_stage_error(err, desired_name, localization))?;
@@ -6841,7 +6897,7 @@ async fn import_psd_as_capy_with_prefetched(
             }
         };
         let saved = publish_staged_import(backend, &mut staged, desired_name, decoded.fingerprint, storage_reservation, cancelled).await?;
-        return Ok(ImportedGalleryPsd {
+        return Ok(PsdGalleryImport::Imported(Box::new(ImportedGalleryPsd {
             saved,
             document: decoded.document.map(Box::new),
             source_name,
@@ -6851,7 +6907,7 @@ async fn import_psd_as_capy_with_prefetched(
             has_import_report: decoded.has_import_report,
             has_import_notes: decoded.has_import_notes,
             short_summary: decoded.short_summary,
-        });
+        })));
     }
 
     #[cfg(target_arch = "wasm32")]
@@ -6877,18 +6933,19 @@ async fn import_psd_as_capy_with_prefetched(
             }
         };
 
-        let outcome = match prefetched {
+        let (psd_result, fallback_reader, prefetched_tiff) = match prefetched {
             Some((prefix, mut reader)) => {
+                let is_tiff = layer_psd::sniff_tiff(&prefix);
                 if reader.seek(SeekFrom::Start(0)).is_ok() {
-                    layer_psd::import_psd_reader(
-                        reader,
+                    let res = layer_psd::import_psd_reader(
+                        &mut reader,
                         &source_name,
                         &psd_limits,
                         cancelled.as_ref(),
-                    )
-                    .map_err(map_psd_err)?
+                    );
+                    (res, Some((prefix, reader)), Some(is_tiff))
                 } else {
-                    layer_psd::import_psd_reader(
+                    let res = layer_psd::import_psd_reader(
                         PrefixedReader {
                             prefix,
                             pos: 0,
@@ -6897,8 +6954,8 @@ async fn import_psd_as_capy_with_prefetched(
                         &source_name,
                         &psd_limits,
                         cancelled.as_ref(),
-                    )
-                    .map_err(map_psd_err)?
+                    );
+                    (res, None, Some(is_tiff))
                 }
             }
             None => {
@@ -6906,26 +6963,67 @@ async fn import_psd_as_capy_with_prefetched(
                     let source = layer_psd::FileSource::open(path)
                         .map(layer_psd::Source::new)
                         .map_err(|err| ImportFileError::File(err.to_string()))?;
-                    layer_psd::import_psd_source(
+                    let res = layer_psd::import_psd_source(
                         source,
                         &source_name,
                         &psd_limits,
                         cancelled.as_ref(),
-                    )
-                    .map_err(map_psd_err)?
+                    );
+                    (res, None, None)
                 } else {
-                    let reader = file
+                    let mut reader = file
                         .read()
                         .map_err(|err| ImportFileError::File(err.to_string()))?;
-                    layer_psd::import_psd_reader(
-                        reader,
-                        &source_name,
-                        &psd_limits,
-                        cancelled.as_ref(),
-                    )
-                    .map_err(map_psd_err)?
+                    if reader.seek(SeekFrom::Start(0)).is_ok() {
+                        let res = layer_psd::import_psd_reader(
+                            &mut reader,
+                            &source_name,
+                            &psd_limits,
+                            cancelled.as_ref(),
+                        );
+                        (res, Some((Vec::new(), reader)), None)
+                    } else {
+                        let res = layer_psd::import_psd_reader(
+                            reader,
+                            &source_name,
+                            &psd_limits,
+                            cancelled.as_ref(),
+                        );
+                        (res, None, None)
+                    }
                 }
             }
+        };
+        let outcome = match psd_result {
+            Ok(outcome) => outcome,
+            Err(layer_psd::PsdImportError::NotPsd) => {
+                let mut recovered = fallback_reader;
+                let is_tiff = match prefetched_tiff {
+                    Some(tiff) => tiff,
+                    None => match recovered.as_mut() {
+                        Some((prefix, reader)) => {
+                            let mut magic = [0u8; 4];
+                            let ok = reader.seek(SeekFrom::Start(0)).is_ok()
+                                && reader.read_exact(&mut magic).is_ok()
+                                && layer_psd::sniff_tiff(&magic);
+                            if ok {
+                                prefix.clear();
+                                prefix.extend_from_slice(&magic);
+                            }
+                            ok
+                        }
+                        None => file.read_prefix(4).await.is_ok_and(|p| layer_psd::sniff_tiff(&p)),
+                    },
+                };
+                if is_tiff {
+                    let rewound = recovered.and_then(|(prefix, mut reader)| {
+                        reader.seek(SeekFrom::Start(0)).ok().map(|_| (prefix, reader))
+                    });
+                    return Ok(PsdGalleryImport::FallbackToPhoto(rewound));
+                }
+                return Err(map_psd_err(layer_psd::PsdImportError::NotPsd));
+            }
+            Err(err) => return Err(map_psd_err(err)),
         };
         let document = outcome.document;
         document
@@ -6986,7 +7084,7 @@ async fn import_psd_as_capy_with_prefetched(
             cancelled.as_ref(),
         )
         .await?;
-        Ok(ImportedGalleryPsd {
+        Ok(PsdGalleryImport::Imported(Box::new(ImportedGalleryPsd {
             saved,
             document: need_document.then(|| Box::new(document)),
             source_name,
@@ -6996,7 +7094,7 @@ async fn import_psd_as_capy_with_prefetched(
             has_import_report,
             has_import_notes,
             short_summary,
-        })
+        })))
     }
 }
 
@@ -16132,5 +16230,308 @@ mod tests {
             None,
             "raw only falls back to public.image for refusal"
         );
+    }
+
+    #[test]
+    fn gallery_import_layered_tiff_and_fallback() {
+        use layer_psd::tiff_layered::test_support::{
+            test_corrupt_layered_tiff_sample, test_layered_tiff_sample, test_plain_tiff_sample,
+        };
+
+        let dir = std::env::temp_dir().join(format!("capy-gallery-layered-tiff-{}", PortableId::random()));
+        let primary = dir.join("documents");
+        let fallback = dir.join("fallback");
+        let thumbs = dir.join("thumbs");
+        let src = dir.join("src");
+        for d in [&primary, &fallback, &thumbs, &src] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let layered_path = src.join("Layered.tiff");
+        let corrupt_path = src.join("Corrupt.tiff");
+        let plain_path = src.join("Plain.tiff");
+        std::fs::write(&layered_path, test_layered_tiff_sample()).unwrap();
+        std::fs::write(&corrupt_path, test_corrupt_layered_tiff_sample()).unwrap();
+        std::fs::write(&plain_path, test_plain_tiff_sample()).unwrap();
+
+        let backend = make_recovery_backend(&primary, &fallback, &thumbs, true);
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let budget = layer_core::MemoryBudget::process();
+        let cancel = Arc::new(AtomicBool::new(false));
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+        let lane = ThreadLoopHost::default().worker_lane("gallery-layered-tiff").unwrap();
+
+        for worker in [None, Some(&lane)] {
+            let runtime = GalleryImportRuntime {
+                worker,
+                yielder: TurnYielder::immediate(),
+                memory_budget: &budget,
+            };
+            let single_layered = pollster::block_on(import_single_gallery_file(
+                backend.as_ref(),
+                &FileHandle::local(layered_path.clone()),
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            match single_layered {
+                SingleGalleryImportResult::Psd { document, has_import_report, .. } => {
+                    assert_eq!(document.scene().order().len(), 2);
+                    assert!(has_import_report);
+                }
+                _ => panic!("expected layered PSD import for worker={}", worker.is_some()),
+            }
+
+            let single_corrupt = pollster::block_on(import_single_gallery_file(
+                backend.as_ref(),
+                &FileHandle::local(corrupt_path.clone()),
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            assert!(
+                matches!(single_corrupt, SingleGalleryImportResult::Drawing { .. }),
+                "corrupt 37724 must fall back to flat photo import for worker={}",
+                worker.is_some()
+            );
+
+            let batch_layered = pollster::block_on(import_batch_gallery_file(
+                backend.as_ref(),
+                &FileHandle::local(layered_path.clone()),
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            assert!(matches!(
+                batch_layered,
+                BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedWithChanges { .. }, .. }
+            ));
+
+            let batch_corrupt = pollster::block_on(import_batch_gallery_file(
+                backend.as_ref(),
+                &FileHandle::local(corrupt_path.clone()),
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            assert!(matches!(
+                batch_corrupt,
+                BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedClean { .. }, .. }
+            ));
+
+            let batch_plain = pollster::block_on(import_batch_gallery_file(
+                backend.as_ref(),
+                &FileHandle::local(plain_path.clone()),
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            assert!(matches!(
+                batch_plain,
+                BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedClean { .. }, .. }
+            ));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gallery_single_read_tiff_fallback_and_probe_cancel() {
+        use layer_psd::tiff_layered::test_support::{
+            test_corrupt_layered_tiff_sample, test_damaged_channel_layered_tiff_sample,
+            test_multipage_probe_tiff,
+        };
+        use std::io::{Cursor, Write};
+        use std::sync::atomic::AtomicUsize;
+
+        struct SingleReadTiff {
+            name: String,
+            bytes: Mutex<Option<Vec<u8>>>,
+            opens: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for SingleReadTiff {
+            fn name(&self) -> &str { &self.name }
+            fn uri(&self) -> &str { &self.name }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                let data = self
+                    .bytes
+                    .lock()
+                    .unwrap()
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("source must never be reopened"))?;
+                Ok(Box::new(Cursor::new(data)))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("capy-gallery-single-read-tiff-{}", PortableId::random()));
+        let primary = dir.join("documents");
+        let fallback = dir.join("fallback");
+        let thumbs = dir.join("thumbs");
+        for d in [&primary, &fallback, &thumbs] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let backend = make_recovery_backend(&primary, &fallback, &thumbs, true);
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let budget = layer_core::MemoryBudget::process();
+        let runtime = GalleryImportRuntime {
+            worker: None,
+            yielder: TurnYielder::immediate(),
+            memory_budget: &budget,
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        for (label, bytes) in [
+            ("Stream.tiff", test_corrupt_layered_tiff_sample()),
+            ("Damaged.tiff", test_damaged_channel_layered_tiff_sample(true)),
+        ] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let single_file = FileHandle::new(SingleReadTiff {
+                name: label.into(),
+                bytes: Mutex::new(Some(bytes.clone())),
+                opens: Arc::clone(&opens),
+            });
+            let single = pollster::block_on(import_single_gallery_file(
+                backend.as_ref(),
+                &single_file,
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            assert_eq!(opens.load(Ordering::Relaxed), 1, "{label} single open count");
+            assert!(
+                matches!(single, SingleGalleryImportResult::Drawing { .. }),
+                "{label} single fallback must save composite"
+            );
+
+            let batch_opens = Arc::new(AtomicUsize::new(0));
+            let batch_file = FileHandle::new(SingleReadTiff {
+                name: format!("Batch-{label}"),
+                bytes: Mutex::new(Some(bytes)),
+                opens: Arc::clone(&batch_opens),
+            });
+            let batch = pollster::block_on(import_batch_gallery_file(
+                backend.as_ref(),
+                &batch_file,
+                &FolderId::primary(),
+                None,
+                "Test",
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                None,
+                &runtime,
+                &loc,
+                &cancel,
+            ));
+            assert_eq!(batch_opens.load(Ordering::Relaxed), 1, "{label} batch open count");
+            assert!(matches!(
+                batch,
+                BatchFileStep::Done {
+                    outcome: GalleryImportFileOutcome::ImportedClean { .. },
+                    drawing: Some(_),
+                    ..
+                }
+            ));
+        }
+
+        struct CancelProbeReader {
+            inner: Cursor<Vec<u8>>,
+            cancel: Arc<AtomicBool>,
+            reads_after_cancel: Arc<AtomicUsize>,
+        }
+        impl Read for CancelProbeReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.cancel.load(Ordering::Acquire) {
+                    self.reads_after_cancel.fetch_add(1, Ordering::Relaxed);
+                }
+                let n = self.inner.read(buf)?;
+                if n >= 4096 {
+                    self.cancel.store(true, Ordering::Release);
+                }
+                Ok(n)
+            }
+        }
+        impl Seek for CancelProbeReader {
+            fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+                self.inner.seek(pos)
+            }
+        }
+        struct CancelProbeFile {
+            bytes: Vec<u8>,
+            cancel: Arc<AtomicBool>,
+            reads_after_cancel: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for CancelProbeFile {
+            fn name(&self) -> &str { "Pages.tiff" }
+            fn uri(&self) -> &str { "mem:Pages.tiff" }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                Ok(Box::new(CancelProbeReader {
+                    inner: Cursor::new(self.bytes.clone()),
+                    cancel: Arc::clone(&self.cancel),
+                    reads_after_cancel: Arc::clone(&self.reads_after_cancel),
+                }))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn Write + Send>> {
+                Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+
+        let probe_cancel = Arc::new(AtomicBool::new(false));
+        let reads_after = Arc::new(AtomicUsize::new(0));
+        let probe_file = FileHandle::new(CancelProbeFile {
+            bytes: test_multipage_probe_tiff(64),
+            cancel: Arc::clone(&probe_cancel),
+            reads_after_cancel: Arc::clone(&reads_after),
+        });
+        let classified = pollster::block_on(classify_gallery_import_file_async(
+            &probe_file,
+            None,
+            backend.as_ref(),
+            "Pages",
+            &loc,
+            &probe_cancel,
+        ));
+        assert!(matches!(classified, Err(ImportFileError::Cancelled)));
+        assert_eq!(reads_after.load(Ordering::Relaxed), 0);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

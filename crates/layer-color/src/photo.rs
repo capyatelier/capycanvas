@@ -48,7 +48,7 @@ mod bmp_io;
 mod gif_io;
 mod raster_io;
 mod raw;
-pub use raw::{CAMERA_RAW_UNSUPPORTED, TIFF_STRUCTURE_UNVERIFIED, has_camera_raw_signature};
+pub use raw::{CAMERA_RAW_UNSUPPORTED, TIFF_STRUCTURE_UNVERIFIED, TiffLayeredTags, has_camera_raw_signature, scan_layered_tiff};
 mod tga_io;
 mod tiff_io;
 #[cfg(test)]

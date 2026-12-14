@@ -323,6 +323,9 @@ pub fn import_psd_bytes(
     if crate::procreate::may_be_procreate(bytes) {
         return crate::procreate::import_procreate_bytes(bytes, source_name, limits, cancelled);
     }
+    if crate::tiff_layered::sniff_tiff(bytes) {
+        return crate::tiff_layered::import_layered_tiff_bytes(bytes, source_name, limits, cancelled);
+    }
     if !sniff_psd(bytes) {
         return Err(PsdImportError::NotPsd);
     }
@@ -432,6 +435,9 @@ pub fn import_psd_source(
     }
     if crate::procreate::may_be_procreate(&magic[..probe_len]) {
         return crate::procreate::import_procreate_source(source, source_name, limits, cancelled);
+    }
+    if crate::tiff_layered::sniff_tiff(&magic[..probe_len]) {
+        return crate::tiff_layered::import_layered_tiff_source(source, source_name, limits, cancelled);
     }
     if !sniff_psd(&magic[..probe_len]) {
         return Err(PsdImportError::NotPsd);
@@ -609,12 +615,6 @@ fn import_psd_seekable_reader<R: std::io::Read + std::io::Seek>(
     if len < 6 {
         return Err(PsdImportError::NotPsd);
     }
-    if len > limits.max_file_bytes {
-        return Err(PsdImportError::MemoryLimitExceeded {
-            estimated_bytes: len,
-            budget_bytes: limits.max_file_bytes,
-        });
-    }
     reader
         .seek(std::io::SeekFrom::Start(0))
         .map_err(|e| PsdImportError::Parse(psd_format::PsdError::Read(e.to_string())))?;
@@ -625,7 +625,20 @@ fn import_psd_seekable_reader<R: std::io::Read + std::io::Seek>(
             err
         }
     })?;
-    let is_clip = crate::clip::sniff_clip(&probe) || crate::procreate::may_be_procreate(&probe);
+    let is_tiff = crate::tiff_layered::sniff_tiff(&probe);
+    if len > limits.max_file_bytes {
+        return Err(if is_tiff {
+            PsdImportError::NotPsd
+        } else {
+            PsdImportError::MemoryLimitExceeded {
+                estimated_bytes: len,
+                budget_bytes: limits.max_file_bytes,
+            }
+        });
+    }
+    let is_clip = crate::clip::sniff_clip(&probe)
+        || crate::procreate::may_be_procreate(&probe)
+        || is_tiff;
     if !is_clip && !sniff_psd(&probe) {
         return Err(PsdImportError::NotPsd);
     }
@@ -759,7 +772,9 @@ pub(crate) fn import_psd_non_seekable_in<R: std::io::Read, E: std::fmt::Display>
             err
         }
     })?;
-    let is_clip = crate::clip::sniff_clip(&header_bytes) || crate::procreate::may_be_procreate(&header_bytes);
+    let is_clip = crate::clip::sniff_clip(&header_bytes)
+        || crate::procreate::may_be_procreate(&header_bytes)
+        || crate::tiff_layered::sniff_tiff(&header_bytes);
     if !is_clip && !sniff_psd(&header_bytes) {
         return Err(PsdImportError::NotPsd);
     }
@@ -1162,7 +1177,8 @@ pub fn import_psd_flattened_image_from_reader<R: std::io::Read + std::io::Seek>(
             {
                 let _ = seek_err;
                 let header_bytes = read_sniff_prefix(reader)?;
-                let is_clip = crate::clip::sniff_clip(&header_bytes) || crate::procreate::may_be_procreate(&header_bytes);
+                let is_clip = crate::clip::sniff_clip(&header_bytes)
+                    || crate::procreate::may_be_procreate(&header_bytes);
                 if !is_clip && !sniff_psd(&header_bytes) {
                     return Err(PsdImportError::NotPsd);
                 }

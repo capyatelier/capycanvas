@@ -38,6 +38,7 @@ use std::{
 
 const COMPOSITE_YIELD_INTERVAL: usize = 64;
 const WORKER_STAGE_STEP_BYTES: usize = 256 * 1024;
+pub(in crate::owner) const LAYERED_TIFF_FALLBACK: &str = "capy:psd:fallback-photo";
 
 type SavedCompositeWireHeader = (
     [u32; 2],
@@ -563,6 +564,41 @@ fn procreate_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerRead
     Ok(WorkerFileOutput { meta: vec![u8::from(layer_psd::is_procreate(&mut file))], buffers: Vec::new() })
 }
 
+pub(in crate::owner) async fn is_layered_tiff_file_async(
+    file: &FileHandle,
+    prefix: &[u8],
+    lane: Option<&WorkerLane>,
+    cancelled: &AtomicBool,
+) -> Outcome<bool> {
+    if cancelled.load(Ordering::Acquire) {
+        return Outcome::Cancelled;
+    }
+    if !layer_psd::sniff_tiff(prefix) {
+        return Outcome::Done(false);
+    }
+    let Some(lane) = lane else {
+        if file.worker_blob_id().is_some() {
+            return Outcome::Done(false);
+        }
+        let layered = file.read().is_ok_and(|mut input| layer_psd::is_layered_tiff(&mut input, cancelled));
+        if cancelled.load(Ordering::Acquire) {
+            return Outcome::Cancelled;
+        }
+        return Outcome::Done(layered);
+    };
+    match lane.call_file(layered_tiff_probe_file_worker_job, Vec::new(), worker_input_file(file)).await {
+        Outcome::Done(_) if cancelled.load(Ordering::Acquire) => Outcome::Cancelled,
+        Outcome::Done(output) => Outcome::Done(output.meta == [1]),
+        Outcome::Cancelled => Outcome::Cancelled,
+        Outcome::Failed(_) if cancelled.load(Ordering::Acquire) => Outcome::Cancelled,
+        Outcome::Failed(error) => Outcome::Failed(error),
+    }
+}
+
+fn layered_tiff_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
+    Ok(WorkerFileOutput { meta: vec![u8::from(layer_psd::is_layered_tiff(&mut file, &AtomicBool::new(false)))], buffers: Vec::new() })
+}
+
 pub(in crate::owner) async fn classify_files(files: Vec<FileHandle>, zip_probe: Option<&WorkerLane>) -> Option<Vec<(FileHandle, PrefixClass, layer_ui::GalleryImportFileKind)>> {
     let mut out = Vec::with_capacity(files.len());
     for file in files {
@@ -589,7 +625,16 @@ async fn classify_file(file: &FileHandle, zip_probe: Option<&WorkerLane>) -> Opt
             class = PrefixClass::Other;
         }
     }
-    Some((class, crate::owner::gallery::gallery_import_kind(class, file.name(), &prefix)))
+    let mut gallery_kind = crate::owner::gallery::gallery_import_kind(class, file.name(), &prefix);
+    if class == PrefixClass::Image && layer_psd::sniff_tiff(&prefix) {
+        let never = AtomicBool::new(false);
+        match is_layered_tiff_file_async(file, &prefix, zip_probe, &never).await {
+            Outcome::Done(true) => gallery_kind = layer_ui::GalleryImportFileKind::Psd,
+            Outcome::Done(false) | Outcome::Failed(_) => {}
+            Outcome::Cancelled => return None,
+        }
+    }
+    Some((class, gallery_kind))
 }
 
 pub(in crate::owner) async fn zip_class(file: &FileHandle, lane: Option<&WorkerLane>) -> Outcome<PrefixClass> {
@@ -684,9 +729,18 @@ pub(in crate::owner) fn psd_open_file_worker_job(
         ..PsdImportLimits::default()
     };
     let cancel = AtomicBool::new(false);
+    let mut magic = [0u8; 4];
+    let is_tiff = file.byte_len() >= 4
+        && file.read_exact_at(0, &mut magic).is_ok()
+        && layer_psd::sniff_tiff(&magic);
     let source = Source::new(WorkerSource(file));
-    let outcome = layer_psd::import_psd_source(source, source_name, &limits, &cancel)
-        .map_err(|err| layer_ui::encode_psd_import_error(&err, false))?;
+    let outcome = layer_psd::import_psd_source(source, source_name, &limits, &cancel).map_err(|err| {
+        if is_tiff && matches!(err, layer_psd::PsdImportError::NotPsd) {
+            LAYERED_TIFF_FALLBACK.to_owned()
+        } else {
+            layer_ui::encode_psd_import_error(&err, false)
+        }
+    })?;
     let editor = Editor::new(outcome.document);
     let capture = editor.capture(1, Default::default()).map_err(|e| e.to_string())?;
     let preview = outcome.saved_composite.as_ref().and_then(|composite| source_preview(&capture, &composite.image, &cancel));
@@ -2059,6 +2113,116 @@ mod tests {
             };
             assert_eq!(place_err, expected);
             assert_eq!(place_reads.load(Ordering::Relaxed), 0, "{name}: must not call sync read() on Place");
+        }
+    }
+
+    #[test]
+    fn layered_tiff_worker_and_native_routing_fallback_and_place() {
+        use layer_psd::tiff_layered::test_support::{
+            test_corrupt_layered_tiff_sample, test_dng_with_isd_sample, test_layered_tiff_sample,
+            test_plain_tiff_sample,
+        };
+
+        let lane = ThreadLoopHost::default().worker_lane("layered-tiff-worker").unwrap();
+        let loc = Localizer::shared(layer_ui::UiLanguage::English);
+        let layered = test_layered_tiff_sample();
+        let corrupt = test_corrupt_layered_tiff_sample();
+        let plain = test_plain_tiff_sample();
+        let dng = test_dng_with_isd_sample();
+
+        for lane_opt in [None, Some(lane.clone())] {
+            let (layered_file, _) = BytesFile::new("Scene.tiff", layered.clone());
+            let layered_handle = FileHandle::new(layered_file);
+            assert!(!pollster::block_on(is_psd_file_async(&layered_handle, lane_opt.as_ref())).unwrap());
+            let never = AtomicBool::new(false);
+            assert_eq!(
+                pollster::block_on(is_layered_tiff_file_async(&layered_handle, &layered[..4], lane_opt.as_ref(), &never)),
+                Outcome::Done(true)
+            );
+            let (plain_file, _) = BytesFile::new("Plain.tiff", plain.clone());
+            assert_eq!(
+                pollster::block_on(is_layered_tiff_file_async(&FileHandle::new(plain_file), &plain[..4], lane_opt.as_ref(), &never)),
+                Outcome::Done(false)
+            );
+            let (dng_file, _) = BytesFile::new("Shot.dng", dng.clone());
+            assert_eq!(
+                pollster::block_on(is_layered_tiff_file_async(&FileHandle::new(dng_file), &dng[..4], lane_opt.as_ref(), &never)),
+                Outcome::Done(false)
+            );
+
+            let (drop_layered, _) = BytesFile::new("Scene.tiff", layered.clone());
+            let (drop_plain, _) = BytesFile::new("Plain.tiff", plain.clone());
+            let classified = pollster::block_on(classify_files(
+                vec![FileHandle::new(drop_layered), FileHandle::new(drop_plain)],
+                lane_opt.as_ref(),
+            ))
+            .unwrap();
+            assert_eq!(classified[0].1, PrefixClass::Image);
+            assert_eq!(classified[0].2, layer_ui::GalleryImportFileKind::Psd);
+            assert_eq!(classified[1].1, PrefixClass::Image);
+            assert_eq!(classified[1].2, layer_ui::GalleryImportFileKind::Image);
+
+            let (open_file, _) = BytesFile::new("Scene.tiff", layered.clone());
+            let opened = pollster::block_on(crate::owner::requests::open_file_async(
+                FileHandle::new(open_file),
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                &loc,
+                CaptureControl::default(),
+                false,
+                lane_opt.clone(),
+                false,
+                TurnYielder::immediate(),
+            ))
+            .unwrap();
+            let Opened::Drawing(drawing) = opened else {
+                panic!("expected layered TIFF drawing");
+            };
+            assert_eq!(drawing.source, Some(layer_ui::ImportSource::Psd));
+            assert!(drawing.psd.is_some());
+            assert_eq!(drawing.project.scene().order().len(), 2);
+
+            let (corrupt_file, _) = BytesFile::new("Corrupt.tiff", corrupt.clone());
+            let fallback = pollster::block_on(crate::owner::requests::open_file_async(
+                FileHandle::new(corrupt_file),
+                layer_host::photo_reader::local_layers,
+                layer_ui::PhotoOpenPolicy::default(),
+                &loc,
+                CaptureControl::default(),
+                false,
+                lane_opt.clone(),
+                false,
+                TurnYielder::immediate(),
+            ))
+            .unwrap();
+            let Opened::Drawing(flat) = fallback else {
+                panic!("expected flat photo fallback");
+            };
+            assert_eq!(flat.source, Some(layer_ui::ImportSource::Photo));
+            assert!(flat.psd.is_none());
+            assert_eq!(flat.project.scene().order().len(), 1);
+
+            let (place_file, _) = BytesFile::new("Scene.tiff", layered.clone());
+            let batch = layer_ui::ImageImportBatch::new(
+                Default::default(),
+                RgbSpace::Srgb,
+                layer_ui::photo_decode_limits(),
+            );
+            let placed = pollster::block_on(read_images_async(
+                batch,
+                vec![ImageSource::File(FileHandle::new(place_file))],
+                lane_opt,
+                false,
+                loc.clone(),
+                CaptureControl::default(),
+                TurnYielder::immediate(),
+            ))
+            .unwrap();
+            let Imported::Ready(prepared) = placed else {
+                panic!("expected ready placed composite");
+            };
+            assert_eq!(prepared.len(), 1);
+            assert_eq!(prepared[0].1.extent, [8, 6]);
         }
     }
 }
