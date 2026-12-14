@@ -21,6 +21,7 @@
                 <data android:mimeType="application/x-clip-studio-subtool" />
                 <data android:mimeType="application/x-procreate-brush" />
                 <data android:mimeType="application/x-clip-studio-paint" />
+                <data android:mimeType="application/x-procreate" />
             </intent-filter>
             <intent-filter>
                 <action android:name="android.intent.action.SEND" />
@@ -34,6 +35,7 @@
                 <data android:mimeType="application/x-clip-studio-subtool" />
                 <data android:mimeType="application/x-procreate-brush" />
                 <data android:mimeType="application/x-clip-studio-paint" />
+                <data android:mimeType="application/x-procreate" />
             </intent-filter>
         </activity>
         <activity-alias android:name="art.capycanvas.LauncherZenLookingUp" android:targetActivity=".GpuActivity" android:exported="true"

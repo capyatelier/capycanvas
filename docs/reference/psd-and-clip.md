@@ -204,4 +204,4 @@ through the `layer-psd` importer, limits and cancellation path.
 | `crates/layer-core` | Registered ancillary, copy-safe `capy.import-report/1` and `capy.import-note/1` package records. |
 | `crates/layer-ui`, `crates/layer-ui-app` | Contents-first import routing (`ImportPolicy`, `classify_import_file_kind`), report and batch summary view models, layer notes, Compare / Use Flattened Image / Clear Notes / Dismiss actions, `ExportFormat::Psd`, and Fluent catalogs. |
 | `crates/layer-ui-owner` | `import_psd_as_capy`, `GallerySaveSchedule::for_pending_import`, worker-lane decoding (native and Web chunked sources) and Drawings batch import. |
-| `apps/*` | Platform Open With / Share registrations for `.psd`, `.psb` and `.clip` (Linux MIME + desktop entries, Apple UTIs + `Info.plist`, Windows NSIS/MSIX, Web manifest, Android manifest). |
+| `apps/*` | Platform Open With / Share registrations for `.psd`, `.psb`, `.clip` and `.procreate` (Linux MIME + desktop entries, Apple UTIs + `Info.plist`, Windows NSIS/MSIX, Web manifest, Android manifest). |

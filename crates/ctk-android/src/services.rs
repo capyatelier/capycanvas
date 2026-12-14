@@ -78,6 +78,7 @@ fn reported_types(extension: &str) -> &'static [&'static str] {
         "psb" => &[UNKNOWN_TYPE, "image/vnd.adobe.photoshop", "image/x-photoshop", "image/photoshop", "image/psd",
             "application/photoshop", "application/x-photoshop", "application/psd"],
         "clip" => &["application/x-clip-studio-paint", UNKNOWN_TYPE],
+        "procreate" => &["application/x-procreate", UNKNOWN_TYPE, "application/zip"],
         "ora" => &["image/openraster"],
         "icc" | "icm" => &["application/vnd.iccprofile", UNKNOWN_TYPE],
         "json" => &["application/json"],
@@ -342,6 +343,7 @@ mod tests {
             ("psd", "application/photoshop"), ("psd", "application/x-photoshop"), ("psd", "application/psd"),
             ("psd", "application/octet-stream"), ("PSB", "application/octet-stream"), ("psb", "image/x-photoshop"),
             ("clip", "application/octet-stream"), ("clip", "application/x-clip-studio-paint"),
+            ("procreate", "application/octet-stream"), ("procreate", "application/zip"), ("procreate", "application/x-procreate"),
             ("bmp", "image/x-ms-bmp"), ("heic", "image/heic"), ("hif", "image/heif"), ("jpe", "image/jpeg"),
             ("dib", "application/octet-stream"), ("exr", "application/octet-stream"), ("icc", "application/octet-stream"),
         ] {

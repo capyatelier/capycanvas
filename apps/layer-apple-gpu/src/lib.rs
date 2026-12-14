@@ -294,6 +294,8 @@ mod tests {
             assert!(plist.contains("<string>jp.co.celsys.clipstudio-subtool</string>"));
             assert!(plist.contains("<string>psb</string>"));
             assert!(plist.contains("<string>clip</string>"));
+            assert!(plist.contains("<string>si.savage.procreate.document</string>"));
+            assert!(plist.contains("<string>procreate</string>"));
             assert!(values(plist, "CFBundleLocalizations").contains("<string>ja</string>"));
         }
     }
