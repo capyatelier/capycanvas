@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 use std::sync::Arc;
 
@@ -43,7 +43,7 @@ use crate::dialogs::DialogItem;
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
 use crate::panel_ctx::scroll_keys::OverlayScroll;
-use crate::panels::{AppIntent, PanelPart};
+use crate::panels::{AppIntent, LibrarySpringTarget, PanelPart};
 use crate::popup::{AppPopupKey, MenuSource};
 use crate::property_nodes::PropertyTarget;
 use crate::retained::CapyPaintCtx;
@@ -91,11 +91,11 @@ enum LibraryDrag {
     BrushReorder {
         reorder: ReorderDrag<u32>, ids: Arc<[u32]>, id_set: HashSet<u32>, kinds: BrushKindCounts,
         from_index: Option<usize>, label: String, source_set: Option<SetKey>, copy: bool,
-        can_pull: bool, pulled: bool, drop: Option<LibraryDrop>, refusal: Option<String>,
+        can_pull: bool, pulled: bool, drop: Option<LibraryDrop>, spring: Option<LibrarySpringTarget>, refusal: Option<String>,
     },
     SetReorder {
         reorder: ReorderDrag<SetKey>, from_index: usize, label: String, horizontal: bool,
-        drop: Option<LibraryDrop>, refusal: Option<String>,
+        drop: Option<LibraryDrop>, spring: Option<LibrarySpringTarget>, refusal: Option<String>,
     },
 }
 
@@ -117,8 +117,12 @@ pub(crate) struct BrushLibraryHost {
     set_rects: RefCell<Vec<(usize, SetKey, Rect)>>,
     narrow_chips: RefCell<Option<NarrowChipCache>>,
     panel_bounds: Cell<Rect>,
+    list_bounds: Cell<Rect>,
+    pending_chip_reveal: Cell<bool>,
+    revealed_chip_offset: Cell<Option<(f32, f32)>>,
     mount: Cell<Option<MountId>>,
-    saved_scroll: Option<(LibrarySource, f32)>,
+    scroll_by_source: HashMap<LibrarySource, f32>,
+    open_family: Option<Option<layer_ui::BrushSetFamily>>,
     last_source: Option<LibrarySource>,
     drag: Option<LibraryDrag>,
 }
@@ -140,8 +144,12 @@ impl Default for BrushLibraryHost {
             set_rects: RefCell::new(Vec::new()),
             narrow_chips: RefCell::new(None),
             panel_bounds: Cell::new(Rect::ZERO),
+            list_bounds: Cell::new(Rect::ZERO),
+            pending_chip_reveal: Cell::new(false),
+            revealed_chip_offset: Cell::new(None),
             mount: Cell::new(None),
-            saved_scroll: None,
+            scroll_by_source: HashMap::new(),
+            open_family: None,
             last_source: None,
             drag: None,
         }
@@ -150,7 +158,15 @@ impl Default for BrushLibraryHost {
 
 impl BrushLibraryHost {
     pub(crate) fn scroll_views(&self) -> [&ScrollView; 3] { [&self.sets_scroll, &self.rows_scroll, &self.chips_scroll] }
-    pub(crate) fn scroll_views_mut(&mut self) -> [&mut ScrollView; 3] { [&mut self.sets_scroll, &mut self.rows_scroll, &mut self.chips_scroll] }
+    pub(crate) fn scroll_views_mut(&mut self) -> [&mut ScrollView; 3] {
+        self.flush_chip_reveal();
+        [&mut self.sets_scroll, &mut self.rows_scroll, &mut self.chips_scroll]
+    }
+    pub(crate) fn flush_chip_reveal(&mut self) {
+        if let Some((offset, max)) = self.revealed_chip_offset.take() {
+            self.chips_scroll.sync_offset(offset, Some(max));
+        }
+    }
     pub(crate) fn is_swatch_visible(&self, id: u32) -> bool { self.visible_swatches.borrow().contains(&id) }
     pub(crate) fn has_active_drag(&self) -> bool { self.drag.is_some() }
 
@@ -173,7 +189,50 @@ impl BrushLibraryHost {
     }
 
     pub(crate) fn save_scroll_for_brush(&mut self) {
-        if let Some(source) = self.last_source.clone() { self.saved_scroll = Some((source, self.rows_scroll.offset_y())); }
+        if let Some(source) = self.last_source.clone() {
+            self.scroll_by_source.insert(source, self.rows_scroll.offset_y());
+        }
+    }
+
+    fn reveal_active(&mut self, view: &BrushSettingsView, lib: &layer_ui::BrushLibraryView) {
+        let theme = CapyTheme::dark_default();
+        let m = &theme.metrics;
+        let header_h = layer_ui_kit::components::header::overlays::FloatingPanel::<DialogItem, PropertyTarget>::brush_header_height(&theme);
+        let body = Rect::new(0.0, 0.0, view.bounds.width, (view.bounds.height - header_h - 1.0).max(0.0));
+        let compact = view.narrow || view.phone;
+        let show_selection_bar = lib.select_mode || !lib.selected_ids.is_empty();
+        let main = if compact {
+            self.pending_chip_reveal.set(true);
+            LibraryNarrowLayout::compute(body, &theme).main
+        } else {
+            let desktop = LibraryDesktopLayout::compute(body, &theme);
+            let vp_h = desktop.sets_viewport.height;
+            if vp_h > 0.0 && let Some(idx) = lib.sets.iter().position(|s| s.selected) {
+                let row_h = bl::SET_ROW_HEIGHT;
+                let stride = row_h + bl::SET_ROW_GAP;
+                let sets_rel_y = m.spacing.xs + stride;
+                let content_h = sets_rel_y + lib.sets.len() as f32 * stride + m.spacing.xs + row_h + m.spacing.md;
+                let y = sets_rel_y + idx as f32 * stride;
+                let offset = self.sets_scroll.offset_y();
+                let delta = ctk::widget::reveal_delta(y, row_h, offset, vp_h);
+                self.sets_scroll.sync_offset(offset + delta, Some((content_h - vp_h).max(0.0)));
+            }
+            desktop.main
+        };
+        let list_vp_h = LibraryMainLayout::compute(main, show_selection_bar, !compact || lib.renaming_set.is_some()).list_viewport.height;
+        if list_vp_h > 0.0 && let Some(idx) = lib.brushes.iter().position(|b| b.active) {
+            let row_h = match lib.preview_size {
+                BrushPreviewSize::Compact => bl::BRUSH_ROW_COMPACT,
+                BrushPreviewSize::Large => bl::BRUSH_ROW_LARGE,
+            };
+            let stride = row_h + bl::BRUSH_ROW_GAP;
+            let pad_y = m.spacing.sm;
+            let content_h = VirtualList::new(lib.brushes.len(), stride, row_h).height() + pad_y * 2.0;
+            let y = pad_y + idx as f32 * stride;
+            let offset = self.rows_scroll.offset_y();
+            let delta = ctk::widget::reveal_delta(y, row_h, offset, list_vp_h);
+            self.rows_scroll.sync_offset(offset + delta, Some((content_h - list_vp_h).max(0.0)));
+        }
     }
 
     fn close_all_swipes(&mut self) -> bool { self.brush_swipe.close() | self.set_swipe.close() }
@@ -196,7 +255,16 @@ impl BrushLibraryHost {
     }
 
     pub(crate) fn sync(&mut self, view: Option<&BrushSettingsView>, focused: Option<NodeId>, font_size: f32, scale: f32) {
-        let Some(lib) = view.and_then(|v| v.library.as_deref()) else {
+        let Some(view) = view else {
+            self.open_family = None;
+            self.scroll_by_source.clear();
+            self.last_source = None;
+            self.sets_scroll.sync_offset(0.0, None);
+            self.rows_scroll.sync_offset(0.0, None);
+            self.chips_scroll.sync_offset(0.0, None);
+            self.pending_chip_reveal.set(false);
+            self.revealed_chip_offset.set(None);
+            self.list_bounds.set(Rect::ZERO);
             self.search.close();
             self.rename.close();
             self.renaming_set = None;
@@ -204,6 +272,21 @@ impl BrushLibraryHost {
             self.visible_swatches.borrow_mut().clear();
             return;
         };
+        let Some(lib) = view.library.as_deref() else {
+            self.save_scroll_for_brush();
+            self.search.close();
+            self.rename.close();
+            self.renaming_set = None;
+            self.drag = None;
+            self.visible_swatches.borrow_mut().clear();
+            return;
+        };
+        let reveal = match (self.open_family, lib.family) {
+            (None, _) => true,
+            (Some(prev), Some(next)) => prev != Some(next),
+            (Some(_), None) => false,
+        };
+        self.open_family = Some(lib.family);
         let search_node = item_node(LibraryItem::Search, FormTarget::Field);
         if !self.search.is_open() || (focused != search_node && self.search.value() != lib.search_query) {
             self.search.open(&lib.search_query, font_size, scale);
@@ -224,10 +307,16 @@ impl BrushLibraryHost {
         self.rename.set_scale(scale);
 
         if self.last_source.as_ref() != Some(&lib.source) {
-            let restored = self.saved_scroll.take().and_then(|(saved, offset)| (saved == lib.source).then_some(offset));
-            self.rows_scroll.sync_offset(restored.unwrap_or(0.0), None);
+            if let Some(prev) = self.last_source.clone() {
+                self.scroll_by_source.insert(prev, self.rows_scroll.offset_y());
+            }
+            let restored = self.scroll_by_source.get(&lib.source).copied().unwrap_or(0.0);
+            self.rows_scroll.sync_offset(restored, None);
             self.last_source = Some(lib.source.clone());
             self.last_clicked_row = None;
+        }
+        if reveal {
+            self.reveal_active(view, lib);
         }
         self.brush_swipe.close_unless(|id, _| lib.brushes.iter().any(|b| b.id == *id));
         self.set_swipe.close_unless(|set, _| lib.sets.iter().any(|s| s.key == *set));
@@ -248,11 +337,12 @@ impl BrushLibraryHost {
     pub(crate) fn paint(
         &self, frame_ctx: &CapyCtx<'_>, out: &mut CapyPaintCtx<'_>,
         mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-        rect: Rect, view: &BrushSettingsView, loc: &Localizer, theme: &CapyTheme, style: &ctk::DialogStyle,
+        panel_bounds: Rect, rect: Rect, view: &BrushSettingsView, loc: &Localizer, theme: &CapyTheme, style: &ctk::DialogStyle,
     ) {
         let Some(lib) = view.library.as_deref() else { return };
         self.mount.set(out.mount_id(&mount.owner()));
-        self.panel_bounds.set(layer_ui_kit::bounds_to_rect(view.bounds));
+        self.panel_bounds.set(panel_bounds);
+        self.list_bounds.set(Rect::ZERO);
         self.row_rects.borrow_mut().clear();
         self.set_rects.borrow_mut().clear();
         self.visible_swatches.borrow_mut().clear();
@@ -264,7 +354,7 @@ impl BrushLibraryHost {
             self.paint_main_pane(frame_ctx, out, mount, layout.main, lib, loc, theme, true);
         } else {
             let layout = LibraryDesktopLayout::compute(rect, theme);
-            layout.paint_chrome(out, theme, style);
+            layout.paint_chrome(out, theme, style, view.anchored);
             self.paint_search_field(out, mount, layout.search, layout.sidebar, loc, theme);
             self.paint_desktop_sets(frame_ctx, out, mount, layout.sets_viewport, lib, loc, theme);
             self.paint_main_pane(frame_ctx, out, mount, layout.main, lib, loc, theme, false);
@@ -329,7 +419,7 @@ impl BrushLibraryHost {
                 if let Some((world, _)) = out.resolve_hit_rect(row_r) { self.set_rects.borrow_mut().push((idx, set.key, world)); }
                 let presented = self.set_swipe.presented(out, &set.key, ctk::settle::CAROUSEL_SPRING);
                 let swipe_off = paint_swipe_tray(
-                    out, mount, theme, dialog, row_r, &set.swipe_actions, presented,
+                    out, mount, theme, dialog, row_r, &set.swipe_actions, false, presented,
                     |ai| LibraryItem::SetSwipeAction(set.key, ai as u8),
                 );
                 let shifted = row_r.translate(-swipe_off, 0.0);
@@ -394,7 +484,20 @@ impl BrushLibraryHost {
     ) {
         let (recent_label, new_set_label) = (loc.text(MessageId::BRUSH_LIBRARY_RECENT), loc.text(MessageId::BRUSH_LIBRARY_NEW_SET));
         let chips = self.narrow_chip_metrics(out, theme, &recent_label, lib);
-        let offset_x = self.chips_scroll.offset_y();
+        let mut offset_x = self.chips_scroll.offset_y();
+        if self.pending_chip_reveal.replace(false) && vp.width > 0.0 {
+            let target = if matches!(lib.source, LibrarySource::Recent) {
+                Some((0.0, chips.recent_w))
+            } else {
+                lib.sets.iter().position(|s| s.selected).and_then(|idx| chips.spans.get(idx).copied())
+            };
+            if let Some((x, w)) = target {
+                let max = (chips.total_width - vp.width).max(0.0);
+                let delta = ctk::widget::reveal_delta(x, w, offset_x, vp.width);
+                offset_x = (offset_x + delta).clamp(0.0, max);
+                self.revealed_chip_offset.set(Some((offset_x, max)));
+            }
+        }
         let (vis_min, vis_max) = (offset_x - bl::CHIP_GAP, offset_x + vp.width + bl::CHIP_GAP);
         let scroll_hit = mount.hit(OverlayPart::DialogBody(OverlayScroll::BrushLibraryChips.key()));
         let guard = out.begin_scroll(
@@ -545,6 +648,7 @@ impl BrushLibraryHost {
         vp: Rect, lib: &layer_ui::BrushLibraryView, loc: &Localizer, theme: &CapyTheme,
     ) {
         let (owner, dialog) = (mount.owner(), mount.dialog());
+        self.list_bounds.set(out.resolve_hit_rect(vp).map_or(vp, |(world, _)| world));
         if lib.brushes.is_empty() {
             let msg = match &lib.source {
                 LibrarySource::Set { .. } => loc.text(MessageId::BRUSH_LIBRARY_EMPTY_SET),
@@ -594,7 +698,7 @@ impl BrushLibraryHost {
                 if let Some((world, _)) = out.resolve_hit_rect(row_r) { self.row_rects.borrow_mut().push((idx, row.id, world)); }
                 let presented = self.brush_swipe.presented(out, &row.id, ctk::settle::CAROUSEL_SPRING);
                 let swipe_off = paint_swipe_tray(
-                    out, mount, theme, list_node, row_r, &row.swipe_actions, presented,
+                    out, mount, theme, list_node, row_r, &row.swipe_actions, !lib.select_mode, presented,
                     |ai| LibraryItem::BrushSwipeAction(row.id, ai as u8),
                 );
                 let tip_text = row.source_file.as_deref().map_or_else(|| row.label.to_string(), |f| format!("{} · {f}", row.label));
@@ -612,9 +716,9 @@ impl BrushLibraryHost {
                     key: hash_key(("brush-library-row", row.id)), rect: row_r, icon: row.icon, label: &row.label,
                     swatch: state.panels.shared.brush_swatch(row.id), changed: row.changed, unavailable: false, state: row_st,
                     library: Some(BrushLibraryRowSpec {
-                        subtitle: row.location.as_deref().unwrap_or(""), pinned: row.pinned, hidden: row.hidden,
+                        subtitle: row.location.as_deref().unwrap_or(""), own: row.own, pinned: row.pinned, hidden: row.hidden,
                         accent_ring: row.highlighted, select_mode: multi_select.then_some(row.selected),
-                        grip: can_reorder && !multi_select, chevron: (!row.hidden && swipe_off == 0.0).then_some(chev_st),
+                        grip: can_reorder && !multi_select, chevron: (row.active && !multi_select && !row.hidden && swipe_off == 0.0).then_some(chev_st),
                         show_again: show_again.as_ref().map(|(_, _, st)| (show_again_label.as_ref(), *st)),
                         swipe_offset: swipe_off, lifted,
                     }),
@@ -630,7 +734,7 @@ impl BrushLibraryHost {
                     MountedButton { hit: sa_hit, node: sa_node, enabled: true }
                         .bind(out, owner, sa_r, ButtonParent::Node(list_node), || ctk::a11y::action_button(show_again_label.as_ref(), sa_r));
                 }
-                let _ = bind_interactive_row(out, owner, list_node, row_hit, row_node, body_hit_r, vp, row_cursor, || brush_row_a11y(row, body_hit_r, multi_select));
+                let _ = bind_interactive_row(out, owner, list_node, row_hit, row_node, body_hit_r, vp, row_cursor, || brush_row_a11y(row, body_hit_r, multi_select, edit_tip.as_ref()));
                 if let Some(LibraryDrag::BrushReorder { drop: Some(LibraryDrop::BrushSlot { row_id, slot, .. }), refusal: None, .. }) = &self.drag && *row_id == row.id {
                     paint_layer_drop_hint(out, theme, row_r, row_r, drop_position(slot.after));
                 }
@@ -638,7 +742,7 @@ impl BrushLibraryHost {
             emit_offscreen_a11y(out, owner, list_node, vp, lib.brushes.len(), &visible, |idx| {
                 let row = &lib.brushes[idx];
                 let r = list.row(row_w, idx).translate(vp.x + pad_x, vp.y + pad_y);
-                (item_node(LibraryItem::Brush(row.id), FormTarget::Activate), r, brush_row_a11y(row, r, multi_select))
+                (item_node(LibraryItem::Brush(row.id), FormTarget::Activate), r, brush_row_a11y(row, r, multi_select, edit_tip.as_ref()))
             });
         });
     }
@@ -658,10 +762,10 @@ impl BrushLibraryHost {
 #[allow(clippy::too_many_arguments)]
 fn paint_swipe_tray(
     out: &mut CapyPaintCtx<'_>, mount: &mut FloatingBodyMount<'_, ComponentKey, UiAction, DialogItem>,
-    theme: &CapyTheme, parent: NodeId, row_r: Rect, actions: &[BrushSwipeAction], presented: f32,
+    theme: &CapyTheme, parent: NodeId, row_r: Rect, actions: &[BrushSwipeAction], can_select: bool, presented: f32,
     item_for: impl Fn(usize) -> LibraryItem,
 ) -> f32 {
-    let policy = BrushSwipePolicy::for_actions(actions, row_r.width);
+    let policy = BrushSwipePolicy::for_brush_actions(actions, can_select, row_r.width);
     let swipe_off = policy.offset(0.0, -presented);
     let tray = SwipeTray::new(row_r, policy.reveal_width(), swipe_off, actions.len());
     if tray.is_shown() {
@@ -730,12 +834,19 @@ fn set_row_a11y(set: &layer_ui::LibrarySetRow, rect: Rect) -> accesskit::Node {
     n
 }
 
-fn brush_row_a11y(row: &LibraryBrushRow, rect: Rect, multi_select: bool) -> accesskit::Node {
+fn brush_row_a11y(row: &LibraryBrushRow, rect: Rect, multi_select: bool, edit_tip: &str) -> accesskit::Node {
     let mut n = labeled_node(Role::ListItem, format!("brush-library-row-{}", row.id), &row.accessible_name, Some(rect));
     n.add_action(Action::Click);
     n.add_action(Action::Focus);
     n.add_action(Action::ShowContextMenu);
-    if multi_select { n.set_toggled(toggled(row.selected)); } else if row.active { n.set_selected(true); }
+    if multi_select {
+        n.set_toggled(toggled(row.selected));
+    } else if row.active {
+        n.set_selected(true);
+        if !row.hidden {
+            n.set_description(edit_tip);
+        }
+    }
     n
 }
 
@@ -806,11 +917,9 @@ fn open_node_context_menu(ctx: &CapyEventCtx<'_>, lib: &layer_ui::BrushLibraryVi
     None
 }
 
-fn sync_spring_load(upd: &mut Update<AppIntent>, was_over: bool, next_anchor: Option<Rect>) {
-    match (was_over, next_anchor) {
-        (false, Some(rect)) => upd.push_intent(AppIntent::ScheduleLibrarySpringLoad(Some(rect))),
-        (true, None) => upd.push_intent(AppIntent::ScheduleLibrarySpringLoad(None)),
-        _ => {}
+fn sync_spring_load(upd: &mut Update<AppIntent>, prev: Option<LibrarySpringTarget>, next: Option<LibrarySpringTarget>) {
+    if prev != next {
+        upd.push_intent(AppIntent::ScheduleLibrarySpringLoad(next));
     }
 }
 
@@ -828,6 +937,16 @@ pub(crate) fn fire_spring_load(state: &mut HostState) -> Option<SpringLoadMenu> 
     };
     let opener = state.brush_settings.library.mount.get().map(|m| (m, item_node(LibraryItem::ToolPicker, FormTarget::Activate)));
     Some((MenuSource::Frozen(AppPopupKey::BrushLibrary { item: LibraryItem::ToolPicker }, Arc::new(menu)), opener))
+}
+
+pub(crate) fn fire_set_spring_load(state: &mut HostState, set: SetKey) -> Option<UiAction> {
+    match state.brush_settings.library.drag.as_mut() {
+        Some(LibraryDrag::BrushReorder { drop: Some(LibraryDrop::IntoSet { set: dest }), refusal: None, spring, .. }) if *dest == set => {
+            *spring = None;
+            Some(lib_action(BrushLibraryAction::SelectSet { set }))
+        }
+        _ => None,
+    }
 }
 
 pub(crate) fn gesture_offers(ctx: &CapyEventCtx<'_>, part: FormPart<DialogItem>, ev: &PointerEvent, rect: Rect) -> Option<GestureOffers> {
@@ -861,7 +980,14 @@ pub(crate) fn activate_item(
         LibraryItem::Back => act(BrushLibraryAction::BackToLibrary),
         LibraryItem::ToolPicker => Some(open_library_menu(ctx, item, view.library.as_deref()?.tool_picker_menu(), anchor, hit, node)),
         LibraryItem::Recent => act(BrushLibraryAction::SelectRecent),
-        LibraryItem::Set(set) => act(BrushLibraryAction::SelectSet { set }),
+        LibraryItem::Set(set) => {
+            let lib = view.library.as_deref()?;
+            if lib.active_set() == Some(set) && let Some(menu) = lib.set_menu(set, loc) {
+                Some(open_library_menu(ctx, item, menu, anchor, hit, node))
+            } else {
+                act(BrushLibraryAction::SelectSet { set })
+            }
+        }
         LibraryItem::SetRename if target == FormTarget::Activate => act(BrushLibraryAction::BeginRenameSet { set: view.library.as_deref()?.active_set()? }),
         LibraryItem::SetMenu => {
             let lib = view.library.as_deref()?;
@@ -1042,7 +1168,12 @@ pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Po
             let host = &mut ctx.state_mut().brush_settings.library;
             let was_swiped = host.set_swipe.is_open(&set);
             host.close_all_swipes();
-            let upd = if was_swiped { Update::consumed().with_a11y_changed() } else { Update::intent(AppIntent::from(lib_action(BrushLibraryAction::SelectSet { set }))) };
+            let upd = if was_swiped {
+                Update::consumed().with_a11y_changed()
+            } else {
+                let anchor = hit.and_then(|h| ctx.rect_of(h)).unwrap_or_default();
+                activate_item(ctx, LibraryItem::Set(set), FormTarget::Activate, hit, anchor).unwrap_or_else(Update::consumed)
+            };
             with_item_focus(upd, LibraryItem::Set(set), FormTarget::Activate)
         });
     }
@@ -1076,10 +1207,11 @@ fn begin_brush_drag(ctx: &mut CapyEventCtx<'_>, id: u32, ev: &PointerEvent) -> U
     host.set_swipe.close();
     host.brush_swipe.close_unless(|open, _| *open == id);
     let row_rect = host.row_rects.borrow().iter().find(|(_, r, _)| *r == id).map(|(_, _, rect)| *rect).unwrap_or_default();
-    let policy = BrushSwipePolicy::for_actions(&row.swipe_actions, if row_rect.width > 0.0 { row_rect.width } else { default_row_width() });
+    let policy = BrushSwipePolicy::for_brush_actions(&row.swipe_actions, !lib.select_mode, if row_rect.width > 0.0 { row_rect.width } else { default_row_width() });
+    let origin_probe = policy.offset(0.0, -host.brush_swipe.offset(&id)).max(0.0);
     let on_grip = !lib.select_mode && lib.selected_ids.is_empty() && lib.active_set().is_some()
         && ev.pos[0] <= row_rect.x + brush_row_grip_hit_width();
-    if allows_drag_scroll(ev.source) && ev.gesture == Some(GestureIntent::Drag(GestureAxis::Horizontal)) && !on_grip && policy.can_reveal() {
+    if allows_drag_scroll(ev.source) && ev.gesture == Some(GestureIntent::Drag(GestureAxis::Horizontal)) && !on_grip && (policy.can_reveal() || policy.can_swipe_right(origin_probe)) {
         let origin = policy.offset(0.0, -host.brush_swipe.grab(id)).max(0.0);
         host.drag = Some(LibraryDrag::BrushSwipe(SwipeDrag { reorder: ReorderDrag::pickup(id, ev, row_rect), origin, policy }));
         return Update::consumed().with_capture();
@@ -1092,7 +1224,7 @@ fn begin_brush_drag(ctx: &mut CapyEventCtx<'_>, id: u32, ev: &PointerEvent) -> U
     let panel_bounds = host.panel_bounds.get();
     host.drag = Some(LibraryDrag::BrushReorder {
         reorder: ReorderDrag::pickup(id, ev, row_rect), ids, id_set, kinds, from_index: Some(from_index),
-        label: row.label.to_string(), source_set: lib.active_set(), copy: ev.modifiers.alt, can_pull, pulled: false, drop: None, refusal: None,
+        label: row.label.to_string(), source_set: lib.active_set(), copy: ev.modifiers.alt, can_pull, pulled: false, drop: None, spring: None, refusal: None,
     });
     if can_pull {
         ctx.state_mut().bubbles.interaction.press_pull(BubbleGrab::Variant { variant: ToolVariant::BrushPreset { id } }, ev, panel_bounds);
@@ -1118,30 +1250,32 @@ fn begin_set_drag(ctx: &mut CapyEventCtx<'_>, set: SetKey, ev: &PointerEvent) ->
     host.set_swipe.close();
     host.drag = Some(LibraryDrag::SetReorder {
         reorder: ReorderDrag::pickup(set, ev, set_rect), from_index, label: row.label.to_string(),
-        horizontal: view.narrow || view.phone, drop: None, refusal: None,
+        horizontal: view.narrow || view.phone, drop: None, spring: None, refusal: None,
     });
     with_item_focus(Update::consumed().with_capture().with_pointer_cursor_capture().with_rebuild(), LibraryItem::Set(set), FormTarget::Activate)
 }
 
 fn step_swipe<K: Eq + Hash + Copy>(
     swipe: &mut SwipeDrag<K>, reveal: &mut SwipeReveal<K>, ev: &PointerEvent,
-) -> (bool, Update<AppIntent>) {
+) -> (bool, bool, Update<AppIntent>) {
     let key = *swipe.reorder.source();
     match swipe.reorder.track(ev, || 0).intents_iter().next().copied() {
         Some(ReorderStep::Moved(pos)) => {
             reveal.track(key, swipe.policy.offset(swipe.origin, pos[0] - swipe.reorder.press()[0]));
-            (true, Update::consumed().with_rebuild())
+            (true, false, Update::consumed().with_rebuild())
         }
         Some(ReorderStep::Dropped(pos)) => {
             let offset = swipe.policy.offset(swipe.origin, pos[0] - swipe.reorder.press()[0]);
-            reveal.settle(key, swipe.policy.release(swipe.origin, offset, true));
-            (false, Update::consumed().with_release().with_a11y_changed())
+            let (target, toggled) = swipe.policy.release_with_select(swipe.origin, offset, true);
+            reveal.settle(key, target);
+            (false, toggled, Update::consumed().with_release().with_a11y_changed())
         }
         Some(ReorderStep::Cancelled) => {
-            reveal.settle(key, swipe.policy.release(swipe.origin, reveal.offset(&key), false));
-            (false, Update::consumed().with_release().with_a11y_changed())
+            let (target, _) = swipe.policy.release_with_select(swipe.origin, reveal.offset(&key), false);
+            reveal.settle(key, target);
+            (false, false, Update::consumed().with_release().with_a11y_changed())
         }
-        None => (true, Update::consumed()),
+        None => (true, false, Update::consumed()),
     }
 }
 
@@ -1158,37 +1292,42 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
     let picker_rect = tool_picker_rect_from_layout(ctx);
     let external_chip = external_tool_set_chip_at(ctx, ev.pos);
     let panel_bounds = ctx.state().brush_settings.library.panel_bounds.get();
+    let list_bounds = ctx.state().brush_settings.library.list_bounds.get();
     let Some(mut drag) = ctx.state_mut().brush_settings.library.drag.take() else { return Update::ignored() };
 
     match &mut drag {
         LibraryDrag::BrushSwipe(swipe) => {
+            let id = *swipe.reorder.source();
             let host = &mut ctx.state_mut().brush_settings.library;
-            let (keep, upd) = step_swipe(swipe, &mut host.brush_swipe, ev);
+            let (keep, toggled, mut upd) = step_swipe(swipe, &mut host.brush_swipe, ev);
             if keep { host.drag = Some(drag); }
+            if toggled {
+                upd.push_intent(AppIntent::from(lib_action(BrushLibraryAction::EnterSelectWith { id })));
+            }
             upd
         }
         LibraryDrag::SetSwipe(swipe) => {
             let host = &mut ctx.state_mut().brush_settings.library;
-            let (keep, upd) = step_swipe(swipe, &mut host.set_swipe, ev);
+            let (keep, _, upd) = step_swipe(swipe, &mut host.set_swipe, ev);
             if keep { host.drag = Some(drag); }
             upd
         }
-        LibraryDrag::BrushReorder { reorder, ids, kinds, from_index, source_set, copy, can_pull, pulled, drop, refusal, .. } => {
-            let was_over_picker = matches!(*drop, Some(LibraryDrop::ToolPicker));
+        LibraryDrag::BrushReorder { reorder, ids, kinds, from_index, source_set, copy, can_pull, pulled, drop, spring, refusal, .. } => {
+            let prev_spring = *spring;
             if *can_pull && (*pulled || (!panel_bounds.contains(ev.pos) && external_chip.is_none())) {
                 let layout = ctx.layout_arc();
                 let (step, mut upd) = crate::bubbles::BubblesController::track_pull_in(ctx.state_mut(), &layout, ev);
                 match step {
                     ctk::PullStep::Pulled => {
                         *pulled = true;
-                        sync_spring_load(&mut upd, was_over_picker, None);
-                        (*drop, *refusal) = (None, None);
+                        sync_spring_load(&mut upd, prev_spring, None);
+                        (*drop, *spring, *refusal) = (None, None, None);
                         ctx.state_mut().brush_settings.library.drag = Some(drag);
                         return upd.with_rebuild();
                     }
                     ctk::PullStep::Following => { ctx.state_mut().brush_settings.library.drag = Some(drag); return upd; }
                     ctk::PullStep::Released | ctk::PullStep::Cancelled | ctk::PullStep::Clicked => {
-                        sync_spring_load(&mut upd, was_over_picker, None);
+                        sync_spring_load(&mut upd, prev_spring, None);
                         return upd.with_rebuild();
                     }
                     ctk::PullStep::Pending => {}
@@ -1201,39 +1340,51 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                 return Update::consumed();
             };
             (*drop, *refusal) = (None, None);
-            let mut spring_anchor = None;
+            let mut next_spring = None;
             if let Some(chip_set) = external_chip {
                 *drop = Some(LibraryDrop::IntoSet { set: chip_set });
                 *refusal = lib.drop_refusal_for_counts(*kinds, chip_set, loc);
             } else if let Some(pr) = picker_rect && pr.contains(ev.pos) {
                 *drop = Some(LibraryDrop::ToolPicker);
-                spring_anchor = Some(pr);
+                next_spring = Some(LibrarySpringTarget::ToolPicker(pr));
             } else if let Some(dest) = ctx.state().brush_settings.library.set_rects.borrow().iter().find(|(_, _, r)| r.contains(ev.pos)).map(|(_, s, _)| *s) {
                 *drop = Some(LibraryDrop::IntoSet { set: dest });
                 *refusal = lib.drop_refusal_for_counts(*kinds, dest, loc);
-            } else if let Some(set) = *source_set && !*copy {
-                let rows = ctx.state().brush_settings.library.row_rects.borrow();
-                if let Some(slot) = drop_slot(rows.iter().map(|&(idx, _, r)| (idx, r)), ev.pos, false)
-                    && let Some(row_id) = rows.iter().find(|(idx, _, _)| *idx == slot.item).map(|(_, id, _)| *id)
-                {
-                    *drop = Some(LibraryDrop::BrushSlot { set, row_id, slot });
+                if refusal.is_none() && lib.active_set() != Some(dest) {
+                    next_spring = Some(LibrarySpringTarget::Set(dest));
+                }
+            } else if list_bounds.contains(ev.pos) && let Some(dest) = lib.active_set() {
+                let same_set = Some(dest) == *source_set;
+                if !same_set || !*copy {
+                    *refusal = if same_set { None } else { lib.drop_refusal_for_counts(*kinds, dest, loc) };
+                    if refusal.is_none() {
+                        let rows = ctx.state().brush_settings.library.row_rects.borrow();
+                        if let Some(slot) = drop_slot(rows.iter().map(|&(idx, _, r)| (idx, r)), ev.pos, false)
+                            && let Some(row_id) = rows.iter().find(|(idx, _, _)| *idx == slot.item).map(|(_, id, _)| *id)
+                        {
+                            *drop = Some(LibraryDrop::BrushSlot { set: dest, row_id, slot });
+                        } else if !same_set {
+                            *drop = Some(LibraryDrop::IntoSet { set: dest });
+                        }
+                    }
                 }
             }
 
             match step {
                 ReorderStep::Moved(_) => {
                     let mut upd = Update::consumed().with_rebuild();
-                    sync_spring_load(&mut upd, was_over_picker, spring_anchor);
+                    *spring = next_spring;
+                    sync_spring_load(&mut upd, prev_spring, next_spring);
                     ctx.state_mut().brush_settings.library.drag = Some(drag);
                     upd
                 }
                 ReorderStep::Dropped(_) => {
                     if *can_pull { ctx.state_mut().bubbles.interaction.cancel_pull(); }
                     let mut upd = Update::consumed().with_release().with_rebuild();
-                    sync_spring_load(&mut upd, was_over_picker, None);
+                    sync_spring_load(&mut upd, prev_spring, None);
                     if refusal.is_none() {
                         match *drop {
-                            Some(LibraryDrop::BrushSlot { set, slot, .. }) if ids.len() == 1 => {
+                            Some(LibraryDrop::BrushSlot { set, slot, .. }) if Some(set) == *source_set && !*copy && ids.len() == 1 => {
                                 let from = from_index.unwrap_or(0);
                                 let to_index = slot.reorder_index(from, lib.brushes.len());
                                 if to_index != from {
@@ -1241,7 +1392,12 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                                 }
                             }
                             Some(LibraryDrop::BrushSlot { set, slot, .. }) => {
-                                upd.push_intent(AppIntent::from(lib_action(BrushLibraryAction::MoveBrushes { ids: Arc::clone(ids), destination: set, index: Some(slot.gap) })));
+                                let action = if *copy {
+                                    BrushLibraryAction::CopyBrushes { ids: Arc::clone(ids), destination: set, index: Some(slot.gap) }
+                                } else {
+                                    BrushLibraryAction::MoveBrushes { ids: Arc::clone(ids), destination: set, index: Some(slot.gap) }
+                                };
+                                upd.push_intent(AppIntent::from(lib_action(action)));
                             }
                             Some(LibraryDrop::IntoSet { set }) => {
                                 let action = if *copy { BrushLibraryAction::CopyBrushes { ids: Arc::clone(ids), destination: set, index: None } }
@@ -1260,23 +1416,23 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                 ReorderStep::Cancelled => {
                     if *can_pull { ctx.state_mut().bubbles.interaction.cancel_pull(); }
                     let mut upd = Update::consumed().with_release().with_rebuild();
-                    sync_spring_load(&mut upd, was_over_picker, None);
+                    sync_spring_load(&mut upd, prev_spring, None);
                     upd
                 }
             }
         }
-        LibraryDrag::SetReorder { reorder, from_index, horizontal, drop, refusal, .. } => {
+        LibraryDrag::SetReorder { reorder, from_index, horizontal, drop, spring, refusal, .. } => {
             let set = *reorder.source();
-            let was_over_picker = matches!(*drop, Some(LibraryDrop::ToolPicker));
+            let prev_spring = *spring;
             let Some(step) = reorder.track(ev, || 0).intents_iter().next().copied() else {
                 ctx.state_mut().brush_settings.library.drag = Some(drag);
                 return Update::consumed();
             };
             (*drop, *refusal) = (None, None);
-            let mut spring_anchor = None;
+            let mut next_spring = None;
             if let Some(pr) = picker_rect && pr.contains(ev.pos) {
                 *drop = Some(LibraryDrop::ToolPicker);
-                spring_anchor = Some(pr);
+                next_spring = Some(LibrarySpringTarget::ToolPicker(pr));
             } else {
                 let sets = ctx.state().brush_settings.library.set_rects.borrow();
                 if let Some(slot) = drop_slot(sets.iter().map(|&(idx, _, r)| (idx, r)), ev.pos, *horizontal)
@@ -1289,13 +1445,14 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
             match step {
                 ReorderStep::Moved(_) => {
                     let mut upd = Update::consumed().with_rebuild();
-                    sync_spring_load(&mut upd, was_over_picker, spring_anchor);
+                    *spring = next_spring;
+                    sync_spring_load(&mut upd, prev_spring, next_spring);
                     ctx.state_mut().brush_settings.library.drag = Some(drag);
                     upd
                 }
                 ReorderStep::Dropped(_) => {
                     let mut upd = Update::consumed().with_release().with_rebuild();
-                    sync_spring_load(&mut upd, was_over_picker, None);
+                    sync_spring_load(&mut upd, prev_spring, None);
                     match *drop {
                         Some(LibraryDrop::ToolPicker) => if let Some(pr) = picker_rect {
                             let menu = set_drag_target_menu(lib, set, loc);
@@ -1313,7 +1470,7 @@ fn continue_drag(ctx: &mut CapyEventCtx<'_>, ev: &PointerEvent) -> Update<AppInt
                 }
                 ReorderStep::Cancelled => {
                     let mut upd = Update::consumed().with_release().with_rebuild();
-                    sync_spring_load(&mut upd, was_over_picker, None);
+                    sync_spring_load(&mut upd, prev_spring, None);
                     upd
                 }
             }

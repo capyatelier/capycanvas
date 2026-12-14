@@ -139,25 +139,30 @@ visible layer rows retain their minimum space in short windows. Switching
 between Layers and Filters keeps Properties visible and leaves the group heights
 unchanged.
 
-Sketch's Brush button opens **Brushes → Tools → Tool**: Brushes lists the
-drawing sets (Paint, Pencil, Pastel and the other media), Tools lists the chosen
-set's tools with stroke previews, each centred in the space above its name, which
-sits at the bottom of the row, and Tool holds the settings. Brush restores
-the most recently selected drawing tool; clicking it while selected opens or
-closes its drawer, and choosing a set keeps the drawer open and restores that
-set's last tool. **Sculpt** opens **Sculpting → Tools → Tool** with the Blend,
-Paint mixing, Effects, Liquify and Retouch sets; Retouch holds the Clone Stamp,
-Healing Brush and Spot Healing Brush, which stay separate tools. Eraser opens
-Tool settings directly on paint layers; vector layers also show its erase modes.
-Brush and Sculpt each remember their own selection across workspace switches and restarts.
-Brush, Sculpt and Select use the same corner triangle and subgroup icons
-as Paint and Photo, with the same
+Sketch's Brush button opens the **Brush** drawer anchored to its title-bar
+opener, hosting the shared Brush Library and Brush Settings pages at 560 logical
+pixels wide (clamped to the window) and full usable height. The Library page
+lists every drawing set (Pen, Pencil, Pastel, Paint, Watercolor, Oil, Airbrush
+and custom sets) on the left and the chosen set's brushes with stroke previews on
+the right; tapping the chosen brush again opens its Settings page inside the same
+drawer, starting on **Main** (Size, Strength and eye-marked controls). **Sculpt**
+opens the same drawer scoped to the Sculpt sets (Blend, Paint mixing, Effects,
+Liquify and Retouch, where Retouch holds Clone Stamp, Healing Brush and Spot
+Healing Brush). On the Library page, touching the canvas dismisses the drawer
+without painting; on the Settings page, painting on the canvas keeps the drawer
+open and **Keep open** detaches it into a floating window. Brush restores the
+most recently selected drawing tool, and Sculpt restores the most recently
+selected sculpt tool; clicking either button while selected opens or closes its
+drawer, and Eraser opens Tool settings directly on paint layers (vector layers
+also show its erase modes). Brush and Sculpt each remember their own selection
+across workspace switches and restarts. Brush, Sculpt and Select use the same
+corner triangle and subgroup icons as Paint and Photo, with the same
 [tool selection and menu interactions](panel-customization.md#tool-variations).
-Brushes, Sculpting and Tools are ordinary panels: Brushes starts 160 logical
-pixels wide, shrinks to 104, and uses rows at least 44 pixels tall (48 dp on
-Android). **Select** remembers the last selection tool and opens a two-panel
-drawer of the selection tools, which on a vector layer starts with Select paths
-and Edit points; see [selection tools](selection-tools.md) and
+On phones, Brush and Sculpt use the same narrow single-column drawer sheet in
+portrait and landscape so the canvas remains drawable beside or above it.
+**Select** remembers the last selection tool and opens a two-panel drawer of the
+selection tools, which on a vector layer starts with Select paths and Edit
+points; see [selection tools](selection-tools.md) and
 [vector layers](vector-layers.md#moving-paths).
 **Filters** opens **Filter Type → Filters → Properties**. Choosing a filter
 inserts it above the selected layer, or replaces the selected filter while

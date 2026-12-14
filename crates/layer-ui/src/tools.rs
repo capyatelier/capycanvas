@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, sync::Arc};
 use crate::localization::{Localizer, MessageId, UiLanguage};
 
 crate::variants! {
-    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
     #[serde(rename_all = "snake_case")]
     pub enum Tool {
         #[default]
@@ -848,6 +848,8 @@ pub struct ToolMemory {
     #[serde(default, deserialize_with = "crate::lenient::map_of_vecs", skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) layouts: BTreeMap<Tool, Vec<crate::brush_library::SetKey>>,
     #[serde(default, deserialize_with = "crate::lenient::map_of_vecs", skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) family_layouts: BTreeMap<crate::brush_library::BrushSetFamily, Vec<crate::brush_library::SetKey>>,
+    #[serde(default, deserialize_with = "crate::lenient::map_of_vecs", skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) members: BTreeMap<crate::brush_library::SetKey, Vec<u32>>,
     #[serde(default, deserialize_with = "crate::lenient::set", skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     pub(crate) hidden_sets: std::collections::BTreeSet<crate::brush_library::SetKey>,
@@ -1510,6 +1512,13 @@ impl ToolMemory {
             });
         }
         self.layouts.retain(|_, list| !list.is_empty());
+        for (&family, list) in &mut self.family_layouts {
+            list.retain(|key| known_set(key, sets_ref) && match *key {
+                crate::brush_library::SetKey::Builtin(g) => crate::brush_library::BrushSetFamily::of_tool(g.tool()) == Some(family),
+                crate::brush_library::SetKey::Own(id) => sets_ref.get(&id).is_some_and(|s| crate::brush_library::BrushSetFamily::of_tool(s.tool) == Some(family)),
+            });
+        }
+        self.family_layouts.retain(|_, list| !list.is_empty());
         self.members.retain(|key, list| {
             if !known_set(key, sets_ref) { return false; }
             list.retain(known_brush);

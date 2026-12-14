@@ -23,7 +23,7 @@ struct Scene { session: UiSession<DummyRenderer>, viewport: [f32; 2], scale: f32
 const SCENE_ALIASES: &[(&str, &str)] = &[
     ("filtertypes", "workspace>tap@id:application-menu-window>tap@id:menu-filter-type-panel"),
     ("diagnostics", "workspace>tap@id:panel-tab-stats"),
-    ("stamp", "brushfull>tap@label:Type>tap@id:menu-stamp>tap@label:Several images"),
+    ("stamp", "brushfull>tap@label:Tip>tap@label:Type>tap@id:menu-stamp>tap@label:Several images"),
     ("ownbrush", "brushfull>tap@label:More>tap@id:menu-duplicate>key:Escape@id:floating-panel"),
     ("modifierpicker", "shortcuts>tap@button:Modifier keys*>tap@button:Alt>tap@button:Drawing tools*"),
     ("modifieradd", "shortcuts>tap@button:Modifier keys*>tap@button:Add Modifier Key"),

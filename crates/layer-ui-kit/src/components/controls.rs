@@ -523,6 +523,7 @@ impl BrushSwatchTexture {
 
 pub struct BrushLibraryRowSpec<'a> {
     pub subtitle: &'a str,
+    pub own: bool,
     pub pinned: bool,
     pub hidden: bool,
     pub accent_ring: bool,
@@ -614,7 +615,9 @@ pub fn paint_brush_preview_row<T, O>(
             } else if lib.grip {
                 let gw = crate::metrics::brush_library::GRIP_WIDTH;
                 let r = Rect::new(lead_x, row_rect.y, gw, row_rect.height);
-                ctk::GripDots::new(r, false, c.secondary_text.with_alpha(content_alpha), 1.5, 4.5).paint(ctx);
+                let ink = c.view_foreground;
+                let grip_color = ink.with_alpha(ink.0[3] * super::layer_row::GRIP_DIM * content_alpha);
+                ctx.declare(r).icon("layer-grip-symbolic", grip_color, Some(m.icon.md)).finish();
                 grip_rect = Some(r);
                 lead_x = r.max_x() + m.spacing.xs;
             }
@@ -635,10 +638,85 @@ pub fn paint_brush_preview_row<T, O>(
                 Button::new(CapyButton::Ghost, r).icon(m.icons.submenu_arrow).state(chev_state).paint(ctx, theme);
                 chevron_rect = Some(r);
                 trail_max_x = r.x - m.spacing.xs;
+            } else if lib.select_mode.is_none() {
+                trail_max_x -= crate::metrics::brush_library::CHEVRON_WIDTH + m.spacing.xs;
             }
         }
 
         let inner_w = (trail_max_x - lead_x).max(16.0);
+        let row_base = theme.tinted(if selected { c.selection_solid } else { c.panel_opaque }, tint);
+        if let Some(lib) = lib {
+            let preview_h = (inner_w / 5.0).min(row_rect.height - 4.0).max((row_rect.height - 8.0).min(48.0));
+            let preview_y = row_rect.y + ((row_rect.height - preview_h) * 0.35).max(2.0);
+            let preview_rect = Rect::new(lead_x, preview_y, inner_w, preview_h);
+            if let Some(swatch) = spec.swatch {
+                swatch.paint(ctx, theme, preview_rect, content_alpha);
+            }
+
+            let name_style = m.typography.body;
+            let cap_h = (name_style.line_height + 4.0).min(row_rect.height * 0.45);
+            let cap_y = row_rect.max_y() - cap_h - 2.0;
+            let cap_bg = row_base.with_alpha(0.52);
+            let cap_pad = m.spacing.sm;
+            let mut left_used = lead_x;
+
+            if !lib.subtitle.is_empty() {
+                let sub_max_w = (inner_w * 0.36).max(0.0);
+                if sub_max_w >= 16.0 {
+                    let sub_w = ctx.measure_text(lib.subtitle, m.typography.caption, None).width.ceil().min(sub_max_w);
+                    let sub_pill_w = sub_w + cap_pad * 2.0;
+                    let sub_pill = Rect::new(lead_x, cap_y, sub_pill_w, cap_h);
+                    ctx.declare(sub_pill).radius(m.radius.control).fill(cap_bg).finish();
+                    let sub_lh = m.typography.caption.line_height.min(cap_h);
+                    let sub_r = Rect::new(sub_pill.x + cap_pad, cap_y + (cap_h - sub_lh) * 0.5, sub_w, sub_lh);
+                    paint_text_styled(ctx, sub_r, lib.subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::Start, Some(1));
+                    left_used = sub_pill.max_x() + m.spacing.sm;
+                }
+            }
+
+            let icon_sz = m.icon.xs;
+            let markers_w = if spec.changed { BRUSH_SETTING_DOT_SIZE + m.spacing.xs } else { 0.0 }
+                + if lib.own { icon_sz + m.spacing.xs } else { 0.0 }
+                + if lib.pinned { icon_sz + m.spacing.xs } else { 0.0 };
+            let max_pill_w = (trail_max_x - left_used).max(20.0);
+            let measured_w = ctx.measure_text(spec.label, name_style, None).width.ceil() + markers_w;
+            let pill_w = (measured_w + cap_pad * 2.0).min(max_pill_w).max(20.0_f32.min(max_pill_w));
+            let name_pill = Rect::new(trail_max_x - pill_w, cap_y, pill_w, cap_h);
+            ctx.declare(name_pill).radius(m.radius.control).fill(cap_bg).finish();
+
+            let mut cursor_x = name_pill.x + cap_pad;
+            let dot_rect = spec.changed.then(|| {
+                let r = paint_changed_dot(ctx, theme, [cursor_x, cap_y + (cap_h - BRUSH_SETTING_DOT_SIZE) * 0.5]);
+                cursor_x += BRUSH_SETTING_DOT_SIZE + m.spacing.xs;
+                r
+            });
+            if lib.own {
+                let own_r = Rect::new(cursor_x, cap_y + (cap_h - icon_sz) * 0.5, icon_sz, icon_sz);
+                ctx.declare(own_r).icon("layer-document-edit-symbolic", c.secondary_text.with_alpha(content_alpha), None).finish();
+                cursor_x += icon_sz + m.spacing.xs;
+            }
+            if lib.pinned {
+                let pin_r = Rect::new(cursor_x, cap_y + (cap_h - icon_sz) * 0.5, icon_sz, icon_sz);
+                ctx.declare(pin_r).icon("layer-pin-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
+                cursor_x += icon_sz + m.spacing.xs;
+            }
+            let lh = name_style.line_height.min(cap_h);
+            let label_w = (name_pill.max_x() - cap_pad - cursor_x).max(8.0);
+            let label_rect = Rect::new(cursor_x, cap_y + (cap_h - lh) * 0.5, label_w, lh);
+            paint_text_styled(ctx, label_rect, spec.label, name_style, fg, TextAlign::Start, Some(1));
+
+            return BrushPreviewRowLayout {
+                preview_rect,
+                icon_rect: Rect::ZERO,
+                label_rect,
+                dot_rect,
+                grip_rect,
+                check_rect,
+                chevron_rect,
+                show_again_rect,
+            };
+        }
+
         let [preview_b, caption_b] =
             TOOL_PREVIEW_METRICS.layout(inner_w, row_rect.height, PANEL_CONTROL_METRICS.control_height);
         let preview_rect = bounds_to_rect(preview_b).translate(lead_x, row_rect.y);
@@ -648,7 +726,6 @@ pub fn paint_brush_preview_row<T, O>(
             swatch.paint(ctx, theme, preview_rect, content_alpha);
         }
 
-        let row_base = theme.tinted(if selected { c.selection_solid } else { c.panel_opaque }, tint);
         let caption_bg = row_base.with_alpha(TOOL_PREVIEW_METRICS.caption_opacity);
         let cap_h = caption_rect.height;
         let icon_pill = Rect::new(caption_rect.x, caption_rect.y, cap_h.min(caption_rect.width), cap_h);
@@ -657,24 +734,10 @@ pub fn paint_brush_preview_row<T, O>(
         let icon_rect = centered_square(icon_pill, icon_sz);
         ctx.declare(icon_rect).icon_id(ctk_scene::IconId::intern(spec.icon), fg, None).finish();
 
-        let mut left_used = icon_pill.max_x();
-        if lib.is_some_and(|l| l.pinned) {
-            let pin_pill = Rect::new(left_used + m.spacing.xs, caption_rect.y, cap_h.min(m.icon.sm + m.spacing.sm * 2.0), cap_h);
-            ctx.declare(pin_pill).radius(m.radius.control).fill(caption_bg).finish();
-            let pin_rect = centered_square(pin_pill, m.icon.sm);
-            ctx.declare(pin_rect).icon("layer-pin-symbolic", c.standalone_accent.with_alpha(content_alpha), None).finish();
-            left_used = pin_pill.max_x();
-        }
-
-        let subtitle = lib.map_or("", |l| l.subtitle);
+        let left_used = icon_pill.max_x();
         let dot_reserve = if spec.changed { BRUSH_SETTING_DOT_SIZE + m.spacing.sm } else { 0.0 };
         let max_name_w = (caption_rect.max_x() - left_used - m.spacing.sm - dot_reserve).max(20.0);
-        let sub_w = if subtitle.is_empty() {
-            0.0
-        } else {
-            ctx.measure_text(subtitle, m.typography.caption, None).width.ceil() + m.spacing.sm
-        };
-        let measured_w = ctx.measure_text(spec.label, m.typography.header, None).width.ceil() + sub_w;
+        let measured_w = ctx.measure_text(spec.label, m.typography.header, None).width.ceil();
         let name_pill_w = (measured_w + pad_x * 2.0).min(max_name_w).max(20.0_f32.min(max_name_w));
         let name_pill = Rect::new(
             caption_rect.max_x() - name_pill_w,
@@ -685,22 +748,8 @@ pub fn paint_brush_preview_row<T, O>(
         ctx.declare(name_pill).radius(m.radius.control).fill(caption_bg).finish();
         let lh = m.typography.header.line_height.min(cap_h);
         let inner_name_w = (name_pill.width - pad_x * 2.0).max(8.0);
-        let label_rect = if subtitle.is_empty() {
-            let r = Rect::new(name_pill.x + pad_x, name_pill.y + (cap_h - lh) * 0.5, inner_name_w, lh);
-            paint_text_styled(ctx, r, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
-            r
-        } else {
-            let sub_draw_w = (sub_w - m.spacing.sm).min(inner_name_w * 0.45).max(0.0);
-            let main_w = (inner_name_w - sub_draw_w - m.spacing.sm).max(8.0);
-            let r = Rect::new(name_pill.x + pad_x, name_pill.y + (cap_h - lh) * 0.5, main_w, lh);
-            paint_text_styled(ctx, r, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
-            if sub_draw_w > 0.0 {
-                let sub_lh = m.typography.caption.line_height.min(cap_h);
-                let sr = Rect::new(name_pill.max_x() - pad_x - sub_draw_w, name_pill.y + (cap_h - sub_lh) * 0.5, sub_draw_w, sub_lh);
-                paint_text_styled(ctx, sr, subtitle, m.typography.caption, c.secondary_text.with_alpha(content_alpha), TextAlign::End, Some(1));
-            }
-            r
-        };
+        let label_rect = Rect::new(name_pill.x + pad_x, name_pill.y + (cap_h - lh) * 0.5, inner_name_w, lh);
+        paint_text_styled(ctx, label_rect, spec.label, m.typography.header, fg, TextAlign::Start, Some(1));
 
         let dot_rect = spec.changed.then(|| paint_changed_dot(ctx, theme, [
             (name_pill.x - m.spacing.sm - BRUSH_SETTING_DOT_SIZE).max(left_used + 2.0),
@@ -2040,6 +2089,73 @@ mod tests {
             _ => None,
         });
         assert_eq!(row_bg, Some(0.0));
+    }
+
+    #[test]
+    fn brush_library_row_uses_layers_grip_drops_tool_glyph_and_shows_chevron_only_when_active() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let paint = |active: bool, own: bool, pinned: bool, subtitle: &str| {
+                capture([360.0, 80.0], |ctx| {
+                    paint_brush_preview_row(
+                        ctx,
+                        &theme,
+                        BrushPreviewRowSpec {
+                            key: 1,
+                            rect: Rect::new(0.0, 0.0, 340.0, 54.0),
+                            icon: "brush",
+                            label: "Round Wash",
+                            swatch: Some(BrushSwatchTexture::Bundled(42)),
+                            changed: active,
+                            unavailable: false,
+                            state: if active { Interaction::SELECTED } else { Interaction::NONE },
+                            library: Some(BrushLibraryRowSpec {
+                                subtitle,
+                                own,
+                                pinned,
+                                hidden: false,
+                                accent_ring: false,
+                                select_mode: None,
+                                grip: true,
+                                chevron: active.then_some(Interaction::NONE),
+                                show_again: None,
+                                swipe_offset: 0.0,
+                                lifted: false,
+                            }),
+                        },
+                    )
+                })
+            };
+
+            let (active_layout, active_cmds) = paint(true, true, true, "Watercolor");
+            let (idle_layout, idle_cmds) = paint(false, false, false, "");
+
+            assert_eq!(active_layout.icon_rect, Rect::ZERO);
+            assert_eq!(idle_layout.icon_rect, Rect::ZERO);
+            assert!(active_layout.preview_rect.height > 44.0);
+            assert!((active_layout.preview_rect.width - idle_layout.preview_rect.width).abs() < 0.01);
+            assert!(active_layout.chevron_rect.is_some());
+            assert!(idle_layout.chevron_rect.is_none());
+
+            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic")));
+            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-pin-symbolic")));
+            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-document-edit-symbolic")));
+            assert!(!active_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == "brush")));
+            assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::Icon { icon, .. } if icon.as_str() == theme.metrics.icons.submenu_arrow)));
+            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run)
+                if run.text.as_ref() == "Round Wash" && (run.font_weight - theme.metrics.typography.body.weight).abs() < 0.01)));
+            assert!(active_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Watercolor")));
+            assert!(!idle_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.text.as_ref() == "Watercolor")));
+        }
+
+        for mut theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let (glass_sidebar, _) = capture([200.0, 200.0], |ctx| theme.drawer_sidebar(ctx, "rail"));
+            assert!(glass_sidebar.0[3] < 1.0);
+            theme.palette.surface.0[3] = 1.0;
+            let ((opaque_drawer, opaque_floating), _) = capture([200.0, 200.0], |ctx| {
+                (theme.drawer_sidebar(ctx, "rail"), theme.backdrop_sidebar(ctx, "rail"))
+            });
+            assert_eq!(opaque_drawer, opaque_floating);
+        }
     }
 
     #[test]

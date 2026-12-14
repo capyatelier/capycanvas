@@ -80,6 +80,8 @@ pub enum DrawerDismissal {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ContentDrawer {
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub brush_family: Option<crate::BrushSetFamily>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub layer_properties: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_set: Option<ToolSetView>,
@@ -138,8 +140,10 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         }
     }
     pub fn drawer_frame_for(&self, query: DrawerFrameQuery) -> Option<DrawerFrame> {
+        self.drawer_frame_with(self.drawer_for_column(query.column), query)
+    }
+    pub fn drawer_frame_with(&self, drawer: Option<&ContentDrawer>, query: DrawerFrameQuery) -> Option<DrawerFrame> {
         let viewport = query.viewport?;
-        let drawer = self.drawer_for_column(query.column);
         let mut heights = query.heights;
         let color_fit = drawer.and_then(|drawer| {
             let color = query.color.as_ref()?;
@@ -158,9 +162,11 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         Some(DrawerFrame::new(placement, query.progress, query.closing, color_fit))
     }
     pub fn drawer_measurement(&self, viewport: [f32; 2], column: Option<u32>, tiles: Vec<DrawerTileMeasurement>) -> Result<serde_json::Value, String> {
+        self.drawer_measurement_with(self.drawer_for_column(column), viewport, tiles)
+    }
+    pub fn drawer_measurement_with(&self, drawer: Option<&ContentDrawer>, viewport: [f32; 2], tiles: Vec<DrawerTileMeasurement>) -> Result<serde_json::Value, String> {
         use serde_json::json;
         let state = self.state();
-        let drawer = self.drawer_for_column(column);
         let mut value = match drawer {
             Some(drawer) => self.layout_resolve_input().drawer_geometry(viewport, &json!({
                 "model":drawer,"column_drawers":state.customization.column_drawers,"tiles":tiles,"toolbars":true,
@@ -495,6 +501,16 @@ impl ResolvedLayout {
 }
 
 impl ToolbarControl {
+    pub(crate) fn drawer_brush_family(self) -> Option<crate::BrushSetFamily> {
+        match self {
+            Self::Command { command: CommandId::DrawingBrush } => Some(crate::BrushSetFamily::Drawing),
+            Self::Command { command: CommandId::Sculpt } => Some(crate::BrushSetFamily::Sculpt),
+            _ => None,
+        }
+    }
+    pub(crate) fn has_drawer(self) -> bool {
+        self.drawer_brush_family().is_some() || self.drawer_columns().is_some()
+    }
     pub(crate) fn drawer_columns(self) -> Option<Vec<Vec<Panel>>> {
         match self {
             Self::ToolSlot { slot: ToolSlotId::Fill | ToolSlotId::Bucket }
@@ -504,8 +520,6 @@ impl ToolbarControl {
             Self::Command { command: CommandId::Select | CommandId::SelectionBrush | CommandId::TonalSelect | CommandId::Lasso | CommandId::AutoSelect | CommandId::RectangleSelect | CommandId::EllipseSelect | CommandId::PolygonSelect | CommandId::ColorSelect } => Some(vec![vec![Panel::Tools], vec![Panel::ToolSettings]]),
             Self::Command { command: CommandId::Crop } => Some(vec![vec![Panel::ToolSettings]]),
             Self::Command { command: CommandId::Eraser } => Some(vec![vec![Panel::Tools], vec![Panel::ToolSettings]]),
-            Self::Command { command: CommandId::Sculpt } => Some(vec![vec![Panel::SculptSets], vec![Panel::Tools], vec![Panel::ToolSettings]]),
-            Self::Command { command: CommandId::DrawingBrush } => Some(vec![vec![Panel::BrushSets], vec![Panel::Tools], vec![Panel::ToolSettings]]),
             Self::Command { command }
                 if command.paint_tool().is_some()
                     || matches!(
@@ -565,11 +579,28 @@ impl ContentDrawer {
         }
         columns
     }
+    pub fn is_brush(&self) -> bool {
+        self.brush_family.is_some()
+    }
     pub(crate) fn for_control(control: ToolbarControl, anchor: DrawerAnchor) -> Result<Self, String> {
+        if let Some(family) = control.drawer_brush_family() {
+            return Ok(Self {
+                brush_family: Some(family),
+                layer_properties: None,
+                anchor,
+                columns: Vec::new(),
+                dismissal: DrawerDismissal::OutsideContact,
+                tabs: None,
+                compact: false,
+                tool_set: None,
+                sets_column: false,
+            });
+        }
         let columns = if matches!(anchor, DrawerAnchor::Phone { .. }) && matches!(control, ToolbarControl::Color | ToolbarControl::Panel { panel: Panel::Color }) {
             vec![vec![Panel::Color], vec![Panel::Palettes]]
         } else { control.drawer_columns().ok_or("This item has no tool drawer")? };
         Ok(Self {
+            brush_family: None,
             layer_properties: matches!(control, ToolbarControl::Panel {panel:Panel::Layers}).then_some(false),
             anchor,
             columns: Self::presented_columns(anchor, columns),
@@ -608,6 +639,7 @@ impl ContentDrawer {
         }
         let active = layout.active_panel(origin).unwrap();
         Ok(Self {
+            brush_family: None,
             layer_properties: None,
             anchor: DrawerAnchor::Column {
                 column,
@@ -655,6 +687,9 @@ impl ContentDrawer {
         }
     }
     pub fn column_widths(&self, viewport_width: f32) -> Vec<f32> {
+        if self.brush_family.is_some() {
+            return vec![crate::BRUSH_SETTINGS_WIDTH];
+        }
         if self.compact {
             return self.columns.iter().map(|panels| {
                 if panels.contains(&Panel::ToolSettings) { 240. } else { 184. }
@@ -685,7 +720,9 @@ impl ContentDrawer {
     }
 
     pub fn placement_in(&self, input: &crate::LayoutResolveInput<'_>, viewport: [f32; 2], heights: &[f32], color: Option<&DrawerColorMeasure>) -> Option<DrawerPlacement> {
-        let measure = self.measure(input, viewport, None, input.phone_presentation(viewport))?;
+        let phone_state = input.phone_state();
+        let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
+        let measure = self.measure_with_safe_area(input, viewport, None, input.phone_presentation(viewport), safe_area)?;
         let mut heights = heights.to_vec();
         if let (Some(color), Some(column)) = (color, self.columns.iter().position(|panels| panels.contains(&Panel::Color))) {
             measure.fit_color(&mut heights, column, color.fixed_height, color.hdr);
@@ -694,11 +731,11 @@ impl ContentDrawer {
     }
 
     fn place(&self, layout: &DockLayout, viewport: [f32; 2], heights: &[f32], measured_tile: Option<Bounds>) -> Option<DrawerPlacement> {
-        self.measure(layout, viewport, measured_tile, None)?.placement(heights)
+        self.measure_with_safe_area(layout, viewport, measured_tile, None, [0.0; 4])?.placement(heights)
     }
 
-    fn measure(&self, layout: &DockLayout, viewport: [f32; 2], measured_tile: Option<Bounds>, phone: Option<crate::PhoneLayout>) -> Option<DrawerMeasure> {
-        if self.columns.is_empty() || !viewport.into_iter().all(f32::is_finite)
+    fn measure_with_safe_area(&self, layout: &DockLayout, viewport: [f32; 2], measured_tile: Option<Bounds>, phone: Option<crate::PhoneLayout>, safe_area: [f32; 4]) -> Option<DrawerMeasure> {
+        if (self.columns.is_empty() && self.brush_family.is_none()) || !viewport.into_iter().all(f32::is_finite)
             || viewport[0] <= 2.0 * WORKSPACE_SPACING || viewport[1] <= HEADER_HEIGHT + WORKSPACE_SPACING {
             return None;
         }
@@ -706,6 +743,34 @@ impl ContentDrawer {
             let phone = phone?;
             let portrait = phone.edge == Edge::Top;
             let available = if portrait { phone.bars[0].width } else { phone.work_area.width };
+            if self.brush_family.is_some() {
+                let area = phone.drawer_area(viewport);
+                let width = if portrait {
+                    available
+                } else {
+                    (available * 0.5).clamp(280.0_f32.min(available), (crate::BRUSH_SETTINGS_MIN_WIDTH - 1.0).min(available))
+                };
+                let height = if portrait {
+                    (area.height * crate::BRUSH_SETTINGS_PHONE_HEIGHT_FRACTION)
+                        .round()
+                        .clamp(240.0_f32.min(area.height), area.height)
+                } else {
+                    area.height
+                };
+                let widths = vec![width];
+                let placement = phone.drawer(phone.anchor(layout, anchor)?, viewport, &widths, &[height], 8.)?;
+                return Some(DrawerMeasure {
+                    placement,
+                    available: phone.work_area,
+                    viewport_height: viewport[1],
+                    options: false,
+                    fits_content: false,
+                    full_height: true,
+                    layer_properties: false,
+                    color: None,
+                    phone: Some((phone, viewport, widths)),
+                });
+            }
             let sets = (available - crate::PANEL_MIN_WIDTH - 8.).clamp(crate::BRUSH_SETS_MIN_WIDTH, 160.);
             let minimum_color = crate::ColorPanelLayout::stage_for_wheel(128.)?.ceil() + 2. * crate::PANEL_CONTENT_INSET;
             let color = self.columns.iter().position(|panels| panels.contains(&Panel::Color));
@@ -720,7 +785,7 @@ impl ContentDrawer {
             }).fold(0., f32::max)).collect::<Vec<_>>();
             let placement = phone.drawer(phone.anchor(layout, anchor)?, viewport, &widths, &vec![0.; widths.len()], 8.)?;
             return Some(DrawerMeasure { placement, available: phone.work_area, viewport_height: viewport[1],
-                options: false, fits_content: true, layer_properties: self.layer_properties.is_some(), color, phone: Some((phone, viewport, widths)) });
+                options: false, fits_content: true, full_height: false, layer_properties: self.layer_properties.is_some(), color, phone: Some((phone, viewport, widths)) });
         }
         if phone.is_some() {
             return None;
@@ -802,7 +867,19 @@ impl ContentDrawer {
                 anchor.height = height;
             }
         }
-        let available = layout.free_area(viewport);
+        let mut available = layout.free_area(viewport);
+        if self.brush_family.is_some() && safe_area.iter().any(|&v| v > 0.0) {
+            let [left, top, right, bottom] = safe_area;
+            let safe = Bounds {
+                x: left,
+                y: top,
+                width: (viewport[0] - left - right).max(0.0),
+                height: (viewport[1] - top - bottom).max(0.0),
+            };
+            if let Some(clamped) = available.intersection(safe) {
+                available = clamped;
+            }
+        }
         let direction = match edge {
             Some(Edge::Top) => Edge::Bottom,
             Some(Edge::Bottom) => Edge::Top,
@@ -859,7 +936,9 @@ impl ContentDrawer {
             },
             color: self.columns.iter().position(|panels| panels.contains(&Panel::Color)),
             phone: None, available, viewport_height:viewport[1], options:options.is_some(),
-            fits_content:self.compact || self.layer_properties.is_some(), layer_properties:self.layer_properties.is_some(),
+            fits_content:self.compact || self.layer_properties.is_some(),
+            full_height: self.brush_family.is_some(),
+            layer_properties:self.layer_properties.is_some(),
         })
     }
 
@@ -872,6 +951,8 @@ pub struct DrawerMeasure {
     viewport_height:f32,
     options:bool,
     fits_content:bool,
+    #[serde(default)]
+    full_height: bool,
     layer_properties:bool,
     #[serde(default)]
     color: Option<usize>,
@@ -901,6 +982,16 @@ impl DrawerMeasure {
         )
     }
     pub fn placement(&self, heights:&[f32])->Option<DrawerPlacement> {
+        if self.full_height {
+            if self.phone.is_some() {
+                return Some(self.placement.clone());
+            }
+            let bounds = self.bounds(self.available.height);
+            let mut placement = self.placement.clone();
+            placement.bounds = bounds;
+            for column in &mut placement.columns { column.height = bounds.height; }
+            return Some(placement);
+        }
         if let Some((phone, viewport, widths)) = &self.phone {
             if heights.len() != widths.len() || heights.len() > 19 { return None; }
             let mut placement = phone.drawer(self.placement.anchor, *viewport, widths, heights, 8.)?;
@@ -1090,9 +1181,11 @@ impl CustomizationState {
     }
     pub fn drawer_measure(&self,drawer:&ContentDrawer,input:&crate::LayoutResolveInput<'_>,viewport:[f32;2])->Option<DrawerMeasure> {
         let layout: &DockLayout = input;
+        let phone_state = input.phone_state();
+        let safe_area = std::array::from_fn::<f32, 4, _>(|side| phone_state.insets[side].max(phone_state.safe_area[side]));
         let measured=drawer.anchor.tile().and_then(|anchor|self.drawer_tiles.iter()
             .find(|m|m.anchor==anchor && self.accepts_drawer_tile(m)));
-        drawer.measure(layout,viewport,measured.map(|m|m.bounds),input.phone_presentation(viewport))
+        drawer.measure_with_safe_area(layout,viewport,measured.map(|m|m.bounds),input.phone_presentation(viewport),safe_area)
     }
 }
 

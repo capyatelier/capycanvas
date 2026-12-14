@@ -1258,6 +1258,9 @@ impl App {
         for (name, value) in publication::STABLE_FIELDS.into_iter().zip(fields) {
             model[name] = serde_json::from_str(&value).unwrap();
         }
+        if let Some(projected) = publication::legacy_drawer(&native.host.session) {
+            model["state"]["customization"]["drawer"] = serde_json::to_value(&projected).unwrap();
+        }
         model
     }
     fn launched(&self) {
@@ -1306,7 +1309,7 @@ impl App {
         if command == "scale_rotate" { self.draw_until_transform(); }
     }
     fn state(&self) -> Value {
-        serde_json::to_value(self.borrow().host.session.state()).unwrap()
+        publication::projected_state_json(&self.borrow().host.session)
     }
     fn draw_frame(&self) {
         let now = self.next_frame_time();
@@ -2226,4 +2229,114 @@ fn retained_export_presets_compare_and_replace_without_overwriting_unreadable_da
     let mut preserved = Vec::new();
     unreadable.read_to_end(&mut preserved).unwrap();
     assert_eq!(preserved,b"future preset bytes");
+}
+
+#[test]
+fn brush_family_drawer_projects_to_legacy_columns_across_publication_and_queries() {
+    let app = App::new(1);
+    app.action(json!({"type":"restore_workspace","workspace":layer_ui::WorkspaceState {
+        layout: layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Mac), ..Default::default()
+    }}));
+    let header = app.borrow().host.session.state().workspace.layout.header.clone();
+    let opener = |control| header.entries().find(|entry|
+        entry.item == layer_ui::HeaderItem::Tool { control }).unwrap().id;
+    let brush = opener(layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::DrawingBrush });
+    let sculpt = opener(layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::Sculpt });
+    let filter = opener(layer_ui::ToolbarControl::Panel { panel: layer_ui::Panel::Adjustments });
+    let items = [brush, sculpt, filter].map(|id|
+        json!({"id":id,"bounds":{"x":300,"y":0,"width":40,"height":60}}));
+    app.action(json!({"type":"measure_header","height":60,"items":items}));
+    let initial = app.published();
+    assert!(initial["state"]["customization"]["drawer"].is_null());
+
+    app.action(json!({"type":"activate_header_item","id":brush}));
+    let drawing = app.published();
+    let drawing_drawer = &drawing["state"]["customization"]["drawer"];
+    assert_eq!(drawing_drawer["columns"], json!([["brush_sets"],["tools"],["tool_settings"]]));
+    assert!(drawing_drawer["brush_family"].is_null());
+    assert!(!drawing_drawer["sets_column"].as_bool().unwrap_or(false));
+    let measure = app.request(2, json!({"type":"drawer_measure","column":null})).unwrap();
+    assert_eq!(measure["measure"]["placement"]["columns"].as_array().unwrap().len(), 3);
+    let placed = app.request(2, json!({"type":"drawer","column":null,"heights":[300,300,300],"progress":1})).unwrap();
+    assert_eq!(placed["placement"]["columns"].as_array().unwrap().len(), 3);
+    let sets_panel = app.request(2, json!({"type":"tool_panel","panel":"brush_sets","anchor":drawing_drawer["anchor"]})).unwrap();
+    assert_eq!(sets_panel["groups_visible"], json!(true));
+    assert_eq!(sets_panel["subtools_visible"], json!(false));
+
+    app.action(json!({"type":"activate_header_item","id":sculpt}));
+    let sculpting = app.published();
+    let sculpt_drawer = &sculpting["state"]["customization"]["drawer"];
+    assert_eq!(sculpt_drawer["columns"], json!([["sculpt_sets"],["tools"],["tool_settings"]]));
+    assert!(sculpt_drawer["brush_family"].is_null());
+    let sculpt_measure = app.request(2, json!({"type":"drawer_measure","column":null})).unwrap();
+    assert_eq!(sculpt_measure["measure"]["placement"]["columns"].as_array().unwrap().len(), 3);
+
+    app.action(json!({"type":"activate_header_item","id":filter}));
+    let filtering = app.published();
+    assert_eq!(filtering["state"]["customization"]["drawer"]["columns"], json!([["filter_types"],["adjustments"],["properties"]]));
+
+    app.action(json!({"type":"effect","action":{"op":"cancel_filter"}}));
+    let closed = app.published();
+    assert!(closed["state"]["customization"]["drawer"].is_null());
+
+    extern "C" fn wake(_: *mut c_void) {}
+    let prepared = CapyAppleLaunch::prepare(
+        "",
+        fixture_localization(),
+        None,
+        Some(layer_ui::ScreenInfo { extent: [390, 844], ppi: Some(160) }),
+    );
+    let phone = App::from_handle(apple_launch_prepared(0, &prepared).unwrap());
+    assert_eq!(unsafe { capy_apple_set_workspace_wake(phone.0, std::ptr::null_mut(), Some(wake)) }, 0);
+    let mut phone_layout = layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Ios);
+    let drawing_control = layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::DrawingBrush };
+    if !phone_layout.phone.as_ref().is_some_and(|tiles| tiles.iter().any(|t| t.control == drawing_control)) {
+        phone_layout.insert_phone_tools(None, &[drawing_control]).unwrap();
+    }
+    phone.action(json!({"type":"restore_workspace","workspace":layer_ui::WorkspaceState {
+        layout: phone_layout, ..Default::default()
+    }}));
+    assert_eq!(unsafe { capy_apple_resize(phone.0, 390, 844, 1.) }, 0);
+    let _ = phone.published();
+    let brush_tile = phone.borrow().host.session.state().workspace.layout.phone.as_ref().unwrap()
+        .iter().find(|tile| tile.control == drawing_control)
+        .unwrap().id;
+    let phone_anchor = layer_ui::DrawerAnchor::Phone { anchor: layer_ui::PhoneDrawerAnchor::Tool(brush_tile) };
+    phone.action(json!({"type":"invoke","command":"drawing_brush"}));
+    phone.action(json!({"type":"phone","action":{"kind":"tool","tile":brush_tile}}));
+    let portrait = phone.published();
+    let portrait_drawer = &portrait["state"]["customization"]["drawer"];
+    assert_eq!(portrait_drawer["columns"], json!([["brushes"]]));
+    assert!(!portrait_drawer["sets_column"].as_bool().unwrap_or(false));
+    assert!(portrait_drawer["brush_family"].is_null());
+    assert!(portrait_drawer["tool_set"]["groups"].as_array().unwrap().len() >= 2);
+    let portrait_measure = phone.request(2, json!({"type":"drawer_measure","column":null})).unwrap();
+    assert_eq!(portrait_measure["measure"]["placement"]["columns"].as_array().unwrap().len(), 1);
+    let portrait_panel = phone.request(2, json!({"type":"tool_panel","panel":"brushes","anchor":phone_anchor})).unwrap();
+    assert_eq!(portrait_panel["groups_visible"], json!(true));
+    assert_eq!(portrait_panel["subtools_visible"], json!(true));
+
+    let next_group = portrait_drawer["tool_set"]["groups"].as_array().unwrap().iter()
+        .find(|g| !g["selected"].as_bool().unwrap_or(false)).unwrap()["action"].clone();
+    phone.action(next_group);
+    let switched = phone.published();
+    assert_ne!(
+        switched["state"]["customization"]["drawer"]["tool_set"]["subtools"],
+        portrait_drawer["tool_set"]["subtools"],
+    );
+
+    assert_eq!(unsafe { capy_apple_resize(phone.0, 844, 390, 1.) }, 0);
+    let rotated = phone.published();
+    assert!(rotated["state"]["customization"]["drawer"].is_null());
+    phone.action(json!({"type":"phone","action":{"kind":"tool","tile":brush_tile}}));
+    let landscape = phone.published();
+    let landscape_drawer = &landscape["state"]["customization"]["drawer"];
+    assert_eq!(landscape_drawer["columns"], json!([["brush_sets"],["tools"]]));
+    assert_eq!(landscape_drawer["sets_column"], json!(true));
+    assert!(landscape_drawer["brush_family"].is_null());
+    let landscape_measure = phone.request(2, json!({"type":"drawer_measure","column":null})).unwrap();
+    assert_eq!(landscape_measure["measure"]["placement"]["columns"].as_array().unwrap().len(), 2);
+    let landscape_tools = phone.request(2, json!({"type":"tool_panel","panel":"tools","anchor":phone_anchor})).unwrap();
+    assert_eq!(landscape_tools["groups_visible"], json!(false));
+    assert_eq!(landscape_tools["subtools_visible"], json!(true));
 }

@@ -4218,8 +4218,9 @@ fn pen_drawer_on_paint_layer_ends_with_new_vector_layer_and_numbers_from_vector_
     assert_eq!(last.label.as_ref(), "New vector layer");
 
     let tile = s.state.workspace.layout.panel(Panel::Toolbar).unwrap().tiles().iter()
-        .find(|t| t.control.drawer_columns().is_some()).unwrap().id;
+        .find(|t| t.control.has_drawer()).unwrap().id;
     s.state.customization.drawer = Some(ContentDrawer {
+        brush_family: None,
         layer_properties: None,
         anchor: DrawerAnchor::Tile { panel: Panel::Toolbar, tile },
         columns: vec![vec![Panel::Brushes]],

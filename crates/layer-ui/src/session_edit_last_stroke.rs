@@ -682,6 +682,12 @@ impl<R: CanvasRenderer> UiSession<R> {
         if gesture_id != 0 && self.edit_last_stroke.is_retired(gesture_id) {
             return Ok(UiChange::default());
         }
+        let non_brush = id.starts_with("tonal_")
+            || id.starts_with("selection_")
+            || id.starts_with("transform_")
+            || id.starts_with("figure_")
+            || id.starts_with("crop_")
+            || (self.layer_interaction.tool.region().is_some() && id != "opacity");
         if !self.edit_last_stroke.enabled || !self.brush_editable() {
             self.cancel_active_live_slider();
             if phase == ContactPhase::Cancel {
@@ -693,18 +699,33 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.edit_last_stroke.phone_slider_gesture = 0;
                 }
             }
+            if non_brush || !self.brush_editable() {
+                return if let Some(value) = value {
+                    Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)
+                } else {
+                    Ok(UiChange::default())
+                };
+            }
+            let record_history = phase == ContactPhase::Up;
             return if let Some(value) = value {
-                Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)
+                let (mut regions, wake, _) = self.apply_tool_setting(id, value, record_history)?;
+                if self.refresh_commands() {
+                    regions |= regions::COMMANDS;
+                }
+                Ok(self.changed(regions, wake))
+            } else if record_history && self.brush_settings.is_some() {
+                let preset = self.state.brush.preset;
+                self.observe_brush_values(preset);
+                self.refresh_brush_settings();
+                let mut regions = regions::BRUSH;
+                if self.refresh_commands() {
+                    regions |= regions::COMMANDS;
+                }
+                Ok(self.changed(regions, false))
             } else {
                 Ok(UiChange::default())
             };
         }
-        let non_brush = id.starts_with("tonal_")
-            || id.starts_with("selection_")
-            || id.starts_with("transform_")
-            || id.starts_with("figure_")
-            || id.starts_with("crop_")
-            || (self.layer_interaction.tool.region().is_some() && id != "opacity");
         if non_brush {
             return if let Some(value) = value {
                 Ok(self.dispatch(UiAction::SetToolSetting { id, value })?)

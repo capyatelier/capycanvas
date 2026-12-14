@@ -7,7 +7,7 @@ use layer_ui::{
 };
 use layer_ui_kit::components::curve::{CurveDirections, CurveEditor, curve_form_actions};
 use layer_ui_kit::components::form::{Caption, CellSpacing, Form, FormAction, FormBlock, FormControl, FormEvent, FormHost, FormOption, FormPart, FormPress, OptionFace, FormTarget};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, PanelFooter, mount_floating_panel}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingPanel, PageButton, PageButtonKind, PanelFooter, PanelHost, mount_panel}};
 use layer_ui_kit::CapyButton;
 
 use crate::dialogs::{DialogItem, cell};
@@ -132,7 +132,7 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
     out.pen_surface(floating.bounds);
     let loc = &frame.snapshot.expect("calibration requires snapshot").settings.localization;
     let mut missing = Vec::new();
-    let parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, frame.viewport, &floating, &mut missing);
+    let parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::Calibration, mount, loc, &frame.theme, &floating, PanelHost::Floating { viewport: frame.viewport }, &mut missing);
     inputs.publish((mount, parts, natural), |ctx, (mount, parts, natural)| {
         ctx.state().reports.surfaces.publish_natural(MeasuredSurface::Floating(FloatingPanelId::Calibration), natural);
         ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));

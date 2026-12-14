@@ -440,15 +440,16 @@ fn tool_group_sketch_markers_memory_and_drawer_origins() {
             activate_slot(&mut s, anchor);
             let drawer = s.state().customization.drawer.as_ref().unwrap();
             assert_eq!(drawer.anchor, anchor);
-            if matches!(command, CommandId::DrawingBrush | CommandId::Sculpt) { assert_eq!(drawer.columns.len(), 3); }
-            let group_panel = match command {
-                CommandId::DrawingBrush => Panel::BrushSets,
-                CommandId::Sculpt => Panel::SculptSets,
-                _ => Panel::Tools,
-            };
-            let choices = drawer.tool_set.as_ref().unwrap_or_else(|| s.state().tool_panel(group_panel));
-            let sibling = choices.groups.iter().chain(&choices.subtools).find(|item| !item.selected).unwrap().action.clone();
-            s.dispatch(sibling).unwrap();
+            if matches!(command, CommandId::DrawingBrush | CommandId::Sculpt) {
+                assert!(drawer.is_brush());
+                let lib = s.state().brush_settings.as_ref().unwrap().library.as_ref().unwrap();
+                let sibling = lib.sets.iter().find(|set| !set.selected).unwrap().key;
+                s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::SelectSet { set: sibling } }).unwrap();
+            } else {
+                let choices = drawer.tool_set.as_ref().unwrap_or_else(|| s.state().tool_panel(Panel::Tools));
+                let sibling = choices.groups.iter().chain(&choices.subtools).find(|item| !item.selected).unwrap().action.clone();
+                s.dispatch(sibling).unwrap();
+            }
             assert_eq!(s.state().customization.drawer.as_ref().unwrap().anchor, anchor);
             activate_slot(&mut s, anchor);
             assert!(s.state().customization.drawer.is_none());

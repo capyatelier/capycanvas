@@ -14,7 +14,7 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel, mount_floating_panel_with_body}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelHost, PanelRail, mount_panel, mount_panel_with_body}};
 use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy};
 use layer_ui_kit::CapyButton;
 
@@ -31,9 +31,10 @@ use crate::property_nodes::PropertyTarget;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum BrushItem {
-    Grip, Name, Undo, Redo, Import, Menu, Close, Type, Search, Sections, More,
+    Grip, Name, Undo, Redo, Add, KeepOpen, ResetAll, Menu, Close, Type, Search, Sections, More,
     Section(BrushSettingsSection), PenHeading(PenInput),
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
+    ToolAction(layer_ui::CommandId),
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
     PenCurve(PenInput), PenSharedCurve(PenInput),
     EditLastStroke, ShowLastStroke,
@@ -48,6 +49,7 @@ pub(crate) struct BrushSettingsHost {
     pub(crate) library: BrushLibraryHost,
     pub(crate) numeric: NumericControlsState<BrushItem, NumericControlPolicy>,
     pub(crate) pad: Option<u64>,
+    mount: std::cell::Cell<Option<ctk::MountId>>,
     dynamics: ctk::Popover<&'static str>,
     dynamics_anchor: Rect,
     last_preset: Option<u32>,
@@ -120,7 +122,9 @@ fn choice_items(option: &ToolOption) -> &[layer_ui::ToolSetItem] {
     }
 }
 
-pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool { ctx.frame().snapshot.is_some_and(|snap| snap.brush_settings.is_some()) }
+pub(crate) fn floating_visible(ctx: &CapyCtx<'_>) -> bool {
+    ctx.frame().snapshot.is_some_and(|snap| snap.brush_settings.as_ref().is_some_and(|v| !v.anchored))
+}
 
 fn view(snap: Option<&UiSnapshot>) -> Option<&BrushSettingsView> { snap?.brush_settings.as_deref() }
 
@@ -142,8 +146,9 @@ pub(crate) fn naming_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId
 pub(crate) fn initial_focus_node(snap: Option<&UiSnapshot>) -> Option<accesskit::NodeId> {
     let view = view(snap)?;
     if view.page == LibraryPage::Library {
+        let fallback = if view.anchored && !view.phone { BrushItem::KeepOpen } else { BrushItem::Close };
         return BrushLibraryHost::initial_focus_node(view)
-            .or_else(|| OverlayPart::Form(part(BrushItem::Close, FormTarget::Activate)).node());
+            .or_else(|| OverlayPart::Form(part(fallback, FormTarget::Activate)).node());
     }
     let section = view.sections.iter().position(|group| group.section == view.section);
     section
@@ -365,6 +370,29 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         }
         blocks.extend(second_rows.into_iter().map(|row| setting_row(host, row)));
         blocks.extend(toggles.into_iter().chain(second_toggles).filter_map(choice_row));
+        for action in &group.actions {
+            let control = if action.checkable {
+                FormControl::Switch(action.selected)
+            } else {
+                FormControl::Action(&action.label)
+            };
+            blocks.push(FormBlock::Row(FormRow {
+                id: item(BrushItem::ToolAction(action.command)),
+                label: if action.checkable { &action.label } else { "" },
+                description: &action.description,
+                control,
+                enabled: action.enabled,
+            }));
+        }
+        if group.section == BrushSettingsSection::Main && view.query.is_empty() {
+            blocks.push(FormBlock::Row(FormRow {
+                id: item(BrushItem::ResetAll),
+                label: "",
+                description: "",
+                control: FormControl::FlatAction(&view.reset_label),
+                enabled: view.has_changes,
+            }));
+        }
         if group.section == BrushSettingsSection::Pen && group.show_well {
             blocks.push(FormBlock::Note(&view.pen.note));
             for input in &view.pen.active {
@@ -427,9 +455,43 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
 pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut crate::retained::CapyPaintCtx<'_>) {
     let Some(mount) = out.mount_id(&ComponentKey::BrushSettings) else { return };
     let ctx = inputs.current_frame();
-    let (frame, state) = (ctx.frame(), ctx.state());
+    let frame = ctx.frame();
     let Some(snap) = frame.snapshot else { return };
-    let Some(view) = snap.brush_settings.as_deref() else { return };
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, PanelHost::Floating { viewport: frame.viewport }, None) else {
+        return;
+    };
+    inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
+        ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+        ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+    });
+}
+
+pub(crate) fn build_in_drawer(
+    ctx: &CapyCtx<'_>,
+    snap: &UiSnapshot,
+    out: &mut crate::retained::CapyPaintCtx<'_>,
+    rect: Rect,
+    parent: accesskit::NodeId,
+) {
+    let Some(mount) = out.mount_id(&ComponentKey::BrushSettings) else { return };
+    let Some((parts, tile_requests)) = paint_panel(ctx, snap, out, mount, PanelHost::Embedded { parent }, Some(rect)) else {
+        return;
+    };
+    ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
+    ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
+}
+
+fn paint_panel(
+    ctx: &CapyCtx<'_>,
+    snap: &UiSnapshot,
+    out: &mut crate::retained::CapyPaintCtx<'_>,
+    mount: ctk::MountId,
+    host: PanelHost,
+    drawer_rect: Option<Rect>,
+) -> Option<(ctk::PartTable<OverlayPart>, Vec<crate::TileImageRequest>)> {
+    let (frame, state) = (ctx.frame(), ctx.state());
+    let view = snap.brush_settings.as_deref()?;
+    state.brush_settings.mount.set(Some(mount));
     let loc = &snap.settings.localization;
     let (default_eyebrow, search, more, browse_tip) = (
         loc.text(layer_ui::MessageId::BRUSH_SETTINGS_TITLE),
@@ -456,33 +518,54 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         pull: None,
     };
 
-    let rect = layer_ui_kit::bounds_to_rect(view.bounds);
-    let bounds = state.brush_settings.drag.as_ref().map_or(rect, |d| d.clamped_rect([rect.width, rect.height], frame.viewport, frame.now_ns));
+    let bounds = match (host, drawer_rect) {
+        (_, Some(rect)) => rect,
+        (PanelHost::Floating { viewport }, None) => {
+            let rect = layer_ui_kit::bounds_to_rect(view.bounds);
+            state.brush_settings.drag.as_ref().map_or(rect, |d| d.clamped_rect([rect.width, rect.height], viewport, frame.now_ns))
+        }
+        (PanelHost::Embedded { .. }, None) => layer_ui_kit::bounds_to_rect(view.bounds),
+    };
     if view.page == LibraryPage::Library && let Some(lib) = view.library.as_ref() {
         let compact = view.narrow || view.phone;
-        let import_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_IMPORT);
+        let add_tip = loc.text(layer_ui::MessageId::BRUSH_LIBRARY_ADD_MENU);
+        let end_button = if view.anchored && !view.phone {
+            tool(BrushItem::KeepOpen, &view.keep_open_tooltip, "layer-pin-outline-symbolic", true)
+        } else {
+            close
+        };
         let tools = vec![
             tool(BrushItem::Undo, &view.undo_tooltip, "layer-undo-symbolic", view.can_undo),
             tool(BrushItem::Redo, &view.redo_tooltip, "layer-redo-symbolic", view.can_redo),
-            tool(BrushItem::Import, &*import_tip, "layer-open-document-symbolic", true),
+            tool(BrushItem::Add, &*add_tip, "layer-plus-symbolic", true),
             tool(BrushItem::Menu, &*more, "layer-more-symbolic", true),
-            close,
+            end_button,
         ];
+        let (eyebrow, title, title_tooltip, title_picker) = if lib.family.is_some() {
+            ("", lib.eyebrow.as_ref(), "", None)
+        } else {
+            (
+                lib.eyebrow.as_ref(),
+                lib.tool_label.as_ref(),
+                browse_tip.as_ref(),
+                Some(FloatingTitlePicker {
+                    item: part(BrushItem::Library(LibraryItem::ToolPicker), FormTarget::Activate),
+                    icon: lib.tool_icon,
+                    label: &lib.tool_label,
+                    tooltip: &browse_tip,
+                }),
+            )
+        };
         let panel = FloatingPanel {
             bounds,
             narrow: compact,
             modal: view.dialog.modal,
             start: None,
-            eyebrow: &lib.eyebrow,
-            title: &lib.tool_label,
-            title_tooltip: &browse_tip,
+            eyebrow,
+            title,
+            title_tooltip,
             title_part: None,
-            title_picker: Some(FloatingTitlePicker {
-                item: part(BrushItem::Library(LibraryItem::ToolPicker), FormTarget::Activate),
-                icon: lib.tool_icon,
-                label: &lib.tool_label,
-                tooltip: &browse_tip,
-            }),
+            title_picker,
             name: None,
             name_error: None,
             rename: None,
@@ -514,21 +597,18 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             stack,
             footer: PanelFooter { buttons: Vec::new(), lead: 0 },
         };
-        let parts = mount_floating_panel_with_body::<_, UiAction, _, _, _>(
+        let parts = mount_panel_with_body::<_, UiAction, _, _, _>(
             out,
             ComponentKey::BrushSettings,
             mount,
             &frame.theme,
-            frame.viewport,
             &panel,
+            host,
             |out, body_mount, content, style| {
-                state.brush_settings.library.paint(ctx, out, body_mount, content, view, loc, &frame.theme, style);
+                state.brush_settings.library.paint(ctx, out, body_mount, bounds, content, view, loc, &frame.theme, style);
             },
         );
-        inputs.publish((mount, parts), |ctx, (mount, parts)| {
-            ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
-        });
-        return;
+        return Some((parts, Vec::new()));
     }
 
     let base_eyebrow = if view.set_label.is_empty() { default_eyebrow.as_ref() } else { view.set_label.as_ref() };
@@ -591,8 +671,14 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         footer: PanelFooter { buttons: Vec::new(), lead: 0 },
     };
     let mut missing = Vec::new();
-    let mut parts = mount_floating_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, &frame.theme, frame.viewport, &panel, &mut missing);
-    if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, view) {
+    let mut parts = mount_panel::<_, UiAction, _, _>(out, ComponentKey::BrushSettings, mount, loc, &frame.theme, &panel, host, &mut missing);
+    let pen_parent = match host {
+        PanelHost::Floating { .. } => FloatingPanelId::BrushSettings.node(),
+        PanelHost::Embedded { parent } => parent,
+    };
+    if let Some(popover) = mount_pen_popover(ctx, out, &mut parts, mount, pen_parent, view)
+        && matches!(host, PanelHost::Floating { .. })
+    {
         out.set_base_rect(panel.bounds.union(popover), false);
     }
     let mut tile_requests = Vec::new();
@@ -610,14 +696,11 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             for tile in &well.tiles { push(crate::TileImage::BrushTexture, &tile.preview_key, well.preview_size); }
         }
     }
-    inputs.publish((mount, parts, tile_requests), |ctx, (mount, parts, tile_requests)| {
-        ctx.state().requested_tile_images.borrow_mut().extend(tile_requests);
-        ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Overlay(parts));
-    });
+    Some((parts, tile_requests))
 }
 
 pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
-    let view = view(snap)?;
+    let view = view(snap).filter(|v| !v.anchored)?;
     let extent = if view.page == LibraryPage::Library || view.available {
         [layer_ui::BRUSH_SETTINGS_WIDTH, layer_ui::BRUSH_SETTINGS_HEIGHT]
     } else {
@@ -659,7 +742,12 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Close, _) => action(BrushSettingsAction::Close),
         (B::EditLastStroke, _) => ui(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }),
         (B::ShowLastStroke, _) => action(BrushSettingsAction::ShowLastStroke),
-        (B::Import, _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport { destination: None } }),
+        (B::KeepOpen, _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::KeepOpen }),
+        (B::ResetAll, _) => scoped(BrushSettingsAction::ResetAll),
+        (B::Add, _) => {
+            let lib = view.library.as_ref()?;
+            Some(Activation::Menu(lib.add_menu(&snap.settings.localization)))
+        }
         (B::Menu, _) if view.page == LibraryPage::Library => {
             let lib = view.library.as_ref()?;
             Some(Activation::Menu(lib.library_menu(&snap.settings.localization)))
@@ -676,6 +764,7 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Sections, T::Option(index)) => action(BrushSettingsAction::Section { section: view.sections.get(index)?.section }),
         (B::More, _) => view.more.as_ref().and_then(|more| action(more.action.clone())),
         (B::Setting(id), T::Reset) => scoped(BrushSettingsAction::ResetSetting { id: id.into() }),
+        (B::ToolAction(command), _) => edit(&UiAction::Invoke { command }),
         (B::Setting(id), T::Eye) => view.row(id).filter(|row| row.in_tool_panel.is_some())
             .and_then(|_| scoped(BrushSettingsAction::ShowInToolPanel { setting: id.into() })),
         (B::Choice(id), T::Reset) => edit(&UiAction::ResetToolSetting { id: id.into() }),
@@ -739,6 +828,9 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Undo, _) => return Some(if view.undo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_UNDO).to_string() } else { view.undo_tooltip.clone() }),
         (B::Redo, _) => return Some(if view.redo_tooltip.is_empty() { loc.text(M::BRUSH_SETTINGS_REDO).to_string() } else { view.redo_tooltip.clone() }),
         (B::Library(lib_item), _) => return crate::brush_library::tooltip(view, lib_item, loc),
+        (B::Add, _) => return Some(loc.text(M::BRUSH_LIBRARY_ADD_MENU).to_string()),
+        (B::KeepOpen, _) => &view.keep_open_tooltip,
+        (B::ResetAll, _) => &view.reset_label,
         (B::Menu, _) => return Some(loc.text(M::COMMON_MORE).to_string()),
         (B::Search, _) => return Some(loc.text(M::BRUSH_SETTINGS_SEARCH).to_string()),
         (B::Close, _) => &view.close_tooltip,
@@ -753,6 +845,12 @@ pub(crate) fn tooltip(view: &BrushSettingsView, part: FormPart<DialogItem>, loc:
         (B::Setting(id), T::Pen) => &view.row(id)?.setting.details.pen_tooltip,
         (B::Setting(id), T::Eye) => &view.row(id)?.panel_tooltip,
         (B::Setting(id), _) => &view.row(id)?.setting.details.description,
+        (B::ToolAction(command), _) => {
+            let action = view.shown.iter().chain(&view.sections)
+                .flat_map(|group| &group.actions)
+                .find(|action| action.command == command)?;
+            if action.description.is_empty() { &action.label } else { &action.description }
+        }
         (B::Choice(id), T::Reset) => &view.choice_or_order(id)?.default_tooltip,
         (B::Choice(id), T::Option(index)) => &choice_items(&view.choice_or_order(id)?.option).get(index)?.label,
         (B::Color(id), T::Reset) => &view.color(id)?.default_tooltip,
@@ -985,6 +1083,9 @@ fn part_update(ctx: &mut CapyEventCtx<'_>, part: FormPart<DialogItem>, hit: Loca
         Some(Activation::Effect(effect)) => Update::consumed().with_effect(effect),
         Some(Activation::MenuAfter(..) | Activation::Copy { .. }) | None => Update::consumed(),
     };
+    if matches!(part.item, DialogItem::Brush(BrushItem::KeepOpen)) {
+        return update;
+    }
     match node { Some(node) => update.with_focus(node), None => update }
 }
 
@@ -1002,9 +1103,11 @@ fn click(ctx: &mut CapyEventCtx<'_>, node: accesskit::NodeId) -> Option<Update<A
 
 pub(crate) fn pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &PointerEvent) -> Update<AppIntent> {
     let down = ev.phase == PointerPhase::Down;
-    let mut update = handle_pointer(ctx, hit, ev, down);
+    let update = handle_pointer(ctx, hit, ev, down);
     if down && hit.is_some() {
-        update.push_intent(AppIntent::from(brush(BrushSettingsAction::Focus { focused: true })));
+        let mut focused = Update::intent(AppIntent::from(brush(BrushSettingsAction::Focus { focused: true })));
+        focused.merge(update);
+        return focused;
     }
     update
 }
@@ -1015,7 +1118,7 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     let viewport = ctx.layout().viewport;
     let scale = ctx.layout().scale;
     let grip = pressed.filter(|part| part.item == item(BrushItem::Grip))
-        .map(|_| view(presented_snap(ctx)).map_or(ev.pos, |v| [v.bounds.x, v.bounds.y]));
+        .and_then(|_| view(presented_snap(ctx)).filter(|v| !v.anchored).map(|v| [v.bounds.x, v.bounds.y]));
     let state = ctx.state_mut();
     if let Some(step) = ctk::DirectDrag::track_slot(&mut state.brush_settings.drag, || grip.map(|a| ((), a)), ev, || state.shell.next_action_seq()) {
         let phase = match step { ctk::DirectStep::Down => ContactPhase::Down, ctk::DirectStep::Move => ContactPhase::Move, ctk::DirectStep::Up => ContactPhase::Up, ctk::DirectStep::Cancel => ContactPhase::Cancel };
@@ -1029,7 +1132,8 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
                 DialogItem::Brush(
                     BrushItem::Undo
                         | BrushItem::Redo
-                        | BrushItem::Import
+                        | BrushItem::Add
+                        | BrushItem::KeepOpen
                         | BrushItem::Menu
                         | BrushItem::Close
                         | BrushItem::EditLastStroke
@@ -1256,7 +1360,7 @@ pub(crate) fn dismiss(state: &mut HostState, generation: Option<u64>) -> bool {
 }
 
 fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCtx<'_>, parts: &mut ctk::PartTable<OverlayPart>, mount: ctk::MountId,
-    view: &BrushSettingsView) -> Option<Rect> {
+    parent: accesskit::NodeId, view: &BrushSettingsView) -> Option<Rect> {
     use layer_ui_kit::components::controls::ToolNumberStyle;
     use layer_ui_kit::components::number_row::{NumberRow, NumberRowLayout, NumberRowMode, PenDynamicsPopover, resolve_slider_fill_and_text};
     let state = frame.state();
@@ -1300,7 +1404,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         MountedNumericControl {
             slider: slider_node.map(|node| (slider_hit, node, layout.hit_rect, true)),
             readout: readout_node.map(|node| (readout_hit, node)),
-            parent: FloatingPanelId::BrushSettings.node(),
+            parent,
             author: "",
             label: &dynamic.setting.label,
             editable: true,
@@ -1313,6 +1417,7 @@ fn mount_pen_popover(frame: &CapyCtx<'_>, out: &mut crate::retained::CapyPaintCt
         }.mount(out, ComponentKey::BrushSettings, clip, |_, _, _| {});
     }
     let generation = host.dynamics.generation(PEN_POPOVER);
+    out.stamp_owner(ComponentKey::BrushSettings);
     out.end_surface_overlay(scope, generation);
     out.nonmodal(ctk_scene::NonmodalTransient { generation, opener: host.dynamics_anchor, bounds: popup.outline });
     Some(popup.outline.rect)
@@ -1337,7 +1442,15 @@ fn numeric_part<'a>(
     Some((snap, setting, numeric.clone(), live))
 }
 
+fn is_live(ctx: &CapyEventCtx<'_>) -> bool {
+    let Some(mount) = ctx.state().brush_settings.mount.get() else { return false };
+    ctx.hits().iter().any(|(_, hit)| hit.mount == mount)
+}
+
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {
+    if !is_live(ctx) {
+        return None;
+    }
     if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
         if let Some(upd) = crate::brush_library::accessibility_action(ctx, req) {
             return Some(upd);

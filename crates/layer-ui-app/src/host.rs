@@ -2077,26 +2077,40 @@ impl WorkspaceHost {
                         self.pending_layer_context = Some(PendingLayerContext { request, target, anchor, mount, opener, overflow });
                         out.ops.push(AppOutputOp::Action(SessionCommand::Ui(UiAction::LayerContextMenu { request, target })));
                     }
-                    AppIntent::ScheduleLibrarySpringLoad(anchor) => {
+                    AppIntent::ScheduleLibrarySpringLoad(target) => {
                         self.components.schedule(
                             spring_load_timer(),
-                            anchor.map(|rect| (
-                                now_ns.saturating_add(ctk::SPRING_LOAD_NS),
-                                ctk::Update::intent(AppIntent::FireLibrarySpringLoad(rect)).with_release().with_rebuild(),
-                            )),
+                            target.map(|target| {
+                                let update = match target {
+                                    crate::panels::LibrarySpringTarget::ToolPicker(_) => {
+                                        ctk::Update::intent(AppIntent::FireLibrarySpringLoad(target)).with_release().with_rebuild()
+                                    }
+                                    crate::panels::LibrarySpringTarget::Set(_) => {
+                                        ctk::Update::intent(AppIntent::FireLibrarySpringLoad(target)).with_rebuild()
+                                    }
+                                };
+                                (now_ns.saturating_add(ctk::SPRING_LOAD_NS), update)
+                            }),
                         );
                     }
                     AppIntent::ScheduleGalleryReflow(due) => {
                         self.components.schedule(ctk::hash_key("gallery-reflow-dwell"), Some((due, ctk::Update::consumed().with_rebuild())));
                     }
-                    AppIntent::FireLibrarySpringLoad(anchor) => {
-                        if let Some((source, opener)) = crate::brush_library::fire_spring_load(&mut self.state) {
-                            let mut nested = WindowOutcome::default();
-                            if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, opener, &mut nested) {
-                                self.merge_outcome(nested, now_ns, out);
+                    AppIntent::FireLibrarySpringLoad(target) => match target {
+                        crate::panels::LibrarySpringTarget::ToolPicker(anchor) => {
+                            if let Some((source, opener)) = crate::brush_library::fire_spring_load(&mut self.state) {
+                                let mut nested = WindowOutcome::default();
+                                if open_menu(&mut self.components, &mut self.state, source, anchor, now_ns, opener, &mut nested) {
+                                    self.merge_outcome(nested, now_ns, out);
+                                }
                             }
                         }
-                    }
+                        crate::panels::LibrarySpringTarget::Set(set) => {
+                            if let Some(action) = crate::brush_library::fire_set_spring_load(&mut self.state, set) {
+                                out.ops.push(AppOutputOp::Action(SessionCommand::Ui(action)));
+                            }
+                        }
+                    },
                 },
             }
         }

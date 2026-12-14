@@ -1269,7 +1269,7 @@ impl<R: layer_render::CanvasRenderer> UiSession<R> {
             return Err("This tool is unavailable".into());
         }
         let open = self.state().customization.drawer.as_ref().map(|d| d.anchor);
-        let has_drawer = control.drawer_columns().is_some();
+        let has_drawer = control.has_drawer();
         let activate = control.selectable() && !selected;
         let switching = match anchor {
             DrawerAnchor::Header { id } => {

@@ -1457,6 +1457,17 @@ impl CapyTheme {
         ctk::Lerp::lerp(self.palette.sidebar, self.palette.sidebar_backdrop, self.backdrop_amount(ctx, part))
     }
 
+    pub fn drawer_sidebar<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> Color {
+        if self.palette.surface.0[3] >= 0.999 {
+            return self.backdrop_sidebar(ctx, part);
+        }
+        if self.palette.dark {
+            Color::rgba(0.0, 0.0, 14.0 / 255.0, 0.28)
+        } else {
+            Color::rgba(0.0, 0.0, 16.0 / 255.0, 0.03)
+        }
+    }
+
     pub fn backdrop_content_opacity<T, O>(&self, ctx: &mut ctk::PaintCtx<'_, T, O>, part: impl std::hash::Hash) -> f32 {
         ctk::Lerp::lerp(1.0, BACKDROP_CONTENT_OPACITY, self.backdrop_amount(ctx, part))
     }

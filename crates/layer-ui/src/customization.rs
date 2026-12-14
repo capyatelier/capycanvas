@@ -3594,7 +3594,7 @@ mod tests {
             choice.control.validate().unwrap();
             let Some(action) = choice.control.action() else {
                 assert!(
-                    choice.control.drawer_columns().is_some()
+                    choice.control.has_drawer()
                         || choice.control == ToolbarControl::Divider
                 );
                 continue;

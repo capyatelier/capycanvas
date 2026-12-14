@@ -23,7 +23,7 @@ pub const LAYER_TRAIL_COL_WIDTH: f32 = 20.0;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerIconTone { Panel, Row, Blocked }
 
-const GRIP_DIM: f32 = 0.55;
+pub(crate) const GRIP_DIM: f32 = 0.55;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LayerConnectionKind {

@@ -4,6 +4,8 @@ use serde_json::{Value,json};
 
 #[derive(Deserialize)]
 struct Geometry {
+    #[serde(default)]
+    brush_family: Option<BrushSetFamily>,
     anchor:DrawerAnchor,
     columns:Vec<Vec<Panel>>,
     tabs:Option<DrawerTabs>,
@@ -12,7 +14,7 @@ struct Geometry {
 }
 impl Geometry {
     fn drawer(self)->ContentDrawer {
-        ContentDrawer {anchor:self.anchor,columns:self.columns,tabs:self.tabs,compact:self.compact,
+        ContentDrawer {brush_family:self.brush_family,anchor:self.anchor,columns:self.columns,tabs:self.tabs,compact:self.compact,
             layer_properties:self.layer_properties,tool_set:None,sets_column:false,dismissal:DrawerDismissal::OutsideContact}
     }
 }
@@ -61,8 +63,11 @@ impl LayoutResolveInput<'_> {
     pub fn drawer_geometry(&self,viewport:[f32;2],source:&str)->Result<Value,String> {
         let request:Request=serde_json::from_str(source).map_err(|error|error.to_string())?;
         if !viewport.into_iter().all(|value|value.is_finite()&&value>0.)
-            ||request.model.columns.is_empty()||request.model.columns.iter().any(Vec::is_empty)
-            ||request.heights.as_ref().is_some_and(|heights|heights.len()!=request.model.columns.len()
+            ||(request.model.columns.is_empty()&&request.model.brush_family.is_none())
+            ||request.model.columns.iter().any(Vec::is_empty)
+            ||request.heights.as_ref().is_some_and(|heights|
+                (request.model.brush_family.is_none()&&heights.len()!=request.model.columns.len())
+                ||(request.model.brush_family.is_some()&&heights.len()>1)
                 ||heights.iter().any(|height|!height.is_finite()||*height<0.)) {
             return Err("Invalid drawer measurements".into());
         }
@@ -163,7 +168,7 @@ fn supplied_drawer_geometry_rejects_invalid_measurements() {
 
 #[test]
 fn layer_drawer_width_is_stable_across_scaled_viewports() {
-    let drawer=ContentDrawer {anchor:DrawerAnchor::Header {id:1},columns:vec![vec![Panel::Layers]],
+    let drawer=ContentDrawer {brush_family:None,anchor:DrawerAnchor::Header {id:1},columns:vec![vec![Panel::Layers]],
         tabs:None,compact:false,layer_properties:None,tool_set:None,sets_column:false,dismissal:DrawerDismissal::OutsideContact};
     assert_eq!(drawer.column_widths(1920.),[280.]);
     for scale in [1.,1.25,1.5,2.] {assert_eq!(drawer.column_widths(1920./scale),[280.]);}
@@ -236,6 +241,24 @@ fn portrait_color_drawer_uses_its_column_width_when_the_height_fits() {
         assert_eq!(placement.columns[0].width,width);
         assert!((placement.columns[0].height-color).abs()<0.001,"{viewport:?}: {placement:?}");
     }
+}
+
+#[test]
+fn brush_family_drawer_geometry_accepts_empty_columns() {
+    let mut layout = WorkspacePreset::Painter.layout(Platform::Gtk);
+    let id = layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    layout.header_presentation = HeaderPresentation {
+        height: 60.,
+        items: vec![HeaderItemBounds { id, bounds: Bounds { x: 300., y: 0., width: 40., height: 60. } }],
+    };
+    let model = ContentDrawer::for_header(&layout, id).unwrap();
+    assert_eq!(model.brush_family, Some(BrushSetFamily::Drawing));
+    assert!(model.columns.is_empty());
+    let reply = pure_drawer(&layout, &model, &[], &[], &[]);
+    assert_eq!(reply["placement"]["columns"].as_array().unwrap().len(), 1);
+    assert_eq!(reply["measure"]["placement"]["columns"].as_array().unwrap().len(), 1);
 }
 
 }

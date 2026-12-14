@@ -1251,7 +1251,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .panel(anchor.panel)
                 .is_ok_and(|panel| {
                     panel.tiles().iter().any(|tile| {
-                        tile.id == anchor.tile && tile.control.drawer_columns().is_some()
+                        tile.id == anchor.tile && tile.control.has_drawer()
                     })
                 })
     }
@@ -1552,11 +1552,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                         .find(|m| m.bounds.contains(position[0], position[1]))
                         .and_then(|m| self.state.workspace.layout.header.entry(m.id).ok());
                     let switches_header = matches!(drawer.anchor, DrawerAnchor::Header { .. })
-                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.drawer_columns().is_some()));
+                        && header_item.is_some_and(|e| matches!(e.item, HeaderItem::Tool { control } if control.selectable() && control.has_drawer()));
                     let switches_phone = matches!(drawer.anchor, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(_) | PhoneDrawerAnchor::ToolSettings })
                         && self.phone_layout().and_then(|phone| phone.anchor_at(&self.state.workspace.layout, position))
                             .and_then(|anchor| self.state.workspace.layout.anchor_control(DrawerAnchor::Phone { anchor }))
-                            .is_some_and(|control| control.drawer_columns().is_some());
+                            .is_some_and(|control| control.has_drawer());
                     if !switches_header
                         && !switches_phone
                         && !tile.is_some_and(|anchor| self.switches_toolbar_drawer(anchor))
@@ -1706,17 +1706,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                     }
                     if key == "escape" && !editing && self.canvas_idle() && !self.interaction.facts.popup_open
                         && self.brush_settings.as_ref().is_some_and(|session| session.focused)
+                        && let Some(change) = self.escape_brush_panel(modifiers)?
                     {
-                        if let Some((key, epoch)) = self.brush_settings.as_ref().and_then(|session| session.curve_drag.as_ref().filter(|d| d.preset == self.state.brush.preset).map(|drag| (drag.key, session.curve_epoch))) {
-                            reply.change = reply.change.merged(self.dispatch(UiAction::CurveEditor {
-                                target: CurveEditorTarget::BrushInput { key },
-                                action: CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers },
-                            })?);
-                        } else if self.brush_settings.as_ref().is_some_and(|session| session.naming) {
-                            reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?);
-                        } else {
-                            reply.change = reply.change.merged(self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close })?);
-                        }
+                        reply.change = reply.change.merged(change);
                         reply.handled = true;
                         return Ok(reply);
                     }
@@ -2791,6 +2783,36 @@ impl<R: CanvasRenderer> UiSession<R> {
     /// One Escape closes one thing: the Layers drawer's properties, then
     /// drawers, then what the canvas bar edits or an enabled Escape binding,
     /// then open columns.
+    fn escape_brush_panel(&mut self, modifiers: Modifiers) -> Result<Option<UiChange>, String> {
+        let Some(session) = self.brush_settings.as_ref() else { return Ok(None); };
+        let change = if let Some((key, epoch)) = session.curve_drag.as_ref()
+            .filter(|d| d.preset == self.state.brush.preset)
+            .map(|drag| (drag.key, session.curve_epoch))
+        {
+            self.dispatch(UiAction::CurveEditor {
+                target: CurveEditorTarget::BrushInput { key },
+                action: CurveEditorAction::Key { epoch, key_event: "Escape".into(), pressed: true, repeat: false, modifiers },
+            })?
+        } else if session.naming {
+            self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::CancelRename })?
+        } else if session.renaming_set.is_some() {
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CancelRenameSet })?
+        } else if session.library_sheet.is_some() {
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::CloseSheet })?
+        } else if session.select_mode {
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSelectMode { active: false } })?
+        } else if session.page == crate::brush_library::LibraryPage::Library
+            && matches!(session.source, crate::brush_library::LibrarySource::Search { .. })
+        {
+            self.dispatch(UiAction::BrushLibrary { action: BrushLibraryAction::SetSearch { query: String::new() } })?
+        } else if session.page == crate::brush_library::LibraryPage::Brush && !session.query.is_empty() {
+            self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: String::new() } })?
+        } else {
+            self.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Close })?
+        };
+        Ok(Some(change))
+    }
+
     fn escape_one(&mut self, modifiers: Modifiers) -> Result<Option<UiChange>, String> {
         if self.files.import_report.comparing {
             let (regions, needs_present) = self.import_report_action(ImportReportAction::StopCompare)?;
@@ -2806,6 +2828,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if self.state.customization.drawer.as_ref().is_some_and(|d| d.layer_properties == Some(true)) {
             return self.dispatch(UiAction::Customize { action: CustomizationAction::ToggleLayerDrawerProperties }).map(Some);
+        }
+        if self.state.customization.drawer.as_ref().is_some_and(|d| d.is_brush())
+            && let Some(change) = self.escape_brush_panel(modifiers)?
+        {
+            return Ok(Some(change));
         }
         if self.state.customization.has_drawer() {
             let columns: Vec<_> = self.state.customization.column_drawers.iter()
@@ -3570,9 +3597,6 @@ impl<R: CanvasRenderer> UiSession<R> {
         let tool_before = (self.state.brush.tool, self.layer_interaction.tool);
         let configuring_picker = self.eyedropper.picking.previous.is_some()
             && matches!(&action, UiAction::ColorPicker { .. });
-        let choosing_drawing_set = matches!(&action, UiAction::SelectBrushSet { .. } | UiAction::SelectLibrarySet { .. })
-            && self.state.customization.drawer.as_ref().is_some_and(|drawer|
-                drawer.columns.iter().flatten().any(|p| matches!(p, Panel::BrushSets | Panel::SculptSets)));
         let choosing_selection = self.layer_interaction.tool.selection_tool().is_some()
             && self.state.customization.drawer.as_ref().is_some_and(|drawer| drawer.columns == ContentDrawer::presented_columns(drawer.anchor, vec![vec![Panel::Tools], vec![Panel::ToolSettings]]))
             && matches!(&action, UiAction::Invoke { command } if SelectionTool::ALL.iter().any(|tool| tool.command() == *command)
@@ -4796,70 +4820,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
             }
             UiAction::SetToolSetting { id, value } => {
-                if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None)? {
-                    return Ok(self.changed(regions, wake));
-                }
-                if id == "size" && self.set_vector_figure_width(value)? {
-                    return Ok(self.changed(BRUSH, false));
-                }
-                if id == "liquify_amount" {
-                    self.adjust_liquify(value)?;
-                    return Ok(self.changed(if self.liquify_preview_active() { BRUSH } else { BRUSH | DOCUMENT | COMMANDS }, true));
-                }
-                if id == "drying_time" {
-                    if !self.tool_setting_offered(&id) {
-                        return Err("This setting is not used by the selected tool".into());
-                    }
-                    let changed_drying = self.set_watercolor_drying(value)?;
-                    save_settings |= changed_drying;
-                    (if changed_drying { BRUSH | SETTINGS } else { 0 }, false)
-                } else {
-                    if id.starts_with("tonal_") {
-                        if !self.tonal_active() {return Err("Choose Tonal range first".into());}
-                        self.selection_tools.options.tonal.edit(&id,value, &self.state.localization)?;self.queue_tonal(None)?;self.refresh_tools();
-                        return Ok(self.changed(BRUSH | COMMANDS,true));
-                    } else if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
-                        return Err("This setting is not used by the selected tool".into());
-                    }
-                    if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
-                        && id != "opacity" && !id.starts_with("selection_")
-                    {
-                        self.edit_region_setting(&id, value)?;
-                        self.refresh_tools();
-                        return Ok(self.changed(BRUSH, false));
-                    }
-                    if id.starts_with("selection_brush_") {
-                        self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?;
-                        self.refresh_tools();
-                        return Ok(self.changed(BRUSH, true));
-                    }
-                    if id.starts_with("selection_") {
-                        self.selection_tools.options.edit(&id, value, &self.state.localization)?;
-                        self.abandon_region();
-                        if self.tonal_active() {self.queue_tonal(None)?;}
-                        self.refresh_tools();
-                        return Ok(self.changed(BRUSH, true));
-                    }
-                    if id.starts_with("transform_") {
-                        self.set_transform_control(&id, value)?;
-                        return Ok(self.changed(BRUSH, true));
-                    }
-                    if id.starts_with("figure_") {
-                        self.figure_options.edit(&id, value, &self.state.localization)?;
-                        self.refresh_tools();
-                        return Ok(self.changed(BRUSH, false));
-                    }
-                    if id.starts_with("crop_") {
-                        self.set_crop_control(&id, value)?;
-                        return Ok(self.changed(BRUSH | DOCUMENT, true));
-                    }
-                    if id == "second_mode" {
-                        let preset = self.state.brush.preset;
-                        self.try_mutate_session(|m| m.tools.give_second_tip_an_image(preset, value))?;
-                    }
-                    self.edit_brush([(id.as_str(), value)])?;
-                    (BRUSH, self.edit_last_stroke.enabled)
-                }
+                let (regions, wake, save) = self.apply_tool_setting(id, value, true)?;
+                save_settings |= save;
+                (regions, wake)
             }
             UiAction::SelectLayer { id } => {
                 self.require_idle()?;
@@ -5222,7 +5185,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .and_then(|panel| layout.active_panel(panel));
         }
         if self.state.customization.drawer.is_some()
-            && ((tool_before != (self.state.brush.tool, self.layer_interaction.tool) && !choosing_drawing_set && !choosing_selection && !configuring_picker && !self.slot_drawer_matches())
+            && ((tool_before != (self.state.brush.tool, self.layer_interaction.tool) && !choosing_selection && !configuring_picker && !self.slot_drawer_matches())
                 || self.state.customization.expanded.is_some()
                 || (changed & LAYOUT != 0
                     && self.state.customization.drawer.as_ref().is_some_and(|d| {
@@ -7291,14 +7254,91 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
+    pub(super) fn apply_tool_setting(&mut self, id: String, value: f32, record_history: bool) -> GateResult<(u32, bool, bool)> {
+        use regions::{BRUSH, COMMANDS, DOCUMENT, SETTINGS};
+        if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(Some(value), None)? {
+            return Ok((regions, wake, false));
+        }
+        if id == "size" && self.set_vector_figure_width(value)? {
+            return Ok((BRUSH, false, false));
+        }
+        if id == "liquify_amount" {
+            self.adjust_liquify(value)?;
+            return Ok((if self.liquify_preview_active() { BRUSH } else { BRUSH | DOCUMENT | COMMANDS }, true, false));
+        }
+        if id == "drying_time" {
+            if !self.tool_setting_offered(&id) {
+                return Err("This setting is not used by the selected tool".into());
+            }
+            let changed_drying = self.set_watercolor_drying(value)?;
+            return Ok((if changed_drying { BRUSH | SETTINGS } else { 0 }, false, changed_drying));
+        }
+        if id.starts_with("tonal_") {
+            if !self.tonal_active() { return Err("Choose Tonal range first".into()); }
+            self.selection_tools.options.tonal.edit(&id, value, &self.state.localization)?;
+            self.queue_tonal(None)?;
+            self.refresh_tools();
+            return Ok((BRUSH | COMMANDS, true, false));
+        } else if !self.tool_setting_offered(&id) && self.bound_brush_setting(&id).is_none() {
+            return Err("This setting is not used by the selected tool".into());
+        }
+        if (self.layer_interaction.tool.region().is_some() || id == "grain_depth" && matches!(self.layer_interaction.tool, LayerCanvasTool::LassoFill | LayerCanvasTool::Gradient { .. }))
+            && id != "opacity" && !id.starts_with("selection_")
+        {
+            self.edit_region_setting(&id, value)?;
+            self.refresh_tools();
+            return Ok((BRUSH, false, false));
+        }
+        if id.starts_with("selection_brush_") {
+            self.selection_tools.options.brush.edit(&id, value, &self.state.localization)?;
+            self.refresh_tools();
+            return Ok((BRUSH, true, false));
+        }
+        if id.starts_with("selection_") {
+            self.selection_tools.options.edit(&id, value, &self.state.localization)?;
+            self.abandon_region();
+            if self.tonal_active() { self.queue_tonal(None)?; }
+            self.refresh_tools();
+            return Ok((BRUSH, true, false));
+        }
+        if id.starts_with("transform_") {
+            self.set_transform_control(&id, value)?;
+            return Ok((BRUSH, true, false));
+        }
+        if id.starts_with("figure_") {
+            self.figure_options.edit(&id, value, &self.state.localization)?;
+            self.refresh_tools();
+            return Ok((BRUSH, false, false));
+        }
+        if id.starts_with("crop_") {
+            self.set_crop_control(&id, value)?;
+            return Ok((BRUSH | DOCUMENT, true, false));
+        }
+        if id == "second_mode" {
+            let preset = self.state.brush.preset;
+            self.try_mutate_session(|m| m.tools.give_second_tip_an_image(preset, value))?;
+        }
+        self.edit_brush_inner([(id.as_str(), value)], Vec::new(), record_history)?;
+        Ok((BRUSH, self.edit_last_stroke.enabled, false))
+    }
+
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {
-        self.edit_brush_with_curve_reset(edits, Vec::new())
+        self.edit_brush_inner(edits, Vec::new(), true)
     }
 
     pub(super) fn edit_brush_with_curve_reset<'a>(
         &mut self,
         edits: impl IntoIterator<Item = (&'a str, f32)>,
         reset_curve_keys: Vec<crate::BrushCurveKey>,
+    ) -> GateResult<()> {
+        self.edit_brush_inner(edits, reset_curve_keys, true)
+    }
+
+    fn edit_brush_inner<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = (&'a str, f32)>,
+        reset_curve_keys: Vec<crate::BrushCurveKey>,
+        record_history: bool,
     ) -> GateResult<()> {
         self.check_session_gate()?;
         let preset = self.state.brush.preset;
@@ -7320,7 +7360,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 applied.push((id, value));
             }
         }
-        if self.brush_settings.is_some() {
+        if record_history && self.brush_settings.is_some() {
             self.observe_brush_values(preset);
         }
         if let Some(session) = self.brush_settings.as_mut() {
@@ -7938,6 +7978,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             | if bar_changed { regions::CANVAS_BAR } else { 0 }
             | self.notice_regions()
             | self.refresh_screen_view();
+        if regions & (regions::CUSTOMIZATION | regions::LAYOUT | regions::BRUSH) != 0 {
+            regions |= self.sync_brush_drawer();
+        }
+        if regions & regions::COMMANDS != 0
+            && regions & regions::BRUSH == 0
+            && self.brush_settings.is_some()
+            && !self.state.tool_actions.is_empty()
+        {
+            let prev = self.state.brush_settings.clone();
+            self.refresh_brush_settings();
+            if self.state.brush_settings != prev {
+                regions |= regions::BRUSH;
+            }
+        }
         if regions & (regions::LAYOUT | regions::CUSTOMIZATION) != 0 {
             self.refresh_panel_copy(false);
             self.sync_renderer_telemetry();
@@ -12028,19 +12082,21 @@ mod tests {
             }).unwrap();
             s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
             let drawer = s.state.customization.drawer.clone().unwrap();
-            assert_eq!(drawer.columns, [vec![Panel::BrushSets], vec![Panel::Tools], vec![Panel::ToolSettings]]);
-            assert_eq!(drawer.column_widths(1200.), [160., 242., 242.]);
-            let sets = s.state.tool_panels.brush_sets.groups.clone();
+            assert_eq!(drawer.brush_family, Some(crate::BrushSetFamily::Drawing));
+            assert!(drawer.columns.is_empty());
+            assert_eq!(drawer.column_widths(1200.), [crate::BRUSH_SETTINGS_WIDTH]);
+            let lib = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
+            let sets: Vec<_> = lib.sets.iter().map(|set| (set.key, set.label.clone())).collect();
             assert_eq!(sets.len(), 7);
-            assert!(sets.iter().all(|set| !matches!(set.label.as_ref(), "Eraser" | "Blend" | "Liquify")));
+            assert!(sets.iter().all(|(_, label)| !matches!(label.as_ref(), "Eraser" | "Blend" | "Liquify")));
             let mut remembered = Vec::new();
-            for set in sets {
-                s.dispatch(set.action).unwrap();
+            for (set, _) in sets {
+                s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::SelectSet { set } }).unwrap();
                 assert_eq!(s.state.customization.drawer.as_ref(), Some(&drawer));
-                assert_eq!(s.state.tool_panels.brush_sets.groups.iter().filter(|g| g.selected).count(), 1);
-                let tool = s.state.tool_set.subtools.iter().rev().find(|item| item.preview.is_some()).unwrap().clone();
-                s.dispatch(tool.action).unwrap();
-                let preset = tool.preview.unwrap();
+                let lib = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
+                assert_eq!(lib.sets.iter().filter(|g| g.selected).count(), 1);
+                let preset = lib.brushes.last().unwrap().id;
+                s.dispatch(UiAction::SelectBrush { id: preset }).unwrap();
                 let size = preset as f32 + 12.;
                 s.dispatch(UiAction::SetBrushSize { value: size }).unwrap();
                 remembered.push((tools::group(preset), preset, size));
@@ -12092,15 +12148,18 @@ mod tests {
             assert_eq!(s.state.brush.tool, Tool::Blend);
             s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
             let drawer = s.state.customization.drawer.clone().unwrap();
-            assert_eq!(drawer.columns, [vec![Panel::SculptSets], vec![Panel::Tools], vec![Panel::ToolSettings]]);
-            assert_eq!(s.state.tool_panels.sculpt_sets.groups.iter().map(|s| s.label.as_ref()).collect::<Vec<_>>(), ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]);
-            for set in s.state.tool_panels.sculpt_sets.groups.clone() {
-                s.dispatch(set.action).unwrap();
+            assert_eq!(drawer.brush_family, Some(crate::BrushSetFamily::Sculpt));
+            assert!(drawer.columns.is_empty());
+            let sets = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().sets.clone();
+            assert_eq!(sets.iter().map(|s| s.label.as_ref()).collect::<Vec<_>>(), ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]);
+            for set in sets {
+                s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::SelectSet { set: set.key } }).unwrap();
                 assert_eq!(s.state.customization.drawer.as_ref(), Some(&drawer));
                 assert!(s.command(CommandId::Sculpt).selected);
                 assert!(!s.command(CommandId::DrawingBrush).selected);
                 assert!(s.state.tool_panels.brush_sets.groups.iter().all(|s| !s.selected));
-                s.dispatch(s.state.tool_set.subtools.last().unwrap().action.clone()).unwrap();
+                let preset = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap().brushes.last().unwrap().id;
+                s.dispatch(UiAction::SelectBrush { id: preset }).unwrap();
             }
             s.dispatch(UiAction::SetBrushSize { value: 79. }).unwrap();
             let sculpt = s.state.brush.preset;
@@ -21148,7 +21207,9 @@ mod tests {
         assert!(s.state.tool_settings_panel().numbers().any(|number| number.setting.id == "drying_time"));
 
         s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Open }).unwrap();
-        assert!(s.state.brush_settings.as_ref().unwrap().row("drying_time").is_none());
+        let bs = s.state.brush_settings.as_ref().unwrap();
+        assert!(bs.group(crate::BrushSettingsSection::Main).is_some_and(|g| g.rows.iter().any(|r| r.setting.id == "drying_time")));
+        assert!(bs.group(crate::BrushSettingsSection::Watercolor).is_none_or(|g| !g.rows.iter().any(|r| r.setting.id == "drying_time")));
         s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Close }).unwrap();
 
         let save_count = |s: &UiSession<Recorder>| {

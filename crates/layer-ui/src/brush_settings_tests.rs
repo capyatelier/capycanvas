@@ -15,13 +15,13 @@ fn brush_settings_mark_changes_follow_the_tool_panel_ring_and_reset_to_the_brush
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
     let view = s.state.brush_settings.clone().expect("open");
     let shown = |s: &UiSession<Recorder>| s.state.brush_settings.as_ref().unwrap().shown.iter().map(|group| group.section).collect::<Vec<_>>();
-    assert_eq!((view.preset, view.changes, view.section), (spray, 0, BrushSettingsSection::Tip));
+    assert_eq!((view.preset, view.changes, view.section), (spray, 0, BrushSettingsSection::Main));
     let every = view.sections.iter().map(|group| group.section).collect::<Vec<_>>();
     assert!(every.len() > 1);
-    assert_eq!(shown(&s), [BrushSettingsSection::Tip], "without a query the page shows the chosen section");
+    assert_eq!(shown(&s), [BrushSettingsSection::Main], "without a query the page shows the chosen section");
     let order = view.sections.iter().map(|group| BrushSettingsSection::ALL.iter().position(|s| *s == group.section)).collect::<Vec<_>>();
     assert!(order.windows(2).all(|pair| pair[0] < pair[1]));
-    let listed = view.sections.iter().flat_map(|group| &group.rows).map(|row| row.setting.id).collect::<Vec<_>>();
+    let listed: std::collections::BTreeSet<_> = view.sections.iter().flat_map(|group| &group.rows).map(|row| row.setting.id).collect();
     assert_eq!(listed.len(), s.state.tool_settings.len());
     assert!(s.state.tool_settings.iter().all(|setting| listed.contains(&setting.id)));
     let size = view.row("size").unwrap();
@@ -136,7 +136,7 @@ fn pen_dynamics_amounts_edit_the_brush_mappings_and_reset_with_their_setting() {
     assert!(!size.changed && size.setting.details.dynamics.iter().all(|d| !d.changed));
     assert!(!s.tools.overrides.contains_key(&spray));
     assert!(s.dispatch(UiAction::SetToolSetting { id: "size@pressure".into(), value: 1.5 }).is_err());
-    assert_eq!(s.state.brush_settings.as_ref().unwrap().section, BrushSettingsSection::Tip);
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().section, BrushSettingsSection::Main);
 }
 
 #[test]
@@ -449,20 +449,23 @@ fn reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed() {
 }
 
 #[test]
-fn a_brush_settings_page_leads_tip_with_size_and_strength_in_the_designed_order() {
+fn a_brush_settings_page_leads_main_with_size_and_strength_in_the_designed_order() {
     use crate::BrushSettingsSection as S;
-    assert_eq!(S::ALL, [S::Tip, S::Stroke, S::Texture, S::Material, S::Bristles, S::Watercolor, S::Liquify, S::Color, S::Blending, S::Blender, S::Mixing, S::Smoothing, S::Pen]);
+    assert_eq!(S::ALL, [S::Main, S::Tip, S::Stroke, S::Texture, S::Material, S::Bristles, S::Watercolor, S::Liquify, S::Color, S::Blending, S::Blender, S::Mixing, S::Smoothing, S::Pen]);
     let mut s = open_brush_settings(DefaultBrushPreset::Paintbrush);
     let view = s.state.brush_settings.clone().unwrap();
-    let tip_head = |view: &crate::BrushSettingsView| view.group(S::Tip).unwrap().rows.iter().take(2).map(|row| row.setting.id).collect::<Vec<_>>();
-    assert_eq!(tip_head(&view), ["size", "flow"]);
-    assert!(view.sections.iter().filter(|g| g.section != S::Tip).flat_map(|group| &group.rows).all(|row| !["size", "flow", "strength"].contains(&row.setting.id)), "working rows live only at the top of Tip");
-    assert_eq!((view.section, view.shown.len()), (S::Tip, 1));
-    assert!(view.more.is_some(), "Tip hides unused advanced settings behind More");
+    let main_head = |view: &crate::BrushSettingsView| view.group(S::Main).unwrap().rows.iter().take(2).map(|row| row.setting.id).collect::<Vec<_>>();
+    assert_eq!(main_head(&view), ["size", "flow"]);
+    assert!(view.sections.iter().filter(|g| g.section != S::Main).flat_map(|group| &group.rows).all(|row| !["size", "flow", "strength"].contains(&row.setting.id)), "working rows live only in Main");
+    assert_eq!((view.section, view.shown.len()), (S::Main, 1));
+    assert!(view.more.is_none(), "Main never hides settings behind More");
+    s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::Section { section: S::Tip } }).unwrap();
+    let tip_view = s.state.brush_settings.clone().unwrap();
+    assert!(tip_view.more.is_some(), "Tip hides unused advanced settings behind More");
     s.dispatch(UiAction::BrushSettings { action: crate::BrushSettingsAction::More { section: S::Tip } }).unwrap();
     let expanded = s.state.brush_settings.clone().unwrap();
     let fewer = expanded.more.clone().expect("an opened page offers Fewer settings");
-    assert_eq!((fewer.label.as_ref(), fewer.open, fewer.tooltip.as_ref()), ("Fewer settings", true, view.more.as_ref().unwrap().tooltip.as_ref()));
+    assert_eq!((fewer.label.as_ref(), fewer.open, fewer.tooltip.as_ref()), ("Fewer settings", true, tip_view.more.as_ref().unwrap().tooltip.as_ref()));
     assert_eq!(expanded.shown[0], *expanded.group(S::Tip).unwrap(), "an opened page holds every row of its section");
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 80. }).unwrap();
     let view = s.state.brush_settings.clone().unwrap();
@@ -476,7 +479,7 @@ fn a_brush_settings_page_leads_tip_with_size_and_strength_in_the_designed_order(
     };
     let wash = order(DefaultBrushPreset::WatercolorWash);
     assert!(wash.contains(&S::Watercolor) && wash.iter().position(|section| *section == S::Watercolor) < wash.iter().position(|section| *section == S::Smoothing));
-    assert_eq!(tip_head(&open_brush_settings(DefaultBrushPreset::LiquifyPush).state.brush_settings.unwrap()), ["size", "strength"]);
+    assert_eq!(main_head(&open_brush_settings(DefaultBrushPreset::LiquifyPush).state.brush_settings.unwrap()), ["size", "strength"]);
     for preset in [DefaultBrushPreset::Spray, DefaultBrushPreset::LoadedOil, DefaultBrushPreset::LiquifyPush, DefaultBrushPreset::Pencil] {
         let sections = order(preset);
         let ranks = sections.iter().map(|section| S::ALL.iter().position(|all| all == section)).collect::<Vec<_>>();
@@ -511,6 +514,8 @@ fn brush_settings_menu_offers_what_built_in_and_own_brushes_allow() {
 fn a_page_lists_basic_and_used_rows_and_names_the_rest_on_its_more_line() {
     use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
+    assert!(s.state.brush_settings.as_ref().unwrap().more.is_none());
+    s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
     let localization = s.state.localization.clone();
     let more = s.state.brush_settings.as_ref().unwrap().more.clone().unwrap();
     assert_eq!((more.label.as_ref(), more.tooltip.as_ref(), more.open, &more.action),
@@ -563,6 +568,7 @@ fn opening_more_keeps_a_section_open_for_the_session() {
 fn opening_more_closes_when_the_selected_brush_changes() {
     use crate::{BrushSettingsAction as A, BrushSettingsSection as S};
     let mut s = open_brush_settings(DefaultBrushPreset::Spray);
+    s.dispatch(UiAction::BrushSettings { action: A::Section { section: S::Tip } }).unwrap();
     assert!(s.state.brush_settings.as_ref().unwrap().more.as_ref().is_some_and(|more| !more.open));
     s.dispatch(UiAction::BrushSettings { action: A::More { section: S::Tip } }).unwrap();
     assert_eq!(s.brush_settings.as_ref().unwrap().more, [S::Tip]);
@@ -1142,6 +1148,17 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
         let rows: Vec<_> = view.sections.iter().flat_map(|g| &g.rows).collect();
         for row in rows {
             let id = row.setting.id;
+            if id == "drying_time" {
+                let mut drying_session = open_brush_settings(preset);
+                let target = pick_distinct_numeric(row.setting.value, &row.setting.numeric);
+                drying_session.dispatch(UiAction::SetToolSetting { id: id.into(), value: target }).unwrap();
+                let got = drying_session.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits);
+                let want = Some(crate::WatercolorDrying::timed(target).evaporation().to_bits());
+                if got != want {
+                    failures.push(format!("{preset:?} row {id} ({} -> {target}) did not update watercolor evaporation", row.setting.value));
+                }
+                continue;
+            }
             let mut setup = base_brush.clone();
             setup.color_rgba_linear = [0.75, 0.25, 0.15, 1.0];
             setup.color_dynamics.secondary_color_rgba_linear = [0.1, 0.4, 0.85, 1.0];
@@ -2307,12 +2324,14 @@ fn tool_set_exposes_shared_tap_action_and_tip_leading_rows() {
     );
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
-    let tip = s.state.brush_settings.as_ref().unwrap().shown.iter().find(|g| g.section == crate::BrushSettingsSection::Tip).unwrap();
-    assert_eq!(tip.leading_rows, 2, "Tip exposes Size and Strength as leading_rows before Tip well");
+    let main = s.state.brush_settings.as_ref().unwrap().shown.iter().find(|g| g.section == crate::BrushSettingsSection::Main).unwrap();
+    assert_eq!(main.leading_rows, 0);
     assert_eq!(
-        tip.rows[..tip.leading_rows as usize].iter().map(|r| r.setting.id).collect::<Vec<_>>(),
+        main.rows[..2].iter().map(|r| r.setting.id).collect::<Vec<_>>(),
         vec!["size", "flow"]
     );
+    let tip = s.state.brush_settings.as_ref().unwrap().group(crate::BrushSettingsSection::Tip).unwrap();
+    assert_eq!(tip.leading_rows, 0);
 }
 
 #[test]

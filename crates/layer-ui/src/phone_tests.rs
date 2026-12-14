@@ -395,11 +395,12 @@ fn tool_panel_presentation_splits_sets_once_and_keeps_selection_rows_short() {
         let mut s = phone_session(viewport);
         s.try_mutate_session(|m| {
             m.workspace.layout.phone.as_mut().unwrap().pop();
-            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::Command { command: CommandId::DrawingBrush }, ToolbarControl::Command { command: CommandId::Select }])
+            m.workspace.layout.insert_phone_tools(None, &[ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }, ToolbarControl::Command { command: CommandId::Select }])
         }).unwrap();
-        invoke(&mut s, CommandId::DrawingBrush);
         let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
-            .find(|tile| tile.control == (ToolbarControl::Command { command: CommandId::DrawingBrush })).unwrap().id;
+            .find(|tile| tile.control == (ToolbarControl::ToolSlot { slot: ToolSlotId::Blend })).unwrap().id;
+        let anchor = DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) };
+        s.dispatch(slot_choice(&s, anchor, ToolSlotId::Blend.variants()[0])).unwrap();
         s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
         let drawer = s.state.customization.drawer.as_ref().unwrap();
         if viewport[0] > viewport[1] {
@@ -803,20 +804,18 @@ fn phone_brush_sets_and_tools_share_a_row_without_settings() {
         DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(tile) },
     ).unwrap();
     let p = s.state.customization.drawer_placement(
-        &drawer, &s.layout_resolve_input(), [320., 568.], &[160., 240.],
+        &drawer, &s.layout_resolve_input(), [320., 568.], &[],
     ).unwrap();
-    assert_eq!(p.columns.len(), 2);
+    assert!(drawer.is_brush());
+    assert_eq!(p.columns.len(), 1);
     assert_eq!(p.bounds.x, s.phone_layout().unwrap().bars[0].x);
     assert_eq!(p.bounds.width, s.phone_layout().unwrap().bars[0].width);
-    assert_eq!(p.columns[0].y, p.columns[1].y);
-    assert!(p.columns[1].x >= p.columns[0].x + p.columns[0].width);
-    assert!(p.columns.iter().all(|c| c.x + c.width <= p.bounds.width + 0.01));
+    assert!(p.bounds.height < 568. * 0.65);
     assert!(p.connection().is_some());
 }
 
 #[test]
 fn phone_tool_drawers_adapt_sets_and_keep_their_origin_when_a_set_changes() {
-    let mut portrait_views = [None, None];
     for viewport in [[412, 891], [891, 412]] {
         for control in [ToolbarControl::Command { command: CommandId::DrawingBrush },
             ToolbarControl::Command { command: CommandId::Sculpt }, ToolbarControl::ToolSlot { slot: ToolSlotId::Blend }] {
@@ -841,24 +840,43 @@ fn phone_tool_drawers_adapt_sets_and_keep_their_origin_when_a_set_changes() {
             }
             s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
             let drawer = s.state.customization.drawer.as_ref().unwrap();
-            let sets = if control == (ToolbarControl::Command { command: CommandId::Sculpt }) { Panel::SculptSets } else { Panel::BrushSets };
-            let columns = if landscape { vec![vec![sets], vec![Panel::Tools]] } else { vec![vec![Panel::Brushes]] };
             assert_eq!(drawer.anchor, anchor);
+            if matches!(control, ToolbarControl::Command { command: CommandId::DrawingBrush | CommandId::Sculpt }) {
+                let expected_family = if control == (ToolbarControl::Command { command: CommandId::Sculpt }) {
+                    crate::BrushSetFamily::Sculpt
+                } else {
+                    crate::BrushSetFamily::Drawing
+                };
+                assert_eq!(drawer.brush_family, Some(expected_family), "{viewport:?}/{control:?}");
+                assert!(drawer.columns.is_empty());
+                let bs = s.state.brush_settings.as_ref().unwrap();
+                assert!(bs.anchored && bs.narrow && bs.phone);
+                let lib = bs.library.as_ref().unwrap();
+                let labels: Vec<_> = lib.sets.iter().map(|s| s.label.clone()).collect();
+                let first_brushes: Vec<_> = lib.brushes.iter().map(|b| b.id).collect();
+                assert!(!first_brushes.is_empty());
+                if expected_family == crate::BrushSetFamily::Sculpt {
+                    assert_eq!(labels.iter().map(|s| s.as_ref()).collect::<Vec<_>>(), ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]);
+                } else {
+                    assert_eq!(labels.len(), 7);
+                }
+                let next_set = lib.sets.iter().find(|s| !s.selected).unwrap().key;
+                s.dispatch(UiAction::BrushLibrary { action: crate::BrushLibraryAction::SelectSet { set: next_set } }).unwrap();
+                assert_eq!(s.state.customization.drawer.as_ref().unwrap().anchor, anchor);
+                let updated = s.state.brush_settings.as_ref().unwrap().library.as_ref().unwrap();
+                assert!(updated.sets.iter().any(|s| s.selected && s.key == next_set));
+                assert_ne!(updated.brushes.iter().map(|b| b.id).collect::<Vec<_>>(), first_brushes);
+                continue;
+            }
+            let sets = Panel::BrushSets;
+            let columns = if landscape { vec![vec![sets], vec![Panel::Tools]] } else { vec![vec![Panel::Brushes]] };
             assert_eq!(drawer.columns, columns, "{viewport:?}/{control:?}");
             assert_eq!(drawer.sets_column, landscape);
             assert_eq!(serde_json::to_value(drawer).unwrap().get("sets_column").and_then(|value| value.as_bool()), landscape.then_some(true));
             let view = drawer.tool_set.as_ref().unwrap().clone();
             assert!(!view.subtools.is_empty());
-            if let ToolbarControl::Command { command } = control {
-                let portrait = &mut portrait_views[usize::from(command == CommandId::Sculpt)];
-                if landscape { assert_eq!(portrait.as_ref(), Some(&view)); } else { *portrait = Some(view.clone()); }
-            }
             let labels = view.groups.iter().map(|item| item.label.as_ref()).collect::<Vec<_>>();
-            match control {
-                ToolbarControl::Command { command: CommandId::Sculpt } => assert_eq!(labels, ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]),
-                ToolbarControl::ToolSlot { .. } => assert_eq!(labels, ["Blend", "Paint mixing", "Effects"]),
-                _ => assert_eq!(view.groups, s.state.tool_panel(Panel::BrushSets).groups),
-            }
+            assert_eq!(labels, ["Blend", "Paint mixing", "Effects"]);
             let action = view.groups.iter().find(|item| !item.selected).unwrap().action.clone();
             s.dispatch(action.clone()).unwrap();
             let drawer = s.state.customization.drawer.as_ref().unwrap();
@@ -1064,8 +1082,12 @@ fn phone_tool_settings_uses_its_fixed_tile_and_releases_multi_column_drawers() {
         let phone = ContentDrawer::for_control(control, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(1) }).unwrap();
         let desktop = ContentDrawer::for_control(control, DrawerAnchor::Header { id: 1 }).unwrap();
         assert!(!phone.panels().any(|panel| panel == Panel::ToolSettings));
-        assert!(desktop.panels().any(|panel| panel == Panel::ToolSettings));
-        assert!(!phone.columns.is_empty());
+        if control == (ToolbarControl::Command { command: CommandId::Sculpt }) {
+            assert!(phone.is_brush() && desktop.is_brush());
+        } else {
+            assert!(desktop.panels().any(|panel| panel == Panel::ToolSettings));
+            assert!(!phone.columns.is_empty());
+        }
     }
     for control in [ToolbarControl::ColorPicker, ToolbarControl::Command { command: CommandId::Crop }] {
         assert_eq!(ContentDrawer::for_control(control, DrawerAnchor::Phone { anchor: PhoneDrawerAnchor::Tool(1) }).unwrap().columns, vec![vec![Panel::ToolSettings]]);
@@ -1594,7 +1616,7 @@ fn phone_tile_press_moves_an_open_tool_drawer_instead_of_closing_it() {
     for viewport in [[402, 874], [874, 402]] {
         let tiles = phone_session(viewport).state.workspace.layout.phone.clone().unwrap();
         let opener = tiles.iter().find(|tile| tile.control.tool_group().is_some()).unwrap().id;
-        for target in tiles.iter().filter(|tile| tile.id != opener && tile.control.drawer_columns().is_some()
+        for target in tiles.iter().filter(|tile| tile.id != opener && tile.control.has_drawer()
             && (tile.control.tool_group().is_some() || matches!(tile.control, ToolbarControl::Panel { .. }))) {
             let mut s = phone_session(viewport);
             s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile: opener } }).unwrap();
@@ -1672,7 +1694,7 @@ fn phone_presentation_rejects_column_drawer_tear_off() {
         .unwrap()
         .tiles()
         .iter()
-        .find(|t| t.control.drawer_columns().is_some())
+        .find(|t| t.control.has_drawer())
         .unwrap()
         .id;
     let tool_anchor = TileAnchor { panel: Panel::Toolbar, tile };

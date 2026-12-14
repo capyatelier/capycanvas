@@ -113,7 +113,9 @@ pub(crate) fn sync_drawer_transitions(state: &mut HostState, next: &UiSnapshot, 
         for drawer in all_drawers(snap) {
             let id = DrawerId::from_anchor(drawer.anchor);
             if find_drawer(next, id).is_some() { continue; }
-            if !reduced && !torn_away && let Some(target) = place(snap, drawer) {
+            let detached_brush = drawer.is_brush()
+                && next.brush_settings.as_ref().is_some_and(|view| !view.anchored);
+            if !reduced && !torn_away && !detached_brush && let Some(target) = place(snap, drawer) {
                 let swipe = swiped(id);
                 let from = state.drawer_transitions.get(&id).map_or(target.bounds, |t| t.sample(&target, swipe.as_ref(), now_ns, reduced));
                 let slide = if swipe.is_some() { DrawerSlide::Swipe } else { DrawerSlide::Timed(now_ns) };
@@ -261,15 +263,21 @@ impl MountedDockSurface {
                     }
                 }
 
-                let bodies = drawer_panel_bodies(&theme.metrics, drawer, &snapshot.layout.workspace.layout,
-                    placement, geometry, hdr_paint(snapshot));
-                paint_drawer_columns(out, theme, bodies, |out, panel, body| {
+                if drawer.is_brush() {
+                    out.with_surface_motion(animating, |out| {
+                        crate::brush_settings::build_in_drawer(ctx, snapshot, out, content, drawer_parent);
+                    });
+                } else {
+                    let bodies = drawer_panel_bodies(&theme.metrics, drawer, &snapshot.layout.workspace.layout,
+                        placement, geometry, hdr_paint(snapshot));
+                    paint_drawer_columns(out, theme, bodies, |out, panel, body| {
                         self.panel_output.inventory_panel(f.want_inventory && !animating, panel, body);
                         out.with_surface_motion(animating, |out| {
                             paint_mounted_panel(s, f, out, PanelSlot::Drawer(id), panel, body,
                                 drawer_parent, snapshot, None, None, &mut self.panel_output);
                         });
                     });
+                }
             })));
         }));
     }

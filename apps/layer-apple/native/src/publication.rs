@@ -25,6 +25,121 @@ pub(crate) struct Publication {
     fields_changed: bool,
     observed: Option<Observed>,
     bootstrap: Option<(u64, layer_ui::ZenIcon)>,
+    published_drawer: Option<serde_json::Value>,
+}
+
+pub(crate) fn legacy_drawer<R: layer_render::CanvasRenderer>(
+    session: &layer_ui::UiSession<R>,
+) -> Option<layer_ui::ContentDrawer> {
+    let drawer = session.state().customization.drawer.as_ref()?;
+    let family = drawer.brush_family?;
+    let sets_panel = match family {
+        layer_ui::BrushSetFamily::Drawing => layer_ui::Panel::BrushSets,
+        layer_ui::BrushSetFamily::Sculpt => layer_ui::Panel::SculptSets,
+    };
+    let phone = session.phone_layout().filter(|_| matches!(drawer.anchor, layer_ui::DrawerAnchor::Phone { .. }));
+    let (columns, tool_set, sets_column) = match phone {
+        Some(phone) => {
+            let panels = &session.state().tool_panels;
+            let sets_view = match family {
+                layer_ui::BrushSetFamily::Drawing => &panels.brush_sets,
+                layer_ui::BrushSetFamily::Sculpt => &panels.sculpt_sets,
+            };
+            let view = layer_ui::ToolSetView {
+                edit: None,
+                groups: sets_view.groups.clone(),
+                subtools: panels.tools.subtools.clone(),
+            };
+            if view.groups.len() >= 2 && !view.subtools.is_empty() {
+                let sets_column = phone.edge != layer_ui::Edge::Top;
+                let columns = if sets_column {
+                    vec![vec![sets_panel], vec![layer_ui::Panel::Tools]]
+                } else {
+                    vec![vec![layer_ui::Panel::Brushes]]
+                };
+                (columns, Some(view), sets_column)
+            } else {
+                (vec![vec![sets_panel], vec![layer_ui::Panel::Tools]], None, false)
+            }
+        }
+        None => (
+            vec![vec![sets_panel], vec![layer_ui::Panel::Tools], vec![layer_ui::Panel::ToolSettings]],
+            None,
+            false,
+        ),
+    };
+    Some(layer_ui::ContentDrawer {
+        brush_family: None,
+        columns,
+        tool_set,
+        sets_column,
+        dismissal: layer_ui::DrawerDismissal::OutsideContact,
+        ..drawer.clone()
+    })
+}
+
+fn desired_drawer_value<R: layer_render::CanvasRenderer>(
+    session: &layer_ui::UiSession<R>,
+) -> Result<serde_json::Value, serde_json::Error> {
+    match legacy_drawer(session) {
+        Some(projected) => serde_json::to_value(&projected),
+        None => serde_json::to_value(&session.state().customization.drawer),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn projected_state_json<R: layer_render::CanvasRenderer>(
+    session: &layer_ui::UiSession<R>,
+) -> serde_json::Value {
+    let mut state = serde_json::to_value(session.state()).unwrap();
+    if let Some(projected) = legacy_drawer(session) {
+        state["customization"]["drawer"] = serde_json::to_value(&projected).unwrap();
+    }
+    state
+}
+
+fn is_drawer_update(entry: &serde_json::Value) -> bool {
+    entry.as_array()
+        .and_then(|pair| pair.first())
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|path| {
+            path.len() >= 3
+                && path[0].as_str() == Some("state")
+                && path[1].as_str() == Some("customization")
+                && path[2].as_str() == Some("drawer")
+        })
+}
+
+fn project_drawer_packet(
+    packet: Vec<u8>,
+    desired: &serde_json::Value,
+    differs: bool,
+) -> Result<(Vec<u8>, bool), serde_json::Error> {
+    let mut value: serde_json::Value = serde_json::from_slice(&packet)?;
+    let Some(obj) = value.as_object_mut() else { return Ok((packet, false)); };
+    if let Some(drawer) = obj.get_mut("state")
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|state| state.get_mut("customization"))
+        .and_then(serde_json::Value::as_object_mut)
+        .and_then(|customization| customization.get_mut("drawer"))
+    {
+        *drawer = desired.clone();
+        return Ok((serde_json::to_vec(&value)?, true));
+    }
+    if let Some(updates) = obj.get_mut("model_update").and_then(serde_json::Value::as_array_mut) {
+        let touches_drawer = updates.iter().any(is_drawer_update);
+        if differs || touches_drawer {
+            updates.retain(|entry| !is_drawer_update(entry));
+            if differs {
+                updates.push(serde_json::json!([["state", "customization", "drawer"], desired]));
+            }
+            if updates.is_empty() {
+                obj.remove("model_update");
+            }
+            return Ok((serde_json::to_vec(&value)?, true));
+        }
+    }
+    Ok((packet, false))
 }
 
 fn changed_fields(stable: &[String; 3], previous: Option<&[String; 3]>, complete: bool) -> Vec<u8> {
@@ -82,6 +197,7 @@ impl CapyApple {
         self.host.reset_model_publication();
         self.publication.namespace += 1;
         self.publication.fields = None;
+        self.publication.published_drawer = None;
         if bootstrap { self.publication.bootstrap = None; }
     }
 
@@ -92,6 +208,10 @@ impl CapyApple {
             panel_revision: self.metal.panel_revision(),
         });
         let fields_changed = self.publication.fields_changed || observed != self.publication.observed;
+        let desired_drawer = desired_drawer_value(&self.host.session).map_err(|e| e.to_string())?;
+        let drawer_differs = self.publication.published_drawer.as_ref() != Some(&desired_drawer);
+        let brush_drawer_open = self.host.session.state().customization.drawer.as_ref()
+            .is_some_and(layer_ui::ContentDrawer::is_brush);
         let (mut published, mut complete) = (None, false);
         let (metal, window, previous) = (&self.metal, &self.window, self.publication.fields.as_ref());
         let shared = self.host.take_model_update_with(layer_host::ModelLayout::Inline, |host, model| {
@@ -100,8 +220,34 @@ impl CapyApple {
             (published, complete) = (Some(stable), model);
             Ok(changed)
         }).map_err(|e| e.to_string())?;
+        let mut published_drawer = self.publication.published_drawer.clone();
         let packet = match shared {
-            Some(packet) => packet,
+            Some(packet) => {
+                if complete && (drawer_differs || brush_drawer_open || published_drawer.is_none()) {
+                    let (projected, updated) = project_drawer_packet(packet, &desired_drawer, drawer_differs)
+                        .map_err(|e| e.to_string())?;
+                    if updated { published_drawer = Some(desired_drawer.clone()); }
+                    projected
+                } else {
+                    packet
+                }
+            }
+            None if drawer_differs && published_drawer.is_some() => {
+                let mut packet = serde_json::to_vec(&serde_json::json!({
+                    "model_update": [[["state", "customization", "drawer"], desired_drawer]],
+                })).map_err(|e| e.to_string())?;
+                if fields_changed && previous.is_some() {
+                    let stable = stable_fields(metal, window, &self.host).map_err(|e| e.to_string())?;
+                    let changed = changed_fields(&stable, previous, false);
+                    published = Some(stable);
+                    if changed.len() > 2 {
+                        packet = layer_host::extend_update(packet, &changed);
+                    }
+                }
+                complete = true;
+                published_drawer = Some(desired_drawer.clone());
+                packet
+            }
             None if fields_changed && previous.is_some() => {
                 let stable = stable_fields(metal, window, &self.host).map_err(|e| e.to_string())?;
                 let changed = changed_fields(&stable, previous, false);
@@ -114,6 +260,7 @@ impl CapyApple {
             self.publication.fields = published;
             self.publication.fields_changed = false;
             self.publication.observed = observed;
+            self.publication.published_drawer = published_drawer;
             return Ok(None);
         }
         let current = self.host.bootstrap_key();
@@ -135,6 +282,7 @@ impl CapyApple {
         self.publication.fields_changed = false;
         self.publication.observed = observed;
         self.publication.bootstrap = Some(current);
+        self.publication.published_drawer = published_drawer;
         Ok(Some(text))
     }
 }

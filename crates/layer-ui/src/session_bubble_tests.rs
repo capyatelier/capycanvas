@@ -3387,3 +3387,38 @@ fn a_bubble_wheel_contact_publishes_its_hold_until_it_ends() {
     invoke(&mut s, CommandId::QuickMask);
     assert_eq!(hold(&s, id), None, "a new paint target hides the hold before the next contact event");
 }
+
+#[test]
+fn pulling_bubble_from_full_height_brush_drawer_clears_stale_drawer_bounds_and_survives_release() {
+    let mut s = session(Platform::Gtk);
+    s.set_viewport(VIEW, [1200, 900]).unwrap();
+    s.mutate_session(|m| m.workspace.layout = WorkspacePreset::Painter.layout(Platform::Gtk)).unwrap();
+    let id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 60.,
+        items: vec![HeaderItemBounds { id, bounds: Bounds { x: 800., y: 0., width: 40., height: 60. } }],
+    }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+    if s.state.customization.drawer.is_none() {
+        s.dispatch(UiAction::ActivateHeaderItem { id }).unwrap();
+    }
+    let drawer = s.state.customization.drawer.as_ref().expect("brush drawer open").clone();
+    assert_eq!(drawer.brush_family, Some(BrushSetFamily::Drawing));
+    assert!(s.state.brush_settings.as_ref().is_some_and(|b| b.anchored));
+    let placement = s.state.customization.drawer_placement(&drawer, &s.layout_resolve_input(), VIEW, &[]).expect("placement");
+    s.interaction.facts.content_drawer = Some(placement.bounds);
+    let inside_old_drawer = [placement.bounds.x + 24., placement.bounds.y + placement.bounds.height * 0.6];
+    assert!(placement.bounds.contains(inside_old_drawer[0], inside_old_drawer[1]));
+
+    let grab = BubbleGrab::Header { id };
+    contact(&mut s, grab, ContactPhase::Down, [820., 30.]).unwrap();
+    contact(&mut s, grab, ContactPhase::Move, [520., 460.]).unwrap();
+    assert!(s.state.customization.drawer.is_none());
+    assert!(s.state.brush_settings.is_none());
+    assert!(s.interaction.facts.content_drawer.is_none());
+    contact(&mut s, grab, ContactPhase::Move, inside_old_drawer).unwrap();
+    contact(&mut s, grab, ContactPhase::Up, inside_old_drawer).unwrap();
+    assert_eq!(s.state.workspace.layout.bubbles.bubbles.len(), 1);
+}

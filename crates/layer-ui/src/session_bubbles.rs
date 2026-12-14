@@ -1529,6 +1529,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         };
         let pulled = !matches!(grab, BubbleGrab::Bubble { .. } | BubbleGrab::Rim { .. });
         let mut closes = pulled && self.state.customization.drawer.take().is_some();
+        if closes {
+            self.interaction.facts.content_drawer = None;
+            self.interaction.facts.drawer_connection = None;
+        }
         if let BubbleGrab::Tile { panel, .. } = grab {
             self.state.customization.column_drawers.retain(|drawer| {
                 let source = drawer.panels().any(|p| p == panel);

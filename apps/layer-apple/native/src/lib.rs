@@ -634,6 +634,52 @@ pub unsafe extern "C" fn capy_apple_request(
                     }
                     serde_json::Value::Null
                 }
+                Some("drawer") => {
+                    let mut query: layer_ui::DrawerFrameQuery = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                    query.viewport.get_or_insert(a.host.logical);
+                    if query.column.is_none()
+                        && let Some(projected) = publication::legacy_drawer(&a.host.session)
+                    {
+                        serde_json::to_value(a.host.session.drawer_frame_with(Some(&projected), query)).map_err(|e| e.to_string())?
+                    } else {
+                        serde_json::to_value(a.host.session.drawer_frame_for(query)).map_err(|e| e.to_string())?
+                    }
+                }
+                Some("drawer_measure") => {
+                    #[derive(serde::Deserialize)]
+                    struct Measure {
+                        column: Option<u32>,
+                        #[serde(default)]
+                        tiles: Vec<layer_ui::DrawerTileMeasurement>,
+                    }
+                    let req: Measure = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                    if req.column.is_none()
+                        && let Some(projected) = publication::legacy_drawer(&a.host.session)
+                    {
+                        a.host.session.drawer_measurement_with(Some(&projected), a.host.logical, req.tiles)?
+                    } else {
+                        a.host.session.drawer_measurement(a.host.logical, req.column, req.tiles)?
+                    }
+                }
+                Some("tool_panel") => {
+                    #[derive(serde::Deserialize)]
+                    struct PanelQuery {
+                        panel: layer_ui::Panel,
+                        anchor: Option<layer_ui::DrawerAnchor>,
+                    }
+                    let req: PanelQuery = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                    if let Some(anchor) = req.anchor
+                        && let Some(projected) = publication::legacy_drawer(&a.host.session).filter(|d| d.anchor == anchor)
+                    {
+                        serde_json::to_value(a.host.session.state().tool_panel_presentation(req.panel, Some(&projected)))
+                            .map_err(|e| e.to_string())?
+                    } else {
+                        let state = a.host.session.state();
+                        let drawer = req.anchor.and_then(|anchor| state.customization.drawer.iter()
+                            .chain(&state.customization.column_drawers).find(|drawer| drawer.anchor == anchor));
+                        serde_json::to_value(state.tool_panel_presentation(req.panel, drawer)).map_err(|e| e.to_string())?
+                    }
+                }
                 _ => a.host.query(value)?,
             }),
             6 => Some(a.workspace(value)?),

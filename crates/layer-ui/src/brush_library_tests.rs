@@ -1395,7 +1395,7 @@ fn pack_import_creates_independent_copy_routes_mixed_sets_and_undoes_cleanly() {
                 tip: None, second_tip: None, texture: None, brush_type: None, meta: None,
             },
         ],
-        assets: Vec::new(), layouts: Default::default(), members: Default::default(),
+        assets: Vec::new(), layouts: Default::default(), family_layouts: Default::default(), members: Default::default(),
         overrides: Vec::new(), pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
     };
     let resolved = ResolvedLibrary::of(&s.tools);
@@ -1765,4 +1765,608 @@ fn swatch_preview_fits_scattered_imported_brush_inside_preview_lane() {
         .filter(|d| (240.0..=340.0).contains(&d.center.x))
         .fold(0.0_f32, |m, d| m.max(d.bounds().max.y));
     assert!(caption_zone_max_y <= 56.0, "caption zone obscured: max_y={caption_zone_max_y}");
+}
+
+#[test]
+fn sketch_brush_and_sculpt_drawers_use_full_window_height_across_sets_and_pages() {
+    use crate::{BrushLibraryAction, BrushSetFamily, LibraryPage, SetKey};
+    let viewport = [1280.0, 900.0];
+    let mut s = session(Platform::Gtk);
+    s.set_viewport(viewport, [1280, 900]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
+    }).unwrap();
+    let brush_id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    let sculpt_id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::Sculpt } })
+        .unwrap().id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 48.0,
+        items: vec![
+            HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } },
+            HeaderItemBounds { id: sculpt_id, bounds: Bounds { x: 850.0, y: 4.0, width: 40.0, height: 40.0 } },
+        ],
+    }).unwrap();
+
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    let drawer = s.state.customization.drawer.clone().expect("brush drawer");
+    assert_eq!(drawer.brush_family, Some(BrushSetFamily::Drawing));
+    assert!(drawer.columns.is_empty());
+    let bs = s.state.brush_settings.as_ref().expect("anchored brush view");
+    assert!(bs.anchored);
+    assert_eq!(bs.page, LibraryPage::Library);
+    assert_eq!(bs.family, Some(BrushSetFamily::Drawing));
+    let lib = bs.library.as_ref().expect("library page");
+    assert_eq!(lib.family, Some(BrushSetFamily::Drawing));
+    assert_eq!(lib.sets.len(), 7);
+    let initial_bounds = drawer.placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
+    assert_eq!(initial_bounds.width, crate::BRUSH_SETTINGS_WIDTH);
+    assert!(initial_bounds.height > 750.0, "expected full-window height, got {:?}", initial_bounds);
+
+    for set in [SetKey::Builtin(ToolGroup::Oil), SetKey::Builtin(ToolGroup::Paint), SetKey::Builtin(ToolGroup::Pen)] {
+        brush_library(&mut s, BrushLibraryAction::SelectSet { set }).unwrap();
+        let d = s.state.customization.drawer.as_ref().unwrap();
+        let placed = d.placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
+        assert_eq!(placed, initial_bounds);
+    }
+
+    let active_id = s.state.brush.preset;
+    brush_library(&mut s, BrushLibraryAction::OpenBrush { id: active_id }).unwrap();
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().page, LibraryPage::Brush);
+    let on_settings = s.state.customization.drawer.as_ref().unwrap()
+        .placement_in(&s.layout_resolve_input(), viewport, &[], None).unwrap().bounds;
+    assert_eq!(on_settings, initial_bounds);
+
+    brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().page, LibraryPage::Library);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Smudge as u32 }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    if s.state.customization.drawer.is_none() {
+        s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    }
+    brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
+    assert!(library_view(&s).brushes.iter().all(|b| b.id != DefaultBrushPreset::Smudge as u32));
+    brush_library(&mut s, BrushLibraryAction::SetSearch { query: "Liquify".into() }).unwrap();
+    assert!(library_view(&s).brushes.is_empty());
+
+    s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
+    if s.state.customization.drawer.is_none() {
+        s.dispatch(UiAction::ActivateHeaderItem { id: sculpt_id }).unwrap();
+    }
+    let sculpt_drawer = s.state.customization.drawer.clone().expect("sculpt drawer");
+    assert_eq!(sculpt_drawer.brush_family, Some(BrushSetFamily::Sculpt));
+    let sculpt_lib = library_view(&s);
+    assert_eq!(sculpt_lib.sets.iter().map(|r| r.label.as_ref()).collect::<Vec<_>>(), ["Blend", "Paint mixing", "Effects", "Liquify", "Retouch"]);
+    let loc = s.state.localization.clone();
+    let blend_id = DefaultBrushPreset::Smudge as u32;
+    assert!(sculpt_lib.drop_refusal_for_counts(sculpt_lib.selected_kind_counts(&[blend_id]), SetKey::Builtin(ToolGroup::Liquify), &loc).is_some());
+    assert!(sculpt_lib.drop_refusal_for_counts(sculpt_lib.selected_kind_counts(&[blend_id]), SetKey::Builtin(ToolGroup::Retouch), &loc).is_some());
+    brush_library(&mut s, BrushLibraryAction::SelectRecent).unwrap();
+    assert!(library_view(&s).brushes.iter().all(|b| b.id != DefaultBrushPreset::Paintbrush as u32));
+}
+
+#[test]
+fn family_layouts_is_sole_written_order_with_per_tool_projection_undo_backup_and_legacy_upgrade() {
+    use crate::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction, ResolvedLibrary};
+    use crate::brush_pack::{BrushExportTarget, RestoreBackupMode};
+
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
+    }).unwrap();
+    let brush_id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 48.0,
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+    }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Airbrush), to_index: 0 }).unwrap();
+    assert!(s.tools.layouts.is_empty());
+    assert_eq!(s.tools.family_layouts.get(&BrushSetFamily::Drawing).unwrap()[0], SetKey::Builtin(ToolGroup::Airbrush));
+
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
+    let own_paint = ResolvedLibrary::of(&s.tools).sets_of(Tool::Brush).iter().copied().find(|k| k.is_own()).unwrap();
+    let own_hidden = {
+        brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
+        let created = ResolvedLibrary::of(&s.tools).sets_of(Tool::Brush).iter().copied().find(|k| k.is_own() && *k != own_paint).unwrap();
+        brush_library(&mut s, BrushLibraryAction::HideSet { set: created }).unwrap();
+        created
+    };
+    let before_step = s.tools.family_layouts.get(&BrushSetFamily::Drawing).cloned().unwrap();
+    brush_library(&mut s, BrushLibraryAction::StepSet { set: SetKey::Builtin(ToolGroup::Airbrush), delta: 1 }).unwrap();
+    let after_step = s.tools.family_layouts.get(&BrushSetFamily::Drawing).cloned().unwrap();
+    assert_ne!(before_step, after_step);
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(s.tools.family_layouts.get(&BrushSetFamily::Drawing).cloned().unwrap(), before_step);
+    brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
+    assert_eq!(s.tools.family_layouts.get(&BrushSetFamily::Drawing).cloned().unwrap(), after_step);
+
+    let pen_pos_before = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)
+        .iter().position(|&k| k == SetKey::Builtin(ToolGroup::Pen)).unwrap();
+    let hidden_pos_before = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)
+        .iter().position(|&k| k == own_hidden).unwrap();
+    brush_library(&mut s, BrushLibraryAction::KeepOpen).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: own_paint, to_index: 0 }).unwrap();
+    assert!(s.tools.layouts.is_empty());
+    let after_per_tool = ResolvedLibrary::of(&s.tools);
+    assert_eq!(after_per_tool.sets_of(Tool::Brush)[0], own_paint);
+    assert_eq!(after_per_tool.sets_of_family(BrushSetFamily::Drawing).iter().position(|&k| k == SetKey::Builtin(ToolGroup::Pen)).unwrap(), pen_pos_before);
+    assert_eq!(after_per_tool.sets_of_family(BrushSetFamily::Drawing).iter().position(|&k| k == own_hidden).unwrap(), hidden_pos_before);
+
+    brush_library(&mut s, BrushLibraryAction::RequestExport { target: BrushExportTarget::LibraryBackup }).unwrap();
+    let backup = s.tools.capture_brush_pack(&BrushExportTarget::LibraryBackup, &[], &s.state.localization).unwrap();
+    assert!(backup.family_layouts.contains_key(&BrushSetFamily::Drawing));
+    let mut fresh = session(Platform::Gtk);
+    brush_library(&mut fresh, BrushLibraryAction::OpenLibrary).unwrap();
+    brush_library(&mut fresh, BrushLibraryAction::CommitRestoreBackup { manifest: Box::new(backup), mode: RestoreBackupMode::Replace }).unwrap();
+    assert_eq!(
+        ResolvedLibrary::of(&fresh.tools).sets_of_family(BrushSetFamily::Drawing),
+        ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing)
+    );
+
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "tools": {
+            "layouts": {
+                "pen": ["builtin:oil", "builtin:pen"],
+                "brush": ["builtin:watercolor", "builtin:paint"]
+            }
+        }
+    }).to_string();
+    let restored = EditingState::restore(&legacy_json, &Localizer::shared(UiLanguage::English));
+    assert!(restored.tools.family_layouts.is_empty());
+    let resolved_legacy = ResolvedLibrary::of(&restored.tools);
+    assert_eq!(resolved_legacy.tool_of_set(SetKey::Builtin(ToolGroup::Oil)), Some(Tool::Pen));
+    assert_eq!(resolved_legacy.sets_of(Tool::Pen), &[SetKey::Builtin(ToolGroup::Oil), SetKey::Builtin(ToolGroup::Pen)]);
+    assert_eq!(resolved_legacy.sets_of(Tool::Brush), &[SetKey::Builtin(ToolGroup::Watercolor), SetKey::Builtin(ToolGroup::Paint)]);
+    let mut upgraded = restored.tools.clone();
+    upgraded.reorder_set_scoped_displaced(SetKey::Builtin(ToolGroup::Paint), 0, Some(BrushSetFamily::Drawing), false).unwrap();
+    assert_eq!(ResolvedLibrary::of(&upgraded).sets_of_family(BrushSetFamily::Drawing)[0], SetKey::Builtin(ToolGroup::Paint));
+    assert_eq!(ResolvedLibrary::of(&upgraded).tool_of_set(SetKey::Builtin(ToolGroup::Oil)), Some(Tool::Pen));
+}
+
+#[test]
+fn anchored_brush_drawer_dismissal_changes_by_page_escape_and_keep_open() {
+    use crate::{BrushLibraryAction, BrushSettingsAction, ChromeEvent, ChromeFacts, DrawerDismissal, LibraryPage, UiInput};
+    let viewport = [1280.0, 900.0];
+    let mut s = session(Platform::Gtk);
+    s.set_viewport(viewport, [1280, 900]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
+    }).unwrap();
+    let brush_id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 48.0,
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+    }).unwrap();
+
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::OutsideContact);
+
+    let popup_contact = s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: true },
+        facts: ChromeFacts { popup_open: true, ..ChromeFacts::default() },
+        viewport,
+    }).unwrap();
+    assert!(popup_contact.handled && popup_contact.dismiss_popups && s.state.customization.drawer.is_some());
+
+    let outside = s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: true },
+        facts: ChromeFacts::default(),
+        viewport,
+    }).unwrap();
+    assert!(outside.handled);
+    assert!(s.state.customization.drawer.is_none());
+    assert!(s.state.brush_settings.is_none());
+
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    let active = s.state.brush.preset;
+    brush_library(&mut s, BrushLibraryAction::OpenBrush { id: active }).unwrap();
+    assert_eq!(s.state.customization.drawer.as_ref().unwrap().dismissal, DrawerDismissal::Explicit);
+
+    let canvas_contact = s.input(UiInput::Chrome {
+        event: ChromeEvent::Contact { position: [200.0, 400.0], canvas: true },
+        facts: ChromeFacts::default(),
+        viewport,
+    }).unwrap();
+    assert!(!canvas_contact.handled);
+    assert!(s.state.customization.drawer.is_some());
+
+    s.input(UiInput::Pointer {
+        id: 1,
+        kind: PointerKind::Mouse,
+        button: PointerButton::Primary,
+        phase: ContactPhase::Down,
+        position: [200.0, 400.0],
+        time_ns: 1_000_000,
+    }).unwrap();
+    assert!(!s.brush_settings.as_ref().unwrap().focused);
+    assert!(!s.brush_settings.as_ref().unwrap().undo_focus);
+    assert!(s.state.customization.drawer.is_some());
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "size".into() } }).unwrap();
+    let first_esc = key(&mut s, "Escape", true, false, false);
+    assert!(first_esc.handled);
+    assert!(s.state.customization.drawer.is_some());
+    assert!(s.state.brush_settings.as_ref().unwrap().query.is_empty());
+
+    let second_esc = key(&mut s, "Escape", true, false, false);
+    assert!(second_esc.handled);
+    assert!(s.state.customization.drawer.is_none());
+    assert!(s.state.brush_settings.is_none());
+
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::KeepOpen).unwrap();
+    assert!(s.state.customization.drawer.is_none());
+    let detached = s.state.brush_settings.as_ref().expect("detached floating panel");
+    assert!(!detached.anchored);
+    assert_eq!(detached.page, LibraryPage::Library);
+    assert!(s.brush_settings.as_ref().unwrap().focused);
+}
+
+#[test]
+fn main_section_holds_working_and_eye_marked_rows_deduplicates_changes_and_search_and_resets() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert_eq!(view.section, BrushSettingsSection::Main);
+    assert_eq!(view.sections[0].section, BrushSettingsSection::Main);
+    assert!(view.more.is_none());
+    let main_ids: Vec<_> = view.group(BrushSettingsSection::Main).unwrap().rows.iter().map(|r| r.setting.id).collect();
+    assert_eq!(&main_ids[..2], &["size", "flow"]);
+    let tip_ids: Vec<_> = view.group(BrushSettingsSection::Tip).unwrap().rows.iter().map(|r| r.setting.id).collect();
+    assert!(!tip_ids.contains(&"size") && !tip_ids.contains(&"flow"));
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() } }).unwrap();
+    let spacing_default = s.state.brush_settings.as_ref().unwrap().row("spacing").unwrap().default;
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: (spacing_default * 2.0).clamp(0.01, 2.0) }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert!(view.group(BrushSettingsSection::Main).unwrap().rows.iter().any(|r| r.setting.id == "spacing"));
+    assert!(view.group(BrushSettingsSection::Stroke).unwrap().rows.iter().any(|r| r.setting.id == "spacing"));
+    assert_eq!(view.changes, 1);
+    assert!(view.has_changes);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Search { query: "spacing".into() } }).unwrap();
+    let shown_sections: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter().map(|g| g.section).collect();
+    assert_eq!(shown_sections, [BrushSettingsSection::Stroke]);
+
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll }).unwrap();
+    let view = s.state.brush_settings.as_ref().unwrap();
+    assert_eq!(view.changes, 0);
+    assert!(!view.has_changes);
+}
+
+#[test]
+fn phone_brush_drawer_uses_narrow_sheet_in_portrait_and_landscape_and_keeps_drawer_across_pages() {
+    use crate::{BrushLibraryAction, BrushSetFamily, LibraryPage, PhoneAction};
+    for viewport in [[412, 891], [891, 412]] {
+        let mut s = session(Platform::Gtk);
+        s.set_viewport([viewport[0] as f32, viewport[1] as f32], viewport).unwrap();
+        s.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(WorkspaceState {
+                layout: WorkspacePreset::Illustrator.layout(Platform::Gtk),
+                ..WorkspaceState::default()
+            }),
+        }).unwrap();
+        let tile = s.state.workspace.layout.phone.as_ref().unwrap().iter()
+            .find(|t| t.control == ToolbarControl::Command { command: CommandId::DrawingBrush })
+            .unwrap().id;
+        s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+        if s.state.customization.drawer.is_none() {
+            s.dispatch(UiAction::Phone { action: PhoneAction::Tool { tile } }).unwrap();
+        }
+        let drawer = s.state.customization.drawer.clone().expect("phone brush drawer");
+        assert_eq!(drawer.brush_family, Some(BrushSetFamily::Drawing));
+        let bs = s.state.brush_settings.as_ref().expect("phone brush view");
+        assert!(bs.anchored && bs.narrow && bs.phone);
+        let placed = drawer.placement_in(&s.layout_resolve_input(), [viewport[0] as f32, viewport[1] as f32], &[], None).unwrap().bounds;
+        if viewport[0] < viewport[1] {
+            assert!(placed.height < viewport[1] as f32 * 0.65);
+        } else {
+            assert!(placed.width < crate::BRUSH_SETTINGS_MIN_WIDTH);
+            assert!(placed.width <= viewport[0] as f32 * 0.55);
+        }
+        let active = s.state.brush.preset;
+        brush_library(&mut s, BrushLibraryAction::OpenBrush { id: active }).unwrap();
+        assert!(s.state.customization.drawer.is_some());
+        assert_eq!(s.state.brush_settings.as_ref().unwrap().page, LibraryPage::Brush);
+        brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
+        assert!(s.state.customization.drawer.is_some());
+        assert_eq!(s.state.brush_settings.as_ref().unwrap().page, LibraryPage::Library);
+    }
+}
+
+#[test]
+fn issue_28_brush_library_state_persists_across_quit_and_reopen() {
+    use crate::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction, ResolvedLibrary};
+    let mut s = session(Platform::Gtk);
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState {
+            layout: WorkspacePreset::Painter.layout(Platform::Gtk),
+            ..WorkspaceState::default()
+        }),
+    }).unwrap();
+    let brush_id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 48.0,
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+    }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
+    let empty_set = ResolvedLibrary::of(&s.tools).sets_of(Tool::Brush).iter().copied().find(|k| k.is_own()).unwrap();
+    brush_library(&mut s, BrushLibraryAction::NewSet { tool: Tool::Brush }).unwrap();
+    let target_set = ResolvedLibrary::of(&s.tools).sets_of(Tool::Brush).iter().copied().find(|k| k.is_own() && *k != empty_set).unwrap();
+    assert!(ResolvedLibrary::of(&s.tools).brushes_of(empty_set).is_empty());
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::NewBrushFromCurrent).unwrap();
+    let own_a = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: own_a, name: "Studio Ink".into() }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.25 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::UpdateDefault).unwrap();
+    assert_eq!(s.state.brush_settings.as_ref().unwrap().changes, 0);
+
+    brush_settings(&mut s, BrushSettingsAction::Duplicate).unwrap();
+    let own_b = s.state.brush.preset;
+    brush_settings(&mut s, BrushSettingsAction::Rename { id: own_b, name: "Studio Wash".into() }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.42 }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
+    brush_library(&mut s, BrushLibraryAction::CopyBrushes { ids: [own_a].into(), destination: target_set, index: None }).unwrap();
+    let copied = ResolvedLibrary::of(&s.tools).brushes_of(target_set)[0];
+    brush_library(&mut s, BrushLibraryAction::MoveBrushes { ids: [own_b].into(), destination: target_set, index: Some(0) }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::PinBrush { id: own_a }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: target_set, to_index: 0 }).unwrap();
+
+    let builtin_reset = DefaultBrushPreset::Airbrush as u32;
+    s.dispatch(UiAction::SelectBrush { id: builtin_reset }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.25 }).unwrap();
+    assert!(s.tools.overrides.contains_key(&builtin_reset));
+    brush_library(&mut s, BrushLibraryAction::OpenBrush { id: builtin_reset }).unwrap();
+    assert!(s.state.brush_settings.as_ref().unwrap().has_changes);
+    brush_settings(&mut s, BrushSettingsAction::ResetAll).unwrap();
+    assert!(!s.state.brush_settings.as_ref().unwrap().has_changes);
+
+    brush_library(&mut s, BrushLibraryAction::BackToLibrary).unwrap();
+    brush_library(&mut s, BrushLibraryAction::DuplicateSet { set: target_set }).unwrap();
+    let dup_set = ResolvedLibrary::of(&s.tools)
+        .sets_of(Tool::Brush)
+        .iter()
+        .copied()
+        .find(|k| k.is_own() && *k != empty_set && *k != target_set)
+        .unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).brushes_of(dup_set).len(), 2);
+    brush_library(&mut s, BrushLibraryAction::MoveSet { set: dup_set, tool: Tool::Pen }).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).tool_of_set(dup_set), Some(Tool::Pen));
+    let expected_order = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
+
+    let saved_json = serde_json::to_string(&s.editing_state()).unwrap();
+    let restored_state = EditingState::restore(&saved_json, &Localizer::shared(UiLanguage::English));
+    let mut reopened = session(Platform::Gtk);
+    reopened.restore_editing(restored_state).unwrap();
+
+    let resolved = ResolvedLibrary::of(&reopened.tools);
+    assert_eq!(resolved.sets_of_family(BrushSetFamily::Drawing), expected_order.as_slice());
+    assert_eq!(resolved.sets_of_family(BrushSetFamily::Drawing)[0], target_set);
+    assert!(resolved.brushes_of(empty_set).is_empty());
+    assert_eq!(resolved.brushes_of(target_set), &[own_b, copied]);
+    assert_eq!(resolved.tool_of_set(dup_set), Some(Tool::Pen));
+    assert_eq!(resolved.brushes_of(dup_set).len(), 2);
+    assert!(reopened.tools.pins.contains(&own_a));
+    assert_eq!(reopened.tools.brushes.get(&own_a).unwrap().name, "Studio Ink");
+    assert!((reopened.tools.brushes.get(&own_a).unwrap().settings.get("hardness").copied().unwrap() - 0.25).abs() < 1e-5);
+    assert!(!reopened.tools.overrides.contains_key(&own_a));
+    assert!((reopened.tools.overrides.get(&own_b).unwrap().get("spacing").copied().unwrap() - 0.42).abs() < 1e-5);
+    assert!(!reopened.tools.overrides.contains_key(&builtin_reset));
+    assert_eq!(reopened.tools.family_layouts.get(&BrushSetFamily::Drawing).unwrap()[0], target_set);
+    assert!(reopened.tools.layouts.is_empty());
+
+    reopened.dispatch(UiAction::SelectBrush { id: own_a }).unwrap();
+    reopened.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: 0.8 }).unwrap();
+    brush_library(&mut reopened, BrushLibraryAction::OpenLibrary).unwrap();
+    brush_library(&mut reopened, BrushLibraryAction::OpenBrush { id: own_a }).unwrap();
+    assert!(reopened.state.brush_settings.as_ref().unwrap().has_changes);
+    brush_settings(&mut reopened, BrushSettingsAction::ResetAll).unwrap();
+    assert!(!reopened.state.brush_settings.as_ref().unwrap().has_changes);
+    let reset_hardness = reopened.state.brush_settings.as_ref().unwrap().row("hardness").unwrap().setting.value;
+    assert!((reset_hardness - 0.25).abs() < 1e-5, "ResetAll must restore own brush's updated default 0.25, got {reset_hardness}");
+}
+
+#[test]
+fn legacy_sculpt_order_survives_drawing_set_move_save_and_reload() {
+    use crate::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction, EditingState, UiLanguage};
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "tools": {
+            "layouts": {
+                "blend": ["builtin:effects", "builtin:blend", "builtin:wet_paint"]
+            }
+        }
+    }).to_string();
+    let expected_sculpt = [
+        SetKey::Builtin(ToolGroup::Effects),
+        SetKey::Builtin(ToolGroup::Blend),
+        SetKey::Builtin(ToolGroup::WetPaint),
+    ];
+    let restored = EditingState::restore(&legacy_json, &Localizer::shared(UiLanguage::English));
+    let mut s = session(Platform::Gtk);
+    s.restore_editing(restored).unwrap();
+    assert!(s.tools.family_layouts.is_empty());
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
+
+    brush_library(&mut s, BrushLibraryAction::OpenLibrary).unwrap();
+    brush_library(&mut s, BrushLibraryAction::MoveSet { set: SetKey::Builtin(ToolGroup::Oil), tool: Tool::Pen }).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).tool_of_set(SetKey::Builtin(ToolGroup::Oil)), Some(Tool::Pen));
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
+    assert!(!s.tools.family_layouts.contains_key(&BrushSetFamily::Sculpt));
+
+    let saved = serde_json::to_string(&s.editing_state()).unwrap();
+    let mut reloaded = session(Platform::Gtk);
+    reloaded.restore_editing(EditingState::restore(&saved, &Localizer::shared(UiLanguage::English))).unwrap();
+    assert_eq!(ResolvedLibrary::of(&reloaded.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
+    assert_eq!(ResolvedLibrary::of(&reloaded.tools).tool_of_set(SetKey::Builtin(ToolGroup::Oil)), Some(Tool::Pen));
+
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Sculpt)[..3], expected_sculpt);
+    assert_eq!(ResolvedLibrary::of(&s.tools).tool_of_set(SetKey::Builtin(ToolGroup::Oil)), Some(Tool::Brush));
+}
+
+#[test]
+fn undo_set_reorder_restores_all_displaced_sets_across_hidden_and_other_tools() {
+    use crate::{BrushLibraryAction, BrushSetFamily, BrushSettingsAction};
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280.0, 900.0], [1280, 900]).unwrap();
+    s.dispatch(UiAction::RestoreWorkspace {
+        workspace: Box::new(WorkspaceState { layout: WorkspacePreset::Painter.layout(Platform::Gtk), ..WorkspaceState::default() }),
+    }).unwrap();
+    let brush_id = s.state.workspace.layout.header.entries()
+        .find(|e| e.item == HeaderItem::Tool { control: ToolbarControl::Command { command: CommandId::DrawingBrush } })
+        .unwrap().id;
+    s.dispatch(UiAction::MeasureHeader {
+        height: 48.0,
+        items: vec![HeaderItemBounds { id: brush_id, bounds: Bounds { x: 800.0, y: 4.0, width: 40.0, height: 40.0 } }],
+    }).unwrap();
+    s.dispatch(UiAction::ActivateHeaderItem { id: brush_id }).unwrap();
+
+    let initial = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
+    assert_eq!(
+        &initial[..3],
+        &[SetKey::Builtin(ToolGroup::Pen), SetKey::Builtin(ToolGroup::Pencil), SetKey::Builtin(ToolGroup::Pastel)]
+    );
+    brush_library(&mut s, BrushLibraryAction::HideSet { set: SetKey::Builtin(ToolGroup::Pencil) }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Pen), to_index: 1 }).unwrap();
+    let after_hidden_reorder = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
+    assert_eq!(
+        &after_hidden_reorder[..3],
+        &[SetKey::Builtin(ToolGroup::Pastel), SetKey::Builtin(ToolGroup::Pencil), SetKey::Builtin(ToolGroup::Pen)]
+    );
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing), initial.as_slice());
+    brush_settings(&mut s, BrushSettingsAction::Redo).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing), after_hidden_reorder.as_slice());
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ShowSet { set: SetKey::Builtin(ToolGroup::Pencil) }).unwrap();
+
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Paint), to_index: 0 }).unwrap();
+    let before_per_tool = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
+    assert_eq!(before_per_tool[0], SetKey::Builtin(ToolGroup::Paint));
+    assert_eq!(before_per_tool[1], SetKey::Builtin(ToolGroup::Pen));
+
+    brush_library(&mut s, BrushLibraryAction::KeepOpen).unwrap();
+    brush_library(&mut s, BrushLibraryAction::BrowseTool { tool: Tool::Brush }).unwrap();
+    brush_library(&mut s, BrushLibraryAction::ReorderSet { set: SetKey::Builtin(ToolGroup::Watercolor), to_index: 0 }).unwrap();
+    let after_per_tool = ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing).to_vec();
+    assert_eq!(after_per_tool[0], SetKey::Builtin(ToolGroup::Watercolor));
+    assert_eq!(after_per_tool[1], SetKey::Builtin(ToolGroup::Pen));
+    brush_settings(&mut s, BrushSettingsAction::Undo).unwrap();
+    assert_eq!(ResolvedLibrary::of(&s.tools).sets_of_family(BrushSetFamily::Drawing), before_per_tool.as_slice());
+}
+
+#[test]
+fn shared_brush_view_exposes_drying_time_and_liquify_controls_and_search_dedupes_only_duplicates() {
+    use crate::{BrushSettingsAction, BrushSettingsSection, WatercolorDrying};
+    use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+    let mut s = session(Platform::Gtk);
+    s.set_viewport([1280.0, 900.0], [1280, 900]).unwrap();
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Open).unwrap();
+    let main = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap();
+    assert!(main.rows.iter().any(|r| r.setting.id == "drying_time"));
+    assert!(main.actions.iter().all(|a| !matches!(a.command, CommandId::EditBrush | CommandId::ResetBrush)));
+    assert!(s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Watercolor).is_none_or(|g| !g.rows.iter().any(|r| r.setting.id == "drying_time")));
+    brush_settings(&mut s, BrushSettingsAction::Search { query: "Drying".into() }).unwrap();
+    let drying_search: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .flat_map(|g| g.rows.iter().map(|r| (g.section, r.setting.id))).collect();
+    assert_eq!(drying_search, vec![(BrushSettingsSection::Main, "drying_time")]);
+    brush_settings(&mut s, BrushSettingsAction::Search { query: String::new() }).unwrap();
+    s.dispatch(UiAction::SetToolSetting { id: "drying_time".into(), value: 45.0 }).unwrap();
+    assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
+    brush_settings(&mut s, BrushSettingsAction::ResetSetting { id: "drying_time".into() }).unwrap();
+    assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::default());
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    brush_settings(&mut s, BrushSettingsAction::Search { query: "Hardness".into() }).unwrap();
+    let hardness_matches: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .flat_map(|g| g.rows.iter().filter(|r| r.setting.id == "hardness").map(|_| g.section)).collect();
+    assert_eq!(hardness_matches, vec![BrushSettingsSection::Tip]);
+    brush_settings(&mut s, BrushSettingsAction::Search { query: String::new() }).unwrap();
+    if !s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap().rows.iter().any(|r| r.setting.id == "spacing") {
+        brush_settings(&mut s, BrushSettingsAction::ShowInToolPanel { setting: "spacing".into() }).unwrap();
+    }
+    brush_settings(&mut s, BrushSettingsAction::Search { query: "Main".into() }).unwrap();
+    let main_search: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .flat_map(|g| g.rows.iter().filter(|r| r.setting.id == "spacing").map(|_| g.section)).collect();
+    assert_eq!(main_search, vec![BrushSettingsSection::Main]);
+    brush_settings(&mut s, BrushSettingsAction::Search { query: "Spacing".into() }).unwrap();
+    let spacing_search: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .flat_map(|g| g.rows.iter().filter(|r| r.setting.id == "spacing").map(|_| g.section)).collect();
+    assert_eq!(spacing_search, vec![BrushSettingsSection::Stroke]);
+    brush_settings(&mut s, BrushSettingsAction::Search { query: String::new() }).unwrap();
+
+    s.dispatch(UiAction::Invoke { command: CommandId::Liquify }).unwrap();
+    let main_before = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap();
+    let adjust_before = main_before.actions.iter().find(|a| a.command == CommandId::LiquifyAdjust).unwrap();
+    let reset_before = main_before.actions.iter().find(|a| a.command == CommandId::LiquifyReset).unwrap();
+    assert!(!adjust_before.enabled && !reset_before.enabled);
+
+    for (i, &[x, y]) in [[500.0f32, 400.0], [560.0, 400.0], [620.0, 400.0]].iter().enumerate() {
+        let t = (i as u64 + 1) * 16_000_000;
+        let phase = match i { 0 => PenPhase::Down, 2 => PenPhase::Up, _ => PenPhase::Move };
+        s.pen(PenEvent {
+            device_id: 1,
+            sequence: i as u64 + 1,
+            timestamp_ns: t,
+            view_revision: s.state.camera.revision,
+            surface_position: layer_core::Point { x, y },
+            pressure: 0.8,
+            tilt_radians: [0.0, 0.0],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        });
+        s.frame(t, t).unwrap();
+    }
+    for step in 4..50u64 {
+        let t = step * 16_000_000;
+        s.frame(t, t).unwrap();
+    }
+    let main_after = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap();
+    assert!(main_after.actions.iter().find(|a| a.command == CommandId::LiquifyAdjust).unwrap().enabled);
+    assert!(main_after.actions.iter().find(|a| a.command == CommandId::LiquifyReset).unwrap().enabled);
+
+    s.dispatch(UiAction::Invoke { command: CommandId::LiquifyAdjust }).unwrap();
+    let main_adjust = s.state.brush_settings.as_ref().unwrap().group(BrushSettingsSection::Main).unwrap();
+    assert!(main_adjust.actions.iter().find(|a| a.command == CommandId::LiquifyAdjust).unwrap().selected);
+    assert!(main_adjust.rows.iter().any(|r| r.setting.id == "liquify_amount"));
+
+    brush_settings(&mut s, BrushSettingsAction::Search { query: "Amount".into() }).unwrap();
+    let amount_matches: Vec<_> = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .flat_map(|g| g.rows.iter().map(|r| (g.section, r.setting.id))).collect();
+    assert_eq!(amount_matches, vec![(BrushSettingsSection::Main, "liquify_amount")]);
 }

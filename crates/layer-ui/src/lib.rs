@@ -116,7 +116,7 @@ pub use brush_library::{
     apply_library_set_tile, apply_library_set_tiles, AboutBrushField, AddBrushesCandidate,
     AddBrushesGroup, BrushHistoryPatch, BrushKind, BrushKindCounts, BrushLibraryAction,
     BrushLibraryOp, BrushLibraryReceipt, BrushLibrarySheetView, BrushLibraryView, BrushMeta,
-    BrushPreviewSize, BrushSwipeAction, BrushSwipePolicy, BrushSwipeTone, DeleteSetMode,
+    BrushPreviewSize, BrushSetFamily, BrushSwipeAction, BrushSwipePolicy, BrushSwipeTone, DeleteSetMode,
     ImportSheetBrushView, ImportSheetDestinationOption, ImportSheetFileView, LibraryBrushRow,
     LibraryPage, LibrarySetDestination, LibrarySetRow, LibrarySource, LibraryToolDestination,
     LibraryToolOption, OwnSet, ResolvedLibrary, RestoreTileRowView, SetKey, WorkspaceTileOption,
@@ -135,6 +135,7 @@ pub use brush_settings::{
     tool_action_label, BrushCurveKey, BrushMenuAction, BrushPenAddableSetting, BrushPenBindingView, BrushPenInputView, BrushPenSectionView,
     BrushPenUnusedInput, BrushRowMenuItem, BrushSettingDynamic, BrushSettingRow,
     BrushNameCheck, BrushSettingsAction, BrushSettingsChoice, BrushSettingsColor, BrushSettingsGroup, BrushSettingsMore,
+    BrushSettingsToolAction,
     BrushSettingsSection, BrushSettingsView, BrushTextureImportAction, BrushTextureTileView,
     BrushTextureWellView, BrushTipImportAction, BrushTipShape,
     BrushTipShapeOption, BrushTipTileView, BrushTipWellView, BrushType, BrushTypeOption, TipTarget,
@@ -542,7 +543,7 @@ pub use layer_core::FillAreas;
 
 macro_rules! command_ids {
     ($($name:ident),* $(,)?) => {
-        #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
         pub enum CommandId {
             $($name),*

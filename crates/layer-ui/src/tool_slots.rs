@@ -987,6 +987,17 @@ impl<R: CanvasRenderer> UiSession<R> {
                         }
                         return false;
                     }
+                    if let Some(family) = control.drawer_brush_family() {
+                        let drawer = self.state.customization.drawer.as_mut().unwrap();
+                        if drawer.brush_family != Some(family) || !drawer.columns.is_empty() || drawer.tool_set.is_some() || drawer.sets_column {
+                            drawer.brush_family = Some(family);
+                            drawer.columns.clear();
+                            drawer.tool_set = None;
+                            drawer.sets_column = false;
+                            return true;
+                        }
+                        return false;
+                    }
                     let mut columns = control.drawer_columns().unwrap();
                     if matches!(group, ToolControlGroup::Brush(_)) {
                         let choices = self.current_tool_set();
@@ -1051,22 +1062,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         let Some(phone) = self.phone_layout().filter(|_| matches!(anchor, DrawerAnchor::Phone { .. })) else {
             return (columns, tool_set, false);
         };
-        let view = match group {
-            Some(group @ (ToolControlGroup::Drawing | ToolControlGroup::Sculpt)) => Some(ToolSetView { edit: None,
-                groups: self.group_choices(group, None).into_iter().map(|(_, item)| item).collect(),
-                subtools: self.current_tool_set().subtools,
-            }),
-            Some(ToolControlGroup::Slot(_)) => None,
-            _ => return (columns, tool_set, false),
-        };
-        if view.as_ref().or(tool_set.as_ref()).is_none_or(|view| view.groups.len() < 2 || view.subtools.is_empty()) {
+        if !matches!(group, Some(ToolControlGroup::Slot(_)))
+            || tool_set.as_ref().is_none_or(|view| view.groups.len() < 2 || view.subtools.is_empty())
+        {
             return (columns, tool_set, false);
         }
         let sets_column = phone.edge != Edge::Top;
         let columns = if sets_column {
-            vec![vec![if group == Some(ToolControlGroup::Sculpt) { Panel::SculptSets } else { Panel::BrushSets }], vec![Panel::Tools]]
+            vec![vec![Panel::BrushSets], vec![Panel::Tools]]
         } else { vec![vec![Panel::Brushes]] };
-        (columns, view.or(tool_set), sets_column)
+        (columns, tool_set, sets_column)
     }
     pub(crate) fn slot_drawer_matches(&self) -> bool {
         self.state.customization.drawer.as_ref().is_some_and(|d| {
@@ -1079,7 +1084,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
     fn show_tool_slot_drawer(&mut self, previous: DrawerAnchor, anchor: DrawerAnchor) {
         let Some(control) = self.state.workspace.layout.anchor_control(anchor) else { return; };
-        let Some(columns) = control.drawer_columns() else { return; };
+        if !control.has_drawer() { return; }
         let anchor = if matches!(
             self.state.workspace.layout.anchor_control(previous),
             Some(ToolbarControl::ToolOptions { .. })
@@ -1088,16 +1093,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         } else {
             anchor
         };
-        self.state.customization.drawer = Some(ContentDrawer {
-            layer_properties: None,
-            anchor,
-            columns,
-            tool_set: None,
-            sets_column: false,
-            dismissal: DrawerDismissal::OutsideContact,
-            tabs: None,
-            compact: false,
-        });
+        let Ok(drawer) = ContentDrawer::for_control(control, anchor) else { return; };
+        self.state.customization.drawer = Some(drawer);
         if self.layer_interaction.tool.selection_tool().is_some() { self.refresh_tools(); }
         self.update_slot_drawer();
     }

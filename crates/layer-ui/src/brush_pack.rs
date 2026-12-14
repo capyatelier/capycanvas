@@ -1,4 +1,4 @@
-use crate::brush_library::{library_tool, BrushKind, BrushMeta, OwnSet, ResolvedLibrary, SetKey, LIBRARY_TOOLS, SET_NAME_LIMIT};
+use crate::brush_library::{library_tool, BrushKind, BrushMeta, BrushSetFamily, OwnSet, ResolvedLibrary, SetKey, LIBRARY_TOOLS, SET_NAME_LIMIT};
 use crate::brush_settings::{BrushType, SavedBrushImages, SavedBrushTexture, SavedBrushTip};
 use crate::localization::{Localizer, MessageId};
 use crate::paper_library::{valid_paper_id, BrushAssetCapacity, BrushAssetKind};
@@ -242,6 +242,7 @@ pub struct BrushArchiveManifest {
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub brushes: Vec<PackBrush>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub assets: Vec<PackAsset>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub layouts: BTreeMap<Tool, Vec<PortableSetRef>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub family_layouts: BTreeMap<BrushSetFamily, Vec<PortableSetRef>>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")] pub members: BTreeMap<PortableSetRef, Vec<PortableBrushRef>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub overrides: Vec<PackBrushOverride>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")] pub pins: Vec<PortableBrushRef>,
@@ -254,7 +255,7 @@ impl BrushArchiveManifest {
     pub fn empty(kind: BrushArchiveKind) -> Self {
         Self {
             format: BRUSH_ARCHIVE_FORMAT.into(), version: BRUSH_ARCHIVE_VERSION, kind, name: None,
-            sets: Vec::new(), brushes: Vec::new(), assets: Vec::new(), layouts: BTreeMap::new(), members: BTreeMap::new(),
+            sets: Vec::new(), brushes: Vec::new(), assets: Vec::new(), layouts: BTreeMap::new(), family_layouts: BTreeMap::new(), members: BTreeMap::new(),
             overrides: Vec::new(), pins: Vec::new(), hidden_sets: Vec::new(), hidden_brushes: Vec::new(), tiles: Vec::new(),
         }
     }
@@ -356,7 +357,7 @@ impl BrushArchiveManifest {
         if !(BRUSH_ARCHIVE_VERSION..=BRUSH_ARCHIVE_SETTING_CURVE_VERSION).contains(&self.version) { return Err(ManifestError::UnsupportedVersion); }
         if self.required_version() > self.version { return Err(inv("This brush file version can't hold these brush settings")); }
         if self.brushes.len() > MAX_BRUSH_JOB_BRUSHES { return Err(inv("Brush file exceeds brush limit")); }
-        if self.kind == BrushArchiveKind::Pack && (!self.layouts.is_empty() || !self.overrides.is_empty() || !self.pins.is_empty() || !self.hidden_sets.is_empty() || !self.hidden_brushes.is_empty() || !self.tiles.is_empty()) {
+        if self.kind == BrushArchiveKind::Pack && (!self.layouts.is_empty() || !self.family_layouts.is_empty() || !self.overrides.is_empty() || !self.pins.is_empty() || !self.hidden_sets.is_empty() || !self.hidden_brushes.is_empty() || !self.tiles.is_empty()) {
             return Err(inv("Brush pack contains backup-only fields"));
         }
         let mut set_kinds = BTreeMap::new();
@@ -382,6 +383,10 @@ impl BrushArchiveManifest {
         let check_brush = |r: PortableBrushRef| match r { PortableBrushRef::Builtin(_) => Ok(()), PortableBrushRef::Own(u) if baselines.contains_key(&u) => Ok(()), _ => Err(inv("Manifest references an unknown brush")) };
         for (&tool, sets) in &self.layouts {
             if library_tool(tool) != tool { return Err(inv("Layout references an unsupported tool")); }
+            let mut seen = HashSet::new();
+            for &r in sets { check_set(r)?; if !seen.insert(r) { return Err(ManifestError::DuplicateSetUid); } }
+        }
+        for sets in self.family_layouts.values() {
             let mut seen = HashSet::new();
             for &r in sets { check_set(r)?; if !seen.insert(r) { return Err(ManifestError::DuplicateSetUid); } }
         }
@@ -424,7 +429,7 @@ impl BrushArchiveManifest {
         let mut brushes: BTreeSet<_> = self.brushes.iter().map(|b| b.uid).collect();
         let mut sets: BTreeSet<_> = self.sets.iter().map(|s| s.uid).collect();
         for r in self.pins.iter().chain(&self.hidden_brushes).chain(self.members.values().flatten()).chain(self.overrides.iter().map(|o| &o.target)) { if let PortableBrushRef::Own(u) = *r { brushes.insert(u); } }
-        for r in self.hidden_sets.iter().chain(self.layouts.values().flatten()).chain(self.members.keys()).chain(self.tiles.iter().flat_map(|t| &t.sets)) { if let PortableSetRef::Own(u) = *r { sets.insert(u); } }
+        for r in self.hidden_sets.iter().chain(self.layouts.values().flatten()).chain(self.family_layouts.values().flatten()).chain(self.members.keys()).chain(self.tiles.iter().flat_map(|t| &t.sets)) { if let PortableSetRef::Own(u) = *r { sets.insert(u); } }
         (brushes, sets)
     }
 }
@@ -565,6 +570,7 @@ impl ToolMemory {
                 });
             }
             for (&tool, list) in &self.layouts { out.layouts.insert(library_tool(tool), list.iter().filter_map(|&sk| self.portable_set_ref(sk).ok()).collect()); }
+            for (&family, list) in &self.family_layouts { out.family_layouts.insert(family, list.iter().filter_map(|&sk| self.portable_set_ref(sk).ok()).collect()); }
             for (&sk, list) in &self.members { if let Ok(sr) = self.portable_set_ref(sk) { out.members.insert(sr, list.iter().filter_map(|&id| self.portable_brush_ref(id).ok()).collect()); } }
             let ov_ids: BTreeSet<u32> = self.overrides.keys().chain(self.colors.keys()).chain(self.curves.keys())
                 .chain(self.tips.keys()).chain(self.second_tips.keys()).chain(self.textures.keys()).chain(self.brush_types.keys()).chain(self.panel.keys()).copied().filter(|&id| self.exists(id)).collect();
@@ -921,11 +927,16 @@ fn allocate_unique_own_set(tools: &mut ToolMemory, tool: Tool, desired: &str, or
     let tool = library_tool(tool);
     let resolved = ResolvedLibrary::of(tools);
     let taken: HashSet<String> = resolved.sets_of(tool).iter().map(|&s| resolved.set_label(tools, s, l).trim().to_lowercase()).collect();
-    let (id, mut layout) = (tools.alloc_set_id()?, resolved.sets_of(tool).to_vec());
+    let id = tools.alloc_set_id()?;
     let key = SetKey::Own(id);
     tools.sets.insert(id, OwnSet { id, tool, name: unique_name_in_taken(desired, &taken), origin, uid: Some(uid), generation: 1 });
-    layout.push(key);
-    tools.layouts.insert(tool, layout);
+    if let Some(family) = BrushSetFamily::of_tool(tool) {
+        if let Some(order) = tools.family_layouts.get_mut(&family) { order.push(key); }
+    } else {
+        let mut layout = resolved.sets_of(tool).to_vec();
+        layout.push(key);
+        tools.layouts.insert(tool, layout);
+    }
     tools.members.insert(key, Vec::new());
     Ok(key)
 }
@@ -1050,7 +1061,7 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
             if let Some(r) = tools.sets.remove(&sid) { tools.record_set_tombstone(sid, r.uid); }
         }
         tools.overrides.clear(); tools.colors.clear(); tools.curves.clear(); tools.tips.clear(); tools.second_tips.clear();
-        tools.textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.layouts.clear(); tools.members.clear();
+        tools.textures.clear(); tools.brush_types.clear(); tools.panel.clear(); tools.layouts.clear(); tools.family_layouts.clear(); tools.members.clear();
         tools.brushes.keys().copied().filter(|id| !matched_brushes.contains(id))
             .map(|id| (library_tool(before_resolved.resolved_tool_of(id).or_else(|| tools.tool_of(id)).unwrap_or(Tool::Brush)), id)).collect()
     } else { Vec::new() };
@@ -1075,6 +1086,20 @@ pub(crate) fn apply_restore_backup(tools: &mut ToolMemory, manifest: &BrushArchi
             if next == defaults { tools.layouts.remove(&tool); continue; }
         }
         tools.layouts.insert(tool, next);
+    }
+    if manifest.family_layouts.is_empty() && !manifest.layouts.is_empty() {
+        for family in BrushSetFamily::ALL {
+            if family.tools().iter().any(|t| manifest.layouts.contains_key(t)) {
+                tools.family_layouts.remove(&family);
+            }
+        }
+    }
+    for (&family, backup_sets) in &manifest.family_layouts {
+        let mut next: Vec<SetKey> = backup_sets.iter().filter_map(|r| set_map.get(r).copied()).collect();
+        if !replace {
+            for &ex in current_res.sets_of_family(family) { if !next.contains(&ex) { next.push(ex); } }
+        }
+        tools.write_family_layout(family, next);
     }
     let (mut placed, mut target_member_sets) = (BTreeSet::new(), BTreeSet::new());
     for (&sr, backup_brushes) in &manifest.members {

@@ -386,6 +386,8 @@ fn complete_editing(english:&Localizer)->EditingState {
     if let crate::SetKey::Own(sid) = deleted_set { editing.tools.ensure_set_uid(sid); }
     editing.tools.delete_set(deleted_set, crate::DeleteSetMode::DeleteOwnReturnBuiltins, english).unwrap();
     editing.tools.reorder_set(own_set, 0).unwrap();
+    let eraser_set = editing.tools.new_set(Tool::Eraser, english).unwrap();
+    editing.tools.reorder_set(eraser_set, 0).unwrap();
     editing.tools.move_brushes(&[own2], own_set, None, english).unwrap();
     editing.tools.set_hidden_set(own_set, true).unwrap();
     editing.tools.set_hidden_brushes(&[own2], true).unwrap();

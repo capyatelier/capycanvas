@@ -33,6 +33,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     .unwrap_or_else(|| crate::brush_library::library_tool(self.state.brush.tool));
                 let was_open = self.brush_settings.is_some();
                 let session = self.brush_settings.get_or_insert_with(BrushSettingsSession::default);
+                let anchored = session.anchored;
                 if !was_open {
                     session.browsing_tool = tool;
                     session.source = crate::brush_library::LibrarySource::Set { tool, set };
@@ -41,7 +42,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.focused = true;
                 session.undo_focus = true;
                 self.brush_history.seed(preset, &self.tools.values(preset));
-                if self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
+                if !anchored && self.phone_layout().is_some() && self.state.customization.drawer.take().is_some() {
                     extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
                 }
                 self.refresh_commands();
@@ -50,7 +51,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             BrushSettingsAction::Close => {
                 self.cancel_active_live_slider();
                 self.cancel_active_live_curve();
+                let was_anchored = self.brush_settings.as_ref().is_some_and(|s| s.anchored);
                 self.brush_settings = None;
+                if was_anchored && self.state.customization.drawer.as_ref().is_some_and(|d| d.is_brush()) {
+                    self.state.customization.drawer = None;
+                    extra_regions |= crate::regions::CUSTOMIZATION | crate::regions::LAYOUT;
+                }
                 self.refresh_commands();
                 extra_regions |= crate::regions::COMMANDS;
             }
@@ -79,7 +85,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.brush_pad = Some(crate::toolbar_preview::PadGeometry { size, scale });
             }
             BrushSettingsAction::Measure { extent, viewport } => {
-                if self.brush_settings.is_none() {
+                if self.brush_settings.as_ref().is_none_or(|s| s.anchored) {
                     return Ok(UiChange::default());
                 }
                 if viewport.iter().chain(&extent).any(|v| !v.is_finite()) || viewport[0] <= 0. || viewport[1] <= 0. {
@@ -109,7 +115,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 });
             }
             BrushSettingsAction::Drag { phase, position, viewport } => {
-                if self.brush_settings.is_none() {
+                if self.brush_settings.as_ref().is_none_or(|s| s.anchored) {
                     return Ok(UiChange::default());
                 }
                 if position.iter().chain(&viewport).any(|v| !v.is_finite()) || viewport[0] <= 0. || viewport[1] <= 0. {
@@ -154,6 +160,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(UiChange::default());
             }
             BrushSettingsAction::ResetSetting { id } => {
+                if brush_settings::special_setting_default(&id).is_some() {
+                    return Ok(self.dispatch(UiAction::ResetToolSetting { id })?);
+                }
                 self.check_session_gate()?;
                 let preset = self.state.brush.preset;
                 if id == "secondary_color" {
@@ -1376,10 +1385,10 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(super) fn refresh_brush_settings(&mut self) {
-        let Some((last_viewport, dragging, collapsed_height, page)) = self
+        let Some((last_viewport, dragging, collapsed_height, page, anchored)) = self
             .brush_settings
             .as_ref()
-            .map(|session| (session.last_viewport, session.frame.dragging(), session.collapsed_height.unwrap_or(0.), session.page))
+            .map(|session| (session.last_viewport, session.frame.dragging(), session.collapsed_height.unwrap_or(0.), session.page, session.anchored))
         else {
             self.state.brush_settings = None;
             return;
@@ -1388,7 +1397,19 @@ impl<R: CanvasRenderer> UiSession<R> {
         let brush_available = self.brush_editable();
         let available = is_library || brush_available;
         let viewport = self.logical_viewport.or(last_viewport);
-        if !dragging && let Some(viewport) = viewport {
+        if anchored {
+            if let Some(viewport) = viewport
+                && let Some(drawer) = self.state.customization.drawer.as_ref().filter(|d| d.is_brush())
+                && let Some(placed) = self.state.customization.drawer_placement(drawer, &self.layout_resolve_input(), viewport, &[])
+            {
+                let phone = self.state.phone_presentation(viewport).is_some();
+                let narrow = phone || placed.bounds.width < brush_settings::BRUSH_SETTINGS_MIN_WIDTH;
+                let session = self.brush_settings.as_mut().unwrap();
+                session.frame.bounds = Some(placed.bounds);
+                session.narrow = narrow;
+                session.phone = phone;
+            }
+        } else if !dragging && let Some(viewport) = viewport {
             let (bounds, narrow, phone) = self.compute_brush_settings_bounds([0., collapsed_height], viewport, available);
             let session = self.brush_settings.as_mut().unwrap();
             session.frame.bounds = Some(bounds);
@@ -1416,7 +1437,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session_ref.phone,
                 &self.state.localization,
             );
+            view.anchored = session_ref.anchored;
+            view.family = session_ref.family;
             view.available = true;
+            view.preset = self.state.brush.preset;
             view.page = crate::brush_library::LibraryPage::Library;
             view.can_back = false;
             view.title = library.eyebrow.clone();
@@ -1445,6 +1469,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.phone,
                 &self.state.localization,
             );
+            view.anchored = session.anchored;
+            view.family = session.family;
             view.can_undo = self.brush_history.can(false);
             view.can_redo = self.brush_history.can(true);
             view.undo_tooltip = brush_settings::undo_step_tooltip(&self.brush_history, false, &self.state.localization);
@@ -1544,6 +1570,31 @@ impl<R: CanvasRenderer> UiSession<R> {
             .set_of(preset)
             .map(|set| resolved_lib.set_label(&self.tools, set, &self.state.localization))
             .unwrap_or_else(|| tools::group(self.state.brush.base).localized_label(&self.state.localization));
+        let actions = if self.layer_interaction.tool == LayerCanvasTool::Paint {
+            self.state.tool_actions.iter()
+                .filter(|action| action.group().is_none() && !matches!(action.command, CommandId::EditBrush | CommandId::ResetBrush | CommandId::EditLastStroke))
+                .map(|action| {
+                    let (enabled, selected) = self.command_flags(action.command);
+                    let description = if enabled {
+                        Arc::from("")
+                    } else {
+                        self.command_disabled_reason(action.command)
+                            .map(Arc::from)
+                            .unwrap_or_else(|| Arc::from(""))
+                    };
+                    brush_settings::BrushSettingsToolAction {
+                        command: action.command,
+                        label: action.command.localized_label(&self.state.localization),
+                        description,
+                        checkable: action.checkable,
+                        selected,
+                        enabled,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let input = BrushSettingsInput {
             preset,
             base_preset: self.state.brush.base,
@@ -1562,6 +1613,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             defaults: &defaults,
             controls: &self.state.tool_settings,
             choices: &choices,
+            actions,
             panel: self.state.key_settings.as_deref().unwrap_or_default(),
             curves,
             default_curves,

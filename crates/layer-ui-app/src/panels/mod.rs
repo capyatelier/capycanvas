@@ -53,6 +53,12 @@ pub enum SessionCommand {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum CopyTarget { Preference(layer_ui::PreferenceId), Diagnostics, HostError, ColorHex, ColorValues(usize) }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum LibrarySpringTarget {
+    ToolPicker(Rect),
+    Set(layer_ui::SetKey),
+}
+
 #[derive(Debug)]
 pub(crate) enum AppIntent {
     Session(SessionCommand),
@@ -61,8 +67,8 @@ pub(crate) enum AppIntent {
     OpenMenu { source: crate::popup::MenuSource, anchor: Rect, opener: Option<(MountId, Option<NodeId>)> },
     ShowTooltip { content: ctk::TooltipContent, anchor: Rect },
     RequestLayerContextMenu { request: u64, target: layer_ui::LayerContextTarget, anchor: Rect, mount: MountId, opener: Option<NodeId>, overflow: Vec<layer_ui::ContextMenuItem> },
-    ScheduleLibrarySpringLoad(Option<Rect>),
-    FireLibrarySpringLoad(Rect),
+    ScheduleLibrarySpringLoad(Option<LibrarySpringTarget>),
+    FireLibrarySpringLoad(LibrarySpringTarget),
     ScheduleGalleryReflow(u64),
 }
 

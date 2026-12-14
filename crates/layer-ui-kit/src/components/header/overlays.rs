@@ -594,7 +594,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
         (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + m.spacing.sm
     }
 
-    fn brush_header_height(theme: &CapyTheme) -> f32 {
+    pub fn brush_header_height(theme: &CapyTheme) -> f32 {
         let m = &theme.metrics;
         let [top, _, bottom, _] = m.form.panel_header_pad;
         (top + (m.display.eyebrow.line_height + m.display.brush_name.line_height).max(m.control_height) + bottom).max(55.0)
@@ -683,12 +683,13 @@ struct PaneForms<'p, 'a, I, K> {
     rail_scroll: Option<(&'p ScrollView, &'p K)>,
     strip: Option<(&'p ScrollView, &'p K)>,
     toggle_bar: Option<&'p FloatingToggleBar<'a, I>>,
+    embedded: bool,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None }
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None, embedded: false }
     }
 }
 
@@ -1024,7 +1025,7 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let rows = |form: &str| page.rows.map(|motion| (hash_key((page.parent, form, page.page.map(|page| page.key))), motion));
     if let (Some(side), Some(pane)) = (page.side, pane) {
         if brush_panel {
-            let sidebar = theme.backdrop_sidebar(ctx, "rail");
+            let sidebar = if page.embedded { theme.drawer_sidebar(ctx, "rail") } else { theme.backdrop_sidebar(ctx, "rail") };
             ctx.declare(pane).shape(style.shape).radii(Radii::new(0.0, 0.0, 0.0, style.radius)).fill(sidebar).finish();
             ctx.declare(Rect::new(pane.max_x() - 1.0, pane.y, 1.0, pane.height)).fill(theme.palette.sidebar_border).finish();
         }
@@ -1276,19 +1277,29 @@ fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme,
     }
 }
 
+#[derive(Clone, Copy)]
+pub enum PanelHost {
+    Floating { viewport: [f32; 2] },
+    Embedded { parent: NodeId },
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, viewport: [f32; 2], panel: &FloatingPanel<'_, I, K>, missing_images: &mut Vec<u64>,
+pub fn mount_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash>(
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, loc: &Localizer, theme: &CapyTheme, panel: &FloatingPanel<'_, I, K>, host: PanelHost, missing_images: &mut Vec<u64>,
 ) -> ctk::PartTable<OverlayPart<A, I>> {
-    let dialog = panel.id.node();
+    let dialog = match host {
+        PanelHost::Floating { .. } => panel.id.node(),
+        PanelHost::Embedded { parent } => parent,
+    };
     let m = &theme.metrics;
     let pane = PaneForms { side: panel.side.as_ref().map(|rail| &rail.form), rail: panel.side.as_ref().map(|rail| rail.width), form: &panel.form, scroll: panel.scroll, pool: panel.pool, scroll_key: &panel.scroll_key,
         slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, form_style: panel.form_style,
         page: Some(panel.page), rows: Some(m.motion.list()),
         rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
         strip: panel.strip.as_ref().map(|(view, key)| (*view, key)),
-        toggle_bar: None };
-    mount_floating_panel_inner(out, owner, mount, theme, viewport, panel, true, |ctx, body_mount, content, style| {
+        toggle_bar: None,
+        embedded: matches!(host, PanelHost::Embedded { .. }) };
+    mount_panel_inner(out, owner, mount, theme, panel, host, true, |ctx, body_mount, content, style| {
         let mut pane = pane;
         if body_mount.toggle_folded {
             pane.toggle_bar = panel.toggle_bar.as_ref();
@@ -1298,29 +1309,29 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn mount_floating_panel_with_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash, F>(
+pub fn mount_panel_with_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash, F>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     owner: O,
     mount: MountId,
     theme: &CapyTheme,
-    viewport: [f32; 2],
     panel: &FloatingPanel<'_, I, K>,
+    host: PanelHost,
     body: F,
 ) -> ctk::PartTable<OverlayPart<A, I>>
 where
     F: FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut FloatingBodyMount<'_, O, A, I>, Rect, &DialogStyle),
 {
-    mount_floating_panel_inner(out, owner, mount, theme, viewport, panel, false, body)
+    mount_panel_inner(out, owner, mount, theme, panel, host, false, body)
 }
 
 #[allow(clippy::too_many_arguments)]
-fn mount_floating_panel_inner<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash, F>(
+fn mount_panel_inner<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash, F>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     owner: O,
     mount: MountId,
     theme: &CapyTheme,
-    viewport: [f32; 2],
     panel: &FloatingPanel<'_, I, K>,
+    host: PanelHost,
     allow_fold_toggle: bool,
     body: F,
 ) -> ctk::PartTable<OverlayPart<A, I>>
@@ -1346,7 +1357,8 @@ where
         let part = OverlayPart::Form(tool.item);
         (tool, part.node().expect("form parts have nodes"), controls.hit(part))
     }).collect();
-    let grip = controls.hit(OverlayPart::Form(panel.grip));
+    let draggable_grip = matches!(host, PanelHost::Floating { .. });
+    let grip = draggable_grip.then(|| controls.hit(OverlayPart::Form(panel.grip)));
     let title_picker = panel.title_picker.as_ref().map(|picker| {
         let part = OverlayPart::<A, I>::Form(picker.item);
         (picker, part.node().expect("form parts have nodes"), controls.tipped_hit(part, picker.tooltip))
@@ -1367,14 +1379,16 @@ where
             let label_hit = controls.tipped_hit(OverlayPart::Form(FormPart { item: kind.menu.item, target: FormTarget::Row }), kind.description);
             (kind, label_hit, mounted(&mut controls, kind.menu), kind.reset.map(|(part, tip)| (mounted(&mut controls, part), tip)))
         });
-    let dialog = panel.id.node();
+    let stack_id = panel.id.node();
+    let dialog = match host {
+        PanelHost::Floating { .. } => stack_id,
+        PanelHost::Embedded { parent } => parent,
+    };
     let initial = tools.last().map_or(dialog, |(_, node, _)| *node);
+    let scrim = matches!(host, PanelHost::Floating { .. }).then(|| controls.hit(OverlayPart::DialogScrim));
+    let card = controls.hit(OverlayPart::DialogCard);
     let mut body = Some(body);
-    DialogSurface {
-        class: if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating }, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
-        parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
-        scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion: panel.motion,
-    }.paint(out, theme, |ctx, style, slot, rect| match slot {
+    let mut paint_slot = |ctx: &mut PaintCtx<'_, LocalHit, O>, style: &DialogStyle, slot: DialogSlot, rect: Rect| match slot {
         DialogSlot::Header => {
             if !full_bleed
                 && let Some(pad) = panel
@@ -1390,7 +1404,9 @@ where
                 );
             }
             let full = Rect::new(rect.x, rect.y, rect.width, header_height);
-            ctx.hit_unconditional(full, grip);
+            if let Some(grip) = grip {
+                ctx.hit_unconditional(full, grip);
+            }
             let [pad_top, pad_right, pad_bottom, pad_left] = m.form.panel_header_pad;
             let rect = if full_bleed {
                 Rect::new(full.x + pad_left, full.y + pad_top, (full.width - pad_left - pad_right).max(0.0), (full.height - pad_top - pad_bottom).max(0.0))
@@ -1434,8 +1450,10 @@ where
             }
             let free = (right - left - m.spacing.md).max(0.0);
             let fixed_title = panel.id == a11y::FloatingPanelId::BrushSettings && !panel.narrow && title_picker.is_none();
+            let title_w = if fixed_title || kind.is_some() { free.min(bsh::TITLES_WIDTH) } else { free };
+            let has_eyebrow = !panel.eyebrow.is_empty();
             let titles = Rect::new(left, rect.y + (rect.height - caption.line_height - heading.line_height) * 0.5,
-                if fixed_title || kind.is_some() { free.min(bsh::TITLES_WIDTH) } else { free }, caption.line_height);
+                title_w, caption.line_height);
             if let Some((kind, label_hit, (node, hit), reset)) = kind {
                 let slot = Rect::new(left + bsh::TITLES_WIDTH + bsh::GAP, rect.y, bsh::TYPE_SLOT_WIDTH.min((right - left - bsh::TITLES_WIDTH - bsh::GAP).max(0.0)), rect.height);
                 let label_style = TypeStyle { size: m.form.quiet_label_size, ..m.typography.caption };
@@ -1461,8 +1479,15 @@ where
                         .circle().fill(theme.state_tint(theme.palette.accent, state, 0.16, 0.32)).finish();
                 }
             }
-            ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
-            let title = Rect::new(titles.x, titles.max_y(), titles.width, heading.line_height);
+            if has_eyebrow {
+                ctx.declare(titles).text(panel.eyebrow, caption, style.body_color, ctk_scene::TextAlign::Start).max_lines(Some(1)).finish();
+            }
+            let title_y = if has_eyebrow || title_picker.is_some() {
+                titles.max_y()
+            } else {
+                rect.y + (rect.height - heading.line_height) * 0.5
+            };
+            let title = Rect::new(titles.x, title_y, titles.width, heading.line_height);
             if let Some((picker, node, hit)) = title_picker {
                 use crate::metrics::brush_library as bl;
                 let measured = theme.menu_button_natural_width(
@@ -1582,7 +1607,7 @@ where
                     let radii = Radii::new(0.0, 0.0, bottom, bottom);
                     let look = transition.with_cover(ctk::StackCover::from_dialog(style, transition, radii));
                     ctk::PageStack {
-                        stack: hash_key(("floating-panel", dialog.0)),
+                        stack: hash_key(("floating-panel", stack_id.0)),
                         page: stack_page,
                         swipe,
                         look,
@@ -1596,8 +1621,29 @@ where
             }
         }
         DialogSlot::Footer => DialogFooter { responses: &footer, lead: panel.footer.lead, gap: m.spacing.md, dialog, owner }.paint(ctx, theme, style, rect),
-    });
-    out.set_base_rect(panel.bounds, false);
+    };
+    let class = if panel.narrow { CapyDialog::FloatingSheet } else { CapyDialog::Floating };
+    match host {
+        PanelHost::Floating { viewport } => {
+            DialogSurface {
+                class, viewport, layout, role: Role::Dialog, author: "floating-panel", label: panel.title, description: "",
+                parent: a11y::ROOT_NODE_ID, dialog, initial_focus: initial, modal: panel.modal,
+                scrim: scrim.expect("floating panel scrim"), card, owner, motion: panel.motion,
+            }.paint(out, theme, paint_slot);
+            out.set_base_rect(panel.bounds, false);
+        }
+        PanelHost::Embedded { .. } => {
+            let style = theme.dialog_style(class, out.tone, Interaction::NONE);
+            out.hit_unconditional(panel.bounds, card);
+            out.stamp_owner(owner);
+            paint_slot(out, &style, DialogSlot::Header, layout.header);
+            paint_slot(out, &style, DialogSlot::Body, layout.body);
+            if !footer.is_empty() && !layout.footer.is_empty() {
+                paint_slot(out, &style, DialogSlot::Footer, layout.footer);
+            }
+            out.stamp_owner(owner);
+        }
+    }
     controls.parts
 }
 

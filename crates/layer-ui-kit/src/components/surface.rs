@@ -497,6 +497,9 @@ fn drawer_body_heights(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel
 pub fn resolve_drawer_placement(
     drawer: &ContentDrawer, input: &layer_ui::LayoutResolveInput<'_>, viewport: [f32; 2], hdr: bool, metrics: &CapyMetrics,
 ) -> Option<DrawerPlacement> {
+    if drawer.is_brush() {
+        return drawer.placement_in(input, viewport, &[], None);
+    }
     let layout: &DockLayout = input;
     let tab_h = if drawer.tabs.is_some() { metrics.tab_bar_height } else { 0.0 };
     let body = |panel| drawer_body_height(drawer, layout, panel, metrics);
@@ -821,7 +824,7 @@ mod tests {
         let least = layout.measurements[1].minimum_content_height();
         assert_eq!(least, 176.0);
         let drawer = ContentDrawer {
-            layer_properties: None, tool_set: None, sets_column: false, anchor: DrawerAnchor::Header { id: 1 },
+            layer_properties: None, tool_set: None, sets_column: false, brush_family: None, anchor: DrawerAnchor::Header { id: 1 },
             columns: vec![vec![Panel::Color, Panel::Palettes]], dismissal: layer_ui::DrawerDismissal::OutsideContact, tabs: None, compact: false,
         };
         for hdr in [false, true] {
@@ -969,6 +972,7 @@ mod tests {
             layer_properties: None,
             tool_set: None,
             sets_column: false,
+            brush_family: None,
             anchor: DrawerAnchor::Header { id: select_id },
             columns: vec![vec![Panel::Tools], vec![Panel::ToolSettings]],
             dismissal: layer_ui::DrawerDismissal::OutsideContact,

@@ -4322,6 +4322,9 @@ mod tests {
         let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Open }).unwrap();
         seq += 1;
         snap = snap.publish_session(&mut session, c, seq);
+        let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Section { section: layer_ui::BrushSettingsSection::Tip } }).unwrap();
+        seq += 1;
+        snap = snap.publish_session(&mut session, c, seq);
         let c = session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::SetTipShape { target: layer_ui::TipTarget::Primary, shape: layer_ui::BrushTipShape::Image } }).unwrap();
         seq += 1;
         snap = snap.publish_session(&mut session, c, seq);
@@ -4476,5 +4479,309 @@ mod tests {
         });
         let _inv2 = rx2.recv().expect("steady inventory reply");
         assert!(!steady_query.dirty.rebuild);
+    }
+
+    #[derive(Default)]
+    struct LiquifyStubRenderer;
+
+    impl layer_render::CanvasRenderer for LiquifyStubRenderer {
+        type Error = std::io::Error;
+        fn wet_status(&mut self) -> layer_render::WetStatus { Default::default() }
+        fn end_wash(&mut self, _: layer_core::SourceTarget, _: layer_core::raster::RasterIdentity) {}
+        fn set_display_rate(&mut self, _: u32) {}
+        fn resize_surface(&mut self, _: u32, _: u32) -> Result<(), Self::Error> { Ok(()) }
+        fn prepare_asset(&mut self, _: &layer_core::AssetId, _: layer_render::HostImage<'_>) -> Result<(), Self::Error> { Ok(()) }
+        fn release_asset(&mut self, _: &layer_core::AssetId) {}
+        fn submit(&mut self, packet: layer_render::FramePacket<'_>) -> Result<(), Self::Error> {
+            for batch in packet.dab_batches {
+                if let (layer_core::SourceTarget::Paint(handle), Some(context)) = (batch.target, batch.style.liquify.as_ref())
+                    && let Some(source) = packet.scene.paint(handle)
+                {
+                    if context.amount.is_some_and(|amount| amount > 0.)
+                        && let Some(field) = &context.field
+                    {
+                        source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
+                            context.original.clone(), field.clone(), source, batch.style.alpha_locked)));
+                    } else if context.amount.is_none()
+                        && batch.kind == layer_render::DabBatchKind::Persistent
+                        && batch.stroke_end
+                        && source.raster.liquify().is_none()
+                    {
+                        #[derive(Debug)]
+                        struct StubField;
+                        impl layer_core::liquify::Field for StubField {
+                            fn content_version(&self) -> layer_core::raster::ContentVersion {
+                                layer_core::raster::ContentVersion::derive(0, &[])
+                            }
+                            fn as_any(&self) -> &dyn std::any::Any { self }
+                            fn resources(&self, visit: &mut dyn FnMut(u64, usize)) { visit(988, 4096); }
+                            fn tiles(&self) -> Vec<[u32; 2]> { vec![[0, 0]] }
+                        }
+                        let field = context.field.clone().unwrap_or_else(|| Arc::new(StubField));
+                        source.raster.set_liquify(Arc::new(layer_core::liquify::State::new(
+                            context.original.clone(), field, source, batch.style.alpha_locked)));
+                    }
+                }
+            }
+            Ok(())
+        }
+    }
+
+    fn liquify_test_session(viewport: [f32; 2]) -> layer_ui::UiSession<LiquifyStubRenderer> {
+        let loc = Localizer::shared(UiLanguage::English);
+        let mut session = layer_ui::UiSession::blank_localized(
+            LiquifyStubRenderer,
+            [viewport[0] as u32, viewport[1] as u32],
+            Platform::Gtk,
+            loc,
+        ).unwrap();
+        let layout = layer_ui::WorkspacePreset::initial(Platform::Gtk, false).layout(Platform::Gtk);
+        let prepared = layer_ui::PreparedWorkspace::new(
+            layer_ui::WorkspaceCapture::from_template(&layout).unwrap(),
+        ).unwrap();
+        let _ = session.adopt_workspace(prepared).unwrap();
+        let _ = session.finish_workspace_startup();
+        session.set_host_attention(true);
+        session.set_viewport(viewport, [viewport[0] as u32, viewport[1] as u32]).unwrap();
+        session
+    }
+
+    fn stroke_liquify(session: &mut layer_ui::UiSession<LiquifyStubRenderer>, start_step: u64) -> u64 {
+        use layer_engine::{PenEvent, PenPhase, SampleFlags, ToolKind};
+        for (i, &[x, y]) in [[600.0f32, 400.0], [660.0, 400.0], [720.0, 400.0]].iter().enumerate() {
+            let step = start_step + i as u64;
+            let t = step * 16_000_000;
+            let phase = match i { 0 => PenPhase::Down, 2 => PenPhase::Up, _ => PenPhase::Move };
+            session.pen(PenEvent {
+                device_id: 1,
+                sequence: step,
+                timestamp_ns: t,
+                view_revision: session.state().camera.revision,
+                surface_position: layer_core::Point { x, y },
+                pressure: 0.8,
+                tilt_radians: [0.0, 0.0],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase,
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            });
+            session.frame(t, t).unwrap();
+        }
+        for offset in 3..50u64 {
+            let t = (start_step + offset) * 16_000_000;
+            session.frame(t, t).unwrap();
+        }
+        start_step + 50
+    }
+
+    fn a11y_bounds(host: &WorkspaceHost, within: layer_ui::Bounds, role: accesskit::Role, label: &str) -> ctk_scene::Rect {
+        let tree = host.build_accessibility_tree();
+        tree.nodes.iter().find_map(|(_, node)| {
+            (node.role() == role && node.label() == Some(label))
+                .then(|| node.bounds().map(|b| ctk_scene::Rect::new(b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32)))
+                .flatten()
+                .filter(|r| within.contains(r.x + r.width * 0.5, r.y + r.height * 0.5))
+        }).unwrap_or_else(|| panic!("missing a11y node role={role:?} label={label:?} inside {within:?}"))
+    }
+
+    fn publish_full(session: &mut layer_ui::UiSession<LiquifyStubRenderer>, prev: Option<&UiSnapshot>, seq: u64) -> Arc<UiSnapshot> {
+        let change = layer_ui::UiChange {
+            revision: session.state().revision,
+            regions: layer_ui::regions::ALL,
+            ..Default::default()
+        };
+        let snap = match prev {
+            Some(prev) => prev.publish_session(session, change, seq),
+            None => UiSnapshot::from_state(session.state(), change, seq),
+        };
+        Arc::new(snap)
+    }
+
+    fn outcome_ui_actions(outcome: layer_ui_app::UiEventOutcome) -> Vec<UiAction> {
+        outcome.ops.into_iter().filter_map(|op| match op {
+            layer_ui_app::AppOutputOp::Action(layer_ui_app::SessionCommand::Ui(action)) => Some(action),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn liquify_amount_slider_previews_cancels_and_commits_once_with_focus_before_contact() {
+        use layer_ui::{BrushSettingsAction, CommandId, ContactPhase};
+
+        let viewport = [1400.0, 900.0];
+        let mut session = liquify_test_session(viewport);
+        session.dispatch(UiAction::Invoke { command: CommandId::Liquify }).unwrap();
+        stroke_liquify(&mut session, 1);
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut now = 100_000_000u64;
+        let mut snap = publish_full(&mut session, None, 1);
+        host.update_snapshot(snap.clone(), now);
+        let built = host.build_scene(viewport, 1.0, Some(true), now);
+        for action in built.actions {
+            if matches!(action, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } }) {
+                session.dispatch(action).unwrap();
+            }
+        }
+        snap = publish_full(&mut session, Some(&snap), 2);
+        now += 10_000_000;
+        host.update_snapshot(snap.clone(), now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+
+        let bs_bounds = snap.brush_settings.as_ref().unwrap().bounds;
+        let adjust_label = CommandId::LiquifyAdjust.localized_label(session.localization());
+        let adjust_r = a11y_bounds(&host, bs_bounds, accesskit::Role::Switch, &adjust_label);
+        let center = [adjust_r.x + adjust_r.width * 0.5, adjust_r.y + adjust_r.height * 0.5];
+        let mouse = |phase, pos, t| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, pos, viewport, t);
+        let click_down = host.dispatch_pointer(mouse(ctk::PointerPhase::Down, center, now + 10_000_000));
+        let click_up = host.dispatch_pointer(mouse(ctk::PointerPhase::Up, center, now + 12_000_000));
+        for a in outcome_ui_actions(click_down).into_iter().chain(outcome_ui_actions(click_up)) {
+            session.dispatch(a).unwrap();
+        }
+        assert!(session.state().brush_settings.as_ref().unwrap().row("liquify_amount").is_some());
+        snap = publish_full(&mut session, Some(&snap), 2);
+        now += 30_000_000;
+        host.update_snapshot(snap.clone(), now);
+        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+
+        let amount_label = session.state().brush_settings.as_ref().unwrap().row("liquify_amount").unwrap().setting.label.clone();
+        let rect = a11y_bounds(&host, snap.brush_settings.as_ref().unwrap().bounds, accesskit::Role::Slider, &amount_label);
+        let y = rect.y + rect.height * 0.5;
+        let checkpoint_before = session.engine().checkpoint();
+
+        let down = host.dispatch_pointer(mouse(ctk::PointerPhase::Down, [rect.x + rect.width * 0.8, y], now + 10_000_000));
+        let down_actions = outcome_ui_actions(down);
+        let focus_idx = down_actions.iter().position(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }));
+        let contact_idx = down_actions.iter().position(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Down, .. } if id == "liquify_amount")));
+        assert!(focus_idx.zip(contact_idx).is_some_and(|(f, c)| f < c), "Focus must precede ToolSettingContact::Down: {down_actions:?}");
+        for a in down_actions {
+            let ch = session.dispatch(a).unwrap();
+            assert_eq!(ch.regions & layer_ui::regions::DOCUMENT, 0, "Down must not commit document edit");
+        }
+
+        let mv = host.dispatch_pointer(mouse(ctk::PointerPhase::Move, [rect.x + rect.width * 0.4, y], now + 20_000_000));
+        for a in outcome_ui_actions(mv) {
+            let ch = session.dispatch(a).unwrap();
+            assert_eq!(ch.regions & layer_ui::regions::DOCUMENT, 0, "Move must preview without committing document edit");
+        }
+        let previewed = session.state().brush_settings.as_ref().unwrap().row("liquify_amount").unwrap().setting.value;
+        assert!((previewed - 0.4).abs() < 0.15, "Move must preview live liquify amount, got {previewed}");
+
+        let esc = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_ESCAPE, utf8: String::new(), modifiers: ctk::KeyModifiers::default() }, now + 30_000_000);
+        for a in outcome_ui_actions(esc) { session.dispatch(a).unwrap(); }
+        let restored = session.state().brush_settings.as_ref().unwrap().row("liquify_amount").unwrap().setting.value;
+        assert!((restored - 1.0).abs() < 0.01, "Cancel must restore liquify amount to 1.0, got {restored}");
+        assert_eq!(session.engine().checkpoint(), checkpoint_before);
+
+        let down2 = host.dispatch_pointer(mouse(ctk::PointerPhase::Down, [rect.x + rect.width * 0.7, y], now + 40_000_000));
+        for a in outcome_ui_actions(down2) { session.dispatch(a).unwrap(); }
+        let mv2 = host.dispatch_pointer(mouse(ctk::PointerPhase::Move, [rect.x + rect.width * 0.4, y], now + 50_000_000));
+        for a in outcome_ui_actions(mv2) { session.dispatch(a).unwrap(); }
+        let up2 = host.dispatch_pointer(mouse(ctk::PointerPhase::Up, [rect.x + rect.width * 0.4, y], now + 60_000_000));
+        let mut commits = 0usize;
+        for a in outcome_ui_actions(up2) {
+            let ch = session.dispatch(a).unwrap();
+            if ch.regions & layer_ui::regions::DOCUMENT != 0 {
+                commits += 1;
+            }
+        }
+        assert_eq!(commits, 1, "Releasing Liquify Amount must commit document edit exactly once");
+        assert_eq!(session.engine().checkpoint(), checkpoint_before + 1, "Releasing Liquify Amount must create exactly one history entry");
+        let final_amount = session.state().brush_settings.as_ref().unwrap().row("liquify_amount").unwrap().setting.value;
+        assert!((final_amount - 0.4).abs() < 0.15, "Release must commit dragged liquify amount, got {final_amount}");
+        session.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
+        for step in 1..=3u64 {
+            let t = now + (70 + step * 16) * 1_000_000;
+            session.frame(t, t).unwrap();
+        }
+        assert_eq!(session.engine().checkpoint(), checkpoint_before, "One undo must revert the entire drag commit");
+    }
+
+    #[test]
+    fn stale_liquify_reset_on_layer_a_frame_cannot_reset_layer_b() {
+        use layer_ui::{BrushSettingsAction, CommandId, LayerAction};
+
+        let viewport = [1400.0, 900.0];
+        let mut session = liquify_test_session(viewport);
+        let layer_a = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        session.dispatch(UiAction::Layer { action: LayerAction::New { group: false, clipped: false } }).unwrap();
+        let layer_b = session.state().layer_tools.editing_layer.as_ref().unwrap().id;
+        assert_ne!(layer_a, layer_b);
+
+        session.dispatch(UiAction::Invoke { command: CommandId::Liquify }).unwrap();
+        let next_step = stroke_liquify(&mut session, 1);
+        assert!(!session.engine().liquify_contexts().is_empty(), "layer B must have a live liquify context");
+        let b_target = session.engine().document().working.target.unwrap();
+        let b_raster_before = session.engine().document().target_raster(b_target).unwrap().identity();
+
+        session.dispatch(UiAction::Layer { action: LayerAction::Select { id: layer_a, mask: false } }).unwrap();
+        stroke_liquify(&mut session, next_step);
+        assert!(!session.engine().liquify_contexts().is_empty(), "layer A must have a live liquify context");
+
+        session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+
+        let mut host = WorkspaceHost::new();
+        host.set_accessibility_active(true);
+        let mut snap_a = publish_full(&mut session, None, 1);
+        host.update_snapshot(snap_a.clone(), 0);
+        let built = host.build_scene(viewport, 1.0, Some(true), 0);
+        for action in built.actions {
+            if matches!(action, UiAction::BrushSettings { action: BrushSettingsAction::Measure { .. } }) {
+                session.dispatch(action).unwrap();
+            }
+        }
+        snap_a = publish_full(&mut session, Some(&snap_a), 2);
+        host.update_snapshot(snap_a.clone(), 1_000_000);
+        let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000);
+        host.record_submitted_scene(1);
+        host.ack_scene_presented(1);
+
+        let reset_label = CommandId::LiquifyReset.localized_label(session.localization());
+        let reset_r = a11y_bounds(&host, snap_a.brush_settings.as_ref().unwrap().bounds, accesskit::Role::Button, &reset_label);
+        let reset_pt = [reset_r.x + reset_r.width * 0.5, reset_r.y + reset_r.height * 0.5];
+
+        session.dispatch(UiAction::Layer { action: LayerAction::Select { id: layer_b, mask: false } }).unwrap();
+        assert!(!session.engine().liquify_contexts().is_empty(), "layer B must still have its liquify context");
+        let b_checkpoint = session.engine().checkpoint();
+        let snap_b = publish_full(&mut session, Some(&snap_a), 3);
+        host.update_snapshot(snap_b.clone(), 2_000_000);
+
+        let mouse = |phase, t| ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, reset_pt, viewport, t);
+        let stale_down = host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Down, 2_100_000), 1, None);
+        let stale_up = host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Up, 2_200_000), 1, None);
+        let stale_actions: Vec<_> = outcome_ui_actions(stale_down).into_iter().chain(outcome_ui_actions(stale_up)).collect();
+        assert!(
+            stale_actions.iter().any(|a| matches!(
+                a,
+                UiAction::ToolbarEdit { context, action }
+                if context.layer == Some(layer_a) && matches!(action.as_ref(), UiAction::Invoke { command: CommandId::LiquifyReset })
+            )),
+            "clicking Reset Liquify on layer A's presented frame must carry layer A's ToolbarContext: {stale_actions:?}"
+        );
+        for action in stale_actions {
+            if matches!(action, UiAction::ToolbarEdit { .. }) {
+                assert!(session.dispatch(action).is_err(), "stale layer A Reset Liquify must be rejected while layer B is selected");
+            } else {
+                session.dispatch(action).unwrap();
+            }
+        }
+        assert_eq!(session.engine().checkpoint(), b_checkpoint, "stale Reset Liquify must not edit layer B");
+        assert_eq!(session.engine().document().target_raster(b_target).unwrap().identity(), b_raster_before);
+        assert!(!session.engine().liquify_contexts().is_empty(), "layer B's liquify context must remain intact");
+
+        let _ = host.build_scene(viewport, 1.0, Some(true), 3_000_000);
+        host.record_submitted_scene(2);
+        host.ack_scene_presented(2);
+        let fresh_down = host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Down, 3_100_000), 2, None);
+        let fresh_up = host.dispatch_pointer_for_scene(mouse(ctk::PointerPhase::Up, 3_200_000), 2, None);
+        let fresh_actions: Vec<_> = outcome_ui_actions(fresh_down).into_iter().chain(outcome_ui_actions(fresh_up)).collect();
+        assert!(!fresh_actions.is_empty());
+        for action in fresh_actions {
+            session.dispatch(action).unwrap();
+        }
+        assert!(session.engine().liquify_contexts().is_empty(), "clicking Reset Liquify on layer B's presented frame must reset layer B");
     }
 }

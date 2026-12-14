@@ -14,39 +14,56 @@ such as the Tools panel, only choose. Every client has it.
 Shared Rust owns the content: `brush_settings.rs` builds `BrushSettingsView` from
 the same setting definitions as the Tool panel, so every setting a brush uses
 appears in both. `session_brush_settings.rs` handles `BrushSettingsAction`.
-Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
-`ResetToolSetting` actions.
+Hosts lay out the view and forward slider drags through `ToolSettingContact`
+(Down, Move, Up and Cancel, committing on release and restoring on cancel) and
+discrete edits through `SetToolSetting` and `ResetToolSetting`.
 
-- **Frame.** A non-modal floating canvas panel (`DialogIntent::canvas_panel(false)`),
-  560 px wide with a 176 px sidebar and a 384 px settings column and no footer;
-  edits apply live. One header spans the panel: a small "Brush Settings" eyebrow
-  with the change count over the brush name, Type (`brush_type`), a spacer, Undo
-  and Redo, the ⋮ menu, and ×.
+- **Frame.** Shared between the anchored Brush/Sculpt `ContentDrawer` (560 px
+  wide clamped to the window, full usable height, anchored with its connector to
+  the opener) and the non-modal floating window (`DialogIntent::canvas_panel(false)`,
+  560 px wide with a 176 px sidebar and a 384 px settings column and no footer).
+  Edits apply live. **Keep open** detaches an anchored drawer into the floating
+  window on the same page without losing scroll or focus. One header spans the
+  panel: on the Library page, the family title (or tool picker when floating),
+  Undo/Redo, `+` (New Brush, New Brush from Current, New Set, Import), ⋮ and
+  Keep open (or × when floating or on phones); on the Settings page, Back (`‹`),
+  the eyebrow with change count over the brush name, Type (`brush_type`), Undo
+  and Redo, ⋮ (including Keep open when anchored), and ×.
   Every item keeps its slot: the title block and Type have fixed widths and the
   right-side groups stay pinned regardless of brush name, Type or change count.
-  A 64 px preview strip spans the panel under the header; the section list with
-  search sits below it on the left and the page on the right.
-- **Placement and painting.** The first time it opens in a workspace, with no
-  remembered position, the panel centres on the visible canvas area and clamps
-  inside the window's work area (falling back to below the header in small
-  windows). It drags by its title bar inside the window and remembers its
-  position per workspace (`DockLayout::brush_settings_position`). Painting on the
-  canvas works while it is open, while strokes starting on the panel never paint
-  the canvas. It follows the selected brush; when a non-brush tool is active it
-  shrinks to its title bar with "Choose a brush to edit".
+  A 64 px preview strip spans the panel under the header on the Settings page;
+  the section list with search sits below it on the left and the page on the right.
+- **Placement, dismissal and painting.** In an anchored drawer, the Library page
+  uses `DrawerDismissal::OutsideContact` (the first canvas touch dismisses the
+  drawer without painting) and the Settings page uses `DrawerDismissal::Explicit`
+  (painting on the canvas works while the drawer stays open and clears panel
+  undo focus so Undo targets the stroke; Escape still closes the drawer even
+  after painting cleared focus). Set order across Drawing and Sculpt families is
+  stored once in `ToolMemory::family_layouts`, with per-tool views derived from
+  it and 1.0.15+ `layouts` migrated cleanly on load. When detached as a floating
+  window, the first time it opens in a workspace, with no remembered position,
+  the panel centres on the visible canvas area and clamps inside the window's
+  work area (falling back to below the header in small windows). It drags by its
+  title bar inside the window and remembers its position per workspace
+  (`DockLayout::brush_settings_position`). Painting on the canvas works while it
+  is open, while strokes starting on the panel never paint the canvas. It follows
+  the selected brush; when a non-brush tool is active it shrinks to its title bar
+  with "Choose a brush to edit".
 - **Name.** Clicking an own brush's name turns it into a field with the text
   selected (`BrushSettingsView::naming`): Enter saves, Esc cancels, clicking
   away saves, and the name rules (`UiSession::check_brush_name`) show under the
   field. Built-in names stay fixed; their tooltip says to duplicate the brush.
-- **Sections.** Tip, Stroke, Texture, Material, Bristles, Watercolor, Liquify,
-  Color, Blending, Blender, Mixing, Smoothing, and Pen, in that order. Each
-  sidebar row shows a section icon (`BrushSettingsSection::icon`) to the left
-  of its label. Only sections the brush uses appear. Size and Strength are the
-  first rows of the Tip page and do not count as brush changes. Choosing a
-  section shows its page (`BrushSettingsView::shown`). Search shows matching
-  setting and section names from every section under their headings, and
-  searching for taper still finds the taper controls on the Smoothing page.
-- **Tip, Texture, Color and Pen.** Tip starts with Size and Strength, then Shape
+- **Sections.** Main, Tip, Stroke, Texture, Material, Bristles, Watercolor,
+  Liquify, Color, Blending, Blender, Mixing, Smoothing, and Pen, in that order.
+  Each sidebar row shows a section icon (`BrushSettingsSection::icon`) to the
+  left of its label. Only sections the brush uses appear. **Main** is the
+  opening section and holds Size, Strength (which do not count as brush changes),
+  every eye-marked (`ToolMemory::panel`) setting with no More fold, and a Reset
+  action. Choosing a section shows its page (`BrushSettingsView::shown`). Change
+  counts and search results are deduplicated so settings mirrored on Main are
+  counted and listed once; searching for taper still finds the taper controls on
+  the Smoothing page.
+- **Tip, Texture, Color and Pen.** Tip starts with Shape
   (Round, Image, Several images), the image well (`tip_well`) whose + imports an
   image, and the order for several images. Texture, where the brush reads one,
   starts with the same kind of well (`texture_well`): Canvas paper, the built-in
@@ -145,8 +162,9 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
   Ctrl+Z undoes the document stroke and canvas shortcuts work normally.
 - **Narrow windows and phones.** Below 560 px of free width, the sidebar becomes
   a sideways-scrolling chip row inside the panel with Type and search above it.
-  Phones present a bottom sheet at about 45% of the height with the canvas
-  drawable above it.
+  Phones present a narrow sheet (about 45% height in portrait, narrow side sheet
+  in landscape) so the canvas stays drawable beside or above it, and switching
+  between Library and Settings keeps the same drawer open.
 - **Preview strip.** The 64 px card under the title bar renders a non-drawable
   sample S stroke with a pressure swell through the brush preview renderer
   (`brush_pad_stamp` / `request_brush_stamp`), scaled to fit (~55% of strip
@@ -159,7 +177,7 @@ Hosts lay out the view and forward edits as the ordinary `SetToolSetting` and
 In `layer-ui`,
 `update_default_makes_an_own_brush_keep_its_changes_and_undo_returns_them`,
 `reset_brush_ends_the_tool_panel_and_resets_with_brush_settings_closed`,
-`a_brush_settings_page_leads_tip_with_size_and_strength_in_the_designed_order`,
+`a_brush_settings_page_leads_main_with_size_and_strength_in_the_designed_order`,
 `brush_settings_menu_offers_what_built_in_and_own_brushes_allow`,
 `floating_brush_settings_places_drags_persists_per_workspace_and_adapts_to_narrow_phone_and_non_brush_tools`,
 `undo_escape_f5_and_canvas_shortcuts_follow_focus_with_floating_brush_settings`,

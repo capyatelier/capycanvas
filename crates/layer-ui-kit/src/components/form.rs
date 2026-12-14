@@ -2367,7 +2367,7 @@ fn paint_entry_rows<O: Copy + Eq + Hash, I: Copy + Hash>(
                     key: hash_key((id, index)), rect: cell, icon: entry.icon.unwrap_or(""), label: entry.label,
                     swatch, changed: false, unavailable: !entry.enabled, state,
                     library: Some(BrushLibraryRowSpec {
-                        subtitle: entry.detail, pinned: false, hidden: false, accent_ring: state.is_focus_visible(),
+                        subtitle: entry.detail, own: false, pinned: false, hidden: false, accent_ring: state.is_focus_visible(),
                         select_mode: Some(entry.selected), grip: false, chevron: None, show_again: None, swipe_offset: 0.0, lifted: false,
                     }),
                 });
@@ -2837,6 +2837,9 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn strip_scroll(&self) -> &ScrollView { &self.strip_scroll }
     pub fn has_contact(&self) -> bool { self.contact.is_some() }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
+    pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
+        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, value| FormEvent::Slide(*id, PointerPhase::Cancel, value)))
+    }
     pub fn cancel_brush_contact(&mut self) {
         let _ = self.sliders.cancel(|_, _| ());
         let _ = self.sliders.discard_optimistic_where(|_| true);

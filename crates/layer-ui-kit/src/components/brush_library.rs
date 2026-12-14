@@ -50,8 +50,8 @@ impl LibraryDesktopLayout {
         Self { sidebar, sidebar_border, search, sets_viewport, main }
     }
 
-    pub fn paint_chrome<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, style: &DialogStyle) {
-        let sidebar_bg = theme.backdrop_sidebar(out, "rail");
+    pub fn paint_chrome<T, O>(&self, out: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, style: &DialogStyle, embedded: bool) {
+        let sidebar_bg = if embedded { theme.drawer_sidebar(out, "rail") } else { theme.backdrop_sidebar(out, "rail") };
         out.declare(self.sidebar)
             .shape(style.shape)
             .radii(Radii::new(0.0, 0.0, 0.0, style.radius))

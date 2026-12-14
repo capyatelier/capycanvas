@@ -370,28 +370,28 @@ SHC-20|shortcuts|import keymap alert|tap|imports or cancels the keymap|shortcut_
 SHC-21|shortcuts|page background press|tap|ends shortcut recording|shortcut_page.rs:55|modifieradd>key:Ctrl+Y@id:page-dialog|id:page-dialog+-250,-250|X:button:Reassign
 BSD-01|brush settings|section tab (Tip, Texture, Material, Color, Blending, Smoothing, Pen)|tap|shows that section|brush_settings.rs:836/1193|brush|label:Texture|*
 BSD-02|brush settings|Close button|tap|closes Brush Settings|brush_settings.rs:832|brushfull|button:Close@1|A:BrushSettings
-BSD-03|brush settings|More button|tap|shows or hides the more settings|brush_settings.rs:843|brush|label:More|*
+BSD-03|brush settings|More button|tap|shows or hides the more settings|brush_settings.rs:843|brush>tap@label:Tip|label:More|*
 BSD-04|brush settings|Undo and Redo brush change buttons|tap|undoes or redoes a brush change|brush_settings.rs:882|brush|label:Undo the last change to this brush|*
 BSD-05|brush settings|Type dropdown|tap|changes the brush type|brush_settings.rs:852|brush|label:Type|*
 BSD-06|brush settings|Search settings field|type:size|filters the settings|brush_settings.rs:865|brush|label:Search settings|A:BrushSettings
 BSD-07|brush settings|Find shortcut (Ctrl+F)|key:Ctrl+F|focuses the search field|brush_settings.rs:873|brushfull>focus@label:Texture|-|F:label:Search settings
 BSD-08|brush settings|kind reset dot|tap|resets the brush type|brush_settings.rs:860|brushfull>tap@label:Type>tap@id:menu-stamp|button:Default*Click to reset.|A:ResetSetting
-BSD-09|brush settings|setting reset dot|tap|resets that setting|brush_settings.rs:1403/1456/1469/1588/1632|brushfull>drag:-20,0@label:Roundness|button:Default*Click to reset.|A:ResetSetting & X:button:Default*Click to reset.
-BSD-10|brush settings|tip option toggle|tap|chooses the option|brush_settings.rs:1394|brushfull>tap@label:Type>tap@id:menu-stamp|label:Several images|A:SetTipShape
-BSD-11|brush settings|remove-input button|drag:-300,0|removes the pen dynamics input|brush_settings.rs:1532|brushfull>tap@label:Pen dynamics@3>drag:30,0@slider:Tilt|slider:Tilt|A:"angle@tilt", phase: Up, value: Some(0.0)
-BSD-12|brush settings|add-input menu item|drag:30,0|adds a pen dynamics input|brush_settings.rs:1547|brushfull>tap@label:Pen dynamics@3|label:Tilt|A:"angle@tilt"
-BSD-13|brush settings|unused input button|drag:30,0|adds that input|brush_settings.rs:1576|brushfull>tap@label:Pen dynamics@3|label:Twist|A:"angle@twist"
+BSD-09|brush settings|setting reset dot|tap|resets that setting|brush_settings.rs:1403/1456/1469/1588/1632|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|button:Default*Click to reset.|A:ResetSetting & X:button:Default*Click to reset.
+BSD-10|brush settings|tip option toggle|tap|chooses the option|brush_settings.rs:1394|brushfull>tap@label:Tip>tap@label:Type>tap@id:menu-stamp|label:Several images|A:SetTipShape
+BSD-11|brush settings|remove-input button|drag:-300,0|removes the pen dynamics input|brush_settings.rs:1532|brushfull>tap@label:Tip>tap@label:Pen dynamics@2>drag:30,0@slider:Tilt|slider:Tilt|A:"angle@tilt", phase: Up, value: Some(0.0)
+BSD-12|brush settings|add-input menu item|drag:30,0|adds a pen dynamics input|brush_settings.rs:1547|brushfull>tap@label:Tip>tap@label:Pen dynamics@2|label:Tilt|A:"angle@tilt"
+BSD-13|brush settings|unused input button|drag:30,0|adds that input|brush_settings.rs:1576|brushfull>tap@label:Tip>tap@label:Pen dynamics@2|label:Twist|A:"angle@twist"
 BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool panel|brush_settings.rs:1649/1654|brush|label:Always in the Tool panel|*
 BSD-15|brush settings|brush row menu item|tap|runs the brush action|brush_settings.rs:1684/1692|brushfull>tap@label:More|id:menu-duplicate|A:Duplicate
 BSD-16|brush settings|brush tip tile|tap|chooses the tip|brush_settings.rs:1791|stamp|label:Splatter|A:ToggleTipImage
 BSD-17|brush settings|add tip tile (+)|tap|adds a tip|brush_settings.rs:1802|stamp>scroll:0,300@label:Splatter|button:Import tip image|A:BrushSettings
-BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1832|brushfull>drag:-20,0@label:Roundness|label:Roundness+-80,-18|A:ResetSetting
-BSD-19|brush settings|setting row|hold|touch hold opens the row menu|brush_settings.rs:1845/1855|brushfull>drag:-20,0@label:Roundness|label:Roundness|M
+BSD-18|brush settings|setting label|dtap|resets that setting|brush_settings.rs:1832|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|label:Roundness+-80,-18|A:ResetSetting
+BSD-19|brush settings|setting row|hold|touch hold opens the row menu|brush_settings.rs:1845/1855|brushfull>tap@label:Tip>drag:-20,0@label:Roundness|label:Roundness|M
 BSD-20|brush settings|panel focus click|tap|focuses the panel|brush_settings.rs:698|brush|label:Type|A:Focus
 BSD-21|brush settings|floating panel header drag|drag:60,40|moves the panel|brush_settings.rs:725/735/759|brush|id:floating-panel|*
 BSD-22|brush settings|brush name|tap|renames the brush in place|brush_settings.rs:791/799/805|ownbrush|id:floating-panel+-229,-275|A:BeginRename & O:input:Pencil Copy
 BSD-23|brush settings|Escape|key:Escape|closes the panel or cancels the rename|brush_settings.rs:815|brushfull>tap@label:More>tap@id:menu-duplicate|-|A:CancelRename & X:input:Pencil Copy
-BSD-24|brush settings|Pen dynamics button|tap|opens the pen dynamics popover|brush_settings.rs:1547|brushfull|label:Pen dynamics@3|O:slider:Tilt
+BSD-24|brush settings|Pen dynamics button|tap|opens the pen dynamics popover|brush_settings.rs:1547|brushfull>tap@label:Tip|label:Pen dynamics@1|O:slider:Tilt
 BSD-25|brush settings|section chip row in a narrow window|scroll:0,120|the wheel scrolls the chips sideways|brush_settings.rs:431|brushnarrow|label:Tip|P:ScrollTo
 BSD-26|brush settings|section chip row in a narrow window|fdrag:-160,0|a finger pans the chips sideways|brush_settings.rs:431|brushnarrow|label:Tip|P:ScrollTo
 CED-01|colour editor|palette tile|tap|applies that palette colour|color_editor.rs:674|coloreditor>tap@button:All recent colors and palettes|button:Deep Water*|A:Color { color: RgbColor
@@ -421,7 +421,7 @@ NUM-01|number field|spin input text|type:42|commits the typed value|number_contr
 NUM-02|number field|number display button|tap|opens the inline editor or popover|number_control.rs:810|workspace|id:tool-setting-size|F:id:tool-setting-size
 NUM-03|number field|step buttons|tap|steps the value|number_control.rs:913|imagesize|button:Width@1|A:ImageSize
 NUM-04|number field|slider|drag:20,0|sets the value|number_control.rs:890/876/413|workspace|id:tool-setting-size-slider|A:ToolSetting
-NUM-05|number field|dial|drag:20,0|sets the value on the dial|number_control.rs:1000/1010|brushfull|slider:Tip angle|A:ToolSettingContact
+NUM-05|number field|dial|drag:20,0|sets the value on the dial|number_control.rs:1000/1010|brushfull>tap@label:Tip|slider:Tip angle|A:ToolSettingContact
 NUM-06|number field|double click|dtap|resets the value or cancels editing|number_control.rs:434/1018|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-07|number field|arrow keys|key:Right|steps the value|number_control.rs:1026/1478|workspace|id:tool-setting-size-slider|A:ToolSetting
 NUM-08|number field|wheel|scroll:0,-3|steps the value|number_control.rs:1045/1161|workspace|id:tool-setting-size|A:Set
