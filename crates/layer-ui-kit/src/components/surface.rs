@@ -488,7 +488,7 @@ fn drawer_body_height(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel,
 
 fn drawer_body_heights(drawer: &ContentDrawer, layout: &DockLayout, panel: Panel, metrics: &CapyMetrics) -> [f32; 2] {
     let page = drawer.page_panel(panel);
-    let [least, natural] = layout.measurements.iter().find(|m| m.panel == page)
+    let [least, natural] = layout.measurements.iter().find(|m| m.panel == page && m.content_height > 0.0)
         .map_or([metrics.drawer_min_body_height; 2], |m| [m.minimum_content_height(), m.content_height]);
     let floor = drawer.body_minimum_height(panel);
     [least.min(natural).max(floor), natural.max(floor)]
@@ -932,5 +932,57 @@ mod tests {
         for rects in by_rotation {
             assert!(rects.iter().all(|rect| *rect == rects[0]), "two-digit zoom readouts share one pill: {:?}", rects[0]);
         }
+    }
+
+    #[test]
+    fn tab_only_measurement_keeps_drawer_min_body_height() {
+        let m = &CapyTheme::dark_default().metrics;
+        let mut layout = layer_ui::WorkspacePreset::Painter.layout(layer_ui::Platform::Gtk);
+        let select_id = layout.header.entries().find(|entry| matches!(
+            entry.item,
+            layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::Select } }
+        )).expect("Sketch select header tool").id;
+        layout.header_presentation = layer_ui::HeaderPresentation {
+            height: 44.0,
+            items: vec![layer_ui::HeaderItemBounds {
+                id: select_id,
+                bounds: Bounds { x: 240.0, y: 4.0, width: 36.0, height: 36.0 },
+            }],
+        };
+        layout.measurements = vec![
+            layer_ui::PanelMeasurement {
+                panel: Panel::Tools,
+                tab_widths: [96.0, 36.0],
+                content_height: 0.0,
+                minimum_height: None,
+                scroll: None,
+            },
+            layer_ui::PanelMeasurement {
+                panel: Panel::ToolSettings,
+                tab_widths: [110.0, 36.0],
+                content_height: 0.0,
+                minimum_height: None,
+                scroll: None,
+            },
+        ];
+        let drawer = ContentDrawer {
+            layer_properties: None,
+            tool_set: None,
+            sets_column: false,
+            anchor: DrawerAnchor::Header { id: select_id },
+            columns: vec![vec![Panel::Tools], vec![Panel::ToolSettings]],
+            dismissal: layer_ui::DrawerDismissal::OutsideContact,
+            tabs: None,
+            compact: false,
+        };
+        let input = layer_ui::LayoutResolveInput::from(layout);
+        let placement = resolve_drawer_placement(&drawer, &input, [1440.0, 900.0], false, m)
+            .expect("header drawer placement");
+        assert!(
+            placement.bounds.height >= m.drawer_min_body_height,
+            "tab-only zero-height measurements collapsed drawer to {} instead of >= {}",
+            placement.bounds.height,
+            m.drawer_min_body_height,
+        );
     }
 }
