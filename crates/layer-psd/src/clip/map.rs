@@ -1312,8 +1312,7 @@ fn build_layer_record(
             mask = MaskData::Mask(LayerMask::new(placed_rect(&mbmp, dx, dy), mbmp.default_color, mask_flags));
             channels.extend(mbmp.channels);
         }
-        BitmapLookup::Uncached | BitmapLookup::Damaged => extras.push(ClipLayerExtra::DamagedMask),
-        BitmapLookup::Unreadable => extras.push(ClipLayerExtra::UnreadableLayer),
+        BitmapLookup::Uncached | BitmapLookup::Damaged | BitmapLookup::Unreadable => extras.push(ClipLayerExtra::DamagedMask),
         BitmapLookup::Absent => {}
     }
 
