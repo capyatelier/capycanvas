@@ -985,7 +985,7 @@ fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() 
 fn procreate_opacity_stays_under_its_maximum() {
     let opacity = |fields| procreate_brush(fields).settings["opacity"];
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 1.0)]), 0.6);
-    assert_eq!(opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 0.4)]), 0.4);
+    assert_eq!((opacity(vec![("minOpacity", 0.25), ("maxOpacity", 0.6), ("paintOpacity", 0.4)]) * 1000.0).round() / 1000.0, 0.39);
     assert_eq!(opacity(vec![("minOpacity", 0.25), ("paintOpacity", 0.9)]), 0.9);
     assert_eq!(opacity(vec![("minOpacity", 0.8), ("maxOpacity", 0.6), ("paintOpacity", 0.9)]), 0.9);
 }

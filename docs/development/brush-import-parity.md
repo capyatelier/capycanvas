@@ -108,7 +108,7 @@ also limits what an import can reproduce:
 | --- | --- | --- |
 | Large tip images | Images over 512 px on the long side are reduced; reported. Non-square tips keep their proportions | Larger tip images |
 | Large textures | **Silent.** Textures over 4096 px on the long side lose detail; their scale keeps the repeat as closely as rounding and the 0.05–16 scale range allow | Larger textures |
-| Settings the file doesn't set | **Silent.** Missing opacity can take Paintbrush's in Photoshop and Clip Studio; Procreate uses paint opacity capped by a valid maximum, falling back to the maximum or 100%. Missing smoothing can take Paintbrush's in all three | A neutral base for imports |
+| Settings the file doesn't set | **Silent.** Missing opacity can take Paintbrush's in Photoshop and Clip Studio; Procreate places paint opacity between a valid minimum and maximum, or caps it by a valid maximum, falling back to the maximum or 100%. Missing smoothing can take Paintbrush's in all three | A neutral base for imports |
 | Partial files | Clip Studio stops at 256 brushes. Procreate checks up to 256 brush folders and can keep earlier brushes when memory runs out; both report it. Photoshop has no 256-brush limit. Some damaged entries and non-brush tools are skipped and reported, and a whole file can fail | — |
 
 ## Engine gaps for planned brushes

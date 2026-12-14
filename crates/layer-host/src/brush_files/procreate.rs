@@ -732,11 +732,11 @@ fn import_brush_in<R: Read + Seek>(
     }
 
     let ceiling = f.num("maxOpacity").filter(|&max| (0.01..=1.0).contains(&max) && (0.0..=max).contains(&f.num("minOpacity").unwrap_or(0.0)));
-    let opacity = f
-        .num("paintOpacity")
-        .or_else(|| f.num("maxOpacity"))
-        .unwrap_or(1.0)
-        .min(ceiling.unwrap_or(1.0))
+    let within_range = ceiling.zip(f.num("minOpacity")).zip(f.num("paintOpacity"))
+        .filter(|&(_, t)| (0.0..1.0).contains(&t))
+        .map(|((most, least), t)| least + (most - least) * t);
+    let opacity = within_range
+        .unwrap_or_else(|| f.num("paintOpacity").or_else(|| f.num("maxOpacity")).unwrap_or(1.0).min(ceiling.unwrap_or(1.0)))
         .clamp(0.01, 1.0) as f32;
     settings.insert("opacity".into(), opacity);
     let flow = f.num("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;
