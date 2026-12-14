@@ -1013,6 +1013,7 @@ impl BackdropBlur {
             return Ok(false);
         }
         self.age += 1;
+        self.moving = true;
         self.reprojection = relative;
         self.changed = vec![PixelRect::full(self.extent)];
         self.write_reprojection(uploads, encoder)?;

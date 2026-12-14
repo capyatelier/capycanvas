@@ -187,6 +187,31 @@ fn camera_motion_moves_the_cached_blur_between_refreshes() {
 }
 
 #[test]
+fn a_short_move_from_rest_settles_to_the_exact_blur() {
+    let size = [512, 256];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let glass = [region([200., 16., 64., 64.], [8.; 4])];
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_backdrop(&r, &glass, Default::default(), false);
+    present(&r, &mut presenter, &surface, 0.);
+    present(&r, &mut presenter, &surface, 0.);
+    assert!(!presenter.needs_present(&r, view(size, 0.), [0., 0., 0., 1.]), "the blur is at rest");
+    present(&r, &mut presenter, &surface, 4.);
+    assert_eq!(presenter.backdrop_frames(), [1, 2]);
+    let mut settled = Vec::new();
+    for _ in 0..3 {
+        if !presenter.needs_present(&r, view(size, 4.), [0., 0., 0., 1.]) { break; }
+        settled = present(&r, &mut presenter, &surface, 4.);
+    }
+    assert_eq!(presenter.backdrop_frames()[0], 2, "the still frame after a reused move recomputes the exact blur");
+    assert!(!presenter.needs_present(&r, view(size, 4.), [0., 0., 0., 1.]), "the settled blur stays idle");
+    let mut fresh = ViewportPresenter::for_renderer(&r, FORMAT);
+    fresh.set_backdrop(&r, &glass, Default::default(), false);
+    assert!(settled == present(&r, &mut fresh, &surface, 4.), "the settled glass matches a fresh blur");
+}
+
+#[test]
 fn region_list_changes_repaint_only_added_and_removed_glass() {
     let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut blur = BackdropBlur::new(&r.device, FORMAT);
