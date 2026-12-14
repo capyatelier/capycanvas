@@ -825,7 +825,10 @@ fn resolve_and_decode_bitmap(
     admission.check_working(len)?;
     let raw = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
     let Some(blocks) = parse_exta_blocks(&raw, cancelled)? else { return Ok(BitmapLookup::Damaged) };
-    decode_clip_bitmap(&attr, &blocks, raw.len() as u64, packing, layer_color, version, max_dim, admission, cancelled).map(BitmapLookup::Decoded)
+    match decode_clip_bitmap(&attr, &blocks, raw.len() as u64, packing, layer_color, version, max_dim, admission, cancelled) {
+        Err(PsdImportError::Parse(PsdError::Decompress(_) | PsdError::Invalid(_))) if is_mask => Ok(BitmapLookup::Damaged),
+        decoded => decoded.map(BitmapLookup::Decoded),
+    }
 }
 
 fn decode_preview_source_rgba(png: &[u8], limits: &PsdImportLimits, available_budget: u64, cancelled: &AtomicBool) -> Result<Option<(u32, u32, Vec<u8>)>, PsdImportError> {

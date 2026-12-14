@@ -1795,34 +1795,54 @@ fn a_flattened_panel_without_its_frame_line_keeps_its_clipped_layers_off_the_lay
 }
 
 #[test]
-fn a_mask_in_an_unsupported_format_keeps_the_layer_paint_and_its_clipped_layers() {
+fn a_mask_that_cant_be_read_keeps_the_layer_or_folder_paint_and_its_clipped_layers() {
     let cancel = AtomicBool::new(false);
-    let mut b = ClipBuilder::new(256, 256, 72.0);
-    b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
-    b.add_raster(13, 256, 256, &[Some(compress_rgba_tile([200, 100, 50, 255]))], false, false);
-    b.add_packed(14, 256, 256, &[Some(compress_mask_tile(255))], 1, false, false);
-    let mut root = TestLayer::base(1, "Root");
-    root.folder = 1;
-    root.first_child = 2;
-    let mut base = TestLayer::base(2, "Base");
-    base.render_mipmap = 12;
-    base.mask_mipmap = 14;
-    base.next = 3;
-    let mut shade = TestLayer::base(3, "Shade");
-    shade.render_mipmap = 13;
-    shade.clip = 1;
-    b.layers = vec![root, base, shade];
+    for (corrupt, visibility, folder) in [(false, 1, false), (false, 3, false), (true, 3, false), (false, 3, true), (true, 1, true)] {
+        let label = format!("corrupt {corrupt}, visibility {visibility}, folder {folder}");
+        let mut b = ClipBuilder::new(256, 256, 72.0);
+        b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+        b.add_raster(13, 256, 256, &[Some(compress_rgba_tile([200, 100, 50, 255]))], false, false);
+        if corrupt {
+            b.add_raster(14, 256, 256, &[Some(zip_compress(&[255]))], true, false);
+        } else {
+            b.add_packed(14, 256, 256, &[Some(compress_mask_tile(255))], 1, false, false);
+        }
+        let mut root = TestLayer::base(1, "Root");
+        root.folder = 1;
+        root.first_child = 2;
+        let mut base = TestLayer::base(2, "Base");
+        base.mask_mipmap = 14;
+        base.visibility = visibility;
+        base.next = 3;
+        let mut paint = TestLayer::base(4, "Paint");
+        paint.render_mipmap = 12;
+        if folder {
+            base.folder = 1;
+            base.first_child = 4;
+        } else {
+            base.render_mipmap = 12;
+        }
+        let mut shade = TestLayer::base(3, "Shade");
+        shade.render_mipmap = 13;
+        shade.clip = 1;
+        b.layers = if folder { vec![root, base, shade, paint] } else { vec![root, base, shade] };
 
-    let outcome = import_psd_bytes(&b.build(), "masked.clip", &PsdImportLimits::default(), &cancel).unwrap();
-    let doc = &outcome.document;
-    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
-    let entries: Vec<_> = root.entries.iter().map(|&h| doc.artwork.occurrences.get(h).unwrap()).collect();
-    assert_eq!(entries.iter().map(|occ| occ.name.to_string()).collect::<Vec<_>>(), ["Shade", "Base"]);
-    assert_eq!((entries[0].attachment, entries[0].visible), (Attachment::Clip, true));
-    assert_eq!(sample_paint_rgba(doc, entries[1], 3, 3), [10, 20, 30, 255]);
-    assert!(entries[1].mask.is_none());
-    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref(), i.occurrence_id.is_some())).collect();
-    assert_eq!(items, [(ReportKind::DamagedMaskSkipped, Some("Base"), true)]);
+        let outcome = import_psd_bytes(&b.build(), "masked.clip", &PsdImportLimits::default(), &cancel).unwrap();
+        let doc = &outcome.document;
+        let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+        let entries: Vec<_> = root.entries.iter().map(|&h| doc.artwork.occurrences.get(h).unwrap()).collect();
+        assert_eq!(entries.iter().map(|occ| occ.name.to_string()).collect::<Vec<_>>(), ["Shade", "Base"], "{label}");
+        assert_eq!((entries[0].attachment, entries[0].visible), (Attachment::Clip, true), "{label}");
+        assert!(entries[1].visible && entries[1].mask.is_none(), "{label}");
+        let painted = match entries[1].content {
+            OccurrenceContent::Stack(stack) => doc.artwork.occurrences.get(doc.artwork.stacks.get(stack).unwrap().entries[0]).unwrap(),
+            _ => entries[1],
+        };
+        assert_eq!(sample_paint_rgba(doc, painted, 3, 3), [10, 20, 30, 255], "{label}");
+        let base_id = doc.artwork.occurrences.id(root.entries[1]);
+        let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref(), i.occurrence_id)).collect();
+        assert_eq!(items, [(ReportKind::DamagedMaskSkipped, Some("Base"), base_id)], "{label}");
+    }
 }
 
 #[test]
