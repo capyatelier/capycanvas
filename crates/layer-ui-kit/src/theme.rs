@@ -279,6 +279,7 @@ impl HeaderGlass {
             floor: contrast.floor,
             headroom: 0.0,
             chroma_falloff: contrast.chroma_falloff,
+            chroma_cut: 0.0,
             step: None,
         };
         let stepped = |magnitude, prefer, fixed| GlassContrast { step: Some(ContrastStep { magnitude, prefer, fixed }), ..pill };
@@ -287,11 +288,12 @@ impl HeaderGlass {
             pill,
             hover: stepped(contrast.hover, StepDirection::TowardInk, false),
             switcher: stepped(contrast.switcher, StepDirection::AwayFromInk, false),
-            strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, ..stepped(contrast.switcher, StepDirection::AwayFromInk, true) },
-            tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, ..stepped(contrast.hover, StepDirection::TowardInk, true) },
+            strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.switcher, StepDirection::AwayFromInk, true) },
+            tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, chroma_cut: contrast.strip_chroma_cut, ..stepped(contrast.hover, StepDirection::TowardInk, true) },
             panel: GlassContrast {
                 floor: contrast.panel_floor,
                 headroom: contrast.panel_headroom,
+                chroma_cut: contrast.panel_chroma_cut,
                 step: Some(ContrastStep { magnitude: contrast.panel_toward.abs(), prefer: panel_prefer, fixed: true }),
                 ..pill
             },

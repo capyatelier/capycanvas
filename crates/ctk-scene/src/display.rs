@@ -98,6 +98,7 @@ pub struct GlassContrast {
     pub floor: f32,
     pub headroom: f32,
     pub chroma_falloff: f32,
+    pub chroma_cut: f32,
     pub step: Option<ContrastStep>,
 }
 
@@ -115,7 +116,7 @@ impl GlassContrast {
     }
 
     pub fn options(&self) -> [f32; 4] {
-        [self.chroma_falloff, 1.0, f32::from(u8::from(self.step.is_some_and(|step| step.fixed))), self.headroom]
+        [self.chroma_falloff, if self.step.is_some_and(|step| step.fixed) { 2.0 } else { 1.0 }, self.chroma_cut, self.headroom]
     }
 
     pub fn probes(&self) -> bool {

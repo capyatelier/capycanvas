@@ -112,6 +112,12 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     tabs step by the fixed amount that lands on their color over the base,
     always in that direction, so they take no probes and repaint only the
     damaged part.
+  - Panel bodies and selected tabs stay within .10, .06 and .02 of their
+    color's lightness for High, Medium and Low, and keep at most .50, .35 and
+    .16 of the artwork's chroma. Tab strips and hovered tabs show more of it:
+    .20, .14 and .08 on the side away from the panel, and .80, .65 and .40 of
+    its chroma. Panels stop .04 short of white and black, so bright color
+    behind them stays tinted.
   - Hovered and selected panel tabs each stay at least as far from their tab
     strip as over the base at every lightness behind them, through a floor
     and a cap on each.

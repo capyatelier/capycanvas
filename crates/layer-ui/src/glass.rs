@@ -42,6 +42,13 @@ impl Transparency {
             Self::Low | Self::Medium | Self::High => BlurStyle { levels: 3, offset: 3.4 },
         }
     }
+    const fn shading(self) -> Shading {
+        match self {
+            Self::Off | Self::Low => Shading { panel_reach: 0.02, strip_reach: 0.08, panel_chroma_cut: 0.84, strip_chroma_cut: 0.6 },
+            Self::Medium => Shading { panel_reach: 0.06, strip_reach: 0.14, panel_chroma_cut: 0.65, strip_chroma_cut: 0.35 },
+            Self::High => Shading { panel_reach: 0.1, strip_reach: 0.2, panel_chroma_cut: 0.5, strip_chroma_cut: 0.2 },
+        }
+    }
     const fn contrast_gap(self, dark: bool) -> Option<f32> {
         match (self, dark) {
             (Self::Off, _) => None,
@@ -58,6 +65,14 @@ const CONTRAST_FLOOR: f32 = 0.32;
 const CHROMA_FALLOFF: f32 = 0.6;
 const HOVER_STEP: [f32; 2] = [0.0438, 0.0765];
 const SWITCHER_STEP: [f32; 2] = [0.0812, 0.0199];
+const END_MARGIN: f32 = 0.04;
+
+struct Shading {
+    panel_reach: f32,
+    strip_reach: f32,
+    panel_chroma_cut: f32,
+    strip_chroma_cut: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct GlassContrast {
@@ -73,6 +88,8 @@ pub struct GlassContrast {
     pub panel_floor: f32,
     pub strip_headroom: f32,
     pub panel_headroom: f32,
+    pub strip_chroma_cut: f32,
+    pub panel_chroma_cut: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -188,13 +205,21 @@ impl GlassPalette {
                 let depth = |color: [f32; 3]| (lab(color)[0] as f32 - ink) * if dark { -1. } else { 1. };
                 let limit = if dark { ink } else { 1. - ink };
                 let [switcher, hover] = [SWITCHER_STEP, HOVER_STEP].map(|steps| steps[usize::from(dark)]);
-                let panel_toward = depth(bg).max(gap) - depth(glass_panel.composite(bg)).clamp(CONTRAST_FLOOR, limit);
+                let resting = depth(bg).max(gap);
+                let panel_toward = resting - depth(glass_panel.composite(bg)).clamp(CONTRAST_FLOOR, limit);
                 let separation = (panel_toward + switcher).abs();
-                let [strip_floor, panel_floor, strip_headroom, panel_headroom] = if panel_toward > -switcher {
-                    [CONTRAST_FLOOR + separation.max(hover), CONTRAST_FLOOR, 0., separation]
+                let [panel, strip] = [resting - panel_toward, resting + switcher];
+                let Shading { panel_reach, strip_reach, panel_chroma_cut, strip_chroma_cut } = transparency.shading();
+                let (strip_floor, panel_floor, strip_cap, panel_cap) = if panel < strip {
+                    let panel_floor = (panel - panel_reach).max(CONTRAST_FLOOR);
+                    let panel_cap = (panel + panel_reach).min(limit - separation.max(END_MARGIN));
+                    ((panel_floor + separation).max(CONTRAST_FLOOR + hover), panel_floor, (strip + strip_reach).min(limit), panel_cap)
                 } else {
-                    [CONTRAST_FLOOR + hover, CONTRAST_FLOOR + hover + separation, separation, 0.]
+                    let strip_floor = (strip - strip_reach).max(CONTRAST_FLOOR + hover);
+                    let panel_cap = (panel + panel_reach).min(limit - END_MARGIN);
+                    (strip_floor, (panel - panel_reach).max(strip_floor + separation), panel_cap - separation, panel_cap)
                 };
+                let [strip_headroom, panel_headroom] = [limit - strip_cap, limit - panel_cap];
                 GlassContrast {
                     ink,
                     lighter: !dark,
@@ -208,6 +233,8 @@ impl GlassPalette {
                     panel_floor,
                     strip_headroom,
                     panel_headroom,
+                    strip_chroma_cut,
+                    panel_chroma_cut,
                 }
             }),
         }
@@ -366,6 +393,9 @@ mod tests {
                     "{theme:?} {transparency:?}: the surround rests outside the gap and both steps stay inside their floors and limit");
                 assert!((c.ink + side * panel(own) - oklab_l(g.panel.composite(bg)) as f32).abs() < 1e-5,
                     "{theme:?} {transparency:?}: the panel rule over the surround lands on today's panel");
+                assert!(c.panel_chroma_cut > c.strip_chroma_cut && limit - c.panel_headroom - c.panel_floor < limit - c.strip_headroom - c.strip_floor,
+                    "{theme:?} {transparency:?}: panels show less of the painting than their strips");
+                assert!(c.panel_headroom >= END_MARGIN, "{theme:?} {transparency:?}: panels stop short of white and black, so bright colour behind them stays tinted");
                 let separation = (strip(own) - panel(own)).abs();
                 for depth in (0..=100).map(|i| c.gap + (limit - c.gap) * i as f32 / 100.) {
                     assert!((strip(depth) - panel(depth)).abs() >= separation - 1e-5,

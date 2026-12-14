@@ -401,18 +401,41 @@ fn a_fixed_step_keeps_its_direction_where_probes_would_reverse_it() {
         crate::layer_tests::page_bytes(&r, &surface)[((32 * size[0] + 64) * 4) as usize..][..3].to_vec()
     };
     let body = |options| body_with(light_panel, options, 0);
-    assert_eq!(body([0.6, 1., 1., 0.]), [255, 255, 255], "a fixed step away from the text stays at white over white");
-    assert_eq!(body([0.6, 1., 1., 0.0823]), [228; 3], "headroom stops the step short of white");
+    assert_eq!(body([0.6, 2., 0., 0.]), [255, 255, 255], "a fixed step away from the text stays at white over white");
+    assert_eq!(body([0.6, 2., 0., 0.0823]), [228; 3], "headroom stops the step short of white");
     for larger in [0, BODY_LAYERS] {
-        assert_eq!(body_with([0.302748, 0.32, 0.32, 0.], [0.6, 1., 1., 0.0823], larger), [228; 3], "a fixed rule without a step still stops at its cap beside {larger} larger rules");
+        assert_eq!(body_with([0.302748, 0.32, 0.32, 0.], [0.6, 2., 0., 0.0823], larger), [228; 3], "a fixed rule without a step still stops at its cap beside {larger} larger rules");
     }
     let probed = body(PROBED);
     assert!(probed[0] < 230, "probes turn the same step toward the text over white: {probed:?}");
 }
 
 #[test]
+fn a_chroma_cut_greys_glass_alike_whether_precomputed_or_per_pixel() {
+    let size = [128, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let surround = [230u8, 180, 60].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let centre = |cut: f32, larger: usize| {
+        let regions: Vec<_> = std::iter::once(region([16., 8., 96., 48.], [12.; 4]).with_contrast(LIGHT, [0.6, 1., cut, 0.]))
+            .chain((0..larger).map(|i| region([200., 0., 400., 400.], [8.; 4]).with_contrast(LIGHT, [0.6 + 0.01 * i as f32, 1., 0., 0.])))
+            .collect();
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, &regions, Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+        crate::layer_tests::page_bytes(&r, &surface)[((32 * size[0] + 64) * 4) as usize..][..3].to_vec()
+    };
+    let spread = |rgb: &[u8]| f32::from(rgb.iter().max().unwrap() - rgb.iter().min().unwrap());
+    let full = centre(0., 0);
+    let [precomputed, per_pixel] = [0, BODY_LAYERS].map(|larger| centre(0.65, larger));
+    assert!(spread(&precomputed) < 0.5 * spread(&full), "a cut keeps under half the colour: {precomputed:?} from {full:?}");
+    assert!(precomputed.iter().zip(&per_pixel).all(|(a, b)| a.abs_diff(*b) <= 2), "precomputed {precomputed:?}, per pixel {per_pixel:?}");
+}
+
+#[test]
 fn the_largest_unprobed_rules_are_the_ones_computed_at_blur_resolution() {
-    let panel = ([0.302748, 0.32, 0.32, -0.1635], [0.6, 1., 1., 0.]);
+    let panel = ([0.302748, 0.32, 0.32, -0.1635], [0.6, 2., 0., 0.]);
     let pill = (LIGHT, [0.6, 1., 0., 0.]);
     let regions = [
         region([0., 0., 400., 40.], [8.; 4]).with_contrast(pill.0, pill.1),
@@ -434,14 +457,14 @@ fn a_rule_keeps_its_body_slot_until_it_falls_out_of_the_largest_three() {
     assert_eq!(assign_body_slots(&mut slots, &mut first, true), [true; 3]);
     let mut second = [glass(0., 400., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 250., 0.63)];
     assert_eq!(assign_body_slots(&mut slots, &mut second, true), [false, false, true], "only the slot that changes rule is rebuilt");
-    assert_eq!(second.map(|r| r.contrast_options[1]), [2., 3., 1., 4.], "the evicted rule goes per pixel and the newcomer takes its slot");
+    assert_eq!(second.map(|r| r.contrast_options[1]), [3., 4., 1., 5.], "the evicted rule goes per pixel and the newcomer takes its slot");
     let mut repaint = Vec::new();
     repaint_changed_regions(&first.map(|r| (r, rect(&r))), &second.map(|r| (r, rect(&r))), &mut repaint);
     assert!(repaint.contains(&rect(&second[2])) && repaint.contains(&rect(&second[3])), "the glass whose body moved repaints: {repaint:?}");
     assert!(!repaint.contains(&rect(&second[0])) && !repaint.contains(&rect(&second[1])), "glass that kept its slot does not repaint: {repaint:?}");
     let mut third = [glass(0., 260., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 400., 0.63)];
     assert_eq!(assign_body_slots(&mut slots, &mut third, true), [false; 3], "a new order among the same three rebuilds nothing");
-    assert_eq!(third.map(|r| r.contrast_options[1]), [2., 3., 1., 4.]);
+    assert_eq!(third.map(|r| r.contrast_options[1]), [3., 4., 1., 5.]);
 }
 
 #[test]
@@ -495,7 +518,7 @@ fn a_body_computed_at_blur_resolution_matches_one_computed_per_pixel() {
     let size = [256, 128];
     let r = document(size);
     let surface = texture(&r, size);
-    let panel = region([64., 4., 128., 56.], [12.; 4]).with_contrast([0.302748, 0.32, 0.32, -0.1635], [0.6, 1., 1., 0.]);
+    let panel = region([64., 4., 128., 56.], [12.; 4]).with_contrast([0.302748, 0.32, 0.32, -0.1635], [0.6, 2., 0., 0.]);
     let larger = |falloff| region([0., 68., 256., 56.], [12.; 4]).with_contrast(LIGHT, [falloff, 1., 0., 0.]);
     let row = |regions: &[BackdropRegion]| {
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);

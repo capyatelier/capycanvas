@@ -1767,7 +1767,7 @@ mod tests {
 
     #[test]
     fn still_backdrop_regions_keep_the_glass_corner_shape_and_contrast() {
-        let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6,
+        let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, chroma_cut: 0.0,
             step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk, fixed: false }) };
         let backdrop = |shape, contrast| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape, contrast };
         let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle, None), backdrop(ShapeKind::Squircle, Some(contrast))], triangles: vec![] };

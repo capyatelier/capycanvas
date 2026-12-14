@@ -55,7 +55,7 @@ impl BackdropRegion {
     }
 
     fn stepped(&self) -> bool {
-        self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[2] == 0.
+        self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5
     }
 
     fn is_arc(&self) -> bool {
@@ -166,7 +166,7 @@ fn assign_body_slots(slots: &mut [Option<ContrastRule>; BODY_LAYERS], regions: &
     }
     for region in regions.iter_mut() {
         if let Some(slot) = slots.iter().position(|slot| *slot == Some([region.contrast, region.contrast_options])) {
-            region.contrast_options[1] = 2. + slot as f32;
+            region.contrast_options[1] = 3. + slot as f32;
         }
     }
     entered
@@ -722,7 +722,7 @@ impl BackdropBlur {
         let reprojection = self.reprojection.0;
         let bodies = (0..BODY_LAYERS).flat_map(|slot| match self.body_rules[slot] {
             Some([rule, mut options]) => {
-                options[1] = 2. + slot as f32;
+                options[1] = 3. + slot as f32;
                 [rule, options]
             }
             None => [[0.; 4]; 2],
@@ -774,7 +774,7 @@ impl BackdropBlur {
             let [xs, ys] = [lines(x, w, extent[0]), lines(y, h, extent[1])];
             let edge = |area: PixelRect| Edge { region: *region, area: [area.min_x(), area.min_y(), area.width(), area.height()].map(|v| v as f32) };
             let whole = PixelRect::new(xs[0], ys[0], xs[5], ys[5]);
-            let body = (region.contrast_options[1] >= 2.).then(|| (region.contrast_options[1] - 2.) as usize);
+            let body = (region.contrast_options[1] >= 3.).then(|| (region.contrast_options[1] - 3.) as usize);
             let rounded = region.shape[0] > 0. && region.shape[1] >= 1. && region.radii.iter().all(|r| *r >= 0.);
             let column = PixelRect::new(xs[2], ys[1], xs[3], ys[4]);
             let cross: Vec<PixelRect> = std::iter::once(column).chain(PixelRect::new(xs[1], ys[2], xs[4], ys[3]).subtract(column))

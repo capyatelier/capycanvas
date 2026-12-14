@@ -418,8 +418,8 @@ fn backdrop_to_output(sample: vec4<f32>, flags: u32) -> vec3<f32> {
     return linear_srgb_to_output(backdrop_to_linear_srgb(sample, flags), 1.0).rgb;
 }
 
-fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
-    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.y, glass_contrast_limit(rule, options.z));
+fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec4<f32>, p: vec2<f32>) -> vec4<f32> {
+    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.w, options.y, glass_contrast_limit(rule, options.z));
     return vec4<f32>(dither_8bit_rgb(linear_srgb_to_output(body, 1.0).rgb, p), 1.0);
 }
 
@@ -1069,7 +1069,7 @@ struct VertexOut {
     @location(4) clip_p: vec2<f32>,
     @location(5) @interpolate(flat) clip_packed: vec3<u32>,
     @location(6) @interpolate(flat) contrast: vec4<f32>,
-    @location(7) @interpolate(flat) contrast_options: vec3<f32>,
+    @location(7) @interpolate(flat) contrast_options: vec4<f32>,
 };
 
 const CONTRAST_TAP_STRIDE: f32 = 8.0;
@@ -1081,7 +1081,7 @@ fn backdrop_uv(pixel: vec2<f32>) -> vec2<f32> {
 }
 
 fn contrast_direction(inst: GlassInstance, flags: u32) -> f32 {
-    let fixed = glass_contrast_fixed_direction(inst.contrast, inst.contrast_options.z);
+    let fixed = glass_contrast_fixed_direction(inst.contrast, inst.contrast_options.y);
     if fixed != 0.0 || inst.contrast.w == 0.0 {
         return fixed;
     }
@@ -1161,7 +1161,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         shape_local(pixel, inst.clip_rect),
         pack_shape(inst.clip_rect, inst.clip_radii),
         inst.contrast,
-        vec3<f32>(inst.contrast_options.x, direction, inst.contrast_options.w),
+        vec4<f32>(inst.contrast_options.x, direction, inst.contrast_options.w, inst.contrast_options.z),
     );
 }
 

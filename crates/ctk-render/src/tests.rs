@@ -2504,7 +2504,7 @@ fn glass_composes_real_p3_samples_in_each_surface_working_space() {
 
 
 fn contrast(ink: f32, side: ctk_scene::ContrastSide, step: Option<(f32, ctk_scene::StepDirection)>) -> ctk_scene::GlassContrast {
-    ctk_scene::GlassContrast { ink, side, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6,
+    ctk_scene::GlassContrast { ink, side, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, chroma_cut: 0.0,
         step: step.map(|(magnitude, prefer)| ctk_scene::ContrastStep { magnitude, prefer, fixed: false }) }
 }
 
@@ -2542,6 +2542,29 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
         let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
         assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "{sample:?} under {rule:?}: {got:?}, want {want:?}");
     }
+}
+
+#[test]
+fn contrast_glass_keeps_only_its_share_of_the_backdrop_colour() {
+    use ctk_scene::ContrastSide::*;
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    queue.write_texture(blur.as_image_copy(), &[230, 180, 60, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
+    let mut spread = |chroma_cut: f32| {
+        let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+        let rule = ctk_scene::GlassContrast { chroma_cut, ..contrast(0.302748, Lighter, None) };
+        list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::MovingOwnsBlur, [0.5, 0.5, 0.5, 1.], rule));
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+        let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+        f32::from(got[..3].iter().max().unwrap() - got[..3].iter().min().unwrap())
+    };
+    let [full, cut] = [spread(0.), spread(0.65)];
+    assert!(full > 150. && cut < 0.5 * full, "a cut keeps under half the colour: {cut} of {full}");
 }
 
 #[test]
