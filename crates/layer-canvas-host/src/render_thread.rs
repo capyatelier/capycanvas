@@ -2820,7 +2820,7 @@ impl Worker {
                 }
             };
             if queued.is_none() {
-                self.settle_ink(!pending_frames.is_empty());
+                self.settle(!pending_frames.is_empty());
                 let canvas_present = self.pending_present && self.renderer.has_presentable_frame();
                 let chrome_present = self.chrome_unshown() && (self.geometry_changed || self.presents_chrome_alone());
                 if canvas_present || chrome_present {
@@ -3459,7 +3459,7 @@ impl Worker {
             else if self.child.watching_display() { Some(stamp.after(SCREEN_CHECK_DELAY)) }
             else { None };
         screen.into_iter().chain(self.color_deadline()).chain(self.chrome_quiet_deadline(stamp))
-            .chain(self.ink_settle_deadline().map(|due| stamp.ns(due))).min()
+            .chain(self.ink_settle_deadline().into_iter().chain(self.glass_settle_deadline()).map(|due| stamp.ns(due))).min()
     }
     fn publish_presented(&mut self, report: &FrameReport) -> bool {
         let showing = self.renderer.showing_drawing();
@@ -3515,7 +3515,7 @@ impl Worker {
         let demand = WgpuRasterizer::host_demand(outlook, stamp);
         let renderer_settled = demand != FrameDemand::Work && !settling && self.renderer.settled();
         let settled = renderer_settled
-            && (self.hidden || !self.pending_present && !self.chrome_unshown() && !self.chrome.changed() && self.geometry_hold.is_none());
+            && (self.hidden || !self.pending_present && !self.presenter.backdrop_settling() && !self.chrome_unshown() && !self.chrome.changed() && self.geometry_hold.is_none());
         report.settled.store(settled, Ordering::Release);
         if !report.renderer_settled.swap(renderer_settled, Ordering::AcqRel) && renderer_settled {
             wake_canvas(&self.wake, &self.presented_chrome);
@@ -3919,12 +3919,20 @@ impl Worker {
             .then_some(self.presented_at?).map(|presented| presented + INK_SETTLE)
     }
 
-    fn settle_ink(&mut self, frames_pending: bool) {
-        if !frames_pending && !self.pending_present && !self.chrome_unshown()
-            && self.ink_settle_deadline().is_some_and(|due| due <= web_time::Instant::now()) {
+    fn glass_settle_deadline(&self) -> Option<web_time::Instant> {
+        self.presenter.backdrop_settling().then_some(self.presented_at?).map(|presented| presented + self.canvas_quiet_after())
+    }
+
+    fn settle(&mut self, frames_pending: bool) {
+        if frames_pending || self.pending_present {
+            return;
+        }
+        let now = web_time::Instant::now();
+        if !self.chrome_unshown() && self.ink_settle_deadline().is_some_and(|due| due <= now) {
             self.presentation.settle();
             self.pending_present = true;
         }
+        self.pending_present |= self.glass_settle_deadline().is_some_and(|due| due <= now);
     }
 
     fn presents_chrome_alone(&self) -> bool {
@@ -4320,7 +4328,6 @@ impl Worker {
                 });
                 if presented {
                     self.presented_view = Some(camera);
-                    self.presented_at = Some(web_time::Instant::now());
                 } else {
                     self.surface_configured = false;
                     self.shown_chrome = 0;
@@ -4372,7 +4379,10 @@ impl Worker {
             timing.end(&self.renderer);
         }
         self.pending_present = !presented || (self.launch_frame.waiting() && self.last_view.is_some());
-        if presented { self.geometry_changed = false; }
+        if presented {
+            self.geometry_changed = false;
+            self.presented_at = Some(web_time::Instant::now());
+        }
         self.renderer.after_present();
         self.present_navigator()?;
         Ok(())

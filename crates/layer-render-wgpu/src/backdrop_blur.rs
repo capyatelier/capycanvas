@@ -567,7 +567,11 @@ impl BackdropBlur {
     }
 
     pub fn needs_refresh(&self) -> bool {
-        !self.hold && (!self.held.is_empty() || self.moving)
+        !self.hold && !self.held.is_empty()
+    }
+
+    pub fn settling(&self) -> bool {
+        !self.hold && self.moving
     }
 
     pub fn solid(&self) -> &[PixelRect] {

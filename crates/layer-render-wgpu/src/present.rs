@@ -1353,6 +1353,10 @@ impl ViewportPresenter {
         self.backdrop.as_ref().map_or([0; 2], |b| b.frames())
     }
 
+    pub fn backdrop_settling(&self) -> bool {
+        self.backdrop.as_ref().is_some_and(crate::backdrop_blur::BackdropBlur::settling)
+    }
+
     pub fn surface_color(&self) -> SdrSurfaceColor { self.color }
 
     pub fn cached_backdrop(&self) -> Option<(&wgpu::Texture, layer_core::Affine, SdrSurfaceColor)> {
