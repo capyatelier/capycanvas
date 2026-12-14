@@ -1073,6 +1073,25 @@ fn procreate_size_sits_within_its_saved_range() {
 }
 
 #[test]
+fn procreate_flow_keeps_its_own_graph_under_any_straight_overall_curve_and_flow_above_full() {
+    const STRAIGHT_THREE: &[(f64, f64)] = &[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)];
+    const STRAIGHT_TWO: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
+    const TRANSFER: &[(f64, f64)] = &[(0.0, 0.0), (0.478, 0.326), (1.0, 1.0)];
+    let three_point = procreate_brush_with_curves(
+        vec![("dynamicsPressureOpacityTransfer", 1.0)],
+        &[("dynamicsPressureOverall", STRAIGHT_THREE), ("dynamicsPressureTransferModulationCurve", TRANSFER)],
+        &[],
+    );
+    assert!((pressure_response(&three_point, layer_core::BrushTarget::Flow, 0.478) - 0.326).abs() < 0.02);
+    let above_full = procreate_brush_with_curves(
+        vec![("dynamicsPressureOpacityTransfer", 1.5)],
+        &[("dynamicsPressureOverall", STRAIGHT_TWO), ("dynamicsPressureTransferModulationCurve", TRANSFER)],
+        &[],
+    );
+    assert!((pressure_response(&above_full, layer_core::BrushTarget::Flow, 0.478) - 0.326).abs() < 0.02);
+}
+
+#[test]
 fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() {
     use layer_core::BrushTarget::{Diameter, Flow, Opacity};
     const STRAIGHT: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
