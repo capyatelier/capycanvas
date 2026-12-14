@@ -454,6 +454,7 @@ documents-import-report-close-match-black-white = Black & White adjustment (clos
 documents-import-report-close-match-photo-filter = Photo Filter adjustment (close match)
 documents-import-report-close-match-gradient-map = Gradient Map adjustment (close match)
 documents-import-report-close-match-selective-color = Selective Color adjustment (close match)
+documents-import-report-close-match-blend = Blend mode (close match)
 documents-import-report-adjustment-clamped = Adjustment values clamped
 documents-import-report-damaged-salvaged = Damaged file salvaged from flattened image
 documents-import-extra-layer-comps = { $count ->

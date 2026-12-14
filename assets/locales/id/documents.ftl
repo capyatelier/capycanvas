@@ -594,6 +594,7 @@ documents-import-report-close-match-black-white = Penyesuaian Hitam & Putih (ham
 documents-import-report-close-match-photo-filter = Penyesuaian Filter foto (hampir sama)
 documents-import-report-close-match-gradient-map = Penyesuaian Peta Gradasi (hampir sama)
 documents-import-report-close-match-selective-color = Penyesuaian Warna selektif (hampir sama)
+documents-import-report-close-match-blend = Mode campuran (hampir sama)
 documents-import-report-adjustment-clamped = Nilai penyesuaian dibatasi
 documents-import-report-damaged-salvaged = File rusak diselamatkan dari gambar rata
 documents-import-extra-layer-comps = { $count } komposisi lapisan

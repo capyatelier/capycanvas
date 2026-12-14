@@ -454,6 +454,7 @@ documents-import-report-close-match-black-white = Schwarzweiß (nahe Annäherung
 documents-import-report-close-match-photo-filter = Fotofilter (nahe Annäherung)
 documents-import-report-close-match-gradient-map = Verlaufsumsetzung (nahe Annäherung)
 documents-import-report-close-match-selective-color = Selektive Farbkorrektur (nahe Annäherung)
+documents-import-report-close-match-blend = Mischmodus (nahe Annäherung)
 documents-import-report-adjustment-clamped = Korrekturwerte begrenzt
 documents-import-report-damaged-salvaged = Beschädigte Datei aus reduziertem Bild wiederhergestellt
 documents-import-extra-layer-comps = { $count ->

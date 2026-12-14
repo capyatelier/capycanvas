@@ -12,7 +12,7 @@ use crate::{
     },
     report::SavedComposite,
 };
-use layer_core::color::{ColorProfile, ProfileChannels, RgbSpace};
+use layer_core::{LayerBlend, color::{ColorProfile, ProfileChannels, RgbSpace}};
 use psd_format::{
     BlendMode, BlendingRanges, ColorMode, Compression, Descriptor, Header, ImageData, ImageResource,
     LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData, PsdFile, Rect,
@@ -278,6 +278,13 @@ impl<R: Read + Seek> Builder<'_, R> {
             blocks.extend([TaggedBlock::transparency_shapes(false), TaggedBlock::fill_opacity(opacity)]);
             opacity = 255;
         }
+        let close_match = match blend {
+            BlendMode::Hue => Some(LayerBlend::Hue),
+            BlendMode::Saturation => Some(LayerBlend::Saturation),
+            BlendMode::HardMix => Some(LayerBlend::HardMix),
+            _ => None,
+        };
+        extras.extend(close_match.map(ClipLayerExtra::CloseMatchBlend));
         let mut rec = record(&name, decoded.rect, channels, blend, opacity, flags, blocks);
         rec.clipping = u8::from(clipped);
         rec.mask = mask;

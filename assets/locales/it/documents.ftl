@@ -451,6 +451,7 @@ documents-import-report-close-match-black-white = Regolazione Bianco e nero (cor
 documents-import-report-close-match-photo-filter = Regolazione Filtro fotografico (corrispondenza vicina)
 documents-import-report-close-match-gradient-map = Regolazione Mappa sfumatura (corrispondenza vicina)
 documents-import-report-close-match-selective-color = Regolazione Correzione colore selettiva (corrispondenza vicina)
+documents-import-report-close-match-blend = Metodo di fusione (corrispondenza vicina)
 documents-import-report-adjustment-clamped = Valori di regolazione limitati
 documents-import-report-damaged-salvaged = File danneggiato recuperato dall’immagine unita
 documents-import-extra-layer-comps = { $count ->

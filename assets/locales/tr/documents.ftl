@@ -448,6 +448,7 @@ documents-import-report-close-match-black-white = Siyah beyaz ayarlaması (yakı
 documents-import-report-close-match-photo-filter = Fotoğraf filtresi ayarlaması (yakın eşleşme)
 documents-import-report-close-match-gradient-map = Gradyan haritası ayarlaması (yakın eşleşme)
 documents-import-report-close-match-selective-color = Seçici renk ayarlaması (yakın eşleşme)
+documents-import-report-close-match-blend = Karışım modu (yakın eşleşme)
 documents-import-report-adjustment-clamped = Ayarlama değerleri sınırlandı
 documents-import-report-damaged-salvaged = Hasarlı dosya düzleştirilmiş görüntüden kurtarıldı
 documents-import-extra-layer-comps = { $count } katman kompozisyonu

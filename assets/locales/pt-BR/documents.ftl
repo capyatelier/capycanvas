@@ -454,6 +454,7 @@ documents-import-report-close-match-black-white = Ajuste Preto e branco (aproxim
 documents-import-report-close-match-photo-filter = Ajuste Filtro fotográfico (aproximado)
 documents-import-report-close-match-gradient-map = Ajuste Mapa de degradê (aproximado)
 documents-import-report-close-match-selective-color = Ajuste Cor seletiva (aproximado)
+documents-import-report-close-match-blend = Modo de mesclagem (aproximado)
 documents-import-report-adjustment-clamped = Valores de ajuste limitados
 documents-import-report-damaged-salvaged = Arquivo danificado recuperado da imagem achatada
 documents-import-extra-layer-comps = { $count ->

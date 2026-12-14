@@ -448,6 +448,7 @@ documents-import-report-close-match-black-white = 黑白調整（近似符合）
 documents-import-report-close-match-photo-filter = 相片濾鏡調整（近似符合）
 documents-import-report-close-match-gradient-map = 漸層對應調整（近似符合）
 documents-import-report-close-match-selective-color = 選取顏色調整（近似符合）
+documents-import-report-close-match-blend = 混合模式（近似符合）
 documents-import-report-adjustment-clamped = 調整數值已限幅
 documents-import-report-damaged-salvaged = 已從平面化影像救回損毀檔案
 documents-import-extra-layer-comps = { $count } 個圖層複合

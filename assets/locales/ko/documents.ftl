@@ -449,6 +449,7 @@ documents-import-report-close-match-black-white = 흑백 조정(근사 일치)
 documents-import-report-close-match-photo-filter = 포토 필터 조정(근사 일치)
 documents-import-report-close-match-gradient-map = 그레이디언트 맵 조정(근사 일치)
 documents-import-report-close-match-selective-color = 선택 색상 조정(근사 일치)
+documents-import-report-close-match-blend = 혼합 모드(근사 일치)
 documents-import-report-adjustment-clamped = 조정 값 범위 제한됨
 documents-import-report-damaged-salvaged = 병합된 이미지에서 손상된 파일 복구됨
 documents-import-extra-layer-comps = 레이어 구성 { $count }개

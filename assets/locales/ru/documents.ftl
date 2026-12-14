@@ -456,6 +456,7 @@ documents-import-report-close-match-black-white = Чёрно-белый (бли�
 documents-import-report-close-match-photo-filter = Фотофильтр (близкое совпадение)
 documents-import-report-close-match-gradient-map = Карта градиента (близкое совпадение)
 documents-import-report-close-match-selective-color = Выборочная коррекция цвета (близкое совпадение)
+documents-import-report-close-match-blend = Режим наложения (близкое совпадение)
 documents-import-report-adjustment-clamped = Значения коррекции ограничены
 documents-import-report-damaged-salvaged = Повреждённый файл восстановлен из сведённого изображения
 documents-import-extra-layer-comps = композиций слоёв: { $count }

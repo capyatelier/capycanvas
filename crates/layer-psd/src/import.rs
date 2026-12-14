@@ -1943,6 +1943,7 @@ impl TreeBuildContext<'_> {
                     | ClipLayerExtra::DamagedAreas
                     | ClipLayerExtra::FrameWithoutPixels
                     | ClipLayerExtra::Draft
+                    | ClipLayerExtra::CloseMatchBlend(_)
                     | ClipLayerExtra::Strokes(_) => None,
                 };
                 if let Some(kind) = skip_kind {
@@ -2696,6 +2697,9 @@ impl TreeBuildContext<'_> {
                 ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 ClipLayerExtra::Draft => Some(ReportKind::DraftLayerShown),
                 ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
+                ClipLayerExtra::CloseMatchBlend(blend) => Some(ReportKind::CloseMatchBlend {
+                    blend: blend_display_name(*blend).to_string(),
+                }),
                 _ => None,
             };
             if let Some(kind) = kind {

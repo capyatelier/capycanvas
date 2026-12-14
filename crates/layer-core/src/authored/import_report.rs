@@ -213,6 +213,9 @@ pub enum ImportReportKind {
     CloseMatchPhotoFilter,
     CloseMatchGradientMap,
     CloseMatchSelectiveColor,
+    CloseMatchBlend {
+        blend: String,
+    },
     AdjustmentRangeClamped {
         adjustment: String,
     },
@@ -291,6 +294,7 @@ impl ImportReportKind {
             | Self::CloseMatchPhotoFilter
             | Self::CloseMatchGradientMap
             | Self::CloseMatchSelectiveColor
+            | Self::CloseMatchBlend { .. }
             | Self::AdjustmentRangeClamped { .. }
             | Self::DamagedLayersSalvaged
             | Self::ToneAsPixels
@@ -302,6 +306,9 @@ impl ImportReportKind {
     pub fn bounded(self) -> Self {
         match self {
             Self::FillOpacitySpecialBlend { blend } => Self::FillOpacitySpecialBlend {
+                blend: bound_report_string(&blend),
+            },
+            Self::CloseMatchBlend { blend } => Self::CloseMatchBlend {
                 blend: bound_report_string(&blend),
             },
             Self::UnsupportedAdjustment { key } => Self::UnsupportedAdjustment {
@@ -352,7 +359,9 @@ impl ImportReportKind {
             }
         };
         match self {
-            Self::FillOpacitySpecialBlend { blend } => check(blend, "Import report blend name"),
+            Self::FillOpacitySpecialBlend { blend } | Self::CloseMatchBlend { blend } => {
+                check(blend, "Import report blend name")
+            }
             Self::UnsupportedAdjustment { key }
             | Self::UnsupportedFillWithoutPixels { key }
             | Self::UnrecognizedLayerData { key }
@@ -591,6 +600,10 @@ impl ImportReportKind {
             Self::CloseMatchSelectiveColor => {
                 map.insert("kind".into(), "close_match_selective_color".into());
             }
+            Self::CloseMatchBlend { blend } => {
+                map.insert("kind".into(), "close_match_blend".into());
+                map.insert("blend".into(), blend.clone().into());
+            }
             Self::AdjustmentRangeClamped { adjustment } => {
                 map.insert("kind".into(), "adjustment_range_clamped".into());
                 map.insert("adjustment".into(), adjustment.clone().into());
@@ -720,6 +733,9 @@ impl ImportReportKind {
             "close_match_photo_filter" => Self::CloseMatchPhotoFilter,
             "close_match_gradient_map" => Self::CloseMatchGradientMap,
             "close_match_selective_color" => Self::CloseMatchSelectiveColor,
+            "close_match_blend" => Self::CloseMatchBlend {
+                blend: req_str("blend")?,
+            },
             "adjustment_range_clamped" => Self::AdjustmentRangeClamped {
                 adjustment: req_str("adjustment")?,
             },
@@ -1821,6 +1837,7 @@ mod tests {
             (ImportReportKind::CloseMatchPhotoFilter, "close_match_photo_filter"),
             (ImportReportKind::CloseMatchGradientMap, "close_match_gradient_map"),
             (ImportReportKind::CloseMatchSelectiveColor, "close_match_selective_color"),
+            (ImportReportKind::CloseMatchBlend { blend: "Hue".into() }, "close_match_blend"),
         ] {
             let mut map = Map::new();
             kind.encode_into(&mut map);

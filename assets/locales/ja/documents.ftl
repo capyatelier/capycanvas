@@ -449,6 +449,7 @@ documents-import-report-close-match-black-white = 白黒調整（近似）
 documents-import-report-close-match-photo-filter = レンズフィルター調整（近似）
 documents-import-report-close-match-gradient-map = グラデーションマップ調整（近似）
 documents-import-report-close-match-selective-color = 特定色域の補正（近似）
+documents-import-report-close-match-blend = 描画モード（近似）
 documents-import-report-adjustment-clamped = 調整値を範囲内に制限
 documents-import-report-damaged-salvaged = 破損ファイルを統合画像から復元
 documents-import-extra-layer-comps = レイヤーカンプ { $count }

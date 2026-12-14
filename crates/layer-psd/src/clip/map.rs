@@ -12,7 +12,7 @@ use crate::{
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::{
-    BlendSpace,
+    BlendSpace, LayerBlend,
     raster::TILE_SIZE,
     color::{
         ColorProfile, DocumentColor, RgbSpace, SampleDepth,
@@ -66,6 +66,7 @@ pub enum ClipLayerExtra {
     TransformedWithoutPixels,
     UnsupportedAdjustment(&'static str),
     Strokes(ClipStrokes),
+    CloseMatchBlend(LayerBlend),
 }
 
 pub struct BuiltClipPsd {

@@ -132,6 +132,25 @@ fn premultiplied_pixels_import_unpremultiplied_with_layer_settings() {
 }
 
 #[test]
+fn hue_saturation_and_hard_mix_layers_are_reported_as_close_matches() {
+    let modes = [(15, "Hue"), (16, "Saturation"), (20, "Hard Mix"), (13, "Color"), (11, "Overlay")];
+    let uuids: Vec<String> = (1..=modes.len()).map(|n| format!("B0000000-0000-0000-0000-00000000000{n}")).collect();
+    let items = modes.iter().zip(&uuids).map(|((mode, name), uuid)| {
+        let mut item = layer(uuid, name, vec![solid_tile(0, 0, (8, 8), [64, 32, 0, 255])]);
+        item.fields = vec![("blend", Value::Int(*mode))];
+        TestItem::Layer(item)
+    }).collect();
+    let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, items)));
+    let mut close: Vec<_> = outcome.report.items.iter().filter_map(|item| match &item.kind {
+        ReportKind::CloseMatchBlend { blend } => Some((item.layer_name.clone()?, blend.clone())),
+        _ => None,
+    }).collect();
+    close.sort();
+    assert_eq!(close, [("Hard Mix", "Hard Mix"), ("Hue", "Hue"), ("Saturation", "Saturation")].map(|(layer, blend)| (layer.to_string(), blend.to_string())));
+    assert_eq!(occurrence(&outcome, "Saturation").blend, LayerBlend::Saturation);
+}
+
+#[test]
 fn groups_masks_and_text_layers_keep_their_structure_and_report_text() {
     let mut masked = layer(INK, "Masked", vec![solid_tile(0, 0, (16, 8), [0, 0, 255, 255])]);
     masked.mask = Some((MASK.into(), vec![TestTile { col: 0, row: 0, stored: [0u8; 128].to_vec() }], false));

@@ -575,6 +575,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_GRADIENT_MAP),
             String::new(),
         ),
+        ImportReportKind::CloseMatchBlend { blend } => (
+            "close_match_blend".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_BLEND),
+            blend.clone(),
+        ),
         ImportReportKind::CloseMatchSelectiveColor => (
             "close_match_selective_color".into(),
             t(MessageId::DOCUMENTS_IMPORT_REPORT_CLOSE_MATCH_SELECTIVE_COLOR),

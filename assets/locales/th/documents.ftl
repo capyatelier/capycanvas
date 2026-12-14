@@ -445,6 +445,7 @@ documents-import-report-close-match-black-white = การปรับแต่
 documents-import-report-close-match-photo-filter = การปรับแต่ง Photo Filter (ใกล้เคียง)
 documents-import-report-close-match-gradient-map = การปรับแต่ง Gradient Map (ใกล้เคียง)
 documents-import-report-close-match-selective-color = การปรับแต่ง Selective Color (ใกล้เคียง)
+documents-import-report-close-match-blend = โหมดผสม (ใกล้เคียง)
 documents-import-report-adjustment-clamped = จำกัดช่วงค่าการปรับแต่ง
 documents-import-report-damaged-salvaged = กู้ไฟล์ที่เสียหายจากภาพที่รวมเลเยอร์
 documents-import-extra-layer-comps = คอมป์เลเยอร์ { $count } รายการ

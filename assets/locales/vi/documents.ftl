@@ -448,6 +448,7 @@ documents-import-report-close-match-black-white = Điều chỉnh Đen trắng (
 documents-import-report-close-match-photo-filter = Điều chỉnh Bộ lọc ảnh (gần khớp)
 documents-import-report-close-match-gradient-map = Điều chỉnh Ánh xạ chuyển màu (gần khớp)
 documents-import-report-close-match-selective-color = Điều chỉnh Màu chọn lọc (gần khớp)
+documents-import-report-close-match-blend = Chế độ hòa trộn (gần khớp)
 documents-import-report-adjustment-clamped = Giá trị điều chỉnh đã được giới hạn
 documents-import-report-damaged-salvaged = Đã khôi phục tệp hỏng từ ảnh đã gộp
 documents-import-extra-layer-comps = { $count } bố cục lớp
