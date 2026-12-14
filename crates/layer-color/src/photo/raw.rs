@@ -16,6 +16,10 @@ const MAX_TABLE_READS: usize = 64;
 const MAX_WALK_BYTES: usize = 1 << 20;
 const WINDOW_BYTES: usize = 8192;
 
+const TAG_NEW_SUBFILE_TYPE: u16 = 0x00FE;
+const TAG_SUBFILE_TYPE: u16 = 0x00FF;
+const TAG_IMAGE_WIDTH: u16 = 0x0100;
+const TAG_IMAGE_LENGTH: u16 = 0x0101;
 const TAG_PHOTOMETRIC_INTERPRETATION: u16 = 0x0106;
 const TAG_SUB_IFDS: u16 = 0x014A;
 const TAG_CFA_REPEAT_PATTERN_DIM: u16 = 0x828D;
@@ -29,12 +33,21 @@ const TYPE_IFD: u16 = 13;
 const TYPE_LONG8: u16 = 16;
 const TYPE_IFD8: u16 = 18;
 
+const PHOTOMETRIC_TRANSPARENCY_MASK: u32 = 4;
 const PHOTOMETRIC_CFA: u32 = 32803;
 const PHOTOMETRIC_LINEAR_RAW: u32 = 34892;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct TiffPage {
+    pub offset: u64,
+    pub first_ifd: u64,
+    pub little: bool,
+    pub big: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum TiffScan {
-    Plain,
+    Plain(TiffPage),
     CameraRaw,
     MultiPage,
     Inconclusive,
@@ -66,7 +79,7 @@ pub(super) fn scan_tiff(
     let end = input.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
     let length = end.saturating_sub(origin);
     let scan = scan_raw_tiff(input, origin, length, cancelled)?;
-    if scan == TiffScan::Plain {
+    if matches!(scan, TiffScan::Plain(_)) {
         input.seek(SeekFrom::Start(origin)).map_err(|e| e.to_string())?;
     }
     Ok(scan)
@@ -224,16 +237,15 @@ fn read_exact_cancellable(
     Ok(())
 }
 
-fn is_raw_photometric(little: bool, ty: u16, count: u64, raw_val: &[u8]) -> bool {
+fn read_u32_tag(little: bool, ty: u16, count: u64, raw_val: &[u8]) -> Option<u32> {
     if count != 1 {
-        return false;
+        return None;
     }
-    let value = match ty {
-        exif::SHORT => u32::from(exif::read_u16(little, &raw_val[..2])),
-        exif::LONG => exif::read_u32(little, &raw_val[..4]),
-        _ => return false,
-    };
-    matches!(value, PHOTOMETRIC_CFA | PHOTOMETRIC_LINEAR_RAW)
+    match ty {
+        exif::SHORT => Some(u32::from(exif::read_u16(little, &raw_val[..2]))),
+        exif::LONG => Some(exif::read_u32(little, &raw_val[..4])),
+        _ => None,
+    }
 }
 
 fn is_canon_raw_tag(tag: u16, ty: u16, count: u64) -> bool {
@@ -294,15 +306,13 @@ fn scan_raw_tiff(
     let mut stack = vec![(first_ifd, 0usize)];
     let mut seen = HashSet::from([first_ifd]);
     let mut visited_count = 0usize;
-    let mut top_level_pages = 0usize;
+    let mut top_real_pages = 0usize;
+    let mut first_top_real = None;
     let mut edges_queued = 1usize;
 
     while let Some((offset, depth)) = stack.pop() {
         check_cancel(cancelled)?;
-        if depth == 0 {
-            top_level_pages += 1;
-        }
-        let extra_page = depth == 0 && top_level_pages >= 2;
+        let extra_page = depth == 0 && top_real_pages >= 2;
         visited_count += 1;
         if visited_count > MAX_DIRECTORIES {
             return Ok(if extra_page { TiffScan::MultiPage } else { TiffScan::Inconclusive });
@@ -338,8 +348,11 @@ fn scan_raw_tiff(
         };
         let (table, next_bytes) = body.split_at(body_bytes - next_size);
 
-        let (mut has_photometric, mut has_cfa_dim, mut has_cfa_pattern, mut seen_subifds, mut inconclusive) =
-            (false, false, false, false, false);
+        let (mut has_photometric, mut is_mask_photometric, mut has_cfa_dim, mut has_cfa_pattern) =
+            (false, false, false, false);
+        let (mut has_width, mut has_length, mut seen_subifds, mut inconclusive) =
+            (false, false, false, false);
+        let (mut new_subfile_type, mut old_subfile_type) = (None, None);
         let mut subifds = Vec::new();
         for entry in table.chunks_exact(entry_size) {
             check_cancel(cancelled)?;
@@ -353,10 +366,27 @@ fn scan_raw_tiff(
             if (tag == TAG_DNG_VERSION && ty == exif::BYTE && count == 4) || is_canon_raw_tag(tag, ty, count) {
                 return Ok(TiffScan::CameraRaw);
             }
+            if tag == TAG_NEW_SUBFILE_TYPE {
+                new_subfile_type = read_u32_tag(little, ty, count, raw_val);
+            }
+            if tag == TAG_SUBFILE_TYPE && ty == exif::SHORT && count == 1 {
+                old_subfile_type = Some(exif::read_u16(little, &raw_val[..2]));
+            }
+            if tag == TAG_IMAGE_WIDTH && count == 1 {
+                has_width = true;
+            }
+            if tag == TAG_IMAGE_LENGTH && count == 1 {
+                has_length = true;
+            }
             if tag == TAG_PHOTOMETRIC_INTERPRETATION {
                 has_photometric = true;
-                if is_raw_photometric(little, ty, count, raw_val) {
-                    return Ok(TiffScan::CameraRaw);
+                if let Some(value) = read_u32_tag(little, ty, count, raw_val) {
+                    if matches!(value, PHOTOMETRIC_CFA | PHOTOMETRIC_LINEAR_RAW) {
+                        return Ok(TiffScan::CameraRaw);
+                    }
+                    if value == PHOTOMETRIC_TRANSPARENCY_MASK {
+                        is_mask_photometric = true;
+                    }
                 }
             }
             if tag == TAG_CFA_REPEAT_PATTERN_DIM && ty == exif::SHORT && count == 2 {
@@ -390,6 +420,15 @@ fn scan_raw_tiff(
         if inconclusive {
             return Ok(TiffScan::Inconclusive);
         }
+        if depth == 0 {
+            let auxiliary = new_subfile_type.is_some_and(|v| v & 0x5 != 0)
+                || (new_subfile_type.is_none() && old_subfile_type == Some(2))
+                || is_mask_photometric;
+            if !auxiliary && has_width && has_length {
+                top_real_pages += 1;
+                first_top_real.get_or_insert(offset);
+            }
+        }
 
         let next_ifd = if big {
             exif::read_u64(little, next_bytes)
@@ -399,7 +438,7 @@ fn scan_raw_tiff(
         if next_ifd != 0 && seen.insert(next_ifd) {
             edges_queued += 1;
             if edges_queued > MAX_EDGES {
-                return Ok(if depth == 0 && top_level_pages >= 2 { TiffScan::MultiPage } else { TiffScan::Inconclusive });
+                return Ok(if depth == 0 && top_real_pages >= 2 { TiffScan::MultiPage } else { TiffScan::Inconclusive });
             }
             stack.push((next_ifd, depth));
         }
@@ -414,5 +453,9 @@ fn scan_raw_tiff(
         }
     }
 
-    Ok(TiffScan::Plain)
+    match (top_real_pages, first_top_real) {
+        (1, Some(offset)) => Ok(TiffScan::Plain(TiffPage { offset, first_ifd, little, big })),
+        (2.., _) => Ok(TiffScan::MultiPage),
+        _ => Ok(TiffScan::Inconclusive),
+    }
 }

@@ -193,6 +193,12 @@ impl TiffBuilder {
         out
     }
 
+    fn inline_u32(&self, v: u32) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&self.u32_bytes(v));
+        out
+    }
+
     fn inline_offset(&self, v: u64) -> [u8; 8] {
         let mut out = [0u8; 8];
         if self.big {
@@ -745,4 +751,94 @@ fn dng_and_camera_raw_tiffs_are_refused_before_generic_tiff_decode() {
     assert!(chain_inner.reads <= 4 && chain_inner.seeks <= 4,
         "64-dir chain did too much I/O: reads={} seeks={} bytes={}",
         chain_inner.reads, chain_inner.seeks, chain_inner.bytes);
+}
+
+#[test]
+fn single_page_tiff_skips_preview_and_mask_ifds_while_refusing_real_multipage() {
+    let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(1 << 30));
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let push = |t: &mut TiffBuilder, w: u32, h: u32, px: u8, photo: u16, comp: u16, extra: &[(u16, u16, u64, [u8; 8])], next: u64| {
+        let strip = t.push_data(&vec![px; (w * h) as usize]);
+        let mut e = vec![
+            (256u16, 4u16, 1u64, t.inline_u32(w)), (257, 4, 1, t.inline_u32(h)),
+            (258, 3, 1, t.inline_u16(8)), (259, 3, 1, t.inline_u16(comp)),
+            (262, 3, 1, t.inline_u16(photo)), (273, 4, 1, t.inline_u32(strip as u32)),
+            (278, 4, 1, t.inline_u32(h)), (279, 4, 1, t.inline_u32(w * h)),
+        ];
+        e.extend_from_slice(extra);
+        e.sort_by_key(|x| x.0);
+        t.push_ifd(&e, next)
+    };
+    let build = |big: bool, be: bool, f: &dyn Fn(&mut TiffBuilder) -> u64| {
+        let mut t = TiffBuilder::new(big, be);
+        let root = f(&mut t);
+        t.patch_first_ifd(root);
+        t.into_vec()
+    };
+    let check_opens = |label: &str, bytes: &[u8], px: u8| {
+        let photo = read_photo_detailed(Cursor::new(bytes), limits).unwrap_or_else(|e| panic!("{label}: read_photo: {e}"));
+        assert_eq!((photo.source.extent, rows(&photo.source)[0][0]), ([6, 4], px), "{label}");
+        let preview = read_photo_preview(Cursor::new(bytes), limits, 512, &cancel).unwrap_or_else(|e| panic!("{label}: preview: {e}"));
+        assert_eq!(preview.extent, [6, 4], "{label}: preview");
+        photo
+    };
+
+    let main_then_aux = build(false, false, &|t| {
+        let mask = push(t, 6, 4, 255, 4, 1, &[(254, 4, 1, t.inline_u32(4))], 0);
+        let thumb = push(t, 2, 1, 10, 1, 1, &[(254, 4, 1, t.inline_u32(1))], mask);
+        push(t, 6, 4, 200, 1, 1, &[(254, 4, 1, t.inline_u32(0))], thumb)
+    });
+    check_opens("main-then-thumb-and-mask", &main_then_aux, 200);
+
+    for (big, be) in [(false, false), (false, true), (true, false), (true, true)] {
+        let bytes = build(big, be, &|t| {
+            let sw = t.push_data(b"ThumbMeta\0");
+            let main = push(t, 6, 4, 180, 1, 1, &[], 0);
+            let mut extra = vec![(254, 4, 1, t.inline_u32(1))];
+            if !big { extra.push((305, 2, 10, t.inline_offset(sw))); }
+            push(t, 2, 1, 10, 1, 6, &extra, main)
+        });
+        let photo = check_opens(&format!("thumb-first-big={big}-be={be}"), &bytes, 180);
+        if !big {
+            assert_eq!(photo.metadata.exif.as_deref().and_then(exif_software).as_deref(), Some("ThumbMeta"));
+        }
+    }
+
+    let legacy_and_mask = build(false, false, &|t| {
+        let mask = push(t, 6, 4, 255, 4, 1, &[], 0);
+        let old_thumb = push(t, 2, 1, 10, 1, 1, &[(255, 3, 1, t.inline_u16(2))], mask);
+        push(t, 6, 4, 160, 1, 1, &[(255, 3, 1, t.inline_u16(1))], old_thumb)
+    });
+    check_opens("legacy-subfiletype-and-mask", &legacy_and_mask, 160);
+
+    for (label, bytes) in [
+        ("reduced-only", build(false, false, &|t| push(t, 4, 2, 90, 1, 1, &[(254, 4, 1, t.inline_u32(1))], 0))),
+        ("reduced-root-subifd-only", gray_root_with_children(false, false, |t| vec![push(t, 6, 4, 150, 1, 1, &[], 0)])),
+        ("mask-only", build(false, false, &|t| push(t, 4, 2, 255, 4, 1, &[(254, 4, 1, t.inline_u32(4))], 0))),
+        ("one-real-65-thumbs", build(false, false, &|t| {
+            let mut next = 0;
+            for _ in 0..65 { next = push(t, 2, 1, 10, 1, 1, &[(254, 4, 1, t.inline_u32(1))], next); }
+            push(t, 6, 4, 200, 1, 1, &[], next)
+        })),
+    ] {
+        assert_eq!(read_photo(Cursor::new(&bytes), limits).err().as_deref(), Some(TIFF_STRUCTURE_UNVERIFIED), "{label}");
+        assert_eq!(read_photo_preview(Cursor::new(&bytes), limits, 512, &cancel).err().as_deref(), Some(TIFF_STRUCTURE_UNVERIFIED), "{label}: preview");
+    }
+
+    let two_real_and_aux = build(false, false, &|t| {
+        let thumb = push(t, 2, 1, 10, 1, 1, &[(254, 4, 1, t.inline_u32(1))], 0);
+        let p2 = push(t, 6, 4, 120, 1, 1, &[(254, 4, 1, t.inline_u32(2))], thumb);
+        push(t, 6, 4, 200, 1, 1, &[(254, 4, 1, t.inline_u32(2))], p2)
+    });
+    assert!(read_photo(Cursor::new(&two_real_and_aux), limits).unwrap_err().contains("Multi-page TIFF"));
+    assert!(read_photo_preview(Cursor::new(&two_real_and_aux), limits, 512, &cancel).unwrap_err().contains("Multi-page TIFF"));
+
+    let two_real_plus_raw = build(false, false, &|t| {
+        let raw = cfa_ifd(t, 32803, 0);
+        let sub = t.subifd_entry(&[raw]);
+        let p2 = push(t, 6, 4, 120, 1, 1, &[sub], 0);
+        push(t, 6, 4, 200, 1, 1, &[], p2)
+    });
+    assert_eq!(read_photo(Cursor::new(&two_real_plus_raw), limits).unwrap_err(), CAMERA_RAW_UNSUPPORTED);
+    assert_eq!(read_photo_preview(Cursor::new(&two_real_plus_raw), limits, 512, &cancel).unwrap_err(), CAMERA_RAW_UNSUPPORTED);
 }

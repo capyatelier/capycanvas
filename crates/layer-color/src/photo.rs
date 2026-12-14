@@ -299,7 +299,7 @@ fn read_photo_impl(
         b"II\x2a\x00" | b"MM\x00\x2a" | b"II\x2b\x00" | b"MM\x00\x2b"
     ) {
         match raw::scan_tiff(&mut input, origin, cancelled)? {
-            raw::TiffScan::Plain => tiff_io::read_tiff(input, shared),
+            raw::TiffScan::Plain(page) => tiff_io::read_tiff(input, page, shared),
             raw::TiffScan::CameraRaw => Err(CAMERA_RAW_UNSUPPORTED.into()),
             raw::TiffScan::MultiPage => Err(tiff_io::MULTI_PAGE_TIFF_UNSUPPORTED.into()),
             raw::TiffScan::Inconclusive => Err(raw::TIFF_STRUCTURE_UNVERIFIED.into()),

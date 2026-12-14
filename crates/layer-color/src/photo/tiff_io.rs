@@ -8,11 +8,67 @@ use tiff::{
     tags::{Tag, Type},
 };
 
-/// The descriptive metadata of a TIFF file's first directory.
-fn photo_metadata(input: &mut (impl Read + Seek)) -> Result<layer_core::PhotoMetadata, String> {
-    let origin = input.stream_position().map_err(err)?;
+struct StartAtIfd<R> {
+    inner: R,
+    pos: u64,
+    patch_start: u64,
+    patch_end: u64,
+    patch: [u8; 8],
+}
+
+impl<R: Read + Seek> StartAtIfd<R> {
+    fn new(mut inner: R, origin: u64, page: raw::TiffPage) -> Result<Self, String> {
+        let pos = inner.stream_position().map_err(err)?;
+        let (patch_start, patch_len, patch) = if page.big {
+            let b = if page.little { page.offset.to_le_bytes() } else { page.offset.to_be_bytes() };
+            (origin + 8, 8u64, b)
+        } else {
+            let b = if page.little { (page.offset as u32).to_le_bytes() } else { (page.offset as u32).to_be_bytes() };
+            (origin + 4, 4u64, [b[0], b[1], b[2], b[3], 0, 0, 0, 0])
+        };
+        Ok(Self { inner, pos, patch_start, patch_end: patch_start + patch_len, patch })
+    }
+}
+
+impl<R: Read> Read for StartAtIfd<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let start = self.pos;
+        let n = self.inner.read(buf)?;
+        let end = start + n as u64;
+        let lo = start.max(self.patch_start);
+        let hi = end.min(self.patch_end);
+        if lo < hi {
+            let dst = (lo - start) as usize;
+            let src = (lo - self.patch_start) as usize;
+            let count = (hi - lo) as usize;
+            buf[dst..dst + count].copy_from_slice(&self.patch[src..src + count]);
+        }
+        self.pos = end;
+        Ok(n)
+    }
+}
+
+impl<R: Seek> Seek for StartAtIfd<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.pos = self.inner.seek(pos)?;
+        Ok(self.pos)
+    }
+}
+
+fn photo_metadata(
+    input: &mut (impl Read + Seek),
+    origin: u64,
+    page: raw::TiffPage,
+) -> Result<layer_core::PhotoMetadata, String> {
     let end = input.seek(std::io::SeekFrom::End(0)).map_err(err)?;
-    let found = super::exif::read(input, origin, end - origin).ok();
+    let length = end - origin;
+    input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
+    let mut found = super::exif::read(&mut StartAtIfd::new(&mut *input, origin, page)?, origin, length).ok();
+    let empty = found.as_ref().is_none_or(|f| f.directories.is_empty() && f.xmp.is_none() && f.iptc.is_none());
+    if empty && page.offset != page.first_ifd {
+        input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
+        found = super::exif::read(input, origin, length).ok();
+    }
     input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
     Ok(super::metadata::collect(found, None, None))
 }
@@ -22,22 +78,21 @@ pub(super) const MULTI_PAGE_TIFF_UNSUPPORTED: &str =
 
 pub(super) fn read_tiff(
     mut input: impl Read + Seek,
+    page: raw::TiffPage,
     limits: DecodeLimits,
 ) -> Result<(SourceImage, layer_core::PhotoMetadata), String> {
-    let photo = photo_metadata(&mut input)?;
+    let origin = input.stream_position().map_err(err)?;
+    let photo = photo_metadata(&mut input, origin, page)?;
     let mut codec_limits = tiff::decoder::Limits::default();
     codec_limits.decoding_buffer_size = limits.codec_bytes;
     codec_limits.intermediate_buffer_size = limits.codec_bytes;
     codec_limits.ifd_value_size = crate::MAX_ICC_BYTES;
-    let mut decoder = tiff::decoder::Decoder::new(input)
+    let mut decoder = tiff::decoder::Decoder::new(StartAtIfd::new(input, origin, page)?)
         .map_err(err)?
         .with_limits(codec_limits);
     let (w, h) = decoder.dimensions().map_err(err)?;
     let extent = [w, h];
     limits.extent(extent)?;
-    if decoder.more_images() {
-        return Err(MULTI_PAGE_TIFF_UNSUPPORTED.into());
-    }
     if decoder
         .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)
         .map_err(err)?
