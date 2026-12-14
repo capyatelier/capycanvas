@@ -75,6 +75,7 @@ impl WebFile {
     fn file_object(&self) -> Option<web_sys::File> {
         self.file.and_then(get_handle).and_then(|value| value.dyn_into().ok())
     }
+    fn is_download(&self) -> bool { self.handle.is_none() && self.file.is_none() }
 }
 
 pub fn web_file(file: &FileHandle) -> Option<web_sys::File> {
@@ -124,6 +125,17 @@ impl PlatformFile for WebFile {
             }),
             None => done(download(&name, &js_sys::Uint8Array::from(bytes.as_slice())).map_err(|e| ServiceError::Failed(format!("{e:?}")))),
         }
+    }
+    fn same_entry(&self, other: &FileHandle, done: Completion<bool>) {
+        if self.uri == other.uri() { return done(Ok(true)); }
+        let other = other.as_any().and_then(|any| any.downcast_ref::<WebFile>());
+        if self.is_download() || other.is_some_and(WebFile::is_download) { return done(Ok(false)); }
+        let (Some(entry), Some(other)) = (self.handle.and_then(get_handle), other.and_then(|other| other.handle).and_then(get_handle)) else {
+            return done(Err(ServiceError::Unsupported));
+        };
+        wasm_bindgen_futures::spawn_local(async move {
+            done(call(&entry, "isSameEntry", &[&other]).await.map(|same| same.as_bool() != Some(false)).map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+        });
     }
 }
 

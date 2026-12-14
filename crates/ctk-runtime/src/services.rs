@@ -250,6 +250,11 @@ pub trait PlatformFile: Send + Sync + 'static {
             .map_err(|error| ServiceError::Failed(error.to_string()));
         done(result);
     }
+    fn same_entry(&self, other: &FileHandle, done: Completion<bool>) {
+        let canonical = |path: &Path| path.canonicalize().ok();
+        let same_path = self.local_path().zip(other.local_path()).is_some_and(|(a, b)| a == b || canonical(a).is_some_and(|a| canonical(b) == Some(a)));
+        done(Ok(self.uri() == other.uri() || same_path));
+    }
 }
 
 struct CompletionState<T> {
@@ -320,6 +325,11 @@ impl FileHandle {
     pub fn ensure_readable(&self) -> CommitFuture {
         let (future, done) = ServiceFuture::pair();
         self.0.ensure_readable(done);
+        future
+    }
+    pub fn same_entry(&self, other: &FileHandle) -> ServiceFuture<bool> {
+        let (future, done) = ServiceFuture::pair();
+        self.0.same_entry(other, done);
         future
     }
 }
