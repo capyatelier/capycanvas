@@ -346,6 +346,8 @@ pub struct KeyedArchive {
     root: u64,
 }
 
+pub type ObjectList<'a> = Result<Vec<Option<KeyedObject<'a>>>, ArchiveError>;
+
 #[derive(Clone, Copy)]
 pub struct KeyedObject<'a> {
     archive: &'a KeyedArchive,
@@ -387,6 +389,10 @@ impl KeyedArchive {
     fn object(&self, uid: u64) -> Option<KeyedObject<'_>> {
         let fields = self.objects.get(usize::try_from(uid).ok()?)?;
         matches!(fields, Value::Dict(_)).then_some(KeyedObject { archive: self, fields })
+    }
+
+    fn is_null(&self, uid: u64) -> bool {
+        matches!(usize::try_from(uid).ok().and_then(|at| self.objects.get(at)), Some(Value::String(s)) if s == "$null")
     }
 
     fn value(&self, uid: u64) -> Option<&Value> {
@@ -432,11 +438,13 @@ impl<'a> KeyedObject<'a> {
         }
     }
 
-    pub fn objects(&self, key: &str) -> Vec<KeyedObject<'a>> {
-        let Some(list) = self.object(key).and_then(|o| o.fields.get("NS.objects")?.as_array()) else {
-            return Vec::new();
-        };
-        list.iter().filter_map(|v| self.archive.object(v.as_uid()?)).collect()
+    pub fn list(&self, key: &str) -> Option<ObjectList<'a>> {
+        let uid = self.fields.get(key)?.as_uid();
+        if uid.is_some_and(|u| self.archive.is_null(u)) {
+            return None;
+        }
+        let items = uid.and_then(|u| self.archive.object(u)).and_then(|list| list.fields.get("NS.objects")?.as_array());
+        Some(items.map(|items| items.iter().map(|item| self.archive.object(item.as_uid()?)).collect()).ok_or(ArchiveError::Malformed))
     }
 
     pub fn bool(&self, key: &str) -> Option<bool> {

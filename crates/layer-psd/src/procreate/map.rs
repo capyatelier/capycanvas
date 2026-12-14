@@ -29,6 +29,7 @@ pub struct BuiltProcreatePsd {
     pub decoded_merged: Option<Vec<u8>>,
     pub layer_extras: Vec<Vec<ClipLayerExtra>>,
     pub(crate) extras: SkippedResourceExtras,
+    pub(crate) layers_unreadable: bool,
 }
 
 fn parse_size(text: &str) -> Option<(u32, u32)> {
@@ -161,8 +162,8 @@ impl<R: Read + Seek> Builder<'_, R> {
         Ok(())
     }
 
-    fn decode(&mut self, uuid: Option<&str>, plane: Plane) -> Result<DecodedLayer, PsdImportError> {
-        let Some(tiles) = uuid.and_then(|u| self.package.tiles.get(u)) else {
+    fn decode(&mut self, uuid: &str, plane: Plane) -> Result<DecodedLayer, PsdImportError> {
+        let Some(tiles) = self.package.tiles.get(uuid) else {
             return Ok(DecodedLayer { rect: Rect::default(), channels: empty_channels(plane), damaged_tiles: 0 });
         };
         let (package, input, canvas) = (self.package, &mut *self.input, self.canvas);
@@ -171,27 +172,39 @@ impl<R: Read + Seek> Builder<'_, R> {
         decode_layer(canvas, tiles, plane, &mut read, &mut self.admission, self.cancelled)
     }
 
-    fn add_items(&mut self, items: &[KeyedObject<'_>], depth: usize) -> Result<(), PsdImportError> {
+    fn add_items(&mut self, items: &[Option<KeyedObject<'_>>], depth: usize) -> Result<(), PsdImportError> {
         if depth > self.limits.max_nesting_depth {
             return Err(PsdImportError::Parse(psd_format::PsdError::LimitExceeded("Procreate groups nest too deeply")));
         }
         for item in items.iter().rev() {
             check_cancelled(self.cancelled)?;
-            match item.class_name() {
-                Some("SilicaGroup" | "ValkyrieGroup") => self.add_group(item, depth)?,
-                _ => self.add_layer(item)?,
+            match item {
+                None => self.add_unreadable("", false)?,
+                Some(item) if matches!(item.class_name(), Some("SilicaGroup" | "ValkyrieGroup")) => self.add_group(item, depth)?,
+                Some(item) => self.add_layer(item)?,
             }
         }
         Ok(())
     }
 
+    fn add_unreadable(&mut self, name: &str, hidden: bool) -> Result<(), PsdImportError> {
+        let mut flags = LayerFlags(0);
+        flags.set_hidden(hidden);
+        self.push(record(name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, Vec::new()), vec![ClipLayerExtra::DamagedLayer])
+    }
+
     fn add_group(&mut self, item: &KeyedObject<'_>, depth: usize) -> Result<(), PsdImportError> {
+        let name = item.string("name").unwrap_or_default();
+        let hidden = item.bool("isHidden").unwrap_or(false);
+        let children = match item.list("children") {
+            Some(Err(_)) => return self.add_unreadable(&name, hidden),
+            listed => listed.and_then(Result::ok).unwrap_or_default(),
+        };
         let divider = record("</Layer set>", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 0, LayerFlags(LayerFlags::HIDDEN), vec![section_block(SectionType::BoundingDivider, BlendMode::Normal)]);
         self.push(divider, Vec::new())?;
-        self.add_items(&item.objects("children"), depth + 1)?;
-        let name = item.string("name").unwrap_or_default();
+        self.add_items(&children, depth + 1)?;
         let mut flags = LayerFlags(0);
-        flags.set_hidden(item.bool("isHidden").unwrap_or(false));
+        flags.set_hidden(hidden);
         let kind = if item.bool("isCollapsed").unwrap_or(false) { SectionType::ClosedFolder } else { SectionType::OpenFolder };
         let lspf = u32::from(item.bool("isLocked").unwrap_or(false)) << 31;
         let mut rec = record(&name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, opacity_byte(item.real("opacity")), flags,
@@ -201,28 +214,30 @@ impl<R: Read + Seek> Builder<'_, R> {
     }
 
     fn add_layer(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
-        let uuid = item.string("UUID");
         let text = item.object("text");
         let name = item.string("name").filter(|n| !n.trim().is_empty())
             .or_else(|| text.as_ref().and_then(|t| t.object("attributedString")).and_then(|s| s.string("NSString")))
             .unwrap_or_default();
+        let hidden = item.bool("hidden").unwrap_or(false);
+        let Some(uuid) = item.string("UUID") else { return self.add_unreadable(&name, hidden) };
         let mut extras = Vec::new();
-        let decoded = self.decode(uuid.as_deref(), Plane::Color)?;
+        let decoded = self.decode(&uuid, Plane::Color)?;
         if decoded.damaged_tiles > 0 { extras.push(ClipLayerExtra::DamagedLayer); }
         let mut channels = decoded.channels;
         let mut mask = MaskData::None;
         if let Some(mask_item) = item.object("mask") {
-            let decoded_mask = self.decode(mask_item.string("UUID").as_deref(), Plane::Mask)?;
-            if decoded_mask.damaged_tiles > 0 {
-                extras.push(ClipLayerExtra::DamagedMask);
-            } else {
-                let flags = u8::from(mask_item.bool("hidden").unwrap_or(false)) << 1;
-                mask = MaskData::Mask(LayerMask::new(decoded_mask.rect, 255, flags));
-                channels.extend(decoded_mask.channels);
+            let decoded_mask = mask_item.string("UUID").map(|u| self.decode(&u, Plane::Mask)).transpose()?;
+            match decoded_mask.filter(|m| m.damaged_tiles == 0) {
+                None => extras.push(ClipLayerExtra::DamagedMask),
+                Some(decoded_mask) => {
+                    let flags = u8::from(mask_item.bool("hidden").unwrap_or(false)) << 1;
+                    mask = MaskData::Mask(LayerMask::new(decoded_mask.rect, 255, flags));
+                    channels.extend(decoded_mask.channels);
+                }
             }
         }
         let mut flags = LayerFlags(0);
-        flags.set_hidden(item.bool("hidden").unwrap_or(false));
+        flags.set_hidden(hidden);
         let preserve = item.bool("preserve").unwrap_or(false);
         flags.set_transparency_protected(preserve);
         let lspf = (u32::from(item.bool("locked").unwrap_or(false)) << 31) | u32::from(preserve);
@@ -276,15 +291,17 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     let canvas = canvas_of(&root)?;
     let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
     preflight_header(&rgb_header(width, height, 4), limits)?;
-    let mut items = root.objects("unwrappedLayers");
-    if items.is_empty() { items = root.objects("layers"); }
+    let tree = layer_tree(&root);
+    let listed = tree.as_ref().map_or(0, Vec::len);
 
     let mut builder = Builder {
         package, input, canvas: &canvas, limits, admission: ClipAdmission::new(budget),
-        records: Vec::with_capacity(items.len() + 1), layer_extras: Vec::with_capacity(items.len() + 1), layers: 0, cancelled,
+        records: Vec::with_capacity(listed + 1), layer_extras: Vec::with_capacity(listed + 1), layers: 0, cancelled,
     };
-    builder.push(background_record(&root), Vec::new())?;
-    builder.add_items(&items, 0)?;
+    if let Some(items) = &tree {
+        builder.push(background_record(&root), Vec::new())?;
+        builder.add_items(items, 0)?;
+    }
 
     let extras = SkippedResourceExtras {
         timeline: animated(&root),
@@ -298,7 +315,16 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
         found => found,
     };
     let file = document_file(&root, (width, height), records, merged.as_ref());
-    Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras })
+    Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras, layers_unreadable: tree.is_none() })
+}
+
+fn layer_tree<'a>(root: &KeyedObject<'a>) -> Option<Vec<Option<KeyedObject<'a>>>> {
+    match (root.list("unwrappedLayers"), root.list("layers")) {
+        (Some(Ok(items)), _) if !items.is_empty() => Some(items),
+        (Some(Err(_)), _) | (None, None) => None,
+        (_, Some(legacy)) => legacy.ok(),
+        (Some(Ok(empty)), None) => Some(empty),
+    }
 }
 
 fn thumbnail_planes(

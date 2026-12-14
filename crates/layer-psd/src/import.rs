@@ -1340,10 +1340,12 @@ fn import_psd_flattened_image_from_seekable<R: std::io::Read + std::io::Seek>(
     import_psd_flattened_image(&compact, limits, cancelled)
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn import_built_psd_file(
     file: &PsdFile,
     source_name: &str,
     limits: &PsdImportLimits,
+    layers_unreadable: bool,
     decoded_merged: Option<&[u8]>,
     clip_extras: &[Vec<crate::clip::map::ClipLayerExtra>],
     skipped_extras: &SkippedResourceExtras,
@@ -1360,7 +1362,7 @@ pub(crate) fn import_built_psd_file(
         source_name,
         &color_plan,
         limits,
-        false,
+        layers_unreadable,
         decoded_merged,
         false,
         skipped_extras,

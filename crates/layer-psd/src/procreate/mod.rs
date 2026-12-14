@@ -181,7 +181,7 @@ fn import_procreate_input(input: &mut (impl Read + Seek), source_name: &str, lim
     let package = Package::open(input, limits)?;
     let built = map::build_psd_from_procreate(&package, input, limits, cancelled)?;
     drop(package);
-    import_built_psd_file(&built.file, source_name, limits, built.decoded_merged.as_deref(), &built.layer_extras, &built.extras, cancelled)
+    import_built_psd_file(&built.file, source_name, limits, built.layers_unreadable, built.decoded_merged.as_deref(), &built.layer_extras, &built.extras, cancelled)
 }
 
 pub fn import_procreate_flattened_image_bytes(bytes: &[u8], limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {

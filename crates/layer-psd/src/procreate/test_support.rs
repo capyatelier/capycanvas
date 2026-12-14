@@ -24,6 +24,7 @@ pub struct TestLayer {
 pub enum TestItem {
     Layer(TestLayer),
     Group { name: String, fields: Vec<(&'static str, Value)>, children: Vec<TestItem> },
+    Unresolved,
 }
 
 pub struct TestDocument {
@@ -156,6 +157,7 @@ fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, membe
             all.extend(fields.iter().cloned());
             b.object(&["SilicaGroup", "NSObject"], all)
         }
+        TestItem::Unresolved => Value::Uid(u64::from(u32::MAX)),
     }
 }
 

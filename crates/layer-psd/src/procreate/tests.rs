@@ -371,3 +371,24 @@ fn animation_guides_and_reference_layers_are_named_in_the_report_extras() {
     assert_eq!(outcome.report.extras.drawing_guides, 1);
     assert_eq!(outcome.report.extras.reference_layers, 1);
 }
+
+#[test]
+fn a_broken_layer_list_reports_each_lost_layer_and_opens_flattened_when_unreadable() {
+    let ink = || layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]);
+    let listed = vec![TestItem::Layer(ink()), TestItem::Unresolved, TestItem::Layer(layer(PAPER, "Blank", Vec::new()))];
+    let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, listed)));
+    assert_eq!(sample_paint_rgba(&outcome.document, occurrence(&outcome, "Ink"), 3, 3), [0, 0, 0, 255]);
+    assert!(matches!(occurrence(&outcome, "Blank").content, OccurrenceContent::Paint(_)));
+    assert_eq!(outcome.report.items.iter().map(|item| &item.kind).collect::<Vec<_>>(), [&ReportKind::DamagedLayerSkipped]);
+
+    let mut unreadable = doc((8, 8), TestCodec::Lzo, vec![TestItem::Layer(ink())]);
+    unreadable.fields = vec![("unwrappedLayers", Value::Int(1))];
+    unreadable.composite = Some(vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
+    let salvaged = import(&procreate_file(&unreadable));
+    let names: Vec<_> = salvaged.document.artwork.occurrences.iter().map(|(_, _, o)| o.name.to_string()).collect();
+    assert_eq!(names, ["Background"]);
+    assert_eq!(sample_paint_rgba(&salvaged.document, occurrence(&salvaged, "Background"), 3, 3), [10, 200, 60, 255]);
+    assert!(salvaged.report.items.iter().any(|item| item.kind == ReportKind::DamagedLayersSalvaged));
+    unreadable.composite = None;
+    assert!(import_psd_bytes(&procreate_file(&unreadable), "Sketch.procreate", &PsdImportLimits::default(), &AtomicBool::new(false)).is_err());
+}
