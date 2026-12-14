@@ -119,7 +119,7 @@ impl LoopHost for FrameLoopHost {
     }
 }
 
-fn submit_frame_job(job: Job) -> bool {
+pub(crate) fn submit_frame_job(job: Job) -> bool {
     JOBS.with(|jobs| jobs.borrow_mut().push_back(job));
     wake();
     true

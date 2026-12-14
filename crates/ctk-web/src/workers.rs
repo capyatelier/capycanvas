@@ -59,16 +59,27 @@ struct WebWorkers(u32);
 
 impl WorkerRunner for WebWorkers {
     fn submit(&self, job: WorkerJob, input: Vec<u8>, done: WorkerDone) {
-        let refused = LANES.with(|lanes| match lanes.borrow_mut().get_mut(&self.0) {
-            None => Some((done, "The worker lane stopped".to_owned())),
-            Some(lane) => {
-                let id = lane.jobs.issue(done);
-                lane.post(self.0, id, job as usize, input, None).err().and_then(|error| lane.jobs.withdraw(id).map(|done| (done, error)))
-            }
+        let lane = self.0;
+        let issued = LANES.with(|lanes| match lanes.borrow_mut().get_mut(&lane) {
+            None => Err(done),
+            Some(entry) => Ok(entry.jobs.issue(done)),
         });
-        if let Some((done, error)) = refused {
-            done(Outcome::Failed(error));
-        }
+        let id = match issued {
+            Ok(id) => id,
+            Err(done) => return done(Outcome::Failed("The worker lane stopped".into())),
+        };
+        let staged = js_sys::Uint8Array::new_with_length(input.len() as u32);
+        stage(input, staged, 0, Box::new(move |staged| {
+            let refused = LANES.with(|lanes| {
+                let mut lanes = lanes.borrow_mut();
+                let entry = lanes.get_mut(&lane).filter(|entry| entry.jobs.is_pending(id))?;
+                let error = entry.post(lane, id, job as usize, &staged, None).err()?;
+                entry.jobs.withdraw(id).map(|done| (done, error))
+            });
+            if let Some((done, error)) = refused {
+                done(Outcome::Failed(error));
+            }
+        }));
     }
 
     fn submit_file(&self, job: WorkerFileJob, input: Vec<u8>, file: WorkerInputFile, done: WorkerFileDone) {
@@ -92,7 +103,7 @@ impl WorkerRunner for WebWorkers {
             None => Some((done, "The worker lane stopped".to_owned())),
             Some(lane) => {
                 let id = lane.jobs.issue_file(done);
-                lane.post(self.0, id, job as usize, input, Some(&blob))
+                lane.post(self.0, id, job as usize, &js_sys::Uint8Array::from(input.as_slice()), Some(&blob))
                     .err()
                     .and_then(|error| lane.jobs.withdraw_file(id).map(|done| (done, error)))
             }
@@ -132,25 +143,34 @@ impl Lane {
         lane: u32,
         id: u32,
         job: usize,
-        input: Vec<u8>,
+        bytes: &js_sys::Uint8Array,
         file: Option<&web_sys::File>,
     ) -> Result<(), String> {
         if self.worker.is_none() {
             self.worker = Some(start(lane, &self.name)?);
         }
         let worker = &self.worker.as_ref().ok_or("The worker did not start")?.worker;
-        let bytes = js_sys::Uint8Array::new_with_length(input.len() as u32);
-        bytes.copy_from(&input);
-        drop(input);
         let message = js_sys::Object::new();
         set(&message, "id", &id.into())?;
         set(&message, "job", &(job as f64).into())?;
-        set(&message, "input", &bytes)?;
+        set(&message, "input", bytes)?;
         if let Some(file) = file {
             set(&message, "file", file.as_ref())?;
         }
         worker.post_message_with_transfer(&message, &js_sys::Array::of1(&bytes.buffer())).map_err(describe)
     }
+}
+
+const STAGING_CHUNK: usize = 4 << 20;
+
+fn stage(input: Vec<u8>, staged: js_sys::Uint8Array, offset: usize, posted: Box<dyn FnOnce(js_sys::Uint8Array)>) {
+    let end = input.len().min(offset + STAGING_CHUNK);
+    staged.subarray(offset as u32, end as u32).copy_from(&input[offset..end]);
+    if end == input.len() {
+        drop(input);
+        return posted(staged);
+    }
+    crate::host::submit_frame_job(Box::new(move || stage(input, staged, end, posted)));
 }
 
 fn start(lane: u32, name: &str) -> Result<Started, String> {

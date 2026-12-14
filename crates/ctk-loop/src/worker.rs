@@ -425,6 +425,7 @@ impl PendingJobs {
         }
     }
 
+    pub fn is_pending(&self, id: u32) -> bool { self.pending.contains_key(&id) }
     pub fn len(&self) -> usize { self.pending.len() }
     pub fn is_empty(&self) -> bool { self.pending.is_empty() }
 }
