@@ -2939,6 +2939,7 @@ impl OwnerRuntime {
             .adopt_session(&mut self.session, session, startup_drawing, None);
         if self.drawing_tabs.selected() == previous_selected && previous_identity != incoming_identity {
             self.clear_gallery_tab_state(previous_selected);
+            self.requests.forget_file(previous_selected);
         }
         self.finish_active_session_swap()?;
         Ok(canvas_size)
@@ -3025,6 +3026,7 @@ impl OwnerRuntime {
             |incoming, prev| configure_incoming_session(incoming, prev, geom),
         )?;
         if closed {
+            self.requests.forget_file(closing);
             self.finish_active_session_swap()?;
             if keep_recovery {
                 self.checkpoint_recovery_soon();
@@ -4026,7 +4028,7 @@ impl OwnerLoopState {
             }
             OwnerMsg::OpenedPath(opened) => {
                 let admitted = opened.admitted(self.rt.drawing_tabs.selected(), &self.rt.session);
-                let OpenedPath { result, origin } = *opened;
+                let OpenedPath { result, origin, file } = *opened;
                 let cancelled = self.rt.requests.cancelled(&origin);
                 let result = match result {
                     Ok(requests::Opened::Drawing(drawing)) => Ok(Some(*drawing)),
@@ -4069,6 +4071,9 @@ impl OwnerLoopState {
                     }
                     if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
                         self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
+                        if let Some(file) = file {
+                            self.rt.requests.keep_file(self.rt.drawing_tabs.selected(), self.rt.session.engine().document().owner, &location, &file);
+                        }
                     }
                     Ok(size)
                 });

@@ -72,8 +72,14 @@ impl WebFile {
         let handle = Some(push_handle(handle));
         FileHandle::new(Self { uri, name, size: Some(0), bytes: Arc::new(Mutex::new(None)), file: None, blob_id: None, handle })
     }
+    fn snapshot(name: String, uri: String, file: web_sys::File) -> FileHandle {
+        let id = NEXT_FILE.with(|next| next.replace(next.get() + 1));
+        let size = Some(file.size() as u64);
+        BLOBS.with(|blobs| blobs.borrow_mut().insert(id, file));
+        FileHandle::new(Self { name, uri, size, bytes: Arc::default(), file: None, blob_id: Some(id), handle: None })
+    }
     fn file_object(&self) -> Option<web_sys::File> {
-        self.file.and_then(get_handle).and_then(|value| value.dyn_into().ok())
+        self.file.and_then(get_handle).and_then(|value| value.dyn_into().ok()).or_else(|| self.blob_id.and_then(worker_blob))
     }
     fn is_download(&self) -> bool { self.handle.is_none() && self.file.is_none() }
 }
@@ -95,16 +101,36 @@ impl PlatformFile for WebFile {
     fn worker_blob_id(&self) -> Option<u64> {
         self.blob_id
     }
-    fn read_prefix(&self, max_bytes: usize, done: Completion<Vec<u8>>) {
-        if let Some(bytes) = self.bytes.lock().unwrap().clone() { return done(Ok(bytes[..bytes.len().min(max_bytes)].to_vec())); }
+    fn read_prefix(&self, max_bytes: usize, done: Completion<Vec<u8>>) { self.read_range(0, max_bytes, done) }
+    fn read_range(&self, offset: u64, max_bytes: usize, done: Completion<Vec<u8>>) {
+        if let Some(bytes) = self.bytes.lock().unwrap().clone() {
+            let start = bytes.len().min(offset as usize);
+            return done(Ok(bytes[start..bytes.len().min(start + max_bytes)].to_vec()));
+        }
         let Some(file) = self.file_object() else { return done(Ok(Vec::new())); };
         wasm_bindgen_futures::spawn_local(async move {
-            let result = async {
-                let slice = file.slice_with_f64_and_f64(0.0, file.size().min(max_bytes as f64))?;
-                let buffer = JsFuture::from(slice.array_buffer()).await?;
-                Ok::<_, JsValue>(js_sys::Uint8Array::new(&buffer).to_vec())
-            }.await.map_err(|e| ServiceError::Failed(format!("{e:?}")));
-            done(result);
+            done(file_range(&file, offset, max_bytes).await.map_err(|e| ServiceError::Failed(format!("{e:?}"))));
+        });
+    }
+    fn entry(&self) -> Option<FileHandle> {
+        self.handle.map(|handle| FileHandle::new(Self { name: self.name.clone(), uri: self.uri.clone(), size: None, bytes: Arc::default(), file: None, blob_id: None, handle: Some(handle) }))
+    }
+    fn request_write_access(&self, done: Completion<()>) {
+        let Some(handle) = self.handle.and_then(get_handle) else { return done(Err(ServiceError::Unsupported)); };
+        wasm_bindgen_futures::spawn_local(async move {
+            done(match request_readwrite(&handle).await {
+                Ok(true) => Ok(()),
+                Ok(false) => Err(ServiceError::Denied),
+                Err(error) => Err(ServiceError::Failed(format!("{error:?}"))),
+            });
+        });
+    }
+    fn current(&self, done: Completion<FileHandle>) {
+        let Some(handle) = self.handle.and_then(get_handle) else { return done(Err(ServiceError::Unsupported)); };
+        let (name, uri) = (self.name.clone(), self.uri.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let file = async { call(&handle, "getFile", &[]).await?.dyn_into::<web_sys::File>() }.await;
+            done(file.map(|file| WebFile::snapshot(name, uri, file)).map_err(|e| ServiceError::Failed(format!("{e:?}"))));
         });
     }
     fn ensure_readable(&self, done: Completion<()>) {
@@ -210,6 +236,13 @@ fn download(name: &str, bytes: &js_sys::Uint8Array) -> Result<(), JsValue> {
     anchor.set_download(name);
     anchor.click();
     web_sys::Url::revoke_object_url(&url)
+}
+
+async fn file_range(file: &web_sys::File, offset: u64, max_bytes: usize) -> Result<Vec<u8>, JsValue> {
+    let start = file.size().min(offset as f64);
+    let slice = file.slice_with_f64_and_f64(start, file.size().min(start + max_bytes as f64))?;
+    let buffer = JsFuture::from(slice.array_buffer()).await?;
+    Ok(js_sys::Uint8Array::new(&buffer).to_vec())
 }
 
 pub(crate) async fn file_bytes(file: &web_sys::File) -> Result<Arc<[u8]>, JsValue> {
@@ -365,10 +398,14 @@ async fn request_dir_permission(key: &str) -> Result<bool, JsValue> {
     let Some(handle) = load_dir_handle(key).await? else {
         return Ok(false);
     };
+    request_readwrite(&handle).await
+}
+
+async fn request_readwrite(handle: &JsValue) -> Result<bool, JsValue> {
     let opts = js_sys::Object::new();
     let _ = js_sys::Reflect::set(&opts, &"mode".into(), &"readwrite".into());
-    let state = call(&handle, "requestPermission", &[&opts]).await?;
-    Ok(state.as_string().as_deref() == Some("granted"))
+    let granted = |state: JsValue| state.as_string().as_deref() == Some("granted");
+    Ok(granted(call(handle, "queryPermission", &[&opts]).await?) || granted(call(handle, "requestPermission", &[&opts]).await?))
 }
 
 async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {

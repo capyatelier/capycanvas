@@ -45,7 +45,7 @@ enum ResultKind {
     Picked(Result<FileChoice, ServiceError>),
     Cancelled,
     Failed(String),
-    Saved(Result<(DocumentLocation, DestinationFingerprint), String>),
+    Saved(Result<(DocumentLocation, DestinationFingerprint), String>, Option<FileHandle>),
     Clip(clipboard::ClipResult),
     Dropped(Vec<FileHandle>, Option<layer_core::Point>, Option<ImageLayerDestination>),
     ExportSource(Result<(DocumentExport, ExportPresets), String>),
@@ -175,6 +175,14 @@ impl SaveDestination {
         let location = expected.location.clone();
         let path = location_path(&location);
         Self { location, target: SaveTarget::Path(path), expectation: Some(expected) }
+    }
+
+    async fn kept(file: FileHandle, expected: DestinationExpectation, cancelled: &AtomicBool) -> Option<Self> {
+        file.request_write_access().await.ok()?;
+        let expected = DestinationExpectation { required: true, ..expected };
+        let observed = current_fingerprint(&file, expected.fingerprint.as_ref()?, cancelled).await;
+        expected.matches(observed.as_ref())
+            .then(|| Self { location: expected.location.clone(), target: SaveTarget::Handle(file), expectation: Some(expected) })
     }
 
     fn reusable(expected: DestinationExpectation) -> Option<Self> {
@@ -443,6 +451,7 @@ impl OpenOrigin {
 pub struct OpenedPath {
     pub(super) result: Result<Opened, String>,
     pub(super) origin: OpenOrigin,
+    pub(super) file: Option<FileHandle>,
 }
 
 impl OpenedPath {
@@ -457,6 +466,12 @@ fn requester<'a>(tabs: &'a mut Tabs, active: &'a mut Session, id: RequestId) -> 
     let session = if selected { active } else { tabs.entries.get_mut(&id.tab)?.parked.as_deref_mut()? };
     (session.engine().document().owner == id.drawing && session.state().requests.iter().any(|req| req.id == id.request))
         .then_some((session, selected))
+}
+
+struct KeptFile {
+    drawing: u64,
+    location: DocumentLocation,
+    file: FileHandle,
 }
 
 pub(super) struct HostRequests {
@@ -487,6 +502,7 @@ pub(super) struct HostRequests {
     papers_listed: bool,
     next_brush_stage: u64,
     staged_brushes: Option<(u64, Vec<StagedBrushFile>)>,
+    kept: HashMap<u64, KeptFile>,
 }
 
 fn png_pixel_bytes(png: &[u8]) -> Option<u64> {
@@ -563,7 +579,7 @@ impl HostRequests {
         Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None),
             export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
-            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_brushes: None })
+            next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_brushes: None, kept: HashMap::new() })
     }
 
     pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
@@ -655,6 +671,16 @@ impl HostRequests {
 
     pub(super) fn platform(&self) -> Arc<dyn PlatformServices> { Arc::clone(&self.platform) }
 
+    pub(super) fn keep_file(&mut self, tab: u64, drawing: u64, location: &DocumentLocation, file: &FileHandle) {
+        if let Some(file) = file.entry().filter(|_| file.uri() == location.uri) {
+            self.kept.insert(tab, KeptFile { drawing, location: location.clone(), file });
+        }
+    }
+
+    pub(super) fn forget_file(&mut self, tab: u64) {
+        self.kept.remove(&tab);
+    }
+
     pub(super) fn open_path(&mut self, path: PathBuf, policy: PhotoOpenPolicy, localization: Arc<Localizer>, reply: OpenReply) {
         self.open(FileHandle::local(path), policy, localization, OpenOrigin::External(reply));
     }
@@ -675,6 +701,7 @@ impl HostRequests {
         let require_worker_for_layered = cfg!(target_arch = "wasm32");
         let yielder = self.worker.turn_yielder();
         let cancel_check = control.clone();
+        let opened = file.clone();
         self.opening += 1;
         self.worker.request_async(
             move || cancel_check.is_cancelled(),
@@ -698,7 +725,7 @@ impl HostRequests {
                     Outcome::Cancelled => Err("The file was not opened".into()),
                     Outcome::Failed(error) => Err(error),
                 };
-                owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
+                owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin, file: Some(opened) })));
             },
         );
     }
@@ -713,7 +740,7 @@ impl HostRequests {
                 Outcome::Cancelled => Err("The file was not opened".into()),
                 Outcome::Failed(error) => Err(error),
             };
-            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin })));
+            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin, file: None })));
         });
     }
 
@@ -1280,9 +1307,16 @@ impl HostRequests {
                 }
                 HostRequestKind::Document { request: request @ DocumentRequest::Save { location, .. } } => {
                     let chooser = document_chooser(request, session);
-                    match session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref()) {
-                        Some(expected) => self.submit(id, move || ResultKind::Reused(SaveDestination::reusable(expected), chooser)),
-                        None => self.choose(id, chooser),
+                    let kept = location.as_ref().and_then(|location| self.kept.remove(&tab).filter(|kept| kept.drawing == drawing && kept.location == *location));
+                    match (session.save_destination_expectation().filter(|e| Some(&e.location) == location.as_ref()), kept) {
+                        (Some(expected), Some(kept)) => {
+                            let job = CaptureControl::default();
+                            self.running.insert(id, job.clone());
+                            self.submit_async(id, move || async move { ResultKind::Reused(SaveDestination::kept(kept.file, expected, job.cancellation_flag()).await, chooser) });
+                            continue;
+                        }
+                        (Some(expected), None) => self.submit(id, move || ResultKind::Reused(SaveDestination::reusable(expected), chooser)),
+                        (None, _) => self.choose(id, chooser),
                     }
                 }
                 HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
@@ -1518,6 +1552,7 @@ impl HostRequests {
     }
 
     fn save(&self, session: &mut Session, id: RequestId, destination: SaveDestination, job: CaptureControl) {
+        let file = match &destination.target { SaveTarget::Handle(file) => Some(file.clone()), SaveTarget::Path(_) => None };
         let capture = CapturedSave::new(session, id.request, destination).and_then(|save| {
             let renderer = session.engine().backend();
             Ok((save, renderer.capture_context()?, renderer.snapshot_gpu().ok()))
@@ -1536,7 +1571,7 @@ impl HostRequests {
                 },
                 Err(error) => Err(error),
             };
-            ResultKind::Saved(saved)
+            ResultKind::Saved(saved, file)
         });
     }
 
@@ -1771,7 +1806,16 @@ impl HostRequests {
                 }
             }
             ResultKind::Picked(result) => session.complete_document_request(id.request, result.map(|_| false).map_err(String::from)),
-            ResultKind::Saved(result) => finish_save(session, id.request, result, job.cancellation_flag()),
+            ResultKind::Saved(result, file) => {
+                let saved = result.as_ref().ok().filter(|_| !cancelled).map(|(location, _)| location.clone());
+                let change = finish_save(session, id.request, result, job.cancellation_flag());
+                if let (Ok(_), Some(file), Some(saved)) = (&change, file, saved)
+                    && session.state().document_file.location.as_ref() == Some(&saved)
+                {
+                    self.keep_file(id.tab, id.drawing, &saved, &file);
+                }
+                change
+            }
             ResultKind::ExportSource(Ok((source, presets))) => match self.begin_dialog(id, session, source, presets) {
                 Ok(change) => Ok(change),
                 Err(error) => session.complete_document_request(id.request, Err(error)),
@@ -1981,35 +2025,56 @@ impl CapturedSave {
                 Ok((self.location, fingerprint.ok_or("Missing saved package fingerprint")?))
             }
             SaveTarget::Handle(file) => {
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string());
-                }
-                if let Some(expected) = &self.expectation
-                    && expected.required
-                {
-                    let _ = file.ensure_readable().await;
-                    let observed = expected
-                        .fingerprint
-                        .as_ref()
-                        .and_then(|fp| file.read().ok().and_then(|reader| fp.observe(reader)));
-                    if !expected.matches(observed.as_ref()) {
-                        return Err(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(&self.localization).to_string());
-                    }
-                }
                 let mut bytes = Vec::new();
                 let fingerprint = {
                     let mut writer = layer_ui::FingerprintWriter::new(&mut bytes);
                     package.write_async(&mut writer, cancelled).await?;
                     writer.finish()
                 };
-                if cancelled.load(Ordering::Relaxed) {
-                    return Err(self.localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string());
-                }
-                file.commit_bytes(bytes).await.map_err(|error| error.to_string())?;
+                drop(package);
+                publish(&file, self.expectation.as_ref(), bytes, cancelled, &self.localization).await?;
                 Ok((self.location, fingerprint))
             }
         }
     }
+}
+
+async fn publish(file: &FileHandle, expectation: Option<&DestinationExpectation>, bytes: Vec<u8>, cancelled: &AtomicBool, localization: &Localizer,
+) -> Result<(), String> {
+    let changed = match expectation.filter(|expected| expected.required) {
+        Some(expected) => {
+            let observed = match &expected.fingerprint {
+                Some(fingerprint) => current_fingerprint(file, fingerprint, cancelled).await,
+                None => None,
+            };
+            !expected.matches(observed.as_ref())
+        }
+        None => false,
+    };
+    if cancelled.load(Ordering::Relaxed) {
+        return Err(localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string());
+    }
+    if changed {
+        return Err(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(localization).to_string());
+    }
+    file.commit_bytes(bytes).await.map_err(|error| error.to_string())
+}
+
+const FINGERPRINT_CHUNK: u64 = 256 << 10;
+
+async fn current_fingerprint(file: &FileHandle, expected: &DestinationFingerprint, cancelled: &AtomicBool) -> Option<DestinationFingerprint> {
+    use std::io::Write;
+    let snapshot = file.current().await.ok()?;
+    let limit = expected.bytes.checked_add(1)?;
+    let mut writer = layer_ui::FingerprintWriter::new(std::io::sink());
+    let mut offset = 0;
+    while offset < limit && !cancelled.load(Ordering::Relaxed) {
+        let chunk = snapshot.read_range(offset, (limit - offset).min(FINGERPRINT_CHUNK) as usize).await.ok()?;
+        if chunk.is_empty() { break; }
+        offset += chunk.len() as u64;
+        writer.write_all(&chunk).ok()?;
+    }
+    Some(writer.finish())
 }
 
 pub(super) fn finish_save<R: CanvasRenderer>(session: &mut UiSession<R>, id: u32,
@@ -2265,11 +2330,15 @@ mod tests {
             .id
     }
 
-    #[test]
-    fn save_as_accepts_writable_nonlocal_handle() {
+    fn use_temporary_storage() {
         let temp_dir = std::env::temp_dir().join(format!("capy-requests-nonlocal-{}", std::process::id()));
         let _ = std::fs::create_dir_all(&temp_dir);
         let _ = layer_core::temp_files::set_directory(temp_dir);
+    }
+
+    #[test]
+    fn save_as_accepts_writable_nonlocal_handle() {
+        use_temporary_storage();
         let localization = Localizer::shared(UiLanguage::English);
         let cases = [
             ("content://com.android.externalstorage.documents/document/primary%3ADocuments%2FSketch.capy", "Sketch.capy", Platform::Android),
@@ -2687,5 +2756,252 @@ mod tests {
         assert_eq!(previews.len(), 1);
         assert!(budget.used_bytes >= tip_pixels);
         assert!(budget.used_bytes <= budget.max_bytes);
+    }
+
+    type Replacement = (usize, Vec<u8>);
+
+    #[derive(Clone)]
+    struct PickedFile {
+        uri: String,
+        bytes: Arc<Mutex<Vec<u8>>>,
+        access: Arc<Mutex<Result<(), ServiceError>>>,
+        asked: Arc<std::sync::atomic::AtomicUsize>,
+        handle: bool,
+        snapshot: Option<Vec<u8>>,
+        replace_after_reads: Arc<Mutex<Option<Replacement>>>,
+        held: Option<Arc<Mutex<Vec<Completion<()>>>>>,
+    }
+
+    impl PickedFile {
+        fn new(uri: &str, bytes: &[u8]) -> Self {
+            Self { uri: uri.into(), bytes: Arc::new(Mutex::new(bytes.to_vec())), access: Arc::new(Mutex::new(Ok(()))), asked: Arc::default(), handle: true,
+                snapshot: None, replace_after_reads: Arc::default(), held: None }
+        }
+
+        fn asked(&self) -> usize { self.asked.load(Ordering::SeqCst) }
+
+        fn contents(&self) -> Vec<u8> { self.bytes.lock().unwrap().clone() }
+
+        fn layers(&self) -> usize {
+            let opened = read_open(FileHandle::new(self.clone()), layer_host::photo_reader::local, PhotoOpenPolicy::default(),
+                &Localizer::shared(UiLanguage::English), &AtomicBool::new(false), false);
+            let Ok(Opened::Drawing(drawing)) = opened else { panic!("the saved file reopens as a drawing") };
+            drawing.project.artwork.occurrences.len()
+        }
+    }
+
+    impl PlatformFile for PickedFile {
+        fn name(&self) -> &str { self.uri.rsplit('/').next().unwrap() }
+        fn uri(&self) -> &str { &self.uri }
+        fn local_path(&self) -> Option<&Path> { None }
+        fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> { Ok(Box::new(Cursor::new(self.contents()))) }
+        fn write(&self) -> std::io::Result<Box<dyn Write + Send>> { Err(std::io::Error::other("unused")) }
+        fn entry(&self) -> Option<FileHandle> { self.handle.then(|| FileHandle::new(self.clone())) }
+        fn request_write_access(&self, done: Completion<()>) {
+            self.asked.fetch_add(1, Ordering::SeqCst);
+            done(self.access.lock().unwrap().clone());
+        }
+        fn current(&self, done: Completion<FileHandle>) {
+            done(Ok(FileHandle::new(Self { snapshot: Some(self.contents()), ..self.clone() })));
+        }
+        fn read_range(&self, offset: u64, max_bytes: usize, done: Completion<Vec<u8>>) {
+            let contents = self.contents();
+            let read = match &self.snapshot {
+                Some(taken) if *taken != contents => Err(ServiceError::Failed("The file changed after it was opened for reading".into())),
+                _ => {
+                    let start = contents.len().min(offset as usize);
+                    Ok(contents[start..contents.len().min(start + max_bytes)].to_vec())
+                }
+            };
+            let mut replace = self.replace_after_reads.lock().unwrap();
+            if let Some((reads, _)) = replace.as_mut() { *reads -= 1; }
+            if let Some((0, bytes)) = replace.take_if(|(reads, _)| *reads == 0) { *self.bytes.lock().unwrap() = bytes; }
+            done(read);
+        }
+        fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+            match &self.held {
+                Some(held) => held.lock().unwrap().push(done),
+                None => {
+                    *self.bytes.lock().unwrap() = bytes;
+                    done(Ok(()));
+                }
+            }
+        }
+    }
+
+    fn fingerprint(bytes: &[u8]) -> DestinationFingerprint {
+        let mut writer = layer_ui::FingerprintWriter::new(std::io::sink());
+        writer.write_all(bytes).unwrap();
+        writer.finish()
+    }
+
+    type Fixture = crate::owner::fixture::OwnerFixture;
+
+    const ORCA: &[u8] = include_bytes!("../../../layer-core/tests/compat/1.0.15/app-preview.capy");
+
+    fn turn_until(owner: &mut Fixture, what: &str, done: impl Fn(&Fixture) -> bool) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        owner.turn();
+        while !done(owner) {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            owner.turn();
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+    }
+
+    fn settle(owner: &mut Fixture, what: &str, done: impl Fn(&Fixture) -> bool) {
+        turn_until(owner, what, |owner| done(owner) && !owner.host_requests_busy() && owner.pending_requests() == 0);
+    }
+
+    fn opened(file: &PickedFile) -> (Fixture, ctk_headless::HeadlessServices) {
+        use_temporary_storage();
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(file.clone())]));
+        let mut owner = Fixture::with_photo_decoder(None, Arc::new(chooser.clone()), layer_host::photo_reader::local);
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        let uri = file.uri.clone();
+        settle(&mut owner, "the picked drawing opens", move |owner| owner.state().document_file.location.as_ref().is_some_and(|location| location.uri == uri));
+        (owner, chooser)
+    }
+
+    fn edit_and_save(owner: &mut Fixture) -> usize {
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        settle(owner, "the edit applies", |owner| owner.state().document_file.modified);
+        let layers = owner.session().engine().document().artwork.occurrences.len();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        settle(owner, "the save settles", |owner| !owner.state().document_file.busy);
+        layers
+    }
+
+    fn close_tab(owner: &mut Fixture, tab: u64) {
+        let drawing = owner.session().engine().document().owner;
+        owner.send(OwnerMsg::CloseDrawingTab(tab.to_string()));
+        settle(owner, "the drawing closes", move |owner| !owner.runtime().drawing_tabs.order().contains(&tab) || owner.session().engine().document().owner != drawing);
+    }
+
+    #[test]
+    fn saving_an_opened_drawing_again_writes_to_its_file_without_a_picker() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let (mut owner, chooser) = opened(&file);
+        for save in 1..=2 {
+            let layers = edit_and_save(&mut owner);
+            assert_eq!(chooser.chooser_requests().len(), 1, "save {save} asks for no location");
+            assert!(!owner.state().document_file.modified, "save {save} clears the unsaved mark");
+            assert_eq!(file.layers(), layers, "save {save} reaches the opened file");
+        }
+        assert_eq!(file.asked(), 2);
+        assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn refused_write_access_keeps_the_edits_and_asks_for_a_location_once() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        *file.access.lock().unwrap() = Err(ServiceError::Denied);
+        let (mut owner, chooser) = opened(&file);
+        for save in 2..=3 {
+            edit_and_save(&mut owner);
+            let requests = chooser.chooser_requests();
+            assert_eq!(requests.len(), save, "save {} falls back to the save picker", save - 1);
+            assert_eq!(requests[save - 1].mode, FileChooserMode::Save { name: "Orca.capy".into() });
+            assert!(owner.state().document_file.modified, "the cancelled fallback keeps the unsaved mark");
+            assert_eq!(file.contents(), ORCA);
+        }
+        assert_eq!(file.asked(), 1, "a refusal is not asked again");
+        assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn a_file_changed_since_it_was_opened_goes_to_save_as_and_later_saves_follow_the_new_file() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let (mut owner, chooser) = opened(&file);
+        *file.bytes.lock().unwrap() = b"saved by another app".to_vec();
+        let copy = PickedFile::new("web-file:2/Orca copy.capy", b"");
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy.clone())]));
+        let layers = edit_and_save(&mut owner);
+        assert_eq!(chooser.chooser_requests().len(), 2, "the changed file asks for a location");
+        assert_eq!((file.asked(), file.contents()), (1, b"saved by another app".to_vec()));
+        assert_eq!(copy.layers(), layers);
+        let layers = edit_and_save(&mut owner);
+        assert_eq!(chooser.chooser_requests().len(), 2, "the chosen file is reused");
+        assert_eq!((copy.asked(), copy.layers()), (1, layers));
+        assert!(!owner.state().document_file.modified);
+    }
+
+    #[test]
+    fn restored_closed_and_replaced_drawings_never_write_through_a_kept_file() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let (mut owner, chooser) = opened(&file);
+        let first = owner.runtime().drawing_tabs.selected();
+        edit_and_save(&mut owner);
+        assert_eq!(chooser.chooser_requests().len(), 1);
+        let saved = file.contents();
+        let recovered = PickedFile { handle: false, ..PickedFile::new(&file.uri, ORCA) };
+        owner.send(OwnerMsg::OpenFiles(vec![FileHandle::new(recovered)]));
+        settle(&mut owner, "the recovered copy opens", move |owner| owner.runtime().drawing_tabs.selected() != first);
+        assert_eq!(owner.state().document_file.location, owner.runtime().drawing_tabs.session_for(owner.session(), first).unwrap().state().document_file.location);
+        let restored = owner.runtime().drawing_tabs.selected();
+        let copy = PickedFile::new("web-file:2/Restored.capy", b"");
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy.clone())]));
+        let layers = edit_and_save(&mut owner);
+        assert_eq!(chooser.chooser_requests().len(), 2, "a restored drawing at the same location asks for a location");
+        assert_eq!((file.contents(), copy.layers()), (saved.clone(), layers));
+        let kept = |owner: &Fixture| owner.runtime().requests.kept.keys().copied().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(kept(&owner), [first, restored].into());
+        close_tab(&mut owner, restored);
+        assert_eq!(kept(&owner), [first].into(), "closing a tab forgets its file");
+        close_tab(&mut owner, first);
+        assert!(kept(&owner).is_empty(), "replacing the last drawing forgets its file");
+        assert_eq!(file.contents(), saved);
+    }
+
+    #[test]
+    fn a_file_replaced_while_a_save_encodes_keeps_the_other_writers_bytes() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let handle = FileHandle::new(file.clone());
+        let location = DocumentLocation { uri: file.uri.clone(), name: "Orca.capy".into() };
+        let expected = DestinationExpectation { location, fingerprint: Some(fingerprint(ORCA)), required: true };
+        let (cancelled, localization) = (AtomicBool::new(false), Localizer::shared(UiLanguage::English));
+        let destination = pollster::block_on(SaveDestination::kept(handle.clone(), expected.clone(), &cancelled));
+        assert!(destination.is_some(), "the unchanged file is reused");
+        *file.bytes.lock().unwrap() = b"saved by another tab".to_vec();
+        let published = pollster::block_on(publish(&handle, Some(&expected), b"encoded drawing".to_vec(), &cancelled, &localization));
+        assert_eq!(published, Err(layer_ui::DocumentDeliveryMessage::DestinationChanged.message(&localization).to_string()));
+        assert_eq!(file.contents(), b"saved by another tab");
+    }
+
+    #[test]
+    fn a_file_replaced_between_reads_of_one_check_counts_as_changed() {
+        let original: Vec<u8> = (0..FINGERPRINT_CHUNK * 2 + 4096).map(|index| index as u8).collect();
+        let file = PickedFile::new("web-file:1/Orca.capy", &original);
+        *file.replace_after_reads.lock().unwrap() = Some((3, original[..FINGERPRINT_CHUNK as usize].to_vec()));
+        let observed = pollster::block_on(current_fingerprint(&FileHandle::new(file), &fingerprint(&original), &AtomicBool::new(false)));
+        assert_ne!(observed, Some(fingerprint(&original)), "a shorter file swapped in before the end-of-file read is a change");
+    }
+
+    #[test]
+    fn a_cancelled_save_as_never_keeps_the_file_it_chose() {
+        let file = PickedFile { handle: false, ..PickedFile::new("web-file:1/Orca.capy", ORCA) };
+        let (mut owner, chooser) = opened(&file);
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let backup = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:1/Orca.capy", b"") };
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(backup.clone())]));
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        settle(&mut owner, "the edit applies", |owner| owner.state().document_file.modified);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs });
+        turn_until(&mut owner, "the save as reaches the chosen file", |_| !held.lock().unwrap().is_empty());
+        let job = owner.runtime().requests.progress(owner.runtime().drawing_tabs.selected()).expect("the save shows its progress").job;
+        owner.send(OwnerMsg::CancelRequest(job));
+        owner.turn();
+        let commit = held.lock().unwrap().remove(0);
+        commit(Err(ServiceError::Failed("cancelled".into())));
+        settle(&mut owner, "the cancelled save settles", |owner| !owner.state().document_file.busy);
+        assert!(owner.state().document_file.modified, "the cancelled save keeps the unsaved mark");
+        *backup.bytes.lock().unwrap() = ORCA.to_vec();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        turn_until(&mut owner, "the next save finishes", |owner| !owner.state().document_file.busy || !held.lock().unwrap().is_empty());
+        assert!(held.lock().unwrap().is_empty(), "the next save never writes through the cancelled choice");
+        settle(&mut owner, "the next save settles", |owner| !owner.state().document_file.busy);
+        assert_eq!(chooser.chooser_requests().len(), 3, "the next save asks for a location");
+        assert_eq!((backup.asked(), backup.contents()), (0, ORCA.to_vec()));
     }
 }

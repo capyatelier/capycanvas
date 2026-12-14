@@ -239,6 +239,21 @@ pub trait PlatformFile: Send + Sync + 'static {
         done(result);
     }
     fn ensure_readable(&self, done: Completion<()>) { done(Ok(())); }
+    fn entry(&self) -> Option<FileHandle> { None }
+    fn request_write_access(&self, done: Completion<()>) { done(Err(ServiceError::Unsupported)); }
+    fn current(&self, done: Completion<FileHandle>) { done(Err(ServiceError::Unsupported)); }
+    fn read_range(&self, offset: u64, max_bytes: usize, done: Completion<Vec<u8>>) {
+        let result = self
+            .read()
+            .and_then(|mut input| {
+                input.seek(io::SeekFrom::Start(offset))?;
+                let mut bytes = Vec::new();
+                input.take(max_bytes as u64).read_to_end(&mut bytes)?;
+                Ok(bytes)
+            })
+            .map_err(|error| ServiceError::Failed(error.to_string()));
+        done(result);
+    }
     fn as_any(&self) -> Option<&dyn std::any::Any> { None }
     fn worker_blob_id(&self) -> Option<u64> { None }
     fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
@@ -326,6 +341,21 @@ impl FileHandle {
     pub fn ensure_readable(&self) -> CommitFuture {
         let (future, done) = ServiceFuture::pair();
         self.0.ensure_readable(done);
+        future
+    }
+    pub fn request_write_access(&self) -> CommitFuture {
+        let (future, done) = ServiceFuture::pair();
+        self.0.request_write_access(done);
+        future
+    }
+    pub fn current(&self) -> ServiceFuture<FileHandle> {
+        let (future, done) = ServiceFuture::pair();
+        self.0.current(done);
+        future
+    }
+    pub fn read_range(&self, offset: u64, max_bytes: usize) -> ServiceFuture<Vec<u8>> {
+        let (future, done) = ServiceFuture::pair();
+        self.0.read_range(offset, max_bytes, done);
         future
     }
     pub fn same_entry(&self, other: &FileHandle) -> ServiceFuture<bool> {
