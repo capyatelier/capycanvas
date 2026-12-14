@@ -2460,12 +2460,14 @@ mod tests {
 
         let localization = Localizer::shared(UiLanguage::English);
         let cancelled = AtomicBool::new(false);
-        let mut drawing = layer_ui::new_drawing(TILE_SIZE, TILE_SIZE, &localization).unwrap();
+        let mut drawing = layer_ui::new_drawing(TILE_SIZE * 2, TILE_SIZE, &localization).unwrap();
         let samples = [12, 34, 56, 255].repeat((TILE_SIZE * TILE_SIZE) as usize);
-        let blob = TileBlob::encode(drawing.composition().color.paint_descriptor(), &samples).unwrap();
+        let descriptor = drawing.composition().color.paint_descriptor();
         let Some(layer_core::SourceTarget::Paint(paint)) = drawing.working.target else { panic!("new drawings target paint") };
         drawing.artwork.paint.get_mut(paint).unwrap().raster = RasterRevision::backed(RasterData {
-            tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(blob))].into(),
+            tiles: [0, 1].map(|column| {
+                (TileKey { plane: RasterPlane::Color, coordinate: [column, 0] }, RasterTile::backed(TileBlob::encode(descriptor, &samples).unwrap()))
+            }).into(),
             ..Default::default()
         });
         let mut packaged = Vec::new();
@@ -2507,8 +2509,10 @@ mod tests {
         else {
             panic!("the saved package must reopen")
         };
-        let tile = artwork.paint.get(paint).unwrap().raster.wait_data().unwrap().tiles.values().next().unwrap().wait_backing().unwrap();
-        assert_eq!(tile.decode_on_worker().unwrap(), samples);
+        let tiles = artwork.paint.get(paint).unwrap().raster.wait_data().unwrap().tiles.values().map(|tile| tile.wait_backing().unwrap()).collect::<Vec<_>>();
+        assert_eq!(tiles.len(), 2);
+        assert_ne!(tiles[0].resource_id(), tiles[1].resource_id());
+        assert!(tiles.iter().all(|tile| tile.decode_on_worker().unwrap() == samples));
     }
 
     #[test]
