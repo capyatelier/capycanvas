@@ -684,7 +684,7 @@ pub fn read_sut(
             .or(particle_angle)
             .or_else(|| num("brushrotation"))
             .map_or(0.0, |v| (v as f32).to_radians());
-        let adj_angle = raw_angle - if follows { FRAC_PI_2 } else { 0.0 };
+        let adj_angle = raw_angle - if ribbon { FRAC_PI_2 } else { 0.0 };
         settings.insert("angle".into(), normalize_angle_radians(adj_angle));
         if let Some((_, share)) = random_particles {
             settings.insert("rotation_jitter".into(), (share / 200.0) as f32);

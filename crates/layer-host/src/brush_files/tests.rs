@@ -1159,8 +1159,10 @@ fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
     let first = &read.manifest.brushes[0];
     let base = first.base_preset().unwrap() as u32;
     let snap = layer_ui::ToolMemory::configured_for_export(base, &first.settings, &first.colors, &first.curves, first.images(), first.brush_type).unwrap();
-    assert_eq!((first.settings.get("angle_follow"), first.settings["angle"].abs() < 1e-6, snap.shape.rotation_jitter), (Some(&1.0), true, 0.25));
+    let quarter = |k: usize| (read.manifest.brushes[k].settings["angle"] - std::f32::consts::FRAC_PI_2).abs() < 1e-6;
+    assert_eq!((first.settings.get("angle_follow"), quarter(0), snap.shape.rotation_jitter), (Some(&1.0), true, 0.25));
     assert_eq!((jitter(1), jitter(2), jitter(3), jitter(4)), (Some(0.5), None, Some(0.5), Some(0.5)));
+    assert_eq!((quarter(2), quarter(3), read.manifest.brushes[4].settings["angle"].abs() < 1e-6), (true, true, true));
 }
 
 #[test]
@@ -1215,9 +1217,9 @@ fn clip_studio_random_spray_directions_keep_their_range() {
     let quarter = (std::f32::consts::FRAC_PI_2 * 1000.0).round() / 1000.0;
     assert_eq!(turn("Particles"), (quarter, Some(0.25)));
     assert_eq!(turn("Snow"), (-0.222, Some(0.01)));
-    assert_eq!(turn("Whole"), (-quarter, Some(0.25)));
+    assert_eq!(turn("Whole"), (0.0, Some(0.25)));
     assert_eq!(turn("Unset"), (0.0, None));
-    assert_eq!(turn("Turned"), (-quarter, Some(0.5)));
+    assert_eq!(turn("Turned"), (0.0, Some(0.5)));
     assert_eq!(turn("Facing"), (0.0, None));
 }
 
