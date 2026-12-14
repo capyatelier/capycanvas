@@ -5057,4 +5057,65 @@ mod tests {
         let _ = host.build_scene(viewport, 1.0, Some(false), 3_000_000_000);
         assert_eq!(press(&mut host, KEYSYM_LEFT), vec![SIDEBAR_MIN_WIDTH], "the edge stops at the drag's minimum");
     }
+
+    #[test]
+    fn gallery_open_scene_publishes_glass_fallback_weight_through_flight_dissolve_and_settle() {
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 900.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 900], WorkspacePreset::Illustrator);
+        let base = apply_host_measurements(&mut session, viewport, 1.0, 1);
+        let alpha = sample_ref("Alpha");
+        let mut item = sample_drawing("Alpha", false, false);
+        if let GalleryItem::Drawing(d) = &mut item {
+            d.open_tab = None;
+        }
+        let gallery = GalleryView {
+            screen: ScreenMode::Gallery,
+            route: GalleryRoute::Root,
+            items: vec![item],
+            ..GalleryView::default()
+        };
+
+        for dark in [false, true] {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.update_snapshot(gallery_snapshot(&base, gallery.clone()), 0);
+            assert_eq!(host.build_scene(viewport, 1.0, Some(dark), 1_000_000_000).scene.display_list.glass_fallback_weight, 0.0);
+
+            let tap_at = 2_000_000_000u64;
+            let _ = host.pointer_click(rect_center(gallery_part_rect(&host, GalleryPart::Item(0))), viewport, tap_at);
+            owner_answers(&mut host, &base, GalleryView {
+                screen: ScreenMode::Canvas,
+                active_drawing: Some(alpha.clone()),
+                active_canvas_size: Some([1920, 1080]),
+                active_paper_color: Some([1.0, 1.0, 1.0, 1.0]),
+                can_return_to_canvas: true,
+                ..gallery.clone()
+            }, tap_at + 40_000_000);
+
+            let flight = host.build_scene(viewport, 1.0, Some(dark), tap_at + 400_000_000);
+            assert!(flight.hides_live_canvas);
+            assert_eq!(flight.scene.display_list.glass_fallback_weight, 1.0);
+
+            let ready_t = tap_at + 850_000_000;
+            let _ = host.build_scene(viewport, 1.0, Some(dark), ready_t);
+            assert!(host.note_canvas_ready(ready_t));
+            let (mut saw_mid, mut settled_redraw) = (false, None);
+            for step in 1..160u64 {
+                let t = ready_t + step * 8_000_000;
+                let built = host.build_scene(viewport, 1.0, Some(dark), t);
+                let s = switch_sample(&host, t);
+                let w = built.scene.display_list.glass_fallback_weight;
+                assert_eq!(w, s.glass_fallback_weight());
+                if !s.active {
+                    assert_eq!(w, 0.0);
+                    settled_redraw = Some(built.scene.full_redraw);
+                    break;
+                }
+                if !s.hide_live_canvas && w > 0.0 && w < 1.0 {
+                    saw_mid = true;
+                }
+            }
+            assert!(saw_mid && settled_redraw == Some(true), "dark={dark}: scene must cross-fade and redraw on settle");
+        }
+    }
 }

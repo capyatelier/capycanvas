@@ -397,6 +397,7 @@ pub struct GlassFallback {
 }
 
 pub fn glass_fallbacks(scene: &SceneTransaction) -> Vec<GlassFallback> {
+    if scene.display_list.glass_fallback_weight >= 1.0 { return Vec::new(); }
     let scale = scene.display_list.scale;
     scene.display_list.commands.iter().filter_map(|cmd| {
         let DrawCmd::GlassPanel { radii, shape, tint, contrast: Some(_), transform, effect, .. } = cmd else { return None };

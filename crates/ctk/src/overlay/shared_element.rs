@@ -53,6 +53,16 @@ impl ScreenSwitchSample {
         }
     }
 
+    pub fn glass_fallback_weight(&self) -> f32 {
+        if !self.active || !self.show_primary {
+            0.0
+        } else if self.hide_live_canvas {
+            1.0
+        } else {
+            self.hero_opacity.clamp(0.0, 1.0)
+        }
+    }
+
     pub const fn settled(target: ScreenTarget) -> Self {
         match target {
             ScreenTarget::Primary => Self {
@@ -1297,5 +1307,79 @@ mod tests {
             assert_fade("reduced grid", &line, |s| s.secondary_opacity, if opening { 0.0 } else { 1.0 }, !opening, 0.0);
             assert_fade("reduced chrome", &line, |s| s.primary_chrome_opacity, if opening { 1.0 } else { 0.0 }, opening, 0.0);
         }
+    }
+
+    #[test]
+    fn glass_fallback_weight_holds_during_travel_and_dissolves_with_stand_in() {
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
+        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
+        assert_eq!(ScreenSwitchSample::settled(ScreenTarget::Primary).glass_fallback_weight(), 0.0);
+        assert_eq!(ScreenSwitchSample::settled(ScreenTarget::Secondary).glass_fallback_weight(), 0.0);
+
+        for (reduced, tile_rect) in [(false, Some(tile)), (true, Some(tile)), (false, None)] {
+            let mut sw = ScreenSwitch::new(ScreenTarget::Secondary);
+            sw.begin_open(1, tile_rect, canvas, reduced, 0, motion);
+            let mut saw_travel = false;
+            for step in 1..40u64 {
+                let s = sw.advance(step * FRAME_NS, motion);
+                if s.show_primary && s.hide_live_canvas {
+                    saw_travel = true;
+                    assert_eq!(s.glass_fallback_weight(), 1.0, "reduced={reduced} tile={tile_rect:?} step={step}: {s:?}");
+                } else if !s.show_primary {
+                    assert_eq!(s.glass_fallback_weight(), 0.0);
+                }
+            }
+            assert!(saw_travel);
+            let hold = sw.advance(1_000_000_000, motion);
+            assert!(hold.hide_live_canvas && hold.show_primary);
+            assert_eq!(hold.glass_fallback_weight(), 1.0);
+            sw.note_primary_ready(1_000_000_000);
+            let mut saw_dissolve = false;
+            for step in 1..40u64 {
+                let s = sw.advance(1_000_000_000 + step * FRAME_NS, motion);
+                if !s.active {
+                    assert_eq!(s.glass_fallback_weight(), 0.0);
+                    break;
+                }
+                if !s.hide_live_canvas {
+                    let w = s.glass_fallback_weight();
+                    assert_eq!(w, s.hero_opacity.clamp(0.0, 1.0));
+                    if w > 0.0 && w < 1.0 {
+                        saw_dissolve = true;
+                    }
+                }
+            }
+            assert!(saw_dissolve, "reduced={reduced} tile={tile_rect:?}");
+        }
+
+        let mut scrub = ScreenSwitch::new(ScreenTarget::Primary);
+        scrub.scrub_close(1, canvas, Some(tile), ScrubSample { progress: 0.3, now_ns: 0 }, false, motion);
+        assert_eq!(scrub.sample(0, motion).glass_fallback_weight(), 1.0);
+        scrub.cancel_scrub(16_000_000, motion);
+        assert_eq!(scrub.sample(32_000_000, motion).glass_fallback_weight(), 1.0);
+        let mut saw_scrub_dissolve = false;
+        let mut scrub_settled = false;
+        for step in 1..120u64 {
+            let s = scrub.advance(16_000_000 + step * FRAME_NS, motion);
+            if !s.active {
+                assert_eq!(s.glass_fallback_weight(), 0.0);
+                scrub_settled = true;
+                break;
+            }
+            if !s.hide_live_canvas && s.glass_fallback_weight() > 0.0 && s.glass_fallback_weight() < 1.0 {
+                saw_scrub_dissolve = true;
+            }
+        }
+        assert!(saw_scrub_dissolve && scrub_settled);
+
+        let mut close = ScreenSwitch::new(ScreenTarget::Primary);
+        close.begin_close(1, canvas, Some(tile), false, 0, motion);
+        close.await_close_hero();
+        assert_eq!(close.sample(16_000_000, motion).glass_fallback_weight(), 0.0);
+        close.note_close_hero_ready(20_000_000);
+        assert_eq!(close.sample(20_000_000, motion).glass_fallback_weight(), 1.0);
+        assert!(close.snap_for_input());
+        assert_eq!(close.sample(20_000_000, motion).glass_fallback_weight(), 0.0);
     }
 }

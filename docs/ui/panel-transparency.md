@@ -134,7 +134,9 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     soft edges never meet. A selected tab scrolled narrower than the strip's
     corner shows the strip there.
   - Without a canvas behind them they show the base color, the switcher and
-    tab strips show the tab bar color, and panel bodies the panel color.
+    tab strips show the tab bar color, and panel bodies the panel color. While
+    a drawing opens or closes, still contrast glass draws that resting color
+    and cross-fades to the canvas glass as the transition dissolves.
 - The zoom readout and window control discs off the title-bar glass are filled
   with the base color, so they stay invisible over the canvas surround in
   every level. Their per-level alpha is tuned separately from the panels':

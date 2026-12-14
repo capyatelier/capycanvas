@@ -690,3 +690,12 @@ fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
     assert_eq!(CursorIcon::Hidden.css_name(), "none");
     assert_eq!(CursorIcon::ZoomIn.css_name(), "zoom-in");
 }
+
+#[test]
+fn display_list_glass_fallback_weight_defaults_and_extracts() {
+    assert_eq!(DisplayList::default().glass_fallback_weight, 0.0);
+    let mut source = crate::SceneTransaction::empty(Size::new(64.0, 64.0), 1.0);
+    std::sync::Arc::make_mut(&mut source.display_list).glass_fallback_weight = 0.4;
+    let extracted = crate::SceneExtract::new(&source, [0.0, 0.0], Size::new(32.0, 32.0)).finish();
+    assert_eq!(extracted.display_list.glass_fallback_weight, 0.4);
+}

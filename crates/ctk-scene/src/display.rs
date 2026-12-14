@@ -816,6 +816,7 @@ pub struct DisplayList {
     pub corner_radius: f32,
     pub blur_levels: u32,
     pub blur_offset: f32,
+    pub glass_fallback_weight: f32,
 }
 
 impl Default for DisplayList {
@@ -828,6 +829,7 @@ impl Default for DisplayList {
             corner_radius: 0.0,
             blur_levels: DEFAULT_BACKDROP_BLUR_LEVELS,
             blur_offset: DEFAULT_BACKDROP_BLUR_OFFSET,
+            glass_fallback_weight: 0.0,
         }
     }
 }
@@ -842,6 +844,7 @@ impl DisplayList {
             corner_radius: 0.0,
             blur_levels: DEFAULT_BACKDROP_BLUR_LEVELS,
             blur_offset: DEFAULT_BACKDROP_BLUR_OFFSET,
+            glass_fallback_weight: 0.0,
         }
     }
     pub fn with_corner_radius(mut self, corner_radius: f32) -> Self {

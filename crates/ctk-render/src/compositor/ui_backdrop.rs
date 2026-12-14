@@ -338,6 +338,7 @@ struct BaseKey {
     texture_generation: u64,
     blur_levels: u32,
     blur_offset: f32,
+    glass_fallback_weight: f32,
     split_idx: usize,
     area: Option<Rect>,
 }
@@ -423,6 +424,7 @@ impl UiRenderer {
                 texture_generation: self.texture_generation,
                 blur_levels: tx.display_list.blur_levels.clamp(3, 6),
                 blur_offset: tx.display_list.blur_offset.max(0.0),
+                glass_fallback_weight: tx.display_list.glass_fallback_weight,
                 split_idx: group.split_idx,
                 area: (!group.moving).then(|| group.bounds.expand(reach)),
             };

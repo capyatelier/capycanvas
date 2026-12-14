@@ -2516,3 +2516,22 @@ them.
 Huion Pencil first ink stays within 0.3 ms. The longest pinch gaps in both
 builds (88–110 ms) come from swapchain re-creation mid-pinch and from one
 frame whose GPU work finished about 110 ms after it was latched.
+
+## Gallery open and close
+
+Measured 2026-12-14 on MovinkPad 11: control `b681df8688` → candidate: this
+change on `b681df8688`, dev-perf APKs, blocks in the order A A B B A with
+eight opens and eight closes each, thermal status 0, light theme, Medium
+transparency, the official `Tier-24MP.capy` tapped from the gallery and closed
+with the header's Gallery button. Rates count the app layer's SurfaceFlinger
+presents from release until 300 ms of quiet. Both builds miss the 85.5
+presents/s floor; on both, a frame-clock phase anchored a few refreshes
+ahead parks the interface compositor for about 40 ms after idle and when
+the display rephases.
+
+| Motion | Presents/s, median | Pooled p99 gap, ms |
+| --- | --- | --- |
+| Open | 35.91 → 36.31 | 55.86 → 55.89 |
+| Close | 52.26 → 50.98 | 56.02 → 78.14 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/`.

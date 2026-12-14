@@ -2701,6 +2701,84 @@ fn still_contrast_glass_leaves_its_body_to_the_canvas_and_falls_back_to_its_tint
 }
 
 #[test]
+fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
+    let (device, queue) = headless_device();
+    let extent = [96, 96];
+    let (texture, view) = create_target(&device, extent);
+    let (_blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
+    let fallback = [200. / 255., 160. / 255., 120. / 255., 1.];
+    let surround = [40. / 255., 60. / 255., 80. / 255., 1.];
+    let make_scene = |with_surround: bool, weight: f32, opacity: f32, border_width: f32| {
+        let mut effects = EffectTree::new();
+        let effect = if opacity < 1.0 { effects.push(None, opacity) } else { EffectId::ROOT };
+        let mut list = DisplayList::new(Size::new(96., 96.), 1.);
+        list.glass_fallback_weight = weight;
+        if with_surround {
+            list.push(DrawCmd::QuadSdf {
+                rect: Rect::new(0., 0., 96., 96.), radii: Radii::ZERO, shape: ShapeKind::Squircle,
+                fill: surround, border_color: [0.; 4], border_width: 0.,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(16., 16., 48., 48.), radii: Radii::uniform(12.), shape: ShapeKind::Squircle,
+            tint: fallback, border_color: [1., 1., 1., if border_width > 0. { 0.5 } else { 0. }], border_width,
+            mode: GlassMode::StillContentBlur, transform: TransformId::ROOT, clip: None, effect, contrast: Some(rule),
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(63., 58., 7., 7.), radii: Radii::new(0., -6., 0., 0.), shape: ShapeKind::Squircle,
+            tint: fallback, border_color: [0.; 4], border_width: 0.,
+            mode: GlassMode::StillContentBlur, transform: TransformId::ROOT, clip: None, effect, contrast: Some(rule),
+        });
+        SceneTransaction { effects, ..empty_tx(list, ClipTree::new()) }
+    };
+
+    for (border_width, binding) in [(0., None), (1., Some(backdrop))] {
+        driver.render(&device, &queue, &view, extent, 0, binding, Some(&make_scene(true, 1.0, 0.5, border_width)));
+        let px = readback_rgba8(&device, &queue, &texture, extent);
+        let inside = px_at(&px, extent[0], 40, 40);
+        let outside = px_at(&px, extent[0], 4, 4);
+        assert!(inside.iter().zip([120, 110, 100, 255]).all(|(g, w)| g.abs_diff(w) <= 2), "border {border_width}: {inside:?}");
+        assert!(outside.iter().zip([40, 60, 80, 255]).all(|(g, w)| g.abs_diff(w) <= 1), "border {border_width}: {outside:?}");
+    }
+
+    for (weight, want) in [(1.0, [200, 160, 120, 255]), (0.5, [100, 80, 60, 128]), (0.0, [0, 0, 0, 0])] {
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&make_scene(false, weight, 1.0, 0.)));
+        let px = readback_rgba8(&device, &queue, &texture, extent);
+        for (label, got) in [("body", px_at(&px, extent[0], 40, 40)), ("foot", px_at(&px, extent[0], 64, 63))] {
+            assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "weight {weight} {label}: {got:?}, want {want:?}");
+        }
+        assert_eq!(px_at(&px, extent[0], 4, 4), [0, 0, 0, 0]);
+    }
+    assert!(crate::glass_fallbacks(&make_scene(false, 1.0, 1.0, 0.)).is_empty());
+    assert!(!crate::glass_fallbacks(&make_scene(false, 0.5, 1.0, 0.)).is_empty());
+
+    let elevated = |weight: f32| {
+        let mut list = DisplayList::new(Size::new(96., 96.), 1.);
+        list.glass_fallback_weight = weight;
+        list.push(contrast_panel(Rect::new(8., 8., 80., 80.), GlassMode::StillContentBlur, fallback, rule));
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(24., 24., 48., 48.), radii: Radii::uniform(8.), shape: ShapeKind::Squircle,
+            tint: [0.2, 0.2, 0.2, 0.4], border_color: [0.; 4], border_width: 0.,
+            mode: GlassMode::ElevatedBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: None,
+        });
+        empty_tx(list, ClipTree::new())
+    };
+    driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&elevated(1.0)));
+    let r1 = driver.renderer.ui_backdrop_rebuild_count();
+    driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(1.0)));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1);
+    driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(0.5)));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1 + 1);
+    driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(0.0)));
+    assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1 + 2);
+}
+
+#[test]
 fn glass_shape_circle_differs_from_squircle_with_backdrop() {
     let (device, queue) = headless_device();
     let extent = [128u32, 128];

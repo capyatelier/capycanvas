@@ -1079,6 +1079,7 @@ pub(crate) fn build_scene_inner(
     }
 
     let force_full = snapshot_missing || std::mem::take(&mut state.pending_full_redraw);
+    let glass_fallback_weight = switch_sample.glass_fallback_weight();
     let surface_hash = hash_key((
         viewport.map(f32::to_bits), scale.to_bits(), dark, colors_fp,
         (theme.palette.blur_levels, theme.palette.blur_offset.to_bits()),
@@ -1091,7 +1092,7 @@ pub(crate) fn build_scene_inner(
             gallery_chrome_progress.to_bits(),
             gallery_sidebar_width.to_bits(),
             switch_sample.hero_opacity.to_bits(),
-            switch_sample.hide_live_canvas,
+            (switch_sample.hide_live_canvas, glass_fallback_weight.to_bits()),
             transition_backdrop_fill,
             transition_backdrop,
             gallery_hidden_hero_index,
@@ -1116,6 +1117,7 @@ pub(crate) fn build_scene_inner(
         let list = Arc::make_mut(&mut scene.display_list);
         list.blur_levels = theme.palette.blur_levels;
         list.blur_offset = theme.palette.blur_offset;
+        list.glass_fallback_weight = glass_fallback_weight;
     }
     if let Some(inv) = inventory { inv.record_text_runs(&scene); }
     if !scene.full_redraw { scene.dirty_rects.extend(scroll_damage); }
