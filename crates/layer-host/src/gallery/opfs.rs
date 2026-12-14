@@ -3,6 +3,8 @@ use super::GalleryBackendError;
 use std::cell::{Cell, RefCell};
 #[cfg(any(target_arch = "wasm32", test))]
 use std::future::Future;
+#[cfg(any(target_arch = "wasm32", test))]
+use std::rc::Rc;
 
 #[cfg(any(target_arch = "wasm32", test))]
 pub(crate) struct ScanCache<T> {
@@ -63,6 +65,28 @@ impl<T> ScanCache<T> {
     }
 }
 
+#[cfg(any(target_arch = "wasm32", test))]
+#[derive(Default)]
+pub(crate) struct StoragePersistence {
+    asked: Cell<bool>,
+    answer: Rc<Cell<Option<bool>>>,
+}
+
+#[cfg(any(target_arch = "wasm32", test))]
+impl StoragePersistence {
+    pub(crate) fn request<P: Future<Output = bool> + 'static>(&self, persist: impl FnOnce() -> P) -> Option<impl Future<Output = ()> + 'static> {
+        if self.asked.replace(true) {
+            return None;
+        }
+        let (answer, persisted) = (Rc::clone(&self.answer), persist());
+        Some(async move { answer.set(Some(persisted.await)) })
+    }
+
+    pub(crate) fn persisted(&self) -> Option<bool> {
+        self.answer.get()
+    }
+}
+
 pub fn safari_eviction_risk(user_agent: &str, standalone: bool, persisted: bool) -> bool {
     if persisted || standalone { return false; }
     let ua = user_agent.to_ascii_lowercase();
@@ -91,7 +115,7 @@ pub use wasm::{OpfsGalleryBackend, OpfsStore};
 
 #[cfg(target_arch = "wasm32")]
 mod wasm {
-    use super::{ScanCache, map_opfs_error, safari_eviction_risk};
+    use super::{ScanCache, StoragePersistence, map_opfs_error, safari_eviction_risk};
     use crate::gallery::folder::FolderGallery;
     use crate::gallery::{
         GalleryBackendError, GalleryFuture, GalleryStore, OpenedGalleryFile, StoreEntry,
@@ -103,7 +127,7 @@ mod wasm {
     use layer_ui::{DestinationFingerprint, FingerprintWriter};
     use serde::Deserialize;
     use serde_json::json;
-    use std::cell::{Cell, RefCell};
+    use std::cell::RefCell;
     use std::collections::HashMap;
     use std::io::Write;
     use std::rc::Rc;
@@ -125,7 +149,7 @@ mod wasm {
     struct RawProbeReply { access: String }
 
     pub struct OpfsStore {
-        persisted: Cell<Option<bool>>,
+        persistence: StoragePersistence,
         scan_cache: Rc<ScanCache<RawEntry>>,
         added: RefCell<Vec<layer_ui::SavedAddedFolder>>,
         added_caches: RefCell<HashMap<FolderId, Rc<ScanCache<RawEntry>>>>,
@@ -138,22 +162,22 @@ mod wasm {
     impl OpfsStore {
         pub fn new() -> Self {
             Self {
-                persisted: Cell::new(None),
+                persistence: StoragePersistence::default(),
                 scan_cache: Rc::new(ScanCache::new()),
                 added: RefCell::new(Vec::new()),
                 added_caches: RefCell::new(HashMap::new()),
             }
         }
 
-        async fn ensure_persisted(&self) {
-            if self.persisted.get().is_none() {
-                self.persisted.set(Some(request_storage_persist().await));
+        fn request_persistence(&self) {
+            if let Some(answer) = self.persistence.request(request_storage_persist) {
+                wasm_bindgen_futures::spawn_local(answer);
             }
         }
 
         fn access_state(&self) -> GalleryAccessState {
             let (ua, standalone) = browser_environment();
-            if safari_eviction_risk(&ua, standalone, self.persisted.get().unwrap_or(true)) {
+            if safari_eviction_risk(&ua, standalone, self.persistence.persisted().unwrap_or(true)) {
                 GalleryAccessState::SafariEvictionRisk
             } else {
                 GalleryAccessState::Ready
@@ -209,7 +233,7 @@ mod wasm {
 
         async fn write_raw(&self, folder: &FolderId, dir_key: Option<&str>, path: &str, bytes: &[u8], no_replace: bool, expected: Option<&DestinationFingerprint>) -> Result<RawWriteReply, GalleryBackendError> {
             if dir_key.is_none() {
-                self.ensure_persisted().await;
+                self.request_persistence();
             }
             let mut meta = json!({ "path": path, "no_replace": no_replace });
             if let Some(key) = dir_key {
@@ -229,7 +253,7 @@ mod wasm {
 
         async fn rpc_mut(&self, folder: &FolderId, dir_key: Option<&str>, op: &str, mut meta: serde_json::Value, name: &str) -> Result<(), GalleryBackendError> {
             if dir_key.is_none() {
-                self.ensure_persisted().await;
+                self.request_persistence();
             }
             if let Some(key) = dir_key {
                 meta["dir_key"] = json!(key);
@@ -793,6 +817,20 @@ mod tests {
             }
         }
         panic!("interleaved triple futures did not settle");
+    }
+
+    #[test]
+    fn gallery_writes_ask_once_to_keep_storage_and_never_wait_for_the_answer() {
+        let persistence = StoragePersistence::default();
+        let mut answer = Box::pin(persistence.request(std::future::pending::<bool>).expect("the first write asks"));
+        assert!(answer.as_mut().poll(&mut Context::from_waker(Waker::noop())).is_pending());
+        assert_eq!(persistence.persisted(), None);
+        let mut asked_again = false;
+        assert!(persistence.request(|| { asked_again = true; std::future::ready(true) }).is_none());
+        assert!(!asked_again);
+        let persistence = StoragePersistence::default();
+        pollster::block_on(persistence.request(|| std::future::ready(false)).expect("the first write asks"));
+        assert_eq!(persistence.persisted(), Some(false));
     }
 
     #[test]
