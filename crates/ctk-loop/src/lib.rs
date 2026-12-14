@@ -502,6 +502,92 @@ pub fn notify_when_drained(lane: JobLane, drained: impl FnOnce() + MaybeSend + '
     Arc::new(DrainingLane { lane, notice: Mutex::new(DrainNotice(Some(Box::new(drained)))) })
 }
 
+enum QueuedJob {
+    Run(Job),
+    Spawn(AsyncJob),
+}
+
+#[derive(Default)]
+struct SerialState {
+    queued: VecDeque<QueuedJob>,
+    running: bool,
+}
+
+struct SerialQueue {
+    lane: JobLane,
+    state: Mutex<SerialState>,
+}
+
+impl SerialQueue {
+    fn state(&self) -> std::sync::MutexGuard<'_, SerialState> {
+        self.state.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    fn start_next(self: &Arc<Self>) {
+        let next = {
+            let mut state = self.state();
+            if state.running {
+                return;
+            }
+            let Some(next) = state.queued.pop_front() else { return };
+            state.running = true;
+            next
+        };
+        let turn = SerialTurn(Arc::clone(self));
+        match next {
+            QueuedJob::Run(job) => self.lane.submit(Box::new(move || {
+                let _turn = turn;
+                job();
+            })),
+            QueuedJob::Spawn(job) => self.lane.spawn(Box::new(move || {
+                let future = job();
+                Box::pin(async move {
+                    let _turn = turn;
+                    future.await;
+                })
+            })),
+        };
+    }
+}
+
+struct SerialTurn(Arc<SerialQueue>);
+
+impl Drop for SerialTurn {
+    fn drop(&mut self) {
+        self.0.state().running = false;
+        self.0.start_next();
+    }
+}
+
+struct SerialLane(Arc<SerialQueue>);
+
+impl SerialLane {
+    fn queue(&self, job: QueuedJob) -> bool {
+        self.0.state().queued.push_back(job);
+        self.0.start_next();
+        true
+    }
+}
+
+impl JobRunner for SerialLane {
+    fn submit(&self, job: Job) -> bool {
+        self.queue(QueuedJob::Run(job))
+    }
+
+    fn spawn(&self, job: AsyncJob) -> bool {
+        self.queue(QueuedJob::Spawn(job))
+    }
+
+    fn turn_yielder(&self) -> TurnYielder {
+        self.0.lane.turn_yielder()
+    }
+}
+
+#[cfg_attr(target_arch = "wasm32", expect(clippy::arc_with_non_send_sync, reason = "Lanes without threads share the loop's thread"))]
+pub fn serial_lane(lane: JobLane) -> JobLane {
+    Arc::new(SerialLane(Arc::new(SerialQueue { lane, state: Mutex::default() })))
+}
+
 struct StoppedLane;
 
 impl JobRunner for StoppedLane {
@@ -932,6 +1018,113 @@ mod tests {
         release.send(()).unwrap();
         let order: Vec<_> = (0..3).map(|_| rx.recv_timeout(Duration::from_secs(5)).unwrap()).collect();
         assert_eq!(order, ["capture dropped", "follow-up", "drained"]);
+    }
+
+    #[derive(Default)]
+    struct Interleaved {
+        jobs: Mutex<VecDeque<Job>>,
+        spawned: Mutex<VecDeque<AsyncJob>>,
+    }
+
+    impl JobRunner for Interleaved {
+        fn submit(&self, job: Job) -> bool {
+            self.jobs.lock().unwrap().push_back(job);
+            true
+        }
+
+        fn spawn(&self, job: AsyncJob) -> bool {
+            self.spawned.lock().unwrap().push_back(job);
+            true
+        }
+    }
+
+    impl Interleaved {
+        fn turn(&self, tasks: &mut Vec<LocalFuture>) {
+            loop {
+                let job = self.jobs.lock().unwrap().pop_front();
+                let Some(job) = job else { break };
+                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(job));
+            }
+            loop {
+                let spawn = self.spawned.lock().unwrap().pop_front();
+                let Some(spawn) = spawn else { break };
+                tasks.push(spawn());
+            }
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            tasks.retain_mut(|task| task.as_mut().poll(&mut cx).is_pending());
+        }
+    }
+
+    type Log = Arc<Mutex<Vec<&'static str>>>;
+
+    fn logged(log: &Log, entry: &'static str) -> impl FnOnce() + Send + 'static {
+        let log = Arc::clone(log);
+        move || log.lock().unwrap().push(entry)
+    }
+
+    fn logged_async(log: &Log, entry: &'static str, gate: Option<Arc<std::sync::atomic::AtomicBool>>) -> AsyncJob {
+        let log = Arc::clone(log);
+        Box::new(move || {
+            Box::pin(async move {
+                log.lock().unwrap().push(entry);
+                if let Some(gate) = gate {
+                    std::future::poll_fn(|_| if gate.load(std::sync::atomic::Ordering::Acquire) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }).await;
+                    log.lock().unwrap().push("A end");
+                }
+            })
+        })
+    }
+
+    #[test]
+    fn a_serial_lane_runs_sync_and_async_jobs_one_at_a_time_in_order_and_drains_last() {
+        let browser = Arc::new(Interleaved::default());
+        let log = Log::default();
+        let gate = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let other = serial_lane(browser.clone());
+        let lane = notify_when_drained(serial_lane(browser.clone()), logged(&log, "drain"));
+        lane.spawn(logged_async(&log, "A", Some(gate.clone())));
+        let clone = lane.clone();
+        clone.run(logged(&log, "B"));
+        clone.spawn(logged_async(&log, "C", None));
+        drop((lane, clone));
+        other.run(logged(&log, "other lane"));
+        browser.submit(Box::new(logged(&log, "frame callback")));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            browser.turn(&mut tasks);
+        }
+        assert_eq!(*log.lock().unwrap(), ["other lane", "frame callback", "A"]);
+        gate.store(true, std::sync::atomic::Ordering::Release);
+        for _ in 0..6 {
+            browser.turn(&mut tasks);
+        }
+        assert_eq!(*log.lock().unwrap(), ["other lane", "frame callback", "A", "A end", "B", "C", "drain"]);
+    }
+
+    #[test]
+    fn a_serial_lane_moves_on_after_a_dropped_or_panicking_job_and_queues_jobs_submitted_from_a_job() {
+        let browser = Arc::new(Interleaved::default());
+        let log = Log::default();
+        let lane = serial_lane(browser.clone());
+        let again = lane.clone();
+        let reentrant = logged(&log, "reentrant");
+        lane.run(move || {
+            again.run(reentrant);
+            panic!("the job fails after queueing another");
+        });
+        lane.run(logged(&log, "after the panic"));
+        lane.spawn(logged_async(&log, "suspended", Some(Arc::default())));
+        lane.run(logged(&log, "after the cancel"));
+        let mut tasks = Vec::new();
+        for _ in 0..4 {
+            browser.turn(&mut tasks);
+        }
+        assert_eq!(*log.lock().unwrap(), ["after the panic", "suspended"]);
+        tasks.clear();
+        for _ in 0..2 {
+            browser.turn(&mut tasks);
+        }
+        assert_eq!(*log.lock().unwrap(), ["after the panic", "suspended", "after the cancel", "reentrant"]);
     }
 
     #[test]

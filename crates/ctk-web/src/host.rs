@@ -107,7 +107,7 @@ impl LoopHost for FrameLoopHost {
     }
 
     fn job_lane(&self, _name: &str) -> Result<JobLane, String> {
-        Ok(Arc::new(FrameLane))
+        Ok(ctk_loop::serial_lane(Arc::new(FrameLane)))
     }
 
     fn exit_signal(&self) -> (ExitNotice, Box<dyn ShellJoin>) {

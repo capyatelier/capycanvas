@@ -179,7 +179,7 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
     fn clock(&self) -> Arc<dyn ctk_runtime::platform::RuntimeClock> { self.inner.clock() }
     fn register(&self, stage: ctk_runtime::platform::LoopStage, name: &'static str) -> Result<ctk_runtime::platform::LoopSlot, String> { self.inner.register(stage, name) }
     fn job_lane(&self, name: &str) -> Result<ctk_runtime::platform::JobLane, String> {
-        if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) { return Ok(Arc::new(BrowserLane(browser.clone()))); }
+        if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) { return Ok(ctk_runtime::platform::serial_lane(Arc::new(BrowserLane(browser.clone())))); }
         Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name))))
     }
     fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }

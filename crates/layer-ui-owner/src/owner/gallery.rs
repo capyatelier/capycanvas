@@ -9139,6 +9139,18 @@ mod tests {
         fn writes_finished(&self) -> usize {
             self.state.lock().unwrap().writes_finished
         }
+
+        async fn released(&self) {
+            std::future::poll_fn(|cx| {
+                let mut state = self.state.lock().unwrap();
+                if !state.hold_writes {
+                    return std::task::Poll::Ready(());
+                }
+                state.held_writes.push(cx.waker().clone());
+                std::task::Poll::Pending
+            })
+            .await;
+        }
     }
 
     impl GalleryBackend for ControlledGalleryBackend {
@@ -9212,15 +9224,7 @@ mod tests {
                     state.writes_started += 1;
                     state.writes_started
                 };
-                std::future::poll_fn(|cx| {
-                    let mut state = self.state.lock().unwrap();
-                    if !state.hold_writes {
-                        return std::task::Poll::Ready(());
-                    }
-                    state.held_writes.push(cx.waker().clone());
-                    std::task::Poll::Pending
-                })
-                .await;
+                self.released().await;
                 let injected_error = {
                     let state = self.state.lock().unwrap();
                     state
@@ -9307,7 +9311,19 @@ mod tests {
         }
 
         fn empty_trash(&self) -> layer_host::gallery::GalleryFuture<'_, Result<(), GalleryBackendError>> {
-            self.inner.empty_trash()
+            Box::pin(async move {
+                self.released().await;
+                self.inner.empty_trash().await
+            })
+        }
+
+        fn move_to_location<'a>(
+            &'a self,
+            ids: &'a [GalleryRef],
+            dest_folder: &'a FolderId,
+            dest_stack: Option<&'a str>,
+        ) -> layer_host::gallery::GalleryFuture<'a, Result<Vec<(GalleryRef, GalleryRef)>, GalleryBackendError>> {
+            self.inner.move_to_location(ids, dest_folder, dest_stack)
         }
 
         fn move_to_primary<'a>(
@@ -9458,6 +9474,94 @@ mod tests {
     #[test]
     fn a_browser_open_of_a_drawing_being_saved_reads_the_save_and_saves_in_place() {
         open_beside_running_save("browser-open-beside-save", OwnerFixture::with_gallery_on_browser_lanes);
+    }
+
+    fn browser_gallery_owner(name: &str) -> (PathBuf, Arc<ControlledGalleryBackend>, OwnerFixture) {
+        let (dir, roots) = temp_roots(name);
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        std::fs::create_dir_all(roots.fallback_gallery()).unwrap();
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery_on_browser_lanes([1200, 800], roots, backend.clone());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+        }));
+        (dir, backend, owner)
+    }
+
+    fn capy_files_named(root: &std::path::Path, stem: &str) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+                let path = entry.path();
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if name.starts_with(stem) && name.ends_with(".capy") {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn a_browser_move_to_another_location_during_a_save_moves_the_saved_drawing() {
+        let (dir, backend, mut owner) = browser_gallery_owner("browser-move-during-save");
+        let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
+        let alpha = create_saved_drawing(&mut owner, "Alpha");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == 3));
+        backend.set_hold_writes(true);
+        let started = backend.writes_started();
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |_| backend.writes_started() == started + 1));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::MoveToLocation { targets: vec![alpha], folder: FolderId::fallback() } });
+        for _ in 0..20 {
+            owner.turn();
+        }
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.in_flight_writes.is_empty() && owner.runtime().gallery.mutations_in_flight == 0
+        }));
+        assert!(capy_files_named(&dir.join("documents"), "Alpha").is_empty(), "the save must not recreate the moved drawing");
+        let moved = capy_files_named(&dir, "Alpha");
+        assert_eq!(moved.len(), 1, "{moved:?}");
+        assert_eq!(capy_layer_count(&moved[0]), 3, "the move carries the saved layer");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_browser_empty_trash_keeps_a_drawing_deleted_after_it() {
+        let (dir, backend, mut owner) = browser_gallery_owner("browser-empty-trash-then-delete");
+        for (name, earlier) in [("Old", true), ("Fresh", false)] {
+            let target = create_saved_drawing(&mut owner, name);
+            owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+            assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.tab_for_ref(&target).is_none()));
+            if earlier {
+                owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![target] } });
+                assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.iter().any(|d| d.name == name && d.deleted_ms.is_some())));
+                continue;
+            }
+            backend.set_hold_writes(true);
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::EmptyTrash });
+            for _ in 0..20 {
+                owner.turn();
+            }
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![target] } });
+            for _ in 0..20 {
+                owner.turn();
+            }
+            backend.set_hold_writes(false);
+        }
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.mutations_in_flight == 0));
+        assert!(capy_files_named(&dir, "Old").is_empty(), "Empty Trash removes what was deleted before it");
+        assert_eq!(capy_files_named(&dir, "Fresh").len(), 1, "a drawing deleted after Empty Trash stays recoverable");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn open_beside_running_save(name: &str, start: fn([u32; 2], layer_host::StorageRoots, Arc<dyn GalleryBackend>) -> OwnerFixture) {
