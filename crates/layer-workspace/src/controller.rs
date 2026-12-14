@@ -603,6 +603,12 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
         self.last_edit = now;
         Ok(())
     }
+    fn adopt_editing<R: CanvasRenderer>(&self, session: &mut UiSession<R>, editing: layer_ui::EditingState) -> Result<UiChange> {
+        let adopted = session.adopted_editing(editing).map_err(StoreError::invalid)?;
+        let change = session.restore_editing(adopted.clone()).map_err(StoreError::invalid)?;
+        self.manager.adopt_editing(adopted);
+        Ok(change)
+    }
     fn stop_preview<R: CanvasRenderer>(&mut self, session: &mut UiSession<R>) -> UiChange {
         self.hold_preview();
         session.cancel_workspace_layout_preview()
@@ -1759,9 +1765,9 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
                         }
                         Outcome::Editing(incoming) => {
                             if let Some(editing) = self.manager.editing() {
-                                match session.restore_editing(*editing) {
+                                match self.adopt_editing(session, *editing) {
                                     Ok(c) => merge(&mut change, c),
-                                    Err(e) => self.set_error(StoreError::invalid(e)),
+                                    Err(e) => self.set_error(e),
                                 }
                             }
                             self.incoming = incoming.map(|s| *s);
@@ -2006,7 +2012,7 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             }
             let editing = self.startup.is_some().then(|| self.manager.editing()).flatten();
             match prepared.and_then(|p| {
-                if let Some(editing) = editing { merge(&mut change, session.restore_editing(*editing).map_err(StoreError::invalid)?); }
+                if let Some(editing) = editing { merge(&mut change, self.adopt_editing(session, *editing)?); }
                 session.adopt_workspace(p).map_err(StoreError::invalid)
             }) {
                 Ok(c) => {
@@ -2231,7 +2237,8 @@ impl<S: WorkspaceStore + 'static> WorkspaceController<S> {
             && let Some((editing, baseline, generation)) = self.refreshed_editing.take()
         {
             let current = session.editing_state();
-            match self.manager.refresh_editing(editing, baseline, generation, current.clone()) {
+            match session.adopted_editing(*editing).map_err(StoreError::invalid)
+                .and_then(|remote| self.manager.refresh_editing(Box::new(remote), baseline, generation, current.clone())) {
                 Ok(editing) if editing != current => match session.apply_external_editing_state(editing) {
                     Ok(c) => merge(&mut change, c),
                     Err(error) => self.set_error(StoreError::invalid(error)),

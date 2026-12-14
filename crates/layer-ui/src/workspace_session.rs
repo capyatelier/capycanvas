@@ -106,11 +106,7 @@ impl EditingState {
             color_library,
             canvas_tool: LayerCanvasTool::Paint,
             selection: SelectionOptions::default(),
-            region_values: region
-                .fields()
-                .into_iter()
-                .map(|(id, _, _, _, value)| (id.into(), value))
-                .collect(),
+            region_values: region.values(),
             region_sources: region.source,
             region_stop_at_colors: region.stop_at_colors,
             fill_areas:region.fill_areas,
@@ -334,13 +330,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             color_library: self.state.color_library.clone(),
             canvas_tool,
             selection: self.selection_tools.options.clone(),
-            region_values: self
-                .region_tools
-                .fields()
-                .into_iter()
-                .map(|(id, _, _, _, value)| (id.into(), if id=="tolerance" {self.settled_fill_options().0}else{value}))
-                .chain(self.region_tools.saved_values.clone())
-                .collect(),
+            region_values: {
+                let mut values = self.region_tools.values();
+                values.insert("tolerance".into(), self.settled_fill_options().0);
+                values
+            },
             region_sources: self.region_tools.source,
             region_stop_at_colors: self.region_tools.stop_at_colors,
             fill_areas:self.region_tools.fill_areas,
@@ -353,19 +347,18 @@ impl<R: CanvasRenderer> UiSession<R> {
             figure: self.layer_interaction.figure,
         }
     }
-    pub fn restore_editing(&mut self, mut state: EditingState) -> Result<UiChange, String> {
-        self.require_workspace_idle()?;
+    pub fn adopted_editing(&self, mut state: EditingState) -> Result<EditingState, String> {
         state.validate().map_err(|reason| reason.message(self.localization()))?;
-        let space = self.engine.document().composition().color.space;
-        state.colors.set_rgb_space(space)?;
-        state.colors.set_document_depth(self.engine.document().composition().color.depth)?;
+        let color = self.engine.document().composition().color;
+        state.colors.set_rgb_space(color.space)?;
+        state.colors.set_document_depth(color.depth)?;
         state.mask_colors.set_document_depth(layer_core::color::SampleDepth::U8)?;
-        let mut brush = state.tools.brush_in(state.preset, space)?;
-        let base = state.tools.base_id(state.preset);
-        let resolved_tool = state.tools.tool_of(state.preset).unwrap_or_else(|| tools::tool(base));
-        let tool = stroke_paint(resolved_tool, &state.colors, space, &mut brush)?;
+        state.region_values = self.region_tools_of(&state)?.values();
+        if state.canvas_tool.picks_color() { state.canvas_tool = LayerCanvasTool::Paint; }
+        Ok(state)
+    }
+    fn region_tools_of(&self, state: &EditingState) -> Result<region_tools::RegionTools, String> {
         let mut region = region_tools::RegionTools::default();
-        region.last_fill = self.region_tools.last_fill;
         for (id, &value) in &state.region_values { region.restore_value(id, value).map_err(|reason| reason.message(self.localization()))?; }
         region.source = state.region_sources;
         region.stop_at_colors = state.region_stop_at_colors;
@@ -375,6 +368,18 @@ impl<R: CanvasRenderer> UiSession<R> {
         region.refinement.edges = state.region_edges;
         region.scope = state.fill_scope;
         region.refinement.smooth_edges = state.region_smooth_edges;
+        Ok(region)
+    }
+    pub fn restore_editing(&mut self, state: EditingState) -> Result<UiChange, String> {
+        self.require_workspace_idle()?;
+        let state = self.adopted_editing(state)?;
+        let space = self.engine.document().composition().color.space;
+        let mut brush = state.tools.brush_in(state.preset, space)?;
+        let base = state.tools.base_id(state.preset);
+        let resolved_tool = state.tools.tool_of(state.preset).unwrap_or_else(|| tools::tool(base));
+        let tool = stroke_paint(resolved_tool, &state.colors, space, &mut brush)?;
+        let mut region = self.region_tools_of(&state)?;
+        region.last_fill = self.region_tools.last_fill;
         let requests_before = self.state.requests.len();
         self.prepare_brush_tips(&mut brush, true)?;
         self.engine.set_brush(brush.clone()).map_err(error)?;
@@ -387,7 +392,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.color_library = state.color_library;
         self.selection_masks.colors = state.mask_colors;
         self.forget_paint_history();
-        self.layer_interaction.tool = if state.canvas_tool.picks_color() { LayerCanvasTool::Paint } else { state.canvas_tool };
+        self.layer_interaction.tool = state.canvas_tool;
         self.state.layer_tools.tool = self.layer_interaction.tool;
         self.layer_interaction.gradient = state.gradient;
         self.layer_interaction.figure = state.figure;

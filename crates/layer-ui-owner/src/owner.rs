@@ -9039,7 +9039,7 @@ mod tests {
                 let runtime = owner.runtime();
                 let workspaces = runtime.workspaces.as_ref().unwrap();
                 assert!(workspaces.view.error.is_none() && !workspaces.manager.in_memory(), "{context}");
-                assert_eq!(serde_json::to_value(workspaces.manager.editing()).unwrap(), editing, "{context}: palettes, brushes and tools");
+                assert_eq!(*workspaces.manager.editing().unwrap(), runtime.session.adopted_editing(serde_json::from_value(editing.clone()).unwrap()).unwrap(), "{context}: palettes, brushes and tools");
                 assert_eq!(serde_json::to_value(&runtime.session.state().settings).unwrap(),
                     serde_json::to_value(layer_ui::Settings::restore_localized(&settings, runtime.session.localization())).unwrap(), "{context}: settings");
                 drop(owner);

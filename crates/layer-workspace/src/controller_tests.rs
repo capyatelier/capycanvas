@@ -2280,8 +2280,8 @@ fn release_fixtures_load_without_loss() {
         assert!(controller.view.error.is_none());
         assert!(!controller.manager.in_memory());
         assert_eq!(notice(&host),None);
-        let expected: serde_json::Value = serde_json::from_slice(&std::fs::read(root.join(format!("expected/{release}/editing.json.expected.json"))).unwrap()).unwrap();
-        assert_eq!(serde_json::to_value(controller.manager.editing()).unwrap(),expected);
+        let expected = serde_json::from_slice(&std::fs::read(root.join(format!("expected/{release}/editing.json.expected.json"))).unwrap()).unwrap();
+        assert_eq!(*controller.manager.editing().unwrap(),host.session.adopted_editing(expected).unwrap());
     }
 }
 
@@ -2707,6 +2707,25 @@ fn sqlite_startup_opens_unreadable_workspaces_without_rewriting_them() {
     assert!(restored.color_library.palettes.iter().any(|palette|palette.name=="Release palette"));
     assert!(!directory.join("workspaces.unreadable.sqlite3").exists());
     let _ = std::fs::remove_dir_all(&directory);
+}
+
+#[test]
+fn sqlite_startup_on_a_released_store_rewrites_no_editing_entry() {
+    let directory = crate::test_support::temp_dir("released-editing-quiet");
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::copy(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/compat/1.0.15/workspaces.sqlite3"),directory.join("workspaces.sqlite3")).unwrap();
+    let stored = || rusqlite::Connection::open(directory.join("workspaces.sqlite3")).unwrap()
+        .query_row("SELECT json FROM editing WHERE id=1",[],|row|row.get::<_,String>(0)).unwrap();
+    let released = stored();
+    for launch in ["first launch","relaunch"] {
+        let (mut controller,mut host) = start_native(&directory);
+        assert!(controller.view.ready && controller.view.error.is_none(),"{launch}: {:?}",controller.view.error);
+        controller.observe(&mut host.session,1000);
+        assert!(!controller.manager.dirty(),"{launch}");
+        close_native(controller,&mut host);
+        assert_eq!(stored(),released,"{launch}");
+    }
+    std::fs::remove_dir_all(directory).unwrap();
 }
 
 #[test]

@@ -391,6 +391,11 @@ impl<S: WorkspaceStore> WorkspaceManager<S> {
         store_pending_brush_assets(&self.store, &self.localization()).await
     }
     pub fn observe_editing(&self, editing: layer_ui::EditingState) { self.state.borrow_mut().editing = Some(Box::new(editing)); }
+    pub(crate) fn adopt_editing(&self, editing: layer_ui::EditingState) {
+        let mut state = self.state.borrow_mut();
+        state.saved_editing = Some(Box::new(editing.clone()));
+        state.editing = Some(Box::new(editing));
+    }
     pub(crate) fn editing_baseline(&self) -> Box<layer_ui::EditingState> { self.state.borrow().saved_editing.clone().unwrap_or_else(||Box::new(layer_ui::EditingState::new_localized(&self.localization()))) }
     pub(crate) fn refresh_editing(
         &self,

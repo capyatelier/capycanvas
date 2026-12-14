@@ -311,7 +311,7 @@ fn a_damaged_web_store_installs_its_newest_readable_copy_once() {
                 assert!(opens(&controller, id), "{id}");
             }
             let editing = serde_json::from_str::<serde_json::Value>(RELEASE_1_0_15).unwrap()["editing"].as_str().unwrap().to_owned();
-            assert_eq!(*controller.manager.editing().unwrap(), layer_ui::EditingState::restore(&editing, &Localizer::shared(UiLanguage::English)));
+            assert_eq!(*controller.manager.editing().unwrap(), host.session.adopted_editing(layer_ui::EditingState::restore(&editing, &Localizer::shared(UiLanguage::English))).unwrap());
         }
         drop(controller);
         records.checked.set(false);

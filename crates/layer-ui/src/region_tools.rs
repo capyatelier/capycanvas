@@ -133,6 +133,9 @@ impl RegionTools {
                 match self.refinement.edges { layer_render::RegionEdges::GrowShrink(value) => value as f32, _ => 0. }),
         ]
     }
+    pub(super) fn values(&self) -> std::collections::BTreeMap<String, f32> {
+        self.fields().into_iter().map(|(id, _, _, _, value)| (id.into(), value)).chain(self.saved_values.clone()).collect()
+    }
     pub fn controls(&self, localizer: &Localizer) -> Vec<ToolSetting> {
         self.fields().into_iter()
         .filter(|field| field.0 != "edge_offset" || matches!(self.refinement.edges, layer_render::RegionEdges::GrowShrink(_)))
