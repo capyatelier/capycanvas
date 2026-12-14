@@ -1160,7 +1160,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     fn configured_brush_live_editable(&self) -> bool {
         let doc = self.engine.document();
-        let Some(target) = doc.working.target else {
+        let Ok(target) = doc.try_drawing_target() else {
             return false;
         };
         let brush = self.engine.configured_brush();

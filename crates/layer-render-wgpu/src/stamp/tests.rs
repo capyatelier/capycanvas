@@ -11984,3 +11984,225 @@ fn second_tip_preview_pad_shades_tone_relief_and_gloss_like_the_canvas() {
     pad_matches_canvas(Height, "dome", dome);
     pad_matches_canvas(Gloss, "dome", dome);
 }
+
+#[test]
+fn ordinary_predicted_flow_stamp_on_layer_mask_matches_settled_display() {
+    use layer_engine::{
+        CanvasEngine, InstantFeedbackConfig, PenEvent, PenPhase, SampleFlags, ToolKind,
+        ViewTransform, input_queue,
+    };
+    let extent = [256, 256];
+    let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+    let mut doc = Document::new(
+        layer_core::authored::PortableId::random(),
+        extent[0],
+        extent[1],
+        layer_core::DocumentNames { paint: "Paint".into(), paper: "Paper".into() },
+    );
+    doc.artwork.compositions.get_mut(doc.artwork.root).unwrap().color = color;
+    let paint_target = doc.working.target.unwrap();
+
+    let (mut p_fill, mut e_fill) = {
+        let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+        let (p, c) = input_queue(64);
+        (
+            p,
+            CanvasEngine::new(renderer, doc, c, crate::test_support::view(extent), ViewTransform::IDENTITY)
+                .unwrap(),
+        )
+    };
+    let solid = layer_core::BrushSnapshot {
+        color_rgba_linear: [0.9, 0.2, 0.15, 1.0],
+        diameter: 180.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 1.0,
+        spacing: 0.25,
+        mappings: std::sync::Arc::from([]),
+        grain: None,
+        stabilization: layer_core::BrushStabilization { strength: 0.0, ..Default::default() },
+        taper: layer_core::BrushTaper { mode: layer_core::TaperMode::Off, ..Default::default() },
+        ..layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush)
+    };
+    e_fill.set_brush(solid).unwrap();
+    let mut now = 100_000_000u64;
+    for (i, (phase, pos)) in [
+        (PenPhase::Down, [128.0, 128.0]),
+        (PenPhase::Move, [140.0, 128.0]),
+        (PenPhase::Up, [140.0, 128.0]),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        p_fill
+            .push(PenEvent {
+                device_id: 1,
+                sequence: i as u64 + 1,
+                timestamp_ns: now,
+                view_revision: 0,
+                surface_position: Point { x: pos[0], y: pos[1] },
+                pressure: if phase == PenPhase::Up { 0.0 } else { 1.0 },
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase,
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        now += 10_000_000;
+    }
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    while std::time::Instant::now() < deadline {
+        e_fill.render_frame_at(now).unwrap();
+        let _ = e_fill.poll_stamp_publication().unwrap();
+        now += 16_000_000;
+        if !e_fill.has_active_stroke()
+            && !e_fill.has_pending_input()
+            && !e_fill.has_pending_document_edits()
+            && !e_fill.raster_backing_pending()
+            && !e_fill.backend().has_pending_submission()
+        {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(1));
+    }
+    assert!(e_fill.document().target_raster(paint_target).unwrap().try_data().is_some());
+
+    let mut masked_doc = e_fill.document().clone();
+    let mut mask = layer_core::CoverageSnapshot::reveal_all(
+        masked_doc.artwork.coverage.next_handle(),
+        extent,
+        [0; 2],
+    );
+    mask.source.default_coverage = 0.0;
+    crate::layer_tests::placement::set_mask(&mut masked_doc, mask);
+    let mask_target = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&masked_doc).target);
+    masked_doc.working.target = Some(mask_target);
+
+    let renderer = WgpuRasterizer::new_native_headless(color).unwrap();
+    let (mut producer, consumer) = input_queue(64);
+    let mut engine = CanvasEngine::new(
+        renderer,
+        masked_doc,
+        consumer,
+        crate::test_support::view(extent),
+        ViewTransform::IDENTITY,
+    )
+    .unwrap();
+    engine
+        .set_instant_feedback(InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+    let flow_mask_brush = layer_core::BrushSnapshot {
+        color_rgba_linear: [1.0, 1.0, 1.0, 1.0],
+        diameter: 48.0,
+        hardness: 1.0,
+        opacity: 1.0,
+        flow: 0.25,
+        spacing: 2.0,
+        rendering: layer_core::BrushRendering {
+            accumulation: BrushAccumulation::Flow,
+            anti_aliasing: true,
+            ..Default::default()
+        },
+        mappings: std::sync::Arc::from([]),
+        grain: None,
+        stabilization: layer_core::BrushStabilization { strength: 0.0, ..Default::default() },
+        taper: layer_core::BrushTaper {
+            mode: layer_core::TaperMode::Fixed,
+            fixed_widths: [0.0, 40.0],
+            ..Default::default()
+        },
+        ..layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush)
+    };
+    engine.set_brush(flow_mask_brush).unwrap();
+    engine.set_live_contact(None);
+
+    let step = |engine: &mut CanvasEngine<WgpuRasterizer>, now: &mut u64, full: bool| {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        while std::time::Instant::now() < deadline {
+            engine.render_frame_at(*now).unwrap();
+            let _ = engine.poll_stamp_publication().unwrap();
+            *now += 16_000_000;
+            let done = if full {
+                !engine.has_active_stroke()
+                    && !engine.has_pending_input()
+                    && !engine.has_pending_document_edits()
+                    && !engine.raster_backing_pending()
+                    && !engine.backend().has_pending_submission()
+            } else {
+                !engine.has_pending_input()
+                    && !engine.raster_backing_pending()
+                    && engine.backend().can_submit()
+            };
+            if done {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        panic!("mask stroke did not settle");
+    };
+
+    let mut ts = 100_000_000u64;
+    step(&mut engine, &mut ts, true);
+    let before_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
+
+    for (seq, (phase, pos)) in [
+        (10u64, (PenPhase::Down, [112.0, 128.0])),
+        (11u64, (PenPhase::Move, [136.0, 128.0])),
+    ] {
+        producer
+            .push(PenEvent {
+                device_id: 1,
+                sequence: seq,
+                timestamp_ns: ts,
+                view_revision: 0,
+                surface_position: Point { x: pos[0], y: pos[1] },
+                pressure: 1.0,
+                tilt_radians: [0.0; 2],
+                twist_radians: 0.0,
+                distance: 0.0,
+                phase,
+                tool: ToolKind::Pen,
+                flags: SampleFlags::PRIMARY,
+            })
+            .unwrap();
+        ts += 10_000_000;
+    }
+    step(&mut engine, &mut ts, false);
+    let preview_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
+    assert_ne!(preview_pixels, before_pixels, "tapered mask preview must be visible before pen up");
+
+    producer
+        .push(PenEvent {
+            device_id: 1,
+            sequence: 12,
+            timestamp_ns: ts,
+            view_revision: 0,
+            surface_position: Point { x: 136.0, y: 128.0 },
+            pressure: 0.0,
+            tilt_radians: [0.0; 2],
+            twist_radians: 0.0,
+            distance: 0.0,
+            phase: PenPhase::Up,
+            tool: ToolKind::Pen,
+            flags: SampleFlags::PRIMARY,
+        })
+        .unwrap();
+    step(&mut engine, &mut ts, true);
+    let settled_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
+
+    let idx = (128 * extent[0] + 112) as usize;
+    let preview_px = preview_pixels[idx];
+    let settled_px = settled_pixels[idx];
+    for c in 0..4 {
+        assert!(
+            (preview_px[c] - settled_px[c]).abs() <= 0.02,
+            "ordinary tapered Flow mask preview at (112,128) channel {c} differs from settled stroke: preview={preview_px:?} settled={settled_px:?}"
+        );
+    }
+}

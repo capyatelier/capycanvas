@@ -1392,3 +1392,115 @@ fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
     let _ = drive_until_settled(&mut eng_plain, now_plain);
     assert_tiles_eq(&settled_tiles(&eng_plain, target), &ref_lightness, "plain -> Lightness second tip settle");
 }
+
+#[test]
+fn live_edit_phase2_layer_mask_dry_stamp_and_contact_parity() {
+    let stroke_points = [[180.0, 220.0], [270.0, 250.0], [350.0, 230.0]];
+    let (mut base_doc, _) = base_document_with_underpaint(SampleDepth::U8);
+    let mut mask = layer_core::CoverageSnapshot::reveal_all(
+        base_doc.artwork.coverage.next_handle(),
+        EXTENT,
+        [0; 2],
+    );
+    mask.source.default_coverage = 0.0;
+    crate::layer_tests::placement::set_mask(&mut base_doc, mask);
+    let mask_target = SourceTarget::Coverage(crate::layer_tests::placement::mask_snapshot(&base_doc).target);
+    base_doc.working.target = Some(mask_target);
+
+    let mut stamp_a = dry_brush(30.0, 0.8, 0.9);
+    stamp_a.color_rgba_linear = [0.2, 0.9, 0.3, 1.0];
+    let mut stamp_b = stamp_a.clone();
+    stamp_b.diameter = 54.0;
+    stamp_b.hardness = 0.25;
+
+    let mut pencil_a = layer_core::default_brush(DefaultBrushPreset::Pencil);
+    pencil_a.diameter = 16.0;
+    pencil_a.stabilization.strength = 0.0;
+    pencil_a.taper.mode = layer_core::TaperMode::Off;
+    let mut pencil_b = pencil_a.clone();
+    pencil_b.diameter = 32.0;
+
+    for (name, brush_a, brush_b) in [
+        ("Mask-DryStamp", stamp_a.clone(), stamp_b.clone()),
+        ("Mask-ContactPencil", pencil_a, pencil_b),
+    ] {
+        let ref_a = reference_tiles(&base_doc, mask_target, brush_a.clone(), &stroke_points, 140, None);
+        let ref_b = reference_tiles(&base_doc, mask_target, brush_b.clone(), &stroke_points, 140, None);
+        assert_ne!(ref_a, ref_b, "{name}: A and B mask tiles must differ");
+
+        let (mut producer, mut engine) = make_engine(base_doc.clone());
+        let init_now = drive_until_settled(&mut engine, 50_000_000);
+        set_brush_with_contact(&mut engine, brush_a.clone(), 90);
+        push_captured_stroke(&mut producer, &mut engine, 140, &stroke_points);
+        let mut now = drive_until_settled(&mut engine, init_now.max(500_000_000));
+        assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }), "{name}: must be Ready");
+        assert_tiles_eq(&settled_tiles(&engine, mask_target), &ref_a, &format!("{name}: initial A"));
+        let pixels_a = crate::test_support::canonical_pixels(engine.backend_mut());
+
+        assert_eq!(
+            engine.preview_last_stroke(1, LiveBrushEdit::replace(brush_b.clone())),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_ne!(
+            crate::test_support::canonical_pixels(engine.backend_mut()),
+            pixels_a,
+            "{name}: mask preview B must update displayed pixels"
+        );
+
+        engine.cancel_live_edit_preview(Some(1));
+        now = drive_until_settled(&mut engine, now);
+        assert_eq!(
+            crate::test_support::canonical_pixels(engine.backend_mut()),
+            pixels_a,
+            "{name}: mask cancel must restore exact A pixels"
+        );
+        assert_tiles_eq(&settled_tiles(&engine, mask_target), &ref_a, &format!("{name}: cancel tiles"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_b)),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, mask_target), &ref_b, &format!("{name}: settle B parity"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_a)),
+            LiveEditSubmitResult::Accepted
+        );
+        let _ = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, mask_target), &ref_a, &format!("{name}: A->B->A parity"));
+    }
+
+    let mut inverted_doc = base_doc.clone();
+    let owner = inverted_doc.working.occurrence.unwrap();
+    inverted_doc.artwork.occurrences.get_mut(owner).unwrap().mask.as_mut().unwrap().inverted = true;
+    if let SourceTarget::Coverage(h) = mask_target {
+        inverted_doc.artwork.coverage.get_mut(h).unwrap().default_coverage = 1.0;
+    }
+    let ref_inv_b = reference_tiles(&inverted_doc, mask_target, stamp_b.clone(), &stroke_points, 150, None);
+    let (mut p_inv, mut eng_inv) = make_engine(inverted_doc);
+    let init_inv = drive_until_settled(&mut eng_inv, 50_000_000);
+    set_brush_with_contact(&mut eng_inv, stamp_a, 91);
+    push_captured_stroke(&mut p_inv, &mut eng_inv, 150, &stroke_points);
+    let now_inv = drive_until_settled(&mut eng_inv, init_inv.max(500_000_000));
+    assert!(matches!(eng_inv.live_edit_status(), LiveEditStatus::Ready { .. }));
+    assert_eq!(
+        eng_inv.settle_last_stroke(LiveBrushEdit::replace(stamp_b)),
+        LiveEditSubmitResult::Accepted
+    );
+    let _ = drive_until_settled(&mut eng_inv, now_inv);
+    assert_tiles_eq(&settled_tiles(&eng_inv, mask_target), &ref_inv_b, "Mask-InvertedStamp settle B parity");
+
+    let (mut producer_non_dry, mut engine_non_dry) = make_engine(base_doc);
+    let init_nd = drive_until_settled(&mut engine_non_dry, 50_000_000);
+    let smudge = layer_core::default_brush(DefaultBrushPreset::Smudge);
+    set_brush_with_contact(&mut engine_non_dry, smudge, 95);
+    push_captured_stroke(&mut producer_non_dry, &mut engine_non_dry, 160, &stroke_points);
+    drive_until_settled(&mut engine_non_dry, init_nd.max(500_000_000));
+    assert_eq!(
+        engine_non_dry.live_edit_status(),
+        LiveEditStatus::NoStroke,
+        "non-dry brush on layer mask must stay excluded"
+    );
+}

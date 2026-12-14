@@ -5002,13 +5002,15 @@ impl WgpuRasterizer {
             self.refused_transform = None;
         }
         artwork_damage|=self.transform_damage.iter().any(|(_,bounds)|!bounds.is_empty());
-        let stamp_previews: Vec<&DabBatch> = packet
-            .dab_batches
+        let live_mask_preview = self
+            .live_edit_frame
+            .is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview && live.target.is_coverage());
+        let preview_source = if live_mask_preview { original_batches } else { packet.dab_batches };
+        let stamp_previews: Vec<&DabBatch> = preview_source
             .iter()
             .filter(|batch| batch.kind == DabBatchKind::Preview && batch.style.is_stamp() && batch.dab_count > 0)
             .collect();
-        let nonstamp_live_previews = packet
-            .dab_batches
+        let nonstamp_live_previews = preview_source
             .iter()
             .any(|batch| batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && batch.dab_count > 0);
         let nonstamp_live_preview_deferred = self
@@ -5763,7 +5765,14 @@ impl WgpuRasterizer {
                     candidate: live.candidate,
                 });
             } else {
-                let outcome = if !new_preview_ids.is_empty() {
+                let rendered_mask = original_batches.iter().any(|batch| {
+                    batch.kind == DabBatchKind::Preview
+                        && !batch.style.is_stamp()
+                        && batch.dab_count > 0
+                        && layer_masks::MaskRenderer::is_mask(packet.scene, batch.target)
+                        && !batch_pixel_rect(batch, self.target_extent(batch.target)).is_empty()
+                });
+                let outcome = if !new_preview_ids.is_empty() || rendered_mask {
                     layer_render::LiveEditOutcome::Rendered { attempt: live.attempt, candidate: live.candidate }
                 } else {
                     layer_render::LiveEditOutcome::IntentionalEmpty { attempt: live.attempt, candidate: live.candidate }

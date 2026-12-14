@@ -618,7 +618,7 @@ pub fn is_live_edit_eligible(
     tool: StrokeTool,
     target: Option<SourceTarget>,
 ) -> bool {
-    matches!(target, Some(SourceTarget::Paint(_)))
+    matches!(target, Some(SourceTarget::Paint(_) | SourceTarget::Coverage(_)))
         && brush.execution_class() == BrushExecution::Dry
         && !(tool == StrokeTool::Brush && brush.mixes_stamp_paint())
 }
@@ -636,7 +636,10 @@ pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_g
         return false;
     }
     let doc = editor.document();
-    if doc.owner != editable.owner || doc.working.target != Some(editable.target) || editor.can_redo() {
+    if doc.owner != editable.owner
+        || doc.try_drawing_target().ok() != Some(editable.target)
+        || editor.can_redo()
+    {
         return false;
     }
     let Some(Edit::SetRaster { target, revision }) = editor.next_history_edit(false) else {
@@ -664,11 +667,18 @@ pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_g
     if !owner.visible || owner.locked {
         return false;
     }
-    if owner.alpha_locked && editable.raw_tool == StrokeTool::Eraser {
+    let alpha_locked = !editable.target.is_coverage() && owner.alpha_locked;
+    if alpha_locked && editable.raw_tool == StrokeTool::Eraser {
         return false;
     }
-    if owner.alpha_locked != editable.stroke.alpha_locked {
+    if alpha_locked != editable.stroke.alpha_locked {
         return false;
+    }
+    if editable.target.is_coverage() {
+        let inverted = owner.mask.as_ref().is_some_and(|m| m.inverted);
+        if inverted != (editable.stroke.tool != editable.raw_tool) {
+            return false;
+        }
     }
     true
 }
@@ -678,6 +688,9 @@ pub(crate) fn resolve_live_brush_and_style(
     editable: &EditableStroke,
     candidate_brush: &BrushSnapshot,
 ) -> Option<(BrushSnapshot, DabStyle)> {
+    if !is_live_edit_eligible(candidate_brush, editable.raw_tool, Some(editable.target)) {
+        return None;
+    }
     let mut brush = candidate_brush.clone();
     brush.color_rgba_linear = editable.contact.primary_color_linear;
     if let Some(bristles) = brush.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
@@ -690,8 +703,14 @@ pub(crate) fn resolve_live_brush_and_style(
         contact.dry = contact.dry.map(layer_core::BrushDryMedia::without_tilt);
     }
     brush.stabilization.input_scale = editable.input_scale.max(f32::EPSILON);
+    if editable.target.is_coverage() {
+        brush = brush.normalized_for_mask();
+        brush.color_rgba_linear = [1.0, 1.0, 1.0, editable.contact.primary_color_linear[3]];
+        brush.color_dynamics = Default::default();
+        brush.stabilization.strength = 0.0;
+    }
 
-    let mut style = DabStyle::for_brush(&brush, editable.raw_tool);
+    let mut style = DabStyle::for_brush(&brush, editable.stroke.tool);
     if style.second_tip.is_none() {
         brush.second_tip = None;
     }
@@ -947,8 +966,9 @@ pub(crate) fn admit_live_replacement_with_capacity(
     } else {
         contact_touched_pages(style, dabs, extent)
     };
+    let bytes_per_pixel: u64 = if editable.target.is_coverage() { 4 } else { 8 };
     let capture_bytes = (pages.len() as u64)
-        .saturating_mul(u64::from(TILE_SIZE) * u64::from(TILE_SIZE) * 8);
+        .saturating_mul(u64::from(TILE_SIZE) * u64::from(TILE_SIZE) * bytes_per_pixel);
     if capture_bytes > MAX_CAPTURE_BYTES {
         return Err(LiveEditNotice::OutOfMemory);
     }

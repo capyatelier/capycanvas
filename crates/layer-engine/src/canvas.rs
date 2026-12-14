@@ -3983,7 +3983,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let eligible = crate::live_edit::is_live_edit_eligible(
                     &self.settings.brush,
                     tool,
-                    self.document().working.target,
+                    self.document().try_drawing_target().ok(),
                 );
                 let provisional = Some(crate::live_edit::ProvisionalLiveContact {
                     down_key: (event.device_id, event.sequence),
@@ -4340,7 +4340,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let id = self.editor.allocate_stroke_id();
                 let mut feedback = self.settings.instant_feedback;
                 let live_eligible_brush =
-                    brush.execution_class() == BrushExecution::Dry && !brush.mixes_stamp_paint();
+                    crate::live_edit::is_live_edit_eligible(&brush, raw_tool, Some(target));
                 if is_mask {
                     brush = brush.normalized_for_mask();
                     brush.color_rgba_linear = [1.0, 1.0, 1.0, brush.color_rgba_linear[3]];
@@ -5413,6 +5413,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.input_scale,
                 active.selection_version,
                 stroke_drawn_complete,
+                active.live_eligible_brush,
                 active.live_holds,
                 active.live_holds_overflow,
                 None,
@@ -5475,6 +5476,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.input_scale,
                 active.selection_version,
                 stroke_drawn_complete,
+                active.live_eligible_brush,
                 active.live_holds,
                 active.live_holds_overflow,
                 Some(publication.clone()),
@@ -5524,6 +5526,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         input_scale: f32,
         selection_version: Option<layer_core::raster::ContentStamp>,
         stroke_drawn_complete: bool,
+        live_eligible_brush: bool,
         live_holds: Vec<(u32, u32)>,
         live_holds_overflow: bool,
         publication: Option<layer_core::raster::RasterRevision>,
@@ -5539,11 +5542,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .and_then(|c| c.bristles)
                 .map_or([0.; 4], |b| b.streak_rgba_linear),
         });
-        let eligible = crate::live_edit::is_live_edit_eligible(
-            &stroke.brush,
-            raw_tool,
-            Some(stroke.target),
-        );
+        let eligible = live_eligible_brush
+            && crate::live_edit::is_live_edit_eligible(
+                &stroke.brush,
+                raw_tool,
+                Some(stroke.target),
+            );
         let within_retention = stroke.points.len() <= crate::live_edit::MAX_EDITABLE_POINTS
             && stroke.taper_cuts.len() <= crate::live_edit::MAX_EDITABLE_TAPER_CUTS
             && !live_holds_overflow;
@@ -15135,5 +15139,112 @@ mod tests {
             ref_faster_dabs,
             "taper ON -> OFF settle must be bit-identical to fresh 60 Hz timed stroke"
         );
+    }
+
+    #[test]
+    fn live_edit_layer_mask_dry_only_inverted_and_alpha_locked_owner() {
+        let (mut producer, mut engine) = live_test_engine();
+        let edit = mask_edit(&mut engine, [0; 2]);
+        engine.apply_edit(edit).unwrap();
+        engine.apply_edit(mask_target_edit(engine.document(), true)).unwrap();
+
+        let owner = engine.document().working.occurrence.unwrap();
+        let mut locked_occ = engine.document().artwork.occurrences.get(owner).unwrap().clone();
+        locked_occ.alpha_locked = true;
+        engine
+            .apply_edit(Edit::Occurrence(
+                layer_core::RecordChange::replace(
+                    &engine.document().artwork.occurrences,
+                    owner,
+                    Some(locked_occ),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+
+        let dry = BrushSnapshot { diameter: 24.0, ..Default::default() };
+        engine.set_brush(dry.clone()).unwrap();
+        draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 100_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+
+        let mut bigger = dry.clone();
+        bigger.diameter = 40.0;
+        assert_eq!(
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(bigger)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 200_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+
+        let mut wet_paint = dry.clone();
+        wet_paint.wet_mix.dilution = 0.5;
+        assert_eq!(
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(wet_paint)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        render_live_frame(&mut engine, 260_000_000);
+        assert_eq!(engine.live_edit_status(), crate::LiveEditStatus::NoStroke);
+
+        let mut inverted_occ = engine.document().artwork.occurrences.get(owner).unwrap().clone();
+        inverted_occ.mask.as_mut().unwrap().inverted = true;
+        engine
+            .apply_edit(Edit::Occurrence(
+                layer_core::RecordChange::replace(
+                    &engine.document().artwork.occurrences,
+                    owner,
+                    Some(inverted_occ),
+                )
+                .unwrap(),
+            ))
+            .unwrap();
+        engine.set_brush(dry.clone()).unwrap();
+        draw_simple_stamp_stroke(&mut producer, &mut engine, 20, 96.0);
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 300_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+        engine.backend_mut().styles.clear();
+        let mut wider = dry;
+        wider.diameter = 36.0;
+        assert_eq!(
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(wider)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        let mut observed_modes = Vec::new();
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 400_000_000 + step * 16_000_000);
+            observed_modes.extend(engine.backend().styles.iter().map(|s| s.mode));
+            engine.poll_stamp_publication().unwrap();
+        }
+        assert!(
+            !observed_modes.is_empty()
+                && observed_modes.iter().all(|&m| m == layer_render::DabMode::Erase),
+            "inverted mask live settle must preserve inverted erase mode"
+        );
+
+        for non_dry in [
+            layer_core::default_brush(layer_core::DefaultBrushPreset::Smudge),
+            layer_core::default_brush(layer_core::DefaultBrushPreset::WatercolorWash),
+        ] {
+            engine.set_brush(non_dry).unwrap();
+            draw_simple_stamp_stroke(&mut producer, &mut engine, 40, 128.0);
+            for step in 0..4u64 {
+                render_live_frame(&mut engine, 500_000_000 + step * 16_000_000);
+                engine.poll_stamp_publication().unwrap();
+            }
+            assert_eq!(
+                engine.live_edit_status(),
+                crate::LiveEditStatus::NoStroke,
+                "non-dry brush on layer mask must never become editable after mask normalization"
+            );
+        }
     }
 }

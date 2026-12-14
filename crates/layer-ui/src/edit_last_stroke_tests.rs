@@ -735,6 +735,23 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
             .map(|st| st.mode),
         Some(layer_core::SecondTipMode::Height),
     );
+
+    let layer_id = s.state.layers[0].id;
+    s.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: layer_id, replace: false } }).unwrap();
+    select_dry_paintbrush(&mut s);
+    draw_live_stroke(&mut s, 600_000_000);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+    let mask_settles_before = s.engine.backend().live_settle_submits;
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 44.0 }).unwrap();
+    live_frame(&mut s, 640_000_000);
+    live_frame(&mut s, 660_000_000);
+    assert!(s.engine.backend().live_settle_submits > mask_settles_before);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Smudge as u32 }).unwrap();
+    draw_live_stroke(&mut s, 700_000_000);
+    assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
+    let bar = s.state.brush_settings.as_ref().unwrap().edit_last_stroke.as_ref().unwrap();
+    assert!(bar.status.as_deref().is_some_and(|msg| msg.starts_with("Not available for ")));
 }
 
 #[test]
