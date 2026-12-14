@@ -1343,6 +1343,174 @@ fn returning_across_a_level_reuses_the_window_it_left_until_the_artwork_changes(
     }
 }
 
+#[test]
+fn withdrawn_finger_dab_keeps_the_parked_level_for_the_next_crossing() {
+    use layer_engine::{CanvasEngine, PenEvent, PenPhase, SampleFlags, ToolKind, ViewTransform, input_queue};
+    let extent = CROSSING_EXTENT;
+    let shown = |r: &WgpuRasterizer| {
+        let cache = r.scale_display.as_ref().unwrap();
+        (cache.plan.level, cache.texture().clone(), cache.pixels.next().map(|next| next.texture.clone()))
+    };
+    let inverse = |zoom: f32, revision: u64| {
+        let view = crossing_view(zoom);
+        let [s, _, _, _, tx, ty] = view.document_to_surface;
+        ViewTransform { revision, surface_to_document: [1. / s, 0., 0., 1. / s, -tx / s, -ty / s] }
+    };
+    let settle_engine = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        loop {
+            *clock += 8_333_333;
+            engine.render_frame_at(*clock).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            if !engine.has_pending_input() && !engine.has_pending_document_edits()
+                && engine.backend().scale_display.as_ref().is_some_and(|cache| cache.complete)
+                && engine.backend().settled() { break; }
+            assert!(std::time::Instant::now() < deadline, "engine did not settle");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let consume_input = |engine: &mut CanvasEngine<WgpuRasterizer>, clock: &mut u64| {
+        let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
+        loop {
+            *clock += 8_333_333;
+            engine.render_frame_at(*clock).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            if !engine.has_pending_input() && !engine.has_pending_document_edits() { break; }
+            assert!(std::time::Instant::now() < deadline, "finger stroke was not consumed");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    };
+    let push_finger = |input: &mut layer_engine::InputProducer<PenEvent>, sequence: &mut u64, phase: PenPhase, pos: [f32; 2], revision: u64, clock: &mut u64| {
+        *sequence += 1;
+        *clock += 8_333_333;
+        input.push(PenEvent {
+            device_id: 1001,
+            timestamp_ns: *clock,
+            view_revision: revision,
+            tool: ToolKind::Finger,
+            ..crate::test_support::pen(*sequence, phase, pos, SampleFlags::PRIMARY)
+        }).unwrap();
+    };
+    let set_zoom = |engine: &mut CanvasEngine<WgpuRasterizer>, zoom: f32, revision: &mut u64, clock: &mut u64| {
+        *revision += 1;
+        engine.set_view(crossing_view(zoom), inverse(zoom, *revision));
+        settle_engine(engine, clock);
+    };
+    let assert_matches_fresh = |engine: &CanvasEngine<WgpuRasterizer>, color: DocumentColor, label: &str| {
+        let frame = FramePacket { view: crossing_view(0.26), blend_space: engine.document().composition().blend, ..packet(engine.document().scene(), extent) };
+        let mut fresh = WgpuRasterizer::new_native_headless(color).unwrap();
+        layer_render::CanvasRenderer::set_working_layer(&mut fresh, engine.document().working.occurrence);
+        crate::test_support::submit_settled(&mut fresh, frame);
+        let [returned, rendered] = [engine.backend(), &fresh].map(|r| pixels(r, r.scale_display.as_ref().unwrap().texture()));
+        let error = crate::test_support::max_error(&returned, &rendered);
+        assert!(error < 1e-5, "{label}: settles {error} away from a fresh view");
+    };
+
+    for (empty_top, preset, needs_move) in [
+        (true, DefaultBrushPreset::Pencil, false),
+        (true, DefaultBrushPreset::Paintbrush, false),
+        (false, DefaultBrushPreset::GPen, true),
+        (false, DefaultBrushPreset::Paintbrush, false),
+    ] {
+        let mut doc = crossing_document(Crossed::Raster);
+        if empty_top {
+            let paint = super::paint_occurrence(&mut doc, "Paint", None);
+            super::insert_occurrence(&mut doc, paint, 0);
+            doc.working.occurrence = Some(paint);
+            doc.working.target = doc.scene().source_target(paint);
+            doc.working.layer_selection = [paint].into_iter().collect();
+            doc.working.layer_anchor = Some(paint);
+        }
+        let target = doc.working.target.unwrap();
+        let label = format!("{preset:?} (empty_top={empty_top})");
+        let color = doc.composition().color;
+        let (mut input, consumer) = input_queue(64);
+        let (mut revision, mut sequence, mut clock) = (0u64, 0u64, 1_000_000_000u64);
+        let mut engine = CanvasEngine::new(
+            WgpuRasterizer::new_native_headless(color).unwrap(),
+            doc,
+            consumer,
+            crossing_view(0.2),
+            inverse(0.2, revision),
+        ).unwrap();
+        engine.set_brush(layer_core::default_brush(preset)).unwrap();
+        settle_engine(&mut engine, &mut clock);
+        set_zoom(&mut engine, 0.26, &mut revision, &mut clock);
+        let parked_window = shown(engine.backend());
+        assert!(parked_window.2.is_some(), "{label}: 0.26 samples its next mip");
+        set_zoom(&mut engine, 0.2, &mut revision, &mut clock);
+        let parked = engine.backend().scale_display.as_ref().unwrap().parked_window_charges();
+        assert!(parked > 0, "{label}: 0.26 stays parked at 0.2");
+        if empty_top {
+            assert!(!engine.backend().scene.as_ref().unwrap().scale_sources.entries.contains_key(&target), "{label}: empty working layer is omitted from sources at rest");
+        }
+
+        for attempt in 0..2 {
+            let dabs_before = engine.backend().metrics.dabs;
+            push_finger(&mut input, &mut sequence, PenPhase::Down, [300., 225.], revision, &mut clock);
+            if needs_move { push_finger(&mut input, &mut sequence, PenPhase::Move, [308., 225.], revision, &mut clock); }
+            consume_input(&mut engine, &mut clock);
+            assert!(engine.has_active_stroke() && engine.backend().metrics.dabs > dabs_before, "{label} attempt {attempt}: finger contact paints a provisional dab");
+            clock += 8_333_333;
+            engine.render_frame_at(clock).unwrap();
+            engine.backend_mut().wait_idle().unwrap();
+            let r = engine.backend();
+            assert_eq!(r.scale_display.as_ref().unwrap().parked_window_charges(), parked, "{label} attempt {attempt}: live dab keeps the parked level charged");
+            assert_eq!(r.composition_memory(r.scene.as_deref())[1] + parked, r.scene_tiers.windows.used() + r.scale_display.as_ref().unwrap().pinned_page_bytes(), "{label} attempt {attempt}: parked level during live dab stays non-presented memory");
+
+            let working = engine.document().working.clone();
+            let doc_rev_before = engine.document().revision;
+            push_finger(&mut input, &mut sequence, PenPhase::Cancel, [308., 225.], revision, &mut clock);
+            engine.preview_edit(layer_core::Edit::Working(working)).unwrap();
+            assert_ne!(engine.document().revision, doc_rev_before, "{label} attempt {attempt}: withdrawal Edit::Working advances document revision");
+            settle_engine(&mut engine, &mut clock);
+            assert!(!engine.has_active_stroke() && engine.metrics().committed_strokes == 0, "{label} attempt {attempt}: cancel withdraws the finger dab without committing");
+            assert_eq!(engine.backend().scale_display.as_ref().unwrap().parked_window_charges(), parked, "{label} attempt {attempt}: settled withdrawal keeps the parked level charged");
+        }
+
+        let before = crate::test_support::PassCounts::snapshot();
+        set_zoom(&mut engine, 0.26, &mut revision, &mut clock);
+        let copies = crate::test_support::PassCounts::snapshot().delta(before).projected_copies;
+        assert_eq!(shown(engine.backend()), parked_window, "{label}: crossing to 0.26 after withdrawn dabs reuses the parked window and next mip");
+        assert_eq!(copies, 0, "{label}: reusing the parked window copies no cells");
+        assert_matches_fresh(&engine, color, &format!("{label} withdrawn dabs"));
+
+        set_zoom(&mut engine, 0.2, &mut revision, &mut clock);
+        let parked = engine.backend().scale_display.as_ref().unwrap().parked_window_charges();
+        assert!(parked > 0, "{label}: 0.26 parks again before eviction check");
+        let dabs_before = engine.backend().metrics.dabs;
+        push_finger(&mut input, &mut sequence, PenPhase::Down, [300., 225.], revision, &mut clock);
+        if needs_move { push_finger(&mut input, &mut sequence, PenPhase::Move, [308., 225.], revision, &mut clock); }
+        consume_input(&mut engine, &mut clock);
+        assert!(engine.has_active_stroke() && engine.backend().metrics.dabs > dabs_before, "{label}: live dab paints before eviction");
+        {
+            let r = engine.backend_mut();
+            r.scene_tiers.display.heap().evict(parked, Class::Visible);
+            let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+            r.apply_frame_grants(&mut encoder);
+            encoder.submit(&r.queue);
+            assert_eq!([r.scale_display.as_ref().unwrap().parked_window_charges(), r.scene_tiers.display.heap().pending()], [0; 2], "{label}: eviction during a live dab releases the parked level without a frame");
+        }
+        push_finger(&mut input, &mut sequence, PenPhase::Cancel, [308., 225.], revision, &mut clock);
+        settle_engine(&mut engine, &mut clock);
+        set_zoom(&mut engine, 0.26, &mut revision, &mut clock);
+        assert_matches_fresh(&engine, color, &format!("{label} evicted during dab"));
+
+        let parked_before_commit = shown(engine.backend());
+        set_zoom(&mut engine, 0.2, &mut revision, &mut clock);
+        assert!(engine.backend().scale_display.as_ref().unwrap().parked_window_charges() > 0, "{label}: 0.26 parks again before committed stroke");
+        push_finger(&mut input, &mut sequence, PenPhase::Down, [300., 225.], revision, &mut clock);
+        push_finger(&mut input, &mut sequence, PenPhase::Move, [316., 225.], revision, &mut clock);
+        push_finger(&mut input, &mut sequence, PenPhase::Up, [316., 225.], revision, &mut clock);
+        settle_engine(&mut engine, &mut clock);
+        assert_eq!(engine.metrics().committed_strokes, 1, "{label}: pen up commits the stroke");
+        assert_eq!(engine.backend().scale_display.as_ref().unwrap().parked_window_charges(), 0, "{label}: committed stroke drops the parked level");
+        set_zoom(&mut engine, 0.26, &mut revision, &mut clock);
+        assert_ne!(shown(engine.backend()), parked_before_commit, "{label}: committed stroke does not reuse the pre-stroke parked textures");
+        assert_matches_fresh(&engine, color, &format!("{label} committed stroke"));
+    }
+}
+
 fn assert_crossing_settles_to_the_level_a_fresh_view_renders(kind: Crossed) {
     let (extent, doc) = (CROSSING_EXTENT, crossing_document(kind));
     for space in layer_core::BlendSpace::ALL {

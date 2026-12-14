@@ -144,6 +144,12 @@ pub(crate) struct Snapshot {
     stamp_versions: IdMap<SourceTarget, raster::contents::Versions>,
     context: ContentStamp,
 }
+fn same_artwork_roots(a:&layer_core::authored::Artwork,b:&layer_core::authored::Artwork)->bool {
+    a.compositions.same_root(&b.compositions) && a.stacks.same_root(&b.stacks)
+        && a.occurrences.same_root(&b.occurrences) && a.paint.same_root(&b.paint)
+        && a.objects.same_root(&b.objects) && a.vectors.same_root(&b.vectors)
+        && a.coverage.same_root(&b.coverage) && a.effects.same_root(&b.effects)
+}
 impl Snapshot {
     fn effective_versions(&self,id:SourceTarget)->Option<&raster::contents::Versions> {self.stamp_versions.get(&id).or_else(||self.rasters.get(&id))}
     fn preview_level(&self,id:SourceTarget)->u32 {self.previews.get(&id).map_or(0,|preview|preview.quality.level)}
@@ -416,13 +422,17 @@ impl Prepared {
         Self::capture(r,packet,Declared::live(r)).map(Arc::new)
     }
     pub(super) fn holds_scene(&self,scene:SceneView<'_>)->bool {
-        let (held,artwork)=(&self.snapshot.scene,scene.artwork());
+        let held=&self.snapshot.scene;
         scene.owner()!=0 && scene.owner()==held.owner && scene.revision()==held.revision && scene.offset()==held.offset
             && scene.scope().map_or(held.scope==Default::default(),|scope|*scope==held.scope)
-            && artwork.compositions.same_root(&held.artwork.compositions) && artwork.stacks.same_root(&held.artwork.stacks)
-            && artwork.occurrences.same_root(&held.artwork.occurrences) && artwork.paint.same_root(&held.artwork.paint)
-            && artwork.objects.same_root(&held.artwork.objects) && artwork.vectors.same_root(&held.artwork.vectors)
-            && artwork.coverage.same_root(&held.artwork.coverage) && artwork.effects.same_root(&held.artwork.effects)
+            && same_artwork_roots(scene.artwork(),&held.artwork)
+    }
+    pub(super) fn scene_snapshot(&self)->SceneSnapshot {self.snapshot.scene.clone()}
+    pub(super) fn same_committed_scene(&self,other:&SceneSnapshot)->bool {
+        let now=&self.snapshot.scene;
+        now.owner==other.owner && now.artwork.id==other.artwork.id && now.artwork.root==other.artwork.root
+            && now.offset==other.offset && now.scope==other.scope && now.context.phases==other.context.phases
+            && same_artwork_roots(&now.artwork,&other.artwork)
     }
     pub(super) fn reader_regions(&self,target:SourceTarget,level:i32)->Vec<(PixelRect,Vec<DocRect>)> {
         let memo=self.memo.lock().unwrap();
