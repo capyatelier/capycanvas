@@ -59,7 +59,7 @@ fn unit_f32(bits: Option<u32>) -> f64 {
 fn be_u32(data: &[u8], at: usize) -> Option<u32> { Some(u32::from_be_bytes(data.get(at..at.checked_add(4)?)?.try_into().ok()?)) }
 fn be_f64(data: &[u8], at: usize) -> Option<f64> { Some(f64::from_be_bytes(data.get(at..at.checked_add(8)?)?.try_into().ok()?)) }
 
-fn curve_at(points: &[[f64; 2]], x: f64) -> f64 {
+pub fn curve_at(points: &[[f64; 2]], x: f64) -> f64 {
     let (Some(first), Some(last)) = (points.first(), points.last()) else { return x };
     if x <= first[0] { return first[1]; }
     if x >= last[0] { return if last[0] > 0. { last[1] * x / last[0] } else { last[1] }; }

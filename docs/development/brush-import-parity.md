@@ -74,8 +74,8 @@ also limits what an import can reproduce:
 | Stroke correction | **Silent.** With speed adjustment and sharp corners off, stabilization imports its strength, and smoothing is off when post correction is off too. Otherwise the brush can inherit smoothing. Post correction, speed adjustment and sharp corners are lost | The matching correction |
 | View-linked size | **Silent.** The size stays fixed in drawing pixels as you zoom | Size linked to the view |
 | Short marks | **Silent.** A tap or very short stroke can leave a mark where Clip Studio draws nothing until the pen moves | When the first mark appears |
-| Light pressure | **Silent.** Capy's pen pressure setting applies before the brush's own pressure curve, so some brushes widen sooner under light pressure | Clip Studio's pressure response with the pen setting kept |
-| Mixing markers | **Silent.** Markers that mix paint can draw a narrower dark line with gaps | Clip Studio's edge softness and paint coverage |
+| Light pressure | **Silent.** With the same pen pressure, strokes can widen sooner or stay thin and faint longer, depending on the pen and brush curves | Match brush response while keeping the painter's pen settings |
+| Mixing markers | **Silent.** Strokes can look pale, narrow or striped, with gaps or less visible paper texture | Match paint coverage, edge softness and paper texture |
 | Spray particle count | **Silent.** A random particle count can leave fewer separate marks | Clip Studio's particle counts and overlap |
 | Blend tips with Darken | **Silent.** Plain stamped tips with this switch stop building up within a stroke. Spray, ribbon, watercolor, mixing, colour-changing and erasing brushes still build up | The switch on every brush |
 | Random size | **Silent.** With spray and taper off, size varies from the random minimum up to the chosen size. Other random size settings can make tips larger as well as smaller | Random size up to the chosen size on every brush |

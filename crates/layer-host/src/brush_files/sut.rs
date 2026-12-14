@@ -14,6 +14,7 @@ use layer_core::{
     MAX_BRUSH_SCATTER_DIAMETERS, MAX_BRUSH_STAMP_COUNT, MAX_BRUSH_TIP_IMAGES, TaperMode,
 };
 use layer_psd::clip::container::parse_exta_blocks;
+use layer_psd::clip::strokes::curve_at;
 use layer_psd::clip::tiles::{OffscreenAttr, Packing, TILE_SIDE, decode_clip_tiles, packing, parse_offscreen_attribute};
 use layer_ui::brush_library::SET_NAME_LIMIT;
 use layer_ui::brush_pack::{
@@ -73,10 +74,10 @@ fn parse_effector(blob: &[u8]) -> Option<Effector> {
     let on = word(8)?;
     let least = |k: usize| word(12 + 4 * k).map_or(0.0, |v| (v as i32).clamp(0, 100) as f32 / 100.0);
     let (p_bytes, t_bytes) = (word(32)? as usize, word(36)? as usize);
-    let p_curve = (p_bytes > 0).then(|| parse_curve(blob, head, p_bytes)).flatten();
+    let p_curve = (p_bytes > 0).then(|| curve_points(blob, head, p_bytes)).flatten().and_then(|raw| bent_curve(&raw).or_else(|| tidy_curve(raw)));
     let t_curve = head.checked_add(p_bytes)
         .filter(|_| t_bytes > 0 && (p_bytes == 0 || p_curve.is_some()))
-        .and_then(|at| parse_curve(blob, at, t_bytes));
+        .and_then(|at| tidy_curve(curve_points(blob, at, t_bytes)?));
     let straight = || vec![(0.0, 0.0), (1.0, 1.0)];
     let source = |bit: u32, k: usize, pts: Option<Vec<(f32, f32)>>| {
         (on & bit != 0).then(|| EffectorCurve { least: least(k), points: pts.unwrap_or_else(straight) })
@@ -95,7 +96,7 @@ fn random_minimum(blob: &[u8]) -> Option<(u32, i32)> {
     Some((word(8)?, word(24)? as i32))
 }
 
-fn parse_curve(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f32, f32)>> {
+fn curve_points(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f64, f64)>> {
     let word = |p: usize| blob.get(p..p.checked_add(4)?).and_then(|b| b.try_into().ok()).map(u32::from_be_bytes);
     let (kind, count, stride) = (word(at)?, word(at.checked_add(4)?)?, word(at.checked_add(8)?)?);
     if kind != 12 || stride != 16 || !(2..=MOST_CURVE_POINTS).contains(&count) || bytes != 12 + 16 * count as usize {
@@ -107,8 +108,21 @@ fn parse_curve(blob: &[u8], at: usize, bytes: usize) -> Option<Vec<(f32, f32)>> 
         let p = at.checked_add(12 + 16 * k)?;
         let (x, y) = (dbl(p)?, dbl(p.checked_add(8)?)?);
         if !x.is_finite() || !y.is_finite() { return None; }
-        pts.push((x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32));
+        pts.push((x, y));
     }
+    Some(pts)
+}
+
+fn bent_curve(raw: &[(f64, f64)]) -> Option<Vec<(f32, f32)>> {
+    let &[(0.0, 0.0), (a, b), (1.0, 1.0)] = raw else { return None };
+    (a > 0.0 && a < 1.0 && (0.0..=1.0).contains(&b)).then(|| {
+        let points = [[0.0, 0.0], [a, b], [1.0, 1.0]];
+        (0..16).map(|i| f64::from(i) / 15.0).map(|x| (x as f32, curve_at(&points, x) as f32)).collect()
+    })
+}
+
+fn tidy_curve(raw: Vec<(f64, f64)>) -> Option<Vec<(f32, f32)>> {
+    let mut pts: Vec<(f32, f32)> = raw.into_iter().map(|(x, y)| (x.clamp(0.0, 1.0) as f32, y.clamp(0.0, 1.0) as f32)).collect();
     pts.sort_by(|a, b| a.0.total_cmp(&b.0));
     pts.dedup_by(|later, earlier| later.0 == earlier.0);
     (pts.len() >= 2).then_some(pts)

@@ -815,6 +815,31 @@ fn brush_sizes_given_in_pixels_import_past_the_slider_limit() {
 }
 
 #[test]
+fn clip_studio_three_point_pressure_graphs_bend_towards_their_middle_point() {
+    let graphs = [
+        ("Cel", &[(0.0, 0.0), (0.493421, 0.0), (1.0, 1.0)][..], 0.2544),
+        ("Pencil", &[(0.0, 0.0), (0.993421, 0.0), (1.0, 1.0)], 0.0877),
+        ("Chalk", &[(0.0, 0.0), (0.684211, 0.0), (1.0, 1.0)], 0.1700),
+        ("Pastel", &[(0.0, 0.0), (0.881579, 0.122699), (1.0, 1.0)], 0.1648),
+        ("Four", &[(0.0, 0.0), (0.25, 0.6), (0.75, 0.4), (1.0, 1.0)], 0.5),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", graphs.iter().zip(1..).map(|(graph, id)| vec![SqlValue::Text(graph.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB)",
+            graphs.iter().zip(1..).map(|(graph, id)| vec![SqlValue::Int(id), SqlValue::Real(80.0), SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], graph.1))]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "graphs.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    for (name, _, expected) in graphs {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        let got = pressure_response(brush, layer_core::BrushTarget::Diameter, 0.5);
+        assert!((got - expected).abs() < 0.002, "{name}: {got}");
+    }
+}
+
+#[test]
 fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
     let (firm, soft) = ([(0.0, 0.0), (0.5, 0.8), (1.0, 1.0)], [(0.0, 0.0), (0.5, 0.2), (1.0, 1.0)]);
     let db = test_database(&[
@@ -832,8 +857,8 @@ fn clip_studio_fixed_gaps_keep_their_own_pen_response() {
     let brush = |name: &str| read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
     let fixed = brush("Fixed");
     assert_eq!((fixed.settings["spacing"], fixed.settings["spacing@pressure"]), (0.25, 0.6));
-    assert!((pressure_response(fixed, layer_core::BrushTarget::Diameter, 0.5) - 0.8).abs() < 0.02);
-    assert!((pressure_response(fixed, layer_core::BrushTarget::Spacing, 0.5) - 0.2).abs() < 0.02);
+    assert!((pressure_response(fixed, layer_core::BrushTarget::Diameter, 0.5) - 0.65).abs() < 0.02);
+    assert!((pressure_response(fixed, layer_core::BrushTarget::Spacing, 0.5) - 0.35).abs() < 0.02);
     let auto = brush("Auto");
     assert_eq!((auto.settings["spacing"], auto.settings.get("spacing@pressure")), (0.10, None));
 }
@@ -2626,11 +2651,11 @@ fn imported_pressure_curves_stay_with_the_setting_they_shape() {
     assert_eq!(read.manifest.version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
     let [mixed, quiet] = &read.manifest.brushes[..] else { panic!("two brushes expected") };
     assert_eq!(curve_keys(mixed), ["pressure", "opacity@pressure"]);
-    assert!((pressure_response(mixed, Diameter, 0.5) - 0.8).abs() < 0.02);
-    assert!((pressure_response(mixed, Flow, 0.5) - 0.8).abs() < 0.02);
-    assert!((pressure_response(mixed, Opacity, 0.5) - 0.2).abs() < 0.02);
+    assert!((pressure_response(mixed, Diameter, 0.5) - 0.65).abs() < 0.02);
+    assert!((pressure_response(mixed, Flow, 0.5) - 0.65).abs() < 0.02);
+    assert!((pressure_response(mixed, Opacity, 0.5) - 0.35).abs() < 0.02);
     assert_eq!(curve_keys(quiet), ["pressure"]);
-    assert!((pressure_response(quiet, Opacity, 0.5) - 0.2).abs() < 0.02);
+    assert!((pressure_response(quiet, Opacity, 0.5) - 0.35).abs() < 0.02);
 
     let procreate = |amounts: [f64; 2], curves: &[(&'static str, &[(f64, f64)])]| {
         let archive = build_procreate_archive(|b| {
