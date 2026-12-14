@@ -602,6 +602,39 @@ fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off
 }
 
 #[test]
+fn clip_studio_fixed_stabilization_imports_its_strength() {
+    let rows = [
+        ("Inker", Some(50), Some(0), Some(0), Some(0), Some(0.5)),
+        ("Chain", Some(50), Some(0), Some(1), Some(0), Some(0.5)),
+        ("Light", Some(6), Some(0), Some(0), Some(0), Some(0.06)),
+        ("Full", Some(100), Some(0), Some(1), Some(0), Some(1.0)),
+        ("Off", Some(0), Some(0), Some(0), Some(0), Some(0.0)),
+        ("Over", Some(101), Some(0), Some(0), Some(0), None),
+        ("Fire", Some(0), Some(0), Some(1), Some(0), None),
+        ("Speed", Some(50), Some(1), Some(0), Some(0), None),
+        ("Corner", Some(50), Some(0), Some(0), Some(1), None),
+        ("Unsaid", Some(50), Some(0), None, Some(0), None),
+    ];
+    let int = |v: Option<i64>| v.map_or(SqlValue::Null, SqlValue::Int);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, FlickerReduction INTEGER, FlickerReductionBySpeed INTEGER, BrushUseRevision INTEGER, BrushSharpenCorner INTEGER)",
+            rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Int(id), SqlValue::Real(40.0), int(row.1), int(row.2), int(row.3), int(row.4)]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "steady.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    for row in rows {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == row.0).unwrap();
+        assert_eq!(brush.settings.get("smoothing_strength").map(|v| (v * 1000.0).round() / 1000.0), row.5, "{}", row.0);
+    }
+    let inker = read.manifest.brushes.iter().find(|b| b.name == "Inker").unwrap();
+    let snapshot = layer_ui::ToolMemory::configured_for_export(inker.base_preset().unwrap() as u32, &inker.settings, &inker.colors, &inker.curves, inker.images(), inker.brush_type).unwrap();
+    assert_eq!(snapshot.stabilization.strength, 0.5);
+}
+
+#[test]
 fn textures_reduced_to_fit_keep_their_repeat() {
     let pattern = PsdPattern {
         mode: 1, width: 8192, height: 64, name: "Wide".into(), id: "wide".into(), palette: None, depth: 8,

@@ -605,8 +605,11 @@ pub fn read_sut(
         if num("brushchangestrokecolor") == Some(1.0) && num("brushsubcolor") == Some(0.0) && let Some(amount) = share("brushstrokesubcolor") {
             settings.insert("stroke_secondary_jitter".into(), amount);
         }
-        if ["flickerreduction", "flickerreductionbyspeed", "brushuserevision", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0)) {
-            settings.insert("smoothing_strength".into(), 0.0);
+        let steady = ["flickerreductionbyspeed", "brushsharpencorner"].into_iter().all(|k| num(k) == Some(0.0));
+        let revision = num("brushuserevision").filter(|v| *v == 0.0 || *v == 1.0);
+        let strength = num("flickerreduction").filter(|v| (0.0..=100.0).contains(v));
+        if steady && let (Some(revision), Some(strength)) = (revision, strength) && (strength > 0.0 || revision == 0.0) {
+            settings.insert("smoothing_strength".into(), (strength / 100.0) as f32);
         }
         let patterned = num("brushusepatternimage").is_none_or(|v| v != 0.0);
         let mut tip_dims = None;
