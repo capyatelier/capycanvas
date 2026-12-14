@@ -3493,15 +3493,16 @@ Pan and pinch miss 60 fps on both builds. Raw runs:
 
 Measured 2026-12-13 on TCL TAB 11 Gen 2: control `a02dbac217` → candidate: this
 change on `a02dbac217`, dev-perf APKs, ABBA, thermal status 0, Medium
-transparency, light theme. The rapid pinch is `GateInput pinch`, about two
+transparency, light theme. Each gesture is `GateInput pinch`, about two
 cycles a second. Stock rows open `capy-tier-12mp.jpg` as a drawing with one
-empty layer, Hand tool, Fit at 14%, Navigator and Diagnostics closed. Probe
-rows use the viewport probe at mask 0 on `Tier-24MP.capy`, Pencil tool,
-Navigator and Diagnostics open.
+empty layer, Fit at 14%, Navigator and Diagnostics closed, with the Hand
+tool, which takes the two fingers as a one-finger pan, so these rows measure
+a pan. Probe rows pinch with the viewport probe at mask 0 on
+`Tier-24MP.capy`, Pencil tool, Navigator and Diagnostics open.
 
 | Row | Control → candidate |
 | --- | ---: |
-| Stock rapid pinch, presents/s | 58.38 → 58.68 |
+| Stock two-finger pan under the Hand tool, presents/s | 58.38 → 58.68 |
 | Probe rapid pinch, presents/s | 51.28 → 55.39 |
 | Probe GPU ms per frame reusing the blur, median | 12.76 → 10.59 |
 | Probe GPU ms per frame recomputing the blur, median | 16.25 → 14.01 |
@@ -3517,7 +3518,7 @@ the scenes of the dither rows above.
 
 | Row | Control → candidate |
 | --- | ---: |
-| Stock rapid pinch, presents/s | 58.79 → 58.78 |
+| Stock two-finger pan under the Hand tool, presents/s | 58.79 → 58.78 |
 | Probe rapid pinch, presents/s | 54.78 → 55.19 |
 | Probe GPU ms per frame reusing the blur, median | 10.68 → 10.55 |
 | Probe GPU ms per frame recomputing the blur, median | 14.09 → 14.21 |
