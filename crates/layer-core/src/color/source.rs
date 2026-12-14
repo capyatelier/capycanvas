@@ -27,8 +27,7 @@ impl SourceAccounting {
         if !self.sources.insert(std::ptr::from_ref(source) as usize) {
             return 0;
         }
-        let mut bytes = std::mem::size_of::<SourceImage>()
-            .saturating_add(source.tiles.len().saturating_mul(96));
+        let mut bytes = source_index_bytes(source.tiles.len());
         for tile in source.tiles.values() {
             if self.tiles.insert(tile.owner_identity()) {
                 let size=if self.resident {let (owner,size)=tile.compressed.resident_owner();if self.buffers.insert(owner) {size}else {0}}else {tile.compressed_len()};
@@ -43,6 +42,9 @@ impl SourceAccounting {
     }
 }
 
+pub fn source_index_bytes(tile_count: usize) -> usize {
+    std::mem::size_of::<SourceImage>().saturating_add(tile_count.saturating_mul(96))
+}
 pub fn retained_source_bytes<'a>(sources: impl IntoIterator<Item=&'a SourceImage>) -> usize {
     let mut accounting=SourceAccounting::default();
     sources.into_iter().fold(0usize,|bytes,source|bytes.saturating_add(accounting.charge_ref(source)))
@@ -274,21 +276,33 @@ impl SourceBuilder {
         })
     }
     pub fn push_row(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.push_row_with(bytes, |_| Ok(()))
+    }
+    pub fn push_row_with(
+        &mut self,
+        bytes: &[u8],
+        mut reserve_retained: impl FnMut(usize) -> Result<(), String>,
+    ) -> Result<(), String> {
         if self.next_y >= self.image.extent[1] || bytes.len() != self.image.row_bytes() {
             return Err("Invalid decoded source row".into());
         }
         self.band.extend_from_slice(bytes);
         self.next_y += 1;
         if self.next_y.is_multiple_of(TILE_SIZE) || self.next_y == self.image.extent[1] {
-            self.flush()?;
+            self.flush_with(&mut reserve_retained)?;
         }
         Ok(())
     }
-    fn flush(&mut self) -> Result<(), String> {
+    fn flush_with(
+        &mut self,
+        reserve_retained: &mut impl FnMut(usize) -> Result<(), String>,
+    ) -> Result<(), String> {
         let bpp = self.image.interpretation.pixel_bytes();
         let descriptor = self.image.interpretation.descriptor();
+        let max_tile = TileBlob::max_compressed_len(descriptor).ok_or("Unsupported raster pixels")?;
         let mut tile = vec![0; TILE_SIZE as usize * TILE_SIZE as usize * bpp];
         for x in 0..self.image.extent[0].div_ceil(TILE_SIZE) {
+            reserve_retained(self.retained_bytes.saturating_add(max_tile))?;
             tile.fill(0);
             let offset = x as usize * TILE_SIZE as usize * bpp;
             let width = (self.image.row_bytes() - offset).min(TILE_SIZE as usize * bpp);
@@ -301,6 +315,7 @@ impl SourceBuilder {
             if self.retained_bytes > self.max_bytes {
                 return Err("Decoded source exceeds the memory budget".into());
             }
+            reserve_retained(self.retained_bytes)?;
             self.image
                 .tiles
                 .insert([x, (self.next_y - 1) / TILE_SIZE], Arc::new(blob));

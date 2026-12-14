@@ -185,27 +185,13 @@ fn bmp_calibration_becomes_a_profile_and_bad_declarations_do_not_become_srgb() {
 }
 
 fn gif_file(animation: bool, transparent: bool, profile: Option<&[u8]>) -> Vec<u8> {
-    let mut file = Vec::new();
-    {
-        let mut encoder = gif::Encoder::new(&mut file, 4, 2, &[0, 0, 255, 255, 0, 0]).unwrap();
-        if let Some(profile) = profile {
-            let mut blocks = vec![b"ICCRGBG1012".as_slice()];
-            blocks.extend(profile.chunks(255));
-            encoder
-                .write_raw_extension(gif::Extension::Application.into(), &blocks)
-                .unwrap();
-        }
-        let mut frame = gif::Frame::from_indexed_pixels(2, 1, [1, 0], transparent.then_some(0));
-        frame.left = 1;
-        frame.top = 1;
-        encoder.write_frame(&frame).unwrap();
-        if animation {
-            encoder
-                .write_frame(&gif::Frame::from_indexed_pixels(4, 2, [0; 8], None))
-                .unwrap();
-        }
+    let mut frames: Vec<GifTestFrame<'_>> = vec![(
+        1, 1, 2, 1, None, transparent.then_some(0), gif::DisposalMethod::Any, false, vec![1, 0],
+    )];
+    if animation {
+        frames.push((0, 0, 4, 2, None, None, gif::DisposalMethod::Any, false, vec![0; 8]));
     }
-    file
+    encode_gif_frames(4, 2, &[0, 0, 255, 255, 0, 0], profile, &frames)
 }
 
 #[test]
@@ -234,7 +220,7 @@ fn gif_profile_first_frame_offset_transparency_background_and_notice() {
             );
             let actual = pixels(&photo.source);
             assert_eq!(&actual[20..24], &[255, 0, 0, 255]);
-            assert_eq!(actual[27], if transparent { 0 } else { 255 });
+            assert_eq!(&actual[24..28], &[0, 0, 255, if transparent { 0 } else { 255 }]);
             assert_eq!(
                 &actual[..4],
                 if transparent {
@@ -450,4 +436,436 @@ fn new_raster_formats_reject_corruption_budgets_and_cancelled_io() {
             .unwrap_err()
             .contains("outside")
     );
+}
+
+struct CancelAfter {
+    inner: Cursor<Vec<u8>>,
+    reads: usize,
+    rewinds: usize,
+    min_rewinds: usize,
+    cancel_at: usize,
+    chunk: usize,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+impl Read for CancelAfter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.rewinds >= self.min_rewinds {
+            self.reads += 1;
+            if self.reads == self.cancel_at {
+                self.cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+        let cap = buf.len().min(self.chunk);
+        self.inner.read(&mut buf[..cap])
+    }
+}
+impl Seek for CancelAfter {
+    fn seek(&mut self, from: std::io::SeekFrom) -> std::io::Result<u64> {
+        if matches!(from, std::io::SeekFrom::Start(0)) {
+            self.rewinds += 1;
+        }
+        self.inner.seek(from)
+    }
+}
+
+type GifTestFrame<'a> = (u16, u16, u16, u16, Option<&'a [u8]>, Option<u8>, gif::DisposalMethod, bool, Vec<u8>);
+
+fn encode_gif_frames(
+    width: u16,
+    height: u16,
+    global_palette: &[u8],
+    icc: Option<&[u8]>,
+    frames: &[GifTestFrame<'_>],
+) -> Vec<u8> {
+    let mut file = Vec::new();
+    {
+        let mut enc = gif::Encoder::new(&mut file, width, height, global_palette).unwrap();
+        if let Some(profile) = icc {
+            let mut blocks = vec![b"ICCRGBG1012".as_slice()];
+            blocks.extend(profile.chunks(255));
+            enc.write_raw_extension(gif::Extension::Application.into(), &blocks).unwrap();
+        }
+        for (left, top, fw, fh, local, trans, dispose, interlaced, data) in frames {
+            let mut frame = gif::Frame::from_indexed_pixels(*fw, *fh, data.clone(), *trans);
+            frame.left = *left;
+            frame.top = *top;
+            frame.palette = local.map(|p| p.to_vec());
+            frame.dispose = *dispose;
+            frame.interlaced = *interlaced;
+            enc.write_frame(&frame).unwrap();
+        }
+    }
+    file
+}
+
+fn noisy_indices(seed: &mut u64, len: usize, mask: u8) -> Vec<u8> {
+    let mut px = vec![0u8; len];
+    for b in &mut px {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 7;
+        *seed ^= *seed << 17;
+        *b = (*seed as u8) & mask;
+    }
+    px
+}
+
+#[test]
+fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_routes() {
+    use gif::DisposalMethod as D;
+    let icc = profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
+    let global = [0, 0, 0, 200, 10, 20, 10, 200, 20, 10, 20, 200];
+    let local = [0, 0, 0, 240, 220, 30, 180, 40, 210, 0, 0, 0];
+    let gif = encode_gif_frames(
+        4, 3, &global, Some(&icc),
+        &[
+            (1, 0, 2, 2, None, Some(0), D::Keep, false, vec![1, 0, 0, 2]),
+            (0, 1, 3, 2, Some(&local), Some(0), D::Previous, false, vec![1, 0, 0, 2, 1, 0]),
+            (2, 1, 2, 2, None, Some(0), D::Background, false, vec![0, 3, 3, 0]),
+            (0, 0, 1, 1, None, None, D::Keep, false, vec![1]),
+        ],
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let mut prefixed = b"prefix".to_vec();
+    prefixed.extend_from_slice(&gif);
+    let mut cursor = Cursor::new(prefixed);
+    cursor.set_position(6);
+    let layered = read_photo_layers(cursor, limits(), &cancel).unwrap();
+    assert_eq!(layered.extent, [4, 3]);
+    assert_eq!(layered.frames.len(), 4);
+    assert_eq!(layered.omissions, vec![PhotoOmission::AnimationTimingLost]);
+    for frame in &layered.frames {
+        assert_eq!(frame.offset, [0, 0]);
+        assert_eq!(frame.source.interpretation.profile, ColorProfile::Icc(icc.clone().into()));
+    }
+    let (z, r, g, b, y, p) = ([0, 0, 0, 0], [200, 10, 20, 255], [10, 200, 20, 255], [10, 20, 200, 255], [240, 220, 30, 255], [180, 40, 210, 255]);
+    let expected = [
+        [z, r, z, z, z, z, g, z, z, z, z, z],
+        [z, r, z, z, y, z, g, z, p, y, z, z],
+        [z, r, z, z, z, z, g, b, z, z, b, z],
+        [r, r, z, z, z, z, z, z, z, z, z, z],
+    ];
+    for (i, want) in expected.iter().enumerate() {
+        assert_eq!(pixels(&layered.frames[i].source), want.concat(), "frame {i}");
+    }
+    let single = read_photo_detailed(Cursor::new(&gif), limits()).unwrap();
+    assert!(single.first_frame);
+    assert_eq!(pixels(&single.source), expected[0].concat());
+    let preview = read_photo_preview(Cursor::new(&gif), limits(), 512, &cancel).unwrap();
+    let expected_preview = source_preview(&single.source, 512, &cancel).unwrap();
+    assert_eq!((preview.extent, preview.rgba), (expected_preview.extent, expected_preview.rgba));
+
+    let blue_screen = [0, 0, 255, 255, 0, 0, 0, 255, 0, 255, 255, 0];
+    let (blue, red, green) = ([0, 0, 255, 255], [255, 0, 0, 255], [0, 255, 0, 255]);
+    for dispose in [D::Background, D::Previous] {
+        let seq = [
+            (0, 0, 1, 1, None, None, dispose, false, vec![1]),
+            (1, 0, 1, 1, None, None, D::Keep, false, vec![2]),
+            (0, 0, 1, 1, None, Some(0), D::Keep, false, vec![0]),
+        ];
+        let two = encode_gif_frames(2, 1, &blue_screen, None, &seq[..2]);
+        let three = encode_gif_frames(2, 1, &blue_screen, None, &seq);
+        let two_dec = read_photo_layers(Cursor::new(&two), limits(), &cancel).unwrap();
+        let three_dec = read_photo_layers(Cursor::new(&three), limits(), &cancel).unwrap();
+        assert_eq!(pixels(&two_dec.frames[0].source), [red, blue].concat(), "{dispose:?} 2f f0");
+        assert_eq!(pixels(&two_dec.frames[1].source), [blue, green].concat(), "{dispose:?} 2f f1");
+        assert_eq!(pixels(&three_dec.frames[0].source), [red, blue].concat(), "{dispose:?} 3f f0");
+        assert_eq!(pixels(&three_dec.frames[1].source), [blue, green].concat(), "{dispose:?} 3f f1");
+        assert_eq!(pixels(&three_dec.frames[2].source), [blue, green].concat(), "{dispose:?} 3f f2");
+        assert_eq!(pixels(&read_photo(Cursor::new(&two), limits()).unwrap()), [red, blue].concat());
+    }
+
+    let prev_first = encode_gif_frames(
+        2, 1, &[0, 0, 0, 255, 0, 0], None,
+        &[
+            (0, 0, 1, 1, None, Some(0), D::Previous, false, vec![1]),
+            (1, 0, 1, 1, None, Some(0), D::Keep, false, vec![1]),
+        ],
+    );
+    let pf = read_photo_layers(Cursor::new(&prev_first), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&pf.frames[0].source), [red, z].concat());
+    assert_eq!(pixels(&pf.frames[1].source), [z, red].concat());
+
+    let il_3x2_still = encode_gif_frames(3, 2, &blue_screen, None, &[(0, 0, 3, 2, None, None, D::Keep, true, vec![1; 6])]);
+    let il_3x2_pair = encode_gif_frames(
+        3, 2, &blue_screen, None,
+        &[
+            (0, 0, 3, 2, None, None, D::Keep, false, vec![2; 6]),
+            (0, 0, 3, 2, None, None, D::Keep, true, vec![1; 6]),
+        ],
+    );
+    let il_still = read_photo_layers(Cursor::new(&il_3x2_still), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&il_still.frames[0].source), red.repeat(6));
+    let il_pair = read_photo_layers(Cursor::new(&il_3x2_pair), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&il_pair.frames[1].source), red.repeat(6));
+
+    let row_varying: Vec<u8> = [0u8, 8, 4, 2, 6, 1, 3, 5, 7].into_iter().flat_map(|y| [y % 4; 4]).collect();
+    let il_rows = encode_gif_frames(4, 9, &blue_screen, None, &[(0, 0, 4, 9, None, None, D::Keep, true, row_varying)]);
+    let il_dec = read_photo_layers(Cursor::new(&il_rows), limits(), &cancel).unwrap();
+    let palette_rgba = [blue, red, green, [255, 255, 0, 255]];
+    let want_rows: Vec<u8> = (0..9usize).flat_map(|y| palette_rgba[y % 4].repeat(4)).collect();
+    assert_eq!(pixels(&il_dec.frames[0].source), want_rows);
+    assert_eq!(pixels(&read_photo(Cursor::new(&il_rows), limits()).unwrap()), want_rows);
+
+    let roomy = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(64 << 20), ..Default::default() });
+    let bad_local = encode_gif_frames(
+        2, 1, &blue_screen, None,
+        &[
+            (0, 0, 2, 1, None, None, D::Keep, false, vec![1, 1]),
+            (0, 0, 2, 1, Some(&[0, 0, 255, 0, 255, 0]), None, D::Keep, false, vec![1, 2]),
+        ],
+    );
+    let bad_global = encode_gif_frames(
+        2, 1, &blue_screen, None,
+        &[
+            (0, 0, 2, 1, None, None, D::Keep, false, vec![1, 1]),
+            (0, 0, 2, 1, None, None, D::Keep, false, vec![2, 4]),
+        ],
+    );
+    for bad in [&bad_local, &bad_global] {
+        assert!(read_photo_layers(Cursor::new(bad), limits(), &cancel).is_err());
+        assert!(read_photo_layers_reserved(Cursor::new(bad), limits(), &cancel, &roomy).is_err());
+        assert_eq!(roomy.snapshot().reserved_bytes, 0);
+        assert_eq!(pixels(&read_photo_detailed(Cursor::new(bad), limits()).unwrap().source), [red, red].concat());
+        assert_eq!(read_photo_preview(Cursor::new(bad), limits(), 512, &cancel).unwrap().extent, [2, 1]);
+    }
+
+    let base_two = encode_gif_frames(
+        2, 1, &blue_screen, None,
+        &[
+            (0, 0, 1, 1, None, None, D::Keep, false, vec![1]),
+            (1, 0, 1, 1, None, None, D::Keep, false, vec![2]),
+        ],
+    );
+    let mut trailing_zero = base_two.clone();
+    trailing_zero.push(0);
+    let mut trailing_gif = base_two.clone();
+    trailing_gif.extend_from_slice(&base_two);
+    for trailing in [&trailing_zero, &trailing_gif] {
+        assert!(read_photo_layers(Cursor::new(trailing), limits(), &cancel).is_err());
+        assert!(read_photo_layers_reserved(Cursor::new(trailing), limits(), &cancel, &roomy).is_err());
+        assert!(read_photo_detailed(Cursor::new(trailing), limits()).unwrap().first_frame);
+        assert_eq!(read_photo_preview(Cursor::new(trailing), limits(), 512, &cancel).unwrap().extent, [2, 1]);
+    }
+
+    let still = read_photo_layers(Cursor::new(gif_file(false, true, None)), limits(), &cancel).unwrap();
+    assert_eq!(still.frames.len(), 1);
+    assert!(still.omissions.is_empty());
+
+    let webp = read_photo_layers(Cursor::new(animated_webp()), limits(), &cancel).unwrap();
+    assert_eq!(webp.frames.len(), 1);
+    assert_eq!(webp.omissions, vec![PhotoOmission::FirstFrameOnly]);
+}
+
+#[test]
+fn gif_multiframe_admission_caps_budgets_corruption_and_cancellation() {
+    use gif::DisposalMethod as D;
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let make_count = |count: usize| {
+        let frames: Vec<GifTestFrame<'_>> = (0..count)
+            .map(|i| ((i % 4) as u16, ((i / 4) % 4) as u16, 1, 1, None, None, D::Any, false, vec![(i & 1) as u8]))
+            .collect();
+        encode_gif_frames(4, 4, &[0, 0, 0, 255, 0, 0], None, &frames)
+    };
+    let at_cap = make_count(MAX_ANIMATION_FRAMES);
+    let decoded = read_photo_layers(Cursor::new(&at_cap), limits(), &cancel).unwrap();
+    assert_eq!(decoded.frames.len(), MAX_ANIMATION_FRAMES);
+    assert_eq!(decoded.omissions, vec![PhotoOmission::AnimationTimingLost]);
+
+    let over_cap = make_count(MAX_ANIMATION_FRAMES + 1);
+    let err = read_photo_layers(Cursor::new(&over_cap), limits(), &cancel).err().unwrap();
+    assert!(err.contains("512"), "{err}");
+    assert!(read_photo_detailed(Cursor::new(&over_cap), limits()).unwrap().first_frame);
+    assert_eq!(read_photo_preview(Cursor::new(&over_cap), limits(), 512, &cancel).unwrap().extent, [4, 4]);
+
+    assert_eq!(gif_io::check_save_slots([4097, 4097], 503).unwrap(), (289, 145_635));
+    assert_eq!(gif_io::check_save_slots([4097, 4097], 504).unwrap_err(), layer_core::SAVE_CAPACITY_EXCEEDED);
+    let slot_frames: Vec<GifTestFrame<'_>> = (0..64).map(|_| (0, 0, 1, 1, None, None, D::Any, false, vec![1])).collect();
+    let slot_overflow = encode_gif_frames(16384, 16384, &[0, 0, 0, 255, 0, 0], None, &slot_frames);
+    assert_eq!(read_photo_layers(Cursor::new(&slot_overflow), limits(), &cancel).err().unwrap(), layer_core::SAVE_CAPACITY_EXCEEDED);
+
+    let prev_tight = DecodeLimits { codec_bytes: 3840 << 10, ..limits() };
+    let solid_256 = vec![1u8; 256 * 256];
+    let lone_keep = encode_gif_frames(256, 256, &[0, 0, 0, 255, 0, 0], None, &[(0, 0, 256, 256, None, None, D::Keep, false, solid_256.clone())]);
+    let lone_prev = encode_gif_frames(256, 256, &[0, 0, 0, 255, 0, 0], None, &[(0, 0, 256, 256, None, None, D::Previous, false, solid_256.clone())]);
+    let trailing_prev = encode_gif_frames(
+        256, 256, &[0, 0, 0, 255, 0, 0], None,
+        &[(0, 0, 1, 1, None, None, D::Keep, false, vec![1]), (0, 0, 256, 256, None, None, D::Previous, false, solid_256.clone())],
+    );
+    let active_prev = encode_gif_frames(
+        256, 256, &[0, 0, 0, 255, 0, 0], None,
+        &[(0, 0, 256, 256, None, None, D::Previous, false, solid_256), (0, 0, 1, 1, None, None, D::Keep, false, vec![1])],
+    );
+    assert_eq!(read_photo_layers(Cursor::new(&lone_keep), prev_tight, &cancel).unwrap().frames.len(), 1);
+    assert_eq!(read_photo_layers(Cursor::new(&lone_prev), prev_tight, &cancel).unwrap().frames.len(), 1);
+    assert_eq!(read_photo_layers(Cursor::new(&trailing_prev), prev_tight, &cancel).unwrap().frames.len(), 2);
+    assert!(read_photo_layers(Cursor::new(&active_prev), prev_tight, &cancel).err().unwrap().contains("budget"));
+
+    let thumb_limits = DecodeLimits { source_bytes: 256 << 20, codec_bytes: 256 << 20, dimension: 16_384 };
+    let wide_3200 = encode_gif_frames(3200, 3200, &[0, 0, 255, 255, 0, 0], None, &[(0, 0, 3200, 3200, None, None, D::Keep, false, vec![1; 3200 * 3200])]);
+    assert_eq!(read_photo_detailed(Cursor::new(&wide_3200), thumb_limits).unwrap().source.extent, [3200, 3200]);
+    assert_eq!(read_photo_preview(Cursor::new(&wide_3200), thumb_limits, 512, &cancel).unwrap().extent, [512, 512]);
+    let tiny_still = encode_gif_frames(2, 1, &[0, 0, 255, 255, 0, 0], None, &[(0, 0, 2, 1, None, None, D::Keep, false, vec![1, 1])]);
+    let exact_tile_bytes = read_photo_detailed(Cursor::new(&tiny_still), limits()).unwrap().source.resident_bytes();
+    let exact_limits = DecodeLimits { source_bytes: exact_tile_bytes, ..limits() };
+    assert_eq!(read_photo_detailed(Cursor::new(&tiny_still), exact_limits).unwrap().source.extent, [2, 1]);
+    assert_eq!(read_photo_preview(Cursor::new(&tiny_still), exact_limits, 512, &cancel).unwrap().extent, [2, 1]);
+    let small_both = DecodeLimits { source_bytes: 1_572_864, codec_bytes: 1_572_864, dimension: 32_768 };
+    assert_eq!(read_photo_detailed(Cursor::new(&tiny_still), small_both).unwrap().source.extent, [2, 1]);
+    assert_eq!(read_photo_preview(Cursor::new(&tiny_still), small_both, 512, &cancel).unwrap().extent, [2, 1]);
+    let lz4_tight = DecodeLimits { source_bytes: exact_tile_bytes, codec_bytes: 1_657_734, dimension: 32_768 };
+    assert!(read_photo_detailed(Cursor::new(&tiny_still), lz4_tight).is_err());
+    assert!(read_photo_preview(Cursor::new(&tiny_still), lz4_tight, 512, &cancel).is_err());
+    let lz4_budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(384 << 20), ..Default::default() });
+    let lz4_held_bytes = lz4_budget.import_headroom_bytes() - (1_657_734 / 3 + exact_tile_bytes as u64);
+    let lz4_held = lz4_budget.admit_import(lz4_held_bytes).unwrap();
+    assert!(read_photo_reserved(Cursor::new(&tiny_still), lz4_tight, &cancel, &lz4_budget).is_err());
+    assert_eq!(lz4_budget.snapshot().reserved_bytes, lz4_held_bytes);
+    drop(lz4_held);
+    let lz4_ok = DecodeLimits { source_bytes: exact_tile_bytes, codec_bytes: 1_710_000, dimension: 32_768 };
+    assert_eq!(read_photo_detailed(Cursor::new(&tiny_still), lz4_ok).unwrap().source.extent, [2, 1]);
+
+    let roomy = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(64 << 20), ..Default::default() });
+    let growing = encode_gif_frames(
+        257, 256, &[0, 0, 0, 255, 0, 0], None,
+        &[
+            (0, 0, 256, 256, None, None, D::Keep, false, vec![1; 256 * 256]),
+            (0, 0, 257, 256, None, None, D::Keep, false, vec![1; 257 * 256]),
+        ],
+    );
+    let growing_work = gif_io::layered_working_bytes([257, 256], 257 * 256, 0, growing.len() as u64).unwrap();
+    let growing_only_rgba_diff = 257 * 256 * 3;
+    assert!(growing_work < 1300 * 1024 && growing_work + growing_only_rgba_diff > 1300 * 1024);
+    let growing_limits = DecodeLimits { codec_bytes: 3900 << 10, ..limits() };
+    let growing_res = read_photo_layers_reserved(Cursor::new(&growing), growing_limits, &cancel, &roomy).unwrap();
+    assert_eq!(growing_res.frames.len(), 2);
+    drop(growing_res);
+    assert_eq!(roomy.snapshot().reserved_bytes, 0);
+
+    let mut palette = Vec::with_capacity(256 * 3);
+    for i in 0..=255u8 {
+        palette.extend_from_slice(&[i, i.wrapping_mul(3), i.wrapping_mul(7)]);
+    }
+    let icc = profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
+    let mut seed = 0x1234_5678_9abc_def0_u64;
+    let multi_tile_frames: Vec<GifTestFrame<'_>> = (0..3)
+        .map(|_| (0, 0, 257, 257, None, None, D::Keep, false, noisy_indices(&mut seed, 257 * 257, 0xff)))
+        .collect();
+    let identical_multi_frames: Vec<GifTestFrame<'_>> = (0..3)
+        .map(|_| (0, 0, 257, 257, None, None, D::Keep, false, vec![1; 257 * 257]))
+        .collect();
+    for frames in [&multi_tile_frames, &identical_multi_frames] {
+        let gif = encode_gif_frames(257, 257, &palette, Some(&icc), frames);
+        let res = read_photo_layers_reserved(Cursor::new(&gif), limits(), &cancel, &roomy).unwrap();
+        let tile_sum: usize = res.frames.iter().flat_map(|f| f.source.tiles.values()).map(|t| t.resident_bytes()).sum();
+        let expected_total = 3 * layer_core::color::source::source_index_bytes(4) + icc.len() + tile_sum;
+        assert_eq!(roomy.snapshot().reserved_bytes, expected_total as u64);
+        drop(res);
+        assert_eq!(roomy.snapshot().reserved_bytes, 0);
+    }
+
+    let mut allowance_seed = 0x1234_5678_9abc_def0_u64;
+    let mut allowance_frames: Vec<GifTestFrame<'_>> = vec![
+        (0, 0, 256, 256, None, None, D::Keep, false, noisy_indices(&mut allowance_seed, 256 * 256, 3)),
+    ];
+    for _ in 0..79 {
+        allowance_frames.push((0, 0, 1, 1, None, None, D::Keep, false, vec![1]));
+    }
+    let allowance_gif = encode_gif_frames(256, 256, &palette, None, &allowance_frames);
+    let baseline = read_photo_layers(Cursor::new(&allowance_gif), limits(), &cancel).unwrap();
+    let retained_only = layer_core::color::source::resident_source_bytes(baseline.frames.iter().map(|f| &f.source));
+    let exact_allowance = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(retained_only as u64));
+    assert_eq!(
+        read_photo_layers(Cursor::new(&allowance_gif), exact_allowance, &cancel).err().unwrap(),
+        layer_core::MEMORY_BUDGET_EXCEEDED
+    );
+    let tight_budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(384 << 20), ..Default::default() });
+    let held_bytes = tight_budget.import_headroom_bytes() - retained_only as u64;
+    let held = tight_budget.admit_import(held_bytes).unwrap();
+    assert_eq!(
+        read_photo_layers_reserved(Cursor::new(&allowance_gif), exact_allowance, &cancel, &tight_budget).err().unwrap(),
+        layer_core::MEMORY_BUDGET_EXCEEDED
+    );
+    assert_eq!(tight_budget.snapshot().reserved_bytes, held_bytes);
+    drop(held);
+    assert_eq!(tight_budget.snapshot().reserved_bytes, 0);
+
+    let mut missing_eoi = encode_gif_frames(
+        2, 1, &[0, 0, 0, 255, 0, 0], None,
+        &[(0, 0, 1, 1, None, None, D::Keep, false, vec![1]), (1, 0, 1, 1, None, None, D::Keep, false, vec![1])],
+    );
+    let last_img = missing_eoi.iter().rposition(|&b| b == 0x2c).unwrap();
+    missing_eoi.truncate(last_img + 11);
+    missing_eoi.extend_from_slice(&[1, 0x0c, 0, 0x3b]);
+    assert!(read_photo_layers(Cursor::new(&missing_eoi), limits(), &cancel).is_err());
+    assert!(read_photo_detailed(Cursor::new(&missing_eoi), limits()).unwrap().first_frame);
+    assert_eq!(read_photo_preview(Cursor::new(&missing_eoi), limits(), 512, &cancel).unwrap().extent, [2, 1]);
+
+    let mut corrupt_mid = encode_gif_frames(
+        4, 4, &[0, 0, 0, 255, 0, 0], None,
+        &[
+            (0, 0, 4, 4, None, None, D::Keep, false, vec![1; 16]),
+            (0, 0, 4, 4, None, None, D::Keep, false, vec![0; 16]),
+            (0, 0, 4, 4, None, None, D::Keep, false, vec![1; 16]),
+        ],
+    );
+    let img_positions: Vec<usize> = corrupt_mid.iter().enumerate().filter_map(|(i, &b)| (b == 0x2c).then_some(i)).collect();
+    assert_eq!(img_positions.len(), 3);
+    let mid_data_len_pos = img_positions[1] + 11;
+    let mid_sub_len = corrupt_mid[mid_data_len_pos] as usize;
+    corrupt_mid[mid_data_len_pos + 1..mid_data_len_pos + 1 + mid_sub_len].fill(0xff);
+    assert!(read_photo_layers_reserved(Cursor::new(&corrupt_mid), limits(), &cancel, &roomy).is_err());
+    assert_eq!(roomy.snapshot().reserved_bytes, 0);
+    assert!(read_photo_detailed(Cursor::new(&corrupt_mid), limits()).unwrap().first_frame);
+
+    let large_one = encode_gif_frames(256, 256, &palette, None, &[(0, 0, 256, 256, None, None, D::Keep, false, noisy_indices(&mut seed, 256 * 256, 0xff))]);
+    assert!(large_one.len() > 64 * 1024);
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut mid_frame_reader = std::io::BufReader::with_capacity(
+        4096,
+        CancelAfter { inner: Cursor::new(large_one), reads: 0, rewinds: 0, min_rewinds: 3, cancel_at: 4, chunk: 4096, cancelled: flag.clone() },
+    );
+    assert!(read_photo_layers(&mut mid_frame_reader, limits(), &flag).err().unwrap().contains("cancelled"));
+    let inner = mid_frame_reader.into_inner();
+    assert_eq!(inner.rewinds, 3);
+    assert!(inner.reads <= 5, "mid-frame cancel reads={}", inner.reads);
+
+    assert!(gif_io::allocate_cancellable(usize::MAX / 2, &std::sync::atomic::AtomicBool::new(true)).unwrap_err().contains("cancelled"));
+    assert!(gif_io::allocate_cancellable(usize::MAX / 2, &cancel).unwrap_err().contains("allocation"));
+    let header_cancel_gif = encode_gif_frames(
+        1024, 1024, &[0, 0, 0, 255, 0, 0], Some(b"bad!"),
+        &[(0, 0, 1024, 1024, None, None, D::Previous, false, vec![1; 1024 * 1024]), (0, 0, 1, 1, None, None, D::Keep, false, vec![1])],
+    );
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut header_reader = std::io::BufReader::with_capacity(
+        64,
+        CancelAfter { inner: Cursor::new(header_cancel_gif), reads: 0, rewinds: 0, min_rewinds: 3, cancel_at: 1, chunk: 64, cancelled: flag.clone() },
+    );
+    assert!(read_photo_layers_reserved(&mut header_reader, limits(), &flag, &roomy).err().unwrap().contains("cancelled"));
+    assert_eq!(header_reader.into_inner().reads, 1);
+    assert_eq!(roomy.snapshot().reserved_bytes, 0);
+
+    let many = make_count(80);
+    for mode in 0..3 {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader = std::io::BufReader::with_capacity(
+            64,
+            CancelAfter { inner: Cursor::new(many.clone()), reads: 0, rewinds: 0, min_rewinds: 0, cancel_at: 3, chunk: 64, cancelled: flag.clone() },
+        );
+        let err = match mode {
+            0 => read_photo_detailed_with_cancel(&mut reader, limits(), &flag).err().unwrap(),
+            1 => read_photo_preview(&mut reader, limits(), 512, &flag).err().unwrap(),
+            _ => read_photo_layers(&mut reader, limits(), &flag).err().unwrap(),
+        };
+        assert!(err.contains("cancelled"), "mode={mode}: {err}");
+        let reads = reader.into_inner().reads;
+        assert!(reads <= 6, "mode={mode}: cancel did not stop GIF inspect promptly: reads={reads}");
+    }
+
+    let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let mut decode_reader = std::io::BufReader::with_capacity(
+        64,
+        CancelAfter { inner: Cursor::new(many), reads: 0, rewinds: 0, min_rewinds: 3, cancel_at: 3, chunk: 64, cancelled: flag.clone() },
+    );
+    assert!(read_photo_layers_reserved(&mut decode_reader, limits(), &flag, &roomy).err().unwrap().contains("cancelled"));
+    assert_eq!(roomy.snapshot().reserved_bytes, 0);
 }

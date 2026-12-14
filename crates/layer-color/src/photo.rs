@@ -137,6 +137,24 @@ pub fn has_photo_signature(prefix: &[u8]) -> bool {
         || prefix.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
 }
 
+pub const MAX_ANIMATION_FRAMES: usize = 512;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoReadMode { Single, Layered }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhotoOmission { AnimationTimingLost, FirstFrameOnly, PrimaryImageOnly }
+
+pub struct DecodedFrame { pub source: SourceImage, pub offset: [i32; 2] }
+
+pub struct DecodedLayeredPhoto {
+    pub extent: [u32; 2],
+    pub frames: Vec<DecodedFrame>,
+    pub metadata: layer_core::PhotoMetadata,
+    pub omissions: Vec<PhotoOmission>,
+    pub reservation: Option<layer_core::MemoryReservation>,
+}
+
 /// An animation is imported as one composited still frame. Hosts using detailed
 /// preparation must disclose that choice in the resulting image/layer name.
 pub struct DecodedPhoto {
@@ -147,6 +165,18 @@ pub struct DecodedPhoto {
     pub primary_image: bool,
 }
 impl DecodedPhoto {
+    pub fn into_layered(self) -> DecodedLayeredPhoto {
+        let mut omissions = Vec::new();
+        if self.first_frame { omissions.push(PhotoOmission::FirstFrameOnly); }
+        if self.primary_image { omissions.push(PhotoOmission::PrimaryImageOnly); }
+        DecodedLayeredPhoto {
+            extent: self.source.extent,
+            frames: vec![DecodedFrame { source: self.source, offset: [0, 0] }],
+            metadata: self.metadata,
+            omissions,
+            reservation: self.reservation,
+        }
+    }
     pub fn display_name(&self, name: &str) -> String {
         let suffix = if self.first_frame { " (first frame)" }
             else if self.primary_image { " (primary image)" } else { "" };
@@ -249,6 +279,64 @@ pub fn read_photo_reserved(
     photo.reservation = Some(working);
     Ok(photo)
 }
+
+pub fn read_photo_layers(
+    input: impl BufRead + Seek,
+    limits: DecodeLimits,
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<DecodedLayeredPhoto, String> {
+    read_photo_layers_impl(input, limits, cancelled, None)
+}
+
+pub fn read_photo_layers_reserved(
+    input: impl BufRead + Seek,
+    limits: DecodeLimits,
+    cancelled: &std::sync::atomic::AtomicBool,
+    budget: &layer_core::MemoryBudget,
+) -> Result<DecodedLayeredPhoto, String> {
+    read_photo_layers_impl(input, limits, cancelled, Some(budget))
+}
+
+fn read_prefix(
+    input: &mut (impl Read + Seek),
+    buf: &mut [u8],
+    cancelled: &std::sync::atomic::AtomicBool,
+) -> Result<(u64, usize), String> {
+    let origin = input.stream_position().map_err(err)?;
+    let mut len = 0usize;
+    while len < buf.len() {
+        check_cancel(cancelled)?;
+        match input.read(&mut buf[len..]) {
+            Ok(0) => break,
+            Ok(n) => len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(err(e)),
+        }
+    }
+    input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
+    Ok((origin, len))
+}
+
+fn read_photo_layers_impl(
+    mut input: impl BufRead + Seek,
+    limits: DecodeLimits,
+    cancelled: &std::sync::atomic::AtomicBool,
+    budget: Option<&layer_core::MemoryBudget>,
+) -> Result<DecodedLayeredPhoto, String> {
+    check_cancel(cancelled)?;
+    let mut prefix = [0u8; 6];
+    let (_, len) = read_prefix(&mut input, &mut prefix, cancelled)?;
+    if len == 6 && matches!(&prefix, b"GIF87a" | b"GIF89a") {
+        let photo = gif_io::read_layers(input, limits, cancelled, budget)?;
+        check_cancel(cancelled)?;
+        return Ok(photo);
+    }
+    let photo = match budget {
+        Some(budget) => read_photo_reserved(input, limits, cancelled, budget)?,
+        None => read_photo_detailed_with_cancel(input, limits, cancelled)?,
+    };
+    Ok(photo.into_layered())
+}
 const PNG_SIGNATURE: [u8; 8] = *b"\x89PNG\r\n\x1a\n";
 const JPEG_SIGNATURE: [u8; 2] = [0xff, 0xd8];
 
@@ -282,22 +370,11 @@ fn read_photo_impl(
     limits: DecodeLimits,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<DecodedPhoto, String> {
-    let origin = input.stream_position().map_err(err)?;
     let mut prefix = [0u8; 16];
-    let mut prefix_len = 0usize;
-    while prefix_len < prefix.len() {
-        check_cancel(cancelled)?;
-        match input.read(&mut prefix[prefix_len..]) {
-            Ok(0) => break,
-            Ok(n) => prefix_len += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(err(e)),
-        }
-    }
+    let (origin, prefix_len) = read_prefix(&mut input, &mut prefix, cancelled)?;
     if prefix_len < 8 {
         return Err(err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
     }
-    input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
     let signature: [u8; 8] = prefix[..8].try_into().unwrap();
     if raw::has_camera_raw_signature(&prefix[..prefix_len]) {
         return Err(CAMERA_RAW_UNSUPPORTED.into());
@@ -322,7 +399,7 @@ fn read_photo_impl(
     } else if &signature[..4] == b"RIFF" {
         return webp_io::read(input, shared);
     } else if matches!(&signature[..6], b"GIF87a" | b"GIF89a") {
-        return gif_io::read(input, shared);
+        return gif_io::read(input, shared, cancelled);
     } else if &signature[..2] == b"BM" || bmp_io::dib_signature(&signature) {
         bmp_io::read(input, shared).map(|source| (source, Default::default()))
     } else if &signature[4..8] == b"ftyp" {
