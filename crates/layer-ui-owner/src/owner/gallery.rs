@@ -5315,10 +5315,6 @@ type PrefetchedReader = (Vec<u8>, Box<dyn ctk_runtime::services::ReadSeek>);
 
 const IMPORT_SNIFF_PREFIX_BYTES: usize = 256;
 
-fn classify_gallery_import_prefix(file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
-    gallery_import_kind(layer_host::brush_files::classify_prefix(prefix, file_name), file_name, prefix)
-}
-
 pub(super) fn gallery_import_kind(class: layer_host::brush_files::PrefixClass, file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
     match class {
         layer_host::brush_files::PrefixClass::BrushArchive
@@ -5341,15 +5337,24 @@ pub(super) fn gallery_import_kind(class: layer_host::brush_files::PrefixClass, f
 
 async fn classify_gallery_import_file_async(
     file: &FileHandle,
-    use_prefix_only: bool,
+    worker: Option<&WorkerLane>,
 ) -> Result<(GalleryImportFileKind, Option<PrefetchedReader>), String> {
     let file_name = file.name();
-    if use_prefix_only || file.worker_blob_id().is_some() || file.local_path().is_some() {
+    if worker.is_some() || file.worker_blob_id().is_some() || file.local_path().is_some() {
         let prefix = file
             .read_prefix(IMPORT_SNIFF_PREFIX_BYTES)
             .await
             .map_err(|e| e.to_string())?;
-        return Ok((classify_gallery_import_prefix(file_name, &prefix), None));
+        let class = match layer_host::brush_files::classify_prefix(&prefix, file_name) {
+            layer_host::brush_files::PrefixClass::Other if prefix.starts_with(b"PK\x03\x04") => {
+                match psd_worker::zip_class(file, worker).await {
+                    Outcome::Done(class) => class,
+                    Outcome::Cancelled | Outcome::Failed(_) => layer_host::brush_files::PrefixClass::Other,
+                }
+            }
+            class => class,
+        };
+        return Ok((gallery_import_kind(class, file_name, &prefix), None));
     }
     let mut reader = file.read().map_err(|e| e.to_string())?;
     let mut buf = [0u8; IMPORT_SNIFF_PREFIX_BYTES];
@@ -5361,8 +5366,11 @@ async fn classify_gallery_import_file_async(
         }
         filled += n;
     }
-    let kind = classify_gallery_import_prefix(file_name, &buf[..filled]);
-    Ok((kind, Some((buf[..filled].to_vec(), reader))))
+    let class = match layer_host::brush_files::classify_prefix(&buf[..filled], file_name) {
+        layer_host::brush_files::PrefixClass::Other if buf[..filled].starts_with(b"PK\x03\x04") => psd_worker::zip_class_of(&mut reader),
+        class => class,
+    };
+    Ok((gallery_import_kind(class, file_name, &buf[..filled]), Some((buf[..filled].to_vec(), reader))))
 }
 
 fn settle_batch_import_outcome(
@@ -5883,7 +5891,7 @@ async fn import_single_gallery_file_classified(
     let desired = import_desired_name(&file_name, localization);
     let (kind, prefetched) = match preclassified {
         Some(kind) => (kind, None),
-        None => match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
+        None => match classify_gallery_import_file_async(file, runtime.worker).await {
             Ok(classified) => classified,
             Err(reason) => {
                 return SingleGalleryImportResult::Failed {
@@ -6044,7 +6052,7 @@ async fn import_batch_gallery_file_classified(
     let desired = import_desired_name(&file_name, localization);
     let (kind, prefetched) = match preclassified {
         Some(kind) => (kind, None),
-        None => match classify_gallery_import_file_async(file, runtime.worker.is_some()).await {
+        None => match classify_gallery_import_file_async(file, runtime.worker).await {
             Ok(classified) => classified,
             Err(reason) => {
                 return BatchFileStep::Done {
@@ -13733,6 +13741,19 @@ mod tests {
     }
 
     #[test]
+    fn a_renamed_procreate_drawing_imports_as_a_layered_drawing_with_or_without_a_worker() {
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+
+        let sample: Arc<[u8]> = layer_psd::procreate::test_support::test_procreate_sample().into();
+        let worker = ThreadLoopHost::default().worker_lane("test-gallery-zip-probe").unwrap();
+        for lane in [None, Some(&worker)] {
+            let (file, _) = GuardedWebFile::handle("frame.bin", GuardedWebSource::Bytes(Arc::clone(&sample)), Some(sample.len() as u64), None, None);
+            let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&file, lane)).unwrap();
+            assert_eq!(kind, GalleryImportFileKind::Psd, "worker {}", lane.is_some());
+        }
+    }
+
+    #[test]
     fn web_gallery_open_decodes_the_drawing_on_the_worker() {
         use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
 
@@ -15151,8 +15172,9 @@ mod tests {
         let localization = Localizer::shared(layer_ui::UiLanguage::English);
         let chooser = gallery_import_chooser(&localization);
         assert!(chooser.filters[0].extensions.contains(&"clip"));
+        let csf = b"CSFCHUNK\0\0\0\0\0\0\0\0";
         assert_eq!(
-            classify_gallery_import_prefix("brushes.sut", b"CSFCHUNK\0\0\0\0\0\0\0\0"),
+            gallery_import_kind(layer_host::brush_files::classify_prefix(csf, "brushes.sut"), "brushes.sut", csf),
             GalleryImportFileKind::Psd,
         );
 
@@ -15273,7 +15295,7 @@ mod tests {
         let (notes_a_file, notes_a_m) = web_file("Notes A.txt", b"plain text notes");
         let (notes_b_file, notes_b_m) = web_file("Notes B.txt", b"plain text notes");
 
-        let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&FileHandle::local(&sut_as_clip), false)).unwrap();
+        let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&FileHandle::local(&sut_as_clip), None)).unwrap();
         assert_eq!(kind, GalleryImportFileKind::Unsupported);
 
         let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);

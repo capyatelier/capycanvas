@@ -570,21 +570,52 @@ pub(in crate::owner) async fn classify_file(file: &FileHandle, zip_probe: Option
         prefix = file.read_prefix(page_size).await.unwrap_or(prefix);
         class = classify_prefix(&prefix, file.name());
     }
-    if class == PrefixClass::Other
-        && prefix.starts_with(b"PK\x03\x04")
-        && file.byte_len().is_none_or(|len| len <= BrushJobBudget::for_process().max_bytes)
-        && match zip_probe {
-            Some(lane) => matches!(lane.call_file(brush_zip_probe_file_worker_job, Vec::new(), worker_input_file(file)).await, Outcome::Done(output) if output.meta == [1]),
-            None => file.read().ok().is_some_and(|mut r| is_procreate_zip(&mut r)),
+    if class == PrefixClass::Other && prefix.starts_with(b"PK\x03\x04") {
+        class = match zip_class(file, zip_probe).await {
+            Outcome::Done(zip) => zip,
+            Outcome::Cancelled | Outcome::Failed(_) => PrefixClass::Other,
+        };
+        if class == PrefixClass::BrushArchive && file.byte_len().is_some_and(|len| len > BrushJobBudget::for_process().max_bytes) {
+            class = PrefixClass::Other;
         }
-    {
-        class = PrefixClass::BrushArchive;
     }
     (class, crate::owner::gallery::gallery_import_kind(class, file.name(), &prefix))
 }
 
-fn brush_zip_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
-    Ok(WorkerFileOutput { meta: vec![u8::from(is_procreate_zip(&mut file))], buffers: Vec::new() })
+pub(in crate::owner) async fn zip_class(file: &FileHandle, lane: Option<&WorkerLane>) -> Outcome<PrefixClass> {
+    let Some(lane) = lane else {
+        return Outcome::Done(file.read().map_or(PrefixClass::Other, |mut input| zip_class_of(&mut input)));
+    };
+    match lane.call_file(zip_probe_file_worker_job, Vec::new(), worker_input_file(file)).await {
+        Outcome::Done(output) => Outcome::Done(match output.meta[..] {
+            [1] => PrefixClass::BrushArchive,
+            [2] => PrefixClass::LayeredDrawing,
+            _ => PrefixClass::Other,
+        }),
+        Outcome::Cancelled => Outcome::Cancelled,
+        Outcome::Failed(error) => Outcome::Failed(error),
+    }
+}
+
+pub(in crate::owner) fn zip_class_of(input: &mut (impl Read + Seek)) -> PrefixClass {
+    let Ok(at) = input.stream_position() else { return PrefixClass::Other };
+    let class = if is_procreate_zip(input) {
+        PrefixClass::BrushArchive
+    } else if layer_psd::is_procreate(input) {
+        PrefixClass::LayeredDrawing
+    } else {
+        PrefixClass::Other
+    };
+    if input.seek(SeekFrom::Start(at)).is_ok() { class } else { PrefixClass::Other }
+}
+
+fn zip_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
+    let kind = match zip_class_of(&mut file) {
+        PrefixClass::BrushArchive => 1,
+        PrefixClass::LayeredDrawing => 2,
+        _ => 0,
+    };
+    Ok(WorkerFileOutput { meta: vec![kind], buffers: Vec::new() })
 }
 
 pub(in crate::owner) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
@@ -1461,6 +1492,16 @@ mod tests {
         let (class, _) = pollster::block_on(classify_file(&file, Some(&lane)));
         assert_eq!(class, PrefixClass::BrushArchive);
         assert_eq!(whole_reads_on_caller.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_renamed_procreate_drawing_drop_is_a_layered_drawing_with_or_without_a_worker() {
+        let worker = ThreadLoopHost::default().worker_lane("test-zip-probe").unwrap();
+        for lane in [None, Some(&worker)] {
+            let (file, _) = BytesFile::new("frame.bin", layer_psd::procreate::test_support::test_procreate_sample());
+            let classified = pollster::block_on(classify_file(&FileHandle::new(file), lane));
+            assert_eq!(classified, (PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd), "worker {}", lane.is_some());
+        }
     }
 
     #[test]

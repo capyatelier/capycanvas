@@ -481,7 +481,12 @@ fn read_import_input<R:Read+Seek>(
         return Err("Image import cancelled".into());
     }
     let mut reader = BufReader::new(input.reader);
-    let procreate = layer_psd::may_be_procreate(reader.fill_buf().map_err(|e| e.to_string())?) && layer_psd::is_procreate(&mut reader);
+    let zip = reader.fill_buf().map_err(|e| e.to_string())?.starts_with(b"PK\x03\x04");
+    if zip && input.backing.is_none() && reader.stream_position().is_err() {
+        let backing = spool_master(&mut reader, ImportSource::Master.input_bytes_limit(project_limits, photo_limits), cancelled)?;
+        return read_import_backing(backing, intent, policy, name, project_limits, photo_limits, cancelled);
+    }
+    let procreate = zip && layer_psd::is_procreate(&mut reader);
     let source = ImportSource::identify(reader.fill_buf().map_err(|e| e.to_string())?, procreate, intent)?;
     if let Some(backing)=&input.backing {source.admit_input_bytes(backing.byte_len(),project_limits,photo_limits)?;}
     let mut native = None;
@@ -781,9 +786,10 @@ impl ImageImportBatch {
         #[cfg(target_arch="wasm32")]
         let limits=self.limits;
         let mut reader = BufReader::new(input);
-        let procreate = layer_psd::may_be_procreate(reader.fill_buf().map_err(|e| e.to_string())?) && layer_psd::is_procreate(&mut reader);
+        let layered_zip = reader.fill_buf().map_err(|e| e.to_string())?.starts_with(b"PK\x03\x04")
+            && (reader.stream_position().is_err() || layer_psd::is_procreate(&mut reader));
         let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
-        if procreate || prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
+        if layered_zip || prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
             let psd_limits = layer_psd::PsdImportLimits {
                 memory_budget: Some(self.budget.clone()),
                 ..layer_psd::PsdImportLimits::default()
@@ -1900,11 +1906,35 @@ mod tests {
         let place = |bytes: Vec<u8>| read_import(std::io::Cursor::new(bytes), ImportIntent::Place, Default::default(), "Drawing".into(),
             Default::default(), photo_limits(), &AtomicBool::new(false)).err();
         assert_eq!(place(layer_psd::procreate::test_support::test_procreate_sample()), None);
+        struct Trickle { inner: std::io::Cursor<Vec<u8>>, seekable: bool }
+        impl Read for Trickle {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                let len = buf.len().min(8);
+                self.inner.read(&mut buf[..len])
+            }
+        }
+        impl Seek for Trickle {
+            fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+                if self.seekable { self.inner.seek(pos) } else { Err(std::io::ErrorKind::Unsupported.into()) }
+            }
+        }
+        layer_core::temp_files::set_directory(std::env::temp_dir()).unwrap();
+        let trickle = |bytes: Vec<u8>, seekable: bool, intent: ImportIntent| read_import(Trickle { inner: std::io::Cursor::new(bytes), seekable }, intent,
+            Default::default(), "Drawing".into(), Default::default(), photo_limits(), &AtomicBool::new(false));
+        for seekable in [true, false] {
+            let sample = layer_psd::procreate::test_support::test_procreate_sample();
+            assert!(matches!(trickle(sample.clone(), seekable, ImportIntent::Open), Ok(ImportOutcome::Editable(_))), "seekable {seekable}");
+            assert!(trickle(sample.clone(), seekable, ImportIntent::Place).is_ok(), "seekable {seekable}");
+            let mut batch = ImageImportBatch::new(Default::default(), RgbSpace::Srgb, photo_limits());
+            batch.read_candidate(Trickle { inner: std::io::Cursor::new(sample), seekable }, "Sketch", &AtomicBool::new(false)).unwrap();
+            assert_eq!(batch.take_sources(false).unwrap().len(), 1);
+        }
         for (name, bytes) in [
             ("Drawing.capy", zip(&[("mimetype".into(), layer_core::package::archive::MIMETYPE.to_vec())])),
             ("Painting.kra", zip(&[("mimetype".into(), b"application/x-krita".to_vec()), ("maindoc.xml".into(), b"<DOC/>".to_vec())])),
             ("Notes.zip", zip(&[("notes.txt".into(), b"hello".to_vec())])),
         ] {
+            assert_eq!(trickle(bytes.clone(), false, ImportIntent::Place).err().as_deref(), Some("Choose a supported photo to place"), "{name}");
             assert_eq!(place(bytes).as_deref(), Some("Choose a supported photo to place"), "{name}");
         }
         assert_eq!(FileDropTarget::Canvas.intent(Some(&["illustration.clip"])), Ok(ImportIntent::Open));
