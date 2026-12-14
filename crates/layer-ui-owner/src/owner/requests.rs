@@ -6,7 +6,7 @@ use ctk_runtime::state::{CompMsg, CompSender, TextureKey, TexturePoolSpec};
 use layer_canvas_host::render_thread::ContextCapture;
 use layer_render::CanvasRenderer;
 use layer_host::ExportPresetStore;
-use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, classify_prefix, export_abr, is_procreate_zip, read_brush_file, write_capybrushes};
+use layer_host::brush_files::{BrushJobBudget, StagedBrushFile, export_abr, read_brush_file, write_capybrushes};
 use layer_host::delivery::{Comparison, Pixels};
 use layer_host::papers::{AdmittedBrushAsset, PaperTask};
 use layer_ui::brush_library::{BrushLibraryAction, ResolvedLibrary, SetKey};
@@ -568,27 +568,11 @@ impl HostRequests {
 
     pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
         let owner = self.owner.clone();
+        let zip_probe = if cfg!(target_arch = "wasm32") { self.psd_worker.clone() } else { None };
         self.worker.request_async(|| false, move || async move {
-            use layer_host::brush_files::PrefixClass;
             let mut out = Vec::with_capacity(files.len());
             for file in files {
-                let mut prefix = file.read_prefix(8192).await.unwrap_or_default();
-                let mut class = classify_prefix(&prefix, file.name());
-                if class == PrefixClass::Other
-                    && let Some(page_size) = layer_host::brush_files::sqlite_schema_prefix_len(&prefix)
-                {
-                    prefix = file.read_prefix(page_size).await.unwrap_or(prefix);
-                    class = classify_prefix(&prefix, file.name());
-                }
-                if class == PrefixClass::Other
-                    && prefix.starts_with(b"PK\x03\x04")
-                    && file.byte_len().is_none_or(|len| len <= BrushJobBudget::for_process().max_bytes)
-                    && file.ensure_readable().await.is_ok()
-                    && file.read().ok().is_some_and(|mut r| is_procreate_zip(&mut r))
-                {
-                    class = PrefixClass::BrushArchive;
-                }
-                let gallery_kind = super::gallery::gallery_import_kind(class, file.name(), &prefix);
+                let (class, gallery_kind) = psd_worker::classify_file(&file, zip_probe.as_ref()).await;
                 out.push((file, class, gallery_kind));
             }
             out

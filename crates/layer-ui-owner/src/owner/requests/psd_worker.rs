@@ -22,6 +22,7 @@ use layer_core::{
     raster::TileBlob,
     tile_io,
 };
+use layer_host::brush_files::{BrushJobBudget, PrefixClass, classify_prefix, is_procreate_zip, sqlite_schema_prefix_len};
 use layer_host::gallery::{GalleryDecodedThumb, premultiply_rgba};
 use layer_psd::{PsdError, PsdImportLimits, ReadAt, SavedComposite, Source};
 use layer_render_wgpu::snapshot::CaptureControl;
@@ -560,6 +561,30 @@ pub(in crate::owner) async fn is_procreate_file_async(file: &FileHandle, prefix:
 
 fn procreate_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
     Ok(WorkerFileOutput { meta: vec![u8::from(layer_psd::is_procreate(&mut file))], buffers: Vec::new() })
+}
+
+pub(in crate::owner) async fn classify_file(file: &FileHandle, zip_probe: Option<&WorkerLane>) -> (PrefixClass, layer_ui::GalleryImportFileKind) {
+    let mut prefix = file.read_prefix(8192).await.unwrap_or_default();
+    let mut class = classify_prefix(&prefix, file.name());
+    if class == PrefixClass::Other && let Some(page_size) = sqlite_schema_prefix_len(&prefix) {
+        prefix = file.read_prefix(page_size).await.unwrap_or(prefix);
+        class = classify_prefix(&prefix, file.name());
+    }
+    if class == PrefixClass::Other
+        && prefix.starts_with(b"PK\x03\x04")
+        && file.byte_len().is_none_or(|len| len <= BrushJobBudget::for_process().max_bytes)
+        && match zip_probe {
+            Some(lane) => matches!(lane.call_file(brush_zip_probe_file_worker_job, Vec::new(), worker_input_file(file)).await, Outcome::Done(output) if output.meta == [1]),
+            None => file.read().ok().is_some_and(|mut r| is_procreate_zip(&mut r)),
+        }
+    {
+        class = PrefixClass::BrushArchive;
+    }
+    (class, crate::owner::gallery::gallery_import_kind(class, file.name(), &prefix))
+}
+
+fn brush_zip_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
+    Ok(WorkerFileOutput { meta: vec![u8::from(is_procreate_zip(&mut file))], buffers: Vec::new() })
 }
 
 pub(in crate::owner) fn worker_input_file(file: &FileHandle) -> WorkerInputFile {
@@ -1390,6 +1415,52 @@ mod tests {
         };
         assert_eq!(err, "Image import cancelled");
         assert_eq!(cancel_reads.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn a_renamed_brush_zip_is_recognised_without_reading_the_whole_file_on_the_calling_lane() {
+        use layer_core::package::archive::{InputMember, crc32, write_archive};
+        struct DroppedFile {
+            bytes: Vec<u8>,
+            caller: std::thread::ThreadId,
+            whole_reads_on_caller: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for DroppedFile {
+            fn name(&self) -> &str { "stamp.bin" }
+            fn uri(&self) -> &str { "web-file:1/stamp.bin" }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn byte_len(&self) -> Option<u64> { Some(self.bytes.len() as u64) }
+            fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
+                if std::thread::current().id() == self.caller {
+                    self.whole_reads_on_caller.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(Box::new(Cursor::new(self.bytes.clone())))
+            }
+            fn read_prefix(&self, max_bytes: usize, done: ctk_runtime::services::Completion<Vec<u8>>) {
+                done(Ok(self.bytes[..max_bytes.min(self.bytes.len())].to_vec()));
+            }
+            fn ensure_readable(&self, done: ctk_runtime::services::Completion<()>) {
+                self.whole_reads_on_caller.fetch_add(1, Ordering::Relaxed);
+                done(Ok(()));
+            }
+            fn write(&self) -> io::Result<Box<dyn io::Write + Send>> {
+                Err(io::Error::new(io::ErrorKind::Unsupported, "read-only"))
+            }
+        }
+        let (thumbnail, archive) = (vec![0u8; 9000], b"bplist00".to_vec());
+        let (mut thumbnail_reader, mut archive_reader) = (thumbnail.as_slice(), archive.as_slice());
+        let mut members = [
+            InputMember { name: "QuickLook/Thumbnail.png", length: thumbnail.len() as u64, crc32: crc32(&thumbnail), input: &mut thumbnail_reader },
+            InputMember { name: "Brush.archive", length: archive.len() as u64, crc32: crc32(&archive), input: &mut archive_reader },
+        ];
+        let mut bytes = Vec::new();
+        write_archive(&mut bytes, &mut members, 1 << 20).unwrap();
+        let whole_reads_on_caller = Arc::new(AtomicUsize::new(0));
+        let file = FileHandle::new(DroppedFile { bytes, caller: std::thread::current().id(), whole_reads_on_caller: Arc::clone(&whole_reads_on_caller) });
+        let lane = ThreadLoopHost::default().worker_lane("test-brush-zip-probe").unwrap();
+        let (class, _) = pollster::block_on(classify_file(&file, Some(&lane)));
+        assert_eq!(class, PrefixClass::BrushArchive);
+        assert_eq!(whole_reads_on_caller.load(Ordering::Relaxed), 0);
     }
 
     #[test]
