@@ -140,10 +140,11 @@ through the `layer-psd` importer, limits and cancellation path.
 - **Layers.** Layers and groups keep name, visibility, opacity, blend mode,
   `clipped`, `preserve` (alpha lock), `locked` and `mask`. `extendedBlend2`,
   else `extendedBlend` or `blend`, picks the mode; Lighter Color, Darker Color
-  and modes Capy lacks substitute with a report item. Groups are Pass Through,
-  because Procreate blends a group's layers with the layers below it. Text
-  layers keep their pixels and report under Converted, named after their text
-  when unnamed.
+  and modes Capy lacks substitute with a report item. Add becomes Add (Glow),
+  which adds the layer's paint at its opacity as Procreate does. Groups are
+  Pass Through, because Procreate blends a group's layers with the layers
+  below it. Text layers keep their pixels and report under Converted, named
+  after their text when unnamed.
 - **Extras.** Animation, drawing guides and a reference layer count in the
   report's extras line; frames stay layers. The timelapse video is ignored.
 - **Preview image.** The root `composite` tiles, turned and mirrored like the

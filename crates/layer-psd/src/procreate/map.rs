@@ -272,7 +272,12 @@ impl<R: Read + Seek> Builder<'_, R> {
         let lspf = (u32::from(item.bool("locked").unwrap_or(false)) << 31) | u32::from(preserve);
         let mut blocks = vec![TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())];
         if text.is_some() { blocks.push(TaggedBlock::new(*b"TySh", Vec::new())); }
-        let mut rec = record(&name, decoded.rect, channels, map_blend(item), opacity_byte(item.real("opacity")), flags, blocks);
+        let (blend, mut opacity) = (map_blend(item), opacity_byte(item.real("opacity")));
+        if blend == BlendMode::LinearDodge {
+            blocks.extend([TaggedBlock::transparency_shapes(false), TaggedBlock::fill_opacity(opacity)]);
+            opacity = 255;
+        }
+        let mut rec = record(&name, decoded.rect, channels, blend, opacity, flags, blocks);
         rec.clipping = u8::from(clipped);
         rec.mask = mask;
         self.push(rec, extras);

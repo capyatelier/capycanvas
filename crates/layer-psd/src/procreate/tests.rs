@@ -347,6 +347,22 @@ fn darken_saved_as_19_or_34_stays_darken_and_newer_blend_keys_win() {
 }
 
 #[test]
+fn add_adds_the_layers_paint_at_its_opacity_like_add_glow() {
+    let items = [("Faint light", 0.4), ("Light", 1.0)].iter().enumerate().map(|(i, (name, opacity))| {
+        let mut light = layer(&format!("E0000000-0000-0000-0000-{i:012}"), name, vec![solid_tile(0, 0, (8, 8), [60, 40, 20, 128])]);
+        light.fields = vec![("extendedBlend2", Value::Int(3)), ("opacity", Value::Real(*opacity))];
+        TestItem::Layer(light)
+    }).collect();
+    let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, items)));
+    for (name, opacity) in [("Faint light", 0.4), ("Light", 1.0)] {
+        let light = occurrence(&outcome, name);
+        assert_eq!(light.blend, LayerBlend::AddGlow, "{name}");
+        assert!((light.opacity - opacity).abs() < 0.01, "{name}: {}", light.opacity);
+    }
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+}
+
+#[test]
 fn damaged_and_truncated_files_are_refused_without_panicking() {
     let bytes = test_procreate_sample();
     let limits = PsdImportLimits::default();
