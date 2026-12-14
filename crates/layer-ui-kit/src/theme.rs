@@ -76,7 +76,7 @@ impl GalleryTokens {
 use layer_core::color::{RgbSpace, oklab};
 use layer_ui::{
     BOXED_LIST_METRICS, Bounds, BoxedListMetrics, FIELD_METRICS, FieldMetrics, PANEL_CONTENT_INSET, SEGMENTED_METRICS, SegmentedMetrics, PANEL_CONTROL_METRICS, PANEL_EXPANSION_MS, Platform,
-    SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, Theme, ThemePalette,
+    SURFACE_RADIUS, Settings, TAB_BAR_HEIGHT, TILE_GAP, TILE_SIZE, TOOLBAR_SLIDER_PAINT, Theme, ThemePalette,
     CORNER_FIT, UI_TEXT_PX, squircle_radius,
 };
 
@@ -1026,6 +1026,7 @@ pub struct CapyMetrics {
     pub bubble_layers_radius: f32,
     pub bubble_tag_radius: f32,
     pub status_radius: f32,
+    pub brush_thumb_radius: f32,
     pub menu_radio_ring: f32,
     pub menu_radio_dot: f32,
     pub menu_check_row: MenuCheckRowMetrics,
@@ -1140,6 +1141,7 @@ impl CapyMetrics {
             bubble_layers_radius: 20.0,
             bubble_tag_radius: 9.0,
             status_radius: 12.0,
+            brush_thumb_radius: squircle_radius(TOOLBAR_SLIDER_PAINT.radius),
             menu_radio_ring: 18.0,
             menu_radio_dot: 8.0,
             menu_check_row: MenuCheckRowMetrics { height: 30.0, pad_x: 8.0, hover_alpha: 0.07, label_indent: 18.0 },

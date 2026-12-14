@@ -1,8 +1,8 @@
 use ctk::{DialogCatalog, Interaction, ScrollbarCatalog, SliderCatalog, SurfaceCatalog, SurfaceTone, TabBarCatalog};
 use ctk_scene::{Color, ShapeKind};
-use layer_ui::UI_TEXT_PX;
+use layer_ui::{CORNER_FIT, UI_TEXT_PX};
 
-use super::{Have, OWNER_SOFT_KNOB, OWNER_SQUIRCLE, Row, c, fit, n, s};
+use super::{Have, OWNER_SQUIRCLE, Row, c, fit, n, s};
 use crate::metrics::layers as lm;
 use crate::theme::{CapyClass, CapySlider};
 
@@ -126,8 +126,7 @@ fn numbers() -> Vec<Row> {
         src!("number.brush.title.ratio", ".toolbar-component .slider-value-title font-size calc(ui*.75)", |_d| n(0.75), N, "const TITLE_FONT_RATIO: f32 = 0.75;", |_d| n(0.75)),
         src!("number.brush.thumb.border.alpha", ".brush-track slider border 1px alpha(currentColor,.6)", |_d| n(0.6), N, "const THUMB_BORDER_ALPHA: f32 = 0.6;", |_d| n(0.6)),
         src!("number.brush.disabled.alpha", "scale:disabled filter opacity(--disabled-opacity 50%)", |_d| n(0.5), N, "let alpha_mul = if disabled { m.form.disabled_opacity } else { 1.0 };", |d| n(d.theme.metrics.form.disabled_opacity)),
-        deliberate!("number.brush.thumb.radius", ".brush-track slider border-radius var(--slider-radius)", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.radius), OWNER_SOFT_KNOB, |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.thumb[0] * 0.5)),
-        deliberate!("number.brush.thumb.shape", ".brush-track slider squircle corners", |_d| s(ShapeKind::Squircle), OWNER_SOFT_KNOB, |_d| s(ShapeKind::Circle)),
+        row!("number.brush.thumb.radius", ".brush-track slider border-radius var(--slider-radius)", |_d| n(layer_ui::TOOLBAR_SLIDER_PAINT.radius), |d| n(d.theme.metrics.brush_thumb_radius * CORNER_FIT)),
         row!("number.panel.trough.dialog", "window.capy-workspace dialog .number-panel.number-control scale trough background var(--panel-bg)", |d| c(d.hex(d.pal.panel)), |d| c(d.theme.slider_style(CapySlider::Dialog, SurfaceTone::Glass, Interaction::NONE).track_fill)),
         row!("number.preference.trough", ".number-preference scale trough background var(--capy-preference-trough)", |d| c(d.glass(d.pal.controls.preference_trough)), |d| c(d.theme.slider_style(CapySlider::Preference, SurfaceTone::Glass, Interaction::NONE).track_fill)),
         row!("number.brushsettings.trough", "#brush-settings-form .number-control scale trough background alpha(window-fg,.12)", |d| c(d.fg(0.12)), |d| c(d.theme.slider_style(CapySlider::BrushSettings, SurfaceTone::Glass, Interaction::NONE).track_fill)),

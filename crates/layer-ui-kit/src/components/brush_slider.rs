@@ -1,6 +1,6 @@
 use ctk::{Border, Button, FocusRing, Interaction, PaintCtx, PaintedButton, TypeStyle};
 use ctk_scene::{
-    Color, FillStyle, GradientStops, PolylineVertex, Radii, Rect, ShapeKind, TextAlign,
+    Color, FillStyle, GradientStops, PolylineVertex, Radii, Rect, TextAlign,
     TransformId,
 };
 use layer_ui::{
@@ -335,8 +335,7 @@ impl BrushWedgeSlider<'_> {
         });
         ctx.with_transform(self.thumb_transform, |ctx| {
             ctx.declare(base_thumb)
-                .shape(ShapeKind::Circle)
-                .radii(Radii::uniform(base_thumb.width.min(base_thumb.height) * 0.5))
+                .radii(Radii::uniform(m.brush_thumb_radius * scale))
                 .fill(thumb_fill)
                 .border(thumb_border)
                 .focus_ring(focus_ring)
@@ -721,8 +720,8 @@ mod tests {
         assert!(size_cmds.iter().any(|c| matches!(c, DrawCmd::Polyline { .. })));
         let [tw, th] = geom.thumb_size();
         assert_eq!([tw, th], [TOOLBAR_SLIDER_PAINT.thumb[1], TOOLBAR_SLIDER_PAINT.thumb[0]]);
-        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ShapeKind::Circle, .. }
-            if [rect.width, rect.height] == [tw, th] && radii == Radii::uniform(th * 0.5))));
+        assert!(size_cmds.iter().any(|c| matches!(*c, DrawCmd::QuadSdf { rect, radii, shape: ctk_scene::ShapeKind::Squircle, .. }
+            if [rect.width, rect.height] == [tw, th] && radii.clamped(tw, th) == Radii::uniform(th * 0.5))));
         let (_, hovered) = capture([400.0, 400.0], |ctx| {
             BrushWedgeSlider {
                 binding: ToolbarNumericBinding::BrushSize, geom, tile_style: TileStyle::Small, value_text: "24", unit: "px", title: "Size",
