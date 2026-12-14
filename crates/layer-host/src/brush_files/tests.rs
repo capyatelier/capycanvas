@@ -1186,6 +1186,42 @@ fn clip_studio_fixed_spray_particle_angles_turn_the_tip() {
 }
 
 #[test]
+fn clip_studio_random_spray_directions_keep_their_range() {
+    let rows = [
+        ("Particles", 3, 0x81, 0.0, Some(50.0), 100.0),
+        ("Snow", 3, 0x81, 343.7, Some(2.0), 100.0),
+        ("Whole", 0xc3, 0x103, 0.0, Some(100.0), 50.0),
+        ("Unset", 3, 0x81, 0.0, None, 100.0),
+        ("Turned", 0xc3, 0x103, 90.0, Some(100.0), 50.0),
+        ("Facing", 3, 0x83, 0.0, Some(50.0), 100.0),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseSpray INTEGER, BrushSpraySize REAL, BrushSprayDensity INTEGER, BrushRibbon INTEGER, BrushRotation REAL, BrushRotationEffector INTEGER, BrushRotationRandomScale REAL, BrushRotationEffectorInSpray INTEGER, BrushRotationInSpray REAL, BrushRotationRandomInSpray REAL)",
+            rows.iter().zip(1..).map(|(row, id)| vec![
+                SqlValue::Int(id), SqlValue::Real(60.0), SqlValue::Int(1), SqlValue::Real(10.0), SqlValue::Int(12), SqlValue::Int(0), SqlValue::Real(0.0),
+                SqlValue::Int(row.1), SqlValue::Real(row.5), SqlValue::Int(row.2), SqlValue::Real(row.3), row.4.map_or(SqlValue::Null, SqlValue::Real),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "directions.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let turn = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        let round = |v: f32| (v * 1000.0).round() / 1000.0;
+        (round(brush.settings["angle"]), brush.settings.get("rotation_jitter").copied().map(round))
+    };
+    let quarter = (std::f32::consts::FRAC_PI_2 * 1000.0).round() / 1000.0;
+    assert_eq!(turn("Particles"), (quarter, Some(0.25)));
+    assert_eq!(turn("Snow"), (-0.222, Some(0.01)));
+    assert_eq!(turn("Whole"), (-quarter, Some(0.25)));
+    assert_eq!(turn("Unset"), (0.0, None));
+    assert_eq!(turn("Turned"), (-quarter, Some(0.5)));
+    assert_eq!(turn("Facing"), (0.0, None));
+}
+
+#[test]
 fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
     let nothing = make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]);

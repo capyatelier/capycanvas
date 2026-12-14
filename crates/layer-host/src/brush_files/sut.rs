@@ -671,14 +671,25 @@ pub fn read_sut(
         } else if turns & TURNS_WITH_TILT != 0 {
             settings.insert("angle_follow".into(), 2.0);
         }
-        let fixed_particles = num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0) && num("brushrotation") == Some(0.0)
-            && turns == 3 && num("brushrotationeffectorinspray") == Some(1.0);
+        let plain_spray = num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0) && num("brushrotation") == Some(0.0);
+        let modes = (num("brushrotationeffector"), num("brushrotationeffectorinspray"));
+        let fixed_particles = plain_spray && turns == 3 && modes.1 == Some(1.0);
+        let random_particles = (plain_spray && modes == (Some(3.0), Some(129.0)))
+            .then(|| num("brushrotationinspray").zip(num("brushrotationrandominspray")))
+            .flatten()
+            .filter(|&(angle, share)| (0.0..=360.0).contains(&angle) && (0.0..=100.0).contains(&share));
+        let whole_spray_turns = plain_spray && modes == (Some(195.0), Some(259.0)) && num("brushrotationinspray") == Some(0.0);
         let particle_angle = num("brushrotationinspray").filter(|v| fixed_particles && (0.0..=360.0).contains(v));
-        let raw_angle = particle_angle.or_else(|| num("brushrotation")).map_or(0.0, |v| (v as f32).to_radians());
+        let raw_angle = random_particles.map(|(angle, share)| angle + 1.8 * share)
+            .or(particle_angle)
+            .or_else(|| num("brushrotation"))
+            .map_or(0.0, |v| (v as f32).to_radians());
         let adj_angle = raw_angle - if follows { FRAC_PI_2 } else { 0.0 };
         settings.insert("angle".into(), normalize_angle_radians(adj_angle));
-        if turns & TURNS_AT_RANDOM != 0 {
-            let full_turn = if num("brushusespray") == Some(0.0) && num("brushribbon") == Some(0.0) { 200.0 } else { 100.0 };
+        if let Some((_, share)) = random_particles {
+            settings.insert("rotation_jitter".into(), (share / 200.0) as f32);
+        } else if turns & TURNS_AT_RANDOM != 0 {
+            let full_turn = if whole_spray_turns || num("brushusespray") == Some(0.0) && num("brushribbon") == Some(0.0) { 200.0 } else { 100.0 };
             let rand = num("brushrotationrandomscale").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / full_turn) as f32);
             settings.insert("rotation_jitter".into(), rand);
         }
