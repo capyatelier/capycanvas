@@ -774,8 +774,10 @@ still needed by another accepted job, document or undo entry.
 
 `package::transport::spool` copies native readers, including pipes, into a private
 owned file using bounded buffers. `BackingReader` adapts a ready immutable owner
-to the archive reader's checked U64 seeks. Pending sources use `codec::open_async`;
-metadata reads await completion on the worker without fetching tile payloads.
+to the archive reader's checked U64 seeks. Pending sources use
+`codec::open_async_with_budget`, or `codec::open_artwork_async` to leave the
+preview undecoded; metadata reads await completion on the worker without
+fetching tile payloads.
 `ChunkedBytes` supports bounded in-memory owners without retaining a whole archive
 through a tiny read. `PreparedResources` can enumerate or stream immutable blocks
 independently of `PreparedPackage` and its ZIP writer.

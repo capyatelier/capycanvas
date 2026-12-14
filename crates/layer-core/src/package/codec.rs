@@ -224,26 +224,26 @@ pub fn open_with_budget(source:ImmutableBacking,limits:crate::ProjectLimits,canc
     {pollster::block_on(open_async_with_budget(source,limits,cancelled,budget))}
     #[cfg(target_arch="wasm32")]
     {
-        let mut future=std::pin::pin!(open_decoded(source,limits,cancelled,budget,false));
+        let mut future=std::pin::pin!(open_decoded(source,limits,cancelled,budget,false,true));
         match future.as_mut().poll(&mut std::task::Context::from_waker(std::task::Waker::noop())) {
             std::task::Poll::Ready(result)=>result,std::task::Poll::Pending=>Err("Use asynchronous package metadata opening for pending sources".into()),
         }
     }
 }
-pub async fn open_async(source:ImmutableBacking,limits:crate::ProjectLimits,cancelled:&AtomicBool)->Result<OpenOutcome,String> {
-    open_async_with_budget(source,limits,cancelled,crate::MemoryBudget::process()).await
+pub async fn open_artwork_async(source:ImmutableBacking,limits:crate::ProjectLimits,cancelled:&AtomicBool)->Result<OpenOutcome,String> {
+    open_decoded(source,limits,cancelled,crate::MemoryBudget::process(),true,false).await
 }
 pub async fn open_async_with_budget(source:ImmutableBacking,limits:crate::ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget)->Result<OpenOutcome,String> {
-    open_decoded(source,limits,cancelled,budget,true).await
+    open_decoded(source,limits,cancelled,budget,true,true).await
 }
-async fn open_decoded(source:ImmutableBacking,limits:crate::ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,waits:bool)->Result<OpenOutcome,String> {
+async fn open_decoded(source:ImmutableBacking,limits:crate::ProjectLimits,cancelled:&AtomicBool,budget:crate::MemoryBudget,waits:bool,decode_preview:bool)->Result<OpenOutcome,String> {
     active(cancelled)?;
     let directory=match Directory::read_async(&source,cancelled,262_144,limits.metadata_bytes).await {
         Ok(directory)=>directory,
         Err(super::values::DecodeError::Unsupported(reason))=>{active(cancelled)?;return Ok(OpenOutcome::Preserved {source,outputs:Vec::new(),preview:None,reason});},
         Err(error)=>{active(cancelled)?;return Ok(failed(source,None,error));}
     };
-    let preview=if let Some(member)=directory.member("preview.png") {
+    let preview=if let Some(member)=directory.member("preview.png").filter(|_|decode_preview) {
         directory.read_member_async(&source,cancelled,member,MAX_PREVIEW_BYTES).await.ok().and_then(|bytes|Preview::decode(bytes.into()).ok())
     }else {None};
     let bytes=match directory.read_member_async(&source,cancelled,directory.member("manifest.json").unwrap(),limits.metadata_bytes.min(usize::MAX as u64) as usize).await {

@@ -13,7 +13,7 @@ use layer_core::{
     package::{
         ByteRange, ByteSource, ImmutableBacking, MAX_RANGE_BYTES, PackageLease, RangeState,
         codec::{
-            CapturedPreview, OpenOutcome, PreparedPackage, open as open_package, open_async as open_package_async,
+            CapturedPreview, OpenOutcome, PreparedPackage, open as open_package, open_artwork_async,
             read_summary_metadata,
         },
         storage_budget::{RESERVE_HEADROOM, STORAGE_UNAVAILABLE},
@@ -704,7 +704,7 @@ async fn open_worker_package_async(
         yielder,
     )?);
     let backing = ImmutableBacking::new(package_source.clone()).map_err(str::to_string)?;
-    let open_outcome = open_package_async(backing, ProjectLimits::for_import(), cancel.flag()).await;
+    let open_outcome = open_artwork_async(backing, ProjectLimits::for_import(), cancel.flag()).await;
     package_source.finish_open();
     if cancel.is_cancelled() {
         return Err(cancel_message.into());

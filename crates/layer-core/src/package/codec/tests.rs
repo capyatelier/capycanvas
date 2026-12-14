@@ -572,7 +572,7 @@ fn async_metadata_waits_without_reading_tiles_or_treating_pending_as_damage() {
     }
     let source=ImmutableBacking::new(Arc::new(PendingSource(serialize(&prepare(&fixture(SampleDepth::U8),false)).into()))).unwrap();
     let cancel=AtomicBool::new(false);
-    let OpenOutcome::Candidate {artwork,..}=pollster::block_on(open_async(source.clone(),Default::default(),&cancel)).unwrap() else {panic!("editable pending source")};
+    let OpenOutcome::Candidate {artwork,..}=pollster::block_on(open_artwork_async(source.clone(),Default::default(),&cancel)).unwrap() else {panic!("editable pending source")};
     let tile=artwork.paint.iter().next().unwrap().2.raster.wait_data().unwrap().tiles.values().next().unwrap().wait_backing().unwrap();
     let mut read=Box::pin(tile.read_compressed());
     let wake=std::task::Waker::noop();let mut context=std::task::Context::from_waker(wake);
@@ -661,6 +661,16 @@ fn opaque_attachment_ranges_are_bounded_and_live_until_the_last_captured_save_ow
     assert_eq!(emitted,&*payload);
     assert!(source_owner.upgrade().unwrap().requests.lock().unwrap().iter().all(|(_,length)|*length<=MAX_RANGE_BYTES));
     drop(prepared); assert_eq!(drops.load(Ordering::Relaxed),1); assert!(source_owner.upgrade().is_none());
+}
+
+#[test]
+fn opening_only_the_artwork_leaves_the_preview_undecoded() {
+    let bytes=serialize(&prepare(&fixture(SampleDepth::U8),true));
+    let cancel=AtomicBool::new(false);
+    let OpenOutcome::Candidate {artwork:full,preview:Some(_),..}=open(backing(bytes.clone()),Default::default(),&cancel).unwrap() else {panic!("a full open keeps the preview")};
+    let OpenOutcome::Candidate {artwork,preview,..}=pollster::block_on(open_artwork_async(backing(bytes),Default::default(),&cancel)).unwrap() else {panic!("the artwork stays editable")};
+    assert!(preview.is_none());
+    assert_eq!(artwork.occurrences.len(),full.occurrences.len());
 }
 
 #[test]
