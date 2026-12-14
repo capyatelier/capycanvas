@@ -150,6 +150,10 @@ struct ActiveStroke {
     landing: Option<Landing>,
     last_real_frame_ns: Option<u64>,
     rests: Vec<(u32, u32)>,
+    live_holds: Vec<(u32, u32)>,
+    live_hold_anchor_silence: u32,
+    live_holds_overflow: bool,
+    live_eligible_brush: bool,
     live_contact: Option<crate::live_edit::LiveContactMetadata>,
     live_provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     raw_tool: StrokeTool,
@@ -1090,6 +1094,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let editable_bounds = editable.current_visible_bounds;
         let stroke_seed = editable.seed_stroke_id;
         let stroke_clone = Arc::clone(&editable.stroke);
+        let live_holds = Arc::clone(&editable.live_holds);
         let prev_in_transient = self
             .live_edit
             .active_preview
@@ -1131,6 +1136,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             target_generation,
             is_settle: false,
             stroke: stroke_clone,
+            live_holds,
             seed_stroke_id: stroke_seed,
             brush: resolved_brush,
             space,
@@ -2107,6 +2113,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 target: pending.target,
                 seed_stroke_id: stroke.id,
                 stroke,
+                live_holds: pending.live_holds,
                 accepted_brush: None,
                 before: pending.before,
                 last_good_revision: pub_rev_for_live,
@@ -2990,12 +2997,13 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             Some((
                 style,
                 Arc::clone(&editable.stroke),
+                Arc::clone(&editable.live_holds),
                 editable.seed_stroke_id,
                 resolved_brush,
                 space,
             ))
         });
-        let Some((style, stroke, seed_stroke_id, resolved_brush, space)) = resolved else {
+        let Some((style, stroke, live_holds, seed_stroke_id, resolved_brush, space)) = resolved else {
             self.live_edit.active_preview = None;
             return;
         };
@@ -3010,6 +3018,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             target_generation: preview_target_gen,
             is_settle: false,
             stroke,
+            live_holds,
             seed_stroke_id,
             brush: resolved_brush,
             space,
@@ -3066,11 +3075,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     },
                     editable.seed_stroke_id,
                     Arc::clone(&editable.stroke),
+                    Arc::clone(&editable.live_holds),
                     resolved_brush,
                     space,
                 )
             };
-            let (prep, seed_stroke_id, stroke, resolved_brush, space) = prepared_info;
+            let (prep, seed_stroke_id, stroke, live_holds, resolved_brush, space) = prepared_info;
             let job_id = self.live_edit.next_dab_job_id();
             self.live_edit.in_flight_settle = Some((job_id, prep));
             self.live_edit.pending_dab_job = Some(LiveEditDabJob {
@@ -3078,6 +3088,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 target_generation: accepted.target_generation,
                 is_settle: true,
                 stroke,
+                live_holds,
                 seed_stroke_id,
                 brush: resolved_brush,
                 space,
@@ -3352,6 +3363,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         if silence > 0 {
             self.append_rest(silence);
         }
+        self.observe_live_hold(timestamp_ns, awaiting_boundary);
         self.release_taper(Release::Settled);
         if self.rebuild_all || self.rebuild_completed {
             rebuilt |= self.rebuild_all;
@@ -3610,6 +3622,45 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         active.last_real_frame_ns.map_or(0, |last_ns| (now_ns.saturating_sub(last_ns) / 1_000).min(u64::from(u32::MAX)) as u32)
     }
 
+    fn observe_live_hold(&mut self, timestamp_ns: Option<u64>, awaiting_boundary: bool) {
+        if awaiting_boundary || self.pending_up.is_some() {
+            return;
+        }
+        let Some(now_ns) = timestamp_ns else {
+            return;
+        };
+        let count = self.builder.real_points().len();
+        if count == 0 || count >= MAX_CONTACT_POINTS {
+            return;
+        }
+        let Some(active) = self.active_stroke.as_mut() else {
+            return;
+        };
+        if !active.live_eligible_brush || !active.brush.is_stamp() {
+            return;
+        }
+        let Some(last_ns) = active.last_real_frame_ns else {
+            return;
+        };
+        let silence = (now_ns.saturating_sub(last_ns) / 1_000).min(u64::from(u32::MAX)) as u32;
+        if silence == 0 {
+            return;
+        }
+        let mark = count.min(u32::MAX as usize) as u32;
+        if let Some(last) = active.live_holds.last_mut().filter(|(n, _)| *n == mark)
+            && silence.saturating_sub(active.live_hold_anchor_silence) < 250_000
+        {
+            last.1 = last.1.max(silence);
+            return;
+        }
+        if active.live_holds.len() < crate::live_edit::MAX_EDITABLE_HOLDS {
+            active.live_hold_anchor_silence = silence;
+            active.live_holds.push((mark, silence));
+        } else {
+            active.live_holds_overflow = true;
+        }
+    }
+
     fn append_rest(&mut self, silence_micros: u32) {
         let count = self.builder.real_points().len();
         if count == 0 || self.finalized_real_points < count { return; }
@@ -3841,6 +3892,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 let keep = (drawn.min(u64::from(u32::MAX)) as u32, hits.min(u64::from(u32::MAX)) as u32);
                 self.builder.truncate_real(samples);
                 stroke.rests.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
+                stroke.live_holds.retain(|&(n, _)| (n as usize) <= self.builder.real_points().len());
                 self.commit_active(layer_core::offsets::point(self.document().target_offset(target)))?;
                 self.live_edit.invalidate_pending_original_stroke(id);
                 keep_pending_stamp = is_stamp
@@ -3926,14 +3978,12 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         .contact
                         .and_then(|c| c.bristles)
                         .map_or([0.; 4], |b| b.streak_rgba_linear),
-                    is_builtin_airbrush: false,
                 });
                 let tool = self.stroke_tool(&event);
                 let eligible = crate::live_edit::is_live_edit_eligible(
                     &self.settings.brush,
                     tool,
                     self.document().working.target,
-                    contact.is_builtin_airbrush,
                 );
                 let provisional = Some(crate::live_edit::ProvisionalLiveContact {
                     down_key: (event.device_id, event.sequence),
@@ -4289,6 +4339,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 }
                 let id = self.editor.allocate_stroke_id();
                 let mut feedback = self.settings.instant_feedback;
+                let live_eligible_brush =
+                    brush.execution_class() == BrushExecution::Dry && !brush.mixes_stamp_paint();
                 if is_mask {
                     brush = brush.normalized_for_mask();
                     brush.color_rgba_linear = [1.0, 1.0, 1.0, brush.color_rgba_linear[3]];
@@ -4405,6 +4457,10 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     landing: None,
                     last_real_frame_ns: self.frame_clock_ns,
                     rests: Vec::new(),
+                    live_holds: Vec::new(),
+                    live_hold_anchor_silence: 0,
+                    live_holds_overflow: false,
+                    live_eligible_brush,
                     live_contact: self.settings.live_contact,
                     live_provisional: None,
                     raw_tool,
@@ -5357,6 +5413,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.input_scale,
                 active.selection_version,
                 stroke_drawn_complete,
+                active.live_holds,
+                active.live_holds_overflow,
                 None,
                 provisional,
             );
@@ -5417,6 +5475,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.input_scale,
                 active.selection_version,
                 stroke_drawn_complete,
+                active.live_holds,
+                active.live_holds_overflow,
                 Some(publication.clone()),
                 provisional,
             )
@@ -5464,6 +5524,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         input_scale: f32,
         selection_version: Option<layer_core::raster::ContentStamp>,
         stroke_drawn_complete: bool,
+        live_holds: Vec<(u32, u32)>,
+        live_holds_overflow: bool,
         publication: Option<layer_core::raster::RasterRevision>,
         provisional: Option<crate::live_edit::ProvisionalLiveContact>,
     ) -> CompletedStroke {
@@ -5476,16 +5538,15 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 .contact
                 .and_then(|c| c.bristles)
                 .map_or([0.; 4], |b| b.streak_rgba_linear),
-            is_builtin_airbrush: false,
         });
         let eligible = crate::live_edit::is_live_edit_eligible(
             &stroke.brush,
             raw_tool,
             Some(stroke.target),
-            live_contact.is_builtin_airbrush,
         );
         let within_retention = stroke.points.len() <= crate::live_edit::MAX_EDITABLE_POINTS
-            && stroke.taper_cuts.len() <= crate::live_edit::MAX_EDITABLE_TAPER_CUTS;
+            && stroke.taper_cuts.len() <= crate::live_edit::MAX_EDITABLE_TAPER_CUTS
+            && !live_holds_overflow;
         let target_generation = provisional
             .as_ref()
             .map_or_else(|| self.live_edit.next_target_generation(), |p| p.target_generation);
@@ -5532,6 +5593,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 too_long,
                 invalidated,
                 stroke: pending_stroke,
+                live_holds: Arc::from(live_holds),
                 publication,
                 before: before.clone(),
                 visible_bounds,
@@ -13614,7 +13676,6 @@ mod tests {
             contact_generation: 1,
             primary_color_linear: brush.color_rgba_linear,
             secondary_color_linear: brush.color_dynamics.secondary_color_rgba_linear,
-            is_builtin_airbrush: false,
         }));
         (producer, engine)
     }
@@ -13770,7 +13831,7 @@ mod tests {
     }
 
     #[test]
-    fn live_edit_scope_excludes_builtin_airbrush_and_charges_renderer_page_set() {
+    fn live_edit_scope_admits_airbrush_and_charges_renderer_page_set() {
         let doc = Document::new(
             layer_core::authored::PortableId::random(),
             512,
@@ -13778,14 +13839,13 @@ mod tests {
             layer_core::DocumentNames { paint: "Ink".into(), paper: "Paper".into() },
         );
         let target = doc.working.target.unwrap();
-        let mut airbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Airbrush);
-        airbrush.path.continuous_rate_hz = 0.0;
-        assert!(!crate::is_live_edit_eligible(&airbrush, StrokeTool::Brush, Some(target), true));
+        let airbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Airbrush);
+        assert!(crate::is_live_edit_eligible(&airbrush, StrokeTool::Brush, Some(target)));
 
         let mut paintbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
         paintbrush.rendering.burnt_edge = 1.0;
         let style = DabStyle::for_brush(&paintbrush, StrokeTool::Brush);
-        assert!(crate::is_live_edit_eligible(&paintbrush, StrokeTool::Brush, Some(target), false));
+        assert!(crate::is_live_edit_eligible(&paintbrush, StrokeTool::Brush, Some(target)));
 
         let dab = Dab {
             center: Point { x: 210.0, y: 100.0 },
@@ -13999,7 +14059,6 @@ mod tests {
             contact_generation: 1,
             primary_color_linear: brush.color_rgba_linear,
             secondary_color_linear: [0.; 4],
-            is_builtin_airbrush: false,
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
         render_live_frame(&mut engine, 10_000_000);
@@ -14499,7 +14558,6 @@ mod tests {
             contact_generation: 1,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
             secondary_color_linear: [0.0; 4],
-            is_builtin_airbrush: false,
         }));
         let down = event(1, PenPhase::Down, 64.0);
         let up = event(2, PenPhase::Up, 64.0);
@@ -14516,7 +14574,6 @@ mod tests {
             contact_generation: 2,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
             secondary_color_linear: [0.0; 4],
-            is_builtin_airbrush: false,
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 10, 64.0);
         render_live_frame(&mut engine, 20_000_000);
@@ -14596,7 +14653,6 @@ mod tests {
             contact_generation: 1,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
             secondary_color_linear: [0.0; 4],
-            is_builtin_airbrush: false,
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
 
@@ -14614,7 +14670,6 @@ mod tests {
             contact_generation: 1,
             primary_color_linear: [0.0, 0.0, 0.0, 1.0],
             secondary_color_linear: [0.0; 4],
-            is_builtin_airbrush: false,
         }));
         draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
 
@@ -14920,6 +14975,165 @@ mod tests {
                 base_saved + 2,
             ),
             Ok(2)
+        );
+    }
+
+    #[test]
+    fn live_edit_timed_emission_hold_observer_survives_rate_increase_taper_change_and_post_hold_motion() {
+        let (mut producer, mut engine) = live_test_engine();
+        engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+
+        let mut airbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Airbrush);
+        airbrush.color_rgba_linear = engine.configured_brush().color_rgba_linear;
+        airbrush.path.continuous_rate_hz = 0.0;
+        airbrush.taper.mode = layer_core::TaperMode::Off;
+        airbrush.stabilization.strength = 0.0;
+        engine.set_brush(airbrush.clone()).unwrap();
+
+        engine.backend_mut().persistent.clear();
+        let mut down = event(1, PenPhase::Down, 80.0);
+        down.surface_position.y = 80.0;
+        down.timestamp_ns = 100_000_000;
+        down.pressure = 0.8;
+        producer.push(down).unwrap();
+        engine.capture_queued_contact(down);
+        render_live_frame(&mut engine, 100_000_000);
+        for step in 1..=6u64 {
+            render_live_frame(&mut engine, 100_000_000 + step * 50_000_000);
+        }
+        let mut up = event(2, PenPhase::Up, 220.0);
+        up.surface_position.y = 80.0;
+        up.timestamp_ns = 450_000_000;
+        up.pressure = 0.0;
+        producer.push(up).unwrap();
+        engine.capture_queued_contact(up);
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 450_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        let orig_dabs = engine.backend().persistent.len();
+        let editable = engine.live_edit.editable.as_ref().expect("airbrush editable");
+        assert!(editable.stroke.rests.is_empty());
+        assert!(!editable.live_holds.is_empty());
+        let captured_holds = editable.live_holds.to_vec();
+
+        let mut faster = airbrush.clone();
+        faster.path.continuous_rate_hz = 60.0;
+        let (mut ref_producer, mut ref_engine) = live_test_engine();
+        ref_engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        ref_engine.set_brush(faster.clone()).unwrap();
+        ref_engine.backend_mut().persistent.clear();
+        ref_producer.push(down).unwrap();
+        ref_engine.capture_queued_contact(down);
+        render_live_frame(&mut ref_engine, 100_000_000);
+        for step in 1..=6u64 {
+            render_live_frame(&mut ref_engine, 100_000_000 + step * 50_000_000);
+        }
+        ref_producer.push(up).unwrap();
+        ref_engine.capture_queued_contact(up);
+        for step in 0..4u64 {
+            render_live_frame(&mut ref_engine, 450_000_000 + step * 16_000_000);
+            ref_engine.poll_stamp_publication().unwrap();
+        }
+        let ref_faster_dabs = ref_engine.backend().persistent.clone();
+
+        engine.backend_mut().persistent.clear();
+        assert_eq!(
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(faster)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 500_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        let faster_dabs = engine.backend().persistent.len();
+        assert!(
+            faster_dabs > orig_dabs + 5,
+            "increasing rate 0->60 Hz must emit timed dabs for the hold ({faster_dabs} vs {orig_dabs})"
+        );
+        assert_eq!(
+            engine.backend().persistent,
+            ref_faster_dabs,
+            "replayed 0->60 Hz hold+motion dabs must be bit-identical to a fresh 60 Hz timed stroke"
+        );
+        assert_eq!(
+            engine.live_edit.editable.as_ref().unwrap().live_holds.as_ref(),
+            captured_holds.as_slice(),
+            "original timing records must never change across edits"
+        );
+
+        engine.backend_mut().persistent.clear();
+        assert_eq!(
+            engine.settle_last_stroke(crate::LiveBrushEdit::replace(airbrush.clone())),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        for step in 0..4u64 {
+            render_live_frame(&mut engine, 600_000_000 + step * 16_000_000);
+            engine.poll_stamp_publication().unwrap();
+        }
+        assert_eq!(engine.backend().persistent.len(), orig_dabs);
+
+        let mut tapered = airbrush.clone();
+        tapered.path.continuous_rate_hz = 60.0;
+        tapered.taper.mode = layer_core::TaperMode::Fixed;
+        tapered.taper.fixed_widths = [0.0, 40.0];
+        let (mut tapered_producer, mut tapered_engine) = live_test_engine();
+        tapered_engine
+            .set_instant_feedback(InstantFeedbackConfig {
+                enabled: false,
+                use_platform_prediction: false,
+                ..Default::default()
+            })
+            .unwrap();
+        tapered_engine.set_brush(tapered.clone()).unwrap();
+        tapered_engine.backend_mut().persistent.clear();
+        tapered_producer.push(down).unwrap();
+        tapered_engine.capture_queued_contact(down);
+        render_live_frame(&mut tapered_engine, 100_000_000);
+        for step in 1..=6u64 {
+            render_live_frame(&mut tapered_engine, 100_000_000 + step * 50_000_000);
+        }
+        tapered_producer.push(up).unwrap();
+        tapered_engine.capture_queued_contact(up);
+        for step in 0..6u64 {
+            render_live_frame(&mut tapered_engine, 450_000_000 + step * 16_000_000);
+            tapered_engine.poll_stamp_publication().unwrap();
+        }
+        let tapered_dabs = tapered_engine.backend().persistent.len();
+        assert!(tapered_engine.live_edit.editable.as_ref().unwrap().stroke.rests.is_empty());
+        assert!(!tapered_engine.live_edit.editable.as_ref().unwrap().live_holds.is_empty());
+
+        let mut untapered = tapered;
+        untapered.taper.mode = layer_core::TaperMode::Off;
+        tapered_engine.backend_mut().persistent.clear();
+        assert_eq!(
+            tapered_engine.settle_last_stroke(crate::LiveBrushEdit::replace(untapered)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+        for step in 0..4u64 {
+            render_live_frame(&mut tapered_engine, 600_000_000 + step * 16_000_000);
+            tapered_engine.poll_stamp_publication().unwrap();
+        }
+        assert!(
+            tapered_engine.backend().persistent.len() > tapered_dabs + 5,
+            "disabling taper must unlock timed dabs from the immutable hold observer"
+        );
+        assert_eq!(
+            tapered_engine.backend().persistent,
+            ref_faster_dabs,
+            "taper ON -> OFF settle must be bit-identical to fresh 60 Hz timed stroke"
         );
     }
 }

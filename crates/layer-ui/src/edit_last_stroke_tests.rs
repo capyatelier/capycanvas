@@ -452,7 +452,9 @@ fn edit_last_stroke_invalidation_matrix_and_color_keeps_original() {
     let mut s = fresh();
     s.dispatch(UiAction::SetToolSetting { id: "timed_emission".into(), value: 12.0 }).unwrap();
     live_frame(&mut s, 200_000_000);
-    assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
+    live_frame(&mut s, 220_000_000);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+    assert_eq!(s.engine.live_edit_accepted_brush().unwrap().path.continuous_rate_hz, 12.0);
 
     let mut s = fresh();
     s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
@@ -654,7 +656,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
 }
 
 #[test]
-fn edit_last_stroke_pre_pub_off_change_and_airbrush_excluded() {
+fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
     let mut s = session(Platform::Gtk);
     select_dry_paintbrush(&mut s);
     s.engine.backend_mut().hold_captures = true;
@@ -693,12 +695,13 @@ fn edit_last_stroke_pre_pub_off_change_and_airbrush_excluded() {
     let bar = s.state.brush_settings.as_ref().unwrap().edit_last_stroke.as_ref().unwrap();
     assert!(bar.status.as_deref().is_some_and(|msg| msg.starts_with("Not available for ")));
 
-    invoke(&mut s, CommandId::Airbrush);
-    s.dispatch(UiAction::SetToolSetting { id: "timed_emission".into(), value: 0.0 }).unwrap();
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Smudge as u32 }).unwrap();
     let bar = s.state.brush_settings.as_ref().unwrap().edit_last_stroke.as_ref().unwrap();
     assert!(bar.status.as_deref().is_some_and(|msg| msg.starts_with("Not available for ")));
+
+    invoke(&mut s, CommandId::Airbrush);
     draw_live_stroke(&mut s, 300_000_000);
-    assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
     draw_live_stroke(&mut s, 400_000_000);

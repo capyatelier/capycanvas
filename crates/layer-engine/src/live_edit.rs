@@ -11,6 +11,7 @@ use std::{collections::VecDeque, sync::Arc};
 
 pub const MAX_EDITABLE_POINTS: usize = 16_384;
 pub const MAX_EDITABLE_TAPER_CUTS: usize = 4_096;
+pub const MAX_EDITABLE_HOLDS: usize = 4_096;
 pub const MAX_LIVE_EDIT_DABS: usize = 65_536;
 pub const LIVE_PREVIEW_MAX_DABS: usize = 4_096;
 pub const MAX_ACCEPTED_SETTLES: usize = 8;
@@ -21,7 +22,6 @@ pub struct LiveContactMetadata {
     pub contact_generation: u64,
     pub primary_color_linear: [f32; 4],
     pub secondary_color_linear: [f32; 4],
-    pub is_builtin_airbrush: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -78,6 +78,7 @@ pub(crate) struct PendingLiveStroke {
     pub too_long: bool,
     pub invalidated: bool,
     pub stroke: Option<Arc<Stroke>>,
+    pub live_holds: Arc<[(u32, u32)]>,
     pub publication: Option<RasterRevision>,
     pub before: RasterRevision,
     pub visible_bounds: Rect,
@@ -89,6 +90,7 @@ pub(crate) struct EditableStroke {
     pub target: SourceTarget,
     pub seed_stroke_id: StrokeId,
     pub stroke: Arc<Stroke>,
+    pub live_holds: Arc<[(u32, u32)]>,
     pub accepted_brush: Option<BrushSnapshot>,
     pub before: RasterRevision,
     pub last_good_revision: RasterRevision,
@@ -149,6 +151,7 @@ pub struct LiveEditDabJob {
     pub target_generation: u64,
     pub is_settle: bool,
     pub(crate) stroke: Arc<Stroke>,
+    pub(crate) live_holds: Arc<[(u32, u32)]>,
     pub(crate) seed_stroke_id: StrokeId,
     pub(crate) brush: BrushSnapshot,
     pub(crate) space: layer_core::color::RgbSpace,
@@ -160,7 +163,7 @@ pub struct LiveEditDabOutput(pub(crate) Result<(Vec<Dab>, Rect), LiveEditNotice>
 impl LiveEditDabJob {
     pub fn run(self) -> LiveEditDabOutput {
         LiveEditDabOutput(generate_live_dabs(
-            &self.stroke.points, &self.stroke.taper_cuts, self.stroke.pen_up,
+            &self.stroke.points, &self.stroke.taper_cuts, &self.live_holds, self.stroke.pen_up,
             self.stroke.barrel_twist, self.seed_stroke_id, &self.brush, self.space, self.max_dabs,
         ))
     }
@@ -169,6 +172,7 @@ impl LiveEditDabJob {
         let request = LiveEditDabRequest {
             points: self.stroke.points.to_vec(),
             taper_cuts: self.stroke.taper_cuts.to_vec(),
+            live_holds: self.live_holds.to_vec(),
             pen_up: self.stroke.pen_up,
             barrel_twist: self.stroke.barrel_twist,
             seed_stroke_id: self.seed_stroke_id.0,
@@ -613,11 +617,8 @@ pub fn is_live_edit_eligible(
     brush: &BrushSnapshot,
     tool: StrokeTool,
     target: Option<SourceTarget>,
-    is_builtin_airbrush: bool,
 ) -> bool {
     matches!(target, Some(SourceTarget::Paint(_)))
-        && !is_builtin_airbrush
-        && brush.path.continuous_rate_hz <= 0.0
         && brush.execution_class() == BrushExecution::Dry
         && brush.second_tip_for(tool, false).is_none()
         && !(tool == StrokeTool::Brush && brush.mixes_stamp_paint())
@@ -708,7 +709,6 @@ pub(crate) fn resolve_live_brush_and_style(
         &brush,
         editable.raw_tool,
         Some(editable.target),
-        editable.contact.is_builtin_airbrush,
     ) {
         return None;
     }
@@ -762,6 +762,7 @@ pub(crate) fn stage_tapered_stroke(
 fn generate_live_dabs(
     points: &[layer_core::StrokePoint],
     taper_cuts: &[u32],
+    live_holds: &[(u32, u32)],
     pen_up: bool,
     barrel_twist: bool,
     seed_stroke_id: StrokeId,
@@ -793,6 +794,7 @@ fn generate_live_dabs(
             return Err(LiveEditNotice::TooManyDabs);
         }
     } else {
+        let mut holds = live_holds;
         for (index, &point) in points.iter().enumerate() {
             let last = index + 1 == points.len();
             if pen_up && last {
@@ -800,6 +802,7 @@ fn generate_live_dabs(
             } else {
                 generator.append(point, brush, &mut dabs);
             }
+            generator.append_rests_after(index as u32 + 1, &mut holds, brush, &mut dabs);
             if generator.budget_exceeded() || dabs.len() > max_dabs {
                 return Err(LiveEditNotice::TooManyDabs);
             }
@@ -817,6 +820,7 @@ fn generate_live_dabs(
 struct LiveEditDabRequest {
     points: Vec<layer_core::StrokePoint>,
     taper_cuts: Vec<u32>,
+    live_holds: Vec<(u32, u32)>,
     pen_up: bool,
     barrel_twist: bool,
     seed_stroke_id: u64,
@@ -865,7 +869,7 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
             .map_err(|e| e.to_string())?;
     let brush: BrushSnapshot = serde_json::from_slice(&req.brush_json).map_err(|e| e.to_string())?;
     let result = generate_live_dabs(
-        &req.points, &req.taper_cuts, req.pen_up, req.barrel_twist,
+        &req.points, &req.taper_cuts, &req.live_holds, req.pen_up, req.barrel_twist,
         StrokeId(req.seed_stroke_id), &brush, req.space, req.max_dabs,
     )
     .map(|(dabs, bounds)| (dabs.into_iter().map(pack_dab).collect(), bounds));
@@ -1135,6 +1139,7 @@ mod tests {
                 target_generation: 1,
                 is_settle: false,
                 stroke: charcoal_stroke,
+                live_holds: Arc::from([]),
                 seed_stroke_id: StrokeId(101),
                 brush: charcoal,
                 space: RgbSpace::Srgb,
@@ -1159,6 +1164,7 @@ mod tests {
                 target_generation: 2,
                 is_settle: true,
                 stroke: bristle_stroke,
+                live_holds: Arc::from([]),
                 seed_stroke_id: StrokeId(202),
                 brush: bristle,
                 space: RgbSpace::DisplayP3,
@@ -1262,6 +1268,7 @@ mod tests {
                 target_generation: 3,
                 is_settle: true,
                 stroke: Arc::clone(&pen_up_stroke),
+                live_holds: Arc::from([]),
                 seed_stroke_id: StrokeId(303),
                 brush: second_tip_brush.clone(),
                 space: RgbSpace::Srgb,
@@ -1277,6 +1284,7 @@ mod tests {
                 target_generation: 4,
                 is_settle: false,
                 stroke: pen_down_stroke,
+                live_holds: Arc::from([]),
                 seed_stroke_id: StrokeId(404),
                 brush: second_tip_brush.clone(),
                 space: RgbSpace::Srgb,
@@ -1291,11 +1299,47 @@ mod tests {
                 target_generation: 5,
                 is_settle: false,
                 stroke: pen_up_stroke,
+                live_holds: Arc::from([]),
                 seed_stroke_id: StrokeId(505),
                 brush: second_tip_brush,
                 space: RgbSpace::Srgb,
                 max_dabs: 2,
             },
         );
+
+        let mut airbrush = default_brush(DefaultBrushPreset::Airbrush);
+        airbrush.path.continuous_rate_hz = 60.0;
+        airbrush.taper.mode = TaperMode::Off;
+        let airbrush_stroke = rich_stroke(&airbrush, true, false, &[]);
+        let no_hold_dabs = LiveEditDabJob {
+            id: 6,
+            target_generation: 6,
+            is_settle: true,
+            stroke: Arc::clone(&airbrush_stroke),
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(606),
+            brush: airbrush.clone(),
+            space: RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        }
+        .run()
+        .0
+        .unwrap()
+        .0
+        .len();
+        let timed_job = LiveEditDabJob {
+            id: 7,
+            target_generation: 7,
+            is_settle: true,
+            stroke: airbrush_stroke,
+            live_holds: Arc::from([(1, 250_000), (1, 350_000)]),
+            seed_stroke_id: StrokeId(606),
+            brush: airbrush,
+            space: RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        let with_hold_dabs = timed_job.clone().run().0.unwrap().0.len();
+        assert!(with_hold_dabs > no_hold_dabs + 5);
+        assert_wire_matches_run("timed_airbrush_with_holds", timed_job);
     }
 }

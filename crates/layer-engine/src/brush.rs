@@ -387,6 +387,7 @@ impl DabGenerator {
         while let Some(&(_, silence)) = rests.first().filter(|&&(n, _)| n == count) {
             *rests = &rests[1..];
             if let Some(rest_damage) = self.append_rest(silence, brush, output) { damage = damage.union(rest_damage); }
+            if self.budget_exceeded { break; }
         }
         damage
     }
@@ -599,6 +600,9 @@ impl DabGenerator {
         let mut damage = Rect::EMPTY;
         self.release_imprint(None, brush, output, &mut damage);
         for _ in 0..count {
+            if self.budget_exceeded {
+                break;
+            }
             let dab_index = self.dab_index;
             let variant = if brush.is_stamp() {
                 stamp_dab_seed(self.stroke_seed, dab_index, 0)

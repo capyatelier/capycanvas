@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use layer_core::{BrushSnapshot, DefaultBrushPreset, Point, Rect, SourceTarget};
+use layer_core::{BrushSnapshot, Point, Rect, SourceTarget};
 use layer_engine::{LiveBrushEdit, LiveContactMetadata, LiveEditNotice, LiveEditStatus};
 
 use super::*;
@@ -330,7 +330,6 @@ impl<R: CanvasRenderer> UiSession<R> {
                 .contact
                 .and_then(|c| c.bristles)
                 .map_or(brush.color_dynamics.secondary_color_rgba_linear, |b| b.streak_rgba_linear),
-            is_builtin_airbrush: self.state.brush.base == DefaultBrushPreset::Airbrush as u32,
         }
     }
 
@@ -1169,7 +1168,6 @@ impl<R: CanvasRenderer> UiSession<R> {
             brush,
             self.selected_stroke_tool(),
             Some(target),
-            self.state.brush.base == DefaultBrushPreset::Airbrush as u32,
         )
     }
 

@@ -80,7 +80,6 @@ fn set_brush_with_contact(engine: &mut CanvasEngine<WgpuRasterizer>, brush: Brus
             .contact
             .and_then(|c| c.bristles)
             .map_or(brush.color_dynamics.secondary_color_rgba_linear, |b| b.streak_rgba_linear),
-        is_builtin_airbrush: false,
     };
     engine.set_brush(brush).unwrap();
     engine.set_live_contact(Some(meta));
@@ -1044,4 +1043,207 @@ fn live_edit_phase2_contact_dry_media_settled_parity_and_cancel() {
         let _ = drive_until_settled(&mut engine, now);
         assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{name}: A->B->A parity"));
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drive_timed_stroke(
+    producer: &mut InputProducer<PenEvent>,
+    engine: &mut CanvasEngine<WgpuRasterizer>,
+    seq_base: u64,
+    start_ns: u64,
+    hold_steps: u64,
+    start_pos: [f32; 2],
+    move_pos: [f32; 2],
+    end_pos: [f32; 2],
+) -> u64 {
+    let down = PenEvent {
+        device_id: 1,
+        sequence: seq_base,
+        timestamp_ns: start_ns,
+        view_revision: 0,
+        surface_position: Point { x: start_pos[0], y: start_pos[1] },
+        pressure: 0.75,
+        tilt_radians: [0.0; 2],
+        twist_radians: 0.0,
+        distance: 0.0,
+        phase: PenPhase::Down,
+        tool: ToolKind::Pen,
+        flags: SampleFlags::PRIMARY,
+    };
+    let flush_step = |engine: &mut CanvasEngine<WgpuRasterizer>, ts: u64| {
+        render_live_frame(engine, ts);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while (engine.raster_backing_pending() || !engine.backend().can_submit())
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+            render_live_frame(engine, ts);
+        }
+    };
+    producer.push(down).unwrap();
+    engine.capture_queued_contact(down);
+    flush_step(engine, start_ns);
+    let mut now = start_ns;
+    for _ in 0..hold_steps {
+        now += 50_000_000;
+        flush_step(engine, now);
+    }
+    now += 30_000_000;
+    let moved = PenEvent {
+        sequence: seq_base + 1,
+        timestamp_ns: now,
+        surface_position: Point { x: move_pos[0], y: move_pos[1] },
+        phase: PenPhase::Move,
+        ..down
+    };
+    producer.push(moved).unwrap();
+    now += 30_000_000;
+    let up = PenEvent {
+        sequence: seq_base + 2,
+        timestamp_ns: now,
+        surface_position: Point { x: end_pos[0], y: end_pos[1] },
+        pressure: 0.0,
+        phase: PenPhase::Up,
+        ..down
+    };
+    producer.push(up).unwrap();
+    engine.capture_queued_contact(up);
+    drive_until_settled(engine, now)
+}
+
+#[test]
+fn live_edit_phase2_timed_emission_airbrush_parity_rate_taper_and_post_hold_motion() {
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+
+    let mut airbrush_a = default_brush(DefaultBrushPreset::Airbrush);
+    airbrush_a.color_rgba_linear = [0.85, 0.2, 0.15, 1.0];
+    airbrush_a.diameter = 34.0;
+    airbrush_a.spacing = 0.4;
+    airbrush_a.path.continuous_rate_hz = 10.0;
+    airbrush_a.stabilization.strength = 0.0;
+    airbrush_a.taper.mode = layer_core::TaperMode::Off;
+
+    let mut airbrush_b = airbrush_a.clone();
+    airbrush_b.path.continuous_rate_hz = 60.0;
+    airbrush_b.diameter = 46.0;
+
+    let mut airbrush_preview = airbrush_b.clone();
+    airbrush_preview.path.continuous_rate_hz = 80.0;
+    airbrush_preview.diameter = 64.0;
+
+    let reference = |brush: BrushSnapshot| {
+        let (mut p, mut eng) = make_engine(base_doc.clone());
+        let now = drive_until_settled(&mut eng, 50_000_000);
+        eng.set_instant_feedback(layer_engine::InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+        set_brush_with_contact(&mut eng, brush, 50);
+        drive_timed_stroke(&mut p, &mut eng, 50, now.max(100_000_000), 6, [180.0, 220.0], [270.0, 240.0], [340.0, 230.0]);
+        settled_tiles(&eng, target)
+    };
+    let ref_a = reference(airbrush_a.clone());
+    let ref_b = reference(airbrush_b.clone());
+    assert_ne!(ref_a, ref_b, "rate increase + diameter change must alter settled tiles");
+
+    let (mut producer, mut engine) = make_engine(base_doc.clone());
+    let init_now = drive_until_settled(&mut engine, 50_000_000);
+    engine
+        .set_instant_feedback(layer_engine::InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+    set_brush_with_contact(&mut engine, airbrush_a.clone(), 50);
+    let mut now = drive_timed_stroke(&mut producer, &mut engine, 50, init_now.max(100_000_000), 6, [180.0, 220.0], [270.0, 240.0], [340.0, 230.0]);
+    assert!(matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }));
+    assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, "Airbrush original A");
+
+    let assert_tiles_within_1_lsb = |actual: &BTreeMap<TileKey, Vec<u8>>, expected: &BTreeMap<TileKey, Vec<u8>>, label: &str| {
+        let actual_keys: Vec<_> = actual.keys().copied().collect();
+        let expected_keys: Vec<_> = expected.keys().copied().collect();
+        assert_eq!(actual_keys, expected_keys, "{label}: tile keys differ");
+        for (key, exp) in expected {
+            let got = &actual[key];
+            assert_eq!(got.len(), exp.len(), "{label}: tile {key:?} byte len differs");
+            for (idx, (&a, &b)) in got.iter().zip(exp).enumerate() {
+                assert!(
+                    a.abs_diff(b) <= 1,
+                    "{label}: tile {key:?} differs at byte {idx} by more than 1 LSB (got {a} expected {b})"
+                );
+            }
+        }
+    };
+
+    assert_eq!(
+        engine.settle_last_stroke(LiveBrushEdit::replace(airbrush_b.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    now = drive_until_settled(&mut engine, now);
+    let settled_b = settled_tiles(&engine, target);
+    assert_tiles_within_1_lsb(&settled_b, &ref_b, "Airbrush rate increase 10->60 Hz + post-hold motion");
+    let pixels_b = crate::test_support::canonical_pixels(engine.backend_mut());
+
+    assert_eq!(
+        engine.preview_last_stroke(1, LiveBrushEdit::replace(airbrush_preview)),
+        LiveEditSubmitResult::Accepted
+    );
+    now = drive_until_settled(&mut engine, now);
+    assert_ne!(
+        crate::test_support::canonical_pixels(engine.backend_mut()),
+        pixels_b,
+        "Airbrush preview must visibly update display"
+    );
+    engine.cancel_live_edit_preview(Some(1));
+    now = drive_until_settled(&mut engine, now);
+    assert_eq!(crate::test_support::canonical_pixels(engine.backend_mut()), pixels_b, "Airbrush preview cancel preserves B");
+    assert_tiles_eq(&settled_tiles(&engine, target), &settled_b, "Airbrush cancel tiles");
+
+    assert_eq!(
+        engine.settle_last_stroke(LiveBrushEdit::replace(airbrush_a.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    let _ = drive_until_settled(&mut engine, now);
+    assert_tiles_within_1_lsb(&settled_tiles(&engine, target), &ref_a, "Airbrush A->B->A");
+
+    let mut tapered_a = airbrush_b.clone();
+    tapered_a.taper.mode = layer_core::TaperMode::Fixed;
+    tapered_a.taper.fixed_widths = [0.0, 40.0];
+    let ref_tapered = reference(tapered_a.clone());
+    assert_ne!(ref_tapered, ref_b);
+
+    let (mut producer2, mut engine2) = make_engine(base_doc);
+    let init_now2 = drive_until_settled(&mut engine2, 50_000_000);
+    engine2
+        .set_instant_feedback(layer_engine::InstantFeedbackConfig {
+            enabled: false,
+            use_platform_prediction: false,
+            ..Default::default()
+        })
+        .unwrap();
+    set_brush_with_contact(&mut engine2, tapered_a.clone(), 51);
+    let mut now2 = drive_timed_stroke(&mut producer2, &mut engine2, 50, init_now2.max(100_000_000), 6, [180.0, 220.0], [270.0, 240.0], [340.0, 230.0]);
+    assert_tiles_eq(&settled_tiles(&engine2, target), &ref_tapered, "Airbrush tapered original");
+
+    assert_eq!(
+        engine2.settle_last_stroke(LiveBrushEdit::replace(airbrush_b)),
+        LiveEditSubmitResult::Accepted
+    );
+    now2 = drive_until_settled(&mut engine2, now2);
+    assert_tiles_eq(
+        &settled_tiles(&engine2, target),
+        &settled_b,
+        "Airbrush taper ON -> OFF matches rate-edited 60 Hz settle bit-for-bit",
+    );
+    assert_tiles_within_1_lsb(&settled_tiles(&engine2, target), &ref_b, "Airbrush taper ON -> OFF vs live multi-frame");
+
+    assert_eq!(
+        engine2.settle_last_stroke(LiveBrushEdit::replace(tapered_a)),
+        LiveEditSubmitResult::Accepted
+    );
+    let _ = drive_until_settled(&mut engine2, now2);
+    assert_tiles_eq(&settled_tiles(&engine2, target), &ref_tapered, "Airbrush taper A->B->A");
 }
