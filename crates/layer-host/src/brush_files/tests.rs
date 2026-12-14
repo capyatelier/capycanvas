@@ -1170,6 +1170,46 @@ fn clip_studio_ribbons_take_their_size_across_the_stroke() {
 }
 
 #[test]
+fn clip_studio_small_diagonal_ribbons_stay_at_the_smallest_size() {
+    let pattern = [vec![0u8; 6], utf16le("0:data:square"), vec![0, 0]].concat();
+    let tip = layer_core::tip_masks::encode_tip_png(64, 64, &[255; 64 * 64]).unwrap();
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Diagonal".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushRotation REAL)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(0.6), SqlValue::Int(1), SqlValue::Blob(pattern), SqlValue::Int(1), SqlValue::Real(45.0)]],
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:square".into()), SqlValue::Blob(tip)]]),
+    ]);
+    let read = read_sut(&db, "diagonal-ribbon.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert_eq!(read.manifest.brushes[0].settings["size"], 0.5);
+}
+
+#[test]
+fn clip_studio_resized_ribbons_keep_their_fixed_taper_length() {
+    let pattern = [vec![0u8; 6], utf16le("0:data:chain"), vec![0, 0]].concat();
+    let tip = layer_core::tip_masks::encode_tip_png(40, 200, &[255; 40 * 200]).unwrap();
+    let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", vec![vec![SqlValue::Text("Chain".into()), SqlValue::Int(1)]]),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeEffector BLOB, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushRotation REAL, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushInLength REAL, BrushInLengthUnit INTEGER)",
+            vec![vec![SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Blob(rising), SqlValue::Int(1), SqlValue::Blob(pattern), SqlValue::Int(1), SqlValue::Real(0.0), SqlValue::Int(1), SqlValue::Int(0), SqlValue::Real(60.0), SqlValue::Int(0)]],
+        ),
+        ("MaterialFile", "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)", vec![vec![SqlValue::Text("0:data:chain".into()), SqlValue::Blob(tip)]]),
+    ]);
+    let read = read_sut(&db, "tapered-ribbon.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let brush = &read.manifest.brushes[0];
+    let base = brush.base_preset().unwrap() as u32;
+    let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    assert_eq!(snap.taper.mode, TaperMode::Fixed);
+    assert!((snap.diameter - 150.0).abs() < 1e-3);
+    assert!((snap.taper.fixed_widths[0] * snap.diameter - 60.0).abs() < 1e-3, "{}", snap.taper.fixed_widths[0] * snap.diameter);
+}
+
+#[test]
 fn clip_studio_tips_blended_by_darken_never_build_up_within_a_stroke() {
     let rows = [
         ("Darken", 1, 1, 0, 0, 0),

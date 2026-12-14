@@ -694,6 +694,7 @@ pub fn read_sut(
             settings.insert("rotation_jitter".into(), rand);
         }
         let fixed_interval = num("brushautointervaltype").is_none_or(|v| v == 0.0);
+        let mut stamp_size = brush_size;
         if ribbon && let Some((w, h)) = tip_dims {
             let (c, s) = (adj_angle.cos().abs(), adj_angle.sin().abs());
             let (w, h) = (w as f32, h as f32);
@@ -701,7 +702,8 @@ pub fn read_sut(
             let (along, across) = (c * w + s * h, s * w + c * h);
             settings.insert("spacing".into(), (along / longest).clamp(0.005, 10.0));
             if across >= 1.0 {
-                settings.insert("size".into(), (brush_size * longest / across).min(largest_brush_size()));
+                stamp_size = (brush_size * longest / across).clamp(0.5, largest_brush_size());
+                settings.insert("size".into(), stamp_size);
             }
         } else if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
@@ -776,8 +778,8 @@ pub fn read_sut(
                 settings.insert("taper_end_share".into(), taper_end.unwrap_or(0.0).clamp(0.0, BrushTaper::MAX_PROPORTIONAL_SHARE));
             } else {
                 settings.insert("taper".into(), TaperMode::Fixed as u8 as f32);
-                settings.insert("taper_start_widths".into(), (taper_start.unwrap_or(0.0) / brush_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
-                settings.insert("taper_end_widths".into(), (taper_end.unwrap_or(0.0) / brush_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
+                settings.insert("taper_start_widths".into(), (taper_start.unwrap_or(0.0) / stamp_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
+                settings.insert("taper_end_widths".into(), (taper_end.unwrap_or(0.0) / stamp_size.max(1.0)).clamp(0.0, BrushTaper::MAX_FIXED_WIDTHS));
             }
             settings.insert("taper_pointiness".into(), size_taper.clamp(0.0, 1.0));
         } else if (num("brushusein") == Some(0.0) && num("brushuseout") == Some(0.0))
