@@ -12,6 +12,7 @@ mod output;
 mod properties;
 mod sequence;
 use container::{Container, Reader};
+pub(super) use container::has_image_ftyp;
 pub(super) use output::{encode, preview};
 use properties::{Color, Geometry, Properties};
 

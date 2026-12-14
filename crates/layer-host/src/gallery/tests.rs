@@ -152,6 +152,7 @@ impl GalleryStore for MemoryStore {
     }
 
     fn open_gallery_file<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let guard = self.data.lock().unwrap();
         let Some(fd) = guard.get(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
         let Some(key) = self.find_file(fd, rel) else { return ready(Err(GalleryBackendError::NotFound(rel.to_owned()))) };
@@ -1010,6 +1011,47 @@ fn listing_opens_no_drawing_and_its_thumbnail_read_supplies_the_canvas_size() {
 }
 
 #[test]
+fn listing_covers_jfif_and_misleading_content_with_zero_reads_cold_and_warm() {
+    let store = MemoryStore::new(false, false).with_cloud_probe(Arc::new(|_, rel| {
+        if rel == "Evicted.jfif" { CloudState::Evicted } else { CloudState::Local }
+    }));
+    let b = FolderGallery::with_memory_cache(store);
+    let primary = FolderId::primary();
+    let id = block(b.create_unique_entry(&primary, None, "Harbour")).unwrap();
+    write_pkg(&b, &id, None, "Desktop", sample_package_bytes([64, 48], [10, 60, 110, 255])).unwrap();
+    for (rel, bytes) in [
+        ("Camera.jfif", b"not a jpeg at all".as_slice()),
+        ("Evicted.jfif", b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+        ("Bitmap.dib", b"not a dib"),
+        ("Render.exr", b"not an exr"),
+        ("Disguised.abr", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"),
+        ("Disguised.txt", b"II*\x00\x08\x00\x00\x00"),
+        (".Hidden.jfif", b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+    ] {
+        b.store().put_file(&primary, rel, bytes.to_vec(), 1_000);
+    }
+    let reads = || b.store().reads.load(Ordering::Relaxed);
+    let before = reads();
+    let cold = block(b.list(1_000)).unwrap();
+    assert_eq!(reads(), before, "cold listing must open, read or download nothing");
+    assert_eq!(
+        listed_importables(&cold),
+        vec![("Bitmap.dib", None), ("Camera.jfif", None), ("Evicted.jfif", None), ("Render.exr", None)]
+    );
+
+    let listed = &cold.entries[0].drawing;
+    assert!(block(b.read_thumbnail(&id, listed.modified_ms, listed.bytes)).unwrap().is_some());
+    let camera = cold.importables.iter().find(|f| f.file_name() == "Camera.jfif").unwrap();
+    b.put_thumbnail(&camera.id, camera.modified_ms, camera.bytes, ThumbMeta { canvas_size: Some([32, 24]), ..ThumbMeta::default() }, None);
+    let after_warm = reads();
+    let warm = block(b.list(2_000)).unwrap();
+    assert_eq!(reads(), after_warm, "warm listing must open, read or download nothing");
+    assert_eq!(warm.entries[0].drawing.canvas_size, Some([64, 48]));
+    assert_eq!(warm.importables.iter().find(|f| f.file_name() == "Camera.jfif").unwrap().preview_size, Some([32, 24]));
+    assert_eq!(warm.importables.iter().find(|f| f.file_name() == "Evicted.jfif").unwrap().cloud, CloudState::Evicted);
+}
+
+#[test]
 fn moved_and_duplicated_drawings_keep_their_cached_picture_and_size() {
     let dir = temp_dir("carried-thumbnails");
     let evicted = Arc::new(AtomicBool::new(false));
@@ -1543,6 +1585,7 @@ fn every_openable_image_format_gets_a_tile_preview_even_past_the_thumbnail_pixel
     let files = [
         ("Noise.png", &png[..], None),
         ("Large.jpg", &jpeg[..], Some([512, 480])),
+        ("Large.jfif", &jpeg[..], Some([512, 480])),
         ("Small.tif", &tiff.get_ref()[..], Some(small)),
         ("Small.webp", &webp[..], Some(small)),
         ("Small.exr", &exr.get_ref()[..], Some(small)),
@@ -1651,10 +1694,12 @@ fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files()
     for (rel, bytes) in [
         ("Harbour.psd", b"8BPS".as_slice()),
         ("Sky.JPG", b"\xFF\xD8\xFF"),
+        ("Camera.jfif", b"not a jpeg"),
         ("Sketch.clip", b"CSFCHUNK"),
         ("Studies/Leaf.png", b"\x89PNG\r\n\x1a\n"),
         ("notes.txt", b"words"),
         ("Pencils.brushset", b"PK\x03\x04"),
+        ("Disguised.abr", b"\x89PNG\r\n\x1a\n"),
         ("Studies/readme.md", b"words"),
         (".hidden.png", b"\x89PNG\r\n\x1a\n"),
         ("._Sky.JPG", b"resource fork"),
@@ -1676,7 +1721,7 @@ fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files()
     assert_eq!(listing.dir_stamp, before, "polling an unchanged photo folder must not invalidate the gallery");
     assert_eq!(
         listed_importables(&listing),
-        vec![("Harbour.psd", None), ("Sketch.clip", None), ("Sky.JPG", None), ("Studies/Leaf.png", Some("Studies"))]
+        vec![("Camera.jfif", None), ("Harbour.psd", None), ("Sketch.clip", None), ("Sky.JPG", None), ("Studies/Leaf.png", Some("Studies"))]
     );
     assert_eq!(listing.entries.iter().map(|entry| entry.drawing.name.as_str()).collect::<Vec<_>>(), vec!["Real"]);
 

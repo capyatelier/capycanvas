@@ -25,22 +25,6 @@ pub enum GalleryImportFileKind {
     Unsupported,
 }
 
-fn has_image_magic(prefix: &[u8]) -> bool {
-    prefix.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A])
-        || prefix.starts_with(&[0xFF, 0xD8, 0xFF])
-        || (prefix.len() >= 12 && &prefix[0..4] == b"RIFF" && &prefix[8..12] == b"WEBP")
-        || prefix.starts_with(b"II*\0")
-        || prefix.starts_with(b"MM\0*")
-        || prefix.starts_with(b"II+\0")
-        || prefix.starts_with(b"MM\0+")
-        || layer_color::photo::has_camera_raw_signature(prefix)
-        || prefix.starts_with(b"GIF87a")
-        || prefix.starts_with(b"GIF89a")
-        || prefix.starts_with(b"BM")
-        || (prefix.len() >= 12 && &prefix[4..8] == b"ftyp")
-        || prefix.starts_with(&[0x76, 0x2F, 0x31, 0x01])
-}
-
 pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImportFileKind {
     if prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
         return GalleryImportFileKind::Psd;
@@ -48,7 +32,7 @@ pub fn classify_import_file_kind(file_name: &str, prefix: &[u8]) -> GalleryImpor
     if prefix.starts_with(b"SQLite format 3\0") {
         return GalleryImportFileKind::Unsupported;
     }
-    if has_image_magic(prefix) {
+    if layer_color::photo::has_photo_signature(prefix) {
         return GalleryImportFileKind::Image;
     }
     let base = file_name.rsplit(['/', '\\']).next().unwrap_or(file_name);

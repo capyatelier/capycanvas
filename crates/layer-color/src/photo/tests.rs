@@ -246,3 +246,46 @@ fn interrupted_output_and_tiny_source_budget_return_errors() {
         .contains("memory budget")
     );
 }
+
+#[test]
+fn photo_signature_and_extensions_tell_pictures_from_other_containers() {
+    assert!(extensions().any(|e| e == "jfif"));
+    for (label, bytes) in [
+        ("png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0d".as_slice()),
+        ("jpeg", b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+        ("webp", b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+        ("tiff-le", b"II*\x00\x08\x00\x00\x00"),
+        ("tiff-be", b"MM\x00*\x00\x00\x00\x08"),
+        ("bigtiff-le", b"II+\x00\x08\x00\x00\x00"),
+        ("bigtiff-be", b"MM\x00+\x00\x08\x00\x00"),
+        ("orf-mmor", b"MMOR\x00\x00\x00\x08"),
+        ("cr3", b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01"),
+        ("raf", b"FUJIFILMCCD-RAW 0201"),
+        ("gif87a", b"GIF87a\x01\x00\x01\x00"),
+        ("gif89a", b"GIF89a\x01\x00\x01\x00"),
+        ("bmp-v3", b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0"),
+        ("bmp-v5", b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x7c\0\0\0"),
+        ("exr", b"\x76\x2F\x31\x01\x02\x00\x00\x00"),
+        ("avif", b"\x00\x00\x00\x18ftypavif\x00\x00\x00\x00avif"),
+        ("avif-compat", b"\x00\x00\x00\x18ftypmiaf\x00\x00\x00\x00miafavif"),
+        ("heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"),
+        ("heif-ext-size", b"\x00\x00\x00\x01ftyp\x00\x00\x00\x00\x00\x00\x00\x18mif1\x00\x00\x00\x00"),
+        ("jxl-raw", b"\xFF\x0A\x00\x00\x00\x00\x00\x00"),
+        ("jxl-box", b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A"),
+    ] {
+        assert!(has_photo_signature(bytes), "{label} should match");
+    }
+    for (label, bytes) in [
+        ("empty", b"".as_slice()),
+        ("mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"),
+        ("mov", b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "),
+        ("m4a", b"\x00\x00\x00\x18ftypM4A \x00\x00\x00\x00M4A "),
+        ("bad-ftyp-size", b"\x00\x00\x00\x0cftypavif\x00\x00\x00\x00"),
+        ("wav", b"RIFF\x24\x00\x00\x00WAVEfmt "),
+        ("zip", b"PK\x03\x04\x14\x00\x00\x00"),
+        ("raw-dib", b"\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00"),
+        ("bm-text", b"BMO notes for sketch"),
+    ] {
+        assert!(!has_photo_signature(bytes), "{label} must not match");
+    }
+}

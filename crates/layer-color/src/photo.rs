@@ -90,7 +90,7 @@ const PHOTO_FORMATS: &[PhotoFormat] = &[
     },
     PhotoFormat {
         name: "JPEG",
-        extensions: &["jpg", "jpeg", "jpe"],
+        extensions: &["jpg", "jpeg", "jpe", "jfif"],
         mime_types: &["image/jpeg"],
     },
     PhotoFormat {
@@ -120,6 +120,21 @@ pub fn mime_types() -> impl Iterator<Item = &'static str> {
 }
 pub fn format_names() -> String {
     formats().map(|f| f.name).collect::<Vec<_>>().join(", ")
+}
+
+pub fn has_photo_signature(prefix: &[u8]) -> bool {
+    prefix.starts_with(&PNG_SIGNATURE)
+        || prefix.starts_with(&[0xFF, 0xD8, 0xFF])
+        || (prefix.len() >= 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP")
+        || matches!(prefix.get(..4), Some(b"II\x2a\x00" | b"MM\x00\x2a" | b"II\x2b\x00" | b"MM\x00\x2b"))
+        || raw::has_camera_raw_signature(prefix)
+        || prefix.starts_with(b"GIF87a")
+        || prefix.starts_with(b"GIF89a")
+        || (prefix.starts_with(b"BM") && prefix.get(14..18).is_some_and(bmp_io::dib_signature))
+        || avif_io::has_image_ftyp(prefix)
+        || prefix.starts_with(&[0x76, 0x2F, 0x31, 0x01])
+        || prefix.starts_with(&[0xFF, 0x0A])
+        || prefix.starts_with(&[0x00, 0x00, 0x00, 0x0C, b'J', b'X', b'L', b' ', 0x0D, 0x0A, 0x87, 0x0A])
 }
 
 /// An animation is imported as one composited still frame. Hosts using detailed

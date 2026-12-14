@@ -891,6 +891,8 @@ fn listed_import_kind_matches_the_import_picker_by_name() {
     assert_eq!(listed_import_kind("Panel.clip"), Some(GalleryImportFileKind::Psd));
     assert_eq!(listed_import_kind("Sketch.procreate"), Some(GalleryImportFileKind::Psd));
     assert_eq!(listed_import_kind("Sky.jpeg"), Some(GalleryImportFileKind::Image));
+    assert_eq!(listed_import_kind("Camera.jfif"), Some(GalleryImportFileKind::Image));
+    assert_eq!(listed_import_kind("Photo.JFIF"), Some(GalleryImportFileKind::Image));
     assert_eq!(listed_import_kind("Leaf.png"), Some(GalleryImportFileKind::Image));
     for hidden in ["Drawing.capy", "notes.txt", "Pencils.brushset", "Inks.abr", "Pack.sut", "Workspace.zip", ".Leaf.png", "._Leaf.png", "Thumbs.db", "Leaf"] {
         assert_eq!(listed_import_kind(hidden), None, "{hidden}");
@@ -1381,6 +1383,18 @@ fn gallery_import_batch_grouping_counts_show_all_and_system_file_skipping() {
     assert_eq!(classify_import_file_kind("future.png", b"8BPS\x00\x09"), GalleryImportFileKind::Psd);
     assert_eq!(classify_import_file_kind("brushes.abr", b"\x00\x06\x00\x018BIMsamp"), GalleryImportFileKind::Unsupported);
     assert_eq!(classify_import_file_kind("notes.txt", b"hello"), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("camera.jfif", b""), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("photo.dib", b"\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00"), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("notdib.bin", b"\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00"), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("movie.mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("clip.mov", b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  "), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("audio.wav", b"RIFF\x24\x00\x00\x00WAVEfmt "), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("next.jxl", b"\xFF\x0A\x00\x00\x00\x00\x00\x00"), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("notes.txt", b"BMO notes for sketch"), GalleryImportFileKind::Unsupported);
+    assert_eq!(classify_import_file_kind("pic.bin", b"\x00\x00\x00\x18ftypmiaf\x00\x00\x00\x00miafavif"), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("pic.bin", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("pic.bin", b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0"), GalleryImportFileKind::Image);
+    assert_eq!(classify_import_file_kind("raw.abr", b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01"), GalleryImportFileKind::Image);
 
     let result = GalleryImportBatchResult {
         files: vec![

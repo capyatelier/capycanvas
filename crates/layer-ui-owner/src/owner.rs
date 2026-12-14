@@ -10137,9 +10137,11 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dng_path = dir.join("photo.dng");
         let renamed_path = dir.join("renamed.jpg");
+        let renamed_abr = dir.join("renamed.abr");
         let raf_path = dir.join("photo.raf");
         std::fs::write(&dng_path, &dng).unwrap();
         std::fs::write(&renamed_path, &dng).unwrap();
+        std::fs::write(&renamed_abr, &dng).unwrap();
         std::fs::write(&raf_path, b"FUJIFILMCCD-RAW 0201").unwrap();
 
         let platform = Arc::new(HeldChooser::default());
@@ -10187,6 +10189,10 @@ mod tests {
         take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dng_path.clone())])));
         expect_refusal(&mut owner, "gallery import dng");
 
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(renamed_abr.clone())])));
+        expect_refusal(&mut owner, "gallery import dng as abr");
+
         owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
         take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(renamed_path.clone())])));
         expect_refusal(&mut owner, "open renamed");
@@ -10201,6 +10207,13 @@ mod tests {
             position_logical: [200.0, 200.0],
         });
         expect_refusal(&mut owner, "drop renamed");
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(renamed_abr)],
+            target: FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        expect_refusal(&mut owner, "drop dng as abr");
 
         owner.send(OwnerMsg::FileDrop {
             files: vec![FileHandle::local(raf_path)],

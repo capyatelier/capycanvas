@@ -65,13 +65,15 @@ fn taken_stamp(local_ms: i64) -> String {
 fn reported_types(extension: &str) -> &'static [&'static str] {
     match extension.trim_start_matches('.').to_ascii_lowercase().as_str() {
         "png" => &["image/png"],
-        "jpg" | "jpeg" | "jpe" => &["image/jpeg"],
+        "jpg" | "jpeg" | "jpe" | "jfif" => &["image/jpeg"],
         "webp" => &["image/webp"],
         "gif" => &["image/gif"],
         "bmp" => &["image/bmp", "image/x-ms-bmp", "image/x-bmp"],
+        "dib" => &["image/bmp", "image/x-ms-bmp", "image/x-bmp", UNKNOWN_TYPE],
         "tif" | "tiff" => &["image/tiff"],
         "heic" | "heif" | "hif" => &["image/heif", "image/heic"],
         "avif" => &["image/avif"],
+        "exr" => &["image/x-exr", UNKNOWN_TYPE],
         "jxl" => &["image/jxl"],
         "psd" => &["image/vnd.adobe.photoshop", "image/x-photoshop", "image/photoshop", "image/psd", "application/photoshop",
             "application/x-photoshop", "application/psd", UNKNOWN_TYPE],
@@ -348,8 +350,9 @@ mod tests {
             ("psd", "application/octet-stream"), ("PSB", "application/octet-stream"), ("psb", "image/x-photoshop"),
             ("clip", "application/octet-stream"), ("clip", "application/x-clip-studio-paint"),
             ("procreate", "application/octet-stream"), ("procreate", "application/zip"), ("procreate", "application/x-procreate"),
-            ("bmp", "image/x-ms-bmp"), ("heic", "image/heic"), ("hif", "image/heif"), ("jpe", "image/jpeg"),
-            ("dib", "application/octet-stream"), ("exr", "application/octet-stream"), ("icc", "application/octet-stream"),
+            ("bmp", "image/x-ms-bmp"), ("heic", "image/heic"), ("hif", "image/heif"), ("jpe", "image/jpeg"), ("jfif", "image/jpeg"),
+            ("dib", "image/bmp"), ("dib", "image/x-ms-bmp"), ("dib", "image/x-bmp"), ("dib", "application/octet-stream"),
+            ("exr", "image/x-exr"), ("exr", "application/octet-stream"), ("icc", "application/octet-stream"),
         ] {
             assert!(offered(extension).contains(&reported), "{extension} reported as {reported} is not offered: {:?}", offered(extension));
         }

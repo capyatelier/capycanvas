@@ -1822,6 +1822,55 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
 }
 
 #[test]
+fn definite_images_beat_brush_suffix_while_positive_brush_and_workspace_signatures_win() {
+    let bmp = b"BM\x46\0\0\0\0\0\0\0\x36\0\0\0\x28\0\0\0\x02\0\0\0\x02\0\0\0";
+    let images: &[(&str, &[u8])] = &[
+        ("png", b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"),
+        ("jpeg", b"\xFF\xD8\xFF\xE0\x00\x10JFIF"),
+        ("webp", b"RIFF\x24\x00\x00\x00WEBPVP8 "),
+        ("tiff-le", b"II*\x00\x08\x00\x00\x00"),
+        ("tiff-be", b"MM\x00*\x00\x00\x00\x08"),
+        ("bigtiff-le", b"II+\x00\x08\x00\x00\x00"),
+        ("bigtiff-be", b"MM\x00+\x00\x08\x00\x00"),
+        ("orf-mmor", b"MMOR\x00\x00\x00\x08"),
+        ("cr3", b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01"),
+        ("raf", b"FUJIFILMCCD-RAW 0201"),
+        ("gif", b"GIF89a\x01\x00\x01\x00"),
+        ("bmp", bmp),
+        ("exr", b"\x76\x2F\x31\x01\x02\x00\x00\x00"),
+        ("avif-compat", b"\x00\x00\x00\x18ftypmiaf\x00\x00\x00\x00miafavif"),
+        ("heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00mif1heic"),
+    ];
+    for (label, bytes) in images {
+        for ext in ["abr", "brushset", "brush", "sut", "sutg", "capybrushes", "bin"] {
+            let name = format!("renamed.{ext}");
+            assert_eq!(detect_brush_format(bytes, &name), None, "{label} as {name}");
+            assert_eq!(classify_prefix(bytes, &name), PrefixClass::Image, "{label} as {name}");
+        }
+    }
+
+    let abr = b"\x00\x06\x00\x018BIMsamp\x00\x00\x00\x00";
+    let ws = br#"{"format":"capycanvas-workspace","version":3,"kind":"workspace_backup"}"#;
+    let tb = br#"{"format":"capycanvas-workspace","version":3,"kind":"toolbar"}"#;
+    assert_eq!(classify_prefix(abr, "photo.png"), PrefixClass::BrushArchive);
+    assert_eq!(classify_prefix(ws, "photo.png"), PrefixClass::WorkspacePackage(WorkspaceFileKind::WorkspaceBackup));
+    assert_eq!(classify_prefix(tb, "photo.jpg"), PrefixClass::WorkspacePackage(WorkspaceFileKind::Toolbar));
+    assert_eq!(classify_prefix(b"not a valid brush", "broken.abr"), PrefixClass::BrushArchive);
+
+    for (label, bytes, name) in [
+        ("mp4", b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41".as_slice(), "video.mp4"),
+        ("mov", b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ", "clip.mov"),
+        ("wav", b"RIFF\x24\x00\x00\x00WAVEfmt ", "audio.wav"),
+        ("raw-dib", b"\x28\x00\x00\x00\x02\x00\x00\x00\x02\x00\x00\x00", "raw.bin"),
+        ("bm-text", b"BMO notes for sketch", "notes.txt"),
+    ] {
+        assert_eq!(classify_prefix(bytes, name), PrefixClass::Other, "{label}");
+    }
+    assert_eq!(classify_prefix(b"\xFF\x0A\x00\x00\x00\x00\x00\x00", "next.jxl"), PrefixClass::Image);
+    assert_eq!(classify_prefix(b"\x00\x00\x00\x0CJXL \x0D\x0A\x87\x0A", "next.abr"), PrefixClass::Image);
+}
+
+#[test]
 fn brush_import_notes_and_refusals_localize_on_sheet() {
     use layer_ui::brush_library::{BrushLibrarySheetView, ResolvedLibrary};
     use layer_ui::brush_pack::{

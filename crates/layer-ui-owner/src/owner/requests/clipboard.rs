@@ -258,5 +258,36 @@ mod tests {
     #[test]
     fn act19_clipboard_image_types_are_the_photo_decoder_types() {
         assert!(layer_color::photo::mime_types().eq(ctk_runtime::services::IMAGE_TYPES));
+        let exts: Vec<&str> = layer_color::photo::extensions().collect();
+        assert!(exts.contains(&"jfif"));
+        let en = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+        let open = layer_ui::DocumentRequest::Open.file_types(&en).1;
+        let place = layer_ui::DocumentRequest::Place.file_types(&en).1;
+        let gallery = crate::owner::gallery::gallery_import_chooser(&en).filters.remove(0).extensions;
+        let paper = super::super::paper_chooser(&en, &layer_ui::paper_library::PaperRequest::Import { layer: None }).request.filters.remove(0).extensions;
+        for ext in &exts {
+            assert!(open.contains(ext), "Open filter missing {ext}");
+            assert!(place.contains(ext), "Place filter missing {ext}");
+            assert!(gallery.contains(ext), "Gallery filter missing {ext}");
+            assert!(paper.contains(ext), "Paper filter missing {ext}");
+            assert_eq!(
+                layer_ui::gallery::listed_import_kind(&format!("photo.{ext}")),
+                Some(layer_ui::GalleryImportFileKind::Image),
+                "listed_import_kind missing {ext}"
+            );
+        }
+        let manifest: serde_json::Value = serde_json::from_str(include_str!("../../../../../apps/layer-web-gpu/manifest.webmanifest")).unwrap();
+        let accept = manifest["file_handlers"][0]["accept"].as_object().unwrap();
+        for format in layer_color::photo::formats() {
+            for mime in format.mime_types {
+                let listed: Vec<&str> = accept.get(*mime)
+                    .unwrap_or_else(|| panic!("manifest.webmanifest missing {mime}"))
+                    .as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+                for ext in format.extensions {
+                    let dot = format!(".{ext}");
+                    assert!(listed.contains(&dot.as_str()), "manifest.webmanifest {mime} missing {dot}");
+                }
+            }
+        }
     }
 }

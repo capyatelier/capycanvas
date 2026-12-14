@@ -204,6 +204,38 @@ pub(super) struct Container<'a> {
     /// HEIF brands without an AVIF brand.
     pub heif: bool,
 }
+fn is_supported_brand(brand: &[u8]) -> bool {
+    matches!(brand, b"avif" | b"avis" | b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1")
+}
+
+pub(crate) fn has_image_ftyp(prefix: &[u8]) -> bool {
+    if prefix.len() < 12 || &prefix[4..8] != b"ftyp" {
+        return false;
+    }
+    let size = u32::from_be_bytes(prefix[..4].try_into().unwrap()) as usize;
+    let (start, end) = match size {
+        0 => (8usize, prefix.len()),
+        1 => {
+            let Some(ext) = prefix.get(8..16).map(|b| u64::from_be_bytes(b.try_into().unwrap())) else {
+                return false;
+            };
+            if ext < 24 || !ext.is_multiple_of(4) {
+                return false;
+            }
+            (16usize, usize::try_from(ext).map_or(prefix.len(), |n| n.min(prefix.len())))
+        }
+        n if n >= 16 && n.is_multiple_of(4) => (8usize, n.min(prefix.len())),
+        _ => return false,
+    };
+    let Some(major) = prefix.get(start..start + 4) else {
+        return false;
+    };
+    is_supported_brand(major)
+        || prefix
+            .get(start + 8..end)
+            .is_some_and(|compat| compat.as_chunks::<4>().0.iter().any(|b| is_supported_brand(b)))
+}
+
 impl<'a> Container<'a> {
     fn empty(file: &'a [u8]) -> Self {
         Self {
@@ -264,11 +296,7 @@ impl<'a> Container<'a> {
                     }
                     let brands = || [major].into_iter().chain(r.data.as_chunks::<4>().0.iter().map(|brand| brand.as_slice()));
                     me.heif = !brands().any(|v| matches!(v, b"avif" | b"avis"));
-                    if me.heif
-                        && !brands().any(|v| {
-                            matches!(v, b"heic" | b"heix" | b"hevc" | b"hevx" | b"mif1" | b"msf1")
-                        })
-                    {
+                    if me.heif && !brands().any(is_supported_brand) {
                         return Err("Not an AVIF image".into());
                     }
                     ftyp = true;

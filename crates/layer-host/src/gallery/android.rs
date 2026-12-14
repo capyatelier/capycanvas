@@ -971,7 +971,9 @@ pub(super) mod tests {
         for dir in [&bridge.mediastore_dir, &bridge.saf_dir] {
             fs::create_dir_all(dir.join("Studies")).unwrap();
             fs::write(dir.join("Harbour.psd"), b"8BPS").unwrap();
+            fs::write(dir.join("Camera.jfif"), b"not a jpeg").unwrap();
             fs::write(dir.join("Studies/Leaf.png"), b"\x89PNG").unwrap();
+            fs::write(dir.join("Disguised.abr"), b"\x89PNG\r\n\x1a\n").unwrap();
             fs::write(dir.join("notes.txt"), b"words").unwrap();
             fs::write(dir.join(".tmp-1-2.png"), b"staged").unwrap();
         }
@@ -985,12 +987,24 @@ pub(super) mod tests {
             names.sort();
             names
         };
-        let expected = vec![("Harbour.psd".to_owned(), None), ("Studies/Leaf.png".to_owned(), Some("Studies".to_owned()))];
+        let expected = vec![
+            ("Camera.jfif".to_owned(), None),
+            ("Harbour.psd".to_owned(), None),
+            ("Studies/Leaf.png".to_owned(), Some("Studies".to_owned())),
+        ];
+        bridge.opens.store(0, Ordering::Relaxed);
         assert_eq!(listed(&backend), expected);
+        assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "cold MediaStore listing opens nothing");
+        assert_eq!(listed(&backend), expected);
+        assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "warm MediaStore listing opens nothing");
 
         bridge.saf_granted.store(true, Ordering::Release);
         pollster::block_on(backend.reconnect_folder("content://saf/tree", "Capy Canvas Test")).unwrap();
+        bridge.opens.store(0, Ordering::Relaxed);
         assert_eq!(listed(&backend), expected);
+        assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "cold SAF listing opens nothing");
+        assert_eq!(listed(&backend), expected);
+        assert_eq!(bridge.opens.load(Ordering::Relaxed), 0, "warm SAF listing opens nothing");
         let harbour = layer_ui::gallery::GalleryRef { folder: FolderId::primary(), entry: layer_ui::gallery::GalleryEntryId::new("Harbour.psd").unwrap() };
         let opened = pollster::block_on(backend.open_file(&harbour)).unwrap();
         let mut bytes = Vec::new();
