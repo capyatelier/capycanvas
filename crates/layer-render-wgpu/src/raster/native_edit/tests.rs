@@ -1398,7 +1398,7 @@ fn native_gradient_dither_changes_integer_code_boundaries_without_bias() {
             if depth==SampleDepth::F32 {float_pixels=Some(capture.read_region([0,0,1024,128]).unwrap());}
             else {
                 let interpretation=layer_core::color::source::SourceInterpretation {channels:layer_core::color::source::SourceChannels::Rgba,depth,profile:layer_core::color::ColorProfile::Builtin(space),profile_assumed:false};
-                let mut png=Vec::new();capture.write_png(&mut png,&interpretation,Default::default(),None).unwrap();
+                let mut png=Vec::new();capture.output().write_png(&mut png,&interpretation,Default::default(),None).unwrap();
                 let source=layer_color::photo::read_photo(std::io::Cursor::new(png),crate::test_support::photo_limits()).unwrap();
                 let mut reader=source.rows();let mut row=vec![0;1024*depth.bytes()*4];let mut bytes=Vec::new();
                 for y in 0..128 {reader.read(y,&mut row).unwrap();bytes.extend_from_slice(&row);}

@@ -35,7 +35,7 @@ impl SnapshotRenderer {
         self.check_cancelled().map_err(|e| e.to_string())?;
         let extent = self.extent;
         let space = self.color().space;
-        let mut rows = Rows::new(self);
+        let mut rows = Rows::new(self, extent);
         reduce(extent, bounds, space, |y, target| {
             target.copy_from_slice(rows.read(y)?);
             Ok(())
@@ -71,7 +71,7 @@ impl SnapshotRenderer {
         } else {
             None
         };
-        let mut rows = Rows::new(self);
+        let mut rows = Rows::new(self, extent);
         let mut transparent = false;
         let mut image = reduce(extent, bounds, space, |y, target| {
             target.copy_from_slice(rows.read(y)?);
@@ -132,7 +132,7 @@ impl SnapshotRenderer {
         let control = self.control.clone();
         let mut result = None;
         let guide = self.local_tone_guide()?;
-        let stats = self.hdr_rows(|extent, working, read| {
+        let stats = self.output().hdr_rows(|extent, working, read| {
             let (extent, hdr, sdr, stats) = layer_color::photo::preview_gainmap_rows(
                 layer_color::photo::GainMapRender { extent, space: working, rendition, guide: &guide, matte, clip: true },
                 bounds,
@@ -192,7 +192,7 @@ impl SnapshotRenderer {
             return Err("Invalid display HDR headroom".into());
         }
         let mut result = None;
-        let statistics = self.hdr_rows(|extent, working, read| {
+        let statistics = self.output().hdr_rows(|extent, working, read| {
             let (extent, pixels, stats) =
                 layer_color::photo::preview_hdr_rows(extent, bounds, working, read)?;
             result = Some(SnapshotPreview {
@@ -257,7 +257,7 @@ impl SnapshotRenderer {
         matte: Option<[f32; 3]>,
     ) -> Result<(SnapshotPreview, layer_color::OutputStatistics), String> {
         let mut preview = None;
-        let statistics = self.write_rows(target, options, matte, |extent, actual, read| {
+        let statistics = self.output().write_rows(target, options, matte, |extent, actual, read| {
             let (extent, pixels) =
                 layer_color::preview_encoded_rows(extent, bounds, space, actual, read)?;
             preview = Some(SnapshotPreview {

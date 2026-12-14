@@ -324,7 +324,28 @@ fn preset_store(services: &dyn HostServices, localization: &Localizer) -> Result
     services.export_presets()?.ok_or_else(|| ColorFeatureError::Diagnostic(localization.text(layer_ui::MessageId::COMMON_ACTION_FAILED).to_string()))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, _worker: Option<WorkerLane>,
+) -> Result<Vec<u8>, ColorFeatureError> {
+    layer_host::delivery::deliver_bytes(gpu, capture, recipe, control).await.map(|(bytes, _)| bytes)
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn export_bytes(gpu: SnapshotGpu, capture: layer_core::ArtworkCapture, recipe: ExportRecipe, control: CaptureControl, worker: Option<WorkerLane>,
+) -> Result<Vec<u8>, ColorFeatureError> {
+    let worker = worker.ok_or("The export worker did not start")?;
+    let layer_host::export_worker::ExportRequest { bytes, reservations } = layer_host::export_worker::request(gpu, capture, recipe, control).await?;
+    let outcome = worker.call(layer_host::export_worker::job, bytes).await;
+    drop(reservations);
+    match outcome {
+        Outcome::Done(bytes) => Ok(bytes),
+        Outcome::Cancelled => Err("Snapshot capture cancelled".into()),
+        Outcome::Failed(error) => Err(error.into()),
+    }
+}
+
 async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, control: CaptureControl, presets: Option<ExportPresetStore>, localization: Arc<Localizer>,
+    worker: Option<WorkerLane>,
 ) -> ResultKind {
     let ExportOrder { mut source, context, recipe, remember, .. } = order;
     let cancel = localization.text(layer_ui::MessageId::COMMON_CANCEL).to_string();
@@ -341,9 +362,9 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, 
                     .map_err(|reason| reason.message(&localization))
             }
             SaveTarget::Handle(file) => {
-                match layer_host::delivery::deliver_bytes(gpu, source.capture, recipe, control.clone()).await {
-                    Ok((_, _)) if control.is_cancelled() => Err(cancel),
-                    Ok((bytes, _)) => file.commit_bytes(bytes).await.map(|()| None).map_err(|error| error.to_string()),
+                match export_bytes(gpu, source.capture, recipe, control.clone(), worker).await {
+                    Ok(_) if control.is_cancelled() => Err(cancel),
+                    Ok(bytes) => file.commit_bytes(bytes).await.map(|()| None).map_err(|error| error.to_string()),
                     Err(reason) => Err(reason.message(&localization)),
                 }
             }
@@ -444,6 +465,7 @@ pub(super) struct HostRequests {
     lane_work: std::sync::Weak<()>,
     psd_worker: Option<WorkerLane>,
     psd_worker_job: std::cell::Cell<Option<RequestId>>,
+    export_worker: Option<WorkerLane>,
     owner: OwnerSender,
     comp: CompSender,
     services: Arc<dyn HostServices>,
@@ -538,7 +560,8 @@ impl HostRequests {
         platform: Arc<dyn PlatformServices>) -> Result<Self, String> {
         let lane_work = Arc::new(());
         let (worker, previews) = (super::drained_lane(files, &lane_work, &owner), super::drained_lane(host.job_lane("capy-export-previews")?, &lane_work, &owner));
-        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None), owner, comp, services, platform,
+        Ok(Self { worker, previews, lane_work: Arc::downgrade(&lane_work), psd_worker: host.worker_lane("capy-psd").ok(), psd_worker_job: std::cell::Cell::new(None),
+            export_worker: if cfg!(target_arch = "wasm32") { host.worker_lane("capy-export").ok() } else { None }, owner, comp, services, platform,
             running: HashMap::new(), progress: HashMap::new(), dialogs: HashSet::new(), exports: HashMap::new(), parked: HashMap::new(), sources: HashMap::new(), colors: HashMap::new(), library: Arc::from([]), profiles_listed: false, preview: None, before: None,
             next_job: 0, drops: HashMap::new(), opening: 0, papers_listed: false, next_brush_stage: 0, staged_brushes: None })
     }
@@ -1203,7 +1226,8 @@ impl HostRequests {
         let localization = session.localization().clone();
         self.running.insert(id, job.clone());
         self.track(id, session);
-        self.submit_async(id, move || write_export(gpu, order, destination.target, job, presets, localization));
+        let worker = self.export_worker.clone();
+        self.submit_async(id, move || write_export(gpu, order, destination.target, job, presets, localization, worker));
         Ok(())
     }
 

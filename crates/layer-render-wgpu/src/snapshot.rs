@@ -229,9 +229,7 @@ pub struct SnapshotRenderer {
     backing: HashMap<SourceTarget, Arc<RasterData>>,
     resident: HashMap<SourceTarget, RasterData>,
     extent: [u32; 2],
-    #[cfg(not(target_arch = "wasm32"))]
     output_extent: [u32; 2],
-    #[cfg(not(target_arch = "wasm32"))]
     output_metadata: layer_color::photo::DeliveryMetadata,
     blend_space: layer_core::BlendSpace,
     time: f32,
@@ -368,34 +366,15 @@ impl SnapshotRenderer {
         renderer.ensure_document_metadata(extent, view)?;
         let sdr_rendition = color.depth.is_float().then_some(view.output().sdr);
         let blend_space = composition.blend;
-        #[cfg(not(target_arch = "wasm32"))]
         let output_metadata = layer_color::photo::DeliveryMetadata {resolution: composition.resolution, photo: (*scene.artwork.metadata).clone(), policy: Default::default()};
         Ok(Self {scene, scope, offset: Default::default(), raw_plan: None, analysis_ready: Default::default(), sdr_rendition, local_tone: None, gpu_local_tone: None,
             renderer, pipelines_ready: false, scene_pipelines_ready: false, backing, resident: HashMap::new(), extent,
-            #[cfg(not(target_arch = "wasm32"))] output_extent: extent,
-            #[cfg(not(target_arch = "wasm32"))] output_metadata,
+            output_extent: extent,
+            output_metadata,
             blend_space, time, planned_pixel_bytes: PLANNED_PIXEL_BYTES, control})
     }
 
-    /// One source/composite decision for native streaming writers and browser
-    /// worker transport. Exact delivery preserves hidden straight RGB too.
-    pub fn output_source(
-        &self,
-        extent: [u32; 2],
-        target: &SourceInterpretation,
-        options: layer_core::color::OutputEncoding,
-        matte: Option<[f32; 3]>,
-    ) -> Option<Arc<layer_core::color::source::SourceImage>> {
-        if (self.sdr_rendition.is_some() && !target.depth.is_float()) || extent != self.extent || options.conversion != Default::default() || matte.is_some() {
-            return None;
-        }
-        self.identity_source(target)
-    }
-
-    pub fn identity_source(
-        &self,
-        target: &SourceInterpretation,
-    ) -> Option<Arc<layer_core::color::source::SourceImage>> {
+    pub fn identity_source(&self) -> Option<Arc<layer_core::color::source::SourceImage>> {
         let scene = self.scene.view().with_scope(&self.scope).with_offset(self.offset);
         let mut visible = scene.order().iter().copied().filter(|&h| scene.visible(h)
             && scene.occurrence(h).is_some_and(|o| o.opacity > 0.));
@@ -407,11 +386,7 @@ impl SnapshotRenderer {
             || occurrence.attachment.is_clip() || occurrence.mask.as_ref().is_some_and(|m| m.enabled) || !self.backing[&source_target].tiles.is_empty() { return None; }
         let base = scene.paint_base(source_target)?;
         let source = base.image.storage();
-        (base.offset == [0;2] && source.extent == self.extent
-            && source.interpretation.channels == target.channels
-            && source.interpretation.depth == target.depth
-            && source.interpretation.profile == target.profile)
-            .then(|| source.clone())
+        (base.offset == [0;2] && source.extent == self.extent).then(|| source.clone())
     }
 
     pub fn extent(&self) -> [u32; 2] {
@@ -420,8 +395,7 @@ impl SnapshotRenderer {
     pub fn capture_window(&mut self, origin: [i64; 2], extent: [u32; 2]) -> Result<(), GpuRasterError> {
         Arc::make_mut(&mut self.scene).offset = origin.map(|v| -(v as f64));
         self.extent = extent;
-        #[cfg(not(target_arch = "wasm32"))]
-        { self.output_extent = extent; }
+        self.output_extent = extent;
         self.renderer.ensure_document_metadata(extent, self.scene.view().with_scope(&self.scope).with_offset(self.offset)).map(|_| ())
     }
     pub fn color(&self) -> layer_core::color::DocumentColor {
@@ -477,8 +451,7 @@ impl SnapshotRenderer {
     /// columns before yielding it through readback; a full 8K-wide effect band
     /// otherwise blocks presentation for several refresh intervals. Preserve
     /// the row-band cache and exact pixel/halo semantics of read_region.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn read_interactive_band(&mut self, [left, width]: [u32; 2], y: u32, rows: u32) -> Result<Vec<[f32; 4]>, GpuRasterError> {
+    async fn read_interactive_band(&mut self, [left, width]: [u32; 2], y: u32, rows: u32) -> Result<Vec<[f32; 4]>, GpuRasterError> {
         let band_bytes = u64::from(width) * u64::from(rows) * 16;
         if band_bytes > self.planned_pixel_bytes {
             return Err(GpuRasterError::CaptureBudget { required: band_bytes, limit: self.planned_pixel_bytes });
@@ -490,7 +463,7 @@ impl SnapshotRenderer {
             let columns=(2*PAGE_SIZE-(left+x)%PAGE_SIZE).min(width-x);
             // The assembled CPU band stays alive beside each bounded GPU job.
             self.planned_pixel_bytes -= band_bytes;
-            let result = self.read_region([left + x, y, columns, rows]);
+            let result = self.read_region_async([left + x, y, columns, rows]).await;
             self.planned_pixel_bytes += band_bytes;
             let pixels = result?;
             for (row, source) in pixels.chunks_exact(columns as usize).enumerate() {
@@ -868,14 +841,11 @@ impl SnapshotRenderer {
         } else { (32 * 1024 * 1024 / (width * 16)).clamp(16, PAGE_SIZE) };
         let mut rows = maximum.min(PAGE_SIZE-y%PAGE_SIZE).min(bottom-y);
         loop {
-            #[cfg(not(target_arch = "wasm32"))]
             let result = if width > 512 {
-                self.read_interactive_band([left, width], y, rows)
+                self.read_interactive_band([left, width], y, rows).await
             } else {
                 self.read_region_async([left, y, width, rows]).await
             };
-            #[cfg(target_arch = "wasm32")]
-            let result = self.read_region_async([left, y, width, rows]).await;
             match result {
                 Ok(pixels) => return Ok((rows, pixels)),
                 Err(GpuRasterError::CaptureBudget { .. }) if rows > 16 => rows = (rows / 2).max(16),
@@ -1044,8 +1014,8 @@ impl SnapshotRenderer {
 }
 #[cfg(not(target_arch = "wasm32"))]
 mod flatten;
-#[cfg(not(target_arch = "wasm32"))]
 mod output;
+pub use output::{Band, OutputPixels, OutputSource, scoped_source};
 mod tone;
 mod package_preview;
 mod analysis;

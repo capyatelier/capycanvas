@@ -91,7 +91,7 @@ fn paper_without_texture_keeps_its_color_with_raised_lighting_values() {
         let canvas = page_bytes(r, &texture);
         let mut snapshot = r.snapshot_gpu().capture_scene(document.snapshot(), layer_core::authored::SceneScope::All, Default::default()).unwrap();
         let mut png = Vec::new();
-        snapshot.write_png(&mut png, &layer_core::color::source::SourceInterpretation { channels: layer_core::color::source::SourceChannels::Rgba, depth: layer_core::color::SampleDepth::U8, profile: Default::default(), profile_assumed: false }, Default::default(), None).unwrap();
+        snapshot.output().write_png(&mut png, &layer_core::color::source::SourceInterpretation { channels: layer_core::color::source::SourceChannels::Rgba, depth: layer_core::color::SampleDepth::U8, profile: Default::default(), profile_assumed: false }, Default::default(), None).unwrap();
         (canvas, png)
     };
     set_paper(&mut document, &[(paper::RELIEF, EffectValue::Number(150.)), (paper::THROUGH_PAINT, EffectValue::Number(40.))]);

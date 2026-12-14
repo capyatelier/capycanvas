@@ -1,25 +1,31 @@
 use layer_core::{
     Artwork, Attachment, EffectApplication, EffectInstance, EffectValue, LayerBlend, MaskUse,
-    Occurrence, OccurrenceContent, OccurrenceHandle, PortableId, Reach, SceneIndex, SceneScope,
+    Occurrence, OccurrenceContent, OccurrenceHandle, PortableId, Reach, SceneIndex,
     SceneSnapshot, SceneView, StackHandle, bundled_effect_catalog,
     color::{
         ColorProfile, DocumentColor, RgbColor, SampleDepth,
-        source::{SourceBuilder, SourceChannels, SourceImage, SourceInterpretation},
+        source::{SourceBuilder, SourceChannels, SourceInterpretation},
     },
     output_support,
 };
 use layer_psd::{
-    BakedLayerPixels, ExportReport, PsdBakeKind, PsdBakeRequest, PsdBaker, PsdExportError,
-    PsdExportOptions, analyze_psd_export, export_psd_to_writer,
+    BakedLayerPixels, ExportReport, PsdBakeKind, PsdBaker, PsdExportError, PsdExportOptions,
+    export_psd_to_writer,
 };
-use layer_render_wgpu::snapshot::SnapshotRenderer;
-use layer_ui::ExportRecipe;
+#[cfg(not(target_arch = "wasm32"))]
+use {
+    layer_core::{SceneScope, color::source::SourceImage},
+    layer_psd::{PsdBakeRequest, analyze_psd_export},
+    layer_render_wgpu::snapshot::SnapshotRenderer,
+    layer_ui::ExportRecipe,
+};
 use std::{
     collections::HashSet,
     io::{Seek, Write},
     sync::Arc,
 };
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn write_psd(
     renderer: &mut SnapshotRenderer,
     mut output: impl Write + Seek,
@@ -27,36 +33,41 @@ pub fn write_psd(
 ) -> Result<(layer_color::OutputStatistics, ExportReport), String> {
     let scene = renderer.scene().clone();
     let analysis = analyze_psd_export(&scene.artwork).map_err(|e| e.to_string())?;
-    let options = PsdExportOptions {
-        metadata_policy: recipe.metadata,
-        force_psb: false,
-        memory_budget: None,
-    };
     let control = renderer.control();
     let mut baker = SnapshotBaker {
         renderer,
         scene: &scene,
     };
-    let report = export_psd_to_writer(
-        &scene.artwork,
-        &analysis,
-        &mut baker,
-        &options,
-        control.cancellation_flag(),
-        &mut output,
-    )
-    .map_err(|error| match error {
-        PsdExportError::MemoryBudgetExceeded => layer_ui::DRAWING_MEMORY_EXCEEDED.to_string(),
-        other => other.to_string(),
-    })?;
+    let report = export_psd(&scene.artwork, &analysis, &mut baker, recipe.metadata, control.cancellation_flag(), &mut output)?;
     Ok((Default::default(), report))
 }
 
+pub fn export_psd(
+    artwork: &Artwork,
+    analysis: &layer_psd::PsdExportAnalysis,
+    baker: &mut dyn PsdBaker,
+    metadata_policy: layer_color::photo::ExportMetadata,
+    cancelled: &std::sync::atomic::AtomicBool,
+    mut output: impl Write + Seek,
+) -> Result<ExportReport, String> {
+    let options = PsdExportOptions {
+        metadata_policy,
+        force_psb: false,
+        memory_budget: None,
+    };
+    export_psd_to_writer(artwork, analysis, baker, &options, cancelled, &mut output).map_err(|error| match error {
+        PsdExportError::MemoryBudgetExceeded => layer_ui::DRAWING_MEMORY_EXCEEDED.to_string(),
+        other => other.to_string(),
+    })
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 struct SnapshotBaker<'a> {
     renderer: &'a SnapshotRenderer,
     scene: &'a Arc<SceneSnapshot>,
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 impl SnapshotBaker<'_> {
     fn refusal(&self, reason: String) -> PsdExportError {
         if self.renderer.control().is_cancelled() {
@@ -67,57 +78,38 @@ impl SnapshotBaker<'_> {
     }
 
     fn bake_kind(&self, kind: &PsdBakeKind) -> Result<BakedLayerPixels, String> {
-        let (renderer, scene) = (self.renderer, self.scene);
-        let comp = scene.view().composition();
-        let target_depth = psd_depth(comp.color.depth);
-        match kind {
-            PsdBakeKind::SingleLayer {
-                occurrence,
-                canvas_only,
-            } => bake_single_layer(
-                renderer,
-                scene,
-                *occurrence,
-                *canvas_only,
-                comp.size,
-                comp.color,
-                target_depth,
-            ),
-            PsdBakeKind::LayerWithAttached {
-                owner,
-                attached,
-                bake_mask,
-            } => bake_layer_with_attached(
-                renderer,
-                scene,
-                *owner,
-                attached,
-                *bake_mask,
-                comp.size,
-                comp.color,
-                target_depth,
-            ),
-            PsdBakeKind::StackPrefix {
-                through,
-                members,
-                force_visible,
-            } => bake_stack_prefix(
-                renderer,
-                scene,
-                *through,
-                members,
-                *force_visible,
-                comp.size,
-                comp.color,
-                target_depth,
-            ),
-            PsdBakeKind::RawMask { coverage } => {
-                bake_raw_mask(renderer, scene, *coverage, comp.color, target_depth)
-            }
+        let color = self.scene.view().composition().color;
+        let depth = psd_depth(color.depth);
+        match bake_plan(self.scene, kind)? {
+            BakePlan::Empty => empty_transparent_bake(color, depth),
+            BakePlan::Render { scene, origin, extent } => Ok(BakedLayerPixels {
+                image: self.renderer.render_scoped_source(scene, SceneScope::All, origin, extent, depth)?,
+                origin,
+            }),
         }
     }
 }
 
+pub enum BakePlan {
+    Empty,
+    Render { scene: Arc<SceneSnapshot>, origin: [i64; 2], extent: [u32; 2] },
+}
+
+pub fn bake_plan(scene: &Arc<SceneSnapshot>, kind: &PsdBakeKind) -> Result<BakePlan, String> {
+    let canvas_size = scene.view().composition().size;
+    match kind {
+        PsdBakeKind::SingleLayer { occurrence, canvas_only } => bake_single_layer(scene, *occurrence, *canvas_only, canvas_size),
+        PsdBakeKind::LayerWithAttached { owner, attached, bake_mask } => {
+            bake_layer_with_attached(scene, *owner, attached, *bake_mask, canvas_size)
+        }
+        PsdBakeKind::StackPrefix { through, members, force_visible } => {
+            bake_stack_prefix(scene, *through, members, *force_visible, canvas_size)
+        }
+        PsdBakeKind::RawMask { coverage } => bake_raw_mask(scene, *coverage),
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 impl PsdBaker for SnapshotBaker<'_> {
     fn composite(&mut self) -> Result<Arc<SourceImage>, PsdExportError> {
         let comp = self.scene.view().composition();
@@ -138,7 +130,7 @@ impl PsdBaker for SnapshotBaker<'_> {
     }
 }
 
-fn psd_depth(depth: SampleDepth) -> SampleDepth {
+pub fn psd_depth(depth: SampleDepth) -> SampleDepth {
     match depth {
         SampleDepth::U8 => SampleDepth::U8,
         SampleDepth::U16 => SampleDepth::U16,
@@ -146,7 +138,7 @@ fn psd_depth(depth: SampleDepth) -> SampleDepth {
     }
 }
 
-fn empty_transparent_bake(
+pub fn empty_transparent_bake(
     doc_color: DocumentColor,
     target_depth: SampleDepth,
 ) -> Result<BakedLayerPixels, String> {
@@ -291,14 +283,11 @@ fn support_window(
 }
 
 fn bake_single_layer(
-    renderer: &SnapshotRenderer,
     scene: &Arc<SceneSnapshot>,
     occurrence: OccurrenceHandle,
     canvas_only: bool,
     canvas_size: [u32; 2],
-    doc_color: DocumentColor,
-    target_depth: SampleDepth,
-) -> Result<BakedLayerPixels, String> {
+) -> Result<BakePlan, String> {
     let world_origin = scene.view().layer_origin(Some(occurrence));
     let mut temp = scene.artwork.clone();
     let root_stack = temp
@@ -323,30 +312,19 @@ fn bake_single_layer(
     } else {
         match support_window(temp_scene.view(), canvas_size, false)? {
             Some(win) => win,
-            None => return empty_transparent_bake(doc_color, target_depth),
+            None => return Ok(BakePlan::Empty),
         }
     };
-    let image = renderer.render_scoped_source(
-        temp_scene,
-        SceneScope::All,
-        origin,
-        extent,
-        target_depth,
-    )?;
-    Ok(BakedLayerPixels { image, origin })
+    Ok(BakePlan::Render { scene: temp_scene, origin, extent })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bake_layer_with_attached(
-    renderer: &SnapshotRenderer,
     scene: &Arc<SceneSnapshot>,
     owner: OccurrenceHandle,
     attached: &[OccurrenceHandle],
     bake_mask: bool,
     canvas_size: [u32; 2],
-    doc_color: DocumentColor,
-    target_depth: SampleDepth,
-) -> Result<BakedLayerPixels, String> {
+) -> Result<BakePlan, String> {
     let view = scene.view();
     let owner_origin = view.layer_origin(Some(owner));
     let owner_mask_origin = view.mask_origin(owner);
@@ -398,29 +376,18 @@ fn bake_layer_with_attached(
     let temp_scene = snapshot_for_temp_artwork(scene, temp)?;
     let (origin, extent) = match support_window(temp_scene.view(), canvas_size, false)? {
         Some(win) => win,
-        None => return empty_transparent_bake(doc_color, target_depth),
+        None => return Ok(BakePlan::Empty),
     };
-    let image = renderer.render_scoped_source(
-        temp_scene,
-        SceneScope::All,
-        origin,
-        extent,
-        target_depth,
-    )?;
-    Ok(BakedLayerPixels { image, origin })
+    Ok(BakePlan::Render { scene: temp_scene, origin, extent })
 }
 
-#[allow(clippy::too_many_arguments)]
 fn bake_stack_prefix(
-    renderer: &SnapshotRenderer,
     scene: &Arc<SceneSnapshot>,
     through: OccurrenceHandle,
     members: &[OccurrenceHandle],
     force_visible: bool,
     canvas_size: [u32; 2],
-    doc_color: DocumentColor,
-    target_depth: SampleDepth,
-) -> Result<BakedLayerPixels, String> {
+) -> Result<BakePlan, String> {
     let view = scene.view();
     let mut isolating_group: Option<OccurrenceHandle> = None;
     let mut cur = view.parent(through);
@@ -491,25 +458,16 @@ fn bake_stack_prefix(
     let temp_scene = snapshot_for_temp_artwork(scene, temp)?;
     let (origin, extent) = match support_window(temp_scene.view(), canvas_size, true)? {
         Some(win) => win,
-        None => return empty_transparent_bake(doc_color, target_depth),
+        None => return Ok(BakePlan::Empty),
     };
-    let image = renderer.render_scoped_source(
-        temp_scene,
-        SceneScope::All,
-        origin,
-        extent,
-        target_depth,
-    )?;
-    Ok(BakedLayerPixels { image, origin })
+    Ok(BakePlan::Render { scene: temp_scene, origin, extent })
 }
 
 fn bake_raw_mask(
-    renderer: &SnapshotRenderer,
     scene: &Arc<SceneSnapshot>,
     coverage: layer_core::CoverageHandle,
-    doc_color: DocumentColor,
-    target_depth: SampleDepth,
-) -> Result<BakedLayerPixels, String> {
+) -> Result<BakePlan, String> {
+    let doc_color = scene.view().composition().color;
     let cov = scene
         .artwork
         .coverage
@@ -518,7 +476,7 @@ fn bake_raw_mask(
         .clone();
     let domain = cov.domain;
     if domain[0] == 0 || domain[1] == 0 {
-        return empty_transparent_bake(doc_color, target_depth);
+        return Ok(BakePlan::Empty);
     }
 
     let mut temp = Artwork::new(domain).map_err(|e| e.to_string())?;
@@ -567,19 +525,10 @@ fn bake_raw_mask(
     }
 
     let temp_scene = snapshot_for_temp_artwork(scene, temp)?;
-    let image = renderer.render_scoped_source(
-        temp_scene,
-        SceneScope::All,
-        [0, 0],
-        domain,
-        target_depth,
-    )?;
-    Ok(BakedLayerPixels {
-        image,
-        origin: [0, 0],
-    })
+    Ok(BakePlan::Render { scene: temp_scene, origin: [0, 0], extent: domain })
 }
 
+#[cfg(not(target_arch = "wasm32"))]
 pub fn decode_source_rgba_f32(image: &SourceImage) -> Result<Vec<[f32; 4]>, String> {
     let [w, h] = image.extent;
     let width = w as usize;

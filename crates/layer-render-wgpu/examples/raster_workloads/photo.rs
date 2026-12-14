@@ -324,7 +324,7 @@ fn concurrent(
         };
         let file = std::fs::File::create(output_path).map_err(|e| e.to_string())?;
         let mut out = BufWriter::new(file);
-        let statistics = renderer.write_png(&mut out, &target, Default::default(), None)?;
+        let statistics = renderer.output().write_png(&mut out, &target, Default::default(), None)?;
         out.flush()
             .and_then(|_| out.get_ref().sync_all())
             .map_err(|e| e.to_string())?;

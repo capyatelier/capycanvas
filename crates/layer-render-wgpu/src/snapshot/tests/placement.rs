@@ -148,12 +148,12 @@ fn snapshot_export_does_not_bypass_an_offset_source_that_matches_the_canvas_exte
     document.artwork.occurrences.get_mut(owner).unwrap().offset = [7, -3];
     let mut capture = capture(document).unwrap();
     assert!(
-        capture.identity_source(&target).is_none(),
+        capture.identity_source().is_none(),
         "source passthrough must honor the layer offset"
     );
     let mut png = Vec::new();
     capture
-        .write_png(&mut png, &target, Default::default(), None)
+        .output().write_png(&mut png, &target, Default::default(), None)
         .unwrap();
     let exported = decode(png);
     let bytes = raw_rows(&exported);

@@ -19,7 +19,7 @@ impl SnapshotRenderer {
             profile_assumed: false,
         };
         let mut document = None;
-        let statistics = self.write_rows(
+        let statistics = self.output().write_rows(
             &target,
             layer_core::color::OutputEncoding {
                 conversion: options,

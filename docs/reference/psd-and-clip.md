@@ -172,6 +172,7 @@ Compare, flattened-preview, report and layer-note behaviour.
 | `crates/psd-format` | PSD/PSB binary reader and writer adapted from `craft-psd` (see [`THIRD_PARTY_NOTICES.md`](../../THIRD_PARTY_NOTICES.md)). |
 | `crates/layer-psd` | Pure shared Rust (no GPU or UI): `sqlite.rs` shared SQLite reader, `clip/` `.clip`-to-`PsdFile` decoder, PSD/PSB import with `ImportReport`, and PSD/PSB export with `ExportReport`. Checks dimensions, layer count and memory budget before decoding and honours `&AtomicBool` cancellation. |
 | `crates/layer-render-wgpu` | Snapshot baking for PSD export (including off-canvas layer bounds) and gallery previews on worker lanes. |
+| `crates/layer-host` | `export_worker`: the browser reads export pixels on the UI thread's GPU and encodes PNG, JPEG, PSD and other raster formats on a worker; `gpu_worker_exports_write_the_bytes_of_native_exports` checks the bytes match native export. |
 | `crates/layer-core` | Registered ancillary, copy-safe `capy.import-report/1` and `capy.import-note/1` package records. |
 | `crates/layer-ui`, `crates/layer-ui-app` | Contents-first import routing (`ImportPolicy`, `classify_import_file_kind`), report and batch summary view models, layer notes, Compare / Use Flattened Image / Clear Notes / Dismiss actions, `ExportFormat::Psd`, and Fluent catalogs. |
 | `crates/layer-ui-owner` | `import_psd_as_capy`, `GallerySaveSchedule::for_pending_import`, worker-lane decoding (native and Web chunked sources) and Drawings batch import. |

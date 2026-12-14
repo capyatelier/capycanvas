@@ -420,7 +420,7 @@ fn gaussian_all_sigmas_export_png_with_valid_opaque_and_partial_coverage() {
             let mut draft=effect_draft(&document,filter);
             draft.set("sigma",layer_core::EffectValue::Number(sigma)).unwrap();set_effect(&mut document,filter,draft);
             let mut reader=capture(document.clone()).unwrap();let mut png=Vec::new();
-            reader.write_png(&mut png,&target,Default::default(),None)
+            reader.output().write_png(&mut png,&target,Default::default(),None)
                 .unwrap_or_else(|error|panic!("depth={depth:?} sigma={sigma} original={c:?}: {error}"));
             let decoded=layer_color::photo::read_photo(Cursor::new(png),crate::test_support::photo_limits()).unwrap();
             assert_eq!(decoded.extent,extent);assert_eq!(decoded.interpretation.depth,SampleDepth::U16);
@@ -509,7 +509,7 @@ fn float32_exr_and_deliberate_pq_sdr_delivery_leave_master_unchanged() {
     let mut renderer = capture(project.clone()).unwrap();
     let before = renderer.preview_linear_document([3, 1]).unwrap().pixels;
     let mut output = Cursor::new(Vec::new());
-    renderer.write_exr(&mut output).unwrap();
+    renderer.output().write_exr(&mut output).unwrap();
     let image = layer_color::photo::read_photo(Cursor::new(output.into_inner()), crate::test_support::photo_limits()).unwrap();
     assert_eq!(image.interpretation, target);
     let mut bytes = vec![0; image.row_bytes()];
@@ -518,12 +518,12 @@ fn float32_exr_and_deliberate_pq_sdr_delivery_leave_master_unchanged() {
         assert_eq!(layer_core::color::hdr::decode_samples(SampleDepth::F32, encoded).unwrap().map(f32::to_bits), expected.map(f32::to_bits));
     }
     let mut pq = Vec::new();
-    assert!(renderer.write_hdr_png(&mut pq, false).is_err());
+    assert!(renderer.output().write_hdr_png(&mut pq, false).is_err());
     pq.clear();
-    assert!(renderer.write_hdr_png(&mut pq, true).unwrap().clipped_channels > 0);
+    assert!(renderer.output().write_hdr_png(&mut pq, true).unwrap().clipped_channels > 0);
     assert!(layer_color::photo::read_photo(Cursor::new(pq), crate::test_support::photo_limits()).unwrap().interpretation.depth.is_float());
     let mut sdr = Vec::new();
-    renderer.write_png(&mut sdr, &SourceInterpretation { depth: SampleDepth::U16, ..target }, Default::default(), None).unwrap();
+    renderer.output().write_png(&mut sdr, &SourceInterpretation { depth: SampleDepth::U16, ..target }, Default::default(), None).unwrap();
     assert_eq!(layer_color::photo::read_photo(Cursor::new(sdr), crate::test_support::photo_limits()).unwrap().interpretation.depth, SampleDepth::U16);
     assert_eq!(renderer.preview_linear_document([3, 1]).unwrap().pixels, before);
 }
@@ -563,7 +563,7 @@ fn shared_float32_bands_and_exr_preserve_samples_across_column_boundaries() {
     assert_eq!(rows, extent[1]);
     assert_eq!(pixels, expected, "shared capture must retain signed, low-alpha and above-half-range samples");
     let mut exr = Cursor::new(Vec::new());
-    capture.write_exr(&mut exr).unwrap();
+    capture.output().write_exr(&mut exr).unwrap();
     let decoded = decode(exr.into_inner());
     assert_eq!(decoded.interpretation, target);
     assert_eq!(raw_rows(&decoded), straight);
@@ -593,7 +593,7 @@ fn hdr_flattened_storage_ignores_sdr_rendition() {
     document.artwork.outputs.get_mut(document.artwork.default_output).unwrap().sdr = hdr::SdrRendition { exposure: -4., contrast: 2., headroom: 4., ..Default::default() };
     let mut renderer = capture(document).unwrap();
     let mut bytes = vec![0; 24];
-    renderer.write_rows(&target, Default::default(), None, |_, _, read| read(0, &mut bytes)).unwrap();
+    renderer.output().write_rows(&target, Default::default(), None, |_, _, read| read(0, &mut bytes)).unwrap();
     let expected: Vec<_> = input.into_iter().flat_map(|p| hdr::encode_pixel([2. * p[0], 2. * p[1], 2. * p[2], p[3]]).unwrap()).flat_map(u16::to_le_bytes).collect();
     assert_eq!(bytes, expected, "flattening a floating master must retain HDR values");
     let master = renderer.preview_document_with_coverage([3, 1], RgbSpace::Srgb, 49.).unwrap().0;
@@ -706,9 +706,9 @@ fn snapshot_identity_png_tiff_preserve_every_code_and_hidden_rgb() {
             for tiff in [false, true] {
                 let mut output = Cursor::new(Vec::new());
                 let stats = if tiff {
-                    reader.write_tiff(&mut output, &target, Default::default(), None)
+                    reader.output().write_tiff(&mut output, &target, Default::default(), None)
                 } else {
-                    reader.write_png(&mut output, &target, Default::default(), None)
+                    reader.output().write_png(&mut output, &target, Default::default(), None)
                 }
                 .unwrap();
                 assert_eq!(stats.clipped_channels, 0);
@@ -765,9 +765,9 @@ fn snapshot_gray_identity_and_explicit_matte_keep_their_output_contracts() {
     for tiff in [false, true] {
         let mut file = Cursor::new(Vec::new());
         if tiff {
-            reader.write_tiff(&mut file, &target, Default::default(), None)
+            reader.output().write_tiff(&mut file, &target, Default::default(), None)
         } else {
-            reader.write_png(&mut file, &target, Default::default(), None)
+            reader.output().write_png(&mut file, &target, Default::default(), None)
         }
         .unwrap();
         let decoded = decode(file.into_inner());
@@ -796,7 +796,7 @@ fn snapshot_gray_identity_and_explicit_matte_keep_their_output_contracts() {
     let matte = [0.2, 0.4, 0.6];
     let mut output = Vec::new();
     reader
-        .write_png(&mut output, &target, Default::default(), Some(matte))
+        .output().write_png(&mut output, &target, Default::default(), Some(matte))
         .unwrap();
     let pixels = raw_rows(&decode(output));
     assert!(pixels.as_chunks::<8>().0.iter().all(|p| p[6..8] == [255, 255]));
@@ -1242,9 +1242,9 @@ fn snapshot_profiled_composite_rows_match_full_render_and_honor_budget_and_cance
                     .unwrap();
                 let mut output = Cursor::new(Vec::new());
                 if tiff {
-                    reader.write_tiff(&mut output, &target, Default::default(), None)
+                    reader.output().write_tiff(&mut output, &target, Default::default(), None)
                 } else {
-                    reader.write_png(&mut output, &target, Default::default(), None)
+                    reader.output().write_png(&mut output, &target, Default::default(), None)
                 }
                 .unwrap();
                 let result = decode(output.into_inner());
@@ -1281,7 +1281,7 @@ fn snapshot_profiled_composite_rows_match_full_render_and_honor_budget_and_cance
     let mut out = Vec::new();
     assert!(
         reader
-            .write_png(
+            .output().write_png(
                 &mut out,
                 &SourceInterpretation {
                     channels: SourceChannels::Rgba,
@@ -1326,11 +1326,11 @@ fn snapshot_jpeg_applies_profile_and_linear_matte_before_lossy_encoding() {
         let matte = [0.25, 0.5, 0.75];
         let mut png = Vec::new();
         let expected_stats = reader
-            .write_png(&mut png, &target, Default::default(), Some(matte))
+            .output().write_png(&mut png, &target, Default::default(), Some(matte))
             .unwrap();
         let mut jpeg = Vec::new();
         let actual_stats = reader
-            .write_jpeg(&mut jpeg, &target, Default::default(), matte, 100)
+            .output().write_jpeg(&mut jpeg, &target, Default::default(), matte, 100)
             .unwrap();
         assert_eq!(expected_stats, actual_stats);
         let expected = decode(png);
@@ -1376,22 +1376,22 @@ fn snapshot_dither_is_repeatable_across_formats_and_keeps_master_and_identity_sa
     let mut repeated = Vec::new();
     let mut tiff = Cursor::new(Vec::new());
     let mut normal = Vec::new();
-    let stats = reader.write_png(&mut png, &target, options, None).unwrap();
+    let stats = reader.output().write_png(&mut png, &target, options, None).unwrap();
     assert_eq!(
         stats,
         reader
-            .write_tiff(&mut tiff, &target, options, None)
+            .output().write_tiff(&mut tiff, &target, options, None)
             .unwrap()
     );
     assert_eq!(
         stats,
         reader
-            .write_png(&mut repeated, &target, options, None)
+            .output().write_png(&mut repeated, &target, options, None)
             .unwrap()
     );
     assert_eq!(png, repeated);
     reader
-        .write_png(&mut normal, &target, Default::default(), None)
+        .output().write_png(&mut normal, &target, Default::default(), None)
         .unwrap();
     let dithered = raw_rows(&decode(png));
     let rounded = raw_rows(&decode(normal));
@@ -1414,7 +1414,7 @@ fn snapshot_dither_is_repeatable_across_formats_and_keeps_master_and_identity_sa
     let mut reader = capture(project).unwrap();
     let mut bytes = Vec::new();
     reader
-        .write_png(&mut bytes, &source.interpretation, options, None)
+        .output().write_png(&mut bytes, &source.interpretation, options, None)
         .unwrap();
     assert_eq!(raw_rows(&decode(bytes)), raw_rows(&source));
 }
@@ -1738,7 +1738,7 @@ fn set_paper(document: &mut Document, values: &[(&str, layer_core::EffectValue)]
 fn exported_green(document: &Document) -> Vec<i32> {
     let target = SourceInterpretation { channels: SourceChannels::Rgba, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: false };
     let mut png = Vec::new();
-    capture(roundtrip(document)).unwrap().write_png(&mut png, &target, Default::default(), None).unwrap();
+    capture(roundtrip(document)).unwrap().output().write_png(&mut png, &target, Default::default(), None).unwrap();
     raw_rows(&layer_color::photo::read_photo(Cursor::new(png), crate::test_support::photo_limits()).unwrap()).as_chunks::<4>().0.iter().map(|p| i32::from(p[1])).collect()
 }
 fn presented_green(document: &Document) -> Vec<i32> {

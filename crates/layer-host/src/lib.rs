@@ -8,8 +8,8 @@ pub mod browser_memory;
 pub mod clipboard;
 #[cfg(not(target_arch="wasm32"))]
 pub mod export;
-#[cfg(not(target_arch="wasm32"))]
 pub mod psd_export;
+pub mod export_worker;
 #[cfg(not(target_arch="wasm32"))]
 mod svg_export;
 pub mod gallery;

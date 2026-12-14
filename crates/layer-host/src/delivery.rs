@@ -99,12 +99,6 @@ pub async fn deliver(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: Expor
     Err("Exporting in the browser needs its worker".into())
 }
 
-#[cfg(target_arch = "wasm32")]
-pub async fn deliver_bytes(_gpu: SnapshotGpu, _capture: ArtworkCapture, _recipe: ExportRecipe, _control: CaptureControl,
-) -> Result<(Vec<u8>, u64), ColorFeatureError> {
-    Err("Exporting in the browser needs its worker".into())
-}
-
 #[cfg(not(target_arch = "wasm32"))]
 fn comparison_rgba(preview: &layer_render_wgpu::snapshot::SnapshotPreview) -> Pixels {
     let checker = layer_ui::TRANSPARENCY_CHECKER.map(|gray| gray.linear()[0]);

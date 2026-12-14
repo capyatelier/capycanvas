@@ -93,9 +93,9 @@ fn snapshot_resized_composition_matches_area_before_profile_quantization_and_mat
             for tiff in [false, true] {
                 let mut file = Cursor::new(Vec::new());
                 if tiff {
-                    renderer.write_tiff(&mut file, &target, options, matte)
+                    renderer.output().write_tiff(&mut file, &target, options, matte)
                 } else {
-                    renderer.write_png(&mut file, &target, options, matte)
+                    renderer.output().write_png(&mut file, &target, options, matte)
                 }
                 .unwrap();
                 let decoded = decode(file.into_inner());
@@ -138,7 +138,7 @@ fn snapshot_resized_composition_matches_area_before_profile_quantization_and_mat
         renderer.planned_pixel_bytes = 1;
         assert!(
             renderer
-                .write_png(&mut Vec::new(), &target, Default::default(), None)
+                .output().write_png(&mut Vec::new(), &target, Default::default(), None)
                 .is_err()
         );
         assert!(renderer.renderer.scale_display.is_none());
@@ -146,7 +146,7 @@ fn snapshot_resized_composition_matches_area_before_profile_quantization_and_mat
         let mut output = Vec::new();
         assert!(
             renderer
-                .write_png(&mut output, &target, Default::default(), None)
+                .output().write_png(&mut output, &target, Default::default(), None)
                 .is_err()
         );
         assert!(output.is_empty());
@@ -175,7 +175,7 @@ fn snapshot_enlarged_jpeg_matches_profiled_png_and_reset_restores_exact_identity
     let mut png = Vec::new();
     let mut jpeg = Vec::new();
     let a = renderer
-        .write_png(
+        .output().write_png(
             &mut png,
             &target,
             Default::default(),
@@ -183,7 +183,7 @@ fn snapshot_enlarged_jpeg_matches_profiled_png_and_reset_restores_exact_identity
         )
         .unwrap();
     let b = renderer
-        .write_jpeg(
+        .output().write_jpeg(
             &mut jpeg,
             &target,
             Default::default(),
@@ -210,7 +210,7 @@ fn snapshot_enlarged_jpeg_matches_profiled_png_and_reset_restores_exact_identity
     renderer.set_output_extent(source.extent).unwrap();
     let mut identity = Vec::new();
     renderer
-        .write_png(
+        .output().write_png(
             &mut identity,
             &source.interpretation,
             Default::default(),
@@ -308,9 +308,9 @@ fn output_preview_matches_the_delivered_samples_after_profile_depth_resize_and_m
             };
             let mut file = Cursor::new(Vec::new());
             let expected_stats = if channels == SourceChannels::Cmyk {
-                renderer.write_tiff(&mut file, &target, options, matte)
+                renderer.output().write_tiff(&mut file, &target, options, matte)
             } else {
-                renderer.write_png(&mut file, &target, options, matte)
+                renderer.output().write_png(&mut file, &target, options, matte)
             }
             .unwrap();
             let source = decode(file.into_inner());

@@ -1,6 +1,6 @@
 //! Profiled delivery copies rendered from immutable native snapshots on a
 //! worker. The output recipe never edits the master document.
-use crate::{Renderer, tasks::Preview};
+use crate::{Renderer, export_worker::prepare_capture_renderer, tasks::Preview};
 use layer_core::color::RgbSpace;
 use layer_render_wgpu::snapshot::{CaptureControl, SnapshotGpu, SnapshotPreview, SnapshotRenderer};
 use layer_ui::{ColorFeatureError, DocumentExport, ExportFormat, ExportRecipe, UiSession};
@@ -14,31 +14,11 @@ pub fn write_recipe(
     recipe: &ExportRecipe,
 ) -> Result<layer_color::OutputStatistics, ColorFeatureError> {
     recipe.validate()?;
-    let (target, matte, clip) = (
-        recipe.interpretation(),
-        recipe.background.matte(),
-        recipe.format.maps_hdr_range(),
-    );
     match recipe.format {
-        ExportFormat::Exr => renderer.write_exr(output),
-        ExportFormat::Png => renderer.write_png(output, &target, recipe.encoding, matte),
-        ExportFormat::Psd => crate::psd_export::write_psd(renderer, output, recipe).map(|(stats, _)| stats),
-        ExportFormat::Svg => crate::svg_export::write_svg(renderer, output, recipe),
-        ExportFormat::Tiff => renderer.write_tiff(output, &target, recipe.encoding, matte),
-        ExportFormat::Jpeg => renderer.write_jpeg(
-            output,
-            &target,
-            recipe.encoding,
-            matte.ok_or(ColorFeatureError::ExportCombination)?,
-            recipe.jpeg_quality,
-        ),
-        ExportFormat::Webp => renderer.write_webp(output, &target, recipe.encoding, matte),
-        ExportFormat::PngHdr | ExportFormat::PngHdrMapped => renderer.write_hdr_png(output, clip),
-        ExportFormat::JpegHdr | ExportFormat::JpegHdrMapped | ExportFormat::AvifHdr | ExportFormat::AvifHdrMapped => {
-            let format = recipe.format.gainmap().ok_or(ColorFeatureError::ExportCombination)?;
-            renderer.write_gainmap(output, format, recipe.jpeg_quality, matte, clip)
-        }
-    }.map_err(ColorFeatureError::from)
+        ExportFormat::Psd => crate::psd_export::write_psd(renderer, output, recipe).map(|(stats, _)| stats).map_err(ColorFeatureError::from),
+        ExportFormat::Svg => crate::svg_export::write_svg(renderer, output, recipe).map_err(ColorFeatureError::from),
+        _ => crate::export_worker::write_output(&mut renderer.output(), output, recipe),
+    }
 }
 
 static PRESETS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
@@ -67,22 +47,6 @@ pub fn write_presets(path: &std::path::Path, expected: &layer_ui::ExportPresets,
     }
     layer_core::package::session_store::atomic_publish(path, |file| file.write_all(&bytes).map_err(|e| e.to_string()), || Ok(()))
         .map_err(ColorFeatureError::from)
-}
-
-fn prepare_capture_renderer(
-    gpu: &SnapshotGpu,
-    capture: layer_core::authored::ArtworkCapture,
-    recipe: &ExportRecipe,
-    control: CaptureControl,
-) -> Result<SnapshotRenderer, ColorFeatureError> {
-    let composition = capture.composition();
-    recipe.validate_for_composition(composition)?;
-    let extent = recipe.output_extent(composition.size)?;
-    let metadata = recipe.delivery_metadata_for_artwork(&capture.artwork)?;
-    let mut renderer = gpu.capture(capture, control).map_err(|e| e.to_string())?;
-    renderer.set_output_extent(extent)?;
-    renderer.set_output_metadata(metadata)?;
-    Ok(renderer)
 }
 
 pub use crate::delivery::CaptureDelivery;
