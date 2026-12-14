@@ -465,6 +465,7 @@ documents-import-extra-reference-layers = { $count } 個參考圖層設定
 documents-import-error-too-large = 此檔案超出本裝置限制
 documents-import-error-damaged = 檔案已損毀
 documents-import-error-cmyk-untagged = 缺少色彩描述檔的 CMYK 檔案
+documents-import-error-unsupported-color-profile = 不支援的色彩描述檔
 documents-import-report-clean-title = 匯入報告
 documents-import-report-note-blend-dissolve = 溶解已匯入為正常。
 documents-import-report-note-blend-darker-color = 較深顏色已匯入為變暗。

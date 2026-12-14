@@ -86,7 +86,7 @@ fn vmsk_block(path: &PathData, flags: u32) -> TaggedBlock {
     TaggedBlock::new(*b"vmsk", data)
 }
 
-fn synthetic_cmyk_icc() -> Vec<u8> {
+pub(crate) fn synthetic_cmyk_icc() -> Vec<u8> {
     let mut lut = Vec::new();
     lut.extend_from_slice(b"mft2");
     lut.extend_from_slice(&0u32.to_be_bytes());

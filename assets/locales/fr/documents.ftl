@@ -510,6 +510,7 @@ documents-import-extra-reference-layers = { $count ->
 documents-import-error-too-large = Trop volumineux pour cet appareil
 documents-import-error-damaged = Le fichier est endommagé
 documents-import-error-cmyk-untagged = Fichier CMJN sans profil colorimétrique
+documents-import-error-unsupported-color-profile = Profil colorimétrique non pris en charge
 documents-import-report-clean-title = Rapport d’importation
 documents-import-report-note-blend-dissolve = Fondu a été importé en Normal.
 documents-import-report-note-blend-darker-color = Couleur plus foncée a été importé en Obscurcir.

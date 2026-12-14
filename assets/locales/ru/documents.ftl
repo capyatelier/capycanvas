@@ -473,6 +473,7 @@ documents-import-extra-reference-layers = настроек опорного сл
 documents-import-error-too-large = Слишком большой файл для этого устройства
 documents-import-error-damaged = Файл повреждён
 documents-import-error-cmyk-untagged = Файл CMYK без цветового профиля
+documents-import-error-unsupported-color-profile = Неподдерживаемый цветовой профиль
 documents-import-report-clean-title = Отчёт об импорте
 documents-import-report-note-blend-dissolve = Растворение импортировано как Обычный.
 documents-import-report-note-blend-darker-color = Темнее импортировано как Замена тёмным.

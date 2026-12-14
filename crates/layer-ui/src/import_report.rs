@@ -19,6 +19,7 @@ pub const PSD_ERROR_PLACE_NO_IMAGE: &str = "capy:psd:place-no-image";
 pub const PSD_ERROR_TOO_LARGE: &str = "capy:psd:too-large";
 pub const PSD_ERROR_DAMAGED: &str = "capy:psd:damaged";
 pub const PSD_ERROR_CMYK_UNTAGGED: &str = "capy:psd:cmyk-untagged";
+pub const PSD_ERROR_UNSUPPORTED_COLOR_PROFILE: &str = "capy:psd:unsupported-color-profile";
 pub const PSD_ERROR_WORKER_UNAVAILABLE: &str = "capy:psd:worker-unavailable";
 
 pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> String {
@@ -32,11 +33,13 @@ pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> 
             layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into()
         }
         layer_psd::PsdImportError::UntaggedCmyk => PSD_ERROR_CMYK_UNTAGGED.into(),
+        layer_psd::PsdImportError::UnsupportedColorProfile(_) => {
+            PSD_ERROR_UNSUPPORTED_COLOR_PROFILE.into()
+        }
         layer_psd::PsdImportError::NotPsd
         | layer_psd::PsdImportError::Parse(_)
         | layer_psd::PsdImportError::UnsupportedDepth(_)
         | layer_psd::PsdImportError::UnsupportedColorMode(_)
-        | layer_psd::PsdImportError::UnsupportedColorProfile(_)
         | layer_psd::PsdImportError::NoMergedImage
         | layer_psd::PsdImportError::DocumentValidation(_)
         | layer_psd::PsdImportError::Io(_) => PSD_ERROR_DAMAGED.into(),
@@ -49,6 +52,9 @@ pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
         PSD_ERROR_TOO_LARGE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_TOO_LARGE),
         PSD_ERROR_DAMAGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_DAMAGED),
         PSD_ERROR_CMYK_UNTAGGED => Some(MessageId::DOCUMENTS_IMPORT_ERROR_CMYK_UNTAGGED),
+        PSD_ERROR_UNSUPPORTED_COLOR_PROFILE => {
+            Some(MessageId::DOCUMENTS_IMPORT_ERROR_UNSUPPORTED_COLOR_PROFILE)
+        }
         PSD_ERROR_WORKER_UNAVAILABLE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE),
         _ => None,
     }
@@ -1236,6 +1242,15 @@ mod tests {
         )
         .unwrap_or_else(|e| panic!("PSD place with saved image failed: {e}"));
         assert!(matches!(placed, ImportOutcome::Editable(_)));
+    }
+
+    #[test]
+    fn an_unsupported_color_profile_is_not_reported_as_a_damaged_file() {
+        let en = Localizer::shared(UiLanguage::English);
+        let err = layer_psd::PsdImportError::UnsupportedColorProfile("non-RGB".into());
+        for place in [false, true] {
+            assert_eq!(localize_psd_error(encode_psd_import_error(&err, place), &en), "Unsupported color profile");
+        }
     }
 
     #[test]

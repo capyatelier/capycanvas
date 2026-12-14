@@ -465,6 +465,7 @@ documents-import-extra-reference-layers = { $count } cài đặt lớp tham chi�
 documents-import-error-too-large = Quá lớn đối với thiết bị này
 documents-import-error-damaged = Tệp bị hỏng
 documents-import-error-cmyk-untagged = Tệp CMYK không có cấu hình màu
+documents-import-error-unsupported-color-profile = Cấu hình màu không được hỗ trợ
 documents-import-report-clean-title = Báo cáo nhập
 documents-import-report-note-blend-dissolve = Dissolve đã được nhập thành Thường.
 documents-import-report-note-blend-darker-color = Darker Color đã được nhập thành Làm tối.

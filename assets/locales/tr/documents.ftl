@@ -465,6 +465,7 @@ documents-import-extra-reference-layers = { $count } referans katman ayarı
 documents-import-error-too-large = Bu aygıt için çok büyük
 documents-import-error-damaged = Dosya hasarlı
 documents-import-error-cmyk-untagged = Renk profili olmayan CMYK dosyası
+documents-import-error-unsupported-color-profile = Desteklenmeyen renk profili
 documents-import-report-clean-title = İçe Aktarma Raporu
 documents-import-report-note-blend-dissolve = Erit, Normal olarak içe aktarıldı.
 documents-import-report-note-blend-darker-color = Daha Koyu Renk, Koyulaştır olarak içe aktarıldı.

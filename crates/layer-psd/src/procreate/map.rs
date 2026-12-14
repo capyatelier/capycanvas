@@ -12,7 +12,7 @@ use crate::{
     },
     report::SavedComposite,
 };
-use layer_core::color::{ColorProfile, RgbSpace};
+use layer_core::color::{ColorProfile, ProfileChannels, RgbSpace};
 use psd_format::{
     BlendMode, BlendingRanges, ColorMode, Compression, Descriptor, Header, ImageData, ImageResource,
     LayerFlags, LayerInfo, LayerInfoPlacement, LayerMask, LayerRecord, MaskData, PsdFile, Rect,
@@ -267,13 +267,17 @@ fn background_record(root: &KeyedObject<'_>) -> LayerRecord {
     record("Background color", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, vec![soco])
 }
 
-fn icc_profile(root: &KeyedObject<'_>) -> Option<Vec<u8>> {
-    let profile = root.object("colorProfile")?;
+fn paint_profile(root: &KeyedObject<'_>) -> Result<Option<Vec<u8>>, PsdImportError> {
+    let Some(profile) = root.object("colorProfile") else { return Ok(None) };
     if let Some(icc) = profile.data("SiColorProfileArchiveICCDataKey").filter(|d| !d.is_empty()) {
-        return Some(icc.to_vec());
+        let channels = layer_color::profile_channels(&ColorProfile::Icc(icc.into())).map_err(PsdImportError::UnsupportedColorProfile)?;
+        if channels != ProfileChannels::Rgb {
+            return Err(PsdImportError::UnsupportedColorProfile("Procreate canvas with a non-RGB color profile".into()));
+        }
+        return Ok(Some(icc.to_vec()));
     }
-    profile.string("SiColorProfileArchiveICCNameKey").filter(|name| name.contains("P3"))
-        .and_then(|_| layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).ok())
+    Ok(profile.string("SiColorProfileArchiveICCNameKey").filter(|name| name.contains("P3"))
+        .and_then(|_| layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).ok()))
 }
 
 fn animated(root: &KeyedObject<'_>) -> bool {
@@ -295,6 +299,7 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     let canvas = canvas_of(&root)?;
     let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
     preflight_header(&rgb_header(width, height, 4), limits)?;
+    let paint = paint_profile(&root)?;
     let tree = layer_tree(&root);
     let listed = tree.as_ref().map_or(0, Vec::len);
 
@@ -318,7 +323,7 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
         None => thumbnail_planes(package, input, (width, height), limits, &mut admission, cancelled)?,
         found => found,
     };
-    let file = document_file(&root, (width, height), records, merged.as_ref());
+    let file = document_file(&root, (width, height), paint, records, merged.as_ref());
     Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras, layers_unreadable: tree.is_none() })
 }
 
@@ -340,7 +345,7 @@ fn thumbnail_planes(
     decode_preview_to_planes(png, width, height, limits, admission, cancelled)
 }
 
-fn document_file(root: &KeyedObject<'_>, (width, height): (u32, u32), layers: Vec<LayerRecord>, merged: Option<&(Vec<u8>, bool)>) -> PsdFile {
+fn document_file(root: &KeyedObject<'_>, (width, height): (u32, u32), paint: Option<Vec<u8>>, layers: Vec<LayerRecord>, merged: Option<&(Vec<u8>, bool)>) -> PsdFile {
     let mut resources = Vec::new();
     if let Some(dpi) = root.real("SilicaDocumentArchiveDPIKey").filter(|d| d.is_finite() && *d > 0.0) {
         let fixed = (dpi * 65536.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
@@ -349,7 +354,7 @@ fn document_file(root: &KeyedObject<'_>, (width, height): (u32, u32), layers: Ve
             data: ResolutionInfo { h_res_fixed: fixed, h_res_unit: 1, width_unit: 2, v_res_fixed: fixed, v_res_unit: 1, height_unit: 2 }.to_bytes(),
         });
     }
-    if let Some(icc) = icc_profile(root) {
+    if let Some(icc) = paint {
         resources.push(ImageResource { signature: *b"8BIM", id: res_ids::ICC_PROFILE, name: Vec::new(), data: icc });
     }
     resources.push(ImageResource {
@@ -377,12 +382,13 @@ pub(crate) fn saved_image(package: &Package, input: &mut (impl Read + Seek), lim
     let canvas = canvas_of(&root)?;
     let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
     preflight_header(&rgb_header(width, height, 4), limits)?;
+    let paint = paint_profile(&root)?;
     let mut admission = ClipAdmission::new(budget);
     let Some(merged) = composite_planes(package, input, &root, &canvas, &mut admission, cancelled)? else {
         let png = package.read_named(input, THUMBNAIL_MEMBER, usize::try_from(budget).unwrap_or(usize::MAX))?.ok_or(PsdImportError::NoMergedImage)?;
         return saved_composite_from_png(png, width, height, limits, cancelled);
     };
-    let file = document_file(&root, (width, height), Vec::new(), Some(&merged));
+    let file = document_file(&root, (width, height), paint, Vec::new(), Some(&merged));
     let plan = PsdColorPlan::from_header_and_icc(&file.header, file.resource(res_ids::ICC_PROFILE).map(|r| r.data.as_slice()))?;
     let max_bytes = usize::try_from(limits.project.asset_bytes.min(budget)).unwrap_or(usize::MAX);
     decode_saved_composite(&file, &plan, Some(&merged.0), max_bytes, cancelled)?.ok_or(PsdImportError::NoMergedImage)

@@ -462,6 +462,7 @@ documents-import-extra-reference-layers = การตั้งค่าเล�
 documents-import-error-too-large = ใหญ่เกินไปสำหรับอุปกรณ์นี้
 documents-import-error-damaged = ไฟล์เสียหาย
 documents-import-error-cmyk-untagged = ไฟล์ CMYK ที่ไม่มีโปรไฟล์สี
+documents-import-error-unsupported-color-profile = โปรไฟล์สีที่ไม่รองรับ
 documents-import-report-clean-title = รายงานการนำเข้า
 documents-import-report-note-blend-dissolve = นำเข้า Dissolve เป็นปกติแล้ว
 documents-import-report-note-blend-darker-color = นำเข้า Darker Color เป็นทำให้มืดลงแล้ว

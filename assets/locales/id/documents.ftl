@@ -611,6 +611,7 @@ documents-import-extra-reference-layers = { $count } pengaturan lapisan referens
 documents-import-error-too-large = Terlalu besar untuk perangkat ini
 documents-import-error-damaged = File rusak
 documents-import-error-cmyk-untagged = File CMYK tanpa profil warna
+documents-import-error-unsupported-color-profile = Profil warna tidak didukung
 documents-import-report-clean-title = Laporan Impor
 documents-import-report-note-blend-dissolve = Dissolve diimpor sebagai Normal.
 documents-import-report-note-blend-darker-color = Darker Color diimpor sebagai Darken.

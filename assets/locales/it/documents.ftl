@@ -507,6 +507,7 @@ documents-import-extra-reference-layers = { $count ->
 documents-import-error-too-large = Troppo grande per questo dispositivo
 documents-import-error-damaged = Il file è danneggiato
 documents-import-error-cmyk-untagged = File CMYK senza profilo colore
+documents-import-error-unsupported-color-profile = Profilo colore non supportato
 documents-import-report-clean-title = Rapporto di importazione
 documents-import-report-note-blend-dissolve = Dissolvi è stato importato come Normale.
 documents-import-report-note-blend-darker-color = Colore più scuro è stato importato come Scurisci.

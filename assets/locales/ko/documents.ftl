@@ -466,6 +466,7 @@ documents-import-extra-reference-layers = 참조 레이어 설정 { $count }개
 documents-import-error-too-large = 이 기기에서 열기에는 너무 큽니다
 documents-import-error-damaged = 파일이 손상되었습니다
 documents-import-error-cmyk-untagged = 색상 프로필이 없는 CMYK 파일
+documents-import-error-unsupported-color-profile = 지원되지 않는 색상 프로필
 documents-import-report-clean-title = 가져오기 보고서
 documents-import-report-note-blend-dissolve = 디졸브가 표준으로 가져와졌습니다.
 documents-import-report-note-blend-darker-color = 어두운 색상이 어둡게 하기로 가져와졌습니다.

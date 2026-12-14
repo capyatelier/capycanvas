@@ -510,6 +510,7 @@ documents-import-extra-reference-layers = { $count ->
 documents-import-error-too-large = Zu groß für dieses Gerät
 documents-import-error-damaged = Die Datei ist beschädigt
 documents-import-error-cmyk-untagged = CMYK-Datei ohne Farbprofil
+documents-import-error-unsupported-color-profile = Nicht unterstütztes Farbprofil
 documents-import-report-clean-title = Importbericht
 documents-import-report-note-blend-dissolve = Sprenkeln wurde als Normal importiert.
 documents-import-report-note-blend-darker-color = Dunklere Farbe wurde als Abdunkeln importiert.

@@ -466,6 +466,7 @@ documents-import-extra-reference-layers = 参照レイヤー設定 { $count }
 documents-import-error-too-large = このデバイスには大きすぎます
 documents-import-error-damaged = ファイルが破損しています
 documents-import-error-cmyk-untagged = カラープロファイルのない CMYK ファイル
+documents-import-error-unsupported-color-profile = 対応していないカラープロファイル
 documents-import-report-clean-title = 読み込みレポート
 documents-import-report-note-blend-dissolve = ディザ合成は通常として読み込まれました。
 documents-import-report-note-blend-darker-color = カラー比較（暗）は比較（暗）として読み込まれました。

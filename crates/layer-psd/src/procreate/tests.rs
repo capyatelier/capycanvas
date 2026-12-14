@@ -5,7 +5,7 @@ use super::{
 };
 use crate::{
     PsdImportError, PsdImportLimits, ReportKind, SavedComposite, SubstitutedBlend, import_psd_bytes, import_psd_flattened_image,
-    import_psd_flattened_image_from_reader, plist::Value, tests::sample_paint_rgba,
+    import_psd_flattened_image_from_reader, plist::Value, tests::{sample_paint_rgba, synthetic_cmyk_icc},
 };
 use layer_core::{LayerBlend, Occurrence, authored::{Attachment, OccurrenceContent}, color::RgbSpace};
 use std::sync::atomic::AtomicBool;
@@ -196,6 +196,17 @@ fn a_display_p3_canvas_imports_in_display_p3() {
         assert_eq!(saved.color.space, RgbSpace::DisplayP3);
         assert_eq!(saved_rgba(&saved, 4, 4), [255, 0, 0, 255]);
     }
+}
+
+#[test]
+fn a_cmyk_canvas_profile_is_refused_as_an_unsupported_profile() {
+    let mut document = doc((8, 8), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [255, 0, 0, 255])]))]);
+    document.objects = vec![("colorProfile", vec![("SiColorProfileArchiveICCDataKey", Value::Data(synthetic_cmyk_icc()))])];
+    document.composite = Some(vec![solid_tile(0, 0, (8, 8), [255, 0, 0, 255])]);
+    let bytes = procreate_file(&document);
+    let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
+    assert!(matches!(import_psd_bytes(&bytes, "Proof.procreate", &limits, &cancel), Err(PsdImportError::UnsupportedColorProfile(_))));
+    assert!(matches!(import_psd_flattened_image(&bytes, &limits, &cancel), Err(PsdImportError::UnsupportedColorProfile(_))));
 }
 
 #[test]
