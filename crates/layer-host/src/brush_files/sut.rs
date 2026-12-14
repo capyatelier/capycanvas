@@ -787,6 +787,39 @@ pub fn read_sut(
             settings.remove("size_jitter");
             settings.insert("size@random".into(), 1.0 - least as f32 / 100.0);
         }
+        let random_floor = |column: &str, off_means_full: bool, allowed: std::ops::RangeInclusive<i32>| {
+            blob(column).and_then(random_minimum).and_then(|(on, least)| match on {
+                0 if off_means_full => Some(100.0),
+                BY_CHANCE if allowed.contains(&least) => Some(f64::from(least)),
+                _ => None,
+            })
+        };
+        let separate_particles = (num("brushusespray") == Some(1.0) && num("brushribbon") == Some(0.0)
+            && settings.get("taper") == Some(&(TaperMode::Off as u8 as f32))
+            && num("brushspraysizesyncbrushsize").is_none_or(|v| v == 0.0)
+            && ["brushsizeunit", "brushspraysizeunit", "brushautointervaltype", "brushsprayusefixedpoint", "brushadjustflowbyinterval"].into_iter().all(|k| num(k) == Some(0.0)))
+            .then(|| {
+                let pixels = |column: &str| num(column).filter(|v| (0.5..=2048.0).contains(v));
+                let (width, particle) = (pixels("brushsize")?, pixels("brushspraysize")?);
+                let (smallest, narrowest) = (random_floor("brushspraysizeeffector", false, 1..=99)?, random_floor("brushsizeeffector", true, 0..=100)?);
+                let interval = num("brushinterval")?;
+                let span = particle * (100.0 + smallest);
+                let size = span / 200.0;
+                let (reach, swing, spacing) = (100.0 * width / span, width * (100.0 - narrowest) / span, 2.0 * interval / (100.0 + smallest));
+                (size >= 0.5 && [interval / 100.0, spacing].iter().all(|v| (0.005..=10.0).contains(v)) && reach <= f64::from(MAX_BRUSH_SCATTER_DIAMETERS) && swing <= 2.0)
+                    .then(|| [size, (100.0 - smallest) / (100.0 + smallest), spacing, width * narrowest / span, swing / 2.0].map(|v| v as f32))
+            })
+            .flatten();
+        if let Some([size, jitter, spacing, across, swing]) = separate_particles {
+            settings.insert("size".into(), size);
+            settings.insert("size_jitter".into(), jitter);
+            settings.insert("spacing".into(), spacing);
+            settings.remove("scatter_along");
+            settings.insert("scatter_across".into(), across);
+            if swing > 0.0 {
+                settings.insert("scatter_across@random".into(), swing);
+            }
+        }
         if num("brushusewatercolor").is_some_and(|v| v != 0.0) {
             let amt = num("brushmixcolor").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);
             let ext = num("brushmixcolorextension").map_or(0.5, |v| (v / 100.0).clamp(0.0, 1.0) as f32);

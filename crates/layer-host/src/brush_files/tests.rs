@@ -1222,6 +1222,51 @@ fn clip_studio_random_spray_directions_keep_their_range() {
 }
 
 #[test]
+fn clip_studio_spray_particles_keep_their_own_size_inside_the_spray_width() {
+    let random = |on: u32, least: u32| SqlValue::Blob(make_effector(on, [0, 0, 0, least], &[]));
+    let rows = [
+        ("Split", 120.0, 0, random(0x80, 75), SqlValue::Null),
+        ("Edge", 750.0, 0, random(0x80, 84), SqlValue::Null),
+        ("Past", 750.0, 0, random(0x80, 83), SqlValue::Null),
+        ("Stale", 120.0, 0, random(0, 78), SqlValue::Null),
+        ("Linked", 120.0, 1, random(0x80, 75), SqlValue::Null),
+        ("Pressure", 120.0, 0, random(0x90, 75), SqlValue::Null),
+        ("Wide", 2000.0, 0, random(0x80, 75), SqlValue::Null),
+        ("Thick", 120.0, 0, random(0x80, 75), random(0x80, 50)),
+    ];
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushSizeUnit INTEGER, BrushUseSpray INTEGER, BrushRibbon INTEGER, BrushSpraySize REAL, BrushSpraySizeUnit INTEGER, BrushSpraySizeSyncBrushSize INTEGER, \
+             BrushAutoIntervalType INTEGER, BrushSprayUseFixedPoint INTEGER, BrushAdjustFlowByInterval INTEGER, BrushInterval REAL, BrushUseIn INTEGER, BrushUseOut INTEGER, \
+             BrushSpraySizeEffector BLOB, BrushSizeEffector BLOB, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushThicknessEffector BLOB)",
+            rows.iter().zip(1..).map(|(row, id)| vec![
+                SqlValue::Int(id), SqlValue::Real(row.1), SqlValue::Int(0), SqlValue::Int(1), SqlValue::Int(0), SqlValue::Real(40.0), SqlValue::Int(0), SqlValue::Int(row.2),
+                SqlValue::Int(0), SqlValue::Int(0), SqlValue::Int(0), SqlValue::Real(25.0), SqlValue::Int(0), SqlValue::Int(0),
+                random(0x80, 50), row.3.clone(), SqlValue::Real(100.0), SqlValue::Int(1), row.4.clone(),
+            ]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "spray.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let spray = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        ["size", "size_jitter", "spacing", "scatter_across", "scatter_across@random", "scatter_along"]
+            .map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
+    };
+    assert_eq!(spray("Split"), [Some(30.0), Some(0.333), Some(0.333), Some(1.5), Some(0.25), None]);
+    assert_eq!(spray("Stale"), [Some(30.0), Some(0.333), Some(0.333), Some(2.0), None, None]);
+    assert_eq!(spray("Edge"), [Some(30.0), Some(0.333), Some(0.333), Some(10.5), Some(1.0), None]);
+    assert_eq!(spray("Past")[0], Some(40.0));
+    assert_eq!(spray("Linked")[0], Some(48.0));
+    assert_eq!(spray("Pressure")[0], Some(40.0));
+    assert_eq!(spray("Wide")[0], Some(40.0));
+    assert_eq!(spray("Thick"), spray("Split"));
+    let thick = read.manifest.brushes.iter().find(|b| b.name == "Thick").unwrap();
+    assert_eq!((thick.settings.get("roundness"), curve_keys(thick)), (Some(&0.5), vec!["roundness@random"]));
+}
+
+#[test]
 fn clip_studio_ends_that_change_nothing_do_not_taper() {
     let rising = make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]);
     let nothing = make_taper_targets(&[(1001, 0, 100), (112, 0, 100)]);
