@@ -577,6 +577,7 @@ pub struct UiRenderer {
     texture_generation: u64,
     window_clip_px: [f32; 3],
     clips_window: bool,
+    glass_fallback_weight: f32,
     total_allocs: u64,
 }
 
@@ -754,6 +755,7 @@ impl UiRenderer {
             texture_generation: 0,
             window_clip_px: [0.0; 3],
             clips_window: true,
+            glass_fallback_weight: 0.0,
             total_allocs: 0,
         }
     }
@@ -1049,6 +1051,7 @@ impl UiRenderer {
         resolved_clip: ResolvedClip,
         target_extent: [u32; 2],
         damage_cull: Option<PixelRect>,
+        replace: bool,
     ) {
         let is_circle = shape == ShapeKind::Circle;
         let clamped_r = Radii(r_px).clamped(px_bounds.width, px_bounds.height).0;
@@ -1065,7 +1068,8 @@ impl UiRenderer {
             ResolvedClip::Rounded(cr, cr_r, _) => (cr, cr_r, [0.0; 4]),
         };
 
-        if !has_border
+        if !replace
+            && !has_border
             && max_r <= 0.0
             && is_int_rect(px_bounds)
             && !matches!(resolved_clip, ResolvedClip::Rounded(_, _, _))
@@ -1122,6 +1126,7 @@ impl UiRenderer {
             12.0,
             512.0,
         )
+        .filter(|_| !replace)
         .and_then(|inner| resolved_clip.clip_inner_box(inner))
         .filter(|inner| {
             let iw = inner[2] - inner[0];
@@ -1167,7 +1172,8 @@ impl UiRenderer {
                 draw_rect: [0.0; 4],
                 aabb_clip,
             });
-            self.push_batch(PipelineKind::QuadSdf, 0, start, 1, px_rect);
+            let pipe = if replace { PipelineKind::QuadSdfReplace } else { PipelineKind::QuadSdf };
+            self.push_batch(pipe, 0, start, 1, px_rect);
         }
     }
 
@@ -1898,6 +1904,7 @@ impl UiRenderer {
         self.resolved_clips.clear();
         self.merged_batch_count = 0;
         self.batches.clear();
+        self.glass_fallback_weight = tx.display_list.glass_fallback_weight;
 
         let scale = tx.display_list.scale.max(0.1);
         let clip_count = tx.clips.len();
@@ -2078,6 +2085,7 @@ impl UiRenderer {
                         resolved_clip,
                         target_extent,
                         damage_cull,
+                        false,
                     );
                 }
 
@@ -2125,7 +2133,7 @@ impl UiRenderer {
                     step_area_spans(bounds, heights, visible, |span, coverage| {
                         let fill = [color[0], color[1], color[2], alpha * coverage];
                         self.emit_quad_cmd(cmd_idx, span, [0.; 4], 0., ShapeKind::Squircle, fill,
-                            [0.; 4], clip, target_extent, damage_cull);
+                            [0.; 4], clip, target_extent, damage_cull, false);
                     });
                 }
 
@@ -2316,12 +2324,15 @@ impl UiRenderer {
                     let sample_backdrop = sample_glass_backdrop;
                     let blur_mode = if sample_backdrop { 1.0 } else { 0.0 };
                     let delegated = contrast.is_some() && !sample_backdrop && !owns_blur_without_plane(tx, cmd);
-                    let delegated_tint = scale_alpha(*tint, tx.display_list.glass_fallback_weight);
+                    let weight = tx.display_list.glass_fallback_weight;
+                    let replace = delegated && !backdrop_pass && opacity >= 0.999 && weight > 0.0 && weight < 1.0
+                        && tint[3] >= 0.999 && (bw_px <= 0.0 || border_color[3] <= 0.0);
+                    let delegated_tint = if replace { *tint } else { scale_alpha(*tint, weight) };
                     let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) }
                         else if delegated { (&delegated_tint, border_color) } else { (tint, border_color) };
                     let (contrast, contrast_options) = contrast.map_or(([0.0; 4], [0.0; 4]), |c| (c.rule(), c.options()));
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
-                        let fill_rgba = scale_alpha(*tint, opacity);
+                        let fill_rgba = if replace { [tint[0], tint[1], tint[2], 1.0] } else { scale_alpha(*tint, opacity) };
                         let border_rgba = scale_alpha(*border_color, opacity);
                         if has_neg {
                             let bw = bw_px.max(0.0);
@@ -2340,7 +2351,12 @@ impl UiRenderer {
                             ) else {
                                 continue;
                             };
-                            let _ = self.pipelines.ensure_lazy(device, LazyKind::Concave);
+                            let (lazy, pipe) = if replace {
+                                (LazyKind::ConcaveReplace, PipelineKind::ConcaveReplace)
+                            } else {
+                                (LazyKind::Concave, PipelineKind::Concave)
+                            };
+                            let _ = self.pipelines.ensure_lazy(device, lazy);
                             let start = self.concaves.push_one(ConcaveInstance {
                                 bounds: px_bounds.to_array(),
                                 radii: r_px,
@@ -2350,8 +2366,11 @@ impl UiRenderer {
                                 clip_radii,
                                 params: [bw, f32::from(is_circle), 1.0, 0.0],
                             });
-                            self.push_batch(PipelineKind::Concave, 0, start, 1, px_rect);
+                            self.push_batch(pipe, 0, start, 1, px_rect);
                         } else {
+                            if replace {
+                                let _ = self.pipelines.ensure_lazy(device, LazyKind::QuadSdfReplace);
+                            }
                             self.emit_quad_cmd(
                                 cmd_idx,
                                 px_bounds,
@@ -2363,6 +2382,7 @@ impl UiRenderer {
                                 resolved_clip,
                                 target_extent,
                                 damage_cull,
+                                replace,
                             );
                         }
                         continue;
@@ -3067,14 +3087,14 @@ impl UiRenderer {
         for idx in 0..self.merged_batch_count {
             let batch = &self.merged_batches[idx];
             let (start, count) = match batch.pipeline {
-                PipelineKind::QuadSdf | PipelineKind::QuadHollow | PipelineKind::QuadSolid | PipelineKind::QuadSolidOpaque => {
+                PipelineKind::QuadSdf | PipelineKind::QuadSdfReplace | PipelineKind::QuadHollow | PipelineKind::QuadSolid | PipelineKind::QuadSolidOpaque => {
                     self.quads.compact(&batch.slices)
                 }
                 PipelineKind::ShadowSdf => self.shadows.compact(&batch.slices),
                 PipelineKind::Glass | PipelineKind::GlassHollow | PipelineKind::GlassInterior => self.glasses.compact(&batch.slices),
                 PipelineKind::Fill => self.fills.compact(&batch.slices),
                 PipelineKind::Stroke | PipelineKind::GlassArc => self.strokes.compact(&batch.slices),
-                PipelineKind::Concave => self.concaves.compact(&batch.slices),
+                PipelineKind::Concave | PipelineKind::ConcaveReplace => self.concaves.compact(&batch.slices),
                 PipelineKind::Polyline => self.capsules.compact(&batch.slices),
                 PipelineKind::Glyph | PipelineKind::ShadowBlit => self.glyphs.compact(&batch.slices),
                 PipelineKind::Image | PipelineKind::CachedLayer => self.images.compact(&batch.slices),
@@ -3239,6 +3259,8 @@ impl UiRenderer {
                     PipelineKind::Concave => 12,
                     PipelineKind::Polyline => 13,
                     PipelineKind::GlassArc => 14,
+                    PipelineKind::QuadSdfReplace => 15,
+                    PipelineKind::ConcaveReplace => 16,
                     PipelineKind::CustomDirect(_) => unreachable!(),
                 };
                 let is_glass = matches!(
@@ -3270,6 +3292,8 @@ impl UiRenderer {
                             .pipelines
                             .lazy(LazyKind::Polyline)
                             .map(|p| (p, self.capsules.bind_group(), None)),
+                        15 => self.pipelines.lazy(LazyKind::QuadSdfReplace).map(|p| (p, self.quads.bind_group(), None)),
+                        16 => self.pipelines.lazy(LazyKind::ConcaveReplace).map(|p| (p, self.concaves.bind_group(), None)),
                         _ => self.pipelines.lazy(LazyKind::GlassArc).map(|p| {
                             (p, self.strokes.bind_group(), None)
                         }),
@@ -3279,6 +3303,10 @@ impl UiRenderer {
                     active_pipeline = Some(pipe_id);
                     active_texture = None;
                     pass.set_pipeline(pipeline);
+                    if matches!(pipe_id, 15 | 16) {
+                        let w = f64::from(self.glass_fallback_weight);
+                        pass.set_blend_constant(wgpu::Color { r: w, g: w, b: w, a: w });
+                    }
                     pass.set_bind_group(1, inst_bg, &[]);
                     if let Some(bg2) = extra_bg {
                         pass.set_bind_group(2, bg2, &[]);

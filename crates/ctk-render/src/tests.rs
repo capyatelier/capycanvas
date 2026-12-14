@@ -2776,6 +2776,73 @@ fn still_contrast_glass_fallback_weight_cross_fades_and_rebuilds_ui_backdrop() {
     assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1 + 1);
     driver.render(&device, &queue, &view, extent, 1, Some(backdrop), Some(&elevated(0.0)));
     assert_eq!(driver.renderer.ui_backdrop_rebuild_count(), r1 + 2);
+
+    let stack_scene = |panel: [f32; 4], strip: [f32; 4]| {
+        let mut list = DisplayList::new(Size::new(96., 96.), 1.);
+        list.glass_fallback_weight = 0.5;
+        let part = |rect, radii, tint| DrawCmd::GlassPanel {
+            rect, radii, shape: ShapeKind::Squircle, tint, border_color: [0.; 4], border_width: 0.,
+            mode: GlassMode::StillContentBlur, transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: Some(rule),
+        };
+        list.push(part(Rect::new(8., 45., 80., 43.), Radii::uniform(8.), panel));
+        list.push(part(Rect::new(20., 16., 68., 30.), Radii::new(0., 8., 0., 0.), strip));
+        list.push(part(Rect::new(8., 16., 44., 30.), Radii::new(8., 8., 0., 0.), panel));
+        list.push(part(Rect::new(51., 39., 7., 7.), Radii::new(0., -6., 0., 0.), panel));
+        empty_tx(list, ClipTree::new())
+    };
+    let composite = |chrome: [u8; 4], presenter: [u8; 3]| -> [u8; 3] {
+        let inv_a = 1.0 - f32::from(chrome[3]) / 255.0;
+        std::array::from_fn(|i| (f32::from(chrome[i]) + f32::from(presenter[i]) * inv_a).round().clamp(0., 255.) as u8)
+    };
+    let mix_half = |top: [u8; 3], presenter: [u8; 3]| -> [u8; 3] {
+        std::array::from_fn(|i| ((f32::from(top[i]) + f32::from(presenter[i])) * 0.5).round() as u8)
+    };
+    let rgb_f = |c: [u8; 3]| [f32::from(c[0]) / 255., f32::from(c[1]) / 255., f32::from(c[2]) / 255., 1.];
+    for (theme, panel, strip, presenter) in [
+        ("light", [237, 237, 237], [210, 210, 210], [248, 244, 236]),
+        ("light-dark-canvas", [237, 237, 237], [210, 210, 210], [40, 80, 140]),
+        ("dark", [42, 42, 45], [56, 56, 60], [220, 210, 200]),
+    ] {
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&stack_scene(rgb_f(panel), rgb_f(strip))));
+        let px = readback_rgba8(&device, &queue, &texture, extent);
+        for (label, (x, y), top) in [
+            ("body", (40, 66), panel),
+            ("strip", (70, 30), strip),
+            ("strip-body-seam", (70, 45), strip),
+            ("tab-only", (14, 30), panel),
+            ("tab-over-strip", (36, 30), panel),
+            ("tab-body-seam", (36, 45), panel),
+            ("foot-over-strip", (52, 44), panel),
+            ("foot-over-seam", (52, 45), panel),
+        ] {
+            let chrome = px_at(&px, extent[0], x, y);
+            let got = composite(chrome, presenter);
+            let want = mix_half(top, presenter);
+            assert!(
+                got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2),
+                "{theme} {label} chrome={chrome:?} composite={got:?}, want {want:?}"
+            );
+        }
+        assert!(px_at(&px, extent[0], 52, 43)[3].abs_diff(128) <= 2, "{theme} foot-aa-edge");
+    }
+
+    let srgb_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("srgb dissolve stack target"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let srgb_view = srgb_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let srgb_renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8UnormSrgb, SurfaceColorSpace::Srgb, None);
+    let mut srgb_driver = CompositorDriver::new(&device, &queue, srgb_renderer);
+    srgb_driver.render(&device, &queue, &srgb_view, extent, 0, Some(backdrop), Some(&stack_scene(rgb_f([237, 237, 237]), rgb_f([210, 210, 210]))));
+    let srgb_px = readback_rgba8(&device, &queue, &srgb_tex, extent);
+    for (label, (x, y)) in [("tab-only", (14, 30)), ("tab-over-strip", (36, 30)), ("foot-over-strip", (52, 44))] {
+        let got = px_at(&srgb_px, extent[0], x, y);
+        assert!(got.iter().zip([175, 175, 175, 128]).all(|(g, w)| g.abs_diff(w) <= 2), "srgb {label}: {got:?}");
+    }
 }
 
 #[test]

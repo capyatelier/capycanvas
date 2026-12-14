@@ -31,6 +31,7 @@ pub enum SurfaceColorSpace {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineKind {
     QuadSdf,
+    QuadSdfReplace,
     QuadHollow,
     QuadSolid,
     QuadSolidOpaque,
@@ -43,6 +44,7 @@ pub(crate) enum PipelineKind {
     Fill,
     Stroke,
     Concave,
+    ConcaveReplace,
     Polyline,
     Glyph,
     Image,
@@ -1825,6 +1827,16 @@ fn fs_combine(@builtin(position) p: vec4<f32>) -> @location(0) vec4<f32> {
 }
 "#;
 
+const REPLACE_WEIGHTED_COMPONENT: wgpu::BlendComponent = wgpu::BlendComponent {
+    src_factor: wgpu::BlendFactor::Constant,
+    dst_factor: wgpu::BlendFactor::OneMinusSrcAlpha,
+    operation: wgpu::BlendOperation::Add,
+};
+const REPLACE_WEIGHTED_BLEND: wgpu::BlendState = wgpu::BlendState {
+    color: REPLACE_WEIGHTED_COMPONENT,
+    alpha: REPLACE_WEIGHTED_COMPONENT,
+};
+
 #[derive(Clone, Copy)]
 pub(crate) enum LazyKind {
     ShadowSdf = 0,
@@ -1833,17 +1845,35 @@ pub(crate) enum LazyKind {
     Concave = 3,
     Polyline = 4,
     GlassArc = 5,
+    ConcaveReplace = 6,
+    QuadSdfReplace = 7,
 }
 
 impl LazyKind {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 8] = [
         Self::ShadowSdf,
         Self::Fill,
         Self::Stroke,
         Self::Concave,
         Self::Polyline,
         Self::GlassArc,
+        Self::ConcaveReplace,
+        Self::QuadSdfReplace,
     ];
+
+    fn meta(self) -> (&'static str, &'static str, wgpu::BlendState) {
+        let premul = wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING;
+        match self {
+            Self::ShadowSdf => ("ui shadow_sdf", SHADOW_SDF_WGSL, premul),
+            Self::Fill => ("ui fill", FILL_WGSL, premul),
+            Self::Stroke => ("ui stroke", STROKE_WGSL, premul),
+            Self::Concave => ("ui concave", CONCAVE_WGSL, premul),
+            Self::Polyline => ("ui polyline", POLYLINE_WGSL, premul),
+            Self::GlassArc => ("ui glass_arc", GLASS_ARC_WGSL, premul),
+            Self::ConcaveReplace => ("ui concave_replace", CONCAVE_WGSL, REPLACE_WEIGHTED_BLEND),
+            Self::QuadSdfReplace => ("ui quad_sdf_replace", QUAD_SDF_WGSL, REPLACE_WEIGHTED_BLEND),
+        }
+    }
 }
 
 struct LazyPipelineSpec<'a> {
@@ -1852,6 +1882,7 @@ struct LazyPipelineSpec<'a> {
     label: &'static str,
     body: &'static str,
     format: wgpu::TextureFormat,
+    blend: wgpu::BlendState,
     cache: Option<&'a wgpu::PipelineCache>,
     host: &'a PipelineHost,
 }
@@ -1866,25 +1897,21 @@ impl LazyPipeline {
     fn get(&self) -> Option<&wgpu::RenderPipeline> { self.slot.get() }
 
     fn ensure(&self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> Option<&wgpu::RenderPipeline> {
-        self.slot.ensure(spec.host, || compile_premul_pipeline(device, spec))
+        self.slot.ensure(spec.host, || compile_lazy_pipeline(device, spec))
     }
 
-    fn enqueue_prewarm(&mut self, device: &wgpu::Device, spec: LazyPipelineSpec<'_>, queue: &mut PrewarmQueue) {
-        if self.prewarm_queued || self.slot.get().is_some() { return; }
-        self.prewarm_queued = true;
-        {
-            let (device, layout, prelude, host) = (device.clone(), spec.layout.clone(), Arc::clone(spec.shader_prelude), spec.host.clone());
-            let (label, body, format, cache) = (spec.label, spec.body, spec.format, spec.cache.cloned());
-            let weak = Arc::downgrade(&self.slot);
-            queue.push(move || {
-                let Some(slot) = weak.upgrade() else { return };
-                let _ = slot.ensure(&host, || {
-                    compile_premul_pipeline(&device, LazyPipelineSpec {
-                        layout: &layout, shader_prelude: &prelude, label, body, format, cache: cache.as_ref(), host: &host,
-                    })
-                });
+    fn enqueue_prewarm(slot: &Arc<PipelineSlot>, device: &wgpu::Device, spec: LazyPipelineSpec<'_>, queue: &mut PrewarmQueue) {
+        let (device, layout, prelude, host) = (device.clone(), spec.layout.clone(), Arc::clone(spec.shader_prelude), spec.host.clone());
+        let (label, body, format, blend, cache) = (spec.label, spec.body, spec.format, spec.blend, spec.cache.cloned());
+        let weak = Arc::downgrade(slot);
+        queue.push(move || {
+            let Some(slot) = weak.upgrade() else { return };
+            let _ = slot.ensure(&host, || {
+                compile_lazy_pipeline(&device, LazyPipelineSpec {
+                    layout: &layout, shader_prelude: &prelude, label, body, format, blend, cache: cache.as_ref(), host: &host,
+                })
             });
-        }
+        });
     }
 }
 
@@ -1906,7 +1933,7 @@ pub(crate) struct UiPipelines {
     pub(crate) ui_blur_uniform_layout: wgpu::BindGroupLayout,
     pub(crate) ui_combine_uniform_layout: wgpu::BindGroupLayout,
     eager: Arc<OnceLock<EagerPipelines>>,
-    lazy: [LazyPipeline; 6],
+    lazy: [LazyPipeline; 8],
 }
 
 pub(crate) struct EagerPipelines {
@@ -2178,13 +2205,11 @@ impl UiPipelines {
     }
 
     fn lazy_spec(&self, kind: LazyKind) -> LazyPipelineSpec<'_> {
-        let (layout, label, body) = match kind {
-            LazyKind::ShadowSdf => (&self.layout_storage_only, "ui shadow_sdf", SHADOW_SDF_WGSL),
-            LazyKind::Fill => (&self.layout_fill, "ui fill", FILL_WGSL),
-            LazyKind::Stroke => (&self.layout_storage_only, "ui stroke", STROKE_WGSL),
-            LazyKind::Concave => (&self.layout_storage_only, "ui concave", CONCAVE_WGSL),
-            LazyKind::Polyline => (&self.layout_storage_only, "ui polyline", POLYLINE_WGSL),
-            LazyKind::GlassArc => (&self.layout_textured, "ui glass_arc", GLASS_ARC_WGSL),
+        let (label, body, blend) = kind.meta();
+        let layout = match kind {
+            LazyKind::Fill => &self.layout_fill,
+            LazyKind::GlassArc => &self.layout_textured,
+            _ => &self.layout_storage_only,
         };
         LazyPipelineSpec {
             layout,
@@ -2192,6 +2217,7 @@ impl UiPipelines {
             label,
             body,
             format: self.format,
+            blend,
             cache: self.saved_cache.as_ref(),
             host: &self.host,
         }
@@ -2199,24 +2225,10 @@ impl UiPipelines {
 
     pub(crate) fn enqueue_lazy_prewarms(&mut self, device: &wgpu::Device, queue: &mut PrewarmQueue) {
         for kind in LazyKind::ALL {
-            let (layout, label, body) = match kind {
-                LazyKind::ShadowSdf => (&self.layout_storage_only, "ui shadow_sdf", SHADOW_SDF_WGSL),
-                LazyKind::Fill => (&self.layout_fill, "ui fill", FILL_WGSL),
-                LazyKind::Stroke => (&self.layout_storage_only, "ui stroke", STROKE_WGSL),
-                LazyKind::Concave => (&self.layout_storage_only, "ui concave", CONCAVE_WGSL),
-                LazyKind::Polyline => (&self.layout_storage_only, "ui polyline", POLYLINE_WGSL),
-                LazyKind::GlassArc => (&self.layout_textured, "ui glass_arc", GLASS_ARC_WGSL),
-            };
-            let spec = LazyPipelineSpec {
-                layout,
-                shader_prelude: &self.shader_prelude,
-                label,
-                body,
-                format: self.format,
-                cache: self.saved_cache.as_ref(),
-                host: &self.host,
-            };
-            self.lazy[kind as usize].enqueue_prewarm(device, spec, queue);
+            let idx = kind as usize;
+            if self.lazy[idx].prewarm_queued || self.lazy[idx].get().is_some() { continue; }
+            LazyPipeline::enqueue_prewarm(&self.lazy[idx].slot, device, self.lazy_spec(kind), queue);
+            self.lazy[idx].prewarm_queued = true;
         }
     }
 
@@ -2237,7 +2249,7 @@ impl UiPipelines {
     }
 }
 
-fn compile_premul_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> CompiledPipeline {
+fn compile_lazy_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) -> CompiledPipeline {
     let source = format!("{}\n{}", spec.shader_prelude, spec.body);
     let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
         label: Some(spec.label),
@@ -2252,7 +2264,7 @@ fn compile_premul_pipeline(device: &wgpu::Device, spec: LazyPipelineSpec<'_>) ->
         "vs_main",
         "fs_main",
         spec.format,
-        wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING,
+        spec.blend,
         spec.cache,
     )
 }
