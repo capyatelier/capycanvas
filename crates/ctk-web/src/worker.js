@@ -16,6 +16,9 @@ self.onmessage = async ({data}) => {
         transfer.push(buffer.buffer);
       }
       self.postMessage({id: data.id, meta: output.meta, buffers: output.buffers}, transfer);
+    } else if (data.payload) {
+      const output = bindings.ctk_run_worker_transfer_job(data.job, data.input, data.payload);
+      self.postMessage({id: data.id, output}, [output.buffer]);
     } else {
       const output = bindings.ctk_run_worker_job(data.job, data.input);
       self.postMessage({id: data.id, output}, [output.buffer]);

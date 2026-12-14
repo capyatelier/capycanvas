@@ -4,6 +4,7 @@ use layer_canvas_host::pacing::FrameFeedback;
 use layer_canvas_host::platform::{CanvasPlatform, InkPresentation};
 use layer_canvas_host::surface::{CanvasParent, CanvasSurface, Geometry, LaunchCompletion, OutputScale};
 use ctk_loop::{Outcome, WorkerLane};
+use ctk_web::TransferWorkerLane;
 use layer_color::screen::ScreenColor;
 use layer_core::raster::chunk;
 use layer_render_wgpu::RendererFactory;
@@ -38,7 +39,17 @@ pub fn platform() -> CanvasPlatform {
     }
 }
 
-pub fn install_raster_workers(factory: &RendererFactory, lane: WorkerLane, decode: WorkerLane) {
+fn encode_raster_chunk(meta: Vec<u8>, pixels: js_sys::Uint8Array) -> Result<Vec<u8>, String> {
+    let byte_len = pixels.byte_length() as usize;
+    chunk::encode_packed_with(&meta, byte_len, |offset, dst| {
+        let start = u32::try_from(offset).map_err(|_| "Raster worker offset overflow")?;
+        let end = u32::try_from(offset + dst.len()).map_err(|_| "Raster worker offset overflow")?;
+        pixels.subarray(start, end).copy_to(dst);
+        Ok(())
+    })
+}
+
+pub fn install_raster_workers(factory: &RendererFactory, encode: TransferWorkerLane, decode: WorkerLane) {
     factory.set_renderer_setup(Rc::new(move |renderer| {
         let decode = decode.clone();
         layer_render_wgpu::browser_decode::install(renderer, Rc::new(move |request, buffers| {
@@ -51,9 +62,10 @@ pub fn install_raster_workers(factory: &RendererFactory, lane: WorkerLane, decod
                 }
             })
         }));
-        let lane = lane.clone();
+        let encode = encode.clone();
         renderer.set_browser_raster_encoder(Rc::new(move |bytes, descriptors| {
-            let reply = chunk::encode_request(bytes, &descriptors).map(|request| lane.call(chunk::encode_job, request));
+            let reply = chunk::encode_descriptors(&descriptors)
+                .map(|meta| encode.call(encode_raster_chunk, meta, bytes));
             Box::pin(async move {
                 match reply?.await {
                     Outcome::Done(reply) => chunk::unpack_tiles(&reply, descriptors),

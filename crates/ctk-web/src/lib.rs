@@ -46,7 +46,10 @@ pub use shell::{WebEmbedded, WebPlatform};
 #[cfg(target_arch = "wasm32")]
 pub use launch::{launch, report_panics};
 #[cfg(target_arch = "wasm32")]
-pub use workers::{ctk_run_worker_file_job, ctk_run_worker_job, set_glue_url};
+pub use workers::{
+    TransferCall, TransferWorkerLane, WorkerTransferJob, ctk_run_worker_file_job,
+    ctk_run_worker_job, ctk_run_worker_transfer_job, set_glue_url, transfer_worker_lane,
+};
 
 #[cfg(test)]
 mod tests {

@@ -14,9 +14,15 @@ execFileSync('cargo', ['build', '--locked', '--profile', 'dev-perf', '--target',
   '-p', 'layer-web-gpu', '--example', 'canvas_smoke'], {cwd: root, stdio: 'inherit'});
 execFileSync(process.env.LAYER_WASM_BINDGEN || 'wasm-bindgen', ['--target', 'web', '--out-dir', out,
   join(target, 'wasm32-unknown-unknown/dev-perf/examples/canvas_smoke.wasm')], {stdio: 'inherit'});
-await writeFile(join(out, 'index.html'), `<!doctype html><canvas id="canvas" width="256" height="256"></canvas>
-<script type="module">import init, {draw_stroke} from './canvas_smoke.js';
-window.smoke = init().then(() => draw_stroke(document.getElementById('canvas'), new URL('./canvas_smoke.js', import.meta.url).href));</script>`);
+await writeFile(join(out, 'index.html'), `<!doctype html>
+<canvas id="canvas" width="256" height="256"></canvas>
+<canvas id="chunk-canvas" width="512" height="256"></canvas>
+<script type="module">import init, {draw_stroke, capture_chunk_with_comparison_tail} from './canvas_smoke.js';
+const glue = new URL('./canvas_smoke.js', import.meta.url).href;
+window.smoke = init().then(async () => ({
+  changed: await draw_stroke(document.getElementById('canvas'), glue),
+  chunkTiles: await capture_chunk_with_comparison_tail(document.getElementById('chunk-canvas'), glue),
+}));</script>`);
 
 const types = {'.html': 'text/html', '.js': 'text/javascript', '.wasm': 'application/wasm'};
 const server = createServer(async (request, response) => {
@@ -46,11 +52,12 @@ try {
   const loaded = cdp.once('Page.loadEventFired', 60000);
   await cdp.call('Page.navigate', {url: `http://127.0.0.1:${server.address().port}/`});
   await loaded;
-  const changed = await cdp.evaluate('window.smoke');
+  const {changed, chunkTiles} = await cdp.evaluate('window.smoke');
   assert.deepEqual(cdp.errors, []);
   assert.ok(changed > 100, `the stroke changed ${changed} canvas pixels`);
+  assert.equal(chunkTiles, 2, `the chunk comparison test captured ${chunkTiles} tiles`);
   assert.ok(workers.includes('capy-raster-encode'), `raster tiles were encoded in a worker (workers: ${workers.join(', ') || 'none'})`);
-  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles; Transform flipped it`);
+  console.log(`Canvas smoke: one stroke changed ${changed} canvas pixels; a worker encoded its tiles; Transform flipped it; ${chunkTiles}-tile chunk with comparison tail matched known pattern bytes`);
 } finally {
   await cdp.close();
   server.close();

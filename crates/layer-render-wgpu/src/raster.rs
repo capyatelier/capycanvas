@@ -158,15 +158,15 @@ impl Drop for CaptureWorker {
 }
 
 struct Entry {
-    #[cfg(not(target_arch = "wasm32"))]
     offset: u64,
     size: u64,
     descriptor: PixelDescriptor,
     tile: RasterTile,
-    comparison:Option<(u64,crate::native_tiles::comparison::CanonicalReadback)>,
+    comparison: Option<(u64, crate::native_tiles::comparison::CanonicalReadback)>,
 }
 struct Chunk {
     buffer: wgpu::Buffer,
+    used: u64,
     entries: Vec<Entry>,
     loss: std::sync::Arc<crate::pipeline_device::DeviceLoss>,
     #[cfg(not(target_arch = "wasm32"))]
@@ -175,25 +175,75 @@ struct Chunk {
     ready: futures_channel::oneshot::Receiver<Result<(), RasterFailure>>,
 }
 impl Chunk {
-    fn map(device:&PipelineDevice,buffer: wgpu::Buffer, entries: Vec<Entry>) -> Self {
+    fn used_bytes(entries: &[Entry]) -> u64 {
+        entries
+            .iter()
+            .fold(0u64, |used, entry| {
+                let pixel_end = entry.offset.saturating_add(entry.size);
+                let comparison_end = entry.comparison.as_ref().map_or(0, |(offset, _)| {
+                    offset.saturating_add(crate::native_tiles::comparison::RESULT_BYTES)
+                });
+                used.max(pixel_end).max(comparison_end)
+            })
+            .next_multiple_of(wgpu::COPY_BUFFER_ALIGNMENT)
+    }
+    #[cfg(any(test, target_arch = "wasm32"))]
+    fn pixel_bytes(entries: &[Entry]) -> Result<u64, String> {
+        let mut offset = 0u64;
+        for entry in entries {
+            if entry.offset != offset {
+                return Err("Raster capture entries are not contiguous".into());
+            }
+            offset = offset.checked_add(entry.size).ok_or("Raster capture size overflow")?;
+        }
+        Ok(offset)
+    }
+    fn map(device: &PipelineDevice, buffer: wgpu::Buffer, entries: Vec<Entry>) -> Self {
         #[cfg(not(target_arch = "wasm32"))]
         let (tx, ready) = mpsc::channel();
         #[cfg(target_arch = "wasm32")]
         let (tx, ready) = futures_channel::oneshot::channel();
-        let loss=device.loss().clone();
-        buffer
-            .slice(..)
-            .map_async(wgpu::MapMode::Read, {let loss=loss.clone();let callback=move |result:Result<(),wgpu::BufferAsyncError>| {
-                let _ = tx.send(result.map_err(|e| cause_of(&loss,e.to_string())));
-            }; #[cfg(not(target_arch="wasm32"))] let callback=device.callback(callback);callback});
-        device.request_poll();
-        Self {buffer,entries,loss,ready}
+        let loss = device.loss().clone();
+        let used = Self::used_bytes(&entries);
+        if used == 0 {
+            let _ = tx.send(Ok(()));
+        } else {
+            buffer.slice(..used).map_async(wgpu::MapMode::Read, {
+                let loss = loss.clone();
+                let callback = move |result: Result<(), wgpu::BufferAsyncError>| {
+                    let _ = tx.send(result.map_err(|e| cause_of(&loss, e.to_string())));
+                };
+                #[cfg(not(target_arch = "wasm32"))]
+                let callback = device.callback(callback);
+                callback
+            });
+            device.request_poll();
+        }
+        Self { buffer, used, entries, loss, ready }
     }
-    fn resolve_comparisons(entries:&mut [Entry],bytes:&[u8])->Result<(),String> {
-        let outcomes=entries.iter().filter_map(|entry|entry.comparison.as_ref()).map(|(offset,comparison)|
-            comparison.changed(&bytes[*offset as usize..*offset as usize+crate::native_tiles::comparison::RESULT_BYTES as usize]))
-            .collect::<Result<Vec<_>,_>>()?;
-        entries.iter_mut().filter_map(|entry|entry.comparison.take()).zip(outcomes).try_for_each(|((_,comparison),changed)|comparison.resolve(changed))
+    fn resolve_comparisons(entries: &mut [Entry], base: u64, bytes: &[u8]) -> Result<(), String> {
+        let outcomes = entries
+            .iter()
+            .filter_map(|entry| entry.comparison.as_ref())
+            .map(|(offset, comparison)| {
+                let start = offset
+                    .checked_sub(base)
+                    .and_then(|start| usize::try_from(start).ok())
+                    .ok_or_else(|| "Invalid canonical comparison offset".to_owned())?;
+                let end = start
+                    .checked_add(crate::native_tiles::comparison::RESULT_BYTES as usize)
+                    .ok_or_else(|| "Invalid canonical comparison offset".to_owned())?;
+                let slice = bytes
+                    .get(start..end)
+                    .ok_or_else(|| "Invalid canonical comparison size".to_owned())?;
+                comparison.changed(slice)
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        entries
+            .iter_mut()
+            .filter_map(|entry| entry.comparison.take())
+            .zip(outcomes)
+            .try_for_each(|((_, comparison), changed)| comparison.resolve(changed))
     }
 }
 
@@ -400,9 +450,13 @@ impl RasterCapture {
         let result: Result<(), RasterFailure> = (|| {
             fn finish_chunk(device:&PipelineDevice,chunk:&mut Chunk,pool:&BufferPool,lanes:usize,recycle:&(impl Fn(wgpu::Buffer)+Sync))->Result<(),RasterFailure> {
                 wait_reply(device, &chunk.ready, |cause|cause_of(&chunk.loss,cause))?;
+                if chunk.used == 0 {
+                    recycle(chunk.buffer.clone());
+                    return Ok(());
+                }
                 let mapped = chunk
                     .buffer
-                    .slice(..)
+                    .slice(..chunk.used)
                     .get_mapped_range()
                     .map_err(|e| e.to_string())?;
                 // Mapped readback memory is expensive for a compressor's repeated
@@ -413,7 +467,7 @@ impl RasterCapture {
                 drop(mapped);
                 chunk.buffer.unmap();
                 recycle(chunk.buffer.clone());
-                Chunk::resolve_comparisons(&mut chunk.entries,&bytes)?;
+                Chunk::resolve_comparisons(&mut chunk.entries, 0, &bytes)?;
                 let encode = |entries: &[Entry]| -> Result<(), String> {
                     for entry in entries {
                         let begin = entry.offset as usize;
@@ -1048,7 +1102,6 @@ fn prepare_capture_compared(
                 let offset=status_offset;comparison.copy(encoder,&buffer,offset);status_offset+=crate::native_tiles::comparison::RESULT_BYTES;(offset,comparison)
             });
             entries.push(Entry {
-                #[cfg(not(target_arch = "wasm32"))]
                 offset,
                 size,
                 descriptor: copy.tile.descriptor(),
@@ -1128,5 +1181,134 @@ mod terminal_mapping_tests {
         drop(callback);
         assert!(abandoned.is_ok(),"retired callback retained its publisher: {abandoned:?}");
         assert!(executed.try_recv().is_err(),"retired callback ran instead of being abandoned");
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod chunk_mapping_tests {
+    use super::*;
+    use crate::native_tiles::comparison::{CanonicalComparisons, RESULT_BYTES};
+    use layer_core::color::{DocumentColor, RgbSpace, SampleDepth};
+
+    fn entry(offset: u64, size: u64, descriptor: PixelDescriptor) -> Entry {
+        Entry {
+            offset,
+            size,
+            descriptor,
+            tile: RasterTile::pending(descriptor),
+            comparison: None,
+        }
+    }
+
+    #[test]
+    fn chunk_used_bytes_tracks_exact_pixels_alignment_and_contiguity() {
+        let u8_desc = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 }.paint_descriptor();
+        let u16_desc = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U16 }.paint_descriptor();
+        let u8_len = u8_desc.byte_len([PAGE_SIZE; 2]).unwrap() as u64;
+        let u16_len = u16_desc.byte_len([PAGE_SIZE; 2]).unwrap() as u64;
+
+        assert_eq!(Chunk::used_bytes(&[]), 0);
+        assert_eq!(Chunk::pixel_bytes(&[]), Ok(0));
+
+        let entries = [entry(0, u8_len, u8_desc), entry(u8_len, u16_len, u16_desc)];
+        assert_eq!(Chunk::used_bytes(&entries), u8_len + u16_len);
+        assert_eq!(Chunk::pixel_bytes(&entries), Ok(u8_len + u16_len));
+
+        let unaligned = [entry(0, 5, u8_desc)];
+        assert_eq!(Chunk::used_bytes(&unaligned), 8);
+
+        let gapped = [entry(0, u8_len, u8_desc), entry(u8_len + 4, u8_len, u8_desc)];
+        assert!(Chunk::pixel_bytes(&gapped).is_err());
+    }
+
+    #[test]
+    fn browser_capture_eliminates_main_thread_wasm_pixel_copies_by_construction() {
+        let source = include_str!("raster/browser.rs");
+        assert!(source.contains("js_sys::Uint8Array"));
+        assert!(source.contains("as_uint8array().slice("));
+        assert!(!source.contains("Vec::with_capacity"));
+        assert!(!source.contains("extend_from_slice"));
+        assert!(!source.contains("get_mapped_range(..)"));
+    }
+
+    #[test]
+    fn chunk_maps_only_used_bytes_inside_larger_pooled_buffer_with_and_without_comparisons() {
+        let color = DocumentColor { space: RgbSpace::Srgb, depth: SampleDepth::U8 };
+        let mut r = WgpuRasterizer::new_native_headless(color).unwrap();
+        let descriptor = RasterPlane::Mask.descriptor(color);
+        let tile_bytes = descriptor.byte_len([PAGE_SIZE; 2]).unwrap() as u64;
+        let packed = r.device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("chunk range test source"),
+            size: tile_bytes,
+            usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_SRC,
+            mapped_at_creation: false,
+        });
+        let pooled_capacity = 1024 * 1024;
+        let pool_buffer = |device: &wgpu::Device| {
+            device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("chunk range test staging"),
+                size: pooled_capacity,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            })
+        };
+
+        let tiles: Vec<_> = (0..3).map(|_| RasterTile::pending(descriptor)).collect();
+        let copies: Vec<_> = tiles
+            .iter()
+            .map(|tile| TileCapture { source: CaptureSource::Packed(&packed), tile: tile.clone() })
+            .collect();
+        let mut commands = r.device.create_command_encoder(&Default::default());
+        let prepared = prepare_capture_compared(&r.raster_buffers, &mut commands, &copies, Vec::new(), |_| pool_buffer(&r.device)).unwrap();
+        r.queue.submit([commands.finish()]);
+        let mut capture = prepared.submitted_device(&r.device);
+        let chunk = &mut capture.chunks[0];
+        let expected_pixels = 3 * tile_bytes;
+        assert_eq!(chunk.used, expected_pixels);
+        assert!(chunk.used < chunk.buffer.size());
+        wait_reply(&r.device, &chunk.ready, |cause| cause_of(&chunk.loss, cause)).unwrap();
+        assert!(chunk.buffer.slice(..).get_mapped_range().is_err());
+        let view = chunk.buffer.slice(..chunk.used).get_mapped_range().unwrap();
+        assert_eq!(view.len() as u64, expected_pixels);
+        drop(view);
+        chunk.buffer.unmap();
+        drop(capture);
+
+        let mut allocation = r
+            .admit_raster_working(CanonicalComparisons::bytes(3).unwrap(), crate::frame_demand::Allowance::Fresh)
+            .unwrap();
+        let comparisons = CanonicalComparisons::reserved(&mut r, 3, &mut allocation).unwrap();
+        let mut compared_tiles = Vec::new();
+        let mut results = Vec::new();
+        let mut predecessors = Vec::new();
+        for index in 0..3 {
+            let before = layer_core::raster::ContentName::fresh();
+            let (tile, writer) = RasterTile::pending_from_live(descriptor, before.into());
+            predecessors.push(before);
+            compared_tiles.push(tile);
+            results.push(Some(comparisons.result(index, writer)));
+        }
+        let compared_copies: Vec<_> = compared_tiles
+            .iter()
+            .map(|tile| TileCapture { source: CaptureSource::Packed(&packed), tile: tile.clone() })
+            .collect();
+        let mut commands = r.device.create_command_encoder(&Default::default());
+        let prepared = prepare_capture_compared(&r.raster_buffers, &mut commands, &compared_copies, results, |_| pool_buffer(&r.device)).unwrap();
+        r.queue.submit([commands.finish()]);
+        let mut capture = prepared.submitted_device(&r.device);
+        let chunk = &mut capture.chunks[0];
+        let expected_used = expected_pixels + 3 * RESULT_BYTES;
+        assert_eq!(Chunk::pixel_bytes(&chunk.entries).unwrap(), expected_pixels);
+        assert_eq!(chunk.used, expected_used);
+        assert!(chunk.used < chunk.buffer.size());
+        wait_reply(&r.device, &chunk.ready, |cause| cause_of(&chunk.loss, cause)).unwrap();
+        assert!(chunk.buffer.slice(..).get_mapped_range().is_err());
+        let tail = chunk.buffer.slice(expected_pixels..chunk.used).get_mapped_range().unwrap();
+        Chunk::resolve_comparisons(&mut chunk.entries, expected_pixels, &tail).unwrap();
+        drop(tail);
+        chunk.buffer.unmap();
+        for (tile, before) in compared_tiles.iter().zip(predecessors) {
+            assert_eq!(tile.content_version().matches(&before.into()), Some(true));
+        }
     }
 }

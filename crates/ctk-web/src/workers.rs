@@ -5,8 +5,12 @@ use ctk_loop::{
 };
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
+use std::future::Future;
 use std::io::{self, Read, Seek, SeekFrom};
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{Arc, Once};
+use std::task::{Context, Poll, Waker};
 use wasm_bindgen::JsCast;
 use wasm_bindgen::prelude::*;
 
@@ -45,7 +49,35 @@ pub fn set_glue_url(url: &str) {
     GLUE.with(|glue| *glue.borrow_mut() = Some(url.into()));
 }
 
-pub(crate) fn worker_lane(name: &str) -> Result<WorkerLane, String> {
+pub type WorkerTransferJob = fn(Vec<u8>, js_sys::Uint8Array) -> Result<Vec<u8>, String>;
+
+#[derive(Clone)]
+pub struct TransferWorkerLane(Arc<WebWorkers>);
+
+#[derive(Default)]
+struct TransferReply {
+    outcome: Option<Outcome<Vec<u8>>>,
+    waker: Option<Waker>,
+}
+
+pub struct TransferCall(Rc<RefCell<TransferReply>>);
+
+impl Future for TransferCall {
+    type Output = Outcome<Vec<u8>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let mut reply = self.0.borrow_mut();
+        match reply.outcome.take() {
+            Some(outcome) => Poll::Ready(outcome),
+            None => {
+                reply.waker = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }
+    }
+}
+
+fn create_lane(name: &str) -> Result<Arc<WebWorkers>, String> {
     if GLUE.with(|glue| glue.borrow().is_none()) {
         return Err("Browser workers need the app's glue URL".into());
     }
@@ -53,6 +85,76 @@ pub(crate) fn worker_lane(name: &str) -> Result<WorkerLane, String> {
     let lane = Lane { name: name.into(), worker: None, jobs: PendingJobs::default() };
     LANES.with(|lanes| lanes.borrow_mut().insert(id, lane));
     Ok(Arc::new(WebWorkers(id)))
+}
+
+pub(crate) fn worker_lane(name: &str) -> Result<WorkerLane, String> {
+    create_lane(name).map(|workers| workers as WorkerLane)
+}
+
+pub fn transfer_worker_lane(name: &str) -> Result<TransferWorkerLane, String> {
+    create_lane(name).map(TransferWorkerLane)
+}
+
+impl TransferWorkerLane {
+    pub fn submit(
+        &self,
+        job: WorkerTransferJob,
+        input: Vec<u8>,
+        payload: js_sys::Uint8Array,
+        done: WorkerDone,
+    ) {
+        let lane = self.0.0;
+        let refused = LANES.with(|lanes| match lanes.borrow_mut().get_mut(&lane) {
+            None => Some((done, "The worker lane stopped".to_owned())),
+            Some(entry) => {
+                let id = entry.jobs.issue(done);
+                entry
+                    .post(
+                        lane,
+                        id,
+                        job as usize,
+                        &js_sys::Uint8Array::from(input.as_slice()),
+                        None,
+                        Some(&payload),
+                    )
+                    .err()
+                    .and_then(|error| entry.jobs.withdraw(id).map(|done| (done, error)))
+            }
+        });
+        if let Some((done, error)) = refused {
+            done(Outcome::Failed(error));
+        }
+    }
+
+    pub fn call(
+        &self,
+        job: WorkerTransferJob,
+        input: Vec<u8>,
+        payload: js_sys::Uint8Array,
+    ) -> TransferCall {
+        let reply = Rc::new(RefCell::new(TransferReply::default()));
+        let sender = reply.clone();
+        self.submit(
+            job,
+            input,
+            payload,
+            Box::new(move |outcome| {
+                let waker = {
+                    let mut reply = sender.borrow_mut();
+                    reply.outcome = Some(outcome);
+                    reply.waker.take()
+                };
+                if let Some(waker) = waker {
+                    waker.wake();
+                }
+            }),
+        );
+        TransferCall(reply)
+    }
+
+    pub fn cancel(&self) {
+        settle(self.0.0, WorkerReply::Cancelled);
+    }
 }
 
 struct WebWorkers(u32);
@@ -73,7 +175,7 @@ impl WorkerRunner for WebWorkers {
             let refused = LANES.with(|lanes| {
                 let mut lanes = lanes.borrow_mut();
                 let entry = lanes.get_mut(&lane).filter(|entry| entry.jobs.is_pending(id))?;
-                let error = entry.post(lane, id, job as usize, &staged, None).err()?;
+                let error = entry.post(lane, id, job as usize, &staged, None, None).err()?;
                 entry.jobs.withdraw(id).map(|done| (done, error))
             });
             if let Some((done, error)) = refused {
@@ -103,7 +205,7 @@ impl WorkerRunner for WebWorkers {
             None => Some((done, "The worker lane stopped".to_owned())),
             Some(lane) => {
                 let id = lane.jobs.issue_file(done);
-                lane.post(self.0, id, job as usize, &js_sys::Uint8Array::from(input.as_slice()), Some(&blob))
+                lane.post(self.0, id, job as usize, &js_sys::Uint8Array::from(input.as_slice()), Some(&blob), None)
                     .err()
                     .and_then(|error| lane.jobs.withdraw_file(id).map(|done| (done, error)))
             }
@@ -145,6 +247,7 @@ impl Lane {
         job: usize,
         bytes: &js_sys::Uint8Array,
         file: Option<&web_sys::File>,
+        payload: Option<&js_sys::Uint8Array>,
     ) -> Result<(), String> {
         if self.worker.is_none() {
             self.worker = Some(start(lane, &self.name)?);
@@ -157,7 +260,13 @@ impl Lane {
         if let Some(file) = file {
             set(&message, "file", file.as_ref())?;
         }
-        worker.post_message_with_transfer(&message, &js_sys::Array::of1(&bytes.buffer())).map_err(describe)
+        let transfer = if let Some(payload) = payload {
+            set(&message, "payload", payload)?;
+            js_sys::Array::of2(&bytes.buffer(), &payload.buffer())
+        } else {
+            js_sys::Array::of1(&bytes.buffer())
+        };
+        worker.post_message_with_transfer(&message, &transfer).map_err(describe)
     }
 }
 
@@ -440,6 +549,18 @@ pub fn ctk_run_worker_job(job: usize, input: Vec<u8>) -> Result<Vec<u8>, JsValue
     REPORT_PANICS.call_once(crate::report_panics);
     let job = unsafe { std::mem::transmute::<usize, WorkerJob>(job) };
     job(input).map_err(|error| JsValue::from_str(&error))
+}
+
+#[wasm_bindgen]
+pub fn ctk_run_worker_transfer_job(
+    job: usize,
+    input: Vec<u8>,
+    payload: js_sys::Uint8Array,
+) -> Result<Vec<u8>, JsValue> {
+    static REPORT_PANICS: Once = Once::new();
+    REPORT_PANICS.call_once(crate::report_panics);
+    let job = unsafe { std::mem::transmute::<usize, WorkerTransferJob>(job) };
+    job(input, payload).map_err(|error| JsValue::from_str(&error))
 }
 
 #[wasm_bindgen]

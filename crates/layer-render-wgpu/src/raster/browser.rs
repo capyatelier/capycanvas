@@ -2,10 +2,11 @@
 //! host's compression worker. One consumer bounds cached scratch per renderer.
 use super::*;
 use std::{cell::RefCell, future::Future, pin::Pin, rc::Rc, task::Waker};
+use wasm_bindgen_futures::js_sys;
 
 pub type BrowserRasterEncoder = Rc<
     dyn Fn(
-        Vec<u8>,
+        js_sys::Uint8Array,
         Vec<layer_core::color::PixelDescriptor>,
     ) -> Pin<Box<dyn Future<Output = Result<Vec<TileBlob>, String>>>>,
 >;
@@ -93,23 +94,37 @@ impl RasterCapture {
     pub(super) async fn finish_browser_recycling(mut self,encoder:&BrowserRasterEncoder,recycle:impl Fn(wgpu::Buffer))->Result<(),layer_core::raster::RasterFailure> {
         let result: Result<(), layer_core::raster::RasterFailure> = async {
             for chunk in &mut self.chunks {
-                (&mut chunk.ready).await.unwrap_or_else(|_| Err(super::cause_of(&chunk.loss, "Raster mapping was abandoned".into())))?;
-                let size = chunk.entries.iter().map(|e| e.size).sum::<u64>();
-                let bytes = {
+                (&mut chunk.ready)
+                    .await
+                    .unwrap_or_else(|_| Err(super::cause_of(&chunk.loss, "Raster mapping was abandoned".into())))?;
+                if chunk.used == 0 {
+                    recycle(chunk.buffer.clone());
+                    continue;
+                }
+                let extracted: Result<(u64, js_sys::Uint8Array), String> = (|| {
+                    let size = super::Chunk::pixel_bytes(&chunk.entries)?;
+                    if chunk.entries.iter().any(|entry| entry.comparison.is_some()) {
+                        if size >= chunk.used {
+                            return Err("Invalid canonical comparison range".into());
+                        }
+                        let comparisons = chunk
+                            .buffer
+                            .get_mapped_range(size..chunk.used)
+                            .map_err(|e| e.to_string())?;
+                        super::Chunk::resolve_comparisons(&mut chunk.entries, size, &comparisons)?;
+                    }
+                    if size == 0 {
+                        return Ok((0, js_sys::Uint8Array::new_with_length(0)));
+                    }
+                    let byte_len = u32::try_from(size).map_err(|_| "Raster capture exceeds browser buffer limit")?;
                     let mapped = chunk
                         .buffer
-                        .get_mapped_range(..)
+                        .get_mapped_range(0..size)
                         .map_err(|e| e.to_string())?;
-                    super::Chunk::resolve_comparisons(&mut chunk.entries,&mapped)?;
-                    let mut bytes=Vec::with_capacity(size as usize);
-                    let mut offset=0;
-                    for entry in &chunk.entries {
-                        bytes.extend_from_slice(&mapped[offset..offset+entry.size as usize]);
-                        offset+=entry.size as usize;
-                    }
-                    bytes
-                };
+                    Ok((size, mapped.as_uint8array().slice(0, byte_len)))
+                })();
                 chunk.buffer.unmap();
+                let (size, bytes) = extracted?;
                 recycle(chunk.buffer.clone());
                 let _scratch = self.pool.working.charge(size);
                 let descriptors = chunk.entries.iter().map(|e| e.descriptor).collect();
