@@ -141,6 +141,21 @@ pub(crate) enum SingleGalleryImportResult {
     },
 }
 
+pub(crate) enum CopySource {
+    Stored(GalleryRef),
+    Read(Vec<u8>),
+}
+
+async fn read_gallery_copy(backend: &dyn GalleryBackend, source: &GalleryRef) -> Result<Vec<u8>, String> {
+    let opened = backend.open_file(source).await.map_err(|e| e.to_string())?;
+    let bytes = match (opened.bytes_data, opened.local_path) {
+        (Some(bytes), _) => bytes,
+        (None, Some(path)) => std::fs::read(&path).map_err(|e| e.to_string())?,
+        (None, None) => Vec::new(),
+    };
+    if bytes.is_empty() { Err("Drawing file is unavailable".into()) } else { Ok(bytes) }
+}
+
 pub(crate) enum GalleryDone {
     Listed(Result<GalleryListing, GalleryBackendError>),
     SeenReportsLoaded(SeenImportReports),
@@ -207,8 +222,12 @@ pub(crate) enum GalleryDone {
         result: GalleryImportBatchResult,
         access_banner: Option<GalleryAccessState>,
     },
+    ExportCopyRead {
+        request: FileChooserRequest,
+        bytes: Vec<u8>,
+    },
     ExportCopyChosen {
-        source: GalleryRef,
+        source: CopySource,
         result: Result<FileChoice, ServiceError>,
     },
     SharePrepared(Vec<FileHandle>),
@@ -622,6 +641,7 @@ pub(super) struct OwnerGallery {
     mutations_in_flight: usize,
     added_folders_generation: u64,
     folder_picker_in_flight: bool,
+    staged_copy: Option<(FileChooserRequest, Vec<u8>)>,
     stamp_check_in_flight: bool,
     last_dir_stamp: u64,
     next_poll_ns: u64,
@@ -692,6 +712,7 @@ impl OwnerGallery {
             mutations_in_flight: 0,
             added_folders_generation: 0,
             folder_picker_in_flight: false,
+            staged_copy: None,
             stamp_check_in_flight: false,
             last_dir_stamp: 0,
             next_poll_ns: 0,
@@ -1832,6 +1853,18 @@ impl OwnerRuntime {
                 if self.gallery.state.import_file_prompt.take().is_some() {
                     self.publish_gallery_snapshot();
                 }
+            }
+            GalleryAction::ChooseCopyFile => {
+                self.gallery.state.copy_file_prompt = None;
+                self.publish_gallery_snapshot();
+                if let Some((request, bytes)) = self.gallery.staged_copy.take() {
+                    self.choose_gallery_copy(request, CopySource::Read(bytes));
+                }
+            }
+            GalleryAction::CancelCopyFile => {
+                self.gallery.state.copy_file_prompt = None;
+                self.gallery.staged_copy = None;
+                self.publish_gallery_snapshot();
             }
             GalleryAction::BeginRename { target } => {
                 self.gallery.state.begin_rename(target);
@@ -3978,6 +4011,26 @@ impl OwnerRuntime {
             .find(|d| d.id == source)
             .map_or("Drawing", |d| d.name.as_str());
         let request = gallery_export_copy_chooser(name, &self.localization);
+        if !self.gallery.platform.capabilities().save_picker_empties_file {
+            return self.choose_gallery_copy(request, CopySource::Stored(source));
+        }
+        let backend = Arc::clone(backend);
+        lane.request_async(
+            || false,
+            move || async move { read_gallery_copy(backend.as_ref(), &source).await },
+            move |outcome| {
+                let done = match outcome {
+                    Outcome::Done(Ok(bytes)) => GalleryDone::ExportCopyRead { request, bytes },
+                    Outcome::Done(Err(error)) | Outcome::Failed(error) => GalleryDone::PlatformOp(Err(error)),
+                    Outcome::Cancelled => return,
+                };
+                owner.send(OwnerMsg::Gallery(GalleryReply(done)));
+            },
+        );
+    }
+
+    fn choose_gallery_copy(&self, request: FileChooserRequest, source: CopySource) {
+        let owner = self.gallery.owner.clone();
         let _ = self.gallery.platform.choose_files(
             request,
             Box::new(move |result| {
@@ -4971,9 +5024,20 @@ impl OwnerRuntime {
                 self.start_next_queued_gallery_import();
                 self.publish_gallery_snapshot();
             }
+            GalleryDone::ExportCopyRead { request, bytes } if self.gallery.platform.has_user_activation() => {
+                self.choose_gallery_copy(request, CopySource::Read(bytes))
+            }
+            GalleryDone::ExportCopyRead { request, bytes } => {
+                let FileChooserMode::Save { name } = &request.mode else { return };
+                self.gallery.state.copy_file_prompt = Some(name.clone());
+                self.gallery.staged_copy = Some((request, bytes));
+                self.publish_gallery_snapshot();
+            }
             GalleryDone::ExportCopyChosen { source, result } => {
-                let Ok(FileChoice::Selected(files)) = result else {
-                    return;
+                let files = match result {
+                    Ok(FileChoice::Selected(files)) => files,
+                    Ok(FileChoice::Cancelled) => return,
+                    Err(error) => return self.notify_service_failure(MessageId::GALLERY_ERROR_CHOOSER, error),
                 };
                 let Some(dest) = files.into_iter().next() else {
                     return;
@@ -4986,13 +5050,9 @@ impl OwnerRuntime {
                 lane.request_async(
                     || false,
                     move || async move {
-                        let opened = backend.open_file(&source).await.map_err(|e| e.to_string())?;
-                        let bytes = match opened.bytes_data {
-                            Some(bytes) => bytes,
-                            None => match opened.local_path {
-                                Some(path) => std::fs::read(&path).map_err(|e| e.to_string())?,
-                                None => return Err("Drawing file is unavailable".into()),
-                            },
+                        let bytes = match source {
+                            CopySource::Read(bytes) => bytes,
+                            CopySource::Stored(source) => read_gallery_copy(backend.as_ref(), &source).await?,
                         };
                         dest.commit_bytes(bytes).await.map_err(String::from)
                     },
@@ -7241,6 +7301,115 @@ mod tests {
         assert_eq!(capy_files_in(&gallery_dir).len(), 1, "the held write finished before the owner stopped");
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    const COPIED: &[u8] = include_bytes!("../../../layer-core/tests/compat/1.0.15/app-preview.capy");
+
+    struct GalleryCopy {
+        dir: PathBuf,
+        copy: PathBuf,
+        chooser: ctk_headless::HeadlessServices,
+        owner: OwnerFixture,
+    }
+
+    impl GalleryCopy {
+        fn new(stored: &[u8], empties: bool) -> Self {
+            let (dir, roots) = temp_roots("gallery-copy");
+            let primary = dir.join("documents");
+            let copy = dir.join("Copy.capy");
+            std::fs::create_dir_all(&primary).unwrap();
+            std::fs::write(primary.join("Orca.capy"), stored).unwrap();
+            std::fs::write(&copy, b"previous").unwrap();
+            let chooser = ctk_headless::HeadlessServices::default();
+            chooser.set_capabilities(ctk_runtime::services::ServiceCapabilities { save_picker_empties_file: empties, ..Default::default() });
+            let backend = make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+            let mut owner = OwnerFixture::with_gallery_and_platform([1200, 800], roots, backend, Arc::new(chooser.clone()));
+            assert!(settle_until(&mut owner, |owner| {
+                matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().gallery.state.drawings.iter().any(|d| d.name == "Orca")
+            }));
+            for _ in 0..2 {
+                owner.settle(64);
+                owner.report_launch_presented();
+            }
+            owner.settle(64);
+            Self { dir, copy, chooser, owner }
+        }
+
+        fn share(&mut self) {
+            let targets = self.owner.runtime().gallery.state.drawings.iter().filter(|d| d.name == "Orca").map(|d| d.id.clone()).collect();
+            let seq = self.owner.action_seq();
+            self.owner.dispatch(UiAction::Gallery { action: GalleryAction::Share { targets } });
+            assert!(settle_until(&mut self.owner, |owner| owner.action_seq() > seq));
+        }
+
+        fn copied(&self) -> Vec<u8> { std::fs::read(&self.copy).unwrap() }
+
+        fn prompt(&self) -> Option<(GalleryAction, String)> {
+            self.owner.runtime().snapshot.gallery.import_file_prompt.as_ref().map(|prompt| (prompt.confirm.clone(), prompt.message.clone()))
+        }
+    }
+
+    impl Drop for GalleryCopy {
+        fn drop(&mut self) { let _ = std::fs::remove_dir_all(&self.dir); }
+    }
+
+    #[test]
+    fn a_gallery_copy_reads_the_drawing_before_a_picker_that_empties_the_file() {
+        for empties in [false, true] {
+            let mut copy = GalleryCopy::new(COPIED, empties);
+            copy.chooser.answer(FileChoice::Selected(vec![FileHandle::local(&copy.copy)]));
+            copy.owner.hold_lane("capy-gallery", true);
+            copy.share();
+            assert_eq!(copy.chooser.chooser_requests().len(), usize::from(!empties), "only a picker that empties the file waits for the read");
+            copy.owner.hold_lane("capy-gallery", false);
+            assert!(settle_until(&mut copy.owner, |_| std::fs::read(&copy.copy).unwrap() == COPIED), "the copy holds the drawing");
+            assert_eq!(copy.chooser.chooser_requests().len(), 1);
+        }
+    }
+
+    #[test]
+    fn a_gallery_copy_read_after_the_gesture_expired_asks_before_opening_the_picker() {
+        let mut copy = GalleryCopy::new(COPIED, true);
+        copy.chooser.set_user_activation(false);
+        for choose in [false, true] {
+            if choose { copy.chooser.answer(FileChoice::Selected(vec![FileHandle::local(&copy.copy)])); }
+            copy.share();
+            assert!(settle_until(&mut copy.owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_some()), "the read drawing asks for a location");
+            assert_eq!(copy.prompt(), Some((GalleryAction::ChooseCopyFile, "Orca.capy".into())));
+            assert!(copy.chooser.chooser_requests().is_empty(), "no picker opens without a fresh gesture");
+            let action = if choose { GalleryAction::ChooseCopyFile } else { GalleryAction::CancelCopyFile };
+            copy.owner.dispatch(UiAction::Gallery { action });
+            assert!(settle_until(&mut copy.owner, |owner| owner.runtime().snapshot.gallery.import_file_prompt.is_none()));
+            assert!(copy.owner.runtime().gallery.staged_copy.is_none(), "the read drawing is released");
+        }
+        assert!(settle_until(&mut copy.owner, |_| std::fs::read(&copy.copy).unwrap() == COPIED), "the prompt's button opens the picker and the copy is written");
+        assert_eq!(copy.chooser.chooser_requests().len(), 1);
+    }
+
+    #[test]
+    fn a_refused_gallery_copy_picker_tells_the_painter() {
+        let mut copy = GalleryCopy::new(COPIED, true);
+        copy.chooser.refuse(ServiceError::Denied);
+        let before = copy.owner.session().last_notice_id();
+        copy.share();
+        assert!(settle_until(&mut copy.owner, |owner| owner.session().last_notice_id() > before), "the refused picker reaches the painter");
+        let notice = copy.owner.session().state().notice.as_ref().map(|notice| notice.text.clone());
+        assert_eq!(notice.as_deref(), Some("Couldn’t open the file chooser."));
+        assert_eq!(copy.chooser.chooser_requests().len(), 1);
+        assert_eq!(copy.copied(), b"previous");
+    }
+
+    #[test]
+    fn an_empty_stored_drawing_is_refused_before_the_gallery_copy_picker() {
+        for empties in [false, true] {
+            let mut copy = GalleryCopy::new(&[], empties);
+            copy.chooser.answer(FileChoice::Selected(vec![FileHandle::local(&copy.copy)]));
+            let before = copy.owner.session().last_notice_id();
+            copy.share();
+            assert!(settle_until(&mut copy.owner, |owner| owner.session().last_notice_id() > before), "the empty drawing is refused with a notice");
+            assert_eq!(copy.chooser.chooser_requests().len(), usize::from(!empties), "a picker that empties the file never opens for an empty drawing");
+            assert_eq!(copy.copied(), b"previous");
+        }
     }
 
     #[test]
@@ -14446,7 +14615,7 @@ mod tests {
             done(Ok(()));
         }
         fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
-            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: true }
+            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: true, save_picker_empties_file: false }
         }
         fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { &self.settings }
     }
@@ -14582,6 +14751,7 @@ mod tests {
                     share_files: false,
                     folder_picker: true,
                     photo_picker: false,
+                    save_picker_empties_file: false,
                 }
             }
             fn release_folder_access(&self, token: &str) {
@@ -15075,6 +15245,7 @@ mod tests {
                     share_files: false,
                     folder_picker: true,
                     photo_picker: false,
+                    save_picker_empties_file: false,
                 }
             }
             fn persist_folder_access(

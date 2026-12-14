@@ -59,6 +59,7 @@ pub struct ServiceCapabilities {
     pub share_files: bool,
     pub folder_picker: bool,
     pub photo_picker: bool,
+    pub save_picker_empties_file: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +168,7 @@ pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn write_clipboard(&self, source: ClipboardSource, payload: DataPayload, done: Completion<()>);
     fn open_uri(&self, _uri: &str, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn capabilities(&self) -> ServiceCapabilities { ServiceCapabilities::default() }
+    fn has_user_activation(&self) -> bool { true }
     fn download_target(&self, _name: &str) -> Option<FileHandle> { None }
     fn reveal_file(&self, _file: &FileHandle, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }
     fn share_files(&self, _files: Vec<FileHandle>, done: Completion<()>) { complete_on_worker(done, || Err(ServiceError::Unsupported)); }

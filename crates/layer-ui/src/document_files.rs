@@ -964,6 +964,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.files.import_prompt = Some(crate::import_prompt::ImportPrompt::Package { request: id, view, decision: None });
         Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
     }
+    pub fn prompt_choose_file(&mut self, id: u32, name: String) -> Result<UiChange, String> {
+        let title = self.document_request(id)?.title(self.localization());
+        self.files.import_prompt = Some(crate::import_prompt::ImportPrompt::ChooseFile { request: id, title, name, decision: None });
+        Ok(UiChange { revision: self.state.revision, regions: regions::HOST, ..Default::default() })
+    }
     pub fn begin_source_dialog(&mut self, id: u32, baked: bool, source: &layer_core::color::source::SourceInterpretation, description: Option<String>,
     ) -> Result<UiChange, String> {
         let rasterize = match self.document_request(id)? {

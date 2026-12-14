@@ -528,7 +528,7 @@ fn dialog_intent(dialog: &OpenDialog<'_>) -> layer_ui::DialogIntent {
         OpenDialog::ToolbarManager(view) => view.dialog, OpenDialog::CanvasSize(view) => view.dialog, OpenDialog::ImageSize(view) => view.dialog,
         OpenDialog::Export(view) => view.view.dialog, OpenDialog::Properties(view) => view.view.dialog, OpenDialog::Workspace(view) => view.dialog.unwrap_or(layer_ui::DialogIntent::editor(None)),
         OpenDialog::ColorEditor(view, _) => view.form.editor.dialog, OpenDialog::Refine(view) => view.dialog, OpenDialog::Separation(view) => view.dialog, OpenDialog::Simplify(view) => view.dialog,
-        OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Interpret { dialog, .. }) => *dialog, OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Package { summary, .. }) => summary.dialog, OpenDialog::Source(view) => view.dialog, OpenDialog::ColorChange(view) => view.dialog,
+        OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Interpret { dialog, .. } | layer_ui::ImportPromptView::ChooseFile { dialog, .. }) => *dialog, OpenDialog::ImportPrompt(layer_ui::ImportPromptView::Package { summary, .. }) => summary.dialog, OpenDialog::Source(view) => view.dialog, OpenDialog::ColorChange(view) => view.dialog,
         OpenDialog::ProfileManager(view) => view.dialog, OpenDialog::PalettePrompt(view) => view.dialog, OpenDialog::ToolbarPrompt(view) => view.dialog,
         OpenDialog::PaperPicker(view) => view.picker.dialog,
         OpenDialog::BrushLibrarySheet(layer_ui::BrushLibrarySheetView::DeleteSet { .. }) => layer_ui::DialogIntent::alert_editor(Some(layer_ui::DialogPrimary::Action), true),

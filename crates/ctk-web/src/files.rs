@@ -450,6 +450,7 @@ async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {
         FileChooserMode::OpenFolder => Err(ServiceError::Unsupported),
         FileChooserMode::Save { name } if method(&window, "showSaveFilePicker").is_ok() => {
             let _ = js_sys::Reflect::set(&options, &"suggestedName".into(), &JsValue::from_str(&name));
+            let _ = js_sys::Reflect::set(&options, &"excludeAcceptAllOption".into(), &JsValue::from_bool(types.length() > 0));
             match call(&window, "showSaveFilePicker", &[&options]).await {
                 Ok(handle) => {
                     let name = js_sys::Reflect::get(&handle, &"name".into()).ok().and_then(|name| name.as_string()).unwrap_or(name);

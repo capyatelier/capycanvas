@@ -3437,7 +3437,8 @@ mod tests {
             assert_eq!(host.screen_switch().hero_key(), None, "the click asks before importing");
             let prompt = layer_ui::gallery::GalleryImportFilePromptView {
                 dialog: layer_ui::DialogIntent::alert(),
-                target: sky.clone(),
+                confirm: GalleryAction::ConfirmImportFile { target: sky.clone() },
+                cancel: GalleryAction::CancelImportFile,
                 title: "Import “Sky.png”?".into(),
                 message: "This converts the file to Capy Canvas format. The original file won’t change.".into(),
                 confirm_label: "Import".into(),

@@ -266,6 +266,7 @@ mod platform {
                 share_files: true,
                 folder_picker: true,
                 photo_picker: true,
+                save_picker_empties_file: false,
             }
         }
 

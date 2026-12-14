@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub(crate) enum ImportPrompt {
     Interpret { request: u32, source: SourceInterpretation, choices: Vec<ExportProfile>, selected: usize, decision: Option<ImportDecision> },
     Package { request: u32, view: PackageView, decision: Option<ImportDecision> },
+    ChooseFile { request: u32, title: Arc<str>, name: String, decision: Option<ImportDecision> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -22,6 +23,7 @@ pub enum ImportDecision {
     Interpret(ColorProfile),
     Cancel,
     Package(PackageAction),
+    ChooseFile,
 }
 
 #[derive(Debug)]
@@ -39,11 +41,12 @@ pub enum ImportPromptView {
         cancel: Arc<str>,
     },
     Package { id: u32, summary: PackageViewSummary, preview: Option<[u32; 2]> },
+    ChooseFile { id: u32, dialog: crate::DialogIntent, title: Arc<str>, name: String, confirm: Arc<str>, cancel: Arc<str> },
 }
 
 impl ImportPromptView {
     pub fn id(&self) -> u32 {
-        match self { Self::Interpret { id, .. } | Self::Package { id, .. } => *id }
+        match self { Self::Interpret { id, .. } | Self::Package { id, .. } | Self::ChooseFile { id, .. } => *id }
     }
 }
 
@@ -71,7 +74,7 @@ impl ImportPrompt {
     }
 
     pub(crate) fn request(&self) -> u32 {
-        match self { Self::Interpret { request, .. } | Self::Package { request, .. } => *request }
+        match self { Self::Interpret { request, .. } | Self::Package { request, .. } | Self::ChooseFile { request, .. } => *request }
     }
 
     pub(crate) fn source(&self) -> Option<&SourceInterpretation> {
@@ -88,11 +91,11 @@ impl ImportPrompt {
     }
 
     pub(crate) fn decided(&self) -> bool {
-        matches!(self, Self::Interpret { decision: Some(_), .. } | Self::Package { decision: Some(_), .. })
+        matches!(self, Self::Interpret { decision: Some(_), .. } | Self::Package { decision: Some(_), .. } | Self::ChooseFile { decision: Some(_), .. })
     }
 
     pub(crate) fn take_decision(&mut self) -> Option<ImportDecision> {
-        match self { Self::Interpret { decision, .. } | Self::Package { decision, .. } => decision.take() }
+        match self { Self::Interpret { decision, .. } | Self::Package { decision, .. } | Self::ChooseFile { decision, .. } => decision.take() }
     }
 
     pub(crate) fn act(&mut self, action: ImportPromptAction) -> Result<(), String> {
@@ -106,6 +109,8 @@ impl ImportPrompt {
                 *decision = Some(ImportDecision::Package(action));
             }
             (Self::Package { decision, .. }, ImportPromptAction::Cancel) => *decision = Some(ImportDecision::Package(PackageAction::Close)),
+            (Self::ChooseFile { decision, .. }, ImportPromptAction::Use) => *decision = Some(ImportDecision::ChooseFile),
+            (Self::ChooseFile { decision, .. }, ImportPromptAction::Cancel) => *decision = Some(ImportDecision::Cancel),
             _ => return Err("This choice is not available".into()),
         }
         Ok(())
@@ -124,6 +129,10 @@ impl ImportPrompt {
             }
             Self::Package { request, view, .. } => ImportPromptView::Package {
                 id: *request, summary: view.summary(localizer), preview: view.preview().map(|preview| preview.size()),
+            },
+            Self::ChooseFile { request, title, name, .. } => ImportPromptView::ChooseFile {
+                id: *request, dialog: crate::DialogIntent::alert(), title: title.clone(), name: name.clone(),
+                confirm: localizer.text(crate::MessageId::COMMON_CHOOSE_FILE), cancel: localizer.text(crate::MessageId::COMMON_CANCEL),
             },
         }
     }

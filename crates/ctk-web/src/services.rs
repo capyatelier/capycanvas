@@ -155,11 +155,19 @@ impl PlatformServices for WebServices {
             js_sys::Reflect::get(&nav, &"share".into()).ok().is_some_and(|v| v.is_function())
                 && js_sys::Reflect::get(&nav, &"canShare".into()).ok().is_some_and(|v| v.is_function())
         });
-        let folder_picker = web_sys::window().is_some_and(|w| {
+        let picker = |name: &str| web_sys::window().is_some_and(|w| {
             let win: JsValue = w.into();
-            js_sys::Reflect::get(&win, &"showDirectoryPicker".into()).ok().is_some_and(|v| v.is_function())
+            js_sys::Reflect::get(&win, &name.into()).ok().is_some_and(|v| v.is_function())
         });
-        ctk_runtime::services::ServiceCapabilities { share_files, folder_picker, ..Default::default() }
+        ctk_runtime::services::ServiceCapabilities {
+            share_files, folder_picker: picker("showDirectoryPicker"), save_picker_empties_file: picker("showSaveFilePicker"), ..Default::default()
+        }
+    }
+
+    fn has_user_activation(&self) -> bool {
+        let Some(window) = web_sys::window() else { return true };
+        let activation = js_sys::Reflect::get(&window.navigator(), &"userActivation".into()).unwrap_or(JsValue::UNDEFINED);
+        activation.is_undefined() || js_sys::Reflect::get(&activation, &"isActive".into()).ok().and_then(|active| active.as_bool()).unwrap_or(true)
     }
 
     fn download_target(&self, name: &str) -> Option<ctk_runtime::services::FileHandle> { Some(crate::files::download_target(name.to_owned())) }

@@ -75,6 +75,26 @@ enum ResultKind {
     BrushExportReady { name: String, ext: &'static str, title: Arc<str>, accept: Arc<str>, result: Result<Vec<u8>, String> },
     ExportBytesChosen { bytes: Vec<u8>, choice: Result<FileChoice, ServiceError> },
     ExportPackageDone(Result<(), String>),
+    Staged(Result<Staged, String>),
+    StagedPicked(Vec<u8>, StagedOutput, Result<FileChoice, ServiceError>),
+}
+
+struct Staged {
+    bytes: Vec<u8>,
+    output: StagedOutput,
+    chooser: Chooser,
+}
+
+enum StagedOutput {
+    Save(DestinationFingerprint),
+    Export(Box<StagedExport>),
+}
+
+struct StagedExport {
+    recipe: ExportRecipe,
+    psd_report: Option<layer_psd::ExportReport>,
+    remember: Option<(ExportPresets, ExportPresets)>,
+    presets: Option<ExportPresetStore>,
 }
 
 async fn admit_brush_assets(services: &dyn HostServices, assets: &[AdmittedBrushAsset], loc: &Localizer) -> Result<(), String> {
@@ -379,11 +399,31 @@ async fn write_export(gpu: SnapshotGpu, order: ExportOrder, target: SaveTarget, 
         },
         Err(error) => Err(error),
     };
-    let remembered = match (&result, remember, presets) {
+    let remembered = remember_presets(&result, remember, presets).await;
+    ResultKind::Exported(result, remembered)
+}
+
+async fn remember_presets(result: &Result<Option<String>, String>, remember: Option<(ExportPresets, ExportPresets)>, presets: Option<ExportPresetStore>,
+) -> Result<(), ColorFeatureError> {
+    match (result, remember, presets) {
         (Ok(_), Some((expected, next)), Some(store)) if expected != next => store.replace(&expected, &next).await,
         _ => Ok(()),
-    };
-    ResultKind::Exported(result, remembered)
+    }
+}
+
+fn admit_export(session: &mut Session, id: u32, recipe: &ExportRecipe, psd_report: Option<&layer_psd::ExportReport>, destination: &SaveDestination,
+) -> Result<(), String> {
+    let DocumentRequest::Export { owner, .. } = *session.document_request(id)? else { return Err("Not an export".into()) };
+    let extension = destination.extension();
+    if recipe.format == ExportFormat::Psd {
+        let expected = ExportFormat::psd_extensions(psd_report.is_some_and(|report| report.use_psb))[0];
+        if !extension.eq_ignore_ascii_case(expected) {
+            return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: expected.into() }.message(session.localization()));
+        }
+    } else if !recipe.format.accepts_extension(extension) {
+        return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: recipe.format.extension().into() }.message(session.localization()));
+    }
+    session.prepare_export_with_psd_report(id, owner, recipe.clone(), destination.location.clone(), psd_report.cloned())
 }
 
 pub struct HostCompletion {
@@ -423,6 +463,7 @@ enum Parked {
     Open { imported: Box<layer_ui::ImportedDocument>, location: Option<DocumentLocation>, display_name: Option<String>, batch: OpenBatch, job: CaptureControl },
     Package { view: layer_ui::PackageView, original: FileHandle, batch: OpenBatch, job: CaptureControl, saving: Option<layer_ui::PackageAction> },
     Images { images: Box<layer_ui::ImageImportBatch>, rest: Vec<clipboard::ImageSource>, context: layer_ui::ImagePlacementContext, job: CaptureControl },
+    Staged(Staged),
 }
 type OpenReply = std::sync::mpsc::Sender<Result<[u32; 2], String>>;
 
@@ -850,7 +891,11 @@ impl HostRequests {
                 }
                 Ok(0)
             }
-            (Some(Parked::Images { .. }), _) => Ok(session.complete_document_request(id.request, Ok(false))?.regions),
+            (Some(Parked::Staged(staged)), D::ChooseFile) => {
+                self.choose_staged(id, staged);
+                Ok(0)
+            }
+            (Some(Parked::Images { .. } | Parked::Staged(_)), _) => Ok(session.complete_document_request(id.request, Ok(false))?.regions),
             (Some(Parked::Open { mut batch, job, .. } | Parked::Package { mut batch, job, .. }), _) => match batch.rest.next() {
                 Some(file) => {
                     self.running.insert(id, job);
@@ -1121,16 +1166,97 @@ impl HostRequests {
         }
     }
 
-    fn choose_export(&mut self, id: RequestId, session: &Session, order: ExportOrder, repeat: Option<DocumentLocation>) -> Result<u32, String> {
+    fn choose_export(&mut self, id: RequestId, session: &mut Session, order: ExportOrder, repeat: Option<DocumentLocation>) -> Result<u32, String> {
         let DocumentRequest::Export { name, .. } = session.document_request(id.request)? else { return Err("Not an export".into()) };
         let chooser = export_chooser(&order.recipe, order.psd_report.as_ref(), name, session);
         self.exports.insert(id, order);
-        self.running.insert(id, CaptureControl::default());
         match repeat {
-            Some(location) => self.submit(id, move || ResultKind::Reused(SaveDestination::writable(location), chooser)),
-            None => self.choose(id, chooser),
+            Some(location) => {
+                self.running.insert(id, CaptureControl::default());
+                self.submit(id, move || ResultKind::Reused(SaveDestination::writable(location), chooser));
+            }
+            None => self.choose_destination(id, session, chooser)?,
         }
         Ok(0)
+    }
+
+    fn choose_destination(&mut self, id: RequestId, session: &mut Session, chooser: Chooser) -> Result<(), String> {
+        if !self.platform.capabilities().save_picker_empties_file {
+            self.running.insert(id, CaptureControl::default());
+            self.choose(id, chooser);
+            return Ok(());
+        }
+        match session.document_request(id.request)? {
+            DocumentRequest::Export { .. } => self.stage_export(id, session, chooser),
+            _ => self.stage_save(id, session, chooser),
+        }
+    }
+
+    fn stage_save(&mut self, id: RequestId, session: &mut Session, chooser: Chooser) -> Result<(), String> {
+        let FileChooserMode::Save { name } = &chooser.request.mode else { return Err("Not a save".into()) };
+        let mut project = session.capture_project_save(id.request, DocumentLocation { uri: format!("pending:{name}"), name: name.clone() })?;
+        let renderer = session.engine().backend();
+        let (context, gpu) = (renderer.capture_context()?, renderer.snapshot_gpu().ok());
+        self.stage(id, session, chooser, move |job| async move {
+            let cancelled = job.cancellation_flag();
+            let preview = package_preview(context, gpu, &mut project, cancelled).await?;
+            let package = layer_core::package::codec::PreparedPackage::prepare_async(&project, preview, cancelled).await?;
+            let (bytes, fingerprint) = encode_package(package, cancelled).await?;
+            Ok((bytes, StagedOutput::Save(fingerprint)))
+        });
+        Ok(())
+    }
+
+    fn stage_export(&mut self, id: RequestId, session: &Session, chooser: Chooser) -> Result<(), String> {
+        let ExportOrder { mut source, context, recipe, remember, psd_report } = self.exports.remove(&id).ok_or("Export was not prepared")?;
+        let gpu = session.engine().backend().snapshot_gpu()?;
+        let presets = self.services.export_presets()?;
+        let (localization, worker) = (session.localization().clone(), self.export_worker.clone());
+        self.stage(id, session, chooser, move |job| async move {
+            if let Some(context) = context { context.install(&mut source.capture).await?; }
+            let bytes = export_bytes(gpu, source.capture, recipe.clone(), job, worker).await.map_err(|reason| reason.message(&localization))?;
+            Ok((bytes, StagedOutput::Export(Box::new(StagedExport { recipe, psd_report, remember, presets }))))
+        });
+        Ok(())
+    }
+
+    fn stage<F: Future<Output = Result<(Vec<u8>, StagedOutput), String>> + 'static>(&mut self, id: RequestId, session: &Session, chooser: Chooser,
+        build: impl FnOnce(CaptureControl) -> F + MaybeSend + 'static,
+    ) {
+        let job = CaptureControl::default();
+        self.running.insert(id, job.clone());
+        self.track(id, session);
+        self.submit_async(id, move || async move { ResultKind::Staged(build(job).await.map(|(bytes, output)| Staged { bytes, output, chooser })) });
+    }
+
+    fn choose_staged(&mut self, id: RequestId, Staged { bytes, output, chooser }: Staged) {
+        self.running.insert(id, CaptureControl::default());
+        self.choose_into(id, chooser, move |choice| ResultKind::StagedPicked(bytes, output, choice));
+    }
+
+    fn write_staged(&mut self, id: RequestId, session: &mut Session, file: FileHandle, bytes: Vec<u8>, output: StagedOutput) -> Result<(), String> {
+        let destination = SaveDestination::chosen(&file, session.localization())?;
+        match output {
+            StagedOutput::Save(fingerprint) => {
+                session.retarget_project_save(id.request, destination.location.clone())?;
+                self.running.insert(id, CaptureControl::default());
+                self.submit_async(id, move || async move {
+                    let written = file.commit_bytes(bytes).await.map(|()| (destination.location, fingerprint));
+                    ResultKind::Saved(written.map_err(String::from), Some(file))
+                });
+            }
+            StagedOutput::Export(export) => {
+                let StagedExport { recipe, psd_report, remember, presets } = *export;
+                admit_export(session, id.request, &recipe, psd_report.as_ref(), &destination)?;
+                self.running.insert(id, CaptureControl::default());
+                self.submit_async(id, move || async move {
+                    let written = file.commit_bytes(bytes).await.map(|()| None).map_err(String::from);
+                    let remembered = remember_presets(&written, remember, presets).await;
+                    ResultKind::Exported(written, remembered)
+                });
+            }
+        }
+        Ok(())
     }
 
     fn export_dialog_capabilities() -> ExportDialogCapabilities {
@@ -1224,26 +1350,7 @@ impl HostRequests {
 
     fn begin_export(&mut self, id: RequestId, session: &mut Session, destination: SaveDestination, job: CaptureControl) -> Result<(), String> {
         let order = self.exports.remove(&id).ok_or("Export was not prepared")?;
-        let DocumentRequest::Export { owner, .. } = *session.document_request(id.request)? else { return Err("Not an export".into()) };
-        let extension = destination.extension();
-        if order.recipe.format == ExportFormat::Psd {
-            let use_psb = order.psd_report.as_ref().is_some_and(|report| report.use_psb);
-            let expected = ExportFormat::psd_extensions(use_psb)[0];
-            if !extension.eq_ignore_ascii_case(expected) {
-                return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: expected.into() }
-                    .message(session.localization()));
-            }
-        } else if !order.recipe.format.accepts_extension(extension) {
-            return Err(layer_ui::DocumentDeliveryMessage::ExportExtension { extension: order.recipe.format.extension().into() }
-                .message(session.localization()));
-        }
-        session.prepare_export_with_psd_report(
-            id.request,
-            owner,
-            order.recipe.clone(),
-            destination.location.clone(),
-            order.psd_report.clone(),
-        )?;
+        admit_export(session, id.request, &order.recipe, order.psd_report.as_ref(), &destination)?;
         let gpu = session.engine().backend().snapshot_gpu()?;
         let presets = self.services.export_presets()?;
         let localization = session.localization().clone();
@@ -1290,8 +1397,8 @@ impl HostRequests {
         let (tab, untitled) = (tabs.selected(), untitled_override.unwrap_or_else(|| tabs.upcoming()));
         let mut regions = super::service_window_requests(session, shell, tabs, &self.owner)?;
         let drawing = session.engine().document().owner;
-        let (mut new, mut copies, mut exports, mut colors, mut parked, mut sources, mut prompts) =
-            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        let (mut new, mut copies, mut exports, mut colors, mut parked, mut sources, mut prompts, mut saves) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let mut changes = Vec::new();
         regions |= self.service_profiles(tab, drawing, session);
         self.parked.retain(|id, _| id.tab != tab || id.drawing != drawing || session.state().requests.iter().any(|req| req.id == id.request));
@@ -1330,7 +1437,10 @@ impl HostRequests {
                             continue;
                         }
                         (Some(expected), None) => self.submit(id, move || ResultKind::Reused(SaveDestination::reusable(expected), chooser)),
-                        (None, _) => self.choose(id, chooser),
+                        (None, _) => {
+                            saves.push((id, chooser));
+                            continue;
+                        }
                     }
                 }
                 HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
@@ -1488,6 +1598,11 @@ impl HostRequests {
         let open: Vec<_> = new.iter().chain(exports.iter().map(|(id, _)| id)).copied().collect();
         self.dialogs.retain(|id| id.tab != tab || id.drawing != drawing || open.contains(id));
         if let Some(job) = self.preview.take_if(|job| !self.dialogs.contains(&job.id)) { job.control.cancel(); }
+        for (id, chooser) in saves {
+            if let Err(error) = self.choose_destination(id, session, chooser) {
+                regions |= session.complete_document_request(id.request, Err(error))?.regions;
+            }
+        }
         for (id, repeat) in exports {
             regions |= match self.export_step(id, repeat, session) {
                 Ok(regions) => regions,
@@ -1573,16 +1688,7 @@ impl HostRequests {
         });
         self.submit_async(id, move || async move {
             let saved = match capture {
-                Ok((save, context, gpu)) => match context.resolve().await {
-                    Ok(context) => save.write_async(job.cancellation_flag(), async |capture, cancelled| {
-                        layer_canvas_host::render_thread::install_context(context, capture)?;
-                        Ok(match gpu {
-                            Some(gpu) => gpu.package_preview_async(capture, cancelled).await,
-                            None => None,
-                        })
-                    }).await,
-                    Err(error) => Err(error),
-                },
+                Ok((save, context, gpu)) => save.write_async(job.cancellation_flag(), async |capture, cancelled| package_preview(context, gpu, capture, cancelled).await).await,
                 Err(error) => Err(error),
             };
             ResultKind::Saved(saved, file)
@@ -1755,11 +1861,30 @@ impl HostRequests {
                 self.save(session, id, destination, job);
                 return Ok(None);
             }
-            ResultKind::Reused(None, chooser) if !cancelled => {
-                self.running.insert(id, job);
-                self.choose(id, chooser);
+            ResultKind::Reused(None, chooser) if !cancelled => match self.choose_destination(id, session, chooser) {
+                Ok(()) => return Ok(None),
+                Err(error) => session.complete_document_request(id.request, Err(error)),
+            },
+            ResultKind::Staged(Ok(staged)) if !cancelled && self.platform.has_user_activation() => {
+                self.choose_staged(id, staged);
                 return Ok(None);
             }
+            ResultKind::Staged(Ok(staged)) if !cancelled => {
+                let FileChooserMode::Save { name } = &staged.chooser.request.mode else { return Err("Not a save".into()) };
+                let change = session.prompt_choose_file(id.request, name.clone());
+                self.parked.insert(id, Parked::Staged(staged));
+                change
+            }
+            ResultKind::Staged(Err(error)) if !cancelled => session.complete_document_request(id.request, Err(error)),
+            ResultKind::Staged(_) => session.complete_document_request(id.request, Ok(false)),
+            ResultKind::StagedPicked(bytes, output, Ok(choice)) if !cancelled => match choice.first() {
+                Some(file) => match self.write_staged(id, session, file, bytes, output) {
+                    Ok(()) => return Ok(None),
+                    Err(error) => session.complete_document_request(id.request, Err(error)),
+                },
+                None => session.complete_document_request(id.request, Ok(false)),
+            },
+            ResultKind::StagedPicked(.., result) => session.complete_document_request(id.request, result.map(|_| false).map_err(String::from)),
             ResultKind::Reused(..) => session.complete_document_request(id.request, Ok(false)),
             ResultKind::Picked(Ok(choice)) if saving && !cancelled => match choice.first() {
                 Some(file) => match SaveDestination::chosen(&file, session.localization()) {
@@ -2039,18 +2164,29 @@ impl CapturedSave {
                 Ok((self.location, fingerprint.ok_or("Missing saved package fingerprint")?))
             }
             SaveTarget::Handle(file) => {
-                let mut bytes = Vec::new();
-                let fingerprint = {
-                    let mut writer = layer_ui::FingerprintWriter::new(&mut bytes);
-                    package.write_async(&mut writer, cancelled).await?;
-                    writer.finish()
-                };
-                drop(package);
+                let (bytes, fingerprint) = encode_package(package, cancelled).await?;
                 publish(&file, self.expectation.as_ref(), bytes, cancelled, &self.localization).await?;
                 Ok((self.location, fingerprint))
             }
         }
     }
+}
+
+async fn package_preview(context: ContextCapture, gpu: Option<SnapshotGpu>, capture: &mut layer_core::ArtworkCapture, cancelled: &AtomicBool,
+) -> Result<Option<layer_core::package::codec::CapturedPreview>, String> {
+    layer_canvas_host::render_thread::install_context(context.resolve().await?, capture)?;
+    Ok(match gpu {
+        Some(gpu) => gpu.package_preview_async(capture, cancelled).await,
+        None => None,
+    })
+}
+
+async fn encode_package(package: layer_core::package::codec::PreparedPackage, cancelled: &AtomicBool) -> Result<(Vec<u8>, DestinationFingerprint), String> {
+    let mut bytes = Vec::new();
+    let mut writer = layer_ui::FingerprintWriter::new(&mut bytes);
+    package.write_async(&mut writer, cancelled).await?;
+    let fingerprint = writer.finish();
+    Ok((bytes, fingerprint))
 }
 
 async fn publish(file: &FileHandle, expectation: Option<&DestinationExpectation>, bytes: Vec<u8>, cancelled: &AtomicBool, localization: &Localizer,
@@ -3030,5 +3166,97 @@ mod tests {
         settle(&mut owner, "the next save settles", |owner| !owner.state().document_file.busy);
         assert_eq!(chooser.chooser_requests().len(), 3, "the next save asks for a location");
         assert_eq!((backup.asked(), backup.contents()), (0, ORCA.to_vec()));
+    }
+
+    const FILE_REQUESTS: &str = "capy-file-requests";
+
+    fn picker_empties_file(chooser: &ctk_headless::HeadlessServices, empties: bool) {
+        chooser.set_capabilities(ctk_runtime::services::ServiceCapabilities { save_picker_empties_file: empties, ..Default::default() });
+    }
+
+    fn progress(owner: &Fixture) -> Option<Arc<RequestProgress>> {
+        owner.runtime().requests.progress(owner.runtime().drawing_tabs.selected())
+    }
+
+    fn edit(owner: &mut Fixture) -> usize {
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        settle(owner, "the edit applies", |owner| owner.state().document_file.modified);
+        owner.session().engine().document().artwork.occurrences.len()
+    }
+
+    fn save_as_while_held(owner: &mut Fixture) {
+        owner.hold_lane(FILE_REQUESTS, true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs });
+        turn_until(owner, "the save starts", |owner| owner.runtime().requests.busy());
+    }
+
+    #[test]
+    fn save_as_builds_the_drawing_before_the_picker_only_where_the_picker_empties_the_file() {
+        for empties in [false, true] {
+            let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+            let (mut owner, chooser) = opened(&file);
+            picker_empties_file(&chooser, empties);
+            let held = Arc::new(Mutex::new(Vec::new()));
+            let copy = PickedFile { held: Some(held.clone()), ..PickedFile::new("web-file:2/Copy.capy", b"previous") };
+            chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy)]));
+            edit(&mut owner);
+            save_as_while_held(&mut owner);
+            assert_eq!(progress(&owner).is_some(), empties, "only a picker that empties the file waits for the built drawing, with Cancel");
+            assert_eq!(chooser.chooser_requests().len(), 1);
+            owner.hold_lane(FILE_REQUESTS, false);
+            turn_until(&mut owner, "the save reaches the chosen file", |_| !held.lock().unwrap().is_empty());
+            assert_eq!(chooser.chooser_requests().len(), 2);
+            assert_eq!(progress(&owner).is_some(), !empties, "an emptied file is written without a Cancel");
+            let commit = held.lock().unwrap().remove(0);
+            commit(Ok(()));
+            settle(&mut owner, "the save settles", |owner| !owner.state().document_file.busy);
+            assert!(!owner.state().document_file.modified);
+            assert_eq!(owner.state().document_file.location.as_ref().map(|location| location.uri.as_str()), Some("web-file:2/Copy.capy"));
+        }
+    }
+
+    #[test]
+    fn a_save_as_cancelled_while_it_builds_opens_no_picker_and_leaves_the_file() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let (mut owner, chooser) = opened(&file);
+        picker_empties_file(&chooser, true);
+        let copy = PickedFile::new("web-file:2/Copy.capy", b"previous");
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy.clone())]));
+        edit(&mut owner);
+        save_as_while_held(&mut owner);
+        owner.send(OwnerMsg::CancelRequest(progress(&owner).expect("the save shows Cancel while it builds").job));
+        owner.turn();
+        owner.hold_lane(FILE_REQUESTS, false);
+        settle(&mut owner, "the cancelled save settles", |owner| !owner.state().document_file.busy);
+        assert_eq!(chooser.chooser_requests().len(), 1, "no picker opens");
+        assert_eq!(copy.contents(), b"previous");
+        assert!(owner.state().document_file.modified);
+        assert_eq!(owner.host_error(), None);
+    }
+
+    #[test]
+    fn a_drawing_built_after_the_gesture_expired_asks_before_opening_the_picker() {
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let (mut owner, chooser) = opened(&file);
+        picker_empties_file(&chooser, true);
+        chooser.set_user_activation(false);
+        let layers = edit(&mut owner);
+        let copy = PickedFile::new("web-file:2/Copy.capy", b"previous");
+        for choose in [false, true] {
+            if choose { chooser.answer(FileChoice::Selected(vec![FileHandle::new(copy.clone())])); }
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs });
+            turn_until(&mut owner, "the built drawing asks for a location", |owner| owner.session().import_prompt().is_some());
+            let Some(layer_ui::ImportPromptView::ChooseFile { id, name, .. }) = owner.session().import_prompt() else { panic!("the choose file prompt is shown") };
+            assert_eq!(name, "Orca.capy");
+            assert_eq!(chooser.chooser_requests().len(), 1, "no picker opens without a fresh gesture");
+            let action = if choose { layer_ui::ImportPromptAction::Use } else { layer_ui::ImportPromptAction::Cancel };
+            owner.dispatch(UiAction::ImportPrompt { id, action });
+            settle(&mut owner, "the save settles", |owner| !owner.state().document_file.busy);
+            assert!(owner.runtime().requests.parked.is_empty(), "the built drawing is released");
+            assert_eq!(chooser.chooser_requests().len(), 1 + usize::from(choose));
+            assert_eq!(owner.state().document_file.modified, !choose);
+        }
+        assert_eq!(copy.layers(), layers);
+        assert_eq!(owner.host_error(), None);
     }
 }

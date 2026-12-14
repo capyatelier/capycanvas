@@ -1,14 +1,15 @@
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ctk_runtime::services::{
     ClipboardSource, Completion, DataKinds, DataPayload, FileChoice, FileChooserRequest, Pending,
-    PlatformServices, ServiceError, SystemSettingsSource, complete_on_worker,
+    PlatformServices, ServiceCapabilities, ServiceError, SystemSettingsSource, complete_on_worker,
 };
 
 #[derive(Default)]
 struct ChooserScript {
-    answers: VecDeque<FileChoice>,
+    answers: VecDeque<Result<FileChoice, ServiceError>>,
     requests: Vec<FileChooserRequest>,
 }
 
@@ -17,25 +18,33 @@ struct ServiceState {
     chooser: Mutex<ChooserScript>,
     clipboard: Mutex<Option<DataPayload>>,
     settings: SystemSettingsSource,
+    capabilities: Mutex<ServiceCapabilities>,
+    activation_expired: AtomicBool,
 }
 
 #[derive(Clone, Default)]
 pub struct HeadlessServices(Arc<ServiceState>);
 
 impl HeadlessServices {
-    pub fn answer(&self, choice: FileChoice) { self.0.chooser.lock().unwrap().answers.push_back(choice); }
+    pub fn answer(&self, choice: FileChoice) { self.0.chooser.lock().unwrap().answers.push_back(Ok(choice)); }
+
+    pub fn refuse(&self, error: ServiceError) { self.0.chooser.lock().unwrap().answers.push_back(Err(error)); }
 
     pub fn chooser_requests(&self) -> Vec<FileChooserRequest> { self.0.chooser.lock().unwrap().requests.clone() }
 
     pub fn clipboard(&self) -> Option<DataPayload> { self.0.clipboard.lock().unwrap().clone() }
+
+    pub fn set_capabilities(&self, capabilities: ServiceCapabilities) { *self.0.capabilities.lock().unwrap() = capabilities; }
+
+    pub fn set_user_activation(&self, active: bool) { self.0.activation_expired.store(!active, Ordering::SeqCst); }
 }
 
 impl PlatformServices for HeadlessServices {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending {
         let mut script = self.0.chooser.lock().unwrap();
         script.requests.push(request);
-        let choice = script.answers.pop_front().unwrap_or(FileChoice::Cancelled);
-        complete_on_worker(done, move || Ok(choice));
+        let choice = script.answers.pop_front().unwrap_or(Ok(FileChoice::Cancelled));
+        complete_on_worker(done, move || choice);
         Pending::done()
     }
 
@@ -62,6 +71,10 @@ impl PlatformServices for HeadlessServices {
         };
         complete_on_worker(done, move || result);
     }
+
+    fn capabilities(&self) -> ServiceCapabilities { *self.0.capabilities.lock().unwrap() }
+
+    fn has_user_activation(&self) -> bool { !self.0.activation_expired.load(Ordering::SeqCst) }
 
     fn system_settings(&self) -> &SystemSettingsSource { &self.0.settings }
 }

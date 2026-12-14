@@ -474,9 +474,8 @@ impl<'a> OpenDialog<'a> {
             (Self::BrushLibrarySheet(_), _) => Some(brush_library(BrushLibraryAction::CloseSheet)),
             (Self::ImportReport(_), _) => Some(UiAction::ImportReport { action: ImportReportAction::Close }),
             (Self::ImportSummary(_), _) => Some(UiAction::Gallery { action: GalleryAction::ImportSummaryClose }),
-            (Self::ImportFile(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) =>
-                Some(UiAction::Gallery { action: GalleryAction::ConfirmImportFile { target: view.target.clone() } }),
-            (Self::ImportFile(_), _) => Some(UiAction::Gallery { action: GalleryAction::CancelImportFile }),
+            (Self::ImportFile(view), DialogHeaderAction::Primary | DialogHeaderAction::Close) => Some(UiAction::Gallery { action: view.confirm.clone() }),
+            (Self::ImportFile(view), _) => Some(UiAction::Gallery { action: view.cancel.clone() }),
         }
     }
 
@@ -1182,8 +1181,9 @@ impl<'a> OpenDialog<'a> {
             (Self::ColorEditor(view, _), _) => (&view.form.copy.use_color, true, CapyButton::Accent),
             (Self::Refine(_) | Self::Separation(_) | Self::Simplify(_), DialogHeaderAction::Primary) => (apply, true, CapyButton::Standard),
             (Self::Refine(_) | Self::Separation(_) | Self::Simplify(_), _) => (cancel, true, CapyButton::Standard),
-            (Self::ImportPrompt(ImportPromptView::Interpret { confirm, .. }), DialogHeaderAction::Primary) => (confirm, true, CapyButton::Accent),
-            (Self::ImportPrompt(ImportPromptView::Interpret { cancel, .. }), _) => (cancel, true, CapyButton::Standard),
+            (Self::ImportPrompt(ImportPromptView::Interpret { confirm, .. } | ImportPromptView::ChooseFile { confirm, .. }), DialogHeaderAction::Primary) =>
+                (confirm, true, CapyButton::Accent),
+            (Self::ImportPrompt(ImportPromptView::Interpret { cancel, .. } | ImportPromptView::ChooseFile { cancel, .. }), _) => (cancel, true, CapyButton::Standard),
             (Self::ImportPrompt(ImportPromptView::Package { summary, .. }), _) => (&summary.close, true, CapyButton::Standard),
             (Self::Source(view), DialogHeaderAction::Primary) => (&view.apply, view.ready, CapyButton::Accent),
             (Self::Source(view), _) => (&view.cancel, true, CapyButton::Standard),
@@ -1363,6 +1363,7 @@ fn import_prompt_form(prompt: &ImportPromptView) -> (layer_ui::DialogIntent, &st
             let blocks = summary.body.as_deref().map(FormBlock::Note).into_iter().chain(image).collect();
             (summary.dialog, &summary.status, [0.0; 2], None, Form { blocks })
         }
+        ImportPromptView::ChooseFile { dialog, title, name, .. } => (*dialog, title, [0.0; 2], None, Form { blocks: vec![FormBlock::Note(name)] }),
     }
 }
 

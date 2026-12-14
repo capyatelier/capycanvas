@@ -383,6 +383,7 @@ mod apple {
                 share_files: true,
                 folder_picker: true,
                 photo_picker: cfg!(target_os = "ios"),
+                save_picker_empties_file: false,
             }
         }
 

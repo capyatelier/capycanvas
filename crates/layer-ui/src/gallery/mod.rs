@@ -605,7 +605,8 @@ pub fn new_folder_action(route: &GalleryRoute, location: Option<FolderId>) -> Op
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct GalleryImportFilePromptView {
     pub dialog: crate::DialogIntent,
-    pub target: GalleryRef,
+    pub confirm: GalleryAction,
+    pub cancel: GalleryAction,
     pub title: String,
     pub message: String,
     pub confirm_label: String,
@@ -724,6 +725,8 @@ pub enum GalleryAction {
     ImportFile { target: GalleryRef },
     ConfirmImportFile { target: GalleryRef },
     CancelImportFile,
+    ChooseCopyFile,
+    CancelCopyFile,
     CancelImport,
     OpenImportReport { target: GalleryRef },
     ImportSummaryToggleGroup { group: GalleryImportGroupKind },
@@ -792,6 +795,8 @@ pub struct GalleryState {
     pub import_summary: Option<GalleryImportSummaryState>,
     #[serde(skip)]
     pub import_file_prompt: Option<GalleryRef>,
+    #[serde(skip)]
+    pub copy_file_prompt: Option<String>,
     #[serde(skip)]
     pub order: BTreeMap<String, Vec<String>>,
     #[serde(skip)]
@@ -1515,17 +1520,30 @@ impl GalleryState {
     }
 
     pub fn import_file_prompt_view(&self, localization: &Localizer) -> Option<GalleryImportFilePromptView> {
+        let cancel_label = localization.text(MessageId::COMMON_CANCEL).to_string();
+        if let Some(name) = &self.copy_file_prompt {
+            return Some(GalleryImportFilePromptView {
+                dialog: crate::DialogIntent::alert(),
+                confirm: GalleryAction::ChooseCopyFile,
+                cancel: GalleryAction::CancelCopyFile,
+                title: localization.text(MessageId::GALLERY_ACTION_SAVE_COPY).to_string(),
+                message: name.clone(),
+                confirm_label: localization.text(MessageId::COMMON_CHOOSE_FILE).to_string(),
+                cancel_label,
+            });
+        }
         let target = self.import_file_prompt.as_ref()?;
         let file = self.importables.iter().find(|file| &file.id == target)?;
         let mut args = FluentArgs::new();
         args.set("name", file.file_name());
         Some(GalleryImportFilePromptView {
             dialog: crate::DialogIntent::alert(),
-            target: target.clone(),
+            confirm: GalleryAction::ConfirmImportFile { target: target.clone() },
+            cancel: GalleryAction::CancelImportFile,
             title: localization.format(MessageId::GALLERY_IMPORT_FILE_TITLE, &args),
             message: localization.text(MessageId::GALLERY_IMPORT_FILE_BODY).to_string(),
             confirm_label: localization.text(MessageId::COMMON_IMPORT).to_string(),
-            cancel_label: localization.text(MessageId::COMMON_CANCEL).to_string(),
+            cancel_label,
         })
     }
 
