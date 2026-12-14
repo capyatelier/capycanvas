@@ -39,7 +39,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Set up Rust
-        if: contains(fromJSON('["java-kotlin", "rust", "swift"]'), matrix.language)
+        if: contains(fromJSON('["java-kotlin", "rust"]'), matrix.language)
         run: |
           rustup toolchain install "$RUST_VERSION" --profile minimal
           rustup default "$RUST_VERSION"
@@ -50,9 +50,6 @@ jobs:
           rustup target add aarch64-linux-android
           cargo install --locked cargo-about --version 0.9.2 --features cli
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;29.0.14206865"
-      - name: Set up Apple build dependencies
-        if: matrix.language == 'swift'
-        run: rustup target add aarch64-apple-ios-sim
       - uses: github/codeql-action/init@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         with:
           languages: ${{ matrix.language }}
@@ -61,14 +58,13 @@ jobs:
         if: matrix.language == 'java-kotlin'
         working-directory: apps/layer-android
         run: ./gradlew :gpu:compileDebugKotlin :gpu-test:compileDebugKotlin -PcapyAbi=arm64-v8a -Pkotlin.compiler.execution.strategy=in-process --no-daemon --no-build-cache --rerun-tasks
-      - name: Build Mac and iPad source
+      - name: Build the iPad simulator smoke tests
         if: matrix.language == 'swift'
         run: |
-          for platform in macos simulator; do
-            bash apps/layer-apple/scripts/build.sh "$platform" \
-              COMPILATION_CACHE_ENABLE_CACHING=NO SWIFT_ENABLE_COMPILE_CACHE=NO \
-              SWIFT_USE_INTEGRATED_DRIVER=NO
-          done
+          python3 apps/layer-apple-gpu/tests/project.py "$RUNNER_TEMP/smoke"
+          xcodebuild -project "$RUNNER_TEMP/smoke/SimulatorSmoke.xcodeproj" -scheme SmokeFixture -configuration Release \
+            -destination 'generic/platform=iOS Simulator' -derivedDataPath "$RUNNER_TEMP/smoke/DerivedData" build-for-testing \
+            COMPILATION_CACHE_ENABLE_CACHING=NO SWIFT_ENABLE_COMPILE_CACHE=NO SWIFT_USE_INTEGRATED_DRIVER=NO
       - uses: github/codeql-action/analyze@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
         with:
           category: /language:${{ matrix.language }}

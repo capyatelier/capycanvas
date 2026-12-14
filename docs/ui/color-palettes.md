@@ -5,9 +5,8 @@
 Paint places the Palettes tab immediately after Color; Sketch shows
 the same component below the wheel in its color drawer. Customized layouts can
 show Palettes through the Window menu (every client except macOS and iPadOS also
-through the color swatch menu's Palettes action). The ctk app and Apple
-([`PalettePanel.swift`](../../apps/layer-apple/Shared/Editor/PalettePanel.swift))
-render the shared [`PalettePanelView`](../../crates/layer-ui/src/color/palette_view.rs),
+through the color swatch menu's Palettes action). The ctk app renders the shared
+[`PalettePanelView`](../../crates/layer-ui/src/color/palette_view.rs),
 its menus and reorder previews; the descriptions below apply to every client
 unless one is named.
 
@@ -205,34 +204,12 @@ closed until search is tapped; a keyboard opener focuses search.
 Chooser buttons keep search focused during a mouse press: hiding the soft
 keyboard would move the visual viewport between press and release.
 
-Apple hosts render the shared view in SwiftUI and reach the menus, reorder
-previews and dry-run validation through the bridge's query request; library
-edits return their validation error to the control. Saved tiles use the native
-reorder adapters with an immediate `.swatch` surface: AppKit and UIKit supply
-movement slop, a touch or Pencil hold opens the swatch menu through the same
-recognizer, and mouse holds open nothing, so a stationary mouse release still
-selects as on Web. Chooser rows are menu-only sources that let the list scroll
-before a touch or Pencil hold. Neighbors slide for 140 ms unless Reduce Motion is
-on, and the lifted swatch is a workspace overlay. Long palettes scroll in the
-20-point inner and 12-point outer edge bands at 240 points per second. Import
-and export use the system open and save panels (the document picker on iPad),
-mounted at the editor root so a closing drawer cannot dismiss them; the codec
-runs on the project I/O queue and writes export bytes to a descriptor. Escape
-closes the innermost palette overlay before a drawer, and ⌘Z, ⇧⌘Z and ⌘Y undo
-and redo reorders after a palette interaction. Automatic tab names measure the
-bold title at the current text size and call the shared stateless
-`automatic_tab_names` toolbar query; tab slides reuse the fitted labels. A group
-holding both Color and Palettes measures the hidden page so switching tabs keeps
-its fitted height.
-
 ## Checks
 
 ```sh
 cargo test --locked -p layer-engine -p layer-ui -p layer-workspace
-cargo test --locked -p layer-apple palette
 ```
 
-Mac runs `EditorLaunchTests/testPalettes`.
 Injected tablet input does not qualify physical stylus popups or holds.
 
 Generated palette and color names use the active interface language when they are created. Saved names, imported names and names you edit stay as written. Starter palettes replace only the untouched fresh palette; restoring a workspace preserves every saved palette, even one named “My colors”.

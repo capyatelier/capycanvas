@@ -549,9 +549,6 @@ pub struct ExportPresetView {
     pub changed: bool,
 }
 impl ExportPresetView {
-    pub fn localize_names(&mut self, color: DocumentColor, localizer: &crate::Localizer) {
-        Self::localize_names_in(&mut self.names,color,localizer);
-    }
     pub fn localize_names_in(names: &mut [String], color: DocumentColor, localizer: &crate::Localizer) {
         use crate::MessageId as M;
         let editing = if color.depth.is_float() {M::COLOR_FEATURES_EXPORT_FURTHER_EDITING_SDR} else {M::COLOR_FEATURES_EXPORT_FURTHER_EDITING};

@@ -171,9 +171,9 @@ its own, so it never opens an installed app's files or windows:
 | Linux | `art.capycanvas.CapyCanvas`, folders `capycanvas` | `art.capycanvas.CapyCanvas.Devel`, folders `capycanvas-devel` |
 | Windows | `CapyCanvas` folders, or the Store package | `CapyCanvas-Dev` folders |
 | Android | `art.capycanvas.editor` | `art.capycanvas.gpu` |
-| macOS and iPadOS | `art.capycanvas.CapyCanvas` | `art.capycanvas.CapyCanvas.dev` |
+| macOS and iPadOS | `art.capycanvas.CapyCanvas` | `art.capycanvas.ctkbringup` |
 
-The Linux and Windows host crates select the release identity with their
+The Linux, Windows and Apple host crates select the release identity with their
 `release-identity` Cargo feature, which only the packaging scripts enable.
 
 ## Test storage

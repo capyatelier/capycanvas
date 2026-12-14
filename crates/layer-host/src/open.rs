@@ -60,9 +60,6 @@ impl OpenEnvironment {
         ProjectLimits::for_import()
     }
 
-    pub fn use_store(&mut self,stores:&crate::session_stores::SessionStores,id:u64)->Result<(),String> {
-        self.asset_writer=Some(stores.asset_writer(id)?);Ok(())
-    }
     pub fn storage_failed(&self,error:String) {if let Some(writer)=&self.asset_writer {writer.storage_failed(error);}}
 
     pub fn admit_sessions<'a>(&self, editors: impl IntoIterator<Item = &'a layer_core::Editor>) -> Result<(), String> {

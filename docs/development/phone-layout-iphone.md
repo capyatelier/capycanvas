@@ -81,7 +81,7 @@ Every sheet gets exactly one class, recorded after you open it:
 
 Geometry, content, order, state, reachability and behaviour must match the
 reference. Native control rendering may differ, and is N:
-- UIKit and SwiftUI controls, SF fonts and the system accent colour;
+- UIKit controls, SF fonts and the system accent colour;
 - native menus and pickers where the iPad app already uses them;
 - the uniform shift of the bars and bar-anchored chrome by the reported safe
   area, which the headless references do not carry.
@@ -201,8 +201,7 @@ Assert these in Rust or XCTest:
 
 ### iPad must not change
 
-Run the existing iPad UI tests (`apps/layer-apple/iOS/Tests`) and the Apple
-scripts that cover editors and workspaces on a control build of the commit
+Run `apps/layer-apple-gpu/simulator-smoke.sh` on a control build of the commit
 before your change. Diff the failure sets. Any new iPad failure is yours until a
 control run proves otherwise.
 

@@ -124,8 +124,8 @@ apps alone, and requires no reservation because it only reads shared files.
 
 Apple builds and tests need an Apple Silicon Mac with Xcode; there is no remote
 Mac. The reference hardware is an M2 Pro Mac mini, whose display presents at
-90 Hz, and a 13-inch M4 iPad Pro at 120 Hz. On Linux, only the `layer-apple`
-Rust bridge tests run.
+90 Hz, and a 13-inch M4 iPad Pro at 120 Hz. On Linux, only the release-script
+tests run.
 
 Use `--platform apple` with the same reservation tool. It discovers paired
 physical iPads through Xcode's `devicectl` and shares the reservation and command
@@ -145,7 +145,7 @@ DEVELOPER_DIR=/Applications/Xcode.app/Contents/Developer tools/devices/devices.p
 
 Apple commands require a current reservation. The runner exports
 `CAPY_APPLE_DEVICE_ID` and the owner's isolated `CAPY_APPLE_BUNDLE_ID`; pass the
-latter as an `xcodebuild` build setting when building the app.
+latter to `bundle.sh` as the bundle ID.
 
 - The iPad must be awake and unlocked, with Settings > Developer > Enable UI
   Automation on. iPadOS still asks for the passcode or Touch ID before the first

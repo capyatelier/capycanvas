@@ -40,9 +40,7 @@ divider lines grow across their allocated slot with the shared end insets.
   GTK stylesheet the ctk app replaced. The outline interpolates color, width and offset from a
   transparent, 0px outline 4px outside the tile; the 1px base edge remains
   visible. The system's reduced-motion setting skips the transition. Timing
-  belongs to the ctk motion tokens; Apple's SwiftUI retains the squircle
-  contours during the transition, and animation frames do not rerecord the
-  unchanged thumbnail and surrounding drawing.
+  belongs to the ctk motion tokens.
 - Checkboxes, slider thumbs and other small details
   keep their former visual rounding with squircle corners.
 
@@ -79,8 +77,7 @@ one 8% text-color fill, including its feet.
 Squircles cover the workspace: the title bar, toolbars, panels, tabs, drawers,
 collapsed columns, status notices, the brush-size preview and the controls
 inside them. ctk draws settings, dialogs, menus, tooltips and popovers too, as
-`ShapeKind::Squircle` surfaces from the same radius tokens. Apple's SwiftUI app
-keeps platform styling for settings, dialogs, menus, tooltips and other popovers.
+`ShapeKind::Squircle` surfaces from the same radius tokens.
 
 The Capy button icon choices in settings are tiles: full squircles like the
 Capy button itself.
@@ -97,22 +94,9 @@ at 45°. `layer_ui::CORNER_FIT` is this ratio. The ctk renderer's squircle
 shader keeps every painted pixel inside the fitted circle, which a renderer test
 checks at each display scale in both themes.
 
-macOS and iPadOS use `SquircleShape`, an `InsettableShape` with `.tile`,
-`.surface` and `.control` tokens and per-corner radii; tab, expanded-panel and
-drawer-bridge paths share `Path.squircle`. SwiftUI's continuous rounded
-rectangle is a different curve and is not used. Panel groups, collapsed
-columns, drawers and segmented controls draw the exact squircle as their fill,
-with a cached shadow outside it, and clip content only with the fitted circular
-radius. Tabbed groups draw their strip and body as separate squircle segments,
-and glass regions publish the same design radii with `BackdropRegion::SQUIRCLE`.
-Layer and mask previews use the exact `.tile` clip within their 28px images.
-Core Animation applies circular clips directly; a squircle path clip is an
-offscreen mask on every composited frame, which is too slow beside a live
-canvas. Clipping does not narrow SwiftUI hit testing, and
-squircled controls use their whole bounds or the same shape as their content
-shape. Open drawers publish their source bounds and
-direction, and panel groups, collapsed columns and drawer bodies square the
-same corners as `DrawerPlacement::source_corners`.
+Open drawers publish their source bounds and direction, and panel groups,
+collapsed columns and drawer bodies square the same corners as
+`DrawerPlacement::source_corners`.
 
 ## Checks
 
@@ -122,7 +106,3 @@ same corners as `DrawerPlacement::source_corners`.
   covers the tab hover feet, and
   `cargo test --locked -p layer-ui-kit --lib thumbnail_editing_outline_is_3px_accent_inset_neg2_and_independent_of_row_selection`
   the layer thumbnail outline.
-- Apple: `bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/squircle-geometry.swift`
-  checks the corner formula, clamping and source-corner flattening; the
-  `testToolbarComponents`, `testColumnStacks`, `testTitleBarToolDrawers` and
-  `testColorPicker` journeys attach captures.

@@ -41,8 +41,7 @@ Thumbs.db
 *.profraw
 *.profdata
 
-# Apple generated resources, Xcode user state and build products.
-/apps/layer-apple/Generated/
+# Xcode user state and build products.
 DerivedData/
 *.xcuserstate
 xcuserdata/

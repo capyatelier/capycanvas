@@ -251,9 +251,6 @@ impl AsMut<NativeHost> for NativeHost {
 }
 #[cfg(not(target_arch="wasm32"))]
 impl NativeHost {
-    pub fn reset_canvas_frame_rate(&mut self) {
-        self.canvas_frame_rate = std::sync::Arc::new(CanvasFrameRate::default());
-    }
     pub fn poisoned(&self) -> Option<&str> { self.poisoned.as_deref() }
     pub fn poison(&mut self, payload: &(dyn std::any::Any + Send)) -> String {
         self.poisoned.get_or_insert_with(|| panic_diagnostic(payload)).clone()
@@ -371,9 +368,6 @@ impl NativeHost {
     }
     pub fn bootstrap_view(&self) -> layer_ui::BootstrapView {
         layer_ui::launch_bootstrap_view(self.session.localization(), self.session.state().settings.zen_icon)
-    }
-    pub fn bootstrap_key(&self) -> (u64, layer_ui::ZenIcon) {
-        (self.localization_generation, self.session.state().settings.zen_icon)
     }
     pub fn set_device_class(&mut self, device: layer_ui::DeviceClass) {
         let change = self.session.set_device_class(device);

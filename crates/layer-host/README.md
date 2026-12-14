@@ -4,9 +4,9 @@
 
 `layer-host` holds the native services every client shares: storage roots and
 stores, photo decoding, GPU device creation with failure watching, export and
-recovery. It also holds `NativeHost`, the session facade the SwiftUI app
-(`apps/layer-apple`) uses until the Apple release switches to the GPU UI app. The
-ctk clients run the session on the owner loop in [`layer-ui-owner`](../layer-ui-owner).
+recovery. It also holds `NativeHost`, a session facade that the saved-data check,
+the command inventory and host tests drive without a window. The ctk clients run
+the session on the owner loop in [`layer-ui-owner`](../layer-ui-owner).
 `NativeHost` combines [`layer-ui`](../layer-ui/README.md) with the
 [`wgpu renderer`](../layer-render-wgpu/README.md), handling common input transport,
 startup state and UI snapshots.
@@ -80,7 +80,6 @@ storage only after commit, and destroy returned renderers and owners on workers.
   startup coordination and snapshots.
 - [`AttachedRenderer`](../layer-render-wgpu/src/attached.rs) forwards the rendering
   contract to the attached `WgpuRasterizer`.
-- The [Apple bridge](../../apps/layer-apple/native) shows how hosts use this crate.
 
 Read [platform integration](../../docs/platforms/README.md) for the shared/native
 boundary. This is a Rust integration layer.

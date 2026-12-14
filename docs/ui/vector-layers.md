@@ -470,8 +470,6 @@ the path commands' geometry and width profiles, including
 `deleting_anchors_keeps_the_widths_and_closing_of_untouched_parts` in
 [`points.rs`](../../crates/layer-core/src/authored/vector/points.rs) covers
 deleting anchors.
-The Apple `EditorLaunchTests/testVectorLayers` and `testVectorLayersDark`
-([Apple](../development/apple.md)) draw, move, select and delete vector paths.
 
 Shared tests preserve open path drafts and defer path closing and double-tap
 anchor edits until release. On Web, `--vector-edges` and `--vector-files`

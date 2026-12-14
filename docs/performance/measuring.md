@@ -336,16 +336,14 @@ headline number with its source in the table.
 
 ### Bench chain
 
-`bench_apple.py` and `bench_gtk.py` compare versions on whole painting sessions. One pass runs every step of
+`bench_gtk.py` compares versions on whole painting sessions. One pass runs every step of
 [`bench-chain.json`](../../tools/performance/bench-chain.json) once: strokes,
 navigation, selections, filters, panels, documents and saving. Passes run in
 mirrored order (A B B A), the first of each version cold. Each pass starts with
 fresh app data, and warm passes reuse cached shaders. `--quick` runs one warm
 pass each and `--steps` picks steps. Runs land in `~/capy-bench/runs/`.
 `bench.py analyze RUN_DIR` prints the comparison and `bench.py publish RUN_DIR`
-appends its rows to the per-device CSVs in `docs/performance/results/`. The Mac
-and iPad run the chain with `bench_apple.py` and the Linux app with `bench_gtk.py`;
-both write the same run layout for `analyze`.
+appends its rows to the per-device CSVs in `docs/performance/results/`.
 `bench_windows.py run --device surfacepro --build before=DIR --build after=DIR` runs
 a short pen, pan, hover, menu and resize pass of Windows builds over ssh on a private
 desktop and records displayed frames with PresentMon, not the chain.
@@ -365,8 +363,8 @@ set the private monitor. Launch latency starts at application setup, not exec.
 #### Gigapixel chain
 
 [`bench-gigapixel.json`](../../tools/performance/bench-gigapixel.json) checks
-1 GP documents on main alone: pass it with `--chain` to `bench_apple.py`
-or `bench_gtk.py` and name one version. It runs one cold
+1 GP documents on main alone: pass it with `--chain` to `bench_gtk.py` and
+name one version. It runs one cold
 pass of about 20 minutes (`passes` and `pass_minutes` in the chain; `--passes 2`
 adds a warm one), and a single version is judged only on the tier targets: fps,
 update rate, gaps and pen-down meet or miss, while latency, settle, memory,
@@ -511,7 +509,5 @@ pen, a trackpad or the required photographic reference workload.
 
 - `layer-bench` and the renderer examples give completed-work timings, described
   in [GPU raster benchmarks](../development/gpu-raster-benchmarks.md).
-- The Apple hosts record presentation, described in
-  [Apple performance](../../apps/layer-apple/PERFORMANCE.md).
 - Offscreen numbers exclude input delivery and presentation. They do not replace
   device measurements.

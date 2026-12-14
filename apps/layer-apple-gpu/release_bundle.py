@@ -12,9 +12,7 @@ from pathlib import Path
 
 APP = Path(__file__).resolve().parent
 ROOT = APP.parents[1]
-SWIFTUI = ROOT / "apps/layer-apple"
 sys.path.insert(0, str(ROOT / "tools/build"))
-sys.path.insert(0, str(SWIFTUI / "scripts"))
 from app_names import write_names
 from icon_assets import write_mac_app_icon
 
@@ -52,7 +50,7 @@ def toolchain(sdk):
 
 
 def compile_icon(spec, resources, deployment):
-    source = SWIFTUI / "iOS/AppIcon.png"
+    source = APP / "iOS/AppIcon.png"
     with tempfile.TemporaryDirectory() as work:
         catalog = Path(work) / "Assets.xcassets"
         icon = catalog / "AppIcon.appiconset"

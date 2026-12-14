@@ -92,33 +92,6 @@ fn gesture_recognition_is_shared_below_ctk_and_the_existing_hosts() {
 }
 
 #[test]
-fn old_hosts_do_not_depend_on_ctk_or_layer_ui_crates() {
-    let packages = load_workspace_deps();
-    let old_hosts = [
-        "layer-apple",
-    ];
-    for host in old_hosts {
-        assert!(
-            packages.contains_key(host),
-            "expected workspace package {host}"
-        );
-        let deps = transitive_deps(&packages, host, false);
-        let offending: Vec<&String> = deps
-            .iter()
-            .filter(|dep| {
-                dep.as_str() == "ctk"
-                    || dep.starts_with("ctk-")
-                    || dep.starts_with("layer-ui-")
-            })
-            .collect();
-        assert!(
-            offending.is_empty(),
-            "old host {host} must not depend on ctk* or layer-ui-* crates, found {offending:?}"
-        );
-    }
-}
-
-#[test]
 fn ctk_crates_do_not_depend_on_layer_crates() {
     let packages = load_workspace_deps();
     let ctk_crates = [

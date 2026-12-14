@@ -172,17 +172,12 @@ catalog references. The shared UI formats the whole refusal with its active
 messages. Workspace admission uses the same validation without a language
 context. Storage preserves typed numeric detail until the shared UI presents it.
 
-The ctk app calls the policy directly; Apple's SwiftUI app uses
-`capy_apple_numeric`. Unchanged slider positions preserve fine text/scrub values
+The ctk app calls the policy directly. Unchanged slider positions preserve fine text/scrub values
 and authored values beyond the soft range in Rust, including f32 model echoes.
 Native numeric callers retain the prepared launch language
 context; they do not select a language for each request. No GPU handle/lock or UI-state snapshot
 is needed to evaluate a number. Hosts own native focus, gesture capture,
 unfinished text and transient display state only.
-
-Apple's `NumericTextField` owns native first-responder changes and takes an
-ordinary `Binding<Bool>` for focus. Callers keep that value in `@State`;
-`@FocusState` bindings belong to SwiftUI controls using `.focused(...)`.
 
 Tool settings with `preview: true` forward Down/Move/Up/Cancel through
 `ToolSettingContact`. The shared editor decides which values are previews and
@@ -274,10 +269,6 @@ Shared numeric tests cover the 32 px transition, five-point percentage edges,
 degree scaling, fine edits and readout formatting. Selection tests also apply
 resolved slider, scrub and expression values to whole-pixel region/refinement
 controls, preserving their integer admission rules.
-On macOS and iPadOS, `EditorLaunchTests/testFilterArtworkAndHistory` covers
-page changes, contacts, point selection, drags and double-click removal with
-history, and the `tests/property-slider-input.swift` fixture removes a selected
-point with the native Delete key.
 
 Design origin: [GTK Scale](https://docs.gtk.org/gtk4/class.Scale.html),
 [Adwaita SpinRow](https://gnome.pages.gitlab.gnome.org/libadwaita/doc/1-latest/class.SpinRow.html).

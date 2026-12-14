@@ -44,11 +44,6 @@ artwork beneath them:
   to quarter resolution and lays it over the blurred canvas
   (`GlassMode::ElevatedBlur`, and `GlassMode::ElevatedMovingBlur` while the
   surface moves).
-- macOS and iPadOS: `glassSurface` and `GlassRegistration` draw each glass
-  fill as a mask-free squircle and register its bounds and design radii in the
-  editor-workspace space. One `GlassRegistry` per window sends them, once per
-  run-loop turn, through `capy_apple_glass_regions`; the render owner scales
-  them to surface pixels each frame, so display changes need no republication.
 - Drawer and column connectors add their rectangle and concave feet from the
   shared `DrawerConnection::glass` geometry.
 
@@ -213,12 +208,6 @@ tables, such as [low tier](../performance/low-tier.md).
 - Apple drawer shadows are cut beneath connectors and their opening tiles so
   the title-bar bridge stays continuous; beneath other
   translucent source surfaces shadows can darken them by about one level.
-- On macOS and iPadOS SwiftUI commits and Metal presentation are not
-  synchronized, so glass can trail a moving panel by a frame. Implicit SwiftUI
-  animations, such as the title-bar bars sliding, report only their final
-  geometry. Shadows are drawn outside each glass surface only, so a translucent
-  surface never shows its own shadow; drawer and column shadows are also cut
-  beneath their connectors.
 - The Transparency setting alone decides panel glass. Capy doesn't follow
   Reduce Transparency on macOS and iPadOS or Windows Transparency effects;
   Off is the opaque mode.
@@ -230,11 +219,3 @@ cargo test --locked -p layer-ui glass
 cargo test --locked --release -p layer-render-wgpu backdrop_blur -- --test-threads=1
 cargo test --locked --release -p layer-render-wgpu backdrop_blur_cost -- --ignored --nocapture
 ```
-
-On macOS and iPadOS, `cargo test --locked -p layer-apple glass` checks region
-validation, display scaling and connector feet, and the `testPanelTransparency`
-journey checks the Settings circles, that panels over paper brighten from
-Off to Low to High, and that the active tab matches its panel body in both
-themes at every level. `CAPY_WORKLOAD_TRANSPARENCY=off|low|medium|high` selects the
-level for the Apple drawing workloads.
-

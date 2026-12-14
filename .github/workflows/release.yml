@@ -273,7 +273,7 @@ jobs:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
-        run: bash apps/layer-apple/scripts/import-signing.sh
+        run: bash apps/layer-apple-gpu/import-signing.sh
       - run: apps/layer-apple-gpu/release.sh ${{ matrix.platform }}
       - if: matrix.platform != 'mac'
         run: ditto -c -k --keepParent dist/apple-${{ matrix.platform }}/*.xcarchive dist/${{ matrix.platform }}-archive.zip
@@ -375,7 +375,7 @@ jobs:
           APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
           APPLE_API_KEY_ID: ${{ vars.APPLE_API_KEY_ID }}
           APPLE_API_ISSUER_ID: ${{ vars.APPLE_API_ISSUER_ID }}
-        run: bash apps/layer-apple/scripts/import-signing.sh
+        run: bash apps/layer-apple-gpu/import-signing.sh
       - run: bash apps/layer-apple-gpu/release.sh ${{ matrix.platform }} publish
 
   summary:

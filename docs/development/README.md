@@ -32,7 +32,7 @@ Run commands from the repository root unless a guide says otherwise. Use Rust
 | Linux | [The ctk app on Wayland and Vulkan](linux.md). The primary UI development client. |
 | Web | [WebAssembly and WebGPU](web.md), with [static/PWA packaging](web-packaging.md). |
 | Android | [Android SDK/NDK, a Kotlin activity and Rust](android.md). |
-| macOS and iPadOS | [Xcode, the ctk app and the SwiftUI app kept until the Apple release](apple.md). |
+| macOS and iPadOS | [Xcode and the ctk app](apple.md). |
 | Windows | `cargo run --locked --profile dev-perf -p layer-windows-gpu` builds and runs the client. See [Windows setup](windows.md), or [a VM from Linux](windows-vm.md). |
 
 Painting requires a hardware GPU. Building code or running model tests does not

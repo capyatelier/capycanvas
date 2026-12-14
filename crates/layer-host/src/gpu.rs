@@ -36,9 +36,6 @@ impl GpuContext {
         let factory = RendererFactory::new(adapter.clone(), device.clone(), queue.clone());
         Self { adapter, device, queue, factory }
     }
-    pub fn from_factory(factory: RendererFactory) -> Self {
-        Self { adapter: factory.adapter().clone(), device: factory.device().clone(), queue: factory.queue().clone(), factory }
-    }
     pub fn of(gpu: &WgpuRasterizer) -> Self {
         Self { adapter: gpu.adapter().clone(), device: gpu.device().clone(), queue: gpu.queue().clone(), factory: gpu.renderer_factory() }
     }

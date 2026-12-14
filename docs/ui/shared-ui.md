@@ -91,10 +91,6 @@ with one combined shadow.
 Histogram views receive the panel inset where monitors are composed; the same
 view embedded in Properties adds no second inset.
 `LayerDrawerSizing::pages` sets both page heights from measurements.
-The sizing query includes both placements. The SwiftUI app caches those endpoints
-and calls stateless `drawer_frame` on its UI clock; container, column and bridge
-geometry advance without a render-owner query per frame. Opener, workspace,
-viewport and content measurements invalidate the cache.
 `LayerState::swipe_actions` publishes ordered, localized, enabled actions using
 document validation. The ctk layer rows forward those actions and keep scroll
 positions, contact capture and animation timing in the toolkit.
@@ -415,11 +411,9 @@ selectable 64px tiles with centered 48px previews and accessible labels. There
 is no import control. Right-clicking or touch-holding the Capy button opens
 **Change icon…**, generated from the same preference row, which reveals the
 row through `PreferenceAction::Reveal { id }`. All four theme-tinted SVGs live
-in the shared icon bank. The Android launcher icon and the iPad Home Screen icon
-follow the chosen pose; other app icons and the PWA icons use Looking up. A new
-pose needs its launcher alias in `AndroidManifest.xml` and an
-`iOS/AppIcon-<icon>.png` rendered like the others. iPad switches only when the
-choice changes, so iOS never shows its icon-change alert at launch.
+in the shared icon bank. The Android launcher icon follows the chosen pose; other
+app icons and the PWA icons use Looking up. A new pose needs its launcher alias
+in `AndroidManifest.xml`.
 
 Fading does not change allocation, camera or viewport. Zen is the sole global
 controls-visibility toggle; the Window menu still manages individual panels.
@@ -931,10 +925,7 @@ segments.
 
 ## Binding portability
 
-Actions use explicit tagged variants; the ctk app calls those Rust variants
-directly, and the SwiftUI app reaches the same finite, synchronous
-facade through [`layer-host`](../../crates/layer-host/src/lib.rs) and its native
-bridge. No frontend duplicates validation, command availability, or document
+Actions use explicit tagged variants that the ctk app calls directly. No frontend duplicates validation, command availability, or document
 behavior. Shared tests cover state and input semantics; frontend tests and
 screenshots must additionally prove widget wiring, docking, presentation, and
 drawing in both themes.

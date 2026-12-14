@@ -111,7 +111,6 @@ impl AssetWriter {
         let Some(binding)=self.resolve()? else {return Ok(());};
         binding.store_document(document).await
     }
-    pub async fn store_clip(&self,clip:&crate::PixelClip,localization:&crate::Localizer)->Result<(),String> {self.store_document(&clip.document(localization)?).await}
 }
 
 pub(crate) struct DrawingAssets {pub store:AssetStore,pub writer:AssetWriter}

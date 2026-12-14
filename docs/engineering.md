@@ -197,9 +197,6 @@ around the toolkit:
 | macOS and iPadOS | `ctk-apple` | Metal through CAMetalLayer |
 | Web | `ctk-web` | WebGPU |
 
-The released Apple apps keep a SwiftUI interface until their release switches to
-`ctk-apple`.
-
 Input and the interface must keep running while rendering is busy. Native
 shells use ordered queues and render threads, and file encoding or image
 decoding runs off the input path. The web client schedules interactive rendering through

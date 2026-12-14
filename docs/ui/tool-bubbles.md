@@ -18,8 +18,7 @@ bubbles push each other, and `session_bubbles.rs` holds taps, choices, beads,
 strokes, menus, history and UI text. The workspace keeps each bubble's place and
 options and each brush's ring settings (`BubbleLayout`). Hosts draw the parts
 at the offsets in `BubbleView`, run the frame clock and forward contacts
-relative to the bubble center. The ctk app is the reference presenter; Apple's SwiftUI app
-uses the same views, hit testing and actions.
+relative to the bubble center. The ctk app presents them.
 
 ## What becomes a bubble
 
@@ -525,8 +524,3 @@ panels are absent from the dock.
   pushing, tear-off and put back, tap states, halos, the chooser and its slides,
   beads, the card, stroke fading, menus, history and workspace round trips
   without a window.
-- Apple: the mounted `tests/tool-bubbles.swift` fixture checks retained models,
-  contact rollback, pinch, menus, Layers, glass strength, fades and idle work in
-  both themes and Apple policies. The native XCTest journeys run separately on
-  Mac and iPad. See [Apple tool bubbles](../development/apple.md#tool-bubbles)
-  for builds, native input limits and motion measurement.

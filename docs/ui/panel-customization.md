@@ -99,9 +99,7 @@ also have a dedicated command button. The initial groups are fixed definitions;
 there is no separate group editor. Opening an existing workspace preserves its
 layout. Fresh workspaces and Restore Starting Layout use the current defaults.
 
-Apple runs
-`EditorLaunchTests/testToolGroups` and `testToolGroupsDark`. Run
-native popup journeys without `--tablet`, whose synthetic pen serials cannot
+Run native popup journeys without `--tablet`, whose synthetic pen serials cannot
 authorize popup grabs.
 
 ## Interaction contract
@@ -555,14 +553,6 @@ swipe or reorder can claim the contact; an admitted row hold retires the pending
 edge first. Held tiles use the shared `tears_bubble` flag to retain immediate
 bubble pulls and let other tiles yield until their hold arms.
 Tool Set choices use the shared bubble-source query to retain immediate pulls.
-Apple classifies measured workspace sources and native controls, and asks
-`capy_apple_edge_reach` for admission before native scrolling or pickup begins.
-AppKit and UIKit forward contacts through `EdgeReachCoordinator` to the serial
-Rust owner. Replies defer tab selection, withhold motion and cancel other input
-owners when the edge claims the contact. Pointer and Pencil hover show the resize
-direction. `tests/column-stacks.swift` covers native
-mouse and pen reach; `testColumnWidthReset` and its Dark variant cover
-inside-edge resizing on macOS, canvas-side reach on iPadOS and double-press reset.
 
 [Stacked columns](stacked-columns.md) replace the former Group panel mode. Each
 stack contains complete collapsed columns and owns “Open individual panels” and

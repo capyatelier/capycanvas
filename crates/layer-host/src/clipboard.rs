@@ -28,10 +28,6 @@ impl ClipTask {
         Ok(Self { capture: session.capture_clipboard(request)?, gpu })
     }
 
-    pub fn capture_details(&self) -> &ClipboardCapture {
-        &self.capture
-    }
-
     pub fn set_evaluation_context(&mut self, mut context: layer_core::authored::EvaluationContext) {
         context.retain_effects(&self.capture.scene.artwork);
         Arc::make_mut(&mut self.capture.scene).context = context;

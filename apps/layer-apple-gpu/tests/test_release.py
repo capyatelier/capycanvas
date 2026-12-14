@@ -232,7 +232,7 @@ class ReleaseTests(unittest.TestCase):
                     self.assertFalse(self.logs["codesign"].exists())
 
     def test_mac_store_archive_is_sandboxed_and_separate_from_direct_distribution(self):
-        entitlements = str(self.root / "apps/layer-apple/macOS/App/CapyCanvas.entitlements")
+        entitlements = str(self.root / "apps/layer-apple-gpu/macOS/CapyCanvas.entitlements")
         for team, identity in ((None, "-"), ('TEAM', "Apple Development")):
             with self.subTest(team=team):
                 result = self.run_release('mac-store', team=team)

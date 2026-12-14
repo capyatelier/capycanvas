@@ -503,8 +503,7 @@ a preserved/recovered/failure package outcome; `PackageView` never adopts previe
 pixels as an editable document. Cancellation and stale preparation do not publish
 a package view or replace the incumbent editor.
 
-The ctk app's file workers and Apple's call the shared reader/writer; Apple's is
-[`project.rs`](../../apps/layer-apple/native/src/project.rs). Keep snapshots,
+The ctk app's file workers call the shared reader/writer. Keep snapshots,
 source capture, cancellation, recovery and durable-save acknowledgement in shared
 policy. Host publication guarantees still differ. ZIP local headers contain known
 sizes/CRCs; newly produced blocks/previews and compressed manifest metadata use

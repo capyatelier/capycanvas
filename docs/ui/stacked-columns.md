@@ -66,12 +66,6 @@ Retired allocation IDs are ignored; duplicate, nonfinite or negative measurement
 are rejected. Missing current allocations clear the join. Ordinary individual
 panel drawers retain their shared drawer connection.
 
-Apple's SwiftUI app uses the same allocation and presentation contract. Swift reports the
-retained group, collapsed-column, content and icon frames in workspace points;
-the shared projection supplies receiver and column radii to Metal. Native panel
-and column controls keep their clips and input, and retire their inferred backing,
-shadow and connector only after the matching Metal panel revision is presented.
-
 A divider step grows one neighboring panel by the same amount it shrinks the
 other, preserving the workspace gap and outer edges at every display scale.
 Bridge geometry uses the allocated bounds.
@@ -173,10 +167,6 @@ The shared model does not serialize an open member; saved stacks start closed,
 except that Paint opens its right stack on load. Photo and Paint's stacks are
 described in [default workspaces](default-workspaces.md#arrangements).
 
-Apple uses ordinary SwiftUI dock groups and dividers for full-column controls;
-the shared GPU renderer supplies their joined backing through Metal. Individual
-panel drawers retain their drawer connector. Column grips expose the shared
-stack preferences.
 Every host omits the resize source of a divider that Rust publishes as `fixed`.
 
 In the ctk app, dropping a panel, toolbar, tab group or column in the menu/title bar
@@ -200,16 +190,11 @@ the grouping; that remains a real move with one undo step.
 
 ## Bridge adapters
 
-Apple's SwiftUI app reaches the shared bridge geometry through a GPU adapter.
-Audit its native allocation, transport and presentation against the current
-shared contracts, and reuse shared Rust geometry and GPU coverage through it.
-
 | Entry point | Responsibility |
 | --- | --- |
-| [UI bridge projection](../../crates/layer-ui/src/panel_bridges.rs) | `ResolvedLayout::measured_panel_bridges` validates `PanelBridgeMeasure` and resolves native allocations into receiver IDs, radii, anchors and contour paths; `NativeHost` serves it to the SwiftUI app as `Query::PanelBridges`. The ctk app reads `ResolvedLayout::panel_bridges` and `vector_surfaces` directly through `PanelBridgeLayout::resolve` in [`layer-ui-kit`](../../crates/layer-ui-kit/src/components/surface.rs). |
+| [UI bridge projection](../../crates/layer-ui/src/panel_bridges.rs) | `ResolvedLayout::measured_panel_bridges` validates `PanelBridgeMeasure` and resolves native allocations into receiver IDs, radii, anchors and contour paths. The ctk app reads `ResolvedLayout::panel_bridges` and `vector_surfaces` directly through `PanelBridgeLayout::resolve` in [`layer-ui-kit`](../../crates/layer-ui-kit/src/components/surface.rs). |
 | [Outer profiles](../../crates/layer-render/src/panel_profile.rs) and [panel geometry](../../crates/layer-render/src/panel_geometry.rs) | Shared profile generation, attachment fields and vector projection. GPU and vector rendering use the same build-time profile table. |
 | [GPU surfaces](../../crates/layer-render-wgpu/src/panel_surface.rs) and [shader](../../crates/layer-render-wgpu/src/panel_surface.wgsl) | Shared fill, coverage and shadow preparation. Preserve background pipeline preparation and matching geometry revisions; dragging must not compile shaders or wait for GPU completion on the UI or input thread. |
-| [Apple registry](../../apps/layer-apple/Shared/Editor/GlassSurface.swift) and [Metal presenter](../../apps/layer-apple/native/src/metal.rs) | Native measurements, stale-result rejection and presented-revision acknowledgement for macOS and iPadOS. |
 
 Shared regressions live in [column-stack tests](../../crates/layer-ui/src/column_stack_tests.rs)
 and [GPU surface tests](../../crates/layer-render-wgpu/src/panel_surface_tests.rs).
@@ -232,12 +217,5 @@ workload; it must not regress that baseline. Report geometry updates per second
 beside actual presented fps, including cold first contact separately from warmed
 contacts. Keep pre-existing gaps explicit in the
 [tier tables](../PERFORMANCE_TARGETS.md).
-
-Apple runs `testColumnStacks` and `testColumnStacksDark`:
-
-```sh
-bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stacks.swift
-bash apps/layer-apple/scripts/test-project-files.sh apps/layer-apple/tests/column-stack-persistence.swift
-```
 
 Injected pen and touch do not establish physical-device acceptance.

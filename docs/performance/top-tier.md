@@ -3154,7 +3154,6 @@ measurements remain required.
 
 Record source and binary identity, date, canvas/display extent, workload, thermal
 coverage and collector limitations with each result. Use the
-[Apple measurement procedure](../../apps/layer-apple/PERFORMANCE.md) and
 [motion rules](measuring.md). Distinguish completed canvas updates, presented
 frames and renderer submissions; a shared geometry poll is not a native frame.
 Synthetic documents and renderer-only rates do not qualify the reference tier

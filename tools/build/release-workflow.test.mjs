@@ -134,9 +134,6 @@ test("hosted CPU checks keep model tests while excluding native GPU cases", () =
   assert.ok(selected(models, "paint_transform::snapshot::tests::transforms_the_shared_page_check_admits_always_plan"));
   assert.ok(!selected(models, "attached::attached_renderer_forwards_fill_preview_and_reveal"));
   assert.ok(!selected(models, "paint_transform::snapshot::tests::captured_mask_aliases_reject_other_storage_and_overwritten_history"));
-  const bridge = "layer-apple";
-  assert.ok(selected(bridge, "tests::toolbar_component::apple_phone_queries_round_trip_without_a_session"));
-  assert.ok(!selected(bridge, "tests::toolbar_component::apple_stamp_bytes_match_the_canonical_mask_and_known_receipts_omit_pixels"));
   assert.match(job(checks, "arch"), /^ +cargo test --locked -p layer-linux-common$/m);
 });
 

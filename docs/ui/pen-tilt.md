@@ -104,12 +104,7 @@ through these adapters. Their correction follows the delivered logical axes;
 automatic reprojection after a compositor or tablet-driver mapping change is not
 established. Screen dimensions or display orientation must not be used to guess it.
 
-The ctk app forwards typed native samples directly. Apple's SwiftUI app enqueues the shared
-`pen_input` action before ordinary canvas input to register source metadata.
-An optional nine-number sample carries x, y, pressure, projected tilt X/Y in
-radians, twist, distance, nanosecond time and phase for preview-only sensing.
-The action bypasses document-edit admission and never enters the painting,
-selection or camera input path. The utility observes its input before
+The ctk app forwards typed native samples directly. The utility observes its input before
 child controls handle it, so the direction circle and ordinary controls both
 identify the pen without requiring a canvas stroke.
 
@@ -127,7 +122,5 @@ intact.
 Run the core tilt tests, engine tests and UI tilt, pressure calibration, held
 contact and localization tests.
 
-Apple's `testTiltCalibrationLight` and `testTiltCalibrationDark` exercise the
-shared SwiftUI utility on macOS and iPadOS. Native Apple UI checks require Xcode and
-do not establish physical pen or GPU performance. See each
+Native host checks do not establish physical pen or GPU performance. See each
 [platform guide](../platforms/README.md) for the host test commands.

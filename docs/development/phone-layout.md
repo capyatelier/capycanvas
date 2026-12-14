@@ -353,8 +353,7 @@ painting.
   A refused picker hold leaves the current multi-finger gesture active.
 - **A pen wins.** A pen landing withdraws any finger stroke, and the fingers it
   rejected stay ignored until each lifts; only contacts that start after the pen
-  lifts behave normally. This is the iPad host's rule today (`PencilInput.swift`),
-  moved to shared Rust for every host. Without it a palm that lands first would
+  lifts behave normally. Shared Rust applies it on every host. Without it a palm that lands first would
   block the pen, and Auto would never see it.
 - With the Eyedropper active, a finger tap picks; today it cancels the picker.
 - Finger strokes get no prediction, as now.
@@ -409,8 +408,7 @@ iOS defers the edges the bars occupy.
   and `docs/ui/vector-layers.md`.
 - Tests that assert fingers never paint keep passing under Off and gain On and Auto
   cases: Rust (`vector_edge_tests.rs`, `gesture_tests.rs`, `color_picker_tests.rs`,
-  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`) and Apple
-  (`canvas-modifiers.swift`).
+  `clone_source_tests.rs`, `navigation_tests.rs`, `crop_tests.rs`).
 
 ## Dialogs
 
@@ -419,8 +417,7 @@ using their existing bodies and actions. Navigation and page actions stay in
 the header; compact confirmations remain native alerts. Settings, New Drawing,
 Edit Color and the workspace manager adapt their panes during allocation, with
 no tick callback while idle. Manage Workspaces and Layout History defer layout
-adoption until confirmation. Apple's SwiftUI app still needs the remaining dialog rules
-below.
+adoption until confirmation.
 The workspace manager projects its list/detail navigation, dialog actions and
 inline storage notice from `WorkspaceView`. Hosts report `OpenDetails` and
 `PageList`; the shared view keeps the selected detail and its Back state.
@@ -474,8 +471,7 @@ Specialty controllers report Escape through their existing shared actions.
 
 - **One rule in shared Rust.** Shared Rust decides each dialog's presentation (page
   or floating dialog) and whether its panes sit side by side or stack, and hosts
-  drop their own breakpoints. The ctk app uses measured pane minima; Apple's
-  SwiftUI sheets still collapse by the system's rules.
+  drop their own breakpoints. The ctk app uses measured pane minima.
 - Supply content measurement to `DialogPresentation::bounds` as a callback;
   only canvas panels need it. Full-screen pages use their shared bounds directly.
 - `DialogIntent` supplies the role, modality, floating frame and primary-action

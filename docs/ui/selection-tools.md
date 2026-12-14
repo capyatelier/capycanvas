@@ -177,12 +177,6 @@ that does not fit is refused before allocation (`CanvasRenderer::region_fits`).
 - GPU tests compare disconnected color islands, Boolean selection modes,
   anti-aliasing, and Gaussian feathering against independent pixel oracles,
   including transformed masks and brush/fill coverage.
-- macOS and iPadOS: `cargo test --locked -p layer-apple --target aarch64-apple-darwin
-  --lib selection -- --test-threads=1` drives both Apple policies through the
-  pointer ABI and Metal (modifier latching, Grow/Shrink, Quick Mask rows, mask
-  colors, thumbnails and saved layers). `EditorLaunchTests/testSelectionMasks`
-  runs the native journey on each target. Command-click a layer thumbnail to load
-  it (Shift adds, Option subtracts); Control-click stays the context menu.
 
 Run `cargo test --locked -p layer-core -p layer-ui --lib` for shared behavior.
 Hardware checks live in `layer_tests::selection_options`,

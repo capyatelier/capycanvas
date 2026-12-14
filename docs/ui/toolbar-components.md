@@ -247,22 +247,6 @@ The bar stacks on narrow side toolbars and moves into overflow as a whole.
   normal toolbars and nested drawer toolbars from the same tile declarations and
   refresh path. The existing numeric editor supplies parsing and keyboard
   behavior. Options retain each schema, editor and row together.
-- Apple `ToolbarComponents.swift` renders the same owned component projection in ordinary
-  toolbars and retained drawers. `toolbar_transport.rs` exposes stateless fitting,
-  numeric metadata and formatting queries to `capy_apple_toolbar_ui`;
-  pointer timing/capture and font measurement stay native.
-  `slider_layout` receives the tile and slider styles and returns `cap`, `track`
-  and `show_value`; `slider_readout` publishes
-  the formatted value, unit, spacing and unit placement. Every host measures its
-  native font, keeps the standard size when it fits, and shrinks the value and
-  unit together inside the shared content insets. Toolbar structure caches include each copy's
-  display preferences.
-  The `choice_style` query resolves labeled choices to the shared Small tile
-  metrics, independently of the surrounding toolbar style. The ctk app calls the same
-  `tool_choice_style` helper directly. Captions and checkbox text retain native
-  font measurement; Rust fits each complete field into the lane.
-  Editors retain their original context token, and measurements are cached across
-  value-only updates. The standalone slider uses the same shared cap/track geometry.
 - `toolbar_preview.rs` owns bookmark validation, hit policy and completed contact
   plans. `CanvasRenderer` carries asynchronous stamp requests and readbacks; hosts
   retain the resulting image until a newer request completes.
@@ -281,10 +265,6 @@ Compact top/bottom options prefer sixteen tiles of length (side options eight),
 then shrink to the available edge.
 
 ## Checks
-
-Apple runs the `toolbar_component` tests in
-`cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
-`testToolbarComponents` journey on macOS and iPad.
 
 The preview frame carries the shared tile label, so accessibility
 clients can identify its bounds and bookmark button.

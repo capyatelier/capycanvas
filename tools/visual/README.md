@@ -88,10 +88,5 @@ are never excluded.
     xcrun swift tools/visual/mac-capture.swift artifacts/ui/parity/mac
   ```
 
-- **iPad and Mac tests.** `EditorLaunchTests/testCompleteEditorCapture` attaches
-  `complete-editor-initial` and its geometry from a fresh workspace library,
-  after the canvas and Navigator are live. Debug-only `CAPY_CAPTURE_PROBE` makes the fixture
-  wait for visible layer thumbnails.
-
 Use direct editor actions and canvas-output checks for behavior; reserve UI
 automation for targeted input and lifecycle regressions.

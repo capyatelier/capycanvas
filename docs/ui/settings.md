@@ -356,10 +356,8 @@ a stroke changes the tool only after the stroke ends, and blur releases it.
 Linux reports the Wayland tablet tool's `BTN_STYLUS`, `BTN_STYLUS2` and
 `BTN_STYLUS3` as the lower, upper and third buttons. Windows reports the Windows
 Ink barrel button as the lower button, in hover and in contact, and has no upper
-button, so Windows lists only the lower one. The SwiftUI Mac app reports a
-tablet pen's side buttons, which AppKit sends as right and other mouse buttons,
-as the lower and upper buttons. The Web, Android and ctk Apple clients deliver
-no side buttons. Each client with a pen reports its eraser end as the Eraser
+button, so Windows lists only the lower one. The Web, Android and Apple clients
+deliver no side buttons. Each client with a pen reports its eraser end as the Eraser
 tool: Wayland's eraser tool type on Linux, `PEN_FLAG_ERASER` and
 `PEN_FLAG_INVERTED` on Windows, Android's eraser tool type, pointer `buttons`
 bit 32 on Web and `NSPointingDeviceType.eraser` in the ctk Apple client.

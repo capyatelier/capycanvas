@@ -140,10 +140,8 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         }
     }
     pub fn drawer_frame_for(&self, query: DrawerFrameQuery) -> Option<DrawerFrame> {
-        self.drawer_frame_with(self.drawer_for_column(query.column), query)
-    }
-    pub fn drawer_frame_with(&self, drawer: Option<&ContentDrawer>, query: DrawerFrameQuery) -> Option<DrawerFrame> {
         let viewport = query.viewport?;
+        let drawer = self.drawer_for_column(query.column);
         let mut heights = query.heights;
         let color_fit = drawer.and_then(|drawer| {
             let color = query.color.as_ref()?;
@@ -162,11 +160,9 @@ impl<R: layer_render::CanvasRenderer> crate::UiSession<R> {
         Some(DrawerFrame::new(placement, query.progress, query.closing, color_fit))
     }
     pub fn drawer_measurement(&self, viewport: [f32; 2], column: Option<u32>, tiles: Vec<DrawerTileMeasurement>) -> Result<serde_json::Value, String> {
-        self.drawer_measurement_with(self.drawer_for_column(column), viewport, tiles)
-    }
-    pub fn drawer_measurement_with(&self, drawer: Option<&ContentDrawer>, viewport: [f32; 2], tiles: Vec<DrawerTileMeasurement>) -> Result<serde_json::Value, String> {
         use serde_json::json;
         let state = self.state();
+        let drawer = self.drawer_for_column(column);
         let mut value = match drawer {
             Some(drawer) => self.layout_resolve_input().drawer_geometry(viewport, &json!({
                 "model":drawer,"column_drawers":state.customization.column_drawers,"tiles":tiles,"toolbars":true,

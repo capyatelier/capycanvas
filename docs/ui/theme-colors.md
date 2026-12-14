@@ -204,7 +204,7 @@ hex value.
 - `layer-ui::Settings` owns the two validated base colors, the optional accent
   and their preference schemas. `theme.rs` is the only source of surface, line and
   accent-tint calibration.
-- `UiState.palette` contains resolved colors. The ctk theme and Apple's SwiftUI app read them, with no copies of the transformation.
+- `UiState.palette` contains resolved colors. The ctk theme reads them, with no copies of the transformation.
 - The GPU surround uses the same base converted with the complete sRGB transfer
   function, including its near-black linear segment. Conversion is prepared
   with the palette, not repeated per drawing frame.

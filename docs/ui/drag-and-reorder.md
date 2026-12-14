@@ -159,7 +159,6 @@ create tool bubbles.
   existing swipe transform, using native animation or compositor transitions.
   Release and close settle over 150 ms; disabled animations go directly to the
   target without leaving a displaced input surface.
-  SwiftUI uses the offset's animation transaction.
 - Group rows use the same right swipe to toggle Pass Through, whether the
   folder is expanded or collapsed. Returning to isolation makes the group Normal.
   Locked groups and groups needed by clipping or attached effects
@@ -353,10 +352,6 @@ scrolling early, mouse holds must not open menus, and a handle/tab must not wait
 for the hold timeout. Measure
 steady motion separately from the intentional pickup delay and preserve retained
 controls and display-paced rendering.
-
-Apple `tests/layer-row-input.swift` covers
-mouse body pickup, direct-contact handle pickup, stationary body menus,
-displaced handles, cancellation and Undo in both themes.
 
 ## Known gaps
 

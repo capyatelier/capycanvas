@@ -182,12 +182,3 @@ paste and Cut), `crates/layer-render-wgpu/src/snapshot/clip.rs` with
   and the GPU round trips in `crates/layer-host/src/clipboard.rs` and its
   `clipboard/tests/regions.rs` module, including off-canvas groups, separate regional
   layers, mask transparency and colour conversion, and immediate Undo/Paste.
-- macOS and iPadOS: `EditorLaunchTests/testPixelClipboard` and
-  `testPixelClipboardDark` check merged pixels, editable layer Copy/Cut/Paste,
-  exact Undo/Redo, Paste as New Image and preservation of the source drawing.
-  macOS uses keyboard shortcuts and reads the PNG back from the pasteboard;
-  iPadOS uses the in-app Edit menu. Run these hosts' clipboard journeys separately
-  when Universal Clipboard is enabled. `tests/image-import-owner.swift` checks
-  alternate-representation fallback and preservation when every representation
-  fails. `tests/editor-menu-keyboard.swift` checks native Insert normalization,
-  clipboard menu shortcuts and text focus.

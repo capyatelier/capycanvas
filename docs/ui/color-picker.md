@@ -123,9 +123,7 @@ number edit open.
 Shared [`ColorEditor`](../../crates/layer-ui/src/color/editor.rs) owns the
 draft. It wraps a copy of the panel's `ColorState`, so the wheel, hue memory and
 HDR base-and-intensity model are the panel's. Only **Use Color** publishes, and
-an untouched draft keeps the exact stored definition. The ctk app calls it directly;
-Apple's SwiftUI app uses the stateless `editor_open`, `editor`,
-`editor_strip` and `strip_placement` requests of `color_ui`.
+an untouched draft keeps the exact stored definition. The ctk app calls it directly.
 
 - Each row's name is a format menu: RGB, RGB 0–1 or Linear RGB; HSB or HSL;
   OKLCH or OKLab. Rows show the base color and name the drawing's RGB space; HDR
@@ -323,9 +321,3 @@ screen capture, persistent measurement pins, palette extraction and Krita-style
 color mixing are separate workflows and are deferred rather than crowding this
 drawer. The existing color panel already supplies numeric inspection and color
 library access.
-
-## Checks
-
-- Apple runs the `picker` tests in
-  `cargo test --locked -p layer-apple --target aarch64-apple-darwin --lib` and the
-  `testColorPicker` journey; `testPhotoScopes` covers the calibration menu.

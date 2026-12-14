@@ -891,10 +891,6 @@ impl PaperTask {
     pub fn capture<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, request: Option<u32>, directory: PathBuf) -> Result<Self, String> {
         Self::with_store(session, request, PaperStore::directory(directory))
     }
-    #[cfg(not(target_arch = "wasm32"))]
-    pub fn library_import<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, directory: PathBuf) -> Self {
-        Self { capture: session.capture_library_import(), store: PaperStore::directory(directory), localization: session.localization().clone() }
-    }
     pub fn with_store<R: layer_render::CanvasRenderer>(session: &layer_ui::UiSession<R>, request: Option<u32>, store: PaperStore) -> Result<Self, String> {
         Ok(Self { capture: session.capture_paper(request)?, store, localization: session.localization().clone() })
     }

@@ -44,7 +44,7 @@ sh "$CAPY_APP/bundle.sh" "$CAPY_BUNDLE" "$CAPY_BINARY" "$CAPY_APP_BUNDLE" art.ca
 mkdir "$CAPY_ARCHIVE/dSYMs"
 cp -RL "$CAPY_BINARY.dSYM" "$CAPY_ARCHIVE/dSYMs/Capy Canvas.app.dSYM"
 python3 "$CAPY_APP/release_bundle.py" bundle "$1" "$CAPY_ARCHIVE" "$CAPY_VERSION" 2>&1 | tee "$CAPY_OUT/bundle.log"
-node "$CAPY_ROOT/apps/layer-apple/scripts/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/licenses" "$CAPY_RUST_TARGET"
+node "$CAPY_APP/package-notices.mjs" "$CAPY_APP/Cargo.toml" "$CAPY_RESOURCES/licenses" "$CAPY_RUST_TARGET"
 if [[ -z "${CAPY_APPLE_TEAM:-}" ]]; then
   CAPY_SIGNING=(--sign -)
 elif [[ $1 == mac ]]; then
@@ -52,7 +52,7 @@ elif [[ $1 == mac ]]; then
 else
   CAPY_SIGNING=(--sign 'Apple Development')
 fi
-[[ $CAPY_BUNDLE == ios ]] || CAPY_SIGNING+=(--options runtime --entitlements "$CAPY_ROOT/apps/layer-apple/macOS/App/CapyCanvas.entitlements")
+[[ $CAPY_BUNDLE == ios ]] || CAPY_SIGNING+=(--options runtime --entitlements "$CAPY_APP/macOS/CapyCanvas.entitlements")
 codesign --force "${CAPY_SIGNING[@]}" "$CAPY_APP_BUNDLE"
 codesign --verify --strict --verbose=2 "$CAPY_APP_BUNDLE"
 [[ $1 != mac ]] && exit 0

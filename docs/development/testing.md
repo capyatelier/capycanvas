@@ -10,9 +10,8 @@ software adapter or small desktop fixture does not qualify hardware rendering or
 a tier's performance, and window-free tests do not establish host coverage.
 
 Ordinary CI runs only when dispatched (`gh workflow run ci.yml --ref <branch>`).
-It runs the window-free shared suites, the Wasm check, the Apple project check
-and the license check. The release workflow adds platform builds,
-packaging, script suites and software-adapter tests
+It runs the window-free shared suites, the Wasm check and the license check.
+The release workflow adds platform builds, packaging, script suites and software-adapter tests
 ([release validation](releasing.md#release-validation)). Neither replaces the
 hardware checks and journeys for your change.
 
@@ -27,7 +26,7 @@ crates that a given machine may not be able to run.
 | Change | Checks |
 | --- | --- |
 | Shared Rust (`layer-core`, `-engine`, `-ui`, `-workspace`, `-color`, `-render`) | `cargo test --locked -p <crate>` for each changed crate, then `cargo check --locked -p layer-linux-gpu --tests` and `cargo check --locked -p layer-web-gpu --target wasm32-unknown-unknown` for the consumers. |
-| Any crate under `crates/` | The host suites, which check the state and frames shared code hands each host and run on any OS with a GPU: `tools/gpu-pick run test -- cargo test --locked -p layer-host --lib` and `tools/gpu-pick run test -- cargo test --locked -p layer-apple --lib -- --test-threads=1`. They gate every shared change, even when no journey on that host does. When your change makes one of their tests out of date, update it in the same commit. |
+| Any crate under `crates/` | The host suites, which check the state and frames shared code hands each host and run on any OS with a GPU: `tools/gpu-pick run test -- cargo test --locked -p layer-host --lib`. They gate every shared change, even when no journey on that host does. When your change makes one of their tests out of date, update it in the same commit. |
 | Renderer, shaders or runtime filters | `cargo test --locked -p layer-render-wgpu <filter>` and `-p layer-host` on a hardware GPU. Frame-path changes need [measurements](#performance). |
 | Pen prediction or stroke placement | `cargo test --locked -p layer-engine --features prediction-bench`, then `cargo build --locked -p layer-engine --release --features prediction-bench --examples` and `python3 tools/prediction/replay-bank.py --output artifacts/strokes/bank --analyze --check`. |
 | Linux | `cargo test --locked -p layer-linux-gpu` and `-p layer-linux-common` (includes the confined `photo_reader` integration test), then each affected journey on the private display: `bash tools/performance/workspace-motion.sh gpu-wayland --native-test=<name>`, adding `--tablet` for pen journeys ([Linux](linux.md#tests)). |
@@ -36,7 +35,7 @@ crates that a given machine may not be able to run.
 | Web | The [unit tests](web.md#tests), the ctk smokes in [Web](web.md#build-and-run) affected by the change (headed, hardware WebGPU), and `python3 tools/compat/run.py web` for workspace storage. Packaging changes: `node --test apps/layer-web-gpu/package.test.mjs` and `node apps/layer-web-gpu/smoke/package-smoke.mjs` ([packaging](web-packaging.md#preview-and-test)). |
 | Android | Without a device: `./gradlew :gpu:assembleDebug :gpu-test:assembleDebug -PcapyAbi=arm64-v8a` in `apps/layer-android` and `cargo ndk -t arm64-v8a clippy --locked -p ctk-android -p layer-android-gpu`. On a reserved tablet, through `tools/devices/devices.py run`: `./gradlew :gpu-test:connectedDebugAndroidTest "-PcapyApplicationId=$CAPY_APPLICATION_ID"`. Read `OK` or `FAILURES!!!`, not the exit status ([Android](android.md#device-tests)). |
 | Android distribution | `python3 -m unittest discover -s tools/build -p 'test_android_*.py'`, then the [APK release checks](releasing.md#android-apk) on devices with and without Google services. A local build does not verify the APK that Play processes. |
-| Apple | Anywhere: `cargo test --locked -p layer-apple --lib -- --test-threads=1`, `python3 apps/layer-apple/tests/test_icon_assets.py` and, for the release script, `python3 apps/layer-apple-gpu/tests/test_release.py`. On a Mac: the Swift fixtures, the command audit, and the XCTest journeys in the [Apple guide](apple.md#tests); for the ctk app, `apps/layer-apple-gpu/simulator-smoke.sh` and the `native_journey` example. The iOS simulator renders the canvas through the Float32 texel fallback; hardware filtering, Pencil and timing need a physical iPad. |
+| Apple | Anywhere: `python3 -m unittest discover -s apps/layer-apple-gpu/tests -p 'test_*.py'` for the release scripts. On a Mac: `apps/layer-apple-gpu/simulator-smoke.sh` and the `native_journey` example ([Apple guide](apple.md#tests)). The iOS simulator renders the canvas through the Float32 texel fallback; hardware filtering, Pencil and timing need a physical iPad. |
 | Windows | From any OS: `cargo test --locked -p layer-host -p layer-ui -p layer-workspace -p layer-windows-gpu --lib`. From Linux, `tools/windows-vm/windows-vm.py check` and `fixtures <name>`, which runs in [shared GPU sessions](windows-vm.md#shared-gpu-sessions); a configured [VM GPU pool](windows-vm.md#hardware-gpu-pool) also supports `gpu-check` and `fixtures --hardware-gpu <name>`. HDR output, physical input and performance targets require the corresponding reference hardware ([Windows](windows.md#test)). |
 | Image codecs or color references | The affected Rust suites, the reference generators in `tools/validation/` as the Arch job in `.github/workflows/release-checks.yml` builds and runs them, and the [fuzz targets](#fuzzing-untrusted-input). The remaining ignored color tests need the pinned libavif 1.3.0 qualification SDK or external HEIF references. |
 | Dependencies or `Cargo.lock` | `cargo deny --locked check advisories bans licenses sources` ([publication](publication.md)). |
@@ -75,7 +74,7 @@ host guide describes.
 | Memory diagnostics | UI `stats::tests`, `readout::tests` and `localization_catalog_tests`; renderer `memory_sample::tests` and `display_memory::tests`. |
 | Workspace layout history | `layer-workspace` `history_tests` (SQLite and browser stores) and UI `workspace::tests`. |
 | Workspace version copies | Native `sqlite::snapshots::tests` and shared `snapshots::tests` cover version changes, failed copies, legacy preservation, retention and transaction aborts. |
-| Workspace startup | `workspace_controls_become_ready_with_the_restored_layout_on_every_platform`, UI `renderer_lifecycle::tests::launch_` and `notices_raised_under_the_launch_cover_wait_for_its_reveal`; Apple `startup-owner` launch cover checks and bridge `apple_snapshot_republishes_the_bootstrap_when_the_capy_changes`. |
+| Workspace startup | `workspace_controls_become_ready_with_the_restored_layout_on_every_platform`, UI `renderer_lifecycle::tests::launch_` and `notices_raised_under_the_launch_cover_wait_for_its_reveal`. |
 | Artwork, filters and file format | Core `package::effect_records`, `package::codec` and `package::session` with the fixed [`builtin-contracts.json`](../../crates/layer-core/src/package/codec/fixtures/builtin-contracts.json) and [`authored-filters.capy`](../../crates/layer-core/src/package/codec/fixtures/authored-filters.capy); on hardware, `saved_artwork_render_contracts` and `saved_angular_filter_render_contracts` with `-- --nocapture`. |
 | Vector layers | `vector::tests`; on hardware, `saved_vector_render_contract`. |
 | Vector face Fill | Core `authored::vector`, UI `vector_line_tests`. Release `vector_face_busy_page` measures the 2,002-path Off, Auto and search-miss gates, and `vector_fill_busy_page_timings` measures press/lift dispatch and each fixed-reach slot; renderer `vector_reference_line_middle_tracks_pressure_stroke_centrelines` checks raster fill against pressure-stroke centre lines. |
@@ -95,7 +94,7 @@ host guide describes.
 | Layer color modes and Add Filter | Core `saved_reduced_color_layers_keep_modes_channel_counts_and_samples`; color `fixed_reduced_color_layers_preserve_modes_and_alpha_through_document_depth_changes`; renderer `layer_color_modes` and `reduced_color`; UI `filter_drawer_tests`. |
 | Dither Spread, Scatter, Crystallize | UI `artistic_cell_contract`. |
 | Export Again | UI `export_again_tests`. |
-| Paper | UI `a_late_library_read_cannot_replace_a_newer_paper_choice` and `scaling_paper_preserves_the_pending_library_choice`; host `changing_paper_texture_holds_early_strokes_until_the_new_binding_is_ready`; Apple headless app and project fixtures. |
+| Paper | UI `a_late_library_read_cannot_replace_a_newer_paper_choice` and `scaling_paper_preserves_the_pending_library_choice`; host `changing_paper_texture_holds_early_strokes_until_the_new_binding_is_ready`. |
 | Liquify | Renderer Liquify tests. |
 | Transforms and capture | Renderer `pixel_transform::program_tests`, `scene::capture_readiness_tests`, `captures_release_the_source_pages_of_finished_regions_under_a_tight_shared_ledger`, `staged_off_canvas_captures_prepare_constant_paper_and_keep_its_frame_extent`, `scene::scale::tests::source_progress` and `correction_gather_`; `transforms_the_shared_page_check_admits_always_plan`. |
 | Merge across raster pages | `merging_trimmed_crossings_preserves_ink_across_raster_pages` on hardware and the Windows software adapter. |
@@ -309,10 +308,9 @@ changing a decoder, a vendored codec patch or a reader of outside files.
 | Taps and drag slop | `cargo test -p layer-ui-app --lib every_activatable_part_takes_a_tap` taps every release-activated part by mouse, pen and finger at 1×, 2× and 3×, moving one logical pixel inside and outside the platform slop. |
 | Header popups and segmented controls | `cargo test -p layer-ui-app --lib every_header_popup_trigger` opens, switches, selects and closes every header menu, the workspace switcher and the drawing menu by mouse and finger. |
 | GPU collapsed-column drawer | `bash tools/performance/workspace-motion.sh gpu-wayland --native-test=native_collapsed_rail_drawer --native-storage` checks the context-menu selection, first rail click and Escape on a private Wayland display. Set `CAPY_NATIVE_TEST_THEME=dark` for Dark. |
-| Workspace background and header menus | Apple `workspace-native-input.swift`. Check popup bounds against off-center contacts in both orientations. |
 | Blender controls | Shared `blender_profiles_` and `blender_hidden_pickup_`. |
 | Tool bubbles | Shared `serialized_bubble_hit_geometry_preserves_native_contact_regions` and `restoring_workspace_cancels_bubble_contacts_before_reusing_their_ids`; host `outside_bubble_contact_publishes_retained_model_without_painting`. Include painting through gaps and waiting for the fade return before editing an arc. |
-| Icons | `python3 apps/layer-apple/tests/test_icon_assets.py`. |
+| Icons | `python3 apps/layer-apple-gpu/tests/test_icon_assets.py`. |
 | Brush slider previews | Shared `slider_stamp` and `taper_arc`; renderer `brush_stamp`; host `a_brush_stamp_`. |
 | Pen response calibration | Pressure and tilt calibration, held-contact admission, engine and localization catalog tests. The [tilt guide](../ui/pen-tilt.md) covers device profiles and rotation. |
 
@@ -361,4 +359,3 @@ when you fix it. A commit names an unmodified build that reproduces the failure.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `saved_artwork_render_contracts` drifts beyond 0.0002 on `domain_warp/F32`.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `native_publication_pipelines_follow_canvas_and_gate_brush` and `idle_filter_preview_requests_refresh_completed_startup_work` exceed their 30-second catalogue deadlines.
 - Intel Iris Xe D3D12 (`8f7a9c77`): `layer-host` `a_contact_begun_as_a_transform_opens_is_replayed_whole_once_it_is_prepared`, `a_stroke_once_painting_is_reported_ready_paints_before_catalog_admission`, `canvas_bar_queries_answer_for_the_current_bar`, `thumbnail_work_left_for_canvas_frames_wakes_the_host` and `warp_opens_over_a_large_filled_selection` exceed the 60-second startup wait.
-- iPad XCTest `testCompactMenuShortcutAcrossPages` and `testSettingsTextSelectionShortcut`: XCTest keys don't reach UIKit key commands.

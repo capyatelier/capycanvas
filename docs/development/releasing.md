@@ -60,7 +60,6 @@ After editing the workspace version in `Cargo.toml`, regenerate derived files:
 
 ```bash
 cargo update --workspace --offline
-python3 apps/layer-apple/scripts/project.py
 ```
 
 Add the matching `<release>` with notes in words a painter knows to
@@ -497,8 +496,8 @@ workflow with `gh workflow run <file> --ref <branch>`. Commits and pull requests
 start nothing.
 
 `.github/workflows/ci.yml` runs the window-free shared Rust suites, including the
-localization catalogs, the Wasm consumer check, a check that the generated Xcode
-project matches `project.py`, the Git hook tests and `cargo deny`. Expensive
+localization catalogs, the Wasm consumer check, the Git hook tests and
+`cargo deny`. Expensive
 platform builds and the Arch development/runtime check run in the release
 workflow instead. Release validation calls the same CI workflow, and
 `codeql.yml` runs code scanning when dispatched.
@@ -522,11 +521,10 @@ install and run.
 | --- | --- |
 | Ordinary CI | Shared model suites, localization, Wasm, generated Apple project, Git hooks and licenses |
 | Scripts | Python tests under build, Git, devices, Windows VM, visual and performance tools, prediction and Apple resources; the explicit Web Node unit suites, packaging/capture/report tests and isolated headless Chrome CDP tests |
-| Renderer | CPU renderer models, shader and workgroup contracts, Apple bridge and paper-library models, Android bridge tests, command inventory regressions and Windows bridge lint |
+| Renderer | CPU renderer models, shader and workgroup contracts, Android bridge tests, command inventory regressions and Windows bridge lint |
 | Prediction | Prediction benchmark tests, optimized replay tools and the complete recorded stroke bank's analysis checks |
 | Arch | Fresh package dependencies, the native input harness tests, the photo decoder and `layer-linux-common` tests, and independent ICC and JPEG references |
 | Windows x64 and ARM64 | Packaging and native-process script tests, the GPU UI Release build with the `ctk-win32`, `layer-windows-gpu` and `layer-windows-common` tests, and their Clippy lint |
-| Apple | Simulator app and XCTest bundle build; Swift state/input/persistence, offscreen SwiftUI workspace and header geometry, appearance, window state and sandbox fixtures that do not attach Metal surfaces |
 
 The Arch job builds the photo decoder in the library tests' profile so their
 executable-relative helper lookup uses the matching binary.
@@ -575,7 +573,7 @@ debug information in the archive's `dSYMs` folder, and wraps it with
 `bundle.sh`; `release_bundle.py` adds the `actool` icon catalog, localized
 names, privacy manifest and notices, the minimum OS, version and toolchain
 keys, and the Xcode archive's `Info.plist`. The Mac app is signed with
-`apps/layer-apple/macOS/App/CapyCanvas.entitlements` and the hardened runtime.
+`apps/layer-apple-gpu/macOS/CapyCanvas.entitlements` and the hardened runtime.
 
 Manual dispatch always validates and builds unsigned packages for every platform.
 Only a version-tag push enables signing and publishing. CI checks that the tag

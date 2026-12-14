@@ -54,7 +54,7 @@ jobs:
         run: |
           mkdir -p artifacts/release-tests
           failed=0
-          for directory in tools/build tools/git tools/devices tools/windows-vm tools/visual tools/prediction tools/performance apps/layer-apple/tests apps/layer-apple-gpu/tests; do
+          for directory in tools/build tools/git tools/devices tools/windows-vm tools/visual tools/prediction tools/performance apps/layer-apple-gpu/tests; do
             python3 -m unittest discover -s "$directory" -p 'test_*.py' > "artifacts/release-tests/${directory//\//-}.log" 2>&1 || failed=1
             cat "artifacts/release-tests/${directory//\//-}.log"
           done
@@ -143,30 +143,6 @@ jobs:
             photo::raster_tests::external_webp_reference_samples \
             photo::gainmap::tests::avif_grid_preserves_partial_cells_alpha_and_gain_samples \
             --ignored --nocapture 2>&1 | tee artifacts/release-tests/codec-references.log
-      - name: Apple bridge model tests
-        if: ${{ !cancelled() }}
-        run: |
-          cargo test --locked --release -p layer-apple --lib -- \
-            tests::header:: tests::toolbar_component:: tests::palette:: tests::workspace_motion:: tests::source:: \
-            tests::workspace_request_starts_resumes_scene_and_closes \
-            tests::color_raster_ffi_validates_buffer_and_matches_shared_spaces \
-            tests::compact_color_circle_picking_uses_shared_shapes \
-            tests::filter_property_edits_reset_and_undo_through_the_abi \
-            tests::application_menu_hover_switches_only_an_open_neighbor_on_both_apple_platforms \
-            tests::stateless_ tests::apple_ruler_toggles_flip_their_checkable_commands \
-            tests::optional_gpu_timing_has_explicit_uninitialized_state_and_bounded_abi \
-            tests::apple_color_hit_classifies_wheel_parts tests::apple_launch_ \
-            tests::apple_native_boundaries_preserve_panic_diagnostics \
-            tests::apple_language_publication_is_atomic_deferred_and_window_local \
-            tests::ui_actions_change_only_the_addressed_apple_session \
-            tests::storage_names_every_store_within_the_folders_it_is_given \
-            tests::papers::apple_paper_library_import_reload_rename_delete_and_add_preserve_authored_history \
-            tests::papers::apple_paper_preview_leases_outlive_the_editor_and_match_shared_pixels \
-            tests::papers::apple_paper_worker_failure_retires_its_request_without_authored_changes \
-            tests::papers::apple_initial_paper_is_prepared_before_publication_and_later_library_reload_does_not_enqueue_another_load \
-            tests::papers::apple_failed_initial_material_notifies_once_and_reload_does_not_repeat_the_failed_default_request \
-            --skip tests::toolbar_component::apple_stamp_bytes_match_the_canonical_mask_and_known_receipts_omit_pixels \
-            --test-threads=1 2>&1 | tee artifacts/release-tests/apple-bridge.log
       - name: Android bridge tests
         if: ${{ !cancelled() }}
         run: cargo test --locked --release -p layer-android --lib 2>&1 | tee artifacts/release-tests/android-bridge.log
@@ -175,7 +151,6 @@ jobs:
         run: |
           cargo test --locked --release -p layer-host --example inventory 2>&1 | tee artifacts/release-tests/inventory.log
           cargo run --locked --release -p layer-host --example inventory > artifacts/release-tests/inventory.json
-          python3 apps/layer-apple/scripts/test-property-audit.py artifacts/release-tests/inventory.json 2>&1 | tee artifacts/release-tests/property-audit.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:
@@ -335,24 +310,4 @@ jobs:
           path: |
             artifacts/windows/**/*.log
             artifacts/windows/crash-events.json
-          if-no-files-found: warn
-
-  apple:
-    if: ${{ !inputs.windows-only }}
-    runs-on: macos-26
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: |
-          rustup toolchain install "$RUST_VERSION" --profile minimal --target aarch64-apple-darwin --target aarch64-apple-ios-sim
-          rustup default "$RUST_VERSION"
-      - name: Build iPad simulator and its XCTest bundle
-        run: bash apps/layer-apple/scripts/build.sh simulator build-for-testing
-      - name: Swift tests without Metal surfaces
-        run: bash apps/layer-apple/scripts/test-without-gpu.sh
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: ${{ !cancelled() }}
-        with:
-          name: apple-test-reports
-          path: artifacts/release-tests/apple
           if-no-files-found: warn

@@ -93,18 +93,6 @@ share the retained workspace chrome node. Closing keeps input ownership
 until the closing node paints and outside contacts end; Tab stays within the
 card, and text input owns composition keys. Outside-dismissal contacts must not reach the canvas.
 
-macOS and iPadOS present a SwiftUI card above the editor with the shared
-width, inset, gap, radius and row height; iPadOS rows are at least 48pt. It
-opens at `CommandSearchStyle::top` of the height the software keyboard leaves
-visible, shows the shared `detail` footer, uses the panel glass fill with an
-opaque search field, and enters over 120ms unless Reduce Motion is on. A
-transparent layer beneath it takes outside contacts, so dismissal never reaches
-the canvas. Escape, arrows and Return are handled on the focused native field
-(on iPadOS a UIKit field with priority key commands, because the system
-consumes Escape first); entering the parameter step selects its value. Edit → Search Commands… and Command-key canvas chords
-report the origin focus (text, palette or canvas) before opening, and closing
-returns keyboard focus to the canvas unless search began from a text field.
-
 Native transports distinguish search revisions from workspace revisions and
 publish a small `command_search` packet (including explicit null on close).
 Android and Apple observe it separately from the retained workspace. Keyboard actions
@@ -150,5 +138,3 @@ Scoped bindings and held tool overrides are described in
 ```sh
 cargo test --locked -p layer-ui -p layer-host
 ```
-
-macOS and iPad run `EditorLaunchTests/testCommandSearch`.

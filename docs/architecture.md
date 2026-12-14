@@ -111,8 +111,7 @@ them to the operating system ([GPU UI toolkit](ui/toolkit.md), [platform
 integration](platforms/README.md)). `layer-canvas-host` runs the canvas render
 thread; `layer-host`, `layer-linux-common`, `layer-windows-common` and
 `layer-web-store` hold storage, photo decoding and the other platform services.
-`NativeHost`, in `layer-host`, serves only the SwiftUI app until the Apple
-release switches. None of these is another document model, and none owns
+None of these is another document model, and none owns
 widgets or native surfaces.
 The shared native GPU factory keeps renderers on the heap during construction
 and transfer to their owning sessions, leaving room on native thread stacks.

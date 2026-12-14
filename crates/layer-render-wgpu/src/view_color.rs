@@ -36,15 +36,6 @@ impl SdrSurfaceColor {
         });
         let a=f64::from(linear_srgb[3]);Ok(wgpu::Color{r:r*a,g:g*a,b:b*a,a})
     }
-    pub fn surface_color_space(self) -> wgpu::SurfaceColorSpace {
-        match self {
-            Self::Srgb => wgpu::SurfaceColorSpace::Srgb,
-            Self::DisplayP3 => wgpu::SurfaceColorSpace::DisplayP3,
-            Self::ExtendedSrgb => wgpu::SurfaceColorSpace::ExtendedSrgb,
-            Self::ExtendedLinearSrgb | Self::WindowsScrgb => wgpu::SurfaceColorSpace::ExtendedSrgbLinear,
-            Self::Bt2100Pq => wgpu::SurfaceColorSpace::Bt2100Pq,
-        }
-    }
     pub fn primaries(self) -> RgbSpace {
         if self == Self::DisplayP3 {
             RgbSpace::DisplayP3

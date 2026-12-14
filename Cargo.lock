@@ -1832,25 +1832,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "layer-apple"
-version = "1.2.0"
-dependencies = [
- "layer-color",
- "layer-core",
- "layer-engine",
- "layer-host",
- "layer-render",
- "layer-render-wgpu",
- "layer-ui",
- "layer-workspace",
- "png 0.17.16",
- "pollster",
- "serde",
- "serde_json",
- "wgpu",
-]
-
-[[package]]
 name = "layer-apple-gpu"
 version = "1.2.0"
 dependencies = [
@@ -1872,13 +1853,6 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "png 0.18.1",
  "wgpu",
-]
-
-[[package]]
-name = "layer-apple-link"
-version = "1.2.0"
-dependencies = [
- "layer-apple",
 ]
 
 [[package]]
