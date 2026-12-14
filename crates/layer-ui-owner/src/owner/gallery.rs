@@ -253,13 +253,6 @@ pub(crate) enum GalleryDone {
     PlatformOp(Result<(), String>),
 }
 
-struct QueuedMutation {
-    close_tabs: Vec<GalleryRef>,
-    renamed_stack: Option<(Option<FolderId>, String, String)>,
-    clear_selection: bool,
-    mutation: GalleryMutation,
-}
-
 enum GalleryMutation {
     RenameDrawing { id: GalleryRef, new_name: String },
     RenameStack { location: Option<FolderId>, old_name: String, new_name: String },
@@ -641,7 +634,6 @@ pub(super) struct OwnerGallery {
     listing_in_flight: bool,
     listing_queued: bool,
     mutations_in_flight: usize,
-    mutations_after_writes: VecDeque<QueuedMutation>,
     added_folders_generation: u64,
     folder_picker_in_flight: bool,
     staged_copy: Option<(FileChooserRequest, Vec<u8>)>,
@@ -714,7 +706,6 @@ impl OwnerGallery {
             listing_in_flight: false,
             listing_queued: false,
             mutations_in_flight: 0,
-            mutations_after_writes: VecDeque::new(),
             added_folders_generation: 0,
             folder_picker_in_flight: false,
             staged_copy: None,
@@ -3759,28 +3750,12 @@ impl OwnerRuntime {
         clear_selection: bool,
         mutation: GalleryMutation,
     ) {
-        if self.gallery.lane.is_none() || self.gallery.backend.is_none() {
-            return;
-        }
-        self.gallery.mutations_in_flight += 1;
-        self.gallery.mutations_after_writes.push_back(QueuedMutation { close_tabs, renamed_stack, clear_selection, mutation });
-        self.submit_gallery_mutations_after_writes();
-    }
-
-    fn submit_gallery_mutations_after_writes(&mut self) {
-        while self.gallery.in_flight_writes.is_empty()
-            && let Some(queued) = self.gallery.mutations_after_writes.pop_front()
-        {
-            self.submit_gallery_mutation(queued);
-        }
-    }
-
-    fn submit_gallery_mutation(&mut self, QueuedMutation { close_tabs, renamed_stack, clear_selection, mutation }: QueuedMutation) {
         let (Some(lane), Some(backend)) = (&self.gallery.lane, &self.gallery.backend) else {
             return;
         };
         let backend = Arc::clone(backend);
         let owner = self.gallery.owner.clone();
+        self.gallery.mutations_in_flight += 1;
         lane.request_async(
             || false,
             move || async move {
@@ -4698,7 +4673,6 @@ impl OwnerRuntime {
                 if let Some((target, open_report)) = self.gallery.take_open_after_write() {
                     self.open_gallery_drawing_with_report(target, open_report);
                 }
-                self.submit_gallery_mutations_after_writes();
                 self.publish_gallery_snapshot();
                 self.drain_queued_requests();
                 self.settle_background();
@@ -9558,98 +9532,6 @@ mod tests {
             owner.runtime().gallery.in_flight_writes.is_empty() && !owner.session().state().document_file.modified
         }));
         assert_eq!(capy_layer_count(&dir.join("documents/Alpha.capy")), 3);
-        drop(owner);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn act_while_a_follow_up_save_waits(name: &str, start: OwnerStart, failing: bool, act: impl FnOnce(&mut OwnerFixture, GalleryRef)) -> (PathBuf, OwnerFixture, Vec<(String, usize)>) {
-        let (dir, backend, mut owner) = controlled_gallery_owner(name, start);
-        let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
-        let alpha = create_saved_drawing(&mut owner, "Alpha");
-        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
-        assert!(settle_until(&mut owner, |owner| layers(owner) == 3));
-        backend.set_hold_writes(true);
-        let started = backend.writes_started();
-        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
-        assert!(settle_until(&mut owner, |_| backend.writes_started() == started + 1));
-        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
-        assert!(settle_until(&mut owner, |owner| layers(owner) == 4));
-        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
-        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery));
-        if failing {
-            backend.fail_write_number(started + 2, "simulated disk full");
-        }
-        act(&mut owner, alpha);
-        for _ in 0..20 {
-            owner.turn();
-        }
-        backend.set_hold_writes(false);
-        assert!(settle_until(&mut owner, |owner| {
-            let gallery = &owner.runtime().gallery;
-            backend.writes_finished() == started + 2
-                && gallery.in_flight_writes.is_empty()
-                && gallery.mutations_in_flight == 0
-                && !gallery.listing_in_flight
-                && !gallery.listing_queued
-        }));
-        let files = ["Alpha", "Renamed"]
-            .into_iter()
-            .flat_map(|stem| capy_files_named(&dir, stem))
-            .map(|path| (path.strip_prefix(&dir).unwrap().display().to_string(), capy_layer_count(&path)))
-            .collect();
-        (dir, owner, files)
-    }
-
-    fn delete_while_a_follow_up_save_waits(name: &str, start: OwnerStart) {
-        let (dir, owner, files) = act_while_a_follow_up_save_waits(name, start, false, |owner, alpha| {
-            owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![alpha] } });
-        });
-        assert_eq!(files, [("documents/.recently-deleted/Alpha.capy".to_owned(), 4)], "the trash holds the latest edits and nothing comes back");
-        assert!(owner.runtime().gallery.state.drawings.iter().all(|d| d.deleted_ms.is_some()));
-        drop(owner);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    fn rename_while_a_follow_up_save_waits(name: &str, start: OwnerStart) {
-        let (dir, owner, files) = act_while_a_follow_up_save_waits(name, start, false, |owner, alpha| {
-            owner.dispatch(UiAction::Gallery { action: GalleryAction::BeginRename { target: RenameTarget::Drawing(alpha) } });
-            owner.dispatch(UiAction::Gallery { action: GalleryAction::EditRename { text: "Renamed".into() } });
-            owner.dispatch(UiAction::Gallery { action: GalleryAction::CommitRename });
-        });
-        assert_eq!(files, [("documents/Renamed.capy".to_owned(), 4)], "one drawing under the new name with the latest edits");
-        let names: Vec<&str> = owner.runtime().gallery.state.drawings.iter().map(|d| d.name.as_str()).collect();
-        assert_eq!(names, ["Renamed"]);
-        drop(owner);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn deleting_a_drawing_whose_follow_up_save_waits_trashes_the_latest_edits() {
-        delete_while_a_follow_up_save_waits("delete-after-follow-up", OwnerFixture::with_gallery);
-    }
-
-    #[test]
-    fn a_browser_delete_of_a_drawing_whose_follow_up_save_waits_trashes_the_latest_edits() {
-        delete_while_a_follow_up_save_waits("browser-delete-after-follow-up", OwnerFixture::with_gallery_on_browser_lanes);
-    }
-
-    #[test]
-    fn renaming_a_drawing_whose_follow_up_save_waits_keeps_one_drawing_with_the_latest_edits() {
-        rename_while_a_follow_up_save_waits("rename-after-follow-up", OwnerFixture::with_gallery);
-    }
-
-    #[test]
-    fn a_browser_rename_of_a_drawing_whose_follow_up_save_waits_keeps_one_drawing_with_the_latest_edits() {
-        rename_while_a_follow_up_save_waits("browser-rename-after-follow-up", OwnerFixture::with_gallery_on_browser_lanes);
-    }
-
-    #[test]
-    fn a_failed_follow_up_save_reports_the_failure_and_runs_the_delete_waiting_for_it() {
-        let (dir, owner, files) = act_while_a_follow_up_save_waits("delete-after-failed-follow-up", OwnerFixture::with_gallery, true, |owner, alpha| {
-            owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![alpha] } });
-        });
-        assert_eq!(files, [("documents/.recently-deleted/Alpha.capy".to_owned(), 3)]);
-        assert!(owner.notice().is_some_and(|text| text.contains("simulated disk full")), "{:?}", owner.notice());
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
