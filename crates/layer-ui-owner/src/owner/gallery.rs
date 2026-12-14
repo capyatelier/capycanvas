@@ -5338,6 +5338,10 @@ pub(super) fn gallery_import_kind(class: layer_host::brush_files::PrefixClass, f
 async fn classify_gallery_import_file_async(
     file: &FileHandle,
     worker: Option<&WorkerLane>,
+    backend: &dyn GalleryBackend,
+    desired_name: &str,
+    localization: &Localizer,
+    cancelled: &AtomicBool,
 ) -> Result<(GalleryImportFileKind, Option<PrefetchedReader>), ImportFileError> {
     let file_name = file.name();
     if worker.is_some() || file.worker_blob_id().is_some() || file.local_path().is_some() {
@@ -5368,7 +5372,17 @@ async fn classify_gallery_import_file_async(
         filled += n;
     }
     let class = match layer_host::brush_files::classify_prefix(&buf[..filled], file_name) {
-        layer_host::brush_files::PrefixClass::Other if buf[..filled].starts_with(b"PK\x03\x04") => psd_worker::zip_class_of(&mut reader),
+        layer_host::brush_files::PrefixClass::Other if buf[..filled].starts_with(b"PK\x03\x04") => {
+            #[cfg(not(target_arch = "wasm32"))]
+            if !Path::new(file_name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("capy")) && reader.stream_position().is_err() {
+                let facts = |dir: &Path| backend.storage_facts(dir).map_err(|err| err.to_string());
+                reader = psd_worker::spool_pipe(&buf[..filled], reader, facts, cancelled)
+                    .map_err(|err| map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io))?;
+            }
+            #[cfg(target_arch = "wasm32")]
+            let _ = (backend, desired_name, localization, cancelled);
+            psd_worker::zip_class_of(&mut reader)
+        }
         class => class,
     };
     Ok((gallery_import_kind(class, file_name, &buf[..filled]), Some((buf[..filled].to_vec(), reader))))
@@ -5892,7 +5906,7 @@ async fn import_single_gallery_file_classified(
     let desired = import_desired_name(&file_name, localization);
     let (kind, prefetched) = match preclassified {
         Some(kind) => (kind, None),
-        None => match classify_gallery_import_file_async(file, runtime.worker).await {
+        None => match classify_gallery_import_file_async(file, runtime.worker, backend, &desired, localization, cancelled).await {
             Ok(classified) => classified,
             Err(ImportFileError::Cancelled) => return SingleGalleryImportResult::Cancelled,
             Err(ImportFileError::File(reason) | ImportFileError::Storage { reason, .. }) => {
@@ -6054,7 +6068,7 @@ async fn import_batch_gallery_file_classified(
     let desired = import_desired_name(&file_name, localization);
     let (kind, prefetched) = match preclassified {
         Some(kind) => (kind, None),
-        None => match classify_gallery_import_file_async(file, runtime.worker).await {
+        None => match classify_gallery_import_file_async(file, runtime.worker, backend, &desired, localization, cancelled).await {
             Ok(classified) => classified,
             Err(ImportFileError::Cancelled) => {
                 return BatchFileStep::Done {
@@ -12514,6 +12528,35 @@ mod tests {
         }
         assert_eq!(psd_opens.load(Ordering::Relaxed), 1);
 
+        for batch in [false, true] {
+            let opens = Arc::new(AtomicUsize::new(0));
+            let procreate_pipe = FileHandle::new(PipePlatformFile {
+                name: "frame.bin".into(),
+                bytes: Mutex::new(Some(layer_psd::procreate::test_support::test_procreate_sample())),
+                opens: Arc::clone(&opens),
+            });
+            let cancel = Arc::new(AtomicBool::new(false));
+            if batch {
+                let step = pollster::block_on(import_batch_gallery_file(
+                    backend.as_ref(), &procreate_pipe, &FolderId::primary(), None, "Android", layer_host::photo_reader::local,
+                    layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel,
+                ));
+                let BatchFileStep::Done { outcome, drawing: Some(drawing), .. } = step else { panic!("batch pipe import stopped") };
+                assert!(matches!(outcome, GalleryImportFileOutcome::ImportedClean { .. } | GalleryImportFileOutcome::ImportedWithChanges { .. }), "{outcome:?}");
+                assert_eq!(drawing.canvas_size, Some([16, 16]));
+                assert_eq!(capy_layer_count(&primary.join(format!("{}.capy", drawing.name))), 2);
+            } else {
+                let result = pollster::block_on(import_single_gallery_file(
+                    backend.as_ref(), &procreate_pipe, &FolderId::primary(), None, "Android", layer_host::photo_reader::local,
+                    layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel,
+                ));
+                let SingleGalleryImportResult::Psd { saved, canvas_size, .. } = result else { panic!("expected an editable Procreate drawing") };
+                assert_eq!(canvas_size, [16, 16]);
+                assert_eq!(capy_layer_count(&primary.join(format!("{}.capy", saved.name))), 2);
+            }
+            assert_eq!(opens.load(Ordering::Relaxed), 1, "batch {batch}");
+        }
+
         const TINY_PNG: &[u8] = &[
             0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
             0x44, 0x52, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x02, 0x08, 0x06, 0x00, 0x00,
@@ -13757,7 +13800,7 @@ mod tests {
         let worker = ThreadLoopHost::default().worker_lane("test-gallery-zip-probe").unwrap();
         let file = || GuardedWebFile::handle("frame.bin", GuardedWebSource::Bytes(Arc::clone(&sample)), Some(sample.len() as u64), None, None).0;
         for lane in [None, Some(&worker)] {
-            let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&file(), lane)).unwrap();
+            let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&file(), lane, &MockWebOpfsBackend::new(None), "frame", &Localizer::shared(layer_ui::UiLanguage::English), &AtomicBool::new(false))).unwrap();
             assert_eq!(kind, GalleryImportFileKind::Psd, "worker {}", lane.is_some());
         }
 
@@ -13772,7 +13815,7 @@ mod tests {
             fn cancel(&self) {}
         }
         let cancelled: WorkerLane = Arc::new(CancelledLane);
-        let classified = pollster::block_on(classify_gallery_import_file_async(&file(), Some(&cancelled)));
+        let classified = pollster::block_on(classify_gallery_import_file_async(&file(), Some(&cancelled), &MockWebOpfsBackend::new(None), "frame", &Localizer::shared(layer_ui::UiLanguage::English), &AtomicBool::new(false)));
         assert!(matches!(classified, Err(ImportFileError::Cancelled)), "{:?}", classified.map(|(kind, _)| kind));
     }
 
@@ -15318,7 +15361,7 @@ mod tests {
         let (notes_a_file, notes_a_m) = web_file("Notes A.txt", b"plain text notes");
         let (notes_b_file, notes_b_m) = web_file("Notes B.txt", b"plain text notes");
 
-        let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&FileHandle::local(&sut_as_clip), None)).unwrap();
+        let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&FileHandle::local(&sut_as_clip), None, backend.as_ref(), "Stamp", &Localizer::shared(layer_ui::UiLanguage::English), &AtomicBool::new(false))).unwrap();
         assert_eq!(kind, GalleryImportFileKind::Unsupported);
 
         let mut owner = OwnerFixture::with_gallery([1200, 800], roots, backend);

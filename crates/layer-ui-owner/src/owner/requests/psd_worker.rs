@@ -594,7 +594,12 @@ async fn classify_file(file: &FileHandle, zip_probe: Option<&WorkerLane>) -> Opt
 
 pub(in crate::owner) async fn zip_class(file: &FileHandle, lane: Option<&WorkerLane>) -> Outcome<PrefixClass> {
     let Some(lane) = lane else {
-        return Outcome::Done(file.read().map_or(PrefixClass::Other, |mut input| zip_class_of(&mut input)));
+        let input = file.read().ok().and_then(|mut input| match input.stream_position() {
+            #[cfg(not(target_arch = "wasm32"))]
+            Err(_) => spool_pipe(&[], input, layer_core::package::storage_budget::storage_facts_for_path, &AtomicBool::new(false)).ok(),
+            _ => Some(input),
+        });
+        return Outcome::Done(input.map_or(PrefixClass::Other, |mut input| zip_class_of(&mut input)));
     };
     match lane.call_file(zip_probe_file_worker_job, Vec::new(), worker_input_file(file)).await {
         Outcome::Done(output) => Outcome::Done(match output.meta[..] {
@@ -617,6 +622,27 @@ pub(in crate::owner) fn zip_class_of(input: &mut (impl Read + Seek)) -> PrefixCl
         PrefixClass::Other
     };
     if input.seek(SeekFrom::Start(at)).is_ok() { class } else { PrefixClass::Other }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(in crate::owner) fn spool_pipe(
+    prefix: &[u8],
+    rest: Box<dyn ReadSeek>,
+    sample_facts: impl FnOnce(&std::path::Path) -> Result<layer_core::package::storage_budget::StorageFacts, String>,
+    cancelled: &AtomicBool,
+) -> Result<Box<dyn ReadSeek>, layer_core::package::spool::SpoolError> {
+    use layer_core::package::spool::{BoundedSpool, SpoolDestination, SpoolError, SPOOL_CHUNK_BYTES};
+    let directory = layer_core::temp_files::directory().map_err(|_| SpoolError::StorageUnavailable)?;
+    let mut spooled = BoundedSpool::new(
+        SpoolDestination::Temporary { directory, prefix: "pipe" },
+        layer_ui::ImportSource::Master.input_bytes_limit(layer_core::ProjectLimits::for_import(), layer_ui::photo_decode_limits()),
+        SPOOL_CHUNK_BYTES,
+        layer_core::package::storage_budget::StorageBudget::process(),
+        sample_facts,
+    )?
+    .copy(&mut Read::chain(prefix, rest), cancelled)?;
+    spooled.seek(SeekFrom::Start(prefix.len() as u64)).map_err(SpoolError::Read)?;
+    Ok(Box::new(spooled))
 }
 
 fn zip_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerReadAt>) -> Result<WorkerFileOutput, String> {
@@ -1531,13 +1557,33 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_procreate_drawing_drop_is_a_layered_drawing_with_or_without_a_worker() {
+    fn a_renamed_procreate_drawing_drop_is_a_layered_drawing_with_or_without_a_worker_or_seeking() {
         let worker = ThreadLoopHost::default().worker_lane("test-zip-probe").unwrap();
         for lane in [None, Some(&worker)] {
             let (file, _) = BytesFile::new("frame.bin", layer_psd::procreate::test_support::test_procreate_sample());
             let classified = pollster::block_on(classify_file(&FileHandle::new(file), lane));
             assert_eq!(classified, Some((PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd)), "worker {}", lane.is_some());
         }
+        struct ProviderPipe;
+        impl PlatformFile for ProviderPipe {
+            fn name(&self) -> &str { "frame.bin" }
+            fn uri(&self) -> &str { "content://provider/frame" }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
+                struct Pipe(Cursor<Vec<u8>>);
+                impl Read for Pipe {
+                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.read(buf) }
+                }
+                impl Seek for Pipe {
+                    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> { Err(io::ErrorKind::Unsupported.into()) }
+                }
+                Ok(Box::new(Pipe(Cursor::new(layer_psd::procreate::test_support::test_procreate_sample()))))
+            }
+            fn write(&self) -> io::Result<Box<dyn io::Write + Send>> { Err(io::ErrorKind::Unsupported.into()) }
+        }
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let classified = pollster::block_on(classify_file(&FileHandle::new(ProviderPipe), None));
+        assert_eq!(classified, Some((PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd)));
     }
 
     #[test]
