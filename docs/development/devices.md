@@ -153,6 +153,10 @@ latter as an `xcodebuild` build setting when building the app.
   it, XCTest fails after 60 s with "Timed out while enabling automation mode".
   Approve the prompt on the device and run again. UI tests on different devices
   can run at the same time.
+- Once approved, UI Automation stays on until the iPad restarts, and its
+  `AutomationModeUI` process slows input and frame delivery. Restart the iPad
+  before any performance measurement, and check that
+  `xcrun devicectl device info processes` lists no `AutomationModeUI`.
 - Never replace or clear an installed `art.capycanvas.CapyCanvas`,
   `art.capycanvas.CapyCanvas.dev` or older `art.capycanvas.apple.ipad`/`.mac`
   app; they may hold an artist's drawings. Build test and benchmark apps under
