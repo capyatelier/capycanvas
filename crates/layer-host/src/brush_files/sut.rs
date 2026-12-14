@@ -732,6 +732,17 @@ pub fn read_sut(
                 apply_effector(&mut settings, &mut responses, target, &eff, priority as u8);
             }
         }
+        let thinnest = (num("brushthickness") == Some(100.0) && num("brushverticalthicknes") == Some(1.0) && !ribbon
+            && num("brushusespray").is_some_and(|v| v == 0.0 || v == 1.0))
+            .then(|| blob("brushthicknesseffector").and_then(random_minimum))
+            .flatten()
+            .filter(|&(on, least)| on == BY_CHANCE && (2..=99).contains(&least))
+            .map(|(_, least)| least as f32 / 100.0);
+        if let Some(least) = thinnest {
+            settings.insert("roundness".into(), least);
+            let even_heights = (0..16).map(|i| i as f32 / 15.0).map(|u| [u, least * u / ((1.0 - u) + least * u)]).collect();
+            responses.push((3, PenInput::Random, "roundness@random", even_heights));
+        }
         let of_stroke = num("brushinouttype").is_some_and(|v| v == 1.0);
         let taper_start = if num("brushusein").is_some_and(|v| v != 0.0) {
             if of_stroke { num("brushinratio").map(|v| (v / 100.0) as f32) } else { length("brushinlength", "brushinlengthunit") }
@@ -829,8 +840,11 @@ pub fn read_sut(
             }
         }
         responses.sort_by_key(|response| response.0);
-        let curves = [PenInput::Pressure, PenInput::Tilt, PenInput::Speed].into_iter()
-            .flat_map(|input| input_curves(input, None, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice()))))
+        let curves = [PenInput::Pressure, PenInput::Tilt, PenInput::Speed, PenInput::Random].into_iter()
+            .flat_map(|input| {
+                let shared = (input == PenInput::Random).then_some(LINEAR_CURVE.as_slice());
+                input_curves(input, shared, responses.iter().filter(|r| r.1 == input).map(|r| (r.2, r.3.as_slice())))
+            })
             .collect();
         let set = ensure_folder_set(&folder_path, &mut manifest.sets, &mut sets_by_path);
         budget.charge_brushes(1)?;

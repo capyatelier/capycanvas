@@ -635,6 +635,57 @@ fn clip_studio_fixed_stabilization_imports_its_strength() {
 }
 
 #[test]
+fn clip_studio_random_vertical_thickness_spans_full_to_its_minimum_height() {
+    let thin = |least: u32, on: u32| SqlValue::Blob(make_effector(on, [0, 0, 0, least], &[]));
+    let rows = [
+        ("Half", 1, 0, 0, thin(50, 0x80)),
+        ("Across", 0, 0, 0, thin(50, 0x80)),
+        ("Ribbon", 1, 1, 0, thin(50, 0x80)),
+        ("Mixed", 1, 0, 0, thin(50, 0x90)),
+        ("Faint", 1, 0, 0, thin(1, 0x80)),
+    ];
+    let read = |rows: &[(&str, i64, i64, i64, SqlValue)]| {
+        let db = test_database(&[
+            ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
+            (
+                "Variant",
+                "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushThickness REAL, BrushVerticalThicknes INTEGER, BrushRibbon INTEGER, BrushUseSpray INTEGER, BrushUseIn INTEGER, BrushUseOut INTEGER, BrushThicknessEffector BLOB, BrushSizeEffector BLOB)",
+                rows.iter().zip(1..).map(|(row, id)| vec![
+                    SqlValue::Int(id), SqlValue::Real(100.0), SqlValue::Real(100.0), SqlValue::Int(row.1), SqlValue::Int(row.2), SqlValue::Int(row.3), SqlValue::Int(0), SqlValue::Int(0),
+                    row.4.clone(), SqlValue::Blob(make_effector(0x80, [0, 0, 0, 78], &[])),
+                ]).collect(),
+            ),
+        ]);
+        read_sut(&db, "thickness.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap().manifest
+    };
+    let random_factors = |brush: &PackBrush, target: layer_core::BrushTarget| {
+        let snap = layer_ui::ToolMemory::configured_for_export(brush.base_preset().unwrap() as u32, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+        let random = snap.mappings.iter().find(|m| m.target == target && m.sensor == layer_core::BrushSensor::Random).unwrap();
+        let scale = if target == layer_core::BrushTarget::Aspect { snap.aspect } else { 1.0 };
+        [0.0, 0.5, 1.0].map(|u| scale * (random.output_bias + random.output_scale * random.curve.sample(u)))
+    };
+    let manifest = read(&rows);
+    let saved = layer_ui::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
+    assert_eq!(saved.version, layer_ui::brush_pack::BRUSH_ARCHIVE_SETTING_CURVE_VERSION);
+    for half in [&manifest.brushes[0], &saved.brushes[0]] {
+        let heights = random_factors(half, layer_core::BrushTarget::Aspect).map(|aspect| 100.0 / aspect);
+        for (height, expected) in heights.into_iter().zip([100.0, 74.96, 50.0]) {
+            assert!((height - expected).abs() < 0.1, "{height} {expected}");
+        }
+        for (size, expected) in random_factors(half, layer_core::BrushTarget::Diameter).into_iter().zip([0.78, 0.89, 1.0]) {
+            assert!((size - expected).abs() < 1e-3, "{size} {expected}");
+        }
+        assert_eq!(curve_keys(half), ["roundness@random"]);
+        assert!(!half.settings.contains_key("size_jitter"));
+    }
+    for brush in &manifest.brushes[1..] {
+        assert_eq!(brush.settings.get("roundness"), Some(&1.0), "{}", brush.name);
+        assert!(curve_keys(brush).is_empty(), "{}", brush.name);
+    }
+    assert_eq!(read(&rows[1..2]).version, 1);
+}
+
+#[test]
 fn textures_reduced_to_fit_keep_their_repeat() {
     let pattern = PsdPattern {
         mode: 1, width: 8192, height: 64, name: "Wide".into(), id: "wide".into(), palette: None, depth: 8,
