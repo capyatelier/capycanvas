@@ -594,12 +594,7 @@ async fn classify_file(file: &FileHandle, zip_probe: Option<&WorkerLane>) -> Opt
 
 pub(in crate::owner) async fn zip_class(file: &FileHandle, lane: Option<&WorkerLane>) -> Outcome<PrefixClass> {
     let Some(lane) = lane else {
-        let input = file.read().ok().and_then(|mut input| match input.stream_position() {
-            #[cfg(not(target_arch = "wasm32"))]
-            Err(_) => spool_pipe(&[], input, layer_core::package::storage_budget::storage_facts_for_path, &AtomicBool::new(false)).ok(),
-            _ => Some(input),
-        });
-        return Outcome::Done(input.map_or(PrefixClass::Other, |mut input| zip_class_of(&mut input)));
+        return Outcome::Done(file.read().map_or(PrefixClass::Other, |mut input| zip_class_of(&mut input)));
     };
     match lane.call_file(zip_probe_file_worker_job, Vec::new(), worker_input_file(file)).await {
         Outcome::Done(output) => Outcome::Done(match output.meta[..] {
@@ -628,6 +623,7 @@ pub(in crate::owner) fn zip_class_of(input: &mut (impl Read + Seek)) -> PrefixCl
 pub(in crate::owner) fn spool_pipe(
     prefix: &[u8],
     rest: Box<dyn ReadSeek>,
+    limit: u64,
     sample_facts: impl FnOnce(&std::path::Path) -> Result<layer_core::package::storage_budget::StorageFacts, String>,
     cancelled: &AtomicBool,
 ) -> Result<Box<dyn ReadSeek>, layer_core::package::spool::SpoolError> {
@@ -635,7 +631,7 @@ pub(in crate::owner) fn spool_pipe(
     let directory = layer_core::temp_files::directory().map_err(|_| SpoolError::StorageUnavailable)?;
     let mut spooled = BoundedSpool::new(
         SpoolDestination::Temporary { directory, prefix: "pipe" },
-        layer_ui::ImportSource::Master.input_bytes_limit(layer_core::ProjectLimits::for_import(), layer_ui::photo_decode_limits()),
+        limit,
         SPOOL_CHUNK_BYTES,
         layer_core::package::storage_budget::StorageBudget::process(),
         sample_facts,
@@ -1557,33 +1553,57 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_procreate_drawing_drop_is_a_layered_drawing_with_or_without_a_worker_or_seeking() {
+    fn a_renamed_procreate_drawing_drop_is_a_layered_drawing_with_or_without_a_worker() {
         let worker = ThreadLoopHost::default().worker_lane("test-zip-probe").unwrap();
         for lane in [None, Some(&worker)] {
             let (file, _) = BytesFile::new("frame.bin", layer_psd::procreate::test_support::test_procreate_sample());
             let classified = pollster::block_on(classify_file(&FileHandle::new(file), lane));
             assert_eq!(classified, Some((PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd)), "worker {}", lane.is_some());
         }
-        struct ProviderPipe;
+    }
+
+    struct CountedPipe(Cursor<Vec<u8>>, Arc<AtomicUsize>);
+    impl Read for CountedPipe {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let n = self.0.read(buf)?;
+            self.1.fetch_add(n, Ordering::Relaxed);
+            Ok(n)
+        }
+    }
+    impl Seek for CountedPipe {
+        fn seek(&mut self, _: SeekFrom) -> io::Result<u64> { Err(io::ErrorKind::Unsupported.into()) }
+    }
+
+    #[test]
+    fn a_dropped_pipe_is_not_read_through_for_its_zip_check() {
+        struct ProviderPipe(Arc<Mutex<Vec<Arc<AtomicUsize>>>>);
         impl PlatformFile for ProviderPipe {
             fn name(&self) -> &str { "frame.bin" }
             fn uri(&self) -> &str { "content://provider/frame" }
             fn local_path(&self) -> Option<&std::path::Path> { None }
             fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
-                struct Pipe(Cursor<Vec<u8>>);
-                impl Read for Pipe {
-                    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> { self.0.read(buf) }
-                }
-                impl Seek for Pipe {
-                    fn seek(&mut self, _: SeekFrom) -> io::Result<u64> { Err(io::ErrorKind::Unsupported.into()) }
-                }
-                Ok(Box::new(Pipe(Cursor::new(layer_psd::procreate::test_support::test_procreate_sample()))))
+                let read = Arc::new(AtomicUsize::new(0));
+                self.0.lock().unwrap().push(Arc::clone(&read));
+                Ok(Box::new(CountedPipe(Cursor::new(layer_psd::procreate::test_support::test_procreate_sample()), read)))
             }
             fn write(&self) -> io::Result<Box<dyn io::Write + Send>> { Err(io::ErrorKind::Unsupported.into()) }
         }
+        let opens = Arc::new(Mutex::new(Vec::new()));
+        pollster::block_on(classify_file(&FileHandle::new(ProviderPipe(Arc::clone(&opens))), None)).unwrap();
+        let read: Vec<usize> = opens.lock().unwrap().iter().map(|read| read.load(Ordering::Relaxed)).collect();
+        assert_eq!(read[1..], [0]);
+    }
+
+    #[test]
+    fn a_pipe_copied_for_its_zip_check_stops_one_byte_past_its_limit() {
         let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
-        let classified = pollster::block_on(classify_file(&FileHandle::new(ProviderPipe), None));
-        assert_eq!(classified, Some((PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd)));
+        let prefix = b"PK\x03\x04";
+        let limit = 64 * 1024;
+        let consumed = Arc::new(AtomicUsize::new(0));
+        let pipe = CountedPipe(Cursor::new(vec![7; 2 * limit as usize]), Arc::clone(&consumed));
+        let spooled = spool_pipe(prefix, Box::new(pipe), limit, layer_core::package::storage_budget::storage_facts_for_path, &AtomicBool::new(false));
+        assert!(matches!(spooled, Err(layer_core::package::spool::SpoolError::LimitExceeded)));
+        assert_eq!(consumed.load(Ordering::Relaxed) as u64, limit + 1 - prefix.len() as u64);
     }
 
     #[test]

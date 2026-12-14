@@ -5376,7 +5376,8 @@ async fn classify_gallery_import_file_async(
             #[cfg(not(target_arch = "wasm32"))]
             if !Path::new(file_name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("capy")) && reader.stream_position().is_err() {
                 let facts = |dir: &Path| backend.storage_facts(dir).map_err(|err| err.to_string());
-                reader = psd_worker::spool_pipe(&buf[..filled], reader, facts, cancelled)
+                let limit = layered_input_limit(layer_core::ProjectLimits::for_import());
+                reader = psd_worker::spool_pipe(&buf[..filled], reader, limit, facts, cancelled)
                     .map_err(|err| map_capy_spool_error(err, desired_name, localization, GalleryBackendError::Io))?;
             }
             #[cfg(target_arch = "wasm32")]
@@ -5386,6 +5387,11 @@ async fn classify_gallery_import_file_async(
         class => class,
     };
     Ok((gallery_import_kind(class, file_name, &buf[..filled]), Some((buf[..filled].to_vec(), reader))))
+}
+
+fn layered_input_limit(project_limits: layer_core::ProjectLimits) -> u64 {
+    layer_psd::PsdImportLimits::default().max_file_bytes
+        .min(layer_ui::ImportSource::Psd.input_bytes_limit(project_limits, layer_ui::photo_decode_limits()))
 }
 
 fn settle_batch_import_outcome(
@@ -6077,13 +6083,14 @@ async fn import_batch_gallery_file_classified(
                     preview_thumb: None,
                 };
             }
-            Err(ImportFileError::File(reason) | ImportFileError::Storage { reason, .. }) => {
+            Err(ImportFileError::File(reason)) => {
                 return BatchFileStep::Done {
                     outcome: GalleryImportFileOutcome::Failed { file_name, reason },
                     drawing: None,
                     preview_thumb: None,
                 };
             }
+            Err(ImportFileError::Storage { reason, access }) => return BatchFileStep::StopBatch { file_name, reason, access },
         },
     };
     match kind {
@@ -6675,9 +6682,7 @@ async fn import_psd_as_capy_with_prefetched(
         memory_budget: Some(runtime.memory_budget.clone()),
         ..layer_psd::PsdImportLimits::default()
     };
-    let input_limit = layer_ui::ImportSource::Psd
-        .input_bytes_limit(project_limits, layer_ui::photo_decode_limits());
-    psd_limits.max_file_bytes = psd_limits.max_file_bytes.min(input_limit);
+    psd_limits.max_file_bytes = layered_input_limit(project_limits);
 
     if let Some(worker) = runtime.worker {
         if file
@@ -12371,6 +12376,65 @@ mod tests {
             "cancel between sync and rename must publish nothing and leave no staged file: {remaining:?}"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn low_storage_while_checking_a_streamed_drawing_stops_the_batch_before_the_next_file() {
+        use ctk_runtime::services::{PlatformFile, ReadSeek};
+        use std::sync::atomic::AtomicUsize;
+
+        struct Pipe(std::io::Cursor<Vec<u8>>);
+        impl Read for Pipe {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> { self.0.read(buf) }
+        }
+        impl Seek for Pipe {
+            fn seek(&mut self, _: SeekFrom) -> std::io::Result<u64> { Err(std::io::ErrorKind::Unsupported.into()) }
+        }
+        struct ProviderPipe {
+            name: &'static str,
+            opens: Arc<AtomicUsize>,
+        }
+        impl PlatformFile for ProviderPipe {
+            fn name(&self) -> &str { self.name }
+            fn uri(&self) -> &str { self.name }
+            fn local_path(&self) -> Option<&Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
+                self.opens.fetch_add(1, Ordering::Relaxed);
+                Ok(Box::new(Pipe(std::io::Cursor::new(layer_psd::procreate::test_support::test_procreate_sample()))))
+            }
+            fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> { Err(std::io::ErrorKind::Unsupported.into()) }
+        }
+
+        let (dir, roots) = temp_roots("pipe-batch-low-storage");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), backend.clone());
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen == ScreenMode::Gallery));
+        backend.set_storage_facts("pipe-batch-low-storage", Some(1024));
+
+        let (first_opens, second_opens) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+        let files = vec![
+            FileHandle::new(ProviderPipe { name: "frame.bin", opens: Arc::clone(&first_opens) }),
+            FileHandle::new(ProviderPipe { name: "sketch.bin", opens: Arc::clone(&second_opens) }),
+        ];
+        owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImportChosen(Ok(FileChoice::Selected(files)), MessageId::GALLERY_ERROR_IMPORT))));
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.import_summary.is_some()));
+
+        let summary = owner.runtime().gallery.state.import_summary.as_ref().unwrap();
+        let failed: Vec<_> = summary.result.files.iter().map(|outcome| match outcome {
+            GalleryImportFileOutcome::Failed { file_name, reason } => (file_name.as_str(), reason.clone()),
+            other => panic!("expected the batch to stop, got {other:?}"),
+        }).collect();
+        assert_eq!(failed.iter().map(|(name, _)| *name).collect::<Vec<_>>(), ["frame.bin", "sketch.bin"]);
+        assert_eq!(failed[0].1, failed[1].1);
+        assert_eq!((first_opens.load(Ordering::Relaxed), second_opens.load(Ordering::Relaxed)), (1, 0));
+
+        drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
