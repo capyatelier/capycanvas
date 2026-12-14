@@ -241,7 +241,7 @@ impl<R: Read + Seek> Builder<'_, R> {
             .unwrap_or_default();
         let hidden = other_frame || item.bool("hidden").unwrap_or(false);
         let clipped = item.bool("clipped").unwrap_or(false);
-        let Some(uuid) = item.string("UUID").filter(|uuid| !uuid.is_empty()) else {
+        let Some(uuid) = record_uuid(item) else {
             self.add_unreadable(&name, hidden, clipped);
             return Ok(());
         };
@@ -256,7 +256,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         let mut mask = MaskData::None;
         if let Some(mask_item) = item.checked_object("mask") {
             let mask_item = mask_item.ok();
-            let decoded_mask = mask_item.and_then(|m| m.string("UUID")).filter(|u| !u.is_empty()).map(|u| self.decode(&u, Plane::Mask)).transpose()?;
+            let decoded_mask = mask_item.as_ref().and_then(record_uuid).map(|u| self.decode(&u, Plane::Mask)).transpose()?;
             match decoded_mask.filter(|m| m.damaged_tiles == 0) {
                 None => extras.push(ClipLayerExtra::DamagedMask),
                 Some(decoded_mask) => {
@@ -388,8 +388,12 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras, layers_unreadable: tree.is_none() })
 }
 
+fn record_uuid(item: &KeyedObject<'_>) -> Option<String> {
+    item.string("UUID").filter(|uuid| !uuid.trim().is_empty())
+}
+
 fn is_record(item: &KeyedObject<'_>) -> bool {
-    is_group(item) || item.string("UUID").is_some_and(|uuid| !uuid.is_empty())
+    is_group(item) || record_uuid(item).is_some()
 }
 
 fn layer_tree<'a>(root: &KeyedObject<'a>) -> Option<(Vec<Option<KeyedObject<'a>>>, bool)> {

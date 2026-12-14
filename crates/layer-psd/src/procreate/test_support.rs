@@ -34,7 +34,6 @@ pub struct TestDocument {
     pub codec: TestCodec,
     pub fields: Vec<(&'static str, Value)>,
     pub objects: Vec<(&'static str, Vec<(&'static str, Value)>)>,
-    pub omitted: Vec<&'static str>,
     pub items: Vec<TestItem>,
     pub thumbnail: Option<Vec<u8>>,
     pub composite: Option<Vec<TestTile>>,
@@ -142,6 +141,12 @@ fn tile_members(uuid: &str, tiles: &[TestTile], codec: TestCodec, members: &mut 
     }
 }
 
+fn present(mut fields: Vec<(&str, Value)>) -> Vec<(&str, Value)> {
+    let omitted: Vec<&str> = fields.iter().filter(|(_, value)| *value == Value::Null).map(|(key, _)| *key).collect();
+    fields.retain(|(key, _)| !omitted.contains(key));
+    fields
+}
+
 fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, members: &mut Vec<(String, Vec<u8>)>, leaves: &mut Vec<Value>) -> Value {
     let archived = match item {
         TestItem::Layer(l) => {
@@ -158,14 +163,14 @@ fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, membe
                 fields.push(("text", b.object(&["ValkyrieText", "NSObject"], vec![("attributedString", attributed)])));
             }
             fields.extend(l.fields.iter().cloned());
-            b.object(&["SilicaLayer", "NSObject"], fields)
+            b.object(&["SilicaLayer", "NSObject"], present(fields))
         }
         TestItem::Group { name, fields, children } => {
             let kids: Vec<Value> = children.iter().map(|c| archive_item(b, c, codec, members, leaves)).collect();
             let children = b.array(kids);
             let mut all = vec![("name", b.string(name)), ("children", children)];
             all.extend(fields.iter().cloned());
-            return b.object(&["SilicaGroup", "NSObject"], all);
+            return b.object(&["SilicaGroup", "NSObject"], present(all));
         }
         TestItem::Unresolved => Value::Uid(u64::from(u32::MAX)),
         TestItem::Foreign(children) => {
@@ -191,7 +196,7 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     let mut fields = vec![("size", size), ("tileSize", Value::Int(i64::from(doc.tile))), ("unwrappedLayers", tree), ("layers", flat)];
     fields.extend(doc.fields.iter().cloned());
     fields.extend(primary.map(|item| ("primaryItem", item)));
-    fields.retain(|(key, _)| !doc.omitted.contains(key));
+    fields = present(fields);
     for (key, object) in &doc.objects {
         fields.push((key, b.object(&["NSObject"], object.clone())));
     }
@@ -222,7 +227,6 @@ pub fn test_procreate_sample() -> Vec<u8> {
         codec: TestCodec::Lzo,
         fields: Vec::new(),
         objects: Vec::new(),
-        omitted: Vec::new(),
         items: vec![TestItem::Layer(ink), TestItem::Layer(title)],
         thumbnail: Some(crate::clip::test_support::solid_png(16, 16, [30, 140, 220, 255])),
         composite: None,

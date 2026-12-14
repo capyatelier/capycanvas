@@ -23,7 +23,7 @@ fn occurrence<'a>(outcome: &'a crate::PsdImportOutcome, name: &str) -> &'a Occur
 }
 
 fn doc(size: (u32, u32), codec: TestCodec, items: Vec<TestItem>) -> TestDocument {
-    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), omitted: Vec::new(), items, thumbnail: None, composite: None, primary: None, reference_image: None }
+    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None, primary: None, reference_image: None }
 }
 
 fn place(bytes: &[u8]) -> Result<SavedComposite, PsdImportError> {
@@ -552,7 +552,7 @@ fn a_broken_layer_tree_opens_the_flat_layer_list_and_reports_the_lost_groups() {
     }
 
     let mut legacy = doc((8, 8), TestCodec::Lzo, vec![paper()]);
-    legacy.omitted = vec!["unwrappedLayers"];
+    legacy.fields = vec![("unwrappedLayers", Value::Null)];
     let outcome = import(&procreate_file(&legacy));
     assert_eq!(root_names(&outcome), ["Paper", "Background color"]);
     assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
@@ -628,12 +628,18 @@ fn missing_group_contents_blank_ids_and_broken_mask_references_are_reported() {
     broken_mask.fields = vec![("mask", Value::Uid(u64::from(u32::MAX)))];
     let mut no_mask = painted(3, "No mask");
     no_mask.fields = vec![("mask", Value::Uid(0))];
+    let mut spaced_id = painted(5, "Spaced ID");
+    spaced_id.fields = vec![("UUID", Value::String(" \t ".into()))];
+    let mut spaced_mask = painted(6, "Spaced mask");
+    spaced_mask.mask = Some(("  ".into(), Vec::new(), false));
+    let tileless = layer("E0000000-0000-0000-0000-000000000007", "Tileless", Vec::new());
     let theme = TestItem::Group { name: "Theme".into(), fields: vec![("children", Value::Uid(0))], children: vec![TestItem::Layer(painted(4, "Layer 5"))] };
+    let unlisted = TestItem::Group { name: "Unlisted".into(), fields: vec![("children", Value::Null)], children: vec![TestItem::Layer(painted(8, "Layer 9"))] };
     let empty = TestItem::Group { name: "Empty".into(), fields: Vec::new(), children: Vec::new() };
-    let items = vec![theme, empty, TestItem::Layer(blank_id), TestItem::Layer(broken_mask), TestItem::Layer(no_mask)];
+    let items = [theme, unlisted, empty].into_iter().chain([blank_id, spaced_id, broken_mask, no_mask, spaced_mask, tileless].map(TestItem::Layer)).collect();
     let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, items)));
-    assert_eq!(root_names(&outcome), ["Empty", "Broken mask", "No mask", "Background color"]);
-    for name in ["Broken mask", "No mask"] {
+    assert_eq!(root_names(&outcome), ["Empty", "Broken mask", "No mask", "Spaced mask", "Tileless", "Background color"]);
+    for name in ["Broken mask", "No mask", "Spaced mask"] {
         let kept = occurrence(&outcome, name);
         assert_eq!(sample_paint_rgba(&outcome.document, kept, 3, 3), [0, 0, 255, 255], "{name}");
         assert!(kept.mask.is_none(), "{name}");
@@ -643,7 +649,10 @@ fn missing_group_contents_blank_ids_and_broken_mask_references_are_reported() {
     assert_eq!(reported, [
         (ReportKind::DamagedLayerSkipped, "Blank ID".into(), false),
         (ReportKind::DamagedMaskSkipped, "Broken mask".into(), true),
+        (ReportKind::DamagedLayerSkipped, "Spaced ID".into(), false),
+        (ReportKind::DamagedMaskSkipped, "Spaced mask".into(), true),
         (ReportKind::DamagedLayerSkipped, "Theme".into(), false),
+        (ReportKind::DamagedLayerSkipped, "Unlisted".into(), false),
     ]);
 }
 
