@@ -1058,7 +1058,7 @@ pub fn handle_slider_group_pointer(
 }
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> Update<AppIntent> {
     let gesture_id = sliders.gesture_id();
-    sliders.cancel(|id, val| slider_msg_with_gesture(id, ContactPhase::Cancel, val, gesture_id))
+    sliders.cancel(|id, _, val| slider_msg_with_gesture(id, ContactPhase::Cancel, val, gesture_id))
 }
 pub(crate) struct NumericPanelControls {
     panel: Panel,

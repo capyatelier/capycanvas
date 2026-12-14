@@ -1711,12 +1711,12 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
         changed
     }
 
-    pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, f32) -> Msg) -> Update<Msg> {
+    pub fn cancel<Msg>(&mut self, make_msg: impl FnOnce(&Id, PointerPhase, f32) -> Msg) -> Update<Msg> {
         self.precision = None;
         let Some((id, initial_value)) = self.controller.cancel_drag() else {
             return Update::ignored();
         };
-        Update::intent(make_msg(&id, initial_value))
+        Update::intent(make_msg(&id, PointerPhase::Cancel, initial_value))
             .with_release()
 
             .with_rebuild()
@@ -1791,7 +1791,7 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
             }
             PointerPhase::Cancel | PointerPhase::Leave => {
                 if !self.controller.is_dragging() { return None; }
-                Some(self.cancel(|id, val| make_msg(id, PointerPhase::Cancel, val)))
+                Some(self.cancel(|id, phase, val| make_msg(id, phase, val)))
             }
         }
     }

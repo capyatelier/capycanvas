@@ -1444,7 +1444,7 @@ fn numeric_part<'a>(
 
 fn is_live(ctx: &CapyEventCtx<'_>) -> bool {
     let Some(mount) = ctx.state().brush_settings.mount.get() else { return false };
-    ctx.hits().iter().any(|(_, hit)| hit.mount == mount)
+    ctx.hits().find_rect(|hit| hit.mount == mount).is_some()
 }
 
 pub(crate) fn accessibility_action(ctx: &mut CapyEventCtx<'_>, req: &ActionRequest) -> Option<Update<AppIntent>> {

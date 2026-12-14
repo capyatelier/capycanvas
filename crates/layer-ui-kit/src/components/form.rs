@@ -2838,10 +2838,10 @@ impl<I: Copy + Eq + Hash> FormHost<I> {
     pub fn has_contact(&self) -> bool { self.contact.is_some() }
     pub fn has_slider_drag(&self) -> bool { self.sliders.is_dragging() }
     pub fn cancel_slider_drag(&mut self) -> Option<Update<FormEvent<I>>> {
-        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, value| FormEvent::Slide(*id, PointerPhase::Cancel, value)))
+        self.sliders.is_dragging().then(|| self.sliders.cancel(|id, phase, value| FormEvent::Slide(*id, phase, value)))
     }
     pub fn cancel_brush_contact(&mut self) {
-        let _ = self.sliders.cancel(|_, _| ());
+        let _ = self.sliders.cancel(|_, _, _| ());
         let _ = self.sliders.discard_optimistic_where(|_| true);
         self.contact = None;
         self.press = None;
