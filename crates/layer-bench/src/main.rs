@@ -195,7 +195,7 @@ const SCENARIOS: &[Scenario] = &[
         group: Group::Painter, base: PAINTER_BASE, workload: Workload::Painter(Preset::PastelBlock, 340.0, 0.84) },
     Scenario { name: "transparent_glaze", features: "coverage",
         group: Group::Painter, base: PAINTER_BASE, workload: Workload::Painter(Preset::TransparentGlaze, 620.0, 0.72) },
-    Scenario { name: "opaque_gouache", features: "reservoir",
+    Scenario { name: "opaque_gouache", features: "mixing stamp",
         group: Group::Painter, base: PAINTER_BASE, workload: Workload::Painter(Preset::OpaqueGouache, 480.0, 0.92) },
     Scenario { name: "watercolor_wash_edge", features: "simulated wash + paced layer writes",
         group: Group::Painter, base: PAINTER_BASE, workload: Workload::Painter(Preset::WatercolorWash, 700.0, 0.78) },

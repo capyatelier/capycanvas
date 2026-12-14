@@ -1254,12 +1254,17 @@ fn every_shown_brush_settings_row_changes_engine_output_across_all_presets() {
             };
             let mut edited = tool_settings::edit(&setup, id, target, &english)
                 .unwrap_or_else(|e| panic!("{preset:?} choice {id} edit to {target} failed: {e}"));
+            if let Some(second) = edited.second_tip.as_mut().filter(|second| second.mode.needs_image() && second.tip.assets().is_empty()) {
+                let asset = edited.tip.assets().first().cloned().unwrap_or_else(|| layer_core::ROUGH_BLOB_TIP_ASSET.into());
+                second.tip = layer_core::BrushTip::Mask(asset);
+            }
             if id == tool_settings::TAPER {
                 setup.taper = setup.taper.for_input(false);
                 edited.taper = edited.taper.for_input(false);
             }
 
-            if style_only_setting(id) {
+            let paints_without_path = edited.second_tip.as_ref().is_some_and(|second| id == "second_mode" && !second.mode.follows_path());
+            if style_only_setting(id) || paints_without_path {
                 let style_before = layer_render::DabStyle::for_brush(&setup, stroke_tool);
                 let style_after = layer_render::DabStyle::for_brush(&edited, stroke_tool);
                 if style_before == style_after {
@@ -2962,4 +2967,16 @@ fn resetting_taper_from_brush_settings_restores_the_brush_default() {
 
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     assert!(s.dispatch(UiAction::ResetToolSetting { id: "taper".into() }).is_err());
+}
+
+#[test]
+fn saved_values_for_settings_a_preset_no_longer_has_are_kept_and_skipped() {
+    let id = DefaultBrushPreset::OpaqueGouache as u32;
+    let settings = std::collections::BTreeMap::from([("paint".to_string(), 0.0), ("pressure_refill".to_string(), 1.0), ("flow".to_string(), 0.5)]);
+    let brush = crate::tools::ToolMemory::configured_for_export(id, &settings, &Default::default(), &Default::default(), Default::default(), None).unwrap();
+    assert_eq!(brush.flow, 0.5);
+    let mut tools = crate::tools::ToolMemory::default();
+    tools.overrides.insert(id, settings.clone());
+    tools.drop_unreadable();
+    assert_eq!(tools.overrides.get(&id), Some(&settings));
 }

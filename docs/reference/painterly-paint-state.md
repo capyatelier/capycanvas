@@ -22,7 +22,7 @@ The renderer implements these bounded kinds of state:
 | Starting paint | one immutable sparse RGBA page per touched color page | keyed to layer + stroke ID | partial-opacity pointwise paint, erase and retouch |
 | Watercolor wash | per-layer atlas of 64×64-cell slots: f32 water, pigment, flow, deposit and hold, dry-tooth coverage and packed contact coverage for the sixteen pixels in a cell, extent words, links, paper, coarse momentum grid and per-stroke GPU brush records | from its first dab until the capture that ends it is backed | simulated flow, written into the layer's pages |
 | Watercolor wetness | one sparse R32Float surface per saved page; saved as U8/U16 tiles | persistent until merge | material identity and live edges of saved watercolor layers |
-| Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils/gouache |
+| Wet brush reservoir | two 64×64 RGBA32Float textures | active wet stroke; reused | spatial carried RGB + paint amount for oils |
 
 Other wet brushes keep their state in the spatial wet reservoir; only saved watercolor
 layers keep wetness on the canvas, while active watercolor strokes use their own
@@ -178,7 +178,7 @@ the old Character from its panels; their saved values still apply. The retired
 wash keys (`wet_edge`, `edge_width`, `wet_flow`, `dry_flow` and `distance`) are
 hidden from Tool Settings, Tool Options, Brush Settings and bubble rings, while
 remaining readable for saved-data compatibility. Watercolor does not use the
-spatial oil/gouache brush reservoir, and Tool Settings hides its Color mixing
+spatial oil brush reservoir, and Tool Settings hides its Color mixing
 choice, which the wash does not read.
 
 Deterministic random rotation and small symmetric size jitter remain contact

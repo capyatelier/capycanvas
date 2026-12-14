@@ -424,18 +424,26 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 wet_mix: BrushWetMix::default(),
             })
         },
-        DefaultBrushPreset::OpaqueGouache => painter_brush(PainterBrushSpec {
-            diameter: 82.0,
-            aspect: 0.68,
-            flow: 0.76,
-            opacity: 0.84,
-            spacing: 0.05,
-            hardness: 0.54,
-            execution: BrushExecution::Wet,
-            grain: Some(paper_grain(0.48)),
-            rendering: BrushRendering::default(),
-            wet_mix: wet_mix(0.78, 0.12, 0.035, 0.18, 0.16, 0.22),
-        }),
+        DefaultBrushPreset::OpaqueGouache => BrushSnapshot {
+            tip: BrushTip::Mask(AssetId::from(ROUGH_BLOB_TIP_ASSET)),
+            mappings: Arc::from([
+                BrushMapping { output_scale: 0.6, output_bias: 0.4, ..BrushMapping::pressure_size() },
+                pressure_flow(0.72, 0.28),
+                stroke_turn(),
+            ]),
+            ..painter_brush(PainterBrushSpec {
+                diameter: 82.0,
+                aspect: 1.0,
+                flow: 0.94,
+                opacity: 1.0,
+                spacing: 0.025,
+                hardness: 0.82,
+                execution: BrushExecution::Dry,
+                grain: Some(paper_grain(0.35)),
+                rendering: BrushRendering::default(),
+                wet_mix: BrushWetMix { dilution: 0.06, pull: 0.3, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
+            })
+        },
         DefaultBrushPreset::WatercolorWash => watercolor_brush(WatercolorBrushSpec {
             tip: WatercolorTip::Round,
             diameter: 64.0,
@@ -928,6 +936,19 @@ const fn pressure_flow(bias: f32, scale: f32) -> BrushMapping {
     }
 }
 
+const fn stroke_turn() -> BrushMapping {
+    BrushMapping {
+        sensor: BrushSensor::StrokeRandom,
+        target: BrushTarget::Rotation,
+        combine: BrushCombine::Add,
+        input_min: 0.0,
+        input_max: 1.0,
+        output_scale: std::f32::consts::TAU,
+        output_bias: 0.0,
+        curve: BrushCurve::LINEAR,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,7 +1006,6 @@ mod tests {
             DefaultBrushPreset::DryScumble,
             DefaultBrushPreset::PastelBlock,
             DefaultBrushPreset::TransparentGlaze,
-            DefaultBrushPreset::OpaqueGouache,
             DefaultBrushPreset::LoadedOil,
             DefaultBrushPreset::PaletteKnife,
             DefaultBrushPreset::NaturalBlender,

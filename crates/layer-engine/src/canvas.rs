@@ -12264,7 +12264,7 @@ mod tests {
 
     #[test]
     fn a_later_cancel_preserves_the_submitted_prefix_of_a_held_material_stroke() {
-        let preset = DefaultBrushPreset::OpaqueGouache;
+        let preset = DefaultBrushPreset::LoadedOil;
         let (mut input, mut canvas) = material_stroke(preset);
         let lift = MATERIAL_STROKE_SAMPLES - 1;
         queue_material_samples(&mut input, 0..lift);
@@ -12305,7 +12305,7 @@ mod tests {
 
     #[test]
     fn material_replays_are_submitted_in_bounded_windows() {
-        for preset in [DefaultBrushPreset::OpaqueGouache] {
+        for preset in [DefaultBrushPreset::LoadedOil] {
             for rebuild in [false, true] {
                 let (mut producer, mut engine) = material_stroke(preset);
                 let mut clock = MATERIAL_STROKE_SAMPLES as u64;
@@ -12337,7 +12337,7 @@ mod tests {
 
     #[test]
     fn a_correction_left_at_the_queue_head_keeps_the_tip() {
-        let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::OpaqueGouache);
+        let (mut producer, mut engine) = material_stroke(DefaultBrushPreset::LoadedOil);
         let count = 1200;
         for index in 0..count {
             let t = index as f32 / (count - 1) as f32;
@@ -12386,7 +12386,7 @@ mod tests {
 
     #[test]
     fn material_input_backlog_is_consumed_in_bounded_frames() {
-        for preset in [DefaultBrushPreset::OpaqueGouache, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::DitherBlender, DefaultBrushPreset::LiquifyPush] {
+        for preset in [DefaultBrushPreset::LoadedOil, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::DitherBlender, DefaultBrushPreset::LiquifyPush] {
             let (mut producer, mut engine) = material_stroke(preset);
             let count = MATERIAL_STROKE_SAMPLES;
             queue_material_samples(&mut producer, 0..count);

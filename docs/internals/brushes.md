@@ -201,12 +201,14 @@ gray; in a Linear light document they build up in linear light. Brush blend
 modes use the layer formulas in the same space, and erasing is the same in both.
 See [rendering](rendering.md#brushes-and-healing).
 
-Brushes that mix paint (Smudge, the blenders except Dither, and the wet oil and
-gouache brushes) show a **Color mixing** choice in Tool Options,
+Brushes that mix paint (Smudge, the blenders except Dither, the wet oil brushes
+and Opaque Gouache) show a **Color mixing** choice in Tool Options,
 from shared Rust on every host:
 
-- **Oklab mixing**, the default of every built-in mixing brush, blends evenly as
-  the eye sees color.
+- **Oklab mixing**, the default of the other built-in mixing brushes, blends
+  evenly as the eye sees color.
+- **Paint mixing**, Opaque Gouache's default, mixes as pigments do: blue and
+  yellow make green.
 - **Linear light mixing** blends as light does.
 - **Classic mixing** blends the document's encoded values, as Clip Studio Paint
   does.

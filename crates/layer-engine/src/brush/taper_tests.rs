@@ -1,13 +1,14 @@
 use super::*;
 use layer_core::{BrushTaper, DefaultBrushPreset, TaperMode};
 
-const STAMPS: [DefaultBrushPreset; 6] = [
+const STAMPS: [DefaultBrushPreset; 7] = [
     DefaultBrushPreset::Eraser,
     DefaultBrushPreset::Paintbrush,
     DefaultBrushPreset::Airbrush,
     DefaultBrushPreset::Marker,
     DefaultBrushPreset::Spray,
     DefaultBrushPreset::DualTexture,
+    DefaultBrushPreset::OpaqueGouache,
 ];
 
 const MATERIALS: [DefaultBrushPreset; 3] = [

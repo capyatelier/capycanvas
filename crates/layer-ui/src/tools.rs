@@ -1421,6 +1421,7 @@ impl ToolMemory {
             if apply {
                 match crate::tool_settings::edit_value(&current, setting, value) {
                     Ok(next) => current = next,
+                    Err(_) if !crate::tool_settings::supports(&current, setting) => {}
                     Err(_) => unreadable.push(setting.clone()),
                 }
             }
@@ -1948,10 +1949,13 @@ impl ToolMemory {
             } else {
                 crate::tool_settings::reads(&brush, setting)
             };
-            if apply {
-                crate::tool_settings::edit_value(&brush, setting, value).map_err(crate::WorkspaceValidationError::diagnostic)
-            } else {
-                Ok(brush)
+            if !apply {
+                return Ok(brush);
+            }
+            match crate::tool_settings::edit_value(&brush, setting, value) {
+                Ok(next) => Ok(next),
+                Err(_) if !crate::tool_settings::supports(&brush, setting) => Ok(brush),
+                Err(error) => Err(crate::WorkspaceValidationError::diagnostic(error)),
             }
         })?;
         if let Some(color) = colors.get("secondary_color")

@@ -1925,7 +1925,7 @@ fn each_page_record_bounds_what_its_stroke_frame_wrote() {
         ("a Liquify crystals brush under a tip",style(LiquifyCrystals),true,1),
         ("wet paint under a tip",style(WetRound),true,1),("wet paint under two tips",style(WetRound),true,2),("loaded oil under a tip",style(LoadedOil),true,1),
         ("a palette knife under two tips",style(PaletteKnife),true,2),("a wet blender under a tip",style(WetBlender),true,1),
-        ("gouache under a tip",style(OpaqueGouache),true,1),("a color mixer under two tips",style(ColorMixer),true,2),("a mixing brush under a tip",style(MixingBrush),true,1)];
+        ("a color mixer under two tips",style(ColorMixer),true,2),("a mixing brush under a tip",style(MixingBrush),true,1)];
     for (gray,(label,style,in_place,tips)) in colored.into_iter().map(|row|(false,row)).chain(grayed.into_iter().map(|row|(true,row))) {
         Written {label:label.into(),doc:if gray {grayed_copy(&doc)}else {doc.clone()},style,in_place,tips,radius:4.5,at:[300.;2]}.is_bounded_by_its_page_records();
     }
