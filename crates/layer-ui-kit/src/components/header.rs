@@ -1129,7 +1129,7 @@ fn layout_canvas_notice<'a>(
         action_widths.iter().sum::<f32>() + NOTICE_ACTION_GAP * (action_widths.len() - 1) as f32
     };
     let single_text = measure_text_style(text, m.typography.body, None, Some(1));
-    let beside = placement.actions_beside(single_text[0], content_max_w, actions_w, NOTICE_ROW_GAP);
+    let beside = !text.contains('\n') && placement.actions_beside(single_text[0], content_max_w, actions_w, NOTICE_ROW_GAP);
     let btn_h = m.control_height;
 
     if beside {
@@ -1714,5 +1714,19 @@ mod tests {
         assert!(notice_r.max_y() <= bar_rect.y - NoticePlacement::MARGIN + 1.0);
         assert!(err_r.max_y() <= notice_r.y - NoticePlacement::MARGIN + 1.0);
         assert!(!restart_r.is_empty());
+    }
+
+    #[test]
+    fn a_notice_with_a_reason_on_its_second_line_shows_both_lines() {
+        for theme in [CapyTheme::light_default(), CapyTheme::dark_default()] {
+            let placement = NoticePlacement::resolve([1000.0, 600.0], layer_ui::Bounds { x: 0.0, y: 0.0, width: 1000.0, height: 600.0 }, layer_ui::Bounds::default())
+                .above(None);
+            let line = theme.metrics.typography.body.line_height;
+            let one = layout_canvas_notice(&theme, "Could not export the image.", std::iter::empty(), placement);
+            let two = layout_canvas_notice(&theme, "Could not export the image.\nToo large for this device's available memory", std::iter::empty(), placement);
+            assert_eq!(one.max_lines, 1);
+            assert!(two.max_lines >= 2);
+            assert!(two.text_rect.height >= 2.0 * line - 0.5, "{} < two lines of {line}", two.text_rect.height);
+        }
     }
 }

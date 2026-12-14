@@ -1533,3 +1533,18 @@ fn published_snapshots_show_the_paint_a_wheel_contact_edits() {
         assert_eq!(s.state.colors.definition() == artwork, mask, "a mask pick leaves the artwork paint alone");
     }
 }
+
+#[test]
+fn a_refused_export_shows_its_reason_in_a_notice_without_offering_to_restart_the_canvas() {
+    let localizer=Localizer::new(crate::UiLanguage::English);
+    let refusal=crate::ColorFeatureError::from(crate::DRAWING_MEMORY_EXCEEDED).message(&localizer);
+    for platform in Platform::ALL {
+        let mut s=session(platform);
+        s.dispatch(UiAction::Invoke{command:CommandId::ExportDocument}).unwrap();
+        let id=s.state.requests.iter().map(|r| r.id).find(|id| matches!(s.document_request(*id),Ok(crate::DocumentRequest::Export{..}))).unwrap();
+        s.complete_document_request(id,Err(refusal.clone())).unwrap();
+        assert!(s.state.host_error.is_none(),"{platform:?}");
+        assert_eq!(s.state.notice.as_ref().map(|n| n.text.as_str()),Some(refusal.as_str()),"{platform:?}");
+        assert!(s.state.requests.is_empty());
+    }
+}

@@ -1471,7 +1471,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             if lookup {
                 eprintln!("Lookup import: {diagnostic}");
                 self.set_host_error_copy(Some(DocumentHostErrorCopy::Document(DocumentHostError::LookupImportFailed)));
-            } else { self.set_host_error(Some(diagnostic)); }
+            } else if export { self.set_host_error(None); self.notify(diagnostic); }
+            else { self.set_host_error(Some(diagnostic)); }
         } else { self.set_host_error(None); }
         if save
             && success
