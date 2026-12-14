@@ -569,14 +569,8 @@ impl HostRequests {
     pub(super) fn classify_files(&self, files: Vec<FileHandle>, drop: Option<(layer_ui::FileDropTarget, layer_core::Point)>) {
         let owner = self.owner.clone();
         let zip_probe = if cfg!(target_arch = "wasm32") { self.psd_worker.clone() } else { None };
-        self.worker.request_async(|| false, move || async move {
-            let mut out = Vec::with_capacity(files.len());
-            for file in files {
-                let (class, gallery_kind) = psd_worker::classify_file(&file, zip_probe.as_ref()).await;
-                out.push((file, class, gallery_kind));
-            }
-            out
-        }, move |outcome| { if let Outcome::Done(files) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
+        self.worker.request_async(|| false, move || async move { psd_worker::classify_files(files, zip_probe.as_ref()).await },
+            move |outcome| { if let Outcome::Done(Some(files)) = outcome { owner.send(OwnerMsg::ClassifiedFiles { files, drop }); } });
     }
 
     fn stage_brush_files(&mut self, id: RequestId, files: Vec<FileHandle>, destination: Option<SetKey>, mixed_other_files: bool, document_ppi: Option<f64>) {

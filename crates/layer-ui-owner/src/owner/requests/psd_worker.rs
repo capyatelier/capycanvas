@@ -563,7 +563,16 @@ fn procreate_probe_file_worker_job(_input: Vec<u8>, mut file: Box<dyn WorkerRead
     Ok(WorkerFileOutput { meta: vec![u8::from(layer_psd::is_procreate(&mut file))], buffers: Vec::new() })
 }
 
-pub(in crate::owner) async fn classify_file(file: &FileHandle, zip_probe: Option<&WorkerLane>) -> (PrefixClass, layer_ui::GalleryImportFileKind) {
+pub(in crate::owner) async fn classify_files(files: Vec<FileHandle>, zip_probe: Option<&WorkerLane>) -> Option<Vec<(FileHandle, PrefixClass, layer_ui::GalleryImportFileKind)>> {
+    let mut out = Vec::with_capacity(files.len());
+    for file in files {
+        let (class, gallery_kind) = classify_file(&file, zip_probe).await?;
+        out.push((file, class, gallery_kind));
+    }
+    Some(out)
+}
+
+async fn classify_file(file: &FileHandle, zip_probe: Option<&WorkerLane>) -> Option<(PrefixClass, layer_ui::GalleryImportFileKind)> {
     let mut prefix = file.read_prefix(8192).await.unwrap_or_default();
     let mut class = classify_prefix(&prefix, file.name());
     if class == PrefixClass::Other && let Some(page_size) = sqlite_schema_prefix_len(&prefix) {
@@ -573,13 +582,14 @@ pub(in crate::owner) async fn classify_file(file: &FileHandle, zip_probe: Option
     if class == PrefixClass::Other && prefix.starts_with(b"PK\x03\x04") {
         class = match zip_class(file, zip_probe).await {
             Outcome::Done(zip) => zip,
-            Outcome::Cancelled | Outcome::Failed(_) => PrefixClass::Other,
+            Outcome::Cancelled => return None,
+            Outcome::Failed(_) => PrefixClass::Other,
         };
         if class == PrefixClass::BrushArchive && file.byte_len().is_some_and(|len| len > BrushJobBudget::for_process().max_bytes) {
             class = PrefixClass::Other;
         }
     }
-    (class, crate::owner::gallery::gallery_import_kind(class, file.name(), &prefix))
+    Some((class, crate::owner::gallery::gallery_import_kind(class, file.name(), &prefix)))
 }
 
 pub(in crate::owner) async fn zip_class(file: &FileHandle, lane: Option<&WorkerLane>) -> Outcome<PrefixClass> {
@@ -1449,7 +1459,7 @@ mod tests {
     }
 
     #[test]
-    fn a_renamed_brush_zip_is_recognised_without_reading_the_whole_file_on_the_calling_lane() {
+    fn a_renamed_brush_zip_is_recognised_off_the_calling_lane_and_its_drop_is_abandoned_when_an_open_cancel_stops_the_check() {
         use layer_core::package::archive::{InputMember, crc32, write_archive};
         struct DroppedFile {
             bytes: Vec<u8>,
@@ -1489,9 +1499,35 @@ mod tests {
         let whole_reads_on_caller = Arc::new(AtomicUsize::new(0));
         let file = FileHandle::new(DroppedFile { bytes, caller: std::thread::current().id(), whole_reads_on_caller: Arc::clone(&whole_reads_on_caller) });
         let lane = ThreadLoopHost::default().worker_lane("test-brush-zip-probe").unwrap();
-        let (class, _) = pollster::block_on(classify_file(&file, Some(&lane)));
+        let (class, _) = pollster::block_on(classify_file(&file, Some(&lane))).unwrap();
         assert_eq!(class, PrefixClass::BrushArchive);
         assert_eq!(whole_reads_on_caller.load(Ordering::Relaxed), 0);
+
+        #[derive(Default)]
+        struct QueuedLane(Mutex<Vec<WorkerFileDone>>);
+        impl WorkerRunner for QueuedLane {
+            fn submit(&self, _: WorkerJob, _: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+                done(Outcome::Failed("unused".into()));
+            }
+            fn submit_file(&self, _: WorkerFileJob, _: Vec<u8>, _: WorkerInputFile, done: WorkerFileDone) {
+                self.0.lock().unwrap().push(done);
+            }
+            fn cancel(&self) {
+                for done in std::mem::take(&mut *self.0.lock().unwrap()) {
+                    done(Outcome::Cancelled);
+                }
+            }
+        }
+        let lane: WorkerLane = Arc::new(QueuedLane::default());
+        let mut opening = Box::pin(lane.call_file(zip_probe_file_worker_job, Vec::new(), worker_input_file(&file)));
+        let mut dropped = Box::pin(classify_files(vec![file], Some(&lane)));
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(opening.as_mut().poll(&mut cx).is_pending());
+        assert!(dropped.as_mut().poll(&mut cx).is_pending());
+        lane.cancel();
+        assert!(matches!(opening.as_mut().poll(&mut cx), Poll::Ready(Outcome::Cancelled)));
+        let Poll::Ready(dropped) = dropped.as_mut().poll(&mut cx) else { panic!("the drop is still waiting") };
+        assert_eq!(dropped.map(|files| files.into_iter().map(|(_, class, kind)| (class, kind)).collect::<Vec<_>>()), None);
     }
 
     #[test]
@@ -1500,7 +1536,7 @@ mod tests {
         for lane in [None, Some(&worker)] {
             let (file, _) = BytesFile::new("frame.bin", layer_psd::procreate::test_support::test_procreate_sample());
             let classified = pollster::block_on(classify_file(&FileHandle::new(file), lane));
-            assert_eq!(classified, (PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd), "worker {}", lane.is_some());
+            assert_eq!(classified, Some((PrefixClass::LayeredDrawing, layer_ui::GalleryImportFileKind::Psd)), "worker {}", lane.is_some());
         }
     }
 

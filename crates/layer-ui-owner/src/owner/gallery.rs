@@ -5338,29 +5338,30 @@ pub(super) fn gallery_import_kind(class: layer_host::brush_files::PrefixClass, f
 async fn classify_gallery_import_file_async(
     file: &FileHandle,
     worker: Option<&WorkerLane>,
-) -> Result<(GalleryImportFileKind, Option<PrefetchedReader>), String> {
+) -> Result<(GalleryImportFileKind, Option<PrefetchedReader>), ImportFileError> {
     let file_name = file.name();
     if worker.is_some() || file.worker_blob_id().is_some() || file.local_path().is_some() {
         let prefix = file
             .read_prefix(IMPORT_SNIFF_PREFIX_BYTES)
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| ImportFileError::File(e.to_string()))?;
         let class = match layer_host::brush_files::classify_prefix(&prefix, file_name) {
             layer_host::brush_files::PrefixClass::Other if prefix.starts_with(b"PK\x03\x04") => {
                 match psd_worker::zip_class(file, worker).await {
                     Outcome::Done(class) => class,
-                    Outcome::Cancelled | Outcome::Failed(_) => layer_host::brush_files::PrefixClass::Other,
+                    Outcome::Cancelled => return Err(ImportFileError::Cancelled),
+                    Outcome::Failed(_) => layer_host::brush_files::PrefixClass::Other,
                 }
             }
             class => class,
         };
         return Ok((gallery_import_kind(class, file_name, &prefix), None));
     }
-    let mut reader = file.read().map_err(|e| e.to_string())?;
+    let mut reader = file.read().map_err(|e| ImportFileError::File(e.to_string()))?;
     let mut buf = [0u8; IMPORT_SNIFF_PREFIX_BYTES];
     let mut filled = 0usize;
     while filled < buf.len() {
-        let n = reader.read(&mut buf[filled..]).map_err(|e| e.to_string())?;
+        let n = reader.read(&mut buf[filled..]).map_err(|e| ImportFileError::File(e.to_string()))?;
         if n == 0 {
             break;
         }
@@ -5893,7 +5894,8 @@ async fn import_single_gallery_file_classified(
         Some(kind) => (kind, None),
         None => match classify_gallery_import_file_async(file, runtime.worker).await {
             Ok(classified) => classified,
-            Err(reason) => {
+            Err(ImportFileError::Cancelled) => return SingleGalleryImportResult::Cancelled,
+            Err(ImportFileError::File(reason) | ImportFileError::Storage { reason, .. }) => {
                 return SingleGalleryImportResult::Failed {
                     reason,
                     access_banner: None,
@@ -6054,7 +6056,14 @@ async fn import_batch_gallery_file_classified(
         Some(kind) => (kind, None),
         None => match classify_gallery_import_file_async(file, runtime.worker).await {
             Ok(classified) => classified,
-            Err(reason) => {
+            Err(ImportFileError::Cancelled) => {
+                return BatchFileStep::Done {
+                    outcome: GalleryImportFileOutcome::Cancelled { file_name },
+                    drawing: None,
+                    preview_thumb: None,
+                };
+            }
+            Err(ImportFileError::File(reason) | ImportFileError::Storage { reason, .. }) => {
                 return BatchFileStep::Done {
                     outcome: GalleryImportFileOutcome::Failed { file_name, reason },
                     drawing: None,
@@ -13742,15 +13751,29 @@ mod tests {
 
     #[test]
     fn a_renamed_procreate_drawing_imports_as_a_layered_drawing_with_or_without_a_worker() {
-        use ctk_runtime::platform::{LoopHost, ThreadLoopHost};
+        use ctk_runtime::platform::{LoopHost, ThreadLoopHost, WorkerFileDone, WorkerFileJob, WorkerInputFile, WorkerJob, WorkerRunner};
 
         let sample: Arc<[u8]> = layer_psd::procreate::test_support::test_procreate_sample().into();
         let worker = ThreadLoopHost::default().worker_lane("test-gallery-zip-probe").unwrap();
+        let file = || GuardedWebFile::handle("frame.bin", GuardedWebSource::Bytes(Arc::clone(&sample)), Some(sample.len() as u64), None, None).0;
         for lane in [None, Some(&worker)] {
-            let (file, _) = GuardedWebFile::handle("frame.bin", GuardedWebSource::Bytes(Arc::clone(&sample)), Some(sample.len() as u64), None, None);
-            let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&file, lane)).unwrap();
+            let (kind, _) = pollster::block_on(classify_gallery_import_file_async(&file(), lane)).unwrap();
             assert_eq!(kind, GalleryImportFileKind::Psd, "worker {}", lane.is_some());
         }
+
+        struct CancelledLane;
+        impl WorkerRunner for CancelledLane {
+            fn submit(&self, _: WorkerJob, _: Vec<u8>, done: Box<dyn FnOnce(Outcome<Vec<u8>>) + Send>) {
+                done(Outcome::Cancelled);
+            }
+            fn submit_file(&self, _: WorkerFileJob, _: Vec<u8>, _: WorkerInputFile, done: WorkerFileDone) {
+                done(Outcome::Cancelled);
+            }
+            fn cancel(&self) {}
+        }
+        let cancelled: WorkerLane = Arc::new(CancelledLane);
+        let classified = pollster::block_on(classify_gallery_import_file_async(&file(), Some(&cancelled)));
+        assert!(matches!(classified, Err(ImportFileError::Cancelled)), "{:?}", classified.map(|(kind, _)| kind));
     }
 
     #[test]
