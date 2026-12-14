@@ -36,7 +36,7 @@ then the whole corpus; a dash means only real artwork was traced.
 | Fill below 100% on the eight special modes (Linear Dodge, Linear Burn, Color Dodge, Color Burn, Vivid Light, Linear Light, Hard Mix, Difference) | Folded into opacity; reported | 1 / 166 | A Fill value on layers, separate from Opacity, that scales the source toward the mode's neutral color |
 | Opacity below 100% on Photoshop glow dodges (Transparency Shapes Layer off) | Applied inside the glow, where Photoshop fades after it; reported | 2 / 71 | The same separate Fill |
 | Transparency Shapes Layer off outside Linear Dodge and Color Dodge; knockout; Blend If | Ignored; reported | 1 / 46, 0 / 26, 1 / 9 | Their blending rules |
-| Lighter Color, Darker Color, Dissolve | Substituted; reported | 1 / 19 | The three modes; Lighter and Darker Color pick whole colors |
+| Dissolve | Substituted; reported | 1 / 19 | The mode |
 | Clipped layers with Blend Clipped Layers as Group off | Blended as a group; reported | 0 / 63 | Each clipped layer blended onto the backdrop on its own |
 | GIMP's Soft Light, saved under Photoshop's Soft Light key | **Silent.** Drawn with Photoshop's formula | 2 / – | Recognize GIMP as the writer, as SAI's glow already is |
 | Photoshop text edges | **Silent.** Stored text pixels blend as ordinary paint, so antialiased edges come out darker | 1 / – | Blend text coverage the way Photoshop does, in a gamma near 1.45 |

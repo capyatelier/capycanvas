@@ -89,6 +89,8 @@ pub(super) fn blend(s: Rgb, d: Rgb, mode: LayerBlend, float: bool, w: Rgb, space
         B::Hue => set_lum(set_sat(s, sat(d)), lum(d, w), w, float),
         B::Saturation => set_lum(set_sat(d, sat(s)), lum(d, w), w, float),
         B::Luminosity => set_lum(d, lum(s, w), w, float),
+        B::DarkerColor => if lum(s, w) < lum(d, w) { s } else { d },
+        B::LighterColor => if lum(s, w) > lum(d, w) { s } else { d },
         B::PassThrough => unreachable!("only groups pass through"),
     }
 }
@@ -535,6 +537,22 @@ fn hard_mix_and_vivid_light_endpoints_match_photoshop_and_clip_studio() {
         set_entries(&mut document, vec![top, base, paper]);
         let actual = crate::test_support::settled_pixels(&mut r, &document)[0];
         assert!(actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= 1. / 255.), "{blend:?}: {actual:?} is not {expected:?}");
+    }
+}
+
+#[test]
+fn darker_and_lighter_color_keep_the_whole_color_with_the_lower_or_higher_luminosity() {
+    let byte = |c: [u8; 3]| [f32::from(c[0]) / 255., f32::from(c[1]) / 255., f32::from(c[2]) / 255., 1.];
+    let mut document = drawing(SampleDepth::U8, BlendSpace::Perceptual);
+    let top = paint(&mut document, "Top", source(SampleDepth::U8, move |_, _| byte([230, 26, 26])));
+    let base = paint(&mut document, "Base", source(SampleDepth::U8, move |_, _| byte([51, 128, 51])));
+    let paper = *document.scene().order().last().unwrap();
+    let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+    for (blend, expected) in [(LayerBlend::DarkerColor, [230., 26., 26., 255.]), (LayerBlend::LighterColor, [51., 128., 51., 255.])] {
+        document.artwork.occurrences.get_mut(top).unwrap().blend = blend;
+        set_entries(&mut document, vec![top, base, paper]);
+        let actual = crate::test_support::settled_pixels(&mut r, &document)[0].map(|v| v * 255.);
+        assert!(actual.iter().zip(expected).all(|(a, e)| (a - e).abs() <= 1.), "{blend:?}: {actual:?} is not {expected:?}");
     }
 }
 

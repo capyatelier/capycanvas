@@ -749,9 +749,10 @@ profiled delivery is a separate output conversion and is still being integrated.
 
 ## Blend modes
 
-`LayerBlend` has 26 pixel blend modes and Pass Through for groups. Each variant's discriminant is its *code*: Normal,
+`LayerBlend` has 28 pixel blend modes and Pass Through for groups. Each variant's discriminant is its *code*: Normal,
 Multiply, Screen, Add, Overlay, Soft Light and Color are 0 to 6, Darken to
-Luminosity follow from 7, Pass Through is 24, Add (Glow) 25 and Glow Dodge 26. Documents store
+Luminosity follow from 7, Pass Through is 24, Add (Glow) 25, Glow Dodge 26, Darker Color 27
+and Lighter Color 28. Documents store
 the variant name, not the code.
 `LayerBlend::MENU` groups the modes as Photoshop does (Normal, darken, lighten,
 contrast, inversion and component modes) for the menus described in
@@ -805,6 +806,7 @@ documents leave them out of their menus; a layer that already uses one keeps it.
 | Screen | `s + d − s·d` | `s + d − min(s, 1)·min(d, 1)`, which keeps rising above 1 |
 | Overlay, Soft Light, Hard Light, Color Burn, Color Dodge, Glow Dodge, Vivid Light, Hard Mix, Exclusion | Unit | Unit, not offered |
 | Hue, Saturation, Color, Luminosity | W3C `ClipColor` | `ClipColor` without its upper bound |
+| Darker Color, Lighter Color | Unbounded | Unbounded |
 
 Soft Light is the W3C formula in Linear documents and Photoshop's in Perceptual
 ones: with backdrop `a` and source `b`, `2ab + a²(1 − 2b)` where `b ≤ 0.5`, else
@@ -813,7 +815,9 @@ ones: with backdrop `a` and source `b`, `2ab + a²(1 − 2b)` where `b ≤ 0.5`,
 before its backdrop's exceptions. The component modes use W3C `SetLum`,
 `SetSat` and `ClipColor` with the luma weights of the document's primaries (the Y
 row of their XYZ matrix). Bit 8 selects Rec. 601 weights, for Photoshop parity
-on encoded values in the Perceptual space.
+on encoded values in the Perceptual space. Darker Color and Lighter Color keep
+the whole source color where its luminance, with the same weights, is lower or
+higher than the backdrop's, and the backdrop otherwise.
 
 Add (Glow) and Glow Dodge are PaintTool SAI's and Clip Studio's light modes.
 They blend the source's premultiplied color with no opacity mix afterwards, so

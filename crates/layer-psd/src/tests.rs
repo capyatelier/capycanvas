@@ -341,17 +341,19 @@ fn clipped_layers_on_a_base_that_blends_them_separately_are_reported() {
 }
 
 #[test]
-fn all_24_exact_blend_modes_and_3_substituted_modes_map_accurately() {
+fn all_26_exact_blend_modes_and_2_substituted_modes_map_accurately() {
     let exact_modes = [
         (BlendMode::Normal, LayerBlend::Normal),
         (BlendMode::Darken, LayerBlend::Darken),
         (BlendMode::Multiply, LayerBlend::Multiply),
         (BlendMode::ColorBurn, LayerBlend::ColorBurn),
         (BlendMode::LinearBurn, LayerBlend::LinearBurn),
+        (BlendMode::DarkerColor, LayerBlend::DarkerColor),
         (BlendMode::Lighten, LayerBlend::Lighten),
         (BlendMode::Screen, LayerBlend::Screen),
         (BlendMode::ColorDodge, LayerBlend::ColorDodge),
         (BlendMode::LinearDodge, LayerBlend::Add),
+        (BlendMode::LighterColor, LayerBlend::LighterColor),
         (BlendMode::Overlay, LayerBlend::Overlay),
         (BlendMode::SoftLight, LayerBlend::SoftLight),
         (BlendMode::HardLight, LayerBlend::HardLight),
@@ -404,8 +406,6 @@ fn all_24_exact_blend_modes_and_3_substituted_modes_map_accurately() {
     let mut sub_builder = PsdBuilder::new(2, 2);
     for (name, mode) in [
         ("D", BlendMode::Dissolve),
-        ("DC", BlendMode::DarkerColor),
-        ("LC", BlendMode::LighterColor),
         ("UK", BlendMode::Unknown(*b"xxxx")),
     ] {
         let mut spec = LayerSpec::new(name, 0, 0, 2, 2, PixelData::Rgba8(vec![128; 16]));
@@ -418,12 +418,6 @@ fn all_24_exact_blend_modes_and_3_substituted_modes_map_accurately() {
     let kinds: Vec<_> = sub_outcome.report.items.iter().map(|i| &i.kind).collect();
     assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
         original: SubstitutedBlend::Dissolve
-    }));
-    assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
-        original: SubstitutedBlend::DarkerColor
-    }));
-    assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
-        original: SubstitutedBlend::LighterColor
     }));
     assert!(kinds.contains(&&ReportKind::BlendModeSubstituted {
         original: SubstitutedBlend::Unknown

@@ -59,6 +59,8 @@ pub(crate) fn blend_message(blend: layer_core::LayerBlend) -> MessageId {
         layer_core::LayerBlend::PassThrough => MessageId::RESOURCES_BLEND_PASS_THROUGH,
         layer_core::LayerBlend::AddGlow => MessageId::RESOURCES_BLEND_ADD_GLOW,
         layer_core::LayerBlend::GlowDodge => MessageId::RESOURCES_BLEND_GLOW_DODGE,
+        layer_core::LayerBlend::DarkerColor => MessageId::RESOURCES_BLEND_DARKER_COLOR,
+        layer_core::LayerBlend::LighterColor => MessageId::RESOURCES_BLEND_LIGHTER_COLOR,
     }
 }
 pub(crate) fn resource_label(label: &ResourceLabel, l: &Localizer) -> Arc<str> {

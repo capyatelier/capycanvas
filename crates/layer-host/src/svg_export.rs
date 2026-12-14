@@ -333,9 +333,11 @@ fn has_visible_modifiers(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
         || scene.clipped(h).iter().any(|&c| scene.occurrence(c).is_some_and(|o| o.visible))
 }
 
-fn is_standalone_adjustment(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
-    scene.attachment_target(h).is_none()
-        && scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Adjustment)
+fn needs_backdrop(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
+    let standalone_adjustment = scene.attachment_target(h).is_none()
+        && scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Adjustment);
+    standalone_adjustment
+        || scene.occurrence(h).is_some_and(|o| matches!(o.blend, LayerBlend::DarkerColor | LayerBlend::LighterColor))
 }
 
 fn emit_stack(
@@ -357,13 +359,13 @@ fn emit_stack(
         })
         .collect();
 
-    let start = if let Some(last_adj) = entries.iter().rposition(|&h| is_standalone_adjustment(scene, h)) {
+    let start = if let Some(last) = entries.iter().rposition(|&h| needs_backdrop(scene, h)) {
         let mut members = Vec::new();
-        for &h in &entries[..=last_adj] {
+        for &h in &entries[..=last] {
             collect_subtree_members(scene, h, &mut members);
         }
         emit_raster_image(out, renderer, members, None, [doc_extent, out_extent], 1.0, LayerBlend::Normal)?;
-        last_adj + 1
+        last + 1
     } else {
         0
     };
@@ -577,6 +579,53 @@ mod tests {
         pixmap
     }
 
+    fn solid_source(extent: [u32; 2], rgba: [u8; 4]) -> layer_core::color::source::SourceImage {
+        let interpretation = layer_core::color::source::SourceInterpretation {
+            channels: layer_core::color::source::SourceChannels::Rgba,
+            depth: layer_core::color::SampleDepth::U8,
+            profile: layer_core::color::ColorProfile::Builtin(RgbSpace::Srgb),
+            profile_assumed: false,
+        };
+        let mut builder = layer_core::color::source::SourceBuilder::new(extent, interpretation, 1 << 20).unwrap();
+        let row: Vec<u8> = rgba.repeat(extent[0] as usize);
+        for _ in 0..extent[1] {
+            builder.push_row(&row).unwrap();
+        }
+        builder.finish().unwrap()
+    }
+
+    fn export_svg(host: &mut NativeHost) -> String {
+        host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
+        let request = host.session.state().requests.last().unwrap().id;
+        let mut task = ExportTask::capture(&host.session, request, "Art.capy", RgbSpace::Srgb).unwrap();
+        task.configure(ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe).unwrap();
+        let mut svg_bytes = Cursor::new(Vec::new());
+        task.write(&mut svg_bytes, Default::default()).unwrap();
+        String::from_utf8(svg_bytes.into_inner()).unwrap()
+    }
+
+    #[test]
+    fn svg_export_composites_darker_and_lighter_color_layers_with_their_backdrop() {
+        for (below, above, blend) in [(0, 255, LayerBlend::DarkerColor), (255, 0, LayerBlend::LighterColor)] {
+            let document = Document::new(
+                layer_core::authored::PortableId::random(),
+                32,
+                32,
+                DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+            );
+            let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
+            let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
+            *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [32, 32], layer_ui::Platform::Mac).unwrap();
+            host.session.import_layer_source("Below", solid_source([32, 32], [below, below, below, 255])).unwrap();
+            host.session.import_layer_source("Above", solid_source([32, 32], [above, above, above, 255])).unwrap();
+            let above_id = host.session.state().layers.iter().find(|l| l.label == "Above").unwrap().id;
+            host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: above_id, value: blend as u32 } }).unwrap();
+            let svg = export_svg(&mut host);
+            let pixel = render_svg(&svg, 32, 32).pixel(16, 16).unwrap();
+            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], [below; 3], "{blend:?}:\n{svg}");
+        }
+    }
+
     #[test]
     fn svg_export_preserves_vectors_paint_blend_opacity_masks_hidden_and_units_and_matches_render() {
         let mut document = Document::new(
@@ -682,21 +731,7 @@ mod tests {
         let masked_token = layer_id(&host, "Masked");
         host.session.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: masked_token, replace: false } }).unwrap();
 
-        let paint_source = {
-            let interpretation = layer_core::color::source::SourceInterpretation {
-                channels: layer_core::color::source::SourceChannels::Rgba,
-                depth: layer_core::color::SampleDepth::U8,
-                profile: layer_core::color::ColorProfile::Builtin(RgbSpace::Srgb),
-                profile_assumed: false,
-            };
-            let mut builder = layer_core::color::source::SourceBuilder::new([32, 24], interpretation, 1 << 20).unwrap();
-            let row: Vec<u8> = [40u8, 120, 220, 255].repeat(32);
-            for _ in 0..24 {
-                builder.push_row(&row).unwrap();
-            }
-            builder.finish().unwrap()
-        };
-        host.session.import_layer_source("Painted", paint_source).unwrap();
+        host.session.import_layer_source("Painted", solid_source([32, 24], [40, 120, 220, 255])).unwrap();
 
         host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
         let request = host.session.state().requests.last().unwrap().id;
@@ -775,15 +810,7 @@ mod tests {
         let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
         *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [128, 96], layer_ui::Platform::Mac).unwrap();
 
-        host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
-        let request = host.session.state().requests.last().unwrap().id;
-        let mut task = ExportTask::capture(&host.session, request, "Art.capy", RgbSpace::Srgb).unwrap();
-        let svg_recipe = ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe;
-        task.configure(svg_recipe).unwrap();
-        let mut svg_bytes = Cursor::new(Vec::new());
-        task.write(&mut svg_bytes, Default::default()).unwrap();
-        let svg = String::from_utf8(svg_bytes.into_inner()).unwrap();
-
+        let svg = export_svg(&mut host);
         assert!(svg.contains("<path "), "vector path exported:\n{svg}");
         assert!(!svg.contains("<image "), "empty paint layers must not emit embedded PNGs:\n{svg}");
     }

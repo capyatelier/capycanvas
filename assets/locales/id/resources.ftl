@@ -546,6 +546,7 @@ resources-blend-screen = Layar
 
 resources-blend-add = Tambah
 resources-blend-add-glow = Tambah (Pendar)
+resources-blend-lighter-color = Warna Lebih Terang
 
 resources-blend-overlay = Hamparan
 
@@ -560,6 +561,7 @@ resources-blend-lighten = Terangkan
 resources-blend-color-burn = Bakar Warna
 
 resources-blend-linear-burn = Bakar Linear
+resources-blend-darker-color = Warna Lebih Gelap
 
 resources-blend-glow-dodge = Terangkan Warna (Pendar)
 resources-blend-color-dodge = Terangkan Warna

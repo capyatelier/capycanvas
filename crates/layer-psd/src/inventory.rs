@@ -30,18 +30,12 @@ pub fn classify_blend_mode(mode: BlendMode, linear_dodge: LayerBlend) -> BlendCl
         BlendMode::Multiply => BlendClassification::Exact(LayerBlend::Multiply),
         BlendMode::ColorBurn => BlendClassification::Exact(LayerBlend::ColorBurn),
         BlendMode::LinearBurn => BlendClassification::Exact(LayerBlend::LinearBurn),
-        BlendMode::DarkerColor => BlendClassification::Substituted {
-            fallback: LayerBlend::Darken,
-            original: SubstitutedBlend::DarkerColor,
-        },
+        BlendMode::DarkerColor => BlendClassification::Exact(LayerBlend::DarkerColor),
         BlendMode::Lighten => BlendClassification::Exact(LayerBlend::Lighten),
         BlendMode::Screen => BlendClassification::Exact(LayerBlend::Screen),
         BlendMode::ColorDodge => BlendClassification::Exact(LayerBlend::ColorDodge),
         BlendMode::LinearDodge => BlendClassification::Exact(linear_dodge),
-        BlendMode::LighterColor => BlendClassification::Substituted {
-            fallback: LayerBlend::Lighten,
-            original: SubstitutedBlend::LighterColor,
-        },
+        BlendMode::LighterColor => BlendClassification::Exact(LayerBlend::LighterColor),
         BlendMode::Overlay => BlendClassification::Exact(LayerBlend::Overlay),
         BlendMode::SoftLight => BlendClassification::Exact(LayerBlend::SoftLight),
         BlendMode::HardLight => BlendClassification::Exact(LayerBlend::HardLight),
@@ -92,7 +86,9 @@ pub fn is_special_fill_opacity_blend(blend: LayerBlend) -> bool {
         | LayerBlend::Luminosity
         | LayerBlend::PassThrough
         | LayerBlend::AddGlow
-        | LayerBlend::GlowDodge => false,
+        | LayerBlend::GlowDodge
+        | LayerBlend::DarkerColor
+        | LayerBlend::LighterColor => false,
     }
 }
 
@@ -125,6 +121,8 @@ pub fn blend_display_name(blend: LayerBlend) -> &'static str {
         LayerBlend::PassThrough => "Pass Through",
         LayerBlend::AddGlow => "Add (Glow)",
         LayerBlend::GlowDodge => "Glow Dodge",
+        LayerBlend::DarkerColor => "Darker Color",
+        LayerBlend::LighterColor => "Lighter Color",
     }
 }
 

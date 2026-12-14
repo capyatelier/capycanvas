@@ -98,15 +98,15 @@ pub(super) fn generate(directory: &Path) {
     save(directory, "filters.capy", &filters);
 
     let mut layers = Artwork::new([64;2]).unwrap();
-    for (channels, depth, profile) in [
-        (SourceChannels::GrayAlpha, SampleDepth::U16, ColorProfile::Builtin(RgbSpace::AdobeRgb)),
-        (SourceChannels::Rgb, SampleDepth::F16, ColorProfile::Builtin(RgbSpace::ProPhoto)),
-        (SourceChannels::Cmyk, SampleDepth::U8, ColorProfile::Icc(Resource::from((0..256).map(|n| n as u8).collect::<Vec<_>>()))),
+    for (channels, depth, profile, blend) in [
+        (SourceChannels::GrayAlpha, SampleDepth::U16, ColorProfile::Builtin(RgbSpace::AdobeRgb), crate::LayerBlend::GlowDodge),
+        (SourceChannels::Rgb, SampleDepth::F16, ColorProfile::Builtin(RgbSpace::ProPhoto), crate::LayerBlend::DarkerColor),
+        (SourceChannels::Cmyk, SampleDepth::U8, ColorProfile::Icc(Resource::from((0..256).map(|n| n as u8).collect::<Vec<_>>())), crate::LayerBlend::LighterColor),
     ] {
         let object = ImageObject::new(image(channels, depth, profile, channels == SourceChannels::GrayAlpha));
         let object = layers.objects.insert(PortableId::random(), object).unwrap();
-        let source = occurrence(&mut layers, OccurrenceContent::Objects(object), "Source channels and Glow Dodge");
-        layers.occurrences.get_mut(source).unwrap().blend = crate::LayerBlend::GlowDodge;
+        let source = occurrence(&mut layers, OccurrenceContent::Objects(object), &format!("Source channels and {}", blend.label()));
+        layers.occurrences.get_mut(source).unwrap().blend = blend;
     }
     {
         use crate::authored::vector::*;

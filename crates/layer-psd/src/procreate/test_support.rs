@@ -219,8 +219,8 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
 }
 
 pub fn test_procreate_sample() -> Vec<u8> {
-    let mut ink = layer("A0000000-0000-0000-0000-000000000001", "Darker Color", vec![solid_tile(0, 0, (16, 16), [128, 0, 0, 128])]);
-    ink.fields = vec![("extendedBlend2", Value::Int(25))];
+    let mut ink = layer("A0000000-0000-0000-0000-000000000001", "Unknown Blend", vec![solid_tile(0, 0, (16, 16), [128, 0, 0, 128])]);
+    ink.fields = vec![("extendedBlend2", Value::Int(99))];
     let mut title = layer("A0000000-0000-0000-0000-000000000002", "Title", vec![solid_tile(0, 0, (16, 16), [0, 0, 0, 255])]);
     title.text = Some("Title".into());
     procreate_file(&TestDocument {

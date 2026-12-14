@@ -84,8 +84,13 @@ fn blend(s: vec3<f32>, d: vec3<f32>, code: u32) -> vec3<f32> {
         case 21u: { return blend_set_lum(blend_set_sat(s,blend_sat(d)),dot(d,weights),weights,extended); }
         case 22u: { return blend_set_lum(blend_set_sat(d,blend_sat(s)),dot(d,weights),weights,extended); }
         case 23u: { return blend_set_lum(d,dot(s,weights),weights,extended); }
+        case 27u: { return select(d,s,dot(s,weights)<dot(d,weights)); }
+        case 28u: { return select(d,s,dot(s,weights)>dot(d,weights)); }
         default: { return s; }
     }
+}
+fn blend_glows(code: u32) -> bool {
+    return blend_mode(code)==25u || blend_mode(code)==26u;
 }
 fn blend_opacity(color: vec4<f32>, opacity: f32) -> vec4<f32> {
     return bitcast<vec4<f32>>(select(bitcast<vec4<u32>>(color * opacity), bitcast<vec4<u32>>(color), opacity == 1.));
@@ -108,7 +113,7 @@ fn blend_composite(src: vec4<f32>, dst: vec4<f32>, code: u32) -> vec4<f32> {
     if (bitcast<u32>(src.a)&0x7fffffffu)==0u {return dst;}
     if (bitcast<u32>(dst.a)&0x7fffffffu)==0u {return src;}
     if blend_mode(code)==0u {return src+dst*(1.-src.a);}
-    if blend_mode(code)>=25u {return blend_glow(src,dst,code,false);}
+    if blend_glows(code) {return blend_glow(src,dst,code,false);}
     let b = blend(working_unassociate(src),working_unassociate(dst),code);
     return vec4<f32>((1.-src.a)*dst.rgb+(1.-dst.a)*src.rgb+src.a*dst.a*b,src.a+dst.a*(1.-src.a));
 }
@@ -119,7 +124,7 @@ fn blend_layer(src: vec4<f32>, dst: vec4<f32>, code: u32, clip: bool) -> vec4<f3
         if clip {return vec4<f32>(src.rgb*dst.a+dst.rgb*(1.-src.a),dst.a);}
         return src+dst*(1.-src.a);
     }
-    if blend_mode(code)>=25u {return blend_glow(src,dst,code,clip);}
+    if blend_glows(code) {return blend_glow(src,dst,code,clip);}
     let b = blend(working_unassociate(src),working_unassociate(dst),code);
     if clip {return vec4<f32>(working_mix(dst.rgb,b*dst.a,src.a),dst.a);}
     return vec4<f32>((1.-src.a)*dst.rgb+(1.-dst.a)*src.rgb+src.a*dst.a*b,src.a+dst.a*(1.-src.a));
@@ -129,7 +134,7 @@ fn blend_clip(src: vec4<f32>, dst: vec4<f32>, code: u32) -> vec4<f32> {
     if (bitcast<u32>(src.a)&0x7fffffffu)==0u {return dst;}
     if (bitcast<u32>(dst.a)&0x7fffffffu)==0u {return vec4<f32>(0.);}
     if blend_mode(code)==0u {return vec4<f32>(src.rgb*dst.a+dst.rgb*(1.-src.a),dst.a);}
-    if blend_mode(code)>=25u {return blend_glow(src,dst,code,true);}
+    if blend_glows(code) {return blend_glow(src,dst,code,true);}
     let b = blend(working_unassociate(src),working_unassociate(dst),code);
     return vec4<f32>(working_mix(dst.rgb,b*dst.a,src.a),dst.a);
 }

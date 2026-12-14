@@ -4,7 +4,7 @@ use super::{
     tiles::{Orientation, decode_apple_lz4},
 };
 use crate::{
-    PsdImportError, PsdImportLimits, ReportKind, SavedComposite, SubstitutedBlend, import_psd_bytes, import_psd_flattened_image,
+    PsdImportError, PsdImportLimits, ReportKind, SavedComposite, import_psd_bytes, import_psd_flattened_image,
     import_psd_flattened_image_from_reader, plist::Value, tests::{sample_paint_rgba, synthetic_cmyk_icc},
 };
 use layer_core::{LayerBlend, Occurrence, authored::{Attachment, OccurrenceContent}, color::RgbSpace};
@@ -124,8 +124,8 @@ fn premultiplied_pixels_import_unpremultiplied_with_layer_settings() {
     assert_eq!(ink.attachment, Attachment::Clip);
     assert_eq!(ink.blend, LayerBlend::Overlay);
     let paper = occurrence(&outcome, "Paper");
-    assert_eq!(paper.blend, LayerBlend::Darken);
-    assert!(outcome.report.items.iter().any(|item| item.kind == ReportKind::BlendModeSubstituted { original: SubstitutedBlend::DarkerColor }));
+    assert_eq!(paper.blend, LayerBlend::DarkerColor);
+    assert!(!outcome.report.items.iter().any(|item| matches!(item.kind, ReportKind::BlendModeSubstituted { .. })));
     let background = occurrence(&outcome, "Background color");
     assert!(!background.visible);
     assert!(matches!(background.content, OccurrenceContent::Effect(_)));
@@ -133,7 +133,7 @@ fn premultiplied_pixels_import_unpremultiplied_with_layer_settings() {
 
 #[test]
 fn hue_saturation_and_hard_mix_layers_are_reported_as_close_matches() {
-    let modes = [(15, "Hue"), (16, "Saturation"), (20, "Hard Mix"), (13, "Color"), (11, "Overlay")];
+    let modes = [(15, "Hue"), (16, "Saturation"), (20, "Hard Mix"), (13, "Color"), (11, "Overlay"), (24, "Lighter Color")];
     let uuids: Vec<String> = (1..=modes.len()).map(|n| format!("B0000000-0000-0000-0000-00000000000{n}")).collect();
     let items = modes.iter().zip(&uuids).map(|((mode, name), uuid)| {
         let mut item = layer(uuid, name, vec![solid_tile(0, 0, (8, 8), [64, 32, 0, 255])]);
@@ -148,6 +148,7 @@ fn hue_saturation_and_hard_mix_layers_are_reported_as_close_matches() {
     close.sort();
     assert_eq!(close, [("Hard Mix", "Hard Mix"), ("Hue", "Hue"), ("Saturation", "Saturation")].map(|(layer, blend)| (layer.to_string(), blend.to_string())));
     assert_eq!(occurrence(&outcome, "Saturation").blend, LayerBlend::Saturation);
+    assert_eq!(occurrence(&outcome, "Lighter Color").blend, LayerBlend::LighterColor);
 }
 
 #[test]

@@ -811,11 +811,13 @@ fn clip_raster_tiles_masks_folders_blends_locks_and_preview_import() {
     assert!(!outcome.report.items.iter().any(|i| i.kind == ReportKind::FillOpacityCombined));
     let add_occ = occs.iter().find(|o| o.name.as_ref() == "Add Glow").unwrap();
     assert_eq!(add_occ.blend, LayerBlend::AddGlow);
+    let darker_occ = occs.iter().find(|o| o.name.as_ref() == "Darker Color").unwrap();
+    assert_eq!(darker_occ.blend, LayerBlend::DarkerColor);
 
     assert!(!outcome.report.items.iter().any(|i| i.kind == ReportKind::TransparencyShapesLayerOff));
-    assert!(outcome.report.items.iter().any(|i| matches!(
+    assert!(!outcome.report.items.iter().any(|i| matches!(
         i.kind,
-        ReportKind::BlendModeSubstituted { original: SubstitutedBlend::DarkerColor, .. }
+        ReportKind::BlendModeSubstituted { original: SubstitutedBlend::DarkerColor | SubstitutedBlend::LighterColor, .. }
     )));
     assert!(outcome.report.items.iter().any(|i| matches!(
         i.kind,

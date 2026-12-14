@@ -402,6 +402,8 @@ fn roundtrip_blends_groups_passthrough_clipping_and_inverted_masks() {
         LayerBlend::Difference,
         LayerBlend::Hue,
         LayerBlend::Luminosity,
+        LayerBlend::DarkerColor,
+        LayerBlend::LighterColor,
     ];
     for (idx, blend) in blends.into_iter().enumerate() {
         let p = solid_paint_source([4, 4], doc_color, [0.5, 0.25, 0.75, 1.0]);
@@ -541,12 +543,13 @@ fn roundtrip_blends_groups_passthrough_clipping_and_inverted_masks() {
         panic!("expected stack");
     };
     let istack = imported.document.artwork.stacks.get(istack_h).unwrap();
-    assert_eq!(istack.entries.len(), 10);
+    let kept: Vec<_> = istack.entries.iter().rev().map(|h| imported.document.artwork.occurrences.get(*h).unwrap().blend).collect();
+    assert_eq!(kept, blends);
     let clipped_occ = imported
         .document
         .artwork
         .occurrences
-        .get(istack.entries[8])
+        .get(istack.entries[10])
         .unwrap();
     assert_eq!(clipped_occ.attachment, Attachment::Clip);
     assert_eq!(clipped_occ.blend, LayerBlend::Multiply);

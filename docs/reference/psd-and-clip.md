@@ -13,7 +13,7 @@ note records (`capy.import-report/1`, `capy.import-note/1`) are specified in the
 
 | Source | Drawing |
 | --- | --- |
-| Pixel layers, groups, Pass Through, opacity, 24 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. Clipped layers at the bottom of a clipped group stay unclipped inside it. |
+| Pixel layers, groups, Pass Through, opacity, 26 blend modes, masks, clipping onto layers and groups | The same. Content outside the canvas is kept. Clipped layers at the bottom of a clipped group stay unclipped inside it. |
 | Linear Dodge (Add) in a file PaintTool SAI saved last (EXIF Software, no Photoshop version record) | Add (Glow). |
 | Linear Dodge (Add) or Color Dodge with Transparency Shapes Layer off | Add (Glow) or Glow Dodge with Fill as opacity; Opacity below 100% is folded in and reported. |
 | 8- and 16-bit RGB or Gray | Perceptual documents of the same depth. 16-bit samples are stored 0–65535. |
@@ -139,8 +139,8 @@ through the `layer-psd` importer, limits and cancellation path.
   kept; no profile is sRGB.
 - **Layers.** Layers and groups keep name, visibility, opacity, blend mode,
   `clipped`, `preserve` (alpha lock), `locked` and `mask`. `extendedBlend2`,
-  else `extendedBlend` or `blend`, picks the mode; Lighter Color, Darker Color
-  and modes Capy lacks substitute with a report item. Add becomes Add (Glow),
+  else `extendedBlend` or `blend`, picks the mode; modes Capy lacks substitute
+  with a report item. Add becomes Add (Glow),
   which adds the layer's paint at its opacity as Procreate does. Groups are
   Pass Through, because Procreate blends a group's layers with the layers
   below it. Text layers keep their pixels and report under Converted, named
@@ -160,8 +160,8 @@ through the `layer-psd` importer, limits and cancellation path.
 
 - **Not imported (picture changes):** layer styles by name, Blend If, knockout,
   Transparency Shapes Layer off outside Linear Dodge and Color Dodge, Fill in
-  the eight special modes, Dissolve,
-  Darker Color and Lighter Color (naming the substituted mode), text without
+  the eight special modes, Dissolve and unknown modes (naming the substituted
+  mode), text without
   stored pixels, adjustments Capy cannot evaluate, and unrecognized layer data
   (with or without pixels). A muted footer line counts document-level extras
   with no layer: layer comps, paths, slices, notes, samplers, timeline, spot
