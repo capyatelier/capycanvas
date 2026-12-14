@@ -1247,3 +1247,148 @@ fn live_edit_phase2_timed_emission_airbrush_parity_rate_taper_and_post_hold_moti
     let _ = drive_until_settled(&mut engine2, now2);
     assert_tiles_eq(&settled_tiles(&engine2, target), &ref_tapered, "Airbrush taper A->B->A");
 }
+
+#[test]
+fn live_edit_phase2_second_tip_settled_parity_preview_and_cancel() {
+    let stroke_points = [[180.0, 220.0], [270.0, 255.0], [360.0, 235.0]];
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+    let tip_id = AssetId::from("test:live-edit-second-tip");
+    let mut tip_bytes = vec![0u8; 32 * 32];
+    for y in 0..32u32 {
+        for x in 0..32u32 {
+            let dx = x as f32 - 15.5;
+            let dy = y as f32 - 15.5;
+            let r = (dx * dx + dy * dy).sqrt() / 15.0;
+            let stripe = if ((x / 4) + (y / 4)) % 2 == 0 { 1.0 } else { 0.35 };
+            tip_bytes[(y * 32 + x) as usize] = ((1.0 - r).clamp(0.0, 1.0) * stripe * 255.0) as u8;
+        }
+    }
+    let asset = Some((tip_id.clone(), 32, 32, tip_bytes.clone()));
+
+    for (mode_name, mode) in [
+        ("Multiply", layer_core::SecondTipMode::Multiply),
+        ("Height", layer_core::SecondTipMode::Height),
+        ("Lightness", layer_core::SecondTipMode::Lightness),
+    ] {
+        let mut brush_a = dry_brush(36.0, 0.85, 0.9);
+        brush_a.second_tip = Some(layer_core::BrushSecondTip {
+            tip: BrushTip::Mask(tip_id.clone()),
+            mode,
+            strength: 0.75,
+            size: 0.45,
+            spacing: 0.35,
+            count: 2,
+            ..Default::default()
+        });
+        let mut brush_b = brush_a.clone();
+        brush_b.diameter = 52.0;
+        brush_b.second_tip.as_mut().unwrap().strength = 1.0;
+        brush_b.second_tip.as_mut().unwrap().size = 0.7;
+        let mut brush_no_second = brush_b.clone();
+        brush_no_second.second_tip = None;
+
+        let ref_a = reference_tiles(&base_doc, target, brush_a.clone(), &stroke_points, 120, asset.clone());
+        let ref_b = reference_tiles(&base_doc, target, brush_b.clone(), &stroke_points, 120, asset.clone());
+        let ref_none = reference_tiles(&base_doc, target, brush_no_second.clone(), &stroke_points, 120, None);
+        assert_ne!(ref_a, ref_b, "{mode_name}: A and B must differ");
+        assert_ne!(ref_b, ref_none, "{mode_name}: second tip must visibly affect settled tiles");
+
+        let (mut producer, mut engine) = make_engine(base_doc.clone());
+        let init_now = drive_until_settled(&mut engine, 50_000_000);
+        engine
+            .backend_mut()
+            .prepare_asset(
+                &tip_id,
+                HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &tip_bytes },
+            )
+            .unwrap();
+        set_brush_with_contact(&mut engine, brush_a.clone(), 80);
+        push_captured_stroke(&mut producer, &mut engine, 120, &stroke_points);
+        let mut now = drive_until_settled(&mut engine, init_now.max(500_000_000));
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{mode_name}: initial A"));
+        let pixels_a = crate::test_support::canonical_pixels(engine.backend_mut());
+
+        assert_eq!(
+            engine.preview_last_stroke(1, LiveBrushEdit::replace(brush_b.clone())),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_ne!(
+            crate::test_support::canonical_pixels(engine.backend_mut()),
+            pixels_a,
+            "{mode_name}: second-tip preview must update display"
+        );
+
+        engine.cancel_live_edit_preview(Some(1));
+        now = drive_until_settled(&mut engine, now);
+        assert_eq!(
+            crate::test_support::canonical_pixels(engine.backend_mut()),
+            pixels_a,
+            "{mode_name}: cancel restores exact A pixels"
+        );
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{mode_name}: cancel tiles"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_b)),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_b, &format!("{mode_name}: settle B parity"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_no_second)),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_none, &format!("{mode_name}: disable second tip parity"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_a)),
+            LiveEditSubmitResult::Accepted
+        );
+        let _ = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{mode_name}: A->B->A parity"));
+    }
+
+    let plain = dry_brush(36.0, 0.85, 0.9);
+    let mut with_lightness = plain.clone();
+    with_lightness.second_tip = Some(layer_core::BrushSecondTip {
+        tip: BrushTip::Mask(tip_id.clone()),
+        mode: layer_core::SecondTipMode::Lightness,
+        strength: 0.9,
+        size: 0.65,
+        spacing: 0.35,
+        count: 2,
+        ..Default::default()
+    });
+    let ref_lightness = reference_tiles(&base_doc, target, with_lightness.clone(), &stroke_points, 140, asset);
+    let (mut p_plain, mut eng_plain) = make_engine(base_doc);
+    let init_plain = drive_until_settled(&mut eng_plain, 50_000_000);
+    eng_plain
+        .backend_mut()
+        .prepare_asset(
+            &tip_id,
+            HostImage { width: 32, height: 32, stride: 32, format: PixelFormat::R8Unorm, bytes: &tip_bytes },
+        )
+        .unwrap();
+    set_brush_with_contact(&mut eng_plain, plain, 81);
+    push_captured_stroke(&mut p_plain, &mut eng_plain, 140, &stroke_points);
+    let mut now_plain = drive_until_settled(&mut eng_plain, init_plain.max(500_000_000));
+    let plain_pixels = crate::test_support::canonical_pixels(eng_plain.backend_mut());
+    assert_eq!(
+        eng_plain.preview_last_stroke(2, LiveBrushEdit::replace(with_lightness.clone())),
+        LiveEditSubmitResult::Accepted
+    );
+    now_plain = drive_until_settled(&mut eng_plain, now_plain);
+    assert_ne!(
+        crate::test_support::canonical_pixels(eng_plain.backend_mut()),
+        plain_pixels,
+        "enabling Lightness second tip in live preview must compile and display"
+    );
+    assert_eq!(
+        eng_plain.settle_last_stroke(LiveBrushEdit::replace(with_lightness)),
+        LiveEditSubmitResult::Accepted
+    );
+    let _ = drive_until_settled(&mut eng_plain, now_plain);
+    assert_tiles_eq(&settled_tiles(&eng_plain, target), &ref_lightness, "plain -> Lightness second tip settle");
+}

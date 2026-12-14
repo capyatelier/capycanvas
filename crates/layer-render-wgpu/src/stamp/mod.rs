@@ -3430,6 +3430,46 @@ impl WgpuRasterizer {
         if !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask) {
             return StampPreviewPreflight::Deferred;
         }
+        let second_needed = if let Some(second) = second_field(&batch.style, is_mask) {
+            let signed = second.mode == SecondTipMode::Lightness;
+            if planned_storage != StorageMode::Scalar {
+                return StampPreviewPreflight::Refused;
+            }
+            if !self.pipelines.stamp.second_ready(planned_storage, !is_float, signed) {
+                self.compilation.require(
+                    self.pipelines.stamp.second_pipelines(planned_storage, !is_float, signed),
+                    crate::startup::BRUSH,
+                );
+                return StampPreviewPreflight::Deferred;
+            }
+            let second_style = second_accum_style(&batch.style, second);
+            if resolve_tip_source(self, &second_style).is_err() {
+                return StampPreviewPreflight::Deferred;
+            }
+            let second_analytic = matches!(second_style.tip, BrushTip::AnalyticEllipse);
+            let sx_max_full = extent[0].div_ceil(SLOT_SIDE);
+            let sy_max_full = extent[1].div_ceil(SLOT_SIDE);
+            let mut second_slots: std::collections::BTreeSet<[u32; 2]> = std::collections::BTreeSet::new();
+            for hit in raw_slice.iter().filter(|d| d.is_second_tip()) {
+                let dab = hairline(second_hit_dab(hit), &second_style, 0);
+                if let Some((min_x, min_y, max_x, max_y)) =
+                    layer_render::stamp_dab_pixel_bounds_shifted(&dab, second_analytic, extent, 0)
+                {
+                    let sx0 = min_x / SLOT_SIDE;
+                    let sy0 = min_y / SLOT_SIDE;
+                    let sx1 = max_x.div_ceil(SLOT_SIDE).min(sx_max_full);
+                    let sy1 = max_y.div_ceil(SLOT_SIDE).min(sy_max_full);
+                    for sy in sy0..sy1 {
+                        for sx in sx0..sx1 {
+                            second_slots.insert([sx, sy]);
+                        }
+                    }
+                }
+            }
+            second_slots.len()
+        } else {
+            0
+        };
         let display_shift = choose_preview_display_shift_for(
             view,
             &batch.style,
@@ -3470,7 +3510,7 @@ impl WgpuRasterizer {
                 }
             }
         }
-        let needed = slots.len();
+        let needed = slots.len().saturating_add(second_needed);
         let max_slots = preview_max_slots(&self.device, planned_storage).max(1);
         if needed as u32 > max_slots {
             return StampPreviewPreflight::Refused;

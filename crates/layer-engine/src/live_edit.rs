@@ -620,7 +620,6 @@ pub fn is_live_edit_eligible(
 ) -> bool {
     matches!(target, Some(SourceTarget::Paint(_)))
         && brush.execution_class() == BrushExecution::Dry
-        && brush.second_tip_for(tool, false).is_none()
         && !(tool == StrokeTool::Brush && brush.mixes_stamp_paint())
 }
 
@@ -790,7 +789,11 @@ fn generate_live_dabs(
                 dabs.extend_from_slice(slice);
             }
         });
-        if exceeded {
+        if exceeded || generator.budget_exceeded() {
+            return Err(LiveEditNotice::TooManyDabs);
+        }
+        generator.drain_second(&mut dabs);
+        if generator.budget_exceeded() || dabs.len() > max_dabs {
             return Err(LiveEditNotice::TooManyDabs);
         }
     } else {
@@ -803,11 +806,13 @@ fn generate_live_dabs(
                 generator.append(point, brush, &mut dabs);
             }
             generator.append_rests_after(index as u32 + 1, &mut holds, brush, &mut dabs);
+            generator.drain_second(&mut dabs);
             if generator.budget_exceeded() || dabs.len() > max_dabs {
                 return Err(LiveEditNotice::TooManyDabs);
             }
         }
         generator.finish(brush, &mut dabs);
+        generator.drain_second(&mut dabs);
         if generator.budget_exceeded() || dabs.len() > max_dabs {
             return Err(LiveEditNotice::TooManyDabs);
         }
@@ -1261,36 +1266,58 @@ mod tests {
         });
 
         let pen_up_stroke = rich_stroke(&second_tip_brush, true, true, &[4, 9]);
-        assert_wire_matches_run(
-            "second_tip_pen_up_taper",
-            LiveEditDabJob {
-                id: 3,
-                target_generation: 3,
-                is_settle: true,
-                stroke: Arc::clone(&pen_up_stroke),
-                live_holds: Arc::from([]),
-                seed_stroke_id: StrokeId(303),
-                brush: second_tip_brush.clone(),
-                space: RgbSpace::Srgb,
-                max_dabs: MAX_LIVE_EDIT_DABS,
-            },
-        );
+        let tapered_second_job = LiveEditDabJob {
+            id: 3,
+            target_generation: 3,
+            is_settle: true,
+            stroke: Arc::clone(&pen_up_stroke),
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(303),
+            brush: second_tip_brush.clone(),
+            space: RgbSpace::Srgb,
+            max_dabs: MAX_LIVE_EDIT_DABS,
+        };
+        let tapered_second_dabs = tapered_second_job.clone().run().0.unwrap().0;
+        assert!(tapered_second_dabs.iter().any(|d| d.is_second_tip()));
+        assert_wire_matches_run("second_tip_pen_up_taper", tapered_second_job);
 
-        let pen_down_stroke = rich_stroke(&second_tip_brush, false, false, &[]);
-        assert_wire_matches_run(
-            "second_tip_pen_down",
-            LiveEditDabJob {
-                id: 4,
-                target_generation: 4,
-                is_settle: false,
-                stroke: pen_down_stroke,
-                live_holds: Arc::from([]),
-                seed_stroke_id: StrokeId(404),
-                brush: second_tip_brush.clone(),
-                space: RgbSpace::Srgb,
-                max_dabs: LIVE_PREVIEW_MAX_DABS,
-            },
-        );
+        let mut untapered_second = second_tip_brush.clone();
+        untapered_second.taper.mode = TaperMode::Off;
+        let pen_down_stroke = rich_stroke(&untapered_second, false, false, &[]);
+        let untapered_second_job = LiveEditDabJob {
+            id: 4,
+            target_generation: 4,
+            is_settle: false,
+            stroke: pen_down_stroke,
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(404),
+            brush: untapered_second.clone(),
+            space: RgbSpace::Srgb,
+            max_dabs: LIVE_PREVIEW_MAX_DABS,
+        };
+        let untapered_second_dabs = untapered_second_job.clone().run().0.unwrap().0;
+        assert!(untapered_second_dabs.iter().any(|d| d.is_second_tip()));
+        assert_wire_matches_run("second_tip_pen_down", untapered_second_job);
+
+        let mut dense_second = untapered_second;
+        dense_second.spacing = 10.0;
+        dense_second.second_tip.as_mut().unwrap().spacing = 0.05;
+        dense_second.second_tip.as_mut().unwrap().count = 4;
+        let dense_stroke = rich_stroke(&dense_second, true, false, &[]);
+        let budget_hit = LiveEditDabJob {
+            id: 8,
+            target_generation: 8,
+            is_settle: false,
+            stroke: dense_stroke,
+            live_holds: Arc::from([]),
+            seed_stroke_id: StrokeId(808),
+            brush: dense_second,
+            space: RgbSpace::Srgb,
+            max_dabs: 10,
+        }
+        .run()
+        .0;
+        assert_eq!(budget_hit, Err(LiveEditNotice::TooManyDabs));
 
         assert_wire_matches_run(
             "too_many_dabs_error",

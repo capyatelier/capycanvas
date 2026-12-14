@@ -711,6 +711,30 @@ fn edit_last_stroke_pre_pub_off_change_and_phase2_scope() {
     live_frame(&mut s, 440_000_000);
     live_frame(&mut s, 460_000_000);
     assert!(s.engine.backend().live_settle_submits > settles_before);
+
+    select_dry_paintbrush(&mut s);
+    s.dispatch(UiAction::SetToolSetting {
+        id: "second_mode".into(),
+        value: f32::from(layer_core::SecondTipMode::Multiply as u8),
+    })
+    .unwrap();
+    draw_live_stroke(&mut s, 500_000_000);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+    s.dispatch(UiAction::SetToolSetting {
+        id: "second_mode".into(),
+        value: f32::from(layer_core::SecondTipMode::Height as u8),
+    })
+    .unwrap();
+    live_frame(&mut s, 540_000_000);
+    live_frame(&mut s, 560_000_000);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+    assert_eq!(
+        s.engine
+            .live_edit_accepted_brush()
+            .and_then(|b| b.second_tip.as_ref())
+            .map(|st| st.mode),
+        Some(layer_core::SecondTipMode::Height),
+    );
 }
 
 #[test]

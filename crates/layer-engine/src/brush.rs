@@ -916,7 +916,7 @@ impl DabGenerator {
             let gap = second_gap(second, brush);
             let mut at = self.second_until_next;
             let mut placed = 0;
-            while at <= distance && placed < MAX_DABS_PER_SEGMENT {
+            while at <= distance && placed < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
                 self.emit_second(interpolate(last, current, at / distance), second, brush);
                 at += gap;
                 placed += 1;
@@ -1128,6 +1128,9 @@ impl DabGenerator {
         let position = pose.position();
         let distance = pose.stroke_distance / brush.diameter.max(0.01);
         for copy in 0..u32::from(second.count) {
+            if !self.consume_dab_budget() {
+                return;
+            }
             let seed = stamp_dab_seed(self.stroke_seed ^ SECOND_TIP_SEED, index, copy);
             let signed = |salt: u32| hash_to_unit(seed ^ salt) * 2.0 - 1.0;
             let along = signed(0x616c_6f6e) * second.scatter_along * width;
