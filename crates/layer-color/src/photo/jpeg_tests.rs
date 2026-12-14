@@ -50,6 +50,90 @@ fn camera_mpf_preview_does_not_replace_primary_pixels_or_profile() {
     }
 }
 
+fn attach_mpf_secondary(primary: &[u8], secondary: &[u8], little: bool, kind: u32) -> Vec<u8> {
+    let primary_len = primary.len() + 78;
+    let mpf = super::jpeg_mpf::tests::directory_with_layout(
+        little,
+        primary_len as u32,
+        kind,
+        secondary.len() as u32,
+        (primary_len - 10) as u32,
+    );
+    assert_eq!(mpf.len(), 74);
+    let mut out = primary[..2].to_vec();
+    out.extend([0xff, 0xe2]);
+    out.extend(((mpf.len() + 2) as u16).to_be_bytes());
+    out.extend(mpf);
+    out.extend_from_slice(&primary[2..]);
+    out.extend_from_slice(secondary);
+    out
+}
+
+#[test]
+fn auxiliary_mpf_apple_gain_map_and_disparity_import_primary_picture() {
+    let source = pattern(SourceChannels::Rgb, RgbSpace::DisplayP3);
+    let mut primary = Vec::new();
+    write_jpeg(
+        &mut primary,
+        &source,
+        JpegEncodeOptions::from_memory_budget(100, PhotoMemoryBudget::from_limit(1 << 30)),
+    )
+    .unwrap();
+    let expected = read_photo(
+        Cursor::new(&primary),
+        DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(1 << 30)),
+    )
+    .unwrap();
+    let apple_xmp = concat!(
+        "<x:xmpmeta xmlns:x=\"adobe:ns:meta/\">",
+        "<rdf:RDF xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\">",
+        "<rdf:Description xmlns:HDRGainMap=\"http://ns.apple.com/HDRGainMap/1.0/\" ",
+        "xmlns:apdi=\"http://ns.apple.com/pixeldatainfo/1.0/\">",
+        "<HDRGainMap:HDRGainMapVersion>65536</HDRGainMap:HDRGainMapVersion>",
+        "<apdi:AuxiliaryImageType>urn:com:apple:photo:2020:aux:hdrgainmap</apdi:AuxiliaryImageType>",
+        "</rdf:Description></rdf:RDF></x:xmpmeta>",
+    );
+    let secondary = libjpeg_turbo_rs::Encoder::new(
+        &[128; 16 * 16],
+        16,
+        16,
+        libjpeg_turbo_rs::PixelFormat::Grayscale,
+    )
+    .quality(90)
+    .xmp_data(apple_xmp.as_bytes())
+    .encode()
+    .unwrap();
+    let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(1 << 30));
+    let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        available_bytes: Some(1 << 30),
+        ..Default::default()
+    });
+    for little in [false, true] {
+        for kind in [0x000000, 0x020002, 0x050000] {
+            let file = attach_mpf_secondary(&primary, &secondary, little, kind);
+            assert!(jpeg_codec::plain_need(&mut Cursor::new(&file)).unwrap().is_some());
+            let actual = read_photo(Cursor::new(&file), limits).unwrap();
+            assert_eq!(actual.extent, expected.extent);
+            assert_eq!(actual.interpretation, expected.interpretation);
+            assert_eq!(rows(&actual), rows(&expected));
+            let reserved = read_photo_reserved(
+                Cursor::new(&file),
+                limits,
+                &std::sync::atomic::AtomicBool::new(false),
+                &budget,
+            )
+            .unwrap();
+            assert_eq!(reserved.source.extent, expected.extent);
+            assert_eq!(reserved.source.interpretation, expected.interpretation);
+        }
+        for kind in [0x020001, 0x020003, 0x030000] {
+            let file = attach_mpf_secondary(&primary, &secondary, little, kind);
+            let error = read_photo(Cursor::new(&file), limits).unwrap_err();
+            assert!(error.contains("Multiple-picture JPEG"), "{kind:#x}: {error}");
+        }
+    }
+}
+
 #[test]
 fn profiled_rgb_gray_jpeg_rows_preserve_interpretation_and_archive_decoded_samples() {
     for space in RgbSpace::ALL {

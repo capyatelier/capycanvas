@@ -477,4 +477,33 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn secondary_only_gain_map_markers_still_reconstruct_hdr() {
+        let base_bytes = encoded(90, 0.);
+        let (base_end, _) = super::super::jpeg_markers::scan(&base_bytes).unwrap();
+        let budget = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+            available_bytes: Some(1 << 30),
+            ..Default::default()
+        });
+        let limits = DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(
+            budget.import_headroom_bytes(),
+        ));
+        for secondary_kind in [0x000000u32, 0x050000u32] {
+            let mut stripped = base_bytes.clone();
+            assert_eq!(&stripped[76..80], &[0; 4]);
+            stripped[76..80].copy_from_slice(&secondary_kind.to_be_bytes());
+            hide_namespace(&mut stripped[..base_end], b"urn:iso:std:iso:ts:21496:-1\0");
+            hide_namespace(&mut stripped[..base_end], b"http://ns.adobe.com/hdr-gain-map/1.0/");
+            assert!(jpeg_codec::plain_need(&mut std::io::Cursor::new(&stripped)).unwrap().is_none());
+            assert_hdr(read_photo(std::io::Cursor::new(&stripped), limits).unwrap());
+            let reserved = read_photo_reserved(
+                std::io::Cursor::new(&stripped),
+                limits,
+                &AtomicBool::new(false),
+                &budget,
+            )
+            .unwrap();
+            assert_hdr(reserved.source);
+        }
+    }
 }

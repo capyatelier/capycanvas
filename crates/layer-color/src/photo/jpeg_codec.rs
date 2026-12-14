@@ -60,6 +60,51 @@ pub fn jpeg_thumbnail(input: impl Read) -> Option<Vec<u8>> {
     }
 }
 
+fn secondary_has_gain_map(
+    input: &mut (impl Read + Seek),
+    tiff_origin: u64,
+    mpf: &[u8],
+) -> Result<bool, String> {
+    let Ok(entries) = super::jpeg_mpf::mpf_entries(&mpf[4..]) else {
+        return Ok(false);
+    };
+    let saved = input.stream_position().map_err(err)?;
+    let mut found = false;
+    for &[attributes, size, offset] in entries.iter().skip(1) {
+        if !super::jpeg_mpf::may_carry_gain_map(attributes) || offset == 0 || size < 4 {
+            continue;
+        }
+        let Some(start) = tiff_origin.checked_add(u64::from(offset)) else {
+            continue;
+        };
+        if input.seek(std::io::SeekFrom::Start(start)).is_err() {
+            continue;
+        }
+        let mut sub = input.by_ref().take(u64::from(size));
+        let mut magic = [0u8; 2];
+        if sub.read_exact(&mut magic).is_err() || magic != JPEG_SIGNATURE {
+            continue;
+        }
+        for _ in 0..4096 {
+            let Ok((code, data)) = segment(&mut sub) else {
+                break;
+            };
+            if (0xe0..=0xef).contains(&code) && super::jpeg_markers::gain_map(code, &data) {
+                found = true;
+                break;
+            }
+            if matches!(code, 0xda | 0xd9) {
+                break;
+            }
+        }
+        if found {
+            break;
+        }
+    }
+    input.seek(std::io::SeekFrom::Start(saved)).map_err(err)?;
+    Ok(found)
+}
+
 pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>, String> {
     let length = remaining(input)?;
     let mut byte = [0u8; 2];
@@ -70,6 +115,15 @@ pub(super) fn plain_need(input: &mut (impl Read + Seek)) -> Result<Option<usize>
         let size = segment.len();
         match code {
             0xe0..=0xef if super::jpeg_markers::gain_map(code, &segment) => return Ok(None),
+            0xe2 if segment.starts_with(b"MPF\0") => {
+                metadata += size as u64;
+                let pos = input.stream_position().map_err(err)?;
+                if let Some(origin) = pos.checked_sub(size as u64).and_then(|v| v.checked_add(4))
+                    && secondary_has_gain_map(input, origin, &segment)?
+                {
+                    return Ok(None);
+                }
+            }
             0xe0..=0xef => metadata += size as u64,
             0xc0..=0xcf if !matches!(code, 0xc4 | 0xc8 | 0xcc) => {
                 let [_, height, height_low, width, width_low, components] =

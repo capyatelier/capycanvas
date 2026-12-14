@@ -95,8 +95,42 @@ pub(super) fn gain_map(marker: u8, segment: &[u8]) -> bool {
             .any(|signature| segment.windows(signature.len()).any(|w| w == *signature))
 }
 
+fn secondary_gain_map(
+    bytes: &[u8],
+    base_end: usize,
+    mpf_offset: usize,
+    entries: &[[u32; 3]],
+) -> bool {
+    let Some(origin) = mpf_offset.checked_add(4) else {
+        return false;
+    };
+    for &[attributes, size, offset] in entries.iter().skip(1) {
+        if !super::jpeg_mpf::may_carry_gain_map(attributes) {
+            continue;
+        }
+        let Some(start) = origin.checked_add(offset as usize) else {
+            continue;
+        };
+        let Some(end) = start.checked_add(size as usize) else {
+            continue;
+        };
+        if start < base_end {
+            continue;
+        }
+        let Some(image) = bytes.get(start..end) else {
+            continue;
+        };
+        if let Ok((_, segments)) = scan(image)
+            && segments.iter().any(|s| gain_map(s.marker, s.bytes))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(super) fn read_source(bytes: &[u8]) -> Result<Metadata, String> {
-    let (_, segments) = scan(bytes)?;
+    let (base_end, segments) = scan(bytes)?;
     let mut chunks = BTreeMap::new();
     let mut total = None;
     let mut retained = 0;
@@ -108,8 +142,8 @@ pub(super) fn read_source(bytes: &[u8]) -> Result<Metadata, String> {
     let mut photoshop = Vec::new();
     for Segment {
         marker,
+        offset,
         bytes: segment,
-        ..
     } in segments
     {
         if marker == 0xe1
@@ -173,7 +207,16 @@ pub(super) fn read_source(bytes: &[u8]) -> Result<Metadata, String> {
         } else if gain_map(marker, segment) {
             result.gain_map = true;
         } else if marker == 0xe2 && segment.starts_with(b"MPF\0") {
-            mpf_error = super::jpeg_mpf::validate_previews(segment).err();
+            match super::jpeg_mpf::validate_previews(segment) {
+                Ok(entries) => {
+                    if !result.gain_map && secondary_gain_map(bytes, base_end, offset, &entries) {
+                        result.gain_map = true;
+                    }
+                }
+                Err(error) => {
+                    mpf_error.get_or_insert(error);
+                }
+            }
         } else if let Some(resources) = segment.strip_prefix(b"Photoshop 3.0\0").filter(|_| marker == 0xed) {
             photoshop.extend_from_slice(resources);
         }

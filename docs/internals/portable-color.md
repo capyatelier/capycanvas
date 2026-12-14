@@ -25,8 +25,10 @@ delivery continues to consume rows. JPEG-compressed TIFF with gray and alpha is
 refused because the TIFF decoder cannot read two-component JPEG.
 
 Camera JPEGs with an MPF directory containing a baseline primary photograph and
-only large thumbnails open the primary photograph. Unknown auxiliary image
-types and multi-frame JPEG images remain unsupported. JPEG and AVIF support
+auxiliary entries (thumbnails, disparity, gain maps or undefined auxiliary
+images) open the primary photograph; secondary entries carrying supported ISO
+21496-1, Adobe or Google HDR gain maps still route to HDR reconstruction.
+Multi-frame JPEG images remain unsupported. JPEG and AVIF support
 SDR-base HDR gain maps through the shared Rust reconstruction path.
 `GainMapPreview` carries the preview size, HDR pixels, SDR pixels and delivery
 statistics. Photo admission and working codecs share channel/profile checks;

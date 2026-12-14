@@ -1,8 +1,13 @@
-//! MPF camera previews do not make the primary photograph a multi-frame image.
-//! Accept a baseline primary followed only by explicitly typed large thumbnails.
+//! MPF auxiliary pictures do not make the primary photograph a multi-frame image.
+//! Accept a baseline primary followed only by thumbnails, disparity, gain maps or
+//! undefined auxiliary images.
 use super::metadata::Tiff;
 
 const INVALID: &str = "Invalid JPEG MPF directory";
+
+pub(super) fn may_carry_gain_map(attributes: u32) -> bool {
+    matches!(attributes & 0x00ff_ffff, 0x000000 | 0x050000)
+}
 
 /// Attributes, size and offset of each of 1..=64 baseline MPF images. Offsets
 /// are relative to the TIFF header that follows the `MPF\0` signature.
@@ -58,9 +63,9 @@ pub(super) fn mpf_entries(bytes: &[u8]) -> Result<Vec<[u32; 3]>, String> {
         .collect()
 }
 
-pub(super) fn validate_previews(segment: &[u8]) -> Result<(), String> {
+pub(super) fn validate_previews(segment: &[u8]) -> Result<Vec<[u32; 3]>, String> {
     let entries = mpf_entries(segment.strip_prefix(b"MPF\0").ok_or(INVALID)?)?;
-    for (index, [attributes, size, offset]) in entries.into_iter().enumerate() {
+    for (index, &[attributes, size, offset]) in entries.iter().enumerate() {
         let kind = attributes & 0x00ff_ffff;
         if size < 4 {
             return Err(INVALID.into());
@@ -68,12 +73,12 @@ pub(super) fn validate_previews(segment: &[u8]) -> Result<(), String> {
         if if index == 0 {
             kind != 0x030000 || offset != 0
         } else {
-            !matches!(kind, 0x010001 | 0x010002) || offset == 0
+            !matches!(kind, 0x000000 | 0x010001 | 0x010002 | 0x020002 | 0x050000) || offset == 0
         } {
             return Err("Multiple-picture JPEG is not supported. Export the intended image as a separate SDR PNG, JPEG or TIFF.".into());
         }
     }
-    Ok(())
+    Ok(entries)
 }
 
 #[cfg(test)]
@@ -81,6 +86,16 @@ pub(super) mod tests {
     use super::*;
 
     pub(in crate::photo) fn directory(little: bool, secondary: u32) -> Vec<u8> {
+        directory_with_layout(little, 1024, secondary, 1024, 1024)
+    }
+
+    pub(in crate::photo) fn directory_with_layout(
+        little: bool,
+        primary_size: u32,
+        secondary: u32,
+        secondary_size: u32,
+        secondary_offset: u32,
+    ) -> Vec<u8> {
         let u16 = |v: u16| {
             if little {
                 v.to_le_bytes()
@@ -107,25 +122,28 @@ pub(super) mod tests {
             b.extend(u32(value));
         }
         b.extend(u32(0));
-        for (attributes, offset) in [(0xa0030000, 0), (0x40000000 | secondary, 1024)] {
+        for (attributes, size, offset) in [
+            (0xa0030000, primary_size, 0),
+            (0x40000000 | secondary, secondary_size, secondary_offset),
+        ] {
             b.extend(u32(attributes));
-            b.extend(u32(1024));
+            b.extend(u32(size));
             b.extend(u32(offset));
             b.extend(u32(0));
         }
         b
     }
     #[test]
-    fn camera_thumbnails_are_allowed_but_multi_frame_and_unknown_images_are_not() {
+    fn auxiliary_images_are_allowed_but_multi_frame_images_are_not() {
         for little in [false, true] {
-            for kind in [0x010001, 0x010002] {
+            for kind in [0x000000, 0x010001, 0x010002, 0x020002, 0x050000] {
                 let b = directory(little, kind);
                 validate_previews(&b).unwrap();
                 for len in 0..b.len() {
                     assert!(validate_previews(&b[..len]).is_err());
                 }
             }
-            for kind in [0, 0x020001, 0x020002, 0x020003, 0x030000] {
+            for kind in [0x020001, 0x020003, 0x030000] {
                 assert!(validate_previews(&directory(little, kind)).is_err());
             }
         }
