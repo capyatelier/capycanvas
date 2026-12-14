@@ -1021,7 +1021,10 @@ fn import_brush_in<R: Read + Seek>(
 
     let shaped = |curve: &str| f.curve(curve).and_then(|p| normalize_capy_curve(&p)).filter(|points| !layer_ui::same_curve_points(points, &LINEAR_CURVE));
     let overall = shaped("dynamicsPressureOverall");
-    let own_curves = [("size@pressure", "dynamicsPressureSizeCurve"), ("opacity@pressure", "dynamicsPressureOpacityCurve")];
+    let straight_overall = f.curve("dynamicsPressureOverall").is_some_and(|points| points == [(0.0, 0.0), (1.0, 1.0)]);
+    let flow_graph = (straight_overall && f.num("dynamicsPressureOpacityTransfer").is_some_and(|v| v > 0.0 && v <= 1.0))
+        .then_some(("flow@pressure", "dynamicsPressureTransferModulationCurve"));
+    let own_curves: Vec<_> = [("size@pressure", "dynamicsPressureSizeCurve"), ("opacity@pressure", "dynamicsPressureOpacityCurve")].into_iter().chain(flow_graph).collect();
     let responses: Vec<(&'static str, Vec<[f32; 2]>)> = settings.iter()
         .filter(|&(key, &amount)| amount > 0.0 && key.ends_with("@pressure"))
         .filter_map(|(key, _)| match layer_ui::BrushCurveKey::parse(key)? { layer_ui::BrushCurveKey::Setting(key) => Some(key), _ => None })

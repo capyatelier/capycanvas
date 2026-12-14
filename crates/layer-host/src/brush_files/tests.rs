@@ -771,7 +771,19 @@ fn procreate_brush(fields: Vec<(&'static str, f64)>) -> PackBrush {
 }
 
 fn procreate_brush_with(fields: Vec<(&'static str, f64)>, files: &[(&str, &[u8])]) -> PackBrush {
-    let archive = build_procreate_archive(|b| [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat(), 100_000);
+    procreate_brush_with_curves(fields, &[], files)
+}
+
+fn procreate_brush_with_curves(fields: Vec<(&'static str, f64)>, curves: &[(&'static str, &[(f64, f64)])], files: &[(&str, &[u8])]) -> PackBrush {
+    let archive = build_procreate_archive(|b| {
+        let mut entries = [vec![("name", b.string("Brush"))], fields.iter().map(|&(key, v)| (key, super::plist::Value::Real(v))).collect()].concat();
+        for &(key, points) in curves {
+            let points = points.iter().map(|(x, y)| b.string(&format!("{{{x}, {y}}}"))).collect();
+            let points = b.array(points);
+            entries.push((key, b.object(&["SilicaCurve", "NSObject"], vec![("points", points)])));
+        }
+        entries
+    }, 100_000);
     let entries: Vec<_> = [("Brush.archive", &archive[..])].into_iter().chain(files.iter().copied()).map(|(name, bytes)| (name, bytes, 0, bytes.len() as u64)).collect();
     let zip = build_zip(&entries);
     let read = read_brush_file(&mut Cursor::new(&zip), "one.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
@@ -806,17 +818,8 @@ fn procreate_moving_grain_zoom_runs_from_following_size_to_cropped() {
     };
     assert_eq!([1.0, 0.0, 0.25].map(|zoom| grows(vec![("textureZoom", zoom)])), [0.0, 1.0, 0.75]);
     assert_eq!(grows(vec![("textureZoom", 0.25), ("grainDepth", 0.0)]), 0.25);
-    let archive = build_procreate_archive(|b| {
-        let points = ["{0, 0}", "{1, 1}"].iter().map(|p| b.string(p)).collect();
-        let points = b.array(points);
-        vec![
-            ("name", b.string("Graph")), ("textureApplication", super::plist::Value::Real(0.0)), ("textureZoom", super::plist::Value::Real(0.25)),
-            ("dynamicsPressureGrainZoomCurve", b.object(&["SilicaCurve", "NSObject"], vec![("points", points)])),
-        ]
-    }, 100_000);
-    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain, 0, grain.len() as u64)]);
-    let read = read_brush_file(&mut Cursor::new(&zip), "graph.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    assert_eq!(read.manifest.brushes[0].settings.get("grain_grows"), Some(&0.25));
+    let graph = procreate_brush_with_curves(vec![("textureApplication", 0.0), ("textureZoom", 0.25)], &[("dynamicsPressureGrainZoomCurve", &[(0.0, 0.0), (1.0, 1.0)])], &[("Grain.png", &grain)]);
+    assert_eq!(graph.settings.get("grain_grows"), Some(&0.25));
 }
 
 #[test]
@@ -924,18 +927,12 @@ fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
     assert_eq!(spacing(vec![("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)]), [Some(0.15), None, Some(0.333)]);
     assert_eq!(spacing(vec![("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.5)]), [Some(0.1), Some(0.2), None]);
     assert_eq!(spacing(vec![("plotSpacingJitter", 2.0)]), [Some(0.1), Some(0.2), None]);
-    let graph = build_procreate_archive(|b| {
-        let points = ["{0, 0}", "{1, 1}"].iter().map(|p| b.string(p)).collect();
-        let points = b.array(points);
-        vec![
-            ("name", b.string("Graph")), ("plotSpacingVersion", super::plist::Value::Real(1.0)), ("plotSpacing", super::plist::Value::Real(0.1)),
-            ("plotSpacingJitter", super::plist::Value::Real(2.0)), ("plotSpacingSpeed", super::plist::Value::Real(0.0)),
-            ("dynamicsPressurePlotSpacingJitter", b.object(&["SilicaCurve", "NSObject"], vec![("points", points)])),
-        ]
-    }, 100_000);
-    let zip = build_zip(&[("Brush.archive", &graph, 0, graph.len() as u64)]);
-    let read = read_brush_file(&mut Cursor::new(&zip), "graph.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
-    assert_eq!(read.manifest.brushes[0].settings.get("spacing"), Some(&0.1));
+    let graph = procreate_brush_with_curves(
+        vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1), ("plotSpacingJitter", 2.0), ("plotSpacingSpeed", 0.0)],
+        &[("dynamicsPressurePlotSpacingJitter", &[(0.0, 0.0), (1.0, 1.0)])],
+        &[],
+    );
+    assert_eq!(graph.settings.get("spacing"), Some(&0.1));
 
     let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget| {
         let brush = procreate_brush([vec![("plotSpacingVersion", 1.0), ("plotSpacing", 0.1), ("plotSpacingJitter", 0.0), ("plotSpacingSpeed", 0.5)], fields].concat());
@@ -963,6 +960,25 @@ fn procreate_size_sits_within_its_saved_range() {
     assert_eq!(size(range(0.8, 0.5, 0.5), true), 64.0);
     assert_eq!(size(range(0.25, 1.0, 1.0), true), 256.0);
     assert_eq!(size(range(0.0, 0.10357453, 0.0), true), 1.0);
+}
+
+#[test]
+fn procreate_flow_keeps_its_own_pressure_graph_under_a_straight_overall_curve() {
+    use layer_core::BrushTarget::{Diameter, Flow, Opacity};
+    const STRAIGHT: &[(f64, f64)] = &[(0.0, 0.0), (1.0, 1.0)];
+    const BENT: &[(f64, f64)] = &[(0.0, 0.0), (0.478, 0.7), (1.0, 1.0)];
+    const TRANSFER: &[(f64, f64)] = &[(0.0, 0.0), (0.478, 0.326), (1.0, 1.0)];
+    let brush = |amount: f64, overall: Option<&'static [(f64, f64)]>| {
+        let curves: Vec<_> = [Some(("dynamicsPressureTransferModulationCurve", TRANSFER)), overall.map(|o| ("dynamicsPressureOverall", o))].into_iter().flatten().collect();
+        procreate_brush_with_curves(vec![("dynamicsPressureSize", 1.0), ("dynamicsPressureOpacity", 0.5), ("dynamicsPressureOpacityTransfer", amount)], &curves, &[])
+    };
+    let own = brush(1.0, Some(STRAIGHT));
+    assert!((pressure_response(&own, Flow, 0.478) - 0.326).abs() < 0.02);
+    assert!((pressure_response(&own, Diameter, 0.478) - 0.478).abs() < 0.02);
+    assert!((pressure_response(&own, Opacity, 0.478) - 0.478).abs() < 0.02);
+    assert_eq!(brush(0.0, Some(STRAIGHT)).settings.get("flow@pressure"), Some(&0.0));
+    assert!((pressure_response(&brush(1.0, None), Flow, 0.478) - 0.478).abs() < 0.02);
+    assert!((pressure_response(&brush(1.0, Some(BENT)), Flow, 0.478) - 0.7).abs() < 0.02);
 }
 
 #[test]
