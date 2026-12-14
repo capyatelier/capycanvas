@@ -384,6 +384,7 @@ mod apple {
                 folder_picker: true,
                 photo_picker: cfg!(target_os = "ios"),
                 save_picker_empties_file: false,
+                saves_download: false,
             }
         }
 

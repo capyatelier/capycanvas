@@ -1398,7 +1398,7 @@ impl OwnerRuntime {
         self.publish_gallery_transition_now();
     }
 
-    pub(super) fn on_pending_import_adopted_gallery(&mut self, source_name: String) {
+    pub(super) fn on_pending_import_adopted_gallery(&mut self, psd_source_name: Option<String>) {
         if !self.gallery.is_enabled() {
             return;
         }
@@ -1419,14 +1419,14 @@ impl OwnerRuntime {
         let has_report = doc.import_report().is_some();
         let cp = self.session.document_checkpoint();
         self.session
-            .set_pending_import_metadata(Some(source_name.clone()), has_report);
+            .set_pending_import_metadata(psd_source_name.clone(), has_report);
         let mut tab = GalleryTab::pending(
             identity,
             rev,
             None,
             GallerySaveSchedule::for_pending_import(cp),
         );
-        tab.psd_first_save_source = Some(source_name);
+        tab.psd_first_save_source = psd_source_name;
         tab.pending_psd_mark_seen = has_report;
         self.set_gallery_tab(tab_id, tab);
         self.show_opened_drawing();
@@ -11030,6 +11030,67 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn file_open_owner(label: &str, saves_download: bool) -> (PathBuf, ctk_headless::HeadlessServices, OwnerFixture) {
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let (dir, roots) = temp_roots(label);
+        std::fs::create_dir_all(dir.join("documents")).unwrap();
+        std::fs::write(dir.join("Orca.capy"), include_bytes!("../../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
+        let pixels: Vec<u8> = (0..40 * 20).flat_map(|i| [(i % 40 * 6) as u8, 120, 200, 255]).collect();
+        std::fs::write(dir.join("Sunset.png"), Preview::from_rgba([40, 20], pixels.into()).unwrap().encoded().as_ref()).unwrap();
+        let services = ctk_headless::HeadlessServices::default();
+        services.set_capabilities(ctk_runtime::services::ServiceCapabilities { saves_download, ..Default::default() });
+        let backend = make_recovery_backend(&dir.join("documents"), &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery_and_platform([1280, 800], roots, backend, Arc::new(services.clone()));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        (dir, services, owner)
+    }
+
+    fn open_with_file_open(owner: &mut OwnerFixture, services: &ctk_headless::HeadlessServices, path: &Path) {
+        services.answer(FileChoice::Selected(vec![FileHandle::local(path)]));
+        let replaced = owner.session().engine().document().owner;
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_until(owner, |owner| {
+            owner.session().engine().document().owner != replaced && !owner.host_requests_busy() && owner.pending_requests() == 0
+        }), "{} opens: {:?}", path.display(), owner.host_error());
+    }
+
+    #[test]
+    fn file_open_turns_drawings_and_photos_into_drawings_where_saving_a_file_only_downloads() {
+        let (dir, services, mut owner) = file_open_owner("open-saves-download", true);
+        for (file, name) in [("Orca.capy", "Orca"), ("Sunset.png", "Sunset")] {
+            open_with_file_open(&mut owner, &services, &dir.join(file));
+            let opened = &owner.session().state().document_file;
+            assert_eq!((&opened.origin, &opened.location, opened.title()), (&DocumentOrigin::GalleryPending, &None, name));
+            assert_eq!(&*owner.session().command(CommandId::SaveDocumentAs).label, "Save a Copy…");
+            let layers = owner.session().engine().document().artwork.occurrences.len() + 1;
+            owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+            assert!(settle_until(&mut owner, |owner| owner.session().engine().document().artwork.occurrences.len() == layers));
+            owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+            assert!(settle_until(&mut owner, |owner| {
+                let saved = &owner.session().state().document_file;
+                matches!(saved.origin, DocumentOrigin::Gallery { .. }) && !saved.modified && !owner.runtime().gallery_has_pending_flush_writes()
+            }), "{file} saves to Drawings: {:?}", owner.host_error());
+            let reopened = crate::owner::requests::read_open(FileHandle::local(dir.join("documents").join(format!("{name}.capy"))),
+                layer_host::photo_reader::local_layers, Default::default(), owner.session().localization(), &AtomicBool::new(false), false);
+            let Ok(crate::owner::requests::Opened::Drawing(reopened)) = reopened else { panic!("{file} is saved in Drawings") };
+            assert_eq!(reopened.project.artwork.occurrences.len(), layers);
+        }
+        assert!(services.chooser_requests().iter().all(|request| matches!(request.mode, FileChooserMode::Open { .. })), "Save downloads nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn file_open_keeps_drawings_and_photos_outside_drawings_where_files_can_be_written_back() {
+        let (dir, services, mut owner) = file_open_owner("open-writes-back", false);
+        for (file, kept_location) in [("Orca.capy", true), ("Sunset.png", false)] {
+            open_with_file_open(&mut owner, &services, &dir.join(file));
+            let opened = &owner.session().state().document_file;
+            assert_eq!((&opened.origin, opened.location.is_some()), (&DocumentOrigin::External, kept_location), "{file}");
+            assert_eq!(&*owner.session().command(CommandId::SaveDocumentAs).label, "Save As…");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn recovered_untouched_pending_psd_import_saves_on_leave_to_drawings() {
         let (dir, roots) = temp_roots("recover-pending-psd");
@@ -14661,7 +14722,7 @@ mod tests {
             done(Ok(()));
         }
         fn capabilities(&self) -> ctk_runtime::services::ServiceCapabilities {
-            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: true, save_picker_empties_file: false }
+            ctk_runtime::services::ServiceCapabilities { show_in_files: true, share_files: false, folder_picker: true, photo_picker: true, save_picker_empties_file: false, saves_download: false }
         }
         fn system_settings(&self) -> &ctk_runtime::services::SystemSettingsSource { &self.settings }
     }
@@ -14798,6 +14859,7 @@ mod tests {
                     folder_picker: true,
                     photo_picker: false,
                     save_picker_empties_file: false,
+                    saves_download: false,
                 }
             }
             fn release_folder_access(&self, token: &str) {
@@ -15292,6 +15354,7 @@ mod tests {
                     folder_picker: true,
                     photo_picker: false,
                     save_picker_empties_file: false,
+                    saves_download: false,
                 }
             }
             fn persist_folder_access(

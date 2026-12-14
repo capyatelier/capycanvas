@@ -267,6 +267,7 @@ mod platform {
                 folder_picker: true,
                 photo_picker: true,
                 save_picker_empties_file: false,
+                saves_download: false,
             }
         }
 

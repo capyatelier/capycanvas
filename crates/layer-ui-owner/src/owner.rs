@@ -4094,16 +4094,19 @@ impl OwnerLoopState {
                 };
                 let mut psd_change = None;
                 let result = result.and_then(|drawing| {
-                    let Some(requests::OpenedDrawing { project, location, fingerprint, psd }) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
+                    let Some(requests::OpenedDrawing { project, location, fingerprint, psd, source }) = drawing.filter(|_| !cancelled) else { return Ok([0, 0]) };
                     if !admitted {
                         return Err(layer_ui::DocumentTransportRefusal::SwitchOperation.message(&self.rt.localization).to_string());
                     }
+                    let import = matches!(source, Some(layer_ui::ImportSource::Master | layer_ui::ImportSource::Photo))
+                        && self.rt.gallery.is_enabled() && self.rt.requests.platform().capabilities().saves_download;
+                    let (location, fingerprint) = if import { (None, None) } else { (location, fingerprint) };
                     let size = self.rt.adopt_project(project, location.clone(), false)?;
                     if let Some(psd) = psd {
                         let stem = psd.source_name.rsplit_once('.').map_or(psd.source_name.as_str(), |(stem, _)| stem);
                         self.rt.session.name_new_drawing(stem);
                         if self.rt.gallery.is_enabled() {
-                            self.rt.on_pending_import_adopted_gallery(psd.source_name.clone());
+                            self.rt.on_pending_import_adopted_gallery(Some(psd.source_name.clone()));
                         }
                         psd_change = Some(self.rt.session.finish_psd_open(psd.source_name, psd.saved_composite));
                     } else {
@@ -4118,6 +4121,9 @@ impl OwnerLoopState {
                             {
                                 let stem = layer_ui::ImportedDocument::drawing_stem(&name, &self.rt.localization);
                                 self.rt.session.name_new_drawing(&stem);
+                            }
+                            if import {
+                                self.rt.on_pending_import_adopted_gallery(None);
                             }
                             self.rt.show_opened_drawing();
                         }

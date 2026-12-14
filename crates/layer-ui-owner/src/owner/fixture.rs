@@ -410,7 +410,7 @@ impl OwnerFixture {
         gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
         platform: Arc<dyn PlatformServices>,
     ) -> Self {
-        Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), ..Default::default() })
+        Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, ..Default::default() })
     }
 
     pub(super) fn with_storage_detached(

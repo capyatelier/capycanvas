@@ -60,6 +60,7 @@ pub struct ServiceCapabilities {
     pub folder_picker: bool,
     pub photo_picker: bool,
     pub save_picker_empties_file: bool,
+    pub saves_download: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

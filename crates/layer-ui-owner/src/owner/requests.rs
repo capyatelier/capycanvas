@@ -441,6 +441,7 @@ pub(super) struct OpenedDrawing {
     pub(super) location: Option<DocumentLocation>,
     pub(super) fingerprint: Option<DestinationFingerprint>,
     pub(super) psd: Option<OpenedPsd>,
+    pub(super) source: Option<layer_ui::ImportSource>,
 }
 
 impl OpenedDrawing {
@@ -449,7 +450,11 @@ impl OpenedDrawing {
         location: Option<DocumentLocation>,
         fingerprint: Option<DestinationFingerprint>,
     ) -> Self {
-        Self { project, location, fingerprint, psd: None }
+        Self { project, location, fingerprint, psd: None, source: None }
+    }
+
+    pub(super) fn imported(imported: layer_ui::ImportedDocument, location: Option<DocumentLocation>, fingerprint: Option<DestinationFingerprint>) -> Self {
+        Self { source: Some(imported.source), ..Self::plain(imported.project, location, fingerprint) }
     }
 }
 
@@ -845,7 +850,7 @@ impl HostRequests {
                     let mut imported = *imported;
                     imported.interpret(profile)?;
                     let fingerprint = imported.destination_fingerprint(cancelled)?;
-                    Ok(Opened::Drawing(Box::new(OpenedDrawing::plain(imported.project, location, fingerprint))))
+                    Ok(Opened::Drawing(Box::new(OpenedDrawing::imported(imported, location, fingerprint))))
                 });
                 Ok(0)
             }
@@ -2376,6 +2381,7 @@ pub(super) fn read_open_from_reader_with_limits(
                 location,
                 fingerprint,
                 psd,
+                source: Some(imported.source),
             })))
         }
     }

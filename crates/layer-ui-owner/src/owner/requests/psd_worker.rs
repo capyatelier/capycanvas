@@ -825,6 +825,7 @@ pub(super) async fn decode_open_response_async(
             source_name,
             saved_composite,
         }),
+        source: Some(layer_ui::ImportSource::Psd),
     })
 }
 
@@ -1139,7 +1140,7 @@ pub(super) async fn decode_picture_open_response_async(
     if ask && imported.interpretation_required(policy).is_some() {
         return Ok(Opened::Interpret(Box::new(imported), None));
     }
-    Ok(Opened::Drawing(Box::new(OpenedDrawing::plain(imported.project, None, None))))
+    Ok(Opened::Drawing(Box::new(OpenedDrawing::imported(imported, None, None))))
 }
 
 pub(in crate::owner) fn encode_drawing_open_request() -> Vec<u8> {

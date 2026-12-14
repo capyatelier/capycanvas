@@ -159,8 +159,9 @@ impl PlatformServices for WebServices {
             let win: JsValue = w.into();
             js_sys::Reflect::get(&win, &name.into()).ok().is_some_and(|v| v.is_function())
         });
+        let save_picker = picker("showSaveFilePicker");
         ctk_runtime::services::ServiceCapabilities {
-            share_files, folder_picker: picker("showDirectoryPicker"), save_picker_empties_file: picker("showSaveFilePicker"), ..Default::default()
+            share_files, folder_picker: picker("showDirectoryPicker"), save_picker_empties_file: save_picker, saves_download: !save_picker, ..Default::default()
         }
     }
 

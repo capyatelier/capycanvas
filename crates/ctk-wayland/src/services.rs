@@ -96,6 +96,7 @@ impl PlatformServices for WaylandServices {
             folder_picker: true,
             photo_picker: false,
             save_picker_empties_file: false,
+            saves_download: false,
         }
     }
 
