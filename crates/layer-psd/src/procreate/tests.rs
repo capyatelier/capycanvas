@@ -585,6 +585,8 @@ fn a_skipped_layer_keeps_its_clipped_layers_off_the_layer_below() {
         }
         let shine = occurrence(&outcome, "Shine");
         assert_eq!((shine.attachment, shine.visible), (Attachment::Clip, true), "{place}");
+        let handle = |name: &str| outcome.document.artwork.occurrences.iter().find_map(|(h, _, occ)| (occ.name.as_ref() == name).then_some(h));
+        assert_eq!(outcome.document.clipping_base(handle("Shine").unwrap()), handle("Figure"), "{place}");
         for name in ["Landscape", "Figure"] {
             assert_eq!(occurrence(&outcome, name).attachment, Attachment::None, "{place}: {name}");
         }

@@ -1746,6 +1746,55 @@ fn a_lost_frame_line_keeps_its_panel_as_the_base_of_clipped_layers_above() {
 }
 
 #[test]
+fn a_flattened_panel_without_its_frame_line_keeps_its_clipped_layers_off_the_layer_below() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    b.add_raster(13, 256, 256, &[Some(compress_rgba_tile([200, 100, 50, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut scene = TestLayer::base(2, "Scene");
+    scene.folder = 1;
+    scene.first_child = 3;
+    let mut landscape = TestLayer::base(3, "Landscape");
+    landscape.render_mipmap = 12;
+    landscape.next = 4;
+    let mut panel = TestLayer::base(4, "Panel");
+    panel.folder = 1;
+    panel.frame_mipmap = 999;
+    panel.next = 5;
+    let mut shade = TestLayer::base(5, "Shade");
+    shade.render_mipmap = 13;
+    shade.clip = 1;
+    b.layers = vec![root, scene, landscape, panel, shade];
+    let bytes = b.build();
+
+    for (max_nesting_depth, flattened) in [(6, false), (5, true)] {
+        let limits = PsdImportLimits { max_nesting_depth, ..PsdImportLimits::default() };
+        let outcome = import_psd_bytes(&bytes, "page.clip", &limits, &cancel).unwrap();
+        let doc = &outcome.document;
+        let handle = |name: &str| doc.artwork.occurrences.iter().find_map(|(h, _, occ)| (occ.name.as_ref() == name).then_some(h));
+        let shade = doc.artwork.occurrences.get(handle("Shade").unwrap()).unwrap();
+        let mut items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.clone().unwrap_or_default(), i.occurrence_id.is_some())).collect();
+        items.sort_by(|a, b| a.1.cmp(&b.1));
+        if flattened {
+            assert_eq!(handle("Panel"), None);
+            assert_eq!((shade.attachment, shade.visible), (Attachment::None, false));
+            assert_eq!(items, [
+                (ReportKind::DeepGroupFlattened, "Panel".into(), false),
+                (ReportKind::FrameWithoutPixels, "Panel".into(), false),
+                (ReportKind::ClippingDropped, "Shade".into(), true),
+            ]);
+        } else {
+            assert_eq!((shade.attachment, shade.visible), (Attachment::Clip, true));
+            assert_eq!(doc.clipping_base(handle("Shade").unwrap()), handle("Panel"));
+            assert_eq!(items, [(ReportKind::FrameWithoutPixels, "Panel".into(), true)]);
+        }
+    }
+}
+
+#[test]
 fn a_mask_in_an_unsupported_format_keeps_the_layer_paint_and_its_clipped_layers() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 72.0);

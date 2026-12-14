@@ -1740,6 +1740,8 @@ impl TreeBuildContext<'_> {
                         if let Some(parent) = frame_stack.last_mut() {
                             parent.extend(children);
                         }
+                        mark_skipped_base(&mut frame_stack, rec);
+                        self.report_clip_extras(layer_idx, None, &rec.name(), !rec.is_visible(), false);
                         continue;
                     }
                     let group_node = self.build_group_node(rec, layer_idx, children, is_artboard)?;
@@ -1894,7 +1896,7 @@ impl TreeBuildContext<'_> {
         }
 
         self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden, false);
+        self.report_clip_extras(layer_idx, Some(occ_id), &name, hidden, false);
 
         let handle = self
             .artwork
@@ -2177,7 +2179,7 @@ impl TreeBuildContext<'_> {
                     }
                     self.report_effects_and_blending(&effects_info, occ_id, &name, hidden);
                     self.report_unknown_blocks_on_kept_layer(rec, occ_id, &name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, &name, hidden, false);
+        self.report_clip_extras(layer_idx, Some(occ_id), &name, hidden, false);
                     let eff_handle = self
                         .artwork
                         .effects
@@ -2454,7 +2456,7 @@ impl TreeBuildContext<'_> {
         info.styles.retain(|style| !drawn.styles.contains(style));
         self.report_effects_and_blending(&info, occ_id, name, hidden);
         self.report_unknown_blocks_on_kept_layer(rec, occ_id, name, hidden);
-        self.report_clip_extras_on_kept_layer(layer_idx, occ_id, name, hidden, drawn.border);
+        self.report_clip_extras(layer_idx, Some(occ_id), name, hidden, drawn.border);
         Ok(drawn.nodes)
     }
 
@@ -2674,10 +2676,10 @@ impl TreeBuildContext<'_> {
         })
     }
 
-    fn report_clip_extras_on_kept_layer(
+    fn report_clip_extras(
         &mut self,
         layer_idx: usize,
-        occ_id: PortableId,
+        occ_id: Option<PortableId>,
         name: &str,
         hidden: bool,
         border_drawn: bool,
@@ -2704,7 +2706,7 @@ impl TreeBuildContext<'_> {
             };
             if let Some(kind) = kind {
                 self.report
-                    .push_layer(kind, Some(occ_id), name.to_string(), hidden);
+                    .push_layer(kind, occ_id, name.to_string(), hidden);
             }
         }
     }
