@@ -1708,6 +1708,7 @@ impl TreeBuildContext<'_> {
                     if frame_stack.len() == 1 =>
                 {
                     self.report.push_layer(ReportKind::DamagedLayerSkipped, None, rec.name(), !rec.is_visible());
+                    mark_skipped_base(&mut frame_stack, rec);
                 }
                 SectionClassification::Unknown(_) if !layer_has_stored_pixels(rec) => {
                     self.report.push_layer(ReportKind::DamagedLayerSkipped, None, rec.name(), !rec.is_visible());

@@ -2532,6 +2532,26 @@ fn an_invalid_group_divider_keeps_the_group_contents_without_empty_structural_la
 }
 
 #[test]
+fn a_group_without_its_divider_keeps_its_clipped_layers_off_the_layer_below() {
+    let layer = |name: &str, clipping: bool| LayerSpec { clipping, ..LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(vec![9, 8, 7, 255])) };
+    let mut b = PsdBuilder::new(1, 1);
+    b.push_layer(layer("Landscape", false));
+    b.begin_group(GroupSpec::new("Group"));
+    b.end_group().unwrap();
+    b.push_layer(layer("Light", true));
+    b.composite(PixelData::Rgba8(vec![9, 8, 7, 255]));
+    let mut file = b.build().unwrap();
+    file.layer_info.as_mut().unwrap().layers.retain(|rec| rec.section_type() != SectionType::BoundingDivider);
+
+    let out = default_import(&file.to_bytes().unwrap());
+    let root = root_occurrences(&out.document);
+    let shown: Vec<_> = root.iter().map(|occ| (occ.name.to_string(), occ.attachment, occ.visible)).collect();
+    assert_eq!(shown, [("Light".to_string(), Attachment::None, false), ("Landscape".to_string(), Attachment::None, true)]);
+    let reported: Vec<_> = out.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.clone().unwrap_or_default())).collect();
+    assert_eq!(reported, [(ReportKind::DamagedLayerSkipped, "Group".to_string()), (ReportKind::ClippingDropped, "Light".to_string())]);
+}
+
+#[test]
 fn groups_nested_past_the_graph_depth_splice_their_contents_into_the_deepest_kept_group() {
     let layer = |name: &str| LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(vec![9, 8, 7, 255]));
     let mut b = PsdBuilder::new(1, 1);
