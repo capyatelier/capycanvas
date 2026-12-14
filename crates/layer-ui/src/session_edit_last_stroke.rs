@@ -1038,6 +1038,28 @@ impl<R: CanvasRenderer> UiSession<R> {
         true
     }
 
+    pub fn take_live_edit_dab_job(&mut self) -> Option<layer_engine::LiveEditDabJob> {
+        self.engine.take_live_edit_dab_job()
+    }
+
+    pub fn complete_live_edit_dab_job(
+        &mut self,
+        job_id: u64,
+        output: layer_engine::LiveEditDabOutput,
+        now_ns: u64,
+    ) -> UiChange {
+        if !self.engine.complete_live_edit_dab_job(job_id, output) {
+            return UiChange::default();
+        }
+        let regions = self.poll_edit_last_stroke_frame(now_ns);
+        let needs_present = self.engine.live_edit_work_pending();
+        if regions != 0 || needs_present {
+            self.changed(regions, needs_present)
+        } else {
+            UiChange::default()
+        }
+    }
+
     pub(super) fn poll_edit_last_stroke_frame(&mut self, now_ns: u64) -> u32 {
         let mut changed = 0;
         let notices = self.engine.take_live_edit_notices();

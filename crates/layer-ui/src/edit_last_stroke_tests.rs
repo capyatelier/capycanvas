@@ -1,3 +1,17 @@
+fn pump_live_dabs(s: &mut UiSession<Recorder>, now_ns: u64) {
+    while let Some(job) = s.take_live_edit_dab_job() {
+        let id = job.id;
+        let out = job.run();
+        let _ = s.complete_live_edit_dab_job(id, out, now_ns);
+    }
+}
+
+fn live_frame(s: &mut UiSession<Recorder>, now_ns: u64) {
+    pump_live_dabs(s, now_ns);
+    s.frame(now_ns, now_ns).unwrap();
+    pump_live_dabs(s, now_ns);
+}
+
 fn draw_live_stroke(s: &mut UiSession<Recorder>, start_ns: u64) {
     let mut ts = start_ns;
     for (phase, pos) in [
@@ -22,8 +36,8 @@ fn draw_live_stroke(s: &mut UiSession<Recorder>, start_ns: u64) {
         });
         ts += 10_000_000;
     }
-    s.frame(ts, ts).unwrap();
-    s.frame(ts + 16_000_000, ts + 16_000_000).unwrap();
+    live_frame(s, ts);
+    live_frame(s, ts + 16_000_000);
 }
 
 fn select_dry_paintbrush(s: &mut UiSession<Recorder>) {
@@ -34,17 +48,129 @@ fn select_dry_paintbrush(s: &mut UiSession<Recorder>) {
 }
 
 #[test]
-fn edit_last_stroke_unavailable_on_web_and_available_on_native() {
+fn edit_last_stroke_available_and_works_on_web_and_native() {
+    for platform in [Platform::Web, Platform::WebApple, Platform::Gtk] {
+        let mut s = session(platform);
+        select_dry_paintbrush(&mut s);
+        assert!(s.state.command_available(CommandId::EditLastStroke), "{platform:?}");
+        assert!(
+            s.state
+                .tool_actions
+                .iter()
+                .any(|a| a.command == CommandId::EditLastStroke && a.checkable),
+            "{platform:?}"
+        );
+    }
+
     let mut web = session(Platform::Web);
     select_dry_paintbrush(&mut web);
-    assert!(!web.state.command_available(CommandId::EditLastStroke));
-    assert!(!web.state.tool_actions.iter().any(|a| a.command == CommandId::EditLastStroke));
-    assert!(web.dispatch(UiAction::Invoke { command: CommandId::EditLastStroke }).is_err());
+    draw_live_stroke(&mut web, 1_000_000_000);
+    let rev_before = web.engine.document().revision;
+    invoke(&mut web, CommandId::EditLastStroke);
+    assert!(web.command(CommandId::EditLastStroke).selected);
 
-    let mut gtk = session(Platform::Gtk);
-    select_dry_paintbrush(&mut gtk);
-    assert!(gtk.state.command_available(CommandId::EditLastStroke));
-    assert!(gtk.state.tool_actions.iter().any(|a| a.command == CommandId::EditLastStroke && a.checkable));
+    let ctx = web.state.toolbar_context();
+    web.dispatch(UiAction::ToolbarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact {
+            id: "size".into(),
+            phase: ContactPhase::Down,
+            value: Some(24.0),
+            gesture_id: 1,
+        }),
+    })
+    .unwrap();
+    web.dispatch(UiAction::ToolbarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact {
+            id: "size".into(),
+            phase: ContactPhase::Move,
+            value: Some(64.0),
+            gesture_id: 1,
+        }),
+    })
+    .unwrap();
+    live_frame(&mut web, 1_200_000_000);
+    assert!(
+        web.engine.backend().live_preview_submits > 0,
+        "Web slider drag emits a GPU-only preview frame"
+    );
+    assert_eq!(
+        web.engine.backend().live_settle_submits,
+        0,
+        "Preview drag must not schedule a tile capture or settle readback"
+    );
+    assert!(
+        !web.engine.live_edit_settle_pending(),
+        "Preview drag must not leave a settle pending"
+    );
+
+    web.dispatch(UiAction::ToolbarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact {
+            id: "size".into(),
+            phase: ContactPhase::Up,
+            value: Some(64.0),
+            gesture_id: 1,
+        }),
+    })
+    .unwrap();
+    live_frame(&mut web, 1_250_000_000);
+    live_frame(&mut web, 1_300_000_000);
+    assert!(!web.engine.live_edit_settle_pending());
+    assert!(web.engine.backend().live_settle_submits > 0);
+    assert!(web.engine.document().revision > rev_before);
+
+    invoke(&mut web, CommandId::Undo);
+    assert!(!web.engine.can_undo());
+    assert!(web.engine.can_redo());
+}
+
+#[test]
+fn edit_last_stroke_stalled_readback_keeps_ui_responsive_on_web() {
+    let mut web = session(Platform::Web);
+    select_dry_paintbrush(&mut web);
+    draw_live_stroke(&mut web, 1_000_000_000);
+    invoke(&mut web, CommandId::EditLastStroke);
+    web.engine.backend_mut().hold_captures = true;
+
+    let ctx = web.state.toolbar_context();
+    web.dispatch(UiAction::ToolbarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact {
+            id: "size".into(),
+            phase: ContactPhase::Down,
+            value: Some(48.0),
+            gesture_id: 7,
+        }),
+    })
+    .unwrap();
+    web.dispatch(UiAction::ToolbarEdit {
+        context: ctx,
+        action: Box::new(UiAction::ToolSettingContact {
+            id: "size".into(),
+            phase: ContactPhase::Up,
+            value: Some(72.0),
+            gesture_id: 7,
+        }),
+    })
+    .unwrap();
+    live_frame(&mut web, 1_100_000_000);
+    assert!(web.engine.live_edit_settle_pending());
+    assert_eq!(web.engine.backend().held_publications.len(), 1);
+
+    for step in 1..=10 {
+        let now = 1_100_000_000 + step * 16_000_000;
+        live_frame(&mut web, now);
+    }
+    web.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+    web.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    assert!(web.brush_settings.is_some());
+    assert!(web.engine.live_edit_settle_pending());
+
+    web.engine.backend_mut().hold_captures = false;
+    live_frame(&mut web, 1_400_000_000);
+    assert!(!web.engine.live_edit_settle_pending());
 }
 
 #[test]
@@ -162,7 +288,7 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
         }),
     })
     .unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
     assert!(s.engine.backend().live_preview_submits >= 1);
     assert!(!s.brush_history.can(false));
 
@@ -176,16 +302,16 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
         }),
     })
     .unwrap();
-    s.frame(220_000_000, 220_000_000).unwrap();
-    s.frame(240_000_000, 240_000_000).unwrap();
+    live_frame(&mut s, 220_000_000);
+    live_frame(&mut s, 240_000_000);
     assert!(s.engine.backend().live_settle_submits >= 1);
     assert!(s.brush_history.can(false));
     assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, 54.0);
 
     let settles_before_undo = s.engine.backend().live_settle_submits;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
-    s.frame(260_000_000, 260_000_000).unwrap();
-    s.frame(280_000_000, 280_000_000).unwrap();
+    live_frame(&mut s, 260_000_000);
+    live_frame(&mut s, 280_000_000);
     assert!(!s.brush_history.can(false));
     assert!(s.brush_history.can(true));
     assert_eq!(s.engine.configured_brush().diameter, initial_size);
@@ -194,8 +320,8 @@ fn edit_last_stroke_slider_drag_records_one_brush_undo_step_and_one_document_ste
 
     let settles_before_redo = s.engine.backend().live_settle_submits;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
-    s.frame(285_000_000, 285_000_000).unwrap();
-    s.frame(290_000_000, 290_000_000).unwrap();
+    live_frame(&mut s, 285_000_000);
+    live_frame(&mut s, 290_000_000);
     assert!(s.brush_history.can(false));
     assert_eq!(s.engine.configured_brush().diameter, 54.0);
     assert!(s.engine.backend().live_settle_submits > settles_before_redo);
@@ -235,13 +361,13 @@ fn edit_last_stroke_reset_applies_explicit_default_and_cancel_leaves_no_history(
     let default_hardness = s.engine.configured_brush().hardness;
     let target_hardness = if (default_hardness - 0.25).abs() > 0.1 { 0.25 } else { 0.8 };
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: target_hardness }).unwrap();
-    s.frame(150_000_000, 150_000_000).unwrap();
-    s.frame(170_000_000, 170_000_000).unwrap();
+    live_frame(&mut s, 150_000_000);
+    live_frame(&mut s, 170_000_000);
     assert!((s.engine.live_edit_accepted_brush().unwrap().hardness - target_hardness).abs() < 1e-4);
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetSetting { id: "hardness".into() } }).unwrap();
-    s.frame(190_000_000, 190_000_000).unwrap();
-    s.frame(210_000_000, 210_000_000).unwrap();
+    live_frame(&mut s, 190_000_000);
+    live_frame(&mut s, 210_000_000);
     assert!((s.engine.live_edit_accepted_brush().unwrap().hardness - default_hardness).abs() < 1e-4);
 
     let ctx = s.state.toolbar_context();
@@ -267,7 +393,7 @@ fn edit_last_stroke_reset_applies_explicit_default_and_cancel_leaves_no_history(
         }),
     })
     .unwrap();
-    s.frame(230_000_000, 230_000_000).unwrap();
+    live_frame(&mut s, 230_000_000);
     s.dispatch(UiAction::ToolbarEdit {
         context: ctx,
         action: Box::new(UiAction::ToolSettingContact {
@@ -278,7 +404,7 @@ fn edit_last_stroke_reset_applies_explicit_default_and_cancel_leaves_no_history(
         }),
     })
     .unwrap();
-    s.frame(250_000_000, 250_000_000).unwrap();
+    live_frame(&mut s, 250_000_000);
     assert_eq!(s.engine.configured_brush().diameter, before_size);
     assert_eq!(s.brush_history.latest_step_id(), before_step);
     assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, before_size);
@@ -301,12 +427,12 @@ fn edit_last_stroke_invalidation_matrix_and_color_keeps_original() {
     let settles = s.engine.backend().live_settle_submits;
     s.dispatch(UiAction::SetColor { rgba: [0.0, 0.9, 0.1, 1.0] }).unwrap();
     s.dispatch(UiAction::Color { action: ColorAction::Swap }).unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
     assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
     assert_eq!(s.engine.backend().live_settle_submits, settles);
     s.dispatch(UiAction::SetBrushSize { value: 52.0 }).unwrap();
-    s.frame(220_000_000, 220_000_000).unwrap();
-    s.frame(240_000_000, 240_000_000).unwrap();
+    live_frame(&mut s, 220_000_000);
+    live_frame(&mut s, 240_000_000);
     let redrawn = s.engine.live_edit_accepted_brush().unwrap();
     assert_eq!(redrawn.diameter, 52.0);
     assert_eq!(
@@ -325,12 +451,12 @@ fn edit_last_stroke_invalidation_matrix_and_color_keeps_original() {
 
     let mut s = fresh();
     s.dispatch(UiAction::SetToolSetting { id: "timed_emission".into(), value: 12.0 }).unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
 
     let mut s = fresh();
     s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.5 }).unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
 
     let mut s = fresh();
@@ -383,7 +509,7 @@ fn edit_last_stroke_outline_and_show_framing() {
     s.append_layer_overlay(&mut segments);
     assert_eq!(segments.len(), 4);
 
-    s.frame(700_000_000, 700_000_000).unwrap();
+    live_frame(&mut s, 700_000_000);
     segments.clear();
     s.append_layer_overlay(&mut segments);
     assert!(segments.is_empty());
@@ -433,7 +559,7 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
         },
     })
     .unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
     assert!(s.engine.backend().live_preview_submits > previews_before);
     s.dispatch(UiAction::CurveEditor {
         target: crate::CurveEditorTarget::BrushInput { key },
@@ -468,8 +594,8 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
         },
     })
     .unwrap();
-    s.frame(240_000_000, 240_000_000).unwrap();
-    s.frame(260_000_000, 260_000_000).unwrap();
+    live_frame(&mut s, 240_000_000);
+    live_frame(&mut s, 260_000_000);
     assert!(s.engine.backend().live_settle_submits > settles_before);
 
     let panel = s
@@ -514,15 +640,15 @@ fn edit_last_stroke_bubble_rings_and_curve_drags_preview_settle_and_cancel() {
     s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position: start } }).unwrap();
     s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position: moved } }).unwrap();
     s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Cancel, position: moved } }).unwrap();
-    s.frame(280_000_000, 280_000_000).unwrap();
+    live_frame(&mut s, 280_000_000);
     assert_eq!(s.engine.configured_brush().diameter, before_val);
     assert_eq!(s.engine.backend().live_settle_submits, settles_before_ring);
 
     s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Down, position: start } }).unwrap();
     s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Move, position: moved } }).unwrap();
     s.dispatch(UiAction::Bubble { action: BubbleAction::Ring { id, phase: ContactPhase::Up, position: moved } }).unwrap();
-    s.frame(300_000_000, 300_000_000).unwrap();
-    s.frame(320_000_000, 320_000_000).unwrap();
+    live_frame(&mut s, 300_000_000);
+    live_frame(&mut s, 320_000_000);
     assert!(s.engine.backend().live_settle_submits > settles_before_ring);
     assert_ne!(s.engine.live_edit_accepted_brush().unwrap().diameter, before_val);
 }
@@ -554,11 +680,11 @@ fn edit_last_stroke_pre_pub_off_change_and_airbrush_excluded() {
         });
         ts += 10_000_000;
     }
-    s.frame(ts, ts).unwrap();
+    live_frame(&mut s, ts);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::PendingPublication);
     s.dispatch(UiAction::SetBrushSize { value: 75.0 }).unwrap();
     s.engine.backend_mut().hold_captures = false;
-    s.frame(200_000_000, 200_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WatercolorWash as u32 }).unwrap();
@@ -605,24 +731,24 @@ fn edit_last_stroke_refused_edit_keeps_accepted_brush_and_user_setting() {
         });
         ts += 10_000_000;
     }
-    s.frame(ts, ts).unwrap();
-    s.frame(ts + 16_000_000, ts + 16_000_000).unwrap();
+    live_frame(&mut s, ts);
+    live_frame(&mut s, ts + 16_000_000);
 
     s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 16.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
-    s.frame(220_000_000, 220_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
+    live_frame(&mut s, 220_000_000);
     let accepted_before_refusal = s.engine.live_edit_accepted_brush().unwrap().clone();
 
     s.dispatch(UiAction::SetBrushSize { value: 1.0 }).unwrap();
-    s.frame(260_000_000, 260_000_000).unwrap();
+    live_frame(&mut s, 260_000_000);
     assert_eq!(s.engine.configured_brush().diameter, 1.0);
     assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, accepted_before_refusal.diameter);
 
     let next_hardness = if (accepted_before_refusal.hardness - 0.35).abs() > 0.1 { 0.35 } else { 0.75 };
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: next_hardness }).unwrap();
-    s.frame(300_000_000, 300_000_000).unwrap();
-    s.frame(320_000_000, 320_000_000).unwrap();
+    live_frame(&mut s, 300_000_000);
+    live_frame(&mut s, 320_000_000);
     let accepted_next = s.engine.live_edit_accepted_brush().unwrap();
     assert!((accepted_next.hardness - next_hardness).abs() < 1e-4);
     assert_eq!(accepted_next.diameter, accepted_before_refusal.diameter);
@@ -658,12 +784,12 @@ fn edit_last_stroke_reports_too_long_once_when_requested() {
         });
         ts += 100_000;
         if (i + 1) % 200 == 0 || phase == PenPhase::Up {
-            s.frame(ts, ts).unwrap();
+            live_frame(&mut s, ts);
         }
     }
     for _ in 0..8 {
         ts += 25_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
         if !s.engine.has_active_stroke() {
             break;
         }
@@ -678,7 +804,7 @@ fn edit_last_stroke_reports_too_long_once_when_requested() {
     assert_eq!(s.state.notice.as_ref().map(|n| n.text.as_str()), Some(expected.as_str()));
 
     s.state.notice = None;
-    s.frame(ts + 16_000_000, ts + 16_000_000).unwrap();
+    live_frame(&mut s, ts + 16_000_000);
     assert_eq!(s.state.notice, None);
 }
 
@@ -721,12 +847,12 @@ fn edit_last_stroke_post_up_release_amends_new_queued_stroke_and_off_edit_invali
     s.dispatch(UiAction::SetBrushSize { value: 42.0 }).unwrap();
     for _ in 0..4 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     assert_eq!(s.engine.undo_len(), 2);
     assert_eq!(s.engine.live_edit_accepted_brush().map(|b| b.diameter), Some(42.0));
     s.dispatch(UiAction::Invoke { command: CommandId::Undo }).unwrap();
-    s.frame(ts + 16_000_000, ts + 16_000_000).unwrap();
+    live_frame(&mut s, ts + 16_000_000);
     assert_eq!(
         s.engine
             .document()
@@ -764,7 +890,7 @@ fn edit_last_stroke_post_up_release_amends_new_queued_stroke_and_off_edit_invali
     s.dispatch(UiAction::SetBrushSize { value: 18.0 }).unwrap();
     for _ in 0..4 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
 }
@@ -796,7 +922,7 @@ fn edit_last_stroke_preset_switch_and_off_edit_order_behind_accepted_settle() {
     let mut ts = 80_000_000u64;
     for _ in 0..4 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     assert_eq!(s.state.brush.preset, DefaultBrushPreset::Pencil as u32);
     assert_ne!(
@@ -850,7 +976,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
     .unwrap();
     for _ in 0..3 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     let size_mapping = s
         .engine
@@ -873,7 +999,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
     .unwrap();
     for _ in 0..3 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     s.dispatch(UiAction::BrushSettings {
         action: BrushSettingsAction::SetPenCurve {
@@ -884,7 +1010,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
     .unwrap();
     for _ in 0..3 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     let size_after_shared = s
         .engine
@@ -934,7 +1060,7 @@ fn edit_last_stroke_shared_pressure_curves_follow_saved_overrides_and_new_mappin
     .unwrap();
     for _ in 0..3 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     let settled_opacity = s
         .engine
@@ -955,7 +1081,7 @@ fn edit_last_stroke_phone_and_toolbar_cancel_stream_commits_no_settle() {
     draw_live_stroke(&mut s, 10_000_000);
     invoke(&mut s, CommandId::EditLastStroke);
     let mut ts = 60_000_000u64;
-    s.frame(ts, ts).unwrap();
+    live_frame(&mut s, ts);
 
     let origin = s.engine.configured_brush().diameter;
     let checkpoint_before = s.engine.checkpoint();
@@ -992,7 +1118,7 @@ fn edit_last_stroke_phone_and_toolbar_cancel_stream_commits_no_settle() {
     })
     .unwrap();
     ts += 16_000_000;
-    s.frame(ts, ts).unwrap();
+    live_frame(&mut s, ts);
     s.dispatch(UiAction::ToolbarEdit {
         context: ctx,
         action: Box::new(UiAction::ToolSettingContact {
@@ -1013,7 +1139,7 @@ fn edit_last_stroke_phone_and_toolbar_cancel_stream_commits_no_settle() {
     .unwrap();
     for _ in 0..3 {
         ts += 16_000_000;
-        s.frame(ts, ts).unwrap();
+        live_frame(&mut s, ts);
     }
     assert_eq!(s.engine.backend().live_settle_submits, settles_before);
     assert!(!s.engine.live_edit_settle_pending());
@@ -1091,8 +1217,8 @@ fn edit_last_stroke_cancelled_and_stale_gestures_cannot_mutate_or_cancel_active_
             flags: layer_engine::SampleFlags::PRIMARY,
         });
     }
-    s.frame(120_000_000, 120_000_000).unwrap();
-    s.frame(140_000_000, 140_000_000).unwrap();
+    live_frame(&mut s, 120_000_000);
+    live_frame(&mut s, 140_000_000);
 
     let gid2 = 0x02u64 << 56 | 2;
     let stale_other = 0x03u64 << 56 | 9;
@@ -1136,8 +1262,8 @@ fn edit_last_stroke_cancelled_and_stale_gestures_cannot_mutate_or_cancel_active_
         gesture_id: gid2,
     })
     .unwrap();
-    s.frame(160_000_000, 160_000_000).unwrap();
-    s.frame(180_000_000, 180_000_000).unwrap();
+    live_frame(&mut s, 160_000_000);
+    live_frame(&mut s, 180_000_000);
     assert_eq!(s.engine.live_edit_accepted_brush().map(|b| b.diameter), Some(44.0));
 }
 
@@ -1254,30 +1380,30 @@ fn edit_last_stroke_brush_undo_after_refusal_and_reset_setting_atomic_release() 
         });
         ts += 10_000_000;
     }
-    s.frame(ts, ts).unwrap();
-    s.frame(ts + 16_000_000, ts + 16_000_000).unwrap();
+    live_frame(&mut s, ts);
+    live_frame(&mut s, ts + 16_000_000);
 
     s.dispatch(UiAction::SetToolSetting { id: "count".into(), value: 16.0 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "spacing".into(), value: 0.01 }).unwrap();
-    s.frame(200_000_000, 200_000_000).unwrap();
-    s.frame(220_000_000, 220_000_000).unwrap();
+    live_frame(&mut s, 200_000_000);
+    live_frame(&mut s, 220_000_000);
     let accepted_before = s.engine.live_edit_accepted_brush().unwrap().clone();
 
     s.dispatch(UiAction::SetBrushSize { value: 1.0 }).unwrap();
-    s.frame(260_000_000, 260_000_000).unwrap();
+    live_frame(&mut s, 260_000_000);
     assert_eq!(s.engine.live_edit_accepted_brush().unwrap().diameter, accepted_before.diameter);
 
     let orig_hardness = accepted_before.hardness;
     let next_hardness = if (orig_hardness - 0.35).abs() > 0.1 { 0.35 } else { 0.75 };
     s.dispatch(UiAction::SetToolSetting { id: "hardness".into(), value: next_hardness }).unwrap();
-    s.frame(300_000_000, 300_000_000).unwrap();
-    s.frame(320_000_000, 320_000_000).unwrap();
+    live_frame(&mut s, 300_000_000);
+    live_frame(&mut s, 320_000_000);
     assert!((s.engine.live_edit_accepted_brush().unwrap().hardness - next_hardness).abs() < 1e-4);
 
     s.state.notice = None;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
-    s.frame(340_000_000, 340_000_000).unwrap();
-    s.frame(360_000_000, 360_000_000).unwrap();
+    live_frame(&mut s, 340_000_000);
+    live_frame(&mut s, 360_000_000);
     let after_undo = s.engine.live_edit_accepted_brush().unwrap();
     assert!(
         (after_undo.hardness - orig_hardness).abs() < 1e-4,
@@ -1313,7 +1439,7 @@ fn edit_last_stroke_brush_undo_after_refusal_and_reset_setting_atomic_release() 
     let mut t2 = 80_000_000u64;
     for _ in 0..20 {
         t2 += 16_000_000;
-        s2.frame(t2, t2).unwrap();
+        live_frame(&mut s2, t2);
     }
     assert!(s2.state.notice.is_none(), "ResetSetting must consume one FIFO slot atomically");
     let accepted2 = s2.engine.live_edit_accepted_brush().unwrap();
@@ -1429,11 +1555,11 @@ fn edit_last_stroke_refused_settle_does_not_trap_preset_selection() {
     .unwrap();
     assert!(s.engine.live_edit_settle_pending());
     s.engine.backend_mut().refuse_memory = true;
-    s.frame(100_000_000, 100_000_000).unwrap();
+    live_frame(&mut s, 100_000_000);
     s.engine.backend_mut().refuse_memory = false;
 
     s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
-    s.frame(116_000_000, 116_000_000).unwrap();
+    live_frame(&mut s, 116_000_000);
     assert_eq!(
         s.state.brush.preset,
         DefaultBrushPreset::Pencil as u32,
@@ -1467,8 +1593,8 @@ fn edit_last_stroke_menu_duplicate_and_off_texture_or_type_wait_for_pending_rele
     );
     assert!(s.engine.live_edit_settle_pending());
     s.engine.backend_mut().hold_captures = false;
-    s.frame(100_000_000, 100_000_000).unwrap();
-    s.frame(116_000_000, 116_000_000).unwrap();
+    live_frame(&mut s, 100_000_000);
+    live_frame(&mut s, 116_000_000);
     assert_ne!(s.state.brush.preset, paint_id);
 
     select_dry_paintbrush(&mut s);
@@ -1486,9 +1612,9 @@ fn edit_last_stroke_menu_duplicate_and_off_texture_or_type_wait_for_pending_rele
         "SelectTextureImage while OFF must wait behind a pending live release"
     );
     s.engine.backend_mut().hold_captures = false;
-    s.frame(300_000_000, 300_000_000).unwrap();
-    s.frame(316_000_000, 316_000_000).unwrap();
-    s.frame(332_000_000, 332_000_000).unwrap();
+    live_frame(&mut s, 300_000_000);
+    live_frame(&mut s, 316_000_000);
+    live_frame(&mut s, 332_000_000);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
 
     invoke(&mut s, CommandId::EditLastStroke);
@@ -1506,9 +1632,9 @@ fn edit_last_stroke_menu_duplicate_and_off_texture_or_type_wait_for_pending_rele
         "SetType while OFF must wait behind a pending live release"
     );
     s.engine.backend_mut().hold_captures = false;
-    s.frame(500_000_000, 500_000_000).unwrap();
-    s.frame(516_000_000, 516_000_000).unwrap();
-    s.frame(532_000_000, 532_000_000).unwrap();
+    live_frame(&mut s, 500_000_000);
+    live_frame(&mut s, 516_000_000);
+    live_frame(&mut s, 532_000_000);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
 }
 
@@ -1519,7 +1645,7 @@ fn edit_last_stroke_stale_paired_cancel_stale_context_and_disabled_up_do_not_clo
     draw_live_stroke(&mut s, 10_000_000);
     invoke(&mut s, CommandId::EditLastStroke);
     let mut ts = 60_000_000u64;
-    s.frame(ts, ts).unwrap();
+    live_frame(&mut s, ts);
 
     let origin = s.engine.configured_brush().diameter;
     let ctx = s.state.toolbar_context();
@@ -1555,7 +1681,7 @@ fn edit_last_stroke_stale_paired_cancel_stale_context_and_disabled_up_do_not_clo
     })
     .unwrap();
     ts += 16_000_000;
-    s.frame(ts, ts).unwrap();
+    live_frame(&mut s, ts);
 
     s.dispatch(UiAction::ToolbarEdit {
         context: ctx,
@@ -1648,16 +1774,16 @@ fn edit_last_stroke_redo_of_reset_all_restores_round_tip_over_image_tip() {
     ));
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::ResetAll }).unwrap();
-    s.frame(100_000_000, 100_000_000).unwrap();
-    s.frame(116_000_000, 116_000_000).unwrap();
+    live_frame(&mut s, 100_000_000);
+    live_frame(&mut s, 116_000_000);
     assert_eq!(
         s.engine.live_edit_accepted_brush().unwrap().tip,
         layer_core::BrushTip::AnalyticEllipse
     );
 
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Undo }).unwrap();
-    s.frame(140_000_000, 140_000_000).unwrap();
-    s.frame(156_000_000, 156_000_000).unwrap();
+    live_frame(&mut s, 140_000_000);
+    live_frame(&mut s, 156_000_000);
     assert!(matches!(
         s.engine.live_edit_accepted_brush().unwrap().tip,
         layer_core::BrushTip::Mask(_)
@@ -1665,8 +1791,8 @@ fn edit_last_stroke_redo_of_reset_all_restores_round_tip_over_image_tip() {
 
     s.state.notice = None;
     s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Redo }).unwrap();
-    s.frame(180_000_000, 180_000_000).unwrap();
-    s.frame(196_000_000, 196_000_000).unwrap();
+    live_frame(&mut s, 180_000_000);
+    live_frame(&mut s, 196_000_000);
     assert_eq!(
         s.engine.live_edit_accepted_brush().unwrap().tip,
         layer_core::BrushTip::AnalyticEllipse,

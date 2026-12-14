@@ -857,7 +857,6 @@ impl CommandId {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Mac | Platform::Windows) || platform.web(),
             Self::NewWindow | Self::CloseWindow => platform.native_windows(),
             Self::OneFingerDrag => platform.touch_gestures(),
-            Self::EditLastStroke => !platform.web(),
             _ => true,
         }
     }

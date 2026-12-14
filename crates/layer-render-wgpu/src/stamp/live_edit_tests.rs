@@ -152,12 +152,27 @@ fn push_stroke(
     }
 }
 
+fn pump_live_dabs(engine: &mut CanvasEngine<WgpuRasterizer>) {
+    while let Some(job) = engine.take_live_edit_dab_job() {
+        let id = job.id;
+        let out = job.run();
+        engine.complete_live_edit_dab_job(id, out);
+    }
+}
+
+fn render_live_frame(engine: &mut CanvasEngine<WgpuRasterizer>, now: u64) {
+    pump_live_dabs(engine);
+    engine.render_frame_at(now).unwrap();
+    pump_live_dabs(engine);
+}
+
 fn drive_until_settled(engine: &mut CanvasEngine<WgpuRasterizer>, start_ns: u64) -> u64 {
     let mut now = start_ns;
     let deadline = std::time::Instant::now() + Duration::from_secs(15);
     while std::time::Instant::now() < deadline {
-        engine.render_frame_at(now).unwrap();
+        render_live_frame(engine, now);
         let _ = engine.poll_stamp_publication().unwrap();
+        pump_live_dabs(engine);
         now += 16_000_000;
         let idle = !engine.has_active_stroke()
             && !engine.has_pending_input()
@@ -346,7 +361,7 @@ fn live_edit_settled_tile_parity_rgba8_and_f16() {
             engine.preview_last_stroke(7, LiveBrushEdit::replace(brush_small.clone())),
             LiveEditSubmitResult::Accepted
         );
-        engine.render_frame_at(now).unwrap();
+        render_live_frame(&mut engine, now);
         now += 16_000_000;
         engine.cancel_live_edit_preview(Some(7));
         let _ = drive_until_settled(&mut engine, now);
@@ -431,7 +446,7 @@ fn live_edit_immediate_drag_consecutive_settles_and_gated_cancel() {
         engine.preview_last_stroke(12, LiveBrushEdit::replace(brush_a)),
         LiveEditSubmitResult::Accepted
     );
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     now += 16_000_000;
     engine.cancel_live_edit_preview(Some(12));
     let _ = drive_until_settled(&mut engine, now);
@@ -506,7 +521,7 @@ fn live_edit_per_stroke_grain_seed_locks_across_zoomed_preview_and_settle() {
         engine.preview_last_stroke(21, LiveBrushEdit::replace(brush_b.clone())),
         LiveEditSubmitResult::Accepted
     );
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     let preview_pixels_zoomed = crate::test_support::canonical_pixels(engine.backend_mut());
     now += 16_000_000;
     assert_eq!(
@@ -619,7 +634,7 @@ fn live_edit_preview_displays_intentional_empty_shows_before_and_cancel_restores
         engine.preview_last_stroke(31, LiveBrushEdit::replace(brush_big)),
         LiveEditSubmitResult::Accepted
     );
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     now += 16_000_000;
     let preview_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
     assert_ne!(preview_pixels, original_pixels, "live preview visibly updates canvas");
@@ -629,7 +644,7 @@ fn live_edit_preview_displays_intentional_empty_shows_before_and_cancel_restores
         engine.preview_last_stroke(31, LiveBrushEdit::replace(brush_zero)),
         LiveEditSubmitResult::Accepted
     );
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     now += 16_000_000;
     let empty_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
     assert_eq!(empty_pixels, before_stroke_pixels, "intentional empty preview shows before revision");
@@ -685,14 +700,14 @@ fn live_edit_preview_refusal_on_first_move_preserves_displayed_stroke() {
         engine.preview_last_stroke(41, LiveBrushEdit::replace(giant)),
         LiveEditSubmitResult::Accepted
     );
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     now += 16_000_000;
     let after_refusal_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
     assert_eq!(
         after_refusal_pixels, original_pixels,
         "first-move slot refusal must keep the original stroke displayed"
     );
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     let after_ack_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
     assert_eq!(
         after_ack_pixels, original_pixels,
@@ -740,7 +755,7 @@ fn live_edit_delayed_pan_during_oversized_preview_preserves_displayed_stroke() {
     set_brush_with_contact(&mut engine, small.clone(), 42);
     push_stroke(&mut producer, 610, &[[256.0, 256.0], [256.0, 256.0]]);
     now = drive_until_settled(&mut engine, now);
-    engine.render_frame_at(now).unwrap();
+    render_live_frame(&mut engine, now);
     now += 16_000_000;
     let original_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
     assert_ne!(original_pixels, before_stroke_pixels);

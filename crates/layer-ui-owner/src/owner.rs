@@ -30,7 +30,7 @@ use crate::owner_state::{
 use ctk_runtime::model::{
     Batch, Closing, Coalesce, Demand, Inbox, ModelApp, ModelLoop, ModelMsg, NextWake, Route, coalesce,
 };
-use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate};
+use ctk_runtime::platform::{CONTENT_STAGE, LoopBody, LoopHost, LoopSlot, LoopWaker, Outcome, ShellHandle, ShellJoin, StartGate, WorkerLane};
 use ctk_runtime::state::{ChannelSender, CompMsg, CompSender, Delivery, ShellCmd, SurfaceSize};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::latency_trace::LatencyTrace;
@@ -775,6 +775,7 @@ struct OwnerRuntime {
     filter_previews: FilterPreviewUpload,
     tile_images: crate::tile_images::TileImages,
     requests: HostRequests,
+    live_edit_dabs: LiveEditDabWorker,
     pixel_work: JobLane,
     proof: crate::proof_work::ProofWork,
     waveform: crate::waveform::WaveformUpload,
@@ -801,6 +802,85 @@ struct OwnerRuntime {
     system: Arc<ctk_runtime::services::SystemSettings>,
     #[cfg(any(test, feature = "test-support"))]
     all_stats: Arc<std::sync::Mutex<Vec<Arc<std::sync::Mutex<layer_canvas_host::timing::Stats>>>>>,
+}
+
+struct LiveEditDabWorker {
+    worker: Option<WorkerLane>,
+    owner: OwnerSender,
+    epoch: u64,
+    busy: bool,
+    queued: Option<layer_engine::LiveEditDabJob>,
+}
+
+impl LiveEditDabWorker {
+    fn new(worker: Option<WorkerLane>, owner: OwnerSender) -> Self {
+        Self { worker, owner, epoch: 0, busy: false, queued: None }
+    }
+
+    fn reset_session(&mut self) {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.queued = None;
+    }
+
+    fn pump(&mut self, session: &mut UiSession<RenderWorker>, now_ns: u64) -> UiChange {
+        let Some(worker) = self.worker.as_ref() else {
+            let mut combined = UiChange::default();
+            while let Some(job) = session.take_live_edit_dab_job() {
+                let job_id = job.id;
+                let output = job.run();
+                combined = combined.merged(session.complete_live_edit_dab_job(job_id, output, now_ns));
+            }
+            return combined;
+        };
+        if let Some(job) = session.take_live_edit_dab_job() {
+            self.queued = Some(job);
+        }
+        if self.busy {
+            return UiChange::default();
+        }
+        let Some(job) = self.queued.take() else {
+            return UiChange::default();
+        };
+        let epoch = self.epoch;
+        let job_id = job.id;
+        let Ok(request) = job.encode_request() else {
+            let output = layer_engine::LiveEditDabJob::decode_reply(Err("Encode failed".into()));
+            return session.complete_live_edit_dab_job(job_id, output, now_ns);
+        };
+        self.busy = true;
+        let owner = self.owner.clone();
+        worker.submit(
+            layer_engine::live_edit_dabs_worker_job,
+            request,
+            Box::new(move |outcome| {
+                owner.send(OwnerMsg::LiveEditDabsReady { epoch, job_id, outcome });
+            }),
+        );
+        UiChange::default()
+    }
+
+    fn complete(
+        &mut self,
+        epoch: u64,
+        job_id: u64,
+        outcome: Outcome<Vec<u8>>,
+        session: &mut UiSession<RenderWorker>,
+        now_ns: u64,
+    ) -> UiChange {
+        self.busy = false;
+        let change = if epoch == self.epoch {
+            let reply = match outcome {
+                Outcome::Done(bytes) => Ok(bytes),
+                Outcome::Cancelled => Err("Cancelled".into()),
+                Outcome::Failed(error) => Err(error),
+            };
+            let output = layer_engine::LiveEditDabJob::decode_reply(reply);
+            session.complete_live_edit_dab_job(job_id, output, now_ns)
+        } else {
+            UiChange::default()
+        };
+        change.merged(self.pump(session, now_ns))
+    }
 }
 
 struct OwnerTab<R: CanvasRenderer> {
@@ -2901,7 +2981,23 @@ impl OwnerRuntime {
         .spawn(color, retired)
     }
 
+    fn apply_live_edit_dab_change(&mut self, change: UiChange) {
+        if change.needs_present() {
+            self.needs_present = true;
+        }
+        if change.regions != 0 || change.needs_present() {
+            self.publish_snapshot(change, SnapshotSource::Action);
+        }
+    }
+
+    fn pump_live_edit_dabs(&mut self) {
+        let now_ns = self.now_ns();
+        let change = self.live_edit_dabs.pump(&mut self.session, now_ns);
+        self.apply_live_edit_dab_change(change);
+    }
+
     fn finish_active_session_swap(&mut self) -> Result<(), String> {
+        self.live_edit_dabs.reset_session();
         self.shared.canvas_geometry.register_owner(self.session.renderer_mut().chrome_status().owner());
         self.brush_preview.invalidate();
         self.brush_pad.invalidate();
@@ -3434,6 +3530,12 @@ impl OwnerRuntime {
         let status_lane = init.loop_host.job_lane("capy-status")?;
         let requests = HostRequests::new(init.loop_host.as_ref(), file_work.clone(), owner_tx.clone(), comp_tx.clone(), init.services.clone(),
             init.platform.clone())?;
+        let live_edit_worker = if cfg!(target_arch = "wasm32") {
+            init.loop_host.worker_lane("capy-live-edit").ok()
+        } else {
+            None
+        };
+        let live_edit_dabs = LiveEditDabWorker::new(live_edit_worker, owner_tx.clone());
         let (order_services, order_owner) = (init.services.clone(), owner_tx.clone());
         status_lane.request(|| false, move || order_services.window_control_order(), move |order| {
             if let Outcome::Done(Some(order)) = order { order_owner.send(OwnerMsg::WindowControlOrder(order)); }
@@ -3503,6 +3605,7 @@ impl OwnerRuntime {
             proof: crate::proof_work::ProofWork::new(pixel_work.clone(), owner_tx.clone(),
                 init.services.storage_roots().ok().flatten().map(|roots| roots.color_profiles())),
             requests,
+            live_edit_dabs,
             pixel_work,
             waveform: crate::waveform::WaveformUpload::new(owner_tx.clone()),
             navigator: NavigatorRequest::default(),
@@ -3844,6 +3947,17 @@ impl OwnerLoopState {
             }
             OwnerMsg::DispatchProofAsync { action, seq, accepted_ns } => {
                 self.rt.handle_dispatch_proof_async(action, seq, accepted_ns);
+            }
+            OwnerMsg::LiveEditDabsReady { epoch, job_id, outcome } => {
+                let now_ns = self.rt.now_ns();
+                let change = self.rt.live_edit_dabs.complete(
+                    epoch,
+                    job_id,
+                    outcome,
+                    &mut self.rt.session,
+                    now_ns,
+                );
+                self.rt.apply_live_edit_dab_change(change);
             }
             OwnerMsg::HostCompleted(completion) => {
                 match self.rt.requests.complete(&mut self.rt.drawing_tabs, &mut self.rt.session, completion) {
@@ -4269,6 +4383,7 @@ impl OwnerLoopState {
             ctk_runtime::platform::report_error(format_args!("capy-owner render_frame error: {err}"));
             FrameOutcome::Skipped
         });
+        self.rt.pump_live_edit_dabs();
         self.rt.maybe_emit_launch_probe();
         self.rt.maybe_complete_document_frame();
         self.rt.maybe_reveal_gallery_canvas();
@@ -4352,6 +4467,7 @@ impl OwnerLoopState {
             }
         }
         self.rt.flush_batch_snapshot();
+        self.rt.pump_live_edit_dabs();
         if inbox.has_carried() {
             inbox.wake();
         }
@@ -4438,6 +4554,7 @@ impl ModelApp for OwnerLoopState {
 
     fn after_messages(&mut self) {
         self.rt.flush_batch_snapshot();
+        self.rt.pump_live_edit_dabs();
         self.rt.publish_language();
         self.rt.receive_canvas_replies();
         if (self.rt.session.renderer_mut().display_headroom - self.rt.snapshot.display_headroom).abs() > 1e-4
@@ -11182,5 +11299,38 @@ mod tests {
             64.0,
             "drain_post_render_batch must return immediately when inbox already has carried messages"
         );
+    }
+
+    #[test]
+    fn live_edit_dab_worker_runs_off_thread_and_drops_stale_epoch_replies() {
+        let host = ctk_runtime::platform::ThreadLoopHost::default();
+        let lane = host.worker_lane("test-live-edit").unwrap();
+        let main_thread = std::thread::current().id();
+        let (tid_tx, tid_rx) = std::sync::mpsc::channel();
+        lane.submit(
+            layer_engine::live_edit_dabs_worker_job,
+            Vec::new(),
+            Box::new(move |outcome| {
+                let _ = tid_tx.send((std::thread::current().id(), outcome));
+            }),
+        );
+        let (worker_tid, outcome) = tid_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("worker reply");
+        assert_ne!(worker_tid, main_thread);
+        assert!(matches!(outcome, Outcome::Failed(_)));
+
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        owner.send(OwnerMsg::LiveEditDabsReady {
+            epoch: u64::MAX,
+            job_id: 1,
+            outcome: Outcome::Failed("stale".into()),
+        });
+        owner.turn();
+        assert_eq!(owner.host_error(), None);
     }
 }

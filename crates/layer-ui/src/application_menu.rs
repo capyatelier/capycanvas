@@ -415,21 +415,19 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Ios, Platform::Mac, Platform::Windows] {
             let session = session(platform);
             let edit = session.application_menu(ApplicationMenu::Edit);
-            let expected_edit = if platform.web() { 18 } else { 19 };
-            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), expected_edit);
+            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 19);
             assert_eq!(edit.sections[0].iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
                 [CommandId::Undo, CommandId::Redo].map(|command| Some(UiAction::Invoke { command })));
             let mut commands = Vec::new();
             check(&session, &edit.sections, &mut commands);
             assert!(commands.contains(&CommandId::FlatAllAreas));
-            assert_eq!(commands.contains(&CommandId::EditLastStroke), !platform.web());
+            assert!(commands.contains(&CommandId::EditLastStroke));
             for command in [CommandId::ClearLayer, CommandId::RasterizeSource, CommandId::DiscardPaintEdits, CommandId::AssignProfile, CommandId::ConvertColorSpace, CommandId::ChangeBitDepth] {
                 assert!(!commands.contains(&command), "{platform:?}: {command:?} belongs outside Edit");
             }
             assert!(commands.contains(&CommandId::SimplifyPaths));
             check(&session, &session.application_menu(ApplicationMenu::Image).sections, &mut commands);
-            let expected_total = if platform.web() { 47 } else { 48 };
-            assert_eq!(commands.len(), expected_total, "{platform:?}: all remaining Edit/Image commands survive exactly once");
+            assert_eq!(commands.len(), 48, "{platform:?}: all remaining Edit/Image commands survive exactly once");
         }
     }
 

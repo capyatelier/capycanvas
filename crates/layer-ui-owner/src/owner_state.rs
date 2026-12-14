@@ -122,6 +122,11 @@ pub enum OwnerMsg {
         seq: u64,
         accepted_ns: u64,
     },
+    LiveEditDabsReady {
+        epoch: u64,
+        job_id: u64,
+        outcome: ctk_runtime::platform::Outcome<Vec<u8>>,
+    },
     ProofPrepared(Box<PreparedProof>),
     ProofUploaded { owner: u64, serial: u64, result: Result<(), String> },
     RequestThumbnails(Vec<(u64, u64, bool)>),
