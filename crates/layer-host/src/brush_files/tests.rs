@@ -453,24 +453,13 @@ fn sut_image_tip_nearly_as_large_as_the_file_keeps_its_image() {
     assert!(!read.notes.contains(&BrushImportNote::SutMissingMaterials));
 }
 
-fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables: usize) -> Vec<u8> {
-    use layer_psd::clip::test_support::{make_block_stream, make_offscreen_attr};
-    let grid_w = width.div_ceil(256);
-    let tiles: Vec<_> = (0..grid_w as usize).map(|tile| {
-        let mut planes = vec![0u8; 2 * 256 * 256];
-        for y in 0..inked_rows {
-            let inked = (width as usize - tile * 256).min(256);
-            planes[y * 256..y * 256 + inked].fill(255);
-        }
-        Some(psd_format::compression::zip_compress(&planes))
-    }).collect();
-    let attribute = make_offscreen_attr(width, height, grid_w, height.div_ceil(256), false, 1, 1, false);
+fn c2f_offscreen_layer(filler_tables: usize, attribute: Vec<u8>, tiles: &[Option<Vec<u8>>]) -> Vec<u8> {
     let names: Vec<_> = (0..filler_tables).map(|n| format!("Meta{n}")).collect();
     let mut tables: Vec<_> = names.iter().map(|name| (name.as_str(), "", (0..1200).map(|n| vec![SqlValue::Int(n)]).collect())).collect();
     tables.push((
         "Offscreen",
         "CREATE TABLE Offscreen(_PW_ID INTEGER PRIMARY KEY, Attribute BLOB, BlockData BLOB)",
-        vec![vec![SqlValue::Int(1), SqlValue::Blob(attribute), SqlValue::Blob(make_block_stream(&tiles, true))]],
+        vec![vec![SqlValue::Int(1), SqlValue::Blob(attribute), SqlValue::Blob(layer_psd::clip::test_support::make_block_stream(tiles, true))]],
     ));
     let mut database = test_database(&tables);
     database[..5120].fill(0xA5);
@@ -485,6 +474,26 @@ fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables
         &chunk(b"dATA", &[&[0, 0][..], &database[5120..]].concat()),
         &chunk(b"TAIL", &[]),
     ].concat()
+}
+
+fn clip_layer_with_extent(width: u32, height: u32) -> Vec<u8> {
+    let tile = psd_format::compression::zip_compress(&vec![0u8; 2 * 256 * 256]);
+    let attribute = layer_psd::clip::test_support::make_offscreen_attr(width, height, 1, 1, false, 1, 1, false);
+    c2f_offscreen_layer(0, attribute, &[Some(tile)])
+}
+
+fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables: usize) -> Vec<u8> {
+    let grid_w = width.div_ceil(256);
+    let tiles: Vec<_> = (0..grid_w as usize).map(|tile| {
+        let mut planes = vec![0u8; 2 * 256 * 256];
+        for y in 0..inked_rows {
+            let inked = (width as usize - tile * 256).min(256);
+            planes[y * 256..y * 256 + inked].fill(255);
+        }
+        Some(psd_format::compression::zip_compress(&planes))
+    }).collect();
+    let attribute = layer_psd::clip::test_support::make_offscreen_attr(width, height, grid_w, height.div_ceil(256), false, 1, 1, false);
+    c2f_offscreen_layer(filler_tables, attribute, &tiles)
 }
 
 fn sut_with_material(layer: &[u8], texture: bool) -> Vec<u8> {
@@ -568,6 +577,13 @@ fn clip_studio_materials_with_a_damaged_chunk_keep_their_preview() {
     let mut layer = clip_material_layer(300, 200, 100, 0);
     let width_at = layer.windows(4).position(|w| w == 300u32.to_be_bytes()).unwrap();
     layer[width_at + 3] = 40;
+    let (side, _, preview) = imported_tip(&sut_with_material(&layer, false), &mut BrushJobBudget::for_process());
+    assert_eq!((side, preview), (16, true));
+}
+
+#[test]
+fn clip_studio_oversized_layer_dimensions_fall_back_to_preview() {
+    let layer = clip_layer_with_extent(2_000_000_433, 3_074_456_680);
     let (side, _, preview) = imported_tip(&sut_with_material(&layer, false), &mut BrushJobBudget::for_process());
     assert_eq!((side, preview), (16, true));
 }

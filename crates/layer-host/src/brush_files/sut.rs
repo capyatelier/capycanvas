@@ -356,7 +356,7 @@ fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenA
 }
 
 fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<u32>, Option<InkImage>) {
-    let working = 3 * layer.len() as u64 + MATERIAL_SCRATCH;
+    let working = (layer.len() as u64).saturating_mul(3).saturating_add(MATERIAL_SCRATCH);
     let Some(bytes) = (working <= headroom).then(|| c2f_database(layer)).flatten() else { return (None, None) };
     let Some(db) = sqlite::open_without_header(&bytes) else { return (None, None) };
     let mut best: Option<((usize, u64), Vec<Value>)> = None;
@@ -366,7 +366,9 @@ fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<u32
     });
     let Some((attr, blocks)) = best.as_ref().and_then(|(_, row)| offscreen(row, cancelled)) else { return (None, None) };
     let pixels = u64::from(attr.width) * u64::from(attr.height);
-    let Some(packing) = packing(&attr, false, true).filter(|_| working + 3 * pixels <= headroom) else { return (Some(attr.width), None) };
+    let fits = usize::try_from(pixels).is_ok()
+        && pixels.checked_mul(3).and_then(|n| working.checked_add(n)).is_some_and(|n| n <= headroom);
+    let Some(packing) = packing(&attr, false, true).filter(|_| fits) else { return (Some(attr.width), None) };
     let mut ink = Ink::filled(pixels as usize, if packing == Packing::Ink { 0 } else { attr.default_fill }, attr.default_fill);
     let stride = attr.width as usize;
     let decoded = decode_clip_tiles(&attr, &blocks, packing, cancelled, |x, y, cols, rows, planes| {
