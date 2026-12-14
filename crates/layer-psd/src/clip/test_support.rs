@@ -81,6 +81,10 @@ pub fn make_block_stream(blocks: &[Option<Vec<u8>>], with_status_and_checksum: b
 }
 
 pub fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
+    rgba_png(width, height, &vec![rgba; (width * height) as usize])
+}
+
+pub fn rgba_png(width: u32, height: u32, pixels: &[[u8; 4]]) -> Vec<u8> {
     use psd_format::compression::zip_compress;
 
     fn png_chunk(tag: &[u8; 4], data: &[u8]) -> Vec<u8> {
@@ -103,11 +107,11 @@ pub fn solid_png(width: u32, height: u32, rgba: [u8; 4]) -> Vec<u8> {
     ihdr.extend_from_slice(&width.to_be_bytes());
     ihdr.extend_from_slice(&height.to_be_bytes());
     ihdr.extend_from_slice(&[8, 6, 0, 0, 0]);
-    let mut scanline = Vec::with_capacity(1 + width as usize * 4);
-    scanline.push(0);
-    for _ in 0..width { scanline.extend_from_slice(&rgba); }
-    let mut raw_png = Vec::with_capacity(height as usize * scanline.len());
-    for _ in 0..height { raw_png.extend_from_slice(&scanline); }
+    let mut raw_png = Vec::with_capacity(height as usize * (1 + width as usize * 4));
+    for row in pixels.chunks_exact(width as usize) {
+        raw_png.push(0);
+        raw_png.extend(row.iter().flatten());
+    }
     let mut png = vec![137, 80, 78, 71, 13, 10, 26, 10];
     png.extend_from_slice(&png_chunk(b"IHDR", &ihdr));
     png.extend_from_slice(&png_chunk(b"IDAT", &zip_compress(&raw_png)));

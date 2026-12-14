@@ -197,11 +197,7 @@ pub fn import_procreate_flattened_image_from_seekable<R: Read + Seek>(
 fn flattened_image(input: &mut (impl Read + Seek), limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {
     check_cancelled(cancelled)?;
     let package = Package::open(input, limits)?;
-    let canvas = map::read_canvas(&package, input)?;
-    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
-    let png = package.read_named(input, THUMBNAIL_MEMBER, usize::try_from(budget).unwrap_or(usize::MAX))?.ok_or(PsdImportError::NoMergedImage)?;
-    let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
-    crate::clip::map::saved_composite_from_png(png, width, height, limits, cancelled)
+    map::saved_image(&package, input, limits, cancelled)
 }
 
 pub fn read_procreate_thumbnail<R: Read + Seek>(reader: &mut R, budget: u64, cancelled: &AtomicBool) -> Result<Vec<u8>, PsdImportError> {

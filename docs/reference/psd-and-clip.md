@@ -144,8 +144,10 @@ through the `layer-psd` importer, limits and cancellation path.
   pixels and report under Converted, named after their text when unnamed.
 - **Extras.** Animation, drawing guides and a reference layer count in the
   report's extras line; frames stay layers. The timelapse video is ignored.
-- **Preview image.** `QuickLook/Thumbnail.png` scales to the canvas as the
-  file's saved composite.
+- **Preview image.** The root `composite` tiles, turned and mirrored like the
+  layers, are the file's saved composite in the canvas colour profile. When
+  they are absent or a tile won't decode, `QuickLook/Thumbnail.png` scales to
+  the canvas instead. Gallery tiles always use the thumbnail.
 
 ## Import report categories
 

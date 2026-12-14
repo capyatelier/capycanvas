@@ -879,12 +879,19 @@ fn sample_bilinear(rgba: &[u8], sw: usize, y_tap: (usize, usize, f64), x: usize,
     let max_sx = sw - 1;
     let fx = ((x as f64 + 0.5) * (sw as f64) / tw_f - 0.5).clamp(0.0, max_sx as f64);
     let (x0, x1, wx) = (fx.floor() as usize, (fx.floor() as usize + 1).min(max_sx), fx - fx.floor());
-    let (i00, i10, i01, i11) = ((y0 * sw + x0) * 4, (y0 * sw + x1) * 4, (y1 * sw + x0) * 4, (y1 * sw + x1) * 4);
-    let mut px = [0u8; 4];
-    for c in 0..4 {
-        let top = f64::from(rgba[i00 + c]) * (1.0 - wx) + f64::from(rgba[i10 + c]) * wx;
-        let bot = f64::from(rgba[i01 + c]) * (1.0 - wx) + f64::from(rgba[i11 + c]) * wx;
-        px[c] = (top * (1.0 - wy) + bot * wy).round().clamp(0.0, 255.0) as u8;
+    let taps = [(y0 * sw + x0) * 4, (y0 * sw + x1) * 4, (y1 * sw + x0) * 4, (y1 * sw + x1) * 4];
+    let lerp = |v: [f64; 4]| (v[0] * (1.0 - wx) + v[1] * wx) * (1.0 - wy) + (v[2] * (1.0 - wx) + v[3] * wx) * wy;
+    let alphas = taps.map(|i| f64::from(rgba[i + 3]));
+    let alpha = lerp(alphas);
+    let even = alphas.iter().all(|&a| a == alphas[0]);
+    let mut px = [0, 0, 0, alpha.round().clamp(0.0, 255.0) as u8];
+    for c in 0..3 {
+        let value = match (even, alpha > 0.0) {
+            (true, _) => lerp(taps.map(|i| f64::from(rgba[i + c]))),
+            (false, true) => lerp(taps.map(|i| f64::from(rgba[i + c]) * f64::from(rgba[i + 3]))) / alpha,
+            (false, false) => 0.0,
+        };
+        px[c] = value.round().clamp(0.0, 255.0) as u8;
     }
     px
 }

@@ -34,7 +34,10 @@ pub struct TestDocument {
     pub objects: Vec<(&'static str, Vec<(&'static str, Value)>)>,
     pub items: Vec<TestItem>,
     pub thumbnail: Option<Vec<u8>>,
+    pub composite: Option<Vec<TestTile>>,
 }
+
+pub const COMPOSITE_UUID: &str = "C0000000-0000-0000-0000-000000000001";
 
 pub fn layer(uuid: &str, name: &str, tiles: Vec<TestTile>) -> TestLayer {
     TestLayer { uuid: uuid.into(), name: name.into(), tiles, fields: Vec::new(), mask: None, text: None }
@@ -167,6 +170,11 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     for (key, object) in &doc.objects {
         fields.push((key, b.object(&["NSObject"], object.clone())));
     }
+    if let Some(tiles) = &doc.composite {
+        tile_members(COMPOSITE_UUID, tiles, doc.codec, &mut members);
+        let composite = vec![("UUID", b.string(COMPOSITE_UUID)), ("type", Value::Int(1))];
+        fields.push(("composite", b.object(&["SilicaLayer", "NSObject"], composite)));
+    }
     let root = b.object(&["SilicaDocument", "NSObject"], fields);
     members.push(("Document.archive".into(), b.finish_version(root, 100_000)));
     if let Some(png) = &doc.thumbnail {
@@ -188,5 +196,6 @@ pub fn test_procreate_sample() -> Vec<u8> {
         objects: Vec::new(),
         items: vec![TestItem::Layer(ink), TestItem::Layer(title)],
         thumbnail: Some(crate::clip::test_support::solid_png(16, 16, [30, 140, 220, 255])),
+        composite: None,
     })
 }

@@ -4,7 +4,7 @@ use super::{
     tiles::{Orientation, decode_apple_lz4},
 };
 use crate::{
-    PsdImportError, PsdImportLimits, ReportKind, SubstitutedBlend, import_psd_bytes, import_psd_flattened_image,
+    PsdImportError, PsdImportLimits, ReportKind, SavedComposite, SubstitutedBlend, import_psd_bytes, import_psd_flattened_image,
     import_psd_flattened_image_from_reader, plist::Value, tests::sample_paint_rgba,
 };
 use layer_core::{LayerBlend, Occurrence, authored::{Attachment, OccurrenceContent}, color::RgbSpace};
@@ -23,7 +23,39 @@ fn occurrence<'a>(outcome: &'a crate::PsdImportOutcome, name: &str) -> &'a Occur
 }
 
 fn doc(size: (u32, u32), codec: TestCodec, items: Vec<TestItem>) -> TestDocument {
-    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None }
+    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None }
+}
+
+fn place(bytes: &[u8]) -> Result<SavedComposite, PsdImportError> {
+    let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
+    let saved = import_psd_flattened_image(bytes, &limits, &cancel)?;
+    let from_reader = import_psd_flattened_image_from_reader(&mut std::io::Cursor::new(bytes), &limits, &cancel)?;
+    assert_eq!(saved.image.extent, from_reader.image.extent);
+    assert_eq!(saved_rgba(&saved, 0, 0), saved_rgba(&from_reader, 0, 0));
+    Ok(saved)
+}
+
+fn saved_rgba(saved: &SavedComposite, x: u32, y: u32) -> [u8; 4] {
+    let mut row = vec![0u8; saved.image.row_bytes()];
+    saved.image.rows().read(y, &mut row).unwrap();
+    let at = x as usize * 4;
+    [row[at], row[at + 1], row[at + 2], row[at + 3]]
+}
+
+fn near(actual: [u8; 4], expected: [u8; 4]) -> bool {
+    actual.iter().zip(expected).all(|(&a, e)| a.abs_diff(e) <= 1)
+}
+
+const THUMBNAIL_BLUE: [u8; 4] = [30, 140, 220, 255];
+
+fn detailed_composite() -> Vec<TestTile> {
+    vec![
+        gradient_tile(0, 0, (16, 16)),
+        gradient_tile(1, 0, (16, 16)),
+        solid_tile(2, 0, (8, 16), [64, 32, 0, 128]),
+        gradient_tile(0, 1, (16, 8)),
+        gradient_tile(2, 1, (8, 8)),
+    ]
 }
 
 fn gradient_tile(col: u32, row: u32, (w, h): (u32, u32)) -> TestTile {
@@ -155,8 +187,15 @@ fn orientation_turns_and_flips_place_the_stored_canvas_upright() {
 fn a_display_p3_canvas_imports_in_display_p3() {
     let mut document = doc((8, 8), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [255, 0, 0, 255])]))]);
     document.objects = vec![("colorProfile", vec![("SiColorProfileArchiveICCNameKey", Value::String("Display P3".into()))])];
-    let outcome = import(&procreate_file(&document));
+    document.composite = Some(vec![solid_tile(0, 0, (8, 8), [255, 0, 0, 255])]);
+    document.thumbnail = Some(crate::clip::test_support::solid_png(8, 8, [255, 0, 0, 255]));
+    let bytes = procreate_file(&document);
+    let outcome = import(&bytes);
     assert_eq!(outcome.document.composition().color.space, RgbSpace::DisplayP3);
+    for saved in [place(&bytes).unwrap(), outcome.saved_composite.unwrap()] {
+        assert_eq!(saved.color.space, RgbSpace::DisplayP3);
+        assert_eq!(saved_rgba(&saved, 4, 4), [255, 0, 0, 255]);
+    }
 }
 
 #[test]
@@ -170,6 +209,118 @@ fn the_saved_thumbnail_is_the_flattened_image_at_canvas_size() {
     assert_eq!(from_reader.image.extent, [16, 16]);
     let png = super::read_procreate_thumbnail(&mut std::io::Cursor::new(&bytes), 1 << 20, &AtomicBool::new(false)).unwrap();
     assert!(png.starts_with(b"\x89PNG"));
+}
+
+#[test]
+fn the_saved_image_comes_from_the_full_size_composite_not_the_thumbnail() {
+    for codec in [TestCodec::Lzo, TestCodec::Lz4] {
+        let mut document = doc((40, 24), codec, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [0, 0, 0, 255])]))]);
+        document.thumbnail = Some(crate::clip::test_support::solid_png(20, 12, THUMBNAIL_BLUE));
+        document.composite = Some(detailed_composite());
+        let bytes = procreate_file(&document);
+        let outcome = import(&bytes);
+        assert!(outcome.report.has_saved_composite);
+        for saved in [place(&bytes).unwrap(), outcome.saved_composite.unwrap()] {
+            assert_eq!(saved.image.extent, [40, 24]);
+            assert_eq!(saved_rgba(&saved, 0, 23), [0, 0, 0, 255], "{codec:?}");
+            assert_eq!(saved_rgba(&saved, 15, 8), [75, 75, 0, 255], "{codec:?}");
+            assert_eq!(saved_rgba(&saved, 16, 8), [80, 75, 0, 255], "{codec:?}");
+            assert_eq!(saved_rgba(&saved, 39, 0), [195, 115, 0, 255], "{codec:?}");
+            assert!(near(saved_rgba(&saved, 36, 12), [128, 64, 0, 128]), "{codec:?}: {:?}", saved_rgba(&saved, 36, 12));
+            assert_eq!(saved_rgba(&saved, 20, 4)[3], 0, "{codec:?}");
+        }
+    }
+}
+
+#[test]
+fn place_reads_the_composite_when_the_thumbnail_is_missing() {
+    let mut document = doc((8, 8), TestCodec::Lz4, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]))]);
+    document.composite = Some(vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
+    let bytes = procreate_file(&document);
+    let saved = place(&bytes).unwrap();
+    assert_eq!(saved.image.extent, [8, 8]);
+    assert_eq!(saved_rgba(&saved, 7, 7), [10, 200, 60, 255]);
+    assert!(import(&bytes).report.has_saved_composite);
+}
+
+#[test]
+fn the_thumbnail_stands_in_only_when_the_composite_is_missing_or_unreadable() {
+    let green = [10, 200, 60, 255];
+    let damaged = vec![solid_tile(0, 0, (8, 16), green), TestTile { col: 0, row: 1, stored: vec![1, 2, 3] }];
+    for (composite, expected) in [
+        (Some(vec![solid_tile(0, 0, (8, 16), green), solid_tile(0, 1, (8, 4), green)]), green),
+        (None, THUMBNAIL_BLUE),
+        (Some(damaged), THUMBNAIL_BLUE),
+    ] {
+        let mut document = doc((8, 20), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 16), [0, 0, 0, 255])]))]);
+        document.thumbnail = Some(crate::clip::test_support::solid_png(4, 10, THUMBNAIL_BLUE));
+        let fallback = expected == THUMBNAIL_BLUE;
+        document.composite = composite;
+        let bytes = procreate_file(&document);
+        let saved = place(&bytes).unwrap();
+        assert_eq!((saved_rgba(&saved, 0, 0), saved_rgba(&saved, 7, 19)), (expected, expected), "fallback {fallback}");
+        let layered = import(&bytes).saved_composite.unwrap();
+        assert_eq!((saved_rgba(&layered, 0, 0), saved_rgba(&layered, 7, 19)), (expected, expected), "fallback {fallback}");
+        document.thumbnail = None;
+        let without_thumbnail = procreate_file(&document);
+        assert_eq!(place(&without_thumbnail).is_ok(), !fallback);
+    }
+}
+
+#[test]
+fn an_enlarged_thumbnail_blends_colour_by_coverage_without_dark_fringes() {
+    let mut document = doc((3, 1), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (3, 1), [255, 0, 0, 255])]))]);
+    document.thumbnail = Some(crate::clip::test_support::rgba_png(2, 1, &[[255, 0, 0, 255], [0, 0, 0, 0]]));
+    let bytes = procreate_file(&document);
+    for saved in [place(&bytes).unwrap(), import(&bytes).saved_composite.unwrap()] {
+        assert_eq!(saved_rgba(&saved, 0, 0), [255, 0, 0, 255]);
+        assert!(near(saved_rgba(&saved, 1, 0), [255, 0, 0, 128]), "{:?}", saved_rgba(&saved, 1, 0));
+        assert_eq!(saved_rgba(&saved, 2, 0)[3], 0);
+    }
+}
+
+#[test]
+fn the_composite_turns_and_flips_with_the_layers() {
+    for (orientation, flip_x, flip_y) in [(1, false, false), (2, false, false), (3, false, false), (4, false, false), (1, true, false), (3, true, false), (4, true, true)] {
+        let mut document = doc((32, 16), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![gradient_tile(0, 0, (16, 16))]))]);
+        document.fields = vec![("orientation", Value::Int(orientation)), ("flippedHorizontally", Value::Bool(flip_x)), ("flippedVertically", Value::Bool(flip_y))];
+        document.composite = Some(vec![gradient_tile(0, 0, (16, 16))]);
+        let bytes = procreate_file(&document);
+        let outcome = import(&bytes);
+        let ink = occurrence(&outcome, "Ink");
+        let [w, h] = outcome.document.composition().size;
+        for saved in [place(&bytes).unwrap(), outcome.saved_composite.clone().unwrap()] {
+            assert_eq!(saved.image.extent, [w, h]);
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1), (3, 9), (12, 5), (5, 12)] {
+                let painted = sample_paint_rgba(&outcome.document, ink, i64::from(x), i64::from(y));
+                let shown = saved_rgba(&saved, x, y);
+                let label = format!("orientation {orientation} flips {flip_x}/{flip_y} at ({x}, {y})");
+                if painted[3] == 0 { assert_eq!(shown[3], 0, "{label}") } else { assert_eq!(shown, painted, "{label}") }
+            }
+        }
+    }
+}
+
+#[test]
+fn darken_saved_as_19_or_34_stays_darken_and_newer_blend_keys_win() {
+    let cases = [
+        ("Shade", vec![("extendedBlend2", Value::Int(19)), ("extendedBlend", Value::Int(19)), ("blend", Value::Int(19))], LayerBlend::Darken),
+        ("Old darken", vec![("blend", Value::Int(19))], LayerBlend::Darken),
+        ("New darken", vec![("extendedBlend2", Value::Int(34)), ("blend", Value::Int(19))], LayerBlend::Darken),
+        ("Newest key wins", vec![("extendedBlend2", Value::Int(1)), ("extendedBlend", Value::Int(2)), ("blend", Value::Int(19))], LayerBlend::Multiply),
+        ("Extended key wins", vec![("extendedBlend", Value::Int(2)), ("blend", Value::Int(19))], LayerBlend::Screen),
+        ("Explicit normal", vec![("extendedBlend2", Value::Int(0)), ("blend", Value::Int(19))], LayerBlend::Normal),
+    ];
+    let items = cases.iter().enumerate().map(|(i, (name, fields, _))| {
+        let mut l = layer(&format!("B0000000-0000-0000-0000-{i:012}"), name, vec![solid_tile(0, 0, (8, 8), [40, 40, 40, 255])]);
+        l.fields = fields.clone();
+        TestItem::Layer(l)
+    }).collect();
+    let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, items)));
+    for (name, _, blend) in &cases {
+        assert_eq!(occurrence(&outcome, name).blend, *blend, "{name}");
+    }
+    assert!(!outcome.report.items.iter().any(|item| matches!(item.kind, ReportKind::BlendModeSubstituted { .. })), "{:?}", outcome.report.items);
 }
 
 #[test]

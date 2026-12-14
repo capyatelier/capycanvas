@@ -1,13 +1,16 @@
 use crate::{
-    clip::{map::{ClipLayerExtra, decode_preview_to_planes}, tiles::ClipAdmission},
+    clip::{map::{ClipLayerExtra, decode_preview_to_planes, saved_composite_from_png}, tiles::ClipAdmission},
+    color::PsdColorPlan,
     error::PsdImportError,
     import::SkippedResourceExtras,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header},
+    pixels::decode_saved_composite,
     plist::{KeyedArchive, KeyedObject},
     procreate::{
         ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES, Package, THUMBNAIL_MEMBER, damaged,
-        tiles::{Canvas, DecodedLayer, Orientation, Plane, TileEntry, decode_layer, decode_tile, empty_channels},
+        tiles::{Canvas, DecodedLayer, Orientation, Plane, TileEntry, decode_composite, decode_layer, decode_tile, empty_channels},
     },
+    report::SavedComposite,
 };
 use layer_core::color::{ColorProfile, RgbSpace};
 use psd_format::{
@@ -51,11 +54,6 @@ fn canvas_of(root: &KeyedObject<'_>) -> Result<Canvas, PsdImportError> {
     Ok(Canvas { width, height, tile, orientation })
 }
 
-pub(crate) fn read_canvas(package: &Package, input: &mut (impl Read + Seek)) -> Result<Canvas, PsdImportError> {
-    let archive = read_archive(package, input)?;
-    canvas_of(&archive.root().ok_or_else(|| damaged("document"))?)
-}
-
 fn rgb_header(width: u32, height: u32, channels: u16) -> Header {
     Header { version: Version::Psb, reserved: [0; 6], channels, height, width, depth: 8, color_mode: ColorMode::Rgb }
 }
@@ -89,13 +87,7 @@ fn opacity_byte(value: Option<f64>) -> u8 {
 }
 
 pub fn map_blend(item: &KeyedObject<'_>) -> BlendMode {
-    match item.int("extendedBlend2") {
-        Some(mode) => blend_from_number(mode, true),
-        None => blend_from_number(item.int("extendedBlend").or_else(|| item.int("blend")).unwrap_or(0), false),
-    }
-}
-
-fn blend_from_number(mode: i64, extended2: bool) -> BlendMode {
+    let mode = item.int("extendedBlend2").or_else(|| item.int("extendedBlend")).or_else(|| item.int("blend")).unwrap_or(0);
     match mode {
         0 => BlendMode::Normal,
         1 => BlendMode::Multiply,
@@ -115,7 +107,7 @@ fn blend_from_number(mode: i64, extended2: bool) -> BlendMode {
         15 => BlendMode::Hue,
         16 => BlendMode::Saturation,
         17 => BlendMode::SoftLight,
-        19 if !extended2 => BlendMode::Darken,
+        19 | 34 => BlendMode::Darken,
         20 => BlendMode::HardMix,
         21 => BlendMode::VividLight,
         22 => BlendMode::LinearLight,
@@ -123,9 +115,27 @@ fn blend_from_number(mode: i64, extended2: bool) -> BlendMode {
         24 => BlendMode::LighterColor,
         25 => BlendMode::DarkerColor,
         26 => BlendMode::Divide,
-        34 => BlendMode::Darken,
         _ => BlendMode::Unknown(*b"pcr?"),
     }
+}
+
+fn read_tile(package: &Package, input: &mut (impl Read + Seek), canvas: &Canvas, bpp: usize, entry: &TileEntry, admission: &mut ClipAdmission) -> Result<Option<Vec<u8>>, PsdImportError> {
+    let tile = canvas.tile as usize;
+    let raw = tile * tile * bpp;
+    let packed_len = package.member_length(entry.member);
+    admission.check_working(packed_len.saturating_add(raw as u64).saturating_mul(2))?;
+    let Ok(packed) = package.read_member(input, entry.member, raw.saturating_mul(2).max(1 << 20)) else { return Ok(None) };
+    let (cols, rows) = (canvas.width.saturating_sub(entry.col * canvas.tile).min(canvas.tile), canvas.height.saturating_sub(entry.row * canvas.tile).min(canvas.tile));
+    Ok(decode_tile(&packed, entry.codec, cols as usize * rows as usize * bpp))
+}
+
+fn composite_planes(
+    package: &Package, input: &mut (impl Read + Seek), root: &KeyedObject<'_>, canvas: &Canvas,
+    admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<Option<(Vec<u8>, bool)>, PsdImportError> {
+    let Some(tiles) = root.object("composite").and_then(|c| c.string("UUID")).and_then(|uuid| package.tiles.get(&uuid)) else { return Ok(None) };
+    let mut read = |entry: &TileEntry, admission: &mut ClipAdmission| read_tile(package, input, canvas, 4, entry, admission);
+    decode_composite(canvas, tiles, &mut read, admission, cancelled)
 }
 
 struct Builder<'a, R> {
@@ -157,15 +167,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         };
         let (package, input, canvas) = (self.package, &mut *self.input, self.canvas);
         let bpp = match plane { Plane::Color => 4, Plane::Mask => 1 };
-        let mut read = |entry: &TileEntry, admission: &mut ClipAdmission| -> Result<Option<Vec<u8>>, PsdImportError> {
-            let tile = canvas.tile as usize;
-            let raw = tile * tile * bpp;
-            let packed_len = package.member_length(entry.member);
-            admission.check_working(packed_len.saturating_add(raw as u64).saturating_mul(2))?;
-            let Ok(packed) = package.read_member(input, entry.member, raw.saturating_mul(2).max(1 << 20)) else { return Ok(None) };
-            let (cols, rows) = (canvas.width.saturating_sub(entry.col * canvas.tile).min(canvas.tile), canvas.height.saturating_sub(entry.row * canvas.tile).min(canvas.tile));
-            Ok(decode_tile(&packed, entry.codec, cols as usize * rows as usize * bpp))
-        };
+        let mut read = |entry: &TileEntry, admission: &mut ClipAdmission| read_tile(package, input, canvas, bpp, entry, admission);
         decode_layer(canvas, tiles, plane, &mut read, &mut self.admission, self.cancelled)
     }
 
@@ -284,6 +286,31 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     builder.push(background_record(&root), Vec::new())?;
     builder.add_items(&items, 0)?;
 
+    let extras = SkippedResourceExtras {
+        timeline: animated(&root),
+        drawing_guides: drawing_guides(&root),
+        reference_layers: u32::from(root.object("selectedSamplerLayer").is_some_and(|l| l.string("UUID").is_some())),
+        ..SkippedResourceExtras::default()
+    };
+    let Builder { input, mut admission, records, layer_extras, .. } = builder;
+    let merged = match composite_planes(package, input, &root, &canvas, &mut admission, cancelled)? {
+        None => thumbnail_planes(package, input, (width, height), limits, &mut admission, cancelled)?,
+        found => found,
+    };
+    let file = document_file(&root, (width, height), records, merged.as_ref());
+    Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras })
+}
+
+fn thumbnail_planes(
+    package: &Package, input: &mut (impl Read + Seek), (width, height): (u32, u32), limits: &PsdImportLimits,
+    admission: &mut ClipAdmission, cancelled: &AtomicBool,
+) -> Result<Option<(Vec<u8>, bool)>, PsdImportError> {
+    let Some(png) = package.read_named(input, THUMBNAIL_MEMBER, usize::try_from(admission.remaining()).unwrap_or(usize::MAX)).ok().flatten() else { return Ok(None) };
+    admission.charge_retained(png.len() as u64)?;
+    decode_preview_to_planes(png, width, height, limits, admission, cancelled)
+}
+
+fn document_file(root: &KeyedObject<'_>, (width, height): (u32, u32), layers: Vec<LayerRecord>, merged: Option<&(Vec<u8>, bool)>) -> PsdFile {
     let mut resources = Vec::new();
     if let Some(dpi) = root.real("SilicaDocumentArchiveDPIKey").filter(|d| d.is_finite() && *d > 0.0) {
         let fixed = (dpi * 65536.0).round().clamp(1.0, f64::from(u32::MAX)) as u32;
@@ -292,40 +319,41 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
             data: ResolutionInfo { h_res_fixed: fixed, h_res_unit: 1, width_unit: 2, v_res_fixed: fixed, v_res_unit: 1, height_unit: 2 }.to_bytes(),
         });
     }
-    if let Some(icc) = icc_profile(&root) {
+    if let Some(icc) = icc_profile(root) {
         resources.push(ImageResource { signature: *b"8BIM", id: res_ids::ICC_PROFILE, name: Vec::new(), data: icc });
     }
-    let extras = SkippedResourceExtras {
-        timeline: animated(&root),
-        drawing_guides: drawing_guides(&root),
-        reference_layers: u32::from(root.object("selectedSamplerLayer").is_some_and(|l| l.string("UUID").is_some())),
-        ..SkippedResourceExtras::default()
-    };
-    let Builder { input, mut admission, records, layer_extras, .. } = builder;
-    let png = package.read_named(input, THUMBNAIL_MEMBER, usize::try_from(admission.remaining()).unwrap_or(usize::MAX)).ok().flatten();
-    if let Some(png) = &png { admission.charge_retained(png.len() as u64)?; }
-    let preview_planes = match png {
-        Some(png) => decode_preview_to_planes(png, width, height, limits, &mut admission, cancelled)?,
-        None => None,
-    };
     resources.push(ImageResource {
         signature: *b"8BIM", id: res_ids::VERSION_INFO, name: Vec::new(),
         data: VersionInfo {
-            version: 1, has_real_merged_data: preview_planes.is_some(),
+            version: 1, has_real_merged_data: merged.is_some(),
             writer: UnicodeString::new("Procreate"), reader: UnicodeString::new("Procreate"), file_version: 1,
         }.to_bytes(),
     });
-    let (channels, merged_alpha, decoded_merged) = match preview_planes {
-        Some((planes, has_alpha)) => (if has_alpha { 4u16 } else { 3u16 }, has_alpha, Some(planes)),
-        None => (3u16, false, None),
-    };
-    let file = PsdFile {
-        header: rgb_header(width, height, channels),
+    let merged_alpha = merged.is_some_and(|(_, has_alpha)| *has_alpha);
+    PsdFile {
+        header: rgb_header(width, height, 3 + u16::from(merged_alpha)),
         color_mode_data: Vec::new(), resources,
-        layer_info: Some(LayerInfo { layers: records, merged_alpha, padding: None }),
+        layer_info: Some(LayerInfo { layers, merged_alpha, padding: None }),
         layer_info_placement: LayerInfoPlacement::Section,
         global_layer_mask: None, global_blocks: Vec::new(), layer_mask_trailing: Vec::new(),
         image_data: ImageData::new(Compression::Raw, Vec::new()), write_as_psb: false,
+    }
+}
+
+pub(crate) fn saved_image(package: &Package, input: &mut (impl Read + Seek), limits: &PsdImportLimits, cancelled: &AtomicBool) -> Result<SavedComposite, PsdImportError> {
+    let budget = effective_memory_budget(limits).min(limits.max_file_bytes);
+    let archive = read_archive(package, input)?;
+    let root = archive.root().ok_or_else(|| damaged("document"))?;
+    let canvas = canvas_of(&root)?;
+    let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
+    preflight_header(&rgb_header(width, height, 4), limits)?;
+    let mut admission = ClipAdmission::new(budget);
+    let Some(merged) = composite_planes(package, input, &root, &canvas, &mut admission, cancelled)? else {
+        let png = package.read_named(input, THUMBNAIL_MEMBER, usize::try_from(budget).unwrap_or(usize::MAX))?.ok_or(PsdImportError::NoMergedImage)?;
+        return saved_composite_from_png(png, width, height, limits, cancelled);
     };
-    Ok(BuiltProcreatePsd { file, decoded_merged, layer_extras, extras })
+    let file = document_file(&root, (width, height), Vec::new(), Some(&merged));
+    let plan = PsdColorPlan::from_header_and_icc(&file.header, file.resource(res_ids::ICC_PROFILE).map(|r| r.data.as_slice()))?;
+    let max_bytes = usize::try_from(limits.project.asset_bytes.min(budget)).unwrap_or(usize::MAX);
+    decode_saved_composite(&file, &plan, Some(&merged.0), max_bytes, cancelled)?.ok_or(PsdImportError::NoMergedImage)
 }

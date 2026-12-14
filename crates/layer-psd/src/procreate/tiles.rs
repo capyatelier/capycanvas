@@ -245,25 +245,67 @@ pub fn decode_layer(
     Ok(DecodedLayer { rect, channels: rows.into_channels(ids), damaged_tiles })
 }
 
-fn write_tile(pixels: &[u8], placed: &TilePlacement, bpp: usize, (left, top): (i64, i64), width: usize, planes: &mut [Vec<u8>]) {
+fn write_tile(pixels: &[u8], placed: &TilePlacement, bpp: usize, origin: (i64, i64), width: usize, planes: &mut [Vec<u8>]) {
+    place_tile(pixels, placed, bpp, origin, width, |at, px| {
+        if bpp == 1 {
+            planes[0][at] = px[0];
+        } else {
+            let a = px[3];
+            planes[0][at] = a;
+            if a != 0 {
+                for (plane, &c) in planes[1..].iter_mut().zip(&px[..3]) {
+                    plane[at] = ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
+                }
+            }
+        }
+    });
+}
+
+fn place_tile(pixels: &[u8], placed: &TilePlacement, bpp: usize, (left, top): (i64, i64), width: usize, mut put: impl FnMut(usize, &[u8])) {
     let (tw, th) = placed.extent;
     for r in 0..th {
         let (mut x, mut y) = (placed.origin.0 + placed.step_r.0 * r as i64 - left, placed.origin.1 + placed.step_r.1 * r as i64 - top);
         for px in pixels[r * tw * bpp..(r + 1) * tw * bpp].chunks_exact(bpp) {
-            let at = y as usize * width + x as usize;
-            if bpp == 1 {
-                planes[0][at] = px[0];
-            } else {
-                let a = px[3];
-                planes[0][at] = a;
-                if a != 0 {
-                    for (plane, &c) in planes[1..].iter_mut().zip(&px[..3]) {
-                        plane[at] = ((u32::from(c) * 255 + u32::from(a) / 2) / u32::from(a)).min(255) as u8;
-                    }
-                }
-            }
+            put(y as usize * width + x as usize, px);
             x += placed.step_c.0;
             y += placed.step_c.1;
         }
     }
+}
+
+pub fn decode_composite(
+    canvas: &Canvas,
+    tiles: &[TileEntry],
+    read: &mut TileReader<'_>,
+    admission: &mut ClipAdmission,
+    cancelled: &AtomicBool,
+) -> Result<Option<(Vec<u8>, bool)>, PsdImportError> {
+    check_cancelled(cancelled)?;
+    let (width, height) = canvas.orientation.shown_size((canvas.width, canvas.height));
+    let too_large = || PsdImportError::MemoryLimitExceeded { estimated_bytes: u64::MAX, budget_bytes: admission.budget };
+    let pixels = (width as usize).checked_mul(height as usize).ok_or_else(too_large)?;
+    let total = pixels.checked_mul(4).ok_or_else(too_large)?;
+    let tile_bytes = u64::from(canvas.tile).pow(2) * 4;
+    admission.check_working((total as u64).saturating_add(tile_bytes.saturating_mul(2)))?;
+    admission.charge_decoded(total as u64)?;
+    let mut planes = try_alloc_zeroed::<u8>(total, admission.budget)?;
+    let (color, alpha) = planes.split_at_mut(3 * pixels);
+    color.fill(255);
+    for entry in tiles.iter().filter(|t| canvas.holds(t.col, t.row)) {
+        check_cancelled(cancelled)?;
+        let placed = canvas.shown_tile(entry.col, entry.row);
+        let Some(tile) = read(entry, admission)?.filter(|p| p.len() == placed.extent.0 * placed.extent.1 * 4) else { return Ok(None) };
+        place_tile(&tile, &placed, 4, (0, 0), width as usize, |at, px| {
+            let clear = 255 - px[3];
+            for (c, &p) in px[..3].iter().enumerate() {
+                color[c * pixels + at] = p.saturating_add(clear);
+            }
+            alpha[at] = px[3];
+        });
+    }
+    let has_alpha = alpha.iter().any(|&a| a < 255);
+    if !has_alpha {
+        planes.truncate(3 * pixels);
+    }
+    Ok(Some((planes, has_alpha)))
 }
