@@ -2153,7 +2153,7 @@ pub(super) fn read_open_from_reader_with_limits(
 async fn write_package(view: &layer_ui::PackageView, original: &FileHandle, destination: &FileHandle, preview: bool, refusal: &str) -> Result<(), String> {
     let cancelled = AtomicBool::new(false);
     let same = destination.same_entry(original).await.map_err(|_| refusal.to_owned())?;
-    if same && (destination.local_path().is_some() || destination.byte_len().is_some_and(|length| length > 0)) { return Err(refusal.to_owned()); }
+    if same && (destination.local_path().is_some() || destination.byte_len() != Some(0)) { return Err(refusal.to_owned()); }
     let write = |mut output: &mut dyn std::io::Write| if preview && !same { view.export_preview(&mut output, &cancelled) } else { view.copy_original(&mut output, &cancelled) };
     let Some(path) = destination.local_path() else {
         let mut bytes = Vec::new();
@@ -2181,12 +2181,13 @@ mod tests {
         bytes: Arc<Mutex<Vec<u8>>>,
         fail_commit: Option<String>,
         comparison: Option<Result<bool, ServiceError>>,
+        reported_length: Option<Option<u64>>,
         deferred: Option<DeferredCommit>,
     }
 
     impl MemoryHandle {
         fn new(uri: &str, name: &str, bytes: &Arc<Mutex<Vec<u8>>>) -> Self {
-            Self { name: name.to_owned(), uri: uri.to_owned(), bytes: Arc::clone(bytes), fail_commit: None, comparison: None, deferred: None }
+            Self { name: name.to_owned(), uri: uri.to_owned(), bytes: Arc::clone(bytes), fail_commit: None, comparison: None, reported_length: None, deferred: None }
         }
 
         fn pair(uri: &str, name: &str, initial: &[u8]) -> (FileHandle, Arc<Mutex<Vec<u8>>>) {
@@ -2214,7 +2215,7 @@ mod tests {
         fn name(&self) -> &str { &self.name }
         fn uri(&self) -> &str { &self.uri }
         fn local_path(&self) -> Option<&Path> { None }
-        fn byte_len(&self) -> Option<u64> { Some(self.bytes.lock().unwrap().len() as u64) }
+        fn byte_len(&self) -> Option<u64> { self.reported_length.unwrap_or_else(|| Some(self.bytes.lock().unwrap().len() as u64)) }
         fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
         fn same_entry(&self, other: &FileHandle, done: Completion<bool>) {
             let other = other.as_any().and_then(|any| any.downcast_ref::<Self>());
@@ -2531,6 +2532,11 @@ mod tests {
                 assert_eq!(original_kept.lock().unwrap().as_slice(), original_bytes);
                 *original_kept.lock().unwrap() = b"edited elsewhere".to_vec();
                 assert_eq!(write(&original, &picked_again, preview_only), refused);
+                assert_eq!(original_kept.lock().unwrap().as_slice(), b"edited elsewhere");
+            }
+            for uri in ["content://doc/Unsupported.capy", "web-file:9/Unsupported.capy"] {
+                let unmeasured = MemoryHandle { reported_length: Some(None), ..MemoryHandle::new(uri, "Unsupported.capy", &original_kept) };
+                assert_eq!(write(&original, &FileHandle::new(unmeasured), preview_only), refused);
                 assert_eq!(original_kept.lock().unwrap().as_slice(), b"edited elsewhere");
             }
             for comparison in [Err(ServiceError::Unsupported), Err(ServiceError::Failed("NotFoundError".into())), Ok(false)] {

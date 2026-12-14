@@ -38,7 +38,7 @@ pub(crate) fn worker_blob(id: u64) -> Option<web_sys::File> {
 struct WebFile {
     name: String,
     uri: String,
-    size: u64,
+    size: Option<u64>,
     bytes: Arc<Mutex<Option<Arc<[u8]>>>>,
     file: Option<usize>,
     blob_id: Option<u64>,
@@ -56,7 +56,7 @@ impl Drop for WebFile {
 }
 
 impl WebFile {
-    fn handle(name: String, size: u64, bytes: Option<Arc<[u8]>>, file: Option<web_sys::File>, handle: Option<JsValue>) -> FileHandle {
+    fn handle(name: String, size: Option<u64>, bytes: Option<Arc<[u8]>>, file: Option<web_sys::File>, handle: Option<JsValue>) -> FileHandle {
         let id = NEXT_FILE.with(|next| next.replace(next.get() + 1));
         let blob_id = file.as_ref().map(|blob| {
             BLOBS.with(|blobs| {
@@ -70,7 +70,7 @@ impl WebFile {
     }
     fn directory(uri: String, name: String, handle: JsValue) -> FileHandle {
         let handle = Some(push_handle(handle));
-        FileHandle::new(Self { uri, name, size: 0, bytes: Arc::new(Mutex::new(None)), file: None, blob_id: None, handle })
+        FileHandle::new(Self { uri, name, size: Some(0), bytes: Arc::new(Mutex::new(None)), file: None, blob_id: None, handle })
     }
     fn file_object(&self) -> Option<web_sys::File> {
         self.file.and_then(get_handle).and_then(|value| value.dyn_into().ok())
@@ -86,7 +86,7 @@ impl PlatformFile for WebFile {
     fn name(&self) -> &str { &self.name }
     fn uri(&self) -> &str { &self.uri }
     fn local_path(&self) -> Option<&Path> { None }
-    fn byte_len(&self) -> Option<u64> { Some(self.size) }
+    fn byte_len(&self) -> Option<u64> { self.size }
     fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
     fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
         let bytes = self.bytes.lock().unwrap().clone().ok_or_else(|| io::Error::other("Web file bytes were not loaded"))?;
@@ -224,7 +224,7 @@ pub fn blob_file(file: web_sys::File) -> FileHandle {
 pub(crate) fn from_file(file: web_sys::File, handle: Option<JsValue>) -> FileHandle {
     let name = file.name();
     let size = file.size().max(0.0) as u64;
-    WebFile::handle(name, size, None, Some(file), handle)
+    WebFile::handle(name, Some(size), None, Some(file), handle)
 }
 
 pub(crate) async fn from_handle(handle: JsValue) -> Result<FileHandle, JsValue> {
@@ -416,13 +416,13 @@ async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {
             match call(&window, "showSaveFilePicker", &[&options]).await {
                 Ok(handle) => {
                     let name = js_sys::Reflect::get(&handle, &"name".into()).ok().and_then(|name| name.as_string()).unwrap_or(name);
-                    let size = call(&handle, "getFile", &[]).await.ok().and_then(|file| file.dyn_into::<web_sys::File>().ok()).map_or(0, |file| file.size().max(0.0) as u64);
+                    let size = call(&handle, "getFile", &[]).await.ok().and_then(|file| file.dyn_into::<web_sys::File>().ok()).map(|file| file.size().max(0.0) as u64);
                     Ok(FileChoice::Selected(vec![WebFile::handle(name, size, Some(Arc::from([])), None, Some(handle))]))
                 }
                 Err(error) => refusal(error),
             }
         }
-        FileChooserMode::Save { name } => Ok(FileChoice::Selected(vec![WebFile::handle(name, 0, Some(Arc::from([])), None, None)])),
+        FileChooserMode::Save { name } => Ok(FileChoice::Selected(vec![WebFile::handle(name, Some(0), Some(Arc::from([])), None, None)])),
     }
 }
 
