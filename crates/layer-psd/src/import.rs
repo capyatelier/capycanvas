@@ -1643,6 +1643,12 @@ struct BuiltNode {
     effects: EffectNodes,
 }
 
+fn mark_skipped_base(frame_stack: &mut [Vec<Option<BuiltNode>>], rec: &LayerRecord) {
+    if rec.clipping == 0 && let Some(parent) = frame_stack.last_mut() {
+        parent.push(None);
+    }
+}
+
 #[derive(Default)]
 struct EffectNodes {
     below: Vec<BuiltNode>,
@@ -1685,7 +1691,7 @@ impl TreeBuildContext<'_> {
     }
 
     fn build_root_layers(&mut self) -> Result<Vec<OccurrenceHandle>, PsdImportError> {
-        let mut frame_stack: Vec<Vec<BuiltNode>> = vec![Vec::new()];
+        let mut frame_stack: Vec<Vec<Option<BuiltNode>>> = vec![Vec::new()];
 
         for (layer_idx, rec) in self.file.layers().iter().enumerate() {
             check_cancelled(self.cancelled)?;
@@ -1701,6 +1707,7 @@ impl TreeBuildContext<'_> {
                 }
                 SectionClassification::Unknown(_) if !layer_has_stored_pixels(rec) => {
                     self.report.push_layer(ReportKind::DamagedLayerSkipped, None, rec.name(), !rec.is_visible());
+                    mark_skipped_base(&mut frame_stack, rec);
                 }
                 SectionClassification::OpenGroup | SectionClassification::ClosedGroup => {
                     let children = frame_stack.pop().unwrap_or_default();
@@ -1722,17 +1729,20 @@ impl TreeBuildContext<'_> {
                     }
                     let group_node = self.build_group_node(rec, layer_idx, children, is_artboard)?;
                     if let Some(parent) = frame_stack.last_mut() {
-                        parent.push(group_node);
+                        parent.push(Some(group_node));
                     }
                 }
                 SectionClassification::Layer | SectionClassification::Unknown(_) => {
-                    if let Some(mut node) = self.build_leaf_node(rec, layer_idx)?
-                        && let Some(parent) = frame_stack.last_mut()
-                    {
-                        let effects = std::mem::take(&mut node.effects);
-                        parent.extend(effects.below);
-                        parent.push(node);
-                        parent.extend(effects.above);
+                    match self.build_leaf_node(rec, layer_idx)? {
+                        Some(mut node) => {
+                            if let Some(parent) = frame_stack.last_mut() {
+                                let effects = std::mem::take(&mut node.effects);
+                                parent.extend(effects.below.into_iter().map(Some));
+                                parent.push(Some(node));
+                                parent.extend(effects.above.into_iter().map(Some));
+                            }
+                        }
+                        None => mark_skipped_base(&mut frame_stack, rec),
                     }
                 }
             }
@@ -1753,7 +1763,7 @@ impl TreeBuildContext<'_> {
         &mut self,
         rec: &LayerRecord,
         layer_idx: usize,
-        children_bottom_to_top: Vec<BuiltNode>,
+        children_bottom_to_top: Vec<Option<BuiltNode>>,
         is_artboard: bool,
     ) -> Result<BuiltNode, PsdImportError> {
         let name = rec.name();
@@ -2759,15 +2769,31 @@ impl TreeBuildContext<'_> {
 
     fn finalize_stack_entries(
         &mut self,
-        nodes_bottom_to_top: Vec<BuiltNode>,
+        nodes_bottom_to_top: Vec<Option<BuiltNode>>,
         clipped_group: bool,
     ) -> Result<Vec<OccurrenceHandle>, PsdImportError> {
         let mut output: Vec<BuiltNode> = Vec::with_capacity(nodes_bottom_to_top.len());
         let mut current_base: Option<usize> = None;
         let mut leading_clipped_run = clipped_group;
+        let mut base_skipped = false;
 
-        for mut node in nodes_bottom_to_top {
+        for entry in nodes_bottom_to_top {
+            let Some(mut node) = entry else {
+                base_skipped = true;
+                leading_clipped_run = false;
+                continue;
+            };
             leading_clipped_run &= node.is_clipped;
+            base_skipped &= node.is_clipped;
+            if base_skipped {
+                self.report.push_layer(ReportKind::ClippingDropped, Some(node.id), node.name.clone(), true);
+                if let Some(occ) = self.artwork.occurrences.get_mut(node.handle) {
+                    occ.attachment = Attachment::None;
+                    occ.visible = false;
+                }
+                output.push(node);
+                continue;
+            }
             if !node.is_clipped || leading_clipped_run {
                 if let Some(occ) = self.artwork.occurrences.get_mut(node.handle) {
                     occ.attachment = Attachment::None;

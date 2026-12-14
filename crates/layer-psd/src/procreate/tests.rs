@@ -392,3 +392,43 @@ fn a_broken_layer_list_reports_each_lost_layer_and_opens_flattened_when_unreadab
     unreadable.composite = None;
     assert!(import_psd_bytes(&procreate_file(&unreadable), "Sketch.procreate", &PsdImportLimits::default(), &AtomicBool::new(false)).is_err());
 }
+
+#[test]
+fn a_skipped_layer_keeps_its_clipped_layers_off_the_layer_below() {
+    let painted = |i: u32, name: &str, clipped: bool, readable: bool| {
+        let tile = if readable { solid_tile(0, 0, (8, 8), [200, 200, 200, 255]) } else { TestTile { col: 0, row: 0, stored: vec![1, 2, 3] } };
+        let mut item = layer(&format!("D0000000-0000-0000-0000-{i:012}"), name, vec![tile]);
+        item.fields = vec![("clipped", Value::Bool(clipped))];
+        TestItem::Layer(item)
+    };
+    let stack = || vec![
+        painted(1, "Shine", true, true),
+        painted(2, "Broken shine", true, false),
+        painted(3, "Figure", false, true),
+        painted(4, "Highlight 2", true, true),
+        painted(5, "Highlight 1", true, true),
+        painted(6, "Broken figure", false, false),
+        painted(7, "Landscape", false, true),
+    ];
+    let in_folder = TestItem::Group { name: "Scene".into(), fields: Vec::new(), children: stack() };
+    for (place, items) in [("root", stack()), ("folder", vec![in_folder])] {
+        let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, items)));
+        for name in ["Highlight 1", "Highlight 2"] {
+            let highlight = occurrence(&outcome, name);
+            assert_eq!((highlight.attachment, highlight.visible), (Attachment::None, false), "{place}: {name}");
+        }
+        let shine = occurrence(&outcome, "Shine");
+        assert_eq!((shine.attachment, shine.visible), (Attachment::Clip, true), "{place}");
+        for name in ["Landscape", "Figure"] {
+            assert_eq!(occurrence(&outcome, name).attachment, Attachment::None, "{place}: {name}");
+        }
+        let mut reported: Vec<_> = outcome.report.items.iter().map(|item| (item.kind.clone(), item.layer_name.clone().unwrap_or_default(), item.hidden)).collect();
+        reported.sort_by(|a, b| a.1.cmp(&b.1));
+        assert_eq!(reported, [
+            (ReportKind::DamagedLayerSkipped, "Broken figure".into(), false),
+            (ReportKind::DamagedLayerSkipped, "Broken shine".into(), false),
+            (ReportKind::ClippingDropped, "Highlight 1".into(), true),
+            (ReportKind::ClippingDropped, "Highlight 2".into(), true),
+        ], "{place}");
+    }
+}
