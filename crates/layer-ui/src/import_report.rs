@@ -68,7 +68,7 @@ pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
 }
 
 pub fn localize_psd_error(error: String, l: &Localizer) -> String {
-    match psd_import_error_message_id(&error) {
+    match crate::refusal_message(&error) {
         Some(id) => l.text(id).to_string(),
         None => error,
     }
@@ -146,6 +146,7 @@ pub struct ImportReportView {
     pub no_saved_image_label: Arc<str>,
     pub has_saved_image_actions: bool,
     pub file_had_saved_image: bool,
+    pub saved_image_applicable: bool,
     pub compare_label: Arc<str>,
     pub use_flattened_label: Arc<str>,
     pub sections: Vec<ImportReportSectionView>,
@@ -610,6 +611,21 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_BORDER_AS_LAYER),
             String::new(),
         ),
+        ImportReportKind::AnimationTimingNotKept => (
+            "animation_timing_not_kept".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_ANIMATION_TIMING),
+            String::new(),
+        ),
+        ImportReportKind::OnlyFirstFrameImported => (
+            "only_first_frame_imported".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_FIRST_FRAME_ONLY),
+            String::new(),
+        ),
+        ImportReportKind::OnlyPrimaryImageImported => (
+            "only_primary_image_imported".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_PRIMARY_IMAGE_ONLY),
+            String::new(),
+        ),
     }
 }
 
@@ -891,11 +907,16 @@ pub(crate) fn build_import_report_view(
     has_saved_composite_in_memory: bool,
     l: &Localizer,
 ) -> ImportReportView {
-    let layer_count = doc.scene().order().len();
-    let mut subtitle_args = FluentArgs::new();
-    subtitle_args.set("name", report.source_name.as_str());
-    subtitle_args.set("count", layer_count);
-    let subtitle = l.format(MessageId::DOCUMENTS_IMPORT_REPORT_SUBTITLE, &subtitle_args);
+    let photo_only = report.is_photo_omission_only();
+    let subtitle = if photo_only {
+        report.source_name.clone()
+    } else {
+        let layer_count = doc.scene().order().len();
+        let mut subtitle_args = FluentArgs::new();
+        subtitle_args.set("name", report.source_name.as_str());
+        subtitle_args.set("count", layer_count);
+        l.format(MessageId::DOCUMENTS_IMPORT_REPORT_SUBTITLE, &subtitle_args)
+    };
 
     let not_imported_rows = build_rows(
         doc,
@@ -915,10 +936,21 @@ pub(crate) fn build_import_report_view(
 
     let mut sections = Vec::new();
     if !not_imported_rows.is_empty() || extras_line.is_some() {
+        let (heading, section_subtitle) = if photo_only {
+            (
+                l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_PHOTO_HEADING),
+                Arc::from(""),
+            )
+        } else {
+            (
+                l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_HEADING),
+                l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_SUB),
+            )
+        };
         sections.push(ImportReportSectionView {
             group: ImportReportGroup::NotImported,
-            heading: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_HEADING),
-            subtitle: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NOT_IMPORTED_SUB),
+            heading,
+            subtitle: section_subtitle,
             rows: not_imported_rows,
             extras_line,
         });
@@ -933,7 +965,7 @@ pub(crate) fn build_import_report_view(
         });
     }
 
-    let title = if sections.is_empty() {
+    let title = if sections.is_empty() || photo_only {
         l.text(MessageId::DOCUMENTS_IMPORT_REPORT_CLEAN_TITLE)
     } else {
         l.text(MessageId::DOCUMENTS_IMPORT_REPORT_TITLE)
@@ -947,6 +979,7 @@ pub(crate) fn build_import_report_view(
         no_saved_image_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_NO_SAVED_IMAGE),
         has_saved_image_actions: has_saved_composite_in_memory,
         file_had_saved_image: report.has_saved_composite,
+        saved_image_applicable: !photo_only,
         compare_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_COMPARE),
         use_flattened_label: l.text(MessageId::DOCUMENTS_IMPORT_REPORT_USE_FLATTENED),
         sections,
@@ -1442,5 +1475,88 @@ mod tests {
             assert_eq!(localize_psd_error(code.into(), &en), english);
             assert_eq!(localize_psd_error(code.into(), &ja), ja.text(id).as_ref());
         }
+    }
+
+    #[test]
+    fn photo_omission_report_uses_neutral_copy_and_omits_saved_image_and_layer_count() {
+        let en = Localizer::shared(UiLanguage::English);
+        let ja = Localizer::shared(UiLanguage::Japanese);
+        let mut doc = crate::new_drawing(16, 16, &en).unwrap();
+        let report = ImportReportRecord {
+            composition: doc.artwork.root,
+            source_name: "dance.gif".into(),
+            items: vec![ImportReportItem {
+                kind: ImportReportKind::AnimationTimingNotKept,
+                occurrence_id: None,
+                layer_name: None,
+                hidden: false,
+                fonts: Vec::new(),
+            }],
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        let state = ImportReportState::default();
+        let view = build_import_report_view(&doc, &report, &state, false, &en);
+        assert_eq!(view.title.as_ref(), "Import Report");
+        assert_eq!(view.subtitle, "dance.gif");
+        assert!(!view.saved_image_applicable);
+        assert!(!view.has_saved_image_actions);
+        assert!(!view.file_had_saved_image);
+        assert!(!view.can_clear_notes);
+        assert_eq!(view.sections.len(), 1);
+        assert_eq!(view.sections[0].heading.as_ref(), "Not imported");
+        assert_eq!(view.sections[0].subtitle.as_ref(), "");
+        assert_eq!(view.sections[0].rows.len(), 1);
+        assert_eq!(view.sections[0].rows[0].title, "Animation timing");
+        assert_eq!(view.sections[0].rows[0].count_label, "");
+        assert!(view.sections[0].rows[0].layers.is_empty());
+
+        let top = doc.scene().order()[0];
+        let edit = doc.delete_layers_edit(&[top]).unwrap();
+        doc.apply(edit).unwrap();
+        let after_edit = build_import_report_view(&doc, &report, &state, false, &en);
+        assert_eq!(after_edit.subtitle, "dance.gif");
+
+        for (kind, en_text) in [
+            (ImportReportKind::AnimationTimingNotKept, "Animation timing"),
+            (ImportReportKind::OnlyFirstFrameImported, "Frames after the first"),
+            (ImportReportKind::OnlyPrimaryImageImported, "Other images in the file"),
+        ] {
+            let rec = ImportReportRecord {
+                items: vec![ImportReportItem { kind, occurrence_id: None, layer_name: None, hidden: false, fonts: Vec::new() }],
+                ..report.clone()
+            };
+            assert_eq!(format_import_report_short_summary(&rec, &en), en_text);
+            assert_ne!(format_import_report_short_summary(&rec, &ja), en_text);
+        }
+
+        let summary_state = crate::GalleryImportSummaryState::new(crate::GalleryImportBatchResult {
+            files: vec![
+                crate::GalleryImportFileOutcome::ImportedWithChanges {
+                    target: crate::GalleryRef {
+                        folder: crate::FolderId::primary(),
+                        entry: crate::GalleryEntryId::new("dance.capy").unwrap(),
+                    },
+                    name: "dance".into(),
+                    summary: format_import_report_short_summary(&report, &en),
+                    has_notes: false,
+                },
+                crate::GalleryImportFileOutcome::ImportedClean {
+                    target: crate::GalleryRef {
+                        folder: crate::FolderId::primary(),
+                        entry: crate::GalleryEntryId::new("still.capy").unwrap(),
+                    },
+                    name: "still".into(),
+                },
+                crate::GalleryImportFileOutcome::Failed {
+                    file_name: "bad.gif".into(),
+                    reason: "Failed".into(),
+                },
+            ],
+            cancelled: false,
+        });
+        let summary_view = summary_state.view(&en);
+        let headings: Vec<&str> = summary_view.groups.iter().map(|g| g.heading.as_ref()).collect();
+        assert_eq!(headings, vec!["Imported with changes", "Imported", "Couldn’t import"]);
     }
 }

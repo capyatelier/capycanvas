@@ -119,6 +119,10 @@ mod host {
             photo_reader::read
         }
 
+        fn photo_layers_decoder(&self) -> layer_host::photo_reader::LayeredDecoder {
+            photo_reader::read_layers
+        }
+
         fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder {
             photo_reader::preview
         }

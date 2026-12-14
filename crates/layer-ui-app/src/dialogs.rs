@@ -1064,7 +1064,7 @@ impl<'a> OpenDialog<'a> {
                 },
             ),
             Self::ImportReport(view) => {
-                let lead = if view.sections.is_empty() && !view.can_clear_notes {
+                let lead = if (!view.saved_image_applicable || view.sections.is_empty()) && !view.can_clear_notes {
                     Form { blocks: Vec::new() }
                 } else {
                     let mut clear = cell(
@@ -1404,7 +1404,7 @@ fn import_report_form(view: &ImportReportView) -> Form<'_, DialogItem> {
             ]),
             enabled: true,
         }));
-    } else if !view.file_had_saved_image {
+    } else if view.saved_image_applicable && !view.file_had_saved_image {
         blocks.push(FormBlock::Row(FormRow {
             id: D::ImportReportSavedImage,
             label: &view.no_saved_image_label,

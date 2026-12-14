@@ -247,6 +247,39 @@ impl PhotoOpenPolicy {
         let depth = self.editing_depth(source.interpretation.depth);
         layer_color::photo_project(source, metadata, paint, depth)
     }
+    pub fn photo_layers_project(
+        self,
+        layered: layer_color::photo::DecodedLayeredPhoto,
+        file_name: &str,
+        localization: &crate::Localizer,
+    ) -> Result<Document, String> {
+        let stem = ImportedDocument::drawing_stem(file_name, localization);
+        let source_name = if file_name.is_empty() { stem.as_ref() } else { file_name };
+        let depth = layered
+            .frames
+            .iter()
+            .map(|frame| self.editing_depth(frame.source.interpretation.depth))
+            .max_by_key(|depth| match depth {
+                layer_core::color::SampleDepth::U8 => 0u8,
+                layer_core::color::SampleDepth::U16 => 1,
+                layer_core::color::SampleDepth::F16 => 2,
+                layer_core::color::SampleDepth::F32 => 3,
+            })
+            .unwrap_or(layer_core::color::SampleDepth::U8);
+        let mut document = layer_color::photo_layers_project(
+            layered,
+            Arc::clone(&stem),
+            source_name,
+            depth,
+            |number| {
+                let mut args = crate::FluentArgs::new();
+                args.set("number", number);
+                localization.format(crate::MessageId::DOCUMENTS_PHOTO_FRAME_NAME, &args).into()
+            },
+        )?;
+        document.reserve_import()?;
+        Ok(document)
+    }
 }
 #[derive(Clone)]
 struct NativeOrigin {
@@ -281,6 +314,10 @@ impl ImportedDocument {
             native: None,
         }
     }
+    pub fn drawing_stem(name: &str, localization: &crate::Localizer) -> Arc<str> {
+        let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+        photo_name(&layer_core::bounded_name(stem), localization)
+    }
     pub fn preserve_unsupported(&self, reason: impl Into<String>) -> Option<layer_core::package::codec::OpenOutcome> {
         let native = self.native.as_ref()?;
         Some(layer_core::package::codec::OpenOutcome::Preserved {
@@ -289,17 +326,18 @@ impl ImportedDocument {
     }
     pub fn interpretation_required(&self, policy: PhotoOpenPolicy) -> Option<&SourceImage> {
         if self.source != ImportSource::Photo { return None; }
-        self.project.artwork.paint.iter().find_map(|(_, _, p)| p.base.as_ref().map(|base| base.image.as_ref()))
-            .filter(|s| policy.needs_interpretation(s))
+        let scene = self.project.scene();
+        scene.order().iter().find_map(|handle| {
+            let base = scene.paint_source(*handle)?.base.as_ref()?;
+            (base.is_original() && policy.needs_interpretation(base.image.as_ref()))
+                .then_some(base.image.as_ref())
+        })
     }
     pub fn interpret(&mut self, profile: ColorProfile) -> Result<(), String> {
         if self.source != ImportSource::Photo { return Err("A native master keeps its saved color interpretation".into()); }
-        let scene = self.project.scene();
-        let handle = scene.order().first().copied().ok_or("Photo source unavailable")?;
-        let occurrence = scene.occurrence(handle).ok_or("Photo source unavailable")?;
-        let source = scene.paint_source(handle).and_then(|p| p.base.as_ref().map(|base| base.image.storage())).ok_or("Photo source unavailable")?;
-        let source = layer_color::assume_source_profile((**source).clone(), profile)?;
-        self.project = layer_color::photo_project(source, (*self.project.artwork.metadata).clone(), occurrence.name.clone(), self.project.composition().color.depth)?;
+        let mut candidate = layer_color::reinterpret_photo_document(&self.project, profile)?;
+        candidate.reserve_import()?;
+        self.project = candidate;
         Ok(())
     }
 }
@@ -393,10 +431,31 @@ pub fn read_import_with_decoder<R:Read+Seek>(
         intent,
         policy,
         name,
+        None,
         project_limits,
         photo_limits,
         cancelled,
-        decode,
+        move |r, l, c| decode(r, l, c).map(PhotoDecoded::Single),
+        package_backing,
+        layer_psd::import_psd_reader,
+    )
+}
+#[expect(clippy::too_many_arguments,reason="The decoder supplies transport while import policy stays shared")]
+pub fn read_import_with_layered_decoder<R:Read+Seek>(
+    input:R,intent:ImportIntent,policy:PhotoOpenPolicy,name:Arc<str>,localization:&crate::Localizer,project_limits:ProjectLimits,
+    photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
+    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedLayeredPhoto,String>,
+)->Result<ImportOutcome,String> {
+    read_import_input(
+        ImportInput {reader:input,backing:None},
+        intent,
+        policy,
+        name,
+        Some(localization),
+        project_limits,
+        photo_limits,
+        cancelled,
+        move |r, l, c| decode(r, l, c).map(PhotoDecoded::Layered),
         package_backing,
         layer_psd::import_psd_reader,
     )
@@ -417,10 +476,11 @@ pub fn read_import_backing(
         intent,
         policy,
         name,
+        None,
         project_limits,
         photo_limits,
         cancelled,
-        read_photo_reserved,
+        |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
         package_backing,
         move |_reader, psd_name, psd_limits, cancel| {
             let source = layer_psd::Source::new(BackingPsdSource { backing: psd_backing });
@@ -462,6 +522,21 @@ impl layer_psd::ReadAt for BackingPsdSource {
             }
         })
     }
+}
+enum PhotoDecoded {
+    Single(layer_color::photo::DecodedPhoto),
+    Layered(layer_color::photo::DecodedLayeredPhoto),
+}
+fn build_single_photo(mut photo: layer_color::photo::DecodedPhoto, policy: PhotoOpenPolicy, name: &str) -> Result<Document, String> {
+    let reservation = photo.reservation.take();
+    let stem = name.rsplit_once('.').map_or(name, |(stem, _)| stem);
+    let paint = photo.display_name(stem).into();
+    let mut document = policy.photo_project(photo.source, photo.metadata, paint)?;
+    if reservation.is_some() {
+        document = document.with_memory(layer_core::DocumentMemory::new(layer_core::MemoryBudget::process(), reservation));
+    }
+    document.reserve_import()?;
+    Ok(document)
 }
 struct ImportInput<R> {reader:R,backing:Option<layer_core::package::ImmutableBacking>}
 pub struct SniffedReader<R> {head:Vec<u8>,at:usize,inner:R}
@@ -510,10 +585,11 @@ fn read_import_input<R:Read+Seek>(
     intent: ImportIntent,
     policy: PhotoOpenPolicy,
     name: Arc<str>,
+    localization: Option<&crate::Localizer>,
     project_limits: ProjectLimits,
     photo_limits: layer_color::photo::DecodeLimits,
     cancelled:&AtomicBool,
-    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<PhotoDecoded,String>,
     spool_master:impl FnOnce(&mut BufReader<SniffedReader<R>>,u64,&AtomicBool)->Result<layer_core::package::ImmutableBacking,String>,
     open_psd:impl FnOnce(BufReader<SniffedReader<R>>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
 ) -> Result<ImportOutcome, String> {
@@ -564,14 +640,22 @@ fn read_import_input<R:Read+Seek>(
             }
         },
         ImportSource::Photo => {
-            let mut photo=decode(reader,photo_limits,cancelled)?;
-            let reservation=photo.reservation.take();
-            let stem = name.rsplit_once('.').map_or(name.as_ref(), |(stem, _)| stem);
-            let paint = photo.display_name(stem).into();
-            let mut document = policy.photo_project(photo.source, photo.metadata, paint)?;
-            if reservation.is_some() { document=document.with_memory(layer_core::DocumentMemory::new(layer_core::MemoryBudget::process(),reservation)); }
-            document.reserve_import()?;
-            document
+            let decoded = decode(reader, photo_limits, cancelled)?;
+            match decoded {
+                PhotoDecoded::Layered(layered) if layered.frames.len() > 1 => {
+                    let loc = localization.ok_or("Photo frame localization unavailable")?;
+                    policy.photo_layers_project(layered, name.as_ref(), loc)?
+                }
+                PhotoDecoded::Layered(mut layered) => {
+                    let frame = layered.frames.pop().ok_or("Photo has no frames")?;
+                    let first_frame = layered.omissions.contains(&layer_color::photo::PhotoOmission::FirstFrameOnly);
+                    let primary_image = layered.omissions.contains(&layer_color::photo::PhotoOmission::PrimaryImageOnly);
+                    build_single_photo(layer_color::photo::DecodedPhoto {
+                        source: frame.source, reservation: layered.reservation, metadata: layered.metadata, first_frame, primary_image,
+                    }, policy, name.as_ref())?
+                }
+                PhotoDecoded::Single(photo) => build_single_photo(photo, policy, name.as_ref())?,
+            }
         }
         ImportSource::Psd => {
             let mut psd_limits = layer_psd::PsdImportLimits {
@@ -1395,6 +1479,7 @@ mod tests {
         let source_before = photo_source(document).clone();
         imported.interpret(ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
         let document = &imported.project;
+        assert_eq!(document.composition().color.space, RgbSpace::DisplayP3);
         assert_eq!(document.scene().occurrence(document.scene().order()[0]).unwrap().name.as_ref(), literal);
         assert_eq!(document.scene().order().len(), 1);
         assert_eq!(document.bottom_paper(), None);
@@ -1430,6 +1515,7 @@ mod tests {
         photo
             .interpret(ColorProfile::Builtin(RgbSpace::DisplayP3))
             .unwrap();
+        assert_eq!(photo.project.composition().color.space, RgbSpace::DisplayP3);
         assert!(photo.interpretation_required(policy).is_none());
         let corrected = photo_source(&photo.project);
         assert!(
@@ -1853,10 +1939,11 @@ mod tests {
             ImportIntent::Open,
             PhotoOpenPolicy::default(),
             Arc::from("streamed.capy"),
+            None,
             ProjectLimits::default(),
             photo_limits(),
             &AtomicBool::new(false),
-            read_photo_reserved,
+            |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
             |reader, limit, cancel| {
                 package_backing_in(
                     reader,
@@ -1899,10 +1986,11 @@ mod tests {
             ImportIntent::Open,
             PhotoOpenPolicy::default(),
             Arc::from("streamed.capy"),
+            None,
             ProjectLimits::default(),
             photo_limits(),
             &AtomicBool::new(false),
-            read_photo_reserved,
+            |r, l, c| read_photo_reserved(r, l, c).map(PhotoDecoded::Single),
             |reader, limit, cancel| {
                 package_backing_in(
                     reader,
@@ -1989,5 +2077,309 @@ mod tests {
         assert_eq!(FileDropTarget::Canvas.intent_for_kinds(&[DropFileKind::Drawing]), Ok(ImportIntent::Open));
         assert_eq!(FileDropTarget::Canvas.intent_for_kinds(&[DropFileKind::Brush]), Ok(ImportIntent::Brushes { destination: None }));
         assert_eq!(FileDropTarget::Canvas.intent_for_kinds(&[DropFileKind::Image]), Ok(ImportIntent::Place));
+    }
+
+    fn tiny_gif(indices: &[u8]) -> Vec<u8> {
+        let mut out = b"GIF89a\x01\x00\x01\x00\x91\x00\x00".to_vec();
+        out.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        for &idx in indices {
+            out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+            out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0]);
+            let bits: u16 = 4 | (u16::from(idx) << 3) | (5 << 6);
+            out.extend_from_slice(&[2, 2, (bits & 0xFF) as u8, (bits >> 8) as u8, 0]);
+        }
+        out.push(0x3B);
+        out
+    }
+
+    #[test]
+    fn layered_photo_stack_visibility_stroke_undo_omissions_and_save_slot_cap() {
+        use layer_color::photo::{DecodedFrame, DecodedLayeredPhoto, PhotoOmission, read_photo_layers};
+        use layer_core::authored::ImportReportKind;
+
+        let en = crate::Localizer::shared(crate::UiLanguage::English);
+        let ja = crate::Localizer::shared(crate::UiLanguage::Japanese);
+        let policy = PhotoOpenPolicy::default();
+        let cancel = AtomicBool::new(false);
+
+        let gif3 = tiny_gif(&[0, 1, 2]);
+        let layered = read_photo_layers(std::io::Cursor::new(&gif3), photo_limits(), &cancel).unwrap();
+        let doc = policy.photo_layers_project(layered, "my.dance.gif", &en).unwrap();
+        let order = doc.scene().order();
+        assert_eq!(order.len(), 3);
+        assert_eq!(doc.bottom_paper(), None);
+        let names: Vec<&str> = order.iter().map(|h| doc.scene().occurrence(*h).unwrap().name.as_ref()).collect();
+        assert_eq!(names, vec!["Frame 3", "Frame 2", "Frame 1"]);
+        let vis: Vec<bool> = order.iter().map(|h| doc.scene().occurrence(*h).unwrap().visible).collect();
+        assert_eq!(vis, vec![false, false, true]);
+        let frame1 = order[2];
+        assert_eq!(doc.working.occurrence, Some(frame1));
+        assert_eq!(doc.working.target, doc.scene().source_target(frame1));
+        assert_eq!(doc.working.layer_selection.iter().copied().collect::<Vec<_>>(), vec![frame1]);
+        assert_eq!(doc.working.layer_anchor, Some(frame1));
+        let report = doc.import_report().expect("animated GIF report");
+        assert_eq!(report.source_name, "my.dance.gif");
+        assert!(report.is_photo_omission_only());
+        assert!(!doc.has_import_notes());
+        assert_eq!(report.items.len(), 1);
+        assert_eq!(report.items[0].kind, ImportReportKind::AnimationTimingNotKept);
+        assert_eq!(report.items[0].occurrence_id, None);
+        assert_eq!(report.items[0].layer_name, None);
+
+        let layered_ja = read_photo_layers(std::io::Cursor::new(&gif3), photo_limits(), &cancel).unwrap();
+        let doc_ja = policy.photo_layers_project(layered_ja, "dance.gif", &ja).unwrap();
+        let ja_names: Vec<&str> = doc_ja.scene().order().iter().map(|h| doc_ja.scene().occurrence(*h).unwrap().name.as_ref()).collect();
+        assert_eq!(ja_names, vec!["フレーム 3", "フレーム 2", "フレーム 1"]);
+
+        let mut session = crate::session::test_support::launched(
+            crate::UiSession::from_project_localized(
+                crate::session::test_support::Recorder {
+                    tiled_sources: true,
+                    ..Default::default()
+                },
+                doc.clone(),
+                None,
+                [800, 600],
+                crate::Platform::Gtk,
+                en.clone(),
+            )
+            .unwrap(),
+        );
+        let frame1_before = session.engine().document().scene().paint_source(frame1).unwrap().raster.identity();
+        let top_before = session.engine().document().scene().paint_source(order[0]).unwrap().raster.identity();
+        for (seq, phase) in [
+            (1, layer_engine::PenPhase::Down),
+            (2, layer_engine::PenPhase::Move),
+            (3, layer_engine::PenPhase::Up),
+        ] {
+            crate::session::test_support::pen_at(&mut session, seq, phase, [0.5, 0.5]);
+        }
+        session.frame(50_000_000, 58_000_000).unwrap();
+        session.frame(60_000_000, 68_000_000).unwrap();
+        assert!(session.engine().can_undo());
+        assert_ne!(session.engine().document().scene().paint_source(frame1).unwrap().raster.identity(), frame1_before);
+        assert_eq!(session.engine().document().scene().paint_source(order[0]).unwrap().raster.identity(), top_before);
+        session.dispatch(crate::UiAction::Invoke { command: crate::CommandId::Undo }).unwrap();
+        assert!(!session.engine().can_undo());
+        assert_eq!(session.engine().document().scene().paint_source(frame1).unwrap().raster.identity(), frame1_before);
+
+        let reopened = package_roundtrip(&doc);
+        assert_eq!(reopened.scene().order().len(), 3);
+        let reopened_report = reopened.import_report().expect("report survives save/reopen");
+        assert!(reopened_report.is_photo_omission_only());
+        assert_eq!(reopened_report.items[0].kind, ImportReportKind::AnimationTimingNotKept);
+        let reopened_session = crate::UiSession::from_project_localized(
+            crate::session::test_support::Recorder { tiled_sources: true, ..Default::default() },
+            reopened,
+            None,
+            [800, 600],
+            crate::Platform::Gtk,
+            en.clone(),
+        )
+        .unwrap();
+        let reopened_doc = reopened_session.engine().document();
+        let reopened_frame1 = reopened_doc.scene().order()[2];
+        assert_eq!(reopened_doc.working.occurrence, Some(reopened_frame1));
+        assert_eq!(reopened_doc.working.target, reopened_doc.scene().source_target(reopened_frame1));
+        assert_eq!(reopened_doc.working.layer_selection.iter().copied().collect::<Vec<_>>(), vec![reopened_frame1]);
+
+        let gif1 = tiny_gif(&[0]);
+        let still = read_photo_layers(std::io::Cursor::new(&gif1), photo_limits(), &cancel).unwrap();
+        let still_doc = policy.photo_layers_project(still, "still.v1.gif", &en).unwrap();
+        assert_eq!(still_doc.scene().order().len(), 1);
+        assert_eq!(still_doc.scene().occurrence(still_doc.scene().order()[0]).unwrap().name.as_ref(), "still.v1");
+        assert!(still_doc.import_report().is_none());
+
+        let ImportOutcome::Editable(main_gif1) = read_import(
+            std::io::Cursor::new(&gif1), ImportIntent::Open, policy, "still.v1.gif".into(),
+            ProjectLimits::default(), photo_limits(), &cancel,
+        ).unwrap() else { panic!("editable single-frame gif"); };
+        let ImportOutcome::Editable(layered_gif1) = read_import_with_layered_decoder(
+            std::io::Cursor::new(&gif1), ImportIntent::Open, policy, "still.v1.gif".into(), &en,
+            ProjectLimits::default(), photo_limits(), &cancel,
+            read_photo_layers,
+        ).unwrap() else { panic!("editable single-frame gif via layered route"); };
+        assert_eq!(layered_gif1.project.composition().color, main_gif1.project.composition().color);
+        assert_eq!(layered_gif1.project.composition().blend, main_gif1.project.composition().blend);
+        assert_eq!(layered_gif1.project.scene().order().len(), 1);
+        assert_eq!(layered_gif1.project.bottom_paper(), None);
+        assert!(layered_gif1.project.import_report().is_none());
+        let h_main = main_gif1.project.scene().order()[0];
+        let h_layered = layered_gif1.project.scene().order()[0];
+        assert_eq!(
+            layered_gif1.project.scene().occurrence(h_layered).unwrap().name,
+            main_gif1.project.scene().occurrence(h_main).unwrap().name
+        );
+        let (s_main, s_layered) = (photo_source(&main_gif1.project), photo_source(&layered_gif1.project));
+        assert_eq!(s_layered.extent, s_main.extent);
+        assert_eq!(s_layered.resolution, s_main.resolution);
+        assert_eq!(s_layered.interpretation, s_main.interpretation);
+        let digests = |s: &SourceImage| s.tiles.iter().map(|(k, b)| (*k, b.content_digest().unwrap())).collect::<Vec<_>>();
+        assert_eq!(digests(s_layered), digests(s_main));
+
+        for (omission, expected) in [
+            (PhotoOmission::FirstFrameOnly, ImportReportKind::OnlyFirstFrameImported),
+            (PhotoOmission::PrimaryImageOnly, ImportReportKind::OnlyPrimaryImageImported),
+        ] {
+            let img = source();
+            let one = DecodedLayeredPhoto {
+                extent: img.extent,
+                frames: vec![DecodedFrame { source: img, offset: [0, 0] }],
+                metadata: Default::default(),
+                omissions: vec![omission],
+                reservation: None,
+            };
+            let one_doc = policy.photo_layers_project(one, "clip.webp", &en).unwrap();
+            assert_eq!(one_doc.scene().order().len(), 1);
+            assert_eq!(one_doc.scene().occurrence(one_doc.scene().order()[0]).unwrap().name.as_ref(), "clip");
+            let one_report = one_doc.import_report().unwrap();
+            assert!(one_report.is_photo_omission_only());
+            assert_eq!(one_report.items[0].kind, expected);
+        }
+
+        let seed = source();
+        for (count, omissions) in [
+            (0usize, vec![]),
+            (1, vec![PhotoOmission::AnimationTimingLost]),
+            (2, vec![PhotoOmission::AnimationTimingLost, PhotoOmission::AnimationTimingLost]),
+            (2, vec![PhotoOmission::FirstFrameOnly]),
+            (2, vec![PhotoOmission::PrimaryImageOnly]),
+            (1, vec![PhotoOmission::FirstFrameOnly, PhotoOmission::PrimaryImageOnly]),
+        ] {
+            let frames = (0..count).map(|_| DecodedFrame { source: seed.clone(), offset: [0, 0] }).collect();
+            let bad = DecodedLayeredPhoto { extent: seed.extent, frames, metadata: Default::default(), omissions, reservation: None };
+            assert!(policy.photo_layers_project(bad, "bad.gif", &en).is_err(), "invalid ({count}) must fail");
+        }
+
+        let blob = Arc::clone(seed.tiles.values().next().unwrap());
+        let mut tiles = std::collections::BTreeMap::new();
+        for ty in 0..17 {
+            for tx in 0..17 {
+                tiles.insert([tx, ty], Arc::clone(&blob));
+            }
+        }
+        let big_frame = SourceImage {
+            extent: [4097, 4097],
+            resolution: None,
+            interpretation: seed.interpretation.clone(),
+            tiles,
+        };
+        let over_slots = DecodedLayeredPhoto {
+            extent: [4097, 4097],
+            frames: (0..504).map(|_| DecodedFrame { source: big_frame.clone(), offset: [0, 0] }).collect(),
+            metadata: Default::default(),
+            omissions: vec![PhotoOmission::AnimationTimingLost],
+            reservation: None,
+        };
+        assert_eq!(
+            policy.photo_layers_project(over_slots, "huge.gif", &en).unwrap_err(),
+            layer_core::SAVE_CAPACITY_EXCEEDED
+        );
+    }
+
+    #[test]
+    fn multi_frame_interpretation_resolves_working_space_once_and_rejects_atomically() {
+        use layer_color::photo::{DecodedFrame, DecodedLayeredPhoto, PhotoOmission, read_photo_layers};
+
+        let en = crate::Localizer::shared(crate::UiLanguage::English);
+        let ask = PhotoOpenPolicy { promote_to_16: true, missing_profile: MissingProfilePolicy::Ask };
+        let cancel = AtomicBool::new(false);
+
+        let gif3 = tiny_gif(&[0, 1, 2]);
+        let layered = read_photo_layers(std::io::Cursor::new(&gif3), photo_limits(), &cancel).unwrap();
+        let doc = ask.photo_layers_project(layered, "untagged.gif", &en).unwrap();
+        let storage_id = doc.memory().storage_identity();
+        let order_before = doc.scene().order().to_vec();
+        let tiles_before: Vec<Arc<layer_core::raster::TileBlob>> = order_before
+            .iter()
+            .map(|h| Arc::clone(doc.scene().paint_source(*h).unwrap().base.as_ref().unwrap().image.tiles.values().next().unwrap()))
+            .collect();
+        let mut imported = ImportedDocument::new(doc, ImportSource::Photo);
+        assert!(imported.interpretation_required(ask).is_some());
+        imported.interpret(ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
+        assert!(imported.interpretation_required(ask).is_none());
+        let after = &imported.project;
+        assert_eq!(after.composition().color.space, RgbSpace::DisplayP3);
+        assert_eq!(after.composition().color.depth, SampleDepth::U16);
+        assert_eq!(after.revision, 0);
+        assert_eq!(after.memory().storage_identity(), storage_id);
+        assert_eq!(after.scene().order().len(), 3);
+        assert!(after.import_report().is_some_and(|r| r.is_photo_omission_only()));
+        assert_eq!(after.working.occurrence, Some(after.scene().order()[2]));
+        for (i, h) in after.scene().order().iter().enumerate() {
+            assert_eq!(after.scene().occurrence(*h).unwrap().visible, i == 2);
+            let img = &after.scene().paint_source(*h).unwrap().base.as_ref().unwrap().image;
+            assert_eq!(img.interpretation.profile, ColorProfile::Builtin(RgbSpace::DisplayP3));
+            assert!(!img.interpretation.profile_assumed);
+            assert!(Arc::ptr_eq(img.tiles.values().next().unwrap(), &tiles_before[i]));
+        }
+
+        let mut tagged_srgb = source();
+        tagged_srgb.interpretation.profile = ColorProfile::Builtin(RgbSpace::Srgb);
+        tagged_srgb.interpretation.profile_assumed = false;
+        let untagged_rgb = source();
+        let extent = untagged_rgb.extent;
+        let mixed = DecodedLayeredPhoto {
+            extent,
+            frames: vec![
+                DecodedFrame { source: untagged_rgb.clone(), offset: [0, 0] },
+                DecodedFrame { source: tagged_srgb.clone(), offset: [0, 0] },
+            ],
+            metadata: Default::default(),
+            omissions: vec![PhotoOmission::AnimationTimingLost],
+            reservation: None,
+        };
+        let mut mixed_imported = ImportedDocument::new(
+            ask.photo_layers_project(mixed, "mixed.gif", &en).unwrap(),
+            ImportSource::Photo,
+        );
+        let tagged_top_before = Arc::clone(
+            mixed_imported.project.scene().paint_source(mixed_imported.project.scene().order()[0]).unwrap().base.as_ref().unwrap().image.storage(),
+        );
+        assert!(mixed_imported.interpretation_required(ask).is_some());
+        mixed_imported.interpret(ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
+        assert!(mixed_imported.interpretation_required(ask).is_none());
+        assert_eq!(mixed_imported.project.composition().color.space, RgbSpace::ProPhoto);
+        let order = mixed_imported.project.scene().order();
+        let top_img = &mixed_imported.project.scene().paint_source(order[0]).unwrap().base.as_ref().unwrap().image;
+        assert!(Arc::ptr_eq(top_img.storage(), &tagged_top_before));
+        assert_eq!(top_img.interpretation.profile, ColorProfile::Builtin(RgbSpace::Srgb));
+        let bot_img = &mixed_imported.project.scene().paint_source(order[1]).unwrap().base.as_ref().unwrap().image;
+        assert_eq!(bot_img.interpretation.profile, ColorProfile::Builtin(RgbSpace::DisplayP3));
+        assert!(!bot_img.interpretation.profile_assumed);
+
+        let mut gray_builder = SourceBuilder::new(
+            extent,
+            SourceInterpretation { channels: SourceChannels::Gray, depth: SampleDepth::U8, profile: ColorProfile::Builtin(RgbSpace::Srgb), profile_assumed: true },
+            1024 * 1024,
+        ).unwrap();
+        let gray_row = vec![128u8; extent[0] as usize];
+        for _ in 0..extent[1] {
+            gray_builder.push_row(&gray_row).unwrap();
+        }
+        let untagged_gray = gray_builder.finish().unwrap();
+        let incompat = DecodedLayeredPhoto {
+            extent,
+            frames: vec![
+                DecodedFrame { source: untagged_gray, offset: [0, 0] },
+                DecodedFrame { source: untagged_rgb, offset: [0, 0] },
+            ],
+            metadata: Default::default(),
+            omissions: vec![PhotoOmission::AnimationTimingLost],
+            reservation: None,
+        };
+        let mut incompat_imported = ImportedDocument::new(
+            ask.photo_layers_project(incompat, "incompat.gif", &en).unwrap(),
+            ImportSource::Photo,
+        );
+        let before_space = incompat_imported.project.composition().color.space;
+        let rgb_icc = ColorProfile::Icc(
+            layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3))
+                .unwrap()
+                .into(),
+        );
+        assert!(incompat_imported.interpret(rgb_icc).is_err());
+        assert_eq!(incompat_imported.project.composition().color.space, before_space);
+        assert!(incompat_imported.interpretation_required(ask).is_some());
     }
 }

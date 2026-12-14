@@ -105,6 +105,10 @@ impl HostServices for LinuxHostServices {
         |input, limits, cancelled| layer_linux_common::photo_reader::read(input, limits, cancelled)
     }
 
+    fn photo_layers_decoder(&self) -> layer_ui_owner::PhotoLayeredDecoder {
+        |input, limits, cancelled| layer_linux_common::photo_reader::read_layers(input, limits, cancelled)
+    }
+
     fn photo_preview_decoder(&self) -> layer_ui_owner::PhotoPreviewDecoder {
         |input, limits, cancelled| layer_linux_common::photo_reader::preview(input, limits, cancelled)
     }

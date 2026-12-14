@@ -4028,12 +4028,12 @@ impl OwnerLoopState {
             }
             OwnerMsg::OpenedPath(opened) => {
                 let admitted = opened.admitted(self.rt.drawing_tabs.selected(), &self.rt.session);
-                let OpenedPath { result, origin, file } = *opened;
+                let OpenedPath { result, origin, file, display_name } = *opened;
                 let cancelled = self.rt.requests.cancelled(&origin);
                 let result = match result {
                     Ok(requests::Opened::Drawing(drawing)) => Ok(Some(*drawing)),
                     Ok(prompt) if !cancelled => {
-                        match self.rt.requests.prompt(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, prompt) {
+                        match self.rt.requests.prompt(&mut self.rt.drawing_tabs, &mut self.rt.session, origin, prompt, display_name) {
                             Ok(Some(change)) => {
                                 self.rt.publish_snapshot(change, SnapshotSource::Action);
                             }
@@ -4061,13 +4061,22 @@ impl OwnerLoopState {
                             self.rt.on_pending_import_adopted_gallery(psd.source_name.clone());
                         }
                         psd_change = Some(self.rt.session.finish_psd_open(psd.source_name, psd.saved_composite));
-                    } else if let Some(name) = origin.drawing_name() {
-                        self.rt.session.name_new_drawing(name);
-                        if location.is_none() {
-                            self.rt.on_new_drawing_adopted_gallery();
-                        }
                     } else {
-                        self.rt.show_opened_drawing();
+                        if let Some(name) = origin.drawing_name() {
+                            self.rt.session.name_new_drawing(name);
+                            if location.is_none() {
+                                self.rt.on_new_drawing_adopted_gallery();
+                            }
+                        } else {
+                            if location.is_none()
+                                && let Some(name) = display_name
+                            {
+                                let stem = layer_ui::ImportedDocument::drawing_stem(&name, &self.rt.localization);
+                                self.rt.session.name_new_drawing(&stem);
+                            }
+                            self.rt.show_opened_drawing();
+                        }
+                        psd_change = self.rt.maybe_open_gallery_import_report(false);
                     }
                     if let (Some(location), Some(fingerprint)) = (location, fingerprint) {
                         self.rt.session.record_destination_fingerprint(&location, fingerprint)?;
@@ -6863,9 +6872,9 @@ mod tests {
         let png_path = dir.join("not-a-package.png");
         std::fs::write(&png_path, b"\x89PNG\r\n\x1a\n").unwrap();
 
-        assert!(read_open(FileHandle::local(png_path), layer_host::photo_reader::local, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
+        assert!(read_open(FileHandle::local(png_path), layer_host::photo_reader::local_layers, Default::default(), &localization, &AtomicBool::new(false), true).is_err());
         let Ok(Opened::Drawing(drawing)) =
-            read_open(FileHandle::local(capy_path), layer_host::photo_reader::local, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
+            read_open(FileHandle::local(capy_path), layer_host::photo_reader::local_layers, Default::default(), &localization, &AtomicBool::new(false), true) else { panic!("an editable drawing") };
         let requests::OpenedDrawing { project: opened, location, fingerprint, .. } = *drawing;
         assert_eq!(opened.composition().size, [320, 240]);
         assert_eq!(location.as_ref().map(|l| l.name.as_str()), Some("sample.capy"));
@@ -6924,7 +6933,7 @@ mod tests {
         write_archive(&mut original, &mut inputs, 1 << 26).unwrap();
         let path = dir.join("Harbour.capy");
         std::fs::write(&path, &original).unwrap();
-        let Ok(Opened::Package(view, _)) = read_open(FileHandle::local(path.clone()), layer_host::photo_reader::local, Default::default(),
+        let Ok(Opened::Package(view, _)) = read_open(FileHandle::local(path.clone()), layer_host::photo_reader::local_layers, Default::default(),
             &localization, &cancelled, true) else { panic!("a view-only package") };
         let mut preview = Vec::new();
         view.export_preview(&mut preview, &cancelled).unwrap();
@@ -10057,6 +10066,7 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
 
         static DECODER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        static LAYERS_CALLS: AtomicUsize = AtomicUsize::new(0);
         fn recording_decoder(
             input: &mut dyn layer_host::photo_reader::Input,
             limits: layer_color::photo::DecodeLimits,
@@ -10064,6 +10074,14 @@ mod tests {
         ) -> Result<layer_color::photo::DecodedPhoto, String> {
             DECODER_CALLS.fetch_add(1, Ordering::SeqCst);
             layer_host::photo_reader::local(input, limits, cancelled)
+        }
+        fn recording_layers_decoder(
+            input: &mut dyn layer_host::photo_reader::Input,
+            limits: layer_color::photo::DecodeLimits,
+            cancelled: &AtomicBool,
+        ) -> Result<layer_color::photo::DecodedLayeredPhoto, String> {
+            LAYERS_CALLS.fetch_add(1, Ordering::SeqCst);
+            layer_host::photo_reader::local_layers(input, limits, cancelled)
         }
 
         let tagged_bytes = layer_core::package::preview::Preview::from_rgba(
@@ -10092,10 +10110,12 @@ mod tests {
 
         let platform = Arc::new(HeldChooser::default());
         DECODER_CALLS.store(0, Ordering::SeqCst);
-        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+        LAYERS_CALLS.store(0, Ordering::SeqCst);
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoders(
             Some(layer_host::StorageRoots::within(&dir)),
             platform.clone(),
             recording_decoder,
+            recording_layers_decoder,
         );
         assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
 
@@ -10108,6 +10128,7 @@ mod tests {
         };
         let layer_count = |owner: &super::fixture::OwnerFixture| owner.session().state().layers.len();
         let mut expected_calls = 0usize;
+        let mut expected_layers = 0usize;
 
         let paper_layer = layer_ui::occurrence_token(
             layer_core::paper::paper_occurrence(owner.session().engine().document().scene(), None)
@@ -10146,8 +10167,8 @@ mod tests {
             }),
             "gallery import settles"
         );
-        expected_calls += 1;
-        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "gallery");
+        expected_layers += 1;
+        assert_eq!(LAYERS_CALLS.load(Ordering::SeqCst), expected_layers, "gallery");
 
         let drawing_before = owner.session().engine().document().artwork.id;
         owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
@@ -10159,8 +10180,8 @@ mod tests {
             "open settles"
         );
         assert_eq!(owner.host_error(), None);
-        expected_calls += 1;
-        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "open");
+        expected_layers += 1;
+        assert_eq!(LAYERS_CALLS.load(Ordering::SeqCst), expected_layers, "open");
 
         let before = layer_count(&owner);
         owner.send(OwnerMsg::FileDrop {
@@ -10356,6 +10377,460 @@ mod tests {
         });
         owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
         expect_refusal(&mut owner, "paste dng bytes");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn open_batch_carries_trusted_display_names_through_ask_parking_and_multi_dot_files() {
+        use ctk_runtime::services::FileChoice;
+        use layer_ui::{
+            CommandId, ImportPromptAction, ImportPromptView, PreferenceAction, PreferenceId,
+            PreferenceValue,
+        };
+
+        let mut untagged_gif = b"GIF89a\x01\x00\x01\x00\x91\x00\x00".to_vec();
+        untagged_gif.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+        untagged_gif.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x44, 0x01, 0, 0x3B]);
+        let tagged_png = layer_core::package::preview::Preview::from_rgba(
+            [8, 8],
+            [180, 90, 40, 255].repeat(64).into(),
+        )
+        .unwrap()
+        .encoded()
+        .to_vec();
+
+        let dir = std::env::temp_dir().join(format!(
+            "capy-owner-open-names-{}",
+            layer_core::PortableId::random()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+        let first_path = dir.join("first.v1.gif");
+        let second_path = dir.join("second.v2.3.png");
+        let master_path = dir.join("master.v1.capy");
+        std::fs::write(&first_path, &untagged_gif).unwrap();
+        std::fs::write(&second_path, &tagged_png).unwrap();
+        {
+            let loc = Localizer::shared(UiLanguage::English);
+            let master_doc = layer_ui::new_drawing(32, 32, &loc).unwrap();
+            let capture = layer_core::Editor::new(master_doc)
+                .capture(1, Default::default())
+                .unwrap();
+            let prepared = layer_core::package::codec::PreparedPackage::prepare(
+                &capture,
+                None,
+                &AtomicBool::new(false),
+            )
+            .unwrap();
+            let mut out = std::fs::File::create(&master_path).unwrap();
+            prepared.write(&mut out, &AtomicBool::new(false)).unwrap();
+        }
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            layer_host::photo_reader::local,
+        );
+        let take_chooser = |owner: &mut super::fixture::OwnerFixture| {
+            assert!(
+                settle_until(owner, |_| !platform.held.lock().unwrap().is_empty()),
+                "chooser requested"
+            );
+            platform.held.lock().unwrap().remove(0)
+        };
+
+        owner.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::MissingProfile,
+                value: PreferenceValue::Choice(1),
+            },
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![
+            FileHandle::local(first_path),
+            FileHandle::local(second_path),
+        ])));
+        assert!(
+            settle_until(&mut owner, |o| o.session().import_prompt().is_some()),
+            "first untagged file prompts Ask"
+        );
+        let (prompt_id, p3_index) = match owner.session().import_prompt().unwrap() {
+            ImportPromptView::Interpret { id, choices, .. } => {
+                let p3 = choices
+                    .iter()
+                    .position(|c| c.contains("P3"))
+                    .expect("Display P3 choice");
+                (id, p3)
+            }
+            _ => panic!("expected interpretation prompt"),
+        };
+        owner.dispatch(UiAction::ImportPrompt {
+            id: prompt_id,
+            action: ImportPromptAction::Pick { index: p3_index },
+        });
+        owner.dispatch(UiAction::ImportPrompt {
+            id: prompt_id,
+            action: ImportPromptAction::Use,
+        });
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.runtime().drawing_tabs.order().len() == 2
+            }),
+            "two-file Open batch finishes both tabs"
+        );
+        assert_eq!(owner.host_error(), None);
+        assert_eq!(
+            owner.session().state().document_file.unsaved_name.as_deref(),
+            Some("second.v2.3")
+        );
+        let tab_order = owner.runtime().drawing_tabs.order().to_vec();
+        let first_tab = tab_order[0];
+        let parked_first = owner
+            .runtime()
+            .drawing_tabs
+            .entries
+            .get(&first_tab)
+            .and_then(|e| e.parked.as_deref())
+            .expect("first tab parked");
+        assert_eq!(
+            parked_first.state().document_file.unsaved_name.as_deref(),
+            Some("first.v1")
+        );
+        assert_eq!(
+            parked_first.engine().document().composition().color.space,
+            layer_core::color::RgbSpace::DisplayP3
+        );
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(master_path)])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.runtime().drawing_tabs.order().len() == 3
+            }),
+            "master drawing opens"
+        );
+        assert_eq!(
+            owner
+                .session()
+                .state()
+                .document_file
+                .location
+                .as_ref()
+                .map(|l| l.name.as_str()),
+            Some("master.v1.capy")
+        );
+        assert_eq!(owner.session().state().document_file.unsaved_name, None);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn animated_gif_opens_as_layers_and_stages_with_visible_frame_report_while_place_drop_paste_stay_single() {
+        use ctk_runtime::services::{DataPayload, FileChoice};
+        use layer_core::color::RgbSpace;
+        use layer_ui::gallery::{GalleryAction, GalleryImportGroupKind};
+        use layer_ui::{
+            CommandId, FileDropTarget, ImportPromptAction, ImportPromptView, PreferenceAction,
+            PreferenceId, PreferenceValue,
+        };
+
+        let make_gif = |indices: &[u8]| -> Vec<u8> {
+            let mut out = b"GIF89a\x02\x00\x02\x00\x91\x00\x00".to_vec();
+            out.extend_from_slice(&[255, 0, 0, 0, 255, 0, 0, 0, 255, 255, 255, 255]);
+            for &idx in indices {
+                out.extend_from_slice(&[0x21, 0xF9, 0x04, 0x00, 0x0A, 0x00, 0x00, 0x00]);
+                out.extend_from_slice(&[0x2C, 0, 0, 0, 0, 2, 0, 2, 0, 0, 3, 3]);
+                out.extend_from_slice(&[8 | (idx << 4), idx | (idx << 4), idx | (9 << 4), 0]);
+            }
+            out.push(0x3B);
+            out
+        };
+
+        let gif3 = make_gif(&[0, 1, 2]);
+        let gif1 = make_gif(&[0]);
+        let preview = layer_host::photo_reader::local_preview(
+            &mut std::io::Cursor::new(&gif3),
+            layer_ui::photo_decode_limits(),
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert_eq!(&preview.rgba[..4], &[255, 0, 0, 255], "preview stays frame 1 (red)");
+
+        let dir = std::env::temp_dir().join(format!(
+            "capy-owner-gif-m2d-{}",
+            layer_core::PortableId::random()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+        let dance_path = dir.join("dance.gif");
+        let still_path = dir.join("still.gif");
+        std::fs::write(&dance_path, &gif3).unwrap();
+        std::fs::write(&still_path, &gif1).unwrap();
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            layer_host::photo_reader::local,
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+        let take_chooser = |owner: &mut super::fixture::OwnerFixture| {
+            assert!(
+                settle_until(owner, |_| !platform.held.lock().unwrap().is_empty()),
+                "chooser requested"
+            );
+            platform.held.lock().unwrap().remove(0)
+        };
+
+        let before_id = owner.session().engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dance_path.clone())])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.session().engine().document().artwork.id != before_id
+            }),
+            "animated GIF opens: {:?}",
+            owner.host_error()
+        );
+        assert_eq!(owner.host_error(), None);
+        assert_eq!(owner.notice(), None, "no PSD converted toast");
+        let doc = owner.session().engine().document().clone();
+        let order = doc.scene().order().to_vec();
+        assert_eq!(order.len(), 3, "animated GIF opens with 3 frame layers");
+        let names: Vec<&str> = order.iter().map(|h| doc.scene().occurrence(*h).unwrap().name.as_ref()).collect();
+        assert_eq!(names, vec!["Frame 3", "Frame 2", "Frame 1"]);
+        let vis: Vec<bool> = order.iter().map(|h| doc.scene().occurrence(*h).unwrap().visible).collect();
+        assert_eq!(vis, vec![false, false, true]);
+        assert_eq!(doc.working.occurrence, Some(order[2]));
+        assert_eq!(doc.working.target, doc.scene().source_target(order[2]));
+        assert_eq!(owner.session().state().document_file.unsaved_name.as_deref(), Some("dance"));
+        let report_view = owner.session().import_report_view().expect("photo import report opens once");
+        assert_eq!(report_view.title.as_ref(), "Import Report");
+        assert_eq!(report_view.subtitle, "dance.gif");
+        assert!(!report_view.saved_image_applicable);
+        assert_eq!(report_view.sections[0].rows[0].title, "Animation timing");
+
+        let saved_capy = dir.join("dance-saved.capy");
+        {
+            let capture = layer_core::Editor::new(doc.clone()).capture(1, Default::default()).unwrap();
+            let prepared = layer_core::package::codec::PreparedPackage::prepare(&capture, None, &AtomicBool::new(false)).unwrap();
+            let mut out = std::fs::File::create(&saved_capy).unwrap();
+            prepared.write(&mut out, &AtomicBool::new(false)).unwrap();
+        }
+        let tabs_before_reopen = owner.runtime().drawing_tabs.order().len();
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(saved_capy)])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.runtime().drawing_tabs.order().len() == tabs_before_reopen + 1
+            }),
+            "saved animated GIF reopens"
+        );
+        let reopened = owner.session().engine().document();
+        assert_eq!(reopened.scene().order().len(), 3);
+        assert_eq!(reopened.working.occurrence, Some(reopened.scene().order()[2]));
+        assert!(owner.session().import_report_view().is_none(), "reopen must not auto-show seen report again");
+
+        let tabs_before_still = owner.runtime().drawing_tabs.order().len();
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(still_path.clone())])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.runtime().drawing_tabs.order().len() == tabs_before_still + 1
+            }),
+            "single-frame GIF opens"
+        );
+        let still_doc = owner.session().engine().document();
+        assert_eq!(still_doc.scene().order().len(), 1);
+        assert_eq!(still_doc.scene().occurrence(still_doc.scene().order()[0]).unwrap().name.as_ref(), "still");
+        assert!(still_doc.import_report().is_none());
+        assert!(owner.session().import_report_view().is_none());
+        assert_eq!(owner.notice(), None, "clean single-frame GIF has no PSD toast");
+
+        let layers_before = owner.session().state().layers.len();
+        owner.dispatch(UiAction::Invoke { command: CommandId::ImportImage });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dance_path.clone())])));
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1),
+            "place animated GIF adds 1 layer only"
+        );
+        let placed_handle = owner.session().engine().document().working.occurrence.unwrap();
+        let placed_img = &owner.session().engine().document().scene().object_layer(placed_handle).unwrap().image;
+        let mut placed_row = vec![0u8; 8];
+        placed_img.rows().read(0, &mut placed_row).unwrap();
+        assert_eq!(&placed_row[..4], &[255, 0, 0, 255], "placed animated GIF is frame 1 (red)");
+
+        let layers_before = owner.session().state().layers.len();
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(dance_path.clone())],
+            target: FileDropTarget::Canvas,
+            position_logical: [100.0, 100.0],
+        });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1),
+            "canvas drop animated GIF adds 1 layer only"
+        );
+
+        let layers_before = owner.session().state().layers.len();
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            files: vec![FileHandle::local(dance_path.clone())],
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1),
+            "paste animated GIF adds 1 layer only"
+        );
+
+        owner.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::MissingProfile,
+                value: PreferenceValue::Choice(1),
+            },
+        });
+        let tabs_before_cancel = owner.runtime().drawing_tabs.order().len();
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dance_path.clone())])));
+        assert!(settle_until(&mut owner, |o| o.session().import_prompt().is_some()), "untagged animated GIF prompts Ask");
+        let cancel_id = owner.session().import_prompt().unwrap().id();
+        owner.dispatch(UiAction::ImportPrompt { id: cancel_id, action: ImportPromptAction::Cancel });
+        assert!(settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().import_prompt().is_none()), "Ask cancel settles");
+        assert_eq!(owner.runtime().drawing_tabs.order().len(), tabs_before_cancel);
+        assert_eq!(owner.host_error(), None);
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dance_path.clone())])));
+        assert!(settle_until(&mut owner, |o| o.session().import_prompt().is_some()), "untagged animated GIF prompts Ask again");
+        let (prompt_id, p3_index) = match owner.session().import_prompt().unwrap() {
+            ImportPromptView::Interpret { id, choices, .. } => (id, choices.iter().position(|c| c.contains("P3")).unwrap()),
+            _ => panic!("expected interpretation prompt"),
+        };
+        owner.dispatch(UiAction::ImportPrompt { id: prompt_id, action: ImportPromptAction::Pick { index: p3_index } });
+        owner.dispatch(UiAction::ImportPrompt { id: prompt_id, action: ImportPromptAction::Use });
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.runtime().drawing_tabs.order().len() == tabs_before_cancel + 1
+            }),
+            "Ask confirm adopts animated GIF"
+        );
+        let p3_doc = owner.session().engine().document();
+        assert_eq!(p3_doc.composition().color.space, RgbSpace::DisplayP3);
+        assert_eq!(p3_doc.scene().order().len(), 3);
+        assert_eq!(p3_doc.working.occurrence, Some(p3_doc.scene().order()[2]));
+        assert!(owner.session().import_report_view().is_some());
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        assert!(settle_until(&mut owner, |o| o.session().import_report_view().is_none()), "close Ask report");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![
+            FileHandle::local(dance_path),
+            FileHandle::local(still_path),
+        ])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.runtime().gallery.state.import_progress.is_none()
+                    && o.runtime().gallery.state.import_summary.is_some()
+            }),
+            "gallery batch finishes"
+        );
+        let summary_view = owner
+            .runtime()
+            .gallery
+            .state
+            .import_summary
+            .as_ref()
+            .unwrap()
+            .view(owner.session().localization());
+        let with_changes = summary_view
+            .groups
+            .iter()
+            .find(|g| g.kind == GalleryImportGroupKind::WithChanges)
+            .expect("animated GIF in Imported with changes");
+        assert_eq!(with_changes.count, 1);
+        assert_eq!(with_changes.items[0].label, "dance");
+        assert_eq!(with_changes.items[0].detail, "Animation timing");
+        let with_all = summary_view
+            .groups
+            .iter()
+            .find(|g| g.kind == GalleryImportGroupKind::WithAllLayers)
+            .expect("single-frame GIF in Imported");
+        assert_eq!(with_all.count, 1);
+        assert_eq!(with_all.items[0].label, "still");
+
+        let dance_entry = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "dance")
+            .expect("staged dance drawing")
+            .clone();
+        assert!(dance_entry.has_import_report);
+        assert!(!dance_entry.has_import_notes);
+        let still_entry = owner
+            .runtime()
+            .gallery
+            .state
+            .drawings
+            .iter()
+            .find(|d| d.name == "still")
+            .expect("staged still drawing");
+        assert!(!still_entry.has_import_report);
+
+        let staged_path = layer_host::StorageRoots::within(&dir).fallback_gallery().join(dance_entry.id.entry.0.as_str());
+        let staged_bytes = std::fs::read(&staged_path).unwrap();
+        let backing = layer_core::package::ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(staged_bytes))).unwrap();
+        let layer_core::package::codec::OpenOutcome::Candidate { preview: Some(staged_preview), .. } =
+            layer_core::package::codec::open(backing, Default::default(), &AtomicBool::new(false)).unwrap()
+        else {
+            panic!("staged animated GIF must include preview");
+        };
+        let thumb_rgba = layer_color::photo::read_photo_preview(
+            std::io::Cursor::new(staged_preview.encoded()),
+            layer_ui::photo_decode_limits(),
+            512,
+            &AtomicBool::new(false),
+        )
+        .unwrap();
+        assert!(thumb_rgba.rgba[0] > 200 && thumb_rgba.rgba[2] < 50, "staged thumbnail must come from visible Frame 1 (red), got {:?}", &thumb_rgba.rgba[..4]);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: dance_entry.id.clone() } });
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.runtime().snapshot.gallery.opening.is_none()
+                    && o.runtime().snapshot.gallery.active_drawing.as_ref() == Some(&dance_entry.id)
+            }),
+            "gallery open completes"
+        );
+        assert!(owner.session().import_report_view().is_some(), "gallery open shows photo report once");
+        let opened_gallery_doc = owner.session().engine().document();
+        assert_eq!(opened_gallery_doc.scene().order().len(), 3);
+        assert_eq!(opened_gallery_doc.working.occurrence, Some(opened_gallery_doc.scene().order()[2]));
+
+        let gallery_tab = owner.runtime().drawing_tabs.selected();
+        owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+        owner.send(OwnerMsg::CloseDrawingTab(gallery_tab.to_string()));
+        assert!(
+            settle_until(&mut owner, |o| !o.runtime().drawing_tabs.order().contains(&gallery_tab)),
+            "close gallery tab"
+        );
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: dance_entry.id.clone() } });
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.runtime().snapshot.gallery.opening.is_none()
+                    && o.runtime().snapshot.gallery.active_drawing.as_ref() == Some(&dance_entry.id)
+            }),
+            "second gallery open completes"
+        );
+        let reopened_gallery_doc = owner.session().engine().document();
+        assert_eq!(reopened_gallery_doc.scene().order().len(), 3);
+        assert_eq!(reopened_gallery_doc.working.occurrence, Some(reopened_gallery_doc.scene().order()[2]));
+        assert!(owner.session().import_report_view().is_none(), "second gallery open must not auto-show seen report again");
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

@@ -1935,7 +1935,7 @@ mod tests {
         let loc = Localizer::shared(layer_ui::UiLanguage::English);
         let open = |name: &str, bytes: Vec<u8>, lane: Option<WorkerLane>| {
             let (file, _) = BytesFile::new(name, bytes);
-            pollster::block_on(crate::owner::requests::open_file_async(FileHandle::new(file), layer_host::photo_reader::local,
+            pollster::block_on(crate::owner::requests::open_file_async(FileHandle::new(file), layer_host::photo_reader::local_layers,
                 layer_ui::PhotoOpenPolicy::default(), &loc, CaptureControl::default(), false, lane, false, TurnYielder::immediate())).err()
         };
         let (sut_file, _) = BytesFile::new("real.sut", b"SQLite format 3\0".to_vec());
@@ -2023,7 +2023,7 @@ mod tests {
             let (open_file, open_reads) = BytesFile::new(name, bytes.clone());
             let open_err = match pollster::block_on(crate::owner::requests::open_file_async(
                 FileHandle::new(open_file),
-                layer_host::photo_reader::local,
+                layer_host::photo_reader::local_layers,
                 layer_ui::PhotoOpenPolicy::default(),
                 &loc,
                 CaptureControl::default(),

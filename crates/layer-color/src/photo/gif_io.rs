@@ -260,7 +260,6 @@ fn read_gif(
 
     let mut options = gif::DecodeOptions::new();
     options.set_color_output(gif::ColorOutput::Indexed);
-    options.check_lzw_end_code(mode == PhotoReadMode::Layered);
     options.set_memory_limit(gif::MemoryLimit::Bytes(
         std::num::NonZeroU64::new(working_limit as u64).ok_or("The GIF codec budget is empty")?,
     ));
@@ -367,13 +366,10 @@ fn read_gif(
         if !decoder.fill_buffer(&mut index_buf[..pixels]).map_err(&io_err)? {
             return Err("Incomplete GIF frame".into());
         }
-        if decoder.fill_buffer(&mut [0u8; 1]).map_err(&io_err)? {
-            return Err("GIF frame contains trailing pixel data".into());
-        }
         check_cancel(cancelled)?;
 
         let palette = decoder.palette().map_err(&io_err)?;
-        composite_indexed(&mut canvas, extent_w, [left, top, width, height], interlaced, transparent, false, palette, &index_buf[..pixels], cancelled)?;
+        composite_indexed(&mut canvas, extent_w, [left, top, width, height], interlaced, transparent, index == 0, palette, &index_buf[..pixels], cancelled)?;
 
         used_save_tiles = used_save_tiles.checked_add(tiles_per_frame).filter(|n| *n <= max_save_tiles).ok_or(layer_core::SAVE_CAPACITY_EXCEEDED)?;
         let min_next = retained_bytes.checked_add(source_overhead).filter(|n| *n <= limits.source_bytes).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
@@ -471,9 +467,6 @@ fn inspect(
             0x3b => {
                 if frames == 0 {
                     return Err("GIF contains no image frame".into());
-                }
-                if mode == PhotoReadMode::Layered && input.stream_position().map_err(err)? != input.length {
-                    return Err("Unexpected data after GIF trailer".into());
                 }
                 return Ok(GifSummary { extent: [width, height], frames, max_frame_area, max_prev_area });
             }

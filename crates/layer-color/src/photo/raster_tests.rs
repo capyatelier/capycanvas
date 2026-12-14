@@ -200,7 +200,9 @@ fn gif_profile_first_frame_offset_transparency_background_and_notice() {
     for animated in [false, true] {
         for transparent in [false, true] {
             let file = gif_file(animated, transparent, Some(&icc));
-            let photo = read_photo_detailed(Cursor::new(file), limits()).unwrap();
+            let photo = read_photo_detailed(Cursor::new(&file), limits()).unwrap();
+            let layered = read_photo_layers(Cursor::new(&file), limits(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+            assert_eq!(pixels(&layered.frames[0].source), pixels(&photo.source));
             assert_eq!(photo.first_frame, animated);
             let long_name = photo.display_name(&"a".repeat(200));
             assert_eq!(long_name.chars().count(), 128);
@@ -571,7 +573,8 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
         assert_eq!(pixels(&three_dec.frames[0].source), [red, blue].concat(), "{dispose:?} 3f f0");
         assert_eq!(pixels(&three_dec.frames[1].source), [blue, green].concat(), "{dispose:?} 3f f1");
         assert_eq!(pixels(&three_dec.frames[2].source), [blue, green].concat(), "{dispose:?} 3f f2");
-        assert_eq!(pixels(&read_photo(Cursor::new(&two), limits()).unwrap()), [red, blue].concat());
+        assert_eq!(pixels(&read_photo_detailed(Cursor::new(&two), limits()).unwrap().source), pixels(&two_dec.frames[0].source));
+        assert_eq!(pixels(&read_photo_detailed(Cursor::new(&three), limits()).unwrap().source), pixels(&three_dec.frames[0].source));
     }
 
     let prev_first = encode_gif_frames(
@@ -584,6 +587,7 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
     let pf = read_photo_layers(Cursor::new(&prev_first), limits(), &cancel).unwrap();
     assert_eq!(pixels(&pf.frames[0].source), [red, z].concat());
     assert_eq!(pixels(&pf.frames[1].source), [z, red].concat());
+    assert_eq!(pixels(&read_photo_detailed(Cursor::new(&prev_first), limits()).unwrap().source), pixels(&pf.frames[0].source));
 
     let il_3x2_still = encode_gif_frames(3, 2, &blue_screen, None, &[(0, 0, 3, 2, None, None, D::Keep, true, vec![1; 6])]);
     let il_3x2_pair = encode_gif_frames(
@@ -595,7 +599,9 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
     );
     let il_still = read_photo_layers(Cursor::new(&il_3x2_still), limits(), &cancel).unwrap();
     assert_eq!(pixels(&il_still.frames[0].source), red.repeat(6));
+    assert_eq!(pixels(&read_photo_detailed(Cursor::new(&il_3x2_still), limits()).unwrap().source), pixels(&il_still.frames[0].source));
     let il_pair = read_photo_layers(Cursor::new(&il_3x2_pair), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&il_pair.frames[0].source), pixels(&read_photo_detailed(Cursor::new(&il_3x2_pair), limits()).unwrap().source));
     assert_eq!(pixels(&il_pair.frames[1].source), red.repeat(6));
 
     let row_varying: Vec<u8> = [0u8, 8, 4, 2, 6, 1, 3, 5, 7].into_iter().flat_map(|y| [y % 4; 4]).collect();
@@ -604,7 +610,7 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
     let palette_rgba = [blue, red, green, [255, 255, 0, 255]];
     let want_rows: Vec<u8> = (0..9usize).flat_map(|y| palette_rgba[y % 4].repeat(4)).collect();
     assert_eq!(pixels(&il_dec.frames[0].source), want_rows);
-    assert_eq!(pixels(&read_photo(Cursor::new(&il_rows), limits()).unwrap()), want_rows);
+    assert_eq!(pixels(&read_photo_detailed(Cursor::new(&il_rows), limits()).unwrap().source), want_rows);
 
     let roomy = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(64 << 20), ..Default::default() });
 
@@ -619,16 +625,28 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
     trailing_zero.push(0);
     let mut trailing_gif = base_two.clone();
     trailing_gif.extend_from_slice(&base_two);
-    for trailing in [&trailing_zero, &trailing_gif] {
-        assert!(read_photo_layers(Cursor::new(trailing), limits(), &cancel).is_err());
-        assert!(read_photo_layers_reserved(Cursor::new(trailing), limits(), &cancel, &roomy).is_err());
-        assert!(read_photo_detailed(Cursor::new(trailing), limits()).unwrap().first_frame);
-        assert_eq!(read_photo_preview(Cursor::new(trailing), limits(), 512, &cancel).unwrap().extent, [2, 1]);
+    let mut trailing_pixels = b"GIF89a\x02\0\x01\0\x91\0\0".to_vec();
+    trailing_pixels.extend_from_slice(&blue_screen);
+    trailing_pixels.extend_from_slice(&[0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 3, 2, 0x18, 0x90, 0]);
+    trailing_pixels.extend_from_slice(&[0x2c, 1, 0, 0, 0, 1, 0, 1, 0, 0, 3, 2, 0x28, 0x09, 0, 0x3b]);
+    for tolerant in [&trailing_zero, &trailing_gif, &trailing_pixels] {
+        let single_t = read_photo_detailed(Cursor::new(tolerant), limits()).unwrap();
+        assert!(single_t.first_frame);
+        let layered_t = read_photo_layers_reserved(Cursor::new(tolerant), limits(), &cancel, &roomy).unwrap();
+        assert_eq!(layered_t.frames.len(), 2);
+        assert_eq!(pixels(&layered_t.frames[0].source), pixels(&single_t.source));
+        assert_eq!(pixels(&layered_t.frames[0].source), [red, blue].concat());
+        assert_eq!(pixels(&layered_t.frames[1].source), [red, green].concat());
+        drop(layered_t);
+        assert_eq!(roomy.snapshot().reserved_bytes, 0);
+        assert_eq!(read_photo_preview(Cursor::new(tolerant), limits(), 512, &cancel).unwrap().extent, [2, 1]);
     }
 
-    let still = read_photo_layers(Cursor::new(gif_file(false, true, None)), limits(), &cancel).unwrap();
+    let still_bytes = gif_file(false, true, None);
+    let still = read_photo_layers(Cursor::new(&still_bytes), limits(), &cancel).unwrap();
     assert_eq!(still.frames.len(), 1);
     assert!(still.omissions.is_empty());
+    assert_eq!(pixels(&still.frames[0].source), pixels(&read_photo_detailed(Cursor::new(&still_bytes), limits()).unwrap().source));
 
     let webp = read_photo_layers(Cursor::new(animated_webp()), limits(), &cancel).unwrap();
     assert_eq!(webp.frames.len(), 1);
@@ -774,10 +792,15 @@ fn gif_multiframe_admission_caps_budgets_corruption_and_cancellation() {
     );
     let last_img = missing_eoi.iter().rposition(|&b| b == 0x2c).unwrap();
     missing_eoi.truncate(last_img + 11);
+    let mut truncated_frame2 = missing_eoi.clone();
+    truncated_frame2.extend_from_slice(&[1, 0x2c, 0, 0x3b]);
+    assert!(read_photo_layers(Cursor::new(&truncated_frame2), limits(), &cancel).is_err());
+    assert!(read_photo_detailed(Cursor::new(&truncated_frame2), limits()).unwrap().first_frame);
+    assert_eq!(read_photo_preview(Cursor::new(&truncated_frame2), limits(), 512, &cancel).unwrap().extent, [2, 1]);
     missing_eoi.extend_from_slice(&[1, 0x0c, 0, 0x3b]);
-    assert!(read_photo_layers(Cursor::new(&missing_eoi), limits(), &cancel).is_err());
-    assert!(read_photo_detailed(Cursor::new(&missing_eoi), limits()).unwrap().first_frame);
-    assert_eq!(read_photo_preview(Cursor::new(&missing_eoi), limits(), 512, &cancel).unwrap().extent, [2, 1]);
+    let no_eoi_layered = read_photo_layers(Cursor::new(&missing_eoi), limits(), &cancel).unwrap();
+    assert_eq!(no_eoi_layered.frames.len(), 2);
+    assert_eq!(pixels(&no_eoi_layered.frames[0].source), pixels(&read_photo_detailed(Cursor::new(&missing_eoi), limits()).unwrap().source));
 
     let mut corrupt_mid = encode_gif_frames(
         4, 4, &[0, 0, 0, 255, 0, 0], None,
@@ -880,6 +903,7 @@ fn gif_out_of_range_palette_index_acts_like_transparent() {
     );
     let local_layered = read_photo_layers(Cursor::new(&local_oob), limits(), &cancel).unwrap();
     assert_eq!(pixels(&local_layered.frames[0].source), [red, red].concat());
+    assert_eq!(pixels(&local_layered.frames[0].source), pixels(&read_photo_detailed(Cursor::new(&local_oob), limits()).unwrap().source));
     assert_eq!(pixels(&local_layered.frames[1].source), [green, red].concat());
 
     let opaque_bg = encode_gif_frames(
@@ -888,4 +912,6 @@ fn gif_out_of_range_palette_index_acts_like_transparent() {
     );
     let single_opaque = read_photo_detailed(Cursor::new(&opaque_bg), limits()).unwrap();
     assert_eq!(pixels(&single_opaque.source), [red, clear].concat());
+    let layered_opaque = read_photo_layers(Cursor::new(&opaque_bg), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&layered_opaque.frames[0].source), pixels(&single_opaque.source));
 }

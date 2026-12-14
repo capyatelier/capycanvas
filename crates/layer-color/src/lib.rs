@@ -13,7 +13,9 @@ pub use hdr_arc::HdrIntensityArc;
 pub use okhsv::{ColorHueStop, okhsv_hue_parameters};
 pub use ui_color::{GlassColor, HexColor, TRANSPARENCY_CHECKER_CELL};
 mod photo_project;
-pub use photo_project::{assume_source_profile, photo_project};
+pub use photo_project::{
+    assume_source_profile, photo_layers_project, photo_project, reinterpret_photo_document,
+};
 mod resize;
 pub use resize::{AreaPreview, RowResampler};
 mod output_rows;

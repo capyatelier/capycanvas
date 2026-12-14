@@ -608,7 +608,10 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if document.working.occurrence.is_none() && document.working.target.is_none() && document.working.generation == 0 {
             let scene = document.scene();
-            let occurrence = scene.order().iter().copied().find(|handle| matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_)))).or_else(|| scene.order().first().copied());
+            let occurrence = scene.order().iter().copied()
+                .find(|handle| scene.visible(*handle) && matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_))))
+                .or_else(|| scene.order().iter().copied().find(|handle| matches!(scene.source_target(*handle), Some(SourceTarget::Paint(_)))))
+                .or_else(|| scene.order().first().copied());
             let target = occurrence.and_then(|handle| scene.source_target(handle));
             document.working.occurrence = occurrence;
             document.working.target = target;

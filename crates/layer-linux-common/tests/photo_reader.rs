@@ -89,6 +89,32 @@ fn formats() {
     let expected = layer_color::photo::read_photo_detailed(Cursor::new(&png), limits()).unwrap();
     compare(&expected, &photo_reader::read(Cursor::new(&png), limits(), &AtomicBool::new(false)).unwrap());
     println!("PASS installed helper discovery");
+    let test_gif = |frames: usize| {
+        let mut out = b"GIF89a\x01\0\x01\0\x81\0\0\xff\0\0\0\xff\0\0\0\xff\xff\xff\0".to_vec();
+        for i in 0..frames {
+            out.extend_from_slice(&[0x21, 0xf9, 0x04, 0x04, 0x05, 0x00, 0x00, 0x00, 0x2c, 0, 0, 0, 0, 1, 0, 1, 0, 0, 0x02, 0x02, 0x44 | (((i & 3) as u8) << 3), 0x01, 0x00]);
+        }
+        out.push(b';');
+        out
+    };
+    let gif3 = test_gif(3);
+    let cancel = AtomicBool::new(false);
+    let expected_layers = layer_host::photo_reader::local_layers(&mut Cursor::new(&gif3), limits(), &cancel).unwrap();
+    let actual_layers = photo_reader::decode_layers(Cursor::new(&gif3), limits(), &cancel, Path::new(HELPER), TIMEOUT).unwrap();
+    assert_eq!((actual_layers.extent, &actual_layers.metadata, &actual_layers.omissions, actual_layers.frames.len()),
+        (expected_layers.extent, &expected_layers.metadata, &expected_layers.omissions, 3));
+    for (i, (exp, act)) in expected_layers.frames.iter().zip(&actual_layers.frames).enumerate() {
+        assert_eq!((act.offset, act.source.extent, act.source.resolution, &act.source.interpretation),
+            (exp.offset, exp.source.extent, exp.source.resolution, &exp.source.interpretation), "frame {i}");
+        let (mut left, mut right) = (exp.source.rows(), act.source.rows());
+        let (mut a, mut b) = (vec![0; exp.source.row_bytes()], vec![0; act.source.row_bytes()]);
+        for y in 0..exp.source.extent[1] {
+            left.read(y, &mut a).unwrap(); right.read(y, &mut b).unwrap();
+            assert_eq!(a, b, "frame {i} row {y}");
+        }
+    }
+    assert!(photo_reader::decode_layers(Cursor::new(test_gif(513)), limits(), &cancel, Path::new(HELPER), TIMEOUT).is_err());
+    println!("PASS confined layered GIF decode (3 frames in order, 513 refused)");
     let preview = photo_reader::decode_preview(Cursor::new(&jpeg), limits(), &AtomicBool::new(false), Path::new(HELPER), TIMEOUT).unwrap();
     assert_eq!(preview, layer_color::photo::read_photo_preview(Cursor::new(&jpeg), limits(), 512, &AtomicBool::new(false)).unwrap());
     assert_eq!(preview.extent, [17, 9]);

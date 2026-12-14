@@ -210,6 +210,7 @@ struct FixtureServices(
     Option<layer_ui::Platform>,
     Option<Arc<dyn layer_host::gallery::GalleryBackend>>,
     layer_host::photo_reader::Decoder,
+    layer_host::photo_reader::LayeredDecoder,
     layer_host::photo_reader::PreviewDecoder,
     &'static [layer_ui::gallery::StarterDrawing],
 );
@@ -249,12 +250,16 @@ impl HostServices for FixtureServices {
         self.4
     }
 
-    fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder {
+    fn photo_layers_decoder(&self) -> layer_host::photo_reader::LayeredDecoder {
         self.5
     }
 
-    fn starter_drawings(&self) -> &'static [layer_ui::gallery::StarterDrawing] {
+    fn photo_preview_decoder(&self) -> layer_host::photo_reader::PreviewDecoder {
         self.6
+    }
+
+    fn starter_drawings(&self) -> &'static [layer_ui::gallery::StarterDrawing] {
+        self.7
     }
 }
 
@@ -281,6 +286,7 @@ struct StartOptions {
     runtime_clock: Option<Arc<dyn ctk_runtime::platform::RuntimeClock>>,
     held_lanes: Vec<String>,
     photo_decoder: Option<layer_host::photo_reader::Decoder>,
+    photo_layers_decoder: Option<layer_host::photo_reader::LayeredDecoder>,
     photo_preview_decoder: Option<layer_host::photo_reader::PreviewDecoder>,
     starter_drawings: &'static [layer_ui::gallery::StarterDrawing],
 }
@@ -371,6 +377,21 @@ impl OwnerFixture {
         Self::start_with([1200, 800], storage, platform, None, None, options)
     }
 
+    pub(super) fn with_photo_decoders(
+        storage: Option<layer_host::StorageRoots>,
+        platform: Arc<dyn PlatformServices>,
+        photo_decoder: layer_host::photo_reader::Decoder,
+        photo_layers_decoder: layer_host::photo_reader::LayeredDecoder,
+    ) -> Self {
+        let options = StartOptions {
+            detached_spawns: true,
+            photo_decoder: Some(photo_decoder),
+            photo_layers_decoder: Some(photo_layers_decoder),
+            ..Default::default()
+        };
+        Self::start_with([1200, 800], storage, platform, None, None, options)
+    }
+
     pub(super) fn with_gallery_and_platform(
         initial_logical: [u32; 2],
         storage: layer_host::StorageRoots,
@@ -420,7 +441,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_preview_decoder, starter_drawings } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -445,6 +466,7 @@ impl OwnerFixture {
             platform,
             gallery,
             photo_decoder.unwrap_or(layer_host::photo_reader::local),
+            photo_layers_decoder.unwrap_or(layer_host::photo_reader::local_layers),
             photo_preview_decoder.unwrap_or(layer_host::photo_reader::local_preview),
             starter_drawings,
         );

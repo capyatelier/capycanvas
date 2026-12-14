@@ -114,9 +114,9 @@ gallery-import-summary-subtitle = { $count ->
     [one] From { $count } file
    *[other] From { $count } files
 }
-gallery-import-summary-with-changes = Partly converted
-gallery-import-summary-with-all-layers = Fully converted
-gallery-import-summary-failed = Couldn’t convert
+gallery-import-summary-with-changes = Imported with changes
+gallery-import-summary-with-all-layers = Imported
+gallery-import-summary-failed = Couldn’t import
 gallery-import-summary-unsupported = Not drawings or images
 gallery-import-summary-show-all = Show All { $count }
 gallery-import-reason-cancelled = Cancelled

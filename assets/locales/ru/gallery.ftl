@@ -119,9 +119,9 @@ gallery-import-summary-subtitle = { $count ->
     [one] Из { $count } файла
    *[other] Из { $count } файлов
 }
-gallery-import-summary-with-changes = Частично преобразованы
-gallery-import-summary-with-all-layers = Полностью преобразованы
-gallery-import-summary-failed = Не удалось преобразовать
+gallery-import-summary-with-changes = Импортированы с изменениями
+gallery-import-summary-with-all-layers = Импортированы
+gallery-import-summary-failed = Не удалось импортировать
 gallery-import-summary-unsupported = Не рисунки и не изображения
 gallery-import-summary-show-all = Показать все ({ $count })
 gallery-import-reason-cancelled = Отменено

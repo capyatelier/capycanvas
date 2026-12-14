@@ -420,7 +420,7 @@ pub(super) enum Opened {
 }
 
 enum Parked {
-    Open { imported: Box<layer_ui::ImportedDocument>, location: Option<DocumentLocation>, batch: OpenBatch, job: CaptureControl },
+    Open { imported: Box<layer_ui::ImportedDocument>, location: Option<DocumentLocation>, display_name: Option<String>, batch: OpenBatch, job: CaptureControl },
     Package { view: layer_ui::PackageView, original: FileHandle, batch: OpenBatch, job: CaptureControl, saving: Option<layer_ui::PackageAction> },
     Images { images: Box<layer_ui::ImageImportBatch>, rest: Vec<clipboard::ImageSource>, context: layer_ui::ImagePlacementContext, job: CaptureControl },
 }
@@ -452,6 +452,7 @@ pub struct OpenedPath {
     pub(super) result: Result<Opened, String>,
     pub(super) origin: OpenOrigin,
     pub(super) file: Option<FileHandle>,
+    pub(super) display_name: Option<String>,
 }
 
 impl OpenedPath {
@@ -702,13 +703,14 @@ impl HostRequests {
         let yielder = self.worker.turn_yielder();
         let cancel_check = control.clone();
         let opened = file.clone();
+        let display_name = (!file.name().is_empty()).then(|| file.name().to_owned());
         self.opening += 1;
         self.worker.request_async(
             move || cancel_check.is_cancelled(),
             move || async move {
                 open_file_async(
                     file,
-                    services.photo_decoder(),
+                    open_photo_decoder(services.as_ref()),
                     policy,
                     &localization,
                     control,
@@ -725,12 +727,17 @@ impl HostRequests {
                     Outcome::Cancelled => Err("The file was not opened".into()),
                     Outcome::Failed(error) => Err(error),
                 };
-                owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin, file: Some(opened) })));
+                owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin, file: Some(opened), display_name })));
             },
         );
     }
 
-    fn load(&mut self, origin: OpenOrigin, job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + MaybeSend + 'static) {
+    fn load(
+        &mut self,
+        origin: OpenOrigin,
+        display_name: Option<String>,
+        job: impl FnOnce(&dyn HostServices, &AtomicBool) -> Result<Opened, String> + MaybeSend + 'static,
+    ) {
         let (owner, services) = (self.owner.clone(), self.services.clone());
         let control = match &origin { OpenOrigin::Request(batch) => self.running.get(&batch.id).cloned().unwrap_or_default(), OpenOrigin::External(_) => CaptureControl::default() };
         self.opening += 1;
@@ -740,7 +747,7 @@ impl HostRequests {
                 Outcome::Cancelled => Err("The file was not opened".into()),
                 Outcome::Failed(error) => Err(error),
             };
-            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin, file: None })));
+            owner.send(OwnerMsg::OpenedPath(Box::new(OpenedPath { result, origin, file: None, display_name })));
         });
     }
 
@@ -748,7 +755,14 @@ impl HostRequests {
         matches!(origin, OpenOrigin::Request(batch) if self.running.get(&batch.id).is_some_and(CaptureControl::is_cancelled))
     }
 
-    pub(super) fn prompt(&mut self, tabs: &mut Tabs, active: &mut Session, origin: OpenOrigin, opened: Opened) -> Result<Option<UiChange>, String> {
+    pub(super) fn prompt(
+        &mut self,
+        tabs: &mut Tabs,
+        active: &mut Session,
+        origin: OpenOrigin,
+        opened: Opened,
+        display_name: Option<String>,
+    ) -> Result<Option<UiChange>, String> {
         self.opening -= 1;
         let OpenOrigin::Request(batch) = origin else { return Ok(None) };
         let id = batch.id;
@@ -759,7 +773,7 @@ impl HostRequests {
             Opened::Interpret(imported, location) => {
                 let policy = session.state().settings.photo_open;
                 let change = session.prompt_interpretation(id.request, imported.interpretation_required(policy).ok_or("No interpretation is needed")?)?;
-                self.parked.insert(id, Parked::Open { imported, location, batch, job });
+                self.parked.insert(id, Parked::Open { imported, location, display_name, batch, job });
                 change
             }
             Opened::Package(view, original) => {
@@ -783,10 +797,10 @@ impl HostRequests {
     fn resume(&mut self, id: RequestId, decision: layer_ui::ImportDecision, session: &mut Session) -> Result<u32, String> {
         use layer_ui::{ImportDecision as D, PackageAction as P};
         match (self.parked.remove(&id), decision) {
-            (Some(Parked::Open { imported, location, batch, job }), D::Interpret(profile)) => {
+            (Some(Parked::Open { imported, location, display_name, batch, job }), D::Interpret(profile)) => {
                 self.running.insert(id, job);
                 self.track(id, session);
-                self.load(OpenOrigin::Request(batch), move |_, cancelled| {
+                self.load(OpenOrigin::Request(batch), display_name, move |_, cancelled| {
                     let mut imported = *imported;
                     imported.interpret(profile)?;
                     let fingerprint = imported.destination_fingerprint(cancelled)?;
@@ -1531,7 +1545,7 @@ impl HostRequests {
         let localization = session.localization().clone();
         self.running.insert(id, CaptureControl::default());
         let batch = OpenBatch { id, rest: Vec::new().into_iter(), error: None, name: Some(order.name.clone()) };
-        self.load(OpenOrigin::Request(batch), move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing(Box::new(OpenedDrawing::plain(drawing, None, None)))));
+        self.load(OpenOrigin::Request(batch), None, move |_, _| order.project(order.paper.fallback(), &localization).map(|drawing| Opened::Drawing(Box::new(OpenedDrawing::plain(drawing, None, None)))));
         Ok(0)
     }
 
@@ -2107,10 +2121,22 @@ fn finish_export(session: &mut Session, id: u32, result: Result<Option<String>, 
     }
 }
 
+#[cfg(target_arch = "wasm32")]
+pub(super) type OpenPhotoDecoder = layer_host::photo_reader::Decoder;
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) type OpenPhotoDecoder = layer_host::photo_reader::LayeredDecoder;
+
+pub(super) fn open_photo_decoder(services: &dyn HostServices) -> OpenPhotoDecoder {
+    #[cfg(target_arch = "wasm32")]
+    { services.photo_decoder() }
+    #[cfg(not(target_arch = "wasm32"))]
+    { services.photo_layers_decoder() }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn open_file_async(
     file: FileHandle,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: OpenPhotoDecoder,
     policy: PhotoOpenPolicy,
     localization: &Localizer,
     control: CaptureControl,
@@ -2167,16 +2193,10 @@ pub(super) fn open_name(file: &FileHandle, localization: &Localizer) -> Arc<str>
     layer_ui::photo_name(if file.name().is_empty() { "Drawing.capy" } else { file.name() }, localization)
 }
 
-pub(super) fn read_open(file: FileHandle, decoder: layer_host::photo_reader::Decoder, policy: PhotoOpenPolicy, localization: &Localizer,
+pub(super) fn read_open(file: FileHandle, decoder: OpenPhotoDecoder, policy: PhotoOpenPolicy, localization: &Localizer,
     cancelled: &AtomicBool, ask: bool,
 ) -> Result<Opened, String> {
     let reader = file.read().map_err(|e| e.to_string())?;
-    read_open_from_reader(file, reader, decoder, policy, localization, cancelled, ask)
-}
-
-pub(super) fn read_open_from_reader(file: FileHandle, reader: Box<dyn ctk_runtime::services::ReadSeek>, decoder: layer_host::photo_reader::Decoder,
-    policy: PhotoOpenPolicy, localization: &Localizer, cancelled: &AtomicBool, ask: bool,
-) -> Result<Opened, String> {
     read_open_from_reader_with_limits(file, reader, decoder, policy, layer_ui::photo_decode_limits(), localization, cancelled, ask)
 }
 
@@ -2184,7 +2204,7 @@ pub(super) fn read_open_from_reader(file: FileHandle, reader: Box<dyn ctk_runtim
 pub(super) fn read_open_from_reader_with_limits(
     file: FileHandle,
     reader: Box<dyn ctk_runtime::services::ReadSeek>,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: OpenPhotoDecoder,
     policy: PhotoOpenPolicy,
     photo_limits: layer_color::photo::DecodeLimits,
     localization: &Localizer,
@@ -2192,9 +2212,16 @@ pub(super) fn read_open_from_reader_with_limits(
     ask: bool,
 ) -> Result<Opened, String> {
     let name = open_name(&file, localization);
-    let outcome = layer_ui::read_import_with_decoder(reader, layer_ui::ImportIntent::Open, policy,
-        Arc::clone(&name), Default::default(), photo_limits, cancelled,
-        |mut input, limits, cancelled| decoder(&mut input, limits, cancelled))?;
+    #[cfg(target_arch = "wasm32")]
+    let outcome = layer_ui::read_import_with_decoder(
+        reader, layer_ui::ImportIntent::Open, policy, Arc::clone(&name), Default::default(), photo_limits, cancelled,
+        |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
+    )?;
+    #[cfg(not(target_arch = "wasm32"))]
+    let outcome = layer_ui::read_import_with_layered_decoder(
+        reader, layer_ui::ImportIntent::Open, policy, Arc::clone(&name), localization, Default::default(), photo_limits, cancelled,
+        |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
+    )?;
     match outcome {
         layer_ui::ImportOutcome::Package(outcome) => {
             let view = layer_ui::PackageView::new(outcome)?;
@@ -2406,7 +2433,7 @@ mod tests {
 
             let reopened = read_open(
                 handle,
-                layer_host::photo_reader::local,
+                layer_host::photo_reader::local_layers,
                 PhotoOpenPolicy::default(),
                 &localization,
                 &cancelled,
@@ -2783,7 +2810,7 @@ mod tests {
         fn contents(&self) -> Vec<u8> { self.bytes.lock().unwrap().clone() }
 
         fn layers(&self) -> usize {
-            let opened = read_open(FileHandle::new(self.clone()), layer_host::photo_reader::local, PhotoOpenPolicy::default(),
+            let opened = read_open(FileHandle::new(self.clone()), layer_host::photo_reader::local_layers, PhotoOpenPolicy::default(),
                 &Localizer::shared(UiLanguage::English), &AtomicBool::new(false), false);
             let Ok(Opened::Drawing(drawing)) = opened else { panic!("the saved file reopens as a drawing") };
             drawing.project.artwork.occurrences.len()

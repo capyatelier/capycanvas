@@ -1280,4 +1280,76 @@ mod tests {
         assert!(act_up.ui_actions().any(|a| matches!(a, UiAction::Notice { id: 42, accept: true, action: Some(NoticeActionId::Undo) })));
         assert!(host.tick_timers(NOTICE_TIMEOUT_NS).ui_actions().next().is_none());
     }
+
+    #[test]
+    fn photo_omission_report_sheet_omits_saved_image_and_psd_copy_in_light_and_dark() {
+        use layer_core::authored::{
+            ImportDocumentExtras, ImportReportItem, ImportReportKind, ImportReportRecord,
+        };
+        use layer_ui::ImportReportAction;
+
+        let base = make_session();
+        let mut doc = base.engine().document().clone();
+        doc.artwork
+            .import_reports
+            .insert(
+                layer_core::PortableId::random(),
+                ImportReportRecord {
+                    composition: doc.artwork.root,
+                    source_name: "dance.gif".into(),
+                    items: vec![ImportReportItem {
+                        kind: ImportReportKind::AnimationTimingNotKept,
+                        occurrence_id: None,
+                        layer_name: None,
+                        hidden: false,
+                        fonts: Vec::new(),
+                    }],
+                    extras: ImportDocumentExtras::default(),
+                    has_saved_composite: false,
+                },
+            )
+            .unwrap();
+        let mut session = UiSession::from_project_localized(
+            DummyRenderer::default(),
+            doc,
+            None,
+            [1400, 900],
+            Platform::Gtk,
+            base.localization().clone(),
+        )
+        .unwrap();
+        let _ = session.inherit_window_state(&base).unwrap();
+        session
+            .dispatch(UiAction::ImportReport { action: ImportReportAction::Open })
+            .unwrap();
+
+        for dark in [false, true] {
+            let snap = snapshot_of(&mut session);
+            let mut host = WorkspaceHost::new();
+            host.update_snapshot(Arc::new(snap), 1_000);
+            let built = host.build_scene([1400.0, 900.0], 1.0, Some(dark), 2_000);
+            let texts: Vec<&str> = built
+                .scene
+                .display_list
+                .commands
+                .iter()
+                .filter_map(|c| match c {
+                    DrawCmd::TextRun(run) => Some(run.text.as_ref()),
+                    _ => None,
+                })
+                .collect();
+            assert!(texts.contains(&"Import Report"), "dark={dark}: {texts:?}");
+            assert!(texts.contains(&"dance.gif"), "dark={dark}: {texts:?}");
+            assert!(texts.contains(&"Not imported"), "dark={dark}: {texts:?}");
+            assert!(texts.contains(&"Animation timing"), "dark={dark}: {texts:?}");
+            for forbidden in [
+                "This file has no saved image",
+                "Partly converted",
+                "so the picture looks different",
+                "Clear Notes",
+            ] {
+                assert!(!texts.contains(&forbidden), "dark={dark} leaked {forbidden}: {texts:?}");
+            }
+        }
+    }
 }

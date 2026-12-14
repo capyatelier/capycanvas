@@ -3107,12 +3107,10 @@ impl OwnerRuntime {
         self.persist_seen_import_reports();
     }
 
-    fn maybe_open_gallery_import_report(&mut self, force_open: bool) {
-        let Some(report) = self.session.engine().document().import_report() else {
-            return;
-        };
+    pub(super) fn maybe_open_gallery_import_report(&mut self, force_open: bool) -> Option<UiChange> {
+        let report = self.session.engine().document().import_report()?;
         if report.is_clean() {
-            return;
+            return None;
         }
         let document_id = self.session.engine().document().scene().artwork().id;
         let doc_key = document_id.to_string();
@@ -3120,7 +3118,9 @@ impl OwnerRuntime {
             self.mark_import_report_seen(document_id);
             let change = self.session.open_import_report();
             self.batch_regions |= change.regions;
+            return Some(change);
         }
+        None
     }
 
     fn raise_psd_first_save_notice(
@@ -3306,7 +3306,7 @@ impl OwnerRuntime {
             return;
         }
         let owner = self.gallery.owner.clone();
-        let decoder = self.services.photo_decoder();
+        let decoder = super::requests::open_photo_decoder(self.services.as_ref());
         let mut policy = self.session.state().settings.photo_open;
         policy.missing_profile = layer_ui::MissingProfilePolicy::AssumeSrgb;
         let localization = self.localization.clone();
@@ -3639,7 +3639,7 @@ impl OwnerRuntime {
         };
         let backend = Arc::clone(backend);
         let owner = self.gallery.owner.clone();
-        let decoder = self.services.photo_decoder();
+        let decoder = super::requests::open_photo_decoder(self.services.as_ref());
         let policy = self.session.state().settings.photo_open;
         let localization = self.localization.clone();
         let worker = self.gallery.import_worker.clone();
@@ -5765,6 +5765,7 @@ struct ImportedGalleryCapy {
     preview_thumb: Option<GalleryDecodedThumb>,
     has_import_report: bool,
     has_import_notes: bool,
+    short_summary: Option<String>,
 }
 
 impl ImportedGalleryCapy {
@@ -5774,6 +5775,7 @@ impl ImportedGalleryCapy {
         preview_thumb: Option<GalleryDecodedThumb>,
         has_import_report: bool,
         has_import_notes: bool,
+        short_summary: Option<String>,
     ) -> Self {
         Self {
             id: saved.id,
@@ -5784,6 +5786,7 @@ impl ImportedGalleryCapy {
             preview_thumb,
             has_import_report,
             has_import_notes,
+            short_summary,
         }
     }
 
@@ -5877,7 +5880,7 @@ async fn import_single_gallery_file(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: super::requests::OpenPhotoDecoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -5898,7 +5901,7 @@ async fn import_single_gallery_file_classified(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: super::requests::OpenPhotoDecoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -6042,7 +6045,7 @@ async fn import_batch_gallery_file(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: super::requests::OpenPhotoDecoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -6055,6 +6058,25 @@ async fn import_batch_gallery_file(
     .await
 }
 
+fn gallery_import_outcome(
+    target: GalleryRef,
+    name: String,
+    has_import_report: bool,
+    has_import_notes: bool,
+    short_summary: Option<String>,
+) -> GalleryImportFileOutcome {
+    if has_import_report {
+        GalleryImportFileOutcome::ImportedWithChanges {
+            target,
+            name,
+            summary: short_summary.unwrap_or_default(),
+            has_notes: has_import_notes,
+        }
+    } else {
+        GalleryImportFileOutcome::ImportedClean { target, name }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn import_batch_gallery_file_classified(
     backend: &dyn GalleryBackend,
@@ -6063,7 +6085,7 @@ async fn import_batch_gallery_file_classified(
     folder: &FolderId,
     stack: Option<&str>,
     device_name: &str,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: super::requests::OpenPhotoDecoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -6158,10 +6180,13 @@ async fn import_batch_gallery_file_classified(
         .await
         {
             Ok(imported) => {
-                let outcome = GalleryImportFileOutcome::ImportedClean {
-                    target: imported.id.clone(),
-                    name: imported.name.clone(),
-                };
+                let outcome = gallery_import_outcome(
+                    imported.id.clone(),
+                    imported.name.clone(),
+                    imported.has_import_report,
+                    imported.has_import_notes,
+                    imported.short_summary.clone(),
+                );
                 let (drawing, preview_thumb) = imported.into_drawing();
                 BatchFileStep::Done {
                     outcome,
@@ -6207,19 +6232,13 @@ async fn import_batch_gallery_file_classified(
                     imported.has_import_report,
                     imported.has_import_notes,
                 );
-                let outcome = if imported.has_import_report {
-                    GalleryImportFileOutcome::ImportedWithChanges {
-                        target: imported.saved.id,
-                        name: imported.saved.name,
-                        summary: imported.short_summary.unwrap_or_default(),
-                        has_notes: imported.has_import_notes,
-                    }
-                } else {
-                    GalleryImportFileOutcome::ImportedClean {
-                        target: imported.saved.id,
-                        name: imported.saved.name,
-                    }
-                };
+                let outcome = gallery_import_outcome(
+                    imported.saved.id,
+                    imported.saved.name,
+                    imported.has_import_report,
+                    imported.has_import_notes,
+                    imported.short_summary,
+                );
                 BatchFileStep::Done {
                     outcome,
                     drawing: Some(Box::new(drawing)),
@@ -6315,7 +6334,7 @@ async fn read_gallery_drawing(
     target: GalleryRef,
     worker: Option<&WorkerLane>,
     platform_handle: crate::capy_app::GalleryFileHandle,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: super::requests::OpenPhotoDecoder,
     policy: layer_ui::PhotoOpenPolicy,
     localization: &Localizer,
     yielder: TurnYielder,
@@ -6405,7 +6424,7 @@ async fn import_worker_package(
     );
     let saved = publish_staged_import(backend, &mut staged, desired_name, decoded.fingerprint, storage_reservation, cancelled).await?;
     Ok(ImportedGalleryCapy::from_save(
-        saved, decoded.meta.canvas_size, decoded.meta.preview_thumb, decoded.meta.has_import_report, decoded.meta.has_import_notes,
+        saved, decoded.meta.canvas_size, decoded.meta.preview_thumb, decoded.meta.has_import_report, decoded.meta.has_import_notes, None,
     ))
 }
 
@@ -6535,7 +6554,7 @@ async fn import_capy_file_with_prefetched(
                     Arc::new(move |out| psd_worker::write_worker_buffers(&chunks, out)),
                 );
                 let saved = publish_staged_import(backend, &mut staged, desired_name, fingerprint, None, cancelled).await?;
-                Ok(ImportedGalleryCapy::from_save(saved, meta.canvas_size, meta.preview_thumb, meta.has_import_report, meta.has_import_notes))
+                Ok(ImportedGalleryCapy::from_save(saved, meta.canvas_size, meta.preview_thumb, meta.has_import_report, meta.has_import_notes, None))
             }.await;
             if outcome.is_err() && let Some(scope) = &spool_scope {
                 layer_core::package::storage_budget::StorageBudget::process().record_removed(scope, total);
@@ -6619,6 +6638,7 @@ async fn import_capy_file_with_prefetched(
             meta.preview_thumb,
             meta.has_import_report,
             meta.has_import_notes,
+            None,
         ))
     }
 }
@@ -6912,7 +6932,7 @@ async fn import_image_as_capy(
     stack: Option<&str>,
     desired_name: &str,
     _device_name: &str,
-    decoder: layer_host::photo_reader::Decoder,
+    decoder: super::requests::OpenPhotoDecoder,
     policy: layer_ui::PhotoOpenPolicy,
     gpu: Option<&SnapshotGpu>,
     runtime: &GalleryImportRuntime<'_>,
@@ -7029,6 +7049,21 @@ async fn import_image_as_capy(
     };
     let document = drawing.project;
     let canvas_size = document.composition().size;
+    let (has_import_report, has_import_notes, short_summary) = match document.import_report() {
+        Some(report) if !report.is_clean() => (
+            true,
+            document.has_import_notes(),
+            Some(layer_ui::format_import_report_short_summary(report, localization)),
+        ),
+        _ => (false, document.has_import_notes(), None),
+    };
+    let preview_image = {
+        let scene = document.scene();
+        scene.order().iter().copied()
+            .filter(|&occ| scene.visible(occ))
+            .chain(scene.order().iter().copied())
+            .find_map(|occ| scene.paint_source(occ)?.base.as_ref().map(|base| base.image.clone()))
+    };
     let capture = layer_core::Editor::new(document)
         .capture(1, Default::default())
         .map_err(|e| ImportFileError::File(format!("{e:?}")))?;
@@ -7037,8 +7072,8 @@ async fn import_image_as_capy(
         None => None,
     }
     .or_else(|| {
-        let photo = capture.artwork.paint.iter().find_map(|(_, _, paint)| paint.base.as_ref())?;
-        psd_worker::source_preview(&capture, photo.image.as_ref(), cancelled)
+        let image = preview_image.as_ref()?;
+        psd_worker::source_preview(&capture, image, cancelled)
     });
     if cancelled.load(Ordering::Acquire) {
         return Err(ImportFileError::Cancelled);
@@ -7068,8 +7103,9 @@ async fn import_image_as_capy(
         saved,
         Some(canvas_size),
         preview_thumb,
-        false,
-        false,
+        has_import_report,
+        has_import_notes,
+        short_summary,
     ))
 }
 
@@ -12527,7 +12563,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            layer_host::photo_reader::local,
+            layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -12566,7 +12602,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            layer_host::photo_reader::local,
+            layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -12602,7 +12638,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             if batch {
                 let step = pollster::block_on(import_batch_gallery_file(
-                    backend.as_ref(), &procreate_pipe, &FolderId::primary(), None, "Android", layer_host::photo_reader::local,
+                    backend.as_ref(), &procreate_pipe, &FolderId::primary(), None, "Android", layer_host::photo_reader::local_layers,
                     layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel,
                 ));
                 let BatchFileStep::Done { outcome, drawing: Some(drawing), .. } = step else { panic!("batch pipe import stopped") };
@@ -12611,7 +12647,7 @@ mod tests {
                 assert_eq!(capy_layer_count(&primary.join(format!("{}.capy", drawing.name))), 2);
             } else {
                 let result = pollster::block_on(import_single_gallery_file(
-                    backend.as_ref(), &procreate_pipe, &FolderId::primary(), None, "Android", layer_host::photo_reader::local,
+                    backend.as_ref(), &procreate_pipe, &FolderId::primary(), None, "Android", layer_host::photo_reader::local_layers,
                     layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel,
                 ));
                 let SingleGalleryImportResult::Psd { saved, canvas_size, .. } = result else { panic!("expected an editable Procreate drawing") };
@@ -12641,7 +12677,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            layer_host::photo_reader::local,
+            layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -12663,7 +12699,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            layer_host::photo_reader::local,
+            layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,
@@ -13770,7 +13806,7 @@ mod tests {
         en: &Localizer,
     ) -> SingleGalleryImportResult {
         pollster::block_on(import_single_gallery_file(
-            backend, file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
+            backend, file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(), None, runtime, en, &Arc::new(AtomicBool::new(false)),
         ))
     }
@@ -13786,7 +13822,7 @@ mod tests {
         let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
         let en = Localizer::shared(layer_ui::UiLanguage::English);
         let result = pollster::block_on(import_single_gallery_file(
-            &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
+            &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(), Some(&gpu), &runtime, &en, &Arc::new(AtomicBool::new(false)),
         ));
         let SingleGalleryImportResult::Drawing { preview_thumb: Some(thumb), .. } = result else { panic!("an imported drawing with a tile thumbnail") };
@@ -13806,7 +13842,7 @@ mod tests {
         let runtime = GalleryImportRuntime { worker: None, yielder: TurnYielder::immediate(), memory_budget: &memory_budget };
         let en = Localizer::shared(layer_ui::UiLanguage::English);
         let result = pollster::block_on(import_single_gallery_file(
-            &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
+            &backend, &file, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &Arc::new(AtomicBool::new(false)),
         ));
         let SingleGalleryImportResult::Drawing { preview_thumb: Some(thumb), .. } = result else { panic!("an imported drawing with a tile thumbnail") };
@@ -13847,7 +13883,7 @@ mod tests {
         let (open, open_m) = GuardedWebFile::handle("Sky.png", GuardedWebSource::Bytes(untagged), None, frame, None);
         let ask = layer_ui::PhotoOpenPolicy { missing_profile: layer_ui::MissingProfilePolicy::Ask, ..Default::default() };
         let opened = pollster::block_on(super::super::requests::open_file_async(
-            open, layer_host::photo_reader::local, ask, &en, Default::default(), true, Some(worker), true, TurnYielder::immediate(),
+            open, layer_host::photo_reader::local_layers, ask, &en, Default::default(), true, Some(worker), true, TurnYielder::immediate(),
         ));
         let Ok(super::super::requests::Opened::Interpret(imported, None)) = opened else {
             panic!("Open… of a picture without a profile asks how to read it");
@@ -13902,7 +13938,7 @@ mod tests {
         let target = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId("Seed.capy".into()) };
         let en = Localizer::shared(layer_ui::UiLanguage::English);
         let (_, opened, location, fingerprint, _, len) = pollster::block_on(read_gallery_drawing(
-            &backend, target, Some(&worker), guarded, layer_host::photo_reader::local, Default::default(), &en, TurnYielder::immediate(),
+            &backend, target, Some(&worker), guarded, layer_host::photo_reader::local_layers, Default::default(), &en, TurnYielder::immediate(),
         ))
         .unwrap();
         assert_eq!(opened.composition().size, [64, 48]);
@@ -13955,7 +13991,7 @@ mod tests {
         assert!(bad_ver_m.opens.load(Ordering::Relaxed) >= 1);
 
         let batch = pollster::block_on(import_batch_gallery_file(
-            &backend, &psd, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
+            &backend, &psd, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &Arc::new(AtomicBool::new(false)),
         ));
         assert!(matches!(batch, BatchFileStep::Done { outcome: GalleryImportFileOutcome::ImportedWithChanges { .. }, .. }));
@@ -13969,7 +14005,7 @@ mod tests {
             .with_on_estimate(move || flag_hook.store(true, Ordering::Release));
         let (cancelled_psd, cancelled_m) = GuardedWebFile::handle("Cancelled.psd", GuardedWebSource::Bytes(psd_bytes), None, frame, None);
         let cancelled_res = pollster::block_on(import_single_gallery_file(
-            &cancelling_backend, &cancelled_psd, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local,
+            &cancelling_backend, &cancelled_psd, &FolderId::primary(), None, "Browser", layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(), None, &runtime, &en, &cancel_on_est,
         ));
         assert!(matches!(cancelled_res, SingleGalleryImportResult::Cancelled));
@@ -14191,7 +14227,7 @@ mod tests {
             input: &mut dyn layer_host::photo_reader::Input,
             limits: layer_color::photo::DecodeLimits,
             cancelled: &AtomicBool,
-        ) -> Result<layer_color::photo::DecodedPhoto, String> {
+        ) -> Result<layer_color::photo::DecodedLayeredPhoto, String> {
             assert_eq!(limits.codec_bytes, 256 * 1024);
             let budget = PHOTO_TEST_BUDGET.with(|slot| slot.borrow().clone().unwrap());
             let mut decoded = layer_color::photo::read_photo_reserved(
@@ -14201,7 +14237,7 @@ mod tests {
                 &budget,
             )?;
             decoded.reservation = None;
-            Ok(decoded)
+            Ok(decoded.into_layered())
         }
 
         PHOTO_TEST_BUDGET.with(|slot| *slot.borrow_mut() = Some(tight_mem.clone()));
@@ -14272,7 +14308,7 @@ mod tests {
             &FolderId::primary(),
             None,
             "Android",
-            layer_host::photo_reader::local,
+            layer_host::photo_reader::local_layers,
             layer_ui::PhotoOpenPolicy::default(),
             None,
             &runtime,

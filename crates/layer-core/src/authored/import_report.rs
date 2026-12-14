@@ -225,6 +225,9 @@ pub enum ImportReportKind {
         style: ImportStyleKind,
     },
     BorderAsLayer,
+    AnimationTimingNotKept,
+    OnlyFirstFrameImported,
+    OnlyPrimaryImageImported,
 }
 
 impl ImportReportKind {
@@ -255,7 +258,10 @@ impl ImportReportKind {
             | Self::DamagedChannelsSkipped { .. }
             | Self::SmartFilterMaskNotApplied
             | Self::ClippingDropped
-            | Self::ChannelRestrictions => ImportReportGroup::NotImported,
+            | Self::ChannelRestrictions
+            | Self::AnimationTimingNotKept
+            | Self::OnlyFirstFrameImported
+            | Self::OnlyPrimaryImageImported => ImportReportGroup::NotImported,
             Self::TextAsPixels
             | Self::SmartObjectAsPixels
             | Self::ShapeAsPixels
@@ -301,6 +307,15 @@ impl ImportReportKind {
             | Self::EffectAsLayer { .. }
             | Self::BorderAsLayer => ImportReportGroup::Converted,
         }
+    }
+
+    pub fn is_photo_omission(&self) -> bool {
+        matches!(
+            self,
+            Self::AnimationTimingNotKept
+                | Self::OnlyFirstFrameImported
+                | Self::OnlyPrimaryImageImported
+        )
     }
 
     pub fn bounded(self) -> Self {
@@ -621,6 +636,15 @@ impl ImportReportKind {
             Self::BorderAsLayer => {
                 map.insert("kind".into(), "border_as_layer".into());
             }
+            Self::AnimationTimingNotKept => {
+                map.insert("kind".into(), "animation_timing_not_kept".into());
+            }
+            Self::OnlyFirstFrameImported => {
+                map.insert("kind".into(), "only_first_frame_imported".into());
+            }
+            Self::OnlyPrimaryImageImported => {
+                map.insert("kind".into(), "only_primary_image_imported".into());
+            }
         }
     }
 
@@ -748,6 +772,9 @@ impl ImportReportKind {
                 Self::EffectAsLayer { style }
             }
             "border_as_layer" => Self::BorderAsLayer,
+            "animation_timing_not_kept" => Self::AnimationTimingNotKept,
+            "only_first_frame_imported" => Self::OnlyFirstFrameImported,
+            "only_primary_image_imported" => Self::OnlyPrimaryImageImported,
             _ => return Ok(None),
         }))
     }
@@ -833,6 +860,13 @@ pub struct ImportReportRecord {
 impl ImportReportRecord {
     pub fn is_clean(&self) -> bool {
         self.items.is_empty() && self.extras.is_empty()
+    }
+
+    pub fn is_photo_omission_only(&self) -> bool {
+        !self.has_saved_composite
+            && self.extras.is_empty()
+            && !self.items.is_empty()
+            && self.items.iter().all(|item| item.kind.is_photo_omission())
     }
 
     pub fn has_not_imported(&self) -> bool {
@@ -1925,5 +1959,61 @@ mod tests {
             !objects.iter().any(|o| o["id"] == json!(ext_id)),
             "copy-safe extension referencing an ancillary import note must be dropped on edited save"
         );
+    }
+
+    #[test]
+    fn photo_omission_kinds_round_trip_classify_and_skip_unknown_future_kinds() {
+        for (kind, wire) in [
+            (ImportReportKind::AnimationTimingNotKept, "animation_timing_not_kept"),
+            (ImportReportKind::OnlyFirstFrameImported, "only_first_frame_imported"),
+            (ImportReportKind::OnlyPrimaryImageImported, "only_primary_image_imported"),
+        ] {
+            let mut map = Map::new();
+            kind.encode_into(&mut map);
+            assert_eq!(map["kind"], wire);
+            assert_eq!(kind.group(), ImportReportGroup::NotImported);
+            assert!(kind.is_photo_omission());
+            assert_eq!(ImportReportKind::decode_from_map(&map).unwrap(), Some(kind));
+        }
+
+        let comp_id = PortableId::random();
+        let photo_report = ImportReportRecord {
+            composition: crate::authored::CompositionHandle::from_index(0),
+            source_name: "dance.gif".into(),
+            items: vec![ImportReportItem {
+                kind: ImportReportKind::AnimationTimingNotKept,
+                occurrence_id: None,
+                layer_name: None,
+                hidden: false,
+                fonts: Vec::new(),
+            }],
+            extras: ImportDocumentExtras::default(),
+            has_saved_composite: false,
+        };
+        assert!(photo_report.is_photo_omission_only());
+        let mut psd_mixed = photo_report.clone();
+        psd_mixed.has_saved_composite = true;
+        assert!(!psd_mixed.is_photo_omission_only());
+        let mut with_extras = photo_report.clone();
+        with_extras.extras.timeline = 1;
+        assert!(!with_extras.is_photo_omission_only());
+        let mut with_psd_item = photo_report.clone();
+        with_psd_item.items.push(ImportReportItem {
+            kind: ImportReportKind::BlendIf,
+            occurrence_id: None,
+            layer_name: None,
+            hidden: false,
+            fonts: Vec::new(),
+        });
+        assert!(!with_psd_item.is_photo_omission_only());
+
+        let mut encoded = encode_import_report_data(comp_id, &photo_report).unwrap();
+        encoded["items"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({ "kind": "future_photo_omission_v99" }));
+        let decoded = decode_import_report_data(&encoded).unwrap();
+        assert_eq!(decoded.items.len(), 1);
+        assert_eq!(decoded.items[0].kind, ImportReportKind::AnimationTimingNotKept);
     }
 }
