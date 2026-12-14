@@ -1582,6 +1582,8 @@ fn every_openable_image_format_gets_a_tile_preview_even_past_the_thumbnail_pixel
     bmp.extend_from_slice(&[[40, 90, 200, 40, 90, 200, 0, 0]; 2].concat());
     let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\xc8\x5a\x28\0\0\0".to_vec();
     gif.extend_from_slice(b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0;");
+    let mut tga = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 24, 0x20];
+    tga.extend_from_slice(&[[40, 90, 200]; 4].concat());
     let files = [
         ("Noise.png", &png[..], None),
         ("Large.jpg", &jpeg[..], Some([512, 480])),
@@ -1591,6 +1593,7 @@ fn every_openable_image_format_gets_a_tile_preview_even_past_the_thumbnail_pixel
         ("Small.exr", &exr.get_ref()[..], Some(small)),
         ("Small.bmp", &bmp[..], Some([2, 2])),
         ("Small.gif", &gif[..], Some([1, 1])),
+        ("Small.tga", &tga[..], Some([2, 2])),
         ("Small.avif", &include_bytes!("../../../layer-color/tests/fixtures/avif/p3-12bit-icc.avif")[..], None),
         ("Small.heic", &include_bytes!("../../../layer-color/tests/fixtures/heif/flat-red-8bit.heic")[..], None),
     ];

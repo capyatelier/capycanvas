@@ -1240,3 +1240,149 @@ fn apng_multiframe_compositing_disposal_depths_default_idat_limits_and_single_pa
     assert_eq!(read_photo_layers(Cursor::new(&s_raw), limits(), &cancel).err().unwrap(), layer_core::SAVE_CAPACITY_EXCEEDED);
     assert!(read_photo_layers(Cursor::new(&sep_apng), limits(), &std::sync::atomic::AtomicBool::new(true)).err().unwrap().contains("cancelled"));
 }
+
+#[allow(clippy::too_many_arguments)]
+fn build_tga(
+    id: &[u8],
+    cmap_type: u8,
+    img_type: u8,
+    cmap_origin: u16,
+    cmap_len: u16,
+    cmap_bits: u8,
+    width: u16,
+    height: u16,
+    bpp: u8,
+    desc: u8,
+    cmap: &[u8],
+    pixels: &[u8],
+    attr_type: Option<u8>,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    out.push(id.len() as u8);
+    out.push(cmap_type);
+    out.push(img_type);
+    out.extend_from_slice(&cmap_origin.to_le_bytes());
+    out.extend_from_slice(&cmap_len.to_le_bytes());
+    out.push(cmap_bits);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&width.to_le_bytes());
+    out.extend_from_slice(&height.to_le_bytes());
+    out.push(bpp);
+    out.push(desc);
+    out.extend_from_slice(id);
+    out.extend_from_slice(cmap);
+    out.extend_from_slice(pixels);
+    if let Some(attr) = attr_type {
+        let ext_off = out.len() as u32;
+        let mut ext = vec![0u8; 495];
+        ext[0..2].copy_from_slice(&495u16.to_le_bytes());
+        ext[494] = attr;
+        out.extend_from_slice(&ext);
+        out.extend_from_slice(&ext_off.to_le_bytes());
+        out.extend_from_slice(&0u32.to_le_bytes());
+        out.extend_from_slice(b"TRUEVISION-XFILE.\0");
+    }
+    out
+}
+
+#[test]
+fn tga_variants_rle_alpha_origins_footer_limits_and_non_tga_error() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    assert!(extensions().any(|e| e == "tga"));
+    assert!(format_names().contains("TGA"));
+
+    let tl = [255, 0, 0, 255];
+    let tr = [0, 255, 0, 128];
+    let bl = [0, 0, 255, 64];
+    let br = [255, 255, 0, 255];
+    let expected_rgba = [tl, tr, bl, br].concat();
+    let to_bgra = |p: [u8; 4]| [p[2], p[1], p[0], p[3]];
+
+    let top_left = build_tga(b"capy", 0, 2, 0, 0, 0, 2, 2, 32, 0x28, &[], &[to_bgra(tl), to_bgra(tr), to_bgra(bl), to_bgra(br)].concat(), None);
+    let bottom_left = build_tga(&[], 0, 2, 0, 0, 0, 2, 2, 32, 0x08, &[], &[to_bgra(bl), to_bgra(br), to_bgra(tl), to_bgra(tr)].concat(), None);
+    let top_right = build_tga(&[], 0, 2, 0, 0, 0, 2, 2, 32, 0x38, &[], &[to_bgra(tr), to_bgra(tl), to_bgra(br), to_bgra(bl)].concat(), None);
+    for raw in [&top_left, &bottom_left, &top_right] {
+        let src = read_photo(Cursor::new(raw), limits()).unwrap();
+        assert_eq!(src.extent, [2, 2]);
+        assert_eq!(src.interpretation.channels, SourceChannels::Rgba);
+        assert_eq!(pixels(&src), expected_rgba);
+    }
+
+    let opaque32 = build_tga(&[], 0, 2, 0, 0, 0, 1, 1, 32, 0x20, &[], &[30, 20, 10, 0], None);
+    let src_opaque32 = read_photo(Cursor::new(&opaque32), limits()).unwrap();
+    assert_eq!(src_opaque32.interpretation.channels, SourceChannels::Rgb);
+    assert_eq!(pixels(&src_opaque32), [10, 20, 30]);
+
+    let rgb24 = build_tga(&[], 0, 2, 0, 0, 0, 2, 1, 24, 0x20, &[], &[30, 20, 10, 60, 50, 40], None);
+    let src24 = read_photo(Cursor::new(&rgb24), limits()).unwrap();
+    assert_eq!(src24.interpretation.channels, SourceChannels::Rgb);
+    assert_eq!(pixels(&src24), [10, 20, 30, 40, 50, 60]);
+
+    let px16_a1 = (0x8000u16 | (31 << 10)).to_le_bytes();
+    let px16_a0 = (31u16 << 5).to_le_bytes();
+    let tga16 = build_tga(&[], 0, 2, 0, 0, 0, 2, 1, 16, 0x21, &[], &[px16_a1, px16_a0].concat(), None);
+    let src16 = read_photo(Cursor::new(&tga16), limits()).unwrap();
+    assert_eq!(src16.interpretation.channels, SourceChannels::Rgba);
+    assert_eq!(pixels(&src16), [255, 0, 0, 255, 0, 255, 0, 0]);
+
+    let gray8 = build_tga(&[], 0, 3, 0, 0, 0, 2, 1, 8, 0x20, &[], &[42, 200], None);
+    let src_g8 = read_photo(Cursor::new(&gray8), limits()).unwrap();
+    assert_eq!(src_g8.interpretation.channels, SourceChannels::Gray);
+    assert_eq!(pixels(&src_g8), [42, 200]);
+
+    let gray16 = build_tga(&[], 0, 3, 0, 0, 0, 2, 1, 16, 0x28, &[], &[120, 255, 80, 128], None);
+    let src_g16 = read_photo(Cursor::new(&gray16), limits()).unwrap();
+    assert_eq!(src_g16.interpretation.channels, SourceChannels::GrayAlpha);
+    assert_eq!(pixels(&src_g16), [120, 255, 80, 128]);
+
+    let pal = [0, 0, 255, 255, 0, 255, 0, 128];
+    let indexed = build_tga(&[], 1, 1, 5, 2, 32, 2, 1, 8, 0x28, &pal, &[5, 6], None);
+    let src_idx = read_photo(Cursor::new(&indexed), limits()).unwrap();
+    assert_eq!(src_idx.interpretation.channels, SourceChannels::Rgba);
+    assert_eq!(pixels(&src_idx), [255, 0, 0, 255, 0, 255, 0, 128]);
+    let bad_idx = build_tga(&[], 1, 1, 5, 2, 32, 1, 1, 8, 0x28, &pal, &[7], None);
+    assert!(read_photo(Cursor::new(&bad_idx), limits()).is_err());
+
+    let rle_data = [0x82, 0, 0, 255, 0x00, 255, 0, 0];
+    let rle_rgb = build_tga(&[], 0, 10, 0, 0, 0, 2, 2, 24, 0x20, &[], &rle_data, None);
+    assert_eq!(pixels(&read_photo(Cursor::new(&rle_rgb), limits()).unwrap()), [255, 0, 0, 255, 0, 0, 255, 0, 0, 0, 0, 255]);
+    let rle_overflow = build_tga(&[], 0, 10, 0, 0, 0, 2, 1, 24, 0x20, &[], &[0x82, 0, 0, 255], None);
+    assert!(read_photo(Cursor::new(&rle_overflow), limits()).is_err());
+
+    let premul = build_tga(&[], 0, 2, 0, 0, 0, 1, 1, 32, 0x28, &[], &[0, 64, 128, 128], Some(4));
+    assert_eq!(pixels(&read_photo(Cursor::new(&premul), limits()).unwrap()), [255, 128, 0, 128]);
+    let footer_opaque = build_tga(&[], 0, 2, 0, 0, 0, 1, 1, 32, 0x28, &[], &[30, 20, 10, 0], Some(0));
+    assert_eq!(read_photo(Cursor::new(&footer_opaque), limits()).unwrap().interpretation.channels, SourceChannels::Rgb);
+
+    let prev = read_photo_preview(Cursor::new(&top_left), limits(), 512, &cancel).unwrap();
+    assert_eq!(prev.extent, [2, 2]);
+    assert!(read_photo_detailed_with_cancel(Cursor::new(&top_left), limits(), &std::sync::atomic::AtomicBool::new(true)).err().unwrap().contains("cancelled"));
+    assert!(read_photo(Cursor::new(&top_left), DecodeLimits { dimension: 1, ..limits() }).is_err());
+
+    let err_non_tga = read_photo(Cursor::new(b"not a valid photo file at all"), limits()).unwrap_err();
+    assert!(err_non_tga.starts_with("Supported photo formats:"), "{err_non_tga}");
+    let err_jxl = read_photo(Cursor::new(b"\xFF\x0A\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00"), limits()).unwrap_err();
+    assert!(err_jxl.starts_with("Supported photo formats:"), "{err_jxl}");
+}
+
+#[test]
+fn indexed_tga_keeps_palette_alpha_with_eight_bit_indices() {
+    let palette = [0, 0, 0, 0, 0, 0, 255, 255, 0, 255, 0, 128];
+    let raw = build_tga(&[], 1, 1, 0, 3, 32, 4, 2, 8, 0x20, &palette, &[1, 2, 0, 0, 0, 0, 0, 0], None);
+    let rle = build_tga(&[], 1, 9, 0, 3, 32, 4, 2, 8, 0x20, &palette, &[3, 1, 2, 0, 0, 0x83, 0], None);
+    let expected = [&[255, 0, 0, 255, 0, 255, 0, 128][..], &[0; 24]].concat();
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    for file in [&raw, &rle] {
+        let image = read_photo(Cursor::new(file), limits()).unwrap();
+        assert_eq!(image.interpretation.channels, SourceChannels::Rgba);
+        assert_eq!(pixels(&image), expected);
+        let preview = read_photo_preview(Cursor::new(file), limits(), 512, &cancel).unwrap();
+        assert_eq!([preview.rgba[3], preview.rgba[7], preview.rgba[11]], [255, 128, 0]);
+    }
+    for attr in 0..=2 {
+        let opaque = build_tga(&[], 1, 1, 0, 3, 32, 4, 2, 8, 0x20, &palette, &[1, 2, 0, 0, 0, 0, 0, 0], Some(attr));
+        let image = read_photo(Cursor::new(opaque), limits()).unwrap();
+        assert_eq!(image.interpretation.channels, SourceChannels::Rgb);
+    }
+}

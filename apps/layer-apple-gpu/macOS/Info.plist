@@ -24,6 +24,7 @@
 				<string>org.webmproject.webp</string>
 				<string>com.compuserve.gif</string>
 				<string>com.microsoft.bmp</string>
+				<string>com.truevision.tga-image</string>
 				<string>com.ilm.openexr-image</string>
 				<string>com.adobe.photoshop-image</string>
 				<string>com.adobe.photoshop-large-document</string>

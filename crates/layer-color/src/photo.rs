@@ -49,6 +49,7 @@ mod gif_io;
 mod raster_io;
 mod raw;
 pub use raw::{CAMERA_RAW_UNSUPPORTED, TIFF_STRUCTURE_UNVERIFIED, has_camera_raw_signature};
+mod tga_io;
 mod tiff_io;
 #[cfg(test)]
 mod tiff_policy_tests;
@@ -107,6 +108,11 @@ const PHOTO_FORMATS: &[PhotoFormat] = &[
         name: "AVIF",
         extensions: &["avif"],
         mime_types: &["image/avif"],
+    },
+    PhotoFormat {
+        name: "TGA",
+        extensions: &["tga"],
+        mime_types: &["image/x-tga", "image/tga", "image/x-targa"],
     },
 ];
 pub fn formats() -> impl Iterator<Item = &'static PhotoFormat> {
@@ -380,7 +386,7 @@ fn read_photo_impl(
     limits: DecodeLimits,
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<DecodedPhoto, String> {
-    let mut prefix = [0u8; 16];
+    let mut prefix = [0u8; 18];
     let (origin, prefix_len) = read_prefix(&mut input, &mut prefix, cancelled)?;
     if prefix_len < 8 {
         return Err(err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
@@ -415,6 +421,8 @@ fn read_photo_impl(
         bmp_io::read(input, shared).map(|source| (source, Default::default()))
     } else if &signature[4..8] == b"ftyp" {
         return avif_io::read(input, shared, cancelled);
+    } else if tga_io::matches_header(&prefix[..prefix_len]) {
+        tga_io::read(input, shared, cancelled).map(|source| (source, Default::default()))
     } else {
         Err(format!("Supported photo formats: {}", format_names()))
     }?;

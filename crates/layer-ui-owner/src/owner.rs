@@ -11206,6 +11206,68 @@ mod tests {
     }
 
     #[test]
+    fn tga_opens_places_drops_pastes_and_imports_to_gallery() {
+        use ctk_runtime::services::{DataPayload, FileChoice};
+        use layer_ui::{CommandId, FileDropTarget, GalleryAction, UiAction};
+        let mut tga = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 1, 0, 32, 0x28];
+        tga.extend_from_slice(&[0, 0, 255, 255, 0, 255, 0, 128]);
+        let dir = std::env::temp_dir().join(format!("capy-owner-tga-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+        let tga_path = dir.join("sprite.tga");
+        std::fs::write(&tga_path, &tga).unwrap();
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            layer_host::photo_reader::local,
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+        let take_chooser = |owner: &mut super::fixture::OwnerFixture| {
+            assert!(settle_until(owner, |_| !platform.held.lock().unwrap().is_empty()), "chooser");
+            platform.held.lock().unwrap().remove(0)
+        };
+
+        let before_id = owner.session().engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(tga_path.clone())])));
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().engine().document().artwork.id != before_id),
+            "TGA opens: {:?}", owner.host_error()
+        );
+        assert_eq!(owner.session().engine().document().composition().size, [2, 1]);
+
+        let layers_before = owner.session().state().layers.len();
+        owner.dispatch(UiAction::Invoke { command: CommandId::ImportImage });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(tga_path.clone())])));
+        assert!(settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1), "TGA places");
+
+        let layers_before = owner.session().state().layers.len();
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(tga_path.clone())],
+            target: FileDropTarget::Canvas,
+            position_logical: [50.0, 50.0],
+        });
+        assert!(settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1), "TGA drops");
+
+        let layers_before = owner.session().state().layers.len();
+        *platform.clipboard.lock().unwrap() = Some(DataPayload { files: vec![FileHandle::local(tga_path.clone())], ..Default::default() });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+        assert!(settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1), "TGA pastes");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(tga_path)])));
+        assert!(
+            settle_until(&mut owner, |o| o.runtime().gallery.state.drawings.iter().any(|d| d.name == "sprite")),
+            "TGA gallery import: {:?}", owner.host_error()
+        );
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mixed_input_ordering_splits_at_pen_and_mouse_down_and_post_render_stops() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();

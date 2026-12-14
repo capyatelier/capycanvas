@@ -72,8 +72,10 @@ fn formats() {
     let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\0\0".to_vec();
     for _ in 0..2 { gif.extend_from_slice(b",\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0"); }
     gif.push(b';');
+    let mut tga = vec![0, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2, 0, 2, 0, 32, 0x28];
+    tga.extend_from_slice(&[20, 40, 200, 255, 80, 120, 10, 128, 255, 0, 0, 255, 0, 255, 0, 255]);
     let fixtures: &[(&str, &[u8])] = &[
-        ("PNG", &png), ("JPEG", &jpeg), ("TIFF", tiff.get_ref()), ("animated GIF", &gif),
+        ("PNG", &png), ("JPEG", &jpeg), ("TIFF", tiff.get_ref()), ("animated GIF", &gif), ("TGA", &tga),
         ("AVIF 12-bit ICC", include_bytes!("../../../crates/layer-color/tests/fixtures/avif/p3-12bit-icc.avif")),
         ("AVIF crop/rotation", include_bytes!("../../../crates/layer-color/tests/fixtures/avif/p3-10bit-crop-r1-m1.avif")),
         ("AVIF HDR", include_bytes!("../../../crates/layer-color/tests/fixtures/avif/hdr-rgb.avif")),

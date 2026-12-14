@@ -73,6 +73,7 @@ fn reported_types(extension: &str) -> &'static [&'static str] {
         "tif" | "tiff" => &["image/tiff"],
         "heic" | "heif" | "hif" => &["image/heif", "image/heic"],
         "avif" => &["image/avif"],
+        "tga" => &["image/x-tga", "image/tga", "image/x-targa", UNKNOWN_TYPE],
         "exr" => &["image/x-exr", UNKNOWN_TYPE],
         "jxl" => &["image/jxl"],
         "psd" => &["image/vnd.adobe.photoshop", "image/x-photoshop", "image/photoshop", "image/psd", "application/photoshop",
@@ -355,6 +356,7 @@ mod tests {
             ("bmp", "image/x-ms-bmp"), ("heic", "image/heic"), ("hif", "image/heif"), ("jpe", "image/jpeg"), ("jfif", "image/jpeg"),
             ("dib", "image/bmp"), ("dib", "image/x-ms-bmp"), ("dib", "image/x-bmp"), ("dib", "application/octet-stream"),
             ("exr", "image/x-exr"), ("exr", "application/octet-stream"), ("icc", "application/octet-stream"),
+            ("tga", "image/x-tga"), ("tga", "image/tga"), ("tga", "image/x-targa"), ("tga", "application/octet-stream"),
         ] {
             assert!(offered(extension).contains(&reported), "{extension} reported as {reported} is not offered: {:?}", offered(extension));
         }
