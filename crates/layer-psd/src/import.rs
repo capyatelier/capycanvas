@@ -1729,9 +1729,18 @@ impl TreeBuildContext<'_> {
                             rec.name(),
                             !rec.is_visible(),
                         );
-                        for child in children.iter_mut().flatten() {
+                        let mut base_skipped = false;
+                        for entry in &mut children {
+                            let Some(child) = entry else {
+                                base_skipped = true;
+                                continue;
+                            };
+                            base_skipped &= child.is_clipped;
+                            if base_skipped {
+                                self.report.push_layer(ReportKind::ClippingDropped, Some(child.id), child.name.clone(), true);
+                            }
                             child.is_clipped |= rec.clipping != 0;
-                            if !rec.is_visible() {
+                            if base_skipped || !rec.is_visible() {
                                 child.hidden = true;
                                 if let Some(occ) = self.artwork.occurrences.get_mut(child.handle) {
                                     occ.visible = false;
@@ -1739,7 +1748,7 @@ impl TreeBuildContext<'_> {
                             }
                         }
                         if let Some(parent) = frame_stack.last_mut() {
-                            parent.extend(children);
+                            parent.extend(children.into_iter().filter(Option::is_some));
                         }
                         mark_skipped_base(&mut frame_stack, rec);
                         self.report_clip_extras(layer_idx, None, &rec.name(), !rec.is_visible(), false);

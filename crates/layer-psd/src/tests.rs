@@ -2634,41 +2634,62 @@ fn a_hidden_group_nested_past_the_depth_limit_keeps_its_layers_hidden() {
 #[test]
 fn a_clipped_group_nested_past_the_depth_limit_keeps_the_layers_above_it_on_the_same_base() {
     let layer = |name: &str, clipping: bool, rgba: [u8; 4]| LayerSpec { clipping, ..LayerSpec::new(name, 0, 0, 1, 1, PixelData::Rgba8(rgba.to_vec())) };
-    let mut b = PsdBuilder::new(1, 1);
-    b.begin_group(GroupSpec::new("Outer"));
-    b.begin_group(GroupSpec::new("Kept"));
-    b.push_layer(layer("Base", false, [255, 0, 0, 255]));
-    b.begin_group(GroupSpec { visible: false, ..GroupSpec::new("Hair") });
-    b.push_layer(layer("Inside", false, [0, 0, 255, 255]));
-    b.end_group().unwrap();
-    b.push_layer(layer("Light", true, [0, 255, 0, 255]));
-    b.end_group().unwrap();
-    b.end_group().unwrap();
-    b.composite(PixelData::Rgba8(vec![0, 255, 0, 255]));
-    let mut file = b.build().unwrap();
-    for rec in &mut file.layer_info.as_mut().unwrap().layers {
-        if rec.name() == "Hair" {
-            rec.clipping = 1;
+    for inner in ["nothing", "an empty folder", "a lost base"] {
+        let mut b = PsdBuilder::new(1, 1);
+        b.begin_group(GroupSpec::new("Outer"));
+        b.begin_group(GroupSpec::new("Kept"));
+        b.push_layer(layer("Base", false, [255, 0, 0, 255]));
+        b.begin_group(GroupSpec { visible: false, ..GroupSpec::new("Hair") });
+        b.push_layer(layer("Inside", false, [0, 0, 255, 255]));
+        match inner {
+            "an empty folder" => {
+                b.begin_group(GroupSpec::new("Empty"));
+                b.end_group().unwrap();
+            }
+            "a lost base" => {
+                b.push_layer(LayerSpec::new("Lost", 0, 0, 0, 0, PixelData::Rgba8(Vec::new())));
+                b.push_layer(layer("Shine", true, [255, 255, 0, 255]));
+            }
+            _ => {}
         }
-    }
-    let bytes = file.to_bytes().unwrap();
+        b.end_group().unwrap();
+        b.push_layer(layer("Light", true, [0, 255, 0, 255]));
+        b.end_group().unwrap();
+        b.end_group().unwrap();
+        b.composite(PixelData::Rgba8(vec![0, 255, 0, 255]));
+        let mut file = b.build().unwrap();
+        for rec in &mut file.layer_info.as_mut().unwrap().layers {
+            match rec.name().as_str() {
+                "Hair" => rec.clipping = 1,
+                "Lost" => rec.blocks.push(TaggedBlock::section_divider(SectionType::Unknown(0xcafe_babe), None, None)),
+                _ => {}
+            }
+        }
+        let bytes = file.to_bytes().unwrap();
 
-    for (max_nesting_depth, hair_kept) in [(7, true), (6, false)] {
-        let limits = PsdImportLimits { max_nesting_depth, ..PsdImportLimits::default() };
-        let out = import_psd_bytes(&bytes, "hair.psd", &limits, &AtomicBool::new(false)).unwrap();
-        let doc = &out.document;
-        let find = |name: &str| doc.artwork.occurrences.iter().find_map(|(handle, _, occ)| (occ.name.as_ref() == name).then_some((handle, occ)));
-        let (light, light_occ) = find("Light").unwrap();
-        let (base, base_occ) = find("Base").unwrap();
-        assert_eq!(find("Hair").is_some(), hair_kept, "depth {max_nesting_depth}");
-        assert_eq!((light_occ.attachment, light_occ.visible), (Attachment::Clip, true), "depth {max_nesting_depth}");
-        assert_eq!(doc.clipping_base(light), Some(base), "depth {max_nesting_depth}");
-        assert!(base_occ.visible, "depth {max_nesting_depth}");
-        assert_eq!(sample_paint_rgba(doc, base_occ, 0, 0), [255, 0, 0, 255], "depth {max_nesting_depth}");
-        assert_eq!(sample_paint_rgba(doc, light_occ, 0, 0), [0, 255, 0, 255], "depth {max_nesting_depth}");
-        let (inside, inside_occ) = find("Inside").unwrap();
-        if !hair_kept {
-            assert_eq!((inside_occ.attachment, inside_occ.visible, doc.clipping_base(inside)), (Attachment::Clip, false, Some(base)));
+        for (max_nesting_depth, hair_kept) in [(7, true), (6, false)] {
+            let label = format!("{inner} in Hair, depth {max_nesting_depth}");
+            let limits = PsdImportLimits { max_nesting_depth, ..PsdImportLimits::default() };
+            let out = import_psd_bytes(&bytes, "hair.psd", &limits, &AtomicBool::new(false)).unwrap();
+            let doc = &out.document;
+            let find = |name: &str| doc.artwork.occurrences.iter().find_map(|(handle, _, occ)| (occ.name.as_ref() == name).then_some((handle, occ)));
+            let (light, light_occ) = find("Light").unwrap();
+            let (base, base_occ) = find("Base").unwrap();
+            assert_eq!(find("Hair").is_some(), hair_kept, "{label}");
+            assert_eq!((light_occ.attachment, light_occ.visible), (Attachment::Clip, true), "{label}");
+            assert_eq!(doc.clipping_base(light), Some(base), "{label}");
+            assert!(base_occ.visible, "{label}");
+            assert_eq!(sample_paint_rgba(doc, base_occ, 0, 0), [255, 0, 0, 255], "{label}");
+            assert_eq!(sample_paint_rgba(doc, light_occ, 0, 0), [0, 255, 0, 255], "{label}");
+            let (inside, inside_occ) = find("Inside").unwrap();
+            if !hair_kept {
+                assert_eq!((inside_occ.attachment, inside_occ.visible, doc.clipping_base(inside)), (Attachment::Clip, false, Some(base)), "{label}");
+            }
+            if let Some((_, shine)) = find("Shine") {
+                assert!(!shine.visible, "{label}");
+            }
+            let dropped: Vec<_> = out.report.items.iter().filter(|item| item.kind == ReportKind::ClippingDropped).map(|item| item.layer_name.clone().unwrap_or_default()).collect();
+            assert_eq!(dropped, if inner == "a lost base" { vec!["Shine".to_string()] } else { Vec::new() }, "{label}");
         }
     }
 }
