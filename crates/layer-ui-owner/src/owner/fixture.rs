@@ -167,7 +167,7 @@ impl std::task::Wake for Woken {
 
 struct BrowserTask { future: ctk_runtime::platform::LocalFuture, woken: Arc<Woken> }
 
-struct HeldLanes { inner: ctk_runtime::platform::ThreadLoopHost, gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>, browser: Option<Arc<BrowserJobs>> }
+struct HeldLanes { inner: ctk_runtime::platform::ThreadLoopHost, gates: Mutex<std::collections::BTreeMap<String, Arc<StorageGate>>>, browser: Option<Arc<BrowserJobs>>, browser_lanes: Option<&'static [&'static str]> }
 
 impl HeldLanes {
     fn gate(&self, name: &str) -> Arc<StorageGate> {
@@ -179,7 +179,7 @@ impl ctk_runtime::platform::LoopHost for HeldLanes {
     fn clock(&self) -> Arc<dyn ctk_runtime::platform::RuntimeClock> { self.inner.clock() }
     fn register(&self, stage: ctk_runtime::platform::LoopStage, name: &'static str) -> Result<ctk_runtime::platform::LoopSlot, String> { self.inner.register(stage, name) }
     fn job_lane(&self, name: &str) -> Result<ctk_runtime::platform::JobLane, String> {
-        if let Some(browser) = &self.browser { return Ok(Arc::new(BrowserLane(browser.clone()))); }
+        if let Some(browser) = &self.browser && self.browser_lanes.is_none_or(|lanes| lanes.contains(&name)) { return Ok(Arc::new(BrowserLane(browser.clone()))); }
         Ok(Arc::new(HeldLane(self.inner.job_lane(name)?, self.gate(name))))
     }
     fn exit_signal(&self) -> (ctk_runtime::platform::ExitNotice, Box<dyn ctk_runtime::platform::ShellJoin>) { self.inner.exit_signal() }
@@ -289,6 +289,7 @@ struct StartOptions {
     photo_layers_decoder: Option<layer_host::photo_reader::LayeredDecoder>,
     photo_preview_decoder: Option<layer_host::photo_reader::PreviewDecoder>,
     starter_drawings: &'static [layer_ui::gallery::StarterDrawing],
+    browser_lanes: Option<&'static [&'static str]>,
 }
 
 impl OwnerFixture {
@@ -344,6 +345,17 @@ impl OwnerFixture {
         platform.system_settings().publish(SystemSettings::default());
         let held_lanes = held_lanes.iter().map(|name| (*name).to_owned()).collect();
         Self::start_with(initial_logical, Some(storage), platform, None, None, StartOptions { gallery: Some(gallery), detached_spawns: true, held_lanes, ..Default::default() })
+    }
+
+    pub(super) fn with_gallery_on_browser_lanes(
+        initial_logical: [u32; 2],
+        storage: layer_host::StorageRoots,
+        gallery: Arc<dyn layer_host::gallery::GalleryBackend>,
+    ) -> Self {
+        let platform: Arc<dyn PlatformServices> = Arc::new(ctk_runtime::services::UnsupportedServices::default());
+        platform.system_settings().publish(SystemSettings::default());
+        let browser_lanes = Some(&["capy-gallery", "capy-gallery-open"][..]);
+        Self::start_with(initial_logical, Some(storage), platform, None, Some(Arc::default()), StartOptions { gallery: Some(gallery), detached_spawns: true, browser_lanes, ..Default::default() })
     }
 
     pub(super) fn with_gallery_and_preview_decoder(
@@ -441,7 +453,7 @@ impl OwnerFixture {
         browser: Option<Arc<BrowserJobs>>,
         options: StartOptions,
     ) -> Self {
-        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings } = options;
+        let StartOptions { gallery, detached_spawns, runtime_clock, held_lanes, photo_decoder, photo_layers_decoder, photo_preview_decoder, starter_drawings, browser_lanes } = options;
         let clock = Arc::new(SyntheticClock::default());
         let waker: Arc<dyn LoopWaker> = Arc::new(ManualWaker);
         let shared = Arc::new(SharedState::with_clock(runtime_clock.unwrap_or_else(|| clock.clone())));
@@ -472,7 +484,7 @@ impl OwnerFixture {
         );
         let platform = platform_services;
         let (saved_settings, localization) = saved_launch_settings(&services, platform.as_ref());
-        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser });
+        let lanes = Arc::new(HeldLanes { inner: Default::default(), gates: Default::default(), browser, browser_lanes });
         for name in &held_lanes {
             lanes.gate(name).set(true);
         }

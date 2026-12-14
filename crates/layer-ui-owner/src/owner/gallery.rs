@@ -631,6 +631,7 @@ pub(super) struct OwnerGallery {
     in_flight_writes: HashMap<u64, InFlightWrite>,
     next_write_id: u64,
     opening: Option<GalleryRef>,
+    open_after_write: Option<(GalleryRef, bool)>,
     wanted_thumbs: HashMap<u64, u64>,
     pending_thumbs: VecDeque<GalleryThumb>,
     in_flight_thumbs: HashSet<(u64, u64, u32)>,
@@ -702,6 +703,7 @@ impl OwnerGallery {
             in_flight_writes: HashMap::new(),
             next_write_id: 1,
             opening: None,
+            open_after_write: None,
             wanted_thumbs: HashMap::new(),
             pending_thumbs: VecDeque::new(),
             in_flight_thumbs: HashSet::new(),
@@ -789,12 +791,24 @@ impl OwnerGallery {
         id
     }
 
-    fn open_lane_for(&self, target: &GalleryRef) -> Option<&JobLane> {
-        if self.in_flight_writes.values().any(|write| write.target.as_ref() == Some(target)) {
-            self.lane.as_ref()
-        } else {
-            self.open_lane.as_ref().or(self.lane.as_ref())
+    fn writes_to(&self, target: &GalleryRef) -> bool {
+        self.in_flight_writes.values().any(|write| write.target.as_ref() == Some(target))
+    }
+
+    fn open_lane_after_writes(&mut self, target: &GalleryRef, open_report: bool) -> Option<JobLane> {
+        if self.writes_to(target) {
+            self.opening = Some(target.clone());
+            self.open_after_write = Some((target.clone(), open_report));
+            return None;
         }
+        self.open_lane.clone().or_else(|| self.lane.clone())
+    }
+
+    fn take_open_after_write(&mut self) -> Option<(GalleryRef, bool)> {
+        if self.open_after_write.as_ref().is_some_and(|(target, _)| self.writes_to(target)) {
+            return None;
+        }
+        self.open_after_write.take()
     }
 
     fn active_write_for_document(&self, identity: DocumentIdentity) -> Option<u64> {
@@ -3638,7 +3652,10 @@ impl OwnerRuntime {
                 self.reveal_gallery_canvas();
                 return;
             }
-            if let (Some(lane), Some(backend)) = (self.gallery.open_lane_for(&target).cloned(), &self.gallery.backend) {
+            let Some(lane) = self.gallery.open_lane_after_writes(&target, open_report) else {
+                return;
+            };
+            if let Some(backend) = &self.gallery.backend {
                 let backend = Arc::clone(backend);
                 let owner = self.gallery.owner.clone();
                 let target_clone = target.clone();
@@ -3667,7 +3684,7 @@ impl OwnerRuntime {
     }
 
     fn spawn_gallery_open(&mut self, target: GalleryRef, reload_tab: Option<u64>, open_report: bool) {
-        let (Some(lane), Some(backend)) = (self.gallery.open_lane_for(&target).cloned(), &self.gallery.backend) else {
+        let (Some(lane), Some(backend)) = (self.gallery.open_lane_after_writes(&target, open_report), &self.gallery.backend) else {
             return;
         };
         let backend = Arc::clone(backend);
@@ -4655,6 +4672,9 @@ impl OwnerRuntime {
                     if let Some(trigger) = follow_up {
                         self.start_gallery_save_tab(tab_id, trigger);
                     }
+                }
+                if let Some((target, open_report)) = self.gallery.take_open_after_write() {
+                    self.open_gallery_drawing_with_report(target, open_report);
                 }
                 self.publish_gallery_snapshot();
                 self.drain_queued_requests();
@@ -9041,6 +9061,7 @@ mod tests {
 
     struct ControlledWriteState {
         hold_writes: bool,
+        held_writes: Vec<std::task::Waker>,
         writes_started: usize,
         writes_finished: usize,
         fail_on_write: Option<(usize, String)>,
@@ -9054,7 +9075,6 @@ mod tests {
         inner: Arc<layer_host::gallery::NativeGalleryBackend>,
         thumbnail_reads: std::sync::atomic::AtomicUsize,
         state: std::sync::Mutex<ControlledWriteState>,
-        released: std::sync::Condvar,
     }
 
     impl ControlledGalleryBackend {
@@ -9064,6 +9084,7 @@ mod tests {
                 thumbnail_reads: std::sync::atomic::AtomicUsize::new(0),
                 state: std::sync::Mutex::new(ControlledWriteState {
                     hold_writes: false,
+                    held_writes: Vec::new(),
                     writes_started: 0,
                     writes_finished: 0,
                     fail_on_write: None,
@@ -9072,7 +9093,6 @@ mod tests {
                     storage_facts_by_dir: std::collections::BTreeMap::new(),
                     sampled_storage_dirs: Vec::new(),
                 }),
-                released: std::sync::Condvar::new(),
             })
         }
 
@@ -9103,8 +9123,9 @@ mod tests {
         }
 
         fn set_hold_writes(&self, hold: bool) {
-            self.state.lock().unwrap().hold_writes = hold;
-            self.released.notify_all();
+            let mut state = self.state.lock().unwrap();
+            state.hold_writes = hold;
+            state.held_writes.drain(..).for_each(std::task::Waker::wake);
         }
 
         fn fail_write_number(&self, write_number: usize, message: impl Into<String>) {
@@ -9189,12 +9210,17 @@ mod tests {
                 let write_number = {
                     let mut state = self.state.lock().unwrap();
                     state.writes_started += 1;
-                    let number = state.writes_started;
-                    while state.hold_writes {
-                        state = self.released.wait(state).unwrap();
-                    }
-                    number
+                    state.writes_started
                 };
+                std::future::poll_fn(|cx| {
+                    let mut state = self.state.lock().unwrap();
+                    if !state.hold_writes {
+                        return std::task::Poll::Ready(());
+                    }
+                    state.held_writes.push(cx.waker().clone());
+                    std::task::Poll::Pending
+                })
+                .await;
                 let injected_error = {
                     let state = self.state.lock().unwrap();
                     state
@@ -9426,12 +9452,21 @@ mod tests {
 
     #[test]
     fn a_cold_open_skips_a_running_save_of_another_drawing_and_waits_for_its_own() {
-        let (dir, roots) = temp_roots("open-beside-save");
+        open_beside_running_save("open-beside-save", OwnerFixture::with_gallery);
+    }
+
+    #[test]
+    fn a_browser_open_of_a_drawing_being_saved_reads_the_save_and_saves_in_place() {
+        open_beside_running_save("browser-open-beside-save", OwnerFixture::with_gallery_on_browser_lanes);
+    }
+
+    fn open_beside_running_save(name: &str, start: fn([u32; 2], layer_host::StorageRoots, Arc<dyn GalleryBackend>) -> OwnerFixture) {
+        let (dir, roots) = temp_roots(name);
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");
         std::fs::create_dir_all(&primary).unwrap();
         let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
-        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend.clone());
+        let mut owner = start([1200, 800], roots.clone(), backend.clone());
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
         }));
@@ -9466,6 +9501,17 @@ mod tests {
         backend.set_hold_writes(false);
         assert!(settle_until(&mut owner, |owner| selected(owner, &alpha) && owner.runtime().gallery.in_flight_writes.is_empty()));
         assert_eq!(layers(&owner), 3, "the drawing opened after its save sees the saved layer");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == 4));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.in_flight_writes.is_empty() && !owner.session().state().document_file.modified
+        }));
+        let alphas: Vec<_> = std::fs::read_dir(&primary).unwrap().filter_map(|entry| entry.ok()?.file_name().into_string().ok())
+            .filter(|file| file.starts_with("Alpha")).collect();
+        assert_eq!(alphas, ["Alpha.capy"], "saving the reopened drawing writes it in place");
+        assert!(selected(&owner, &alpha));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
