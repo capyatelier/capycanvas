@@ -3363,7 +3363,7 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
     headless.wait_ready(Duration::from_secs(30)).unwrap();
     let app = headless.app();
     let area = headless.wait_settled(timeout).unwrap().work_area_logical;
-    let spot = [(area[0] + area[2] * 0.45) as f32, (area[1] + area[3] * 0.55) as f32];
+    let spot = [(area[0] + area[2] * 0.25) as f32, (area[1] + area[3] * 0.85) as f32];
     let layout = layer_ui::WorkspacePreset::Painter.layout(snapshot(&headless).settings.platform);
     app.dispatch(UiAction::RestoreWorkspace { workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }) }).unwrap();
     headless.wait_settled(timeout).unwrap();
@@ -3384,6 +3384,8 @@ fn header_drawers_follow_the_shared_outside_contact_rule_and_a_pulled_bubble_clo
         let opened = drawer(&headless);
         let before = tap(mouse, sculpt).document_revision;
         assert!(drawer(&headless).is_some_and(|anchor| Some(anchor) != opened), "{case}: another drawer tool switches the drawer instead of closing it");
+        let covered = app.target_rect(TargetQuery::Drawer).is_some_and(|r| (r[0]..r[0] + r[2]).contains(&spot[0]) && (r[1]..r[1] + r[3]).contains(&spot[1]));
+        assert!(!covered, "{case}: the canvas spot lies outside the switched drawer");
         let after = tap(mouse, spot).document_revision;
         assert!(drawer(&headless).is_none(), "{case}: a canvas contact closes the drawer");
         assert_eq!(after, before, "{case}: the closing contact does not paint");
