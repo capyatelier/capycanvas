@@ -696,8 +696,13 @@ pub fn read_sut(
         let fixed_interval = num("brushautointervaltype").is_none_or(|v| v == 0.0);
         if ribbon && let Some((w, h)) = tip_dims {
             let (c, s) = (adj_angle.cos().abs(), adj_angle.sin().abs());
-            let sp = ((c * w as f32 + s * h as f32) / w.max(h).max(1) as f32).clamp(0.005, 10.0);
-            settings.insert("spacing".into(), sp);
+            let (w, h) = (w as f32, h as f32);
+            let longest = w.max(h).max(1.0);
+            let (along, across) = (c * w + s * h, s * w + c * h);
+            settings.insert("spacing".into(), (along / longest).clamp(0.005, 10.0));
+            if across >= 1.0 {
+                settings.insert("size".into(), (brush_size * longest / across).min(largest_brush_size()));
+            }
         } else if fixed_interval && let Some(iv) = num("brushinterval").filter(|v| *v > 0.0) {
             settings.insert("spacing".into(), ((iv / 100.0) as f32).clamp(0.005, 10.0));
             if !ribbon

@@ -1142,6 +1142,34 @@ fn clip_studio_random_size_stays_under_the_chosen_size() {
 }
 
 #[test]
+fn clip_studio_ribbons_take_their_size_across_the_stroke() {
+    let rows = [("Chain", 40, 200, 0.0), ("Wires", 200, 40, 90.0), ("Zipper", 62, 33, 180.0)];
+    let pattern = |name: &str| [vec![0u8; 6], utf16le(&format!("0:data:{name}")), vec![0, 0]].concat();
+    let strip = |w: u32, h: u32| layer_core::tip_masks::encode_tip_png(w, h, &vec![255; (w * h) as usize]).unwrap();
+    let db = test_database(&[
+        ("Node", "CREATE TABLE Node(NodeName TEXT, NodeVariantID INTEGER)", rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Text(row.0.into()), SqlValue::Int(id)]).collect()),
+        (
+            "Variant",
+            "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUsePatternImage INTEGER, BrushPatternImageArray BLOB, BrushRibbon INTEGER, BrushRotation REAL)",
+            rows.iter().zip(1..).map(|(row, id)| vec![SqlValue::Int(id), SqlValue::Real(30.0), SqlValue::Int(1), SqlValue::Blob(pattern(row.0)), SqlValue::Int(1), SqlValue::Real(row.3)]).collect(),
+        ),
+        (
+            "MaterialFile",
+            "CREATE TABLE MaterialFile(OriginalPath TEXT, FileData BLOB)",
+            rows.iter().map(|row| vec![SqlValue::Text(format!("0:data:{}", row.0)), SqlValue::Blob(strip(row.1, row.2))]).collect(),
+        ),
+    ]);
+    let read = read_sut(&db, "ribbons.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    let ribbon = |name: &str| {
+        let brush = read.manifest.brushes.iter().find(|b| b.name == name).unwrap();
+        ["size", "spacing"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
+    };
+    assert_eq!(ribbon("Chain"), [Some(150.0), Some(1.0)]);
+    assert_eq!(ribbon("Wires"), [Some(150.0), Some(1.0)]);
+    assert_eq!(ribbon("Zipper"), [Some(30.0), Some(0.532)]);
+}
+
+#[test]
 fn clip_studio_random_rotation_turns_a_quarter_either_way_at_half_strength() {
     let rows = [(1, 0xc3, 50.0, 0, 0), (2, 0xc3, 100.0, 0, 0), (3, 0x43, 50.0, 0, 0), (4, 0xc3, 50.0, 1, 0), (5, 0xc3, 50.0, 0, 1)];
     let db = test_database(&[
