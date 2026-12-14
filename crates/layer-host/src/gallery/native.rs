@@ -387,10 +387,6 @@ impl GalleryStore for FsStore {
         ready(self.resolve_path(from, from_rel).and_then(|src| Self::move_path(&src, &self.resolve_path(to, to_rel)?, to_rel)))
     }
 
-    fn root_stamp_ns(&self, folder: &FolderId) -> u64 {
-        self.resolve_path(folder, "").ok().and_then(|p| fs::metadata(p).ok()).map_or(0, |m| metadata_modified_ns(&m))
-    }
-
     fn probe_cloud<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, CloudState> {
         ready(self.resolve_path(folder, rel_path).map_or(CloudState::Local, |p| self.probe_cloud_path(&p, None)))
     }

@@ -1661,6 +1661,16 @@ fn native_backend_lists_importable_files_beside_drawings_and_hides_other_files()
     ] {
         fs::write(primary.join(rel), bytes).unwrap();
     }
+    #[cfg(windows)]
+    let folder = {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+        const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+        fs::OpenOptions::new().access_mode(FILE_WRITE_ATTRIBUTES).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(&primary)
+    };
+    #[cfg(not(windows))]
+    let folder = fs::File::open(&primary);
+    folder.unwrap().set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000_000)).unwrap();
     let before = block(backend.directory_stamp());
     let listing = block(backend.list(1_000)).unwrap();
     assert_eq!(listing.dir_stamp, before, "polling an unchanged photo folder must not invalidate the gallery");

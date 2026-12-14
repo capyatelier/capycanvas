@@ -265,7 +265,6 @@ impl<S: GalleryStore> FolderGallery<S> {
         for (path, children) in &tree {
             *stamp ^= directory_fingerprint(folder, path, children);
         }
-        *stamp ^= self.store.root_stamp_ns(folder);
         Ok(tree)
     }
 

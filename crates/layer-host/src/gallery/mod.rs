@@ -585,7 +585,6 @@ pub trait GalleryStore: GalleryThread {
 
     fn begin_list<'a>(&'a self, _folder: &'a FolderId) -> GalleryFuture<'a, Result<Option<GalleryFolderKind>, GalleryBackendError>> { ready(Ok(None)) }
     fn end_list(&self, _folder: &FolderId) {}
-    fn root_stamp_ns(&self, _folder: &FolderId) -> u64 { 0 }
     fn directory_stamp_override(&self) -> Option<u64> { None }
     fn probe_cloud<'a>(&'a self, _folder: &'a FolderId, _rel_path: &'a str) -> GalleryFuture<'a, CloudState> { ready(CloudState::Local) }
     fn fetches_whole_file_on_open(&self, _folder: &FolderId) -> bool { false }
