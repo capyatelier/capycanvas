@@ -28,6 +28,7 @@ macro_rules! deliberate {
     };
 }
 
+pub(super) const OWNER_SOFT_KNOB: &str = "owner 12-13: \"we also want the size/strength slider knobs to have larger corner radius to feel softer\"";
 pub(super) const OWNER_SQUIRCLE: &str = "owner 12-08: \"change any remaining circle border radii to squircle such as dialog corners paper preview box, etc, note this is departure from gtk. only keep circle radii where intentional like te bubbles shoudl keep the circle motif\"";
 
 mod rows;
