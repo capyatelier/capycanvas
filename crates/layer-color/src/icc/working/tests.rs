@@ -135,3 +135,85 @@ fn gray_profiles_alpha_and_source_edge_padding_are_independent() {
             .is_err()
     );
 }
+
+fn raised_black_lookup_profile(lift: f64, colorimetric: bool) -> ColorProfile {
+    use moxcms::{LutDataType, LutStore, LutType, LutWarehouse, Matrix3d};
+    let colorants = builtin(RgbSpace::Srgb).unwrap().colorant_matrix().v;
+    let white = layer_core::color::rgb::apply(colorants, [1.; 3]);
+    let clut = (0..8u8)
+        .flat_map(|corner| {
+            let rgb = [corner >> 2 & 1, corner >> 1 & 1, corner & 1].map(f64::from);
+            let xyz = layer_core::color::rgb::apply(colorants, rgb);
+            std::array::from_fn::<_, 3, _>(|i| {
+                ((lift * white[i] + (1. - lift) * xyz[i]) * 32768.).round() as u16
+            })
+        })
+        .collect();
+    let mut profile = builtin(RgbSpace::Srgb).unwrap();
+    (profile.red_trc, profile.green_trc, profile.blue_trc) = (None, None, None);
+    let table = Some(LutWarehouse::Lut(LutDataType {
+        num_input_channels: 3,
+        num_output_channels: 3,
+        num_clut_grid_points: 2,
+        matrix: Matrix3d::IDENTITY,
+        num_input_table_entries: 2,
+        num_output_table_entries: 2,
+        input_table: LutStore::Store16([0, 65535].repeat(3)),
+        clut_table: LutStore::Store16(clut),
+        output_table: LutStore::Store16([0, 65535].repeat(3)),
+        lut_type: LutType::Lut16,
+    }));
+    if colorimetric {
+        profile.lut_a_to_b_colorimetric = table;
+    } else {
+        profile.lut_a_to_b_perceptual = table;
+    }
+    let mut bytes = profile.encode().unwrap();
+    bytes[8..12].copy_from_slice(&0x0440_0000u32.to_be_bytes());
+    ColorProfile::Icc(bytes.into())
+}
+
+fn decode_with_and_without_compensation(source: &SourceInterpretation, codes: &[u16]) -> [Vec<[f32; 4]>; 2] {
+    let pixels: Vec<u8> = codes.iter().flat_map(|code| code.to_le_bytes()).collect();
+    [false, true].map(|black_point_compensation| {
+        let options = ConversionOptions { black_point_compensation, ..Default::default() };
+        let mut output = vec![[0.; 4]; pixels.len() / source.pixel_bytes()];
+        WorkingDecoder::new(source, RgbSpace::Srgb, options)
+            .unwrap()
+            .decode_pixels(&pixels, &mut output)
+            .unwrap();
+        output
+    })
+}
+
+#[test]
+fn black_point_compensation_takes_a_v4_lookup_profiles_raised_black_to_zero_and_keeps_white() {
+    let lift = 0.05;
+    let mut source = interpretation(RgbSpace::Srgb, SampleDepth::U16);
+    source.profile = raised_black_lookup_profile(lift, true);
+    let codes = [[0, 0, 0, 65535], [65535; 4], [32768, 32768, 32768, 65535]].concat();
+    let [raised, compensated] = decode_with_and_without_compensation(&source, &codes);
+    let near = |actual: [f32; 4], expected: f32| {
+        actual[..3].iter().all(|v| (v - expected).abs() < 0.002)
+    };
+    assert!(near(raised[0], lift as f32), "{:?}", raised[0]);
+    assert!(near(compensated[0], 0.), "{:?}", compensated[0]);
+    assert!(near(raised[1], 1.) && near(compensated[1], 1.), "{raised:?} {compensated:?}");
+    assert!(near(compensated[2], 32768. / 65535.), "{:?}", compensated[2]);
+}
+
+#[test]
+fn black_point_compensation_leaves_a_black_it_cannot_detect_or_that_lies_above_l_star_50() {
+    let mut perceptual_only = interpretation(RgbSpace::Srgb, SampleDepth::U16);
+    perceptual_only.profile = raised_black_lookup_profile(0.05, false);
+    let mut light_gray = interpretation(RgbSpace::Srgb, SampleDepth::U16);
+    light_gray.channels = SourceChannels::Gray;
+    let mut gray = moxcms::ColorProfile::new_gray_with_gamma(1.);
+    gray.gray_trc = Some(moxcms::ToneReprCurve::Lut(vec![13107, 65535]));
+    light_gray.profile = ColorProfile::Icc(gray.encode().unwrap().into());
+    for (source, codes) in [(perceptual_only, vec![0, 0, 0, 65535]), (light_gray, vec![0])] {
+        let [plain, compensated] = decode_with_and_without_compensation(&source, &codes);
+        assert!(plain[0][0] > 0.04, "{plain:?}");
+        assert_eq!(plain, compensated, "{:?}", source.channels);
+    }
+}

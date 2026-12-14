@@ -8,8 +8,8 @@ use layer_color::{
 use layer_core::{
     BlendSpace,
     color::{
-        ColorProfile, ConversionOptions, DocumentColor, LayerColorMode, ProfileChannels, RgbColor,
-        RgbSpace, SampleDepth, lab, rgb,
+        ColorProfile, ConversionOptions, DocumentColor, LayerColorMode, ProfileChannels,
+        RenderingIntent, RgbColor, RgbSpace, SampleDepth, lab, rgb,
         source::{SourceChannels, SourceInterpretation},
     },
 };
@@ -20,6 +20,10 @@ use psd_format::{
 use std::sync::Arc;
 
 const LAB16_CHROMA_MAX: f64 = 65280.0;
+const IMPORT_CONVERSION: ConversionOptions = ConversionOptions {
+    intent: RenderingIntent::RelativeColorimetric,
+    black_point_compensation: true,
+};
 const BUILTIN_MATCH_TOLERANCE: f64 = 2e-3;
 const MATRIX_LINEARITY_TOLERANCE: f64 = 2e-2;
 
@@ -199,7 +203,7 @@ impl PsdColorPlan {
             profile_assumed: false,
         };
         let probe_decoder =
-            WorkingDecoder::new(&probe_interp, target, ConversionOptions::default())
+            WorkingDecoder::new(&probe_interp, target, IMPORT_CONVERSION)
                 .map_err(PsdImportError::UnsupportedColorProfile)?;
         if let Some(space) = suggested
             && icc_matches_builtin_rgb(&probe_decoder, space)?
@@ -228,7 +232,7 @@ impl PsdColorPlan {
             profile,
             profile_assumed: false,
         };
-        let decoder = WorkingDecoder::new(&pixel_interp, target, ConversionOptions::default())
+        let decoder = WorkingDecoder::new(&pixel_interp, target, IMPORT_CONVERSION)
             .map_err(PsdImportError::UnsupportedColorProfile)?;
         Ok(Self {
             document_color: DocumentColor {
@@ -292,7 +296,7 @@ impl PsdColorPlan {
             profile_assumed: false,
         };
         let probe_decoder =
-            WorkingDecoder::new(&probe_interp, target, ConversionOptions::default())
+            WorkingDecoder::new(&probe_interp, target, IMPORT_CONVERSION)
                 .map_err(PsdImportError::UnsupportedColorProfile)?;
 
         if sample_depth.is_float() {
@@ -341,7 +345,7 @@ impl PsdColorPlan {
             profile,
             profile_assumed: false,
         };
-        let decoder = WorkingDecoder::new(&pixel_interp, target, ConversionOptions::default())
+        let decoder = WorkingDecoder::new(&pixel_interp, target, IMPORT_CONVERSION)
             .map_err(PsdImportError::UnsupportedColorProfile)?;
         Ok(Self {
             document_color: DocumentColor {
@@ -387,7 +391,7 @@ impl PsdColorPlan {
             profile: profile.clone(),
             profile_assumed: false,
         };
-        let decoder = WorkingDecoder::new(&pixel_interp, target, ConversionOptions::default())
+        let decoder = WorkingDecoder::new(&pixel_interp, target, IMPORT_CONVERSION)
             .map_err(PsdImportError::UnsupportedColorProfile)?;
         let swatch_interp = SourceInterpretation {
             channels: SourceChannels::Cmyk,
@@ -396,7 +400,7 @@ impl PsdColorPlan {
             profile_assumed: false,
         };
         let swatch_decoder =
-            WorkingDecoder::new(&swatch_interp, target, ConversionOptions::default())
+            WorkingDecoder::new(&swatch_interp, target, IMPORT_CONVERSION)
                 .map_err(PsdImportError::UnsupportedColorProfile)?;
 
         Ok(Self {

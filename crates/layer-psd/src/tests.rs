@@ -2848,13 +2848,19 @@ fn artboards_psb_damaged_layer_lut_formats_and_txt2_fonts_work() {
     assert_eq!(txt_item.fonts, vec!["SourceSerif4".to_string()]);
 }
 
-fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
+fn synthetic_rgb_lut_icc(
+    name: &str,
+    version: u32,
+    tables: &[[u8; 4]],
+    n: usize,
+    xyz: impl Fn([f64; 3]) -> [f64; 3],
+) -> Vec<u8> {
     let mut lut = Vec::new();
     lut.extend_from_slice(b"mft2");
     lut.extend_from_slice(&0u32.to_be_bytes());
     lut.push(3);
     lut.push(3);
-    lut.push(3);
+    lut.push(n as u8);
     lut.push(0);
     for v in [0x0001_0000i32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x0001_0000] {
         lut.extend_from_slice(&v.to_be_bytes());
@@ -2865,16 +2871,10 @@ fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
         lut.extend_from_slice(&0u16.to_be_bytes());
         lut.extend_from_slice(&u16::MAX.to_be_bytes());
     }
-    for ri in 0..3usize {
-        for gi in 0..3usize {
-            for bi in 0..3usize {
-                let rgb = if ri == 1 && gi == 1 && bi == 1 {
-                    [1.0, 0.0, 0.0]
-                } else {
-                    [ri as f64 / 2.0, gi as f64 / 2.0, bi as f64 / 2.0]
-                };
-                let xyz = layer_core::color::rgb::apply(RgbSpace::ProPhoto.to_xyz(), rgb);
-                for &comp in &xyz {
+    for ri in 0..n {
+        for gi in 0..n {
+            for bi in 0..n {
+                for comp in xyz([ri, gi, bi].map(|i| i as f64 / (n - 1) as f64)) {
                     let fixed = (comp * 32768.0).round().clamp(0.0, 65535.0) as u16;
                     lut.extend_from_slice(&fixed.to_be_bytes());
                 }
@@ -2896,9 +2896,9 @@ fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
     let mut desc = Vec::new();
     desc.extend_from_slice(b"desc");
     desc.extend_from_slice(&0u32.to_be_bytes());
-    let name = b"Nonlinear LUT RGB\0";
+    let name = [name.as_bytes(), b"\0"].concat();
     desc.extend_from_slice(&(name.len() as u32).to_be_bytes());
-    desc.extend_from_slice(name);
+    desc.extend_from_slice(&name);
     desc.extend_from_slice(&[0u8; 75]);
 
     let mut cprt = Vec::new();
@@ -2906,12 +2906,8 @@ fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
     cprt.extend_from_slice(&0u32.to_be_bytes());
     cprt.extend_from_slice(b"Test\0");
 
-    let tags: [([u8; 4], &[u8]); 4] = [
-        (*b"desc", &desc),
-        (*b"cprt", &cprt),
-        (*b"wtpt", &wtpt),
-        (*b"A2B0", &lut),
-    ];
+    let mut tags: Vec<([u8; 4], &[u8])> = vec![(*b"desc", &desc), (*b"cprt", &cprt), (*b"wtpt", &wtpt)];
+    tags.extend(tables.iter().map(|&table| (table, lut.as_slice())));
 
     let header_len = 128usize;
     let table_len = 4 + tags.len() * 12;
@@ -2926,7 +2922,7 @@ fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
 
     let mut profile = vec![0u8; total_size];
     profile[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
-    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
+    profile[8..12].copy_from_slice(&version.to_be_bytes());
     profile[12..16].copy_from_slice(b"mntr");
     profile[16..20].copy_from_slice(b"RGB ");
     profile[20..24].copy_from_slice(b"XYZ ");
@@ -2944,6 +2940,38 @@ fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
         profile[off..off + len].copy_from_slice(payload);
     }
     profile
+}
+
+fn prophoto_xyz(rgb: [f64; 3]) -> [f64; 3] {
+    layer_core::color::rgb::apply(RgbSpace::ProPhoto.to_xyz(), rgb)
+}
+
+fn synthetic_nonlinear_rgb_lut_icc() -> Vec<u8> {
+    synthetic_rgb_lut_icc("Nonlinear LUT RGB", 0x0210_0000, &[*b"A2B0"], 3, |rgb| {
+        prophoto_xyz(if rgb == [0.5; 3] { [1.0, 0.0, 0.0] } else { rgb })
+    })
+}
+
+#[test]
+fn a_v4_lookup_profiles_raised_black_imports_as_black_only_when_its_colorimetric_table_detects_it() {
+    let lift = 0.05;
+    let white = prophoto_xyz([1.0; 3]);
+    for (tables, black) in [(&[*b"A2B0", *b"A2B1"][..], 0), (&[*b"A2B0"], 48)] {
+        let icc = synthetic_rgb_lut_icc("Raised Black v4 RGB", 0x0440_0000, tables, 2, |rgb| {
+            let xyz = prophoto_xyz(rgb);
+            std::array::from_fn(|i| lift * white[i] + (1.0 - lift) * xyz[i])
+        });
+        let pixels = vec![0, 0, 0, 255, 255, 255, 255, 255];
+        let mut builder = PsdBuilder::new(2, 1).icc_profile(icc);
+        builder.push_layer(LayerSpec::new("Paint", 0, 0, 2, 1, PixelData::Rgba8(pixels.clone())));
+        builder.composite(PixelData::Rgba8(pixels));
+        let out = default_import(&builder.to_bytes().unwrap());
+        assert_eq!(out.document.composition().color.space, RgbSpace::ProPhoto);
+        let root = out.document.artwork.stacks.get(out.document.composition().result).unwrap();
+        let paint = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+        assert_eq!(sample_paint_rgba(&out.document, paint, 0, 0), [black, black, black, 255], "{tables:?}");
+        assert_eq!(sample_paint_rgba(&out.document, paint, 1, 0), [255, 255, 255, 255], "{tables:?}");
+    }
 }
 
 fn synthetic_linear_gray_icc() -> Vec<u8> {
@@ -4829,100 +4857,9 @@ fn m15_and_owner_excess_guides_counted_and_clipping_to_adjustment_reported() {
 }
 
 fn synthetic_between_probes_rgb_lut_icc() -> Vec<u8> {
-    let n = 9usize;
-    let mut lut = Vec::new();
-    lut.extend_from_slice(b"mft2");
-    lut.extend_from_slice(&0u32.to_be_bytes());
-    lut.push(3);
-    lut.push(3);
-    lut.push(n as u8);
-    lut.push(0);
-    for v in [0x0001_0000i32, 0, 0, 0, 0x0001_0000, 0, 0, 0, 0x0001_0000] {
-        lut.extend_from_slice(&v.to_be_bytes());
-    }
-    lut.extend_from_slice(&2u16.to_be_bytes());
-    lut.extend_from_slice(&2u16.to_be_bytes());
-    for _ in 0..3 {
-        lut.extend_from_slice(&0u16.to_be_bytes());
-        lut.extend_from_slice(&u16::MAX.to_be_bytes());
-    }
-    for ri in 0..n {
-        for gi in 0..n {
-            for bi in 0..n {
-                let rgb = if ri == 1 && gi == 1 && bi == 1 {
-                    [0.9, 0.1, 0.1]
-                } else {
-                    [ri as f64 / (n - 1) as f64, gi as f64 / (n - 1) as f64, bi as f64 / (n - 1) as f64]
-                };
-                let xyz = layer_core::color::rgb::apply(RgbSpace::ProPhoto.to_xyz(), rgb);
-                for &comp in &xyz {
-                    let fixed = (comp * 32768.0).round().clamp(0.0, 65535.0) as u16;
-                    lut.extend_from_slice(&fixed.to_be_bytes());
-                }
-            }
-        }
-    }
-    for _ in 0..3 {
-        lut.extend_from_slice(&0u16.to_be_bytes());
-        lut.extend_from_slice(&u16::MAX.to_be_bytes());
-    }
-
-    let mut wtpt = Vec::new();
-    wtpt.extend_from_slice(b"XYZ ");
-    wtpt.extend_from_slice(&0u32.to_be_bytes());
-    for v in [0.9642f64, 1.0, 0.8249] {
-        wtpt.extend_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
-    }
-
-    let mut desc = Vec::new();
-    desc.extend_from_slice(b"desc");
-    desc.extend_from_slice(&0u32.to_be_bytes());
-    let name = b"Between-Probes LUT RGB\0";
-    desc.extend_from_slice(&(name.len() as u32).to_be_bytes());
-    desc.extend_from_slice(name);
-    desc.extend_from_slice(&[0u8; 75]);
-
-    let mut cprt = Vec::new();
-    cprt.extend_from_slice(b"text");
-    cprt.extend_from_slice(&0u32.to_be_bytes());
-    cprt.extend_from_slice(b"Test\0");
-
-    let tags: [([u8; 4], &[u8]); 4] = [
-        (*b"desc", &desc),
-        (*b"cprt", &cprt),
-        (*b"wtpt", &wtpt),
-        (*b"A2B0", &lut),
-    ];
-    let header_len = 128usize;
-    let table_len = 4 + tags.len() * 12;
-    let mut offset = header_len + table_len;
-    let mut offsets = Vec::new();
-    for (_, payload) in &tags {
-        let aligned = (offset + 3) & !3;
-        offsets.push((aligned, payload.len()));
-        offset = aligned + payload.len();
-    }
-    let total_size = (offset + 3) & !3;
-    let mut profile = vec![0u8; total_size];
-    profile[0..4].copy_from_slice(&(total_size as u32).to_be_bytes());
-    profile[8..12].copy_from_slice(&0x0210_0000u32.to_be_bytes());
-    profile[12..16].copy_from_slice(b"mntr");
-    profile[16..20].copy_from_slice(b"RGB ");
-    profile[20..24].copy_from_slice(b"XYZ ");
-    profile[36..40].copy_from_slice(b"acsp");
-    for (i, v) in [0.9642f64, 1.0, 0.8249].into_iter().enumerate() {
-        profile[68 + i * 4..72 + i * 4]
-            .copy_from_slice(&((v * 65536.0).round() as i32).to_be_bytes());
-    }
-    profile[header_len..header_len + 4].copy_from_slice(&(tags.len() as u32).to_be_bytes());
-    for (i, ((sig, payload), (off, len))) in tags.iter().zip(offsets).enumerate() {
-        let entry = header_len + 4 + i * 12;
-        profile[entry..entry + 4].copy_from_slice(sig);
-        profile[entry + 4..entry + 8].copy_from_slice(&(off as u32).to_be_bytes());
-        profile[entry + 8..entry + 12].copy_from_slice(&(len as u32).to_be_bytes());
-        profile[off..off + len].copy_from_slice(payload);
-    }
-    profile
+    synthetic_rgb_lut_icc("Between-Probes LUT RGB", 0x0210_0000, &[*b"A2B0"], 9, |rgb| {
+        prophoto_xyz(if rgb == [0.125; 3] { [0.9, 0.1, 0.1] } else { rgb })
+    })
 }
 
 #[test]

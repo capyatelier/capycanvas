@@ -10,6 +10,11 @@ pub use view_lut::{ProofLut, ProofLutError};
 mod pcs;
 use pcs::*;
 
+/// Luminance of the profile's black under `intent`, relative to its white.
+pub(super) fn black_luminance(profile: &Profile, intent: RenderingIntent) -> Result<f64, String> {
+    Ok(black::source_black(profile, &Pcs::new(profile, intent)?, intent)?[1])
+}
+
 /// Straight appearance and target-gamut metric before display clipping.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct ProofSample {

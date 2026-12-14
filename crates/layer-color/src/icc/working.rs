@@ -6,6 +6,7 @@ use layer_core::{color::source::*, raster::TILE_SIZE};
 pub struct WorkingDecoder {
     source: SourceInterpretation,
     kind: DecoderKind,
+    black: f32,
 }
 enum DecoderKind {
     Linear { matrix: [[f32; 3]; 3], identity: bool },
@@ -21,12 +22,15 @@ enum DecoderKind {
 }
 
 impl WorkingDecoder {
+    /// With black point compensation, the source profile's black decodes to 0
+    /// and its white stays 1, as in Photoshop's relative colorimetric default.
     pub fn new(
         source: &SourceInterpretation,
         destination: RgbSpace,
         options: ConversionOptions,
     ) -> Result<Self, String> {
-        validate_options(options)?;
+        let compensate = options.black_point_compensation;
+        let options = ConversionOptions { black_point_compensation: false, ..options };
         let kind = if source.depth.is_float() {
             let ColorProfile::Builtin(space) = source.profile else { return Err("HDR source needs explicit linear RGB primaries".into()); };
             if !matches!(source.channels, SourceChannels::Rgb | SourceChannels::Rgba) { return Err("HDR supports RGB and RGBA samples".into()); }
@@ -64,10 +68,32 @@ impl WorkingDecoder {
         } else {
             Self::icc_kind(source, destination, options)?
         };
-        Ok(Self {
-            source: source.clone(),
-            kind,
-        })
+        let mut decoder = Self { source: source.clone(), kind, black: 0. };
+        if compensate {
+            decoder.black = decoder.source_black(destination, options.intent)?;
+        }
+        Ok(decoder)
+    }
+
+    /// The source black's luminance relative to white, from the darkest
+    /// colorant or, for CMYK, the ICC black point detection proofs use. As in
+    /// LittleCMS, a profile with no table or matrix-shaper for the intent, or
+    /// whose black lies above L* 50, converts without compensation.
+    fn source_black(&self, destination: RgbSpace, intent: RenderingIntent) -> Result<f32, String> {
+        let profile = open(&self.source.profile)?;
+        if !black_point_detectable(&profile, intent) {
+            return Ok(0.);
+        }
+        let y = if self.source.channels == SourceChannels::Cmyk {
+            proof::black_luminance(&profile, intent).unwrap_or(0.)
+        } else {
+            let mut darkest = [[0.; 4]];
+            self.decode_pixels(&vec![0; self.source.pixel_bytes()], &mut darkest)?;
+            let [r, g, b, _] = darkest[0].map(f64::from);
+            layer_core::color::rgb::apply(destination.to_xyz(), [r, g, b])[1]
+        };
+        let limit = layer_core::color::lab::lab_to_xyz([50., 0., 0.])[1];
+        Ok(if (0. ..=limit).contains(&y) { y as f32 } else { 0. })
     }
 
     fn icc_kind(
@@ -202,6 +228,11 @@ impl WorkingDecoder {
             // Gray/CMYK transforms do not own coverage. Reinstall exact source
             // alpha independently of CMM formatter behavior in every case.
             for (result, alpha) in destination.iter_mut().zip(alphas) {
+                if self.black > 0. {
+                    for value in &mut result[..3] {
+                        *value = (*value - self.black) / (1. - self.black);
+                    }
+                }
                 result[3] = alpha;
                 if result.iter().any(|v| !v.is_finite()) {
                     return Err("Source profile produced non-finite working samples".into());

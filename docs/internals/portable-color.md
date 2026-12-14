@@ -126,10 +126,16 @@ Missing intent tables fall back to the perceptual table. The
 [backend correction](../../vendor/README.md#icc-lab-table-encoding) applies this
 rule to sampled and direct transforms.
 
-Black point compensation is unavailable in the new adapter. Export and document
-conversion offer no toggle, and explicit requests return an error rather than
-silently ignoring the setting. The serialized option is retained for document
-and recipe compatibility; hosts send it as off.
+Black point compensation applies only when decoding into a working space. PSD
+and Procreate import decode with relative colorimetric intent and compensation,
+as Photoshop does by default, so the source profile's black lands on black and
+its white stays white. The decoder scales linear RGB by the luminance of the
+source black: the darkest colorant, or for CMYK the black point detection proofs
+use. As in LittleCMS, a profile with no table or matrix-shaper for the intent,
+or whose black lies above L* 50, converts without compensation. Export and
+document conversion offer no toggle, and explicit requests there return an error
+rather than silently ignoring the setting. The serialized option is retained for
+document and recipe compatibility; hosts send it as off.
 
 Different CMMs do not produce identical LUT/perceptual results. The independent
 CMYK fixture test uses a 2% ink/extended-linear-RGB tolerance across four intents;

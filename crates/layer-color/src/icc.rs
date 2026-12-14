@@ -254,6 +254,27 @@ fn has_lut(profile: &Profile) -> bool {
         .into_iter()
         .any(|reverse| lut_tags(profile, reverse).iter().any(|t| t.is_some()))
 }
+/// LittleCMS detects black only through the intent's device-to-PCS table or a
+/// matrix-shaper; relative intent on a CMYK output profile reads perceptual.
+fn black_point_detectable(profile: &Profile, intent: RenderingIntent) -> bool {
+    let cmyk_output = profile.color_space == DataColorSpace::Cmyk
+        && profile.profile_class == moxcms::ProfileClass::OutputDevice;
+    let [perceptual, colorimetric, saturation] = lut_tags(profile, false);
+    let table = match intent {
+        RenderingIntent::RelativeColorimetric if cmyk_output => perceptual,
+        RenderingIntent::Perceptual => perceptual,
+        RenderingIntent::Saturation => saturation,
+        RenderingIntent::RelativeColorimetric | RenderingIntent::AbsoluteColorimetric => colorimetric,
+    };
+    let matrix_shaper = match profile.color_space {
+        DataColorSpace::Gray => profile.gray_trc.is_some(),
+        DataColorSpace::Rgb => {
+            profile.red_trc.is_some() && profile.green_trc.is_some() && profile.blue_trc.is_some()
+        }
+        _ => false,
+    };
+    table.is_some() || matrix_shaper
+}
 /// Perceptual, colorimetric and saturation tables, device-to-PCS or reverse.
 fn lut_tags(profile: &Profile, reverse: bool) -> [&Option<moxcms::LutWarehouse>; 3] {
     if reverse {

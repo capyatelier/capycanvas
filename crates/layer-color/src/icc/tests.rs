@@ -15,25 +15,18 @@ fn builtin_profiles_are_stable_and_preserve_original_payloads() {
 }
 
 #[test]
-fn unsupported_black_point_compensation_is_explicit_for_all_conversion_paths() {
+fn black_point_compensation_is_refused_when_writing_output() {
     use layer_core::color::{OutputEncoding, source::*};
     let options = ConversionOptions {
         black_point_compensation: true,
         ..Default::default()
     };
-    let profile = ColorProfile::default();
     let source = SourceInterpretation {
         channels: SourceChannels::Rgba,
         depth: layer_core::color::SampleDepth::U8,
-        profile: profile.clone(),
+        profile: ColorProfile::default(),
         profile_assumed: false,
     };
-    assert!(
-        WorkingDecoder::new(&source, RgbSpace::Srgb, options)
-            .err()
-            .unwrap()
-            .contains("Black point")
-    );
     assert!(
         WorkingEncoder::new(
             RgbSpace::Srgb,
