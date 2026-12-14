@@ -2158,7 +2158,8 @@ pub(super) fn read_open_from_reader_with_limits(
 
 async fn write_package(view: &layer_ui::PackageView, original: &FileHandle, destination: &FileHandle, preview: bool, refusal: &str) -> Result<(), String> {
     let cancelled = AtomicBool::new(false);
-    let same = destination.same_entry(original).await.unwrap_or(true);
+    let same = destination.same_entry(original).await.map_err(|_| refusal.to_owned())?;
+    if same && (destination.local_path().is_some() || destination.byte_len().is_some_and(|length| length > 0)) { return Err(refusal.to_owned()); }
     let write = |mut output: &mut dyn std::io::Write| if preview && !same { view.export_preview(&mut output, &cancelled) } else { view.copy_original(&mut output, &cancelled) };
     let Some(path) = destination.local_path() else {
         let mut bytes = Vec::new();
@@ -2166,7 +2167,6 @@ async fn write_package(view: &layer_ui::PackageView, original: &FileHandle, dest
         destination.commit_bytes(bytes).await.map_err(|error| error.to_string())?;
         return if same { Err(refusal.to_owned()) } else { Ok(()) };
     };
-    if same { return Err(refusal.to_owned()); }
     layer_core::package::session_store::atomic_publish(path, |file| write(file), || Ok(()))
 }
 
@@ -2186,28 +2186,23 @@ mod tests {
         uri: String,
         bytes: Arc<Mutex<Vec<u8>>>,
         fail_commit: Option<String>,
+        comparison: Option<Result<bool, ServiceError>>,
         deferred: Option<DeferredCommit>,
     }
 
     impl MemoryHandle {
+        fn new(uri: &str, name: &str, bytes: &Arc<Mutex<Vec<u8>>>) -> Self {
+            Self { name: name.to_owned(), uri: uri.to_owned(), bytes: Arc::clone(bytes), fail_commit: None, comparison: None, deferred: None }
+        }
+
         fn pair(uri: &str, name: &str, initial: &[u8]) -> (FileHandle, Arc<Mutex<Vec<u8>>>) {
             let bytes = Arc::new(Mutex::new(initial.to_vec()));
-            (Self::entry(uri, name, &bytes, None), bytes)
+            (FileHandle::new(Self::new(uri, name, &bytes)), bytes)
         }
 
         fn failing(uri: &str, name: &str, initial: &[u8], reason: &str) -> (FileHandle, Arc<Mutex<Vec<u8>>>) {
             let bytes = Arc::new(Mutex::new(initial.to_vec()));
-            (Self::entry(uri, name, &bytes, Some(reason)), bytes)
-        }
-
-        fn entry(uri: &str, name: &str, bytes: &Arc<Mutex<Vec<u8>>>, fail_commit: Option<&str>) -> FileHandle {
-            FileHandle::new(Self {
-                name: name.to_owned(),
-                uri: uri.to_owned(),
-                bytes: Arc::clone(bytes),
-                fail_commit: fail_commit.map(str::to_owned),
-                deferred: None,
-            })
+            (FileHandle::new(Self { fail_commit: Some(reason.to_owned()), ..Self::new(uri, name, &bytes) }), bytes)
         }
 
         fn deferred(
@@ -2217,14 +2212,7 @@ mod tests {
         ) -> (FileHandle, Arc<Mutex<Vec<u8>>>, DeferredCommit) {
             let bytes = Arc::new(Mutex::new(initial.to_vec()));
             let deferred = Arc::new(Mutex::new(None));
-            let handle = FileHandle::new(Self {
-                name: name.to_owned(),
-                uri: uri.to_owned(),
-                bytes: Arc::clone(&bytes),
-                fail_commit: None,
-                deferred: Some(Arc::clone(&deferred)),
-            });
-            (handle, bytes, deferred)
+            (FileHandle::new(Self { deferred: Some(Arc::clone(&deferred)), ..Self::new(uri, name, &bytes) }), bytes, deferred)
         }
     }
 
@@ -2232,10 +2220,11 @@ mod tests {
         fn name(&self) -> &str { &self.name }
         fn uri(&self) -> &str { &self.uri }
         fn local_path(&self) -> Option<&Path> { None }
+        fn byte_len(&self) -> Option<u64> { Some(self.bytes.lock().unwrap().len() as u64) }
         fn as_any(&self) -> Option<&dyn std::any::Any> { Some(self) }
         fn same_entry(&self, other: &FileHandle, done: Completion<bool>) {
             let other = other.as_any().and_then(|any| any.downcast_ref::<Self>());
-            done(other.map(|other| Arc::ptr_eq(&self.bytes, &other.bytes)).ok_or(ServiceError::Unsupported));
+            done(self.comparison.clone().unwrap_or_else(|| other.map(|other| Arc::ptr_eq(&self.bytes, &other.bytes)).ok_or(ServiceError::Unsupported)));
         }
         fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> {
             Ok(Box::new(Cursor::new(self.bytes.lock().unwrap().clone())))
@@ -2522,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn read_only_package_actions_write_other_entries_and_restore_the_original_when_it_is_picked_again() {
+    fn read_only_package_actions_write_other_entries_restore_an_emptied_original_and_never_write_unidentified_ones() {
         use layer_core::package::{codec::OpenOutcome, preview::Preview, ImmutableBacking};
         let original_bytes = b"an unsupported package kept byte for byte";
         let preview = Preview::from_rgba([1, 1], Arc::from([16, 32, 48, 255])).unwrap();
@@ -2542,17 +2531,24 @@ mod tests {
             let (distinct, written) = MemoryHandle::pair("web-file:5/Unsupported.capy", "Unsupported.capy", b"previous");
             write(&original, &distinct, preview_only).unwrap();
             assert_eq!(written.lock().unwrap().as_slice(), expected);
-            for picked_again in [original.clone(), MemoryHandle::entry("web-file:6/Unsupported.capy", "Unsupported.capy", &original_kept, None)] {
+            for picked_again in [original.clone(), FileHandle::new(MemoryHandle::new("web-file:6/Unsupported.capy", "Unsupported.capy", &original_kept))] {
                 original_kept.lock().unwrap().clear();
                 assert_eq!(write(&original, &picked_again, preview_only), refused);
                 assert_eq!(original_kept.lock().unwrap().as_slice(), original_bytes);
+                *original_kept.lock().unwrap() = b"edited elsewhere".to_vec();
+                assert_eq!(write(&original, &picked_again, preview_only), refused);
+                assert_eq!(original_kept.lock().unwrap().as_slice(), b"edited elsewhere");
             }
-            let (unidentified, unidentified_bytes) = MemoryHandle::pair("web-file:7/Unsupported.capy", "Unsupported.capy", &[]);
-            assert_eq!(write(&FileHandle::local("Unsupported.capy"), &unidentified, preview_only), refused);
-            assert_eq!(unidentified_bytes.lock().unwrap().as_slice(), original_bytes);
+            for comparison in [Err(ServiceError::Unsupported), Err(ServiceError::Failed("NotFoundError".into())), Ok(false)] {
+                let written = Arc::new(Mutex::new(b"previous".to_vec()));
+                let download = comparison == Ok(false);
+                let destination = MemoryHandle { comparison: Some(comparison), ..MemoryHandle::new("web-file:7/Preview.png", "Preview.png", &written) };
+                assert_eq!(write(&original, &FileHandle::new(destination), preview_only), if download { Ok(()) } else { refused.clone() });
+                assert_eq!(written.lock().unwrap().as_slice(), if download { expected } else { &b"previous"[..] });
+            }
             original_kept.lock().unwrap().clear();
-            let failing = MemoryHandle::entry("web-file:8/Unsupported.capy", "Unsupported.capy", &original_kept, Some("Quota exceeded"));
-            assert_eq!(write(&original, &failing, preview_only), Err("Quota exceeded".into()));
+            let failing = MemoryHandle { fail_commit: Some("Quota exceeded".into()), ..MemoryHandle::new("web-file:8/Unsupported.capy", "Unsupported.capy", &original_kept) };
+            assert_eq!(write(&original, &FileHandle::new(failing), preview_only), Err("Quota exceeded".into()));
         }
     }
 

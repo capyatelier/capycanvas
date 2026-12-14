@@ -416,7 +416,8 @@ async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {
             match call(&window, "showSaveFilePicker", &[&options]).await {
                 Ok(handle) => {
                     let name = js_sys::Reflect::get(&handle, &"name".into()).ok().and_then(|name| name.as_string()).unwrap_or(name);
-                    Ok(FileChoice::Selected(vec![WebFile::handle(name, 0, Some(Arc::from([])), None, Some(handle))]))
+                    let size = call(&handle, "getFile", &[]).await.ok().and_then(|file| file.dyn_into::<web_sys::File>().ok()).map_or(0, |file| file.size().max(0.0) as u64);
+                    Ok(FileChoice::Selected(vec![WebFile::handle(name, size, Some(Arc::from([])), None, Some(handle))]))
                 }
                 Err(error) => refusal(error),
             }
