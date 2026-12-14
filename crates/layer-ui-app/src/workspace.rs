@@ -2390,7 +2390,7 @@ mod tests {
 
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(
             c,
-            DrawCmd::TextRun(run) if run.font_weight == 700.0 && !run.tabular_nums && run.text.contains('%') && run.text.contains('°')
+            DrawCmd::TextRun(run) if run.font_weight == 700.0 && run.tabular_nums && run.text.contains('%') && run.text.contains('°')
         )));
         for source in [ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary }, ctk::PointerSource::Pen { tool_id: 42 }] {
             host.pointer_hover_with(Some(pill_center), Some(source), Default::default(), 5_000_000);

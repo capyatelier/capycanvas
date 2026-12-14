@@ -184,7 +184,8 @@ pub fn declare_group_grip<T, O>(ctx: &mut PaintCtx<'_, T, O>, parent: NodeId, no
 }
 
 pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, area: Rect, text: &str) -> Rect {
-    let measured = ctx.measure_text(text, theme.metrics.typography.header, None);
+    let style = ctk_scene::TextStyle::from(theme.metrics.typography.header).with_tabular_nums(true);
+    let measured = ctx.measure_styled_text(ctk_scene::TextMeasureRequest::new(text, style));
     let inset = theme.metrics.spacing.sm.min(area.width * 0.5);
     let width = (measured.width.ceil() + 2.0 * STATUS_PILL_PAD_X).min(area.width - inset * 2.0);
     let height = (measured.height.ceil().max(24.0) + 2.0 * STATUS_PILL_PAD_Y).min(area.height);
@@ -730,6 +731,7 @@ pub fn status_bubble_pill<T, O>(
     let text_rect = Rect::new(rect.x, rect.y + (rect.height - font.line_height) * 0.5, rect.width, font.line_height);
     ctx.declare(text_rect)
         .text(text, font, c.text, TextAlign::Center)
+        .text_tabular_nums(true)
         .max_lines(Some(1))
         .finish();
 }
@@ -915,6 +917,20 @@ mod tests {
         });
         assert!(pill_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { radii, shape: ShapeKind::Squircle, .. }
             if radii == Radii::uniform(12.0))));
-        assert!(pill_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.font_weight == 700.0 && !run.tabular_nums && run.text.as_ref() == "100% · 0°")));
+        assert!(pill_cmds.iter().any(|c| matches!(c, DrawCmd::TextRun(run) if run.font_weight == 700.0 && run.tabular_nums && run.text.as_ref() == "100% · 0°")));
+    }
+
+    #[test]
+    fn camera_readout_pill_keeps_its_width_while_zoom_and_rotation_digits_change() {
+        let theme = CapyTheme::dark_default();
+        let area = Rect::new(0.0, 0.0, 1600.0, 1000.0);
+        let (by_rotation, _) = capture([1600.0, 1000.0], |ctx| {
+            [0, 45].map(|degrees| (10..100)
+                .map(|zoom| canvas_view_info_rect(ctx, &theme, area, &format!("{zoom}% · {degrees}°")))
+                .collect::<Vec<_>>())
+        });
+        for rects in by_rotation {
+            assert!(rects.iter().all(|rect| *rect == rects[0]), "two-digit zoom readouts share one pill: {:?}", rects[0]);
+        }
     }
 }
