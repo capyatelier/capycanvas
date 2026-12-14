@@ -6429,6 +6429,32 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn cancelling_an_open_in_progress_closes_it_without_an_error() {
+        use layer_ui::CommandId;
+        let dir = std::env::temp_dir().join(format!("capy-owner-open-cancel-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Harbor.capy");
+        std::fs::write(&file, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
+        let chooser = Arc::new(HeldChooser { inner: Default::default(), held: Mutex::default() });
+        let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], None, chooser.clone());
+        let drawing = owner.runtime().session.engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        assert!(settle_until(&mut owner, |_| !chooser.held.lock().unwrap().is_empty()), "the chooser is requested");
+        owner.hold_lane("capy-file-requests", true);
+        let choose = chooser.held.lock().unwrap().remove(0);
+        choose(Ok(ctk_runtime::services::FileChoice::Selected(vec![FileHandle::local(file)])));
+        let progress = |owner: &super::fixture::OwnerFixture| owner.runtime().requests.progress(owner.runtime().drawing_tabs.selected());
+        assert!(settle_until(&mut owner, |owner| progress(owner).is_some()), "the open shows its progress");
+        owner.send(OwnerMsg::CancelRequest(progress(&owner).unwrap().job));
+        owner.hold_lane("capy-file-requests", false);
+        assert!(settle_until(&mut owner, |owner| owner.pending_requests() == 0 && progress(owner).is_none()), "the cancelled open settles");
+        assert_eq!(owner.host_error(), None);
+        assert_eq!(owner.runtime().session.engine().document().artwork.id, drawing, "the cancelled drawing is not opened");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     fn settings_fixture() -> (std::path::PathBuf, layer_host::StorageRoots, super::fixture::OwnerFixture) {
         let dir = std::env::temp_dir().join(format!("capy-owner-settings-{}", layer_core::PortableId::random()));
         let roots = layer_host::StorageRoots::within(&dir);

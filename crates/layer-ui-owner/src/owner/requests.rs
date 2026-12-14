@@ -938,8 +938,8 @@ impl HostRequests {
             }
             OpenOrigin::Request(batch) => batch,
         };
-        if let Err(error) = result { batch.error.get_or_insert(error); }
         let cancelled = self.running.get(&batch.id).is_some_and(CaptureControl::is_cancelled);
+        if let Err(error) = result && !cancelled { batch.error.get_or_insert(error); }
         if !cancelled && let Some(file) = batch.rest.next() {
             self.open(file, active.state().settings.photo_open, active.localization().clone(), OpenOrigin::Request(batch));
             return Ok(None);
