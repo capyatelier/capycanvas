@@ -23,7 +23,7 @@ fn occurrence<'a>(outcome: &'a crate::PsdImportOutcome, name: &str) -> &'a Occur
 }
 
 fn doc(size: (u32, u32), codec: TestCodec, items: Vec<TestItem>) -> TestDocument {
-    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), items, thumbnail: None, composite: None, primary: None, reference_image: None }
+    TestDocument { size, tile: 16, codec, fields: Vec::new(), objects: Vec::new(), omitted: Vec::new(), items, thumbnail: None, composite: None, primary: None, reference_image: None }
 }
 
 fn place(bytes: &[u8]) -> Result<SavedComposite, PsdImportError> {
@@ -531,17 +531,18 @@ fn a_broken_layer_tree_opens_the_flat_layer_list_and_reports_the_lost_groups() {
         children: vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]))],
     };
     let paper = || TestItem::Layer(layer(PAPER, "Paper", vec![solid_tile(0, 0, (8, 8), [255, 255, 255, 255])]));
-    for unresolved in [false, true] {
+    for tree in ["not a list", "unresolved", "null", "not layers"] {
         for composite in [false, true] {
             let mut document = doc((8, 8), TestCodec::Lzo, vec![hidden(), paper()]);
-            if unresolved {
-                document.objects = vec![("unwrappedLayers", unresolved_list())];
-            } else {
-                document.fields = vec![("unwrappedLayers", Value::Int(1))];
+            match tree {
+                "not a list" => document.fields = vec![("unwrappedLayers", Value::Int(1))],
+                "unresolved" => document.objects = vec![("unwrappedLayers", unresolved_list())],
+                "null" => document.fields = vec![("unwrappedLayers", Value::Uid(0))],
+                _ => document.items = vec![TestItem::Foreign(vec![hidden(), paper()])],
             }
             document.composite = composite.then(|| vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
             let outcome = import(&procreate_file(&document));
-            let label = format!("unresolved {unresolved}, saved image {composite}");
+            let label = format!("tree {tree}, saved image {composite}");
             assert_eq!(root_names(&outcome), ["Ink", "Paper", "Background color"], "{label}");
             assert_eq!(sample_paint_rgba(&outcome.document, occurrence(&outcome, "Ink"), 3, 3), [0, 0, 0, 255], "{label}");
             let reported: Vec<_> = outcome.report.items.iter().map(|item| (&item.kind, item.occurrence_id.is_some())).collect();
@@ -549,6 +550,21 @@ fn a_broken_layer_tree_opens_the_flat_layer_list_and_reports_the_lost_groups() {
             assert_eq!(outcome.saved_composite.is_some(), composite, "{label}");
         }
     }
+
+    let mut legacy = doc((8, 8), TestCodec::Lzo, vec![paper()]);
+    legacy.omitted = vec!["unwrappedLayers"];
+    let outcome = import(&procreate_file(&legacy));
+    assert_eq!(root_names(&outcome), ["Paper", "Background color"]);
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+
+    let mut lost = layer(INK, "Lost", Vec::new());
+    lost.fields = vec![("UUID", Value::Uid(0))];
+    let mut unusable = doc((8, 8), TestCodec::Lzo, vec![TestItem::Layer(lost)]);
+    unusable.fields = vec![("unwrappedLayers", Value::Int(1))];
+    unusable.composite = Some(vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
+    let salvaged = import(&procreate_file(&unusable));
+    assert_eq!(sample_paint_rgba(&salvaged.document, occurrence(&salvaged, "Background"), 3, 3), [10, 200, 60, 255]);
+    assert!(salvaged.report.items.iter().any(|item| item.kind == ReportKind::DamagedLayersSalvaged));
 }
 
 #[test]

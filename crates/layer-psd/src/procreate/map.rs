@@ -388,8 +388,14 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras, layers_unreadable: tree.is_none() })
 }
 
+fn is_record(item: &KeyedObject<'_>) -> bool {
+    is_group(item) || item.string("UUID").is_some_and(|uuid| !uuid.is_empty())
+}
+
 fn layer_tree<'a>(root: &KeyedObject<'a>) -> Option<(Vec<Option<KeyedObject<'a>>>, bool)> {
-    let listed = |key| root.list(key).map(|list| list.ok().filter(|items: &Vec<_>| items.is_empty() || items.iter().any(Option::is_some)));
+    let listed = |key| {
+        root.has(key).then(|| root.list(key).and_then(Result::ok).filter(|items: &Vec<_>| items.is_empty() || items.iter().flatten().any(is_record)))
+    };
     match (listed("unwrappedLayers"), listed("layers")) {
         (Some(Some(tree)), _) if !tree.is_empty() => Some((tree, false)),
         (tree, Some(Some(flat))) if !flat.is_empty() => Some((flat, tree.is_some())),

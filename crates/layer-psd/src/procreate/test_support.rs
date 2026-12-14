@@ -25,6 +25,7 @@ pub enum TestItem {
     Layer(TestLayer),
     Group { name: String, fields: Vec<(&'static str, Value)>, children: Vec<TestItem> },
     Unresolved,
+    Foreign(Vec<TestItem>),
 }
 
 pub struct TestDocument {
@@ -33,6 +34,7 @@ pub struct TestDocument {
     pub codec: TestCodec,
     pub fields: Vec<(&'static str, Value)>,
     pub objects: Vec<(&'static str, Vec<(&'static str, Value)>)>,
+    pub omitted: Vec<&'static str>,
     pub items: Vec<TestItem>,
     pub thumbnail: Option<Vec<u8>>,
     pub composite: Option<Vec<TestTile>>,
@@ -166,6 +168,10 @@ fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, membe
             return b.object(&["SilicaGroup", "NSObject"], all);
         }
         TestItem::Unresolved => Value::Uid(u64::from(u32::MAX)),
+        TestItem::Foreign(children) => {
+            let kids: Vec<Value> = children.iter().map(|c| archive_item(b, c, codec, members, leaves)).collect();
+            return b.array(kids);
+        }
     };
     leaves.push(archived.clone());
     archived
@@ -185,6 +191,7 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     let mut fields = vec![("size", size), ("tileSize", Value::Int(i64::from(doc.tile))), ("unwrappedLayers", tree), ("layers", flat)];
     fields.extend(doc.fields.iter().cloned());
     fields.extend(primary.map(|item| ("primaryItem", item)));
+    fields.retain(|(key, _)| !doc.omitted.contains(key));
     for (key, object) in &doc.objects {
         fields.push((key, b.object(&["NSObject"], object.clone())));
     }
@@ -215,6 +222,7 @@ pub fn test_procreate_sample() -> Vec<u8> {
         codec: TestCodec::Lzo,
         fields: Vec::new(),
         objects: Vec::new(),
+        omitted: Vec::new(),
         items: vec![TestItem::Layer(ink), TestItem::Layer(title)],
         thumbnail: Some(crate::clip::test_support::solid_png(16, 16, [30, 140, 220, 255])),
         composite: None,

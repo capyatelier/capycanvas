@@ -442,6 +442,10 @@ impl<'a> KeyedObject<'a> {
         }
     }
 
+    pub fn has(&self, key: &str) -> bool {
+        self.fields.get(key).is_some()
+    }
+
     pub fn checked(&self, key: &str) -> Option<Result<&'a Value, ArchiveError>> {
         match self.fields.get(key)? {
             Value::Uid(uid) if self.archive.is_null(*uid) => None,
