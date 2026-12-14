@@ -215,12 +215,9 @@ impl<R: Read + Seek> Builder<'_, R> {
         let name = item.string("name").unwrap_or_default();
         let hidden = item.bool("isHidden").unwrap_or(false);
         let clipped = item.bool("isClipped").unwrap_or(false);
-        let children = match item.list("children") {
-            Some(Err(_)) => {
-                self.add_unreadable(&name, hidden, clipped);
-                return Ok(());
-            }
-            listed => listed.and_then(Result::ok).unwrap_or_default(),
+        let Some(Ok(children)) = item.list("children") else {
+            self.add_unreadable(&name, hidden, clipped);
+            return Ok(());
         };
         let divider = record("</Layer set>", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 0, LayerFlags(LayerFlags::HIDDEN), vec![section_block(SectionType::BoundingDivider, BlendMode::Normal)]);
         self.push(divider, Vec::new());
@@ -243,7 +240,7 @@ impl<R: Read + Seek> Builder<'_, R> {
             .unwrap_or_default();
         let hidden = item.bool("hidden").unwrap_or(false);
         let clipped = item.bool("clipped").unwrap_or(false);
-        let Some(uuid) = item.string("UUID") else {
+        let Some(uuid) = item.string("UUID").filter(|uuid| !uuid.is_empty()) else {
             self.add_unreadable(&name, hidden, clipped);
             return Ok(());
         };
@@ -256,12 +253,13 @@ impl<R: Read + Seek> Builder<'_, R> {
         }
         let mut channels = decoded.channels;
         let mut mask = MaskData::None;
-        if let Some(mask_item) = item.object("mask") {
-            let decoded_mask = mask_item.string("UUID").map(|u| self.decode(&u, Plane::Mask)).transpose()?;
+        if let Some(mask_item) = item.checked_object("mask") {
+            let mask_item = mask_item.ok();
+            let decoded_mask = mask_item.and_then(|m| m.string("UUID")).filter(|u| !u.is_empty()).map(|u| self.decode(&u, Plane::Mask)).transpose()?;
             match decoded_mask.filter(|m| m.damaged_tiles == 0) {
                 None => extras.push(ClipLayerExtra::DamagedMask),
                 Some(decoded_mask) => {
-                    let flags = u8::from(mask_item.bool("hidden").unwrap_or(false)) << 1;
+                    let flags = u8::from(mask_item.and_then(|m| m.bool("hidden")).unwrap_or(false)) << 1;
                     mask = MaskData::Mask(LayerMask::new(decoded_mask.rect, 255, flags));
                     channels.extend(decoded_mask.channels);
                 }

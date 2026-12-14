@@ -438,13 +438,26 @@ impl<'a> KeyedObject<'a> {
         }
     }
 
-    pub fn list(&self, key: &str) -> Option<ObjectList<'a>> {
-        let uid = self.fields.get(key)?.as_uid();
-        if uid.is_some_and(|u| self.archive.is_null(u)) {
-            return None;
+    pub fn checked(&self, key: &str) -> Option<Result<&'a Value, ArchiveError>> {
+        match self.fields.get(key)? {
+            Value::Uid(uid) if self.archive.is_null(*uid) => None,
+            Value::Uid(uid) => Some(usize::try_from(*uid).ok().and_then(|at| self.archive.objects.get(at)).ok_or(ArchiveError::Malformed)),
+            value => Some(Ok(value)),
         }
-        let items = uid.and_then(|u| self.archive.object(u)).and_then(|list| list.fields.get("NS.objects")?.as_array());
-        Some(items.map(|items| items.iter().map(|item| self.archive.object(item.as_uid()?)).collect()).ok_or(ArchiveError::Malformed))
+    }
+
+    pub fn checked_object(&self, key: &str) -> Option<Result<KeyedObject<'a>, ArchiveError>> {
+        Some(self.checked(key)?.and_then(|fields| match fields {
+            Value::Dict(_) => Ok(KeyedObject { archive: self.archive, fields }),
+            _ => Err(ArchiveError::Malformed),
+        }))
+    }
+
+    pub fn list(&self, key: &str) -> Option<ObjectList<'a>> {
+        Some(self.checked_object(key)?.and_then(|list| {
+            let items = list.fields.get("NS.objects").and_then(Value::as_array).ok_or(ArchiveError::Malformed)?;
+            Ok(items.iter().map(|item| self.archive.object(item.as_uid()?)).collect())
+        }))
     }
 
     pub fn bool(&self, key: &str) -> Option<bool> {

@@ -528,6 +528,34 @@ fn a_skipped_layer_keeps_its_clipped_layers_off_the_layer_below() {
 }
 
 #[test]
+fn missing_group_contents_blank_ids_and_broken_mask_references_are_reported() {
+    let painted = |i: u32, name: &str| layer(&format!("E0000000-0000-0000-0000-{i:012}"), name, vec![solid_tile(0, 0, (8, 8), [0, 0, 255, 255])]);
+    let mut blank_id = painted(1, "Blank ID");
+    blank_id.fields = vec![("UUID", Value::String(String::new()))];
+    let mut broken_mask = painted(2, "Broken mask");
+    broken_mask.fields = vec![("mask", Value::Uid(u64::from(u32::MAX)))];
+    let mut no_mask = painted(3, "No mask");
+    no_mask.fields = vec![("mask", Value::Uid(0))];
+    let theme = TestItem::Group { name: "Theme".into(), fields: vec![("children", Value::Uid(0))], children: vec![TestItem::Layer(painted(4, "Layer 5"))] };
+    let empty = TestItem::Group { name: "Empty".into(), fields: Vec::new(), children: Vec::new() };
+    let items = vec![theme, empty, TestItem::Layer(blank_id), TestItem::Layer(broken_mask), TestItem::Layer(no_mask)];
+    let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, items)));
+    assert_eq!(root_names(&outcome), ["Empty", "Broken mask", "No mask", "Background color"]);
+    for name in ["Broken mask", "No mask"] {
+        let kept = occurrence(&outcome, name);
+        assert_eq!(sample_paint_rgba(&outcome.document, kept, 3, 3), [0, 0, 255, 255], "{name}");
+        assert!(kept.mask.is_none(), "{name}");
+    }
+    let mut reported: Vec<_> = outcome.report.items.iter().map(|item| (item.kind.clone(), item.layer_name.clone().unwrap_or_default(), item.occurrence_id.is_some())).collect();
+    reported.sort_by(|a, b| a.1.cmp(&b.1));
+    assert_eq!(reported, [
+        (ReportKind::DamagedLayerSkipped, "Blank ID".into(), false),
+        (ReportKind::DamagedMaskSkipped, "Broken mask".into(), true),
+        (ReportKind::DamagedLayerSkipped, "Theme".into(), false),
+    ]);
+}
+
+#[test]
 fn the_layer_limit_counts_each_layer_and_folder_once() {
     let ink = TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [200, 30, 30, 255])]));
     let folder = TestItem::Group { name: "Folder".into(), fields: Vec::new(), children: vec![ink] };
