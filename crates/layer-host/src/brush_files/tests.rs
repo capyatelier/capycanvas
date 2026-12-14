@@ -1031,6 +1031,16 @@ fn procreate_spacing_jitter_and_speed_only_widen_the_gap() {
 }
 
 #[test]
+fn procreate_tilt_opacity_above_full_still_fades_as_the_pencil_leans() {
+    let brush = procreate_brush(vec![("dynamicsTiltOpacity", 1.5), ("dynamicsTiltSize", 0.75)]);
+    let base = brush.base_preset().unwrap() as u32;
+    let snap = layer_ui::ToolMemory::configured_for_export(base, &brush.settings, &brush.colors, &brush.curves, brush.images(), brush.brush_type).unwrap();
+    let opacity = snap.mappings.iter().find(|m| m.target == layer_core::BrushTarget::Opacity && m.sensor == layer_core::BrushSensor::TiltMagnitude)
+        .map(|m| [0.0, 0.5, 1.0].map(|t| ((m.output_bias + m.output_scale * m.curve.sample(t)) * 1000.0).round() / 1000.0));
+    assert_eq!(opacity, Some([1.0, 0.5, 0.0]));
+}
+
+#[test]
 fn procreate_tilt_opacity_fades_as_the_pencil_leans() {
     let factors = |fields: Vec<(&'static str, f64)>, target: layer_core::BrushTarget| {
         let brush = procreate_brush(fields);

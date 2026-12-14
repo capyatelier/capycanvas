@@ -1040,7 +1040,7 @@ fn import_brush_in<R: Read + Seek>(
         let spacing = settings.contains_key("spacing@speed").then_some(("spacing@speed", LINEAR_CURVE.as_slice()));
         curves.extend(input_curves(PenInput::Speed, Some(FALLING_CURVE.as_slice()), spacing));
     }
-    if f.num("dynamicsTiltOpacity").is_some_and(|v| v > 0.0 && v <= 1.0) {
+    if settings.contains_key("opacity@tilt") {
         curves.extend(input_curves(PenInput::Tilt, Some(LINEAR_CURVE.as_slice()), [("opacity@tilt", FALLING_CURVE.as_slice())]));
     }
 
