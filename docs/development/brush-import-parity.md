@@ -73,6 +73,10 @@ also limits what an import can reproduce:
 | Ink amount, density, running colour and colour stretch | **Silent.** Paint amount sets charge and dilution, stretch sets Pull, running colour can add blur and some mixing settings select Paint. Separate density, blur radius and brightness correction are lost | Clip Studio's mixing model |
 | Stroke correction | **Silent.** With speed adjustment and sharp corners off, stabilization imports its strength, and smoothing is off when post correction is off too. Otherwise the brush can inherit smoothing. Post correction, speed adjustment and sharp corners are lost | The matching correction |
 | View-linked size | **Silent.** The size stays fixed in drawing pixels as you zoom | Size linked to the view |
+| Short marks | **Silent.** A tap or very short stroke can leave a mark where Clip Studio draws nothing until the pen moves | When the first mark appears |
+| Light pressure | **Silent.** Capy's pen pressure setting applies before the brush's own pressure curve, so some brushes widen sooner under light pressure | Clip Studio's pressure response with the pen setting kept |
+| Mixing markers | **Silent.** Markers that mix paint can draw a narrower dark line with gaps | Clip Studio's edge softness and paint coverage |
+| Spray particle count | **Silent.** A random particle count can leave fewer separate marks | Clip Studio's particle counts and overlap |
 | Random size | **Silent.** With spray and taper off, size varies from the random minimum up to the chosen size. Other random size settings can make tips larger as well as smaller | Random size up to the chosen size on every brush |
 | Start and end | **Silent.** Only size taper imports, and only eligible brushes use it. Taper stays off when both ends are off, or when an end is on but changes nothing | Taper on opacity, flow and other targets |
 | Blend modes | **Silent.** Multiply imports when colour mixing is off; other blend modes become Normal | The remaining modes |
