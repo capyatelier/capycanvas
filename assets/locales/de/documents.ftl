@@ -527,4 +527,6 @@ documents-import-report-frame-without-pixels = Rahmenebene ohne gespeicherte Pix
 documents-import-report-3d-without-pixels = 3D-Ebene ohne gespeicherte Pixel
 documents-import-report-transformed-without-pixels = Transformierte Ebene ohne gespeicherte Pixel
 documents-import-error-worker-unavailable = Der Hintergrundimport ist in diesem Browser nicht verfügbar
+documents-import-error-camera-raw = { common-app-name } kann Kamera-RAW-Fotos nicht öffnen. Exportiere zuerst eine JPEG-, PNG- oder TIFF-Datei aus deiner Foto-App.
+documents-import-error-tiff-unverified = { common-app-name } kann diese TIFF-Datei nicht öffnen. Exportiere sie erneut als PNG oder einseitige TIFF-Datei.
 documents-import-report-fill-pattern = Muster

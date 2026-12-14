@@ -628,4 +628,6 @@ documents-import-report-frame-without-pixels = Lapisan bingkai tanpa piksel ters
 documents-import-report-3d-without-pixels = Lapisan 3D tanpa piksel tersimpan
 documents-import-report-transformed-without-pixels = Lapisan yang ditransformasi tanpa piksel tersimpan
 documents-import-error-worker-unavailable = Impor latar belakang tidak tersedia di browser ini
+documents-import-error-camera-raw = { common-app-name } tidak dapat membuka foto RAW kamera. Ekspor file JPEG, PNG, atau TIFF dari aplikasi foto Anda terlebih dahulu.
+documents-import-error-tiff-unverified = { common-app-name } tidak dapat membuka TIFF ini. Ekspor lagi sebagai PNG atau TIFF satu halaman.
 documents-import-report-fill-pattern = Pola

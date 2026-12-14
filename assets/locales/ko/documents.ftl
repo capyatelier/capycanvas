@@ -483,4 +483,6 @@ documents-import-report-frame-without-pixels = 저장된 픽셀이 없는 프레
 documents-import-report-3d-without-pixels = 저장된 픽셀이 없는 3D 레이어
 documents-import-report-transformed-without-pixels = 저장된 픽셀이 없는 변형된 레이어
 documents-import-error-worker-unavailable = 이 브라우저에서는 백그라운드 가져오기를 사용할 수 없습니다
+documents-import-error-camera-raw = { common-app-name }에서 카메라 RAW 사진을 열 수 없습니다. 먼저 사진 앱에서 JPEG, PNG 또는 TIFF로 내보내세요.
+documents-import-error-tiff-unverified = { common-app-name }에서 이 TIFF를 열 수 없습니다. PNG 또는 단일 페이지 TIFF로 다시 내보내세요.
 documents-import-report-fill-pattern = 패턴

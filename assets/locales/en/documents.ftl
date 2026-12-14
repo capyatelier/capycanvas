@@ -527,4 +527,6 @@ documents-import-report-frame-without-pixels = Frame layer without stored pixels
 documents-import-report-3d-without-pixels = 3D layer without stored pixels
 documents-import-report-transformed-without-pixels = Transformed layer without stored pixels
 documents-import-error-worker-unavailable = Background import is unavailable in this browser
+documents-import-error-camera-raw = { common-app-name } can't open camera RAW photos. Export a JPEG, PNG or TIFF from your photo app first.
+documents-import-error-tiff-unverified = { common-app-name } can't open this TIFF. Export it again as a PNG or a single-page TIFF.
 documents-import-report-fill-pattern = Pattern

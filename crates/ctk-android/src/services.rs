@@ -216,7 +216,11 @@ mod platform {
             Pending::done()
         }
 
-        fn choose_photos(&self, done: Completion<FileChoice>) -> Pending {
+        fn choose_photos(
+            &self,
+            _pick: ctk_runtime::services::PhotoRepresentationPicker,
+            done: Completion<FileChoice>,
+        ) -> Pending {
             self.host.choose_photos(done);
             Pending::done()
         }

@@ -524,4 +524,6 @@ documents-import-report-frame-without-pixels = Livello cornice senza pixel salva
 documents-import-report-3d-without-pixels = Livello 3D senza pixel salvati
 documents-import-report-transformed-without-pixels = Livello trasformato senza pixel salvati
 documents-import-error-worker-unavailable = L’importazione in background non è disponibile in questo browser
+documents-import-error-camera-raw = { common-app-name } non può aprire le foto RAW della fotocamera. Esporta prima un file JPEG, PNG o TIFF dalla tua app foto.
+documents-import-error-tiff-unverified = { common-app-name } non può aprire questo TIFF. Esportalo di nuovo come PNG o TIFF a pagina singola.
 documents-import-report-fill-pattern = Pattern

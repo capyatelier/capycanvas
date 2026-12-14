@@ -482,4 +482,6 @@ documents-import-report-frame-without-pixels = Lớp khung không có điểm �
 documents-import-report-3d-without-pixels = Lớp 3D không có điểm ảnh lưu sẵn
 documents-import-report-transformed-without-pixels = Lớp đã biến đổi không có điểm ảnh lưu sẵn
 documents-import-error-worker-unavailable = Trình duyệt này không hỗ trợ nhập nền
+documents-import-error-camera-raw = { common-app-name } không thể mở ảnh RAW từ máy ảnh. Hãy xuất tệp JPEG, PNG hoặc TIFF từ ứng dụng ảnh của bạn trước.
+documents-import-error-tiff-unverified = { common-app-name } không thể mở tệp TIFF này. Hãy xuất lại dưới dạng PNG hoặc TIFF một trang.
 documents-import-report-fill-pattern = Hoa văn

@@ -10108,4 +10108,122 @@ mod tests {
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn dng_is_refused_in_plain_words_across_import_routes_and_thumbnails() {
+        use ctk_runtime::services::{DataPayload, FileChoice};
+        use layer_ui::{CommandId, FileDropTarget, GalleryAction, MessageId};
+
+        let mut dng = b"II*\x00\x08\x00\x00\x00".to_vec();
+        dng.extend_from_slice(&1u16.to_le_bytes());
+        dng.extend_from_slice(&0xC612u16.to_le_bytes());
+        dng.extend_from_slice(&1u16.to_le_bytes());
+        dng.extend_from_slice(&4u32.to_le_bytes());
+        dng.extend_from_slice(&[1, 4, 0, 0]);
+        dng.extend_from_slice(&0u32.to_le_bytes());
+
+        assert_eq!(
+            layer_host::photo_reader::thumbnail(
+                &mut std::io::Cursor::new(&dng),
+                layer_host::photo_reader::local_preview,
+                layer_ui::photo_decode_limits(),
+                &AtomicBool::new(false),
+            )
+            .unwrap_err(),
+            layer_color::photo::CAMERA_RAW_UNSUPPORTED
+        );
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-dng-refusal-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let dng_path = dir.join("photo.dng");
+        let renamed_path = dir.join("renamed.jpg");
+        let raf_path = dir.join("photo.raf");
+        std::fs::write(&dng_path, &dng).unwrap();
+        std::fs::write(&renamed_path, &dng).unwrap();
+        std::fs::write(&raf_path, b"FUJIFILMCCD-RAW 0201").unwrap();
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_platform(
+            [1200, 800],
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.deliver();
+        owner.turn();
+        assert!(owner.worker.complete_launch_frame());
+        owner.settle(16);
+        let expected = owner.session().localization().text(MessageId::DOCUMENTS_IMPORT_ERROR_CAMERA_RAW).to_string();
+        assert!(!expected.contains("capy:"));
+        let drawing_id = owner.session().engine().document().artwork.id;
+        let initial_layers = owner.session().state().layers.len();
+        let mut last_notice = owner.session().last_notice_id();
+        let mut expect_refusal = |owner: &mut super::fixture::OwnerFixture, label: &str| {
+            assert!(
+                settle_until(owner, |o| {
+                    o.pending_requests() == 0
+                        && o.runtime().gallery.state.import_progress.is_none()
+                        && o.session().state().notice.as_ref().is_some_and(|n| n.id > last_notice)
+                }),
+                "{label}: pending={} host_error={:?} notice={:?}",
+                owner.pending_requests(),
+                owner.host_error(),
+                owner.session().state().notice
+            );
+            let notice = owner.session().state().notice.as_ref().unwrap();
+            assert_eq!(notice.text, expected, "{label}");
+            last_notice = notice.id;
+            assert_eq!(owner.session().engine().document().artwork.id, drawing_id, "{label}");
+            assert_eq!(owner.session().state().layers.len(), initial_layers, "{label}");
+        };
+        let take_chooser = |owner: &mut super::fixture::OwnerFixture| {
+            assert!(settle_until(owner, |_| !platform.held.lock().unwrap().is_empty()), "chooser");
+            platform.held.lock().unwrap().remove(0)
+        };
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dng_path.clone())])));
+        expect_refusal(&mut owner, "gallery import dng");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(renamed_path.clone())])));
+        expect_refusal(&mut owner, "open renamed");
+
+        owner.dispatch(UiAction::Invoke { command: CommandId::ImportImage });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(dng_path.clone())])));
+        expect_refusal(&mut owner, "place dng");
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(renamed_path)],
+            target: FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        expect_refusal(&mut owner, "drop renamed");
+
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(raf_path)],
+            target: FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        expect_refusal(&mut owner, "drop raf");
+
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            files: vec![FileHandle::local(dng_path)],
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+        expect_refusal(&mut owner, "paste dng file");
+
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            png: Some(dng.into()),
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+        expect_refusal(&mut owner, "paste dng bytes");
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

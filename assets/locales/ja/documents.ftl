@@ -483,4 +483,6 @@ documents-import-report-frame-without-pixels = 保存ピクセルのないフレ
 documents-import-report-3d-without-pixels = 保存ピクセルのない 3D レイヤー
 documents-import-report-transformed-without-pixels = 保存ピクセルのない変形レイヤー
 documents-import-error-worker-unavailable = このブラウザーではバックグラウンド読み込みを利用できません
+documents-import-error-camera-raw = { common-app-name }はカメラの RAW 写真を開けません。先に写真アプリから JPEG、PNG、または TIFF として書き出してください。
+documents-import-error-tiff-unverified = { common-app-name }はこの TIFF を開けません。PNG または単一ページの TIFF として書き出し直してください。
 documents-import-report-fill-pattern = パターン

@@ -527,4 +527,6 @@ documents-import-report-frame-without-pixels = Camada de quadro sem pixels salvo
 documents-import-report-3d-without-pixels = Camada 3D sem pixels salvos
 documents-import-report-transformed-without-pixels = Camada transformada sem pixels salvos
 documents-import-error-worker-unavailable = A importação em segundo plano não está disponível neste navegador
+documents-import-error-camera-raw = O { common-app-name } não pode abrir fotos RAW de câmera. Exporte primeiro um arquivo JPEG, PNG ou TIFF no seu app de fotos.
+documents-import-error-tiff-unverified = O { common-app-name } não pode abrir este TIFF. Exporte-o novamente como PNG ou TIFF de uma única página.
 documents-import-report-fill-pattern = Padrão

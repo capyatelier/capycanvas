@@ -527,4 +527,6 @@ documents-import-report-frame-without-pixels = Capa de marco sin píxeles guarda
 documents-import-report-3d-without-pixels = Capa 3D sin píxeles guardados
 documents-import-report-transformed-without-pixels = Capa transformada sin píxeles guardados
 documents-import-error-worker-unavailable = La importación en segundo plano no está disponible en este navegador
+documents-import-error-camera-raw = { common-app-name } no puede abrir fotos RAW de cámara. Exporta primero un archivo JPEG, PNG o TIFF desde tu aplicación de fotos.
+documents-import-error-tiff-unverified = { common-app-name } no puede abrir este TIFF. Expórtalo de nuevo como PNG o como un TIFF de una sola página.
 documents-import-report-fill-pattern = Motivo

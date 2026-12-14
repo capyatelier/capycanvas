@@ -1811,7 +1811,10 @@ impl OwnerRuntime {
                 let _ = self.gallery.platform.choose_files(request, self.gallery.import_chosen(MessageId::GALLERY_ERROR_CHOOSER));
             }
             GalleryAction::ImportPhotos => {
-                let _ = self.gallery.platform.choose_photos(self.gallery.import_chosen(MessageId::GALLERY_ERROR_IMPORT));
+                let _ = self.gallery.platform.choose_photos(
+                    pick_photo_representation,
+                    self.gallery.import_chosen(MessageId::GALLERY_ERROR_IMPORT),
+                );
             }
             GalleryAction::ImportFile { target } => {
                 if self.gallery.state.importables.iter().any(|file| file.id == target) {
@@ -5192,6 +5195,15 @@ fn read_seen_import_reports(path: &Path) -> SeenImportReports {
         return SeenImportReports::default();
     }
     SeenImportReports::parse_lenient(&bytes)
+}
+
+fn pick_photo_representation(offered: &[ctk_runtime::services::PhotoRepresentation]) -> Option<usize> {
+    offered.iter().position(|rep| {
+        !rep.is_camera_raw
+            && rep.extension.as_deref().is_some_and(|ext| {
+                layer_color::photo::extensions().any(|supported| ext.eq_ignore_ascii_case(supported))
+            })
+    })
 }
 
 fn import_desired_name(file_name: &str, localization: &Localizer) -> String {
@@ -14222,7 +14234,11 @@ mod tests {
             self.open.lock().unwrap().push(done);
             ctk_runtime::services::Pending::done()
         }
-        fn choose_photos(&self, done: ctk_runtime::services::Completion<FileChoice>) -> ctk_runtime::services::Pending {
+        fn choose_photos(
+            &self,
+            _: ctk_runtime::services::PhotoRepresentationPicker,
+            done: ctk_runtime::services::Completion<FileChoice>,
+        ) -> ctk_runtime::services::Pending {
             self.photos.lock().unwrap().push(done);
             ctk_runtime::services::Pending::done()
         }
@@ -15464,5 +15480,38 @@ mod tests {
         assert!(capy_files_in(&primary).contains(&primary.join("Sky.capy")) && capy_files_in(&primary).contains(&primary.join("Leaf.capy")));
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn photo_picker_prefers_first_supported_non_raw_representation_in_provider_order() {
+        let rep = |id: &str, ext: Option<&str>, raw: bool| ctk_runtime::services::PhotoRepresentation {
+            identifier: id.into(),
+            extension: ext.map(str::to_owned),
+            is_camera_raw: raw,
+        };
+        assert_eq!(
+            pick_photo_representation(&[rep("public.heic", Some("heic"), false), rep("com.adobe.raw-image", Some("dng"), true)]),
+            Some(0),
+            "edited ProRAW"
+        );
+        assert_eq!(
+            pick_photo_representation(&[
+                rep("com.adobe.raw-image", Some("dng"), true),
+                rep("public.jpeg", Some("jpeg"), false),
+                rep("public.heic", Some("heic"), false),
+            ]),
+            Some(1),
+            "unedited ProRAW keeps provider order"
+        );
+        assert_eq!(
+            pick_photo_representation(&[rep("public.png", Some("png"), false), rep("public.jpeg", Some("jpeg"), false)]),
+            Some(0),
+            "ordinary PNG"
+        );
+        assert_eq!(
+            pick_photo_representation(&[rep("com.adobe.raw-image", Some("dng"), true)]),
+            None,
+            "raw only falls back to public.image for refusal"
+        );
     }
 }

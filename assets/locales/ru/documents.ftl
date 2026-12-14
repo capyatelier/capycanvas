@@ -490,4 +490,6 @@ documents-import-report-frame-without-pixels = Слой рамки без сох
 documents-import-report-3d-without-pixels = 3D-слой без сохранённых пикселей
 documents-import-report-transformed-without-pixels = Трансформированный слой без сохранённых пикселей
 documents-import-error-worker-unavailable = Фоновый импорт недоступен в этом браузере
+documents-import-error-camera-raw = { common-app-name } не может открыть фотографии в формате RAW с камеры. Сначала экспортируйте JPEG, PNG или TIFF из фотоприложения.
+documents-import-error-tiff-unverified = { common-app-name } не может открыть этот файл TIFF. Экспортируйте его снова как PNG или одностраничный TIFF.
 documents-import-report-fill-pattern = Узор

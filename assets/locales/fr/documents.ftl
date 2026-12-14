@@ -527,4 +527,6 @@ documents-import-report-frame-without-pixels = Calque de cadre sans pixels enreg
 documents-import-report-3d-without-pixels = Calque 3D sans pixels enregistrés
 documents-import-report-transformed-without-pixels = Calque transformé sans pixels enregistrés
 documents-import-error-worker-unavailable = L’importation en arrière-plan n’est pas disponible dans ce navigateur
+documents-import-error-camera-raw = { common-app-name } ne peut pas ouvrir les photos RAW d’appareil photo. Exportez d’abord un fichier JPEG, PNG ou TIFF depuis votre application photo.
+documents-import-error-tiff-unverified = { common-app-name } ne peut pas ouvrir ce TIFF. Exportez-le à nouveau en PNG ou en TIFF d’une seule page.
 documents-import-report-fill-pattern = Motif

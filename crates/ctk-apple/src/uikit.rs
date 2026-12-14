@@ -32,7 +32,7 @@ use objc2_foundation::{
 };
 use objc2_quartz_core::{CADisplayLink, CAFrameRateRange};
 use block2::RcBlock;
-use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, ServiceError};
+use ctk_runtime::services::{Completion, DragSession, DropPhase, FileChoice, FileChooserMode, FileChooserRequest, PhotoRepresentationPicker, ServiceError};
 use objc2::runtime::ProtocolObject;
 use objc2_ui_kit::{
     UIDevice, UIDocumentPickerDelegate, UIDocumentPickerViewController, UIDragDropSession, UIDropInteraction, UIDropInteractionDelegate, UIDropOperation, UIDropProposal, UIDropSession, UIInteraction, UIScribbleInteraction, UIScribbleInteractionDelegate,
@@ -1258,7 +1258,7 @@ impl NativeWindow for UIKitWindow {
         }
     }
 
-    fn choose_photos(&self, done: Completion<FileChoice>) {
+    fn choose_photos(&self, pick: PhotoRepresentationPicker, done: Completion<FileChoice>) {
         let (Some(configuration), Some(filter), Some(controller)) =
             (AnyClass::get(c"PHPickerConfiguration"), AnyClass::get(c"PHPickerFilter"), AnyClass::get(c"PHPickerViewController"))
         else {
@@ -1273,7 +1273,7 @@ impl NativeWindow for UIKitWindow {
             let alloc: objc2::rc::Allocated<UIViewController> = msg_send![controller, alloc];
             msg_send![alloc, initWithConfiguration: &*configuration]
         };
-        let delegate = PhotoPicker::new(MainThreadMarker::from(&*self.window), done);
+        let delegate = PhotoPicker::new(MainThreadMarker::from(&*self.window), pick, done);
         let _: () = unsafe { msg_send![&*picker, setDelegate: &*delegate] };
         PICKER.with(|slot| slot.replace(Some(Retained::into_super(delegate))));
         if let Some(root) = self.window.rootViewController() {
@@ -1357,11 +1357,16 @@ const PICKER_CURRENT_REPRESENTATION: NSInteger = 1;
 #[link(name = "PhotosUI", kind = "framework")]
 unsafe extern "C" {}
 
+struct PhotoPickerIvars {
+    done: Cell<Option<Completion<FileChoice>>>,
+    pick: PhotoRepresentationPicker,
+}
+
 define_class!(
     #[unsafe(super(NSObject))]
     #[thread_kind = MainThreadOnly]
     #[name = "CtkApplePhotoPicker"]
-    #[ivars = Cell<Option<Completion<FileChoice>>>]
+    #[ivars = PhotoPickerIvars]
     struct PhotoPicker;
 
     unsafe impl NSObjectProtocol for PhotoPicker {}
@@ -1371,28 +1376,31 @@ define_class!(
         fn picked(&self, picker: &UIViewController, results: &NSArray<AnyObject>) {
             let _: () = unsafe { msg_send![picker, dismissViewControllerAnimated: true, completion: Option::<&block2::DynBlock<dyn Fn()>>::None] };
             refresh_scene_overlays();
-            let Some(done) = self.ivars().take() else { return };
+            let Some(done) = self.ivars().done.take() else { return };
+            let pick = self.ivars().pick;
             let providers: Vec<Retained<NSItemProvider>> = results.iter().map(|result| unsafe { msg_send![&*result, itemProvider] }).collect();
             if providers.is_empty() {
                 return done(Ok(FileChoice::Cancelled));
             }
             let gathered = Arc::new(Mutex::new(crate::services::PickedPhotos::new(providers.len(), done)));
             for (item, provider) in providers.into_iter().enumerate() {
+                let representations = crate::services::item_representations(&provider);
+                let chosen = crate::services::chosen_photo_type(&representations, pick);
                 let (gathered, suggested) = (Arc::clone(&gathered), provider.suggestedName().map(|name| name.to_string()));
                 let kept = RcBlock::new(move |url: *mut NSURL, _error: *mut NSError| {
                     let file = unsafe { url.as_ref() }.and_then(|url| url.path())
                         .and_then(|path| crate::services::keep_photo(std::path::Path::new(&path.to_string()), suggested.as_deref()).ok());
                     gathered.lock().unwrap().answer(item, file);
                 });
-                let _ = unsafe { provider.loadFileRepresentationForTypeIdentifier_completionHandler(&NSString::from_str(crate::services::IMAGE_TYPE), &kept) };
+                let _ = unsafe { provider.loadFileRepresentationForTypeIdentifier_completionHandler(&NSString::from_str(chosen), &kept) };
             }
         }
     }
 );
 
 impl PhotoPicker {
-    fn new(mtm: MainThreadMarker, done: Completion<FileChoice>) -> Retained<Self> {
-        let this = Self::alloc(mtm).set_ivars(Cell::new(Some(done)));
+    fn new(mtm: MainThreadMarker, pick: PhotoRepresentationPicker, done: Completion<FileChoice>) -> Retained<Self> {
+        let this = Self::alloc(mtm).set_ivars(PhotoPickerIvars { done: Cell::new(Some(done)), pick });
         unsafe { msg_send![super(this), init] }
     }
 }

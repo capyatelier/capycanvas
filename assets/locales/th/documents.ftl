@@ -479,4 +479,6 @@ documents-import-report-frame-without-pixels = เลเยอร์กรอบ
 documents-import-report-3d-without-pixels = เลเยอร์ 3D ที่ไม่มีพิกเซลบันทึกไว้
 documents-import-report-transformed-without-pixels = เลเยอร์ที่แปลงรูปแล้วที่ไม่มีพิกเซลบันทึกไว้
 documents-import-error-worker-unavailable = เบราว์เซอร์นี้ไม่รองรับการนำเข้าในพื้นหลัง
+documents-import-error-camera-raw = { common-app-name } เปิดภาพถ่าย RAW จากกล้องไม่ได้ ส่งออกเป็น JPEG, PNG หรือ TIFF จากแอปดูภาพของคุณก่อน
+documents-import-error-tiff-unverified = { common-app-name } เปิดไฟล์ TIFF นี้ไม่ได้ ส่งออกใหม่อีกครั้งเป็น PNG หรือ TIFF หน้าเดียว
 documents-import-report-fill-pattern = ลวดลาย

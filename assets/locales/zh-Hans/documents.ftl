@@ -482,4 +482,6 @@ documents-import-report-frame-without-pixels = 无已保存像素的图框图层
 documents-import-report-3d-without-pixels = 无已保存像素的 3D 图层
 documents-import-report-transformed-without-pixels = 无已保存像素的变形图层
 documents-import-error-worker-unavailable = 此浏览器无法使用后台导入
+documents-import-error-camera-raw = { common-app-name }无法打开相机 RAW 照片。请先在照片应用中导出为 JPEG、PNG 或 TIFF。
+documents-import-error-tiff-unverified = { common-app-name }无法打开此 TIFF。请重新导出为 PNG 或单页 TIFF。
 documents-import-report-fill-pattern = 图案

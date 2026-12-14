@@ -145,7 +145,8 @@ fn run_job(mut input: impl Read, limits: DecodeLimits, preview: bool, cancelled:
         job.errors.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
         let mut detail = String::new();
         (&job.errors).take(8192).read_to_string(&mut detail).map_err(|e| e.to_string())?;
-        return Err(if detail.trim().is_empty() { "Photo decoder failed".into() } else { detail });
+        let detail = detail.trim();
+        return Err(if detail.is_empty() { "Photo decoder failed".into() } else { detail.to_owned() });
     }
     job.output.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     Ok(job)
@@ -278,5 +279,28 @@ mod tests {
         assert_eq!(pixels(&local), pixels(&confined));
         assert_eq!((local.source.extent, local.source.resolution, &local.source.interpretation, &local.metadata, local.first_frame, local.primary_image),
             (confined.source.extent, confined.source.resolution, &confined.source.interpretation, &confined.metadata, confined.first_frame, confined.primary_image));
+    }
+
+    #[test]
+    fn helper_error_output_is_trimmed_for_full_and_preview_jobs() {
+        let _ = temp_files::set_directory(std::env::temp_dir().join("capy-layer-host-tests"));
+        let limits = DecodeLimits { source_bytes: 1 << 20, codec_bytes: 1 << 20, dimension: 64 };
+        let cancelled = AtomicBool::new(false);
+        let raw = layer_color::photo::CAMERA_RAW_UNSUPPORTED;
+        let tiff = layer_color::photo::TIFF_STRUCTURE_UNVERIFIED;
+        for (stderr, expected) in [
+            (format!("{raw}\n"), raw),
+            (format!("{raw}\r\n"), raw),
+            (format!("{tiff}\n"), tiff),
+            (format!("{tiff}\r\n"), tiff),
+            ("  \r\n".to_owned(), "Photo decoder failed"),
+        ] {
+            let emit = |job: &PhotoJob| {
+                job.errors.try_clone().unwrap().write_all(stderr.as_bytes()).unwrap();
+                Ok(false)
+            };
+            assert_eq!(decode(std::io::Cursor::new(b"II*\0"), limits, &cancelled, emit).err().as_deref(), Some(expected));
+            assert_eq!(decode_preview(std::io::Cursor::new(b"II*\0"), limits, &cancelled, emit).err().as_deref(), Some(expected));
+        }
     }
 }

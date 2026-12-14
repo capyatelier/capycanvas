@@ -26,10 +26,30 @@ const TEXT_TAGS: [u16; 7] = [0x010e, 0x010f, 0x0110, SOFTWARE, 0x0132, ARTIST, C
 const MAX_ENTRIES: usize = 1024;
 const INVALID: &str = "Invalid Exif directory";
 
+pub(super) const BYTE: u16 = 1;
 pub(super) const SHORT: u16 = 3;
 pub(super) const LONG: u16 = 4;
 pub(super) const RATIONAL: u16 = 5;
 pub(super) const UNDEFINED: u16 = 7;
+
+pub(super) fn read_u16(little: bool, b: &[u8]) -> u16 {
+    let bytes = [b[0], b[1]];
+    if little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) }
+}
+
+pub(super) fn read_u32(little: bool, b: &[u8]) -> u32 {
+    let bytes = [b[0], b[1], b[2], b[3]];
+    if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) }
+}
+
+pub(super) fn read_u64(little: bool, b: &[u8]) -> u64 {
+    let bytes = [b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]];
+    if little { u64::from_le_bytes(bytes) } else { u64::from_be_bytes(bytes) }
+}
+
+pub(super) fn checked_span(offset: u64, len: usize, length: u64) -> Option<u64> {
+    offset.checked_add(len as u64).filter(|end| *end <= length)
+}
 
 /// One directory entry. Multibyte values are little-endian.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -87,10 +107,7 @@ struct Walker<'a, R> {
 }
 impl<R: Read + Seek> Walker<'_, R> {
     fn bytes(&mut self, offset: u64, len: usize) -> Result<Vec<u8>, String> {
-        offset
-            .checked_add(len as u64)
-            .filter(|end| *end <= self.length)
-            .ok_or(INVALID)?;
+        checked_span(offset, len, self.length).ok_or(INVALID)?;
         self.budget = self
             .budget
             .checked_sub(len)
@@ -102,14 +119,8 @@ impl<R: Read + Seek> Walker<'_, R> {
         self.input.read_exact(&mut bytes).map_err(|e| e.to_string())?;
         Ok(bytes)
     }
-    fn u16(&self, b: &[u8]) -> u16 {
-        let b = [b[0], b[1]];
-        if self.little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) }
-    }
-    fn u32(&self, b: &[u8]) -> u32 {
-        let b = [b[0], b[1], b[2], b[3]];
-        if self.little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) }
-    }
+    fn u16(&self, b: &[u8]) -> u16 { read_u16(self.little, b) }
+    fn u32(&self, b: &[u8]) -> u32 { read_u32(self.little, b) }
     /// Entries in file byte order, and the Exif and GPS directory offsets.
     fn directory(
         &mut self,

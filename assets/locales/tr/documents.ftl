@@ -482,4 +482,6 @@ documents-import-report-frame-without-pixels = Kayıtlı pikseli olmayan çerçe
 documents-import-report-3d-without-pixels = Kayıtlı pikseli olmayan 3B katman
 documents-import-report-transformed-without-pixels = Kayıtlı pikseli olmayan dönüştürülmüş katman
 documents-import-error-worker-unavailable = Bu tarayıcıda arka planda içe aktarma kullanılamıyor
+documents-import-error-camera-raw = { common-app-name } kamera RAW fotoğraflarını açamıyor. Önce fotoğraf uygulamanızdan bir JPEG, PNG veya TIFF dışa aktarın.
+documents-import-error-tiff-unverified = { common-app-name } bu TIFF dosyasını açamıyor. PNG veya tek sayfalık bir TIFF olarak yeniden dışa aktarın.
 documents-import-report-fill-pattern = Desen

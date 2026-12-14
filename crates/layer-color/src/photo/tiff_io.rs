@@ -17,6 +17,9 @@ fn photo_metadata(input: &mut (impl Read + Seek)) -> Result<layer_core::PhotoMet
     Ok(super::metadata::collect(found, None, None))
 }
 
+pub(super) const MULTI_PAGE_TIFF_UNSUPPORTED: &str =
+    "Multi-page TIFF is not supported. Export the intended page as a separate SDR TIFF or PNG.";
+
 pub(super) fn read_tiff(
     mut input: impl Read + Seek,
     limits: DecodeLimits,
@@ -33,7 +36,7 @@ pub(super) fn read_tiff(
     let extent = [w, h];
     limits.extent(extent)?;
     if decoder.more_images() {
-        return Err("Multi-page TIFF is not supported. Export the intended page as a separate SDR TIFF or PNG.".into());
+        return Err(MULTI_PAGE_TIFF_UNSUPPORTED.into());
     }
     if decoder
         .find_tag_unsigned::<u16>(Tag::PlanarConfiguration)

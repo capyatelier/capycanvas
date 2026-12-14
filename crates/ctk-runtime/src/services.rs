@@ -147,9 +147,18 @@ pub fn default_persisted_folder(file: &FileHandle) -> PersistedFolder {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PhotoRepresentation {
+    pub identifier: String,
+    pub extension: Option<String>,
+    pub is_camera_raw: bool,
+}
+
+pub type PhotoRepresentationPicker = fn(&[PhotoRepresentation]) -> Option<usize>;
+
 pub trait PlatformServices: MaybeSend + MaybeSync + 'static {
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending;
-    fn choose_photos(&self, done: Completion<FileChoice>) -> Pending {
+    fn choose_photos(&self, _pick: PhotoRepresentationPicker, done: Completion<FileChoice>) -> Pending {
         complete_on_worker(done, || Err(ServiceError::Unsupported));
         Pending::done()
     }

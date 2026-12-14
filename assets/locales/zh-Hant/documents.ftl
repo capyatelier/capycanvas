@@ -482,4 +482,6 @@ documents-import-report-frame-without-pixels = 無已儲存像素的圖框圖層
 documents-import-report-3d-without-pixels = 無已儲存像素的 3D 圖層
 documents-import-report-transformed-without-pixels = 無已儲存像素的變形圖層
 documents-import-error-worker-unavailable = 此瀏覽器無法使用背景匯入
+documents-import-error-camera-raw = { common-app-name }無法開啟相機 RAW 照片。請先在照片應用程式中匯出為 JPEG、PNG 或 TIFF。
+documents-import-error-tiff-unverified = { common-app-name }無法開啟此 TIFF。請重新匯出為 PNG 或單頁 TIFF。
 documents-import-report-fill-pattern = 圖樣

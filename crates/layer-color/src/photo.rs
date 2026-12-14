@@ -47,6 +47,8 @@ pub use hdr_png::{HdrPreview, preview_hdr_rows, write_hdr_png_rows};
 mod bmp_io;
 mod gif_io;
 mod raster_io;
+mod raw;
+pub use raw::{CAMERA_RAW_UNSUPPORTED, TIFF_STRUCTURE_UNVERIFIED, has_camera_raw_signature};
 mod tiff_io;
 #[cfg(test)]
 mod tiff_policy_tests;
@@ -266,9 +268,25 @@ fn read_photo_impl(
     cancelled: &std::sync::atomic::AtomicBool,
 ) -> Result<DecodedPhoto, String> {
     let origin = input.stream_position().map_err(err)?;
-    let mut signature = [0; 8];
-    input.read_exact(&mut signature).map_err(err)?;
+    let mut prefix = [0u8; 16];
+    let mut prefix_len = 0usize;
+    while prefix_len < prefix.len() {
+        check_cancel(cancelled)?;
+        match input.read(&mut prefix[prefix_len..]) {
+            Ok(0) => break,
+            Ok(n) => prefix_len += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(err(e)),
+        }
+    }
+    if prefix_len < 8 {
+        return Err(err(std::io::Error::from(std::io::ErrorKind::UnexpectedEof)));
+    }
     input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
+    let signature: [u8; 8] = prefix[..8].try_into().unwrap();
+    if raw::has_camera_raw_signature(&prefix[..prefix_len]) {
+        return Err(CAMERA_RAW_UNSUPPORTED.into());
+    }
     let shared = limits.per_buffer();
     let (source, metadata) = if signature == PNG_SIGNATURE {
         png_io::read(input, shared, &sink::FullSource, cancelled)
@@ -280,7 +298,12 @@ fn read_photo_impl(
         &signature[..4],
         b"II\x2a\x00" | b"MM\x00\x2a" | b"II\x2b\x00" | b"MM\x00\x2b"
     ) {
-        tiff_io::read_tiff(input, shared)
+        match raw::scan_tiff(&mut input, origin, cancelled)? {
+            raw::TiffScan::Plain => tiff_io::read_tiff(input, shared),
+            raw::TiffScan::CameraRaw => Err(CAMERA_RAW_UNSUPPORTED.into()),
+            raw::TiffScan::MultiPage => Err(tiff_io::MULTI_PAGE_TIFF_UNSUPPORTED.into()),
+            raw::TiffScan::Inconclusive => Err(raw::TIFF_STRUCTURE_UNVERIFIED.into()),
+        }
     } else if &signature[..4] == b"RIFF" {
         return webp_io::read(input, shared);
     } else if matches!(&signature[..6], b"GIF87a" | b"GIF89a") {

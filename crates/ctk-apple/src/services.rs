@@ -1,5 +1,6 @@
 use ctk_runtime::services::{
-    Completion, DataKinds, FileChoice, FileFilter, FileHandle, PersistedFolder, PlatformFile, ReadSeek, ServiceError, SystemSettings,
+    Completion, DataKinds, FileChoice, FileFilter, FileHandle, PersistedFolder, PhotoRepresentation,
+    PhotoRepresentationPicker, PlatformFile, ReadSeek, ServiceError, SystemSettings,
 };
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -9,6 +10,16 @@ pub(crate) const PNG_TYPE: &str = "public.png";
 pub(crate) const FILE_URL_TYPE: &str = "public.file-url";
 #[cfg_attr(not(target_os = "ios"), allow(dead_code))]
 pub(crate) const IMAGE_TYPE: &str = "public.image";
+
+#[cfg_attr(not(target_os = "ios"), allow(dead_code))]
+pub(crate) fn chosen_photo_type(
+    representations: &[PhotoRepresentation],
+    pick: PhotoRepresentationPicker,
+) -> &str {
+    pick(representations)
+        .and_then(|index| representations.get(index))
+        .map_or(IMAGE_TYPE, |representation| representation.identifier.as_str())
+}
 
 pub(crate) fn chooser_extensions(filters: &[FileFilter]) -> Vec<&'static str> {
     let mut extensions: Vec<&'static str> = Vec::new();
@@ -167,7 +178,7 @@ pub fn on_opened_files(handler: impl Fn(Vec<PathBuf>) + Send + 'static) {
 #[cfg(target_vendor = "apple")]
 pub(crate) use apple::{AppleServices, content_types, file_url, preferred_languages};
 #[cfg(target_os = "ios")]
-pub(crate) use apple::{accessed_url, folder_content_types, system_changed};
+pub(crate) use apple::{accessed_url, folder_content_types, item_representations, system_changed};
 
 #[cfg(target_vendor = "apple")]
 mod apple {
@@ -176,11 +187,15 @@ mod apple {
         FileHandle, Pending, PersistedFolder, PlatformServices, ServiceCapabilities, ServiceError,
         SystemSettings, SystemSettingsSource, complete_on_worker,
     };
+    #[cfg(target_os = "ios")]
+    use ctk_runtime::services::{PhotoRepresentation, PhotoRepresentationPicker};
     use block2::RcBlock;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
     use objc2::msg_send;
     use objc2_foundation::{NSArray, NSLocale, NSString, NSURL};
+    #[cfg(target_os = "ios")]
+    use objc2_foundation::NSItemProvider;
     use std::sync::{Arc, Mutex};
 
     pub(crate) fn preferred_languages() -> Vec<String> {
@@ -322,9 +337,9 @@ mod apple {
         }
 
         #[cfg(target_os = "ios")]
-        fn choose_photos(&self, done: Completion<FileChoice>) -> Pending {
+        fn choose_photos(&self, pick: PhotoRepresentationPicker, done: Completion<FileChoice>) -> Pending {
             dispatch2::DispatchQueue::main().exec_async(move || match crate::shell::native_window() {
-                Some(native) => native.choose_photos(done),
+                Some(native) => native.choose_photos(pick, done),
                 None => done(Err(ServiceError::Failed("The window closed".into()))),
             });
             Pending::done()
@@ -476,6 +491,37 @@ mod apple {
 
     pub(crate) fn file_url(path: &std::path::Path) -> Retained<NSURL> {
         NSURL::fileURLWithPath(&NSString::from_str(&path.to_string_lossy()))
+    }
+
+    #[cfg(target_os = "ios")]
+    pub(crate) fn item_representations(provider: &NSItemProvider) -> Vec<PhotoRepresentation> {
+        let identifiers = provider.registeredTypeIdentifiers();
+        let uttype_class = AnyClass::get(c"UTType");
+        let raw_type: Option<Retained<AnyObject>> = uttype_class.and_then(|class| unsafe {
+            msg_send![class, typeWithIdentifier: &*NSString::from_str("public.camera-raw-image")]
+        });
+        identifiers
+            .iter()
+            .map(|id| {
+                let uttype: Option<Retained<AnyObject>> = uttype_class.and_then(|class| unsafe {
+                    msg_send![class, typeWithIdentifier: &*id]
+                });
+                let extension = uttype.as_ref().and_then(|ty| {
+                    let ext: Option<Retained<NSString>> =
+                        unsafe { msg_send![&**ty, preferredFilenameExtension] };
+                    ext.map(|ext| ext.to_string())
+                });
+                let is_camera_raw = match (&uttype, &raw_type) {
+                    (Some(ty), Some(raw)) => unsafe { msg_send![&**ty, conformsToType: &**raw] },
+                    _ => false,
+                };
+                PhotoRepresentation {
+                    identifier: id.to_string(),
+                    extension,
+                    is_camera_raw,
+                }
+            })
+            .collect()
     }
 
     #[cfg(target_os = "ios")]

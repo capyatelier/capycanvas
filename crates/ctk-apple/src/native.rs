@@ -4,6 +4,8 @@ use ctk::DoubleClickPolicy;
 #[cfg(target_os = "macos")]
 use ctk_runtime::lifecycle::Lifecycle;
 use ctk_runtime::services::{Completion, FileChoice, FileChooserRequest};
+#[cfg(target_os = "ios")]
+use ctk_runtime::services::PhotoRepresentationPicker;
 use ctk_runtime::state::ShellCmd;
 use ctk_scene::CursorIcon;
 use objc2::rc::Retained;
@@ -27,7 +29,7 @@ pub(crate) trait NativeWindow {
     fn accessibility_view(&self) -> *mut std::ffi::c_void;
     fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>);
     #[cfg(target_os = "ios")]
-    fn choose_photos(&self, done: Completion<FileChoice>);
+    fn choose_photos(&self, pick: PhotoRepresentationPicker, done: Completion<FileChoice>);
     fn share_files(&self, paths: Vec<std::path::PathBuf>, done: Completion<()>);
     fn display_sample(&self) -> crate::display::DisplaySample;
     #[cfg(target_os = "macos")]

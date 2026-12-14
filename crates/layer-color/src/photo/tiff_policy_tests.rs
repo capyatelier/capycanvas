@@ -158,3 +158,591 @@ fn unsupported_tiff_layouts_and_classic_output_overflow_fail_explicitly() {
     assert!(error.contains("4 GiB"));
     assert!(output.into_inner().is_empty());
 }
+
+struct TiffBuilder {
+    big: bool,
+    be: bool,
+    buf: Vec<u8>,
+}
+
+impl TiffBuilder {
+    fn new(big: bool, be: bool) -> Self {
+        let buf = match (big, be) {
+            (false, false) => b"II*\x00\x00\x00\x00\x00".to_vec(),
+            (false, true) => b"MM\x00*\x00\x00\x00\x00".to_vec(),
+            (true, false) => b"II+\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+            (true, true) => b"MM\x00+\x00\x08\x00\x00\x00\x00\x00\x00\x00\x00\x00\x00".to_vec(),
+        };
+        Self { big, be, buf }
+    }
+
+    fn u16_bytes(&self, v: u16) -> [u8; 2] { if self.be { v.to_be_bytes() } else { v.to_le_bytes() } }
+    fn u32_bytes(&self, v: u32) -> [u8; 4] { if self.be { v.to_be_bytes() } else { v.to_le_bytes() } }
+    fn u64_bytes(&self, v: u64) -> [u8; 8] { if self.be { v.to_be_bytes() } else { v.to_le_bytes() } }
+
+    fn inline_u16(&self, v: u16) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..2].copy_from_slice(&self.u16_bytes(v));
+        out
+    }
+
+    fn inline_u16_pair(&self, a: u16, b: u16) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..2].copy_from_slice(&self.u16_bytes(a));
+        out[2..4].copy_from_slice(&self.u16_bytes(b));
+        out
+    }
+
+    fn inline_offset(&self, v: u64) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        if self.big {
+            out.copy_from_slice(&self.u64_bytes(v));
+        } else {
+            out[..4].copy_from_slice(&self.u32_bytes(v as u32));
+        }
+        out
+    }
+
+    fn inline_bytes4(&self, b: [u8; 4]) -> [u8; 8] {
+        let mut out = [0u8; 8];
+        out[..4].copy_from_slice(&b);
+        out
+    }
+
+    fn patch_first_ifd(&mut self, offset: u64) {
+        if self.big {
+            let b = self.u64_bytes(offset);
+            self.buf[8..16].copy_from_slice(&b);
+        } else {
+            let b = self.u32_bytes(offset as u32);
+            self.buf[4..8].copy_from_slice(&b);
+        }
+    }
+
+    fn push_data(&mut self, bytes: &[u8]) -> u64 {
+        let offset = self.buf.len() as u64;
+        self.buf.extend_from_slice(bytes);
+        offset
+    }
+
+    fn push_offsets(&mut self, offsets: &[u64]) -> u64 {
+        let pos = self.buf.len() as u64;
+        for &offset in offsets {
+            if self.big {
+                self.buf.extend_from_slice(&self.u64_bytes(offset));
+            } else {
+                self.buf.extend_from_slice(&self.u32_bytes(offset as u32));
+            }
+        }
+        pos
+    }
+
+    fn push_ifd(&mut self, entries: &[(u16, u16, u64, [u8; 8])], next: u64) -> u64 {
+        let offset = self.buf.len() as u64;
+        if self.big {
+            self.buf.extend_from_slice(&self.u64_bytes(entries.len() as u64));
+        } else {
+            self.buf.extend_from_slice(&self.u16_bytes(entries.len() as u16));
+        }
+        for &(tag, ty, count, val) in entries {
+            self.buf.extend_from_slice(&self.u16_bytes(tag));
+            self.buf.extend_from_slice(&self.u16_bytes(ty));
+            if self.big {
+                self.buf.extend_from_slice(&self.u64_bytes(count));
+                self.buf.extend_from_slice(&val);
+            } else {
+                self.buf.extend_from_slice(&self.u32_bytes(count as u32));
+                self.buf.extend_from_slice(&val[..4]);
+            }
+        }
+        if self.big {
+            self.buf.extend_from_slice(&self.u64_bytes(next));
+        } else {
+            self.buf.extend_from_slice(&self.u32_bytes(next as u32));
+        }
+        offset
+    }
+
+    fn gray4x2_entries(&self, strip: u64, reduced: bool) -> Vec<(u16, u16, u64, [u8; 8])> {
+        let mut entries = Vec::with_capacity(9);
+        if reduced {
+            entries.push((254, 4, 1, self.inline_offset(1)));
+        }
+        entries.extend([
+            (256, 4, 1, self.inline_offset(4)),
+            (257, 4, 1, self.inline_offset(2)),
+            (258, 3, 1, self.inline_u16(8)),
+            (259, 3, 1, self.inline_u16(1)),
+            (262, 3, 1, self.inline_u16(1)),
+            (273, 4, 1, self.inline_offset(strip)),
+            (278, 4, 1, self.inline_offset(2)),
+            (279, 4, 1, self.inline_offset(8)),
+        ]);
+        entries
+    }
+
+    fn subifd_entry(&mut self, children: &[u64]) -> (u16, u16, u64, [u8; 8]) {
+        let ty = if self.big { 18 } else { 13 };
+        let val = if children.len() == 1 {
+            self.inline_offset(children[0])
+        } else {
+            let table = self.push_offsets(children);
+            self.inline_offset(table)
+        };
+        (0x014A, ty, children.len() as u64, val)
+    }
+
+    fn into_vec(self) -> Vec<u8> { self.buf }
+}
+
+fn gray_root_with_children(
+    big: bool,
+    be: bool,
+    build: impl FnOnce(&mut TiffBuilder) -> Vec<u64>,
+) -> Vec<u8> {
+    let mut t = TiffBuilder::new(big, be);
+    let strip = t.push_data(&[90u8; 8]);
+    let children = build(&mut t);
+    let mut entries = t.gray4x2_entries(strip, true);
+    if !children.is_empty() {
+        entries.push(t.subifd_entry(&children));
+    }
+    entries.sort_by_key(|e| e.0);
+    let root = t.push_ifd(&entries, 0);
+    t.patch_first_ifd(root);
+    t.into_vec()
+}
+
+fn cfa_ifd(t: &mut TiffBuilder, photometric: u16, next: u64) -> u64 {
+    let entry = (262, 3, 1, t.inline_u16(photometric));
+    t.push_ifd(&[entry], next)
+}
+
+fn build_subifd_array_boundary(count: usize) -> Vec<u8> {
+    gray_root_with_children(false, false, |t| {
+        (0..count)
+            .map(|i| cfa_ifd(t, if i + 1 == count { 32803 } else { 1 }, 0))
+            .collect()
+    })
+}
+
+fn build_nested_subifd_boundary(depth: usize) -> Vec<u8> {
+    gray_root_with_children(false, false, |t| {
+        let mut cur = cfa_ifd(t, 32803, 0);
+        for _ in 1..depth {
+            let link = t.subifd_entry(&[cur]);
+            cur = t.push_ifd(&[link], 0);
+        }
+        vec![cur]
+    })
+}
+
+fn build_subifd_chain_boundary(total_dirs: usize) -> Vec<u8> {
+    gray_root_with_children(false, false, |t| {
+        let mut next = cfa_ifd(t, 32803, 0);
+        for _ in 2..total_dirs {
+            let entry = (262, 3, 1, t.inline_u16(1));
+            next = t.push_ifd(&[entry], next);
+        }
+        vec![next]
+    })
+}
+
+fn build_bigtiff_walk_budget_boundary(children: usize) -> Vec<u8> {
+    let mut t = TiffBuilder::new(true, false);
+    let strip = t.push_data(&[90u8; 8]);
+    let root_entries_len = 10u64;
+    let root_offset = t.buf.len() as u64;
+    let first_child_offset = root_offset + 8 + root_entries_len * 20 + 8;
+    let mut entries = t.gray4x2_entries(strip, true);
+    entries.push(t.subifd_entry(&[first_child_offset]));
+    entries.sort_by_key(|e| e.0);
+    assert_eq!(entries.len() as u64, root_entries_len);
+    let root = t.push_ifd(&entries, 0);
+    assert_eq!(root, root_offset);
+    t.patch_first_ifd(root);
+    let child_size = 8u64 + 1024 * 20 + 8;
+    for i in 0..children {
+        let next = if i + 1 < children { first_child_offset + (i as u64 + 1) * child_size } else { 0 };
+        let mut child = vec![(262u16, 3u16, 1u64, t.inline_u16(if i + 1 == children { 32803 } else { 1 }))];
+        for k in 1..1024u16 {
+            child.push((0x9000 + k, 4, 1, t.inline_offset(0)));
+        }
+        let actual = t.push_ifd(&child, next);
+        assert_eq!(actual, first_child_offset + i as u64 * child_size);
+    }
+    t.into_vec()
+}
+
+fn build_entry_limit_boundary(total_entries: usize) -> Vec<u8> {
+    let mut t = TiffBuilder::new(false, false);
+    let strip = t.push_data(&[90u8; 8]);
+    let mut entries = t.gray4x2_entries(strip, true);
+    entries.push((0xC612, 1, 4, t.inline_bytes4([1, 4, 0, 0])));
+    let mut tag = 0x8000u16;
+    while entries.len() < total_entries {
+        if tag != 0xC612 {
+            entries.push((tag, 4, 1, t.inline_offset(0)));
+        }
+        tag = tag.wrapping_add(1);
+    }
+    entries.sort_by_key(|e| e.0);
+    let root = t.push_ifd(&entries, 0);
+    t.patch_first_ifd(root);
+    t.into_vec()
+}
+
+fn build_srw_image(be: bool) -> Vec<u8> {
+    gray_root_with_children(false, be, |t| {
+        let raw_strip = t.push_data(&[0u8; 16]);
+        let entries = [
+            (256u16, 4u16, 1u64, t.inline_offset(4)),
+            (257, 4, 1, t.inline_offset(2)),
+            (258, 3, 1, t.inline_u16(12)),
+            (273, 4, 1, t.inline_offset(raw_strip)),
+            (279, 4, 1, t.inline_offset(16)),
+            (33421, 3, 2, t.inline_u16_pair(2, 2)),
+            (33422, 1, 4, t.inline_bytes4([0, 1, 1, 2])),
+        ];
+        vec![t.push_ifd(&entries, 0)]
+    })
+}
+
+fn build_rendered_rgb_with_cfa_metadata() -> Vec<u8> {
+    let mut t = TiffBuilder::new(false, false);
+    let bps = t.push_data(&[8, 0, 8, 0, 8, 0]);
+    let strip = t.push_data(&[42u8; 4 * 2 * 3]);
+    let entries = [
+        (256u16, 4u16, 1u64, t.inline_offset(4)),
+        (257, 4, 1, t.inline_offset(2)),
+        (258, 3, 3, t.inline_offset(bps)),
+        (259, 3, 1, t.inline_u16(1)),
+        (262, 3, 1, t.inline_u16(2)),
+        (273, 4, 1, t.inline_offset(strip)),
+        (277, 3, 1, t.inline_u16(3)),
+        (278, 4, 1, t.inline_offset(2)),
+        (279, 4, 1, t.inline_offset(24)),
+        (33421, 3, 2, t.inline_u16_pair(2, 2)),
+        (33422, 1, 4, t.inline_bytes4([0, 1, 1, 2])),
+    ];
+    let root = t.push_ifd(&entries, 0);
+    t.patch_first_ifd(root);
+    t.into_vec()
+}
+
+fn build_cr2_chain() -> Vec<u8> {
+    let mut t = TiffBuilder::new(false, false);
+    let strip = t.push_data(&[90u8; 8]);
+    let slices = t.push_data(&[1, 0, 2, 0, 2, 0]);
+    let ifd3_entries = [
+        (259u16, 3u16, 1u64, t.inline_u16(6)),
+        (273, 4, 1, t.inline_offset(strip)),
+        (279, 4, 1, t.inline_offset(8)),
+        (0xC5D8, 4, 1, t.inline_offset(1)),
+        (0xC5E0, 4, 1, t.inline_offset(1)),
+        (0xC640, 3, 3, t.inline_offset(slices)),
+    ];
+    let ifd3 = t.push_ifd(&ifd3_entries, 0);
+    let ifd2_entries = t.gray4x2_entries(strip, true);
+    let ifd2 = t.push_ifd(&ifd2_entries, ifd3);
+    let ifd1 = t.push_ifd(&[(0x0201, 4, 1, t.inline_offset(strip))], ifd2);
+    let ifd0_entries = t.gray4x2_entries(strip, false);
+    let ifd0 = t.push_ifd(&ifd0_entries, ifd1);
+    t.patch_first_ifd(ifd0);
+    t.into_vec()
+}
+
+fn build_plain_multipage_tiff(pages: usize) -> Vec<u8> {
+    let mut t = TiffBuilder::new(false, false);
+    let strip = t.push_data(&[90u8; 8]);
+    let mut next = 0u64;
+    for _ in 0..pages {
+        let entries = t.gray4x2_entries(strip, false);
+        next = t.push_ifd(&entries, next);
+    }
+    t.patch_first_ifd(next);
+    t.into_vec()
+}
+
+fn build_duplicate_subifd_storm() -> Vec<u8> {
+    let mut t = TiffBuilder::new(false, false);
+    let strip = t.push_data(&[90u8; 8]);
+    let target = cfa_ifd(&mut t, 1, 0);
+    let table = t.push_offsets(&[target, target]);
+    let mut next = 0u64;
+    for i in 0..64 {
+        let mut entries = if i == 63 { t.gray4x2_entries(strip, true) } else { Vec::new() };
+        while entries.len() < 1024 {
+            entries.push((0x014A, 13, 2, t.inline_offset(table)));
+        }
+        next = t.push_ifd(&entries, next);
+    }
+    t.patch_first_ifd(next);
+    t.into_vec()
+}
+
+struct CountingReader<R> {
+    inner: R,
+    reads: usize,
+    seeks: usize,
+    bytes: usize,
+    max_chunk: Option<usize>,
+    fail_on_offset: Option<u64>,
+    cancel_on_read: Option<(usize, std::sync::Arc<std::sync::atomic::AtomicBool>)>,
+}
+
+impl<R: std::io::Read + std::io::Seek> std::io::Read for CountingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        self.reads += 1;
+        if let Some((at, flag)) = &self.cancel_on_read
+            && self.reads == *at
+        {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        let len = self.max_chunk.map_or(buf.len(), |limit| buf.len().min(limit));
+        if let Some(fail_at) = self.fail_on_offset {
+            let pos = self.inner.stream_position()?;
+            if pos <= fail_at && fail_at < pos + len as u64 {
+                return Err(std::io::Error::other("injected read failure"));
+            }
+        }
+        let n = self.inner.read(&mut buf[..len])?;
+        self.bytes += n;
+        Ok(n)
+    }
+}
+
+impl<R: std::io::Seek> std::io::Seek for CountingReader<R> {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.seeks += 1;
+        self.inner.seek(pos)
+    }
+}
+
+#[test]
+fn dng_and_camera_raw_tiffs_are_refused_before_generic_tiff_decode() {
+    let limits = crate::photo::DecodeLimits::from_memory_budget(
+        crate::photo::PhotoMemoryBudget::from_limit(1 << 30),
+    );
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let assert_both_raw = |label: &str, bytes: &[u8]| {
+        assert_eq!(read_photo(Cursor::new(bytes), limits).unwrap_err(), CAMERA_RAW_UNSUPPORTED, "{label}: read_photo");
+        assert_eq!(read_photo_preview(Cursor::new(bytes), limits, 512, &cancel).unwrap_err(), CAMERA_RAW_UNSUPPORTED, "{label}: read_photo_preview");
+    };
+    let assert_both_inconclusive = |label: &str, bytes: &[u8]| {
+        assert_eq!(
+            read_photo(Cursor::new(bytes), limits).err().as_deref(),
+            Some(TIFF_STRUCTURE_UNVERIFIED),
+            "{label}: read_photo"
+        );
+        assert_eq!(
+            read_photo_preview(Cursor::new(bytes), limits, 512, &cancel).err().as_deref(),
+            Some(TIFF_STRUCTURE_UNVERIFIED),
+            "{label}: read_photo_preview"
+        );
+    };
+
+    let dng_version_only = {
+        let mut t = TiffBuilder::new(false, false);
+        let strip = t.push_data(&[90u8; 8]);
+        let mut entries = t.gray4x2_entries(strip, true);
+        entries.push((0xC612, 1, 4, t.inline_bytes4([1, 4, 0, 0])));
+        let root = t.push_ifd(&entries, 0);
+        t.patch_first_ifd(root);
+        t.into_vec()
+    };
+
+    for (label, bytes) in [
+        ("dng-version-only", dng_version_only),
+        ("le-cfa-subifd", gray_root_with_children(false, false, |t| vec![cfa_ifd(t, 32803, 0)])),
+        ("be-linear-raw-subifd", gray_root_with_children(false, true, |t| vec![cfa_ifd(t, 34892, 0)])),
+        ("le-bigtiff-cfa-subifd", gray_root_with_children(true, false, |t| vec![cfa_ifd(t, 32803, 0)])),
+        ("be-bigtiff-cfa-subifd", gray_root_with_children(true, true, |t| vec![cfa_ifd(t, 32803, 0)])),
+        ("le-srw-no-photometric", build_srw_image(false)),
+        ("be-srw-no-photometric", build_srw_image(true)),
+        ("cr2-chain", build_cr2_chain()),
+        ("cr3-ftyp", b"\x00\x00\x00\x18ftypcrx \x00\x00\x00\x01".to_vec()),
+        ("raf-magic", b"FUJIFILMCCD-RAW 0201".to_vec()),
+        ("orf-iiro", b"IIRO\x08\x00\x00\x00\x00\x00\x00\x00".to_vec()),
+        ("orf-mmor", b"MMOR\x00\x00\x00\x08\x00\x00\x00\x00".to_vec()),
+        ("rw2-magic", b"II\x55\x00\x08\x00\x00\x00\x00\x00\x00\x00".to_vec()),
+        ("mrw-magic", b"\x00MRM\x00\x00\x00\x00".to_vec()),
+        ("x3f-magic", b"FOVb\x00\x00\x00\x00".to_vec()),
+        ("crw-magic", b"II\x1a\x00\x00\x00HEAPCCDR".to_vec()),
+    ] {
+        assert_both_raw(label, &bytes);
+    }
+    assert!(has_camera_raw_signature(b"MMOR\x00\x00\x00\x08"));
+
+    assert_both_raw("subifd-32", &build_subifd_array_boundary(32));
+    assert_both_inconclusive("subifd-33", &build_subifd_array_boundary(33));
+    assert_both_raw("depth-4", &build_nested_subifd_boundary(4));
+    assert_both_inconclusive("depth-5", &build_nested_subifd_boundary(5));
+    assert_both_raw("chain-64", &build_subifd_chain_boundary(64));
+    assert_both_inconclusive("chain-65", &build_subifd_chain_boundary(65));
+    let big51 = build_bigtiff_walk_budget_boundary(51);
+    assert_both_raw("bigtiff-51-children", &big51);
+    assert_both_inconclusive("bigtiff-52-children", &build_bigtiff_walk_budget_boundary(52));
+    assert_both_raw("entries-1024", &build_entry_limit_boundary(1024));
+    assert_both_inconclusive("entries-1025", &build_entry_limit_boundary(1025));
+
+    for preview in [false, true] {
+        let mut big51_reader = std::io::BufReader::new(CountingReader {
+            inner: Cursor::new(&big51),
+            reads: 0,
+            seeks: 0,
+            bytes: 0,
+            max_chunk: None,
+            fail_on_offset: None,
+            cancel_on_read: None,
+        });
+        let err = if preview {
+            read_photo_preview(&mut big51_reader, limits, 512, &cancel).err()
+        } else {
+            read_photo(&mut big51_reader, limits).err()
+        };
+        assert_eq!(err.as_deref(), Some(CAMERA_RAW_UNSUPPORTED), "big51 preview={preview}");
+        let big51_bytes = big51_reader.into_inner().bytes;
+        assert!(big51_bytes <= (1 << 20) + 16_384, "bigtiff-51 preview={preview} transferred too many bytes: {big51_bytes}");
+    }
+
+    let (single_child_cfa, child_offset) = {
+        let mut t = TiffBuilder::new(false, false);
+        let strip = t.push_data(&[90u8; 8]);
+        let mut entries = t.gray4x2_entries(strip, true);
+        let child_pos = t.buf.len() as u64 + 16_384;
+        entries.push(t.subifd_entry(&[child_pos]));
+        entries.sort_by_key(|e| e.0);
+        let root = t.push_ifd(&entries, 0);
+        t.patch_first_ifd(root);
+        t.buf.resize(child_pos as usize, 0);
+        assert_eq!(cfa_ifd(&mut t, 32803, 0), child_pos);
+        (t.into_vec(), child_pos)
+    };
+    for preview in [false, true] {
+        let reader = CountingReader {
+            inner: Cursor::new(&single_child_cfa),
+            reads: 0,
+            seeks: 0,
+            bytes: 0,
+            max_chunk: None,
+            fail_on_offset: Some(child_offset),
+            cancel_on_read: None,
+        };
+        let err = if preview {
+            read_photo_preview(std::io::BufReader::new(reader), limits, 512, &cancel).err()
+        } else {
+            read_photo(std::io::BufReader::new(reader), limits).err()
+        }
+        .unwrap_or_else(|| panic!("io error on child preview={preview} must not open 4x2"));
+        assert!(err.contains("injected read failure"), "preview={preview}: {err}");
+    }
+
+    for pages in [2, 70] {
+        let multi = build_plain_multipage_tiff(pages);
+        assert!(read_photo(Cursor::new(&multi), limits).unwrap_err().contains("Multi-page TIFF"), "pages={pages}");
+        assert!(read_photo_preview(Cursor::new(&multi), limits, 512, &cancel).unwrap_err().contains("Multi-page TIFF"), "pages={pages}");
+    }
+
+    let rendered_rgb_cfa = build_rendered_rgb_with_cfa_metadata();
+    assert_eq!(read_photo(Cursor::new(&rendered_rgb_cfa), limits).unwrap().extent, [4, 2]);
+    assert_eq!(read_photo_preview(Cursor::new(&rendered_rgb_cfa), limits, 512, &cancel).unwrap().extent, [4, 2]);
+
+    let cr2_strip_with_thumb_subifd = {
+        let mut t = TiffBuilder::new(false, false);
+        let strip = t.push_data(b"CR\x02\x00\x00\x00\x00\x00");
+        assert_eq!(strip, 8);
+        let root_pos = 16u64;
+        let thumb_pos = root_pos + 2 + 9 * 12 + 4;
+        let mut entries = t.gray4x2_entries(strip, false);
+        entries.push(t.subifd_entry(&[thumb_pos]));
+        entries.sort_by_key(|e| e.0);
+        let root = t.push_ifd(&entries, 0);
+        assert_eq!(root, root_pos);
+        let thumb_entries = t.gray4x2_entries(strip, true);
+        let thumb = t.push_ifd(&thumb_entries, 0);
+        assert_eq!(thumb, thumb_pos);
+        t.patch_first_ifd(root);
+        let thumb_bytes = t.u32_bytes(thumb as u32);
+        t.buf[12..16].copy_from_slice(&thumb_bytes);
+        t.into_vec()
+    };
+    assert_eq!(read_photo(Cursor::new(&cr2_strip_with_thumb_subifd), limits).unwrap().extent, [4, 2]);
+    assert_eq!(read_photo_preview(Cursor::new(&cr2_strip_with_thumb_subifd), limits, 512, &cancel).unwrap().extent, [4, 2]);
+
+    let bad_dng_shape = {
+        let mut t = TiffBuilder::new(false, false);
+        let strip = t.push_data(&[90u8; 8]);
+        let mut entries = t.gray4x2_entries(strip, false);
+        entries.push((0xC612, 3, 1, t.inline_u16(0)));
+        let root = t.push_ifd(&entries, 0);
+        t.patch_first_ifd(root);
+        t.into_vec()
+    };
+    assert_eq!(read_photo(Cursor::new(&bad_dng_shape), limits).unwrap().extent, [4, 2]);
+
+    let self_loop = {
+        let mut t = TiffBuilder::new(false, false);
+        let strip = t.push_data(&[90u8; 8]);
+        let root_pos = t.buf.len() as u64;
+        let mut entries = t.gray4x2_entries(strip, false);
+        entries.push((0x014A, 13, 1, t.inline_offset(root_pos)));
+        let root = t.push_ifd(&entries, 0);
+        assert_eq!(root, root_pos);
+        t.patch_first_ifd(root);
+        t.into_vec()
+    };
+    assert_eq!(read_photo(Cursor::new(&self_loop), limits).unwrap().extent, [4, 2]);
+
+    let storm = build_duplicate_subifd_storm();
+    let mut reader = std::io::BufReader::new(CountingReader {
+        inner: Cursor::new(&storm),
+        reads: 0,
+        seeks: 0,
+        bytes: 0,
+        max_chunk: None,
+        fail_on_offset: None,
+        cancel_on_read: None,
+    });
+    assert_eq!(read_photo(&mut reader, limits).err().as_deref(), Some(TIFF_STRUCTURE_UNVERIFIED));
+    let inner = reader.into_inner();
+    assert!(inner.reads <= 16 && inner.seeks <= 16 && inner.bytes <= 64 * 1024,
+        "storm work not bounded: reads={} seeks={} bytes={}", inner.reads, inner.seeks, inner.bytes);
+
+    for preview in [false, true] {
+        let cancel_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut reader = std::io::BufReader::new(CountingReader {
+            inner: Cursor::new(&storm),
+            reads: 0,
+            seeks: 0,
+            bytes: 0,
+            max_chunk: Some(64),
+            fail_on_offset: None,
+            cancel_on_read: Some((4, std::sync::Arc::clone(&cancel_flag))),
+        });
+        let err = if preview {
+            read_photo_preview(&mut reader, limits, 512, &cancel_flag).err()
+        } else {
+            read_photo_detailed_with_cancel(&mut reader, limits, &cancel_flag).err()
+        };
+        assert_eq!(err.as_deref(), Some("Image operation cancelled"), "short-read cancel preview={preview}");
+        let reads = reader.into_inner().reads;
+        assert!(reads <= 6, "short-read cancel preview={preview} took {reads} reads");
+    }
+
+    let chain64 = build_subifd_chain_boundary(64);
+    let mut chain_reader = std::io::BufReader::new(CountingReader {
+        inner: Cursor::new(&chain64),
+        reads: 0,
+        seeks: 0,
+        bytes: 0,
+        max_chunk: None,
+        fail_on_offset: None,
+        cancel_on_read: None,
+    });
+    assert_eq!(read_photo(&mut chain_reader, limits).unwrap_err(), CAMERA_RAW_UNSUPPORTED);
+    let chain_inner = chain_reader.into_inner();
+    assert!(chain_inner.reads <= 4 && chain_inner.seeks <= 4,
+        "64-dir chain did too much I/O: reads={} seeks={} bytes={}",
+        chain_inner.reads, chain_inner.seeks, chain_inner.bytes);
+}

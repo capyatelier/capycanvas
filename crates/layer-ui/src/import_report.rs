@@ -57,6 +57,12 @@ pub fn psd_import_error_message_id(error: &str) -> Option<MessageId> {
             Some(MessageId::DOCUMENTS_IMPORT_ERROR_UNSUPPORTED_COLOR_PROFILE)
         }
         PSD_ERROR_WORKER_UNAVAILABLE => Some(MessageId::DOCUMENTS_IMPORT_ERROR_WORKER_UNAVAILABLE),
+        layer_color::photo::CAMERA_RAW_UNSUPPORTED => {
+            Some(MessageId::DOCUMENTS_IMPORT_ERROR_CAMERA_RAW)
+        }
+        layer_color::photo::TIFF_STRUCTURE_UNVERIFIED => {
+            Some(MessageId::DOCUMENTS_IMPORT_ERROR_TIFF_UNVERIFIED)
+        }
         _ => None,
     }
 }
@@ -1402,5 +1408,28 @@ mod tests {
         };
         let note_view = format_layer_import_note(1, &note, &en).unwrap();
         assert_eq!(note_view.summary, "Tone effect wasn’t converted.");
+    }
+
+    #[test]
+    fn camera_raw_and_tiff_unverified_codes_localize_and_reject_untrimmed_input() {
+        let en = Localizer::shared(UiLanguage::English);
+        let ja = Localizer::shared(UiLanguage::Japanese);
+        for (code, id, english) in [
+            (
+                layer_color::photo::CAMERA_RAW_UNSUPPORTED,
+                MessageId::DOCUMENTS_IMPORT_ERROR_CAMERA_RAW,
+                "Capy Canvas can't open camera RAW photos. Export a JPEG, PNG or TIFF from your photo app first.",
+            ),
+            (
+                layer_color::photo::TIFF_STRUCTURE_UNVERIFIED,
+                MessageId::DOCUMENTS_IMPORT_ERROR_TIFF_UNVERIFIED,
+                "Capy Canvas can't open this TIFF. Export it again as a PNG or a single-page TIFF.",
+            ),
+        ] {
+            assert_eq!(refusal_message(code), Some(id));
+            assert_eq!(refusal_message(&format!("{code}\n")), None);
+            assert_eq!(localize_psd_error(code.into(), &en), english);
+            assert_eq!(localize_psd_error(code.into(), &ja), ja.text(id).as_ref());
+        }
     }
 }
