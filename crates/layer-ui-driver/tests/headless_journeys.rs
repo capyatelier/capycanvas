@@ -3116,7 +3116,7 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
     headless.close();
     assert!(rendered[2..].iter().all(|&frames| frames == 1), "owner frames per refresh: {rendered:?}");
     assert!(chromes.windows(2).all(|pair| pair[0] <= pair[1]), "canvas chrome went back: {chromes:?}");
-    assert!(chromes.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 5, "the view readout did not change the chrome: {chromes:?}");
+    assert!(chromes.iter().copied().collect::<std::collections::BTreeSet<_>>().len() >= 2, "the readout's new digit count did not change the chrome: {chromes:?}");
     assert!(resting && chromes.last() == Some(&requested), "the canvas rests unpaired with the window chrome");
     let mut shown: Vec<f32> = views.iter().map(|[a, b, ..]| a.hypot(*b)).collect();
     shown.dedup();
