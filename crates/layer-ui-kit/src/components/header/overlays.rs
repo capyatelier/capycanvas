@@ -499,6 +499,16 @@ pub struct PageDialog<'a, I, K> {
     pub stack: Option<(ctk::StackTransition, ctk::PageSwipe)>,
 }
 
+pub const FLOATING_TOGGLE_BAR_HEIGHT: f32 = 32.0;
+
+pub struct FloatingToggleBar<'a, I> {
+    pub toggle: FormPart<I>,
+    pub label: &'a str,
+    pub active: bool,
+    pub status: Option<&'a str>,
+    pub action: Option<(FormPart<I>, &'a str)>,
+}
+
 pub struct FloatingTitlePicker<'a, I> {
     pub item: FormPart<I>,
     pub icon: &'static str,
@@ -535,6 +545,7 @@ pub struct FloatingPanel<'a, I, K> {
     pub slider_key: fn(u64) -> K,
     pub scrollbars: &'a ctk::ScrollbarReveal,
     pub pad: Option<FloatingPad>,
+    pub toggle_bar: Option<FloatingToggleBar<'a, I>>,
     pub motion: DialogMotion,
     pub page: DialogPage,
     pub stack: Option<(DialogPage, ctk::StackTransition, ctk::PageSwipe)>,
@@ -544,6 +555,7 @@ pub struct FloatingPanel<'a, I, K> {
 pub struct FloatingBodyMount<'a, O, A, I> {
     controls: &'a mut ChromeMount<O, OverlayPart<A, I>>,
     dialog: NodeId,
+    toggle_folded: bool,
 }
 
 impl<O: Copy, A, I: Hash> FloatingBodyMount<'_, O, A, I> {
@@ -594,7 +606,23 @@ impl<I, K> FloatingPanel<'_, I, K> {
         DialogFrame { area: bounds, width: bounds.width, align: DialogAlign::Fill, inset, gap }
     }
 
-    pub fn pad_rect(theme: &CapyTheme, bounds: Rect) -> Rect {
+    const PAD_CHROME_HEIGHT: f32 = layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT + 11.0;
+    const TOGGLE_FOLD_BODY_MIN: f32 = 120.0;
+
+    pub fn pad_fits_in(theme: &CapyTheme, bounds: Rect, has_toggle_bar: bool) -> bool {
+        let body_height = (bounds.height - Self::brush_header_height(theme)).max(0.0);
+        let min_after_pad = if has_toggle_bar {
+            Self::TOGGLE_FOLD_BODY_MIN + FLOATING_TOGGLE_BAR_HEIGHT + 1.0
+        } else {
+            Self::TOGGLE_FOLD_BODY_MIN
+        };
+        body_height >= Self::PAD_CHROME_HEIGHT + min_after_pad
+    }
+
+    pub fn pad_rect(theme: &CapyTheme, bounds: Rect, has_toggle_bar: bool) -> Rect {
+        if !Self::pad_fits_in(theme, bounds, has_toggle_bar) {
+            return Rect::ZERO;
+        }
         let top = Self::brush_header_height(theme);
         Rect::new(bounds.x + 12.0, bounds.y + top, (bounds.width - 24.0).max(0.0), layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT)
     }
@@ -621,6 +649,7 @@ impl<I, K> FloatingPanel<'_, I, K> {
         let full_bleed = self.is_full_bleed();
         let pad_extra = if full_bleed {
             self.pad.as_ref().map_or(1.0, |_| layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT + 11.0)
+                + self.toggle_bar.as_ref().map_or(0.0, |_| FLOATING_TOGGLE_BAR_HEIGHT + 1.0)
         } else {
             0.0
         };
@@ -653,12 +682,13 @@ struct PaneForms<'p, 'a, I, K> {
     rows: Option<ctk::ListMotion>,
     rail_scroll: Option<(&'p ScrollView, &'p K)>,
     strip: Option<(&'p ScrollView, &'p K)>,
+    toggle_bar: Option<&'p FloatingToggleBar<'a, I>>,
 }
 
 impl<'p, 'a, I, K> PaneForms<'p, 'a, I, K> {
     fn of_page(page: &'p PageDialog<'a, I, K>, dialog: NodeId) -> Self {
         Self { side: page.side.as_ref().map(|side| &side.form), rail: None, form: &page.form, scroll: page.scroll, pool: page.pool, scroll_key: &page.scroll_key,
-            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None }
+            slider_key: page.slider_key, scrollbars: page.scrollbars, parent: dialog, stacked: false, style: page.style, form_style: page.style, page: Some(page.page), rows: None, rail_scroll: None, strip: None, toggle_bar: None }
     }
 }
 
@@ -966,11 +996,23 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     } else {
         None
     };
-    let lead = leading.map_or(0.0, |(_, height)| height + if brush_panel { 16.0 } else { gap });
+    let toggle_h = page.toggle_bar.as_ref().map_or(0.0, |_| FLOATING_TOGGLE_BAR_HEIGHT + 1.0);
+    let lead = toggle_h + leading.map_or(0.0, |(_, height)| height + if brush_panel { 16.0 } else { gap });
     let height = lead + col_pad_top + page.form.height(ctx, theme, form_width, form_style) + col_pad_bottom;
     let target = controls.hit(OverlayPart::DialogBody(page.scroll.key()));
     let rail_target = page.rail_scroll.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
     let strip = page.strip.map(|(view, key)| (view, key, controls.hit(OverlayPart::DialogBody(view.key()))));
+    let scroll_toggle = page.toggle_bar.map(|bar| {
+        let toggle_overlay = OverlayPart::Form(bar.toggle);
+        let toggle_node = toggle_overlay.node().expect("toggle bar switch has a node");
+        let toggle_hit = controls.hit(toggle_overlay);
+        let action = bar.action.map(|(part, label)| {
+            let overlay = OverlayPart::Form(part);
+            let node = overlay.node().expect("toggle bar action has a node");
+            (controls.hit(overlay), node, label)
+        });
+        (bar, toggle_hit, toggle_node, action)
+    });
     let mut bind = |part: FormPart<I>, tip: &str| {
         let part = OverlayPart::Form(part);
         let node = part.node().expect("form parts have nodes");
@@ -1011,11 +1053,16 @@ fn paint_page_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Cl
     let area = DialogScrollArea { pool: page.pool, key: page.scroll_key.clone(), class: CapyClass, viewport: content, content_height: height,
         scrollbars: page.scrollbars };
     let scrolled = |ctx: &mut PaintCtx<'_, LocalHit, O>| page.scroll.paint(ctx, theme, area, target, |ctx, rect| {
+        if let Some((bar, toggle_hit, toggle_node, action)) = scroll_toggle {
+            let bar_rect = Rect::new(rect.x, rect.y, rect.width, FLOATING_TOGGLE_BAR_HEIGHT);
+            paint_floating_toggle_bar_mounted(ctx, owner, page.parent, theme, bar_rect, bar, toggle_hit, toggle_node, action);
+            ctx.declare(Rect::new(rect.x, bar_rect.max_y(), rect.width, 1.0)).fill(theme.palette.sidebar_border).finish();
+        }
         if let Some((side, height)) = leading {
             let (lx, ly, lw) = if brush_panel {
-                (rect.x + chip_inset, rect.y + 8.0, (rect.width - 2.0 * chip_inset).max(0.0))
+                (rect.x + chip_inset, rect.y + toggle_h + 8.0, (rect.width - 2.0 * chip_inset).max(0.0))
             } else {
-                (rect.x, rect.y, rect.width)
+                (rect.x, rect.y + toggle_h, rect.width)
             };
             let top = Rect::new(lx, ly, lw, height);
             let mut begin_strip = |ctx: &mut PaintCtx<'_, LocalHit, O>, viewport: Rect, content_w: f32| {
@@ -1138,6 +1185,86 @@ fn paint_dialog_body<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
 }
 
 
+fn paint_floating_toggle_bar<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    controls: &mut ChromeMount<O, OverlayPart<A, I>>,
+    dialog: NodeId,
+    theme: &CapyTheme,
+    rect: Rect,
+    bar: &FloatingToggleBar<'_, I>,
+) {
+    let toggle_overlay = OverlayPart::Form(bar.toggle);
+    let toggle_node = toggle_overlay.node().expect("toggle bar switch has a node");
+    let toggle_hit = controls.hit(toggle_overlay);
+    let action = bar.action.map(|(part, label)| {
+        let overlay = OverlayPart::Form(part);
+        let node = overlay.node().expect("toggle bar action has a node");
+        (controls.hit(overlay), node, label)
+    });
+    paint_floating_toggle_bar_mounted(ctx, controls.owner, dialog, theme, rect, bar, toggle_hit, toggle_node, action);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn paint_floating_toggle_bar_mounted<O: Copy + Eq + std::hash::Hash, I>(
+    ctx: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    dialog: NodeId,
+    theme: &CapyTheme,
+    rect: Rect,
+    bar: &FloatingToggleBar<'_, I>,
+    toggle_hit: LocalHit,
+    toggle_node: NodeId,
+    action: Option<(LocalHit, NodeId, &str)>,
+) {
+    let m = &theme.metrics;
+    let pad_x = 12.0;
+    let inner = Rect::new(rect.x + pad_x, rect.y, (rect.width - 2.0 * pad_x).max(0.0), rect.height);
+    let mut right = inner.max_x();
+    let caption = m.typography.caption;
+    if let Some((hit, node, action_label)) = action {
+        let btn_w = (ctx.measure_text(action_label, caption, None).width.ceil() + 14.0).clamp(44.0, (inner.width * 0.35).max(44.0));
+        let btn_h = (rect.height - 8.0).clamp(20.0, 24.0);
+        let btn_rect = Rect::new(right - btn_w, rect.y + ((rect.height - btn_h) * 0.5).round(), btn_w, btn_h);
+        let state = ctk::paint::MountedButton { hit, node, enabled: true }
+            .bind(ctx, owner, btn_rect, ctk::paint::ButtonParent::Node(dialog), || ctk::a11y::action_button(action_label, btn_rect));
+        ctk::Button::new(CapyButton::Standard, btn_rect).label(action_label).state(state).paint(ctx, theme);
+        right = btn_rect.x - 6.0;
+    }
+    let switch_w = m.prop_toggle_width;
+    let switch_h = m.prop_toggle_height;
+    let label_style = m.typography.body;
+    let label_w = ctx.measure_text(bar.label, label_style, None).width.ceil();
+    let toggle_w = (switch_w + 8.0 + label_w).min((right - inner.x).max(0.0));
+    let toggle_rect = Rect::new(inner.x, rect.y, toggle_w, rect.height);
+    let state = ctk::paint::MountedButton { hit: toggle_hit, node: toggle_node, enabled: true }
+        .bind(ctx, owner, toggle_rect, ctk::paint::ButtonParent::Node(dialog), || {
+            let mut a11y = ctk::a11y::labeled_node(Role::Switch, "", bar.label, Some(toggle_rect));
+            a11y.set_toggled(ctk::a11y::toggled(bar.active));
+            a11y
+        });
+    let switch_rect = Rect::new(inner.x, rect.y + ((rect.height - switch_h) * 0.5).round(), switch_w, switch_h);
+    ctk::ToggleSwitch { class: crate::CapyToggle::Panel, rect: switch_rect, on: bar.active, state }.paint(ctx, theme);
+    let text_x = switch_rect.max_x() + 8.0;
+    let text_rect = Rect::new(text_x, rect.y + ((rect.height - label_style.line_height) * 0.5).round(), (toggle_rect.max_x() - text_x).max(0.0), label_style.line_height);
+    ctx.declare(text_rect)
+        .text(bar.label, label_style, theme.palette.text, ctk_scene::TextAlign::Start)
+        .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+        .max_lines(Some(1))
+        .finish();
+    if let Some(status) = bar.status {
+        let status_x = toggle_rect.max_x() + 8.0;
+        let status_w = (right - status_x).max(0.0);
+        if status_w > 12.0 {
+            let status_rect = Rect::new(status_x, rect.y + ((rect.height - caption.line_height) * 0.5).round(), status_w, caption.line_height);
+            ctx.declare(status_rect)
+                .text(status, caption, theme.palette.secondary_text, ctk_scene::TextAlign::End)
+                .text_truncate(ctk_scene::TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+        }
+    }
+}
+
 fn paint_floating_pad<O>(ctx: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, area: Rect, pad: &FloatingPad) {
     let m = &theme.metrics;
     ctx.declare(area).radii(ctk_scene::Radii::uniform(m.form.pad_radius)).fill(theme.palette.brush_pad_fill)
@@ -1159,8 +1286,13 @@ pub fn mount_floating_panel<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Ha
         slider_key: panel.slider_key, scrollbars: panel.scrollbars, parent: dialog, stacked: panel.narrow, style: FormStyle::Panel, form_style: panel.form_style,
         page: Some(panel.page), rows: Some(m.motion.list()),
         rail_scroll: panel.rail_scroll.as_ref().map(|(view, key)| (*view, key)),
-        strip: panel.strip.as_ref().map(|(view, key)| (*view, key)) };
-    mount_floating_panel_with_body(out, owner, mount, theme, viewport, panel, |ctx, body_mount, content, style| {
+        strip: panel.strip.as_ref().map(|(view, key)| (*view, key)),
+        toggle_bar: None };
+    mount_floating_panel_inner(out, owner, mount, theme, viewport, panel, true, |ctx, body_mount, content, style| {
+        let mut pane = pane;
+        if body_mount.toggle_folded {
+            pane.toggle_bar = panel.toggle_bar.as_ref();
+        }
         paint_page_body(ctx, body_mount.controls, &pane, content, loc, theme, style, missing_images);
     })
 }
@@ -1173,6 +1305,23 @@ pub fn mount_floating_panel_with_body<O: Copy + Eq + std::hash::Hash, A, I: Copy
     theme: &CapyTheme,
     viewport: [f32; 2],
     panel: &FloatingPanel<'_, I, K>,
+    body: F,
+) -> ctk::PartTable<OverlayPart<A, I>>
+where
+    F: FnOnce(&mut PaintCtx<'_, LocalHit, O>, &mut FloatingBodyMount<'_, O, A, I>, Rect, &DialogStyle),
+{
+    mount_floating_panel_inner(out, owner, mount, theme, viewport, panel, false, body)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn mount_floating_panel_inner<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: Clone + Eq + Hash, F>(
+    out: &mut PaintCtx<'_, LocalHit, O>,
+    owner: O,
+    mount: MountId,
+    theme: &CapyTheme,
+    viewport: [f32; 2],
+    panel: &FloatingPanel<'_, I, K>,
+    allow_fold_toggle: bool,
     body: F,
 ) -> ctk::PartTable<OverlayPart<A, I>>
 where
@@ -1227,8 +1376,18 @@ where
         scrim: controls.hit(OverlayPart::DialogScrim), card: controls.hit(OverlayPart::DialogCard), owner, motion: panel.motion,
     }.paint(out, theme, |ctx, style, slot, rect| match slot {
         DialogSlot::Header => {
-            if !full_bleed && let Some(pad) = &panel.pad {
-                paint_floating_pad(ctx, theme, FloatingPanel::<I, K>::pad_rect(theme, panel.bounds), pad);
+            if !full_bleed
+                && let Some(pad) = panel
+                    .pad
+                    .as_ref()
+                    .filter(|_| FloatingPanel::<I, K>::pad_fits_in(theme, panel.bounds, panel.toggle_bar.is_some()))
+            {
+                paint_floating_pad(
+                    ctx,
+                    theme,
+                    FloatingPanel::<I, K>::pad_rect(theme, panel.bounds, panel.toggle_bar.is_some()),
+                    pad,
+                );
             }
             let full = Rect::new(rect.x, rect.y, rect.width, header_height);
             ctx.hit_unconditional(full, grip);
@@ -1373,8 +1532,10 @@ where
         }
         DialogSlot::Body => {
             let paint_inner = |ctx: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>, body_rect: Rect, style: &DialogStyle, body: &mut Option<F>| {
-                let content_rect = if full_bleed {
-                    if let Some(pad) = &panel.pad {
+                let show_pad = panel.pad.is_some()
+                    && FloatingPanel::<I, K>::pad_fits_in(theme, panel.bounds, panel.toggle_bar.is_some());
+                let after_pad = if full_bleed {
+                    if let Some(pad) = panel.pad.as_ref().filter(|_| show_pad) {
                         let pad_area = Rect::new(body_rect.x + 12.0, body_rect.y, (body_rect.width - 24.0).max(0.0), layer_ui::BRUSH_SETTINGS_STRIP_HEIGHT);
                         paint_floating_pad(ctx, theme, pad_area, pad);
                         let rule_y = pad_area.max_y() + 10.0;
@@ -1387,8 +1548,31 @@ where
                 } else {
                     body_rect
                 };
+                let min_pin_height = if allow_fold_toggle {
+                    FloatingPanel::<I, K>::TOGGLE_FOLD_BODY_MIN + FLOATING_TOGGLE_BAR_HEIGHT + 1.0
+                } else {
+                    FLOATING_TOGGLE_BAR_HEIGHT + 1.0
+                };
+                let pin_toggle = panel.toggle_bar.is_some()
+                    && (after_pad.height >= min_pin_height
+                        || (allow_fold_toggle
+                            && after_pad.height >= FLOATING_TOGGLE_BAR_HEIGHT + 1.0
+                            && after_pad.height < FloatingPanel::<I, K>::TOGGLE_FOLD_BODY_MIN));
+                let content_rect = if pin_toggle && let Some(bar) = panel.toggle_bar.as_ref() {
+                    let bar_rect = Rect::new(after_pad.x, after_pad.y, after_pad.width, FLOATING_TOGGLE_BAR_HEIGHT);
+                    paint_floating_toggle_bar(ctx, controls, dialog, theme, bar_rect, bar);
+                    let rule_y = bar_rect.max_y();
+                    ctx.declare(Rect::new(after_pad.x, rule_y, after_pad.width, 1.0)).fill(theme.palette.sidebar_border).finish();
+                    Rect::new(after_pad.x, rule_y + 1.0, after_pad.width, (after_pad.max_y() - rule_y - 1.0).max(0.0))
+                } else {
+                    after_pad
+                };
                 if let Some(paint_body) = body.take() {
-                    let mut body_mount = FloatingBodyMount { controls, dialog };
+                    let mut body_mount = FloatingBodyMount {
+                        controls,
+                        dialog,
+                        toggle_folded: panel.toggle_bar.is_some() && !pin_toggle,
+                    };
                     paint_body(ctx, &mut body_mount, content_rect, style);
                 }
             };

@@ -298,7 +298,7 @@ fn liquify_reset_rejects_a_stale_zero_amount_adjustment() {
 }
 
 fn amount_contact(s: &mut UiSession<Recorder>, phase: ContactPhase, value: Option<f32>) {
-    s.dispatch(UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value, gesture_id: 0 }).unwrap();
 }
 
 fn published_revisions(s: &UiSession<Recorder>, target: SourceTarget) -> (u64, u64) {
@@ -415,7 +415,7 @@ fn liquify_stale_contact_events_do_not_edit_without_a_down() {
     let artwork = s.engine.document().artwork.clone();
     let checkpoint = s.engine.checkpoint();
     for phase in [ContactPhase::Move, ContactPhase::Up] {
-        s.dispatch(UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value: Some(0.4) }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "liquify_amount".into(), phase, value: Some(0.4), gesture_id: 0 }).unwrap();
     }
     assert_eq!(s.engine.document().artwork, artwork);
     assert_eq!(s.engine.checkpoint(), checkpoint);
@@ -452,7 +452,7 @@ fn liquify_contact_rejects_changed_target_or_alpha_lock() {
         let target = s.engine.document().working.target.unwrap();
         let raster = s.engine.document().target_raster(target).unwrap().identity();
         let checkpoint = s.engine.checkpoint();
-        let _ = s.dispatch(UiAction::ToolSettingContact { id: "liquify_amount".into(), phase: ContactPhase::Up, value: None });
+        let _ = s.dispatch(UiAction::ToolSettingContact { id: "liquify_amount".into(), phase: ContactPhase::Up, value: None, gesture_id: 0 });
         assert_eq!(s.engine.document().target_raster(target).unwrap().identity(), raster);
         assert_eq!(s.engine.checkpoint(), checkpoint);
         s.refresh_tools();
@@ -541,7 +541,7 @@ fn stale_toolbar_cancel_preserves_a_new_liquify_contact() {
     assert!(s.dispatch(UiAction::ToolbarEdit {
         context: old,
         action: Box::new(UiAction::ToolSettingContact {
-            id: "liquify_amount".into(), phase: ContactPhase::Cancel, value: None,
+            id: "liquify_amount".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0,
         }),
     }).is_ok());
     let adjustment = s.operation.liquify.as_ref().unwrap();
@@ -551,7 +551,7 @@ fn stale_toolbar_cancel_preserves_a_new_liquify_contact() {
     s.dispatch(UiAction::ToolbarEdit {
         context: current,
         action: Box::new(UiAction::ToolSettingContact {
-            id: "liquify_amount".into(), phase: ContactPhase::Up, value: None,
+            id: "liquify_amount".into(), phase: ContactPhase::Up, value: None, gesture_id: 0,
         }),
     }).unwrap();
     assert!(!s.liquify_preview_active());

@@ -161,14 +161,14 @@ fn phone_sliders_scrub_the_brush_and_stretch_over_two_tiles() {
     let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
     phone.now += 1_000_000;
     let down: Vec<_> = phone.host.touch_event(1, ContactPhase::Down, start, phone.viewport, phone.now).into_ui_actions().collect();
-    assert!(down.contains(&UiAction::Phone { action: PhoneAction::Slider { control: PhoneLayout::SLIDERS[0], phase: ContactPhase::Down } }), "{down:?}");
+    assert!(down.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Down, .. } } if *control == PhoneLayout::SLIDERS[0])), "{down:?}");
     let before = phone.session.state().brush.diameter;
     let far = [size.x + size.width, start[1] + 2. * layout.tile];
     phone.now += 16_000_000;
     let moved: Vec<_> = phone.host.touch_event(1, ContactPhase::Move, far, phone.viewport, phone.now).into_ui_actions().collect();
     phone.now += 16_000_000;
     let up: Vec<_> = phone.host.touch_event(1, ContactPhase::Up, far, phone.viewport, phone.now).into_ui_actions().collect();
-    assert!(up.contains(&UiAction::Phone { action: PhoneAction::Slider { control: PhoneLayout::SLIDERS[0], phase: ContactPhase::Up } }), "{up:?}");
+    assert!(up.iter().any(|a| matches!(a, UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Up, .. } } if *control == PhoneLayout::SLIDERS[0])), "{up:?}");
     phone.apply(down.into_iter().chain(moved).chain(up));
     let after = phone.session.state().brush.diameter;
     assert!(after > before, "dragging right and two tiles away grows the brush: {before} -> {after}");
@@ -1126,4 +1126,139 @@ fn typed_brush_size_above_slider_max_works_on_phone_drawer_and_brush_settings() 
     let up = touch(&mut phone, ContactPhase::Up, end, 16_000_000);
     phone.apply(down.into_iter().chain(moved).chain(up));
     assert_eq!(phone.session.state().brush.diameter, 2048.0);
+}
+
+#[test]
+fn edit_last_stroke_phone_hides_preview_strip_and_slider_emits_contact_phases() {
+    let mut phone = Phone::new(PHONES[0], iphone_portrait());
+    phone.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    phone.publish();
+    phone.settle();
+
+    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+    phone.now += 500_000_000;
+    phone.publish();
+    phone.settle();
+    let theme = layer_ui_kit::CapyTheme::from_palette(
+        &phone.snap.settings.palette_for(layer_ui::Theme::Light),
+        false,
+    );
+    assert!(
+        crate::brush_settings::pad_size(Some(&phone.snap), phone.scale, &theme).is_some(),
+        "phone Brush Settings shows preview strip while Edit last stroke is OFF"
+    );
+
+    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }).unwrap();
+    phone.now += 500_000_000;
+    phone.publish();
+    assert!(
+        crate::brush_settings::pad_size(Some(&phone.snap), phone.scale, &theme).is_none(),
+        "phone Brush Settings hides preview strip while Edit last stroke is ON"
+    );
+
+    phone.session.dispatch(UiAction::BrushSettings { action: layer_ui::BrushSettingsAction::Close }).unwrap();
+    phone.now += 500_000_000;
+    phone.publish();
+    phone.settle();
+
+    let size = phone.layout().size;
+    let start = [size.x + size.width * 0.5, size.y + size.height * 0.5];
+    let end = [start[0] + 60.0, start[1]];
+    let mut phases = Vec::new();
+    let up_actions: Vec<_> = touch(&mut phone, ContactPhase::Down, start, 1_000_000)
+        .into_iter()
+        .chain(touch(&mut phone, ContactPhase::Move, end, 16_000_000))
+        .chain(touch(&mut phone, ContactPhase::Up, end, 16_000_000))
+        .collect();
+    for a in &up_actions {
+        if let UiAction::ToolbarEdit { action, .. } = a
+            && let UiAction::ToolSettingContact { id, phase, gesture_id, .. } = action.as_ref()
+            && id == "size"
+        {
+            phases.push((*phase, *gesture_id));
+        }
+    }
+    assert!(phases.iter().any(|(p, _)| *p == ContactPhase::Down), "{phases:?}");
+    assert!(phases.iter().any(|(p, _)| *p == ContactPhase::Move), "{phases:?}");
+    assert!(phases.iter().any(|(p, _)| *p == ContactPhase::Up), "{phases:?}");
+    let gid = phases[0].1;
+    assert_ne!(gid, 0);
+    assert!(phases.iter().all(|(_, g)| *g == gid));
+    let before_up_diameter = phone.session.state().brush.diameter;
+    phone.apply(up_actions);
+    assert_ne!(phone.session.state().brush.diameter, before_up_diameter);
+
+    phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }).unwrap();
+    phone.now += 500_000_000;
+    phone.publish();
+    phone.settle();
+    let origin_diameter = phone.session.state().brush.diameter;
+    let checkpoint_before_cancel = phone.session.engine().checkpoint();
+    let cancel_actions: Vec<_> = touch(&mut phone, ContactPhase::Down, start, 1_000_000)
+        .into_iter()
+        .chain(touch(&mut phone, ContactPhase::Move, end, 16_000_000))
+        .chain(touch(&mut phone, ContactPhase::Cancel, end, 16_000_000))
+        .collect();
+    assert!(cancel_actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, .. } if id == "size"))), "{cancel_actions:?}");
+    phone.apply(cancel_actions);
+    assert_eq!(phone.session.state().brush.diameter, origin_diameter);
+    assert!(!phone.session.engine().live_edit_settle_pending());
+    assert_eq!(phone.session.engine().checkpoint(), checkpoint_before_cancel);
+}
+
+#[test]
+fn edit_last_stroke_short_phone_sheets_collapse_pad_and_keep_switch_clickable() {
+    for viewport in [[390.0, 360.0], [390.0, 185.0]] {
+        let mut phone = Phone::new(viewport, ctk::WindowInsets::default());
+        phone.session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+        phone.session.dispatch(UiAction::Invoke { command: layer_ui::CommandId::EditBrush }).unwrap();
+        phone.now += 500_000_000;
+        phone.publish();
+        phone.settle();
+
+        let view = phone.snap.brush_settings.as_ref().expect("phone brush settings open");
+        assert!(view.bounds.height <= 165.0, "expected short sheet for {viewport:?}, got {}", view.bounds.height);
+        let theme = layer_ui_kit::CapyTheme::from_palette(
+            &phone.snap.settings.palette_for(layer_ui::Theme::Light),
+            false,
+        );
+        assert!(
+            crate::brush_settings::pad_size(Some(&phone.snap), phone.scale, &theme).is_none(),
+            "short phone sheet ({viewport:?}, h={}) must collapse preview pad before folding switch",
+            view.bounds.height
+        );
+
+        let switch_rect = phone
+            .host
+            .latest_layout()
+            .hits
+            .iter()
+            .find_map(|(rect, hit)| {
+                phone
+                    .host
+                    .latest_layout()
+                    .parts
+                    .with_overlay(*hit, |part| {
+                        matches!(
+                            part,
+                            crate::overlays::OverlayPart::Form(layer_ui_kit::components::form::FormPart {
+                                item: crate::dialogs::DialogItem::Brush(crate::brush_settings::BrushItem::EditLastStroke),
+                                target: layer_ui_kit::components::form::FormTarget::Activate,
+                            })
+                        )
+                    })
+                    .unwrap_or(false)
+                    .then_some(*rect)
+            })
+            .unwrap_or_else(|| panic!("Edit last stroke switch must mount on short sheet {viewport:?} (h={})", view.bounds.height));
+        assert!(switch_rect.width > 0.0 && switch_rect.height > 0.0);
+        let center = [switch_rect.x + switch_rect.width * 0.5, switch_rect.y + switch_rect.height * 0.5];
+        let actions = phone.tap(center);
+        assert!(
+            actions.iter().any(|a| matches!(a, UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke })),
+            "tapping switch on short phone sheet {viewport:?} must invoke EditLastStroke: {actions:?}"
+        );
+        phone.apply(actions);
+        assert!(phone.session.command(layer_ui::CommandId::EditLastStroke).selected);
+    }
 }

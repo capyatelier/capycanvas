@@ -1384,6 +1384,49 @@ impl<'a> ToolSettingsList<'a> {
         self.rows.iter().fold(0., |top, row| self.row_extent(row, top).1)
     }
 
+    pub fn split_pinned_footer(
+        &self,
+        viewport: Rect,
+    ) -> (Self, Rect, Option<(usize, &'a ToolPanelRow, Rect)>) {
+        if self.height() <= viewport.height {
+            return (Self::new(self.rows, self.width, self.gap), viewport, None);
+        }
+        let Some(footer_row) = self.rows.last().filter(|row| {
+            matches!(
+                row,
+                ToolPanelRow::Buttons {
+                    row: layer_ui::ToolActionRow::Brush,
+                    ..
+                }
+            )
+        }) else {
+            return (Self::new(self.rows, self.width, self.gap), viewport, None);
+        };
+        let footer_h = tool_row_height(footer_row, viewport.width, self.gap);
+        let reserved = footer_h + self.gap;
+        if viewport.height <= reserved + tsm::CHECK_HEIGHT {
+            return (Self::new(self.rows, self.width, self.gap), viewport, None);
+        }
+        let scroll_rect = Rect::new(
+            viewport.x,
+            viewport.y,
+            viewport.width,
+            viewport.height - reserved,
+        );
+        let footer_rect = Rect::new(
+            viewport.x,
+            scroll_rect.y + scroll_rect.height + self.gap,
+            viewport.width,
+            footer_h,
+        );
+        let split = self.rows.len() - 1;
+        (
+            Self::new(&self.rows[..split], scroll_rect.width, self.gap),
+            scroll_rect,
+            Some((split, footer_row, footer_rect)),
+        )
+    }
+
     pub fn fields(&self, viewport: Rect, scroll: f32, m: &CapyMetrics, mut visit: impl FnMut(usize, Rect, ToolField<'a>)) {
         const OVERSCAN: f32 = 80.;
         let mut top = 0.;

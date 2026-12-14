@@ -70,6 +70,60 @@ fn contact_key(event: &PenEvent) -> (u64, u64) {
     (event.device_id, event.sequence)
 }
 
+fn detaches_live_edit(action: &UiAction, live_enabled: bool) -> bool {
+    match action {
+        UiAction::ToolbarEdit { action, .. } | UiAction::CanvasBarEdit { action, .. } => {
+            detaches_live_edit(action, live_enabled)
+        }
+        action if held_actions::selects_tool(action) => true,
+        UiAction::BrushLibrary {
+            action: BrushLibraryAction::OpenBrush { .. }
+                | BrushLibraryAction::DeleteBrushes { .. }
+                | BrushLibraryAction::DeleteSet { .. }
+                | BrushLibraryAction::ConfirmRestoreBackupSheet
+                | BrushLibraryAction::CommitRestoreBackup { .. }
+                | BrushLibraryAction::RestoreBuiltinLayout,
+        } => true,
+        UiAction::BrushSettings {
+            action: BrushSettingsAction::Duplicate
+                | BrushSettingsAction::SaveAsNew
+                | BrushSettingsAction::Delete
+                | BrushSettingsAction::Menu {
+                    action: crate::brush_settings::BrushMenuAction::Edit
+                        | crate::brush_settings::BrushMenuAction::Duplicate
+                        | crate::brush_settings::BrushMenuAction::SaveAsNew
+                        | crate::brush_settings::BrushMenuAction::Rename
+                        | crate::brush_settings::BrushMenuAction::Delete,
+                    ..
+                },
+        } => true,
+        UiAction::BrushSettings {
+            action: BrushSettingsAction::ResetAll
+                | BrushSettingsAction::Menu {
+                    action: crate::brush_settings::BrushMenuAction::Reset,
+                    ..
+                }
+                | BrushSettingsAction::ResetSetting { .. }
+                | BrushSettingsAction::Undo
+                | BrushSettingsAction::Redo
+                | BrushSettingsAction::SetColor { .. }
+                | BrushSettingsAction::SetPenCurve { .. }
+                | BrushSettingsAction::UseSharedCurve { .. }
+                | BrushSettingsAction::SetPenAmount { .. }
+                | BrushSettingsAction::AddPenBinding { .. }
+                | BrushSettingsAction::RemovePenBinding { .. }
+                | BrushSettingsAction::SetTipShape { .. }
+                | BrushSettingsAction::SelectTipImage { .. }
+                | BrushSettingsAction::ToggleTipImage { .. }
+                | BrushSettingsAction::SetTipOrder { .. }
+                | BrushSettingsAction::SelectTextureImage { .. }
+                | BrushSettingsAction::SetType { .. },
+        } => !live_enabled,
+        action if configures_brush(action) => !live_enabled,
+        _ => false,
+    }
+}
+
 fn configures_brush(action: &UiAction) -> bool {
     match action {
         UiAction::ToolbarEdit { action, .. } => configures_brush(action),
@@ -509,7 +563,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.paint_ready_for(self.paints_second_tip(self.selected_stroke_tool()))
     }
     fn contact_paint_ready(&self, event: &PenEvent) -> bool {
-        self.paint_ready_for(self.paints_second_tip(self.contact_stroke_tool(event)))
+        !self.engine.live_edit_settle_pending()
+            && self.paint_ready_for(self.paints_second_tip(self.contact_stroke_tool(event)))
     }
     fn paint_ready_for(&self, second_tip: bool) -> bool {
         if self.brush_assets_pending(second_tip) {
@@ -589,6 +644,8 @@ impl<R: CanvasRenderer> UiSession<R> {
     fn deferrable(&self, action: &UiAction) -> bool {
         if self.mode_apply_pending() && matches!(mode_command(action), Some(CommandId::CancelTransform | CommandId::ResetTransform | CommandId::Undo)) { return false; }
         let configures_brush = configures_brush(action);
+        let detaches_live = self.engine.live_edit_settle_pending()
+            && detaches_live_edit(action, self.edit_last_stroke.enabled);
         let waits_workspace = matches!(
             action,
             UiAction::WorkspaceManager { command }
@@ -599,8 +656,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                 && !(self.deferred_contact() == Some(true) && held_actions::selects_tool(action))
                 && !edits_layers(action))
             || self.state.document_file.close_ready
-            || matches!(action, UiAction::Invoke { command } if Self::command_without_document(*command) || NAVIGATOR_COMMANDS.contains(command) || matches!(command, CommandId::FitCanvas | CommandId::ActualPixels))
-            || !(configures_brush || held_actions::selects_tool(action) || waits_workspace || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
+            || matches!(action, UiAction::Invoke { command } if Self::command_without_document(*command) || NAVIGATOR_COMMANDS.contains(command) || matches!(command, CommandId::FitCanvas | CommandId::ActualPixels | CommandId::EditLastStroke))
+            || !(configures_brush || held_actions::selects_tool(action) || detaches_live || waits_workspace || matches!(action, UiAction::Invoke { .. } | UiAction::FileDrop { .. } | UiAction::Selection { .. }
                 | UiAction::Layer { .. } | UiAction::SelectLayer { .. }
                 | UiAction::SetLayerVisibility { .. } | UiAction::SetLayerOpacity { .. }
                 | UiAction::Effect { .. } | UiAction::FilterPicker { .. }
@@ -608,7 +665,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 | UiAction::FrequencySeparation { .. } | UiAction::SimplifyPaths { .. } | UiAction::ChooseSnappedShape { .. } | UiAction::Tonal { .. }
                 | UiAction::TransformReference { .. } | UiAction::ToolbarEdit { .. }
                 | UiAction::CanvasBarEdit { .. })))
-            && !(self.deferred_edits.is_empty() && configures_brush && !self.fill_waits_for_commit())
+            && !(self.deferred_edits.is_empty() && configures_brush && !detaches_live && !self.fill_waits_for_commit())
     }
     pub(super) fn provisional_history_state(&self) -> (bool, bool, layer_render::StampDisplay) {
         let (recent, pending) = self.engine.stamp_display_chain();
@@ -712,6 +769,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             || ((self.engine.has_pending_input() || self.engine.has_active_stroke())
                 && !self.finger.withdrawn && !held_actions::selects_tool(action) && !configures_brush(action))
             || (history && self.engine.history_waits_for_wet())
+            || (self.engine.live_edit_settle_pending() && detaches_live_edit(action, self.edit_last_stroke.enabled))
             || (self.file_boundary_pending() && !held_actions::selects_tool(action) && !configures_brush(action))
     }
     pub fn defers(&self, action: &UiAction) -> bool {
@@ -752,9 +810,11 @@ impl<R: CanvasRenderer> UiSession<R> {
             && !matches!(&edit.input, EditInput::Action(action) if configures_transform(action) || configures_brush(action) || held_actions::selects_tool(action))
             && !matches!(&edit.input, EditInput::Pen { event, .. } if event.flags.contains(layer_engine::SampleFlags::CORRECTION))) || self.files.pending.is_some()
             || matches!(&edit.input,EditInput::Action(_)) && self.fill_waits_for_commit()
-            || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && !self.contact_paint_ready(event) || self.contact_waits_for_raster_backing(event))
+            || matches!(&edit.input, EditInput::Pen { event, .. } if starts_contact(event) && (self.engine.live_edit_settle_pending() || !self.contact_paint_ready(event)) || self.contact_waits_for_raster_backing(event))
             || edit.capture.is_some_and(|(capture, _)| self.engine.wet_capture(capture).is_none())
             || matches!(&edit.input, EditInput::Action(UiAction::Invoke { command: CommandId::Undo | CommandId::Redo }) if self.engine.history_waits_for_wet())
+            || (self.engine.live_edit_settle_pending()
+                && matches!(&edit.input, EditInput::Action(action) if detaches_live_edit(action, self.edit_last_stroke.enabled)))
             || (matches!(&edit.input, EditInput::Action(action) if !configures_brush(action))
                 && (self.pen_contact || self.painted_selections.busy() || self.region_tools.publishing_edit()
                     || self.input_pending || self.engine.has_pending_input() || self.engine.has_active_stroke()))

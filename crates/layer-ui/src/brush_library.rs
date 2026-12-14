@@ -772,12 +772,22 @@ pub struct BrushValuesDelta {
 
 impl BrushValuesDelta {
     pub fn diff(before: &BrushValues, after: &BrushValues) -> Self {
-        Self::diff_with_coalescing(before, after, None)
+        Self::diff_with_options(before, after, None, false)
     }
 
     pub fn diff_with_coalescing(before: &BrushValues, after: &BrushValues, coalescing: Option<&str>) -> Self {
+        Self::diff_with_options(before, after, coalescing, false)
+    }
+
+    pub fn diff_with_options(
+        before: &BrushValues,
+        after: &BrushValues,
+        coalescing: Option<&str>,
+        include_working: bool,
+    ) -> Self {
         let overrides = BrushFieldChanges::diff(&before.overrides, &after.overrides, |k| {
-            !crate::tool_settings::is_working_setting(k)
+            include_working
+                || !crate::tool_settings::is_working_setting(k)
                 || coalescing == Some(k.as_str())
                 || crate::tool_settings::supersedes(k)
                     .is_some_and(|prev| before.overrides.settings.contains_key(prev) != after.overrides.settings.contains_key(prev))
@@ -1931,6 +1941,7 @@ pub(crate) struct CommittedBrushStep {
     pub forget_bookmarks: Vec<u32>,
     pub before_active: Option<u32>,
     pub fallback_active: Option<u32>,
+    pub values_delta: Option<BrushValuesDelta>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2066,7 +2077,18 @@ impl BrushWindowHistory {
     }
 
     pub fn record_values_step(&mut self, preset: u32, before: BrushValues, after: BrushValues, label: String) -> Option<u64> {
-        let delta = BrushValuesDelta::diff(&before, &after);
+        self.record_values_step_with_working(preset, before, after, label, false)
+    }
+
+    pub fn record_values_step_with_working(
+        &mut self,
+        preset: u32,
+        before: BrushValues,
+        after: BrushValues,
+        label: String,
+        include_working: bool,
+    ) -> Option<u64> {
+        let delta = BrushValuesDelta::diff_with_options(&before, &after, None, include_working);
         self.seen.insert(preset, after);
         if delta.is_empty() { return None; }
         self.last_coalesce = None;
@@ -2143,9 +2165,12 @@ impl BrushWindowHistory {
         let mut entry = self.in_flight.remove(pos)?.entry;
         self.last_coalesce = None;
         let committed = match &mut entry.kind {
-            BrushHistoryKind::Values { preset, .. } => {
+            BrushHistoryKind::Values { preset, delta } => {
                 self.seen.insert(*preset, current.values(*preset));
-                CommittedBrushStep::default()
+                CommittedBrushStep {
+                    values_delta: Some((**delta).clone()),
+                    ..CommittedBrushStep::default()
+                }
             }
             BrushHistoryKind::Patch { patch, deleted_bookmarks, before_active, fallback_active, .. } => {
                 if redo {
@@ -2165,6 +2190,7 @@ impl BrushWindowHistory {
                     forget_bookmarks: if redo { deleted_bookmarks.iter().map(|(id, _)| *id).collect() } else { Vec::new() },
                     before_active: Some(*before_active),
                     fallback_active: *fallback_active,
+                    values_delta: None,
                 }
             }
         };

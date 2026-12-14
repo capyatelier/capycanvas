@@ -2235,6 +2235,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.append_vector_points_overlay(segments);
         self.append_crop_overlay(segments);
         self.append_clone_overlay(segments);
+        self.append_last_stroke_overlay(segments);
         let transform = self.document_to_logical();
         let mut path = |points: &[Point], closed: bool, affine: layer_core::Affine| {
             let mut distance = 0.;

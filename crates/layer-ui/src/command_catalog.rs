@@ -353,6 +353,9 @@ fn entry(
         UiAction::Invoke {
             command: CommandId::FrequencySeparation,
         } => Some(MessageId::COMMANDS_ALIAS_FREQUENCY_SEPARATION),
+        UiAction::Invoke {
+            command: CommandId::EditLastStroke,
+        } => Some(MessageId::COMMANDS_ALIAS_EDIT_LAST_STROKE),
         _ => None,
     };
     let english = Localizer::shared(UiLanguage::English);
@@ -494,6 +497,7 @@ fn action_description(action: &UiAction, l: &Localizer) -> String {
             FrequencySeparation => l.text(MessageId::COMMANDS_HELP_FREQUENCY_SEPARATION).to_string(),
             ColorMixOklab | ColorMixLinear | ColorMixClassic | ColorMixPaint => l.text(MessageId::COMMANDS_HELP_COLOR_MIX_OKLAB).to_string(),
             TaperAuto | TaperOff | TaperFixed | TaperProportional => l.text(MessageId::COMMANDS_HELP_TAPER).to_string(),
+            EditLastStroke => l.text(MessageId::COMMANDS_HELP_EDIT_LAST_STROKE).to_string(),
             _ => String::new(),
         },
         UiAction::CycleTool { .. } => l.text(MessageId::COMMANDS_CYCLE_THROUGH_TOOLS_IN_THIS_FAMILY).to_string(),
@@ -1289,6 +1293,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             C::CloneResetOffset => l.text(MessageId::COMMANDS_CHOOSE_A_RETOUCHING_TOOL_FIRST),
             C::ZoomIn => l.text(MessageId::COMMANDS_ALREADY_AT_THE_MAXIMUM_ZOOM),
             C::ZoomOut => l.text(MessageId::COMMANDS_ALREADY_AT_THE_MINIMUM_ZOOM),
+            C::EditLastStroke => l.text(MessageId::BRUSH_SETTINGS_CHOOSE_BRUSH),
             _ if self.operation.active() => self.operation_refusal(),
             _ if self.state.document_file.busy => l.text(MessageId::COMMANDS_WAIT_FOR_THE_CURRENT_FILE_OPERATION),
             _ if locked => l.text(MessageId::COMMANDS_THE_ACTIVE_LAYER_IS_LOCKED),

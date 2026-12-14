@@ -1131,7 +1131,7 @@ impl<App: CtkApp> ModelApp for UiLoop<App> {
     type Msg = UiMsg<App::Snapshot, App::Query>;
 
     fn handle(&mut self, batch: Batch<Self::Msg>, _: &mut Inbox<Self::Msg>) -> ControlFlow<()> {
-        for msg in batch.queued {
+        for msg in batch.before_input.into_iter().chain(batch.queued) {
             self.process(msg);
         }
         self.flow

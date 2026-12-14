@@ -48,9 +48,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 extra_regions |= crate::regions::COMMANDS;
             }
             BrushSettingsAction::Close => {
+                self.cancel_active_live_slider();
+                self.cancel_active_live_curve();
                 self.brush_settings = None;
                 self.refresh_commands();
                 extra_regions |= crate::regions::COMMANDS;
+            }
+            BrushSettingsAction::ShowLastStroke => {
+                return Ok(self.show_last_stroke()?);
             }
             BrushSettingsAction::Section { section } => {
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
@@ -154,28 +159,33 @@ impl<R: CanvasRenderer> UiSession<R> {
                 if id == "secondary_color" {
                     if self.try_mutate_session(|m| m.tools.reset_color(preset, &id))? {
                         self.select_brush(preset)?;
+                        self.on_live_brush_secondary_color_edited();
                     }
                 } else if let Some((target, order)) = brush_settings::TipTarget::for_setting(&id) {
                     if !order {
                         if self.mutate_session(|m| m.tools.reset_tip(preset, target))? {
                             self.brush_history.break_coalescing();
                             self.select_brush(preset)?;
+                            self.on_live_brush_tip_edited(target);
                         }
                     } else if let brush_settings::SavedBrushTip::Images { assets, .. } = self.tools.tip_of(preset, target)? {
                         let order = self.tools.own_tip(preset, target).and_then(brush_settings::SavedBrushTip::order).unwrap_or_default();
                         self.try_mutate_session(|m| m.tools.set_tip(preset, target, brush_settings::SavedBrushTip::Images { assets, order }))?;
                         self.brush_history.break_coalescing();
                         self.select_brush(preset)?;
+                        self.on_live_brush_tip_edited(target);
                     }
                 } else if id == "texture" {
                     if self.mutate_session(|m| m.tools.reset_texture(preset))? {
                         self.brush_history.break_coalescing();
                         self.select_brush(preset)?;
+                        self.on_live_brush_texture_edited();
                     }
                 } else if id == "brush_type" {
                     if self.try_mutate_session(|m| m.tools.reset_brush_type(preset))? {
                         self.brush_history.break_coalescing();
                         self.select_brush(preset)?;
+                        self.on_live_brush_replaced();
                     }
                 } else {
                     let defaults = self.tools.type_defaults(preset)?;
@@ -211,7 +221,10 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.brush_history.break_coalescing();
                         if edits.is_empty() { self.select_brush(preset)?; }
                     }
-                    self.edit_brush(edits)?;
+                    self.edit_brush_with_curve_reset(
+                        edits,
+                        if curves_reset { curve_keys } else { Vec::new() },
+                    )?;
                 }
                 self.observe_brush_values(preset);
             }
@@ -242,6 +255,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, preset);
                     self.record_brush_values_edit(preset, before, label);
                     self.select_brush(preset)?;
+                    self.on_live_brush_replaced();
                 }
             }
             BrushSettingsAction::Duplicate | BrushSettingsAction::SaveAsNew => {
@@ -276,7 +290,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                         if self.mutate_session(|m| m.tools.clear_changes(id))? {
                             let label = self.brush_step_name(MessageId::BRUSH_LIBRARY_STEP_RESET, id);
                             self.record_brush_values_edit(id, before, label);
-                            if id == self.state.brush.preset { self.select_brush(id)?; } else { self.refresh_tools(); }
+                            if id == self.state.brush.preset {
+                                self.select_brush(id)?;
+                                self.on_live_brush_replaced();
+                            } else {
+                                self.refresh_tools();
+                            }
                         }
                     }
                     brush_settings::BrushMenuAction::Delete => {
@@ -304,10 +323,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.try_mutate_session(|m| m.tools.set_color(preset, &id, color))?;
                 self.observe_brush_values(preset);
                 self.select_brush(preset)?;
+                self.on_live_brush_secondary_color_edited();
             }
             BrushSettingsAction::SetPenCurve { key, points } => {
                 let preset = self.state.brush.preset;
                 let input = key.input();
+                let next_points = points.clone();
                 self.try_mutate_session(|m| m.tools.set_curve(preset, key, points))?;
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
@@ -316,6 +337,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     session.curve_epoch = session.curve_epoch.wrapping_add(1);
                 }
                 self.select_brush(preset)?;
+                self.on_live_brush_curve_edited(key, next_points, false, 0);
             }
             BrushSettingsAction::SetPenAmount { setting, input, amount } => {
                 let id = tool_settings::dynamic_id_for(&setting, input)
@@ -373,8 +395,11 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }
                 let session = self.brush_settings.as_mut().ok_or("Brush Settings is closed")?;
                 session.curve_choice.insert(input, key);
-                session.curve_drag = None;
-                session.curve_epoch = session.curve_epoch.wrapping_add(1);
+                self.cancel_active_live_curve();
+                if let Some(session) = self.brush_settings.as_mut() {
+                    session.curve_drag = None;
+                    session.curve_epoch = session.curve_epoch.wrapping_add(1);
+                }
                 self.reconfigure_active_brush()?;
             }
             BrushSettingsAction::UseSharedCurve { key } => {
@@ -389,6 +414,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.brush_history.break_coalescing();
                     self.observe_brush_values(preset);
                     self.select_brush(preset)?;
+                    self.on_live_brush_curves_reset(vec![key]);
                 }
             }
             BrushSettingsAction::OpenPenDynamics { .. } => {}
@@ -468,6 +494,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.brush_history.break_coalescing();
                 self.observe_brush_values(preset);
                 self.select_brush(preset)?;
+                self.on_live_brush_texture_edited();
             }
             BrushSettingsAction::ImportTexture => {
                 let preset = self.state.brush.preset;
@@ -488,6 +515,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                     self.brush_history.break_coalescing();
                     self.observe_brush_values(preset);
                     self.select_brush(preset)?;
+                    self.on_live_brush_replaced();
                     let after = self.engine.configured_brush().clone();
                     let dropped = brush_settings::dropped_settings_for_type(
                         self.state.brush.base,
@@ -506,7 +534,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             session.undo_focus = true;
         }
         if refresh { self.refresh_brush_settings(); }
-        Ok(self.changed(crate::regions::BRUSH | extra_regions, false))
+        Ok(self.changed(crate::regions::BRUSH | extra_regions, self.edit_last_stroke.enabled))
     }
 
     pub fn check_brush_name(&self, id: u32, name: &str) -> Result<(), String> {
@@ -918,6 +946,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.brush_history.break_coalescing();
         self.observe_brush_values(preset);
         self.select_brush(preset)?;
+        self.on_live_brush_tip_edited(target);
         Ok(())
     }
 
@@ -942,6 +971,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.record_brush_values_edit(preset, before, label);
         if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.reconfigure_active_brush()?;
+            self.on_live_brush_tip_edited(target);
         } else {
             self.refresh_tools();
         }
@@ -1159,19 +1189,46 @@ impl<R: CanvasRenderer> UiSession<R> {
             crate::CurveEditorAction::Gesture { .. } => unreachable!(),
         }
         if reset {
+            self.edit_last_stroke.active_curve_gesture = None;
             if self.mutate_session(|m| m.tools.reset_curve(preset, key))? {
                 self.observe_brush_values(preset);
                 self.select_brush(preset)?;
+                self.on_live_brush_curves_reset(vec![key]);
             } else {
                 self.reconfigure_active_brush()?;
+                if self.edit_last_stroke.enabled {
+                    self.engine.cancel_live_edit_preview(None);
+                }
                 self.refresh_brush_settings();
             }
         } else if let Some(next_points) = commit_points {
+            self.edit_last_stroke.active_curve_gesture = None;
+            let live_points = next_points.clone();
             self.try_mutate_session(|m| m.tools.set_curve(preset, key, next_points))?;
             self.observe_brush_values(preset);
             self.select_brush(preset)?;
+            self.on_live_brush_curve_edited(key, live_points, false, 0);
         } else if transient_changed {
             self.reconfigure_active_brush()?;
+            if let Some(live_points) = self
+                .brush_settings
+                .as_ref()
+                .and_then(|s| s.curve_drag.as_ref())
+                .filter(|d| d.preset == preset && d.key == key)
+                .map(|d| d.live_points.clone())
+            {
+                let gid = if let Some(gid) = self.edit_last_stroke.active_curve_gesture {
+                    gid
+                } else {
+                    let gid = self.edit_last_stroke.alloc_gesture_id();
+                    self.edit_last_stroke.active_curve_gesture = Some(gid);
+                    gid
+                };
+                self.on_live_brush_curve_edited(key, live_points, true, gid);
+            } else if self.edit_last_stroke.enabled {
+                let gid = self.edit_last_stroke.active_curve_gesture.take();
+                self.engine.cancel_live_edit_preview(gid);
+            }
             self.refresh_brush_settings();
         } else {
             self.refresh_brush_settings();
@@ -1369,6 +1426,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             view.redo_tooltip = library.redo_tooltip.clone();
             view.highlighted_brush = session_ref.highlight_brush;
             view.library = Some(Arc::new(library));
+            if brush_available && self.state.command_available(CommandId::EditLastStroke) {
+                view.edit_last_stroke = Some(self.edit_last_stroke_bar(Some(bounds)));
+            }
             self.state.brush_settings = Some(view);
             return;
         }
@@ -1527,6 +1587,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         let mut view = brush_settings::view(input, session, &self.brush_history, &self.state.localization);
         if session.library_sheet.is_some() {
             view.library = Some(Arc::new(self.build_brush_library_view(session)));
+        }
+        if self.state.command_available(CommandId::EditLastStroke) {
+            view.edit_last_stroke = Some(self.edit_last_stroke_bar(Some(bounds)));
         }
         self.state.brush_settings = Some(view);
     }

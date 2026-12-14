@@ -1023,10 +1023,18 @@ fn panel_uses_brush_swatches(panel: Panel) -> bool {
     matches!(panel, Panel::Brushes | Panel::Tools | Panel::Toolbar | Panel::Commands | Panel::CustomToolbar(_))
 }
 
+pub(crate) fn alloc_slider_gesture_id() -> u64 {
+    const PANEL_GESTURE_PREFIX: u64 = 0x03 << 56;
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let seq = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) & 0x00ff_ffff_ffff_ffff;
+    PANEL_GESTURE_PREFIX | seq.max(1)
+}
+
 pub fn handle_slider_group_pointer(
     sliders: &mut AppSliderGroup, event: &PointerEvent,
     part: Option<&PanelPart>, hit_rect: Rect, ctx: &mut PanelEventCtx<'_>,
 ) -> Option<Update<AppIntent>> {
+    let gesture_id = sliders.gesture_id_for_event(event, alloc_slider_gesture_id);
     let slider_hit = match part {
         Some(PanelPart::Slider { id, track_offset, vertical, numeric, value, .. }) => Some(SliderHit {
             id, track: track_offset.translate(hit_rect.x, hit_rect.y),
@@ -1040,20 +1048,48 @@ pub fn handle_slider_group_pointer(
         _ => None,
     };
     sliders.handle_pointer(event, slider_hit, || ctx.alloc_action_seq(), |n, value, pos| n.resolve_position(f64::from(value), pos) as f32,
-        |id, phase, val| slider_msg(id, pointer_to_contact(phase), val))
+        |id, phase, val| slider_msg_with_gesture(id, pointer_to_contact(phase), val, gesture_id))
 }
 pub fn cancel_slider_group(sliders: &mut AppSliderGroup) -> Update<AppIntent> {
-    sliders.cancel(|id, val| slider_msg(id, ContactPhase::Cancel, val))
+    let gesture_id = sliders.gesture_id();
+    sliders.cancel(|id, val| slider_msg_with_gesture(id, ContactPhase::Cancel, val, gesture_id))
 }
 pub(crate) struct NumericPanelControls {
     panel: Panel,
     secondary: Option<MountId>,
     pub state: ctk::NumericControlsState<SliderId, layer_ui_kit::components::number_row::NumericControlPolicy>,
     pub revision: u64,
+    active_gesture: Option<(SliderId, u64)>,
 }
 impl NumericPanelControls {
     pub fn new(panel: Panel, secondary: Option<MountId>) -> Self {
-        Self { panel, secondary, state: ctk::NumericControlsState::new(), revision: 0 }
+        Self { panel, secondary, state: ctk::NumericControlsState::new(), revision: 0, active_gesture: None }
+    }
+
+    fn gesture_id_for(&mut self, id: &SliderId, phase: ContactPhase) -> u64 {
+        match phase {
+            ContactPhase::Down => {
+                let gid = alloc_slider_gesture_id();
+                self.active_gesture = Some((id.clone(), gid));
+                gid
+            }
+            ContactPhase::Move => match &self.active_gesture {
+                Some((active, gid)) if active == id => *gid,
+                _ => {
+                    let gid = alloc_slider_gesture_id();
+                    self.active_gesture = Some((id.clone(), gid));
+                    gid
+                }
+            },
+            ContactPhase::Up | ContactPhase::Cancel => match &self.active_gesture {
+                Some((active, gid)) if active == id => {
+                    let gid = *gid;
+                    self.active_gesture = None;
+                    gid
+                }
+                _ => 0,
+            },
+        }
     }
 
     fn scoped(panel: Panel, secondary: Option<MountId>, id: &SliderId, input: bool) -> NodeId {
@@ -1076,7 +1112,9 @@ impl NumericPanelControls {
             NumericControlAction::FocusEdit(id) => Update::ignored().with_focus(Self::scoped(panel, secondary, &id, true)),
             NumericControlAction::ClearFocus => Update::ignored().with_focus(crate::a11y::DRAWING_CANVAS_NODE_ID),
             NumericControlAction::SetValue { id, value, phase, commit } => {
-                let msg = slider_msg(&id, pointer_to_contact(phase), value);
+                let contact = pointer_to_contact(phase);
+                let gid = self.gesture_id_for(&id, contact);
+                let msg = slider_msg_with_gesture(&id, contact, value, gid);
                 sliders.set_value(id, value, commit.then(&mut alloc_seq), msg)
             }
             NumericControlAction::DirectValue { id, value } => {
@@ -1175,7 +1213,7 @@ impl PanelPart {
     }
 }
 
-fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
+pub(crate) fn pointer_to_contact(phase: PointerPhase) -> ContactPhase {
     match phase {
         PointerPhase::Down => ContactPhase::Down, PointerPhase::Move => ContactPhase::Move,
         PointerPhase::Up => ContactPhase::Up, _ => ContactPhase::Cancel,
@@ -1190,18 +1228,23 @@ fn slider_direct_msg(id: &SliderId, value: f32) -> AppIntent {
     }
 }
 pub fn slider_msg(id: &SliderId, phase: ContactPhase, value: f32) -> AppIntent {
+    slider_msg_with_gesture(id, phase, value, 0)
+}
+pub fn slider_msg_with_gesture(id: &SliderId, phase: ContactPhase, value: f32, gesture_id: u64) -> AppIntent {
     let gesture = |a| AppIntent::from(UiAction::Effect {
         action: EffectAction::Gesture { phase, action: Box::new(a) },
     });
     match id {
-        SliderId::ToolbarSize(_) => AppIntent::from(UiAction::SetToolSetting { id: "size".into(), value }),
+        SliderId::ToolbarSize(_) => AppIntent::from(UiAction::ToolSettingContact {
+            id: "size".into(), phase, value: Some(value), gesture_id,
+        }),
         SliderId::ToolbarStrength(_) => AppIntent::from(UiAction::SetBrushStrength { value }),
         SliderId::ToolSetting(id) => AppIntent::from(UiAction::ToolSettingContact {
-            id: (*id).into(), phase, value: Some(value),
+            id: (*id).into(), phase, value: Some(value), gesture_id,
         }),
         SliderId::Configuration(layer_ui::PanelControl::LayerOpacity) => AppIntent::from(UiAction::SetLayerOpacity { id: None, opacity: value }),
         SliderId::Configuration(control) => AppIntent::from(UiAction::ToolSettingContact {
-            id: if *control == layer_ui::PanelControl::BrushOpacity { "opacity" } else { "size" }.into(), phase, value: Some(value),
+            id: if *control == layer_ui::PanelControl::BrushOpacity { "opacity" } else { "size" }.into(), phase, value: Some(value), gesture_id,
         }),
         SliderId::LayerOpacity(l) => gesture(EffectAction::LayerOpacity { layer: *l, opacity: value }),
         SliderId::LayerProperty { layer, key } => gesture(EffectAction::Number {

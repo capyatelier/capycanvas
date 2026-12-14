@@ -128,7 +128,9 @@ pub enum ContinuousKey {
     BrushOpacity,
     BrushStrength,
     ToolSetting(String),
-    ToolSettingMove(String),
+    ToolSettingMove(String, u64),
+    ScopedToolSettingMove(u64, u64, u32, Option<u64>, bool, bool, String, u64),
+    BubbleRing(u32),
     Zoom,
     Rotation,
     ColorWheel(std::mem::Discriminant<ColorWheelPart>),
@@ -184,8 +186,27 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
         UiAction::ToolSettingContact {
             id,
             phase: ContactPhase::Move,
+            gesture_id,
             ..
-        } => Some(ContinuousKey::ToolSettingMove(id.clone())),
+        } => Some(ContinuousKey::ToolSettingMove(id.clone(), *gesture_id)),
+        UiAction::ToolbarEdit { context, action } => match action.as_ref() {
+            UiAction::ToolSettingContact {
+                id,
+                phase: ContactPhase::Move,
+                gesture_id,
+                ..
+            } => Some(ContinuousKey::ScopedToolSettingMove(
+                context.generation,
+                context.document,
+                context.brush,
+                context.layer,
+                context.mask,
+                context.operation,
+                id.clone(),
+                *gesture_id,
+            )),
+            _ => None,
+        },
         UiAction::SetZoom { .. } => Some(ContinuousKey::Zoom),
         UiAction::SetRotation { .. } | UiAction::SetRotationFromSlider { .. } => {
             Some(ContinuousKey::Rotation)
@@ -224,6 +245,14 @@ fn continuous_action_key(action: &UiAction) -> Option<ContinuousKey> {
                     ..
                 },
         } => Some(ContinuousKey::BubbleDrag),
+        UiAction::Bubble {
+            action:
+                BubbleAction::Ring {
+                    id,
+                    phase: ContactPhase::Move,
+                    ..
+                },
+        } => Some(ContinuousKey::BubbleRing(*id)),
         UiAction::Navigator {
             phase: ContactPhase::Move,
             ..
@@ -259,6 +288,22 @@ impl ModelMsg for OwnerMsg {
             OwnerMsg::Contact { .. } | OwnerMsg::PenSurfaceContact { .. } | OwnerMsg::Touch(_) | OwnerMsg::Pointer { .. } | OwnerMsg::PointerHover(_) => Route::Input,
             OwnerMsg::Shutdown => Route::Shutdown,
             _ => Route::Queued,
+        }
+    }
+
+    fn splits_input_boundary(&self) -> bool {
+        match self {
+            OwnerMsg::Contact { batch, .. } | OwnerMsg::PenSurfaceContact { batch, .. } => {
+                batch.kind() != content_input::BatchKind::Correction
+                    && batch.samples().iter().any(|s| s.phase == layer_engine::PenPhase::Down)
+            }
+            OwnerMsg::Touch(touches) => touches.iter().any(|t| t.phase == ContactPhase::Down),
+            OwnerMsg::Pointer {
+                phase: ContactPhase::Down,
+                button: PointerButton::Primary,
+                ..
+            } => true,
+            _ => false,
         }
     }
 
@@ -4266,14 +4311,25 @@ impl OwnerLoopState {
     }
 
     fn drain_post_render_batch(&mut self, inbox: &mut Inbox<OwnerMsg>) {
+        if inbox.has_carried() {
+            inbox.wake();
+            return;
+        }
         let mut post_batch = Vec::new();
         while let Some(msg) = inbox.try_recv() {
+            if !matches!(msg.route(), Route::Queued) {
+                inbox.carry(msg);
+                break;
+            }
             match msg {
                 OwnerMsg::DispatchAsync { .. }
                 | OwnerMsg::DispatchProofAsync { .. }
                 | OwnerMsg::Query(_)
                 | OwnerMsg::LocalWork(_) => post_batch.push(msg),
-                other => inbox.carry(other),
+                other => {
+                    inbox.carry(other);
+                    break;
+                }
             }
         }
         for msg in coalesce(post_batch) {
@@ -4303,6 +4359,9 @@ trait TurnHandler {
 }
 
 fn run_turn(handler: &mut impl TurnHandler, batch: Batch<OwnerMsg>, signals: &OwnerSignals) {
+    for msg in batch.before_input {
+        handler.other(msg);
+    }
     let mut input = batch.input.into_iter().peekable();
     while let Some(msg) = input.next() {
         handler.input(msg, input.peek());
@@ -5247,7 +5306,7 @@ mod tests {
         signals.workspace_due();
         signals.push(OwnerSignal::Offered(1));
         let mut recorder = Recorder(Vec::new());
-        run_turn(&mut recorder, Batch { input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
+        run_turn(&mut recorder, Batch { before_input: Vec::new(), input: vec![OwnerMsg::PointerHover(None), OwnerMsg::PointerHover(None)], queued: Vec::new() }, &signals);
         assert_eq!(recorder.0, ["input", "input", "frame", "offered", "workspace"]);
     }
 
@@ -10834,5 +10893,288 @@ mod tests {
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_input_ordering_splits_at_pen_and_mouse_down_and_post_render_stops() {
+        let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
+        owner.turn();
+        owner.dispatch(UiAction::SelectBrush {
+            id: layer_core::DefaultBrushPreset::Paintbrush as u32,
+        });
+        owner.settle(16);
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        owner.settle(64);
+        assert!(owner.session().paint_ready());
+
+        let initial_size = owner.session().engine().configured_brush().diameter;
+        let ctx = owner.session().state().toolbar_context();
+
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Up,
+                    value: Some(40.0),
+                    gesture_id: 1,
+                }),
+            },
+            seq: 1,
+            accepted_ns: 1_000_000,
+        });
+        owner.send(OwnerMsg::Pointer {
+            id: 1,
+            phase: layer_ui::ContactPhase::Down,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [600.0, 400.0],
+            time_ns: 2_000_000,
+        });
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::SetBrushSize { value: 90.0 },
+            seq: 2,
+            accepted_ns: 3_000_000,
+        });
+
+        owner.turn();
+        assert_eq!(owner.session().engine().configured_brush().diameter, 90.0);
+        assert_ne!(initial_size, 40.0);
+        assert_eq!(owner.session().engine().brush().diameter, 40.0);
+
+        owner.send(OwnerMsg::Pointer {
+            id: 1,
+            phase: layer_ui::ContactPhase::Up,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [600.0, 400.0],
+            time_ns: 4_000_000,
+        });
+        owner.settle(32);
+
+        owner.send(OwnerMsg::Pointer {
+            id: 2,
+            phase: layer_ui::ContactPhase::Down,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [620.0, 400.0],
+            time_ns: 5_000_000,
+        });
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: owner.session().state().toolbar_context(),
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Up,
+                    value: Some(25.0),
+                    gesture_id: 2,
+                }),
+            },
+            seq: 3,
+            accepted_ns: 6_000_000,
+        });
+        owner.turn();
+        assert_eq!(owner.session().engine().brush().diameter, 90.0);
+        assert_eq!(owner.session().engine().configured_brush().diameter, 25.0);
+
+        owner.send(OwnerMsg::Pointer {
+            id: 2,
+            phase: layer_ui::ContactPhase::Up,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [620.0, 400.0],
+            time_ns: 7_000_000,
+        });
+        owner.settle(32);
+
+        let device = Arc::new(content_input::InputDevice {
+            id: 7,
+            class: content_input::DeviceClass::Pen,
+            identity: content_input::DeviceIdentity {
+                vendor: Some(1),
+                product: Some(2),
+                name: "Pen".into(),
+                serial: 0,
+                hardware_id: 0,
+                os_key: None,
+            },
+            axes: content_input::Axes::PRESSURE,
+            features: content_input::DeviceFeatures::HOVER,
+            buttons: 1,
+            tilt_frame: content_input::InputDevice::UPRIGHT_TILT,
+        });
+        let info = crate::capy_app::headless_pen_device_info(&device);
+        let mut normalizer = content_input::ContactNormalizer::new();
+        let pen_down_sample = content_input::Sample {
+            position: [640.0, 400.0],
+            pressure: 0.7,
+            tilt: [0.0; 2],
+            twist: 0.0,
+            distance: 0.0,
+            time_ns: 9_000_000,
+            phase: PenPhase::Down,
+            estimate: None,
+        };
+        let pen_meta = content_input::BatchMeta::new(
+            Arc::clone(&device),
+            7,
+            content_input::ToolKind::Pen,
+            content_input::SampleFlags::PRIMARY,
+            9_000_000,
+        );
+        let pen_down_batch = normalizer.normalize_real(pen_meta, &[pen_down_sample]).pop().unwrap();
+        let pen_ctx = owner.session().state().toolbar_context();
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: pen_ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Move,
+                    value: Some(33.0),
+                    gesture_id: 5,
+                }),
+            },
+            seq: 4,
+            accepted_ns: 8_000_000,
+        });
+        owner.send(OwnerMsg::Contact { batch: pen_down_batch, info });
+        owner.send(OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: pen_ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Move,
+                    value: Some(77.0),
+                    gesture_id: 5,
+                }),
+            },
+            seq: 5,
+            accepted_ns: 10_000_000,
+        });
+        owner.turn();
+        assert_eq!(owner.session().engine().brush().diameter, 33.0);
+        assert_eq!(owner.session().engine().configured_brush().diameter, 77.0);
+
+        let moved_same_a = OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Move,
+                    value: Some(12.0),
+                    gesture_id: 9,
+                }),
+            },
+            seq: 10,
+            accepted_ns: 10,
+        };
+        let moved_same_b = OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Move,
+                    value: Some(18.0),
+                    gesture_id: 9,
+                }),
+            },
+            seq: 11,
+            accepted_ns: 11,
+        };
+        let moved_other_gesture = OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::ToolSettingContact {
+                    id: "size".into(),
+                    phase: layer_ui::ContactPhase::Move,
+                    value: Some(24.0),
+                    gesture_id: 10,
+                }),
+            },
+            seq: 12,
+            accepted_ns: 12,
+        };
+        let merged = ctk_runtime::model::coalesce(vec![moved_same_a, moved_same_b, moved_other_gesture]);
+        assert_eq!(merged.len(), 2);
+
+        let curve_a = OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::CurveEditor {
+                    target: layer_ui::CurveEditorTarget::BrushInput {
+                        key: layer_ui::BrushCurveKey::Input(layer_ui::PenInput::Pressure),
+                    },
+                    action: layer_ui::CurveEditorAction::Contact {
+                        epoch: 0,
+                        phase: layer_ui::ContactPhase::Move,
+                        point: [10.0, 10.0],
+                        extent: [100.0, 100.0],
+                    },
+                }),
+            },
+            seq: 20,
+            accepted_ns: 20,
+        };
+        let curve_b = OwnerMsg::DispatchAsync {
+            action: UiAction::ToolbarEdit {
+                context: ctx,
+                action: Box::new(UiAction::CurveEditor {
+                    target: layer_ui::CurveEditorTarget::BrushInput {
+                        key: layer_ui::BrushCurveKey::Input(layer_ui::PenInput::Pressure),
+                    },
+                    action: layer_ui::CurveEditorAction::Contact {
+                        epoch: 0,
+                        phase: layer_ui::ContactPhase::Move,
+                        point: [20.0, 20.0],
+                        extent: [100.0, 100.0],
+                    },
+                }),
+            },
+            seq: 21,
+            accepted_ns: 21,
+        };
+        assert_eq!(ctk_runtime::model::coalesce(vec![curve_a, curve_b]).len(), 2);
+
+        let size_before_post_render = owner.session().engine().configured_brush().diameter;
+        let (tx, rx) = std::sync::mpsc::channel();
+        let mut test_inbox = ctk_runtime::model::Inbox::new(rx, Arc::new(super::fixture::ManualWaker));
+        tx.send(OwnerMsg::DispatchAsync {
+            action: UiAction::SetBrushSize { value: 64.0 },
+            seq: 29,
+            accepted_ns: 19_000_000,
+        })
+        .unwrap();
+        tx.send(OwnerMsg::Pointer {
+            id: 9,
+            phase: layer_ui::ContactPhase::Down,
+            button: layer_ui::PointerButton::Primary,
+            position_physical: [610.0, 410.0],
+            time_ns: 20_000_000,
+        })
+        .unwrap();
+        tx.send(OwnerMsg::DispatchAsync {
+            action: UiAction::SetBrushSize { value: 88.0 },
+            seq: 30,
+            accepted_ns: 21_000_000,
+        })
+        .unwrap();
+        owner.drain_post_render_with(&mut test_inbox);
+        assert_ne!(size_before_post_render, 64.0);
+        assert_eq!(
+            owner.session().engine().configured_brush().diameter,
+            64.0,
+            "drain_post_render_batch must apply queued edits before Pointer Down and stop before the edit after it"
+        );
+        assert!(test_inbox.has_carried());
+
+        tx.send(OwnerMsg::DispatchAsync {
+            action: UiAction::SetBrushSize { value: 96.0 },
+            seq: 31,
+            accepted_ns: 22_000_000,
+        })
+        .unwrap();
+        owner.drain_post_render_with(&mut test_inbox);
+        assert_eq!(
+            owner.session().engine().configured_brush().diameter,
+            64.0,
+            "drain_post_render_batch must return immediately when inbox already has carried messages"
+        );
     }
 }

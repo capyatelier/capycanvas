@@ -3822,21 +3822,21 @@ fn familiar_color_size_and_live_shape_controls_restyle_selected_vector_paths() {
     assert_eq!(stroke_rgb(&path_by(&s, 1)), temp_picked, "temporary eyedropper recolors selection");
 
     let before_size = s.engine.checkpoint();
-    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: 0 } }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 14. }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 22. }).unwrap();
     assert_eq!(s.engine.checkpoint(), before_size, "size scrub previews before committing");
-    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up, gesture_id: 0 } }).unwrap();
     assert_ne!(s.engine.checkpoint(), before_size);
     assert_eq!(path_by(&s, 1).style.strokes().last().unwrap().width, 22.);
     assert_eq!(path_by(&s, 3).style.strokes().last().unwrap().width, 22.);
     invoke(&mut s, CommandId::Undo);
     assert_eq!(s.engine.checkpoint(), before_size, "entire size scrub is one undo step");
 
-    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(12.) }).unwrap();
-    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(18.) }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Down, value: Some(12.), gesture_id: 0 }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Move, value: Some(18.), gesture_id: 0 }).unwrap();
     assert_eq!(s.engine.checkpoint(), before_size, "tool-setting contact previews before committing");
-    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Cancel, value: None }).unwrap();
+    s.dispatch(UiAction::ToolSettingContact { id: "size".into(), phase: ContactPhase::Cancel, value: None, gesture_id: 0 }).unwrap();
     assert_eq!(s.engine.checkpoint(), before_size, "cancelling tool-setting contact leaves width unchanged");
     assert_eq!(path_by(&s, 1).style.strokes().last().unwrap().width, 6.);
     s.dispatch(UiAction::SetBrushSize { value: 15. }).unwrap();

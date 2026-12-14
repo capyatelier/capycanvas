@@ -1655,6 +1655,7 @@ pub struct SliderGroup<Id: Eq + Hash, Meta> {
     accepts: fn(&Id) -> bool,
     precise_hold: bool,
     precision: Option<SliderPrecision>,
+    gesture_id: u64,
 }
 
 impl<Id: Eq + Hash, Meta> Default for SliderGroup<Id, Meta> {
@@ -1665,8 +1666,16 @@ impl<Id: Eq + Hash, Meta> SliderGroup<Id, Meta> {
     fn new() -> Self { Self::with_filter(accept_all_sliders::<Id>) }
 
     pub fn with_filter(accepts: fn(&Id) -> bool) -> Self {
-        Self { controller: SliderController::new(), metas: HashMap::new(), accepts, precise_hold: false, precision: None }
+        Self { controller: SliderController::new(), metas: HashMap::new(), accepts, precise_hold: false, precision: None, gesture_id: 0 }
     }
+
+    pub fn gesture_id_for_event(&mut self, event: &PointerEvent, alloc_id: impl FnOnce() -> u64) -> u64 {
+        if event.phase == PointerPhase::Down {
+            self.gesture_id = alloc_id();
+        }
+        self.gesture_id
+    }
+    pub fn gesture_id(&self) -> u64 { self.gesture_id }
 
     pub fn with_hold_precision(mut self) -> Self {
         self.precise_hold = true;

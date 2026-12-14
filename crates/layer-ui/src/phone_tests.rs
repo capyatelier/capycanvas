@@ -470,7 +470,7 @@ fn document_interaction_admits_only_existing_reports_and_phone_metrics() {
         PhoneAction::InsertTools { before: None }, PhoneAction::MoveTool { tile: 1, before: None },
         PhoneAction::ToolSettings, PhoneAction::Panel { panel: Panel::Layers },
         PhoneAction::Drawing { id: 1, close: false }, PhoneAction::SwapSides,
-        PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down },
+        PhoneAction::Slider { control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: 0 },
     ] {
         let action = UiAction::Phone { action };
         assert!(!action.is_host_report(), "{action:?}");
@@ -659,7 +659,7 @@ fn toolbar_context_change_retires_old_slider_contact_without_mutating_new_brush(
     let control = ToolbarControl::BrushSizeSlider;
     let context = s.state.toolbar_context();
     let size = s.state.brush.diameter;
-    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Down } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Down, gesture_id: 0 } }).unwrap();
     s.dispatch(UiAction::ToolbarEdit { context, action: Box::new(control.slider().unwrap().action(size + 10.0)) }).unwrap();
     assert!(s.state.phone.slider.is_some());
     s.dispatch(UiAction::Invoke { command: CommandId::Eraser }).unwrap();
@@ -667,7 +667,7 @@ fn toolbar_context_change_retires_old_slider_contact_without_mutating_new_brush(
     assert!(s.state.phone.slider.is_none());
     let current = s.state.brush.diameter;
     assert!(s.dispatch(UiAction::ToolbarEdit { context, action: Box::new(control.slider().unwrap().action(size + 20.0)) }).is_err());
-    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Cancel } }).unwrap();
+    s.dispatch(UiAction::Phone { action: PhoneAction::Slider { control, phase: ContactPhase::Cancel, gesture_id: 0 } }).unwrap();
     assert_eq!(s.state.brush.diameter, current);
 }
 
@@ -683,7 +683,7 @@ fn phone_transitions_cancel_chrome_without_recording_layout_or_zen() {
         let slider = if s.phone_layout().is_some() {
             let size = s.state.brush.diameter;
             s.dispatch(UiAction::Phone { action: PhoneAction::Slider {
-                control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down,
+                control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: 0,
             } }).unwrap();
             let context = s.state.toolbar_context();
             s.dispatch(UiAction::ToolbarEdit { context, action: Box::new(
@@ -1085,13 +1085,13 @@ fn phone_runtime_controls_preserve_raw_layout_and_retained_resolution() {
         UiAction::Invoke { command: CommandId::ZenMode },
         UiAction::Phone { action: PhoneAction::Capy },
         UiAction::Phone { action: PhoneAction::Slider {
-            control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down,
+            control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Down, gesture_id: 0,
         } },
         UiAction::ToolbarEdit { context, action: Box::new(
             ToolbarControl::BrushSizeSlider.slider().unwrap().action(43.),
         ) },
         UiAction::Phone { action: PhoneAction::Slider {
-            control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up,
+            control: ToolbarControl::BrushSizeSlider, phase: ContactPhase::Up, gesture_id: 0,
         } },
         UiAction::Phone { action: PhoneAction::Metrics { safe_area: [0.; 4], keyboard: 0., corners: [0.; 4],
             native: [0., 48.], native_counts: [0, 1], insets: [0., 24., 0., 16.], movable: false,

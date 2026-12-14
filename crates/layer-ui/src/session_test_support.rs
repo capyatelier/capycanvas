@@ -24,6 +24,11 @@ pub(crate) struct Recorder {
     pub(crate) stamp_display: layer_render::StampDisplay,
     pub(crate) hold_captures: bool,
     pub(crate) held_publications: Vec<(SourceTarget, layer_core::raster::RasterRevision)>,
+    pub(crate) live_edit_frame: Option<layer_render::LiveEditFrame>,
+    pub(crate) live_edit_outcomes: std::collections::VecDeque<layer_render::LiveEditOutcome>,
+    pub(crate) live_preview_submits: usize,
+    pub(crate) live_settle_submits: usize,
+    pub(crate) refuse_memory: bool,
     pub(crate) refining: bool,
     pub(crate) shader_inputs: usize,
     pub(crate) shader_idle: std::cell::Cell<(bool, bool)>,
@@ -163,7 +168,16 @@ impl CanvasRenderer for Recorder {
     fn prepare_context(&mut self, _document: &Document, _brush: &layer_core::BrushSnapshot, context: layer_render::PreparationContext) { self.contexts.push(context); }
     fn can_submit(&self) -> bool { !self.settling }
     fn submission_turn(&mut self, packet: FramePacket<'_>, _preview: Option<&layer_render::TransformPreview>) -> layer_render::SubmissionTurn<Self::Error> {
-        if self.raster_dependencies_blocked { layer_render::SubmissionTurn::Held } else { layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet)) }
+        if self.refuse_memory {
+            layer_render::SubmissionTurn::Refused(
+                layer_render::Refusal { stroke: packet.operation(), drawn: 0, hits: 0 },
+                BackendError(MEMORY_REFUSAL),
+            )
+        } else if self.raster_dependencies_blocked {
+            layer_render::SubmissionTurn::Held
+        } else {
+            layer_render::SubmissionTurn::Ready(layer_render::ReadySubmission::new(0, packet))
+        }
     }
     fn set_selection_overlay(&mut self, overlay: Option<layer_render::SelectionOverlay>) {self.overlay=overlay;}
     fn document_color(&self) -> layer_core::color::DocumentColor { self.color }
@@ -184,6 +198,12 @@ impl CanvasRenderer for Recorder {
     fn paper_overlay_ready(&self, _paper: &layer_core::paper::PaperBinding) -> bool { !self.paper_overlay_pending }
     fn set_telemetry_enabled(&mut self, enabled: bool) {
         self.telemetry_enabled = enabled;
+    }
+    fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
+        self.live_edit_frame = frame;
+    }
+    fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
+        self.live_edit_outcomes.pop_front()
     }
     fn set_transform_preview(
         &mut self,
@@ -363,6 +383,31 @@ impl CanvasRenderer for Recorder {
             }
         }
         self.dabs += packet.dabs.len();
+        if let Some(live) = self.live_edit_frame {
+            match live.mode {
+                layer_render::LiveEditFrameMode::Preview => {
+                    if packet.dab_batches.iter().any(|b| b.kind == layer_render::DabBatchKind::Preview) {
+                        self.live_preview_submits += 1;
+                        self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Rendered {
+                            attempt: live.attempt,
+                            candidate: live.candidate,
+                        });
+                    }
+                }
+                layer_render::LiveEditFrameMode::IntentionalEmpty => {
+                    self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::IntentionalEmpty {
+                        attempt: live.attempt,
+                        candidate: live.candidate,
+                    });
+                }
+                layer_render::LiveEditFrameMode::Settle => {
+                    if packet.dab_batches.iter().any(|b| b.kind == layer_render::DabBatchKind::Persistent) {
+                        self.live_settle_submits += 1;
+                    }
+                }
+                layer_render::LiveEditFrameMode::Restore => {}
+            }
+        }
         if let Some(batch) = packet.dab_batches.iter().rev().find(|b| b.dab_count > 0) {
             self.last_style = Some(batch.style.clone());
         }

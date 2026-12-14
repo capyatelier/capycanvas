@@ -94,7 +94,7 @@ pub enum PhoneAction {
     Panel { panel: crate::Panel },
     Drawing { id: u64, close: bool },
     SwapSides,
-    Slider { control: ToolbarControl, phase: crate::ContactPhase },
+    Slider { control: ToolbarControl, phase: crate::ContactPhase, #[serde(default)] gesture_id: u64 },
     Metrics { native: [f32; 2], native_counts: [u32; 2], insets: [f32; 4], #[serde(default)] corners: [f32; 4], #[serde(default)] safe_area: [f32; 4], #[serde(default)] movable: bool, #[serde(default)] keyboard: f32 },
 }
 #[derive(Clone, Debug, Serialize)]

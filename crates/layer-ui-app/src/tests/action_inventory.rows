@@ -40,7 +40,7 @@ TLB-07|toolbar|brush size slider tile bookmark button|tap|opens the slider's val
 TLB-08|toolbar|brush size toolbar slider|drag:30,0|sets the brush size by dragging|toolbar_components.rs:802/1196/1215/1232|workspace|id:toolbar-size-55-slider|*
 TLB-09|toolbar|slider value preview popover outside press|tap|dismisses the slider value preview|toolbar_components.rs:1130|-:the slider value preview exists only in the phone toolbar, covered by TLB-10 and TLB-11|-|-
 TLB-10|toolbar|compact number field reset (double click)|dtap|resets the tool setting to its default|toolbar_components.rs:1386/1380|phone|id:phone-slider-0|A:ResetToolSetting
-TLB-11|toolbar|compact number field (value, edit phase)|fdrag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|phone|id:phone-slider-0|A:SetToolSetting
+TLB-11|toolbar|compact number field (value, edit phase)|fdrag:20,0|sets the tool setting while scrubbing|toolbar_components.rs:1379/1395|phone|id:phone-slider-0|A:ToolSettingContact
 TLB-12|toolbar|toolbar choice dropdown|tap|selects an option and runs its action|toolbar_components.rs:1464|-:the default toolbars hold no dropdown control|-|-
 TLB-13|toolbar|toolbar check button|tap|invokes the command|toolbar_components.rs:1478|-:the default toolbars hold no check control|-|-
 TLB-14|toolbar|source tile activate from phone bar|tap|activates the source panel tile|toolbar_components.rs:792|phone|id:phone-tool-28|*
@@ -57,7 +57,7 @@ TPL-11|tool panel|tool panel check button|tap|toggles the option|tool_panels.rs:
 TPL-12|tool panel|tool extra check button|tap|toggles the scoped option|tool_extra.rs:37|workspace>tap@id:tile-toolbar-43|label:Anti-aliasing|A:SelectionAntialias
 TPL-13|tool panel|tool extra choice dropdown|tap|selects the scoped option|tool_extra.rs:51|workspace>tap@id:tile-toolbar-45|label:All visible layers|A:SelectionVisible
 TPL-14|tool panel|tool extra toggle button|tap|selects the option|tool_extra.rs:101|workspace>tap@id:tile-toolbar-43|label:Add to selection|A:SelectionAdd
-TPL-15|tool panel|Edit Brush link|tap|opens Brush Settings|brush_settings.rs:882|workspace|label:Edit Brush…|O:id:floating-panel
+TPL-15|tool panel|Edit Brush link|tap|opens Brush Settings|brush_settings.rs:882|workspace>scroll:0,3000@id:tool-setting-size-slider|label:Edit Brush…|O:id:floating-panel
 TPL-16|tool panel|panel tool-group popover drag scrubbing|drag:20,0|moves a setting from a popover surface|tool_panels.rs:1247/1280/1298|workspace|label:Color wheel|A:ColorContact
 TPL-17|tool panel|panel event router (outside press closes popups)|tap|dismisses an open popover on an outside press|tool_panels.rs:1314|workspace>tap@id:application-menu-file|id:title-bar+300,0|X:id:save_document
 BRS-01|brush list|brush preset row|tap|selects the brush preset|palette_drag.rs:161|workspace>tap@id:panel-tab-palettes|label:Deep Water|*
@@ -378,7 +378,7 @@ BSD-07|brush settings|Find shortcut (Ctrl+F)|key:Ctrl+F|focuses the search field
 BSD-08|brush settings|kind reset dot|tap|resets the brush type|brush_settings.rs:860|brushfull>tap@label:Type>tap@id:menu-stamp|button:Default*Click to reset.|A:ResetSetting
 BSD-09|brush settings|setting reset dot|tap|resets that setting|brush_settings.rs:1403/1456/1469/1588/1632|brushfull>drag:-20,0@label:Roundness|button:Default*Click to reset.|A:ResetSetting & X:button:Default*Click to reset.
 BSD-10|brush settings|tip option toggle|tap|chooses the option|brush_settings.rs:1394|brushfull>tap@label:Type>tap@id:menu-stamp|label:Several images|A:SetTipShape
-BSD-11|brush settings|remove-input button|drag:-300,0|removes the pen dynamics input|brush_settings.rs:1532|brushfull>tap@label:Pen dynamics@3>drag:30,0@slider:Tilt|slider:Tilt|A:"angle@tilt", value: 0
+BSD-11|brush settings|remove-input button|drag:-300,0|removes the pen dynamics input|brush_settings.rs:1532|brushfull>tap@label:Pen dynamics@3>drag:30,0@slider:Tilt|slider:Tilt|A:"angle@tilt", phase: Up, value: Some(0.0)
 BSD-12|brush settings|add-input menu item|drag:30,0|adds a pen dynamics input|brush_settings.rs:1547|brushfull>tap@label:Pen dynamics@3|label:Tilt|A:"angle@tilt"
 BSD-13|brush settings|unused input button|drag:30,0|adds that input|brush_settings.rs:1576|brushfull>tap@label:Pen dynamics@3|label:Twist|A:"angle@twist"
 BSD-14|brush settings|Show in Tool Panel eye|tap|shows the setting in the Tool panel|brush_settings.rs:1649/1654|brush|label:Always in the Tool panel|*
@@ -421,7 +421,7 @@ NUM-01|number field|spin input text|type:42|commits the typed value|number_contr
 NUM-02|number field|number display button|tap|opens the inline editor or popover|number_control.rs:810|workspace|id:tool-setting-size|F:id:tool-setting-size
 NUM-03|number field|step buttons|tap|steps the value|number_control.rs:913|imagesize|button:Width@1|A:ImageSize
 NUM-04|number field|slider|drag:20,0|sets the value|number_control.rs:890/876/413|workspace|id:tool-setting-size-slider|A:ToolSetting
-NUM-05|number field|dial|drag:20,0|sets the value on the dial|number_control.rs:1000/1010|brushfull|slider:Tip angle|A:SetToolSetting
+NUM-05|number field|dial|drag:20,0|sets the value on the dial|number_control.rs:1000/1010|brushfull|slider:Tip angle|A:ToolSettingContact
 NUM-06|number field|double click|dtap|resets the value or cancels editing|number_control.rs:434/1018|workspace|id:tool-setting-size-slider|A:ToolSettingContact
 NUM-07|number field|arrow keys|key:Right|steps the value|number_control.rs:1026/1478|workspace|id:tool-setting-size-slider|A:ToolSetting
 NUM-08|number field|wheel|scroll:0,-3|steps the value|number_control.rs:1045/1161|workspace|id:tool-setting-size|A:Set

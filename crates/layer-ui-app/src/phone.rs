@@ -29,13 +29,25 @@ use crate::scene::BuildInputs;
 pub(crate) struct PhoneComponent {
     slider: BrushSliderState<ToolbarContext>,
     scrub: Option<(usize, f32)>,
+    slider_gesture_id: u64,
+    slider_setting_id: Option<&'static str>,
     reorder: Option<(ReorderDrag<u32>, PhoneBarContact)>,
     capy: Option<ReorderDrag<()>>,
     pub(crate) output: crate::panel_ctx::PanelRenderOutput,
 }
 
 impl Default for PhoneComponent {
-    fn default() -> Self { Self { slider: BrushSliderState::new(), scrub: None, reorder: None, capy: None, output: Default::default() } }
+    fn default() -> Self {
+        Self {
+            slider: BrushSliderState::new(),
+            scrub: None,
+            slider_gesture_id: 0,
+            slider_setting_id: None,
+            reorder: None,
+            capy: None,
+            output: Default::default(),
+        }
+    }
 }
 
 pub(crate) fn gesture_offers(part: PhonePart) -> Option<GestureOffers> {
@@ -224,7 +236,7 @@ impl PhoneComponent {
 
     fn slide(&mut self, ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, hit_rect: Rect, event: &PointerEvent) -> Option<Update<AppIntent>> {
         let mut reset = None;
-        let (tile, context, change, mut out) = if event.phase == PointerPhase::Down {
+        let (tile, context, change, mut out, began, released) = if event.phase == PointerPhase::Down {
             let Some(PhonePart::Slider(index)) = hit.and_then(|h| ctx.parts().phone(h)) else { return None };
             let snap = ctx.state().snapshot.clone()?;
             let layout = ctx.layout().resolved.as_ref()?.phone.clone()?;
@@ -238,12 +250,30 @@ impl PhoneComponent {
             let context = snap.brush.toolbar_context;
             let change = self.slider.begin(tile, numeric, context, event.pos, event.viewport, value, fill, hit_rect,
                 phone_slider_geometry(&layout, index), &bookmarks, &snap.settings.localization);
-            (tile, context, change, Update::intent(brush_contact(tile.control(), ContactPhase::Down)).with_capture().with_rebuild())
+            self.slider_gesture_id = crate::panels::alloc_slider_gesture_id();
+            self.slider_setting_id = tile.binding.bound_setting(&snap.brush.tool_settings).map(|field| field.id);
+            let mut out = Update::intent(brush_contact(tile.control(), ContactPhase::Down, self.slider_gesture_id)).with_capture().with_rebuild();
+            if let Some(setting_id) = self.slider_setting_id
+                && matches!(change, BrushSliderEvent::None)
+            {
+                out.push_intent(AppIntent::from(UiAction::ToolbarEdit {
+                    context,
+                    action: Box::new(UiAction::ToolSettingContact {
+                        id: setting_id.into(),
+                        phase: ContactPhase::Down,
+                        value: Some(value),
+                        gesture_id: self.slider_gesture_id,
+                    }),
+                }));
+            }
+            (tile, context, change, out, true, false)
         } else {
             let (tile, context) = self.slider.target()?;
+            let mut released = false;
             let change = match event.phase {
                 PointerPhase::Move => self.slider.move_pointer(event.pos, event.viewport),
                 PointerPhase::Up => {
+                    released = true;
                     let policy = ctx.state().window_chrome.chrome().double_click.for_source(event.source);
                     if self.slider.is_double_tap(event.pos, event.now_ns, policy) {
                         reset = ctx.state().snapshot.as_deref().and_then(|snap| tile.binding.bound_setting(&snap.brush.tool_settings)).map(|field| field.id);
@@ -253,23 +283,70 @@ impl PhoneComponent {
                 _ => self.slider.cancel(),
             };
             let out = if event.phase == PointerPhase::Move { Update::consumed() } else { Update::consumed().with_release().with_rebuild() };
-            (tile, context, change, out)
+            (tile, context, change, out, false, released)
         };
         let index = tile.id as usize;
+        let gesture_id = self.slider_gesture_id;
+        let setting_id = self.slider_setting_id;
         match change {
             BrushSliderEvent::Updated { value, commit, .. } => {
                 self.scrub = (!commit).then_some((index, value));
-                out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(value)) }));
-                if commit { out.push_intent(brush_contact(tile.control(), ContactPhase::Up)); }
+                let phase = if commit {
+                    ContactPhase::Up
+                } else if began {
+                    ContactPhase::Down
+                } else {
+                    ContactPhase::Move
+                };
+                let action = match setting_id {
+                    Some(setting_id) => UiAction::ToolSettingContact {
+                        id: setting_id.into(),
+                        phase,
+                        value: Some(value),
+                        gesture_id,
+                    },
+                    None => tile.binding.action(value),
+                };
+                out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(action) }));
+                if commit {
+                    out.push_intent(brush_contact(tile.control(), ContactPhase::Up, gesture_id));
+                    self.slider_setting_id = None;
+                }
                 if let Some(id) = reset { out.push_intent(AppIntent::from(UiAction::ResetToolSetting { id: id.into() })); }
                 out = out.with_rebuild();
             }
             BrushSliderEvent::Cancelled { origin_value } => {
                 self.scrub = None;
-                out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(tile.binding.action(origin_value)) }));
-                out.push_intent(brush_contact(tile.control(), ContactPhase::Cancel));
+                let action = match setting_id {
+                    Some(setting_id) => UiAction::ToolSettingContact {
+                        id: setting_id.into(),
+                        phase: ContactPhase::Cancel,
+                        value: Some(origin_value),
+                        gesture_id,
+                    },
+                    None => tile.binding.action(origin_value),
+                };
+                out.push_intent(AppIntent::from(UiAction::ToolbarEdit { context, action: Box::new(action) }));
+                out.push_intent(brush_contact(tile.control(), ContactPhase::Cancel, gesture_id));
+                self.slider_setting_id = None;
             }
-            BrushSliderEvent::None => {}
+            BrushSliderEvent::None => {
+                if released {
+                    if let Some(setting_id) = setting_id {
+                        out.push_intent(AppIntent::from(UiAction::ToolbarEdit {
+                            context,
+                            action: Box::new(UiAction::ToolSettingContact {
+                                id: setting_id.into(),
+                                phase: ContactPhase::Up,
+                                value: None,
+                                gesture_id,
+                            }),
+                        }));
+                    }
+                    if let Some(id) = reset { out.push_intent(AppIntent::from(UiAction::ResetToolSetting { id: id.into() })); }
+                    self.slider_setting_id = None;
+                }
+            }
         }
         if event.phase != PointerPhase::Down && event.phase != PointerPhase::Move { self.scrub = None; }
         Some(out)

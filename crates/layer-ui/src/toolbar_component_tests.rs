@@ -1949,6 +1949,7 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
                         id: "size".into(),
                         phase: ContactPhase::Down,
                         value: Some(s.engine.configured_brush().diameter),
+                        gesture_id: 0,
                     }),
                 })
                 .unwrap();
@@ -1975,6 +1976,7 @@ fn windows_and_apple_hosts_keep_stable_toolbar_option_schemas_during_scrubs() {
                         id: "size".into(),
                         phase: ContactPhase::Up,
                         value: Some(value),
+                        gesture_id: 0,
                     }),
                 })
                 .unwrap();

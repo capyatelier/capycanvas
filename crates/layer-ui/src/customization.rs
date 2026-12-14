@@ -1566,6 +1566,9 @@ pub fn tool_choice_localized(control: ToolbarControl, localization: &Localizer) 
                 CommandId::FlipHorizontal | CommandId::FlipVertical => {
                     localization.text(MessageId::WORKSPACE_TOOL_DESCRIPTION_FLIP_HORIZONTAL).to_string()
                 }
+                CommandId::EditLastStroke => {
+                    localization.text(MessageId::COMMANDS_HELP_EDIT_LAST_STROKE).to_string()
+                }
             },
             control.icon(),
             )

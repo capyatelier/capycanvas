@@ -44,6 +44,9 @@ pub trait ModelMsg: Sized {
     fn route(&self) -> Route;
     fn coalesce(&self) -> Coalesce<Self::Key>;
     fn merge(&mut self, later: Self);
+    fn splits_input_boundary(&self) -> bool {
+        false
+    }
 }
 
 pub fn coalesce<M: ModelMsg>(batch: Vec<M>) -> Vec<M> {
@@ -101,6 +104,7 @@ fn merge_or_push<M: ModelMsg>(
 }
 
 pub struct Batch<M> {
+    pub before_input: Vec<M>,
     pub input: Vec<M>,
     pub queued: Vec<M>,
 }
@@ -139,14 +143,25 @@ impl<M> Inbox<M> {
 
 impl<M: ModelMsg> Inbox<M> {
     fn next_batch(&mut self) -> Option<Batch<M>> {
+        let mut before_input = Vec::new();
         let mut input = Vec::new();
         let mut queued = Vec::new();
         let mut shutdown = false;
         let carried = std::mem::take(&mut self.carried);
-        for msg in carried
+        let mut stream = carried
             .into_iter()
-            .chain(std::iter::from_fn(|| self.rx.try_recv().ok()))
-        {
+            .chain(std::iter::from_fn(|| self.rx.try_recv().ok()));
+        while let Some(msg) = stream.next() {
+            if !queued.is_empty() && msg.splits_input_boundary() {
+                if before_input.is_empty() && input.is_empty() {
+                    before_input = coalesce(std::mem::take(&mut queued));
+                } else {
+                    self.carried.push_back(msg);
+                    self.carried.extend(stream);
+                    self.wake();
+                    break;
+                }
+            }
             match msg.route() {
                 Route::Input => input.push(msg),
                 Route::Queued => queued.push(msg),
@@ -154,10 +169,17 @@ impl<M: ModelMsg> Inbox<M> {
             }
         }
         if shutdown {
-            self.carried.extend(input.into_iter().chain(queued));
+            let mut rest = VecDeque::with_capacity(
+                before_input.len() + input.len() + queued.len() + self.carried.len(),
+            );
+            rest.extend(before_input);
+            rest.extend(input);
+            rest.extend(queued);
+            rest.append(&mut self.carried);
+            self.carried = rest;
             return None;
         }
-        Some(Batch { input, queued: coalesce(queued) })
+        Some(Batch { before_input, input, queued: coalesce(queued) })
     }
 }
 
@@ -212,6 +234,10 @@ impl<A: ModelApp> ModelLoop<A> {
 
     pub fn app(&self) -> &A {
         &self.app
+    }
+
+    pub fn app_mut(&mut self) -> &mut A {
+        &mut self.app
     }
 }
 
@@ -601,5 +627,71 @@ mod tests {
         );
         assert!(app.demands.is_empty());
         assert_eq!(app.shutdowns, 2);
+    }
+
+    #[test]
+    fn next_batch_splits_at_input_boundary_without_collapsing_across_it() {
+        #[derive(Debug, Clone, PartialEq, Eq)]
+        enum SplitMsg {
+            Move(u32),
+            Up(u32),
+            Down(u32),
+            Step(u32),
+        }
+        impl ModelMsg for SplitMsg {
+            type Key = u8;
+            fn route(&self) -> Route {
+                match self {
+                    Self::Down(_) => Route::Input,
+                    _ => Route::Queued,
+                }
+            }
+            fn coalesce(&self) -> Coalesce<u8> {
+                match self {
+                    Self::Move(_) => Coalesce::MergeUntilOrdered(1),
+                    _ => Coalesce::Ordered,
+                }
+            }
+            fn merge(&mut self, later: Self) {
+                *self = later;
+            }
+            fn splits_input_boundary(&self) -> bool {
+                matches!(self, Self::Down(_))
+            }
+        }
+        let (tx, rx) = mpsc::channel();
+        let wakes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        struct CountWaker(Arc<std::sync::atomic::AtomicUsize>);
+        impl LoopWaker for CountWaker {
+            fn wake(&self) {
+                self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            }
+            fn wait_until(&self, _: Option<u64>) {}
+        }
+        let mut inbox = Inbox::new(rx, Arc::new(CountWaker(wakes.clone())));
+        for msg in [
+            SplitMsg::Move(1),
+            SplitMsg::Move(2),
+            SplitMsg::Up(3),
+            SplitMsg::Down(4),
+            SplitMsg::Step(5),
+            SplitMsg::Move(6),
+            SplitMsg::Down(7),
+            SplitMsg::Move(8),
+        ] {
+            tx.send(msg).unwrap();
+        }
+        let first = inbox.next_batch().unwrap();
+        assert_eq!(first.before_input, vec![SplitMsg::Move(2), SplitMsg::Up(3)]);
+        assert_eq!(first.input, vec![SplitMsg::Down(4)]);
+        assert_eq!(first.queued, vec![SplitMsg::Step(5), SplitMsg::Move(6)]);
+        assert!(inbox.has_carried());
+        assert!(wakes.load(std::sync::atomic::Ordering::SeqCst) >= 1);
+
+        let second = inbox.next_batch().unwrap();
+        assert!(second.before_input.is_empty());
+        assert_eq!(second.input, vec![SplitMsg::Down(7)]);
+        assert_eq!(second.queued, vec![SplitMsg::Move(8)]);
+        assert!(!inbox.has_carried());
     }
 }

@@ -142,6 +142,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             let tool_after = self.tools.tool_of(active_after);
             if brush_after != brush_before || tool_after.is_some_and(|t| t != active_tool_before) {
                 self.activate_brush_keeping_memory(active_after)?;
+                if notify_dropped {
+                    self.on_live_brush_switched();
+                }
             }
         }
         let dropped = self.brush_history.revalidate(&self.tools, &self.state.localization);
@@ -240,6 +243,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.select_brush_preserving_recent(self.tools.tool(self.state.brush.tool))?;
             } else {
                 self.activate_brush_keeping_memory(before_active)?;
+                self.on_live_brush_switched();
             }
             self.reconcile_library_session_after_mutation(None);
             let resolved_now = ResolvedLibrary::of(&self.tools);
@@ -275,7 +279,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 session.highlight_brush = receipt.target_brush;
                 session.highlight_set = receipt.target_set;
             }
-            let (before_active, fallback_active) = if let Some(c) = committed {
+            let (before_active, fallback_active, values_delta) = if let Some(c) = committed {
                 let mut settings_changed = false;
                 for (id, bm) in c.restore_bookmarks {
                     self.state.settings.slider_bookmarks.insert(id.to_string(), bm);
@@ -285,11 +289,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                     settings_changed |= self.state.settings.slider_bookmarks.remove(&id.to_string()).is_some();
                 }
                 if settings_changed { self.request_settings_save()?; }
-                (c.before_active, c.fallback_active)
-            } else { (None, None) };
+                (c.before_active, c.fallback_active, c.values_delta)
+            } else { (None, None, None) };
 
             if let Some(preset) = applied_values {
-                if preset == self.state.brush.preset { self.activate_brush_keeping_memory(preset)?; }
+                if preset == self.state.brush.preset {
+                    self.activate_brush_keeping_memory(preset)?;
+                    self.on_live_brush_values_step(values_delta.as_ref());
+                }
                 else { self.refresh_tools(); }
             } else {
                 let current = self.state.brush.preset;
@@ -521,6 +528,8 @@ impl<R: CanvasRenderer> UiSession<R> {
                     extra_regions |= crate::regions::COMMANDS;
                 }
                 BrushLibraryAction::BackToLibrary => {
+                    self.cancel_active_live_slider();
+                    self.cancel_active_live_curve();
                     let (active_tool, active_set) = self.brush_location(self.state.brush.preset);
                     let resolved = &self.state.library_faces.resolved;
                     let s = self.brush_settings.as_mut().ok_or("Brush Library is closed")?;
@@ -828,6 +837,7 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn apply_brush_window_step(&mut self, redo: bool) -> GateResult<u32> {
         self.check_session_gate()?;
+        self.cancel_active_live_slider();
         let op = self.brush_history.take_op(redo).ok_or("There is nothing to undo in this window")?;
         let step_id = op.history_step_id();
         match self.run_brush_library_op(op) {

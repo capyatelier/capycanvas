@@ -726,6 +726,10 @@ impl OwnerFixture {
         &self.body.app().rt.session
     }
 
+    pub(super) fn drain_post_render_with(&mut self, inbox: &mut ctk_runtime::model::Inbox<OwnerMsg>) {
+        self.body.app_mut().drain_post_render_batch(inbox);
+    }
+
     pub(super) fn background(&self) -> &ctk_runtime::lifecycle::BackgroundFlush {
         &self.body.app().rt.shared.shell.background
     }

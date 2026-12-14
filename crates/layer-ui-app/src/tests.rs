@@ -13474,7 +13474,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     actions.extend(host.pointer_event(ContactPhase::Move, PointerButton::Primary, [end, y], viewport, 3_100_000).into_ui_actions());
     actions.extend(host.pointer_event(ContactPhase::Up, PointerButton::Primary, [end, y], viewport, 3_200_000).into_ui_actions());
     let edits = actions.iter().filter(|a| !matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Focus { focused: true } }));
-    assert!(edits.clone().count() > 1 && edits.into_iter().all(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id: moved, .. } if moved == id))), "{actions:?}");
+    assert!(edits.clone().count() > 1 && edits.into_iter().all(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id: moved, .. } if moved == id))), "{actions:?}");
     for action in actions { session.dispatch(action).unwrap(); }
     publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 4_000_000);
     let changed = session.state().brush_settings.as_ref().unwrap().row(id).unwrap().clone();
@@ -13493,7 +13493,7 @@ fn brush_settings_panel_drags_a_slider_resets_it_switches_sections_and_moves_wit
     let at = [bounds.x0 as f32 + 2.0, ((bounds.y0 + bounds.y1) * 0.5) as f32];
     let pressed: Vec<_> = host.pointer_event(ContactPhase::Down, PointerButton::Primary, at, viewport, 5_600_000).into_ui_actions().collect();
     let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, at, viewport, 5_700_000);
-    assert!(pressed.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::SetToolSetting { id, .. } if id == dynamic))), "{pressed:?}");
+    assert!(pressed.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Down, .. } if id == dynamic))), "{pressed:?}");
     let escaped = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 5_800_000);
     assert!(!escaped.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "Escape closes the pop-up first");
     let _ = host.build_scene(viewport, 1.0, Some(true), 5_900_000);
@@ -13798,7 +13798,7 @@ fn ipad_touch_opens_brush_settings_from_the_brush_tool_drawer_inside_the_safe_ar
         slid.extend(host.touch_event(2, ContactPhase::Move, [left + (right - left) * step as f32 / 4.0, y], viewport, 1_000_000_000 + step * 16_000_000).into_ui_actions());
     }
     slid.extend(host.touch_event(2, ContactPhase::Up, [right, y], viewport, 1_100_000_000).into_ui_actions());
-    let edits: Vec<_> = slid.iter().filter_map(|a| match a { UiAction::ToolbarEdit { action, .. } => match action.as_ref() { UiAction::SetToolSetting { id, value } if *id == row.setting.id => Some(*value), _ => None }, _ => None }).collect();
+    let edits: Vec<_> = slid.iter().filter_map(|a| match a { UiAction::ToolbarEdit { action, .. } => match action.as_ref() { UiAction::ToolSettingContact { id, value: Some(value), .. } if *id == row.setting.id => Some(*value), _ => None }, _ => None }).collect();
     assert!(edits.len() > 1 && edits.last() > edits.first(), "a touch drag moves the slider: {slid:?}");
     for action in slid { session.dispatch(action).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 8);
@@ -17150,31 +17150,39 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
         );
     }
 
+    let area = node_bounds(&host, layer_ui_kit::components::header::ids::FloatingPanelId::BrushSettings.node());
+    let body_pt = [area.x + area.width * 0.75, area.y + area.height * 0.7];
+    host.scroll_event(body_pt, [0.0, 5000.0], 1_060_000);
+    host.build_scene(viewport, 1.0, Some(true), 600_000_000);
+
     let more_node = node(B::More, T::Activate);
     host.set_focused_a11y_node_keyboard(Some(more_node));
-    let space = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: KeyModifiers::default() }, 1_100_000);
+    let space = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: KeyModifiers::default() }, 601_100_000);
     assert!(space.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::More { .. } })));
     assert!(!space.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Search { .. } })));
-    let letter_on_button = host.key_event(&ctk::KeyPress { keysym: 0x73, utf8: "s".into(), modifiers: KeyModifiers::default() }, 1_150_000);
+    let letter_on_button = host.key_event(&ctk::KeyPress { keysym: 0x73, utf8: "s".into(), modifiers: KeyModifiers::default() }, 601_150_000);
     assert!(!letter_on_button.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Search { .. } })));
+
+    host.scroll_event(body_pt, [0.0, -5000.0], 601_160_000);
+    host.build_scene(viewport, 1.0, Some(true), 1_200_000_000);
 
     let sec_tab = node(B::Sections, T::Option(1));
     host.set_focused_a11y_node_keyboard(Some(sec_tab));
-    let tab_space = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: KeyModifiers::default() }, 1_200_000);
+    let tab_space = host.key_event(&ctk::KeyPress { keysym: ctk::text_edit::KEYSYM_SPACE, utf8: " ".into(), modifiers: KeyModifiers::default() }, 1_201_200_000);
     assert!(tab_space.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Section { .. } })));
     assert!(!tab_space.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Search { .. } })));
-    let letter_on_rail = host.key_event(&ctk::KeyPress { keysym: 0x73, utf8: "s".into(), modifiers: KeyModifiers::default() }, 1_250_000);
+    let letter_on_rail = host.key_event(&ctk::KeyPress { keysym: 0x73, utf8: "s".into(), modifiers: KeyModifiers::default() }, 1_201_250_000);
     assert!(letter_on_rail.ui_actions().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Search { query } } if query == "s")));
 
     session.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::SetType { brush_type: layer_ui::BrushType::DryMedia } }).unwrap();
-    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_400_000);
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_201_400_000);
     let type_label_rect = {
         let layout = host.latest_layout();
         layout.hits.iter().find_map(|(r, h)| layout.parts.with_overlay(*h, |p| {
             (*p == crate::overlays::OverlayPart::Form(FormPart { item: DialogItem::Brush(B::Type), target: T::Row })).then_some(*r)
         }).flatten()).expect("Type label hit rect")
     };
-    let sec_type = host.secondary_click([type_label_rect.x + 8.0, type_label_rect.y + 8.0], 1_500_000);
+    let sec_type = host.secondary_click([type_label_rect.x + 8.0, type_label_rect.y + 8.0], 1_201_500_000);
     assert!(sec_type.consumed);
     assert!(host.active_menu_popup().is_some_and(|m| m.items.iter().any(|i| matches!(i.action, Some(UiAction::ToolbarEdit { .. })))));
     let _ = host.close_menu_popup();
@@ -17191,7 +17199,7 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
         }).flatten()).expect("always-on eye hover rect")
     };
     let eye_pt = [eye_rect.x + eye_rect.width * 0.5, eye_rect.y + eye_rect.height * 0.5];
-    let _ = host.pointer_hover(Some(eye_pt), 1_600_000);
+    let _ = host.pointer_hover(Some(eye_pt), 1_201_600_000);
     let eye_tip_due = host.next_timer_ns().expect("always-on eye arms tooltip timer");
     let _ = host.tick_timers(eye_tip_due);
     assert!(host.active_tooltip_popup().is_some());
@@ -17205,21 +17213,21 @@ fn brush_settings_space_activation_type_menu_disabled_eye_rebound_shortcut_and_s
         vec![layer_ui::KeyChord::new("f6", layer_ui::Modifiers::default())],
     );
     rebound.settings = Arc::new(settings);
-    host.update_snapshot(Arc::new(rebound), 2_000_000);
-    let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000);
+    host.update_snapshot(Arc::new(rebound), 1_202_000_000);
+    let _ = host.build_scene(viewport, 1.0, Some(true), 1_202_000_000);
     host.set_focused_a11y_node_keyboard(Some(node(B::Search, T::Field)));
-    let f6 = host.key_event(&ctk::KeyPress { keysym: 0xffc3, utf8: String::new(), modifiers: KeyModifiers::default() }, 2_100_000);
+    let f6 = host.key_event(&ctk::KeyPress { keysym: 0xffc3, utf8: String::new(), modifiers: KeyModifiers::default() }, 1_202_100_000);
     assert!(!f6.consumed, "rebound EditBrush shortcut F6 must pass through");
 
     let narrow_vp = [412.0, 860.0];
     session.set_viewport(narrow_vp, [412, 860]).unwrap();
     snap = snap_from(&mut session, Some(&snap), 10);
-    host.update_snapshot(snap.clone(), 3_000_000);
-    let narrow_built = host.build_scene(narrow_vp, 1.0, Some(true), 3_000_000);
+    host.update_snapshot(snap.clone(), 1_203_000_000);
+    let narrow_built = host.build_scene(narrow_vp, 1.0, Some(true), 1_203_000_000);
     for a in narrow_built.actions { session.dispatch(a).unwrap(); }
     snap = snap_from(&mut session, Some(&snap), 11);
-    host.update_snapshot(snap.clone(), 3_100_000);
-    let narrow_scene = host.build_scene(narrow_vp, 1.0, Some(true), 3_100_000);
+    host.update_snapshot(snap.clone(), 1_203_100_000);
+    let narrow_scene = host.build_scene(narrow_vp, 1.0, Some(true), 1_203_100_000);
     assert!(
         !narrow_scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-brush-stroke-symbolic")),
         "narrow strip chips remain text-only"
@@ -18773,4 +18781,92 @@ fn the_color_panel_offers_the_hdr_arc_only_for_paint_that_can_hold_it() {
         assert_eq!(host.target_arr(TargetQuery::ColorHdrArc).is_some(), arc, "{depth:?} paint in a float drawing");
         assert_eq!(crate::panels::color::snapshot_color_display(&snap, None).0, headroom, "{depth:?} paint keeps its own range");
     }
+}
+
+#[test]
+fn edit_last_stroke_brush_settings_slider_readout_and_escape_mid_drag() {
+    use crate::brush_settings::BrushItem as B;
+    use crate::dialogs::DialogItem;
+    use layer_ui::BrushSettingsAction;
+    use layer_ui_kit::components::form::FormTarget as T;
+    let node = |item, target| dialog_node(DialogItem::Brush(item), target);
+    let viewport = [1200.0, 900.0];
+    let mut session = test_session();
+    session.dispatch(UiAction::SelectBrush { id: layer_core::DefaultBrushPreset::Paintbrush as u32 }).unwrap();
+    session.dispatch(UiAction::Invoke { command: CommandId::EditBrush }).unwrap();
+    let mut host = WorkspaceHost::new();
+    host.set_accessibility_active(true);
+    let mut snap = snap_from(&mut session, None, 1);
+    host.update_snapshot(snap.clone(), 0);
+    let built = host.build_scene(viewport, 1.0, Some(true), 0);
+    for action in built.actions {
+        if matches!(action, UiAction::BrushSettings { .. }) {
+            let _ = session.dispatch(action);
+        }
+    }
+    publish_dialog(&mut host, &mut session, crate::UiEventOutcome::default(), &mut snap, 1_000_000);
+
+    let toggle = node(B::EditLastStroke, T::Activate);
+    click_dialog(&mut host, &mut session, toggle, &mut snap, 2_000_000);
+    assert!(session.command(CommandId::EditLastStroke).selected);
+
+    let slider = node(B::Setting("hardness"), T::Slider);
+    let tree = host.build_accessibility_tree();
+    let bounds = tree.nodes.iter().find(|(n, _)| *n == slider).and_then(|(_, n)| n.bounds()).expect("hardness slider");
+    let y = ((bounds.y0 + bounds.y1) * 0.5) as f32;
+    let left = bounds.x0 as f32 + 4.0;
+    let mid = ((bounds.x0 + bounds.x1) * 0.5) as f32;
+    let mut seq: Vec<(ContactPhase, u64)> = Vec::new();
+    for (phase, x, t) in [(ContactPhase::Down, left, 3_000_000), (ContactPhase::Move, mid, 3_100_000), (ContactPhase::Up, mid, 3_200_000)] {
+        for a in host.pointer_event(phase, PointerButton::Primary, [x, y], viewport, t).into_ui_actions() {
+            if let UiAction::ToolbarEdit { action, .. } = a
+                && let UiAction::ToolSettingContact { id, phase, gesture_id, .. } = *action
+                && id == "hardness"
+            {
+                seq.push((phase, gesture_id));
+            }
+        }
+    }
+    assert_eq!(seq.len(), 3);
+    assert_eq!(seq[0].0, ContactPhase::Down);
+    assert_eq!(seq[1].0, ContactPhase::Move);
+    assert_eq!(seq[2].0, ContactPhase::Up);
+    assert_ne!(seq[0].1, 0);
+    assert_eq!(seq[0].1, seq[1].1);
+    assert_eq!(seq[1].1, seq[2].1);
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, [left, y], viewport, 4_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [mid, y], viewport, 4_100_000);
+    let esc: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 4_200_000).into_ui_actions().collect();
+    assert!(esc.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, .. } if id == "hardness"))), "{esc:?}");
+    assert!(!esc.iter().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "{esc:?}");
+
+    let readout = node(B::Setting("hardness"), T::Readout);
+    let rc = node_center(&mut host, readout);
+    let mut scrub: Vec<(ContactPhase, u64)> = Vec::new();
+    for (phase, dy, t) in [
+        (ContactPhase::Down, 0.0, 5_000_000),
+        (ContactPhase::Move, -24.0, 5_100_000),
+        (ContactPhase::Move, -48.0, 5_150_000),
+        (ContactPhase::Up, -48.0, 5_200_000),
+    ] {
+        for a in host.pointer_event(phase, PointerButton::Primary, [rc[0], rc[1] + dy], viewport, t).into_ui_actions() {
+            if let UiAction::ToolbarEdit { action, .. } = a
+                && let UiAction::ToolSettingContact { id, phase, gesture_id, .. } = *action
+                && id == "hardness"
+            {
+                scrub.push((phase, gesture_id));
+            }
+        }
+    }
+    assert!(scrub.iter().any(|(p, _)| *p == ContactPhase::Down) && scrub.iter().any(|(p, _)| *p == ContactPhase::Move) && scrub.iter().any(|(p, _)| *p == ContactPhase::Up), "{scrub:?}");
+    let gid = scrub[0].1;
+    assert_ne!(gid, 0);
+    assert!(scrub.iter().all(|(_, g)| *g == gid));
+
+    let _ = host.pointer_event(ContactPhase::Down, PointerButton::Primary, rc, viewport, 6_000_000);
+    let _ = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [rc[0], rc[1] - 24.0], viewport, 6_100_000);
+    let esc_readout: Vec<_> = key(&mut host, ctk::text_edit::KEYSYM_ESCAPE, "", 6_200_000).into_ui_actions().collect();
+    assert!(esc_readout.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(action.as_ref(), UiAction::ToolSettingContact { id, phase: ContactPhase::Cancel, .. } if id == "hardness"))), "{esc_readout:?}");
+    assert!(!esc_readout.iter().any(|a| matches!(a, UiAction::BrushSettings { action: BrushSettingsAction::Close })), "{esc_readout:?}");
 }

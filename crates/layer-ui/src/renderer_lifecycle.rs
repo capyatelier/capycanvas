@@ -264,6 +264,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.painted_selections.renderer_replaced();
         self.discard_mode_actions();
         self.reset_filter_previews();
+        self.cancel_active_live_slider();
+        self.edit_last_stroke.outline = None;
     }
 
     pub fn release_idle_document_buffers(&mut self) {
@@ -287,6 +289,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.defer_publication(blurred.change);
         self.end_color_contact();
         self.return_to_artwork()?;
+        self.disable_edit_last_stroke();
         self.finish_parking_capture();
         self.release_idle_document_buffers();
         self.cancel_auto_levels();self.cancel_histogram();self.cancel_effect_analyses();

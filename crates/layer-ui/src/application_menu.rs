@@ -186,13 +186,23 @@ impl<R: CanvasRenderer> UiSession<R> {
                         [CommandId::PasteInto, CommandId::PasteAsNewImage].map(command).into(),
                     ])]).collect(),
                 [CommandId::FillSelection, CommandId::FlatAllAreas, CommandId::ClearSelected, CommandId::ClearOutside].map(command).into(),
-                vec![command(CommandId::ScaleRotate), command(CommandId::TransformAgain), ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_PATH), vec![
-                    [CommandId::JoinPaths, CommandId::ClosePath, CommandId::SplitPath, CommandId::ReversePath].map(command).into(),
-                    [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].map(command).into(),
-                    vec![command(CommandId::SimplifyPaths)],
-                ]), ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_ARRANGE), vec![
-                    [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),
-                ])],
+                {
+                    let mut transform_section = vec![command(CommandId::ScaleRotate), command(CommandId::TransformAgain)];
+                    if self.state.command_available(CommandId::EditLastStroke) {
+                        transform_section.push(command(CommandId::EditLastStroke));
+                    }
+                    transform_section.extend([
+                        ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_PATH), vec![
+                            [CommandId::JoinPaths, CommandId::ClosePath, CommandId::SplitPath, CommandId::ReversePath].map(command).into(),
+                            [CommandId::MakeCompoundPath, CommandId::ReleaseCompoundPath].map(command).into(),
+                            vec![command(CommandId::SimplifyPaths)],
+                        ]),
+                        ContextMenuItem::submenu(&self.localization().text(MessageId::MENU_ARRANGE), vec![
+                            [CommandId::BringToFront, CommandId::BringForward, CommandId::SendBackward, CommandId::SendToBack].map(command).into(),
+                        ]),
+                    ]);
+                    transform_section
+                },
                 vec![command(CommandId::SearchCommands), command(CommandId::Settings)],
             ] },
             M::Image => ContextMenu { title: menu.localized_label(self.localization()).to_string(), sections: vec![
@@ -405,18 +415,21 @@ mod tests {
         for platform in [Platform::Gtk, Platform::Web, Platform::Android, Platform::Ios, Platform::Mac, Platform::Windows] {
             let session = session(platform);
             let edit = session.application_menu(ApplicationMenu::Edit);
-            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), 18);
+            let expected_edit = if platform.web() { 18 } else { 19 };
+            assert_eq!(edit.sections.iter().map(Vec::len).sum::<usize>(), expected_edit);
             assert_eq!(edit.sections[0].iter().map(|item| item.action.clone()).collect::<Vec<_>>(),
                 [CommandId::Undo, CommandId::Redo].map(|command| Some(UiAction::Invoke { command })));
             let mut commands = Vec::new();
             check(&session, &edit.sections, &mut commands);
             assert!(commands.contains(&CommandId::FlatAllAreas));
+            assert_eq!(commands.contains(&CommandId::EditLastStroke), !platform.web());
             for command in [CommandId::ClearLayer, CommandId::RasterizeSource, CommandId::DiscardPaintEdits, CommandId::AssignProfile, CommandId::ConvertColorSpace, CommandId::ChangeBitDepth] {
                 assert!(!commands.contains(&command), "{platform:?}: {command:?} belongs outside Edit");
             }
             assert!(commands.contains(&CommandId::SimplifyPaths));
             check(&session, &session.application_menu(ApplicationMenu::Image).sections, &mut commands);
-            assert_eq!(commands.len(), 47, "{platform:?}: all remaining Edit/Image commands survive exactly once");
+            let expected_total = if platform.web() { 47 } else { 48 };
+            assert_eq!(commands.len(), expected_total, "{platform:?}: all remaining Edit/Image commands survive exactly once");
         }
     }
 

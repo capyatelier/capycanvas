@@ -1645,6 +1645,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let _ = self.park_document();
         *self.asset_writer.lock().unwrap() = Default::default();
         self.engine.replace_document_idle(document);
+        self.disable_edit_last_stroke();
         let next_epoch = self.state.document_file.epoch.wrapping_add(1);
         self.files = DocumentFiles::default();
         self.files.startup = true;

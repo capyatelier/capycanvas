@@ -100,19 +100,25 @@ impl PanelModule for ToolSettingsPanel {
     fn paint(&self, ctx: &mut PanelContentContext<'_>, body: Rect) {
         let Some(viewport) = ToolSettingsList::viewport(body) else { return };
         let m = ctx.theme.metrics;
-        let rows = tool_list(ctx.snapshot, viewport.width, m.spacing.sm);
+        let (rows, scroll_viewport, footer) =
+            tool_list(ctx.snapshot, viewport.width, m.spacing.sm).split_pinned_footer(viewport);
 
-        let opener = ctx.with_scroll(viewport, rows.height(), |ctx, scope| {
+        let opener = ctx.with_scroll(scroll_viewport, rows.height(), |ctx, scope| {
             let mut opener = None;
-            rows.fields(viewport, scope.offset_y, &m, |idx, r, field| {
+            rows.fields(scroll_viewport, scope.offset_y, &m, |idx, r, field| {
                 if let Some((id, anchor)) = self.controls.paint_field(ctx, None, idx, r, field, Some(&self.gradient))
                     && Some(id) == self.dynamics.open_key() {
                     let anchor = anchor.translate(0., -scope.offset_y);
-                    if !anchor.intersect(viewport).is_empty() { opener = Some((id, anchor)); }
+                    if !anchor.intersect(scroll_viewport).is_empty() { opener = Some((id, anchor)); }
                 }
             });
             opener
         });
+        if let Some((footer_idx, footer_row, footer_rect)) = footer {
+            layer_ui_kit::components::controls::place_tool_row(footer_row, footer_rect, &m, |bounds, field| {
+                self.controls.paint_field(ctx, None, footer_idx, bounds, field, Some(&self.gradient));
+            });
+        }
         if let Some((id, anchor)) = opener && let Some(setting) = ctx.snapshot.brush.tool_panel_settings().find(|s| s.id == id) {
             let loc = &ctx.snapshot.settings.localization;
             let vp = Rect::from_size(ctx.viewport);
@@ -517,6 +523,23 @@ mod tests {
         }).expect("Edit Brush must be reachable without scrolling past advanced settings");
         assert!(session.state().brush_settings.is_none());
         let opened = click_center(&mut host, rect, 3);
+        assert!(opened.ui_actions().eq([&edit]));
+        for action in opened.into_ui_actions() { session.dispatch(action).unwrap(); }
+        assert!(session.state().brush_settings.is_some());
+    }
+
+    #[test]
+    fn default_brush_panel_keeps_edit_brush_reachable_on_1400x900_paintbrush() {
+        let (mut session, mut host) = build_host();
+        let snap = snapshot_of(&session);
+        let edit = snap.tool_panel.edit(UiAction::Invoke { command: CommandId::EditBrush });
+        host.update_snapshot(Arc::new(snap), 1);
+        host.build_scene([1400.0, 900.0], 1.0, Some(true), 1);
+        let rect = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |p, part| (p == Panel::ToolSettings
+                && part.button_action() == Some(&edit)).then_some(*r)).flatten()
+        }).expect("Edit Brush must remain visible and reachable without scrolling at 1400x900 on default Paintbrush");
+        let opened = click_center(&mut host, rect, 2);
         assert!(opened.ui_actions().eq([&edit]));
         for action in opened.into_ui_actions() { session.dispatch(action).unwrap(); }
         assert!(session.state().brush_settings.is_some());

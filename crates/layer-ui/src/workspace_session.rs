@@ -374,7 +374,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.require_workspace_idle()?;
         let state = self.adopted_editing(state)?;
         let space = self.engine.document().composition().color.space;
+        let prev_preset = self.state.brush.preset;
+        let prev_tool = self.state.brush.tool;
+        let prev_brush = self.tools.brush_in(prev_preset, space).ok();
         let mut brush = state.tools.brush_in(state.preset, space)?;
+        let next_brush = Some(brush.clone());
         let base = state.tools.base_id(state.preset);
         let resolved_tool = state.tools.tool_of(state.preset).unwrap_or_else(|| tools::tool(base));
         let tool = stroke_paint(resolved_tool, &state.colors, space, &mut brush)?;
@@ -388,6 +392,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             diameter: brush.diameter, opacity: brush.opacity, color: state.colors.preview(state.colors.definition()) };
         self.tool_origin = None;
         self.sync_restore_editing(state.tools, state.tool_slots);
+        if prev_preset != state.preset || prev_tool != resolved_tool || prev_brush != next_brush {
+            self.on_live_brush_switched();
+        }
         self.state.colors = state.colors;
         self.state.color_library = state.color_library;
         self.selection_masks.colors = state.mask_colors;
@@ -446,6 +453,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_brush(brush.clone()).map_err(error)?;
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
+        self.on_live_brush_switched();
         self.cursor.hover.reset();
         self.refresh_tools();
         self.refresh_commands();

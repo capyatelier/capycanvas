@@ -14,7 +14,7 @@ use layer_ui_kit::components::form::{
     Form, FormBlock, FormControl, FormEntry, FormEvent, FormHost, FormNumberEye, FormNumberRow, FormOption, FormStyle, OptionFace, FormPart, FormPress, FormRow, FormSetting, FormSwatch, FormTarget, FormToggle, FormValue, ToggleInk,
 };
 use layer_ui_kit::components::curve::{CurveEditor, curve_form_actions, curve_key, curve_remove};
-use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel, mount_floating_panel_with_body}};
+use layer_ui_kit::components::header::{ids::FloatingPanelId, overlays::{FloatingKind, FloatingPad, FloatingPanel, FloatingTitlePicker, FloatingToggleBar, PageButton, PageButtonKind, PanelFooter, PanelRail, mount_floating_panel, mount_floating_panel_with_body}};
 use layer_ui_kit::components::number_row::{MountedNumericControl, NumericControlPolicy};
 use layer_ui_kit::CapyButton;
 
@@ -36,6 +36,7 @@ pub enum BrushItem {
     Setting(&'static str), Choice(&'static str), TipShape(TipTarget), TipImages(TipTarget), Textures,
     PenAmount(&'static str), PenAdd(PenInput), PenUnused, Dynamic(&'static str), Color(&'static str), PenPopover, Curve(PenInput),
     PenCurve(PenInput), PenSharedCurve(PenInput),
+    EditLastStroke, ShowLastStroke,
     Library(LibraryItem),
 }
 
@@ -54,11 +55,42 @@ pub(crate) struct BrushSettingsHost {
     page_direction: Option<std::cmp::Ordering>,
     drag: Option<ctk::DirectDrag<()>>,
     curve_points: usize,
+    next_gesture_id: u64,
+    active_gesture: Option<(BrushItem, u64)>,
 }
 
 impl BrushSettingsHost {
     pub(crate) fn has_brush_contact(&self) -> bool {
         self.form.has_contact() || self.form.has_slider_drag() || self.numeric.has_active_drag()
+    }
+    fn alloc_gesture_id(&mut self) -> u64 {
+        const BRUSH_SETTINGS_GESTURE_PREFIX: u64 = 0x02 << 56;
+        self.next_gesture_id = self.next_gesture_id.wrapping_add(1).max(1) & 0x00ff_ffff_ffff_ffff;
+        BRUSH_SETTINGS_GESTURE_PREFIX | self.next_gesture_id.max(1)
+    }
+    fn gesture_id_for(&mut self, id: BrushItem, phase: ContactPhase) -> u64 {
+        match phase {
+            ContactPhase::Down => {
+                let gid = self.alloc_gesture_id();
+                self.active_gesture = Some((id, gid));
+                gid
+            }
+            ContactPhase::Move => match self.active_gesture {
+                Some((active, gid)) if active == id => gid,
+                _ => {
+                    let gid = self.alloc_gesture_id();
+                    self.active_gesture = Some((id, gid));
+                    gid
+                }
+            },
+            ContactPhase::Up | ContactPhase::Cancel => match self.active_gesture {
+                Some((active, gid)) if active == id => {
+                    self.active_gesture = None;
+                    gid
+                }
+                _ => self.alloc_gesture_id(),
+            },
+        }
     }
     pub(crate) fn numeric_editor(&self, node: accesskit::NodeId) -> Option<&ctk::TextField> {
         let id = self.numeric.editing_id()?;
@@ -143,6 +175,7 @@ pub(crate) fn sync(state: &mut HostState, snap: Option<&UiSnapshot>, focused: Op
         state.brush_settings.dynamics.close();
         let _ = state.brush_settings.numeric.cancel();
         state.brush_settings.form.cancel_brush_contact();
+        state.brush_settings.active_gesture = None;
     }
     let next_page = current.map(|v| v.page);
     if next_page != state.brush_settings.last_page {
@@ -468,6 +501,13 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
             slider_key: PropertyTarget::FormSlider,
             scrollbars: frame.scrollbars,
             pad: None,
+            toggle_bar: view.edit_last_stroke.as_ref().map(|bar| FloatingToggleBar {
+                toggle: part(BrushItem::EditLastStroke, FormTarget::Activate),
+                label: &bar.label,
+                active: bar.active,
+                status: bar.status.as_deref(),
+                action: bar.show_action.as_deref().map(|label| (part(BrushItem::ShowLastStroke, FormTarget::Activate), label)),
+            }),
             id: FloatingPanelId::BrushSettings,
             motion,
             page: page_motion,
@@ -535,7 +575,15 @@ pub(crate) fn build(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut cr
         strip: Some((form.strip_scroll(), PropertyTarget::Scroll(OverlayScroll::BrushSettingsSections.key()))),
         pool: &state.allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::BrushSettings.key()), slider_key: PropertyTarget::FormSlider,
         scrollbars: frame.scrollbars,
-        pad: view.available.then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
+        pad: (view.available && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active)))
+            .then_some(FloatingPad { texture: state.brush_settings.pad, ink: view.pad_color }),
+        toggle_bar: view.edit_last_stroke.as_ref().map(|bar| FloatingToggleBar {
+            toggle: part(BrushItem::EditLastStroke, FormTarget::Activate),
+            label: &bar.label,
+            active: bar.active,
+            status: bar.status.as_deref(),
+            action: bar.show_action.as_deref().map(|label| (part(BrushItem::ShowLastStroke, FormTarget::Activate), label)),
+        }),
         id: FloatingPanelId::BrushSettings,
         motion,
         page: page_motion,
@@ -579,8 +627,16 @@ pub(crate) fn measure(snap: Option<&UiSnapshot>, viewport: [f32; 2], theme: &lay
 }
 
 pub(crate) fn pad_size(snap: Option<&UiSnapshot>, scale: f32, theme: &layer_ui_kit::CapyTheme) -> Option<UiAction> {
-    let view = view(snap).filter(|view| view.page == LibraryPage::Brush && view.available)?;
-    let rect = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(theme, layer_ui_kit::bounds_to_rect(view.bounds));
+    let view = view(snap).filter(|view| {
+        view.page == LibraryPage::Brush
+            && view.available
+            && !(view.phone && view.edit_last_stroke.as_ref().is_some_and(|bar| bar.active))
+    })?;
+    let rect = FloatingPanel::<DialogItem, PropertyTarget>::pad_rect(
+        theme,
+        layer_ui_kit::bounds_to_rect(view.bounds),
+        view.edit_last_stroke.is_some(),
+    );
     let size = [rect.width, rect.height];
     size.iter().all(|v| *v > 0.0).then(|| brush(BrushSettingsAction::PadSize { size, scale }))
 }
@@ -601,6 +657,8 @@ fn activate(snap: &UiSnapshot, view: &BrushSettingsView, part: FormPart<DialogIt
         (B::Undo, _) => scoped(BrushSettingsAction::Undo),
         (B::Redo, _) => scoped(BrushSettingsAction::Redo),
         (B::Close, _) => action(BrushSettingsAction::Close),
+        (B::EditLastStroke, _) => ui(UiAction::Invoke { command: layer_ui::CommandId::EditLastStroke }),
+        (B::ShowLastStroke, _) => action(BrushSettingsAction::ShowLastStroke),
         (B::Import, _) => ui(UiAction::BrushLibrary { action: BrushLibraryAction::RequestImport { destination: None } }),
         (B::Menu, _) if view.page == LibraryPage::Library => {
             let lib = view.library.as_ref()?;
@@ -778,7 +836,14 @@ fn toolbar_set(snap: &UiSnapshot, id: &'static str, value: f32) -> UiAction {
     UiAction::ToolbarEdit { context: context(snap), action: Box::new(UiAction::SetToolSetting { id: id.into(), value }) }
 }
 
-fn apply_numeric(ctx: &CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushItem>) -> Update<AppIntent> {
+fn toolbar_contact(snap: &UiSnapshot, id: &'static str, phase: ContactPhase, value: Option<f32>, gesture_id: u64) -> UiAction {
+    UiAction::ToolbarEdit {
+        context: context(snap),
+        action: Box::new(UiAction::ToolSettingContact { id: id.into(), phase, value, gesture_id }),
+    }
+}
+
+fn apply_numeric(ctx: &mut CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushItem>) -> Update<AppIntent> {
     let snap = ctx.layout().snapshot.clone().or_else(|| ctx.state().snapshot.clone());
     upd.flat_map(|action| match action {
         NumericControlAction::FocusEdit(brush_item) => match OverlayPart::Form(part(brush_item, FormTarget::Readout)).node() {
@@ -789,7 +854,21 @@ fn apply_numeric(ctx: &CapyEventCtx<'_>, upd: NumericControlsUpdate<BrushItem>) 
             Some(node) => Update::consumed().with_focus(node),
             None => Update::consumed(),
         },
-        NumericControlAction::SetValue { id, value, .. } | NumericControlAction::DirectValue { id, value } => {
+        NumericControlAction::SetValue { id, value, phase, .. } => {
+            let contact = crate::panels::pointer_to_contact(phase);
+            let gid = ctx.state_mut().brush_settings.gesture_id_for(id, contact);
+            match (snap.as_deref(), setting_id(id)) {
+                (Some(snap), Some(setting)) => Update::intent(AppIntent::from(toolbar_contact(
+                    snap,
+                    setting,
+                    contact,
+                    Some(value),
+                    gid,
+                ))),
+                _ => Update::consumed(),
+            }
+        }
+        NumericControlAction::DirectValue { id, value } => {
             match (snap.as_deref(), setting_id(id)) {
                 (Some(snap), Some(setting)) => Update::intent(AppIntent::from(toolbar_set(snap, setting, value))),
                 _ => Update::consumed(),
@@ -828,8 +907,13 @@ fn form_update(ctx: &mut CapyEventCtx<'_>, update: Update<FormEvent<DialogItem>>
     let action = |action: Option<UiAction>| action.map_or_else(Update::consumed, |action| Update::intent(AppIntent::from(action)));
     let scoped_ui = |ui: UiAction| snap.as_deref().map(|snap| UiAction::ToolbarEdit { context: context(snap), action: Box::new(ui) });
     update.flat_map(|event| match event {
-        FormEvent::Slide(DialogItem::Brush(brush_item), _, value) =>
-            action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| toolbar_set(snap, id, value))),
+        FormEvent::Slide(DialogItem::Brush(brush_item), phase, value) => {
+            let contact = crate::panels::pointer_to_contact(phase);
+            let gid = ctx.state_mut().brush_settings.gesture_id_for(brush_item, contact);
+            action(snap.as_deref().zip(setting_id(brush_item)).map(|(snap, id)| {
+                toolbar_contact(snap, id, contact, Some(value), gid)
+            }))
+        }
         FormEvent::Text(DialogItem::Brush(BrushItem::Search), TextFieldEvent::Edited(query)) => action(Some(brush(BrushSettingsAction::Search { query }))),
         FormEvent::Text(DialogItem::Brush(BrushItem::Name), TextFieldEvent::Edited(_)) if view.naming => Update::consumed().with_rebuild(),
         FormEvent::Text(DialogItem::Brush(BrushItem::Name), TextFieldEvent::Submitted(name)) if view.naming => {
@@ -940,7 +1024,18 @@ fn handle_pointer(ctx: &mut CapyEventCtx<'_>, hit: Option<LocalHit>, ev: &Pointe
     }
     if view(presented_snap(ctx)).is_some_and(|v| v.page == LibraryPage::Library) {
         if down && let Some((part, hit)) = pressed.zip(hit)
-            && matches!(part.item, DialogItem::Brush(BrushItem::Undo | BrushItem::Redo | BrushItem::Import | BrushItem::Menu | BrushItem::Close))
+            && matches!(
+                part.item,
+                DialogItem::Brush(
+                    BrushItem::Undo
+                        | BrushItem::Redo
+                        | BrushItem::Import
+                        | BrushItem::Menu
+                        | BrushItem::Close
+                        | BrushItem::EditLastStroke
+                        | BrushItem::ShowLastStroke
+                )
+            )
         {
             return part_update(ctx, part, hit);
         }
@@ -1053,7 +1148,10 @@ pub(crate) fn key(ctx: &mut CapyEventCtx<'_>, key: &ctk::KeyPress) -> Update<App
         return crate::brush_library::key(ctx, key);
     }
     if key.keysym == ctk::text_edit::KEYSYM_ESCAPE
-        && (ctx.state().brush_settings.form.has_contact() || ctx.state().brush_settings.drag.as_ref().is_some_and(ctk::DirectDrag::is_held))
+        && (ctx.state().brush_settings.form.has_contact()
+            || ctx.state().brush_settings.form.has_slider_drag()
+            || ctx.state().brush_settings.numeric.has_active_drag()
+            || ctx.state().brush_settings.drag.as_ref().is_some_and(ctk::DirectDrag::is_held))
     {
         return Update::ignored();
     }

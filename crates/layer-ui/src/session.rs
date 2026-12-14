@@ -60,6 +60,8 @@ mod session_bubbles;
 mod session_brush_settings;
 #[path = "session_brush_library.rs"]
 mod session_brush_library;
+#[path = "session_edit_last_stroke.rs"]
+mod session_edit_last_stroke;
 #[path = "zen_peek.rs"]
 mod zen_peek;
 #[path = "edge_contacts.rs"]
@@ -369,6 +371,7 @@ pub struct UiSession<R: CanvasRenderer> {
     brush_settings: Option<crate::brush_settings::BrushSettingsSession>,
     pub(crate) brush_history: crate::brush_library::BrushWindowHistory,
     pub(crate) brush_op_queue: crate::session_gate::BrushOpQueue,
+    edit_last_stroke: session_edit_last_stroke::EditLastStrokeSession,
     pending_brush_export: Option<crate::brush_pack::BrushExportTarget>,
     brush_pad: Option<crate::toolbar_preview::PadGeometry>,
     deferred_edits: std::collections::VecDeque<deferred_edits::DeferredEdit>,
@@ -682,6 +685,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             brush_settings: None,
             brush_history: Default::default(),
             brush_op_queue,
+            edit_last_stroke: Default::default(),
             pending_brush_export: None,
             brush_pad: None,
             deferred_edits: Default::default(),
@@ -1939,6 +1943,9 @@ impl<R: CanvasRenderer> UiSession<R> {
                 let floating = self.floating_resize.take();
                 let workspace = self.workspace_drag.take();
                 self.workspace_tab_drag = None;
+                if self.cancel_active_live_slider() {
+                    reply.change = reply.change.merged(self.changed(regions::BRUSH, true));
+                }
                 if divider.is_some()
                     || floating.is_some()
                     || workspace.is_some()
@@ -2827,9 +2834,33 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         Ok(change)
     }
-    fn cancel_phone_slider(&mut self) -> Result<(), String> {
+    fn cancel_phone_slider(&mut self, gesture_id: Option<u64>) -> Result<(), String> {
+        let active_matches = self.edit_last_stroke.active_gesture.as_ref().is_some_and(|g| {
+            match gesture_id {
+                None => true,
+                Some(0) => g.legacy_zero,
+                Some(id) => !g.legacy_zero && g.gesture_id == id,
+            }
+        });
+        if self.edit_last_stroke.enabled && self.brush_editable() && active_matches {
+            self.cancel_active_live_slider();
+            self.state.phone.slider = None;
+            self.edit_last_stroke.phone_slider_gesture = 0;
+            self.refresh_brush_settings();
+            return Ok(());
+        }
+        let slider_matches = match gesture_id {
+            None => true,
+            Some(0) => self.edit_last_stroke.phone_slider_gesture == 0,
+            Some(id) => self.edit_last_stroke.phone_slider_gesture == id,
+        };
+        if !slider_matches {
+            return Ok(());
+        }
+        self.edit_last_stroke.phone_slider_gesture = 0;
         if let Some((control, value, context)) = self.state.phone.slider.take()
-            && context == self.state.toolbar_context() {
+            && context == self.state.toolbar_context()
+        {
             let restored = self.dispatch(control.slider().ok_or("Not a slider")?.action(value))?;
             self.defer_publication(restored);
         }
@@ -2884,6 +2915,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::LiquifyReset | CommandId::LiquifyAdjust => idle && (self.operation.liquify.is_some() || !self.engine.liquify_contexts().is_empty()),
             CommandId::QuickMask | CommandId::NewSelectionLayer => idle,
             CommandId::EditBrush => self.brush_editable() || self.brush_settings.is_some(),
+            CommandId::EditLastStroke => self.edit_last_stroke.enabled || self.brush_editable(),
             CommandId::BrushLibrary | CommandId::NewBrushSet | CommandId::ImportBrushes | CommandId::ExportBrushSet => true,
             CommandId::ResetBrush => self.brush_editable() && self.tools.has_changes(self.state.brush.preset),
             CommandId::SaveSelectionLayer => idle && self.has_selection(),
@@ -3182,6 +3214,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         let selection = self.layer_interaction.tool.selection_tool();
         let selection_mode = self.effective_selection_mode();
         let selected = (id == CommandId::LiquifyAdjust && self.operation.liquify.is_some())
+            || (id == CommandId::EditLastStroke && self.edit_last_stroke.enabled)
             || (id == CommandId::CenterZoomClicks && self.state.settings.zoom_tool.center_clicked_point)
             || vector_eraser(id) == Some(self.state.settings.vector_eraser)
             || (id == CommandId::ScaleOutlineWidths && !self.state.settings.keep_outline_widths)
@@ -3424,7 +3457,16 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         if let UiAction::ToolbarEdit { context, action } = action {
             if context != self.state.toolbar_context() || !(self.state.toolbar_edit_allowed(&action) || self.toolbar_binding_allowed(&action)) {
-                if matches!(&*action, UiAction::ToolSettingContact { phase: ContactPhase::Cancel, .. }) {
+                if let UiAction::ToolSettingContact { phase: ContactPhase::Cancel, gesture_id, .. } = &*action {
+                    if *gesture_id != 0 {
+                        let matches_active = self.edit_last_stroke.active_gesture.as_ref().is_some_and(|g| !g.legacy_zero && g.gesture_id == *gesture_id);
+                        if matches_active {
+                            self.cancel_active_live_slider();
+                            return Ok(self.changed(regions::BRUSH, true));
+                        }
+                        self.edit_last_stroke.retire_gesture(*gesture_id);
+                        self.engine.cancel_live_edit_preview(Some(*gesture_id));
+                    }
                     return Ok(UiChange::default());
                 }
                 return Err("This toolbar control belongs to a previous tool or edit target".into());
@@ -3665,24 +3707,40 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.refresh_chrome();
                         return Ok(self.changed(HOST | LAYOUT | CUSTOMIZATION, false));
                     }
-                    PhoneAction::Slider { control, phase } => {
+                    PhoneAction::Slider { control, phase, gesture_id } => {
                         let binding = control.slider().ok_or("Not a slider")?;
                         if binding == ToolbarNumericBinding::BrushSize
                             && let Some((regions, wake)) = self.edit_selected_vector_width(None, Some(phase))?
                         {
                             match phase {
-                                ContactPhase::Down => self.state.phone.slider = binding.field(&self.state)
-                                    .map(|field| (control, field.value, self.state.toolbar_context())),
-                                ContactPhase::Cancel | ContactPhase::Up => self.state.phone.slider = None,
+                                ContactPhase::Down => {
+                                    self.state.phone.slider = binding.field(&self.state)
+                                        .map(|field| (control, field.value, self.state.toolbar_context()));
+                                    self.edit_last_stroke.phone_slider_gesture = gesture_id;
+                                }
+                                ContactPhase::Cancel | ContactPhase::Up => {
+                                    if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
+                                        self.state.phone.slider = None;
+                                        self.edit_last_stroke.phone_slider_gesture = 0;
+                                    }
+                                }
                                 ContactPhase::Move => (),
                             }
                             return Ok(self.changed(regions, wake));
                         }
                         match phase {
-                            ContactPhase::Down => self.state.phone.slider = binding.field(&self.state)
-                                .map(|field| (control, field.value, self.state.toolbar_context())),
-                            ContactPhase::Cancel => self.cancel_phone_slider()?,
-                            ContactPhase::Up => self.state.phone.slider = None,
+                            ContactPhase::Down => {
+                                self.state.phone.slider = binding.field(&self.state)
+                                    .map(|field| (control, field.value, self.state.toolbar_context()));
+                                self.edit_last_stroke.phone_slider_gesture = gesture_id;
+                            }
+                            ContactPhase::Cancel => self.cancel_phone_slider(Some(gesture_id))?,
+                            ContactPhase::Up => {
+                                if gesture_id == 0 || self.edit_last_stroke.phone_slider_gesture == gesture_id {
+                                    self.state.phone.slider = None;
+                                    self.edit_last_stroke.phone_slider_gesture = 0;
+                                }
+                            }
                             ContactPhase::Move => (),
                         }
                         return Ok(self.changed(BRUSH, false));
@@ -4511,7 +4569,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.try_mutate_session(|m| m.tools.set_override(preset, "size", value, m.localization))?;
                 self.state.brush.diameter = value;
                 self.apply_brush()?;
-                (BRUSH, false)
+                if self.edit_last_stroke.enabled {
+                    self.on_live_brush_settings_edited(vec![("size".into(), value)], None);
+                } else {
+                    self.invalidate_live_edit_for_brush_change();
+                }
+                (BRUSH, self.edit_last_stroke.enabled)
             }
             UiAction::SetBrushOpacity { value } => {
                 if !self.tool_setting_offered("opacity") && self.bound_brush_setting("opacity").is_none() {
@@ -4522,7 +4585,12 @@ impl<R: CanvasRenderer> UiSession<R> {
                 self.try_mutate_session(|m| m.tools.set_override(preset, "opacity", value, m.localization))?;
                 self.state.brush.opacity = value;
                 self.apply_brush()?;
-                (BRUSH, false)
+                if self.edit_last_stroke.enabled {
+                    self.on_live_brush_settings_edited(vec![("opacity".into(), value)], None);
+                } else {
+                    self.invalidate_live_edit_for_brush_change();
+                }
+                (BRUSH, self.edit_last_stroke.enabled)
             }
             UiAction::SetBrushStrength { value } => {
                 let id = crate::ToolbarNumericBinding::BrushStrength.field(&self.state)
@@ -4699,7 +4767,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 }.map_err(|reason| reason.message(&self.state.localization))?;
                 return Ok(self.dispatch(UiAction::SetToolSetting { id, value })?);
             }
-            UiAction::ToolSettingContact { id, phase, value } => {
+            UiAction::ToolSettingContact { id, phase, value, gesture_id } => {
                 if id == "drying_time" {
                     if !self.tool_setting_offered(&id) {
                         return Err("This setting is not used by the selected tool".into());
@@ -4715,8 +4783,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                 } else if id == "size" && let Some((regions, wake)) = self.edit_selected_vector_width(value, Some(phase))? {
                     return Ok(self.changed(regions, wake));
                 } else if id != "liquify_amount" {
-                    return if let Some(value) = value { Ok(self.dispatch(UiAction::SetToolSetting { id, value })?) }
-                        else { Ok(UiChange::default()) };
+                    return self.handle_live_tool_setting_contact(id, phase, value, gesture_id);
                 } else {
                     if phase != ContactPhase::Down && !self.liquify_preview_active() { return Ok(UiChange::default()); }
                     if phase == ContactPhase::Down { self.liquify_contact(phase)?; }
@@ -4791,7 +4858,7 @@ impl<R: CanvasRenderer> UiSession<R> {
                         self.try_mutate_session(|m| m.tools.give_second_tip_an_image(preset, value))?;
                     }
                     self.edit_brush([(id.as_str(), value)])?;
-                    (BRUSH, false)
+                    (BRUSH, self.edit_last_stroke.enabled)
                 }
             }
             UiAction::SelectLayer { id } => {
@@ -5486,6 +5553,11 @@ impl<R: CanvasRenderer> UiSession<R> {
         let drawing = !layer_tool && !erasing && (self.vector_lines.active()
             || (event.phase == PenPhase::Down && self.vector_drawing_layer().is_some()));
         if layer_tool || erasing || drawing {
+            if event.phase == PenPhase::Down {
+                self.cancel_active_live_slider();
+                self.cancel_active_live_curve();
+                self.engine.invalidate_live_edit();
+            }
             self.retire_paint_contact_if_held(&event);
             if self.contact_waits_for_raster_backing(&event) { return Err(event); }
             let result = if layer_tool { self.layer_pen(event) } else if erasing { self.vector_erase_pen(event) } else { self.vector_line_pen(event) };
@@ -5497,6 +5569,12 @@ impl<R: CanvasRenderer> UiSession<R> {
             return Ok(());
         }
         if event.phase == PenPhase::Down {
+            if self.engine.live_edit_settle_pending() {
+                return Err(event);
+            }
+            self.cancel_active_live_slider();
+            self.cancel_active_live_curve();
+            self.sync_live_contact_metadata();
             if let Some(session) = self.brush_settings.as_mut() {
                 session.focused = false;
                 session.undo_focus = false;
@@ -5673,7 +5751,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn cancel_phone_presentation(&mut self) -> Result<u32, String> {
-        self.cancel_phone_slider()?;
+        self.cancel_phone_slider(None)?;
         self.state.phone.capy_drag = false;
         self.state.toolbar_context_generation += 1;
         let _ = self.mutate_session(|m| {
@@ -5766,7 +5844,8 @@ impl<R: CanvasRenderer> UiSession<R> {
         if self.ui_work_pending() { return FrameDemand::Work; }
         let timers = [self.touch_repeat_pending().then(|| self.touch.contacts.repeat_deadline()),
             self.layer_interaction.touches.pending().then(|| self.layer_interaction.touches.hold_deadline()),
-            self.brush_asset_hold_deadline()];
+            self.brush_asset_hold_deadline(),
+            self.last_stroke_outline_deadline().map(Some)];
         timers.into_iter().flatten().fold(FrameDemand::Wait, |demand, deadline| demand.sooner(self.deadline(deadline)))
     }
     fn deadline(&self, deadline_ns: Option<u64>) -> FrameDemand {
@@ -5862,6 +5941,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         for failure in self.engine.take_stamp_failures() {
             self.notify(failure);
         }
+        changed |= self.poll_edit_last_stroke_frame(now_ns);
         self.receive_brush_stamps();
         if self.drawing_switch_pending && !self.rendering_suspended && self.paint_ready() {
             self.drawing_switch_pending = false;
@@ -6257,13 +6337,14 @@ impl<R: CanvasRenderer> UiSession<R> {
             CommandId::ColorMixOklab | CommandId::ColorMixLinear | CommandId::ColorMixClassic | CommandId::ColorMixPaint => {
                 let space = tool_settings::color_mixing(command).expect("a color mixing choice");
                 self.edit_brush([(tool_settings::COLOR_MIXING, f32::from(space as u8))])?;
-                Ok((BRUSH, false))
+                Ok((BRUSH, self.edit_last_stroke.enabled))
             }
             CommandId::TaperAuto | CommandId::TaperOff | CommandId::TaperFixed | CommandId::TaperProportional => {
                 let mode = tool_settings::taper(command).expect("a taper choice");
                 self.edit_brush([(tool_settings::TAPER, f32::from(mode as u8))])?;
-                Ok((BRUSH, false))
+                Ok((BRUSH, self.edit_last_stroke.enabled))
             }
+            CommandId::EditLastStroke => self.toggle_edit_last_stroke(),
             CommandId::ScaleOutlineWidths => {
                 self.state.settings.keep_outline_widths ^= true;
                 Ok((SETTINGS | BRUSH | COMMANDS, false))
@@ -6753,7 +6834,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
             CommandId::ResetBrush => {
                 let change = self.brush_settings_action(crate::BrushSettingsAction::ResetAll)?;
-                Ok((change.regions, false))
+                Ok((change.regions, change.canvas_wake))
             }
             CommandId::Settings | CommandId::KeyboardShortcuts | CommandId::About => {
                 let canceled = if self.state.customization.header_editing {
@@ -7133,6 +7214,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         if switched {
+            self.on_live_brush_switched();
             self.brush_history.seed(id, &self.tools.values(id));
             if let Some(session) = self.brush_settings.as_mut() {
                 session.naming = false;
@@ -7164,6 +7246,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.state.brush.diameter = brush.diameter;
         self.state.brush.opacity = brush.opacity;
         if switched {
+            self.on_live_brush_switched();
             self.brush_history.seed(id, &self.tools.values(id));
             if let Some(session) = self.brush_settings.as_mut() {
                 session.naming = false;
@@ -7209,9 +7292,20 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     fn edit_brush<'a>(&mut self, edits: impl IntoIterator<Item = (&'a str, f32)>) -> GateResult<()> {
+        self.edit_brush_with_curve_reset(edits, Vec::new())
+    }
+
+    pub(super) fn edit_brush_with_curve_reset<'a>(
+        &mut self,
+        edits: impl IntoIterator<Item = (&'a str, f32)>,
+        reset_curve_keys: Vec<crate::BrushCurveKey>,
+    ) -> GateResult<()> {
         self.check_session_gate()?;
         let preset = self.state.brush.preset;
         let space = self.engine.document().composition().color.space;
+        let live_enabled = self.edit_last_stroke.enabled;
+        let mut applied = Vec::new();
+        let mut edited_any = false;
         for (id, value) in edits {
             let id = tool_settings::stored(id, self.engine.configured_brush()).to_owned();
             tool_settings::edit(self.engine.configured_brush(), &id, value, &self.state.localization)?;
@@ -7221,6 +7315,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.state.brush.diameter = brush.diameter;
             self.state.brush.opacity = brush.opacity;
             self.engine.set_brush(brush).map_err(error)?;
+            edited_any = true;
+            if live_enabled {
+                applied.push((id, value));
+            }
         }
         if self.brush_settings.is_some() {
             self.observe_brush_values(preset);
@@ -7228,7 +7326,22 @@ impl<R: CanvasRenderer> UiSession<R> {
         if let Some(session) = self.brush_settings.as_mut() {
             session.undo_focus = true;
         }
-        Ok(self.apply_brush()?)
+        self.apply_brush()?;
+        if live_enabled {
+            let second_tip_fallback = applied
+                .iter()
+                .any(|(id, _)| id == "second_mode")
+                .then(|| self.engine.configured_brush().second_tip.as_ref().map(|s| s.tip.clone()))
+                .flatten();
+            self.on_live_brush_settings_and_curves_edited(
+                applied,
+                second_tip_fallback,
+                reset_curve_keys,
+            );
+        } else if edited_any || !reset_curve_keys.is_empty() {
+            self.invalidate_live_edit_for_brush_change();
+        }
+        Ok(())
     }
 
     fn apply_brush(&mut self) -> Result<(), String> {
@@ -7245,6 +7358,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.engine.set_brush(brush).map_err(error)?;
         self.engine.set_paint_color(self.state.colors.definition());
         self.engine.set_tool(tool);
+        self.sync_live_contact_metadata();
         self.refresh_tools();
         Ok(())
     }
@@ -7622,6 +7736,9 @@ impl<R: CanvasRenderer> UiSession<R> {
             tool_settings::panel_ids(self.tools.panel.get(&self.state.brush.preset).map(Vec::as_slice), self.state.brush.base, self.engine.configured_brush(), &self.state.tool_settings)
         });
         if self.state.key_settings.is_some() {
+            if self.state.command_available(CommandId::EditLastStroke) {
+                self.state.tool_actions.push(ToolSettingAction { command: CommandId::EditLastStroke, checkable: true });
+            }
             self.state.tool_actions.extend([CommandId::EditBrush, CommandId::ResetBrush].map(|command| ToolSettingAction { command, checkable: false }));
         }
         self.state.brush_changed = self.state.key_settings.is_some() && self.tools.has_changes(self.state.brush.preset);
@@ -7777,14 +7894,7 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub fn renderer_stats_visible(&self) -> bool {
-        let layout = &self.state.workspace.layout;
-        let zen = self.state.workspace.zen_mode;
-        let docked = layout.active_panel(Panel::Stats) == Some(Panel::Stats) && layout.panel_group(Panel::Stats).is_some_and(|group|
-            (!zen || self.zen_keeps(group)) && layout.collapsed_column_for_group(group)
-                .is_none_or(|column| layout.column_stack(column).open_column == Some(column)));
-        let popups = &self.state.customization;
-        docked || !zen && popups.drawer.iter().chain(&popups.column_drawers)
-            .any(|d| d.columns.iter().any(|c| c.contains(&Panel::Stats)))
+        self.panel_visible(Panel::Stats)
     }
     fn changed(&mut self, regions: u32, canvas_wake: bool) -> UiChange {
         self.changed_with_canvas_bar_layout(regions, canvas_wake, None)
@@ -7831,6 +7941,9 @@ impl<R: CanvasRenderer> UiSession<R> {
         if regions & (regions::LAYOUT | regions::CUSTOMIZATION) != 0 {
             self.refresh_panel_copy(false);
             self.sync_renderer_telemetry();
+        }
+        if regions & (regions::LAYOUT | regions::CUSTOMIZATION | regions::BRUSH | regions::DOCUMENT | regions::COMMANDS) != 0 {
+            regions |= self.sync_edit_last_stroke_presentation();
         }
         self.state.theme = self.state.settings.theme.unwrap_or(self.system_theme);
         let mut presentation_wake = false;
@@ -7959,6 +8072,7 @@ impl<R: CanvasRenderer> UiSession<R> {
             self.last_toolbar_context = Some(target);
             self.state.toolbar_context_generation += 1;
             self.state.phone.slider = None;
+            self.edit_last_stroke.phone_slider_gesture = 0;
         }
     }
     fn refresh_commands(&mut self) -> bool {
@@ -9181,6 +9295,7 @@ mod tests {
     include!("color_mixing_tests.rs");
     include!("smoothing_tests.rs");
     include!("brush_settings_tests.rs");
+    include!("edit_last_stroke_tests.rs");
     include!("own_brushes_tests.rs");
     include!("brush_library_tests.rs");
     include!("second_tip_settings_tests.rs");
@@ -21040,13 +21155,13 @@ mod tests {
             s.state.requests.iter().filter(|request| matches!(request.kind, HostRequestKind::SaveSettings { .. })).count()
         };
         let saves_before = save_count(&s);
-        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Down, value: Some(30.0) }).unwrap();
-        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Move, value: Some(45.0) }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Down, value: Some(30.0), gesture_id: 0 }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Move, value: Some(45.0), gesture_id: 0 }).unwrap();
         assert_eq!(save_count(&s), saves_before);
         assert_eq!(s.state.settings.watercolor_drying, WatercolorDrying::timed(45.0));
         assert_eq!(s.engine.backend().watercolor_evaporations.last().copied().map(f32::to_bits), Some(WatercolorDrying::timed(45.0).evaporation().to_bits()));
 
-        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Up, value: Some(45.0) }).unwrap();
+        s.dispatch(UiAction::ToolSettingContact { id: "drying_time".into(), phase: ContactPhase::Up, value: Some(45.0), gesture_id: 0 }).unwrap();
         assert_eq!(save_count(&s), saves_before + 1);
         let saved = s.state.requests.iter().rev().find_map(|request| match &request.kind {
             HostRequestKind::SaveSettings { settings } => Some((**settings).clone()),

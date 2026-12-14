@@ -848,6 +848,7 @@ command_ids! {
     BlendLinear,
     NewDodgeBurnLayer,
     FrequencySeparation,
+    EditLastStroke,
 }
 impl CommandId {
     pub fn available_on(self, platform: Platform) -> bool {
@@ -855,6 +856,7 @@ impl CommandId {
             Self::Fullscreen => matches!(platform, Platform::Gtk | Platform::Mac | Platform::Windows) || platform.web(),
             Self::NewWindow | Self::CloseWindow => platform.native_windows(),
             Self::OneFingerDrag => platform.touch_gestures(),
+            Self::EditLastStroke => !platform.web(),
             _ => true,
         }
     }
@@ -888,6 +890,7 @@ impl CommandId {
                 | Self::FlipVertical
                 | Self::ShowRulers
                 | Self::SnapRulers
+                | Self::EditLastStroke
                 | Self::LayerMaskEnabled
                 | Self::MoveLeaveCopy
                 | Self::BlendPerceptual
@@ -1161,6 +1164,7 @@ impl CommandId {
             Self::BlendPerceptual | Self::BlendLinear => "blend",
             Self::NewDodgeBurnLayer => "dodge-burn",
             Self::FrequencySeparation => "frequency-separation",
+            Self::EditLastStroke => "brush-stroke",
         })
     }
     pub const TOOLS: [Self; 36] = [
@@ -1505,6 +1509,7 @@ impl CommandId {
             Self::BlendLinear => MessageId::COMMAND_BLEND_LINEAR,
             Self::NewDodgeBurnLayer => MessageId::COMMAND_NEW_DODGE_BURN_LAYER,
             Self::FrequencySeparation => MessageId::COMMAND_FREQUENCY_SEPARATION,
+            Self::EditLastStroke => MessageId::COMMAND_EDIT_LAST_STROKE,
         }
     }
 
@@ -2069,6 +2074,8 @@ pub enum UiAction {
         phase: ContactPhase,
         #[serde(default)]
         value: Option<f32>,
+        #[serde(default)]
+        gesture_id: u64,
     },
     StepToolSetting {
         id: String,

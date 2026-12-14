@@ -190,6 +190,7 @@ pub enum BrushSettingsAction {
     ImportTexture,
     SetType { brush_type: BrushType },
     Menu { id: u32, action: BrushMenuAction },
+    ShowLastStroke,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1296,6 +1297,14 @@ pub struct BrushSettingsGroup {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct EditLastStrokeBar {
+    pub active: bool,
+    pub label: Arc<str>,
+    pub status: Option<Arc<str>>,
+    pub show_action: Option<Arc<str>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct BrushSettingsView {
     pub dialog: crate::DialogIntent,
     pub bounds: crate::Bounds,
@@ -1334,6 +1343,7 @@ pub struct BrushSettingsView {
     pub set_label: Arc<str>,
     pub highlighted_brush: Option<u32>,
     pub library: Option<Arc<crate::brush_library::BrushLibraryView>>,
+    pub edit_last_stroke: Option<EditLastStrokeBar>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1617,6 +1627,7 @@ pub(crate) fn unavailable_view(
         set_label: Arc::from(""),
         highlighted_brush: None,
         library: None,
+        edit_last_stroke: None,
     }
 }
 
@@ -2352,6 +2363,7 @@ pub(crate) fn view(
         set_label: input.set_label,
         highlighted_brush: session.highlight_brush,
         library: None,
+        edit_last_stroke: None,
     }
 }
 

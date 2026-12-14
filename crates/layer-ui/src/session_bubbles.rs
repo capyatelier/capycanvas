@@ -89,6 +89,7 @@ struct RingContact {
     setting: &'static str,
     before: f32,
     at: [f32; 2],
+    gesture_id: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -739,12 +740,16 @@ impl<R: CanvasRenderer> UiSession<R> {
     }
 
     pub(crate) fn close_halo(&mut self) -> bool {
-        self.bubble_state.ring = None;
+        if self.bubble_state.ring.take().is_some() {
+            self.cancel_active_live_slider();
+        }
         self.bubble_state.halo.take().is_some()
     }
 
     fn set_halo(&mut self, id: Option<u32>) {
-        self.bubble_state.ring = None;
+        if self.bubble_state.ring.take().is_some() {
+            self.cancel_active_live_slider();
+        }
         self.bubble_state.halo = id.map(|id| (id, self.state.brush.preset));
     }
 
@@ -1162,7 +1167,14 @@ impl<R: CanvasRenderer> UiSession<R> {
                 return Ok(self.changed(regions::BUBBLES, false));
             };
             let binding = self.ring_binding(&self.bubble(ring.id)?.clone(), ring.setting);
-            let mut change = self.set_ring(binding, ring.setting, ring.before)?;
+            let mut change = if self.edit_last_stroke.enabled {
+                self.set_ring(binding, ring.setting, ContactPhase::Cancel, ring.before, ring.gesture_id)?
+            } else {
+                self.dispatch(match binding {
+                    Some(binding) => binding.action(ring.before),
+                    None => UiAction::SetToolSetting { id: ring.setting.into(), value: ring.before },
+                })?
+            };
             change.regions |= regions::BUBBLES;
             return Ok(change);
         }
@@ -1186,17 +1198,17 @@ impl<R: CanvasRenderer> UiSession<R> {
             Some(binding) => binding.field(&self.state).ok_or("This slider is unavailable")?,
             None => self.halo_settings().into_iter().find(|s| s.id == setting).ok_or("This setting is not used by the selected tool")?,
         };
-        let before = match self.bubble_state.ring {
-            Some(ring) if phase != ContactPhase::Down => ring.before,
-            _ => field.value,
+        let (before, gesture_id) = match self.bubble_state.ring {
+            Some(ring) if phase != ContactPhase::Down => (ring.before, ring.gesture_id),
+            _ => (field.value, self.edit_last_stroke.alloc_gesture_id()),
         };
-        self.bubble_state.ring = (phase != ContactPhase::Up).then_some(RingContact { id, setting, before, at: position });
+        self.bubble_state.ring = (phase != ContactPhase::Up).then_some(RingContact { id, setting, before, at: position, gesture_id });
         let value = field
             .numeric
             .resolve(field.value as f64, NumericOperation::Position { position: fraction })
             .map_err(|reason| reason.message(&self.state.localization))?
             .value as f32;
-        let mut change = self.set_ring(binding, setting, value)?;
+        let mut change = self.set_ring(binding, setting, phase, value, gesture_id)?;
         change.regions |= regions::BUBBLES;
         Ok(change)
     }
@@ -1207,7 +1219,25 @@ impl<R: CanvasRenderer> UiSession<R> {
             .flatten()
     }
 
-    fn set_ring(&mut self, binding: Option<ToolbarNumericBinding>, setting: &'static str, value: f32) -> Result<UiChange, String> {
+    fn set_ring(
+        &mut self,
+        binding: Option<ToolbarNumericBinding>,
+        setting: &'static str,
+        phase: ContactPhase,
+        value: f32,
+        gesture_id: u64,
+    ) -> Result<UiChange, String> {
+        if self.edit_last_stroke.enabled {
+            let resolved_id = binding
+                .and_then(|b| b.field(&self.state).map(|f| f.id))
+                .unwrap_or(setting);
+            return self.dispatch(UiAction::ToolSettingContact {
+                id: resolved_id.into(),
+                phase,
+                value: (phase != ContactPhase::Cancel).then_some(value),
+                gesture_id,
+            });
+        }
         self.dispatch(match binding {
             Some(binding) => binding.action(value),
             None => UiAction::SetToolSetting { id: setting.into(), value },

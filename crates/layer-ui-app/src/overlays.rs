@@ -812,11 +812,11 @@ mod tests {
         let anchor = Rect::new(96.0, 11.0, 40.0, 26.0);
         assert!(host.open_menu_popup(ApplicationMenu::Edit, anchor, 1_000));
         let popup = host.active_menu_popup().unwrap();
-        assert_eq!(popup.items.len(), 18);
+        assert_eq!(popup.items.len(), 19);
         assert_eq!(popup.separator_ys.len(), 4);
         assert_eq!(popup.items.iter().find(|row| row.label == "Copy").unwrap().shortcut.as_deref(), Some("Ctrl+C"));
         assert_eq!(popup.items.iter().find(|row| row.label == "Clear Selected Pixels").unwrap().shortcut.as_deref(), Some("Delete"));
-        assert_eq!(popup.logical_size[1], 642);
+        assert_eq!(popup.logical_size[1], 674);
         let placed = popup.placed_rect(Rect::new(0.0, 0.0, 1440.0, 900.0));
         assert_eq!(placed.y, anchor.max_y() + popup.placement_gap);
         assert_eq!(placed.x, (anchor.x + (anchor.width - placed.width) * 0.5).max(0.0));

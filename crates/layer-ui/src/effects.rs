@@ -1366,6 +1366,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         self.record_brush_values_edit(preset, before, label);
         if preset == self.state.brush.preset && self.layer_interaction.tool == LayerCanvasTool::Paint {
             self.reconfigure_active_brush()?;
+            self.on_live_brush_texture_edited();
         } else {
             self.refresh_tools();
         }

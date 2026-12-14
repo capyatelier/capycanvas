@@ -1215,6 +1215,30 @@ impl ToolMemory {
     pub(crate) fn follows_shared_curve(&self, id: u32, key: crate::BrushCurveKey) -> bool {
         crate::brush_settings::follows_shared_curve(self.curves.get(&id), self.brushes.get(&id).map(|own| &own.curves), key)
     }
+    pub(crate) fn own_curve_override_keys(&self, id: u32) -> std::collections::BTreeSet<crate::BrushCurveKey> {
+        let mut keys = std::collections::BTreeSet::new();
+        if let Some(live) = self.curves.get(&id) {
+            for &key in live.keys() {
+                if key.is_setting() && !self.follows_shared_curve(id, key) {
+                    keys.insert(key);
+                }
+            }
+        }
+        if let Some(own) = self.brushes.get(&id) {
+            for &key in own.curves.keys() {
+                if key.is_setting() && !self.follows_shared_curve(id, key) {
+                    keys.insert(key);
+                }
+            }
+        }
+        keys
+    }
+    pub(crate) fn apply_resolved_curves(&self, id: u32, brush: &mut BrushSnapshot) {
+        let empty = crate::CurveOverrides::new();
+        let live = self.curves.get(&id).unwrap_or(&empty);
+        let saved = self.brushes.get(&id).map(|own| &own.curves);
+        resolve_curves(self.base_id(id), brush, live, saved);
+    }
     pub(crate) fn set_curve(&mut self, id: u32, key: crate::BrushCurveKey, points: Vec<[f32; 2]>) -> Result<(), String> {
         if !crate::brush_settings::valid_curve_points(&points) {
             return Err("Invalid brush curve points".into());
