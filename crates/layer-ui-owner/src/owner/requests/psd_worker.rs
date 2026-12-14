@@ -1576,20 +1576,23 @@ mod tests {
 
     #[test]
     fn a_dropped_pipe_is_not_read_through_for_its_zip_check() {
-        struct ProviderPipe(Arc<Mutex<Vec<Arc<AtomicUsize>>>>);
+        struct ProviderPipe(Vec<u8>, Arc<Mutex<Vec<Arc<AtomicUsize>>>>);
         impl PlatformFile for ProviderPipe {
             fn name(&self) -> &str { "frame.bin" }
             fn uri(&self) -> &str { "content://provider/frame" }
             fn local_path(&self) -> Option<&std::path::Path> { None }
             fn read(&self) -> io::Result<Box<dyn ReadSeek>> {
                 let read = Arc::new(AtomicUsize::new(0));
-                self.0.lock().unwrap().push(Arc::clone(&read));
-                Ok(Box::new(CountedPipe(Cursor::new(layer_psd::procreate::test_support::test_procreate_sample()), read)))
+                self.1.lock().unwrap().push(Arc::clone(&read));
+                Ok(Box::new(CountedPipe(Cursor::new(self.0.clone()), read)))
             }
             fn write(&self) -> io::Result<Box<dyn io::Write + Send>> { Err(io::ErrorKind::Unsupported.into()) }
         }
+        let _ = layer_core::temp_files::set_directory(std::env::temp_dir());
+        let mut source = layer_psd::procreate::test_support::test_procreate_sample();
+        source.resize(4 * 8192, 0);
         let opens = Arc::new(Mutex::new(Vec::new()));
-        pollster::block_on(classify_file(&FileHandle::new(ProviderPipe(Arc::clone(&opens))), None)).unwrap();
+        pollster::block_on(classify_file(&FileHandle::new(ProviderPipe(source, Arc::clone(&opens))), None)).unwrap();
         let read: Vec<usize> = opens.lock().unwrap().iter().map(|read| read.load(Ordering::Relaxed)).collect();
         assert_eq!(read[1..], [0]);
     }
