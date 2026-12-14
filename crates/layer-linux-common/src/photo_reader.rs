@@ -1,9 +1,8 @@
 pub mod sandbox;
 use layer_color::photo::{DecodeLimits,DecodedLayeredPhoto,DecodedPhoto,PhotoPreview};
-use layer_host::photo_reader::{active,arguments};
+use layer_host::photo_reader::{DEADLINE,arguments,check_job};
 use std::{fs::File,io::{Read,Write},os::fd::{AsRawFd,FromRawFd},path::Path,process::{Child,Command},sync::atomic::AtomicBool,time::{Duration,Instant}};
 
-const DEADLINE:Duration=Duration::from_secs(120);
 struct Job(Child);
 impl Drop for Job {fn drop(&mut self) {let _=self.0.kill();let _=self.0.wait();}}
 pub fn read(input:impl Read,limits:DecodeLimits,cancelled:&AtomicBool)->Result<DecodedPhoto,String> {
@@ -31,8 +30,7 @@ fn run(job:&layer_host::photo_reader::PhotoJob,limits:DecodeLimits,cancelled:&At
         .spawn().map_err(|e|format!("Photo decoder is unavailable: {e}"))?);
     loop {
         if let Some(status)=child.0.try_wait().map_err(|e|e.to_string())? {return Ok(status.success());}
-        active(cancelled)?;
-        if Instant::now()>=deadline {return Err("Photo decoding timed out".into());}
+        check_job(cancelled,deadline)?;
         std::thread::sleep(Duration::from_millis(10));
     }
 }

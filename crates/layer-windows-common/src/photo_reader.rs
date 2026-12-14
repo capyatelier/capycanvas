@@ -1,13 +1,13 @@
 #[cfg(not(target_os = "windows"))]
 pub use layer_host::photo_reader::{local as read, local_layers as read_layers, local_preview as preview};
 #[cfg(target_os = "windows")]
-pub use confined::{decode_layers, preview, read, read_layers};
+pub use confined::{preview, read, read_layers};
 
 #[cfg(target_os = "windows")]
 mod confined {
     use layer_color::photo::{DecodeLimits, DecodedLayeredPhoto, DecodedPhoto, PhotoPreview};
-    use layer_host::photo_reader::{Input, active, arguments, helper};
-    use std::{fs::File, os::windows::io::AsRawHandle, path::Path, sync::atomic::AtomicBool};
+    use layer_host::photo_reader::{DEADLINE, Input, PhotoJob, arguments, check_job, helper};
+    use std::{fs::File, os::windows::io::AsRawHandle, path::Path, sync::atomic::AtomicBool, time::Instant};
     use windows::{
         core::{HSTRING, PCWSTR, PWSTR, w},
         Win32::{
@@ -23,20 +23,21 @@ mod confined {
 
     pub fn read(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<DecodedPhoto, String> {
         let helper = helper()?;
-        layer_host::photo_reader::decode(input, limits, cancelled, |job| run(&helper, &arguments(job).join(" "), [&job.input, &job.output, &job.errors], cancelled))
+        layer_host::photo_reader::decode(input, limits, cancelled, |job| run_job(&helper, job, cancelled))
     }
 
     pub fn read_layers(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<DecodedLayeredPhoto, String> {
-        decode_layers(input, limits, cancelled, &helper()?)
-    }
-
-    pub fn decode_layers(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool, helper: &Path) -> Result<DecodedLayeredPhoto, String> {
-        layer_host::photo_reader::decode_layers(input, limits, cancelled, |job| run(helper, &arguments(job).join(" "), [&job.input, &job.output, &job.errors], cancelled))
+        let helper = helper()?;
+        layer_host::photo_reader::decode_layers(input, limits, cancelled, |job| run_job(&helper, job, cancelled))
     }
 
     pub fn preview(input: &mut dyn Input, limits: DecodeLimits, cancelled: &AtomicBool) -> Result<PhotoPreview, String> {
         let helper = helper()?;
-        layer_host::photo_reader::decode_preview(input, limits, cancelled, |job| run(&helper, &arguments(job).join(" "), [&job.input, &job.output, &job.errors], cancelled))
+        layer_host::photo_reader::decode_preview(input, limits, cancelled, |job| run_job(&helper, job, cancelled))
+    }
+
+    fn run_job(helper: &Path, job: &PhotoJob, cancelled: &AtomicBool) -> Result<bool, String> {
+        run(helper, &arguments(job).join(" "), [&job.input, &job.output, &job.errors], cancelled, Instant::now() + DEADLINE)
     }
 
     struct Sid(PSID);
@@ -74,7 +75,7 @@ mod confined {
         }
     }
 
-    pub(super) fn run(program: &Path, arguments: &str, files: [&File; 3], cancelled: &AtomicBool) -> Result<bool, String> {
+    pub(super) fn run(program: &Path, arguments: &str, files: [&File; 3], cancelled: &AtomicBool, deadline: Instant) -> Result<bool, String> {
         let sid = container()?;
         let folder = program.parent().ok_or("Photo decoder is unavailable")?;
         for file in [program.to_path_buf(), folder.join("vcruntime140.dll"), folder.join("vcruntime140_1.dll")] {
@@ -111,7 +112,7 @@ mod confined {
                 unsafe { GetExitCodeProcess(child.0, &mut code) }.map_err(|e| e.to_string())?;
                 return Ok(code == 0);
             }
-            if let Err(error) = active(cancelled) {
+            if let Err(error) = check_job(cancelled, deadline) {
                 unsafe { let _ = TerminateProcess(child.0, 1); WaitForSingleObject(child.0, INFINITE); }
                 return Err(error);
             }
@@ -121,7 +122,7 @@ mod confined {
 
 #[cfg(all(test, target_os = "windows"))]
 mod tests {
-    use std::{io::Write, path::Path, sync::atomic::AtomicBool};
+    use std::{io::Write, path::Path, sync::atomic::AtomicBool, time::{Duration, Instant}};
 
     fn file() -> std::fs::File {
         layer_core::temp_files::anonymous(layer_core::temp_files::directory().unwrap(), "photo-test").unwrap()
@@ -133,15 +134,42 @@ mod tests {
         let source = layer_core::color::source::rgba8_source([7, 5], |x, y| [x as u8 * 30, y as u8 * 40, 90, 255]);
         let png = layer_color::source_png(&source, Default::default(), usize::MAX, || false).unwrap();
         let limits = layer_color::photo::DecodeLimits { source_bytes: 1 << 20, codec_bytes: 1 << 20, dimension: 64 };
-        let decoded = super::read(&mut std::io::Cursor::new(&png), limits, &AtomicBool::new(false)).unwrap();
+        let cancel = AtomicBool::new(false);
+        let decoded = super::read(&mut std::io::Cursor::new(&png), limits, &cancel).unwrap();
         assert_eq!(decoded.source.extent, [7, 5]);
+        let layered = super::read_layers(&mut std::io::Cursor::new(&png), limits, &cancel).unwrap();
+        assert_eq!(layered.extent, [7, 5]);
+        let preview = super::preview(&mut std::io::Cursor::new(&png), limits, &cancel).unwrap();
+        assert_eq!(preview.extent, [7, 5]);
         let cmd = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
-        let launch = |arguments: &str| super::confined::run(&cmd, arguments, [&file(), &file(), &file()], &AtomicBool::new(false)).unwrap();
+        let launch = |arguments: &str| super::confined::run(
+            &cmd, arguments, [&file(), &file(), &file()], &cancel, Instant::now() + layer_host::photo_reader::DEADLINE,
+        ).unwrap();
         assert!(launch("/c exit 0"), "the container starts");
         let private = std::env::temp_dir().join(format!("capy-photo-private-{}", std::process::id()));
         std::fs::File::create(&private).unwrap().write_all(b"private").unwrap();
         let readable = launch(&format!("/c type \"{}\"", private.display()));
         std::fs::remove_file(&private).unwrap();
         assert!(!readable, "the container cannot read the user's files");
+    }
+
+    #[test]
+    fn stalled_child_times_out_in_app_container() {
+        crate::storage::Storage::resolve("CapyCanvas-Dev").unwrap();
+        let cmd = Path::new(&std::env::var_os("SystemRoot").unwrap()).join("System32").join("cmd.exe");
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        let error = super::confined::run(
+            &cmd,
+            "/q /c for /L %i in (1,0,2) do @rem",
+            [&file(), &file(), &file()],
+            &cancel,
+            start + Duration::from_millis(200),
+        )
+        .unwrap_err();
+        let elapsed = start.elapsed();
+        assert_eq!(error, "Photo decoding timed out");
+        assert!(elapsed >= Duration::from_millis(150), "timed out too early: {elapsed:?}");
+        assert!(elapsed < Duration::from_secs(5), "child did not stop promptly: {elapsed:?}");
     }
 }

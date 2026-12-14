@@ -6,6 +6,7 @@ use std::{io::SeekFrom, sync::Arc};
 use std::{fs::File, io::{BufReader, Read, Seek, Write}, sync::atomic::{AtomicBool, Ordering}};
 
 pub const HELPER: &str = if cfg!(windows) { "capy-photo-reader.exe" } else { "capy-photo-reader" };
+pub const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
 
 pub trait Input: Read + Seek {}
 impl<T: Read + Seek> Input for T {}
@@ -100,6 +101,15 @@ pub struct PhotoJob { pub input: File, pub output: File, pub errors: File, pub l
 
 pub fn active(cancelled: &AtomicBool) -> Result<(), String> {
     if cancelled.load(Ordering::Acquire) { Err("Image import cancelled".into()) } else { Ok(()) }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn check_job(cancelled: &AtomicBool, deadline: std::time::Instant) -> Result<(), String> {
+    active(cancelled)?;
+    if std::time::Instant::now() >= deadline {
+        return Err("Photo decoding timed out".into());
+    }
+    Ok(())
 }
 
 pub fn helper() -> Result<std::path::PathBuf, String> {
@@ -427,5 +437,18 @@ mod tests {
             Ok(true)
         };
         assert!(decode_layers(std::io::Cursor::new(&gif), limits, &cancelled, emit_513).is_err());
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn shared_deadline_and_cancellation_checks_match_policy() {
+        use std::time::{Duration, Instant};
+        let active = AtomicBool::new(false);
+        let cancelled = AtomicBool::new(true);
+        let future = Instant::now() + Duration::from_secs(60);
+        let expired = Instant::now();
+        assert_eq!(check_job(&active, future), Ok(()));
+        assert_eq!(check_job(&active, expired).unwrap_err(), "Photo decoding timed out");
+        assert_eq!(check_job(&cancelled, expired).unwrap_err(), "Image import cancelled");
     }
 }
