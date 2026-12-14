@@ -155,6 +155,18 @@ fn groups_masks_and_text_layers_keep_their_structure_and_report_text() {
 }
 
 #[test]
+fn groups_pass_their_layers_blending_through_to_the_layers_below() {
+    let mut shadow = layer(INK, "Shadow", vec![solid_tile(0, 0, (8, 8), [64, 64, 128, 255])]);
+    shadow.fields = vec![("blend", Value::Int(1))];
+    let lighting = TestItem::Group { name: "Lighting".into(), fields: Vec::new(), children: vec![TestItem::Layer(shadow)] };
+    let paper = TestItem::Layer(layer(PAPER, "Paper", vec![solid_tile(0, 0, (8, 8), [240, 230, 200, 255])]));
+    let outcome = import(&procreate_file(&doc((8, 8), TestCodec::Lzo, vec![lighting, paper])));
+    assert_eq!(occurrence(&outcome, "Lighting").blend, LayerBlend::PassThrough);
+    assert_eq!(occurrence(&outcome, "Shadow").blend, LayerBlend::Multiply);
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+}
+
+#[test]
 fn orientation_turns_and_flips_place_the_stored_canvas_upright() {
     let marked = |orientation: i64, flip_x: bool| {
         let mut document = doc((32, 16), TestCodec::Lzo, vec![TestItem::Layer(layer(INK, "Ink", vec![gradient_tile(0, 0, (16, 16))]))]);

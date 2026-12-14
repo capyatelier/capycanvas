@@ -229,8 +229,8 @@ impl<R: Read + Seek> Builder<'_, R> {
         flags.set_hidden(hidden);
         let kind = if item.bool("isCollapsed").unwrap_or(false) { SectionType::ClosedFolder } else { SectionType::OpenFolder };
         let lspf = u32::from(item.bool("isLocked").unwrap_or(false)) << 31;
-        let mut rec = record(&name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, opacity_byte(item.real("opacity")), flags,
-            vec![section_block(kind, BlendMode::Normal), TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())]);
+        let mut rec = record(&name, Rect::default(), empty_channels(Plane::Color), BlendMode::PassThrough, opacity_byte(item.real("opacity")), flags,
+            vec![section_block(kind, BlendMode::PassThrough), TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())]);
         rec.clipping = u8::from(clipped);
         self.push(rec, Vec::new());
         Ok(())
