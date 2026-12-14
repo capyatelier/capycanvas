@@ -332,6 +332,11 @@ fn kind_row_key_and_title(kind: &ImportReportKind, l: &Localizer) -> (String, St
             t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_MASKS),
             String::new(),
         ),
+        ImportReportKind::DamagedLayerAreasCleared => (
+            "damaged_layer_areas_cleared".into(),
+            t(MessageId::DOCUMENTS_IMPORT_REPORT_DAMAGED_AREAS),
+            String::new(),
+        ),
         ImportReportKind::DamagedChannelsSkipped { count, channels } => {
             let detail = if channels.is_empty() {
                 count.to_string()

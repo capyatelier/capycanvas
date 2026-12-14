@@ -58,6 +58,7 @@ pub enum ClipLayerExtra {
     Border { width: f64, rgb: [f32; 3] },
     DamagedMask,
     DamagedLayer,
+    DamagedAreas,
     UnreadableLayer,
     VectorWithoutPixels,
     FrameWithoutPixels,

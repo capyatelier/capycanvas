@@ -159,6 +159,7 @@ pub enum ImportReportKind {
     DamagedLayerSkipped,
     UnsupportedLayerPixels,
     DamagedMaskSkipped,
+    DamagedLayerAreasCleared,
     DamagedChannelsSkipped {
         count: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -245,6 +246,7 @@ impl ImportReportKind {
             | Self::DamagedLayerSkipped
             | Self::UnsupportedLayerPixels
             | Self::DamagedMaskSkipped
+            | Self::DamagedLayerAreasCleared
             | Self::DamagedChannelsSkipped { .. }
             | Self::SmartFilterMaskNotApplied
             | Self::ClippingDropped
@@ -446,6 +448,9 @@ impl ImportReportKind {
             }
             Self::DamagedMaskSkipped => {
                 map.insert("kind".into(), "damaged_mask_skipped".into());
+            }
+            Self::DamagedLayerAreasCleared => {
+                map.insert("kind".into(), "damaged_layer_areas_cleared".into());
             }
             Self::DamagedChannelsSkipped { count, channels } => {
                 map.insert("kind".into(), "damaged_channels_skipped".into());
@@ -653,6 +658,7 @@ impl ImportReportKind {
             "damaged_layer_skipped" => Self::DamagedLayerSkipped,
             "unsupported_layer_pixels" => Self::UnsupportedLayerPixels,
             "damaged_mask_skipped" => Self::DamagedMaskSkipped,
+            "damaged_layer_areas_cleared" => Self::DamagedLayerAreasCleared,
             "damaged_channels_skipped" => {
                 let count = v::u32_value(v::required(map, "count")?)?;
                 let channels = match map.get("channels") {

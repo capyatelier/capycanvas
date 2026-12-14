@@ -1926,6 +1926,7 @@ impl TreeBuildContext<'_> {
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::Border { .. }
                     | ClipLayerExtra::DamagedMask
+                    | ClipLayerExtra::DamagedAreas
                     | ClipLayerExtra::Draft
                     | ClipLayerExtra::Strokes(_) => None,
                 };
@@ -2676,6 +2677,7 @@ impl TreeBuildContext<'_> {
                 ClipLayerExtra::BorderEffect => Some(ReportKind::BorderEffect),
                 ClipLayerExtra::Border { .. } if !border_drawn => Some(ReportKind::BorderEffect),
                 ClipLayerExtra::DamagedMask => Some(ReportKind::DamagedMaskSkipped),
+                ClipLayerExtra::DamagedAreas => Some(ReportKind::DamagedLayerAreasCleared),
                 ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 ClipLayerExtra::Draft => Some(ReportKind::DraftLayerShown),
                 _ => None,

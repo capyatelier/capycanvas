@@ -404,6 +404,7 @@ documents-import-report-unrecognized-data = 未辨識的 Photoshop 資料
 documents-import-report-unrecognized-data-kept = 未辨識的 Photoshop 資料（已保留像素）
 documents-import-report-damaged-layers = 已略過損毀的圖層
 documents-import-report-damaged-masks = 已略過損毀的圖層遮色片
+documents-import-report-damaged-areas = 已將損毀的圖層區域保留為透明
 documents-import-report-damaged-channels = 已略過損毀的色版
 documents-import-report-smart-filter-mask = 未套用智慧型濾鏡遮色片
 documents-import-report-clipping-dropped = 未套用剪裁遮色片

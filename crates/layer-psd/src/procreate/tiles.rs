@@ -162,6 +162,7 @@ pub struct DecodedLayer {
     pub rect: Rect,
     pub channels: Vec<ChannelData>,
     pub damaged_tiles: u32,
+    pub intact_tiles: u32,
 }
 
 pub fn empty_channels(plane: Plane) -> Vec<ChannelData> {
@@ -197,7 +198,7 @@ pub fn decode_layer(
         band.1.push((*tile, placed));
     }
     if bands.is_empty() {
-        return Ok(DecodedLayer { rect: Rect::default(), channels: empty_channels(plane), damaged_tiles: 0 });
+        return Ok(DecodedLayer { rect: Rect::default(), channels: empty_channels(plane), damaged_tiles: 0, intact_tiles: 0 });
     }
     let ids = channel_ids(plane);
     let bpp = match plane { Plane::Color => 4, Plane::Mask => 1 };
@@ -214,7 +215,7 @@ pub fn decode_layer(
     let mut rows = RleRows::new(ids.len(), height, Version::Psb, transient_work, admission)?;
     let mut planes = Vec::with_capacity(ids.len());
     for _ in ids { planes.push(try_alloc_zeroed::<u8>(band_plane, admission.budget)?); }
-    let mut damaged_tiles = 0u32;
+    let (mut damaged_tiles, mut intact_tiles) = (0u32, 0u32);
     let mut pending = bands.into_iter().peekable();
     let mut y0 = min.1;
     while y0 <= max.1 {
@@ -234,6 +235,7 @@ pub fn decode_layer(
             match read(entry, admission)? {
                 Some(pixels) if pixels.len() == placed.extent.0 * placed.extent.1 * bpp => {
                     write_tile(&pixels, placed, bpp, (min.0, y0), width, &mut planes);
+                    intact_tiles = intact_tiles.saturating_add(1);
                 }
                 _ => damaged_tiles = damaged_tiles.saturating_add(1),
             }
@@ -242,7 +244,7 @@ pub fn decode_layer(
         y0 = band_end;
     }
     let rect = Rect { top: min.1 as i32, left: min.0 as i32, bottom: (max.1 + 1) as i32, right: (max.0 + 1) as i32 };
-    Ok(DecodedLayer { rect, channels: rows.into_channels(ids), damaged_tiles })
+    Ok(DecodedLayer { rect, channels: rows.into_channels(ids), damaged_tiles, intact_tiles })
 }
 
 fn write_tile(pixels: &[u8], placed: &TilePlacement, bpp: usize, origin: (i64, i64), width: usize, planes: &mut [Vec<u8>]) {

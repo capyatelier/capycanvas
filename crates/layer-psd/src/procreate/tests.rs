@@ -341,6 +341,23 @@ fn damaged_and_truncated_files_are_refused_without_panicking() {
 }
 
 #[test]
+fn a_layer_with_one_damaged_tile_keeps_its_readable_paint() {
+    for codec in [TestCodec::Lzo, TestCodec::Lz4] {
+        let tiles = vec![solid_tile(0, 0, (16, 16), [0, 0, 255, 255]), TestTile { col: 1, row: 0, stored: vec![1, 2, 3] }];
+        let mut document = doc((32, 16), codec, vec![TestItem::Layer(layer(INK, "Ink", tiles))]);
+        document.composite = Some(vec![solid_tile(0, 0, (16, 16), [0, 0, 255, 255]), solid_tile(1, 0, (16, 16), [255, 0, 0, 255])]);
+        let outcome = import(&procreate_file(&document));
+        let ink = occurrence(&outcome, "Ink");
+        assert_eq!(sample_paint_rgba(&outcome.document, ink, 4, 4), [0, 0, 255, 255], "{codec:?}");
+        assert_eq!(sample_paint_rgba(&outcome.document, ink, 20, 4)[3], 0, "{codec:?}");
+        let reported: Vec<_> = outcome.report.items.iter().map(|item| (&item.kind, item.layer_name.as_deref(), item.occurrence_id.is_some())).collect();
+        assert_eq!(reported, [(&ReportKind::DamagedLayerAreasCleared, Some("Ink"), true)], "{codec:?}");
+        let saved = outcome.saved_composite.expect("saved image");
+        assert_eq!(saved_rgba(&saved, 20, 4), [255, 0, 0, 255], "{codec:?}");
+    }
+}
+
+#[test]
 fn only_zips_with_a_document_archive_are_procreate_files() {
     let capy = stored_zip(&[("mimetype".into(), b"application/x-capy".to_vec())]);
     let krita = stored_zip(&[("mimetype".into(), b"application/x-krita".to_vec()), ("maindoc.xml".into(), b"<DOC/>".to_vec())]);

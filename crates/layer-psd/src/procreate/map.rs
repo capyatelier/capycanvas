@@ -164,7 +164,7 @@ impl<R: Read + Seek> Builder<'_, R> {
 
     fn decode(&mut self, uuid: &str, plane: Plane) -> Result<DecodedLayer, PsdImportError> {
         let Some(tiles) = self.package.tiles.get(uuid) else {
-            return Ok(DecodedLayer { rect: Rect::default(), channels: empty_channels(plane), damaged_tiles: 0 });
+            return Ok(DecodedLayer { rect: Rect::default(), channels: empty_channels(plane), damaged_tiles: 0, intact_tiles: 0 });
         };
         let (package, input, canvas) = (self.package, &mut *self.input, self.canvas);
         let bpp = match plane { Plane::Color => 4, Plane::Mask => 1 };
@@ -222,7 +222,11 @@ impl<R: Read + Seek> Builder<'_, R> {
         let Some(uuid) = item.string("UUID") else { return self.add_unreadable(&name, hidden) };
         let mut extras = Vec::new();
         let decoded = self.decode(&uuid, Plane::Color)?;
-        if decoded.damaged_tiles > 0 { extras.push(ClipLayerExtra::DamagedLayer); }
+        match (decoded.damaged_tiles, decoded.intact_tiles) {
+            (0, _) => {}
+            (_, 0) => extras.push(ClipLayerExtra::DamagedLayer),
+            _ => extras.push(ClipLayerExtra::DamagedAreas),
+        }
         let mut channels = decoded.channels;
         let mut mask = MaskData::None;
         if let Some(mask_item) = item.object("mask") {

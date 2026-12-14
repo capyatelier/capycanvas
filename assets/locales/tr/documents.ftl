@@ -404,6 +404,7 @@ documents-import-report-unrecognized-data = Tanınmayan Photoshop verisi
 documents-import-report-unrecognized-data-kept = Tanınmayan Photoshop verisi, pikseller korundu
 documents-import-report-damaged-layers = Hasarlı katmanlar atlandı
 documents-import-report-damaged-masks = Hasarlı katman maskeleri atlandı
+documents-import-report-damaged-areas = Hasarlı katman alanları saydam bırakıldı
 documents-import-report-damaged-channels = Hasarlı kanallar atlandı
 documents-import-report-smart-filter-mask = Akıllı filtre maskesi uygulanmadı
 documents-import-report-clipping-dropped = Kırpma maskesi uygulanmadı

@@ -407,6 +407,7 @@ documents-import-report-unrecognized-data = Dati Photoshop non riconosciuti
 documents-import-report-unrecognized-data-kept = Dati Photoshop non riconosciuti, pixel mantenuti
 documents-import-report-damaged-layers = Livelli danneggiati saltati
 documents-import-report-damaged-masks = Maschere di livello danneggiate saltate
+documents-import-report-damaged-areas = Aree di livello danneggiate lasciate trasparenti
 documents-import-report-damaged-channels = Canali danneggiati saltati
 documents-import-report-smart-filter-mask = Maschera filtro avanzato non applicata
 documents-import-report-clipping-dropped = Maschera di ritaglio non applicata

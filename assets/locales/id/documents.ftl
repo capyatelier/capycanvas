@@ -550,6 +550,7 @@ documents-import-report-unrecognized-data = Data Photoshop tidak dikenal
 documents-import-report-unrecognized-data-kept = Data Photoshop tidak dikenal, piksel dipertahankan
 documents-import-report-damaged-layers = Lapisan rusak dilewati
 documents-import-report-damaged-masks = Masker lapisan rusak dilewati
+documents-import-report-damaged-areas = Area lapisan rusak dibiarkan transparan
 documents-import-report-damaged-channels = Saluran rusak dilewati
 documents-import-report-smart-filter-mask = Masker filter pintar tidak diterapkan
 documents-import-report-clipping-dropped = Masker kliping tidak diterapkan
