@@ -1,6 +1,6 @@
 use super::{
     is_procreate, may_be_procreate,
-    test_support::{TestCodec, TestDocument, TestItem, TestTile, apple_lz4, layer, procreate_file, solid_tile, stored_zip, test_procreate_sample},
+    test_support::{Primary, TestCodec, TestDocument, TestItem, TestTile, apple_lz4, layer, procreate_file, solid_tile, stored_zip, test_procreate_sample},
     tiles::{Orientation, decode_apple_lz4},
 };
 use crate::{
@@ -441,18 +441,28 @@ fn an_embedded_reference_image_is_named_in_the_report_extras_and_adds_no_layer()
 #[test]
 fn an_animation_shows_its_current_frame_and_keeps_the_other_frames_as_hidden_layers() {
     let frame = |i: u32, name: &str| layer(&format!("F0000000-0000-0000-0000-{i:012}"), name, vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]);
-    for (primary, ends, shown) in [(3, false, [false, false, false, true, true, false]), (1, true, [true, true, true, false, true, true])] {
+    let cases = [
+        (Primary::Item(3), (false, false), [false, false, false, true, true, false]),
+        (Primary::Item(1), (true, false), [true, true, true, false, true, false]),
+        (Primary::MaskOf(2), (false, true), [false, true, true, false, true, true]),
+    ];
+    for (primary, (foreground, background), shown) in cases {
         let mut tint = frame(5, "Tint");
         tint.fields = vec![("clipped", Value::Bool(true))];
+        let mut base = frame(3, "Frame 3");
+        base.mask = Some((MASK.into(), vec![TestTile { col: 0, row: 0, stored: vec![255; 64] }], false));
         let current = TestItem::Group { name: "Frame 2".into(), fields: Vec::new(), children: vec![TestItem::Layer(frame(2, "Ink"))] };
-        let items = vec![TestItem::Layer(frame(4, "Frame 4")), TestItem::Layer(tint), TestItem::Layer(frame(3, "Frame 3")), current, TestItem::Layer(frame(1, "Frame 1"))];
+        let items = vec![TestItem::Layer(frame(4, "Frame 4")), TestItem::Layer(tint), TestItem::Layer(base), current, TestItem::Layer(frame(1, "Frame 1"))];
         let mut document = doc((8, 8), TestCodec::Lzo, items);
         document.objects = vec![("animation", vec![("animationMode", Value::Int(1))])];
-        document.fields = vec![("isFirstItemAnimationForeground", Value::Bool(ends)), ("isLastItemAnimationBackground", Value::Bool(ends))];
+        document.fields = vec![("isFirstItemAnimationForeground", Value::Bool(foreground)), ("isLastItemAnimationBackground", Value::Bool(background))];
         document.primary = Some(primary);
         let outcome = import(&procreate_file(&document));
         let visible = ["Frame 4", "Tint", "Frame 3", "Frame 2", "Ink", "Frame 1"].map(|name| occurrence(&outcome, name).visible);
-        assert_eq!(visible, shown, "primary {primary}");
+        assert_eq!(visible, shown, "{primary:?}");
+        let scene = outcome.document.scene();
+        let handle = |name: &str| scene.order().iter().copied().find(|h| scene.occurrence(*h).is_some_and(|o| o.name.as_ref() == name));
+        assert_eq!(outcome.document.clipping_base(handle("Tint").unwrap()), handle("Frame 3"), "{primary:?}");
         assert_eq!(outcome.report.extras.timeline, 1);
     }
 }

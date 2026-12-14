@@ -335,6 +335,7 @@ fn other_frames(root: &KeyedObject<'_>, items: &[Option<KeyedObject<'_>>]) -> Ve
 
 fn holds(item: &KeyedObject<'_>, target: &KeyedObject<'_>) -> bool {
     item.is(target)
+        || item.object("mask").is_some_and(|mask| mask.is(target))
         || (is_group(item) && item.list("children").and_then(Result::ok).is_some_and(|children| children.iter().flatten().any(|child| holds(child, target))))
 }
 

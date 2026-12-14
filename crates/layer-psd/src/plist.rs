@@ -653,6 +653,11 @@ pub mod writer {
             Self::default()
         }
 
+        pub fn field(&self, object: &Value, key: &str) -> Option<Value> {
+            let Value::Dict(fields) = self.objects.get(usize::try_from(object.as_uid()?).ok()?)? else { return None };
+            fields.get(key).cloned()
+        }
+
         pub fn add(&mut self, v: Value) -> Value {
             self.objects.push(v);
             Value::Uid(self.objects.len() as u64 - 1)

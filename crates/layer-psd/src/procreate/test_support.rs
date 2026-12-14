@@ -36,8 +36,14 @@ pub struct TestDocument {
     pub items: Vec<TestItem>,
     pub thumbnail: Option<Vec<u8>>,
     pub composite: Option<Vec<TestTile>>,
-    pub primary: Option<usize>,
+    pub primary: Option<Primary>,
     pub reference_image: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Primary {
+    Item(usize),
+    MaskOf(usize),
 }
 
 pub const COMPOSITE_UUID: &str = "C0000000-0000-0000-0000-000000000001";
@@ -170,7 +176,10 @@ pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     let mut members = Vec::new();
     let mut leaves = Vec::new();
     let items: Vec<Value> = doc.items.iter().map(|item| archive_item(&mut b, item, doc.codec, &mut members, &mut leaves)).collect();
-    let primary = doc.primary.map(|at| leaves[at].clone());
+    let primary = doc.primary.map(|primary| match primary {
+        Primary::Item(at) => leaves[at].clone(),
+        Primary::MaskOf(at) => b.field(&leaves[at], "mask").expect("the selected layer has a mask"),
+    });
     let (tree, flat) = (b.array(items), b.array(leaves));
     let size = b.string(&format!("{{{}, {}}}", doc.size.0, doc.size.1));
     let mut fields = vec![("size", size), ("tileSize", Value::Int(i64::from(doc.tile))), ("unwrappedLayers", tree), ("layers", flat)];
