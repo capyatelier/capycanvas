@@ -5,7 +5,7 @@ use crate::{
     import::SkippedResourceExtras,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header},
     pixels::decode_saved_composite,
-    plist::{ArchiveError, KeyedArchive, KeyedObject},
+    plist::{ArchiveError, KeyedArchive, KeyedObject, Value},
     procreate::{
         ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES, Package, THUMBNAIL_MEMBER, damaged,
         tiles::{Canvas, DecodedLayer, Orientation, Plane, TileEntry, decode_composite, decode_layer, decode_tile, empty_channels},
@@ -49,9 +49,9 @@ fn read_archive(package: &Package, input: &mut (impl Read + Seek)) -> Result<Key
 
 fn canvas_of(root: &KeyedObject<'_>) -> Result<Canvas, PsdImportError> {
     let (width, height) = root.string("size").as_deref().and_then(parse_size).ok_or_else(|| damaged("canvas size"))?;
-    let tile = match root.raw("tileSize") {
+    let tile = match root.checked("tileSize") {
         None => DEFAULT_TILE,
-        Some(size) => size.as_int().and_then(|t| u32::try_from(t).ok()).filter(|t| (16..=4096).contains(t)).ok_or_else(|| damaged("tile size"))?,
+        Some(size) => size.ok().and_then(Value::as_real).filter(|t| t.fract() == 0.0 && (16.0..=4096.0).contains(t)).ok_or_else(|| damaged("tile size"))? as u32,
     };
     let orientation = Orientation::from_archive(
         root.int("orientation").unwrap_or(1),
@@ -161,7 +161,7 @@ fn is_group(item: &KeyedObject<'_>) -> bool {
 
 fn count_nodes(items: &[Option<KeyedObject<'_>>], depth: usize, limits: &PsdImportLimits, mut counted: usize) -> Result<usize, PsdImportError> {
     if depth > limits.max_nesting_depth {
-        return Err(PsdImportError::Parse(psd_format::PsdError::LimitExceeded("Procreate groups nest too deeply")));
+        return Err(PsdImportError::StructureLimitExceeded);
     }
     for item in items {
         counted += 1;

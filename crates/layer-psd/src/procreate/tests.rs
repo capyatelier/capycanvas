@@ -588,21 +588,34 @@ fn the_layer_limit_counts_each_layer_and_folder_once() {
 fn an_unusable_tile_size_is_damage_while_a_missing_one_means_256() {
     let ink = || vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [200, 30, 30, 255])]))];
     let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
-    let mut zero = doc((16, 16), TestCodec::Lz4, ink());
-    zero.fields = vec![("tileSize", Value::Int(0))];
-    assert!(matches!(import_psd_bytes(&procreate_file(&zero), "Zero.procreate", &limits, &cancel), Err(PsdImportError::Parse(_))));
-    let mut missing = doc((16, 16), TestCodec::Lz4, ink());
+    for (label, size) in [("zero", Value::Int(0)), ("fractional", Value::Real(4096.5)), ("dangling", Value::Uid(u64::from(u32::MAX)))] {
+        let mut unusable = doc((16, 16), TestCodec::Lz4, ink());
+        unusable.fields = vec![("tileSize", size)];
+        assert!(matches!(import_psd_bytes(&procreate_file(&unusable), "Tiles.procreate", &limits, &cancel), Err(PsdImportError::Parse(_))), "{label}");
+    }
+    let tiles = vec![solid_tile(0, 0, (256, 16), [200, 30, 30, 255]), solid_tile(1, 0, (4, 16), [30, 200, 30, 255])];
+    let mut missing = doc((260, 16), TestCodec::Lz4, vec![TestItem::Layer(layer(INK, "Ink", tiles))]);
     missing.tile = 256;
     missing.fields = vec![("tileSize", Value::Uid(0))];
     let outcome = import(&procreate_file(&missing));
     assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
-    assert!(occurrence(&outcome, "Ink").visible);
+    let ink = occurrence(&outcome, "Ink");
+    assert_eq!(sample_paint_rgba(&outcome.document, ink, 255, 0), [200, 30, 30, 255]);
+    assert_eq!(sample_paint_rgba(&outcome.document, ink, 256, 0), [30, 200, 30, 255]);
 }
 
 #[test]
-fn an_archive_past_the_reader_limits_is_too_large_rather_than_damaged() {
+fn an_archive_or_nesting_past_the_reader_limits_is_too_large_rather_than_damaged() {
     let mut crowded = doc((16, 16), TestCodec::Lz4, Vec::new());
     crowded.fields = vec![("notes", Value::Array(vec![Value::Int(0); 70_000]))];
-    let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
+    let (mut limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
     assert!(matches!(import_psd_bytes(&procreate_file(&crowded), "Crowded.procreate", &limits, &cancel), Err(PsdImportError::StructureLimitExceeded)));
+
+    let folder = |children| TestItem::Group { name: "Folder".into(), fields: Vec::new(), children };
+    let ink = TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [200, 30, 30, 255])]));
+    let nested = procreate_file(&doc((16, 16), TestCodec::Lz4, vec![folder(vec![folder(vec![folder(vec![ink])])])]));
+    limits.max_nesting_depth = 3;
+    assert!(import_psd_bytes(&nested, "Nested.procreate", &limits, &cancel).is_ok());
+    limits.max_nesting_depth = 2;
+    assert!(matches!(import_psd_bytes(&nested, "Nested.procreate", &limits, &cancel), Err(PsdImportError::StructureLimitExceeded)));
 }
