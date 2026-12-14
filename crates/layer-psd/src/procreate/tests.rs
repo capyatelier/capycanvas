@@ -429,9 +429,17 @@ fn a_skipped_layer_keeps_its_clipped_layers_off_the_layer_below() {
         item.fields = vec![("clipped", Value::Bool(clipped))];
         TestItem::Layer(item)
     };
+    let lost_shading = || {
+        let mut item = layer("D0000000-0000-0000-0000-000000000008", "Lost shading", Vec::new());
+        item.fields = vec![("clipped", Value::Bool(true)), ("UUID", Value::Uid(0))];
+        TestItem::Layer(item)
+    };
+    let lost_folder = || TestItem::Group { name: "Lost folder".into(), fields: vec![("isClipped", Value::Bool(true)), ("children", Value::Int(1))], children: Vec::new() };
     let stack = || vec![
         painted(1, "Shine", true, true),
         painted(2, "Broken shine", true, false),
+        lost_folder(),
+        lost_shading(),
         painted(3, "Figure", false, true),
         painted(4, "Highlight 2", true, true),
         painted(5, "Highlight 1", true, true),
@@ -457,6 +465,8 @@ fn a_skipped_layer_keeps_its_clipped_layers_off_the_layer_below() {
             (ReportKind::DamagedLayerSkipped, "Broken shine".into(), false),
             (ReportKind::ClippingDropped, "Highlight 1".into(), true),
             (ReportKind::ClippingDropped, "Highlight 2".into(), true),
+            (ReportKind::DamagedLayerSkipped, "Lost folder".into(), false),
+            (ReportKind::DamagedLayerSkipped, "Lost shading".into(), false),
         ], "{place}");
     }
 }

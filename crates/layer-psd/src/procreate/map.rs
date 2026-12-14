@@ -195,7 +195,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         for item in items.iter().rev() {
             check_cancelled(self.cancelled)?;
             match item {
-                None => self.add_unreadable("", false),
+                None => self.add_unreadable("", false, false),
                 Some(item) if is_group(item) => self.add_group(item)?,
                 Some(item) => self.add_layer(item)?,
             }
@@ -203,18 +203,21 @@ impl<R: Read + Seek> Builder<'_, R> {
         Ok(())
     }
 
-    fn add_unreadable(&mut self, name: &str, hidden: bool) {
+    fn add_unreadable(&mut self, name: &str, hidden: bool, clipped: bool) {
         let mut flags = LayerFlags(0);
         flags.set_hidden(hidden);
-        self.push(record(name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, Vec::new()), vec![ClipLayerExtra::DamagedLayer]);
+        let mut rec = record(name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, Vec::new());
+        rec.clipping = u8::from(clipped);
+        self.push(rec, vec![ClipLayerExtra::DamagedLayer]);
     }
 
     fn add_group(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
         let name = item.string("name").unwrap_or_default();
         let hidden = item.bool("isHidden").unwrap_or(false);
+        let clipped = item.bool("isClipped").unwrap_or(false);
         let children = match item.list("children") {
             Some(Err(_)) => {
-                self.add_unreadable(&name, hidden);
+                self.add_unreadable(&name, hidden, clipped);
                 return Ok(());
             }
             listed => listed.and_then(Result::ok).unwrap_or_default(),
@@ -228,7 +231,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         let lspf = u32::from(item.bool("isLocked").unwrap_or(false)) << 31;
         let mut rec = record(&name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, opacity_byte(item.real("opacity")), flags,
             vec![section_block(kind, BlendMode::Normal), TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())]);
-        rec.clipping = u8::from(item.bool("isClipped").unwrap_or(false));
+        rec.clipping = u8::from(clipped);
         self.push(rec, Vec::new());
         Ok(())
     }
@@ -239,8 +242,9 @@ impl<R: Read + Seek> Builder<'_, R> {
             .or_else(|| text.as_ref().and_then(|t| t.object("attributedString")).and_then(|s| s.string("NSString")))
             .unwrap_or_default();
         let hidden = item.bool("hidden").unwrap_or(false);
+        let clipped = item.bool("clipped").unwrap_or(false);
         let Some(uuid) = item.string("UUID") else {
-            self.add_unreadable(&name, hidden);
+            self.add_unreadable(&name, hidden, clipped);
             return Ok(());
         };
         let mut extras = Vec::new();
@@ -271,7 +275,7 @@ impl<R: Read + Seek> Builder<'_, R> {
         let mut blocks = vec![TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())];
         if text.is_some() { blocks.push(TaggedBlock::new(*b"TySh", Vec::new())); }
         let mut rec = record(&name, decoded.rect, channels, map_blend(item), opacity_byte(item.real("opacity")), flags, blocks);
-        rec.clipping = u8::from(item.bool("clipped").unwrap_or(false));
+        rec.clipping = u8::from(clipped);
         rec.mask = mask;
         self.push(rec, extras);
         Ok(())
