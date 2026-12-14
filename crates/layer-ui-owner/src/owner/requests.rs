@@ -1957,7 +1957,7 @@ impl CapturedSave {
             -> Result<Option<layer_core::package::codec::CapturedPreview>, String>,
     ) -> Result<(DocumentLocation, DestinationFingerprint), String> {
         let preview = prepare(&mut self.project, cancelled).await?;
-        let package = layer_core::package::codec::PreparedPackage::prepare(&self.project, preview, cancelled)?;
+        let package = layer_core::package::codec::PreparedPackage::prepare_async(&self.project, preview, cancelled).await?;
         match self.target {
             SaveTarget::Path(path) => {
                 if !path.is_absolute() {
@@ -2002,7 +2002,7 @@ impl CapturedSave {
                 let mut bytes = Vec::new();
                 let fingerprint = {
                     let mut writer = layer_ui::FingerprintWriter::new(&mut bytes);
-                    package.write(&mut writer, cancelled)?;
+                    package.write_async(&mut writer, cancelled).await?;
                     writer.finish()
                 };
                 if cancelled.load(Ordering::Relaxed) {
@@ -2415,6 +2415,100 @@ mod tests {
         assert!(fail_session.state().document_file.modified);
         assert!(fail_session.state().host_error.is_some());
         assert_eq!(&*fail_bytes.lock().unwrap(), b"previous-web");
+    }
+
+    #[test]
+    fn save_as_waits_for_unread_package_tiles_instead_of_blocking_on_them() {
+        use layer_core::package::{codec::{self, OpenOutcome, PreparedPackage}, store_io::FileFuture, ByteRange, ByteSource, ImmutableBacking, RangeState};
+        use layer_core::raster::{RasterData, RasterPlane, RasterRevision, RasterTile, TileBlob, TileKey, TILE_SIZE};
+        use std::task::{Context, Poll, Waker};
+
+        struct Gated {
+            bytes: Arc<[u8]>,
+            gate: Mutex<(bool, Vec<Waker>)>,
+        }
+        impl Gated {
+            fn set(&self, open: bool) {
+                let wakers = {
+                    let mut gate = self.gate.lock().unwrap();
+                    gate.0 = open;
+                    std::mem::take(&mut gate.1)
+                };
+                wakers.into_iter().for_each(Waker::wake);
+            }
+        }
+        impl ByteSource for Gated {
+            fn byte_len(&self) -> u64 { self.bytes.byte_len() }
+            fn resident_bytes(&self) -> usize { 0 }
+            fn poll(&self, offset: u64, length: usize) -> Result<RangeState, String> {
+                if self.gate.lock().unwrap().0 { self.bytes.poll(offset, length) } else { Ok(RangeState::Pending) }
+            }
+            fn wait(&self, offset: u64, length: usize) -> FileFuture<'_, ByteRange> {
+                Box::pin(std::future::poll_fn(move |cx| {
+                    let mut gate = self.gate.lock().unwrap();
+                    if !gate.0 {
+                        gate.1.push(cx.waker().clone());
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(match self.bytes.poll(offset, length)? {
+                        RangeState::Ready(bytes) => Ok(bytes),
+                        RangeState::Pending => Err("Unread test range".into()),
+                    })
+                }))
+            }
+        }
+
+        let localization = Localizer::shared(UiLanguage::English);
+        let cancelled = AtomicBool::new(false);
+        let mut drawing = layer_ui::new_drawing(TILE_SIZE, TILE_SIZE, &localization).unwrap();
+        let samples = [12, 34, 56, 255].repeat((TILE_SIZE * TILE_SIZE) as usize);
+        let blob = TileBlob::encode(drawing.composition().color.paint_descriptor(), &samples).unwrap();
+        let Some(layer_core::SourceTarget::Paint(paint)) = drawing.working.target else { panic!("new drawings target paint") };
+        drawing.artwork.paint.get_mut(paint).unwrap().raster = RasterRevision::backed(RasterData {
+            tiles: [(TileKey { plane: RasterPlane::Color, coordinate: [0, 0] }, RasterTile::backed(blob))].into(),
+            ..Default::default()
+        });
+        let mut packaged = Vec::new();
+        let capture = layer_core::Editor::new(drawing).capture(1, Default::default()).unwrap();
+        PreparedPackage::prepare(&capture, None, &cancelled).unwrap().write(&mut packaged, &cancelled).unwrap();
+        let source = Arc::new(Gated { bytes: packaged.into(), gate: Mutex::new((true, Vec::new())) });
+        let OpenOutcome::Candidate { artwork, memory, .. } =
+            codec::open(ImmutableBacking::new(source.clone()).unwrap(), Default::default(), &cancelled).unwrap()
+        else {
+            panic!("the package must open lazily")
+        };
+        let opened = layer_core::Document::from_artwork(artwork).unwrap().with_memory(memory);
+        let mut session =
+            UiSession::from_project_localized(DummyRenderer, opened, None, [800, 600], Platform::Web, localization.clone()).unwrap();
+        session.dispatch(UiAction::Invoke { command: CommandId::SaveDocumentAs }).unwrap();
+        let id = save_request_id(&session);
+        let (handle, saved) = MemoryHandle::pair("web-file:3/Orca.capy", "Orca.capy", &[]);
+        let save = CapturedSave::new(&mut session, id, SaveDestination::chosen(&handle, &localization).unwrap()).unwrap();
+
+        source.set(false);
+        let (polled, release) = std::sync::mpsc::channel::<()>();
+        let releaser = {
+            let source = source.clone();
+            std::thread::spawn(move || {
+                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
+                source.set(true);
+            })
+        };
+        let mut write = std::pin::pin!(save.write_async(&cancelled, async |_, _| Ok(None)));
+        let first = write.as_mut().poll(&mut Context::from_waker(Waker::noop()));
+        let _ = polled.send(());
+        releaser.join().unwrap();
+        assert!(first.is_pending(), "saving must wait for unread tiles instead of blocking on them");
+        pollster::block_on(write).unwrap();
+
+        let saved: Arc<[u8]> = saved.lock().unwrap().clone().into();
+        let OpenOutcome::Candidate { artwork, .. } =
+            codec::open(ImmutableBacking::new(Arc::new(saved)).unwrap(), Default::default(), &cancelled).unwrap()
+        else {
+            panic!("the saved package must reopen")
+        };
+        let tile = artwork.paint.get(paint).unwrap().raster.wait_data().unwrap().tiles.values().next().unwrap().wait_backing().unwrap();
+        assert_eq!(tile.decode_on_worker().unwrap(), samples);
     }
 
     #[test]
