@@ -75,15 +75,32 @@ pub(super) async fn read_images_async(
     images.take_sources(cancelled.is_cancelled()).map(Imported::Ready)
 }
 
-pub(super) fn read_images(mut images: layer_ui::ImageImportBatch, sources: Vec<ImageSource>, cancelled: &AtomicBool) -> Result<Imported, String> {
+pub(super) fn read_images(
+    mut images: layer_ui::ImageImportBatch,
+    sources: Vec<ImageSource>,
+    decoder: layer_host::photo_reader::Decoder,
+    cancelled: &AtomicBool,
+) -> Result<Imported, String> {
     let mut sources = sources.into_iter();
     while let Some(source) = sources.next() {
         match source {
             ImageSource::File(file) => {
                 let name = std::path::Path::new(file.name()).file_stem().map_or_else(String::new, |stem| stem.to_string_lossy().into_owned());
-                images.read(file.read().map_err(|error| error.to_string())?, &name, cancelled)?;
+                images.read_with_decoder(
+                    file.read().map_err(|error| error.to_string())?,
+                    &name,
+                    cancelled,
+                    |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
+                )?;
             }
-            ImageSource::Png(bytes) => images.read(std::io::Cursor::new(bytes), "Clipboard image", cancelled)?,
+            ImageSource::Png(bytes) => {
+                images.read_with_decoder(
+                    std::io::Cursor::new(bytes),
+                    "Clipboard image",
+                    cancelled,
+                    |mut input, limits, cancelled| decoder(&mut input, limits, cancelled),
+                )?;
+            }
         }
         if images.pending_source().is_some() { return Ok(Imported::Ask(Box::new(images), sources.collect())); }
     }
@@ -139,9 +156,10 @@ impl HostRequests {
             });
             return;
         }
+        let decoder = self.services.photo_decoder();
         self.submit_async(id, move || async move {
             for source in &sources { if let ImageSource::File(file) = source { let _ = file.ensure_readable().await; } }
-            ResultKind::Clip(ClipResult::Imported(read_images(images, sources, cancelled.cancellation_flag()), context))
+            ResultKind::Clip(ClipResult::Imported(read_images(images, sources, decoder, cancelled.cancellation_flag()), context))
         });
     }
 

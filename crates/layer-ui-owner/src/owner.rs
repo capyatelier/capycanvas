@@ -6339,9 +6339,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[derive(Default)]
     struct HeldChooser {
         inner: ctk_runtime::services::UnsupportedServices,
         held: Mutex<Vec<ctk_runtime::services::Completion<ctk_runtime::services::FileChoice>>>,
+        clipboard: Mutex<Option<ctk_runtime::services::DataPayload>>,
     }
 
     impl ctk_runtime::services::PlatformServices for HeldChooser {
@@ -6349,9 +6351,26 @@ mod tests {
             self.held.lock().unwrap().push(done);
             ctk_runtime::services::Pending::done()
         }
-        fn clipboard_kinds(&self, source: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds { self.inner.clipboard_kinds(source) }
+        fn clipboard_kinds(&self, source: ctk_runtime::services::ClipboardSource) -> ctk_runtime::services::DataKinds {
+            use ctk_runtime::services::DataKinds;
+            match self.clipboard.lock().unwrap().as_ref() {
+                Some(payload) => {
+                    let mut kinds = DataKinds::default();
+                    if !payload.files.is_empty() { kinds = kinds | DataKinds::FILES; }
+                    if payload.png.is_some() { kinds = kinds | DataKinds::PNG; }
+                    kinds
+                }
+                None => self.inner.clipboard_kinds(source),
+            }
+        }
         fn read_clipboard(&self, source: ctk_runtime::services::ClipboardSource, accept: ctk_runtime::services::DataKinds, done: ctk_runtime::services::Completion<Option<ctk_runtime::services::DataPayload>>) -> ctk_runtime::services::Pending {
-            self.inner.read_clipboard(source, accept, done)
+            match self.clipboard.lock().unwrap().clone() {
+                Some(payload) => {
+                    done(Ok(Some(payload)));
+                    ctk_runtime::services::Pending::done()
+                }
+                None => self.inner.read_clipboard(source, accept, done),
+            }
         }
         fn write_clipboard(&self, source: ctk_runtime::services::ClipboardSource, payload: ctk_runtime::services::DataPayload, done: ctk_runtime::services::Completion<()>) {
             self.inner.write_clipboard(source, payload, done);
@@ -6370,7 +6389,7 @@ mod tests {
         let roots = layer_host::StorageRoots::within(&dir);
         let chosen = dir.join("Projects").join("Comics");
         std::fs::create_dir_all(&chosen).unwrap();
-        let chooser = Arc::new(HeldChooser { inner: Default::default(), held: Mutex::default() });
+        let chooser = Arc::new(HeldChooser::default());
         let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, roots.clone(), chooser.clone());
         assert!(settle_until(&mut owner, |owner| !owner.runtime().session.workspace_read_only() && owner.runtime().gallery.state.listed),
             "the workspace and gallery open");
@@ -6406,7 +6425,7 @@ mod tests {
         use layer_ui::CommandId;
         let dir = std::env::temp_dir().join(format!("capy-owner-chooser-{}", layer_core::PortableId::random()));
         std::fs::create_dir_all(&dir).unwrap();
-        let chooser = Arc::new(HeldChooser { inner: Default::default(), held: Mutex::default() });
+        let chooser = Arc::new(HeldChooser::default());
         let mut owner = super::fixture::OwnerFixture::released_with(Platform::Android, layer_host::StorageRoots::within(&dir), chooser.clone());
         owner.turn();
         owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
@@ -6436,7 +6455,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let file = dir.join("Harbor.capy");
         std::fs::write(&file, include_bytes!("../../layer-core/tests/compat/1.0.15/app-preview.capy")).unwrap();
-        let chooser = Arc::new(HeldChooser { inner: Default::default(), held: Mutex::default() });
+        let chooser = Arc::new(HeldChooser::default());
         let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], None, chooser.clone());
         let drawing = owner.runtime().session.engine().document().artwork.id;
         owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
@@ -9901,6 +9920,190 @@ mod tests {
             o.runtime().workspaces.as_ref().and_then(|w| w.manager.active_id()).is_some_and(|id| id == target_ws)
         }));
         assert!(owner.runtime().session.state().notice.is_none());
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_native_image_import_route_uses_the_injected_photo_decoder() {
+        use ctk_runtime::services::{DataPayload, FileChoice};
+        use layer_ui::gallery::GalleryAction;
+        use layer_ui::{
+            CommandId, EffectAction, FileDropTarget, ImportPromptAction, PreferenceAction,
+            PreferenceId, PreferenceValue,
+        };
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static DECODER_CALLS: AtomicUsize = AtomicUsize::new(0);
+        fn recording_decoder(
+            input: &mut dyn layer_host::photo_reader::Input,
+            limits: layer_color::photo::DecodeLimits,
+            cancelled: &AtomicBool,
+        ) -> Result<layer_color::photo::DecodedPhoto, String> {
+            DECODER_CALLS.fetch_add(1, Ordering::SeqCst);
+            layer_host::photo_reader::local(input, limits, cancelled)
+        }
+
+        let tagged_bytes = layer_core::package::preview::Preview::from_rgba(
+            [8, 8],
+            [180, 90, 40, 255].repeat(64).into(),
+        )
+        .unwrap()
+        .encoded()
+        .to_vec();
+        let srgb = tagged_bytes.windows(4).position(|kind| kind == b"sRGB").unwrap() - 4;
+        let untagged_bytes = [&tagged_bytes[..srgb], &tagged_bytes[srgb + 13..]].concat();
+
+        let dir = std::env::temp_dir().join(format!(
+            "capy-owner-decoder-routes-{}",
+            layer_core::PortableId::random()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let tagged_path = dir.join("tagged.png");
+        let pasted_path = dir.join("pasted.png");
+        let untagged_path = dir.join("untagged.png");
+        let paper_path = dir.join("paper.png");
+        std::fs::write(&tagged_path, &tagged_bytes).unwrap();
+        std::fs::write(&pasted_path, &tagged_bytes).unwrap();
+        std::fs::write(&untagged_path, &untagged_bytes).unwrap();
+        std::fs::write(&paper_path, &tagged_bytes).unwrap();
+
+        let platform = Arc::new(HeldChooser::default());
+        DECODER_CALLS.store(0, Ordering::SeqCst);
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            recording_decoder,
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+
+        let take_chooser = |owner: &mut super::fixture::OwnerFixture| {
+            assert!(
+                settle_until(owner, |_| !platform.held.lock().unwrap().is_empty()),
+                "chooser requested"
+            );
+            platform.held.lock().unwrap().remove(0)
+        };
+        let layer_count = |owner: &super::fixture::OwnerFixture| owner.session().state().layers.len();
+        let mut expected_calls = 0usize;
+
+        let paper_layer = layer_ui::occurrence_token(
+            layer_core::paper::paper_occurrence(owner.session().engine().document().scene(), None)
+                .unwrap(),
+        );
+        owner.dispatch(UiAction::SelectLayer { id: paper_layer });
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.session()
+                    .state()
+                    .layer_properties
+                    .controls
+                    .iter()
+                    .any(|c| c.paper.as_ref().is_some_and(|p| p.import.is_some()))
+            }),
+            "paper library ready"
+        );
+        owner.dispatch(UiAction::Effect { action: EffectAction::ImportPaper { layer: paper_layer } });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(paper_path)])));
+        assert!(settle_until(&mut owner, |o| o.pending_requests() == 0), "paper settles");
+        assert_eq!(owner.host_error(), None);
+        expected_calls += 1;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "paper");
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(tagged_path.clone())])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.runtime().gallery.state.import_progress.is_none()
+                    && o.runtime()
+                        .gallery
+                        .state
+                        .drawings
+                        .iter()
+                        .any(|d| d.name == "tagged" && !d.importing)
+            }),
+            "gallery import settles"
+        );
+        expected_calls += 1;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "gallery");
+
+        let drawing_before = owner.session().engine().document().artwork.id;
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(tagged_path.clone())])));
+        assert!(
+            settle_until(&mut owner, |o| {
+                o.pending_requests() == 0 && o.session().engine().document().artwork.id != drawing_before
+            }),
+            "open settles"
+        );
+        assert_eq!(owner.host_error(), None);
+        expected_calls += 1;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "open");
+
+        let before = layer_count(&owner);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::local(tagged_path.clone())],
+            target: FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && layer_count(o) == before + 1),
+            "drop settles"
+        );
+        assert_eq!(owner.host_error(), None);
+        expected_calls += 1;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "drop");
+
+        let before = layer_count(&owner);
+        *platform.clipboard.lock().unwrap() = Some(DataPayload {
+            files: vec![FileHandle::local(pasted_path)],
+            png: Some(tagged_bytes.into()),
+            ..Default::default()
+        });
+        owner.dispatch(UiAction::Invoke { command: CommandId::PasteImage });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && layer_count(o) == before + 2),
+            "paste file and png bytes settle"
+        );
+        assert_eq!(owner.host_error(), None);
+        let labels: Vec<&str> = owner.session().state().layers.iter().map(|l| l.label.as_str()).collect();
+        assert!(labels.contains(&"pasted"), "missing pasted file layer: {labels:?}");
+        assert!(labels.contains(&"Clipboard image"), "missing pasted png layer: {labels:?}");
+        expected_calls += 2;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "paste file and png bytes");
+
+        owner.dispatch(UiAction::Preferences {
+            action: PreferenceAction::Edit {
+                id: PreferenceId::MissingProfile,
+                value: PreferenceValue::Choice(1),
+            },
+        });
+        let before = layer_count(&owner);
+        owner.dispatch(UiAction::Invoke { command: CommandId::ImportImage });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![
+            FileHandle::local(untagged_path),
+            FileHandle::local(tagged_path),
+        ])));
+        assert!(
+            settle_until(&mut owner, |o| o.session().import_prompt().is_some()),
+            "untagged place image prompts"
+        );
+        expected_calls += 1;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "place untagged");
+
+        let prompt_id = owner.session().import_prompt().unwrap().id();
+        owner.dispatch(UiAction::ImportPrompt {
+            id: prompt_id,
+            action: ImportPromptAction::Use,
+        });
+        assert!(
+            settle_until(&mut owner, |o| o.pending_requests() == 0 && layer_count(o) == before + 2),
+            "resumed place batch finishes"
+        );
+        assert_eq!(owner.host_error(), None);
+        expected_calls += 1;
+        assert_eq!(DECODER_CALLS.load(Ordering::SeqCst), expected_calls, "resumed tagged");
 
         drop(owner);
         let _ = std::fs::remove_dir_all(&dir);

@@ -819,9 +819,10 @@ impl HostRequests {
                         ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
                     });
                 } else {
+                    let decoder = self.services.photo_decoder();
                     self.submit_async(id, move || async move {
                         for src in &rest { if let clipboard::ImageSource::File(file) = src { let _ = file.ensure_readable().await; } }
-                        let images = images.interpret(profile, job.is_cancelled()).and_then(|()| clipboard::read_images(*images, rest, job.cancellation_flag()));
+                        let images = images.interpret(profile, job.is_cancelled()).and_then(|()| clipboard::read_images(*images, rest, decoder, job.cancellation_flag()));
                         ResultKind::Clip(clipboard::ClipResult::Imported(images, context))
                     });
                 }
