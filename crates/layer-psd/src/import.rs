@@ -1729,8 +1729,9 @@ impl TreeBuildContext<'_> {
                             rec.name(),
                             !rec.is_visible(),
                         );
-                        if !rec.is_visible() {
-                            for child in children.iter_mut().flatten() {
+                        for child in children.iter_mut().flatten() {
+                            child.is_clipped |= rec.clipping != 0;
+                            if !rec.is_visible() {
                                 child.hidden = true;
                                 if let Some(occ) = self.artwork.occurrences.get_mut(child.handle) {
                                     occ.visible = false;
