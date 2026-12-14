@@ -895,7 +895,7 @@ impl HostRequests {
                 let (view, original, preview) = (view.clone(), original.clone(), *action == layer_ui::PackageAction::ExportPreview);
                 let refusal = view.summary(session.localization()).destination_error.to_string();
                 self.running.insert(id, CaptureControl::default());
-                self.submit(id, move || ResultKind::PackageSaved(write_package(&view, &original, &file, preview, &refusal)));
+                self.submit_async(id, move || async move { ResultKind::PackageSaved(write_package(&view, &original, &file, preview, &refusal).await) });
                 Ok(UiChange::default())
             }
             Ok(None) => self.reprompt_package(id, session),
@@ -2156,13 +2156,18 @@ pub(super) fn read_open_from_reader_with_limits(
     }
 }
 
-fn write_package(view: &layer_ui::PackageView, original: &FileHandle, destination: &FileHandle, preview: bool, refusal: &str) -> Result<(), String> {
-    let path = destination.local_path().ok_or(refusal)?;
+async fn write_package(view: &layer_ui::PackageView, original: &FileHandle, destination: &FileHandle, preview: bool, refusal: &str) -> Result<(), String> {
+    let cancelled = AtomicBool::new(false);
+    let write = |mut output: &mut dyn std::io::Write| if preview { view.export_preview(&mut output, &cancelled) } else { view.copy_original(&mut output, &cancelled) };
+    let Some(path) = destination.local_path() else {
+        if destination.uri() == original.uri() { return Err(refusal.to_owned()); }
+        let mut bytes = Vec::new();
+        write(&mut bytes)?;
+        return destination.commit_bytes(bytes).await.map_err(|error| error.to_string());
+    };
     let same = |source: &Path| source == path || source.canonicalize().ok().zip(path.canonicalize().ok()).is_some_and(|(a, b)| a == b);
     if original.local_path().is_some_and(same) { return Err(refusal.to_owned()); }
-    let cancelled = AtomicBool::new(false);
-    layer_core::package::session_store::atomic_publish(path, |file| if preview { view.export_preview(file, &cancelled) } else { view.copy_original(file, &cancelled) },
-        || Ok(()))
+    layer_core::package::session_store::atomic_publish(path, |file| write(file), || Ok(()))
 }
 
 #[cfg(test)]
@@ -2513,6 +2518,31 @@ mod tests {
         assert_eq!(tiles.len(), 2);
         assert_ne!(tiles[0].resource_id(), tiles[1].resource_id());
         assert!(tiles.iter().all(|tile| tile.decode_on_worker().unwrap() == samples));
+    }
+
+    #[test]
+    fn read_only_package_copies_and_previews_reach_pathless_destinations_but_never_the_original() {
+        use layer_core::package::{codec::OpenOutcome, preview::Preview, ImmutableBacking};
+        let original_bytes = b"an unsupported package kept byte for byte";
+        let preview = Preview::from_rgba([1, 1], Arc::from([16, 32, 48, 255])).unwrap();
+        let view = layer_ui::PackageView::new(OpenOutcome::Preserved {
+            source: ImmutableBacking::new(Arc::new(Arc::<[u8]>::from(&original_bytes[..]))).unwrap(),
+            preview: Some(preview.clone()),
+            outputs: Vec::new(),
+            reason: "unsupported".into(),
+        })
+        .unwrap();
+        let (original, original_kept) = MemoryHandle::pair("web-file:4/Unsupported.capy", "Unsupported.capy", original_bytes);
+        for (preview_only, expected) in [(false, &original_bytes[..]), (true, preview.encoded().as_ref())] {
+            let (destination, written) = MemoryHandle::pair("web-file:5/Copy", "Copy", b"previous");
+            pollster::block_on(write_package(&view, &original, &destination, preview_only, "Choose a different file")).unwrap();
+            assert_eq!(written.lock().unwrap().as_slice(), expected);
+            assert_eq!(
+                pollster::block_on(write_package(&view, &original, &original, preview_only, "Choose a different file")),
+                Err("Choose a different file".into())
+            );
+            assert_eq!(original_kept.lock().unwrap().as_slice(), original_bytes);
+        }
     }
 
     #[test]
