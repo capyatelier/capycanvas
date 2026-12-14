@@ -195,6 +195,7 @@ impl Pixels {
             display_mips::Plan::window(plan.extent, plan.level + 1, plan.bounds),format),charge));
     }
     pub fn storage_bytes(&self) -> u64 { self.root.iter().chain(&self.next).map(|window|window.image.bytes()).sum() }
+    pub(super) fn charged_bytes(&self) -> u64 { self.root.iter().chain(&self.next).map(|window|window._charge.bytes()).sum() }
     pub(super) fn release_next(&mut self)->bool {
         let (Some(root),Some(_))=(self.root().map(|root|root.plan.size),self.next.take()) else {return false;};
         self.unreduced.add(PixelRect::new(0,0,root[0],root[1]));

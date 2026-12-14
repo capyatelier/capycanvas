@@ -2524,7 +2524,7 @@ fn a_navigator_admission_at_a_full_grant_evicts_undemanded_decodes_while_a_visib
     let bytes = requested.additional_bytes(&r.source_tiles.borrow());
     assert!(r.admit_display(None, crate::residency::Class::Navigator, bytes,crate::frame_demand::Allowance::Fresh).is_err(), "the grant is full for optional work");
     let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
-    r.retire_victims(None, &mut encoder);
+    r.retire_victims(None, None, &mut encoder);
     encoder.submit(&r.queue);
     complete(&r);
     r.device.retirement_handle().flush().unwrap();

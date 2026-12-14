@@ -386,10 +386,10 @@ impl WgpuRasterizer {
     fn settle_display_trim(&mut self)->Option<crate::residency::Batch> {
         let trimmed=self.trim_display_to_grant(self.scene.as_deref());
         if self.victims_marked() {
-            let mut scene=self.scene.take();
+            let (mut scene,mut cache)=(self.scene.take(),self.scale_display.take());
             let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
-            self.retire_victims(scene.as_deref_mut(),&mut encoder);
-            self.scene=scene;
+            self.retire_victims(scene.as_deref_mut(),cache.as_mut(),&mut encoder);
+            self.scene=scene;self.scale_display=cache;
             if encoder.has_work() {self.last_submission=encoder.submit(&self.queue);}
             self.memory.trimmed.set(Some([self.memory.retention_limit(),self.scene_tiers.display.used()]));
         }
@@ -532,7 +532,7 @@ impl WgpuRasterizer {
     pub(crate) fn apply_memory_grants(&mut self,mut scene:Option<&mut scene::Scene>,mut cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder) {
         let reclaim=self.memory.display.handle.reclaim_epoch();
         self.settle_reclaim(scene.as_deref(),cache.as_deref());
-        self.retire_victims(scene.as_deref_mut(),encoder);
+        self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);
         self.memory.flush_external_reports();
         if !self.memory.apply_limits(self.memory.grants()) && !self.memory.overdrawn() && !self.retention_above_grant() {self.answer_reclaim(reclaim,None,encoder,scene.as_deref(),cache.as_deref());return;}
         let composition=self.composition_with(scene.as_deref(),cache.as_deref());
@@ -553,13 +553,13 @@ impl WgpuRasterizer {
         self.memory.sync_report(Kind::Staging,self.staging_memory_report());
         self.evict_raster(self.raster_excess(),&[],&[],encoder);
         let trimmed=self.trim_display_to_grant(scene.as_deref());
-        self.retire_victims(scene.as_deref_mut(),encoder);
+        self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);
         if self.scene_tiers.display.used()>self.memory.retention_grant() {self.retire_scratch(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}
         self.source_tiles.get_mut().flush_retired(encoder);
         self.memory.sync_report(Kind::Scene,self.display_memory_report(scene.as_deref(),composition));
         self.memory.sync_report(Kind::RasterPool,self.raster_memory_report());
         let extra=self.retention_above_grant().then(||self.trim_display_to_grant(scene.as_deref())).flatten();
-        if self.victims_marked() {self.retire_victims(scene.as_deref_mut(),encoder);}
+        if self.victims_marked() {self.retire_victims(scene.as_deref_mut(),cache.as_deref_mut(),encoder);}
         self.memory.trimmed.set(Some([self.memory.retention_limit(),self.scene_tiers.display.used()]));
         let trimmed=crate::residency::Batch::joined(trimmed.into_iter().chain(extra));
         if self.warm.is_none() {self.memory.carry_overdraft(self.scene_tiers.display.used());}
@@ -587,14 +587,15 @@ impl WgpuRasterizer {
         display.heap().pending()!=0 || self.victims_marked() || self.memory.retired.get()!=Some([display.heap().epoch(),display.floor()])
             || self.memory.limits_changed() || self.memory.overdrawn() || self.retention_above_grant() || self.reclaim_due()
     }
-    fn retire_victims(&mut self,scene:Option<&mut scene::Scene>,encoder:&mut submission::CommandEncoder)->bool {
+    fn retire_victims(&mut self,scene:Option<&mut scene::Scene>,cache:Option<&mut scene::scale::Cache>,encoder:&mut submission::CommandEncoder)->bool {
         let floor=self.scene_tiers.display.floor();
         self.memory.retired.set(Some([self.scene_tiers.display.heap().epoch(),floor]));
         if self.warm.is_some() {self.source_tiles.borrow().release_ready();} else {self.release_unused_decodes();}
         self.scene_tiers.display.heap().take_marked();
         let sources=self.source_tiles.get_mut();
         let decoded=sources.retire_evicted();sources.flush_retired(encoder);
-        let retired=decoded+self.moving_images.retire_evicted(encoder)+scene.map_or(0,|scene|scene.retire_victims(encoder))!=0;
+        let parked=cache.is_some_and(scene::scale::Cache::release_evicted);
+        let retired=parked | (decoded+self.moving_images.retire_evicted(encoder)+scene.map_or(0,|scene|scene.retire_victims(encoder))!=0);
         if retired {encoder.retain_resources();}
         retired
     }
@@ -606,7 +607,9 @@ impl WgpuRasterizer {
     }
     pub(crate) fn retire_capture_victims(&mut self,scene:&mut scene::Scene)->bool {
         let mut encoder=submission::CommandEncoder::new(&self.device,&Default::default());
-        let retired=self.retire_victims(Some(scene),&mut encoder);
+        let mut cache=self.scale_display.take();
+        let retired=self.retire_victims(Some(scene),cache.as_mut(),&mut encoder);
+        self.scale_display=cache;
         if encoder.has_work() {self.last_submission=encoder.submit(&self.queue);}
         retired
     }
@@ -837,7 +840,8 @@ impl WgpuRasterizer {
     }
     pub(crate) fn composition_memory(&self,scene:Option<&scene::Scene>)->[u64;2] {self.composition_with(scene,self.scale_display.as_ref())}
     fn composition_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>)->[u64;2] {
-        [0,self.scene_tiers.windows.used().saturating_add(cache.map_or_else(||scene.map_or(0,|scene|scene.retained_scale_bytes()[1]),scene::scale::Cache::pinned_page_bytes))]
+        [0,self.scene_tiers.windows.used().saturating_sub(cache.map_or(0,scene::scale::Cache::parked_window_charges))
+            .saturating_add(cache.map_or_else(||scene.map_or(0,|scene|scene.retained_scale_bytes()[1]),scene::scale::Cache::pinned_page_bytes))]
     }
     pub(super) fn publish_memory(&self) { let _ = self.publish_memory_with(self.scene.as_deref(),self.scale_display.as_ref()); }
     fn publish_memory_with(&self,scene:Option<&scene::Scene>,cache:Option<&scene::scale::Cache>) -> bool {

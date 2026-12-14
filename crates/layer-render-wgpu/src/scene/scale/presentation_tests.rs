@@ -1300,6 +1300,49 @@ fn a_crossing_at_the_pinned_grant_keeps_the_previous_level_until_required_work_n
     }
 }
 
+#[test]
+fn returning_across_a_level_reuses_the_window_it_left_until_the_artwork_changes() {
+    use layer_core::Edit;
+    let extent = CROSSING_EXTENT;
+    let shown = |r: &WgpuRasterizer| { let cache = r.scale_display.as_ref().unwrap(); (cache.plan.level, cache.texture().clone(), cache.pixels.next().map(|next| next.texture.clone())) };
+    for repaint_while_crossing in [false, true] {
+        let mut doc = crossing_document(Crossed::Raster);
+        let mut r = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        let (mut windows, mut copies) = (Vec::new(), Vec::new());
+        for zoom in [0.2f32, 0.26, 0.2, 0.26, 0.2] {
+            let before = crate::test_support::PassCounts::snapshot();
+            settle_at(&mut r, FramePacket { view: crossing_view(zoom), ..packet(doc.scene(), extent) });
+            copies.push(crate::test_support::PassCounts::snapshot().delta(before).projected_copies);
+            windows.push(shown(&r));
+        }
+        assert!(windows[0].0 != windows[1].0 && windows[1].2.is_some(), "the zoom crosses into a level that samples its next mip");
+        assert!(windows[2..] == windows[..3], "each return across the level shows the window and mip it left");
+        assert_eq!(copies[2..], [0; 3], "a return copies no cells");
+        let parked = r.scale_display.as_ref().unwrap().parked_window_charges();
+        assert!(parked > 0, "the level the zoom left stays parked");
+        assert_eq!(r.composition_memory(r.scene.as_deref())[1] + parked, r.scene_tiers.windows.used() + r.scale_display.as_ref().unwrap().pinned_page_bytes(), "a parked level is not presented memory");
+        r.scene_tiers.display.heap().evict(parked, Class::Visible);
+        let mut encoder = crate::submission::CommandEncoder::new(&r.device, &Default::default());
+        r.apply_frame_grants(&mut encoder);
+        encoder.submit(&r.queue);
+        assert_eq!([r.scale_display.as_ref().unwrap().parked_window_charges(), r.scene_tiers.display.heap().pending()], [0; 2], "the victim pass releases an evicted parked level without a frame");
+        settle_at(&mut r, FramePacket { view: crossing_view(0.26), ..packet(doc.scene(), extent) });
+        settle_at(&mut r, FramePacket { view: crossing_view(0.2), ..packet(doc.scene(), extent) });
+        let paint = primary_paint(&doc);
+        let mut source = doc.artwork.paint.get(paint).unwrap().clone();
+        source.base = Some(layer_core::authored::PaintBase::new(rgba8_source(extent, |x, y| [(y / 3) as u8, 200, (x / 5) as u8, 255]).into()));
+        doc.apply(Edit::Paint(RecordChange::replace(&doc.artwork.paint, paint, Some(source)).unwrap())).unwrap();
+        if !repaint_while_crossing { settle_at(&mut r, FramePacket { view: crossing_view(0.2), ..packet(doc.scene(), extent) }); }
+        let frame = FramePacket { view: crossing_view(0.26), ..packet(doc.scene(), extent) };
+        settle_at(&mut r, frame);
+        let mut fresh = WgpuRasterizer::new_native_headless(doc.composition().color).unwrap();
+        settle_at(&mut fresh, frame);
+        let [returned, rendered] = [&r, &fresh].map(|r| pixels(r, r.scale_display.as_ref().unwrap().texture()));
+        let error = crate::test_support::max_error(&returned, &rendered);
+        assert!(error < 1e-5, "repainted {}: the return settles {error} away from a fresh view", if repaint_while_crossing { "while crossing" } else { "before crossing" });
+    }
+}
+
 fn assert_crossing_settles_to_the_level_a_fresh_view_renders(kind: Crossed) {
     let (extent, doc) = (CROSSING_EXTENT, crossing_document(kind));
     for space in layer_core::BlendSpace::ALL {
