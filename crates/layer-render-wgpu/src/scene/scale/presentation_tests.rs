@@ -1234,6 +1234,8 @@ fn a_cold_presenter_is_ready_with_its_one_viewport_entry_and_then_fills_every_ho
 #[test]
 fn a_crossing_with_a_stand_in_presents_through_the_plain_viewport_bit_for_bit() {
     let (r, view) = crossing_with_stand_in();
+    let stand_in = r.presentation_page(Some(view)).unwrap().views(&r.empty_view)[1].texture().format();
+    assert_eq!(stand_in, wgpu::TextureFormat::Rgba16Float, "the crossing's stand-in is a half-float level the viewport filters in hardware");
     let mut presenter = crate::present::plain_tests::plain_ready(&r, wgpu::TextureFormat::Rgba8UnormSrgb);
     let drawn = crate::present::plain_tests::present(&mut presenter, &r, view);
     assert!(presenter.bound_viewport(&r, view).0, "the crossing presents its stand-in");

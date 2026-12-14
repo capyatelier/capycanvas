@@ -594,6 +594,7 @@ impl Recipes {
             crate::bindings::texture(19, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, true),
             crate::bindings::texture(20, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, true),
             crate::bindings::texture(21,wgpu::ShaderStages::FRAGMENT,false),
+            crate::bindings::texture(22, wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::COMPUTE, true),
         ]);
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("viewport layout"),
@@ -2078,7 +2079,7 @@ impl ViewportPresenter {
         let motion = renderer.display_motion();
         let motion_views = motion.map_or([&renderer.empty_view; 2], |(views, ..)| views);
         let geometry = page.as_ref().map_or(&self.disabled_local_buffer,|page|page.geometry());
-        let levels = [composite, next].map(|view| if view.texture().format() == wgpu::TextureFormat::Rgba16Float { view } else { &self.empty_level });
+        let levels = [composite, next, coarse].map(|view| if view.texture().format() == wgpu::TextureFormat::Rgba16Float { view } else { &self.empty_level });
         let device = &renderer.device;
         let selection = renderer.display_selection.as_ref();
         let coverage = selection.map_or(&renderer.unclipped, |(_, buffer)| buffer);
@@ -2124,6 +2125,7 @@ impl ViewportPresenter {
                 wgpu::BindingResource::TextureView(levels[0]),
                 wgpu::BindingResource::TextureView(levels[1]),
                 wgpu::BindingResource::TextureView(self.fill_before.as_ref().map_or(&renderer.empty_view,|(_,view)|view)),
+                wgpu::BindingResource::TextureView(levels[2]),
             ]));
             self.shade.view = Some(slope.clone());
             self.navigator_view = Some(navigator.clone());
@@ -2208,6 +2210,7 @@ impl ViewportPresenter {
         }
         let stand_in_origin = page.as_ref().map_or([0.; 2], |page| page.stand_in_origin());
         data[160..162].copy_from_slice(&stand_in_origin);
+        data[162] = f32::from(page.as_ref().is_some_and(|page| page.views(&renderer.empty_view)[1].texture().format() == wgpu::TextureFormat::Rgba16Float));
         let pipeline = self.frame_pipeline(renderer, lit, &data).unwrap_or(pipeline);
         // A fixed f32 array has no padding or uninitialized bytes.
         let bytes = unsafe {

@@ -43,6 +43,7 @@ struct PaperShade { tile: vec4<f32>, light: vec4<f32>, paper: vec4<f32>, state: 
 @group(0) @binding(19) var moved_level: texture_2d<f32>;
 @group(0) @binding(20) var kept_level: texture_2d<f32>;
 @group(0) @binding(21) var fill_before: texture_2d<f32>;
+@group(0) @binding(22) var coarse_level: texture_2d<f32>;
 
 // The backing buffer follows the display's native orientation. All artwork,
 // cursor and UI geometry continues to use the host's logical viewport.
@@ -79,23 +80,21 @@ fn mip_coordinate(p: f32, extent: f32, scale: f32) -> f32 {
 fn coarse_point(p: vec2<f32>) -> vec4<f32> {
     let extent = camera.offset_document.zw;
     let scale = camera.levels.y;
-    let max_coord = vec2<f32>(textureDimensions(coarse) - 1u);
     let q = vec2(mip_coordinate(p.x, extent.x, scale), mip_coordinate(p.y, extent.y, scale)) - camera.stand_in.xy;
-    let low = vec2<u32>(clamp(floor(q), vec2(0.), max_coord));
-    let high = min(low + 1u, textureDimensions(coarse) - 1u);
-    let t = clamp(q - vec2<f32>(low), vec2(0.), vec2(1.));
-    return mix(mix(textureLoad(coarse, vec2<i32>(low), 0), textureLoad(coarse, vec2<i32>(i32(high.x), i32(low.y)), 0), t.x),
-        mix(textureLoad(coarse, vec2<i32>(i32(low.x), i32(high.y)), 0), textureLoad(coarse, vec2<i32>(high), 0), t.x), t.y);
+    let uv = (q + .5) / vec2<f32>(textureDimensions(coarse));
+    if camera.stand_in.z != 0. { return textureSampleLevel(coarse_level, linear_sampler, uv, 0.); }
+    return sample_float(coarse, linear_sampler, uv, 0.);
 }
 fn detail_point(p: vec2<f32>) -> vec4<f32> {
     let extent = camera.offset_document.zw;
     let scale = cache.scale;
     var q = vec2(mip_coordinate(p.x, extent.x, scale), mip_coordinate(p.y, extent.y, scale));
     if !grid_complete() {
+        let cell=vec2<u32>(p/scale)/256u;
+        let page=clamp(q,vec2<f32>(max(cell*256u,cache.window.xy)),vec2<f32>(min((cell+1u)*256u,cache.window.zw))-1.);
         let lo=floor(q)+.5;let hi=ceil(q)+.5;
-        if !grid_written(lo*scale) || !grid_written(hi*scale) || !grid_written(vec2(lo.x,hi.y)*scale) || !grid_written(vec2(hi.x,lo.y)*scale) {
-            let cell=vec2<u32>(p/scale)/256u;
-            q=clamp(q,vec2<f32>(max(cell*256u,cache.window.xy)),vec2<f32>(min((cell+1u)*256u,cache.window.zw))-1.);
+        if any(q!=page) && (!grid_written(lo*scale) || !grid_written(hi*scale) || !grid_written(vec2(lo.x,hi.y)*scale) || !grid_written(vec2(hi.x,lo.y)*scale)) {
+            q=page;
         }
     }
     return level_sample(moved, moved_level, (q - vec2<f32>(cache.window.xy) + .5) / vec2<f32>(textureDimensions(moved)));
@@ -175,7 +174,7 @@ fn paper_composite(composite: vec4<f32>, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f
     return paper_relief(canvas_linear(paper_backed(composite)), weight, p, dx, dy);
 }
 fn source_at(stand_in: bool, written: bool, p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, linear: bool) -> vec4<f32> {
-    var grid = grid_artwork_at(p, dx, dy, stand_in);
+    var grid = grid_artwork_at(p, dx, dy, stand_in, written);
     if !stand_in || written { grid = moving_between(p, grid); }
     if linear { return canvas_linear(grid); }
     return grid;
@@ -183,7 +182,7 @@ fn source_at(stand_in: bool, written: bool, p: vec2<f32>, dx: vec2<f32>, dy: vec
 fn artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>) -> vec4<f32> {
     if camera.placed_options.y==2. {return mapped_at(p,dx,dy,false);}
     if camera.placed_options.y!=0. { return placed_at(p,dx,dy,false); }
-    return grid_artwork_at(p,dx,dy,camera.levels.y!=0.);
+    return grid_artwork_at(p,dx,dy,camera.levels.y!=0.,grid_written(p));
 }
 fn moving_between(p: vec2<f32>, composite: vec4<f32>) -> vec4<f32> {
     if PLAIN || camera.split.w == 0. || any(p < camera.split_region.xy) || any(p >= camera.split_region.zw) { return composite; }
@@ -219,8 +218,8 @@ fn reduced_from_root(p: vec2<f32>, scale: f32) -> vec4<f32> {
     let c11 = root_pair_cell(hi, root_size, scale);
     return mix(mix(c00, c10, t.x), mix(c01, c11, t.x), t.y);
 }
-fn grid_artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, stand_in: bool) -> vec4<f32> {
-    if !grid_written(p) {
+fn grid_artwork_at(p: vec2<f32>, dx: vec2<f32>, dy: vec2<f32>, stand_in: bool, written: bool) -> vec4<f32> {
+    if !written {
         if stand_in {return restyled(coarse_point(p));}
         return vec4<f32>(0.);
     }
