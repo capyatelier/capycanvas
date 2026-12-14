@@ -408,7 +408,9 @@ fn blenders_mix_an_edge_they_stroke_along() {
         canvas.stroke(1, &brush, &contacts(&brush, &line([66., 4.], [66., 124.])), 6, false);
         let after = canvas.composite();
         for x in [60, 72] {
-            let moved = (pixel(&after, x, 64)[0] - pixel(&before, x, 64)[0]).abs();
+            let moved = (0..3)
+                .map(|c| (pixel(&after, x, 64)[c] - pixel(&before, x, 64)[c]).abs())
+                .fold(0., f64::max);
             assert!(moved > 0.04, "{preset:?} mixes {} px from the edge: {moved}", x.abs_diff(66));
         }
         assert_eq!(pixel(&after, 20, 64), pixel(&before, 20, 64), "{preset:?} leaves paint beyond its reach");

@@ -17,6 +17,7 @@ fn tool_panel_signature(view: &ToolPanelView) -> Vec<String> {
         ToolPanelRow::Range { id, bounds, .. } => format!("Range {id} {}", bounds.iter().map(entry).collect::<Vec<_>>().join(",")),
         ToolPanelRow::Grid { choice, numbers } => format!("Grid {} {}", option(choice), numbers.iter().map(entry).collect::<Vec<_>>().join(",")),
         ToolPanelRow::Dropdown { id, items, .. } => format!("Dropdown {id} {}", commands(items)),
+        ToolPanelRow::Segmented { id, items, .. } => format!("Segmented {id} {}", commands(items)),
         ToolPanelRow::Check(c) => format!("Check {:?}", c.command),
         ToolPanelRow::Button(c) => format!("Button {:?}", c.command),
         ToolPanelRow::Buttons { row, items } => format!("Buttons {} {}", row.id(), commands(items)),
@@ -31,7 +32,7 @@ fn assert_tool_panel_actions_are_scoped(view: &ToolPanelView) {
     };
     for row in &view.rows {
         let ok = match row {
-            ToolPanelRow::Modes { items, .. } | ToolPanelRow::Dropdown { items, .. } | ToolPanelRow::Buttons { items, .. } => items.iter().all(|i| scoped(&i.action)),
+            ToolPanelRow::Modes { items, .. } | ToolPanelRow::Dropdown { items, .. } | ToolPanelRow::Segmented { items, .. } | ToolPanelRow::Buttons { items, .. } => items.iter().all(|i| scoped(&i.action)),
             ToolPanelRow::Check(c) | ToolPanelRow::Button(c) => scoped(&c.action),
             ToolPanelRow::Sampler { source, size } => source.iter().chain([size]).all(|c| c.items.iter().all(|i| scoped(&i.action))),
             ToolPanelRow::Option(o, _) => items(o),
@@ -41,7 +42,7 @@ fn assert_tool_panel_actions_are_scoped(view: &ToolPanelView) {
         assert!(ok, "{row:?}");
     }
     let resets = view.numbers().map(|number| &number.reset).chain(view.rows.iter().map(|row| match row {
-        ToolPanelRow::Option(_, reset) | ToolPanelRow::Dropdown { reset, .. } => reset,
+        ToolPanelRow::Option(_, reset) | ToolPanelRow::Dropdown { reset, .. } | ToolPanelRow::Segmented { reset, .. } => reset,
         _ => &None,
     }));
     for reset in resets.flatten() {
@@ -98,7 +99,7 @@ fn tool_panel_dots_settings_changed_from_the_brush_default_except_working_settin
     s.select_brush(DefaultBrushPreset::NaturalBlender as u32).unwrap();
     let number = |s: &UiSession<Recorder>, id: &str| s.state.tool_settings_panel().numbers().find(|n| n.setting.id == id).map(|n| n.reset.clone());
     let mixing = |s: &UiSession<Recorder>| s.state.tool_settings_panel().rows.into_iter().find_map(|row| match row {
-        ToolPanelRow::Dropdown { id: "color-mixing", reset, .. } => Some(reset),
+        ToolPanelRow::Segmented { id: "color-mixing", reset, .. } => Some(reset),
         _ => None,
     });
     let panel = s.state.tool_settings_panel();
@@ -116,7 +117,7 @@ fn tool_panel_dots_settings_changed_from_the_brush_default_except_working_settin
     let changed = number(&s, setting.id).flatten().expect("a changed setting shows a dot");
     assert!(changed.tooltip.starts_with("Default: "), "{}", changed.tooltip);
     let mix = mixing(&s).flatten().expect("changed Color mixing shows a dot");
-    assert_eq!(mix.tooltip.as_ref(), "Default: Oklab mixing. Click to reset.");
+    assert_eq!(mix.tooltip.as_ref(), "Default: Oklab. Click to reset.");
     s.dispatch(changed.action).unwrap();
     s.dispatch(mixing(&s).flatten().unwrap().action).unwrap();
     assert_eq!(number(&s, setting.id), Some(None), "the dot resets the setting");

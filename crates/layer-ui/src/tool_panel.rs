@@ -58,6 +58,7 @@ pub enum ToolPanelRow {
     Range { id: &'static str, label: Arc<str>, bounds: Box<[ToolPanelNumber; 2]> },
     Grid { choice: ToolOption, numbers: Vec<ToolPanelNumber> },
     Dropdown { id: &'static str, label: Arc<str>, items: Vec<ToolPanelCommand>, reset: Option<ToolPanelReset> },
+    Segmented { id: &'static str, label: Arc<str>, items: Vec<ToolPanelCommand>, reset: Option<ToolPanelReset> },
     Check(ToolPanelCommand),
     Button(ToolPanelCommand),
     Buttons { row: ToolActionRow, items: Vec<ToolPanelCommand> },
@@ -111,7 +112,8 @@ impl ToolPanelRow {
                 a == b && x.iter().zip(y).all(|(x, y)| x.same_schema(y) && x.setting.numeric == y.setting.numeric),
             (R::Grid { choice: a, numbers: x }, R::Grid { choice: b, numbers: y }) =>
                 a.same_schema(b) && x.len() == y.len() && x.iter().zip(y).all(|(x, y)| x.same_schema(y)),
-            (R::Dropdown { id: a, items: x, .. }, R::Dropdown { id: b, items: y, .. }) => a == b && same_commands(x, y),
+            (R::Dropdown { id: a, items: x, .. }, R::Dropdown { id: b, items: y, .. })
+            | (R::Segmented { id: a, items: x, .. }, R::Segmented { id: b, items: y, .. }) => a == b && same_commands(x, y),
             (R::Check(a), R::Check(b)) | (R::Button(a), R::Button(b)) => a.command == b.command,
             (R::Buttons { row: a, items: x }, R::Buttons { row: b, items: y }) => a == b && same_commands(x, y),
             _ => false,
@@ -154,9 +156,10 @@ impl UiState {
             action: edit(UiAction::Invoke { command: c.id }),
         };
         let compact = self.layer_tools.tool.selection_tool() == Some(SelectionTool::Tonal);
+        let top_mode = |group: ToolActionGroup| group.segmented() && group != ToolActionGroup::ColorMixing;
         let mut rows = Vec::new();
-        if let Some(group) = self.tool_actions.iter().find_map(|a| a.group().filter(|g| g.segmented())) {
-            let items = self.tool_actions.iter().filter(|a| a.group().is_some_and(ToolActionGroup::segmented))
+        if let Some(group) = self.tool_actions.iter().find_map(|a| a.group().filter(|g| top_mode(*g))) {
+            let items = self.tool_actions.iter().filter(|a| a.group().is_some_and(top_mode))
                 .filter_map(|a| find(a.command).map(|c| command(a, c, caption(c)))).collect();
             rows.push(ToolPanelRow::Modes { label: group.localized_label(l), items });
             if !compact && self.layer_tools.tool.selection_tool().is_some() {
@@ -213,7 +216,7 @@ impl UiState {
         for action in &self.tool_actions {
             let Some(state) = find(action.command) else { continue };
             if let Some(group) = action.group() {
-                if group.segmented() { continue; }
+                if top_mode(group) { continue; }
                 if action.checkable {
                     open_row = None;
                     if !dropdowns.contains(&group) {
@@ -221,7 +224,11 @@ impl UiState {
                         let items = self.tool_actions.iter().filter(|a| a.checkable && a.group() == Some(group))
                             .filter_map(|a| find(a.command).map(|c| command(a, c, c.label.clone()))).collect();
                         let reset = (group == ToolActionGroup::ColorMixing).then(|| choice_reset(crate::tool_settings::COLOR_MIXING)).flatten();
-                        rows.push(ToolPanelRow::Dropdown { id: group.id(), label: group.localized_label(l), items, reset });
+                        rows.push(if group.segmented() {
+                            ToolPanelRow::Segmented { id: group.id(), label: group.localized_label(l), items, reset }
+                        } else {
+                            ToolPanelRow::Dropdown { id: group.id(), label: group.localized_label(l), items, reset }
+                        });
                     }
                     continue;
                 }

@@ -713,12 +713,12 @@ workspace-tool-description-transform-bicubic = Ambil sampel ulang secara halus, 
 
 workspace-tool-description-transform-lanczos = Ambil sampel ulang dengan mempertahankan detail terbanyak
 
-workspace-tool-description-color-mix-oklab = Campur warna yang diambil secara merata menurut penglihatan
+workspace-tool-description-color-mix-oklab = Campur warna yang diambil secara merata sesuai penglihatan mata
 
-workspace-tool-description-color-mix-linear = Campur warna yang diambil seperti pencampuran cahaya
+workspace-tool-description-color-mix-linear = Campur warna yang diambil seperti cahaya fisik
 
-workspace-tool-description-color-mix-classic = Campur warna yang diambil seperti Clip Studio Paint
-workspace-tool-description-color-mix-paint = Campur warna yang diambil seperti cat asli
+workspace-tool-description-color-mix-classic = Campur warna yang diambil dalam RGB berkode gamma
+workspace-tool-description-color-mix-paint = Campur warna yang diambil seperti pigmen asli
 workspace-tool-description-taper-auto = Runcingkan setiap ujung saat menggambar tanpa tekanan pena
 workspace-tool-description-taper-off = Gambar ujung dengan lebar penuh
 workspace-tool-description-taper-fixed = Runcingkan setiap ujung sepanjang sejumlah lebar garis

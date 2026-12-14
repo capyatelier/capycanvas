@@ -621,8 +621,20 @@ impl<R: CanvasRenderer> UiSession<R> {
             .filter(|c| self.state.command_available(*c) && !self.proof_panel_command(*c))
         {
             let state = self.command(command);
+            let label = if tool_settings::color_mixing(command).is_some() {
+                command_text(
+                    l,
+                    MessageId::COMMANDS_PATH,
+                    &[
+                        ("path", l.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING).to_string()),
+                        ("label", state.label.to_string()),
+                    ],
+                )
+            } else {
+                state.label.to_string()
+            };
             entries.push(entry(
-                &state.label,
+                &label,
                 l.text(MessageId::COMMANDS_COMMANDS),
                 UiAction::Invoke { command },
                 state.enabled,

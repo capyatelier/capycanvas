@@ -1779,29 +1779,40 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
         .with("Spcn", unit_f(b"#Prc", 12.0));
     let preset = Descriptor::new("brushPreset")
         .with("Nm  ", txt("Mixer Round"))
-        .with("Brsh", Value::Descriptor(tip))
+        .with("Brsh", Value::Descriptor(tip.clone()))
         .with("Wtdg", Value::Boolean(true))
         .with("toolOptions", Value::Descriptor(tool_opts));
-    let abr = write_v6_folders(2, &[], &[], &[preset], &[vec![]], true).unwrap();
+    let dry_preset = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Dry Round"))
+        .with("Brsh", Value::Descriptor(tip.clone()));
+    let abr = write_v6_folders(2, &[], &[], &[preset, dry_preset], &[vec![], vec![]], true).unwrap();
     let imported = read_abr(&abr, "mixer.abr", &mut BrushJobBudget::for_process(), &cancel).unwrap();
     let b = &imported.manifest.brushes[0];
     assert_eq!(b.settings.get("dilution"), Some(&0.45));
     assert_eq!(b.settings.get("charge"), Some(&0.70));
     assert_eq!(b.settings.get("pull"), Some(&0.60));
     assert_eq!(b.settings.get("wetness_jitter"), Some(&0.35));
+    assert_eq!(b.settings.get("color_mixing"), Some(&(ColorMixSpace::Classic as u8 as f32)));
+    assert_eq!(imported.manifest.brushes[1].settings.get("color_mixing"), None);
     assert!(imported.notes.contains(&BrushImportNote::AbrWetEdgesLeftOff));
     assert!(!imported.notes.contains(&BrushImportNote::AbrTipNoiseLeftOff));
 
     let u_root = vec![1, 1, 1, 1];
     let u_b1 = vec![2, 2, 2, 2];
+    let u_b2 = vec![3, 3, 3, 3];
+    let u_b3 = vec![4, 4, 4, 4];
     let sut_db = test_database(&[
         ("Manager", "CREATE TABLE Manager(RootUuid BLOB)", vec![vec![SqlValue::Blob(u_root.clone())]]),
         ("Node", "CREATE TABLE Node(NodeUuid BLOB, NodeName TEXT, NodeVariantID INTEGER, NodeFirstChildUuid BLOB, NodeNextUuid BLOB)", vec![
             vec![SqlValue::Blob(u_root), SqlValue::Text("Root".into()), SqlValue::Int(0), SqlValue::Blob(u_b1.clone()), SqlValue::Blob(vec![0])],
-            vec![SqlValue::Blob(u_b1), SqlValue::Text("Running Oil".into()), SqlValue::Int(1), SqlValue::Blob(vec![0]), SqlValue::Blob(vec![0])],
+            vec![SqlValue::Blob(u_b1), SqlValue::Text("Running Oil".into()), SqlValue::Int(1), SqlValue::Blob(vec![0]), SqlValue::Blob(u_b2.clone())],
+            vec![SqlValue::Blob(u_b2), SqlValue::Text("Standard Oil".into()), SqlValue::Int(2), SqlValue::Blob(vec![0]), SqlValue::Blob(u_b3.clone())],
+            vec![SqlValue::Blob(u_b3), SqlValue::Text("Pigment Oil".into()), SqlValue::Int(3), SqlValue::Blob(vec![0]), SqlValue::Blob(vec![0])],
         ]),
-        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseWaterColor INTEGER, BrushMixColor REAL, BrushMixColorExtension REAL, BrushWaterColor INTEGER, BrushBlur REAL, BrushColorMixingMode INTEGER)", vec![
-            vec![SqlValue::Int(1), SqlValue::Real(64.0), SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(75.0), SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Int(1)],
+        ("Variant", "CREATE TABLE Variant(VariantID INTEGER, BrushSize REAL, BrushUseWaterColor INTEGER, BrushMixColor REAL, BrushMixColorExtension REAL, BrushWaterColor INTEGER, BrushBlur REAL, BrushColorMixingMode INTEGER, BrushLmsLinearity REAL)", vec![
+            vec![SqlValue::Int(1), SqlValue::Real(64.0), SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(75.0), SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Int(1), SqlValue::Real(0.0)],
+            vec![SqlValue::Int(2), SqlValue::Real(64.0), SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(75.0), SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Int(0), SqlValue::Real(0.0)],
+            vec![SqlValue::Int(3), SqlValue::Real(64.0), SqlValue::Int(1), SqlValue::Real(40.0), SqlValue::Real(75.0), SqlValue::Int(1), SqlValue::Real(30.0), SqlValue::Int(0), SqlValue::Real(0.5)],
         ]),
     ]);
     let sut = read_sut(&sut_db, "oil.sut", Some(300.0), &mut BrushJobBudget::for_process(), &cancel).unwrap();
@@ -1811,6 +1822,8 @@ fn abr_mixer_and_sut_watercolor_map_onto_stamp_wet_mix() {
     assert!((sb.settings["pull"] - 0.75).abs() < 1e-5);
     assert!((sb.settings["blur"] - 0.30).abs() < 1e-5);
     assert_eq!(sb.settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
+    assert_eq!(sut.manifest.brushes[1].settings.get("color_mixing"), Some(&(ColorMixSpace::Classic as u8 as f32)));
+    assert_eq!(sut.manifest.brushes[2].settings.get("color_mixing"), Some(&(ColorMixSpace::Paint as u8 as f32)));
 
     assert_eq!(classify_prefix(&sut_db, "oil.sut"), PrefixClass::BrushArchive);
     assert_eq!(classify_prefix(&sut_db, "misnamed.clip"), PrefixClass::BrushArchive);
@@ -2202,6 +2215,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(sb.tip, Some(SavedBrushTip::Image { asset: BRISTLE_LINES_TIP_ASSET.into() }));
     assert_eq!(sb.texture, Some(SavedBrushTexture::Image { asset: paper_asset_id("canvas") }));
     assert_eq!(sb.settings.get("dilution"), None);
+    assert_eq!(sb.settings.get("color_mixing"), None);
     assert_eq!(sb.settings.get("blend_mode"), Some(&(BrushBlendMode::Darken as u8 as f32)));
     assert_eq!(sb.settings.get("overlap"), Some(&(BrushAccumulation::Uniform as u8 as f32)));
 
@@ -2214,6 +2228,7 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
     assert_eq!(wb.settings.get("charge_depletion"), Some(&0.25));
     assert_eq!(wb.settings.get("blur"), Some(&0.3));
     assert_eq!(wb.settings.get("wetness_jitter"), Some(&0.15));
+    assert_eq!(wb.settings.get("color_mixing"), Some(&(layer_core::ColorMixSpace::Classic as u8 as f32)));
     assert_eq!(wb.settings.get("blend_mode"), Some(&(BrushBlendMode::Behind as u8 as f32)));
     assert_eq!(wb.settings.get("overlap"), Some(&(BrushAccumulation::Gradual as u8 as f32)));
     assert_eq!(wb.settings.get("alpha_threshold"), Some(&0.35));

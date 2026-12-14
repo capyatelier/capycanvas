@@ -111,6 +111,15 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   selection mask the brush paints with its first tip alone and the menu offers
   only Off. Off shows only the menu and keeps every value. A stored mode the
   brush can't use shows as Off, with the stored value unchanged.
+- **Color mixing.** Mixing offers a four-button icon radio bar — Pigment
+  (Kubelka–Munk), Oklab, Linear light and Gamma-encoded RGB — with each button's
+  full name in its tooltip, a reset dot when changed from the brush's default,
+  and a one-line help note under the bar (`BrushSettingsChoice::note`) describing
+  the selected mode. The same four-button bar and reset dot appear in the Tool
+  panel (`ToolPanelRow::Segmented`) for wet brushes, Smudge brushes other than
+  Dither, and stamps with wet mixing active; Brush Settings also keeps it on
+  painting stamps. Watercolor uses its own wash mixing and hides this control.
+  Wet paint presets default to Pigment; blenders default to Oklab.
 - **Changes.** A setting that differs from the brush's default has a dot after
   its label; its tooltip gives the default and clicking it, or double-clicking
   the label, resets the setting. Sections with changes carry the dot in the

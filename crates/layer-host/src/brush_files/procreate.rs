@@ -825,6 +825,7 @@ fn import_brush_in<R: Read + Seek>(
         if let Some(wj) = f.num("dynamicsWetnessJitter").filter(|&v| v > 0.0) {
             settings.insert("wetness_jitter".into(), (wj as f32).clamp(0.0, 1.0));
         }
+        settings.insert("color_mixing".into(), f32::from(layer_core::ColorMixSpace::Classic as u8));
         if f.num("dynamicsBlurJitter").is_some_and(|v| v > 0.0) {
             flags.wet_approx = true;
         }

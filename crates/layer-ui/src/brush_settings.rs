@@ -44,7 +44,7 @@ impl BrushSettingsSection {
             Self::Mixing => "layer-color-pickup-symbolic",
             Self::Watercolor => "layer-watercolor-symbolic",
             Self::Liquify => "layer-liquify-symbolic",
-            Self::Blending => "layer-color-mix-oklab-symbolic",
+            Self::Blending => "layer-blending-symbolic",
             Self::Smoothing => "layer-edge-smooth-symbolic",
             Self::Pen => "layer-pen-symbolic",
         }
@@ -1231,6 +1231,8 @@ pub(crate) fn setting_details(
 pub struct BrushSettingsChoice {
     pub option: ToolOption,
     pub description: Arc<str>,
+    #[serde(default, skip_serializing_if = "str::is_empty")]
+    pub note: Arc<str>,
     pub changed: bool,
     pub basic: bool,
     pub in_use: bool,
@@ -1781,6 +1783,7 @@ fn tip_well_view(
             .collect();
         Some(BrushSettingsChoice {
             description: about("tip_order"),
+            note: Arc::from(""),
             option: ToolOption::Choice {
                 id: target.order_id(),
                 label: localizer.text(order_label),
@@ -1857,7 +1860,12 @@ pub(crate) fn view(
         } else {
             about(id)
         };
-        target.choices.push(BrushSettingsChoice { option: option.clone(), description, changed, basic, in_use, default_tooltip, menu });
+        let note = if id == tool_settings::COLOR_MIXING {
+            localizer.text(tool_settings::color_mixing_help(input.brush.wet_mix.mix_space))
+        } else {
+            Arc::from("")
+        };
+        target.choices.push(BrushSettingsChoice { option: option.clone(), description, note, changed, basic, in_use, default_tooltip, menu });
     }
     for setting in input.controls {
         let default = special_setting_default(setting.id)
@@ -2516,7 +2524,7 @@ fn aliases(id: &str) -> &'static [&'static str] {
         "charge" => &["load", "paint load"],
         "attack" => &["pressure mix", "wet mix"],
         "blur" => &["soften", "wet blur"],
-        tool_settings::COLOR_MIXING => &["paint", "pigment", "spectral", "oklab", "linear", "classic", "mix"],
+        tool_settings::COLOR_MIXING => &["paint", "pigment", "kubelka", "munk", "spectral", "oklab", "linear", "gamma", "classic", "mix"],
         _ => &[],
     }
 }

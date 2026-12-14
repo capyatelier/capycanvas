@@ -146,8 +146,8 @@ tool_action_groups! {
         [CropRatioFree, CropRatioOriginal, CropRatioSquare, CropRatioFourFive, CropRatioTwoThree, CropRatioFiveSeven, CropRatioSixteenNine];
     CropOverlay: "crop-overlay", TOOL_ACTION_GROUP_CROP_OVERLAY, false,
         [CropOverlayThirds, CropOverlayGrid, CropOverlayDiagonal, CropOverlayGolden];
-    ColorMixing: "color-mixing", TOOL_ACTION_GROUP_COLOR_MIXING, false,
-        [ColorMixOklab, ColorMixLinear, ColorMixClassic, ColorMixPaint];
+    ColorMixing: "color-mixing", TOOL_ACTION_GROUP_COLOR_MIXING, true,
+        [ColorMixPaint, ColorMixOklab, ColorMixLinear, ColorMixClassic];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -1341,12 +1341,21 @@ pub(crate) fn color_mixing_visible_for(base_preset: u32, brush: &BrushSnapshot) 
 /// `ColorMixSpace` discriminant.
 pub(crate) const COLOR_MIXING: &str = "color_mixing";
 pub(crate) const COLOR_MIXING_COMMANDS: [crate::CommandId; 4] = [
+    crate::CommandId::ColorMixPaint,
     crate::CommandId::ColorMixOklab,
     crate::CommandId::ColorMixLinear,
     crate::CommandId::ColorMixClassic,
-    crate::CommandId::ColorMixPaint,
 ];
 pub(crate) const NOT_MIXING: &str = "Choose a brush that mixes paint first";
+
+pub(crate) fn color_mixing_help(space: ColorMixSpace) -> MessageId {
+    match space {
+        ColorMixSpace::Paint => MessageId::TOOL_SETTING_COLOR_MIX_HELP_PAINT,
+        ColorMixSpace::Oklab => MessageId::TOOL_SETTING_COLOR_MIX_HELP_OKLAB,
+        ColorMixSpace::LinearRgb => MessageId::TOOL_SETTING_COLOR_MIX_HELP_LINEAR,
+        ColorMixSpace::Classic => MessageId::TOOL_SETTING_COLOR_MIX_HELP_CLASSIC,
+    }
+}
 
 pub(crate) fn color_mixing(command: crate::CommandId) -> Option<ColorMixSpace> {
     use crate::CommandId::*;

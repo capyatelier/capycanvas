@@ -251,6 +251,15 @@ fn choice_row(choice: &BrushSettingsChoice) -> Option<FormBlock<'_, DialogItem>>
     }))
 }
 
+fn push_choice<'a>(choice: &'a BrushSettingsChoice, blocks: &mut Vec<FormBlock<'a, DialogItem>>) {
+    if let Some(block) = choice_row(choice) {
+        blocks.push(block);
+        if !choice.note.is_empty() {
+            blocks.push(FormBlock::Note(&choice.note));
+        }
+    }
+}
+
 fn header_kind(view: &BrushSettingsView) -> Option<FloatingKind<'_, DialogItem>> {
     let kind = view.brush_type.as_ref().filter(|_| !(view.narrow || view.phone))?;
     Some(FloatingKind {
@@ -361,15 +370,15 @@ fn body<'a>(view: &'a BrushSettingsView, host: &'a BrushSettingsHost) -> Form<'a
         let (second_rows, tail): (Vec<_>, Vec<_>) = tail.iter().partition(|row| second(Some(row.setting.id)));
         let toggle = |choice: &&BrushSettingsChoice| matches!(choice.option, ToolOption::Checklist { .. });
         let (toggles, choices): (Vec<_>, Vec<_>) = choices.into_iter().partition(toggle);
-        blocks.extend(choices.into_iter().filter_map(choice_row));
+        for choice in choices { push_choice(choice, &mut blocks); }
         blocks.extend(tail.into_iter().map(|row| setting_row(host, row)));
         let (second_toggles, second_choices): (Vec<_>, Vec<_>) = second_choices.into_iter().partition(toggle);
-        blocks.extend(second_choices.into_iter().filter_map(choice_row));
+        for choice in second_choices { push_choice(choice, &mut blocks); }
         if group.section == BrushSettingsSection::Tip && group.show_well && let Some(tip) = &view.second_tip_well {
             tip_well_blocks(host, tip, TipTarget::Second, &mut blocks);
         }
         blocks.extend(second_rows.into_iter().map(|row| setting_row(host, row)));
-        blocks.extend(toggles.into_iter().chain(second_toggles).filter_map(choice_row));
+        for choice in toggles.into_iter().chain(second_toggles) { push_choice(choice, &mut blocks); }
         for action in &group.actions {
             let control = if action.checkable {
                 FormControl::Switch(action.selected)

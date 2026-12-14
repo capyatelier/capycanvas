@@ -2019,6 +2019,7 @@ impl SegmentedCatalog for CapyTheme {
             s.item_fill = self.state_tint(Color::TRANSPARENT, state, 0.08, 0.16);
             s.text_color = c.text;
         }
+        s.icon_color = s.text_color;
         s.text = m.typography.header;
         if state.contains(Interaction::SELECTED) {
             s.item_border = self.high_contrast_border();

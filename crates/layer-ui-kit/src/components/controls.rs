@@ -1499,7 +1499,7 @@ pub fn tool_row_height(row: &ToolPanelRow, width: f32, gap: f32) -> f32 {
         R::Sampler { source, .. } => (1 + usize::from(source.is_some())) as f32 * tsm::MEASURE_ROW_HEIGHT - gap,
         R::Modes { .. } | R::Buttons { .. } => tsm::SEGMENTED_HEIGHT,
         R::SelectMenu { .. } => tsm::SEG_BTN_SIZE,
-        R::Dropdown { .. } => tsm::CHOICE_HEIGHT,
+        R::Dropdown { .. } | R::Segmented { .. } => tsm::CHOICE_HEIGHT,
         R::Check(_) | R::Button(_) => tsm::CHECK_HEIGHT,
     }
 }
@@ -1561,6 +1561,10 @@ pub fn place_tool_row<'a>(row: &'a ToolPanelRow, rect: Rect, m: &CapyMetrics, mu
         R::Dropdown { label, items, reset, .. } => {
             let r = titled(&mut field, label, tsm::SEG_BTN_SIZE, reset.as_ref());
             field(r, F::Menu(label, ToolChoices::Panel(items), 6, CapyMenuButton::ChoiceField));
+        }
+        R::Segmented { label, items, reset, .. } => {
+            let r = titled(&mut field, label, tsm::SEG_BTN_SIZE, reset.as_ref());
+            field(r, F::Buttons(ToolChoices::Panel(items), segmented, 12));
         }
         R::Check(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Panel(item)), ToolControlStyle::Check { compact: false }, 2)),
         R::Button(item) => field(rect, F::Buttons(ToolChoices::One(ToolChoiceItem::Panel(item)), ToolControlStyle::Button, 3)),
@@ -1741,6 +1745,7 @@ pub fn paint_tool_controls<T, O>(
         if let Some(r) = text_rect { record(ElementKind::TextRun, r, Some(choice.label())); }
     };
     if let ToolControlStyle::Segmented { vertical } = style {
+        ctx.declare(rect).radii(Radii::uniform(theme.metrics.radius.control)).fill(theme.palette.native_control_fill).finish();
         let segments: Vec<_> = items.iter().map(|i| SegmentedItem {
             label: i.choice.icon().is_none().then_some(i.choice.label()), icon: i.choice.icon(),
             selected: i.choice.selected(), state: i.state,

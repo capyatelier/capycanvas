@@ -505,20 +505,28 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
             if let Some(to) = desc_obj(preset, "toolOptions") {
                 if let Some(op) = desc_pct(to, "Opct") { settings.insert("opacity".into(), op.clamp(0.0, 1.0)); }
                 if let Some(fl) = desc_pct(to, "flow") { settings.insert("flow".into(), fl.clamp(0.0, 1.0)); }
+                let mut mixer = false;
                 if let Some(wet) = desc_pct(to, "wet").filter(|v| *v > 0.0) {
                     settings.insert("dilution".into(), wet.clamp(0.0, 1.0));
+                    mixer = true;
                 }
                 if let Some(load) = desc_pct(to, "load").filter(|v| *v < 1.0) {
                     settings.insert("charge".into(), load.clamp(0.0, 1.0));
+                    mixer = true;
                 }
                 if let Some(mix) = desc_pct(to, "mix").filter(|v| *v > 0.0) {
                     settings.insert("pull".into(), mix.clamp(0.0, 1.0));
+                    mixer = true;
                 }
                 let (_, wt_jit, _, _) = dynamic_spec(desc_obj(to, "wtVr"));
                 let (_, mx_jit, _, _) = dynamic_spec(desc_obj(to, "mxVr"));
                 let wet_jit = wt_jit.max(mx_jit).clamp(0.0, 1.0);
                 if wet_jit > 0.0 {
                     settings.insert("wetness_jitter".into(), wet_jit);
+                    mixer = true;
+                }
+                if mixer {
+                    settings.insert("color_mixing".into(), f32::from(layer_core::ColorMixSpace::Classic as u8));
                 }
                 if desc_bool(to, "usePressureOverridesSize") == Some(true) { settings.insert("size@pressure".into(), 1.0); }
                 if desc_bool(to, "usePressureOverridesOpacity") == Some(true) { settings.insert("opacity@pressure".into(), 1.0); }

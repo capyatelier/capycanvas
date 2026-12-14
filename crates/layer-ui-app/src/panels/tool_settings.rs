@@ -460,7 +460,7 @@ mod tests {
                     clicks.push(bound(&item.action).unwrap_or_else(|| panic!("{command:?}: {:?} is not painted", item.command)));
                 };
                 match row {
-                    R::Modes { items, .. } | R::Buttons { items, .. } => commands(items),
+                    R::Modes { items, .. } | R::Segmented { items, .. } | R::Buttons { items, .. } => commands(items),
                     R::Check(item) | R::Button(item) => commands(std::slice::from_ref(item)),
                     R::Dropdown { items, .. } => assert!(items.iter().all(|i| menu(&i.action)), "{command:?}: {row:?}"),
                     R::Sampler { source, size } => assert!(source.iter().chain([size]).flat_map(|c| &c.items).all(|i| menu(&i.action)), "{command:?}"),
@@ -879,5 +879,106 @@ mod tests {
             for action in out.into_ui_actions() { s.dispatch(action).unwrap(); }
         }
         assert_eq!(s.state().brush.diameter, 2048.0);
+    }
+
+    #[test]
+    fn color_mixing_bar_selects_tips_and_resets_in_side_panel_and_brush_editor() {
+        use crate::brush_settings::BrushItem;
+        use crate::dialogs::DialogItem;
+        use crate::overlays::OverlayPart;
+        use layer_core::DefaultBrushPreset;
+        use layer_ui::{BrushSettingsAction, BrushSettingsSection};
+        use layer_ui_kit::components::form::{FormPart, FormTarget};
+
+        let (mut s, mut host) = build_host();
+        let mut rev = 10u64;
+        let mut snap = Arc::new(snapshot_of(&s));
+        let dispatch_sync = |s: &mut layer_ui::UiSession<_>, host: &mut WorkspaceHost, snap: &mut Arc<UiSnapshot>, rev: &mut u64, actions: Vec<UiAction>| {
+            for action in actions {
+                *rev += 1;
+                let change = s.dispatch(action).unwrap();
+                *snap = Arc::new(snap.publish_session(s, change, *rev));
+            }
+            host.update_snapshot(snap.clone(), *rev);
+            host.build_scene([1440.0, 1200.0], 1.0, Some(true), *rev);
+        };
+
+        dispatch_sync(&mut s, &mut host, &mut snap, &mut rev, vec![UiAction::SelectBrush { id: DefaultBrushPreset::WetRound as u32 }]);
+
+        let expected = [
+            (CommandId::ColorMixPaint, "Pigment (Kubelka–Munk)"),
+            (CommandId::ColorMixOklab, "Oklab"),
+            (CommandId::ColorMixLinear, "Linear light"),
+            (CommandId::ColorMixClassic, "Gamma-encoded RGB"),
+        ];
+        let mut rects = Vec::new();
+        for (command, label) in expected {
+            let action = snap.tool_panel.edit(UiAction::Invoke { command });
+            let (rect, hit) = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+                host.latest_layout().parts.with_panel(*hit, |p, part| {
+                    (p == Panel::ToolSettings && part.button_action() == Some(&action)).then_some((*r, *hit))
+                }).flatten()
+            }).unwrap_or_else(|| panic!("side panel button missing for {command:?}"));
+            let tip = crate::targets::tooltip_for(&host.latest_layout().parts, Some(&snap), hit, &snap.settings.localization, false)
+                .map(|t| t.text);
+            assert_eq!(tip.as_deref(), Some(label), "{command:?} side panel tooltip");
+            rects.push(rect);
+        }
+        let tree = host.build_accessibility_tree();
+        for (index, (_, label)) in expected.iter().enumerate() {
+            let node = tree.nodes.iter().find(|(_, n)| n.role() == accesskit::Role::RadioButton && n.label() == Some(*label))
+                .map(|(_, n)| n).unwrap_or_else(|| panic!("radio node missing for {label}"));
+            let want = if index == 0 { accesskit::Toggled::True } else { accesskit::Toggled::False };
+            assert_eq!(node.toggled(), Some(want), "{label} initial toggled state");
+        }
+
+        let actions: Vec<_> = click_center(&mut host, rects[3], 100).into_ui_actions().collect();
+        dispatch_sync(&mut s, &mut host, &mut snap, &mut rev, actions);
+        let reset = snap.tool_panel.rows.iter().find_map(|row| match row {
+            layer_ui::ToolPanelRow::Segmented { id: "color-mixing", reset, .. } => reset.clone(),
+            _ => None,
+        }).expect("changed mixing bar shows reset dot");
+        assert_eq!(reset.tooltip.as_ref(), "Default: Pigment (Kubelka–Munk). Click to reset.");
+        let dot = host.latest_layout().hits.iter().find_map(|(r, hit)| {
+            host.latest_layout().parts.with_panel(*hit, |p, part| {
+                (p == Panel::ToolSettings && part.button_action() == Some(&reset.action)).then_some(*r)
+            }).flatten()
+        }).expect("side panel reset dot painted");
+        assert!(!dot.is_empty());
+
+        dispatch_sync(&mut s, &mut host, &mut snap, &mut rev, vec![
+            UiAction::BrushSettings { action: BrushSettingsAction::Open },
+            UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Mixing } },
+        ]);
+        let view = snap.brush_settings.as_deref().expect("brush settings open");
+        let choice = view.choice_or_order("color_mixing").expect("color_mixing in Mixing");
+        assert!(choice.note.contains("transfer curve"), "{}", choice.note);
+        for (index, (_, label)) in expected.iter().enumerate() {
+            let form_part = FormPart { item: DialogItem::Brush(BrushItem::Choice("color_mixing")), target: FormTarget::Option(index) };
+            let hit = host.latest_layout().hits.iter().find_map(|(_, h)| {
+                host.latest_layout().parts.with_overlay(*h, |part| matches!(part, OverlayPart::Form(p) if *p == form_part)).filter(|&ok| ok).map(|_| *h)
+            }).unwrap_or_else(|| panic!("editor option {index} painted"));
+            let tip = crate::targets::tooltip_for(&host.latest_layout().parts, Some(&snap), hit, &snap.settings.localization, false)
+                .map(|t| t.text);
+            assert_eq!(tip.as_deref(), Some(*label));
+        }
+
+        let reset_part = FormPart { item: DialogItem::Brush(BrushItem::Choice("color_mixing")), target: FormTarget::Reset };
+        let editor_reset = host.latest_layout().hits.iter().find_map(|(r, h)| {
+            host.latest_layout().parts.with_overlay(*h, |part| matches!(part, OverlayPart::Form(p) if *p == reset_part)).filter(|&ok| ok).map(|_| *r)
+        }).expect("editor reset dot painted");
+        let pos = [editor_reset.x + editor_reset.width * 0.5, editor_reset.y + editor_reset.height * 0.5];
+        let mut actions: Vec<_> = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, pos, [1440.0, 1200.0], 200))
+            .into_ui_actions().collect();
+        actions.extend(host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Up, pos, [1440.0, 1200.0], 201))
+            .into_ui_actions());
+        assert!(actions.iter().any(|a| matches!(a, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { ref id } if id == "color_mixing"))), "{actions:?}");
+        dispatch_sync(&mut s, &mut host, &mut snap, &mut rev, actions);
+        let view = snap.brush_settings.as_deref().unwrap();
+        let choice = view.choice_or_order("color_mixing").unwrap();
+        assert!(!choice.changed);
+        assert!(choice.note.contains("real pigment"), "{}", choice.note);
+        assert!(snap.tool_panel.rows.iter().any(|row| matches!(row,
+            layer_ui::ToolPanelRow::Segmented { id: "color-mixing", reset: None, items, .. } if items[0].selected)));
     }
 }

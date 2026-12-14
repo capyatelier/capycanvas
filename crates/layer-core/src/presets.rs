@@ -283,7 +283,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 blur: 0.18,
                 wetness_jitter: 0.12,
                 wetness: 0.68,
-                mix_space: ColorMixSpace::Oklab,
+                mix_space: ColorMixSpace::Paint,
                 average: 0.0,
                 refill: 0.0,
                 stretch: 0.0,
@@ -736,7 +736,7 @@ fn wet_blender(pull: f32, average: f32, charge_depletion: f32) -> BrushSnapshot 
             attack: 0.82,
             pull,
             blur: 0.1,
-            mix_space: ColorMixSpace::Oklab,
+            mix_space: ColorMixSpace::Paint,
             average,
             ..BrushWetMix::default()
         },
@@ -915,7 +915,7 @@ fn wet_mix(
         blur,
         wetness_jitter: 0.10,
         wetness,
-        mix_space: ColorMixSpace::Oklab,
+        mix_space: ColorMixSpace::Paint,
         average: 0.0,
         refill: 0.0,
         stretch: 0.0,
@@ -1132,6 +1132,51 @@ mod tests {
             let mut bad = brush.clone();
             invalid(&mut bad);
             assert!(bad.validate().is_err());
+        }
+    }
+
+    #[test]
+    fn builtin_color_mixing_defaults_match_pigment_split() {
+        use DefaultBrushPreset as P;
+        let paint = [
+            P::WetRound,
+            P::OpaqueGouache,
+            P::LoadedOil,
+            P::PaletteKnife,
+            P::WetBlender,
+            P::ColorMixer,
+            P::MixingBrush,
+        ];
+        let oklab = [
+            P::Smudge,
+            P::NaturalBlender,
+            P::BristleBlender,
+            P::PainterlyBlender,
+            P::CombBlender,
+            P::SoftBlender,
+            P::Blur,
+            P::BlendingStump,
+            P::Tissue,
+            P::TextureBlender,
+            P::HueBlender,
+            P::Sharpen,
+            P::GrainyBlender,
+            P::BlendingKnife,
+            P::ScatterBlender,
+            P::CrystalBlender,
+            P::Marbling,
+            P::DitherBlender,
+        ];
+        for preset in P::ALL {
+            let brush = default_brush(preset);
+            let expected = if paint.contains(&preset) {
+                ColorMixSpace::Paint
+            } else if oklab.contains(&preset) || brush.execution == BrushExecution::Watercolor {
+                ColorMixSpace::Oklab
+            } else {
+                ColorMixSpace::LinearRgb
+            };
+            assert_eq!(brush.wet_mix.mix_space, expected, "{preset:?}");
         }
     }
 }

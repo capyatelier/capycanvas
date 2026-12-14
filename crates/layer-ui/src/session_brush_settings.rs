@@ -1257,6 +1257,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         tool_settings::shown(&self.state.tool_settings, tool_settings::base_setting(id)).is_some()
             || self.layer_interaction.tool == LayerCanvasTool::Paint
                 && (tool_settings::choice(id).is_some_and(|choice| choice.applies(self.engine.configured_brush()))
+                    || id == tool_settings::COLOR_MIXING && tool_settings::color_mixing_in_settings_for(self.state.brush.base, self.engine.configured_brush())
                     || id == tool_settings::TAPER && layer_engine::can_taper(self.engine.configured_brush()))
     }
 
@@ -1374,7 +1375,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }).collect();
         ToolOption::Choice {
             id: tool_settings::COLOR_MIXING, label: self.state.localization.text(MessageId::TOOL_ACTION_GROUP_COLOR_MIXING),
-            segmented: false, labeled: true, columns: None, beside: None, before: None, heading: None, items,
+            segmented: true, labeled: true, columns: None, beside: None, before: None, heading: None, items,
         }
     }
 

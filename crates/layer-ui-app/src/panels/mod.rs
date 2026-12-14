@@ -301,7 +301,9 @@ pub(crate) fn paint_tool_controls<'a>(
             None => accesskit::Role::Button,
         };
         bind_panel_button(ctx, rect, item.key, tool_settings::choice_action(choice), choice.label(), PanelButtonOptions {
-            enabled: choice.enabled(), role, toggled: indicator.map(ctk::ChoiceIndicator::active), ..Default::default()
+            enabled: choice.enabled(), role, toggled: indicator.map(ctk::ChoiceIndicator::active),
+            icon_only: matches!(style, layer_ui_kit::components::controls::ToolControlStyle::Segmented { .. }) && choice.icon().is_some(),
+            ..Default::default()
         });
     }
 }

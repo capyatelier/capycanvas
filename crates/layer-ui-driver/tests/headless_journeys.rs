@@ -6131,3 +6131,182 @@ fn paint_left_column_widen_is_monotonic_without_oscillation() {
     }
 }
 
+#[test]
+fn color_mixing_bar_side_panel_and_editor_journey() {
+    use accesskit::Toggled;
+    use layer_core::DefaultBrushPreset;
+    use layer_ui::{BrushSettingsAction, BrushSettingsSection, ToolOption, ToolPanelRow};
+
+    let shots = std::env::var_os("CAPY_MIXING_BAR_SHOTS").map(std::path::PathBuf::from);
+    if let Some(dir) = &shots {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let labels = ["Pigment (Kubelka–Munk)", "Oklab", "Linear light", "Gamma-encoded RGB"];
+    let reset_tip = "Default: Pigment (Kubelka–Munk). Click to reset.";
+
+    for theme in [Theme::Light, Theme::Dark] {
+        let dir = unique_workspaces_dir(&format!("pigment-bar-{theme:?}"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1440, 960])
+                .with_workspaces_dir(dir.clone()),
+        )
+        .expect("launch headless app");
+        headless.wait_ready(Duration::from_secs(30)).expect("ready");
+        let app = headless.app();
+        let snap = || app.shared.model.snapshot.load().as_ref().as_ref().unwrap().clone();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            snap().settings.theme == theme
+        }));
+
+        app.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::WetRound as u32 }).unwrap();
+        let find_node = |role: Role, label: &str, inside: Option<layer_ui::Bounds>| -> Option<([f32; 4], Option<Toggled>)> {
+            let tree = headless.accessibility().latest_tree()?;
+            tree.nodes.into_iter().find_map(|(_, node)| {
+                if node.role() != role || node.label() != Some(label) {
+                    return None;
+                }
+                let b = node.bounds()?;
+                let rect = [b.x0 as f32, b.y0 as f32, (b.x1 - b.x0) as f32, (b.y1 - b.y0) as f32];
+                if let Some(bounds) = inside {
+                    let cx = rect[0] + rect[2] * 0.5;
+                    let cy = rect[1] + rect[3] * 0.5;
+                    if cx < bounds.x || cx > bounds.x + bounds.width || cy < bounds.y || cy > bounds.y + bounds.height {
+                        return None;
+                    }
+                }
+                Some((rect, node.toggled()))
+            })
+        };
+        let tooltip = || {
+            headless.accessibility().latest_tree()
+                .and_then(|tree| tree.nodes.into_iter().find(|(_, node)| node.role() == Role::Tooltip))
+                .and_then(|(_, node)| node.label().map(str::to_owned))
+        };
+        let click_rect = |rect: [f32; 4]| {
+            let center = rect_center(rect);
+            headless.pointer_move(center);
+            headless.advance_ms(16);
+            headless.pointer_press(ctk_headless::MouseButton::Primary, center);
+            headless.advance_ms(16);
+            headless.inject(HeadlessEvent::PointerButton {
+                button: ctk_headless::MouseButton::Primary,
+                pressed: false,
+            });
+            headless.sync_shell();
+        };
+        let hover_for_tooltip = |rect: [f32; 4], want: &str| {
+            let center = rect_center(rect);
+            headless.pointer_move([center[0] - 1.0, center[1]]);
+            headless.advance_ms(16);
+            headless.pointer_move(center);
+            headless.sync_shell();
+            assert!(
+                headless.wait_until(Duration::from_secs(10), || {
+                    headless.advance_ms(60);
+                    headless.sync_shell();
+                    app.tooltip_popup_mapped() && tooltip().as_deref() == Some(want)
+                }),
+                "{theme:?}: expected tooltip {want:?}, got {:?}",
+                tooltip()
+            );
+        };
+
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            labels.iter().all(|label| find_node(Role::RadioButton, label, None).is_some())
+        }), "{theme:?}: side panel mixing bar did not appear");
+        let tool_panel = snap().layout_input.resolve([1440.0, 960.0]).groups.into_iter()
+            .find(|g| g.panels.contains(&Panel::ToolSettings)).expect("ToolSettings panel").bounds;
+        let tool_center = [tool_panel.x + tool_panel.width * 0.5, tool_panel.y + tool_panel.height * 0.5];
+        for _ in 0..8 {
+            headless.scroll(tool_center, [0.0, 80.0]);
+            headless.advance_ms(16);
+        }
+        headless.wait_settled(Duration::from_secs(10)).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            find_node(Role::RadioButton, labels[0], None).is_some_and(|(r, _)| r[3] >= 24.0)
+        }), "{theme:?}: scrolled mixing bar buttons did not reach full height");
+        assert_eq!(find_node(Role::RadioButton, labels[0], None).unwrap().1, Some(Toggled::True));
+        for &other in &labels[1..] {
+            assert_eq!(find_node(Role::RadioButton, other, None).unwrap().1, Some(Toggled::False));
+        }
+
+        let classic_rect = find_node(Role::RadioButton, labels[3], None).unwrap().0;
+        hover_for_tooltip(classic_rect, labels[3]);
+        click_rect(classic_rect);
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            find_node(Role::RadioButton, labels[3], None).is_some_and(|(_, t)| t == Some(Toggled::True))
+                && find_node(Role::Button, reset_tip, None).is_some()
+        }), "{theme:?}: clicking Gamma-encoded RGB did not select it and show reset dot");
+
+        let pigment_rect = find_node(Role::RadioButton, labels[0], None).unwrap().0;
+        hover_for_tooltip(pigment_rect, labels[0]);
+        if let Some(dir) = &shots {
+            headless.wait_settled(Duration::from_secs(10)).unwrap();
+            write_window_png(&headless, &dir.join(format!("{}-side-panel.png", format!("{theme:?}").to_lowercase())));
+        }
+
+        app.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+        app.dispatch(UiAction::BrushSettings {
+            action: BrushSettingsAction::Section { section: BrushSettingsSection::Mixing },
+        }).unwrap();
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            snap().brush_settings.as_deref().is_some_and(|v| {
+                v.section == BrushSettingsSection::Mixing
+                    && v.choice_or_order("color_mixing").is_some_and(|c| {
+                        matches!(&c.option, ToolOption::Choice { segmented: true, items, .. } if items.len() == 4 && items[3].selected)
+                            && c.changed
+                            && c.note.contains("transfer curve")
+                    })
+            })
+        }), "{theme:?}: brush editor Mixing section did not show segmented Gamma-encoded RGB");
+        let editor_bounds = snap().brush_settings.as_deref().unwrap().bounds;
+
+        let mut editor_pigment = None;
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            editor_pigment = find_node(Role::RadioButton, labels[0], Some(editor_bounds)).map(|(rect, _)| rect);
+            editor_pigment.is_some()
+        }), "{theme:?}: editor Pigment radio button did not appear in accessibility tree");
+        let editor_pigment = editor_pigment.unwrap();
+        hover_for_tooltip(editor_pigment, labels[0]);
+        if let Some(dir) = &shots {
+            headless.wait_settled(Duration::from_secs(10)).unwrap();
+            write_window_png(&headless, &dir.join(format!("{}-brush-editor.png", format!("{theme:?}").to_lowercase())));
+        }
+
+        let editor_reset = find_node(Role::Button, reset_tip, Some(editor_bounds))
+            .expect("editor reset dot").0;
+        click_rect(editor_reset);
+        assert!(headless.wait_until(Duration::from_secs(10), || {
+            headless.advance_frame();
+            headless.sync_shell();
+            let s = snap();
+            let editor_ok = s.brush_settings.as_deref().is_some_and(|v| {
+                v.choice_or_order("color_mixing").is_some_and(|c| {
+                    !c.changed && c.note.contains("real pigment")
+                        && matches!(&c.option, ToolOption::Choice { items, .. } if items[0].selected)
+                })
+            });
+            let panel_ok = s.tool_panel.rows.iter().any(|row| matches!(row,
+                ToolPanelRow::Segmented { id: "color-mixing", reset: None, items, .. } if items[0].selected));
+            editor_ok && panel_ok
+        }), "{theme:?}: resetting in brush editor did not restore Pigment");
+
+        headless.close();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}
+
+

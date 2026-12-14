@@ -320,6 +320,7 @@ const BRUSH_HEADING_GAP: f32 = 24.0;
 const BRUSH_HEADING_AFTER: f32 = 12.0;
 const BRUSH_MORE_PAD: f32 = 6.0;
 const BRUSH_SEGMENT_GAP: f32 = 6.0;
+const BRUSH_SETTING_NOTE_GAP: f32 = 2.0;
 const BRUSH_SEGMENT_PAD_X: f32 = 10.0;
 const BRUSH_CURVE_SIZE: f32 = 200.0;
 const BRUSH_CURVE_Y_AXIS: f32 = 42.0;
@@ -695,6 +696,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 _ if after_heading => 0.0,
                 FormBlock::Break => 0.0,
                 FormBlock::Heading(_) | FormBlock::GroupHeader { .. } | FormBlock::SectionHeading { .. } if m.brush_column => BRUSH_HEADING_GAP,
+                FormBlock::Note(_) if m.brush_column && matches!(prev, Some(FormBlock::Setting(_))) => BRUSH_SETTING_NOTE_GAP,
                 FormBlock::Number(num) if m.brush_column && num.trailing.is_some()
                     && matches!(prev, Some(FormBlock::Number(prev_num)) if prev_num.trailing.is_some()) => BRUSH_PEN_ROW_GAP,
                 FormBlock::Inline { cells, .. } if !m.boxed && readout_line(cells)
@@ -748,6 +750,7 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                 FormBlock::Heading("") => 0.0,
                 FormBlock::Heading(_) | FormBlock::GroupHeader { .. } | FormBlock::SectionHeading { .. } if !m.boxed => m.heading.line_height + m.f.group_header_gap,
                 FormBlock::Heading(_) | FormBlock::GroupHeader { .. } | FormBlock::SectionHeading { .. } => m.f.group_header + m.f.group_header_gap,
+                FormBlock::Note(text) if m.brush_column && matches!(prev, Some(FormBlock::Setting(_))) => ctx.measure_text(text, m.detail, Some(w)).height,
                 FormBlock::Note(text) | FormBlock::Error(text) if m.brush_column => ctx.measure_text(text, m.label, Some(w)).height,
                 FormBlock::Note(text) | FormBlock::Error(text) if m.panel => ctx.measure_text(text, m.detail, Some(w)).height + m.gap,
                 FormBlock::Lead(text) | FormBlock::Note(text) | FormBlock::Error(text) => ctx.measure_text(text, m.label, Some(w)).height,
@@ -986,7 +989,12 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     ctx.declare(area).text(*text, m.label, m.dim, TextAlign::Center).max_lines(None).finish();
                 }
                 FormBlock::Note(text) => {
-                    ctx.declare(area).text(*text, m.label, m.muted, TextAlign::Start).max_lines(None).finish();
+                    let style = if m.brush_column && matches!(index.checked_sub(1).and_then(|i| self.blocks.get(i)), Some(FormBlock::Setting(_))) {
+                        m.detail
+                    } else {
+                        m.label
+                    };
+                    ctx.declare(area).text(*text, style, m.muted, TextAlign::Start).max_lines(None).finish();
                 }
                 FormBlock::Caption { id, text, reset } => {
                     let button = Rect::new(area.max_x() - m.control, area.y, m.control, m.control);
@@ -1519,7 +1527,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     for (index, (option, &w)) in options.iter().zip(&widths).enumerate() {
                         let cell = Rect::new(x, seg_rect.y, w, seg_rect.height);
                         x += w;
-                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, |r| {
+                        let tip = if option.face.labeled() { "" } else { option.label };
+                        let state = bind_tipped_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, tip, |r| {
                             let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                             node.set_toggled(toggled(option.selected));
                             node
@@ -1536,7 +1545,8 @@ impl<I: Copy + Eq + Hash> Form<'_, I> {
                     let mut items = Vec::with_capacity(options.len());
                     for (index, option) in options.iter().enumerate() {
                         let cell = Rect::new(control.x + index as f32 * width, control.y, width, control.height);
-                        let state = bind_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, |r| {
+                        let tip = if option.face.labeled() { "" } else { option.label };
+                        let state = bind_tipped_control(ctx, binding, part(FormTarget::Option(index)), cell, row.enabled && option.enabled, MountedFocus::Button, tip, |r| {
                             let mut node = labeled_node(Role::RadioButton, "", option.label, Some(r));
                             node.set_toggled(toggled(option.selected));
                             node

@@ -431,12 +431,12 @@ command-stamp-visible = Cap yang Terlihat
 
 command-merge-group = Gabungkan Grup
 
-command-color-mix-oklab = Pencampuran Oklab
+command-color-mix-oklab = Oklab
 
-command-color-mix-linear = Pencampuran cahaya linear
+command-color-mix-linear = Cahaya linear
 
-command-color-mix-classic = Pencampuran klasik
-command-color-mix-paint = Pencampuran cat
+command-color-mix-classic = RGB berkode gamma
+command-color-mix-paint = Pigmen (Kubelka–Munk)
 command-taper-auto = Peruncingan otomatis
 command-taper-off = Tanpa peruncingan
 command-taper-fixed = Peruncingan tetap
@@ -694,7 +694,7 @@ commands-help-new-dodge-burn-layer = Tambah lapisan Cahaya Lembut berwarna abu-a
 
 commands-help-frequency-separation = Pisahkan lapisan aktif menjadi Rendah, dengan warna dan nadanya dikaburkan sesuai radius, serta Tinggi, yang berisi tekstur halusnya, dalam grup baru. Lapisan asli tetap tersembunyi di bawah.
 
-commands-help-color-mix-oklab = Pilih cara kuas ini mencampur warna yang diambil: Oklab membaurkan secara merata menurut penglihatan, Cahaya linear membaurkan seperti cahaya, dan Klasik membaurkan seperti Clip Studio Paint.
+commands-help-color-mix-oklab = Pilih cara kuas ini mencampur warna yang diambil: Pigmen (Kubelka–Munk) mencampur seperti pigmen asli, Oklab membaur merata sesuai penglihatan mata, Cahaya linear mencampur seperti cahaya fisik, dan RGB berkode gamma mencampur nilai kanal yang dikodekan dengan kurva transfer dokumen.
 commands-help-taper = Pilih cara garis kuas ini menyempit di ujungnya: tanpa peruncingan, peruncingan yang diukur dalam lebar garis, atau peruncingan sepanjang sebagian panjang garis.
 
 commands-cycle-through-tools-in-this-family = Beralih di antara alat dalam keluarga ini.

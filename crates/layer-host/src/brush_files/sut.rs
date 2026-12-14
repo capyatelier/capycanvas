@@ -866,14 +866,14 @@ pub fn read_sut(
                     settings.insert("blur".into(), blur);
                 }
             }
-            if num("brushcolormixingmode").is_some_and(|v| v == 1.0)
+            let mix_space = if num("brushcolormixingmode").is_some_and(|v| v == 1.0)
                 || num("brushlmslinearity").is_some_and(|v| v > 0.0)
             {
-                settings.insert(
-                    "color_mixing".into(),
-                    f32::from(layer_core::ColorMixSpace::Paint as u8),
-                );
-            }
+                layer_core::ColorMixSpace::Paint
+            } else {
+                layer_core::ColorMixSpace::Classic
+            };
+            settings.insert("color_mixing".into(), f32::from(mix_space as u8));
         }
         let mut texture = None;
         if let Some(tex_blob) = blob("textureimage") && let Some(tex_key) = pattern_keys(tex_blob).into_iter().next() {

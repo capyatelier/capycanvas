@@ -106,4 +106,26 @@ mod tests {
                 .unwrap_or_else(|err| panic!("{section:?} icon {name} invalid SVG: {err}"));
         }
     }
+
+    #[test]
+    fn color_mixing_icons_parse_and_rasterize_distinct_silhouettes() {
+        let icons = capy_icons();
+        let mut rendered = std::collections::BTreeSet::new();
+        for name in [
+            "layer-color-mix-paint-symbolic",
+            "layer-color-mix-oklab-symbolic",
+            "layer-color-mix-linear-symbolic",
+            "layer-color-mix-classic-symbolic",
+            "layer-blending-symbolic",
+        ] {
+            let svg = icons.svg(name).unwrap_or_else(|| panic!("{name} missing")).replace("currentColor", "#ffffff");
+            let tree = resvg::usvg::Tree::from_str(&svg, &Default::default())
+                .unwrap_or_else(|err| panic!("{name} invalid SVG: {err}"));
+            let mut pixels = resvg::tiny_skia::Pixmap::new(16, 16).unwrap();
+            resvg::render(&tree, resvg::tiny_skia::Transform::identity(), &mut pixels.as_mut());
+            let alphas: Vec<u8> = pixels.pixels().iter().map(|p| p.alpha()).collect();
+            assert!(alphas.iter().any(|&a| a > 128), "{name} drew nothing");
+            assert!(rendered.insert(alphas), "{name} duplicates another icon silhouette");
+        }
+    }
 }

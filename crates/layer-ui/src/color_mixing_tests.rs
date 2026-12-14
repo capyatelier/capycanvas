@@ -16,7 +16,10 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
             "Choose a brush that mixes paint first"
         );
     }
-    for preset in [DefaultBrushPreset::Smudge, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::WetRound] {
+    s.select_brush(DefaultBrushPreset::WetRound as u32).unwrap();
+    assert_eq!(shown(&s), mixing);
+    assert!(s.command(CommandId::ColorMixPaint).selected, "WetRound mixes in Paint by default");
+    for preset in [DefaultBrushPreset::Smudge, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::SoftBlender] {
         s.select_brush(preset as u32).unwrap();
         assert_eq!(shown(&s), mixing, "{preset:?}");
         assert!(s.command(CommandId::ColorMixOklab).selected, "{preset:?} mixes in Oklab by default");
@@ -27,14 +30,17 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
     s.select_brush(blender).unwrap();
     s.dispatch(UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
     assert_eq!(mixing_space(&s), ColorMixSpace::Classic);
-    assert_eq!(mixing.map(|c| s.command(c).selected), [false, false, true, false]);
+    assert_eq!(mixing.map(|c| s.command(c).selected), [false, false, false, true]);
     assert!(!s.engine.can_undo(), "brush options are not document edits");
     assert!(s.state.tool_options().iter().any(|o| matches!(o,
-        ToolOption::Choice { id: "color-mixing", label, items, .. } if label.as_ref() == "Color mixing" && items.len() == 4 && items[2].selected)));
+        ToolOption::Choice { id: "color-mixing", label, segmented: true, items, .. }
+            if label.as_ref() == "Color mixing" && items.len() == 4 && items[3].selected
+                && items.iter().map(|i| i.label.as_ref()).collect::<Vec<_>>()
+                    == ["Pigment (Kubelka–Munk)", "Oklab", "Linear light", "Gamma-encoded RGB"])));
     s.dispatch(UiAction::Invoke { command: CommandId::Move }).unwrap();
     assert!(shown(&s).is_empty(), "only the brush tool shows brush options");
     s.select_brush(DefaultBrushPreset::WetRound as u32).unwrap();
-    assert_eq!(mixing_space(&s), ColorMixSpace::Oklab, "each brush keeps its own choice");
+    assert_eq!(mixing_space(&s), ColorMixSpace::Paint, "each brush keeps its own choice");
 
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
     let mut reopened = session(Platform::Gtk);
@@ -69,7 +75,10 @@ fn stamp_brush_mixing_section_paint_round_trip_and_unknown_future_mix_fallback()
         .expect("stamp brush exposes Mixing section");
     let row_ids: Vec<_> = mixing_group.rows.iter().map(|r| r.setting.id).collect();
     assert_eq!(row_ids, ["dilution", "charge", "attack", "pull", "charge_depletion", "blur", "wetness_jitter"]);
-    assert!(mixing_group.choices.iter().any(|c| matches!(&c.option, ToolOption::Choice { id: "color_mixing", items, .. } if items.len() == 4)));
+    let mixing_choice = mixing_group.choices.iter()
+        .find(|c| matches!(&c.option, ToolOption::Choice { id: "color_mixing", segmented: true, items, .. } if items.len() == 4))
+        .expect("segmented 4-button color_mixing choice");
+    assert!(mixing_choice.note.contains("physical light"), "{}", mixing_choice.note);
 
     s.dispatch(UiAction::SetToolSetting { id: "dilution".into(), value: 0.45 }).unwrap();
     s.dispatch(UiAction::SetToolSetting { id: "pull".into(), value: 0.6 }).unwrap();
@@ -77,6 +86,18 @@ fn stamp_brush_mixing_section_paint_round_trip_and_unknown_future_mix_fallback()
     assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::Paint);
     assert!(s.engine.configured_brush().is_stamp());
     assert!(s.engine.configured_brush().mixes_stamp_paint());
+    let paint_note = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .find(|g| g.section == crate::BrushSettingsSection::Mixing).unwrap()
+        .choices.iter().find(|c| c.id() == Some("color_mixing")).unwrap().note.clone();
+    assert!(paint_note.contains("real pigment"), "{paint_note}");
+    s.dispatch(UiAction::Invoke { command: CommandId::ColorMixClassic }).unwrap();
+    let classic_note = s.state.brush_settings.as_ref().unwrap().shown.iter()
+        .find(|g| g.section == crate::BrushSettingsSection::Mixing).unwrap()
+        .choices.iter().find(|c| c.id() == Some("color_mixing")).unwrap().note.clone();
+    assert!(classic_note.contains("transfer curve"), "{classic_note}");
+    s.dispatch(UiAction::ResetToolSetting { id: "color_mixing".into() }).unwrap();
+    assert_eq!(s.engine.configured_brush().wet_mix.mix_space, ColorMixSpace::LinearRgb);
+    s.dispatch(UiAction::Invoke { command: CommandId::ColorMixPaint }).unwrap();
 
     let saved = serde_json::to_string(&s.editing_state()).unwrap();
     let mut reopened = session(Platform::Gtk);
