@@ -3,6 +3,32 @@ fn search_action(s: &mut UiSession<Recorder>, action: CommandSearchAction) {
 }
 
 #[test]
+fn save_as_reads_save_a_copy_in_the_file_menu_and_search_while_the_drawing_is_in_the_gallery() {
+    let labels = |s: &mut UiSession<Recorder>| {
+        let menu = s.application_menu(ApplicationMenu::File).sections.into_iter().flatten()
+            .find(|item| item.action == Some(UiAction::Invoke { command: CommandId::SaveDocumentAs })).unwrap().label;
+        invoke(s, CommandId::SearchCommands);
+        search_action(s, CommandSearchAction::Query { text: menu.clone() });
+        let search = s.state.command_search.as_ref().unwrap().results.iter()
+            .find(|d| d.id == "command.save_document_as").unwrap().label.clone();
+        search_action(s, CommandSearchAction::Close);
+        [menu, search]
+    };
+    let mut s = session(Platform::Gtk);
+    s.set_document_origin(DocumentOrigin::External).unwrap();
+    assert_eq!(labels(&mut s), ["Save As…"; 2]);
+    for origin in [DocumentOrigin::GalleryPending, DocumentOrigin::Gallery {
+        folder: crate::gallery::FolderId::primary(),
+        entry: crate::gallery::GalleryEntryId::new("Study.capy").unwrap(),
+    }] {
+        s.set_document_origin(origin).unwrap();
+        assert_eq!(labels(&mut s), ["Save a Copy…"; 2]);
+    }
+    s.set_document_origin(DocumentOrigin::External).unwrap();
+    assert_eq!(labels(&mut s), ["Save As…"; 2]);
+}
+
+#[test]
 fn command_search_keyboard_search_preserves_results_and_enter_executes() {
     let mut s = session(Platform::Gtk);
     let layers = s.engine.document().scene().order().len();

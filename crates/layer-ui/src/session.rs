@@ -2722,6 +2722,8 @@ impl<R: CanvasRenderer> UiSession<R> {
             }
         } else if id == CommandId::SoftProof {
             self.state.localization.text(MessageId::COMMAND_SOFT_PROOF_TOGGLE)
+        } else if id == CommandId::SaveDocumentAs && self.state.document_file.origin.is_gallery() {
+            self.state.localization.text(MessageId::GALLERY_ACTION_SAVE_COPY)
         } else if let Some(label) = self.object_command_label(id).or_else(|| self.vector_command_label(id)) {
             label
         } else if id == CommandId::MergeDown {
