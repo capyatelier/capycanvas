@@ -2470,6 +2470,23 @@ gesture.
 Pan and pinch miss 90 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/sol/android-bench-f/`.
 
+## Panel contrast glass
+
+Measured 2026-12-13 on MovinkPad 11: control `8ba6f63688` → candidate: this change
+on `8ba6f63688`, dev-perf APKs, ABBA with three 6-second gestures per block,
+thermal status 0. Medium transparency, light theme, tier photo at Fit,
+Navigator closed. Rates are medians of six gestures per build; p99 is the worst
+gesture.
+
+| Row | Presented fps, control → candidate | p99 ms, control → candidate |
+| --- | ---: | ---: |
+| Pan | 89.30 → 89.30 | 11 → 11 |
+| Pinch | 88.15 → 88.15 | 11 → 11 |
+| Airbrush under a docked panel | 90.65 → 90.56 | 11 → 11 |
+
+Pan and pinch miss 90 fps on both builds. Raw runs:
+`/mnt/localssd/titlebar-glass/r2/sol-final/part-c/`.
+
 ## Canvas frame pacing
 
 Measured 2026-12-13: `32693ab3d5` → `56c3f8b4ed` (one frame plan per refresh,

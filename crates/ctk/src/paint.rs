@@ -968,10 +968,10 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, style.contrast); }
+        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, crate::style::ContrastFill::over_canvas(style.contrast, mode).map(|fill| fill.rule)); }
         self.declare(rect)
             .shape(shape).radii(radii).shadow(style.shadow)
-            .glass(style.tint, mode).contrast(style.contrast).border(style.border)
+            .glass_or_contrast(style.tint, style.contrast, mode).border(style.border)
             .finish();
     }
 
@@ -981,9 +981,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
         cutouts: &[ShadowCutout],
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, style.contrast); }
+        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, crate::style::ContrastFill::over_canvas(style.contrast, mode).map(|fill| fill.rule)); }
         cutouts.iter().fold(self.declare(rect).shape(shape).radii(radii).shadow(style.shadow), |d, c| d.shadow_cutout(*c))
-            .glass(style.tint, mode).contrast(style.contrast).border(style.border)
+            .glass_or_contrast(style.tint, style.contrast, mode).border(style.border)
             .finish();
     }
 
@@ -1167,6 +1167,12 @@ impl<T, O> Element<'_, '_, T, O> {
     pub fn contrast(mut self, contrast: Option<GlassContrast>) -> Self {
         self.contrast = contrast;
         self
+    }
+    pub fn glass_or_contrast(self, tint: Color, contrast: Option<crate::style::ContrastFill>, mode: GlassMode) -> Self {
+        match crate::style::ContrastFill::over_canvas(contrast, mode) {
+            Some(fill) => self.glass(fill.fallback, mode).contrast(Some(fill.rule)),
+            None => self.glass(tint, mode).contrast(None),
+        }
     }
     pub fn image(mut self, texture_id: u64, uv: [f32; 4], tint: Color) -> Self {
         self.image = Some((texture_id, uv, tint));

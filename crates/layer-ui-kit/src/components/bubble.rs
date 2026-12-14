@@ -211,7 +211,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let radii = Radii::uniform(theme.metrics.radius.surface);
         let unfold = 0.6 + 0.4 * motion.card;
         let (shell, shell_radii) = (rect.scale(unfold), radii.scale(unfold));
-        dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Panel }, (shell, shell_radii),
+        dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Overlay }, (shell, shell_radii),
             glass, false, &[ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }]);
         ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
         if let Some(a11y) = a11y {

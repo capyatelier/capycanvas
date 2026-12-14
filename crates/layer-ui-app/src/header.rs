@@ -1039,6 +1039,87 @@ mod tests {
     }
 
     #[test]
+    fn the_selected_drawing_tab_is_panel_glass_on_a_glass_header() {
+        let (mut host, _) = make_host_with_tabs(2);
+        host.set_reduced_motion(true);
+        let vp = [1400.0, 800.0];
+        let glass = layer_ui_kit::CapyTheme::dark_default().palette.header_glass.unwrap();
+        let selected = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { rect, tint, mode, contrast: Some(rule), effect, .. } if rect.width > 40.0 && rect.max_y() < 46.0 && *rule == glass.panel =>
+                Some((*rect, *tint, *mode, built.scene.effects.effective_opacity(*effect))),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let still = |built: &crate::BuiltScene| built.still_backdrops.iter().filter(|b| b.contrast == Some(glass.panel) && b.rect.max_y() < 46.0)
+            .map(|b| b.rect).collect::<Vec<_>>();
+        let scene = host.build_scene(vp, 1.0, Some(true), 1_000);
+        let tabs = selected(&scene);
+        assert_eq!(tabs.len(), 1, "one selected drawing tab of panel glass: {tabs:?}");
+        let (tab, tint, ..) = tabs[0];
+        assert_eq!(tint, glass.panel_fallback.0);
+        assert_eq!(still(&scene), [tab], "the presenter draws the selected tab over its pill");
+        assert!(!scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. }
+            if *rect == tab && fill[3] > 0.0)), "no tint is laid over the selected tab at rest");
+
+        let title = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::TextRun(run) if tab.contains([run.rect.x + run.rect.width * 0.5, run.rect.y + run.rect.height * 0.5]) =>
+                Some(run.color[3] * built.scene.effects.effective_opacity(run.effect)), _ => None }).unwrap();
+        assert!(host.set_window_active(false));
+        let inactive = host.build_scene(vp, 1.0, Some(true), 5_000_000_000);
+        assert_eq!(selected(&inactive).iter().map(|g| g.3).collect::<Vec<_>>(), [1.0], "an inactive window keeps the tab's glass at full strength");
+        assert!(title(&inactive) < title(&scene), "the title dims in an inactive window: {} from {}", title(&inactive), title(&scene));
+        assert!(host.set_window_active(true));
+
+        let start = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, start, vp, 6_000_000_000));
+        let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [start[0] + 40.0, start[1]], vp, 6_010_000_000));
+        let dragging = host.build_scene(vp, 1.0, Some(true), 6_010_000_000);
+        assert_eq!(selected(&dragging).iter().map(|g| g.2).collect::<Vec<_>>(), [ctk_scene::GlassMode::MovingOwnsBlur],
+            "the dragged tab draws its own glass once");
+        assert_eq!(still(&dragging), [], "the presenter does not also draw the dragged tab");
+    }
+
+    #[test]
+    fn disc_window_controls_rest_on_pill_glass_and_hover_with_hover_glass() {
+        let (mut host, _) = make_host_with_tabs(1);
+        host.set_reduced_motion(true);
+        let vp = [1400.0, 800.0];
+        let mut seq = 0;
+        let mut frame = |host: &mut WorkspaceHost, now| {
+            let scene = host.build_scene(vp, 1.0, Some(true), now);
+            seq += 1;
+            host.record_submitted_scene(seq);
+            host.ack_scene_presented(seq);
+            scene
+        };
+        let _ = frame(&mut host, 1_000);
+        let close = host.target_rect(TargetQuery::WindowControl(WindowControlButton::Close)).unwrap();
+        let center = [close.x + close.width * 0.5, close.y + close.height * 0.5];
+        let on_disc = |rect: &ctk_scene::Rect| close.contains([rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]) && rect.width < close.width;
+        let glass = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
+            DrawCmd::GlassPanel { rect, shape: ctk_scene::ShapeKind::Circle, mode, contrast: Some(c), effect, .. } if on_disc(rect) =>
+                Some((*mode, c.step.is_some(), scene.scene.effects.effective_opacity(*effect))),
+            _ => None,
+        }).collect::<Vec<_>>();
+        let tinted = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter()
+            .any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if on_disc(rect) && fill[3] > 0.0));
+        let rest = frame(&mut host, 2_000);
+        assert_eq!(glass(&rest), [(ctk_scene::GlassMode::StillContentBlur, false, 1.0)], "the resting disc is pill glass");
+        assert!(!tinted(&rest), "no grey disc under the glass");
+        let _ = host.pointer_hover(Some(center), 3_000);
+        let hovered = frame(&mut host, 3_000_000);
+        assert_eq!(glass(&hovered), [(ctk_scene::GlassMode::StillContentBlur, false, 1.0), (ctk_scene::GlassMode::MovingOwnsBlur, true, 1.0)],
+            "hover steps the disc with hover glass");
+        assert!(!tinted(&hovered), "hover shows glass, not a text tint");
+        let _ = host.pointer_hover(None, 4_000);
+        assert!(host.set_window_active(false));
+        let inactive = frame(&mut host, 5_000_000_000);
+        assert_eq!(glass(&inactive), [(ctk_scene::GlassMode::StillContentBlur, false, 1.0)], "an inactive window keeps the disc glass at full strength");
+        let icon = inactive.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+            DrawCmd::Icon { rect, effect, .. } if on_disc(rect) => Some(inactive.scene.effects.effective_opacity(*effect)), _ => None }).unwrap();
+        assert!(icon < 1.0, "the glyph dims in an inactive window: {icon}");
+    }
+
+    #[test]
     fn a_title_whose_menu_a_press_closes_goes_from_open_to_hover_without_a_blank_frame() {
         let (mut host, _) = make_host_with_tabs(1);
         host.set_reduced_motion(true);

@@ -57,7 +57,7 @@ impl Transparency {
 const CONTRAST_FLOOR: f32 = 0.32;
 const CHROMA_FALLOFF: f32 = 0.6;
 const HOVER_STEP: [f32; 2] = [0.0438, 0.0765];
-const SWITCHER_STEP: [f32; 2] = [0.0611, 0.0149];
+const SWITCHER_STEP: [f32; 2] = [0.0812, 0.0199];
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
 pub struct GlassContrast {
@@ -68,6 +68,11 @@ pub struct GlassContrast {
     pub chroma_falloff: f32,
     pub hover: f32,
     pub switcher: f32,
+    pub panel_toward: f32,
+    pub strip_floor: f32,
+    pub panel_floor: f32,
+    pub strip_headroom: f32,
+    pub panel_headroom: f32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize)]
@@ -106,8 +111,11 @@ fn mix(a: [f32; 3], b: [f32; 3], amount: f32) -> [f32; 3] {
 const DARK_GREY: [f32; 3] = [0.2; 3];
 const SELECTED_CONTRAST: f32 = 0.6;
 
+fn lab(c: [f32; 3]) -> [f64; 3] {
+    layer_core::color::oklab::to_lab(c.map(|v| RgbSpace::Srgb.decode(f64::from(v))))
+}
+
 fn difference(a: [f32; 3], b: [f32; 3]) -> f32 {
-    let lab = |c: [f32; 3]| layer_core::color::oklab::to_lab(c.map(|v| RgbSpace::Srgb.decode(f64::from(v))));
     let [a, b] = [lab(a), lab(b)];
     (0..3).map(|i| (a[i] - b[i]).powi(2)).sum::<f64>().sqrt() as f32
 }
@@ -156,7 +164,7 @@ impl GlassPalette {
         let joined = if strip < 1. { 1. - (1. - surface) / (1. - strip) } else { 1. };
         let [bg, panel, tabbar] = [bg, panel, tabbar].map(rgb);
         let source = mix(panel, [0.; 3], 0.08);
-        let switcher = mix(tabbar, bg, 0.25);
+        let switcher = if transparency.enabled() { mix(tabbar, bg, 0.25) } else { tabbar };
         let glass_panel = GlassColor::over(panel, bg, surface);
         let glass_strip = GlassColor::over(tabbar, bg, strip);
         let chip = GlassColor::over(bg, bg, floating);
@@ -174,15 +182,33 @@ impl GlassPalette {
             selection: distinct(selection, panel, glass_panel, bg, inner),
             header_selection: distinct(header_selection, bg, chip, bg, inner),
             switcher_selection: distinct(header_selection, switcher, glass_switcher, bg, inner),
-            document_tab: distinct(panel, bg, chip, bg, inner),
-            contrast: transparency.contrast_gap(dark).map(|gap| GlassContrast {
-                ink: text.oklab()[0] as f32,
-                lighter: !dark,
-                gap,
-                floor: CONTRAST_FLOOR,
-                chroma_falloff: CHROMA_FALLOFF,
-                hover: HOVER_STEP[usize::from(dark)],
-                switcher: SWITCHER_STEP[usize::from(dark)],
+            document_tab: glass_panel,
+            contrast: transparency.contrast_gap(dark).map(|gap| {
+                let ink = text.oklab()[0] as f32;
+                let depth = |color: [f32; 3]| (lab(color)[0] as f32 - ink) * if dark { -1. } else { 1. };
+                let limit = if dark { ink } else { 1. - ink };
+                let [switcher, hover] = [SWITCHER_STEP, HOVER_STEP].map(|steps| steps[usize::from(dark)]);
+                let panel_toward = depth(bg).max(gap) - depth(glass_panel.composite(bg)).clamp(CONTRAST_FLOOR, limit);
+                let separation = (panel_toward + switcher).abs();
+                let [strip_floor, panel_floor, strip_headroom, panel_headroom] = if panel_toward > -switcher {
+                    [CONTRAST_FLOOR + separation.max(hover), CONTRAST_FLOOR, 0., separation]
+                } else {
+                    [CONTRAST_FLOOR + hover, CONTRAST_FLOOR + hover + separation, separation, 0.]
+                };
+                GlassContrast {
+                    ink,
+                    lighter: !dark,
+                    gap,
+                    floor: CONTRAST_FLOOR,
+                    chroma_falloff: CHROMA_FALLOFF,
+                    hover,
+                    switcher,
+                    panel_toward,
+                    strip_floor,
+                    panel_floor,
+                    strip_headroom,
+                    panel_headroom,
+                }
             }),
         }
     }
@@ -287,30 +313,26 @@ mod tests {
             for transparency in [Transparency::Low, Transparency::Medium, Transparency::High] {
                 let p = Settings { transparency, ..Settings::default() }.palette(theme, Platform::Gtk, None);
                 let g = p.glass;
-                for (selected, parent, target, under) in [
-                    (g.document_tab, g.chip, opaque.panel, opaque.bg),
-                    (g.selection, g.panel, opaque.selection, opaque.panel),
-                ] {
-                    let [target, under] = [rgb(target), rgb(under)];
-                    let full = difference(target, under);
-                    let seen = |glass: GlassColor| {
-                        [[1.; 3], DARK_GREY]
-                            .into_iter()
-                            .map(|backdrop| {
-                                let below = parent.composite(backdrop);
-                                difference(glass.composite(below), below)
-                            })
-                            .fold(f32::INFINITY, f32::min)
-                    };
-                    let best = (0..=100)
-                        .map(|i| seen(GlassColor::over(target, under, i as f32 / 100.)))
-                        .fold(0., f32::max);
-                    assert!(
-                        seen(selected) >= (SELECTED_CONTRAST * full).min(best) - 1e-3,
-                        "{theme:?} {transparency:?}: {} of {full}",
-                        seen(selected)
-                    );
-                }
+                assert_eq!(g.document_tab, g.panel, "the selected drawing tab is panel glass");
+                let [target, under] = [rgb(opaque.selection), rgb(opaque.panel)];
+                let full = difference(target, under);
+                let seen = |glass: GlassColor| {
+                    [[1.; 3], DARK_GREY]
+                        .into_iter()
+                        .map(|backdrop| {
+                            let below = g.panel.composite(backdrop);
+                            difference(glass.composite(below), below)
+                        })
+                        .fold(f32::INFINITY, f32::min)
+                };
+                let best = (0..=100)
+                    .map(|i| seen(GlassColor::over(target, under, i as f32 / 100.)))
+                    .fold(0., f32::max);
+                assert!(
+                    seen(g.selection) >= (SELECTED_CONTRAST * full).min(best) - 1e-3,
+                    "{theme:?} {transparency:?}: {} of {full}",
+                    seen(g.selection)
+                );
             }
         }
     }
@@ -324,13 +346,33 @@ mod tests {
             let contrast = p.glass.contrast.unwrap();
             let step = |target: [f32; 3]| ((oklab_l(target) - oklab_l(bg)).abs() * 1e4).round() as f32 / 1e4;
             assert_eq!(contrast.hover, step(mix(bg, text, 0.10)), "{theme:?} hover");
-            assert_eq!(contrast.switcher, step(mix(tabbar, bg, 0.25)), "{theme:?} switcher");
+            assert_eq!(contrast.switcher, step(tabbar), "{theme:?} switcher matches the panel tab strip over the surround");
             assert_eq!(contrast.ink, p.text.oklab()[0] as f32);
             assert_eq!(contrast.lighter, theme == Theme::Light);
+            let side = if contrast.lighter { 1. } else { -1. };
             for transparency in [Transparency::Low, Transparency::Medium, Transparency::High] {
                 let g = Settings { transparency, ..Settings::default() }.palette(theme, Platform::Gtk, None).glass;
                 assert_eq!(g.blur, Transparency::Medium.blur());
-                assert!(g.contrast.is_some_and(|c| c.gap > 0.2 && c.floor == 0.32));
+                let c = g.contrast.unwrap();
+                assert!(c.gap > 0.2 && c.floor == 0.32);
+                let own = side * (oklab_l(bg) as f32 - c.ink);
+                let limit = if c.lighter { 1. - c.ink } else { c.ink };
+                let strip = |depth: f32| (depth + c.switcher).clamp(c.strip_floor, limit - c.strip_headroom);
+                let panel = |depth: f32| (depth - c.panel_toward).clamp(c.panel_floor, limit - c.panel_headroom);
+                let hover = |depth: f32| (depth - c.hover).clamp(c.floor, limit - c.strip_headroom - c.hover);
+                assert!(own >= c.gap && (c.strip_floor..=limit - c.strip_headroom).contains(&(own + c.switcher))
+                    && (c.panel_floor..=limit - c.panel_headroom).contains(&(own - c.panel_toward))
+                    && (c.floor..=limit - c.strip_headroom - c.hover).contains(&(own - c.hover)),
+                    "{theme:?} {transparency:?}: the surround rests outside the gap and both steps stay inside their floors and limit");
+                assert!((c.ink + side * panel(own) - oklab_l(g.panel.composite(bg)) as f32).abs() < 1e-5,
+                    "{theme:?} {transparency:?}: the panel rule over the surround lands on today's panel");
+                let separation = (strip(own) - panel(own)).abs();
+                for depth in (0..=100).map(|i| c.gap + (limit - c.gap) * i as f32 / 100.) {
+                    assert!((strip(depth) - panel(depth)).abs() >= separation - 1e-5,
+                        "{theme:?} {transparency:?}: at depth {depth} the selected tab stays as far from its strip as over the surround");
+                    assert!((hover(depth) - strip(depth)).abs() >= c.hover - 1e-5,
+                        "{theme:?} {transparency:?}: at depth {depth} a hovered tab stands out from its strip");
+                }
             }
             let off = Settings { transparency: Transparency::Off, ..Settings::default() }.palette(theme, Platform::Gtk, None);
             assert_eq!(off.glass.contrast, None);
@@ -351,6 +393,7 @@ mod tests {
             for (glass, opaque) in [
                 (g.panel, p.panel),
                 (g.strip, p.tabbar),
+                (g.switcher, p.tabbar),
                 (g.open_tile, p.panel),
                 (g.chip, p.bg),
                 (g.selection, p.selection),

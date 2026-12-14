@@ -2318,7 +2318,7 @@ impl UiRenderer {
                     let delegated = contrast.is_some() && !sample_backdrop && !owns_blur_without_plane(tx, cmd);
                     let (tint, border_color) = if backdrop_pass { (&[0.0; 4], &[0.0; 4]) }
                         else if delegated { (&[0.0; 4], border_color) } else { (tint, border_color) };
-                    let (contrast, contrast_options) = contrast.map_or(([0.0; 4], [0.0; 4]), |c| (c.rule(), [c.chroma_falloff, 1.0, 0.0, 0.0]));
+                    let (contrast, contrast_options) = contrast.map_or(([0.0; 4], [0.0; 4]), |c| (c.rule(), c.options()));
                     if !sample_backdrop && (opacity >= 0.999 || bw_px <= 0.0) {
                         let fill_rgba = scale_alpha(*tint, opacity);
                         let border_rgba = scale_alpha(*border_color, opacity);

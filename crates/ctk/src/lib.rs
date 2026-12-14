@@ -110,7 +110,7 @@ pub use style::{
     MenuCatalog, MenuCheckRow, MenuStyle, MotionTokens, ParleyTextMeasurer, PopupMotion, RadiusTokens, ReorderCatalog, ReorderStyle, ScrollbarCatalog,
     ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog, SeparatorStyle, Shadow, SharedElementMotion,
     SliderCatalog, SliderStyle, SpacingTokens, StyleTweens, SurfaceCatalog, SurfaceFrame, SurfaceMotion, SurfaceTone,
-    TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,
+    ContrastFill, TabBarCatalog, TabBarStyle, TextInputCatalog, TextInputStyle, TextMeasureCache, ToastCatalog,
     ToastStyle, ToggleCatalog, ToggleStyle, Tokens, TooltipCatalog, TooltipStyle, TypeStyle,
     TypographyTokens, WindowControlsCatalog, WindowControlsStyle, estimate_text_width,
     with_shared_measurer,

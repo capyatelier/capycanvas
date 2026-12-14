@@ -30,20 +30,16 @@ fn glass_contrast_side(rule: vec4<f32>) -> f32 {
     return select(-1.0, 1.0, rule.y > 0.0);
 }
 
-fn glass_contrast_limit(rule: vec4<f32>) -> f32 {
-    return select(rule.x, 1.0 - rule.x, rule.y > 0.0);
+fn glass_contrast_limit(rule: vec4<f32>, headroom: f32) -> f32 {
+    return select(rule.x, 1.0 - rule.x, rule.y > 0.0) - headroom;
 }
 
 fn glass_contrast_resting(lightness: f32, rule: vec4<f32>) -> f32 {
     return max(glass_contrast_side(rule) * (lightness - rule.x), abs(rule.y));
 }
 
-fn glass_contrast_moved(resting: f32, rule: vec4<f32>, toward: bool) -> f32 {
-    let step = abs(rule.w);
-    if toward {
-        return max(resting - step, rule.z);
-    }
-    return min(max(resting + step, rule.z), glass_contrast_limit(rule));
+fn glass_contrast_moved(resting: f32, rule: vec4<f32>, toward: bool, limit: f32) -> f32 {
+    return min(max(resting + select(1.0, -1.0, toward) * abs(rule.w), rule.z), limit);
 }
 
 struct GlassContrastSpread {
@@ -57,27 +53,30 @@ fn glass_contrast_spread() -> GlassContrastSpread {
     return GlassContrastSpread(1e9, -1e9, 1e9, 1e9);
 }
 
-fn glass_contrast_include(spread: GlassContrastSpread, resting: f32, rule: vec4<f32>) -> GlassContrastSpread {
+fn glass_contrast_include(spread: GlassContrastSpread, resting: f32, rule: vec4<f32>, limit: f32) -> GlassContrastSpread {
     return GlassContrastSpread(
         min(spread.low, resting),
         max(spread.high, resting),
-        min(spread.toward, abs(glass_contrast_moved(resting, rule, true) - resting)),
-        min(spread.away, abs(glass_contrast_moved(resting, rule, false) - resting)),
+        min(spread.toward, abs(glass_contrast_moved(resting, rule, true, limit) - resting)),
+        min(spread.away, abs(glass_contrast_moved(resting, rule, false, limit) - resting)),
     );
 }
 
-fn glass_contrast_settled(resting: f32, rule: vec4<f32>) -> f32 {
+fn glass_contrast_settled(resting: f32, rule: vec4<f32>, limit: f32) -> f32 {
     if rule.w < 0.0 && resting == rule.z {
         return -1.0;
     }
-    if rule.w > 0.0 && resting == glass_contrast_limit(rule) {
+    if rule.w > 0.0 && resting >= limit {
         return 1.0;
     }
     return 0.0;
 }
 
-fn glass_contrast_always_toward(rule: vec4<f32>) -> bool {
-    return rule.w > 0.0 && abs(rule.y) - rule.w >= rule.z;
+fn glass_contrast_fixed_direction(rule: vec4<f32>, fixed: f32) -> f32 {
+    if fixed > 0.5 || (rule.w > 0.0 && abs(rule.y) - rule.w >= rule.z) {
+        return select(-1.0, 1.0, rule.w > 0.0);
+    }
+    return 0.0;
 }
 
 fn glass_contrast_clears(rgb: vec3<f32>, rule: vec4<f32>) -> bool {
@@ -90,13 +89,13 @@ fn glass_contrast_clears(rgb: vec3<f32>, rule: vec4<f32>) -> bool {
     return max(max(rgb.r, rgb.g), rgb.b) <= high * high * high;
 }
 
-fn glass_contrast_direction(spread: GlassContrastSpread, rule: vec4<f32>) -> f32 {
+fn glass_contrast_direction(spread: GlassContrastSpread, rule: vec4<f32>, limit: f32) -> f32 {
     if rule.w == 0.0 || spread.low > spread.high {
         return 0.0;
     }
     let step = abs(rule.w);
     let toward_fits = spread.low - step >= rule.z;
-    let away_fits = spread.high + step <= glass_contrast_limit(rule);
+    let away_fits = spread.high + step <= limit;
     var toward: bool;
     if rule.w > 0.0 {
         toward = toward_fits || (!away_fits && spread.toward >= spread.away);
@@ -106,7 +105,7 @@ fn glass_contrast_direction(spread: GlassContrastSpread, rule: vec4<f32>) -> f32
     return select(-1.0, 1.0, toward);
 }
 
-fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: f32, direction: f32) -> vec3<f32> {
+fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: f32, direction: f32, limit: f32) -> vec3<f32> {
     let rgb = clamp(linear_srgb, vec3<f32>(0.0), vec3<f32>(1.0));
     if direction == 0.0 && glass_contrast_clears(rgb, rule) {
         return rgb;
@@ -117,7 +116,7 @@ fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: 
     let own = side * (base - rule.x);
     var depth = max(own, abs(rule.y));
     if direction != 0.0 {
-        depth = glass_contrast_moved(depth, rule, direction > 0.0);
+        depth = glass_contrast_moved(depth, rule, direction > 0.0, limit);
     }
     if depth == own {
         return rgb;
@@ -126,12 +125,8 @@ fn glass_contrast_body(linear_srgb: vec3<f32>, rule: vec4<f32>, chroma_falloff: 
     let keep = clamp(1.0 - abs(lightness - base) / chroma_falloff, 0.0, 1.0);
     let a = dot(roots, GLASS_CONTRAST_A) * keep;
     let b = dot(roots, GLASS_CONTRAST_B) * keep;
-    for (var i = 0u; i < 6u; i++) {
-        let scale = select(select(select(select(select(0.1, 0.25, i == 4u), 0.4, i == 3u), 0.6, i == 2u), 0.8, i == 1u), 1.0, i == 0u);
-        let fitted = glass_contrast_linear(lightness, a * scale, b * scale);
-        if all(fitted >= vec3<f32>(-1e-4)) && all(fitted <= vec3<f32>(1.0 + 1e-4)) {
-            return clamp(fitted, vec3<f32>(0.0), vec3<f32>(1.0));
-        }
-    }
-    return vec3<f32>(lightness * lightness * lightness);
+    let grey = vec3<f32>(lightness * lightness * lightness);
+    let reach = glass_contrast_linear(lightness, a, b) - grey;
+    let room = select(grey / max(-reach, vec3<f32>(1e-6)), (vec3<f32>(1.0) - grey) / max(reach, vec3<f32>(1e-6)), reach > vec3<f32>(0.0));
+    return clamp(grey + reach * clamp(min(min(room.x, room.y), room.z), 0.0, 1.0), vec3<f32>(0.0), vec3<f32>(1.0));
 }

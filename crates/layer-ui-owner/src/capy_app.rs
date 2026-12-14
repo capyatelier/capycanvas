@@ -653,7 +653,7 @@ pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegi
                 ShapeKind::Circle => BackdropRegion::CIRCULAR,
             };
             let region = BackdropRegion::rounded([px.x, px.y, px.width, px.height], r, shape);
-            entry.contrast.map_or(region, |contrast| region.with_contrast(contrast.rule(), contrast.chroma_falloff))
+            entry.contrast.map_or(region, |contrast| region.with_contrast(contrast.rule(), contrast.options()))
         })
         .chain(backdrops.triangles.iter().copied())
         .collect()
@@ -1767,8 +1767,8 @@ mod tests {
 
     #[test]
     fn still_backdrop_regions_keep_the_glass_corner_shape_and_contrast() {
-        let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, chroma_falloff: 0.6,
-            step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk }) };
+        let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6,
+            step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk, fixed: false }) };
         let backdrop = |shape, contrast| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape, contrast };
         let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle, None), backdrop(ShapeKind::Squircle, Some(contrast))], triangles: vec![] };
         let regions: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| (region.shape, region.contrast, region.contrast_options)).collect();

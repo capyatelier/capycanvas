@@ -324,6 +324,7 @@ impl TabBarCatalog for DefaultTheme {
             grip_dot_radius: 1.5, grip_dot_spacing: 5.0, grip_min_width: 24.0,
             min_tab_width: 28.0, min_text_width: 56.0,
             focus_ring: self.focus_ring(state), transition: self.control_transition(),
+            strip_contrast: None, tab_contrast: None, selected_contrast: None,
         }
     }
 }

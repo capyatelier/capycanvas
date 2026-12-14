@@ -8,9 +8,10 @@ use crate::anim::Transition;
 use crate::glass::ConcaveFillet;
 use crate::interaction::Interaction;
 use crate::paint::PaintCtx;
-use crate::style::{BuildMeasureCtx, TabBarCatalog, TypeStyle};
+use crate::style::{BuildMeasureCtx, ContrastFill, TabBarCatalog, TypeStyle};
 
 pub const TAB_FOOT_RADIUS: f32 = 6.0;
+pub const GLASS_SEAM_OVERLAP: f32 = 1.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Slide { from: f32, target: f32, start_ns: u64, transition: Transition }
@@ -217,6 +218,7 @@ pub struct DockTabBar<'a, C, S, I = &'static str> {
     pub grip_icon: DockGripIcon,
     pub grip_color: Option<Color>,
     pub glass_mode: Option<GlassMode>,
+    pub include_in_backdrops: bool,
     pub dragging: bool,
     pub scroll_offset: f32,
     pub items: &'a [DockTabItem<S, I>],
@@ -282,6 +284,66 @@ fn paint_tab_surface<T, O>(
         Some(mode) => el.glass(color, mode).finish(),
         None => el.fill(color).finish(),
     };
+}
+
+fn paint_glass_part<T, O>(
+    ctx: &mut PaintCtx<'_, T, O>,
+    rect: Rect,
+    radii: Radii,
+    fill: ContrastFill,
+    mode: GlassMode,
+    include_in_backdrops: bool,
+) {
+    if rect.is_empty() {
+        return;
+    }
+    if include_in_backdrops {
+        ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle, Some(fill.rule));
+    }
+    ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).glass(fill.fallback, mode).contrast(Some(fill.rule)).finish();
+}
+
+fn selected_glass_parts(strip: Rect, strip_corners: [f32; 2], tab: Rect, top_radius: f32, foot_r: f32) -> Vec<(Rect, Radii)> {
+    let flush = [tab.x <= strip.x + 0.5, tab.max_x() >= strip.max_x() - 0.5];
+    let [x0, x1] = [if flush[0] { strip.x } else { tab.x }, if flush[1] { strip.max_x() } else { tab.max_x() }];
+    let tab = Rect::new(x0, tab.y, x1 - x0, tab.height);
+    if (0..2).any(|side| flush[side] && tab.width < strip_corners[side]) {
+        return vec![(strip, Radii::new(strip_corners[0], strip_corners[1], 0.0, 0.0))];
+    }
+    let design = top_radius.min(strip.height).max(0.0);
+    let [r_tl, r_tr] = match flush {
+        [true, false] => [strip_corners[0], design.min(tab.width - strip_corners[0])],
+        [false, true] => [design.min(tab.width - strip_corners[1]), strip_corners[1]],
+        _ => [0, 1].map(|side| if flush[side] { strip_corners[side] } else { design }.min(tab.width * 0.5)),
+    };
+    let band_x = if flush[0] { tab.x + r_tl } else { strip.x };
+    let band_end = if flush[1] { tab.max_x() - r_tr } else { strip.max_x() };
+    let band_radii = Radii::new(if flush[0] { 0.0 } else { strip_corners[0] }, if flush[1] { 0.0 } else { strip_corners[1] }, 0.0, 0.0);
+    let foot_y = strip.max_y() - foot_r;
+    let overlap = GLASS_SEAM_OVERLAP;
+    let mut parts = vec![
+        (Rect::new(band_x, strip.y, (band_end - band_x).max(0.0), strip.height), band_radii),
+        (Rect::new(tab.x, tab.y, tab.width, tab.height + overlap), Radii::new(r_tl, r_tr, 0.0, 0.0)),
+    ];
+    if foot_r > 0.0 && tab.x - foot_r >= strip.x {
+        parts.push((Rect::new(tab.x - foot_r, foot_y, foot_r + overlap, foot_r + overlap), Radii::new(-foot_r, 0.0, 0.0, 0.0)));
+    }
+    if foot_r > 0.0 && tab.max_x() + foot_r <= strip.max_x() {
+        parts.push((Rect::new(tab.max_x() - overlap, foot_y, foot_r + overlap, foot_r + overlap), Radii::new(0.0, -foot_r, 0.0, 0.0)));
+    }
+    parts
+}
+
+fn hover_feet(face: Rect, bottom: [i8; 2]) -> impl Iterator<Item = (Rect, Radii)> {
+    let left = (bottom[0] < 0).then(|| {
+        let r = f32::from(-bottom[0]);
+        (Rect::new(face.x - r, face.max_y() - r, r + GLASS_SEAM_OVERLAP, r), Radii::new(-r, 0.0, 0.0, 0.0))
+    });
+    let right = (bottom[1] < 0).then(|| {
+        let r = f32::from(-bottom[1]);
+        (Rect::new(face.max_x() - GLASS_SEAM_OVERLAP, face.max_y() - r, r + GLASS_SEAM_OVERLAP, r), Radii::new(0.0, -r, 0.0, 0.0))
+    });
+    left.into_iter().chain(right)
 }
 
 const TAB_SCROLL_EPSILON: f32 = 0.01;
@@ -379,73 +441,96 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
         let tab_cursor = if self.dragging { CursorIcon::Grabbing } else { CursorIcon::Default };
         let grip_cursor = if self.dragging { CursorIcon::Grabbing } else { CursorIcon::Grab };
 
+        let contrast = self.glass_mode.and_then(|mode| ContrastFill::over_canvas(base.strip_contrast, mode).map(|strip| (strip, mode)));
+        let active_style = active_paint_r.and_then(|_| prepared.iter().find(|entry| self.items[entry.idx].active)).map(|active| {
+            let state = ctx.interaction_for(&active.hit, self.focus_nodes.get(active.idx).copied()).with(Interaction::SELECTED, true);
+            theme.tab_bar_style(self.class, ctx.tone, state)
+        });
+        let selected = contrast.and_then(|(_, mode)| active_style.and_then(|style| style.selected_contrast).map(|panel| (panel, mode)));
+        if let Some((strip, mode)) = contrast {
+            let corners = [self.radii.0[0], self.radii.0[1]];
+            match selected.zip(active_paint_r) {
+                Some(((panel, _), ar)) => {
+                    let parts = selected_glass_parts(self.rect, corners, ar, top_radius, foot_r);
+                    for (idx, (rect, radii)) in parts.into_iter().enumerate() {
+                        paint_glass_part(ctx, rect, radii, if idx == 0 { strip } else { panel }, mode, self.include_in_backdrops);
+                    }
+                }
+                None => paint_glass_part(ctx, self.rect, strip_radii, strip, mode, self.include_in_backdrops),
+            }
+        }
         ctx.with_clip(self.rect, strip_radii, |ctx| {
-            if let Some(ar) = active_paint_r {
-                let active = prepared.iter().find(|entry| self.items[entry.idx].active).unwrap();
-                let state = ctx.interaction_for(&active.hit, self.focus_nodes.get(active.idx).copied()).with(Interaction::SELECTED, true);
-                let active_style = theme.tab_bar_style(self.class, ctx.tone, state);
-                let active_fill = ctx.transition_fill(active_style.tab_fill, active_style.transition);
+            if let (Some(ar), Some(active_style)) = (active_paint_r, active_style) {
+                let active_fill = ctx.transition_fill(if selected.is_some() { Color::TRANSPARENT } else { active_style.tab_fill }, active_style.transition);
                 let strip_fill = base.strip_fill;
                 let r_top = top_radius.min(ar.width * 0.5).min(self.rect.height).max(0.0);
                 let flush_left = ar.x <= self.rect.x + 0.5;
                 let flush_right = ar.max_x() >= self.rect.max_x() - 0.5;
                 let r_tl = if flush_left { self.radii.0[0].min(ar.width * 0.5) } else { r_top };
                 let r_tr = if flush_right { self.radii.0[1].min(ar.width * 0.5) } else { r_top };
-
-                if ar.x > self.rect.x {
-                    let left_r = Rect::new(
-                        self.rect.x - foot_r,
-                        self.rect.y,
-                        (ar.x - self.rect.x) + foot_r,
-                        self.rect.height,
-                    );
-                    paint_tab_surface(
-                        ctx,
-                        left_r,
-                        Radii::new(0.0, 0.0, foot_r, 0.0),
-                        strip_fill,
-                        self.glass_mode,
-                    );
-                }
-                if ar.max_x() < self.rect.max_x() {
-                    let right_r = Rect::new(
-                        ar.max_x(),
-                        self.rect.y,
-                        (self.rect.max_x() - ar.max_x()) + foot_r,
-                        self.rect.height,
-                    );
-                    paint_tab_surface(
-                        ctx,
-                        right_r,
-                        Radii::new(0.0, 0.0, 0.0, foot_r),
-                        strip_fill,
-                        self.glass_mode,
-                    );
-                }
-                if r_tl > 0.0 && !flush_left {
-                    ConcaveFillet {
-                        rect: Rect::new(ar.x, self.rect.y, r_tl, r_tl),
-                        radii: Radii::new(0.0, 0.0, r_tl, 0.0),
-                        fill: strip_fill,
+                let feet = match selected {
+                    Some(_) => {
+                        ctx.transition_control_value("glass hover", 0.0, None);
+                        [false; 2]
                     }
-                    .draw(ctx);
-                }
-                if r_tr > 0.0 && !flush_right {
-                    ConcaveFillet {
-                        rect: Rect::new(ar.max_x() - r_tr, self.rect.y, r_tr, r_tr),
-                        radii: Radii::new(0.0, 0.0, 0.0, r_tr),
-                        fill: strip_fill,
+                    None => {
+                        if ar.x > self.rect.x {
+                            let left_r = Rect::new(
+                                self.rect.x - foot_r,
+                                self.rect.y,
+                                (ar.x - self.rect.x) + foot_r,
+                                self.rect.height,
+                            );
+                            paint_tab_surface(
+                                ctx,
+                                left_r,
+                                Radii::new(0.0, 0.0, foot_r, 0.0),
+                                strip_fill,
+                                self.glass_mode,
+                            );
+                        }
+                        if ar.max_x() < self.rect.max_x() {
+                            let right_r = Rect::new(
+                                ar.max_x(),
+                                self.rect.y,
+                                (self.rect.max_x() - ar.max_x()) + foot_r,
+                                self.rect.height,
+                            );
+                            paint_tab_surface(
+                                ctx,
+                                right_r,
+                                Radii::new(0.0, 0.0, 0.0, foot_r),
+                                strip_fill,
+                                self.glass_mode,
+                            );
+                        }
+                        if r_tl > 0.0 && !flush_left {
+                            ConcaveFillet {
+                                rect: Rect::new(ar.x, self.rect.y, r_tl, r_tl),
+                                radii: Radii::new(0.0, 0.0, r_tl, 0.0),
+                                fill: strip_fill,
+                            }
+                            .draw(ctx);
+                        }
+                        if r_tr > 0.0 && !flush_right {
+                            ConcaveFillet {
+                                rect: Rect::new(ar.max_x() - r_tr, self.rect.y, r_tr, r_tr),
+                                radii: Radii::new(0.0, 0.0, 0.0, r_tr),
+                                fill: strip_fill,
+                            }
+                            .draw(ctx);
+                        }
+                        paint_tab_surface(
+                            ctx,
+                            ar,
+                            Radii::new(r_tl, r_tr, 0.0, 0.0),
+                            active_fill,
+                            self.glass_mode,
+                        );
+                        [ar.x > self.rect.x, ar.max_x() < self.rect.max_x()].map(|open| open && foot_r > 0.0)
                     }
-                    .draw(ctx);
-                }
-                paint_tab_surface(
-                    ctx,
-                    ar,
-                    Radii::new(r_tl, r_tr, 0.0, 0.0),
-                    active_fill,
-                    self.glass_mode,
-                );
-                if foot_r > 0.0 && ar.x > self.rect.x {
+                };
+                if feet[0] {
                     ConcaveFillet {
                         rect: Rect::new(ar.x - foot_r, self.rect.max_y() - foot_r, foot_r, foot_r),
                         radii: Radii::new(foot_r, 0.0, 0.0, 0.0),
@@ -453,7 +538,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                     }
                     .draw(ctx);
                 }
-                if foot_r > 0.0 && ar.max_x() < self.rect.max_x() {
+                if feet[1] {
                     ConcaveFillet {
                         rect: Rect::new(ar.max_x(), self.rect.max_y() - foot_r, foot_r, foot_r),
                         radii: Radii::new(0.0, foot_r, 0.0, 0.0),
@@ -461,7 +546,7 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                     }
                     .draw(ctx);
                 }
-            } else {
+            } else if contrast.is_none() {
                 paint_tab_surface(ctx, self.rect, strip_radii, base.strip_fill, self.glass_mode);
             }
 
@@ -515,13 +600,31 @@ impl<C: Copy, S: AsRef<str>, I: Copy> DockTabBar<'_, C, S, I> {
                         let state = ctx.interaction_for(&entry.hit, self.focus_nodes.get(entry.idx).copied())
                             .with(Interaction::SELECTED, false);
                         let style = theme.tab_bar_style(self.class, ctx.tone, state);
-                        let tab_fill = ctx.transition_fill(style.tab_fill, style.transition);
+                        let hover_glass = contrast.and(style.tab_contrast);
+                        let tab_fill = ctx.transition_fill(if hover_glass.is_some() { Color::TRANSPARENT } else { style.tab_fill }, style.transition);
+                        let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
+                        let flush_left = entry.idx == 0 && entry.draw_r.x <= self.rect.x + 0.5;
+                        let r_tl = if flush_left { self.radii.0[0].min(entry.draw_r.width * 0.5) } else { r_top };
+                        let bl = f32::from(item.hover_bottom[0]).max(0.0);
+                        let br = f32::from(item.hover_bottom[1]).max(0.0);
+                        if let Some(hover) = hover_glass {
+                            let hovered = state.is_hovered() && !state.is_disabled();
+                            let progress = ctx.transition_control_value("glass hover", f32::from(u8::from(hovered)), style.transition);
+                            if progress > 0.0 {
+                                ctx.with_opacity(progress, |ctx| {
+                                    let face = (entry.draw_r, Radii::new(r_tl, r_top, br, bl));
+                                    for (rect, radii) in std::iter::once(face).chain(hover_feet(entry.draw_r, item.hover_bottom)) {
+                                        ctx.declare(rect)
+                                            .radii(radii)
+                                            .shape(ShapeKind::Squircle)
+                                            .glass(hover.fallback, GlassMode::MovingOwnsBlur)
+                                            .contrast(Some(hover.rule))
+                                            .finish();
+                                    }
+                                });
+                            }
+                        }
                         if tab_fill.0[3] > 0.0 || style.focus_ring.is_some() {
-                            let r_top = top_radius.min(entry.draw_r.width * 0.5).min(self.rect.height);
-                            let flush_left = entry.idx == 0 && entry.draw_r.x <= self.rect.x + 0.5;
-                            let r_tl = if flush_left { self.radii.0[0].min(entry.draw_r.width * 0.5) } else { r_top };
-                            let bl = f32::from(item.hover_bottom[0]).max(0.0);
-                            let br = f32::from(item.hover_bottom[1]).max(0.0);
                             ctx.declare(entry.draw_r)
                                 .radii(Radii::new(r_tl, r_top, br, bl))
                                 .shape(ShapeKind::Squircle)
@@ -762,7 +865,7 @@ mod tests {
             grip_size: [20.0, 24.0],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: Some(Color::rgba(1.0, 1.0, 1.0, 0.65)),
-            glass_mode: Some(GlassMode::StillContentBlur),
+            glass_mode: Some(GlassMode::StillContentBlur), include_in_backdrops: false,
             dragging: false,
             scroll_offset: 0.0,
             items: &items,
@@ -841,6 +944,91 @@ mod tests {
     }
 
     #[test]
+    fn a_contrast_strip_lays_the_selected_tab_and_its_feet_over_one_band() {
+        use crate::style::TabBarStyle;
+        use ctk_scene::{ContrastSide, ContrastStep, DrawCmd, GlassContrast, StepDirection};
+
+        struct ContrastTabs(DefaultTheme);
+        impl TabBarCatalog for ContrastTabs {
+            type Class = DefaultTabBarClass;
+            fn tab_bar_style(&self, class: DefaultTabBarClass, tone: SurfaceTone, state: Interaction) -> TabBarStyle {
+                let rule = |ink| GlassContrast { ink, side: ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, step: None };
+                let panel = GlassContrast { step: Some(ContrastStep { magnitude: 0.16, prefer: StepDirection::AwayFromInk, fixed: true }), ..rule(0.3) };
+                TabBarStyle {
+                    strip_contrast: Some(ContrastFill { rule: rule(0.3), fallback: Color::rgba(0.8, 0.8, 0.8, 1.0) }),
+                    tab_contrast: Some(ContrastFill { rule: rule(0.4), fallback: Color::rgba(0.7, 0.7, 0.7, 1.0) }),
+                    selected_contrast: Some(ContrastFill { rule: panel, fallback: Color::rgba(0.9, 0.9, 0.9, 1.0) }),
+                    ..self.0.tab_bar_style(class, tone, state)
+                }
+            }
+        }
+        let theme = ContrastTabs(DefaultTheme::dark());
+        let strip = theme.tab_bar_style(DefaultTabBarClass::Dock, SurfaceTone::Opaque, Interaction::NONE);
+        let (band, hover, panel) = (strip.strip_contrast.unwrap(), strip.tab_contrast.unwrap(), strip.selected_contrast.unwrap());
+        let item = |label, natural_w, active, hover_bottom| DockTabItem {
+            natural_w, label, icon: "layers-symbolic", icon_size: 16.0, active, show_icon: true, show_name: true,
+            hover_bottom, preview_dx: 0.0, dragged_x_w: None,
+        };
+        let items = [item("Layers", 92.0, true, [0, 0]), item("Color", 84.0, false, [6, 0]), item("Brushes", 88.0, false, [-6, 0])];
+        let paint = |glass_mode, scroll_offset| {
+            let snap = crate::InteractionSnapshot { hovered: Some((0u32, 2u32)), ..crate::InteractionSnapshot::empty() };
+            let mut builder: SubtreeBuilder<u32, u32> = SubtreeBuilder::new([200.0, 36.0], 1.0, false, snap);
+            DockTabBar {
+                class: DefaultTabBarClass::Dock, rect: Rect::new(0.0, 0.0, 200.0, 36.0), radii: Radii::uniform(18.0),
+                top_radius: 18.0, foot_radius: TAB_FOOT_RADIUS, grip_size: [20.0, 24.0],
+                grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
+                grip_color: None, glass_mode: Some(glass_mode), include_in_backdrops: true, dragging: false,
+                scroll_offset, items: &items, focus_nodes: &[],
+            }
+            .paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98u32, 99u32);
+            builder
+        };
+        let glass = |builder: &SubtreeBuilder<u32, u32>| -> Vec<_> {
+            builder.list.commands.iter().filter_map(|cmd| match *cmd {
+                DrawCmd::GlassPanel { rect, radii, mode, contrast, .. } => Some((rect, radii, mode, contrast)),
+                _ => None,
+            }).collect()
+        };
+
+        let still = paint(GlassMode::StillContentBlur, 0.0);
+        let top = Radii::new(18.0, 18.0, 0.0, 0.0);
+        let face = (Rect::new(0.0, 0.0, 92.0, 37.0), top);
+        let foot = (Rect::new(91.0, 30.0, 7.0, 7.0), Radii::new(0.0, -6.0, 0.0, 0.0));
+        let trimmed_band = (Rect::new(18.0, 0.0, 182.0, 36.0), Radii::new(0.0, 18.0, 0.0, 0.0));
+        let backdrops: Vec<_> = still.still_backdrops.iter().map(|b| (b.rect, b.radii, b.contrast)).collect();
+        assert_eq!(backdrops, [
+            (trimmed_band.0, trimmed_band.1, Some(band.rule)),
+            (face.0, face.1, Some(panel.rule)),
+            (foot.0, foot.1, Some(panel.rule)),
+        ], "the band starts inside the flush selected tab, and the tab and its foot reach one unit into their neighbours");
+        assert_eq!(glass(&still)[..3], [
+            (trimmed_band.0, trimmed_band.1, GlassMode::StillContentBlur, Some(band.rule)),
+            (face.0, face.1, GlassMode::StillContentBlur, Some(panel.rule)),
+            (foot.0, foot.1, GlassMode::StillContentBlur, Some(panel.rule)),
+        ]);
+        assert!(glass(&still).iter().any(|g| g.0.x == 176.0 && g.2 == GlassMode::MovingOwnsBlur && g.3 == Some(hover.rule)), "the hovered tab is glass");
+        assert!(glass(&still).iter().any(|g| (g.0, g.1, g.3) == (Rect::new(170.0, 30.0, 7.0, 6.0), Radii::new(-6.0, 0.0, 0.0, 0.0), Some(hover.rule))),
+            "the hovered tab keeps its concave foot");
+        assert!(!still.list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::ConcaveFillet { .. })));
+        assert!(!still.list.commands.iter().any(|cmd| matches!(*cmd, DrawCmd::QuadSdf { rect, fill, .. } if rect.x == 176.0 && fill[3] > 0.0)),
+            "the hover is glass, not a tint");
+
+        let selected_at = |scroll| paint(GlassMode::StillContentBlur, scroll).still_backdrops.iter()
+            .filter(|b| b.contrast == Some(panel.rule)).map(|b| (b.rect, b.radii)).next();
+        assert_eq!(selected_at(1.0), Some((Rect::new(0.0, 0.0, 91.0, 37.0), top)), "a one-unit scroll keeps the selected tab");
+        assert_eq!(selected_at(84.0), None, "a sliver narrower than the strip's corner cannot stay inside it, so the band shows there");
+        assert_eq!(selected_at(74.0), Some((Rect::new(0.0, 0.0, 18.0, 37.0), Radii::new(18.0, 0.0, 0.0, 0.0))),
+            "a partly scrolled selected tab keeps the strip's corner and gives up its own");
+        assert_eq!(selected_glass_parts(Rect::new(0.0, 0.0, 200.0, 36.0), [18.0; 2], Rect::new(0.5, 0.0, 36.0, 36.0), 6.0, 6.0)[1].0,
+            Rect::new(0.0, 0.0, 36.5, 37.0), "a selected tab within half a unit of the strip's end reaches it");
+
+        let elevated = paint(GlassMode::ElevatedBlur, 0.0);
+        assert!(elevated.list.commands.iter().all(|cmd| !matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. })),
+            "glass over other panels keeps the plain strip");
+        assert!(elevated.list.commands.iter().any(|cmd| matches!(*cmd, DrawCmd::QuadSdf { rect, fill, .. } if rect.x == 176.0 && fill[3] > 0.0)));
+    }
+
+    #[test]
     fn sliding_neighbour_paints_only_outside_the_held_tab() {
         let items = [("Properties", 200., None), ("Layers", 76., Some((60., 76.)))]
             .map(|(label, natural_w, dragged_x_w)| DockTabItem {
@@ -854,7 +1042,7 @@ mod tests {
             class: DefaultTabBarClass::Dock, rect: strip, radii: Radii::uniform(18.),
             top_radius: 18., foot_radius: TAB_FOOT_RADIUS, grip_size: [20., 24.],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
-            grip_color: None, glass_mode: None, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[],
+            grip_color: None, glass_mode: None, include_in_backdrops: false, dragging: true, scroll_offset: 0., items: &items, focus_nodes: &[],
         }.paint(&mut PaintCtx::from_builder(&mut builder), &theme, |i| i as u32, 98, 99);
         let xf = ctk_scene::TransformTree::new();
         let visible = |label: &str, x| builder.list.commands.iter().any(|cmd| {
@@ -909,7 +1097,7 @@ mod tests {
             grip_size: [20.0, 24.0],
             grip_icon: DockGripIcon { name: "layer-grip-symbolic", size: 16., offset: 0. },
             grip_color: None,
-            glass_mode: None,
+            glass_mode: None, include_in_backdrops: false,
             dragging: true,
             scroll_offset: 0.0,
             items: &items,

@@ -418,8 +418,8 @@ fn backdrop_to_output(sample: vec4<f32>, flags: u32) -> vec3<f32> {
     return linear_srgb_to_output(backdrop_to_linear_srgb(sample, flags), 1.0).rgb;
 }
 
-fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec2<f32>, p: vec2<f32>) -> vec4<f32> {
-    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.y);
+fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec3<f32>, p: vec2<f32>) -> vec4<f32> {
+    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.y, glass_contrast_limit(rule, options.z));
     return vec4<f32>(dither_8bit_rgb(linear_srgb_to_output(body, 1.0).rgb, p), 1.0);
 }
 
@@ -1069,7 +1069,7 @@ struct VertexOut {
     @location(4) clip_p: vec2<f32>,
     @location(5) @interpolate(flat) clip_packed: vec3<u32>,
     @location(6) @interpolate(flat) contrast: vec4<f32>,
-    @location(7) @interpolate(flat) contrast_options: vec2<f32>,
+    @location(7) @interpolate(flat) contrast_options: vec3<f32>,
 };
 
 const CONTRAST_TAP_STRIDE: f32 = 8.0;
@@ -1081,15 +1081,14 @@ fn backdrop_uv(pixel: vec2<f32>) -> vec2<f32> {
 }
 
 fn contrast_direction(inst: GlassInstance, flags: u32) -> f32 {
-    if inst.contrast.w == 0.0 {
-        return 0.0;
-    }
-    if glass_contrast_always_toward(inst.contrast) {
-        return 1.0;
+    let fixed = glass_contrast_fixed_direction(inst.contrast, inst.contrast_options.z);
+    if fixed != 0.0 || inst.contrast.w == 0.0 {
+        return fixed;
     }
     let size = max(inst.probe.zw, vec2<f32>(1.0));
     let half = size * 0.5;
     let counts = clamp(ceil(size / CONTRAST_TAP_STRIDE), vec2<f32>(1.0), vec2<f32>(16.0, 8.0));
+    let limit = glass_contrast_limit(inst.contrast, inst.contrast_options.w);
     let radii = pnl_radii(inst.probe, inst.radii);
     let is_circle = inst.params.w > 0.5;
     var spread = glass_contrast_spread();
@@ -1103,14 +1102,14 @@ fn contrast_direction(inst: GlassInstance, flags: u32) -> f32 {
             let sample = textureSampleLevel(backdrop_tex, backdrop_sampler, uv, 0.0);
             let lightness = dot(glass_contrast_roots(backdrop_to_linear_srgb(sample, flags)), GLASS_CONTRAST_L);
             let resting = glass_contrast_resting(lightness, inst.contrast);
-            let settled = glass_contrast_settled(resting, inst.contrast);
+            let settled = glass_contrast_settled(resting, inst.contrast, limit);
             if settled != 0.0 {
                 return settled;
             }
-            spread = glass_contrast_include(spread, resting, inst.contrast);
+            spread = glass_contrast_include(spread, resting, inst.contrast, limit);
         }
     }
-    return glass_contrast_direction(spread, inst.contrast);
+    return glass_contrast_direction(spread, inst.contrast, limit);
 }
 
 @vertex
@@ -1162,7 +1161,7 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         shape_local(pixel, inst.clip_rect),
         pack_shape(inst.clip_rect, inst.clip_radii),
         inst.contrast,
-        vec2<f32>(inst.contrast_options.x, direction),
+        vec3<f32>(inst.contrast_options.x, direction, inst.contrast_options.w),
     );
 }
 

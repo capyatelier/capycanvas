@@ -76,39 +76,57 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
 
     fill = (target − (1 − α) · under) / α
 
-- Panel bodies, drawers, connectors and open tiles use the level's surface alpha.
+- Panel bodies, drawers, connectors and open tiles that don't set their own
+  body (below) use the level's surface alpha.
 - Inactive tab strips and toolbars with an open drawer use a lower alpha, so they
   are fainter than the active panel over artwork. They stay darker over the base.
-- The tab strip is cut out under the selected tab and its feet, which use the
-  panel body's fill, so the active tab and its content read as one surface over
-  any backdrop. An open tile on a toolbar uses
-  `α = 1 − (1 − α_panel) / (1 − α_strip)` over the strip. That matches the
-  panel only while the required fill stays within the color range, which light
-  Medium and High exceed.
+- The selected tab and its feet use the panel body's glass, so the active tab
+  and its content read as one surface over any backdrop. An open
+  tile on a toolbar uses `α = 1 − (1 − α_panel) / (1 − α_strip)` over the
+  strip. That matches the panel only while the required fill stays within the
+  color range, which light Medium and High exceed.
 - Selected tools, layers and workspaces are translucent fills over their parent
   surface.
 - Dark themes use about two thirds of the light theme's transparency at each
   level.
-- Title-bar pills, the Zen button and the workspace switcher set their own body
-  from the blurred artwork behind them (`GlassContrast`), so their text stays
-  readable over any artwork:
+- Title-bar pills, round window controls, the Zen button, the workspace
+  switcher, the selected drawing tab, docked panel groups and toolbars (bodies,
+  tab strips, hovered and selected tabs) and collapsed columns set their own
+  body from the blurred artwork behind them (`GlassContrast`), so their text
+  stays readable over any artwork. Drawers and floating panels, which also
+  blur the panels beneath them, drawer bridges, panels while dragged, tool
+  bubbles, the command bar, notices and the phone menu keep plain glass:
   - Each pixel keeps the backdrop's hue. Its OKLab lightness moves just far
     enough from the text's to keep the level's gap: light .21, .32 and .44
     for High, Medium and Low, dark .26, .32 and .40.
   - Chroma fades as the lightness moves, reaching grey after 0.6. Colors
     outside sRGB lose chroma until they fit.
-  - Hover steps a control's whole body toward the text, and the switcher well
-    steps away from it, by fixed amounts that give today's colors over the
-    base. One direction holds for the whole control: it takes the other when
-    its own would pass the .32 floor or the color range at any of up to 16 × 8
-    probes of the blurred artwork under it. Each pixel then clamps its own
-    step to that floor and range, so a dip between probes keeps the floor
-    without reversing the step.
-  - Without a canvas behind them they show the base color, and the switcher
-    shows the tab bar a quarter of the way to the base.
-- The zoom readout and window control discs are filled with the base color, so
-  they stay invisible over the canvas surround in every level. Their per-level
-  alpha is tuned separately from the panels':
+  - Hover steps a title-bar control's whole body toward the text, and the
+    switcher well steps away from it, by fixed amounts that give the hover and
+    tab bar colors over the base. One direction holds for the whole control: it
+    takes the other when its own would pass the .32 floor or the color range at
+    any of up to 16 × 8 probes of the blurred artwork under it. Each pixel then
+    clamps its own step to that floor and range, so a dip between probes keeps
+    the floor without reversing the step.
+  - Panel bodies, selected tabs and their feet, tab strips and hovered panel
+    tabs step by the fixed amount that lands on their color over the base,
+    always in that direction, so they take no probes and repaint only the
+    damaged part.
+  - Hovered and selected panel tabs each stay at least as far from their tab
+    strip as over the base at every lightness behind them, through a floor
+    and a cap on each.
+  - The final blur pass also writes the bodies of the three unprobed rules
+    covering the most glass, and glass samples them like the blur. Other
+    rules compute theirs per pixel.
+  - The strip stops inside a selected tab that is flush with its end, and the
+    tab and its feet reach one unit into the body and each other, so their
+    soft edges never meet. A selected tab scrolled narrower than the strip's
+    corner shows the strip there.
+  - Without a canvas behind them they show the base color, the switcher and
+    tab strips show the tab bar color, and panel bodies the panel color.
+- The zoom readout and window control discs off the title-bar glass are filled
+  with the base color, so they stay invisible over the canvas surround in
+  every level. Their per-level alpha is tuned separately from the panels':
   - Dark alphas match the panel's perceived visibility. That is the mean
     OKLab-lightness deviation from what lies behind, over one third white paper
     and two thirds grey artwork tones.
@@ -118,8 +136,9 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     and Medium weight the white-paper target twice as much, so those chips stay
     as close to the panels on white as High's.
   - Tests re-derive both calibrations from the table.
-- Selected states (document tab, header and workspace selection, selected tools
-  and layers) keep at least 60% of their opaque OKLab color difference from
+- The selected drawing tab uses the panel body's glass. Other selected states
+  (header and workspace selection, selected tools and layers) keep at least
+  60% of their opaque OKLab color difference from
   their parent over white paper and over dark grey. Their alpha rises where
   needed. Some cases cannot reach 60% at any alpha, so they use the best
   achievable.

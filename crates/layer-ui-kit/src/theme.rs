@@ -6,7 +6,7 @@ use ctk::style::defaults::{
 };
 use ctk::{
     AnimProp, Border, BorderTokens, Curve, Transition, BoxShadow, ButtonCatalog, ButtonStyle,
-    CheckboxCatalog, CheckboxStyle, ColorTokens, DialogCatalog, DialogStyle,
+    CheckboxCatalog, CheckboxStyle, ColorTokens, ContrastFill, DialogCatalog, DialogStyle,
     ElevationTokens, FocusRing, GlassSurfaceStyle, IconNames, IconRole, IconTokens, Interaction,
     MenuButtonCatalog, MenuButtonStyle, MenuCatalog, MenuStyle, MotionTokens, RadiusTokens, ReorderCatalog, ReorderStyle,
     ScrollbarCatalog, ScrollbarStyle, SegmentedCatalog, SegmentedStyle, SeparatorCatalog,
@@ -226,6 +226,12 @@ pub const fn color_from_glass(glass: layer_color::GlassColor) -> Color {
     Color(glass.0)
 }
 
+fn opaque_over(glass: layer_color::GlassColor, base: layer_color::HexColor) -> Color {
+    let [r, g, b, _] = color_from_hex(base, 1.0).0;
+    let [r, g, b] = glass.composite([r, g, b]);
+    Color::rgba(r, g, b, 1.0)
+}
+
 pub fn bounds_to_rect(b: Bounds) -> Rect {
     Rect::new(b.x, b.y, b.width.max(0.0), b.height.max(0.0))
 }
@@ -256,34 +262,49 @@ pub struct HeaderGlass {
     pub pill: GlassContrast,
     pub hover: GlassContrast,
     pub switcher: GlassContrast,
+    pub strip: GlassContrast,
+    pub tab_hover: GlassContrast,
+    pub panel: GlassContrast,
     pub hover_fallback: Color,
     pub switcher_fallback: Color,
+    pub panel_fallback: Color,
 }
 
 impl HeaderGlass {
-    fn new(contrast: layer_ui::GlassContrast, surround: Color, tabbar: Color, text: Color) -> Self {
+    fn new(contrast: layer_ui::GlassContrast, surround: Color, [tabbar, panel]: [Color; 2], text: Color) -> Self {
         let pill = GlassContrast {
             ink: contrast.ink,
             side: if contrast.lighter { ContrastSide::Lighter } else { ContrastSide::Darker },
             gap: contrast.gap,
             floor: contrast.floor,
+            headroom: 0.0,
             chroma_falloff: contrast.chroma_falloff,
             step: None,
         };
-        let stepped = |magnitude, prefer| GlassContrast { step: Some(ContrastStep { magnitude, prefer }), ..pill };
+        let stepped = |magnitude, prefer, fixed| GlassContrast { step: Some(ContrastStep { magnitude, prefer, fixed }), ..pill };
+        let panel_prefer = if contrast.panel_toward > 0.0 { StepDirection::TowardInk } else { StepDirection::AwayFromInk };
         Self {
             pill,
-            hover: stepped(contrast.hover, StepDirection::TowardInk),
-            switcher: stepped(contrast.switcher, StepDirection::AwayFromInk),
+            hover: stepped(contrast.hover, StepDirection::TowardInk, false),
+            switcher: stepped(contrast.switcher, StepDirection::AwayFromInk, false),
+            strip: GlassContrast { floor: contrast.strip_floor, headroom: contrast.strip_headroom, ..stepped(contrast.switcher, StepDirection::AwayFromInk, true) },
+            tab_hover: GlassContrast { headroom: contrast.strip_headroom + contrast.hover, ..stepped(contrast.hover, StepDirection::TowardInk, true) },
+            panel: GlassContrast {
+                floor: contrast.panel_floor,
+                headroom: contrast.panel_headroom,
+                step: Some(ContrastStep { magnitude: contrast.panel_toward.abs(), prefer: panel_prefer, fixed: true }),
+                ..pill
+            },
             hover_fallback: alpha_over(surround, text, HEADER_HOVER_TINT),
-            switcher_fallback: ctk::Lerp::lerp(tabbar, surround, 0.25),
+            switcher_fallback: tabbar,
+            panel_fallback: panel,
         }
     }
 
-    fn key(&self) -> [[u32; 4]; 6] {
+    fn key(&self) -> ([[[u32; 4]; 2]; 6], [[u32; 4]; 3]) {
         let bits = |values: [f32; 4]| values.map(f32::to_bits);
-        [bits(self.pill.rule()), bits(self.hover.rule()), bits(self.switcher.rule()),
-            bits([self.pill.chroma_falloff; 4]), bits(self.hover_fallback.0), bits(self.switcher_fallback.0)]
+        ([self.pill, self.hover, self.switcher, self.strip, self.tab_hover, self.panel].map(|rule| [bits(rule.rule()), bits(rule.options())]),
+            [self.hover_fallback, self.switcher_fallback, self.panel_fallback].map(|color| bits(color.0)))
     }
 }
 
@@ -480,7 +501,7 @@ impl CapyPalette {
             card_far_shadow: color_from_glass(palette.lines.settings.card_far_shadow),
             dialog_highlight: color_from_glass(palette.lines.settings.highlight),
             header_glass: palette.glass.contrast.map(|contrast| HeaderGlass::new(
-                contrast, color_from_hex(palette.bg, 1.0), color_from_hex(palette.tabbar, 1.0), color_from_hex(palette.text, 1.0))),
+                contrast, color_from_hex(palette.bg, 1.0), [color_from_hex(palette.tabbar, 1.0), opaque_over(palette.glass.panel, palette.bg)], color_from_hex(palette.text, 1.0))),
             blur_levels: palette.glass.blur.levels,
             blur_offset: palette.glass.blur.offset,
         }
@@ -1260,6 +1281,7 @@ pub enum CapySurface {
     #[default]
     Panel,
     PanelElevated,
+    Overlay,
     HeaderBar,
     HeaderDocumentTab,
     HeaderWorkspaces,
@@ -1404,6 +1426,7 @@ impl CapyTheme {
     pub const fn with_opaque_panels(mut self) -> Self {
         self.palette.surface = self.palette.panel_opaque;
         self.palette.surface_strip = self.palette.tabbar_opaque;
+        self.palette.header_glass = None;
         self.tokens = Self::build_tokens(self.palette, self.metrics);
         self
     }
@@ -2161,16 +2184,25 @@ impl TabBarCatalog for CapyTheme {
                 } else {
                     Color::TRANSPARENT
                 };
+                if let Some(glass) = c.header_glass {
+                    s.strip_contrast = Some(ContrastFill { rule: glass.strip, fallback: glass.switcher_fallback });
+                    s.tab_contrast = Some(ContrastFill { rule: glass.tab_hover, fallback: glass.hover_fallback });
+                    s.selected_contrast = Some(ContrastFill { rule: glass.panel, fallback: glass.panel_fallback });
+                }
                 s.text_color = c.text;
                 s.icon_color = c.text;
                 s.text = m.typography.header;
             }
             CapyTabBar::Document => {
                 let (hov_a, pre_a) = if sel { (0.03, 0.09) } else { (0.07, 0.16) };
-                let base = if sel {
-                    if tone == SurfaceTone::Opaque { c.panel_opaque } else { c.document_tab_glass }
-                } else {
+                s.selected_contrast = c.header_glass.filter(|_| sel && tone == SurfaceTone::Glass)
+                    .map(|glass| ContrastFill { rule: glass.panel, fallback: glass.panel_fallback });
+                let base = if !sel || s.selected_contrast.is_some() {
                     Color::TRANSPARENT
+                } else if tone == SurfaceTone::Opaque {
+                    c.panel_opaque
+                } else {
+                    c.document_tab_glass
                 };
                 s.tab_fill = self.state_tint(base, state, hov_a, pre_a);
                 s.transition = Some(m.motion.tab_state());
@@ -2178,7 +2210,7 @@ impl TabBarCatalog for CapyTheme {
                     s.tab_border = self.high_contrast_border();
                 }
                 s.text_color = c.text;
-                s.text = m.typography.body;
+                s.text = if sel { TypeStyle { weight: 600.0, ..m.typography.body } } else { m.typography.body };
             }
             CapyTabBar::Equal => {
                 s.tab_fill = if sel {
@@ -2412,7 +2444,7 @@ impl WindowControlsCatalog for CapyTheme {
         class: Self::Class,
         button: ctk::WindowControlButton,
         shape: ctk::WindowControlShape,
-        _: SurfaceTone,
+        tone: SurfaceTone,
         state: Interaction,
     ) -> WindowControlsStyle {
         match shape {
@@ -2422,20 +2454,22 @@ impl WindowControlsCatalog for CapyTheme {
         }
         let (m, c) = (&self.metrics, &self.palette);
         let dis = state.contains(Interaction::DISABLED);
+        let on_glass = tone == SurfaceTone::Glass && c.header_glass.is_some() && matches!(class, CapyWindowControl::Standard | CapyWindowControl::Close);
         let disc = match class {
             CapyWindowControl::PhoneClose => ctk::Lerp::lerp(c.surface_subtle, c.text, 0.1),
             CapyWindowControl::Flat => Color::TRANSPARENT,
+            CapyWindowControl::Standard | CapyWindowControl::Close if on_glass => Color::TRANSPARENT,
             CapyWindowControl::Standard | CapyWindowControl::Close => c.surface_subtle,
         };
         let disc_fill = if dis {
             Color::TRANSPARENT
         } else {
-            self.state_tint(disc, state, 0.10, 0.16)
+            self.state_tint(disc, state, if on_glass { 0.0 } else { 0.10 }, 0.16)
         };
 
         WindowControlsStyle {
             disc_fill,
-            disc_border: self.high_contrast_border(),
+            disc_border: if on_glass { Border::NONE } else { self.high_contrast_border() },
             focus_ring: self.focus_ring(state),
             icon_color: if dis { c.secondary_text.with_alpha(0.4) } else { c.text },
             icon_size: m.icon.md,
@@ -2518,6 +2552,8 @@ impl SurfaceCatalog for CapyTheme {
     fn surface_style(&self, class: Self::Class, _: SurfaceTone) -> GlassSurfaceStyle {
         let (m, c) = (&self.metrics, &self.palette);
         let hc_border = self.high_contrast_border();
+        let glass = c.header_glass;
+        let panel = glass.map(|glass| ContrastFill { rule: glass.panel, fallback: glass.panel_fallback });
         let mut s = GlassSurfaceStyle {
             tint: c.surface,
             border: hc_border,
@@ -2526,15 +2562,13 @@ impl SurfaceCatalog for CapyTheme {
             contrast: None,
         };
         match class {
-            CapySurface::Panel | CapySurface::CollapsedColumn | CapySurface::Sheet
-            | CapySurface::BubbleFace => {}
+            CapySurface::Panel | CapySurface::CollapsedColumn => s.contrast = panel,
             CapySurface::PanelElevated => s.shadow = self.shadow(true),
+            CapySurface::Overlay | CapySurface::Sheet | CapySurface::BubbleFace => {}
             CapySurface::HeaderBar | CapySurface::ZenButton => {
                 s.tint = c.surface_subtle;
                 s.shadow = NO_SHADOW;
-                if let Some(glass) = c.header_glass {
-                    (s.tint, s.contrast) = (c.surround, Some(glass.pill));
-                }
+                s.contrast = glass.map(|glass| ContrastFill { rule: glass.pill, fallback: c.surround });
             }
             CapySurface::HeaderDocumentTab => {
                 s.tint = c.document_tab_glass;
@@ -2543,9 +2577,8 @@ impl SurfaceCatalog for CapyTheme {
             CapySurface::HeaderWorkspaces | CapySurface::MenuWorkspaces => {
                 s.tint = c.switcher_glass;
                 s.shadow = NO_SHADOW;
-                if class == CapySurface::HeaderWorkspaces && let Some(glass) = c.header_glass {
-                    (s.tint, s.contrast) = (glass.switcher_fallback, Some(glass.switcher));
-                }
+                s.contrast = glass.filter(|_| class == CapySurface::HeaderWorkspaces)
+                    .map(|glass| ContrastFill { rule: glass.switcher, fallback: glass.switcher_fallback });
             }
             CapySurface::Bridge => {
                 s.shadow = NO_SHADOW;

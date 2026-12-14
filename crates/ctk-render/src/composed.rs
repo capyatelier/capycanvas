@@ -378,7 +378,7 @@ pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> 
     blur_owners(scene)
         .flat_map(|cmd| {
             let bounds = cmd.world_bounds(&scene.transforms);
-            let whole = matches!(cmd, DrawCmd::GlassPanel { contrast: Some(contrast), .. } if contrast.step.is_some());
+            let whole = matches!(cmd, DrawCmd::GlassPanel { contrast: Some(contrast), .. } if contrast.probes());
             damage.iter().map(move |d| match d.intersect(bounds) {
                 hit if whole && !hit.is_empty() => bounds.expand(1.0),
                 hit => hit,

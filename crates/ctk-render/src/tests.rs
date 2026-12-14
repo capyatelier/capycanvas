@@ -2504,8 +2504,8 @@ fn glass_composes_real_p3_samples_in_each_surface_working_space() {
 
 
 fn contrast(ink: f32, side: ctk_scene::ContrastSide, step: Option<(f32, ctk_scene::StepDirection)>) -> ctk_scene::GlassContrast {
-    ctk_scene::GlassContrast { ink, side, gap: 0.32, floor: 0.32, chroma_falloff: 0.6,
-        step: step.map(|(magnitude, prefer)| ctk_scene::ContrastStep { magnitude, prefer }) }
+    ctk_scene::GlassContrast { ink, side, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6,
+        step: step.map(|(magnitude, prefer)| ctk_scene::ContrastStep { magnitude, prefer, fixed: false }) }
 }
 
 fn contrast_panel(rect: Rect, mode: GlassMode, tint: [f32; 4], contrast: ctk_scene::GlassContrast) -> DrawCmd {
@@ -2532,6 +2532,8 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
         ([200, 40, 30], contrast(0.302748, Lighter, Some((0.0438, TowardInk))), [228, 105, 90]),
         ([230, 220, 200], contrast(0.302748, Lighter, Some((0.0438, TowardInk))), [215, 206, 188]),
         ([230, 220, 200], contrast(0.985383, Darker, Some((0.0149, AwayFromInk))), [148, 143, 132]),
+        ([255, 255, 255], ctk_scene::GlassContrast { headroom: 0.0823, step: Some(ctk_scene::ContrastStep { magnitude: 0.1635, prefer: AwayFromInk, fixed: true }), ..light }, [228; 3]),
+        ([255, 255, 255], ctk_scene::GlassContrast { headroom: 0.0823, step: Some(ctk_scene::ContrastStep { magnitude: 0., prefer: AwayFromInk, fixed: true }), ..light }, [228; 3]),
     ] {
         queue.write_texture(blur.as_image_copy(), &[sample[0], sample[1], sample[2], 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
         let mut list = DisplayList::new(Size::new(64., 64.), 1.);
@@ -2539,6 +2541,31 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
         driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
         let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
         assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "{sample:?} under {rule:?}: {got:?}, want {want:?}");
+    }
+}
+
+#[test]
+fn contrast_glass_changes_smoothly_across_a_saturated_ramp() {
+    use ctk_scene::ContrastSide::*;
+    let (device, queue) = headless_device();
+    let extent = [64, 64];
+    let (texture, view) = create_target(&device, extent);
+    let (blur, blur_view, size) = create_backdrop(&device, &queue, [4, 4]);
+    let backdrop = BackdropBinding::new(&blur_view, size, BackdropBinding::IDENTITY_REPROJECTION, crate::BackdropSampleSpace::Srgb);
+    let renderer = UiRenderer::new(&device, &queue, wgpu::TextureFormat::Rgba8Unorm, SurfaceColorSpace::Srgb, None);
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+    let mut previous: Option<(u8, [u8; 4])> = None;
+    for blue in 200..=255u8 {
+        queue.write_texture(blur.as_image_copy(), &[195, 0, blue, 255], wgpu::TexelCopyBufferLayout::default(), blur.size());
+        let mut list = DisplayList::new(Size::new(64., 64.), 1.);
+        list.push(contrast_panel(Rect::new(0., 0., 64., 64.), GlassMode::MovingOwnsBlur, [0.5, 0.5, 0.5, 1.], contrast(0.302748, Lighter, None)));
+        driver.render(&device, &queue, &view, extent, 0, Some(backdrop), Some(&empty_tx(list, ClipTree::new())));
+        let got = px_at(&readback_rgba8(&device, &queue, &texture, extent), extent[0], 32, 32);
+        if let Some((before, last)) = previous {
+            let jump = got.iter().zip(last).map(|(g, l)| g.abs_diff(l)).max().unwrap();
+            assert!(jump <= 4, "blue {before} → {blue}: {last:?} → {got:?}");
+        }
+        previous = Some((blue, got));
     }
 }
 
@@ -3828,7 +3855,7 @@ fn a_canvas_change_redraws_only_the_moving_glass_it_reaches() {
 #[test]
 fn a_canvas_change_redraws_stepped_glass_whole_and_lists_still_contrast_fallbacks() {
     let rule = contrast(0.302748, ctk_scene::ContrastSide::Lighter, None);
-    let stepped = ctk_scene::GlassContrast { step: Some(ctk_scene::ContrastStep { magnitude: 0.0438, prefer: ctk_scene::StepDirection::TowardInk }), ..rule };
+    let stepped = ctk_scene::GlassContrast { step: Some(ctk_scene::ContrastStep { magnitude: 0.0438, prefer: ctk_scene::StepDirection::TowardInk, fixed: false }), ..rule };
     let mut list = DisplayList::new(Size::new(600.0, 400.0), 2.0);
     list.push(contrast_panel(Rect::new(80.0, 60.0, 200.0, 220.0), GlassMode::MovingOwnsBlur, [0.2, 0.2, 0.2, 0.5], stepped));
     list.push(contrast_panel(Rect::new(400.0, 60.0, 150.0, 150.0), GlassMode::StillContentBlur, [0.9, 0.9, 0.9, 1.0], rule));

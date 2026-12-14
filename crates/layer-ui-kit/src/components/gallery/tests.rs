@@ -1811,11 +1811,8 @@ fn gallery_and_paint_view_put_the_capy_and_window_controls_at_the_same_rects_wit
                     continue;
                 }
                 controls += 1;
-                let (ours, theirs) = (drawn_within(&gallery_scene.list.commands, *rect), drawn_within(&paint.list.commands, paint_rect));
-                let theirs = match hover {
-                    Some(button) if *part == GalleryPart::WindowControl(button) => theirs,
-                    _ => theirs.into_iter().filter(|cmd| !cmd.starts_with("disc")).collect(),
-                };
+                let [ours, theirs] = [&gallery_scene.list.commands, &paint.list.commands].map(|cmds| drawn_within(cmds, *rect)
+                    .into_iter().filter(|cmd| !cmd.starts_with("disc")).collect::<Vec<_>>());
                 assert!(!ours.is_empty(), "{case}: {part:?} draws nothing");
                 assert_eq!(ours, theirs, "{case}: {part:?}");
             }

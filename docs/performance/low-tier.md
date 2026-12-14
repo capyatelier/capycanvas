@@ -3473,6 +3473,22 @@ miss 60 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/sol/android-bench-f/` and
 `/mnt/localssd/titlebar-glass/sol/android-bench-f-stroke/`.
 
+## Panel contrast glass
+
+Measured 2026-12-13 on TCL TAB 11 Gen 2: control `8ba6f63688` → candidate: this change
+on `8ba6f63688`, dev-perf APKs, ABBA with three 6-second gestures per block,
+thermal status 0. Medium transparency, light theme, tier photo at Fit,
+Navigator closed. Rates are medians of six gestures per build; p99 is the worst
+gesture.
+
+| Row | Presented fps, control → candidate | p99 ms, control → candidate |
+| --- | ---: | ---: |
+| Pan | 59.56 → 59.56 | 16 → 16 |
+| Pinch | 58.65 → 58.65 | 16 → 16 |
+
+Pan and pinch miss 60 fps on both builds. Raw runs:
+`/mnt/localssd/titlebar-glass/r2/sol-final/part-c/`.
+
 ## Color Balance as per-channel Levels
 
 Measured 2026-12-13 on TCL TAB 11 Gen 2 with the brush benchmark from

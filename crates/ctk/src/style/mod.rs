@@ -455,6 +455,16 @@ pub struct TabBarStyle {
     pub pad_x: f32, pub icon_gap: f32, pub grip_dot_color: Color, pub grip_dot_radius: f32,
     pub grip_dot_spacing: f32, pub grip_min_width: f32, pub min_tab_width: f32, pub min_text_width: f32,
     pub focus_ring: Option<FocusRing>, pub transition: Option<Transition>,
+    pub strip_contrast: Option<ContrastFill>, pub tab_contrast: Option<ContrastFill>, pub selected_contrast: Option<ContrastFill>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ContrastFill { pub rule: ctk_scene::GlassContrast, pub fallback: Color }
+
+impl ContrastFill {
+    pub fn over_canvas(contrast: Option<Self>, mode: ctk_scene::GlassMode) -> Option<Self> {
+        contrast.filter(|_| matches!(mode, ctk_scene::GlassMode::StillContentBlur | ctk_scene::GlassMode::MovingOwnsBlur))
+    }
 }
 
 pub trait TabBarCatalog {
@@ -587,7 +597,7 @@ pub trait WindowControlsCatalog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassSurfaceStyle { pub tint: Color, pub border: Border, pub shadow: Shadow, pub radius: f32, pub contrast: Option<ctk_scene::GlassContrast> }
+pub struct GlassSurfaceStyle { pub tint: Color, pub border: Border, pub shadow: Shadow, pub radius: f32, pub contrast: Option<ContrastFill> }
 
 pub trait SurfaceCatalog {
     type Class: Copy + Default;

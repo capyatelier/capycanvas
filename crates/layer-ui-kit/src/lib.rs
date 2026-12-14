@@ -427,8 +427,10 @@ mod tests {
             assert!(hc_panel.border.width > 0.0);
 
             let header = theme.surface_style(CapySurface::HeaderBar, SurfaceTone::Glass);
-            assert_eq!(header.tint, theme.palette.surround);
-            assert!(header.contrast.is_some_and(|contrast| contrast.step.is_none()));
+            assert!(header.contrast.is_some_and(|contrast| contrast.fallback == theme.palette.surround && contrast.rule.step.is_none()));
+            assert!(panel.contrast.is_some_and(|contrast| contrast.rule.step.is_some_and(|step| step.fixed) && !contrast.rule.probes()),
+                "panel bodies step in one fixed direction without probing");
+            assert_eq!(theme.surface_style(CapySurface::Overlay, SurfaceTone::Glass).contrast, None);
             assert_eq!(header.border.width, 0.0);
 
             let slider = theme.slider_style(CapySlider::Labeled, SurfaceTone::Opaque, Interaction::NONE);
@@ -458,7 +460,12 @@ mod tests {
         let solid_doc = light.tab_bar_style(CapyTabBar::Document, SurfaceTone::Opaque, Interaction::SELECTED);
         let glass_doc = light.tab_bar_style(CapyTabBar::Document, SurfaceTone::Glass, Interaction::SELECTED);
         assert_eq!(solid_doc.tab_fill, light.palette.panel_opaque);
-        assert_eq!(glass_doc.tab_fill, light.palette.document_tab_glass);
+        let header_glass = light.palette.header_glass.unwrap();
+        assert_eq!((glass_doc.tab_fill, glass_doc.selected_contrast.map(|fill| fill.rule)), (Color::TRANSPARENT, Some(header_glass.panel)));
+        assert_eq!(glass_doc.text.weight, 600.0, "the selected drawing tab is told apart by its semibold title too");
+        let strip = |theme: &CapyTheme| theme.tab_bar_style(CapyTabBar::Dock, SurfaceTone::Opaque, Interaction::NONE).strip_contrast;
+        assert!(strip(&light).is_some());
+        assert_eq!(strip(&light.with_opaque_panels()), None, "opaque panels keep a plain tab strip");
     }
 
     #[test]

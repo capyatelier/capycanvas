@@ -182,6 +182,11 @@ fn surface(d: &Ctx, class: CapySurface) -> ctk::style::GlassSurfaceStyle {
     d.theme.surface_style(class, SurfaceTone::Glass)
 }
 
+fn without_backdrop(d: &Ctx, class: CapySurface) -> ctk_scene::Color {
+    let style = surface(d, class);
+    style.contrast.map_or(style.tint, |fill| fill.fallback)
+}
+
 fn surfaces() -> Vec<Row> {
     use CapySurface::*;
     vec![
@@ -191,12 +196,12 @@ fn surfaces() -> Vec<Row> {
         row!("surface.panel.shadow.offset", ".dock-panel box-shadow 0 2px", |_d| n(2.0), |d| n(surface(d, Panel).shadow.offset[1])),
         row!("surface.panel.shadow.alpha", ".dock-panel box-shadow alpha(black,.16)", |_d| n(0.16), |d| n(surface(d, Panel).shadow.color.0[3])),
         row!("surface.panel.border", ".dock-panel has no border", |_d| n(0.0), |d| n(surface(d, Panel).border.width)),
-        row!("surface.headerbar.tint", ".window-bar .header-bar glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(surface(d, HeaderBar).tint)),
+        row!("surface.headerbar.tint", ".window-bar .header-bar glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(without_backdrop(d, HeaderBar))),
         row!("surface.headerbar.shadow", ".window-bar .header-bar no shadow", |_d| n(0.0), |d| n(surface(d, HeaderBar).shadow.blur_radius)),
         row!("surface.headerbar.radius", ".window-bar .header-bar border-radius var(--header-radius) 18*fit", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, HeaderBar).radius, ShapeKind::Squircle))),
         row!("surface.headerdocumenttab.tint", "window.glass .document-tab.selected background var(--glass-document-tab)", |d| c(d.glass(d.pal.glass.document_tab)), |d| c(surface(d, HeaderDocumentTab).tint)),
-        row!("surface.headerworkspaces.tint", ".window-bar .workspace-switcher glass steps away from the text; without a backdrop it shows the tab bar a quarter of the way to the window background", |d| c(ctk::Lerp::lerp(d.hex(d.pal.tabbar), d.hex(d.pal.bg), 0.25)), |d| c(surface(d, HeaderWorkspaces).tint)),
-        row!("surface.zenbutton.tint", ".zen-capy glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(surface(d, ZenButton).tint)),
+        row!("surface.headerworkspaces.tint", ".window-bar .workspace-switcher glass steps away from the text; without a backdrop it shows the tab bar", |d| c(d.hex(d.pal.tabbar)), |d| c(without_backdrop(d, HeaderWorkspaces))),
+        row!("surface.zenbutton.tint", ".zen-capy glass sets its own body; without a backdrop it shows the window background", |d| c(d.hex(d.pal.bg)), |d| c(without_backdrop(d, ZenButton))),
         row!("surface.zenbutton.radius", ".zen-capy border-radius var(--header-radius)", |_d| n(18.0 * CORNER_FIT), |d| n(eff(surface(d, ZenButton).radius, ShapeKind::Squircle))),
         row!("surface.collapsedcolumn.tint", "window.glass .dock-panel.collapsed-column background var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, CollapsedColumn).tint)),
         row!("surface.bubbleface.tint", "window.glass .tool-bubble background-color var(--glass-panel)", |d| c(d.glass(d.pal.glass.panel)), |d| c(surface(d, BubbleFace).tint)),
@@ -210,6 +215,11 @@ fn surfaces() -> Vec<Row> {
 
 fn tab(d: &Ctx, class: CapyTabBar, state: Interaction) -> ctk::style::TabBarStyle {
     d.theme.tab_bar_style(class, SurfaceTone::Glass, state)
+}
+
+fn selected_document_tab(d: &Ctx, state: Interaction) -> ctk_scene::Color {
+    let style = tab(d, CapyTabBar::Document, SEL | state);
+    if style.selected_contrast.is_some() { d.over(d.theme.palette.document_tab_glass, style.tab_fill) } else { style.tab_fill }
 }
 
 fn tabs() -> Vec<Row> {
@@ -226,9 +236,9 @@ fn tabs() -> Vec<Row> {
         row!("tab.document.rest.fill", ".document-tab background-color transparent", |_d| c(ctk_scene::Color::TRANSPARENT), |d| c(tab(d, Document, REST).tab_fill)),
         row!("tab.document.hover.fill", ".document-tab.hovered image(alpha(currentColor,.07))", |d| c(d.text().with_alpha(0.07)), |d| c(tab(d, Document, HOVER).tab_fill)),
         row!("tab.document.active.fill", ".document-tab:active image(alpha(currentColor,.16))", |d| c(d.text().with_alpha(0.16)), |d| c(tab(d, Document, PRESS).tab_fill)),
-        row!("tab.document.selected.fill", "window.glass .document-tab.selected background-color var(--glass-document-tab)", |d| c(d.glass(d.pal.glass.document_tab)), |d| c(tab(d, Document, SEL).tab_fill)),
-        row!("tab.document.selected.hover.fill", ".document-tab.selected.hovered image(alpha(currentColor,.03))", |d| c(d.over(d.glass(d.pal.glass.document_tab), d.text().with_alpha(0.03))), |d| c(tab(d, Document, SEL | HOVER).tab_fill)),
-        row!("tab.document.selected.active.fill", ".document-tab.selected:active image(alpha(currentColor,.09))", |d| c(d.over(d.glass(d.pal.glass.document_tab), d.text().with_alpha(0.09))), |d| c(tab(d, Document, SEL | PRESS).tab_fill)),
+        row!("tab.document.selected.fill", "window.glass .document-tab.selected background-color var(--glass-document-tab)", |d| c(d.glass(d.pal.glass.document_tab)), |d| c(selected_document_tab(d, REST))),
+        row!("tab.document.selected.hover.fill", ".document-tab.selected.hovered image(alpha(currentColor,.03))", |d| c(d.over(d.glass(d.pal.glass.document_tab), d.text().with_alpha(0.03))), |d| c(selected_document_tab(d, HOVER))),
+        row!("tab.document.selected.active.fill", ".document-tab.selected:active image(alpha(currentColor,.09))", |d| c(d.over(d.glass(d.pal.glass.document_tab), d.text().with_alpha(0.09))), |d| c(selected_document_tab(d, PRESS))),
         row!("tab.document.text.weight", ".document-tab button.document-tab-select font-weight normal", |_d| n(400.0), |d| n(tab(d, Document, REST).text.weight)),
         row!("tab.document.focus.width", ".document-tab:focus-within:focus-visible outline 2px", |_d| n(2.0), |d| n(tab(d, Document, Interaction::FOCUS_VISIBLE).focus_ring.map_or(0.0, |r| r.width))),
         row!("tab.document.focus.opacity", ".document-tab:focus-within:focus-visible outline alpha(accent,.5)", |_d| n(0.5), |d| n(tab(d, Document, Interaction::FOCUS_VISIBLE).focus_ring.map_or(0.0, |r| r.color.0[3]))),

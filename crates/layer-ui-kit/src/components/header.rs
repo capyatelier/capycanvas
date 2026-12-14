@@ -13,7 +13,7 @@ use ctk::{
     WindowControlButton, WindowControlOrder, WINDOW_CONTROL_SPACING,
 };
 use ctk_scene::{
-    Color, Edges, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
+    Color, Edges, GlassMode, PolylineVertex, Radii, Rect, ShapeKind, TextAlign, TextMeasureRequest,
     TextStyle, TextTruncate,
 };
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
@@ -212,13 +212,12 @@ pub fn paint_zen_button<T, O>(
     let radii = Radii::uniform(rect.width.min(rect.height) * 0.5);
     let surface = theme.surface_style(CapySurface::ZenButton, ctx.tone);
     if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, radii, btn_style.shape, surface.contrast);
+        ctx.push_still_backdrop(rect, radii, btn_style.shape, ctk::ContrastFill::over_canvas(surface.contrast, glass.mode).map(|fill| fill.rule));
     }
     ctx.declare(rect)
         .shape(btn_style.shape)
         .radii(radii)
-        .glass(surface.tint, glass.mode)
-        .contrast(surface.contrast)
+        .glass_or_contrast(surface.tint, surface.contrast, glass.mode)
         .border(surface.border)
         .finish();
     let overlay_target = theme.state_tint(Color::TRANSPARENT, state, header_hover_tint(theme), 0.16);
@@ -519,6 +518,8 @@ pub struct DocumentTabsSpec<'a> {
     pub compact: bool,
     pub fallback_title: &'a str,
     pub drag: Option<DocumentTabDragVisual<'a>>,
+    pub glass: GlassState,
+    pub dim: f32,
 }
 
 pub fn format_single_document_title(entry: Option<&layer_ui::DocumentTab>, fallback: &str) -> String {
@@ -566,31 +567,33 @@ pub fn paint_document_tabs<T, O>(
         let content = Rect::new(rect.x + pad_x, rect.y + pad_y, (rect.width - 2.0 * pad_x).max(0.0), (rect.height - 2.0 * pad_y).max(0.0));
         let tw = content.width.max(16.0);
         let th = style.line_height;
-        ctx.declare(Rect::new(content.x, content.y + (content.height - th) * 0.5, tw, th))
+        ctx.with_opacity(spec.dim, |ctx| ctx.declare(Rect::new(content.x, content.y + (content.height - th) * 0.5, tw, th))
             .text(single_title, style, c.text, TextAlign::Center)
             .text_truncate(TextTruncate::Ellipsis)
             .max_lines(Some(1))
-            .finish();
+            .finish());
         return;
     }
     if spec.compact {
-        let active_idx = spec.tabs.iter().position(|t| t.active).unwrap_or(0);
-        let active = &spec.tabs[active_idx];
-        let (st, _) = tab_state(ctx, active_idx, rect, None);
-        let style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, st.with(Interaction::SELECTED, false));
-        let fill = ctx.transition_fill(style.tab_fill, style.transition);
-        ctx.declare(rect).radius(pill_r).fill(fill).focus_ring(style.focus_ring).finish();
-        let label = if active.modified { format!("• {}", active.title) } else { active.title.to_owned() };
-        let chev = m.icon.chevron;
-        let chev_r = Rect::new(rect.max_x() - m.spacing.xl - chev, rect.y + (rect.height - chev) * 0.5, chev, chev);
-        let tw = (chev_r.x - rect.x - m.spacing.xl - m.spacing.sm).max(12.0);
-        let th = m.typography.body.line_height;
-        ctx.declare(Rect::new(rect.x + m.spacing.xl, rect.y + (rect.height - th) * 0.5, tw, th))
-            .text(label, m.typography.body, c.text, TextAlign::Center)
-            .text_truncate(TextTruncate::Ellipsis)
-            .max_lines(Some(1))
-            .finish();
-        ctx.declare(chev_r).icon(m.icons.dropdown_arrow, c.text, Some(chev)).finish();
+        ctx.with_opacity(spec.dim, |ctx| {
+            let active_idx = spec.tabs.iter().position(|t| t.active).unwrap_or(0);
+            let active = &spec.tabs[active_idx];
+            let (st, _) = tab_state(ctx, active_idx, rect, None);
+            let style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, st.with(Interaction::SELECTED, false));
+            let fill = ctx.transition_fill(style.tab_fill, style.transition);
+            ctx.declare(rect).radius(pill_r).fill(fill).focus_ring(style.focus_ring).finish();
+            let label = if active.modified { format!("• {}", active.title) } else { active.title.to_owned() };
+            let chev = m.icon.chevron;
+            let chev_r = Rect::new(rect.max_x() - m.spacing.xl - chev, rect.y + (rect.height - chev) * 0.5, chev, chev);
+            let tw = (chev_r.x - rect.x - m.spacing.xl - m.spacing.sm).max(12.0);
+            let th = m.typography.body.line_height;
+            ctx.declare(Rect::new(rect.x + m.spacing.xl, rect.y + (rect.height - th) * 0.5, tw, th))
+                .text(label, m.typography.body, c.text, TextAlign::Center)
+                .text_truncate(TextTruncate::Ellipsis)
+                .max_lines(Some(1))
+                .finish();
+            ctx.declare(chev_r).icon(m.icons.dropdown_arrow, c.text, Some(chev)).finish();
+        });
         return;
     }
 
@@ -619,9 +622,9 @@ pub fn paint_document_tabs<T, O>(
     for idx in 0..count.saturating_sub(1) {
         if tab_is_idle(idx) && tab_is_idle(idx + 1) {
             let div_x = (resolved[idx].0.max_x() + resolved[idx + 1].0.x) * 0.5 - 0.5;
-            ctx.declare(Rect::new(div_x, divider_y, 1.0, divider_h))
+            ctx.with_opacity(spec.dim, |ctx| ctx.declare(Rect::new(div_x, divider_y, 1.0, divider_h))
                 .fill(c.text.with_alpha(c.text.0[3] * TAB_DIVIDER_ALPHA))
-                .finish();
+                .finish());
         }
     }
 
@@ -629,32 +632,42 @@ pub fn paint_document_tabs<T, O>(
         let tab = &spec.tabs[idx];
         let (_, state, close_state) = resolved[idx];
         let tab_style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, state);
-        let fill = tab_style.tab_fill;
-        ctx.declare(draw_rect).radius(pill_r).fill(fill).focus_ring(tab_style.focus_ring).finish();
-        let close_r = document_tab_close_rect(draw_rect);
-        let select_right = close_r.map_or(draw_rect.max_x(), |cr| cr.x);
-        let text_w = (select_right - draw_rect.x - 2.0 * m.header_tab_select_pad).max(16.0);
-        let th = m.typography.body.line_height;
-        let title = if tab.modified { format!("• {}", tab.title) } else { tab.title.to_owned() };
-        ctx.declare(Rect::new(
-            draw_rect.x + m.header_tab_select_pad,
-            draw_rect.y + (draw_rect.height - th) * 0.5,
-            text_w,
-            th,
-        ))
-        .text(title, m.typography.body, tab_style.text_color, TextAlign::Center)
-        .text_truncate(TextTruncate::Ellipsis)
-        .max_lines(Some(1))
-        .finish();
-
-        if let Some(cr) = close_r {
-            let close_fill_target = theme.state_tint(Color::TRANSPARENT, close_state, 0.10, 0.16);
-            let close_style = theme.button_style(CapyButton::Header, ctx.tone, close_state);
-            ctx.declare(cr).shape(close_style.shape).radius(cr.width * 0.5).fill(close_fill_target).focus_ring(close_style.focus_ring).finish();
-            ctx.declare(cr)
-                .icon(m.icons.window_close, c.text, Some(TAB_CLOSE_ICON_SIZE))
-                .finish();
+        if tab_style.selected_contrast.is_some() {
+            let dragged = drag_src == Some(idx);
+            let mode = if dragged { GlassMode::MovingOwnsBlur } else { spec.glass.mode };
+            let radii = Radii::uniform(pill_r);
+            if spec.glass.include_in_backdrops && !dragged && let Some(fill) = ctk::ContrastFill::over_canvas(tab_style.selected_contrast, mode) {
+                ctx.push_still_backdrop(draw_rect, radii, ShapeKind::Squircle, Some(fill.rule));
+            }
+            ctx.declare(draw_rect).radii(radii).glass_or_contrast(c.document_tab_glass, tab_style.selected_contrast, mode).finish();
         }
+        ctx.with_opacity(spec.dim, |ctx| {
+            ctx.declare(draw_rect).radius(pill_r).fill(tab_style.tab_fill).focus_ring(tab_style.focus_ring).finish();
+            let close_r = document_tab_close_rect(draw_rect);
+            let select_right = close_r.map_or(draw_rect.max_x(), |cr| cr.x);
+            let text_w = (select_right - draw_rect.x - 2.0 * m.header_tab_select_pad).max(16.0);
+            let th = tab_style.text.line_height;
+            let title = if tab.modified { format!("• {}", tab.title) } else { tab.title.to_owned() };
+            ctx.declare(Rect::new(
+                draw_rect.x + m.header_tab_select_pad,
+                draw_rect.y + (draw_rect.height - th) * 0.5,
+                text_w,
+                th,
+            ))
+            .text(title, tab_style.text, tab_style.text_color, TextAlign::Center)
+            .text_truncate(TextTruncate::Ellipsis)
+            .max_lines(Some(1))
+            .finish();
+
+            if let Some(cr) = close_r {
+                let close_fill_target = theme.state_tint(Color::TRANSPARENT, close_state, 0.10, 0.16);
+                let close_style = theme.button_style(CapyButton::Header, ctx.tone, close_state);
+                ctx.declare(cr).shape(close_style.shape).radius(cr.width * 0.5).fill(close_fill_target).focus_ring(close_style.focus_ring).finish();
+                ctx.declare(cr)
+                    .icon(m.icons.window_close, c.text, Some(TAB_CLOSE_ICON_SIZE))
+                    .finish();
+            }
+        });
     };
 
     let paint_order = |ctx: &mut PaintCtx<'_, T, O>| {
@@ -984,7 +997,7 @@ pub fn paint_canvas_action_bar<T, O>(
         return;
     }
     let (m, c) = (&theme.metrics, &theme.palette);
-    let panel_style = theme.surface_style(CapySurface::Panel, ctx.tone);
+    let panel_style = theme.surface_style(CapySurface::Overlay, ctx.tone);
     ctx.glass_surface(
         bar_rect,
         Radii::uniform(m.radius.surface),
@@ -1103,7 +1116,7 @@ pub struct NoticeLayout {
 impl NoticeLayout {
     fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, glass: GlassState, message: &str, error: bool) {
         let (m, c) = (&theme.metrics, &theme.palette);
-        let mut surface = theme.surface_style(CapySurface::Panel, ctx.tone);
+        let mut surface = theme.surface_style(CapySurface::Overlay, ctx.tone);
         if error { surface.border = Border::new(c.error.with_alpha(0.45), m.border.standard); }
         ctx.glass_surface(self.rect, Radii::uniform(m.radius.surface), ShapeKind::Squircle, surface, glass.mode, glass.include_in_backdrops);
         if error { ctx.declare(self.rect).radius(m.radius.surface).fill(c.destructive_fill).finish(); }
@@ -1362,7 +1375,7 @@ mod tests {
             assert!(width > 280.0, "the shared header allocator, not an intrinsic width clamp, handles long titles");
             let rect = Rect::new(100.0, 6.0, width, HeaderSize::Small.tile());
             let cmds = capture_cmds([1200.0, 600.0], |ctx| {
-                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, gap: HeaderSize::Small.gap(), tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None },
+                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, gap: HeaderSize::Small.gap(), tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
                     |_, _, _, _| (Interaction::default(), Interaction::default()));
             });
             let run = cmds.iter().find_map(|command| match command {
@@ -1557,7 +1570,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, gap: 0.0, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None },
+                &DocumentTabsSpec { rect, gap: 0.0, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
                 |_, _, _, _| (Interaction::default(), Interaction::default()),
             );
         });
@@ -1578,7 +1591,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
+                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
                 |_, _, tab_r, close_r| {
                     tab_rects.push(tab_r);
                     if close_r.is_some() {
@@ -1607,7 +1620,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None },
+                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
                 |_, idx, _, _| {
                     let st = if idx == 1 { Interaction::HOVER } else { Interaction::default() };
                     (st, Interaction::default())

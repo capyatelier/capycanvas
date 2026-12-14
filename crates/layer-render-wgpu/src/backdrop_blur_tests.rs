@@ -8,6 +8,7 @@ use layer_render::{FramePacket, ViewState};
 const FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rgba8Unorm;
 impl BackdropBlur {
     pub(crate) fn new(device: &crate::PipelineDevice, format: wgpu::TextureFormat) -> Self { Self::from_recipes(device, format, &Recipes::new(device, format, crate::SdrSurfaceColor::Srgb)) }
+    fn interiors(&self) -> &[(PixelRect, Option<usize>)] { &self.interiors }
 }
 
 fn texture(r: &WgpuRasterizer, size: [u32; 2]) -> wgpu::Texture {
@@ -45,6 +46,8 @@ fn present(r: &WgpuRasterizer, presenter: &mut ViewportPresenter, surface: &wgpu
 fn region(bounds: [f32; 4], radii: [f32; 4]) -> BackdropRegion {
     BackdropRegion { bounds, radii, shape: BackdropRegion::SQUIRCLE, ..Default::default() }
 }
+
+const PROBED: [f32; 4] = [0.6, 1., 0., 0.];
 
 #[test]
 fn glass_blurs_only_inside_rounded_regions() {
@@ -238,8 +241,8 @@ fn opaque_contrast_pills_skip_the_artwork_under_their_straight_band() {
     let r=WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     let mut blur=BackdropBlur::new(&r.device,FORMAT);
     pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
-    let pill=region([16.,8.,160.,48.],[24.;4]).with_contrast(LIGHT,0.6);
-    blur.set_regions(&[pill,region([200.,8.,48.,48.],[24.;4]).with_contrast(LIGHT,0.6),pill.with_strength(0.5)]);
+    let pill=region([16.,8.,160.,48.],[24.;4]).with_contrast(LIGHT, PROBED);
+    blur.set_regions(&[pill,region([200.,8.,48.,48.],[24.;4]).with_contrast(LIGHT, PROBED),pill.with_strength(0.5)]);
     let mut encoder=r.device().create_command_encoder(&Default::default());
     let mut uploads=crate::Uploads::new(&r.device,4096);
     blur.encode(&r,&mut encoder,&mut uploads,[256,128],0,layer_core::Affine::IDENTITY,false,None,|_|{},None,&mut Vec::new()).unwrap();
@@ -255,7 +258,7 @@ fn a_round_contrast_pill_shows_its_body_across_the_band_that_skips_the_artwork()
     let surface = texture(&r, size);
     let surround = [200u8, 40, 30].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
     let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-    presenter.set_backdrop(&r, &[region([8., 8., 112., 48.], [24.; 4]).with_contrast(LIGHT, 0.6)], Default::default(), false);
+    presenter.set_backdrop(&r, &[region([8., 8., 112., 48.], [24.; 4]).with_contrast(LIGHT, PROBED)], Default::default(), false);
     pollster::block_on(presenter.prepare(&r)).unwrap();
     presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
     let bytes = crate::layer_tests::page_bytes(&r, &surface);
@@ -266,23 +269,27 @@ fn a_round_contrast_pill_shows_its_body_across_the_band_that_skips_the_artwork()
 }
 
 #[test]
-fn a_contrast_pill_moved_over_a_window_corner_keeps_its_alpha_on_a_retained_target() {
+fn glass_moved_over_a_window_corner_keeps_its_alpha_on_a_retained_target() {
     let size = [128, 64];
     let r = document(size);
-    let corner = |retention| {
+    let corner = |retention, contrast: bool| {
         let surface = texture(&r, size);
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
         presenter.set_target_retention(retention);
         presenter.set_corner_radius(12.);
         let mut bytes = Vec::new();
-        for bounds in [[8., 8., 112., 48.], [-24., 0., 112., 48.]] {
-            presenter.set_backdrop(&r, &[region(bounds, [24.; 4]).with_contrast(LIGHT, 0.6)], Default::default(), false);
+        for (frame, bounds) in [[8., 8., 112., 48.], [-24., 0., 112., 48.]].into_iter().enumerate() {
+            let pill = region(bounds, [24.; 4]);
+            let regions = [if contrast { pill.with_contrast(LIGHT, PROBED) } else { pill }, region([0., 0., 32., 32.], [2.; 4])];
+            presenter.set_backdrop(&r, &regions[..=frame], Default::default(), false);
             bytes = present(&r, &mut presenter, &surface, 0.);
         }
         bytes[((2 * size[0] + 4) * 4) as usize..][..4].to_vec()
     };
-    let (kept, fresh) = (corner(crate::TargetRetention::Kept), corner(crate::TargetRetention::Discarded));
-    assert!(kept.iter().zip(&fresh).all(|(k, f)| k.abs_diff(*f) <= 1), "kept {kept:?}, fresh {fresh:?}");
+    for contrast in [false, true] {
+        let (kept, fresh) = (corner(crate::TargetRetention::Kept, contrast), corner(crate::TargetRetention::Discarded, contrast));
+        assert!(kept.iter().zip(&fresh).all(|(k, f)| k.abs_diff(*f) <= 1), "contrast {contrast}: kept {kept:?}, fresh {fresh:?}");
+    }
 }
 
 #[test]
@@ -367,7 +374,7 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
         ([230, 220, 200], [0.985383, -0.32, 0.32, -0.0149], [148, 143, 132]),
     ] {
         let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-        presenter.set_backdrop(&r, &[region([16., 8., 96., 48.], [12.; 4]).with_contrast(rule, 0.6)], Default::default(), false);
+        presenter.set_backdrop(&r, &[region([16., 8., 96., 48.], [12.; 4]).with_contrast(rule, PROBED)], Default::default(), false);
         pollster::block_on(presenter.prepare(&r)).unwrap();
         let surround = backdrop.map(decode);
         presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
@@ -378,26 +385,251 @@ fn contrast_glass_sets_its_body_from_the_backdrop_lightness() {
 }
 
 #[test]
+fn a_fixed_step_keeps_its_direction_where_probes_would_reverse_it() {
+    let size = [128, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let light_panel = [0.302748, 0.32, 0.32, -0.1635];
+    let body_with = |rule, options, larger: usize| {
+        let regions: Vec<_> = std::iter::once(region([16., 8., 96., 48.], [12.; 4]).with_contrast(rule, options))
+            .chain((0..larger).map(|i| region([200., 0., 400., 400.], [8.; 4]).with_contrast(LIGHT, [0.6 + 0.01 * i as f32, 1., 0., 0.])))
+            .collect();
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, &regions, Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [1., 1., 1., 1.]).unwrap();
+        crate::layer_tests::page_bytes(&r, &surface)[((32 * size[0] + 64) * 4) as usize..][..3].to_vec()
+    };
+    let body = |options| body_with(light_panel, options, 0);
+    assert_eq!(body([0.6, 1., 1., 0.]), [255, 255, 255], "a fixed step away from the text stays at white over white");
+    assert_eq!(body([0.6, 1., 1., 0.0823]), [228; 3], "headroom stops the step short of white");
+    for larger in [0, BODY_LAYERS] {
+        assert_eq!(body_with([0.302748, 0.32, 0.32, 0.], [0.6, 1., 1., 0.0823], larger), [228; 3], "a fixed rule without a step still stops at its cap beside {larger} larger rules");
+    }
+    let probed = body(PROBED);
+    assert!(probed[0] < 230, "probes turn the same step toward the text over white: {probed:?}");
+}
+
+#[test]
+fn the_largest_unprobed_rules_are_the_ones_computed_at_blur_resolution() {
+    let panel = ([0.302748, 0.32, 0.32, -0.1635], [0.6, 1., 1., 0.]);
+    let pill = (LIGHT, [0.6, 1., 0., 0.]);
+    let regions = [
+        region([0., 0., 400., 40.], [8.; 4]).with_contrast(pill.0, pill.1),
+        region([0., 0., 300., 300.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, 0.0812], PROBED),
+        region([0., 50., 100., 200.], [8.; 4]).with_contrast(panel.0, panel.1),
+        region([200., 50., 100., 200.], [8.; 4]).with_contrast(panel.0, panel.1),
+        region([0., 260., 500., 40.], [8.; 4]),
+    ];
+    assert_eq!(still_rules_by_area(&regions), [[panel.0, panel.1], [pill.0, pill.1]], "probed glass picks its step per frame, so it cannot share a precomputed body");
+    assert_eq!(still_rules_by_area(&regions[4..]), Vec::<[[f32; 4]; 2]>::new());
+}
+
+#[test]
+fn a_rule_keeps_its_body_slot_until_it_falls_out_of_the_largest_three() {
+    let rect = |r: &BackdropRegion| PixelRect::new(r.bounds[0] as u32, r.bounds[1] as u32, (r.bounds[0] + r.bounds[2]) as u32, (r.bounds[1] + r.bounds[3]) as u32);
+    let glass = |x: f32, width: f32, falloff: f32| region([x, 0., width, 100.], [8.; 4]).with_contrast(LIGHT, [falloff, 1., 0., 0.]);
+    let mut slots = [None; BODY_LAYERS];
+    let mut first = [glass(0., 400., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 100., 0.63)];
+    assert_eq!(assign_body_slots(&mut slots, &mut first, true), [true; 3]);
+    let mut second = [glass(0., 400., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 250., 0.63)];
+    assert_eq!(assign_body_slots(&mut slots, &mut second, true), [false, false, true], "only the slot that changes rule is rebuilt");
+    assert_eq!(second.map(|r| r.contrast_options[1]), [2., 3., 1., 4.], "the evicted rule goes per pixel and the newcomer takes its slot");
+    let mut repaint = Vec::new();
+    repaint_changed_regions(&first.map(|r| (r, rect(&r))), &second.map(|r| (r, rect(&r))), &mut repaint);
+    assert!(repaint.contains(&rect(&second[2])) && repaint.contains(&rect(&second[3])), "the glass whose body moved repaints: {repaint:?}");
+    assert!(!repaint.contains(&rect(&second[0])) && !repaint.contains(&rect(&second[1])), "glass that kept its slot does not repaint: {repaint:?}");
+    let mut third = [glass(0., 260., 0.6), glass(500., 300., 0.61), glass(900., 200., 0.62), glass(1200., 400., 0.63)];
+    assert_eq!(assign_body_slots(&mut slots, &mut third, true), [false; 3], "a new order among the same three rebuilds nothing");
+    assert_eq!(third.map(|r| r.contrast_options[1]), [2., 3., 1., 4.]);
+}
+
+#[test]
+fn every_precomputed_body_shows_its_own_rule_with_and_without_chrome() {
+    let size = [256, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let surround = [200u8, 40, 30].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let glass = |slot: usize| region([8. + 80. * slot as f32, 8., 72., 48.], [12.; 4]);
+    let bodies: Vec<_> = [LIGHT, [0.302748, 0.5, 0.32, 0.], [0.302748, 0.65, 0.32, 0.]].into_iter().enumerate()
+        .map(|(slot, rule)| glass(slot).with_contrast(rule, PROBED)).collect();
+    let centre = |slot: usize, regions: &[BackdropRegion], tint: Option<[u8; 4]>| {
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, regions, Default::default(), false);
+        if let Some(tint) = tint {
+            flat_chrome(&r, &mut presenter, size, FORMAT, tint);
+        }
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+        let bytes = crate::layer_tests::page_bytes(&r, &surface);
+        bytes[((32 * size[0] + 44 + 80 * slot as u32) * 4) as usize..][..3].to_vec()
+    };
+    for tint in [None, Some([20, 20, 20, 96])] {
+        let plain = centre(0, &[glass(0)], tint);
+        for slot in 0..3 {
+            let (alone, together) = (centre(slot, &bodies[slot..=slot], tint), centre(slot, &bodies, tint));
+            assert!(alone.iter().zip(&plain).any(|(a, p)| a.abs_diff(*p) > 8), "slot {slot}, chrome {tint:?}: the body {alone:?} differs from plain glass {plain:?}");
+            assert!(alone.iter().zip(&together).all(|(a, t)| a.abs_diff(*t) <= 1), "slot {slot}, chrome {tint:?}: alone {alone:?}, beside the others {together:?}");
+        }
+    }
+}
+
+#[test]
+fn round_glass_draws_its_straight_band_as_an_interior() {
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let mut blur = BackdropBlur::new(&r.device, FORMAT);
+    pollster::block_on(r.compilation.prepare_all(blur.pipelines())).unwrap();
+    for pill in [region([16., 8., 160., 48.], [24.; 4]), region([16., 8., 160., 48.], [24.; 4]).with_contrast(LIGHT, PROBED)] {
+        blur.set_regions(&[pill]);
+        let mut encoder = r.device().create_command_encoder(&Default::default());
+        let mut uploads = crate::Uploads::new(&r.device, 4096);
+        blur.encode(&r, &mut encoder, &mut uploads, [256, 128], 0, layer_core::Affine::IDENTITY, false, None, |_| {}, None, &mut Vec::new()).unwrap();
+        uploads.finish_raw(&encoder);
+        r.queue().submit([encoder.finish()]);
+        assert_eq!(blur.interiors().iter().map(|(area, _)| *area).collect::<Vec<_>>(), [PixelRect::new(41, 10, 151, 54)], "{:?}", pill.contrast);
+    }
+}
+
+#[test]
+fn a_body_computed_at_blur_resolution_matches_one_computed_per_pixel() {
+    let size = [256, 128];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let panel = region([64., 4., 128., 56.], [12.; 4]).with_contrast([0.302748, 0.32, 0.32, -0.1635], [0.6, 1., 1., 0.]);
+    let larger = |falloff| region([0., 68., 256., 56.], [12.; 4]).with_contrast(LIGHT, [falloff, 1., 0., 0.]);
+    let row = |regions: &[BackdropRegion]| {
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, regions, Default::default(), false);
+        let bytes = present(&r, &mut presenter, &surface, 0.);
+        (80..176).map(|x| bytes[((32 * size[0] + x) * 4) as usize]).collect::<Vec<_>>()
+    };
+    let (precomputed, per_pixel) = (row(&[panel, larger(0.6)]), row(&[panel, larger(0.6), larger(0.61), larger(0.62)]));
+    assert_ne!(precomputed.first(), precomputed.last(), "the glass spans the edge of the artwork");
+    let worst = precomputed.iter().zip(&per_pixel).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst <= 3, "the precomputed body differs from the per-pixel body by {worst}\n{precomputed:?}\n{per_pixel:?}");
+}
+
+#[test]
+fn glass_that_changes_rule_while_held_never_shows_the_old_body() {
+    let size = [512, 256];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let glass = |rule: [f32; 4]| [region([40., 16., 160., 64.], [12.; 4]).with_contrast(rule, [0.6, 1., 0., 0.])];
+    let row = |bytes: Vec<u8>| (60..180).map(|x| bytes[((48 * size[0] + x) * 4) as usize]).collect::<Vec<_>>();
+    let mut fresh = ViewportPresenter::for_renderer(&r, FORMAT);
+    fresh.set_backdrop_full_cache(&r, true);
+    fresh.set_backdrop(&r, &glass(DARK), Default::default(), false);
+    let expected = row(present(&r, &mut fresh, &surface, 4.));
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_backdrop_full_cache(&r, true);
+    presenter.set_backdrop(&r, &glass(LIGHT), Default::default(), false);
+    let light = row(present(&r, &mut presenter, &surface, 0.));
+    present(&r, &mut presenter, &surface, 4.);
+    presenter.set_backdrop(&r, &glass(DARK), Default::default(), true);
+    let held = row(present(&r, &mut presenter, &surface, 4.));
+    assert_eq!(presenter.backdrop_frames()[0], 1, "the held frame keeps the moved blur");
+    presenter.set_backdrop(&r, &glass(DARK), Default::default(), false);
+    let released = row(present(&r, &mut presenter, &surface, 4.));
+    let worst = |a: &[u8], b: &[u8]| a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(worst(&light, &expected) > 40, "the two rules must look different");
+    assert!(worst(&held, &expected) <= 3, "held: {held:?}\nexpected: {expected:?}");
+    assert!(worst(&released, &expected) <= 3, "released: {released:?}\nexpected: {expected:?}");
+}
+
+#[test]
+fn glass_shown_again_while_held_never_shows_an_earlier_rule() {
+    let size = [512, 256];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let glass = |bounds, rule: [f32; 4]| region(bounds, [12.; 4]).with_contrast(rule, [0.6, 1., 0., 0.]);
+    let [a, b] = [[40., 16., 160., 64.], [352., 16., 120., 64.]];
+    let row = |bytes: Vec<u8>| (60..180).map(|x| bytes[((48 * size[0] + x) * 4) as usize]).collect::<Vec<_>>();
+    let mut fresh = ViewportPresenter::for_renderer(&r, FORMAT);
+    fresh.set_backdrop(&r, &[glass(a, DARK), glass(b, DARK)], Default::default(), false);
+    let expected = row(present(&r, &mut fresh, &surface, 4.));
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_backdrop(&r, &[glass(a, LIGHT)], Default::default(), false);
+    let light = row(present(&r, &mut presenter, &surface, 0.));
+    presenter.set_backdrop(&r, &[glass(b, DARK)], Default::default(), false);
+    present(&r, &mut presenter, &surface, 0.);
+    present(&r, &mut presenter, &surface, 4.);
+    presenter.set_backdrop(&r, &[glass(a, DARK), glass(b, DARK)], Default::default(), true);
+    let held = row(present(&r, &mut presenter, &surface, 4.));
+    let worst = |x: &[u8], y: &[u8]| x.iter().zip(y).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+    assert!(worst(&light, &expected) > 40, "the two rules must look different");
+    assert!(worst(&held, &expected) <= 3, "held: {held:?}\nexpected: {expected:?}");
+}
+
+#[test]
+fn precomputed_bodies_follow_new_glass_and_camera_moves_over_a_reused_blur() {
+    let size = [512, 256];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let rule = (LIGHT, [0.6, 1., 0., 0.]);
+    let glass = [region([40., 16., 120., 64.], [12.; 4]), region([300., 140., 120., 64.], [12.; 4])].map(|g| g.with_contrast(rule.0, rule.1));
+    let larger: Vec<_> = (0..BODY_LAYERS).map(|i| region([600., 0., 400., 400.], [8.; 4]).with_contrast(LIGHT, [0.7 + 0.01 * i as f32, 1., 0., 0.])).collect();
+    let rows = |evicted: bool| {
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop_full_cache(&r, true);
+        let mut rows = Vec::new();
+        for (count, zoom) in [(1, 1.), (2, 1.), (2, 1.25)] {
+            let regions: Vec<_> = glass[..count].iter().chain(larger.iter().filter(|_| evicted)).copied().collect();
+            presenter.set_backdrop(&r, &regions, Default::default(), false);
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            let camera = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [zoom, 0., 0., zoom, 0., 0.] };
+            presenter.present(&r, &surface.create_view(&Default::default()), camera, [0., 0., 0., 1.]).unwrap();
+            let bytes = crate::layer_tests::page_bytes(&r, &surface);
+            rows.push((60..140).map(|x| bytes[((48 * size[0] + x) * 4) as usize])
+                .chain((320..400).filter(|_| count == 2).map(|x| bytes[((172 * size[0] + x) * 4) as usize])).collect::<Vec<_>>());
+        }
+        (rows, presenter.backdrop_frames())
+    };
+    let ((computed, frames), (per_pixel, _)) = (rows(false), rows(true));
+    assert_eq!(frames[0], 1, "every later frame reuses the blur: {frames:?}");
+    for (frame, (a, b)) in computed.iter().zip(&per_pixel).enumerate() {
+        let worst = a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(worst <= 3, "frame {frame}: the precomputed bodies differ from per-pixel ones by {worst}\n{a:?}\n{b:?}");
+    }
+}
+
+#[test]
 fn plain_and_contrast_glass_keep_their_order_when_they_overlap() {
     let size = [128, 64];
     let r = document(size);
     let surface = texture(&r, size);
-    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
-    let surround = [200u8, 40, 30].map(decode);
-    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
-    presenter.set_backdrop(&r, &[
-        region([4., 8., 36., 48.], [12.; 4]),
-        region([4., 8., 120., 48.], [12.; 4]).with_contrast(LIGHT, 0.6),
-        region([88., 8., 36., 48.], [12.; 4]),
-    ], Default::default(), false);
-    pollster::block_on(presenter.prepare(&r)).unwrap();
-    presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
-    let bytes = crate::layer_tests::page_bytes(&r, &surface);
-    let at = |x: u32, y: u32| &bytes[((y * size[0] + x) * 4) as usize..][..3];
-    for (name, (x, y), want) in [("contrast over the left plain edge", (22, 9), [218, 85, 71]), ("right plain edge over the contrast", (106, 9), [200, 40, 30])] {
-        let got = at(x, y);
-        assert!(got.iter().zip(want).all(|(g, w)| g.abs_diff(w) <= 2), "{name}: {got:?}, want {want:?}");
+    let plain = [200u8, 40, 30];
+    let surround = plain.map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    for (body, rule) in [("computed at blur resolution", LIGHT), ("computed per pixel", [0.302748, 0.32, 0.32, 0.0812])] {
+        for chrome in [false, true] {
+            let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+            presenter.set_backdrop(&r, &[
+                region([4., 8., 36., 48.], [12.; 4]),
+                region([4., 8., 120., 48.], [12.; 4]).with_contrast(rule, PROBED),
+                region([88., 8., 36., 48.], [12.; 4]),
+            ], Default::default(), false);
+            if chrome {
+                flat_chrome(&r, &mut presenter, size, FORMAT, [0; 4]);
+            }
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [surround[0], surround[1], surround[2], 1.]).unwrap();
+            let bytes = crate::layer_tests::page_bytes(&r, &surface);
+            let shows_plain = |x: u32, y: u32| bytes[((y * size[0] + x) * 4) as usize..][..3].iter().zip(plain).all(|(g, w)| g.abs_diff(w) <= 2);
+            for (name, (x, y), on_top) in [
+                ("contrast over the left plain edge", (22, 9), false),
+                ("contrast over the left plain interior", (22, 32), false),
+                ("right plain edge over the contrast", (106, 9), true),
+                ("right plain interior over the contrast", (106, 32), true),
+            ] {
+                assert_eq!(shows_plain(x, y), on_top, "{name}, body {body}, chrome {chrome}");
+            }
+        }
     }
+}
+
+#[test]
+fn concave_corners_keep_their_sign_when_radii_are_fitted() {
+    assert_eq!(BackdropRegion::rounded([0., 30., 98., 6.], [0., -6., 0., 0.], BackdropRegion::SQUIRCLE).radii, [0., -6., 0., 0.]);
+    assert_eq!(BackdropRegion::rounded([0., 0., 20., 6.], [-12., -12., 0., 0.], BackdropRegion::SQUIRCLE).radii, [-6., -6., 0., 0.]);
 }
 
 #[test]
@@ -410,7 +642,7 @@ fn contrast_glass_and_its_fallback_keep_their_color_on_every_float_output() {
     for (color, body, fallback) in [(ExtendedLinearSrgb, 0.2415, 0.2140), (WindowsScrgb, 0.6128, 0.5431),
         (Bt2100Pq, 0.4384, 0.4270), (ExtendedSrgb, 0.5286, 0.5), (DisplayP3, 0.5286, 0.5)] {
         let mut presenter = ViewportPresenter::for_surface(&raster, format, color).unwrap();
-        presenter.set_backdrop(&raster, &[region([8., 4., 48., 24.], [8.; 4]).with_contrast(LIGHT, 0.6)], Default::default(), false);
+        presenter.set_backdrop(&raster, &[region([8., 4., 48., 24.], [8.; 4]).with_contrast(LIGHT, PROBED)], Default::default(), false);
         pollster::block_on(presenter.prepare(&raster)).unwrap();
         presenter.present(&raster, &view_target, view(size, -4096.), [0., 0., 0., 1.]).unwrap();
         let glass = crate::test_support::float_pixels(&raster, &target)[16 * 64 + 32];
@@ -428,8 +660,8 @@ fn contrast_glass_and_its_fallback_keep_their_color_on_every_float_output() {
 fn a_change_under_stepped_glass_repaints_the_whole_glass() {
     let rect = |x, y, w, h| PixelRect::new(x, y, x + w, y + h);
     let plain = region([0., 0., 100., 40.], [8.; 4]);
-    let stepped = region([0., 50., 100., 40.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, 0.0438], 0.6);
-    let resting = region([0., 100., 100., 40.], [8.; 4]).with_contrast(LIGHT, 0.6);
+    let stepped = region([0., 50., 100., 40.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, 0.0438], PROBED);
+    let resting = region([0., 100., 100., 40.], [8.; 4]).with_contrast(LIGHT, PROBED);
     let drawn = [(plain, rect(0, 0, 100, 40)), (stepped, rect(0, 50, 100, 40)), (resting, rect(0, 100, 100, 40))];
     let per_region: Vec<_> = drawn.iter().map(|(_, b)| *b).collect();
     for (cached, want) in [
@@ -445,8 +677,8 @@ fn a_change_under_stepped_glass_repaints_the_whole_glass() {
 #[test]
 fn reordering_overlapping_glass_repaints_both() {
     let rect = |x, y, w, h| PixelRect::new(x, y, x + w, y + h);
-    let pill = (region([0., 0., 100., 40.], [8.; 4]).with_contrast(LIGHT, 0.6), rect(0, 0, 100, 40));
-    let well = (region([10., 5., 60., 30.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, -0.0611], 0.6), rect(10, 5, 60, 30));
+    let pill = (region([0., 0., 100., 40.], [8.; 4]).with_contrast(LIGHT, PROBED), rect(0, 0, 100, 40));
+    let well = (region([10., 5., 60., 30.], [8.; 4]).with_contrast([0.302748, 0.32, 0.32, -0.0611], PROBED), rect(10, 5, 60, 30));
     let other = (region([0., 60., 100., 40.], [8.; 4]), rect(0, 60, 100, 40));
     let mut repaint = Vec::new();
     repaint_changed_regions(&[pill, well, other], &[well, pill, other], &mut repaint);
@@ -463,7 +695,7 @@ fn removing_the_last_contrast_glass_shows_the_artwork_under_it_again() {
     let surface = texture(&r, size);
     let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
     let bare = present(&r, &mut presenter, &surface, 0.);
-    presenter.set_backdrop(&r, &[region([8., 8., 96., 48.], [12.; 4]).with_contrast(DARK, 0.6)], Default::default(), false);
+    presenter.set_backdrop(&r, &[region([8., 8., 96., 48.], [12.; 4]).with_contrast(DARK, PROBED)], Default::default(), false);
     let glass = present(&r, &mut presenter, &surface, 0.);
     presenter.set_backdrop(&r, &[], Default::default(), false);
     let removed = present(&r, &mut presenter, &surface, 0.);
@@ -478,7 +710,8 @@ fn ui_alone_frames_draw_still_glass_fallbacks_on_rotated_surfaces() {
     let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
     presenter.prepare_chrome(&r);
     pollster::block_on(presenter.prepare(&r)).unwrap();
-    let fallback = [(region([8., 8., 24., 16.], [4.; 4]), [0.8, 0.4, 0.2, 1.])];
+    let orange = [0.8, 0.4, 0.2, 1.];
+    let fallback = [(region([8., 8., 24., 16.], [4.; 4]), orange), (region([52., 0., 12., 12.], [0., -6., 0., 0.]), orange)];
     for turns in 0..4 {
         let buffer = if turns % 2 == 1 { [size[1], size[0]] } else { size };
         let surface = texture(&r, buffer);
@@ -491,7 +724,9 @@ fn ui_alone_frames_draw_still_glass_fallbacks_on_rotated_surfaces() {
             let [x, y] = region([x, y, 0., 0.], [0.; 4]).rotated(turns, size.map(|v| v as f32)).bounds.map(|v| v as u32)[..2].try_into().unwrap();
             bytes[((y * buffer[0] + x) * 4) as usize..][..3].to_vec()
         };
-        assert_eq!((at([20., 16.]), at([48., 16.])), (vec![204, 102, 51], vec![0, 0, 0]), "turn {turns}");
+        let [lit, bare] = [vec![204, 102, 51], vec![0, 0, 0]];
+        assert_eq!([at([20., 16.]), at([48., 16.]), at([54., 9.]), at([62., 1.])], [lit.clone(), bare.clone(), lit, bare],
+            "turn {turns}: the concave foot corner stays cut");
     }
 }
 
@@ -789,6 +1024,55 @@ fn glass_at_fit_filters_repeating_stripes_without_allocating_next_mip() {
     assert!((180.0..=196.0).contains(&mean), "glass over 0,1,1,0 stripes must average near sRGB 188 (linear 0.5), got {mean:.1}");
 }
 
+fn flat_chrome(r: &WgpuRasterizer, presenter: &mut ViewportPresenter, extent: [u32; 2], format: wgpu::TextureFormat, tint: [u8; 4]) {
+    let chrome = r.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("test chrome overlay"),
+        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let pixels: Vec<u8> = std::iter::repeat_n(tint, (extent[0] * extent[1]) as usize).flatten().collect();
+    r.queue().write_texture(
+        chrome.as_image_copy(),
+        &pixels,
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent[0] * 4), rows_per_image: None },
+        wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
+    );
+    let [red, green, blue, alpha] = tint.map(|c| c as f32 / 255.);
+    let shader = r.device().create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("flat overlay"),
+        source: wgpu::ShaderSource::Wgsl(format!(
+            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {{ let c = array(vec2(-1.,-1.), vec2(3.,-1.), vec2(-1.,3.)); return vec4(c[i], 0., 1.); }}\n\
+             @fragment fn fs() -> @location(0) vec4<f32> {{ return vec4({red:?}, {green:?}, {blue:?}, {alpha:?}); }}"
+        ).into()),
+    });
+    let layout = r.device().create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
+    let group = r.device().create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &layout, entries: &[] });
+    let pipeline_layout = r.device().create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&layout)], immediate_size: 0 });
+    let pipeline = r.device().create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("flat overlay"),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState { module: &shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
+        fragment: Some(wgpu::FragmentState {
+            module: &shader,
+            entry_point: Some("fs"),
+            targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
+            compilation_options: Default::default(),
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    presenter.prepare_chrome(r);
+    presenter.overlay(Some((pipeline, group, chrome, vec![[0, 0, extent[0], extent[1]]])), [[0, 0, extent[0], extent[1]]]);
+}
+
 #[test]
 fn fused_chrome_glass_interiors_dither_shallow_gradients_on_eight_bit_targets() {
     let extent = [512, 128];
@@ -808,57 +1092,11 @@ fn fused_chrome_glass_interiors_dither_shallow_gradients_on_eight_bit_targets() 
         ..packet(SceneView::new(&artwork, &index), extent)
     });
 
-    let chrome_tex = r.device().create_texture(&wgpu::TextureDescriptor {
-        label: Some("test chrome overlay"),
-        size: wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
-        mip_level_count: 1,
-        sample_count: 1,
-        dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8Unorm,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-        view_formats: &[],
-    });
-    let tint = [34u8, 34, 34, 215];
-    let chrome_data: Vec<u8> = std::iter::repeat_n(tint, (extent[0] * extent[1]) as usize).flatten().collect();
-    r.queue().write_texture(
-        chrome_tex.as_image_copy(),
-        &chrome_data,
-        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(extent[0] * 4), rows_per_image: None },
-        wgpu::Extent3d { width: extent[0], height: extent[1], depth_or_array_layers: 1 },
-    );
-    let dummy_shader = r.device().create_shader_module(wgpu::ShaderModuleDescriptor {
-        label: Some("dummy overlay"),
-        source: wgpu::ShaderSource::Wgsl(
-            "@vertex fn vs(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> { let c = array(vec2(-1.,-1.), vec2(3.,-1.), vec2(-1.,3.)); return vec4(c[i], 0., 1.); }\n\
-             @fragment fn fs() -> @location(0) vec4<f32> { return vec4(34./255., 34./255., 34./255., 215./255.); }".into(),
-        ),
-    });
-    let dummy_layout = r.device().create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor { label: None, entries: &[] });
-    let dummy_group = r.device().create_bind_group(&wgpu::BindGroupDescriptor { label: None, layout: &dummy_layout, entries: &[] });
-    let dummy_pl = r.device().create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: None, bind_group_layouts: &[Some(&dummy_layout)], immediate_size: 0 });
-
     for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
-        let dummy_pipeline = r.device().create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("dummy overlay"),
-            layout: Some(&dummy_pl),
-            vertex: wgpu::VertexState { module: &dummy_shader, entry_point: Some("vs"), buffers: &[], compilation_options: Default::default() },
-            fragment: Some(wgpu::FragmentState {
-                module: &dummy_shader,
-                entry_point: Some("fs"),
-                targets: &[Some(wgpu::ColorTargetState { format, blend: Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING), write_mask: wgpu::ColorWrites::ALL })],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview_mask: None,
-            cache: None,
-        });
         let (target, target_view) = crate::create_target(r.device(), extent, format, "fused glass test");
         let mut presenter = ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
-        presenter.prepare_chrome(&r);
         presenter.set_backdrop(&r, &[region([0., 0., extent[0] as f32, extent[1] as f32], [12.; 4])], Default::default(), false);
-        presenter.overlay(Some((dummy_pipeline, dummy_group.clone(), chrome_tex.clone(), vec![[0, 0, extent[0], extent[1]]])), [[0, 0, extent[0], extent[1]]]);
+        flat_chrome(&r, &mut presenter, extent, format, [34, 34, 34, 215]);
         pollster::block_on(presenter.prepare(&r)).unwrap();
         presenter.present(&r, &target_view, view(extent, 0.), [0., 0., 0., 1.]).unwrap();
         let bytes = crate::layer_tests::page_bytes(&r, &target);

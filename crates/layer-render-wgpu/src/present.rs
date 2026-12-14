@@ -2528,10 +2528,10 @@ impl ViewportPresenter {
                 repaint.height(),
             );
             pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
-            let mut fused_interiors = Vec::new();
+            let mut fused_interiors: Vec<(crate::PixelRect, Option<usize>)> = Vec::new();
             if !overview_only {
                 let mut visible = vec![*repaint];
-                for hole in self.backdrop.iter().flat_map(|b| b.interiors().iter().chain(b.solid())) {
+                for hole in self.backdrop.iter().flat_map(|b| b.solid()) {
                     visible = visible.into_iter().flat_map(|r| r.subtract(*hole)).filter(|r| !r.is_empty()).collect();
                 }
                 for area in visible {
@@ -2558,31 +2558,17 @@ impl ViewportPresenter {
                     pass.set_vertex_buffer(0, self.cursor_buffer.slice(..));
                     pass.draw(0..6, 0..self.cursor_vertices.len() as u32);
                 }
-                if let (Some(backdrop), Some((_, _, _, coverage))) = (self.backdrop.as_ref(), self.overlay.as_ref())
-                    && self.panels.as_ref().is_none_or(|panels| panels.surfaces().is_empty())
-                    && backdrop.chrome_ready()
-                {
-                    fused_interiors = backdrop.interiors().iter()
-                        .map(|interior| interior.intersect(*repaint))
-                        .filter(|rect| !rect.is_empty())
-                        .flat_map(|interior| coverage.iter().map(move |covered| interior.intersect(*covered)))
-                        .filter(|rect| !rect.is_empty())
-                        .collect();
-                    for adaptive in backdrop.contrast_bounds() {
-                        fused_interiors = fused_interiors.into_iter().flat_map(|r| r.subtract(adaptive)).filter(|r| !r.is_empty()).collect();
-                    }
-                    for o in &self.overviews {
-                        let pad = o[16] * 3. + 2.;
-                        let cutout = crate::present_damage::surface_bounds(
-                            [o[0] - pad, o[1] - pad, o[2] + 2. * pad, o[3] + 2. * pad],
-                            view,
-                            self.quarter_turns,
-                        );
-                        fused_interiors = fused_interiors.into_iter().flat_map(|r| r.subtract(cutout)).filter(|r| !r.is_empty()).collect();
-                    }
-                }
                 if let Some(backdrop) = &self.backdrop {
-                    backdrop.draw_excluding(&mut pass, *repaint, &fused_interiors);
+                    let coverage = self.overlay.as_ref()
+                        .filter(|_| self.panels.as_ref().is_none_or(|panels| panels.surfaces().is_empty()) && backdrop.chrome_ready())
+                        .map_or(&[][..], |(_, _, _, coverage)| coverage.as_slice());
+                    let cutouts: Vec<_> = self.overviews.iter().map(|o| {
+                        let pad = o[16] * 3. + 2.;
+                        crate::present_damage::surface_bounds([o[0] - pad, o[1] - pad, o[2] + 2. * pad, o[3] + 2. * pad], view, self.quarter_turns)
+                    }).collect();
+                    let [ordinary, fused] = backdrop.partition_interiors(*repaint, coverage, &cutouts);
+                    fused_interiors = fused;
+                    backdrop.draw_regions(&mut pass, *repaint, ordinary);
                     pass.set_bind_group(0, self.bind_group.as_ref().unwrap(), &[0]);
                 }
                 if let Some(panels)=&self.panels {
@@ -2607,7 +2593,7 @@ impl ViewportPresenter {
             }
             if let Some((pipeline, group, _, coverage)) = self.overlay.as_ref().filter(|_| !overview_only) {
                 let mut overlay_areas: Vec<_> = coverage.iter().map(|covered| covered.intersect(*repaint)).filter(|area| !area.is_empty()).collect();
-                for hole in &fused_interiors {
+                for (hole, _) in &fused_interiors {
                     overlay_areas = overlay_areas.into_iter().flat_map(|area| area.subtract(*hole)).filter(|area| !area.is_empty()).collect();
                 }
                 if !overlay_areas.is_empty() {
@@ -2619,7 +2605,7 @@ impl ViewportPresenter {
                     }
                 }
                 if !fused_interiors.is_empty() && let Some(backdrop) = &self.backdrop {
-                    backdrop.draw_chrome_interiors(&mut pass, &fused_interiors);
+                    backdrop.draw_chrome_interiors(&mut pass, std::mem::take(&mut fused_interiors));
                 }
             }
             if let Some(mask) = corner_mask.as_mut().filter(|mask| mask.touches(window, self.corner_radius, *repaint)) {

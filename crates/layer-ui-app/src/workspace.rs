@@ -934,7 +934,7 @@ impl MountedDockSurface {
                         group: gid, parent: group_node_id, drag, grip, grip_node: true, accessible: true,
                     }, DockTabFrame {
                         colors: crate::panels::color::color_pair(snapshot, f.optimistic_sdr),
-                        rect, radii, glass: glass.mode, layout, localizer: loc,
+                        rect, radii, glass, layout, localizer: loc,
                         panels: &g.panels, active, presentations: &g.tab_presentations,
                         drag: tab_drag, dragged_tab: s.workspace.dragged_tab(gid, drag_pres), translation,
                         dragging: s.workspace.tab_strip_dragging(gid, drag_pres),
@@ -1182,7 +1182,8 @@ mod tests {
             for g in expected.groups.iter().filter(|g| photo_layout.collapsed.iter()
                 .flat_map(|c| &c.groups).any(|c| c.group == g.id)) {
                 let rect = super::bounds_to_rect(g.bounds);
-                let backdrop = final_frame.still_backdrops.iter().find(|b| b.rect == rect)
+                let backdrop = final_frame.still_backdrops.iter()
+                    .find(|b| b.rect.x == rect.x && b.rect.width == rect.width && b.rect.max_y() == rect.max_y())
                     .expect("fresh dock group has its still backdrop");
                 assert!(switched.still_backdrops.contains(backdrop), "group {} inherited moving glass identity", g.id);
             }
@@ -1256,14 +1257,16 @@ mod tests {
             let fill = |b: &crate::BuiltScene| {
                 b.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
                     DrawCmd::GlassPanel { rect, tint, transform, .. }
-                        if transform == tx && rect == r => Some(tint),
+                        if transform == tx && rect == ctk_scene::Rect::new(r.x, r.y, r.width, r.height + 1.0) => Some(tint),
                     _ => None,
                 }).expect("painted selected tab")
             };
             let inactive_fill = |b: &crate::BuiltScene| {
                 b.scene.display_list.commands.iter().find_map(|cmd| match *cmd {
+                    DrawCmd::GlassPanel { rect, tint, transform, contrast: Some(contrast), .. }
+                        if transform == tx && rect == ir && contrast.step.is_some() && tint[3] > 0.0 => Some(tint),
                     DrawCmd::QuadSdf { rect, fill, transform, .. }
-                        if transform == tx && rect == ir && fill[3] > 0.0 => Some(fill),
+                        if transform == tx && rect == ir && fill[3] > 0.0 => panic!("inactive tab tinted instead of glass: {fill:?}"),
                     _ => None,
                 })
             };
@@ -1285,7 +1288,7 @@ mod tests {
             host.pointer_hover(Some(inactive_pos), 60_000_000);
             let hovered = host.build_scene(vp, 1.0, Some(dark), 70_000_000);
             assert_eq!(fill(&hovered), idle_fill);
-            assert!((inactive_fill(&hovered).expect("inactive tab hover")[3] - 0.08).abs() < 0.001);
+            assert!(inactive_fill(&hovered).expect("inactive tab hover glass")[3] > 0.0);
             host.pointer_hover(None, 80_000_000);
             assert!(inactive_fill(&host.build_scene(vp, 1.0, Some(dark), 90_000_000)).is_none());
         }
@@ -2178,9 +2181,9 @@ mod tests {
 
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(
             *c,
-            DrawCmd::ConcaveFillet { rect, .. }
-                if (rect.width - 6.0).abs() < 0.5 && (rect.height - 6.0).abs() < 0.5
-        )));
+            DrawCmd::GlassPanel { rect, radii, .. }
+                if (rect.width - 7.0).abs() < 0.5 && (rect.height - 7.0).abs() < 0.5 && radii.0.iter().any(|r| *r < 0.0)
+        )), "the selected tab keeps a concave foot reaching one unit into the tab and the body");
         assert!(built.scene.display_list.commands.iter().any(|c| matches!(
             *c,
             DrawCmd::Icon { icon, .. } if icon.as_str() == "layer-grip-symbolic"

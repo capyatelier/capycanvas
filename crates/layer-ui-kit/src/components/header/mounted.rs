@@ -3,10 +3,10 @@ use super::ids::*;
 use ctk::paint::{ButtonParent, MountedButton};
 use accesskit::{HasPopup, Node, NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, labeled_button, labeled_tab, toggle_button, union_non_empty};
-use ctk::{LocalHit, MountId, PartTable, WindowControls};
+use ctk::{LocalHit, MountId, PartTable, WindowControls, WindowControlsCatalog};
 use layer_ui::DocumentTabs;
 use crate::{CapyWindowControl, bounds_to_rect, metrics::header::*};
-use crate::components::surface::{header_fallback_surface, header_pill};
+use crate::components::surface::{glass_surface, header_fallback_surface, header_hover_glass, header_pill};
 
 const POLICY_PREVIEW_BATTERY_PERCENT: u32 = 100;
 
@@ -128,11 +128,32 @@ pub struct HeaderPaintFrame {
     pub zen_effect: ctk_scene::EffectId,
 }
 
+fn window_control_disc(theme: &CapyTheme, button: WindowControlButton, rect: Rect) -> Rect {
+    let class = if button == WindowControlButton::Close { CapyWindowControl::Close } else { CapyWindowControl::Standard };
+    theme.window_controls_style(class, button, ctk::WindowControlShape::Disc, ctk::SurfaceTone::Glass, Interaction::NONE).disc(rect)
+}
+
+fn disc_shape(theme: &CapyTheme) -> ShapeKind {
+    theme.button_style(CapyButton::CircleIcon, ctk::SurfaceTone::Glass, Interaction::NONE).shape
+}
+
+fn glass_discs(f: &HeaderPaintFrame) -> bool {
+    f.chrome.control_shape == ctk::WindowControlShape::Disc && f.theme.palette.header_glass.is_some()
+}
+
 fn paint_caption_backing<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, f: &HeaderPaintFrame, size: HeaderSize, glass: GlassState,
 ) {
-    if f.chrome.control_shape == ctk::WindowControlShape::Disc { return; }
     let layout = window_control_metrics(size).layout_ordered(f.viewport[0], f.chrome, f.window_control_order);
+    if f.chrome.control_shape == ctk::WindowControlShape::Disc {
+        if glass_discs(f) {
+            for &(button, rect) in layout.as_slice() {
+                let disc = window_control_disc(&f.theme, button, rect);
+                glass_surface(out, &f.theme, CapySurface::HeaderBar, disc, Radii::uniform(disc.width * 0.5), disc_shape(&f.theme), glass);
+            }
+        }
+        return;
+    }
     let mut groups = layout.as_slice().iter().map(|(_, rect)| *rect);
     let Some(first) = groups.next() else { return };
     let group = groups.fold(first, Rect::union);
@@ -151,10 +172,17 @@ fn paint_window_controls<O: Copy + Eq + std::hash::Hash>(
         class_standard: CapyWindowControl::Standard, class_close: CapyWindowControl::Close,
         metrics: window_control_metrics(size), viewport_width: f.viewport[0], chrome: f.chrome,
     };
-    controls_at.paint_ordered(out, &f.theme, f.window_control_order, |out, button, rect| {
-        controls.bind_header(out, HeaderPart::WindowControl(button), rect, emit_hits.then_some(true), ch,
-            || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect))
-    })
+    let discs = glass_discs(f);
+    let tone = if discs { ctk::SurfaceTone::Glass } else { out.tone };
+    out.with_tone(tone, |out| controls_at.paint_ordered(out, &f.theme, f.window_control_order, |out, button, rect| {
+        let state = controls.bind_header(out, HeaderPart::WindowControl(button), rect, emit_hits.then_some(true), ch,
+            || ctk::a11y::action_button(labels.label_for(button, f.chrome.maximized), rect));
+        if discs {
+            let disc = window_control_disc(&f.theme, button, rect);
+            header_hover_glass(out, &f.theme, disc, Radii::uniform(disc.width * 0.5), disc_shape(&f.theme), state, Some(f.theme.metrics.motion.control_state()));
+        }
+        state
+    }))
 }
 
 pub fn header_tool_state(
@@ -311,7 +339,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         } else if item != I::Space && !grouped {
             paint_pill(out, &mut union_bounds, CapySurface::HeaderBar, rect, glass);
         }
-        out.with_effect(f.zen_effect, |out| out.with_opacity(dim, |out| match item {
+        out.with_effect(f.zen_effect, |out| out.with_opacity(if item == I::DocumentTitle { 1. } else { dim }, |out| match item {
             I::DocumentTitle => {
                 let tabs = model.tabs;
                 let drag_snap = content.drag.and_then(|(drag, now_ns)| drag.visual_for(tabs, now_ns));
@@ -322,7 +350,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                 let fallback = loc.text(MessageId::DOCUMENTS_UNTITLED);
                 let drag = drag_snap.as_ref().map(|(src, dx, offsets)| DocumentTabDragVisual { source_index: *src, dragged_x: *dx, offsets });
                 let mut tab_nodes = Vec::new();
-                paint_document_tabs(out, theme, &DocumentTabsSpec { rect, gap: size.gap(), tabs, compact, fallback_title: fallback.as_ref(), drag },
+                let tone = if theme.palette.header_glass.is_some() { ctk::SurfaceTone::Glass } else { out.tone };
+                out.with_tone(tone, |out| paint_document_tabs(out, theme, &DocumentTabsSpec { rect, gap: size.gap(), tabs, compact, fallback_title: fallback.as_ref(), drag, glass, dim },
                     |out, idx, tab_r, close_r| {
                         if compact {
                             let st = controls.bind_header(out, P::DrawingTabCompact { id }, tab_r, live.then_some(true), ch, || {
@@ -338,7 +367,7 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
                                 format!("drawing-tab-close-{}", tab.id), format!("{} {}", loc.text(MessageId::COMMON_CLOSE), tab.title), cr)));
                         (tab_st, close_st)
                     },
-                );
+                ));
                 if live && let [tab] = tabs {
                     push_a11y(out, &mut tab_nodes, drawing_tab_node_id(&tab.id), || drawing_tab_node(tab, loc, rect));
                 }
@@ -469,10 +498,8 @@ fn paint_header_into<O: Copy + Eq + std::hash::Hash>(
         ctk::PickupGhost { rect: bounds_to_rect(preview.held), removing: false }
             .paint(out, theme, |out, rect| super::editor::paint_chip(out, theme, source, rect, loc, Interaction::NONE));
     }
-    let wc = out.with_effect(f.zen_effect, |o| o.with_opacity(dim, |o| {
-        paint_caption_backing(o, f, size, glass);
-        paint_window_controls(controls, o, f, size, !zen, loc, ch)
-    }));
+    out.with_effect(f.zen_effect, |o| paint_caption_backing(o, f, size, glass));
+    let wc = out.with_effect(f.zen_effect, |o| o.with_opacity(dim, |o| paint_window_controls(controls, o, f, size, !zen, loc, ch)));
     union_non_empty(union_bounds, wc)
 }
 

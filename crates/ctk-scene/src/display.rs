@@ -87,6 +87,7 @@ pub enum StepDirection {
 pub struct ContrastStep {
     pub magnitude: f32,
     pub prefer: StepDirection,
+    pub fixed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -95,6 +96,7 @@ pub struct GlassContrast {
     pub side: ContrastSide,
     pub gap: f32,
     pub floor: f32,
+    pub headroom: f32,
     pub chroma_falloff: f32,
     pub step: Option<ContrastStep>,
 }
@@ -110,6 +112,14 @@ impl GlassContrast {
             StepDirection::AwayFromInk => -step.magnitude,
         });
         [self.ink, side * self.gap, self.floor, step]
+    }
+
+    pub fn options(&self) -> [f32; 4] {
+        [self.chroma_falloff, 1.0, f32::from(u8::from(self.step.is_some_and(|step| step.fixed))), self.headroom]
+    }
+
+    pub fn probes(&self) -> bool {
+        self.step.is_some_and(|step| !step.fixed)
     }
 }
 

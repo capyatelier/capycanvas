@@ -33,7 +33,7 @@ const STORED_INTERACTION_ALLOW: [(&str, usize, &str); 15] = [
     ("layer-ui-app/src/panels/color.rs", 1, "P1-2: press tracker onto ctk button press"),
     ("layer-ui-kit/src/components/layer_row.rs", 1, "presentation input: drag flag passed into paint"),
     ("layer-ui-kit/src/components/surface.rs", 1, "presentation input: drag flag passed into paint"),
-    ("layer-ui-kit/src/theme.rs", 1, "not interaction state: the title bar's hover glass material"),
+    ("layer-ui-kit/src/theme.rs", 3, "not interaction state: the title bar's and dock tabs' hover glass materials"),
     ("layer-ui-owner/src/owner_state.rs", 1, "input, not state: OwnerMsg::Key carries whether the key is pressed"),
 ];
 

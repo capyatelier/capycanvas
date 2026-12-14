@@ -5080,17 +5080,18 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             .commands
             .iter()
             .find_map(|cmd| match cmd {
-                DrawCmd::QuadSdf {
+                DrawCmd::GlassPanel {
                     rect,
                     shape: ctk_scene::ShapeKind::Circle,
-                    fill,
+                    tint,
+                    contrast: Some(contrast),
                     ..
-                } if rect.x >= min_rect[0] && rect.max_x() <= min_rect[0] + min_rect[2] => {
-                    Some(*fill)
+                } if contrast.step.is_none() && rect.x >= min_rect[0] && rect.max_x() <= min_rect[0] + min_rect[2] => {
+                    Some(*tint)
                 }
                 _ => None,
             })
-            .expect("minimize disc command");
+            .expect("minimize disc glass");
         theme_fills.push(disc_fill);
 
         let hover_out = host.pointer_hover(
@@ -5111,17 +5112,18 @@ fn header_window_controls_render_in_light_and_dark_themes_and_track_corner_radiu
             .commands
             .iter()
             .find_map(|cmd| match cmd {
-                DrawCmd::QuadSdf {
+                DrawCmd::GlassPanel {
                     rect,
                     shape: ctk_scene::ShapeKind::Circle,
-                    fill,
+                    tint,
+                    contrast: Some(contrast),
                     ..
-                } if rect.x >= min_rect[0] && rect.max_x() <= min_rect[0] + min_rect[2] => {
-                    Some(*fill)
+                } if contrast.step.is_some() && rect.x >= min_rect[0] && rect.max_x() <= min_rect[0] + min_rect[2] => {
+                    Some(*tint)
                 }
                 _ => None,
             })
-            .expect("hovered minimize disc");
+            .expect("hovered minimize disc glass");
         assert_ne!(hover_fill, disc_fill);
 
         let caps = ctk::WindowCapabilities::default();
