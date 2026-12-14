@@ -154,6 +154,9 @@ pub struct DabGenerator {
     records: Vec<ContactRecord>,
     interval_peak: f32,
     prefix_peak: f32,
+    dab_budget: Option<usize>,
+    budget_emitted: usize,
+    budget_exceeded: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +252,9 @@ impl Default for DabGenerator {
             records: Vec::new(),
             interval_peak: 0.,
             prefix_peak: 0.,
+            dab_budget: None,
+            budget_emitted: 0,
+            budget_exceeded: false,
         }
     }
 }
@@ -266,6 +272,16 @@ impl DabGenerator {
             *self = Self::new(space);
         }
     }
+    pub(crate) fn set_dab_budget(&mut self, limit: Option<usize>) {
+        self.dab_budget = limit;
+        self.budget_emitted = 0;
+        self.budget_exceeded = false;
+    }
+
+    pub(crate) fn budget_exceeded(&self) -> bool {
+        self.budget_exceeded
+    }
+
     pub(crate) fn cursor_seed(&mut self, id: StrokeId, brush: &BrushSnapshot) {
         self.rng = mix_seed(brush.seed, id.0);
         self.stroke_seed = self.rng;
@@ -905,7 +921,7 @@ impl DabGenerator {
         }
         let mut traveled = self.distance_until_next;
         let mut emitted = 0;
-        while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT {
+        while traveled <= distance && emitted < MAX_DABS_PER_SEGMENT && !self.budget_exceeded {
             let sample = interpolate(last, current, traveled / distance);
             let evaluated = self.evaluate(sample, brush);
             self.emit_contacts(evaluated, brush, output, &mut damage);
@@ -1543,6 +1559,13 @@ impl DabGenerator {
         };
         let copy_seed = self.rng;
         for particle in 0..count {
+            if let Some(limit) = self.dab_budget {
+                if self.budget_emitted >= limit {
+                    self.budget_exceeded = true;
+                    return (copy_seed, particle);
+                }
+                self.budget_emitted += 1;
+            }
             let variant = if stamp {
                 stamp_dab_seed(self.stroke_seed, evaluated.index, u32::from(particle) + 1)
             } else {

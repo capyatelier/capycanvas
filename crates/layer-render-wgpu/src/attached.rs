@@ -91,6 +91,14 @@ impl CanvasRenderer for AttachedRenderer {
             gpu.set_stamp_display(display);
         }
     }
+    fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
+        if let Some(gpu) = self.0.as_mut() {
+            gpu.set_live_edit_frame(frame);
+        }
+    }
+    fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
+        self.0.as_mut()?.take_live_edit_outcome()
+    }
     fn expedite_pending_merge(&mut self) {
         if let Some(gpu) = self.0.as_mut() {
             gpu.expedite_pending_merge();

@@ -116,6 +116,7 @@ fn stamp_style(
     DabStyle {
         second_tip: None,
         second_color: [0.; 3],
+        grain_seed: None,
         mode: DabMode::Paint,
         execution: layer_core::BrushExecution::Dry,
         blend_space,

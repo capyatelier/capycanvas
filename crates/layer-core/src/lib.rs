@@ -140,6 +140,18 @@ pub const SAVE_CAPACITY_EXCEEDED: &str = "The drawing holds the most pixels a dr
 )]
 pub struct StrokeId(pub u64);
 
+impl StrokeId {
+    pub const TRANSIENT_BIT: u64 = 1 << 63;
+
+    pub const fn transient(seq: u64) -> Self {
+        Self(Self::TRANSIENT_BIT | seq)
+    }
+
+    pub const fn is_transient(self) -> bool {
+        self.0 & Self::TRANSIENT_BIT != 0
+    }
+}
+
 #[derive(
     Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize, serde::Deserialize,
 )]
@@ -3620,6 +3632,33 @@ impl Editor {
         self.next_checkpoint = next;
         Ok(())
     }
+    pub fn amend_backed(
+        &mut self,
+        target: SourceTarget,
+        revision: raster::RasterRevision,
+    ) -> Result<(), DocumentError> {
+        if !revision.host_backed() {
+            return Err(DocumentError::InvalidLayerOperation(
+                "Wait for the raster capture before amending",
+            ));
+        }
+        let next = self
+            .next_checkpoint
+            .checked_add(1)
+            .ok_or(DocumentError::InvalidLayerOperation(
+                "Document history exhausted",
+            ))?;
+        let budget = self.document.memory.history_bytes();
+        let edit = Edit::SetRaster { target, revision };
+        let (document, _) = self.prepare_history_edit(edit, budget)?;
+        self.document = document;
+        self.amends.clear();
+        self.checkpoint = self.next_checkpoint;
+        self.next_checkpoint = next;
+        self.trim_history(budget);
+        self.update_memory();
+        Ok(())
+    }
     pub fn preview_reserved(&mut self, edit: Edit, reservation: MemoryReservation) -> Result<(), DocumentError> {
         if !reservation.active() { return self.preview(edit); }
         let previous=self.document.memory.reservation.replace(reservation);
@@ -4153,6 +4192,54 @@ mod tests {
         };
         ok_mask_stamp.validate().unwrap();
         default_brush(DefaultBrushPreset::WatercolorWash).normalized_for_mask().validate().unwrap();
+    }
+
+    #[test]
+    fn amend_backed_updates_memory_inventory_on_grow_to_zero_idle() {
+        let budget = MemoryBudget::with_facts(Default::default());
+        let doc = document([512, 256]).with_memory(DocumentMemory::new(budget.clone(), None));
+        let target = doc.drawing_target().unwrap();
+        let before = doc.target_raster(target).unwrap().clone();
+        let descriptor = raster::RasterPlane::Color.descriptor(doc.composition().color);
+        let mut editor = Editor::new(doc);
+        editor.flush_memory();
+        assert!(!editor.memory_report_pending());
+        let baseline_ram = budget.snapshot().ram_pinned_bytes;
+        let baseline_retained = editor.retained_tiles().total_bytes();
+
+        let mut grown_data = raster::RasterData::default();
+        let pixels: Vec<u8> = (0..(256 * 256 * 4)).map(|i| (i * 31) as u8).collect();
+        let blob = raster::TileBlob::encode(descriptor, &pixels).unwrap();
+        let tile = raster::RasterTile::backed(blob);
+        grown_data.tiles.insert(
+            raster::TileKey { plane: raster::RasterPlane::Color, coordinate: [0, 0] },
+            tile.clone(),
+        );
+        grown_data.tiles.insert(
+            raster::TileKey { plane: raster::RasterPlane::Color, coordinate: [1, 0] },
+            tile,
+        );
+        let grown = raster::RasterRevision::backed(grown_data);
+        editor
+            .perform(Edit::SetRaster { target, revision: grown })
+            .unwrap();
+        editor.flush_memory();
+        let grown_ram = budget.snapshot().ram_pinned_bytes;
+        let grown_retained = editor.retained_tiles().total_bytes();
+        assert!(grown_ram > baseline_ram);
+        assert!(grown_retained > baseline_retained);
+        assert_eq!(editor.document().saved_tiles_replacing(target, &before), 0);
+
+        editor.amend_backed(target, before.clone()).unwrap();
+        assert!(editor.memory_report_pending() || budget.snapshot().ram_pinned_bytes < grown_ram);
+        editor.flush_memory();
+        assert!(editor.retained_tiles().total_bytes() < grown_retained);
+        assert!(editor.retained_tiles().total_bytes() <= baseline_retained + 1024);
+        assert!(budget.snapshot().ram_pinned_bytes < grown_ram);
+        assert!(budget.snapshot().ram_pinned_bytes <= baseline_ram + 1024);
+        assert_eq!(editor.document().target_raster(target), Some(&before));
+        assert!(editor.undo().unwrap());
+        assert_eq!(editor.document().target_raster(target), Some(&before));
     }
 }
 #[cfg(test)]

@@ -4,6 +4,8 @@ pub(crate) mod pool;
 pub(crate) mod qualify;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod live_edit_tests;
 
 use crate::{
     GpuRasterError, IdMap, PAGE_SIZE, PixelRect, PipelineDevice, WgpuRasterizer, bindings,
@@ -57,14 +59,7 @@ pub(crate) fn view_zoom(transform: [f32; 6]) -> f32 {
 }
 
 pub(crate) fn second_field(style: &DabStyle, is_mask: bool) -> Option<&layer_core::BrushSecondTip> {
-    style.second_tip.as_ref().filter(|second| {
-        !is_mask
-            && style.is_stamp()
-            && !style.stamp_wet_mix()
-            && second.strength > 0.0
-            && second.mode.follows_path()
-            && (!second.mode.needs_image() || !second.tip.assets().is_empty())
-    })
+    layer_render::stamp_second_field(style, is_mask)
 }
 
 pub(crate) fn second_tip_assets(style: &DabStyle) -> &[layer_core::AssetId] {
@@ -201,35 +196,33 @@ fn is_fast_resolve_style(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn choose_preview_display_shift(
+fn choose_preview_display_shift_for(
     view: layer_render::ViewState,
     style: &DabStyle,
+    resolve_style: &DabStyle,
     dabs: &[Dab],
     extent: [u32; 2],
-    active: &StrokeResources,
     target_storage: StorageMode,
-    active_empty: bool,
+    is_mask: bool,
+    grain_depth: f32,
+    edge_radius: u32,
+    is_reduced: bool,
+    existing_shift: u32,
     color_mode: LayerColorMode,
     doc_color: DocumentColor,
     allow_display_preview: bool,
 ) -> u32 {
-    if !allow_display_preview
-        || active.reduced.is_some()
-        || active.edge_radius > 0
-        || !active.preview_slots.is_empty()
-        || (!active_empty && target_storage != active.storage)
-    {
+    if !allow_display_preview || is_reduced || edge_radius > 0 {
         return 0;
     }
-    let resolve_style = if active_empty { style } else { &active.style };
     let per_stroke_grain = resolve_style
         .grain
         .as_ref()
-        .is_some_and(|g| g.placement == GrainPlacement::PerStroke && active.grain_depth > 0.0);
+        .is_some_and(|g| g.placement == GrainPlacement::PerStroke && grain_depth > 0.0);
     let blend_code = resolve_blend_code(resolve_style, doc_color);
     if !is_fast_resolve_style(
         resolve_style,
-        active.is_mask,
+        is_mask,
         color_mode,
         doc_color,
         per_stroke_grain,
@@ -246,7 +239,7 @@ fn choose_preview_display_shift(
         ),
         StorageMode::ColorSdr => {
             style.rendering.accumulation == BrushAccumulation::Flow
-                && !needs_per_dab_blend(style, active.is_mask)
+                && !needs_per_dab_blend(style, is_mask)
         }
         _ => false,
     };
@@ -257,12 +250,8 @@ fn choose_preview_display_shift(
     if level == 0 || extent[0] < 256 || extent[1] < 256 {
         return 0;
     }
-    if active.display_preview_shift != 0 {
-        return if active.display_preview_shift == level {
-            level
-        } else {
-            0
-        };
+    if existing_shift != 0 {
+        return if existing_shift == level { level } else { 0 };
     }
     let max_dab_diam = dabs
         .iter()
@@ -272,6 +261,41 @@ fn choose_preview_display_shift(
     } else {
         0
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn choose_preview_display_shift(
+    view: layer_render::ViewState,
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    active: &StrokeResources,
+    target_storage: StorageMode,
+    active_empty: bool,
+    color_mode: LayerColorMode,
+    doc_color: DocumentColor,
+    allow_display_preview: bool,
+) -> u32 {
+    if !active.preview_slots.is_empty() || (!active_empty && target_storage != active.storage) {
+        return 0;
+    }
+    let resolve_style = if active_empty { style } else { &active.style };
+    choose_preview_display_shift_for(
+        view,
+        style,
+        resolve_style,
+        dabs,
+        extent,
+        target_storage,
+        active.is_mask,
+        active.grain_depth,
+        active.edge_radius,
+        active.reduced.is_some(),
+        active.display_preview_shift,
+        color_mode,
+        doc_color,
+        allow_display_preview,
+    )
 }
 
 fn init_buf<T: PodBytes>(
@@ -395,6 +419,13 @@ fn first_fed_rgb(
     })
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum StampPreviewPreflight {
+    Ready,
+    Deferred,
+    Refused,
+}
+
 fn add_dab_pages(
     pages: &mut BTreeSet<[u32; 2]>,
     style: &DabStyle,
@@ -402,27 +433,7 @@ fn add_dab_pages(
     extent: [u32; 2],
     pad: u32,
 ) {
-    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-    let rule = style.rendering.accumulation;
-    let halo = edge_radius_of(style).max(pad);
-    let sx_max = extent[0].div_ceil(SLOT_SIDE);
-    let sy_max = extent[1].div_ceil(SLOT_SIDE);
-    for dab in dabs {
-        if !dab_is_fed(rule, dab) {
-            continue;
-        }
-        if let Some((min_x, min_y, max_x, max_y)) = dab_pixel_bounds(dab, analytic, extent) {
-            let sx0 = min_x.saturating_sub(pad) / SLOT_SIDE;
-            let sy0 = min_y.saturating_sub(pad) / SLOT_SIDE;
-            let sx1 = max_x.saturating_add(pad).min(extent[0]).div_ceil(SLOT_SIDE).min(sx_max);
-            let sy1 = max_y.saturating_add(pad).min(extent[1]).div_ceil(SLOT_SIDE).min(sy_max);
-            for sy in sy0..sy1 {
-                for sx in sx0..sx1 {
-                    insert_slot_pages(pages, [sx, sy], halo, extent);
-                }
-            }
-        }
-    }
+    layer_render::extend_stamp_touched_pages(pages, style, dabs, extent, pad);
 }
 
 fn insert_slot_pages(pages: &mut BTreeSet<[u32; 2]>, slot: [u32; 2], halo: u32, extent: [u32; 2]) {
@@ -1092,12 +1103,7 @@ pub(crate) struct StampEngine {
 }
 
 fn edge_radius_of(style: &DabStyle) -> u32 {
-    let r = style.rendering;
-    if r.wet_edge > 0.0 || r.burnt_edge > 0.0 {
-        r.edge_width.clamp(1.0, 16.0).ceil() as u32
-    } else {
-        0
-    }
+    layer_render::stamp_edge_radius(style)
 }
 
 fn resolve_blend_code(style: &DabStyle, color: DocumentColor) -> u32 {
@@ -1266,6 +1272,40 @@ impl StampEngine {
         {
             self.release_idle_preview_pools();
         }
+    }
+
+    pub fn can_alloc_preview_slots(
+        &mut self,
+        device: &PipelineDevice,
+        mode: StorageMode,
+        count: usize,
+    ) -> bool {
+        if count == 0 {
+            return true;
+        }
+        let max_slots = preview_max_slots(device, mode).max(1);
+        if count as u32 > max_slots {
+            return false;
+        }
+        if let Some(pool) = self.preview_pools[mode.index()].as_mut() {
+            if pool.can_allocate_within(count, &self.preview_tier) {
+                return true;
+            }
+            self.release_idle_preview_pools();
+            if let Some(pool) = self.preview_pools[mode.index()].as_mut() {
+                return pool.can_allocate_within(count, &self.preview_tier);
+            }
+        }
+        let initial_cap = (count as u32)
+            .max(SlotPool::INITIAL_SLOTS)
+            .next_power_of_two()
+            .min(max_slots);
+        let needed_bytes = u64::from(initial_cap) * mode.slot_bytes();
+        if self.preview_tier.headroom(residency::Class::Visible) >= needed_bytes {
+            return true;
+        }
+        self.release_idle_preview_pools();
+        self.preview_tier.headroom(residency::Class::Visible) >= needed_bytes
     }
 
     fn try_alloc_preview_slots(
@@ -1606,13 +1646,16 @@ impl StampEngine {
         });
     }
 
-    pub fn mark_publication_adopted(&mut self, target: SourceTarget, revision: &RasterRevision) {
+    pub fn mark_publication_adopted(&mut self, target: SourceTarget, revision: &RasterRevision) -> bool {
         if let Some(pred) = self.predecessor.as_mut()
             && pred.target == target
             && pred.publication_rev.as_ref() == Some(revision)
+            && !pred.adopted
         {
             pred.adopted = true;
+            return true;
         }
+        false
     }
 
     pub fn prune_predecessors(&mut self, settling: bool) {
@@ -2114,10 +2157,8 @@ impl StampEngine {
                 .map_or(0, |c| c.pitch);
             let pad = if active_pitch > 0 {
                 active_pitch
-            } else if qualify::static_reduced_mode_for_style(&batch.style, target.is_coverage()).is_some() {
-                4
             } else {
-                0
+                layer_render::stamp_conservative_reduced_pad(&batch.style, target.is_coverage())
             };
             add_dab_pages(&mut pages, &batch.style, slice, extent, pad);
         }
@@ -3189,7 +3230,7 @@ impl WgpuRasterizer {
             &batch.style,
             paper_grain,
             grain_extent,
-            Some(batch.stroke_id.0),
+            Some(batch.style.grain_seed.unwrap_or(batch.stroke_id.0)),
             display_shift,
         );
         let mut binned = bin_dabs_shifted(
@@ -3319,6 +3360,136 @@ impl WgpuRasterizer {
         Ok(damage)
     }
 
+    pub(crate) fn preflight_stamp_preview(
+        &mut self,
+        batch: &layer_render::DabBatch,
+        dabs: &[Dab],
+        color_mode: LayerColorMode,
+        view: layer_render::ViewState,
+        allow_display_preview: bool,
+    ) -> StampPreviewPreflight {
+        if !self.frame_pace.allow_stamp_preview() || self.stamp.merging.is_some() {
+            return StampPreviewPreflight::Deferred;
+        }
+        if self
+            .stamp
+            .active
+            .as_ref()
+            .is_some_and(|active| !active.committed_slots.is_empty())
+        {
+            return StampPreviewPreflight::Deferred;
+        }
+        let is_mask = matches!(batch.target, SourceTarget::Coverage(_));
+        let extent = self.target_extent(batch.target);
+        if extent[0] == 0 || extent[1] == 0 {
+            return StampPreviewPreflight::Ready;
+        }
+        let start = batch.first_dab as usize;
+        let end = start.saturating_add(batch.dab_count as usize);
+        let Some(raw_slice) = dabs.get(start..end) else {
+            return StampPreviewPreflight::Refused;
+        };
+        let active_dabs = binning::filter_active_dabs(&batch.style, raw_slice, extent);
+        if active_dabs.is_empty() {
+            return StampPreviewPreflight::Ready;
+        }
+        let Ok(tip) = resolve_tip_source(self, &batch.style) else {
+            return StampPreviewPreflight::Deferred;
+        };
+        let _ = self.prepare_paper(&batch.style, crate::startup::BRUSH);
+        let Ok((_, _, _, relief, grain_identity)) = resolve_grain_source(self, &batch.style) else {
+            return StampPreviewPreflight::Deferred;
+        };
+        let doc_depth = self.document_color.depth;
+        let is_float = doc_depth.is_float();
+        let space = self.device.working_space();
+        let grain_depth = batch
+            .style
+            .grain
+            .as_ref()
+            .map_or(0.0, |g| (g.depth * relief).clamp(0.0, 1.0));
+        let constant_rgb = first_fed_rgb(&batch.style, &active_dabs, space).unwrap_or([0.0; 3]);
+        let (planned_storage, is_reduced) = qualify::try_initial_reduced(
+            &batch.style,
+            &active_dabs,
+            &tip,
+            grain_identity,
+            extent,
+            space,
+            is_mask,
+            is_float,
+            color_mode,
+            grain_depth,
+            relief,
+            constant_rgb,
+        )
+        .map_or_else(
+            || (classify_storage(&batch.style, &active_dabs, is_mask, space, doc_depth), false),
+            |cert| (cert.plan.mode, true),
+        );
+        if !self.pipelines.stamp.preview_ready(planned_storage, !is_float, is_mask) {
+            return StampPreviewPreflight::Deferred;
+        }
+        let display_shift = choose_preview_display_shift_for(
+            view,
+            &batch.style,
+            &batch.style,
+            &active_dabs,
+            extent,
+            planned_storage,
+            is_mask,
+            grain_depth,
+            edge_radius_of(&batch.style),
+            is_reduced,
+            0,
+            color_mode,
+            self.document_color,
+            allow_display_preview,
+        );
+        let display_extent = [
+            extent[0].div_ceil(1u32 << display_shift),
+            extent[1].div_ceil(1u32 << display_shift),
+        ];
+        let analytic = matches!(batch.style.tip, BrushTip::AnalyticEllipse);
+        let sx_max = display_extent[0].div_ceil(SLOT_SIDE);
+        let sy_max = display_extent[1].div_ceil(SLOT_SIDE);
+        let mut slots: std::collections::BTreeSet<[u32; 2]> = std::collections::BTreeSet::new();
+        for &raw_dab in active_dabs.iter() {
+            let dab = hairline(raw_dab, &batch.style, display_shift);
+            if let Some((min_x, min_y, max_x, max_y)) =
+                layer_render::stamp_dab_pixel_bounds_shifted(&dab, analytic, display_extent, display_shift)
+            {
+                let sx0 = min_x / SLOT_SIDE;
+                let sy0 = min_y / SLOT_SIDE;
+                let sx1 = max_x.div_ceil(SLOT_SIDE).min(sx_max);
+                let sy1 = max_y.div_ceil(SLOT_SIDE).min(sy_max);
+                for sy in sy0..sy1 {
+                    for sx in sx0..sx1 {
+                        slots.insert([sx, sy]);
+                    }
+                }
+            }
+        }
+        let needed = slots.len();
+        let max_slots = preview_max_slots(&self.device, planned_storage).max(1);
+        if needed as u32 > max_slots {
+            return StampPreviewPreflight::Refused;
+        }
+        if self.stamp.can_alloc_preview_slots(&self.device, planned_storage, needed) {
+            return StampPreviewPreflight::Ready;
+        }
+        let initial_cap = (needed as u32)
+            .max(SlotPool::INITIAL_SLOTS)
+            .next_power_of_two()
+            .min(max_slots);
+        let needed_bytes = u64::from(initial_cap) * planned_storage.slot_bytes();
+        if self.stamp.preview_tier.headroom(residency::Class::Visible) < needed_bytes {
+            StampPreviewPreflight::Refused
+        } else {
+            StampPreviewPreflight::Deferred
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn encode_stamp_batch(
         &mut self,
@@ -3368,6 +3539,7 @@ impl WgpuRasterizer {
             Some(active) => active.target != batch.target || active.stroke_id != batch.stroke_id,
             None => true,
         };
+        let transient_preview = preview && batch.stroke_id.is_transient();
         if preview {
             if let Some(active) = &self.stamp.active {
                 if need_new || active.style.selection != batch.style.selection {
@@ -3375,14 +3547,15 @@ impl WgpuRasterizer {
                 }
             } else if self.stamp.merging.is_some() {
                 return Ok(PixelRect::EMPTY);
-            } else if let Some(geometry) = &batch.style.selection
+            } else if !transient_preview
+                && let Some(geometry) = &batch.style.selection
                 && !(self.selection_clip.matches(extent, geometry)
                     && self.selection_clip.binding.is_some())
             {
                 return Ok(PixelRect::EMPTY);
             }
         }
-        let selection_bind_group = if preview {
+        let selection_bind_group = if preview && !transient_preview {
             if let Some(active) = &self.stamp.active {
                 active.selection_bind_group.clone()
             } else {
@@ -3459,7 +3632,7 @@ impl WgpuRasterizer {
             &style,
             paper_grain,
             grain_extent,
-            Some(batch.stroke_id.0),
+            Some(style.grain_seed.unwrap_or(batch.stroke_id.0)),
         );
         let grain_depth = style
             .grain

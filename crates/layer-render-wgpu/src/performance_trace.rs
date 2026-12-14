@@ -40,7 +40,7 @@ impl Drop for Span {
         }
     }
 }
-pub(crate) fn counter(name: &'static std::ffi::CStr, value: u64) {
+pub fn counter(name: &'static std::ffi::CStr, value: u64) {
     #[cfg(target_os = "android")]
     unsafe {
         ATrace_setCounter(name.as_ptr(), value as i64);

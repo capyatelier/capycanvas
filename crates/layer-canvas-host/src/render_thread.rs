@@ -441,8 +441,13 @@ impl CommandInbox {
         self.queued.borrow().iter().any(|command| matches!(command, Command::Frame(..)))
     }
 }
-fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'_>, preview: Option<&layer_render::TransformPreview>,
-    report: &FrameReport) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
+fn submit_ready_frame<R: CanvasRenderer>(
+    renderer: &mut R,
+    packet: FramePacket<'_>,
+    preview: Option<&layer_render::TransformPreview>,
+    live_edit_frame: Option<layer_render::LiveEditFrame>,
+    report: &FrameReport,
+) -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     let result = match renderer.submission_turn(packet, preview) {
         layer_render::SubmissionTurn::Ready(ready) => renderer.submit_ready(ready, packet).map_err(|error| (None, error)),
         layer_render::SubmissionTurn::Held => return std::task::Poll::Pending,
@@ -450,17 +455,21 @@ fn submit_ready_frame<R: CanvasRenderer>(renderer: &mut R, packet: FramePacket<'
     };
     report.filter_skips.store(renderer.skipped_filter_previews(), Ordering::Release);
     report.filter_refusals.store(renderer.refused_filter_bakes(), Ordering::Release);
+    let fallback_stroke = {
+        let op = packet.operation();
+        if op.0 != 0 { op } else { live_edit_frame.map_or(layer_core::StrokeId(0), |f| f.attempt) }
+    };
     std::task::Poll::Ready(match result {
         Ok(()) => Ok(None),
         Err((refusal, error)) if R::is_memory_refusal(&error) => Ok(Some(refusal.or_else(|| renderer.take_refused_stroke())
-            .unwrap_or(layer_render::Refusal { stroke: packet.operation(), drawn: 0, hits: 0 }))),
+            .unwrap_or(layer_render::Refusal { stroke: fallback_stroke, drawn: 0, hits: 0 }))),
         Err((_, error)) => Err(error),
     })
 }
 fn submit_frame<R: CanvasRenderer>(renderer: &mut R, frame: &mut Frame, report: &FrameReport)
     -> std::task::Poll<Result<Option<layer_render::Refusal>, R::Error>> {
     loop {
-        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), report) {
+        match submit_ready_frame(renderer, frame.packet(), frame.transform_preview.as_ref(), frame.live_edit_frame, report) {
             std::task::Poll::Ready(Ok(Some(refusal))) => match frame.refuse(report, refusal) {
                 std::task::Poll::Ready(true) => {},
                 std::task::Poll::Ready(false) => return std::task::Poll::Ready(Ok(Some(refusal))),
@@ -619,6 +628,7 @@ struct Frame {
     fill_preview: Option<layer_render::FillPreview>,
     fill_reveal: Option<layer_render::FillReveal>,
     canvas_transition: layer_render::CanvasFade,
+    live_edit_frame: Option<layer_render::LiveEditFrame>,
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
     dabs: Vec<Dab>,
     batches: Vec<DabBatch>,
@@ -999,6 +1009,77 @@ impl Command {
     }
 }
 #[derive(Default)]
+struct LiveCandidatePresentation {
+    pending_nonempty: Option<u64>,
+    last_presented_nonempty: u64,
+    presented_nonempty: u64,
+    pending_empty: Option<u64>,
+    last_presented_empty: u64,
+    presented_empty: u64,
+}
+
+impl LiveCandidatePresentation {
+    fn note_submitted_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
+        if !matches!(
+            frame.map(|live| live.mode),
+            Some(
+                layer_render::LiveEditFrameMode::Preview
+                    | layer_render::LiveEditFrameMode::IntentionalEmpty
+            )
+        ) {
+            self.pending_nonempty = None;
+            self.pending_empty = None;
+        }
+    }
+
+    fn note_outcome(&mut self, outcome: &layer_render::LiveEditOutcome) {
+        match *outcome {
+            layer_render::LiveEditOutcome::Rendered { candidate, .. } => {
+                self.pending_nonempty = Some(candidate);
+                self.pending_empty = None;
+            }
+            layer_render::LiveEditOutcome::IntentionalEmpty { candidate, .. } => {
+                self.pending_empty = Some(candidate);
+                self.pending_nonempty = None;
+            }
+            layer_render::LiveEditOutcome::Refused { candidate, .. } => {
+                if self.pending_nonempty == Some(candidate) {
+                    self.pending_nonempty = None;
+                }
+            }
+            layer_render::LiveEditOutcome::Deferred { .. } => {}
+        }
+    }
+
+    fn on_present(&mut self, presented: bool) -> (Option<u64>, Option<u64>) {
+        if !presented {
+            return (None, None);
+        }
+        let nonempty = if let Some(candidate) = self.pending_nonempty.take()
+            && candidate != 0
+            && candidate != self.last_presented_nonempty
+        {
+            self.last_presented_nonempty = candidate;
+            self.presented_nonempty = self.presented_nonempty.saturating_add(1);
+            Some(self.presented_nonempty)
+        } else {
+            None
+        };
+        let empty = if let Some(candidate) = self.pending_empty.take()
+            && candidate != 0
+            && candidate != self.last_presented_empty
+        {
+            self.last_presented_empty = candidate;
+            self.presented_empty = self.presented_empty.saturating_add(1);
+            Some(self.presented_empty)
+        } else {
+            None
+        };
+        (nonempty, empty)
+    }
+}
+
+#[derive(Default)]
 struct FrameReport {
     fill_preview:std::sync::RwLock<Option<(u64,u64)>>,
     context: std::sync::RwLock<EvaluationContext>,
@@ -1024,6 +1105,8 @@ struct FrameReport {
     sent: AtomicU64,
     handled: AtomicU64,
     wet: std::sync::Mutex<layer_render::WetStatus>,
+    live_edit_outcomes: std::sync::Mutex<VecDeque<layer_render::LiveEditOutcome>>,
+    has_live_edit_outcomes: AtomicBool,
 }
 #[derive(Clone, Copy)]
 struct Refusal { number: u64, stroke: layer_core::StrokeId, drawn: u64, hits: u64, steps: bool }
@@ -1033,6 +1116,40 @@ impl FrameReport {
         let number = self.memory_refusals.load(Ordering::Acquire) + 1;
         refusals.push(Refusal { number, ..refusal });
         self.memory_refusals.store(number, Ordering::Release);
+    }
+
+    fn take_live_edit_outcome(&self) -> Option<layer_render::LiveEditOutcome> {
+        if !self.has_live_edit_outcomes.load(Ordering::Acquire) {
+            return None;
+        }
+        let mut queue = self
+            .live_edit_outcomes
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let outcome = queue.pop_front();
+        if queue.is_empty() {
+            self.has_live_edit_outcomes.store(false, Ordering::Release);
+        }
+        outcome
+    }
+
+    fn push_live_edit_outcomes(
+        &self,
+        candidates: &mut LiveCandidatePresentation,
+        outcomes: impl IntoIterator<Item = layer_render::LiveEditOutcome>,
+    ) -> bool {
+        let mut pushed = false;
+        for live_outcome in outcomes {
+            candidates.note_outcome(&live_outcome);
+            let mut queue = self
+                .live_edit_outcomes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            queue.push_back(live_outcome);
+            self.has_live_edit_outcomes.store(true, Ordering::Release);
+            pushed = true;
+        }
+        pushed
     }
 }
 enum Reply {
@@ -1138,6 +1255,7 @@ pub struct RenderWorker {
     selection_overlays: Arc<layer_core::authored::SelectionOverlays>,
     settling_roots: Vec<layer_core::raster::RasterRevision>,
     last_stamp_display: layer_render::StampDisplay,
+    live_edit_frame: Option<layer_render::LiveEditFrame>,
     guarded_rasters: Vec<(layer_core::raster::RasterRevision, layer_core::StrokeId)>,
     settling_view: Option<Presentation>,
     memory_refusals: u64,
@@ -1489,6 +1607,7 @@ impl RenderWorker {
             launch_presented: Vec::new(),
             settling_roots: Vec::new(),
             last_stamp_display: layer_render::StampDisplay::default(),
+            live_edit_frame: None,
             guarded_rasters: Vec::new(),
             settling_view: None,
             memory_refusals: 0,
@@ -1905,6 +2024,12 @@ impl CanvasRenderer for RenderWorker {
             let _ = self.send(Command::ExpeditePendingMerge);
         }
     }
+    fn set_live_edit_frame(&mut self, frame: Option<layer_render::LiveEditFrame>) {
+        self.live_edit_frame = frame;
+    }
+    fn take_live_edit_outcome(&mut self) -> Option<layer_render::LiveEditOutcome> {
+        self.report.take_live_edit_outcome()
+    }
     fn can_submit(&self) -> bool {
         let open = self.submit_open();
         if !open {
@@ -1922,6 +2047,7 @@ impl CanvasRenderer for RenderWorker {
             || self.color_sample.is_some()
             || !self.launch_presented.is_empty()
             || self.report.retouch_miss.load(Ordering::Acquire) != 0
+            || self.report.has_live_edit_outcomes.load(Ordering::Acquire)
         {
             FrameDemand::Work
         } else {
@@ -2258,6 +2384,7 @@ impl CanvasRenderer for RenderWorker {
             fill_preview: self.fill_preview.clone(),
             fill_reveal: self.fill_reveal,
             canvas_transition: self.canvas_transition,
+            live_edit_frame: self.live_edit_frame,
             selection_overlays: self.selection_overlays.clone(),
             pending_rasters,
             memory_refusals: self.memory_refusals,
@@ -2533,6 +2660,7 @@ struct Worker {
     backing_publications: Vec<layer_core::raster::RasterRevision>,
     hidden: bool,
     carried: PendingRasters,
+    live_candidates: LiveCandidatePresentation,
 }
 impl Worker {
     async fn run(
@@ -3305,6 +3433,7 @@ impl Worker {
             backing_publications: Vec::new(),
             hidden: false,
             carried: PendingRasters::default(),
+            live_candidates: LiveCandidatePresentation::default(),
         })
     }
     fn check_backing_publications(&mut self) {
@@ -3703,7 +3832,17 @@ impl Worker {
         self.renderer.set_transform_preview(frame.transform_preview.as_ref()).map_err(error)?;
         self.renderer.set_fill_reveal(frame.fill_reveal);
         self.renderer.set_canvas_transition(frame.canvas_transition);
-        match submit_frame(&mut self.renderer, frame, report) {
+        self.renderer.set_live_edit_frame(frame.live_edit_frame);
+        let outcome = submit_frame(&mut self.renderer, frame, report);
+        if frame.live_edit_frame.is_some()
+            && report.push_live_edit_outcomes(
+                &mut self.live_candidates,
+                std::iter::from_fn(|| self.renderer.take_live_edit_outcome()),
+            )
+        {
+            wake_canvas(&self.wake, &self.presented_chrome);
+        }
+        match outcome {
             std::task::Poll::Pending => {
                 let blocked = self.renderer.outlook(self.stamp()).blocked;
                 frame.held.held(notices, blocked);
@@ -3715,6 +3854,7 @@ impl Worker {
                 return Ok(true);
             },
         }
+        self.live_candidates.note_submitted_frame(frame.live_edit_frame);
         frame.restore_rasters.clear();
         self.last_owner = Some(frame.scene.view().owner());
         self.last_document = Some((frame.scene.view().owner(), frame.scene.view().artwork().id));
@@ -4208,6 +4348,13 @@ impl Worker {
             self.presented_document = self.last_document;
             self.presented_whole = self.renderer.showing_whole_drawing();
         }
+        let (credited_nonempty, credited_empty) = self.live_candidates.on_present(presented);
+        if let Some(count) = credited_nonempty {
+            layer_render_wgpu::performance_trace::counter(c"Capy live edit presented candidates", count);
+        }
+        if let Some(count) = credited_empty {
+            layer_render_wgpu::performance_trace::counter(c"Capy live edit presented empty", count);
+        }
         let presented_ns = (self.platform.monotonic_ns)();
         self.latency_trace.record_present(presented_ns);
         self.clock.submitted(presented_ns);
@@ -4297,4 +4444,133 @@ struct PendingCapture {
     presenter: Option<ViewportPresenter>,
 }
 type CaptureFlight = (Pin<Box<dyn Future<Output = Result<ReadbackImage, layer_render_wgpu::GpuRasterError>>>>, ReadbackReply);
+
+#[cfg(test)]
+mod live_edit_presentation_tests {
+    use super::LiveCandidatePresentation;
+    use layer_core::StrokeId;
+    use layer_render::LiveEditOutcome;
+
+    #[test]
+    fn live_edit_presented_candidates_counts_each_presented_candidate_once_and_ignores_pans() {
+        let target = layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0));
+        let frame = |attempt: u64, candidate: u64, mode: layer_render::LiveEditFrameMode| {
+            Some(layer_render::LiveEditFrame {
+                attempt: StrokeId::transient(attempt),
+                candidate,
+                target,
+                mode,
+            })
+        };
+        let mut tracker = LiveCandidatePresentation::default();
+        tracker.note_outcome(&LiveEditOutcome::Deferred { attempt: StrokeId::transient(1), candidate: 1 });
+        tracker.note_submitted_frame(frame(1, 1, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(true), (None, None));
+
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(2), candidate: 1 });
+        tracker.note_submitted_frame(frame(2, 1, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(false), (None, None));
+        tracker.note_submitted_frame(frame(3, 0, layer_render::LiveEditFrameMode::Restore));
+        assert_eq!(tracker.on_present(true), (None, None));
+
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(4), candidate: 2 });
+        tracker.note_submitted_frame(frame(4, 2, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(false), (None, None));
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(5), candidate: 3 });
+        tracker.note_submitted_frame(frame(5, 3, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(true), (Some(1), None));
+        assert_eq!(tracker.on_present(true), (None, None));
+
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(6), candidate: 3 });
+        tracker.note_submitted_frame(frame(6, 3, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(true), (None, None));
+
+        tracker.note_outcome(&LiveEditOutcome::IntentionalEmpty { attempt: StrokeId::transient(7), candidate: 4 });
+        tracker.note_submitted_frame(frame(7, 4, layer_render::LiveEditFrameMode::IntentionalEmpty));
+        assert_eq!(tracker.on_present(true), (None, Some(1)));
+        assert_eq!(tracker.on_present(true), (None, None));
+
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(8), candidate: 5 });
+        tracker.note_submitted_frame(frame(8, 5, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(true), (Some(2), None));
+
+        tracker.note_outcome(&LiveEditOutcome::IntentionalEmpty { attempt: StrokeId::transient(9), candidate: 6 });
+        tracker.note_submitted_frame(frame(9, 6, layer_render::LiveEditFrameMode::IntentionalEmpty));
+        assert_eq!(tracker.on_present(true), (None, Some(2)));
+    }
+
+    #[test]
+    fn live_edit_outcome_flag_clears_when_drained_before_push_finishes() {
+        let report = super::FrameReport::default();
+        let mut candidates = LiveCandidatePresentation::default();
+        assert!(report.push_live_edit_outcomes(
+            &mut candidates,
+            [LiveEditOutcome::Rendered {
+                attempt: StrokeId::transient(1),
+                candidate: 1,
+            }],
+        ));
+        let mut drained = Vec::new();
+        let mut step = 0usize;
+        let outcomes = std::iter::from_fn(|| {
+            step += 1;
+            match step {
+                1 => Some(LiveEditOutcome::Rendered {
+                    attempt: StrokeId::transient(2),
+                    candidate: 2,
+                }),
+                2 => {
+                    while let Some(outcome) = report.take_live_edit_outcome() {
+                        drained.push(outcome);
+                    }
+                    None
+                }
+                _ => None,
+            }
+        });
+        assert!(report.push_live_edit_outcomes(&mut candidates, outcomes));
+        assert_eq!(drained.len(), 2);
+        assert!(
+            !report
+                .has_live_edit_outcomes
+                .load(std::sync::atomic::Ordering::Acquire),
+            "draining the live edit queue must not leave has_live_edit_outcomes stuck true"
+        );
+        assert!(report.live_edit_outcomes.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn live_edit_presented_candidates_retains_credit_through_held_and_deferred_successor() {
+        let target = layer_core::SourceTarget::Paint(layer_core::authored::PaintHandle::from_index(0));
+        let frame = |attempt: u64, candidate: u64, mode: layer_render::LiveEditFrameMode| {
+            Some(layer_render::LiveEditFrame {
+                attempt: StrokeId::transient(attempt),
+                candidate,
+                target,
+                mode,
+            })
+        };
+        let mut tracker = LiveCandidatePresentation::default();
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(1), candidate: 1 });
+        tracker.note_submitted_frame(frame(1, 1, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(false), (None, None));
+
+        tracker.note_outcome(&LiveEditOutcome::Deferred { attempt: StrokeId::transient(2), candidate: 2 });
+        tracker.note_submitted_frame(frame(2, 2, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(
+            tracker.on_present(true),
+            (Some(1), None),
+            "presenting preserved candidate A after candidate B defers must still credit A"
+        );
+
+        tracker.note_outcome(&LiveEditOutcome::Rendered { attempt: StrokeId::transient(3), candidate: 3 });
+        tracker.note_submitted_frame(frame(3, 3, layer_render::LiveEditFrameMode::Preview));
+        assert_eq!(tracker.on_present(false), (None, None));
+        assert_eq!(
+            tracker.on_present(true),
+            (Some(2), None),
+            "presenting preserved candidate after a Held frame must still credit it"
+        );
+    }
+}
 

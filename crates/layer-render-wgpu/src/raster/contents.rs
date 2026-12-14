@@ -138,7 +138,7 @@ impl WgpuRasterizer {
         }
         let revision=scene.raster(target).ok_or(GpuRasterError::NotReady)?;
         if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target))
-            && self.matches_target_revision(target, revision, current) {return Ok(current.contents.versions());}
+            && (self.live_preserved_target == Some(target) || self.matches_target_revision(target, revision, current)) {return Ok(current.contents.versions());}
         declared_versions(scene,target)
     }
     pub(crate) fn current_raster_versions(&self,target:SourceTarget)->Result<Versions,GpuRasterError> {
@@ -158,7 +158,8 @@ impl WgpuRasterizer {
             return Ok(versions.tile(plane, coordinate));
         }
         let root=scene.raster(target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-        if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|self.matches_target_revision(target, root, current)) {
+        if let Some(current)=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target))
+            .filter(|current|self.live_preserved_target == Some(target) || self.matches_target_revision(target, root, current)) {
             return Ok(current.contents.version(TileKey {plane,coordinate}));
         }
         let data=root.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?;
@@ -176,7 +177,8 @@ impl WgpuRasterizer {
             return tile.try_backing().ok_or(GpuRasterError::NotPublished)?.map(Some).map_err(GpuRasterError::Effect);
         }
         let root=scene.raster(target).ok_or(GpuRasterError::MissingPaintLayer(target))?;
-        let current=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target)).filter(|current|self.matches_target_revision(target, root, current));
+        let current=self.raster.as_ref().and_then(|runtime|runtime.targets.get(&target))
+            .filter(|current|self.live_preserved_target == Some(target) || self.matches_target_revision(target, root, current));
         let data=if let Some(current)=current {current.contents.data().clone()}else {
             root.try_data().ok_or(GpuRasterError::NotReady)?.map_err(GpuRasterError::Effect)?};
         let key=TileKey {plane,coordinate};

@@ -330,6 +330,7 @@ pub struct DabStyle {
     pub blend_space: layer_core::BlendSpace,
     pub second_tip: Option<layer_core::BrushSecondTip>,
     pub second_color: [f32; 3],
+    pub grain_seed: Option<u64>,
 }
 impl DabStyle {
     pub fn is_stamp(&self) -> bool {
@@ -385,6 +386,7 @@ impl DabStyle {
             blend_space: layer_core::BlendSpace::Linear,
             second_tip: brush.second_tip_for(tool, false).cloned(),
             second_color: std::array::from_fn(|i| brush.color_dynamics.secondary_color_rgba_linear[i]),
+            grain_seed: None,
         }
     }
 }
@@ -508,8 +510,303 @@ pub fn watercolor_footprint(dabs: &[Dab], margin: bool, tiles: [u32; 2]) -> impl
     })
 }
 
+pub const STAMP_SLOT_SIDE: u32 = 64;
+
+pub fn stamp_edge_radius(style: &DabStyle) -> u32 {
+    let r = style.rendering;
+    if r.wet_edge > 0.0 || r.burnt_edge > 0.0 {
+        r.edge_width.clamp(1.0, 16.0).ceil() as u32
+    } else {
+        0
+    }
+}
+
+pub fn stamp_dab_flow_cap(rule: layer_core::BrushAccumulation, dab: &Dab) -> (f32, f32) {
+    let pa = dab.color_rgba_linear[3].clamp(0.0, 1.0);
+    let flow = dab.flow.clamp(0.0, 1.0);
+    match rule {
+        layer_core::BrushAccumulation::Uniform => (flow, pa),
+        layer_core::BrushAccumulation::Flow
+        | layer_core::BrushAccumulation::Max
+        | layer_core::BrushAccumulation::Gradual => (flow * pa, 1.0),
+    }
+}
+
+pub fn stamp_dab_is_fed(rule: layer_core::BrushAccumulation, dab: &Dab) -> bool {
+    let (eff_flow, cap) = stamp_dab_flow_cap(rule, dab);
+    eff_flow > 0.0 && cap > 0.0
+}
+
+fn stamp_thinnest_drawn(style: &DabStyle, display_shift: u32) -> f32 {
+    let pixel = (1u32 << display_shift) as f32;
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    if analytic && style.rendering.anti_aliasing {
+        pixel
+    } else {
+        0.5 * pixel
+    }
+}
+
+pub fn stamp_is_hairline(dab: &Dab, style: &DabStyle, display_shift: u32) -> bool {
+    let thinnest = dab.radii[0].min(dab.radii[1]);
+    let least = stamp_thinnest_drawn(style, display_shift);
+    if style.rendering.anti_aliasing {
+        thinnest < least
+    } else {
+        thinnest <= least
+    }
+}
+
+pub fn stamp_hairline(mut dab: Dab, style: &DabStyle, display_shift: u32) -> Dab {
+    if !stamp_is_hairline(&dab, style, display_shift) {
+        return dab;
+    }
+    let pixel = (1u32 << display_shift) as f32;
+    let least = stamp_thinnest_drawn(style, display_shift);
+    if !style.rendering.anti_aliasing {
+        let snap = |v: f32| ((v / pixel).floor() + 0.5) * pixel;
+        dab.center = Point { x: snap(dab.center.x), y: snap(dab.center.y) };
+    } else {
+        dab.color_rgba_linear[3] *= (2.0 * dab.radii[0].min(dab.radii[1]) / pixel).min(1.0);
+    }
+    dab.radii = dab.radii.map(|r| r.max(least));
+    dab
+}
+
+pub fn stamp_dab_pixel_bounds_shifted(
+    dab: &Dab,
+    analytic: bool,
+    extent: [u32; 2],
+    display_shift: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
+    let cx = dab.center.x * inv_scale;
+    let cy = dab.center.y * inv_scale;
+    let rx = (dab.radii[0] * inv_scale).max(1.0);
+    let ry = (dab.radii[1] * inv_scale).max(1.0);
+    let [cos, sin] = dab.rotation;
+    let (hx, hy) = if analytic {
+        ((rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0)
+    } else {
+        (
+            (rx * cos).abs() + (ry * sin).abs() + 1.0,
+            (rx * sin).abs() + (ry * cos).abs() + 1.0,
+        )
+    };
+    let min_x = (cx - hx).floor().max(0.0) as u32;
+    let min_y = (cy - hy).floor().max(0.0) as u32;
+    let max_x = ((cx + hx).ceil().max(0.0) as u32).min(extent[0]);
+    let max_y = ((cy + hy).ceil().max(0.0) as u32).min(extent[1]);
+    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum StampReducedKind {
+    Single,
+    SinglePostGrain,
+    Anchor4,
+}
+
+pub fn stamp_second_field(
+    style: &DabStyle,
+    is_mask: bool,
+) -> Option<&layer_core::BrushSecondTip> {
+    style.second_tip.as_ref().filter(|second| {
+        !is_mask
+            && style.is_stamp()
+            && !style.stamp_wet_mix()
+            && second.strength > 0.0
+            && second.mode.follows_path()
+            && (!second.mode.needs_image() || !second.tip.assets().is_empty())
+    })
+}
+
+pub fn stamp_reduced_plan_kind(
+    style: &DabStyle,
+    is_mask: bool,
+    grain_depth: f32,
+) -> Option<StampReducedKind> {
+    use layer_core::{BrushAccumulation, BrushBlendMode, GrainBlendMode, GrainPlacement};
+    let rule = style.rendering.accumulation;
+    let per_dab_blend = !is_mask
+        && style.mode == DabMode::Paint
+        && rule == BrushAccumulation::Flow
+        && !matches!(
+            style.rendering.blend_mode,
+            BrushBlendMode::Normal | BrushBlendMode::Behind
+        );
+    if !matches!(
+        rule,
+        BrushAccumulation::Flow | BrushAccumulation::Uniform | BrushAccumulation::Max
+    ) || !style.rendering.anti_aliasing
+        || style.rendering.alpha_threshold > 0.0
+        || style.rendering.wet_edge > 0.0
+        || style.rendering.burnt_edge > 0.0
+        || per_dab_blend
+        || stamp_second_field(style, is_mask).is_some()
+    {
+        return None;
+    }
+    let has_grain_source = style
+        .grain
+        .as_ref()
+        .is_some_and(|g| g.texture.is_some() || style.paper.is_some());
+    if !has_grain_source {
+        return Some(StampReducedKind::Single);
+    }
+    let g = style.grain.as_ref()?;
+    match g.placement {
+        GrainPlacement::Moving => None,
+        GrainPlacement::PerStroke => {
+            if grain_depth <= 0.0
+                || matches!(
+                    g.mode,
+                    GrainBlendMode::Multiply | GrainBlendMode::Subtract | GrainBlendMode::Darken
+                )
+            {
+                Some(StampReducedKind::Single)
+            } else {
+                None
+            }
+        }
+        GrainPlacement::CanvasFixed => {
+            if grain_depth <= 0.0 {
+                Some(StampReducedKind::Single)
+            } else if g.mode != GrainBlendMode::Multiply {
+                None
+            } else if rule == BrushAccumulation::Max {
+                Some(StampReducedKind::SinglePostGrain)
+            } else {
+                Some(StampReducedKind::Anchor4)
+            }
+        }
+    }
+}
+
+pub fn stamp_conservative_reduced_pad(style: &DabStyle, is_mask: bool) -> u32 {
+    if !style.is_stamp()
+        || (!is_mask && style.stamp_wet_mix())
+        || !matches!(style.tip, BrushTip::Mask(_))
+    {
+        return 0;
+    }
+    let depth = style.grain.as_ref().map_or(0.0, |g| g.depth);
+    if stamp_reduced_plan_kind(style, is_mask, depth).is_some() {
+        4
+    } else {
+        0
+    }
+}
+
+fn extend_stamp_touched_pages_inner<const EXPAND_HAIRLINES: bool>(
+    pages: &mut std::collections::BTreeSet<[u32; 2]>,
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    pad: u32,
+) {
+    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
+    let rule = style.rendering.accumulation;
+    let halo = stamp_edge_radius(style).max(pad);
+    let sx_max = extent[0].div_ceil(STAMP_SLOT_SIDE);
+    let sy_max = extent[1].div_ceil(STAMP_SLOT_SIDE);
+    let tile = layer_core::raster::TILE_SIZE;
+    let least = if EXPAND_HAIRLINES {
+        stamp_thinnest_drawn(style, 0)
+    } else {
+        0.0
+    };
+    for &raw_dab in dabs {
+        let dab = if EXPAND_HAIRLINES && raw_dab.radii[0].min(raw_dab.radii[1]) <= least {
+            stamp_hairline(raw_dab, style, 0)
+        } else {
+            raw_dab
+        };
+        if !stamp_dab_is_fed(rule, &dab) {
+            continue;
+        }
+        if let Some((min_x, min_y, max_x, max_y)) =
+            stamp_dab_pixel_bounds_shifted(&dab, analytic, extent, 0)
+        {
+            let sx0 = min_x.saturating_sub(pad) / STAMP_SLOT_SIDE;
+            let sy0 = min_y.saturating_sub(pad) / STAMP_SLOT_SIDE;
+            let sx1 = max_x.saturating_add(pad).min(extent[0]).div_ceil(STAMP_SLOT_SIDE).min(sx_max);
+            let sy1 = max_y.saturating_add(pad).min(extent[1]).div_ceil(STAMP_SLOT_SIDE).min(sy_max);
+            for sy in sy0..sy1 {
+                for sx in sx0..sx1 {
+                    let smin_x = sx * STAMP_SLOT_SIDE;
+                    let smin_y = sy * STAMP_SLOT_SIDE;
+                    if smin_x >= extent[0] || smin_y >= extent[1] {
+                        continue;
+                    }
+                    let smax_x = (smin_x + STAMP_SLOT_SIDE).min(extent[0]);
+                    let smax_y = (smin_y + STAMP_SLOT_SIDE).min(extent[1]);
+                    let ex0 = smin_x.saturating_sub(halo);
+                    let ey0 = smin_y.saturating_sub(halo);
+                    let ex1 = smax_x.saturating_add(halo).min(extent[0]);
+                    let ey1 = smax_y.saturating_add(halo).min(extent[1]);
+                    for py in (ey0 / tile)..ey1.div_ceil(tile) {
+                        for px in (ex0 / tile)..ex1.div_ceil(tile) {
+                            pages.insert([px, py]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+pub fn extend_stamp_touched_pages(
+    pages: &mut std::collections::BTreeSet<[u32; 2]>,
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    pad: u32,
+) {
+    extend_stamp_touched_pages_inner::<false>(pages, style, dabs, extent, pad);
+}
+
+pub fn stamp_touched_pages(
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+    pad: u32,
+) -> std::collections::BTreeSet<[u32; 2]> {
+    let mut pages = std::collections::BTreeSet::new();
+    extend_stamp_touched_pages_inner::<true>(&mut pages, style, dabs, extent, pad);
+    pages
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveEditFrameMode {
+    Preview,
+    IntentionalEmpty,
+    Settle,
+    Restore,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LiveEditFrame {
+    pub attempt: StrokeId,
+    pub candidate: u64,
+    pub target: SourceTarget,
+    pub mode: LiveEditFrameMode,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LiveEditOutcome {
+    Rendered { attempt: StrokeId, candidate: u64 },
+    IntentionalEmpty { attempt: StrokeId, candidate: u64 },
+    Deferred { attempt: StrokeId, candidate: u64 },
+    Refused { attempt: StrokeId, candidate: u64 },
+}
+
 pub fn withdraw_stroke(batches: &mut Vec<DabBatch>, dabs: &mut Vec<Dab>, stroke: StrokeId, drew: bool) -> bool {
-    let closes = |batch: &DabBatch| drew && batch.stroke_end && batch.kind == DabBatchKind::Persistent;
+    let closes = |batch: &DabBatch| {
+        drew && !batch.stroke_id.is_transient()
+            && batch.stroke_end
+            && batch.kind == DabBatchKind::Persistent
+    };
     if !batches.iter().any(|batch| batch.stroke_id == stroke && !(closes(batch) && batch.dab_count == 0)) { return false; }
     let mut kept = Vec::with_capacity(dabs.len());
     batches.retain_mut(|batch| {
@@ -1220,6 +1517,8 @@ pub trait CanvasRenderer {
     fn poll_pending(&mut self, _view: ViewState) -> Result<(), Self::Error> { Ok(()) }
     fn has_pending_submission(&self) -> bool { false }
     fn set_stamp_display(&mut self, _display: StampDisplay) {}
+    fn set_live_edit_frame(&mut self, _frame: Option<LiveEditFrame>) {}
+    fn take_live_edit_outcome(&mut self) -> Option<LiveEditOutcome> { None }
     fn expedite_pending_merge(&mut self) {}
     fn next_frame(&self) -> FrameDemand { FrameDemand::Wait }
     fn waits_for_frame_slot(&self) -> bool { false }

@@ -8,6 +8,7 @@ mod brush;
 mod canvas;
 mod feedback;
 mod input;
+mod live_edit;
 mod selection_stroke;
 mod shape_snap;
 mod stamp_journal;
@@ -27,4 +28,9 @@ pub use feedback::{FeedbackConfigError, InstantFeedbackConfig};
 pub use input::{
     InputConsumer, InputProducer, PenEvent, PenInput, PenPhase, PressureCurve, TiltCurve, SampleFlags, ToolKind,
     ViewTransform, input_queue,
+};
+pub use live_edit::{
+    LIVE_PREVIEW_MAX_DABS, LiveBrushEdit, LiveContactMetadata, LiveEditNotice, LiveEditStatus,
+    LiveEditSubmitResult, MAX_ACCEPTED_SETTLES, MAX_EDITABLE_POINTS, MAX_LIVE_EDIT_DABS,
+    is_phase1_eligible,
 };

@@ -1,11 +1,11 @@
 use super::binning::{
     TipMetrics, dab_flow_cap, dab_has_tilt_fade, dab_is_fed, dab_needs_f32_coverage, dab_pixel_bounds, encode_dab_rgb,
-    is_hairline, needs_per_dab_blend,
+    is_hairline,
 };
 use super::pool::{SLOT_SIDE, StorageMode};
 use crate::IdMap;
 use layer_core::{
-    BlendSpace, BrushAccumulation, BrushTip, GrainBlendMode, GrainPlacement,
+    BlendSpace, BrushAccumulation, BrushTip, GrainPlacement,
     color::{LayerColorMode, RgbSpace},
 };
 use layer_render::{Dab, DabMode, DabStyle};
@@ -131,72 +131,22 @@ fn classify_reduced_plan(
     is_mask: bool,
     grain_depth: f32,
 ) -> Option<ReducedPlan> {
-    let rule = style.rendering.accumulation;
-    if !matches!(
-        rule,
-        BrushAccumulation::Flow | BrushAccumulation::Uniform | BrushAccumulation::Max
-    ) || !style.rendering.anti_aliasing
-        || style.rendering.alpha_threshold > 0.0
-        || style.rendering.wet_edge > 0.0
-        || style.rendering.burnt_edge > 0.0
-        || needs_per_dab_blend(style, is_mask)
-        || super::second_field(style, is_mask).is_some()
-    {
-        return None;
-    }
-    let has_grain_source = style
-        .grain
-        .as_ref()
-        .is_some_and(|g| g.texture.is_some() || style.paper.is_some());
-    if !has_grain_source {
-        return Some(ReducedPlan {
+    match layer_render::stamp_reduced_plan_kind(style, is_mask, grain_depth)? {
+        layer_render::StampReducedKind::Single => Some(ReducedPlan {
             mode: StorageMode::ReducedSingle,
             post_grain_mult: false,
             grain_depth: 0.0,
-        });
-    }
-    let g = style.grain.as_ref()?;
-    match g.placement {
-        GrainPlacement::Moving => None,
-        GrainPlacement::PerStroke => {
-            if grain_depth <= 0.0
-                || matches!(
-                    g.mode,
-                    GrainBlendMode::Multiply | GrainBlendMode::Subtract | GrainBlendMode::Darken
-                )
-            {
-                Some(ReducedPlan {
-                    mode: StorageMode::ReducedSingle,
-                    post_grain_mult: false,
-                    grain_depth: 0.0,
-                })
-            } else {
-                None
-            }
-        }
-        GrainPlacement::CanvasFixed => {
-            if grain_depth <= 0.0 {
-                Some(ReducedPlan {
-                    mode: StorageMode::ReducedSingle,
-                    post_grain_mult: false,
-                    grain_depth: 0.0,
-                })
-            } else if g.mode != GrainBlendMode::Multiply {
-                None
-            } else if rule == BrushAccumulation::Max {
-                Some(ReducedPlan {
-                    mode: StorageMode::ReducedSingle,
-                    post_grain_mult: true,
-                    grain_depth,
-                })
-            } else {
-                Some(ReducedPlan {
-                    mode: StorageMode::ReducedAnchor4,
-                    post_grain_mult: false,
-                    grain_depth,
-                })
-            }
-        }
+        }),
+        layer_render::StampReducedKind::SinglePostGrain => Some(ReducedPlan {
+            mode: StorageMode::ReducedSingle,
+            post_grain_mult: true,
+            grain_depth,
+        }),
+        layer_render::StampReducedKind::Anchor4 => Some(ReducedPlan {
+            mode: StorageMode::ReducedAnchor4,
+            post_grain_mult: false,
+            grain_depth,
+        }),
     }
 }
 

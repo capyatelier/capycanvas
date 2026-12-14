@@ -319,14 +319,7 @@ pub(crate) fn grain_mode_code(mode: GrainBlendMode) -> u32 {
 }
 
 pub(crate) fn dab_flow_cap(rule: BrushAccumulation, dab: &Dab) -> (f32, f32) {
-    let pa = dab.color_rgba_linear[3].clamp(0.0, 1.0);
-    let flow = dab.flow.clamp(0.0, 1.0);
-    match rule {
-        BrushAccumulation::Uniform => (flow, pa),
-        BrushAccumulation::Flow | BrushAccumulation::Max | BrushAccumulation::Gradual => {
-            (flow * pa, 1.0)
-        }
-    }
+    layer_render::stamp_dab_flow_cap(rule, dab)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -342,32 +335,12 @@ impl TipMetrics<'_> {
     }
 }
 
-fn thinnest_drawn(style: &DabStyle, display_shift: u32) -> f32 {
-    let pixel = (1u32 << display_shift) as f32;
-    let analytic = matches!(style.tip, BrushTip::AnalyticEllipse);
-    if analytic && style.rendering.anti_aliasing { pixel } else { 0.5 * pixel }
-}
-
 pub(crate) fn is_hairline(dab: &Dab, style: &DabStyle, display_shift: u32) -> bool {
-    let thinnest = dab.radii[0].min(dab.radii[1]);
-    let least = thinnest_drawn(style, display_shift);
-    if style.rendering.anti_aliasing { thinnest < least } else { thinnest <= least }
+    layer_render::stamp_is_hairline(dab, style, display_shift)
 }
 
-pub(crate) fn hairline(mut dab: Dab, style: &DabStyle, display_shift: u32) -> Dab {
-    if !is_hairline(&dab, style, display_shift) {
-        return dab;
-    }
-    let pixel = (1u32 << display_shift) as f32;
-    let least = thinnest_drawn(style, display_shift);
-    if !style.rendering.anti_aliasing {
-        let snap = |v: f32| ((v / pixel).floor() + 0.5) * pixel;
-        dab.center = layer_core::Point { x: snap(dab.center.x), y: snap(dab.center.y) };
-    } else {
-        dab.color_rgba_linear[3] *= (2.0 * dab.radii[0].min(dab.radii[1]) / pixel).min(1.0);
-    }
-    dab.radii = dab.radii.map(|r| r.max(least));
-    dab
+pub(crate) fn hairline(dab: Dab, style: &DabStyle, display_shift: u32) -> Dab {
+    layer_render::stamp_hairline(dab, style, display_shift)
 }
 
 pub(crate) fn hairlines<'a>(dabs: &'a [Dab], style: &DabStyle, display_shift: u32) -> std::borrow::Cow<'a, [Dab]> {
@@ -656,25 +629,7 @@ pub(crate) fn dab_pixel_bounds_shifted(
     extent: [u32; 2],
     display_shift: u32,
 ) -> Option<(u32, u32, u32, u32)> {
-    let inv_scale = 1.0 / (1u32 << display_shift) as f32;
-    let cx = dab.center.x * inv_scale;
-    let cy = dab.center.y * inv_scale;
-    let rx = (dab.radii[0] * inv_scale).max(1.0);
-    let ry = (dab.radii[1] * inv_scale).max(1.0);
-    let [cos, sin] = dab.rotation;
-    let (hx, hy) = if analytic {
-        ((rx * cos).hypot(ry * sin) + 1.0, (rx * sin).hypot(ry * cos) + 1.0)
-    } else {
-        (
-            (rx * cos).abs() + (ry * sin).abs() + 1.0,
-            (rx * sin).abs() + (ry * cos).abs() + 1.0,
-        )
-    };
-    let min_x = (cx - hx).floor().max(0.0) as u32;
-    let min_y = (cy - hy).floor().max(0.0) as u32;
-    let max_x = ((cx + hx).ceil().max(0.0) as u32).min(extent[0]);
-    let max_y = ((cy + hy).ceil().max(0.0) as u32).min(extent[1]);
-    (min_x < max_x && min_y < max_y).then_some((min_x, min_y, max_x, max_y))
+    layer_render::stamp_dab_pixel_bounds_shifted(dab, analytic, extent, display_shift)
 }
 
 pub(crate) fn classify_color_range(

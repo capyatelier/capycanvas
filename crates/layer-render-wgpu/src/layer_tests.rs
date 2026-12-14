@@ -327,6 +327,7 @@ pub(crate) fn preset_style(preset: layer_core::DefaultBrushPreset) -> DabStyle {
         contact: brush.contact,
         retouch: None,
         blend_space: layer_core::BlendSpace::Linear,
+        grain_seed: None,
     }
 }
 

@@ -366,6 +366,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.wet.rewind_capable = false;
         self.wet.latest_up = None;
         self.wet.pen_down = None;
+        self.live_edit.pending_preview_outcomes.clear();
         let WetTargets { sent, contexts, reported, ended, handoffs, freezes, .. } = &mut self.wet;
         sent.clear();
         contexts.clear();
@@ -377,7 +378,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn contact_wash(&self, event: &PenEvent) -> Option<(SourceTarget, Option<WashContext>)> {
         let key = (event.device_id, event.sequence);
-        let settings = self.queued_contacts.front().filter(|(found, _)| *found == key).map_or(&self.settings, |(_, settings)| settings);
+        let settings = self.queued_contacts.front().filter(|(found, _, _)| *found == key).map_or(&self.settings, |(_, settings, _)| settings);
         let document = self.document();
         let target = if settings.retouch.is_some() { document.try_drawing_content() } else { document.try_drawing_target() }.ok()?;
         let erases = matches!(event.tool, ToolKind::Eraser) || event.flags.contains(SampleFlags::INVERTED) || settings.tool == StrokeTool::Eraser;
@@ -417,6 +418,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let revision = RasterRevision::pending();
             let identity = revision.identity();
             self.editor.refresh_submitted_wash(target, current, revision)?;
+            self.invalidate_live_edit();
             self.wet.pen_down = Some(PenDown { contact, target, revision: identity, submitted: false });
             return Ok(true);
         }
@@ -631,6 +633,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let expected = self.document().target_raster(target).unwrap().identity();
             let revision = RasterRevision::pending();
             if let Err(cause) = self.editor.refresh_raster(target, expected, revision.clone()) { error = Some(cause.to_string()); break; }
+            self.invalidate_live_edit();
             if end {
                 if self.wet.rewind_capable { self.editor.keep_wash_predecessor(target, revision.identity()); }
                 self.backend.end_wash(target, revision.identity());

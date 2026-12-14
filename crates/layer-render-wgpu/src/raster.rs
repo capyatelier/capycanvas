@@ -681,7 +681,17 @@ impl WgpuRasterizer {
         &mut self,
         packet: FramePacket<'_>,
         reset: bool,
+        tiles: &[Vec<BrushTile>],
+    ) -> Result<Vec<(SourceTarget, PixelRect)>, GpuRasterError> {
+        self.reconcile_rasters_skipping(packet, reset, tiles, None)
+    }
+
+    pub(super) fn reconcile_rasters_skipping(
+        &mut self,
+        packet: FramePacket<'_>,
+        reset: bool,
         _tiles: &[Vec<BrushTile>],
+        skip_target: Option<SourceTarget>,
     ) -> Result<Vec<(SourceTarget, PixelRect)>, GpuRasterError> {
         if let Some(error)=self.take_restore_failure() {return Err(error);}
         self.validate_restore_publication()?;
@@ -703,6 +713,9 @@ impl WgpuRasterizer {
             for (&target, scene) in retained.iter().filter(|(t, scene)| scene.raster(**t).is_some()) {
                 for (id, revision) in std::iter::once((target, scene.raster(target).unwrap()))
                 {
+                    if skip_target == Some(id) {
+                        continue;
+                    }
                     // Backgrounds, groups and generators have no editable color pages.
                     if matches!(id, SourceTarget::Paint(_)) && !self.paint_layers.iter().any(|l| l.id == id) {
                         continue;
