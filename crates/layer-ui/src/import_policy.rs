@@ -7,7 +7,7 @@ use layer_core::{
 };
 use serde::{Deserialize, Serialize};
 use std::{
-    io::{BufRead, BufReader, Read, Seek},
+    io::{BufReader, Read, Seek, SeekFrom},
     sync::{Arc,atomic::AtomicBool},
 };
 
@@ -386,7 +386,7 @@ pub fn read_import(
 pub fn read_import_with_decoder<R:Read+Seek>(
     input:R,intent:ImportIntent,policy:PhotoOpenPolicy,name:Arc<str>,project_limits:ProjectLimits,
     photo_limits:layer_color::photo::DecodeLimits,cancelled:&AtomicBool,
-    decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
 )->Result<ImportOutcome,String> {
     read_import_input(
         ImportInput {reader:input,backing:None},
@@ -464,6 +464,46 @@ impl layer_psd::ReadAt for BackingPsdSource {
     }
 }
 struct ImportInput<R> {reader:R,backing:Option<layer_core::package::ImmutableBacking>}
+pub struct SniffedReader<R> {head:Vec<u8>,at:usize,inner:R}
+impl<R:Read> SniffedReader<R> {
+    fn new(mut inner:R)->std::io::Result<Self> {
+        let mut head=vec![0;b"CSFCHUNK".len()];
+        let mut filled=0;
+        while filled<head.len() {
+            match inner.read(&mut head[filled..]) {
+                Ok(0)=>break,
+                Ok(n)=>filled+=n,
+                Err(e) if e.kind()==std::io::ErrorKind::Interrupted=>{}
+                Err(e)=>return Err(e),
+            }
+        }
+        head.truncate(filled);
+        Ok(Self {head,at:0,inner})
+    }
+}
+impl<R:Read> Read for SniffedReader<R> {
+    fn read(&mut self,buf:&mut [u8])->std::io::Result<usize> {
+        if self.at==self.head.len() {return self.inner.read(buf);}
+        let n=(self.head.len()-self.at).min(buf.len());
+        buf[..n].copy_from_slice(&self.head[self.at..self.at+n]);
+        self.at+=n;
+        Ok(n)
+    }
+}
+impl<R:Seek> Seek for SniffedReader<R> {
+    fn seek(&mut self,pos:SeekFrom)->std::io::Result<u64> {
+        let pos=match pos {
+            SeekFrom::Current(delta)=>{
+                let at=self.inner.stream_position()?-(self.head.len()-self.at) as u64;
+                SeekFrom::Start(at.checked_add_signed(delta).ok_or(std::io::ErrorKind::InvalidInput)?)
+            }
+            pos=>pos,
+        };
+        let reached=self.inner.seek(pos)?;
+        self.at=self.head.len();
+        Ok(reached)
+    }
+}
 #[expect(clippy::too_many_arguments,reason="The decoder supplies transport while import policy stays shared")]
 fn read_import_input<R:Read+Seek>(
     input:ImportInput<R>,
@@ -473,21 +513,21 @@ fn read_import_input<R:Read+Seek>(
     project_limits: ProjectLimits,
     photo_limits: layer_color::photo::DecodeLimits,
     cancelled:&AtomicBool,
-    decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
-    spool_master:impl FnOnce(&mut BufReader<R>,u64,&AtomicBool)->Result<layer_core::package::ImmutableBacking,String>,
-    open_psd:impl FnOnce(BufReader<R>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
+    decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+    spool_master:impl FnOnce(&mut BufReader<SniffedReader<R>>,u64,&AtomicBool)->Result<layer_core::package::ImmutableBacking,String>,
+    open_psd:impl FnOnce(BufReader<SniffedReader<R>>,&str,&layer_psd::PsdImportLimits,&AtomicBool)->Result<layer_psd::PsdImportOutcome,layer_psd::PsdImportError>,
 ) -> Result<ImportOutcome, String> {
     if cancelled.load(std::sync::atomic::Ordering::Acquire) {
         return Err("Image import cancelled".into());
     }
-    let mut reader = BufReader::new(input.reader);
-    let zip = reader.fill_buf().map_err(|e| e.to_string())?.starts_with(b"PK\x03\x04");
+    let mut reader = BufReader::new(SniffedReader::new(input.reader).map_err(|e| e.to_string())?);
+    let zip = reader.get_ref().head.starts_with(b"PK\x03\x04");
     if zip && input.backing.is_none() && reader.stream_position().is_err() {
         let backing = spool_master(&mut reader, ImportSource::Master.input_bytes_limit(project_limits, photo_limits), cancelled)?;
         return read_import_backing(backing, intent, policy, name, project_limits, photo_limits, cancelled);
     }
     let procreate = zip && layer_psd::is_procreate(&mut reader);
-    let source = ImportSource::identify(reader.fill_buf().map_err(|e| e.to_string())?, procreate, intent)?;
+    let source = ImportSource::identify(&reader.get_ref().head, procreate, intent)?;
     if let Some(backing)=&input.backing {source.admit_input_bytes(backing.byte_len(),project_limits,photo_limits)?;}
     let mut native = None;
     let mut saved_composite = None;
@@ -757,7 +797,7 @@ impl ImageImportBatch {
     }
     pub fn read_with_decoder<R:Read+Seek>(
         &mut self,input:R,name:&str,cancelled:&AtomicBool,
-        decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+        decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
     )->Result<(),String> {
         let result=self.read_candidate_with_decoder(input,name,cancelled,decode);
         if result.is_err() {self.invalidate();}result
@@ -773,7 +813,7 @@ impl ImageImportBatch {
     }
     pub fn read_candidate_with_decoder<R:Read+Seek>(
         &mut self,input:R,name:&str,cancelled:&AtomicBool,
-        decode:impl FnOnce(BufReader<R>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
+        decode:impl FnOnce(BufReader<SniffedReader<R>>,layer_color::photo::DecodeLimits,&AtomicBool)->Result<layer_color::photo::DecodedPhoto,String>,
     )->Result<(),String> {
         if cancelled.load(std::sync::atomic::Ordering::Acquire) { self.invalidate(); return Err("Image import cancelled".into()); }
         self.check(false)?;
@@ -785,10 +825,9 @@ impl ImageImportBatch {
         };
         #[cfg(target_arch="wasm32")]
         let limits=self.limits;
-        let mut reader = BufReader::new(input);
-        let layered_zip = reader.fill_buf().map_err(|e| e.to_string())?.starts_with(b"PK\x03\x04")
-            && (reader.stream_position().is_err() || layer_psd::is_procreate(&mut reader));
-        let prefix = reader.fill_buf().map_err(|e| e.to_string())?;
+        let mut reader = BufReader::new(SniffedReader::new(input).map_err(|e| e.to_string())?);
+        let prefix = reader.get_ref().head.clone();
+        let layered_zip = prefix.starts_with(b"PK\x03\x04") && (reader.stream_position().is_err() || layer_psd::is_procreate(&mut reader));
         if layered_zip || prefix.starts_with(b"8BPS") || prefix.starts_with(b"CSFCHUNK") {
             let psd_limits = layer_psd::PsdImportLimits {
                 memory_budget: Some(self.budget.clone()),
@@ -1906,10 +1945,10 @@ mod tests {
         let place = |bytes: Vec<u8>| read_import(std::io::Cursor::new(bytes), ImportIntent::Place, Default::default(), "Drawing".into(),
             Default::default(), photo_limits(), &AtomicBool::new(false)).err();
         assert_eq!(place(layer_psd::procreate::test_support::test_procreate_sample()), None);
-        struct Trickle { inner: std::io::Cursor<Vec<u8>>, seekable: bool }
+        struct Trickle { inner: std::io::Cursor<Vec<u8>>, seekable: bool, cap: usize }
         impl Read for Trickle {
             fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-                let len = buf.len().min(8);
+                let len = buf.len().min(self.cap);
                 self.inner.read(&mut buf[..len])
             }
         }
@@ -1919,22 +1958,25 @@ mod tests {
             }
         }
         layer_core::temp_files::set_directory(std::env::temp_dir()).unwrap();
-        let trickle = |bytes: Vec<u8>, seekable: bool, intent: ImportIntent| read_import(Trickle { inner: std::io::Cursor::new(bytes), seekable }, intent,
+        let trickle = |bytes: Vec<u8>, seekable: bool, cap: usize, intent: ImportIntent| read_import(Trickle { inner: std::io::Cursor::new(bytes), seekable, cap }, intent,
             Default::default(), "Drawing".into(), Default::default(), photo_limits(), &AtomicBool::new(false));
-        for seekable in [true, false] {
+        for (seekable, cap) in [true, false].into_iter().flat_map(|seekable| [1, 2, 3, 4, 8].map(|cap| (seekable, cap))) {
+            let label = format!("seekable {seekable}, reads of {cap} bytes");
             let sample = layer_psd::procreate::test_support::test_procreate_sample();
-            assert!(matches!(trickle(sample.clone(), seekable, ImportIntent::Open), Ok(ImportOutcome::Editable(_))), "seekable {seekable}");
-            assert!(trickle(sample.clone(), seekable, ImportIntent::Place).is_ok(), "seekable {seekable}");
+            assert!(matches!(trickle(sample.clone(), seekable, cap, ImportIntent::Open), Ok(ImportOutcome::Editable(_))), "{label}");
+            assert!(trickle(sample.clone(), seekable, cap, ImportIntent::Place).is_ok(), "{label}");
             let mut batch = ImageImportBatch::new(Default::default(), RgbSpace::Srgb, photo_limits());
-            batch.read_candidate(Trickle { inner: std::io::Cursor::new(sample), seekable }, "Sketch", &AtomicBool::new(false)).unwrap();
-            assert_eq!(batch.take_sources(false).unwrap().len(), 1);
+            batch.read_candidate(Trickle { inner: std::io::Cursor::new(sample), seekable, cap }, "Sketch", &AtomicBool::new(false)).expect(&label);
+            assert_eq!(batch.take_sources(false).unwrap().len(), 1, "{label}");
         }
         for (name, bytes) in [
             ("Drawing.capy", zip(&[("mimetype".into(), layer_core::package::archive::MIMETYPE.to_vec())])),
             ("Painting.kra", zip(&[("mimetype".into(), b"application/x-krita".to_vec()), ("maindoc.xml".into(), b"<DOC/>".to_vec())])),
             ("Notes.zip", zip(&[("notes.txt".into(), b"hello".to_vec())])),
         ] {
-            assert_eq!(trickle(bytes.clone(), false, ImportIntent::Place).err().as_deref(), Some("Choose a supported photo to place"), "{name}");
+            for cap in [1, 3, 8] {
+                assert_eq!(trickle(bytes.clone(), false, cap, ImportIntent::Place).err().as_deref(), Some("Choose a supported photo to place"), "{name}, reads of {cap} bytes");
+            }
             assert_eq!(place(bytes).as_deref(), Some("Choose a supported photo to place"), "{name}");
         }
         assert_eq!(FileDropTarget::Canvas.intent(Some(&["illustration.clip"])), Ok(ImportIntent::Open));
