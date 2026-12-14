@@ -413,6 +413,7 @@ documents-import-report-unrecognized-data-kept = Нераспознанные д
 documents-import-report-damaged-layers = Повреждённые слои пропущены
 documents-import-report-damaged-masks = Повреждённые маски слоёв пропущены
 documents-import-report-damaged-areas = Повреждённые области слоёв оставлены прозрачными
+documents-import-report-damaged-groups = Повреждённые группы пропущены, их слои сохранены
 documents-import-report-damaged-channels = Повреждённые каналы пропущены
 documents-import-report-smart-filter-mask = Маска смарт-фильтра не применена
 documents-import-report-clipping-dropped = Обтравочная маска не применена

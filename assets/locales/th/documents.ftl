@@ -402,6 +402,7 @@ documents-import-report-unrecognized-data-kept = ข้อมูล Photoshop �
 documents-import-report-damaged-layers = ข้ามเลเยอร์ที่เสียหาย
 documents-import-report-damaged-masks = ข้ามมาสก์เลเยอร์ที่เสียหาย
 documents-import-report-damaged-areas = ปล่อยส่วนที่เสียหายของเลเยอร์ให้โปร่งใส
+documents-import-report-damaged-groups = ข้ามกลุ่มที่เสียหาย (เก็บเลเยอร์ภายในไว้)
 documents-import-report-damaged-channels = ข้ามแชนเนลที่เสียหาย
 documents-import-report-smart-filter-mask = ไม่ได้ใช้มาสก์สมาร์ตฟิลเตอร์
 documents-import-report-clipping-dropped = ไม่ได้ใช้คลิปปิ้งมาสก์

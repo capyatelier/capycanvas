@@ -53,6 +53,7 @@ pub(crate) struct SkippedResourceExtras {
     pub(crate) timeline: bool,
     pub(crate) drawing_guides: u32,
     pub(crate) reference_layers: u32,
+    pub(crate) groups: bool,
 }
 
 fn keep_import_resource(id: u16, data_len: u64, skipped: &mut SkippedResourceExtras) -> bool {
@@ -1472,6 +1473,9 @@ fn import_parsed_file_with_clip_extras(
     }
     if salvaged {
         report.push_document(ReportKind::DamagedLayersSalvaged);
+    }
+    if skipped_extras.groups {
+        report.push_document(ReportKind::DamagedGroupsSkipped);
     }
 
     collect_document_extras(file, &mut report.extras);

@@ -406,6 +406,7 @@ documents-import-report-unrecognized-data-kept = 未認識の Photoshop デー�
 documents-import-report-damaged-layers = 破損したレイヤーをスキップ
 documents-import-report-damaged-masks = 破損したレイヤーマスクをスキップ
 documents-import-report-damaged-areas = レイヤーの破損部分を透明化
+documents-import-report-damaged-groups = 破損したグループをスキップ（中のレイヤーは保持）
 documents-import-report-damaged-channels = 破損したチャンネルをスキップ
 documents-import-report-smart-filter-mask = スマートフィルターマスク未適用
 documents-import-report-clipping-dropped = クリッピングマスク未適用

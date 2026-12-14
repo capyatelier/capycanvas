@@ -132,8 +132,8 @@ fn tile_members(uuid: &str, tiles: &[TestTile], codec: TestCodec, members: &mut 
     }
 }
 
-fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, members: &mut Vec<(String, Vec<u8>)>) -> Value {
-    match item {
+fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, members: &mut Vec<(String, Vec<u8>)>, leaves: &mut Vec<Value>) -> Value {
+    let archived = match item {
         TestItem::Layer(l) => {
             tile_members(&l.uuid, &l.tiles, codec, members);
             let mut fields = vec![("UUID", b.string(&l.uuid)), ("name", b.string(&l.name))];
@@ -151,23 +151,26 @@ fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, membe
             b.object(&["SilicaLayer", "NSObject"], fields)
         }
         TestItem::Group { name, fields, children } => {
-            let kids: Vec<Value> = children.iter().map(|c| archive_item(b, c, codec, members)).collect();
+            let kids: Vec<Value> = children.iter().map(|c| archive_item(b, c, codec, members, leaves)).collect();
             let children = b.array(kids);
             let mut all = vec![("name", b.string(name)), ("children", children)];
             all.extend(fields.iter().cloned());
-            b.object(&["SilicaGroup", "NSObject"], all)
+            return b.object(&["SilicaGroup", "NSObject"], all);
         }
         TestItem::Unresolved => Value::Uid(u64::from(u32::MAX)),
-    }
+    };
+    leaves.push(archived.clone());
+    archived
 }
 
 pub fn procreate_file(doc: &TestDocument) -> Vec<u8> {
     let mut b = ArchiveBuilder::new();
     let mut members = Vec::new();
-    let items: Vec<Value> = doc.items.iter().map(|item| archive_item(&mut b, item, doc.codec, &mut members)).collect();
-    let layers = b.array(items);
+    let mut leaves = Vec::new();
+    let items: Vec<Value> = doc.items.iter().map(|item| archive_item(&mut b, item, doc.codec, &mut members, &mut leaves)).collect();
+    let (tree, flat) = (b.array(items), b.array(leaves));
     let size = b.string(&format!("{{{}, {}}}", doc.size.0, doc.size.1));
-    let mut fields = vec![("size", size), ("tileSize", Value::Int(i64::from(doc.tile))), ("unwrappedLayers", layers)];
+    let mut fields = vec![("size", size), ("tileSize", Value::Int(i64::from(doc.tile))), ("unwrappedLayers", tree), ("layers", flat)];
     fields.extend(doc.fields.iter().cloned());
     for (key, object) in &doc.objects {
         fields.push((key, b.object(&["NSObject"], object.clone())));

@@ -160,6 +160,7 @@ pub enum ImportReportKind {
     UnsupportedLayerPixels,
     DamagedMaskSkipped,
     DamagedLayerAreasCleared,
+    DamagedGroupsSkipped,
     DamagedChannelsSkipped {
         count: u32,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -247,6 +248,7 @@ impl ImportReportKind {
             | Self::UnsupportedLayerPixels
             | Self::DamagedMaskSkipped
             | Self::DamagedLayerAreasCleared
+            | Self::DamagedGroupsSkipped
             | Self::DamagedChannelsSkipped { .. }
             | Self::SmartFilterMaskNotApplied
             | Self::ClippingDropped
@@ -451,6 +453,9 @@ impl ImportReportKind {
             }
             Self::DamagedLayerAreasCleared => {
                 map.insert("kind".into(), "damaged_layer_areas_cleared".into());
+            }
+            Self::DamagedGroupsSkipped => {
+                map.insert("kind".into(), "damaged_groups_skipped".into());
             }
             Self::DamagedChannelsSkipped { count, channels } => {
                 map.insert("kind".into(), "damaged_channels_skipped".into());
@@ -659,6 +664,7 @@ impl ImportReportKind {
             "unsupported_layer_pixels" => Self::UnsupportedLayerPixels,
             "damaged_mask_skipped" => Self::DamagedMaskSkipped,
             "damaged_layer_areas_cleared" => Self::DamagedLayerAreasCleared,
+            "damaged_groups_skipped" => Self::DamagedGroupsSkipped,
             "damaged_channels_skipped" => {
                 let count = v::u32_value(v::required(map, "count")?)?;
                 let channels = match map.get("channels") {
@@ -1561,6 +1567,19 @@ mod tests {
         editor.undo().unwrap();
         assert_eq!(editor.document().scene().order().len(), before_layers);
         assert_eq!(editor.document().active_import_note_count(), 2);
+    }
+
+    #[test]
+    fn damage_kinds_keep_their_saved_names() {
+        for (kind, saved) in [
+            (ImportReportKind::DamagedLayerAreasCleared, "damaged_layer_areas_cleared"),
+            (ImportReportKind::DamagedGroupsSkipped, "damaged_groups_skipped"),
+        ] {
+            let mut map = Map::new();
+            kind.encode_into(&mut map);
+            assert_eq!(map["kind"], saved);
+            assert_eq!(ImportReportKind::decode_from_map(&map).unwrap(), Some(kind));
+        }
     }
 
     #[test]

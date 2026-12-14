@@ -406,6 +406,7 @@ documents-import-report-unrecognized-data-kept = 인식할 수 없는 Photoshop 
 documents-import-report-damaged-layers = 손상된 레이어 건너뜀
 documents-import-report-damaged-masks = 손상된 레이어 마스크 건너뜀
 documents-import-report-damaged-areas = 손상된 레이어 영역을 투명하게 둠
+documents-import-report-damaged-groups = 손상된 그룹 건너뜀(안의 레이어는 유지됨)
 documents-import-report-damaged-channels = 손상된 채널 건너뜀
 documents-import-report-smart-filter-mask = 스마트 필터 마스크 미적용
 documents-import-report-clipping-dropped = 클리핑 마스크 미적용

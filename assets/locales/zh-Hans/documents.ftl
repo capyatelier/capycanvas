@@ -405,6 +405,7 @@ documents-import-report-unrecognized-data-kept = 未识别的 Photoshop 数据�
 documents-import-report-damaged-layers = 已跳过损坏的图层
 documents-import-report-damaged-masks = 已跳过损坏的图层蒙版
 documents-import-report-damaged-areas = 已将损坏的图层区域保留为透明
+documents-import-report-damaged-groups = 已跳过损坏的组（保留其中的图层）
 documents-import-report-damaged-channels = 已跳过损坏的通道
 documents-import-report-smart-filter-mask = 未应用智能滤镜蒙版
 documents-import-report-clipping-dropped = 未应用剪贴蒙版

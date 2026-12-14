@@ -411,6 +411,7 @@ fn a_broken_layer_list_reports_each_lost_layer_and_opens_flattened_when_unreadab
 
     let mut unreadable = doc((8, 8), TestCodec::Lzo, vec![TestItem::Layer(ink())]);
     unreadable.fields = vec![("unwrappedLayers", Value::Int(1))];
+    unreadable.objects = vec![("layers", unresolved_list())];
     unreadable.composite = Some(vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
     let salvaged = import(&procreate_file(&unreadable));
     let names: Vec<_> = salvaged.document.artwork.occurrences.iter().map(|(_, _, o)| o.name.to_string()).collect();
@@ -419,6 +420,49 @@ fn a_broken_layer_list_reports_each_lost_layer_and_opens_flattened_when_unreadab
     assert!(salvaged.report.items.iter().any(|item| item.kind == ReportKind::DamagedLayersSalvaged));
     unreadable.composite = None;
     assert!(import_psd_bytes(&procreate_file(&unreadable), "Sketch.procreate", &PsdImportLimits::default(), &AtomicBool::new(false)).is_err());
+
+    let mut empty = doc((8, 8), TestCodec::Lzo, Vec::new());
+    empty.composite = Some(vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
+    let outcome = import(&procreate_file(&empty));
+    assert_eq!(root_names(&outcome), ["Background color"]);
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+}
+
+fn unresolved_list() -> Vec<(&'static str, Value)> {
+    vec![("NS.objects", Value::Array(vec![Value::Uid(u64::from(u32::MAX))]))]
+}
+
+fn root_names(outcome: &crate::PsdImportOutcome) -> Vec<String> {
+    let doc = &outcome.document;
+    doc.artwork.stacks.get(doc.composition().result).unwrap().entries.iter().map(|&h| doc.artwork.occurrences.get(h).unwrap().name.to_string()).collect()
+}
+
+#[test]
+fn a_broken_layer_tree_opens_the_flat_layer_list_and_reports_the_lost_groups() {
+    let hidden = || TestItem::Group {
+        name: "Hidden".into(),
+        fields: vec![("isHidden", Value::Bool(true))],
+        children: vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]))],
+    };
+    let paper = || TestItem::Layer(layer(PAPER, "Paper", vec![solid_tile(0, 0, (8, 8), [255, 255, 255, 255])]));
+    for unresolved in [false, true] {
+        for composite in [false, true] {
+            let mut document = doc((8, 8), TestCodec::Lzo, vec![hidden(), paper()]);
+            if unresolved {
+                document.objects = vec![("unwrappedLayers", unresolved_list())];
+            } else {
+                document.fields = vec![("unwrappedLayers", Value::Int(1))];
+            }
+            document.composite = composite.then(|| vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
+            let outcome = import(&procreate_file(&document));
+            let label = format!("unresolved {unresolved}, saved image {composite}");
+            assert_eq!(root_names(&outcome), ["Ink", "Paper", "Background color"], "{label}");
+            assert_eq!(sample_paint_rgba(&outcome.document, occurrence(&outcome, "Ink"), 3, 3), [0, 0, 0, 255], "{label}");
+            let reported: Vec<_> = outcome.report.items.iter().map(|item| (&item.kind, item.occurrence_id.is_some())).collect();
+            assert_eq!(reported, [(&ReportKind::DamagedGroupsSkipped, false)], "{label}");
+            assert_eq!(outcome.saved_composite.is_some(), composite, "{label}");
+        }
+    }
 }
 
 #[test]

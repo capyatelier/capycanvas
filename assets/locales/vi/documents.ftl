@@ -405,6 +405,7 @@ documents-import-report-unrecognized-data-kept = Dữ liệu Photoshop không nh
 documents-import-report-damaged-layers = Đã bỏ qua lớp hỏng
 documents-import-report-damaged-masks = Đã bỏ qua mặt nạ lớp hỏng
 documents-import-report-damaged-areas = Đã để trong suốt vùng lớp hỏng
+documents-import-report-damaged-groups = Đã bỏ qua nhóm hỏng, giữ lại các lớp bên trong
 documents-import-report-damaged-channels = Đã bỏ qua kênh hỏng
 documents-import-report-smart-filter-mask = Không áp dụng mặt nạ bộ lọc thông minh
 documents-import-report-clipping-dropped = Không áp dụng mặt nạ cắt

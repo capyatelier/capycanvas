@@ -329,13 +329,13 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     preflight_header(&rgb_header(width, height, 4), limits)?;
     let paint = paint_profile(&root)?;
     let tree = layer_tree(&root);
-    let nodes = tree.as_deref().map_or(Ok(0), |items| count_nodes(items, 0, limits, 1))?;
+    let nodes = tree.as_ref().map_or(Ok(0), |(items, _)| count_nodes(items, 0, limits, 1))?;
 
     let mut builder = Builder {
         package, input, canvas: &canvas, admission: ClipAdmission::new(budget),
         records: Vec::with_capacity(nodes), layer_extras: Vec::with_capacity(nodes), cancelled,
     };
-    if let Some(items) = &tree {
+    if let Some((items, _)) = &tree {
         builder.push(background_record(&root), Vec::new());
         builder.add_items(items)?;
     }
@@ -344,6 +344,7 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
         timeline: animated(&root),
         drawing_guides: drawing_guides(&root),
         reference_layers: u32::from(root.object("selectedSamplerLayer").is_some_and(|l| l.string("UUID").is_some())),
+        groups: tree.as_ref().is_some_and(|(_, ungrouped)| *ungrouped),
         ..SkippedResourceExtras::default()
     };
     let Builder { input, mut admission, records, layer_extras, .. } = builder;
@@ -355,12 +356,13 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     Ok(BuiltProcreatePsd { file, decoded_merged: merged.map(|(planes, _)| planes), layer_extras, extras, layers_unreadable: tree.is_none() })
 }
 
-fn layer_tree<'a>(root: &KeyedObject<'a>) -> Option<Vec<Option<KeyedObject<'a>>>> {
-    match (root.list("unwrappedLayers"), root.list("layers")) {
-        (Some(Ok(items)), _) if !items.is_empty() => Some(items),
-        (Some(Err(_)), _) | (None, None) => None,
-        (_, Some(legacy)) => legacy.ok(),
-        (Some(Ok(empty)), None) => Some(empty),
+fn layer_tree<'a>(root: &KeyedObject<'a>) -> Option<(Vec<Option<KeyedObject<'a>>>, bool)> {
+    let listed = |key| root.list(key).map(|list| list.ok().filter(|items: &Vec<_>| items.is_empty() || items.iter().any(Option::is_some)));
+    match (listed("unwrappedLayers"), listed("layers")) {
+        (Some(Some(tree)), _) if !tree.is_empty() => Some((tree, false)),
+        (tree, Some(Some(flat))) if !flat.is_empty() => Some((flat, tree.is_some())),
+        (Some(Some(empty)), Some(Some(_)) | None) | (None, Some(Some(empty))) => Some((empty, false)),
+        _ => None,
     }
 }
 
