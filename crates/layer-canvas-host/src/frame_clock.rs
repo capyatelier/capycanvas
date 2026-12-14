@@ -347,7 +347,7 @@ pub struct Grid {
 impl Grid {
     pub fn next(self, time_ns: u64) -> u64 {
         if self.phase_ns > time_ns {
-            self.phase_ns
+            self.phase_ns - (self.phase_ns - time_ns - 1) / self.period_ns * self.period_ns
         } else {
             self.phase_ns + ((time_ns - self.phase_ns) / self.period_ns + 1) * self.period_ns
         }
@@ -370,6 +370,17 @@ mod clock_tests {
         Some(clock.grid()?.after_lead(start_ns, lead))
     }
     use layer_render::{FrameRate, FrameRateSource};
+    #[test]
+    fn the_next_refresh_before_an_observed_future_presentation_is_at_most_one_period_away() {
+        let (now, period) = (1_000_000_000, 11_111_111);
+        let clock = FrameClock::default();
+        clock.observe_target(now + 4 * period + 300_000, now + 3 * period, period);
+        for time in [now, now + 300_000, now + 300_001, now + 4 * period + 299_999] {
+            let next = clock.next_presentation(time).unwrap();
+            assert!(time < next && next <= time + period && (now + 4 * period + 300_000 - next) % period == 0, "{time}: {next}");
+        }
+        assert_eq!(clock.grid().unwrap().after_lead(now, period / 2), now + period + 300_000);
+    }
     #[test]
     fn frame_rate_counts_canvas_presents_not_display_targets() {
         let clock = FrameClock::default();
