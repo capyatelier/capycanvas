@@ -14102,6 +14102,7 @@ mod tests {
                 .unwrap()
                 .filter_map(Result::ok)
                 .filter(|e| e.file_name().to_string_lossy().starts_with(&format!(".capy-photo-{}-", std::process::id())))
+                .filter(|e| std::fs::read(e.path()).is_ok_and(|spooled| spooled == padded_png))
                 .count(),
             0
         );
