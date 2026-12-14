@@ -483,8 +483,8 @@ fn clip_layer_with_extent(width: u32, height: u32) -> Vec<u8> {
 }
 
 fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables: usize) -> Vec<u8> {
-    let grid_w = width.div_ceil(256);
-    let tiles: Vec<_> = (0..grid_w as usize).map(|tile| {
+    let (grid_w, grid_h) = (width.div_ceil(256), height.div_ceil(256));
+    let mut tiles: Vec<_> = (0..grid_w as usize).map(|tile| {
         let mut planes = vec![0u8; 2 * 256 * 256];
         for y in 0..inked_rows {
             let inked = (width as usize - tile * 256).min(256);
@@ -492,7 +492,8 @@ fn clip_material_layer(width: u32, height: u32, inked_rows: usize, filler_tables
         }
         Some(psd_format::compression::zip_compress(&planes))
     }).collect();
-    let attribute = layer_psd::clip::test_support::make_offscreen_attr(width, height, grid_w, height.div_ceil(256), false, 1, 1, false);
+    tiles.resize((grid_w * grid_h) as usize, None);
+    let attribute = layer_psd::clip::test_support::make_offscreen_attr(width, height, grid_w, grid_h, false, 1, 1, false);
     c2f_offscreen_layer(filler_tables, attribute, &tiles)
 }
 
@@ -739,6 +740,35 @@ fn textures_reduced_to_fit_keep_their_repeat() {
     let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain_png, 0, grain_png.len() as u64)]);
     let read = read_brush_file(&mut Cursor::new(&zip), "wide.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
     assert_eq!(read.manifest.brushes[0].settings["grain_scale"], 1.0);
+}
+
+#[test]
+fn tall_reduced_textures_keep_their_repeat() {
+    let pattern = PsdPattern {
+        mode: 1, width: 3, height: 8192, name: "Tall".into(), id: "tall".into(), palette: None, depth: 8,
+        channels: vec![vec![128; 3 * 8192]], alpha: None,
+    };
+    let preset = Descriptor::new("brushPreset")
+        .with("Nm  ", txt("Tall"))
+        .with("Brsh", Value::Descriptor(Descriptor::new("computedBrush").with("Dmtr", unit_f(b"#Pxl", 30.0)).with("Hrdn", unit_f(b"#Prc", 90.0))))
+        .with("useTexture", Value::Boolean(true))
+        .with("Txtr", Value::Descriptor(Descriptor::new("Ptrn").with("Idnt", txt("tall"))))
+        .with("textureScale", unit_f(b"#Prc", 50.0));
+    let abr = write_v6_folders(2, &[], &[pattern], &[preset], &[], true).unwrap();
+    let parsed = read_abr(&abr, "tall.abr", &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!((parsed.manifest.brushes[0].settings["grain_scale"] - 1.0).abs() < 1e-6);
+
+    let read = read_sut(&sut_with_material(&clip_material_layer(8, 4400, 8, 0), true), "tall.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!((read.manifest.brushes[0].settings["grain_scale"] - 0.5 * 4400.0 / 4096.0).abs() < 1e-6);
+
+    let gray = SourceInterpretation { channels: SourceChannels::Gray, depth: SampleDepth::U8, profile: Default::default(), profile_assumed: false };
+    let mut grain = SourceBuilder::new([3, 8192], gray, 1 << 26).unwrap();
+    for _ in 0..8192 { grain.push_row(&[128; 3]).unwrap(); }
+    let grain_png = encode_paper_png(&grain.finish().unwrap()).unwrap();
+    let archive = build_procreate_archive(|b| vec![("name", b.string("Tall")), ("textureScale", super::plist::Value::Real(0.5))], 100_000);
+    let zip = build_zip(&[("Brush.archive", &archive, 0, archive.len() as u64), ("Grain.png", &grain_png, 0, grain_png.len() as u64)]);
+    let read = read_brush_file(&mut Cursor::new(&zip), "tall.brush", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!((read.manifest.brushes[0].settings["grain_scale"] - 1.0).abs() < 1e-6);
 }
 
 #[test]

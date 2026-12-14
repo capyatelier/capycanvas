@@ -2,7 +2,7 @@ use super::sqlite::{self, Table, Value};
 use super::{
     BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, ensure_folder_set, finalize_pack, input_curves,
     largest_brush_size, manifest_refusal, normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    paper_extent, store_texture_asset, store_tip_asset,
+    paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -227,9 +227,9 @@ fn scan_pngs(bytes: &[u8]) -> Vec<(u64, &[u8])> {
 }
 
 type InkImage = (u32, u32, Vec<u8>);
-type MaterialInk = (u32, u32, Vec<u8>, Option<u32>, bool);
+type MaterialInk = (u32, u32, Vec<u8>, Option<(u32, u32)>, bool);
 type TipCacheEntry = (String, u32, u32, bool);
-type TexCacheEntry = (String, u32, u32, bool);
+type TexCacheEntry = (String, f32, bool);
 
 fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool) -> Option<MaterialInk> {
     let column = |name: &str| table.columns.iter().position(|c| c.eq_ignore_ascii_case(name));
@@ -247,9 +247,9 @@ fn material_ink(table: &Table, key: &str, headroom: u64, cancelled: &AtomicBool)
     for files in blobs.iter().filter_map(|b| tar_files(b)) {
         for (name, file) in files {
             if name.ends_with(b".layer") {
-                let (width, decoded) = layer_ink(file, headroom, cancelled);
-                if let Some((w, h, pixels)) = decoded { return Some((w, h, pixels, Some(w), false)); }
-                layer_size = layer_size.or(width).or_else(|| png_size(file).map(|(w, _)| w));
+                let (extent, decoded) = layer_ink(file, headroom, cancelled);
+                if let Some((w, h, pixels)) = decoded { return Some((w, h, pixels, Some((w, h)), false)); }
+                layer_size = layer_size.or(extent).or_else(|| png_size(file));
             } else if thumb.is_none() && name.ends_with(b".png") && file.starts_with(&PNG_MAGIC) {
                 thumb = Some(file.to_vec());
             }
@@ -355,7 +355,7 @@ fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenA
     Some((attr, blocks))
 }
 
-fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<u32>, Option<InkImage>) {
+fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<(u32, u32)>, Option<InkImage>) {
     let working = (layer.len() as u64).saturating_mul(3).saturating_add(MATERIAL_SCRATCH);
     let Some(bytes) = (working <= headroom).then(|| c2f_database(layer)).flatten() else { return (None, None) };
     let Some(db) = sqlite::open_without_header(&bytes) else { return (None, None) };
@@ -368,7 +368,7 @@ fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<u32
     let pixels = u64::from(attr.width) * u64::from(attr.height);
     let fits = usize::try_from(pixels).is_ok()
         && pixels.checked_mul(3).and_then(|n| working.checked_add(n)).is_some_and(|n| n <= headroom);
-    let Some(packing) = packing(&attr, false, true).filter(|_| fits) else { return (Some(attr.width), None) };
+    let Some(packing) = packing(&attr, false, true).filter(|_| fits) else { return (Some((attr.width, attr.height)), None) };
     let mut ink = Ink::filled(pixels as usize, if packing == Packing::Ink { 0 } else { attr.default_fill }, attr.default_fill);
     let stride = attr.width as usize;
     let decoded = decode_clip_tiles(&attr, &blocks, packing, cancelled, |x, y, cols, rows, planes| {
@@ -378,7 +378,7 @@ fn layer_ink(layer: &[u8], headroom: u64, cancelled: &AtomicBool) -> (Option<u32
             ink.set((y + row) * stride + x + col, luma(red[at].into(), green[at].into(), blue[at].into()), alpha[at].into());
         }
     });
-    (Some(attr.width), decoded.ok().and_then(|()| ink.finish(attr.width, attr.height)))
+    (Some((attr.width, attr.height)), decoded.ok().and_then(|()| ink.finish(attr.width, attr.height)))
 }
 
 fn csp_grain_mode(n: i64) -> GrainBlendMode {
@@ -867,17 +867,16 @@ pub fn read_sut(
                 let Some(mats) = materials.as_ref() else { return Ok(None); };
                 let found = material_ink(mats, &tex_key, budget.max_bytes.saturating_sub(budget.used_bytes), cancelled);
                 check_cancelled(cancelled)?;
-                let Some((w, h, pixels, own_w, is_thumb)) = found else { return Ok(None); };
+                let Some((w, h, pixels, own_size, is_thumb)) = found else { return Ok(None); };
                 let asset = store_texture_asset(w, h, &pixels, &mut assets, budget)?;
-                Ok(Some((asset, paper_extent(w, h).0, own_w.unwrap_or(w), is_thumb)))
+                Ok(Some((asset, texture_scale_factor(own_size.unwrap_or((w, h)), paper_extent(w, h)), is_thumb)))
             })?.cloned();
-            if let Some((asset, stored_w, own_w, is_thumb)) = loaded {
+            if let Some((asset, own_scale, is_thumb)) = loaded {
                 any_thumb_tip |= is_thumb;
                 texture = Some(SavedBrushTexture::Image { asset });
                 let em = num("texturestressdensity").is_some_and(|v| v != 0.0);
                 let density = num("texturedensity").filter(|v| (0.0..=100.0).contains(v)).map_or(1.0, |v| (v / 100.0) as f32);
                 settings.insert("grain_depth".into(), (density * if em { 2.0 } else { 1.0 }).clamp(0.0, 1.0));
-                let own_scale = own_w as f32 / stored_w.max(1) as f32;
                 let scale = num("texturescale2").filter(|v| *v > 0.0).map_or(1.0, |v| (v / 100.0) as f32);
                 settings.insert("grain_scale".into(), (scale * own_scale).clamp(0.05, 16.0));
                 if num("texturereversedensity").is_some_and(|v| v != 0.0) { settings.insert("grain_invert".into(), 1.0); }

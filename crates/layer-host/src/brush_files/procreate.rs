@@ -2,7 +2,7 @@ use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
     BrushJobBudget, FALLING_CURVE, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
-    paper_extent, store_texture_asset, store_tip_asset,
+    paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
 };
 use layer_color::photo::{DecodeLimits, read_photo_detailed_with_cancel};
 use layer_core::authored::PortableId;
@@ -854,7 +854,7 @@ fn import_brush_in<R: Read + Seek>(
                     if let Some((w, h, pixels)) = decode_procreate_gray(&img_bytes, false, cancelled) {
                         match store_texture_asset(w, h, &pixels, assets, budget) {
                             Ok(asset) => {
-                                reduced = w as f32 / paper_extent(w, h).0.max(1) as f32;
+                                reduced = texture_scale_factor((w, h), paper_extent(w, h));
                                 caches.textures.insert(idx, (asset.clone(), reduced));
                                 texture = Some(SavedBrushTexture::Image { asset });
                             }

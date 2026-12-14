@@ -286,6 +286,10 @@ pub(super) fn paper_extent(w: u32, h: u32) -> (u32, u32) {
     (side(w), side(h))
 }
 
+pub(super) fn texture_scale_factor(source: (u32, u32), stored: (u32, u32)) -> f32 {
+    source.0.max(source.1) as f32 / stored.0.max(stored.1).max(1) as f32
+}
+
 pub(super) fn store_texture_asset(
     w: u32, h: u32, pixels: &[u8],
     assets: &mut BTreeMap<(BrushAssetKind, String), Vec<u8>>,

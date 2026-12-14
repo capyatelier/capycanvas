@@ -1,7 +1,7 @@
 use super::{
     BrushJobBudget, ReadBrushArchive, check_cancelled, ensure_folder_set, fade_out_curve, finalize_pack,
-    largest_brush_size, manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base, store_texture_asset,
-    store_tip_asset,
+    largest_brush_size, manifest_refusal, normalize_angle_radians, paper_extent, push_note, stamp_brush_base,
+    store_texture_asset, store_tip_asset, texture_scale_factor,
 };
 use layer_core::authored::PortableId;
 use layer_core::paper::paper_id_from_asset;
@@ -429,7 +429,10 @@ pub fn read_abr(bytes: &[u8], source_name: &str, budget: &mut BrushJobBudget, ca
                     let tex_asset = if let Some(hit) = pat_cache.get(&pid) {
                         Some(hit.clone())
                     } else if let Some((w, h, gray)) = pattern_to_gray(pat) {
-                        let stored = (store_texture_asset(w, h, &gray, &mut assets, budget)?, pat.width as f32 / w.max(1) as f32);
+                        let stored = (
+                            store_texture_asset(w, h, &gray, &mut assets, budget)?,
+                            texture_scale_factor((pat.width, pat.height), (w, h)),
+                        );
                         pat_cache.insert(pid, stored.clone());
                         Some(stored)
                     } else { None };
