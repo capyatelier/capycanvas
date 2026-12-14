@@ -163,12 +163,18 @@ fn composite_indexed(
         let src_row = &indices[src_y * width..(src_y + 1) * width];
         for (dst, &idx) in dst_pixels.iter_mut().zip(src_row) {
             let at = usize::from(idx) * 3;
-            let rgb = palette.get(at..at + 3).ok_or("GIF palette index is out of range")?;
-            let is_transparent = transparent == Some(idx);
-            if preserve_transparent_rgb {
-                *dst = [rgb[0], rgb[1], rgb[2], if is_transparent { 0 } else { 255 }];
-            } else if !is_transparent {
-                *dst = [rgb[0], rgb[1], rgb[2], 255];
+            match palette.get(at..at + 3) {
+                Some(rgb) if transparent == Some(idx) => {
+                    if preserve_transparent_rgb {
+                        *dst = [rgb[0], rgb[1], rgb[2], 0];
+                    }
+                }
+                Some(rgb) => *dst = [rgb[0], rgb[1], rgb[2], 255],
+                None => {
+                    if preserve_transparent_rgb {
+                        *dst = [0, 0, 0, 0];
+                    }
+                }
             }
         }
         Ok(())

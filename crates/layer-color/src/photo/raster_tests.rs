@@ -607,27 +607,6 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
     assert_eq!(pixels(&read_photo(Cursor::new(&il_rows), limits()).unwrap()), want_rows);
 
     let roomy = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts { override_bytes: Some(64 << 20), ..Default::default() });
-    let bad_local = encode_gif_frames(
-        2, 1, &blue_screen, None,
-        &[
-            (0, 0, 2, 1, None, None, D::Keep, false, vec![1, 1]),
-            (0, 0, 2, 1, Some(&[0, 0, 255, 0, 255, 0]), None, D::Keep, false, vec![1, 2]),
-        ],
-    );
-    let bad_global = encode_gif_frames(
-        2, 1, &blue_screen, None,
-        &[
-            (0, 0, 2, 1, None, None, D::Keep, false, vec![1, 1]),
-            (0, 0, 2, 1, None, None, D::Keep, false, vec![2, 4]),
-        ],
-    );
-    for bad in [&bad_local, &bad_global] {
-        assert!(read_photo_layers(Cursor::new(bad), limits(), &cancel).is_err());
-        assert!(read_photo_layers_reserved(Cursor::new(bad), limits(), &cancel, &roomy).is_err());
-        assert_eq!(roomy.snapshot().reserved_bytes, 0);
-        assert_eq!(pixels(&read_photo_detailed(Cursor::new(bad), limits()).unwrap().source), [red, red].concat());
-        assert_eq!(read_photo_preview(Cursor::new(bad), limits(), 512, &cancel).unwrap().extent, [2, 1]);
-    }
 
     let base_two = encode_gif_frames(
         2, 1, &blue_screen, None,
@@ -868,4 +847,45 @@ fn gif_multiframe_admission_caps_budgets_corruption_and_cancellation() {
     );
     assert!(read_photo_layers_reserved(&mut decode_reader, limits(), &flag, &roomy).err().unwrap().contains("cancelled"));
     assert_eq!(roomy.snapshot().reserved_bytes, 0);
+}
+
+#[test]
+fn gif_out_of_range_palette_index_acts_like_transparent() {
+    use gif::DisposalMethod as D;
+    let palette = [255, 0, 0, 0, 255, 0];
+    let (red, green, clear) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 0, 0]);
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+
+    let two_frame = encode_gif_frames(
+        2, 1, &palette, None,
+        &[
+            (0, 0, 2, 1, None, Some(3), D::Keep, false, vec![0, 3]),
+            (0, 0, 2, 1, None, None, D::Keep, false, vec![3, 1]),
+        ],
+    );
+    let single = read_photo_detailed(Cursor::new(&two_frame), limits()).unwrap();
+    assert!(single.first_frame);
+    assert_eq!(pixels(&single.source), [red, clear].concat());
+    let layered = read_photo_layers(Cursor::new(&two_frame), limits(), &cancel).unwrap();
+    assert_eq!(layered.frames.len(), 2);
+    assert_eq!(pixels(&layered.frames[0].source), [red, clear].concat());
+    assert_eq!(pixels(&layered.frames[1].source), [red, green].concat());
+
+    let local_oob = encode_gif_frames(
+        2, 1, &palette, None,
+        &[
+            (0, 0, 2, 1, None, None, D::Keep, false, vec![0, 0]),
+            (0, 0, 2, 1, Some(&[0, 0, 255, 0, 255, 0]), None, D::Keep, false, vec![1, 2]),
+        ],
+    );
+    let local_layered = read_photo_layers(Cursor::new(&local_oob), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&local_layered.frames[0].source), [red, red].concat());
+    assert_eq!(pixels(&local_layered.frames[1].source), [green, red].concat());
+
+    let opaque_bg = encode_gif_frames(
+        2, 1, &palette, None,
+        &[(0, 0, 2, 1, None, None, D::Keep, false, vec![0, 3])],
+    );
+    let single_opaque = read_photo_detailed(Cursor::new(&opaque_bg), limits()).unwrap();
+    assert_eq!(pixels(&single_opaque.source), [red, clear].concat());
 }
