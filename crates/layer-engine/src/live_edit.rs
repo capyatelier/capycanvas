@@ -78,6 +78,7 @@ pub(crate) struct PendingLiveStroke {
     pub too_long: bool,
     pub invalidated: bool,
     pub stroke: Option<Arc<Stroke>>,
+    pub publication: Option<RasterRevision>,
     pub before: RasterRevision,
     pub visible_bounds: Rect,
 }
@@ -289,6 +290,15 @@ impl LiveEditState {
     pub fn has_ready_settle(&self) -> bool {
         self.active_settle.as_ref().is_some_and(|settle| {
             settle.publication.failed() || (settle.submitted && settle.publication.host_backed())
+        })
+    }
+
+    pub fn has_ready_pending_original(&self) -> bool {
+        self.pending_original.as_ref().is_some_and(|pending| {
+            pending
+                .publication
+                .as_ref()
+                .is_some_and(|pub_rev| pub_rev.host_backed() || pub_rev.failed())
         })
     }
 
@@ -527,7 +537,9 @@ impl LiveEditState {
                     if preview.attempt == attempt {
                         preview.in_transient_base = true;
                         preview.needs_submit = false;
-                        preview.prepared = None;
+                        if preview.prepared.as_ref().is_some_and(|(style, _, _)| style.is_stamp()) {
+                            preview.prepared = None;
+                        }
                         if is_empty {
                             preview.intentional_empty = true;
                         }
@@ -597,7 +609,7 @@ impl LiveEditState {
     }
 }
 
-pub fn is_phase1_eligible(
+pub fn is_live_edit_eligible(
     brush: &BrushSnapshot,
     tool: StrokeTool,
     target: Option<SourceTarget>,
@@ -605,12 +617,18 @@ pub fn is_phase1_eligible(
 ) -> bool {
     matches!(target, Some(SourceTarget::Paint(_)))
         && !is_builtin_airbrush
-        && brush.is_stamp()
         && brush.path.continuous_rate_hz <= 0.0
-        && brush.execution == BrushExecution::Dry
-        && brush.contact.is_none()
+        && brush.execution_class() == BrushExecution::Dry
         && brush.second_tip_for(tool, false).is_none()
-        && !(tool == StrokeTool::Brush && brush.wet_mix.is_active())
+        && !(tool == StrokeTool::Brush && brush.mixes_stamp_paint())
+}
+
+pub(crate) fn live_dab_is_fed(style: &DabStyle, dab: &Dab) -> bool {
+    if style.contact.is_some_and(|c| c.dry.is_some()) {
+        dab.contact[0] > 0.0 && dab.color_rgba_linear[3] > 0.0
+    } else {
+        layer_render::stamp_dab_is_fed(style.rendering.accumulation, dab)
+    }
 }
 
 pub(crate) fn is_authorized(editor: &Editor, editable: &EditableStroke, target_generation: u64) -> bool {
@@ -686,7 +704,7 @@ pub(crate) fn resolve_live_brush_and_style(
         .then(|| editable.stroke.paper.clone().unwrap_or_else(|| doc.paper_binding(editable.target)));
     style.grain_seed = Some(editable.seed_stroke_id.0);
 
-    if !is_phase1_eligible(
+    if !is_live_edit_eligible(
         &brush,
         editable.raw_tool,
         Some(editable.target),
@@ -855,6 +873,42 @@ pub fn live_edit_dabs_worker_job(input: Vec<u8>) -> Result<Vec<u8>, String> {
         .map_err(|e| e.to_string())
 }
 
+fn contact_touched_pages(
+    style: &DabStyle,
+    dabs: &[Dab],
+    extent: [u32; 2],
+) -> std::collections::BTreeSet<[u32; 2]> {
+    let mut pages = std::collections::BTreeSet::new();
+    let edge = if style.rendering.edge_after_stroke {
+        layer_render::stamp_edge_radius(style) as f32
+    } else {
+        0.0
+    };
+    let tile = TILE_SIZE;
+    for dab in dabs {
+        if dab.is_second_tip() {
+            continue;
+        }
+        let b = dab.bounds();
+        if b.is_empty() {
+            continue;
+        }
+        let min_x = (b.min.x - edge).floor().max(0.0) as u32;
+        let min_y = (b.min.y - edge).floor().max(0.0) as u32;
+        let max_x = ((b.max.x + edge).ceil().max(0.0) as u32).min(extent[0]);
+        let max_y = ((b.max.y + edge).ceil().max(0.0) as u32).min(extent[1]);
+        if min_x >= max_x || min_y >= max_y {
+            continue;
+        }
+        for py in (min_y / tile)..max_y.div_ceil(tile) {
+            for px in (min_x / tile)..max_x.div_ceil(tile) {
+                pages.insert([px, py]);
+            }
+        }
+    }
+    pages
+}
+
 pub(crate) fn admit_live_replacement(
     doc: &Document,
     editable: &EditableStroke,
@@ -878,8 +932,12 @@ pub(crate) fn admit_live_replacement_with_capacity(
     tile_capacity: usize,
 ) -> Result<usize, LiveEditNotice> {
     let extent = doc.target_extent(editable.target);
-    let pad = layer_render::stamp_conservative_reduced_pad(style, editable.target.is_coverage());
-    let pages = stamp_touched_pages(style, dabs, extent, pad);
+    let pages = if style.is_stamp() {
+        let pad = layer_render::stamp_conservative_reduced_pad(style, editable.target.is_coverage());
+        stamp_touched_pages(style, dabs, extent, pad)
+    } else {
+        contact_touched_pages(style, dabs, extent)
+    };
     let capture_bytes = (pages.len() as u64)
         .saturating_mul(u64::from(TILE_SIZE) * u64::from(TILE_SIZE) * 8);
     if capture_bytes > MAX_CAPTURE_BYTES {

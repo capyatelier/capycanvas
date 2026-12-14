@@ -699,6 +699,15 @@ fn edit_last_stroke_pre_pub_off_change_and_airbrush_excluded() {
     assert!(bar.status.as_deref().is_some_and(|msg| msg.starts_with("Not available for ")));
     draw_live_stroke(&mut s, 300_000_000);
     assert_eq!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::NoStroke);
+
+    s.dispatch(UiAction::SelectBrush { id: DefaultBrushPreset::Pencil as u32 }).unwrap();
+    draw_live_stroke(&mut s, 400_000_000);
+    assert!(matches!(s.engine.live_edit_status(), layer_engine::LiveEditStatus::Ready { .. }));
+    let settles_before = s.engine.backend().live_settle_submits;
+    s.dispatch(UiAction::SetToolSetting { id: "size".into(), value: 28.0 }).unwrap();
+    live_frame(&mut s, 440_000_000);
+    live_frame(&mut s, 460_000_000);
+    assert!(s.engine.backend().live_settle_submits > settles_before);
 }
 
 #[test]

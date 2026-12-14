@@ -76,7 +76,10 @@ fn set_brush_with_contact(engine: &mut CanvasEngine<WgpuRasterizer>, brush: Brus
         preset_id,
         contact_generation: 1,
         primary_color_linear: brush.color_rgba_linear,
-        secondary_color_linear: brush.color_dynamics.secondary_color_rgba_linear,
+        secondary_color_linear: brush
+            .contact
+            .and_then(|c| c.bristles)
+            .map_or(brush.color_dynamics.secondary_color_rgba_linear, |b| b.streak_rgba_linear),
         is_builtin_airbrush: false,
     };
     engine.set_brush(brush).unwrap();
@@ -259,6 +262,7 @@ fn reference_tiles(
     asset: Option<(AssetId, u32, u32, Vec<u8>)>,
 ) -> BTreeMap<TileKey, Vec<u8>> {
     let (mut producer, mut engine) = make_engine(base_doc.clone());
+    let now = drive_until_settled(&mut engine, 100_000_000);
     if let Some((id, width, height, bytes)) = asset {
         engine
             .backend_mut()
@@ -270,7 +274,7 @@ fn reference_tiles(
     }
     set_brush_with_contact(&mut engine, brush, 42);
     push_stroke(&mut producer, seq_base, points);
-    drive_until_settled(&mut engine, 1_000_000_000);
+    drive_until_settled(&mut engine, now.max(1_000_000_000));
     settled_tiles(&engine, target)
 }
 
@@ -948,4 +952,96 @@ fn live_edit_failures_undo_redo_and_save_reopen_parity() {
         "Document Redo after live settle restores exact settled B pixels"
     );
     assert_tiles_eq(&settled_tiles(&engine, target), &ref_b, "Document Redo tiles");
+}
+
+#[test]
+fn live_edit_phase2_contact_dry_media_settled_parity_and_cancel() {
+    let stroke_points = [[180.0, 220.0], [260.0, 250.0], [340.0, 230.0]];
+    let (base_doc, target) = base_document_with_underpaint(SampleDepth::U8);
+
+    let make_preset = |preset: DefaultBrushPreset, diameter: f32, opacity: f32, accum: Option<BrushAccumulation>| {
+        let mut b = default_brush(preset);
+        b.color_rgba_linear = [0.85, 0.2, 0.15, 1.0];
+        if let Some(bristles) = b.contact.as_mut().and_then(|c| c.bristles.as_mut()) {
+            bristles.streak_rgba_linear = [0.15, 0.75, 0.3, 1.0];
+        }
+        b.diameter = diameter;
+        b.opacity = opacity;
+        b.stabilization.strength = 0.0;
+        b.taper.mode = layer_core::TaperMode::Off;
+        if let Some(acc) = accum {
+            b.rendering.accumulation = acc;
+        }
+        b
+    };
+
+    let cases = [
+        ("Pencil-Flow", make_preset(DefaultBrushPreset::Pencil, 14.0, 1.0, None), make_preset(DefaultBrushPreset::Pencil, 28.0, 1.0, None)),
+        ("Pencil-Uniform-NonReduced", make_preset(DefaultBrushPreset::Pencil, 14.0, 0.7, Some(BrushAccumulation::Uniform)), make_preset(DefaultBrushPreset::Pencil, 26.0, 0.7, Some(BrushAccumulation::Uniform))),
+        ("Charcoal", make_preset(DefaultBrushPreset::Charcoal, 24.0, 1.0, None), make_preset(DefaultBrushPreset::Charcoal, 42.0, 1.0, None)),
+        ("PastelBlock", make_preset(DefaultBrushPreset::PastelBlock, 30.0, 1.0, None), make_preset(DefaultBrushPreset::PastelBlock, 48.0, 1.0, None)),
+        ("Chalk", make_preset(DefaultBrushPreset::Chalk, 24.0, 1.0, None), make_preset(DefaultBrushPreset::Chalk, 40.0, 1.0, None)),
+        ("Crayon", make_preset(DefaultBrushPreset::Crayon, 20.0, 1.0, None), make_preset(DefaultBrushPreset::Crayon, 36.0, 1.0, None)),
+        ("GPen", make_preset(DefaultBrushPreset::GPen, 16.0, 1.0, None), make_preset(DefaultBrushPreset::GPen, 32.0, 1.0, None)),
+        ("Monoline", make_preset(DefaultBrushPreset::Monoline, 18.0, 1.0, None), make_preset(DefaultBrushPreset::Monoline, 34.0, 1.0, None)),
+        ("WetInk", make_preset(DefaultBrushPreset::WetInk, 24.0, 1.0, None), make_preset(DefaultBrushPreset::WetInk, 44.0, 1.0, None)),
+        ("BristlePaintbrush", make_preset(DefaultBrushPreset::BristlePaintbrush, 28.0, 1.0, None), make_preset(DefaultBrushPreset::BristlePaintbrush, 46.0, 1.0, None)),
+    ];
+
+    for (index, (name, brush_a, brush_b)) in cases.into_iter().enumerate() {
+        let ref_a = reference_tiles(&base_doc, target, brush_a.clone(), &stroke_points, 100, None);
+        let ref_b = reference_tiles(&base_doc, target, brush_b.clone(), &stroke_points, 100, None);
+        assert_ne!(ref_a, ref_b, "{name}: A and B reference tiles must differ");
+
+        let (mut producer, mut engine) = make_engine(base_doc.clone());
+        let mut now = drive_until_settled(&mut engine, 100_000_000);
+        set_brush_with_contact(&mut engine, brush_a.clone(), 60 + index as u32);
+        push_captured_stroke(&mut producer, &mut engine, 100, &stroke_points);
+        now = drive_until_settled(&mut engine, now.max(500_000_000));
+        assert!(
+            matches!(engine.live_edit_status(), LiveEditStatus::Ready { .. }),
+            "{name}: must become Ready after backing"
+        );
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{name}: initial A"));
+        let pixels_a = crate::test_support::canonical_pixels(engine.backend_mut());
+
+        assert_eq!(
+            engine.preview_last_stroke(1, LiveBrushEdit::replace(brush_b.clone())),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        let preview_pixels = crate::test_support::canonical_pixels(engine.backend_mut());
+        assert_ne!(preview_pixels, pixels_a, "{name}: live preview B must visibly change display");
+
+        render_live_frame(&mut engine, now);
+        now += 16_000_000;
+        assert_eq!(
+            crate::test_support::canonical_pixels(engine.backend_mut()),
+            preview_pixels,
+            "{name}: live preview B must persist across subsequent repaint frames"
+        );
+
+        engine.cancel_live_edit_preview(Some(1));
+        now = drive_until_settled(&mut engine, now);
+        assert_eq!(
+            crate::test_support::canonical_pixels(engine.backend_mut()),
+            pixels_a,
+            "{name}: cancel must restore exact A pixels"
+        );
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{name}: cancel tiles"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_b)),
+            LiveEditSubmitResult::Accepted
+        );
+        now = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_b, &format!("{name}: settle B parity"));
+
+        assert_eq!(
+            engine.settle_last_stroke(LiveBrushEdit::replace(brush_a)),
+            LiveEditSubmitResult::Accepted
+        );
+        let _ = drive_until_settled(&mut engine, now);
+        assert_tiles_eq(&settled_tiles(&engine, target), &ref_a, &format!("{name}: A->B->A parity"));
+    }
 }

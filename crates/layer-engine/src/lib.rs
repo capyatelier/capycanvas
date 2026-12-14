@@ -32,5 +32,5 @@ pub use input::{
 pub use live_edit::{
     LIVE_PREVIEW_MAX_DABS, LiveBrushEdit, LiveContactMetadata, LiveEditDabJob, LiveEditDabOutput,
     LiveEditNotice, LiveEditStatus, LiveEditSubmitResult, MAX_ACCEPTED_SETTLES,
-    MAX_EDITABLE_POINTS, MAX_LIVE_EDIT_DABS, is_phase1_eligible, live_edit_dabs_worker_job,
+    MAX_EDITABLE_POINTS, MAX_LIVE_EDIT_DABS, is_live_edit_eligible, live_edit_dabs_worker_job,
 };

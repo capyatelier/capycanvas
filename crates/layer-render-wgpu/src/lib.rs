@@ -5007,6 +5007,16 @@ impl WgpuRasterizer {
             .iter()
             .filter(|batch| batch.kind == DabBatchKind::Preview && batch.style.is_stamp() && batch.dab_count > 0)
             .collect();
+        let nonstamp_live_previews = packet
+            .dab_batches
+            .iter()
+            .any(|batch| batch.kind == DabBatchKind::Preview && !batch.style.is_stamp() && batch.dab_count > 0);
+        let nonstamp_live_preview_deferred = self
+            .live_edit_frame
+            .is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
+            && stamp_previews.is_empty()
+            && nonstamp_live_previews
+            && self.stamp.merge_pending();
         let live_preview_preflight = match self.live_edit_frame {
             Some(live) if live.mode == layer_render::LiveEditFrameMode::Preview => {
                 if let Some(batch) = stamp_previews.first() {
@@ -5035,10 +5045,12 @@ impl WgpuRasterizer {
         let skip_live_target = (matches!(
             live_preview_preflight,
             Some((_, stamp::StampPreviewPreflight::Deferred | stamp::StampPreviewPreflight::Refused))
-        ) || (self
-            .live_edit_frame
-            .is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
-            && stamp_previews.is_empty()))
+        ) || nonstamp_live_preview_deferred
+            || (self
+                .live_edit_frame
+                .is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
+                && stamp_previews.is_empty()
+                && !nonstamp_live_previews))
         .then(|| self.live_edit_frame.map(|live| live.target))
         .flatten();
         self.live_preserved_target = skip_live_target;
@@ -5303,7 +5315,8 @@ impl WgpuRasterizer {
             live_preview_preflight,
             Some((_, stamp::StampPreviewPreflight::Deferred | stamp::StampPreviewPreflight::Refused))
         ) || (self.live_edit_frame.is_some_and(|live| live.mode == layer_render::LiveEditFrameMode::Preview)
-            && stamp_previews.is_empty());
+            && stamp_previews.is_empty()
+            && !nonstamp_live_previews);
         if settled_commit.is_none() && !keep_stamp_preview {
             if let Some((target, old_bounds)) = self.stamp.note_preview_clear_damage() {
                 stamp_extra_damage.push((target, old_bounds));
@@ -5651,8 +5664,10 @@ impl WgpuRasterizer {
                 }
             }
         }
-        self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,true)?;
-        if !new_preview_ids.is_empty() && !reuse_preview && (fill_preview.is_none() || fill_changed) {
+        if !nonstamp_live_preview_deferred {
+            self.encode_mask_dabs(&mut encoder,packet,original_batches,&committed_preview,true)?;
+        }
+        if !nonstamp_live_preview_deferred && !new_preview_ids.is_empty() && !reuse_preview && (fill_preview.is_none() || fill_changed) {
             for page in &mut self.preview_coverage_pages {
                 page.active_secondary = false;
             }
@@ -5735,6 +5750,25 @@ impl WgpuRasterizer {
                         },
                     },
                 )?;
+            }
+        }
+        if let Some(live) = self.live_edit_frame
+            && live.mode == layer_render::LiveEditFrameMode::Preview
+            && stamp_previews.is_empty()
+            && nonstamp_live_previews
+        {
+            if nonstamp_live_preview_deferred {
+                self.live_edit_outcomes.push_back(layer_render::LiveEditOutcome::Deferred {
+                    attempt: live.attempt,
+                    candidate: live.candidate,
+                });
+            } else {
+                let outcome = if !new_preview_ids.is_empty() {
+                    layer_render::LiveEditOutcome::Rendered { attempt: live.attempt, candidate: live.candidate }
+                } else {
+                    layer_render::LiveEditOutcome::IntentionalEmpty { attempt: live.attempt, candidate: live.candidate }
+                };
+                self.live_edit_outcomes.push_back(outcome);
             }
         }
         if fill_changed && let Some(fill)=&fill_preview {

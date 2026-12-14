@@ -1540,6 +1540,17 @@ impl DabGenerator {
         self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, copy_seed, count);
     }
 
+    fn consume_dab_budget(&mut self) -> bool {
+        if let Some(limit) = self.dab_budget {
+            if self.budget_emitted >= limit {
+                self.budget_exceeded = true;
+                return false;
+            }
+            self.budget_emitted += 1;
+        }
+        true
+    }
+
     fn emit_copies(&mut self, evaluated: &EvaluatedDab, brush: &BrushSnapshot, connect: bool, output: &mut Vec<Dab>, damage: &mut Rect) -> (u32, u8) {
         let stamp = brush.is_stamp();
         let count = if stamp {
@@ -1559,12 +1570,8 @@ impl DabGenerator {
         };
         let copy_seed = self.rng;
         for particle in 0..count {
-            if let Some(limit) = self.dab_budget {
-                if self.budget_emitted >= limit {
-                    self.budget_exceeded = true;
-                    return (copy_seed, particle);
-                }
-                self.budget_emitted += 1;
+            if !self.consume_dab_budget() {
+                return (copy_seed, particle);
             }
             let variant = if stamp {
                 stamp_dab_seed(self.stroke_seed, evaluated.index, u32::from(particle) + 1)
@@ -1716,12 +1723,18 @@ impl DabGenerator {
                 if self.tap_peak.is_some() {
                     Arc::make_mut(&mut self.pending_contacts).push(dab);
                 } else {
+                    if !self.consume_dab_budget() {
+                        return;
+                    }
                     include_dab(damage, dab);
                     output.push(dab);
                     self.record_contact(evaluated.pose, evaluated.variant, evaluated.index, 0, 1);
                 }
             }
             for dab in ending {
+                if !self.consume_dab_budget() {
+                    return;
+                }
                 include_dab(damage, dab);
                 output.push(dab);
             }
@@ -1825,6 +1838,9 @@ impl DabGenerator {
         let arcs = (turn.abs() * reach / depth).ceil().clamp(1., MAX_FAN_ARCS) as usize;
         let mut previous = from;
         for arc in 1..=arcs {
+            if self.budget_exceeded {
+                return;
+            }
             let mut next = dab;
             if arc < arcs {
                 let t = arc as f32 / arcs as f32;
@@ -1859,6 +1875,9 @@ impl DabGenerator {
             next.material = [0., 1., next.material[2], 1.];
             next.texture_sign = [start_heading, heading_angle(next.rotation, self.fan_heading)];
             if self.fan_dragging {
+                if !self.consume_dab_budget() {
+                    return;
+                }
                 include_dab(damage, next);
                 output.push(next);
             } else {
@@ -1885,7 +1904,11 @@ impl DabGenerator {
     /// pressed.
     fn release_pending(&mut self, dragged: bool, output: &mut Vec<Dab>, damage: &mut Rect) {
         let streak = f32::from(u8::from(dragged));
-        for mut span in Arc::make_mut(&mut self.pending_contacts).drain(..) {
+        let pending = std::mem::take(Arc::make_mut(&mut self.pending_contacts));
+        for mut span in pending {
+            if !self.consume_dab_budget() {
+                return;
+            }
             span.material[1] = streak;
             span.material[3] = streak;
             if !dragged {

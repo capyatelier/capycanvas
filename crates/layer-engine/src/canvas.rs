@@ -658,7 +658,9 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
     }
 
     pub fn poll_stamp_publication(&mut self) -> Result<bool, EngineError<B::Error>> {
-        self.publish_ready_stamp_head()
+        let published = self.publish_ready_stamp_head()?;
+        let promoted = self.poll_pending_live_original();
+        Ok(published || promoted)
     }
 
     pub fn raster_backing_pending(&self) -> bool {
@@ -840,9 +842,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
             match dabs_result {
                 Ok((dabs, bounds)) => {
-                    let rule = style.rendering.accumulation;
                     let intentional_empty = style.opacity <= 0.0
-                        || !dabs.iter().any(|d| layer_render::stamp_dab_is_fed(rule, d));
+                        || !dabs.iter().any(|d| crate::live_edit::live_dab_is_fed(&style, d));
                     if let Some(preview) = self.live_edit.active_preview.as_mut() {
                         preview.prepared = Some((style, dabs, bounds));
                         preview.visible_bounds = bounds;
@@ -1028,6 +1029,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             LiveEditSubmitResult, is_authorized, resolve_live_brush_and_style,
         };
         if self.stamp_journal.has_unpublished()
+            || self.editor.has_unpublished_rasters()
+            || self.live_edit.pending_original.is_some()
             || self.live_edit.settle_pending()
             || self.latest_provisional_contact().is_some()
         {
@@ -1180,6 +1183,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             && editable.target_generation == target_generation
             && !self.live_edit.settle_pending()
             && !self.stamp_journal.has_unpublished()
+            && !self.editor.has_unpublished_rasters()
             && !is_authorized(&self.editor, editable, target_generation)
         {
             self.invalidate_live_edit();
@@ -1750,13 +1754,17 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.stamp_journal.has_ready_head()
             || self.live_edit.has_work_to_submit()
             || self.live_edit.has_ready_settle()
+            || self.live_edit.has_ready_pending_original()
             || self.batches.iter().any(raster_edit_batch)
     }
     pub fn frame_demand(&self) -> layer_render::FrameDemand {
         use layer_render::FrameDemand;
         let backend = self.backend.next_frame();
         if self.waits_on_backend() {
-            return if self.stamp_journal.has_ready_head() || self.live_edit.has_ready_settle() {
+            return if self.stamp_journal.has_ready_head()
+                || self.live_edit.has_ready_settle()
+                || self.live_edit.has_ready_pending_original()
+            {
                 FrameDemand::Work
             } else {
                 backend
@@ -2057,49 +2065,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     self.used_colors.push(color);
                 }
                 self.recently_published_stamp = Some(entry.stroke_id);
-                if let Some(pending) = self.live_edit.pending_original.take() {
-                    if pending.stroke_id == entry.stroke_id {
-                        let contact_valid = self.live_edit.contact_generation_valid(&pending.contact);
-                        if !pending.invalidated
-                            && contact_valid
-                            && pending.original_complete
-                            && let Some(stroke) = pending.stroke
-                        {
-                            self.live_edit.too_long_generation = None;
-                            self.live_edit.editable = Some(crate::live_edit::EditableStroke {
-                                target_generation: pending.target_generation,
-                                owner: self.document().owner,
-                                target: pending.target,
-                                seed_stroke_id: stroke.id,
-                                stroke,
-                                accepted_brush: None,
-                                before: pending.before,
-                                last_good_revision: pub_rev_for_live,
-                                selection_version: pending.selection_version,
-                                contact: pending.contact,
-                                raw_tool: pending.raw_tool,
-                                tool_is_pen: pending.tool_is_pen,
-                                effective_tilt: pending.effective_tilt,
-                                input_scale: pending.input_scale,
-                                current_visible_bounds: pending.visible_bounds,
-                                repaint_damage_bounds: pending.visible_bounds,
-                            });
-                            self.advance_live_edit_dab_jobs();
-                        } else if !pending.invalidated
-                            && contact_valid
-                            && pending.original_complete
-                            && pending.too_long
-                        {
-                            self.live_edit.too_long_generation = Some(pending.target_generation);
-                            self.live_edit.fail_settles_for(pending.target_generation, true);
-                        } else {
-                            self.live_edit.too_long_generation = None;
-                            self.live_edit.fail_settles_for(pending.target_generation, true);
-                        }
-                    } else {
-                        self.live_edit.pending_original = Some(pending);
-                    }
-                }
+                self.promote_pending_live_original(entry.stroke_id, pub_rev_for_live);
                 Ok(true)
             }
             Err(err) => {
@@ -2114,6 +2080,105 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 Ok(true)
             }
         }
+    }
+
+    fn promote_pending_live_original(
+        &mut self,
+        stroke_id: StrokeId,
+        pub_rev_for_live: layer_core::raster::RasterRevision,
+    ) {
+        let Some(pending) = self.live_edit.pending_original.take() else {
+            return;
+        };
+        if pending.stroke_id != stroke_id {
+            self.live_edit.pending_original = Some(pending);
+            return;
+        }
+        let contact_valid = self.live_edit.contact_generation_valid(&pending.contact);
+        if !pending.invalidated
+            && contact_valid
+            && pending.original_complete
+            && let Some(stroke) = pending.stroke
+        {
+            self.live_edit.too_long_generation = None;
+            self.live_edit.editable = Some(crate::live_edit::EditableStroke {
+                target_generation: pending.target_generation,
+                owner: self.document().owner,
+                target: pending.target,
+                seed_stroke_id: stroke.id,
+                stroke,
+                accepted_brush: None,
+                before: pending.before,
+                last_good_revision: pub_rev_for_live,
+                selection_version: pending.selection_version,
+                contact: pending.contact,
+                raw_tool: pending.raw_tool,
+                tool_is_pen: pending.tool_is_pen,
+                effective_tilt: pending.effective_tilt,
+                input_scale: pending.input_scale,
+                current_visible_bounds: pending.visible_bounds,
+                repaint_damage_bounds: pending.visible_bounds,
+            });
+            self.advance_live_edit_dab_jobs();
+        } else if !pending.invalidated
+            && contact_valid
+            && pending.original_complete
+            && pending.too_long
+        {
+            self.live_edit.too_long_generation = Some(pending.target_generation);
+            self.live_edit.fail_settles_for(pending.target_generation, true);
+        } else {
+            self.live_edit.too_long_generation = None;
+            self.live_edit.fail_settles_for(pending.target_generation, true);
+        }
+    }
+
+    fn poll_pending_live_original(&mut self) -> bool {
+        let Some((stroke_id, target, target_generation, before_id, pub_rev)) = self
+            .live_edit
+            .pending_original
+            .as_ref()
+            .and_then(|p| {
+                let pub_rev = p.publication.as_ref()?;
+                Some((
+                    p.stroke_id,
+                    p.target,
+                    p.target_generation,
+                    p.before.identity(),
+                    pub_rev.clone(),
+                ))
+            })
+        else {
+            return false;
+        };
+        if pub_rev.failed() {
+            self.live_edit.pending_original = None;
+            self.live_edit.too_long_generation = None;
+            self.live_edit.fail_settles_for(target_generation, true);
+            return true;
+        }
+        if !pub_rev.host_backed() {
+            return false;
+        }
+        let matches_doc = self.document().working.target == Some(target)
+            && !self.editor.can_redo()
+            && self
+                .document()
+                .target_raster(target)
+                .is_some_and(|cur| cur.identity() == pub_rev.identity())
+            && matches!(
+                self.editor.next_history_edit(false),
+                Some(Edit::SetRaster { target: edit_target, revision })
+                    if *edit_target == target && revision.identity() == before_id
+            );
+        if !matches_doc {
+            self.live_edit.pending_original = None;
+            self.live_edit.too_long_generation = None;
+            self.live_edit.fail_settles_for(target_generation, true);
+            return true;
+        }
+        self.promote_pending_live_original(stroke_id, pub_rev);
+        true
     }
 
     fn retire_completed_stroke(&mut self) {
@@ -2596,6 +2661,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
 
     fn flush_pending_edits(&mut self) -> Result<(), DocumentError> {
         let _ = self.publish_ready_stamp_head();
+        self.poll_pending_live_original();
         self.poll_live_edit_outcomes();
         self.poll_live_edit_settle();
         if let Some((target, rev, attempt)) = self.live_edit.pending_restore.take() {
@@ -2774,9 +2840,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 return self.restore_live_transient_to_last_good(target, last_good);
             }
         };
-        let rule = style.rendering.accumulation;
         let has_fed =
-            style.opacity > 0.0 && dabs.iter().any(|d| layer_render::stamp_dab_is_fed(rule, d));
+            style.opacity > 0.0 && dabs.iter().any(|d| crate::live_edit::live_dab_is_fed(&style, d));
         if !has_fed {
             match self.editor.amend_backed(target, before.clone()) {
                 Ok(()) => {
@@ -2872,6 +2937,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.active_stroke.is_some()
             || self.pending_up.is_some()
             || self.stamp_journal.has_unpublished()
+            || self.editor.has_unpublished_rasters()
             || self.latest_provisional_contact().is_some()
             || self.live_edit.editable.is_none()
         {
@@ -2960,6 +3026,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.active_stroke.is_some()
             || self.pending_up.is_some()
             || self.stamp_journal.has_unpublished()
+            || self.editor.has_unpublished_rasters()
             || self.latest_provisional_contact().is_some()
             || self.live_edit.active_settle.is_some()
             || self.live_edit.in_flight_settle.is_some()
@@ -3029,6 +3096,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             || self.active_stroke.is_some()
             || self.pending_up.is_some()
             || self.stamp_journal.has_unpublished()
+            || self.editor.has_unpublished_rasters()
         {
             return;
         }
@@ -3102,6 +3170,31 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         if !needs_submit {
             if in_transient_base || submitted_attempt.is_some() {
+                if !intentional_empty
+                    && let Some((style, dabs, bounds)) = self
+                        .live_edit
+                        .active_preview
+                        .as_ref()
+                        .and_then(|p| p.prepared.as_ref())
+                        .filter(|(style, _, _)| !style.is_stamp())
+                {
+                    let first_dab = self.dabs.len().min(u32::MAX as usize) as u32;
+                    let dab_count = dabs.len().min(u32::MAX as usize) as u32;
+                    self.dabs.extend_from_slice(dabs);
+                    self.batches.push(DabBatch {
+                        preview_end: None,
+                        stroke_id: preview_attempt,
+                        target,
+                        kind: DabBatchKind::Preview,
+                        stroke_start: true,
+                        stroke_end: false,
+                        first_dab,
+                        dab_count,
+                        first_stroke_dab: 0,
+                        style: style.clone(),
+                        damage: *bounds,
+                    });
+                }
                 self.live_edit.frame_tag = Some(layer_render::LiveEditFrame {
                     attempt: preview_attempt,
                     candidate: preview_candidate,
@@ -3121,9 +3214,8 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             .as_ref()
             .and_then(|p| p.prepared.as_ref())
             .map(|(style, dabs, bounds)| {
-                let rule = style.rendering.accumulation;
                 let has_fed = style.opacity > 0.0
-                    && dabs.iter().any(|d| layer_render::stamp_dab_is_fed(rule, d));
+                    && dabs.iter().any(|d| crate::live_edit::live_dab_is_fed(style, d));
                 (style.clone(), dabs.len(), *bounds, has_fed)
             })
         else {
@@ -3215,6 +3307,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         }
         self.poll_wet().map_err(EngineError::Document)?;
         self.publish_ready_stamp_head()?;
+        self.poll_pending_live_original();
         self.poll_live_edit_outcomes();
         self.poll_live_edit_settle();
         if self.can_park() { self.editor.flush_memory(); }
@@ -3321,7 +3414,6 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     let target = self.live_edit.editable.as_ref()?.target;
                     let ends_settle = dab_batches.iter().any(|batch| {
                         batch.kind == DabBatchKind::Persistent
-                            && batch.style.is_stamp()
                             && batch.stroke_id == settle.attempt
                             && batch.stroke_end
                     });
@@ -3419,7 +3511,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         let submitted_preview_batch = packet
             .dab_batches
             .iter()
-            .any(|b| b.kind == DabBatchKind::Preview && b.style.is_stamp() && b.dab_count > 0);
+            .any(|b| b.kind == DabBatchKind::Preview && b.dab_count > 0);
         if result.is_ok() { self.carry_stroke_dabs(); }
         self.dabs.clear();
         self.batches.clear();
@@ -3504,6 +3596,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             let handed = Some((self.document().owner, self.document().revision));
             if self.handed_rasters.0 != handed { self.handed_rasters = (handed, pending_rasters(self.document()).cloned().collect()); }
             self.publish_ready_stamp_head()?;
+            self.poll_pending_live_original();
             self.poll_live_edit_outcomes();
             self.poll_live_edit_settle();
         }
@@ -3836,7 +3929,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                     is_builtin_airbrush: false,
                 });
                 let tool = self.stroke_tool(&event);
-                let eligible = crate::live_edit::is_phase1_eligible(
+                let eligible = crate::live_edit::is_live_edit_eligible(
                     &self.settings.brush,
                     tool,
                     self.document().working.target,
@@ -5239,6 +5332,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         stroke.paper = active.style.paper.clone();
         let is_stamp = stroke.brush.is_stamp();
         let tile_bound = active.room.bound(&active.before);
+        let stroke_drawn_complete = !active.room.refused && active.persistent_started;
         if is_stamp {
             let expected_owner = self.document().owner;
             let expected_revision = self.document().revision;
@@ -5252,71 +5346,20 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                 active.paint_color,
                 active.persistent_started,
             );
-            let live_contact = active.live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
-                preset_id: 0,
-                contact_generation: 0,
-                primary_color_linear: stroke.brush.color_rgba_linear,
-                secondary_color_linear: stroke
-                    .brush
-                    .contact
-                    .and_then(|c| c.bristles)
-                    .map_or([0.; 4], |b| b.streak_rgba_linear),
-                is_builtin_airbrush: false,
-            });
-            let eligible = crate::live_edit::is_phase1_eligible(
-                &stroke.brush,
+            let completed_stroke = self.capture_live_pending_original(
+                stroke,
+                &active.before,
+                active.damage,
+                active.live_contact,
                 active.raw_tool,
-                Some(stroke.target),
-                live_contact.is_builtin_airbrush,
+                active.tool_is_pen,
+                active.effective_tilt,
+                active.input_scale,
+                active.selection_version,
+                stroke_drawn_complete,
+                None,
+                provisional,
             );
-            let within_retention = stroke.points.len() <= crate::live_edit::MAX_EDITABLE_POINTS
-                && stroke.taper_cuts.len() <= crate::live_edit::MAX_EDITABLE_TAPER_CUTS;
-            let target_generation = provisional
-                .as_ref()
-                .map_or_else(|| self.live_edit.next_target_generation(), |p| p.target_generation);
-            let contact_valid = self.live_edit.contact_generation_valid(&live_contact);
-            let invalidated = provisional.as_ref().is_some_and(|p| p.invalidated) || !contact_valid;
-            let original_complete = !active.room.refused && active.persistent_started && eligible;
-            let too_long = eligible && !within_retention;
-            if invalidated || !original_complete || too_long {
-                if too_long && !invalidated && original_complete {
-                    let had_settle = self
-                        .live_edit
-                        .accepted_settles
-                        .iter()
-                        .any(|s| s.target_generation == target_generation);
-                    self.live_edit.fail_settles_for(target_generation, false);
-                    if had_settle {
-                        self.live_edit.notices.push_back(crate::live_edit::LiveEditNotice::TooLong);
-                    }
-                } else {
-                    self.live_edit.fail_settles_for(target_generation, !invalidated);
-                }
-            }
-            let (completed_stroke, pending_stroke) = if eligible && within_retention {
-                let shared = Arc::new(stroke);
-                let clone = Arc::clone(&shared);
-                (CompletedStroke::Shared(shared), Some(clone))
-            } else {
-                (CompletedStroke::Owned(stroke), None)
-            };
-            self.live_edit.pending_original = Some(crate::live_edit::PendingLiveStroke {
-                stroke_id: active.id,
-                target: active.target,
-                target_generation,
-                contact: live_contact,
-                raw_tool: active.raw_tool,
-                tool_is_pen: active.tool_is_pen,
-                effective_tilt: active.effective_tilt,
-                input_scale: active.input_scale,
-                selection_version: active.selection_version,
-                original_complete,
-                too_long,
-                invalidated,
-                stroke: pending_stroke,
-                before: active.before.clone(),
-                visible_bounds: active.damage,
-            });
             self.completed_stroke = Some(completed_stroke);
             self.completed_dab_limit = None;
             self.completed_before = Some(active.before);
@@ -5330,14 +5373,11 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             self.finalized_real_points = 0;
             return Ok(());
         }
-        self.completed_stroke = Some(CompletedStroke::Owned(stroke));
-        self.completed_dab_limit = None;
         let publication = layer_core::raster::RasterRevision::pending();
         publication.bound_pending_tiles(tile_bound);
-        self.completed_before = Some(active.before);
-        self.completed_clone_start = active.clone_start;
         let mut extra_publications = Vec::with_capacity(active.extra_targets.len());
-        let edit = if active.extra_targets.is_empty() {
+        let has_extras = !active.extra_targets.is_empty();
+        let edit = if !has_extras {
             Edit::SetRaster {
                 target: active.target,
                 revision: publication.clone(),
@@ -5359,9 +5399,38 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
             }
             Edit::Batch(edits)
         };
-        self.editor
-            .perform(edit)
-            .map_err(EngineError::Document)?;
+        if let Err(err) = self.editor.perform(edit) {
+            if let Some(p) = provisional {
+                self.live_edit.fail_settles_for(p.target_generation, !p.invalidated);
+            }
+            return Err(EngineError::Document(err));
+        }
+        let completed_stroke = if !has_extras {
+            self.capture_live_pending_original(
+                stroke,
+                &active.before,
+                active.damage,
+                active.live_contact,
+                active.raw_tool,
+                active.tool_is_pen,
+                active.effective_tilt,
+                active.input_scale,
+                active.selection_version,
+                stroke_drawn_complete,
+                Some(publication.clone()),
+                provisional,
+            )
+        } else {
+            if let Some(p) = provisional {
+                self.live_edit.fail_settles_for(p.target_generation, !p.invalidated);
+            }
+            self.live_edit.pending_original = None;
+            CompletedStroke::Owned(stroke)
+        };
+        self.completed_stroke = Some(completed_stroke);
+        self.completed_dab_limit = None;
+        self.completed_before = Some(active.before);
+        self.completed_clone_start = active.clone_start;
         self.completed_publication = Some(publication);
         self.completed_extra_publications = extra_publications;
         if active.persistent_started
@@ -5380,6 +5449,97 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         self.metrics.committed_strokes = self.metrics.committed_strokes.saturating_add(1);
         self.finalized_real_points = 0;
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn capture_live_pending_original(
+        &mut self,
+        stroke: Stroke,
+        before: &layer_core::raster::RasterRevision,
+        visible_bounds: Rect,
+        live_contact: Option<crate::live_edit::LiveContactMetadata>,
+        raw_tool: StrokeTool,
+        tool_is_pen: bool,
+        effective_tilt: bool,
+        input_scale: f32,
+        selection_version: Option<layer_core::raster::ContentStamp>,
+        stroke_drawn_complete: bool,
+        publication: Option<layer_core::raster::RasterRevision>,
+        provisional: Option<crate::live_edit::ProvisionalLiveContact>,
+    ) -> CompletedStroke {
+        let live_contact = live_contact.unwrap_or(crate::live_edit::LiveContactMetadata {
+            preset_id: 0,
+            contact_generation: 0,
+            primary_color_linear: stroke.brush.color_rgba_linear,
+            secondary_color_linear: stroke
+                .brush
+                .contact
+                .and_then(|c| c.bristles)
+                .map_or([0.; 4], |b| b.streak_rgba_linear),
+            is_builtin_airbrush: false,
+        });
+        let eligible = crate::live_edit::is_live_edit_eligible(
+            &stroke.brush,
+            raw_tool,
+            Some(stroke.target),
+            live_contact.is_builtin_airbrush,
+        );
+        let within_retention = stroke.points.len() <= crate::live_edit::MAX_EDITABLE_POINTS
+            && stroke.taper_cuts.len() <= crate::live_edit::MAX_EDITABLE_TAPER_CUTS;
+        let target_generation = provisional
+            .as_ref()
+            .map_or_else(|| self.live_edit.next_target_generation(), |p| p.target_generation);
+        let contact_valid = self.live_edit.contact_generation_valid(&live_contact);
+        let invalidated = provisional.as_ref().is_some_and(|p| p.invalidated) || !contact_valid;
+        let original_complete = stroke_drawn_complete && eligible;
+        let too_long = eligible && !within_retention;
+        if invalidated || !original_complete || too_long {
+            if too_long && !invalidated && original_complete {
+                let had_settle = self
+                    .live_edit
+                    .accepted_settles
+                    .iter()
+                    .any(|s| s.target_generation == target_generation);
+                self.live_edit.fail_settles_for(target_generation, false);
+                if had_settle {
+                    self.live_edit.notices.push_back(crate::live_edit::LiveEditNotice::TooLong);
+                }
+            } else {
+                self.live_edit.fail_settles_for(target_generation, !invalidated);
+            }
+        }
+        let stroke_id = stroke.id;
+        let target = stroke.target;
+        let (completed_stroke, pending_stroke) = if eligible && within_retention {
+            let shared = Arc::new(stroke);
+            let clone = Arc::clone(&shared);
+            (CompletedStroke::Shared(shared), Some(clone))
+        } else {
+            (CompletedStroke::Owned(stroke), None)
+        };
+        if eligible {
+            self.live_edit.pending_original = Some(crate::live_edit::PendingLiveStroke {
+                stroke_id,
+                target,
+                target_generation,
+                contact: live_contact,
+                raw_tool,
+                tool_is_pen,
+                effective_tilt,
+                input_scale,
+                selection_version,
+                original_complete,
+                too_long,
+                invalidated,
+                stroke: pending_stroke,
+                publication,
+                before: before.clone(),
+                visible_bounds,
+            });
+        } else {
+            self.live_edit.pending_original = None;
+        }
+        completed_stroke
     }
 
     fn finish_over_budget_contact(&mut self) -> Result<bool,EngineError<B::Error>> {
@@ -13620,12 +13780,12 @@ mod tests {
         let target = doc.working.target.unwrap();
         let mut airbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Airbrush);
         airbrush.path.continuous_rate_hz = 0.0;
-        assert!(!crate::is_phase1_eligible(&airbrush, StrokeTool::Brush, Some(target), true));
+        assert!(!crate::is_live_edit_eligible(&airbrush, StrokeTool::Brush, Some(target), true));
 
         let mut paintbrush = layer_core::default_brush(layer_core::DefaultBrushPreset::Paintbrush);
         paintbrush.rendering.burnt_edge = 1.0;
         let style = DabStyle::for_brush(&paintbrush, StrokeTool::Brush);
-        assert!(crate::is_phase1_eligible(&paintbrush, StrokeTool::Brush, Some(target), false));
+        assert!(crate::is_live_edit_eligible(&paintbrush, StrokeTool::Brush, Some(target), false));
 
         let dab = Dab {
             center: Point { x: 210.0, y: 100.0 },
@@ -14676,5 +14836,90 @@ mod tests {
                 .any(|f| f.mode == layer_render::LiveEditFrameMode::Settle)
         );
         assert_eq!(engine.live_edit_accepted_brush().unwrap().diameter, 68.0);
+    }
+
+    #[test]
+    fn live_edit_contact_dry_media_promotes_and_admits_swept_capsule_pages() {
+        let (mut producer, mut engine) = live_test_engine();
+        let pencil = layer_core::default_brush(layer_core::DefaultBrushPreset::Pencil);
+        engine.set_brush(pencil.clone()).unwrap();
+        engine.backend_mut().hold_captures = true;
+
+        draw_simple_stamp_stroke(&mut producer, &mut engine, 1, 64.0);
+        render_live_frame(&mut engine, 10_000_000);
+        assert_eq!(engine.live_edit_status(), crate::LiveEditStatus::PendingPublication);
+
+        let mut wider = pencil.clone();
+        wider.diameter = 28.0;
+        assert_eq!(
+            engine.preview_last_stroke(1, crate::LiveBrushEdit::replace(wider)),
+            crate::LiveEditSubmitResult::Accepted
+        );
+
+        engine.backend_mut().hold_captures = false;
+        let target = engine.document().working.target.unwrap();
+        let pending_pub = engine.document().target_raster(target).unwrap().clone();
+        pending_pub
+            .publish(Ok(layer_core::raster::RasterData::default()))
+            .unwrap();
+        engine.poll_stamp_publication().unwrap();
+        assert!(matches!(engine.live_edit_status(), crate::LiveEditStatus::Ready { .. }));
+
+        render_live_frame(&mut engine, 20_000_000);
+        assert_eq!(engine.backend().live_preview_submits, 1);
+        assert!(
+            engine
+                .live_edit
+                .active_preview
+                .as_ref()
+                .is_some_and(|p| p.prepared.is_some()),
+            "non-stamp contact preview must keep prepared dabs for subsequent repaint frames"
+        );
+        render_live_frame(&mut engine, 36_000_000);
+        assert_eq!(engine.backend().live_preview_submits, 2);
+        engine.cancel_live_edit_preview(Some(1));
+        render_live_frame(&mut engine, 52_000_000);
+        assert!(!engine.live_edit.should_poll_outcomes());
+
+        let editable = engine.live_edit.editable.as_ref().unwrap();
+        let base_saved = engine
+            .document()
+            .saved_tiles_replacing(editable.target, &editable.before);
+        let style = DabStyle::for_brush(&pencil, StrokeTool::Brush);
+        let swept = Dab {
+            center: Point { x: 270.0, y: 64.0 },
+            radii: [4.0, 4.0],
+            rotation: [1.0, 0.0],
+            motion: [40.0, 0.0],
+            color_rgba_linear: [1.0, 0.0, 0.0, 1.0],
+            flow: 1.0,
+            hardness: 1.0,
+            texture_sign: [1.0, 1.0],
+            material: [0.0, 0.0, 1.0, 0.0],
+            previous: [4.0, 4.0, 1.0, 0.0],
+            contact: [1.0, 0.0, 0.0, 0.0],
+            previous_contact: [0.0; 4],
+        };
+        assert_eq!(
+            crate::live_edit::admit_live_replacement_with_capacity(
+                engine.document(),
+                editable,
+                &style,
+                &[swept],
+                base_saved + 1,
+            ),
+            Err(crate::LiveEditNotice::OutOfMemory),
+            "swept capsule spanning x=230..270 must charge both page [0,0] and page [1,0]"
+        );
+        assert_eq!(
+            crate::live_edit::admit_live_replacement_with_capacity(
+                engine.document(),
+                editable,
+                &style,
+                &[swept],
+                base_saved + 2,
+            ),
+            Ok(2)
+        );
     }
 }

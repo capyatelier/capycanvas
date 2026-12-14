@@ -326,7 +326,10 @@ impl<R: CanvasRenderer> UiSession<R> {
             preset_id: self.state.brush.preset,
             contact_generation: self.edit_last_stroke.contact_generation,
             primary_color_linear: brush.color_rgba_linear,
-            secondary_color_linear: brush.color_dynamics.secondary_color_rgba_linear,
+            secondary_color_linear: brush
+                .contact
+                .and_then(|c| c.bristles)
+                .map_or(brush.color_dynamics.secondary_color_rgba_linear, |b| b.streak_rgba_linear),
             is_builtin_airbrush: self.state.brush.base == DefaultBrushPreset::Airbrush as u32,
         }
     }
@@ -1156,13 +1159,13 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
     }
 
-    fn configured_brush_phase1_eligible(&self) -> bool {
+    fn configured_brush_live_editable(&self) -> bool {
         let doc = self.engine.document();
         let Some(target) = doc.working.target else {
             return false;
         };
         let brush = self.engine.configured_brush();
-        layer_engine::is_phase1_eligible(
+        layer_engine::is_live_edit_eligible(
             brush,
             self.selected_stroke_tool(),
             Some(target),
@@ -1220,7 +1223,7 @@ impl<R: CanvasRenderer> UiSession<R> {
         }
         match self.engine.live_edit_status() {
             LiveEditStatus::NoStroke => {
-                let status = if self.configured_brush_phase1_eligible() {
+                let status = if self.configured_brush_live_editable() {
                     l.text(MessageId::BRUSH_EDIT_LAST_STROKE_DRAW_FIRST)
                 } else {
                     let brush_name = self.tools.label(self.state.brush.preset, l).unwrap_or_default();
