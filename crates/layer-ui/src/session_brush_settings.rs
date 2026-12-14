@@ -1251,7 +1251,9 @@ impl<R: CanvasRenderer> UiSession<R> {
 
     pub(super) fn tool_setting_offered(&self, id: &str) -> bool {
         tool_settings::shown(&self.state.tool_settings, tool_settings::base_setting(id)).is_some()
-            || self.layer_interaction.tool == LayerCanvasTool::Paint && tool_settings::choice(id).is_some_and(|choice| choice.applies(self.engine.configured_brush()))
+            || self.layer_interaction.tool == LayerCanvasTool::Paint
+                && (tool_settings::choice(id).is_some_and(|choice| choice.applies(self.engine.configured_brush()))
+                    || id == tool_settings::TAPER && layer_engine::can_taper(self.engine.configured_brush()))
     }
 
     pub(crate) fn brush_pad(&self) -> Option<crate::toolbar_preview::PadGeometry> {

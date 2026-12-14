@@ -2933,3 +2933,33 @@ fn saved_brush_size_above_slider_max_round_trips_through_workspace_and_pack() {
     let parsed = crate::brush_pack::parse_manifest_strict(&serde_json::to_vec(&manifest).unwrap()).unwrap();
     assert_eq!(parsed.brushes[0].settings.get("size").copied(), Some(10_000.0));
 }
+
+#[test]
+fn resetting_taper_from_brush_settings_restores_the_brush_default() {
+    use crate::{BrushSettingsAction, BrushSettingsSection};
+    let mut s = session(Platform::Gtk);
+    s.select_brush(DefaultBrushPreset::GPen as u32).unwrap();
+    assert_eq!(s.engine.configured_brush().taper.mode, layer_core::TaperMode::Auto);
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Open }).unwrap();
+    s.dispatch(UiAction::BrushSettings { action: BrushSettingsAction::Section { section: BrushSettingsSection::Smoothing } }).unwrap();
+    s.dispatch(UiAction::Invoke { command: CommandId::TaperFixed }).unwrap();
+    assert_eq!(s.engine.configured_brush().taper.mode, layer_core::TaperMode::Fixed);
+
+    let reset = {
+        let view = s.state.brush_settings.as_ref().unwrap();
+        let choice = view.choice_or_order("taper").expect("taper choice in Smoothing");
+        assert!(choice.changed);
+        match &choice.menu[0] {
+            crate::BrushRowMenuItem::Action { action, .. } => action.clone(),
+            other => panic!("expected reset action, got {other:?}"),
+        }
+    };
+    assert!(matches!(&reset, UiAction::ToolbarEdit { action, .. } if matches!(**action, UiAction::ResetToolSetting { ref id } if id == "taper")), "{reset:?}");
+    s.dispatch(reset).unwrap();
+    assert_eq!(s.engine.configured_brush().taper.mode, layer_core::TaperMode::Auto);
+    assert!(!s.state.brush_settings.as_ref().unwrap().choice_or_order("taper").unwrap().changed);
+    assert!(s.tools.overrides.get(&(DefaultBrushPreset::GPen as u32)).is_none_or(|o| !o.contains_key("taper")));
+
+    s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
+    assert!(s.dispatch(UiAction::ResetToolSetting { id: "taper".into() }).is_err());
+}
