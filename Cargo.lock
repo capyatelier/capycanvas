@@ -1891,6 +1891,10 @@ dependencies = [
  "layer-render-wgpu",
  "layer-ui",
  "png 0.17.16",
+ "pollster",
+ "serde",
+ "serde_json",
+ "wgpu",
 ]
 
 [[package]]

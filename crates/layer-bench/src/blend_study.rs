@@ -453,7 +453,7 @@ pub fn run(directory: &Path, blenders: &[Blender]) -> Result<(), Box<dyn Error>>
     write_index(directory, blenders, &scenes)
 }
 
-fn write_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
+pub(crate) fn write_rgba(path: &Path, width: u32, height: u32, rgba: &[u8]) -> Result<(), Box<dyn Error>> {
     let mut encoder = png::Encoder::new(BufWriter::new(File::create(path)?), width, height);
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);

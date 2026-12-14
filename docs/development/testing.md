@@ -336,6 +336,9 @@ host packages or serves the same files.
 the affected swatches when a preset's rendered behavior changes.
 `cargo run --locked --release -p layer-bench -- --blend-study <dir>` paints every
 blender over fixed colour scenes for visual review.
+`cargo run --locked --release -p layer-bench -- --replay <scene.json> <dir>` plays
+timed pen strokes with any brush preset and writes the frames as the app shows
+them; the website's tour videos are made with it.
 
 ## Known failures on main
 

@@ -17,6 +17,7 @@ use std::time::{Duration, Instant};
 
 mod blend_study;
 mod previews;
+mod replay;
 
 const WIDTH: u32 = 4096;
 const HEIGHT: u32 = 4096;
@@ -295,6 +296,7 @@ struct Canvas {
     sequence: u64,
     real_timestamp_ns: u64,
     submitted_events: u64,
+    clock_ns: Option<u64>,
 }
 
 impl Canvas {
@@ -303,6 +305,10 @@ impl Canvas {
     }
 
     fn configured(extent: [u32; 2], backdrop: [f32; 4]) -> Result<Self, String> {
+        Self::prepared(extent, backdrop, |_| {})
+    }
+
+    fn prepared(extent: [u32; 2], backdrop: [f32; 4], prepare: impl FnOnce(&mut Document)) -> Result<Self, String> {
         let color = document_color();
         let mut document = Document::new(PortableId::random(), extent[0], extent[1], layer_core::DocumentNames { paint: "Current ink".into(), paper: "Paper".into() });
         let composition = document.artwork.compositions.get_mut(document.artwork.root).unwrap();
@@ -319,6 +325,7 @@ impl Canvas {
         };
         document.artwork.effects.get_mut(effect_handle).unwrap().values[color_index] =
             layer_core::EffectValue::Color(layer_core::color::RgbColor::from_linear(color.space, backdrop).unwrap());
+        prepare(&mut document);
         let primary = document.working.occurrence.unwrap();
         let (producer, consumer) = input_queue(16_384);
         let view = ViewState {
@@ -343,6 +350,7 @@ impl Canvas {
             sequence: 0,
             real_timestamp_ns: 0,
             submitted_events: 0,
+            clock_ns: None,
         };
         canvas.draw()?;
         canvas.wait_idle()?;
@@ -350,7 +358,10 @@ impl Canvas {
     }
 
     fn draw(&mut self) -> Result<(), String> {
-        self.engine.render_frame().map_err(|e| e.to_string())
+        match self.clock_ns {
+            Some(at) => self.engine.render_frame_at(at),
+            None => self.engine.render_frame(),
+        }.map_err(|e| e.to_string())
     }
 
     // Backpressure can defer consumption. Never record an empty submission as
@@ -550,6 +561,12 @@ fn main() -> Result<(), Box<dyn Error>> {
     if std::env::args().nth(1).as_deref() == Some("--blend-study") {
         let directory = std::env::args().nth(2).ok_or("--blend-study needs an output directory")?;
         return blend_study::run(Path::new(&directory), &blend_study::catalog());
+    }
+    if std::env::args().nth(1).as_deref() == Some("--replay") {
+        let (Some(scene), Some(directory)) = (std::env::args().nth(2), std::env::args().nth(3)) else {
+            return Err("--replay needs a scene file and an output directory".into());
+        };
+        return replay::run(Path::new(&scene), Path::new(&directory));
     }
     if std::env::args().nth(1).as_deref() == Some("--brush-previews") {
         let directory = std::env::args().nth(2).unwrap_or_else(|| "assets/brush-previews".into());
