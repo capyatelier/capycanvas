@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
 
-pub type CloudStateProbe = Arc<dyn Fn(&Path) -> CloudState + Send + Sync>;
+pub type CloudStateProbe = Arc<dyn Fn(&Path, Option<&fs::Metadata>) -> CloudState + Send + Sync>;
 pub type DownloadStarter = Arc<dyn Fn(&Path) -> Result<(), GalleryBackendError> + Send + Sync>;
 pub type AddedFolderGuard = Box<dyn Send + Sync>;
 pub struct ResolvedAddedFolder {
@@ -147,8 +147,8 @@ impl FsStore {
         Ok(path)
     }
 
-    fn probe_cloud_path(&self, path: &Path) -> CloudState {
-        self.cloud_probe.as_ref().map_or(CloudState::Local, |probe| probe(path))
+    fn probe_cloud_path(&self, path: &Path, listed: Option<&fs::Metadata>) -> CloudState {
+        self.cloud_probe.as_ref().map_or(CloudState::Local, |probe| probe(path, listed))
     }
 
     fn probe_readable_sync(&self, folder: &FolderId) -> bool {
@@ -209,7 +209,7 @@ impl FsStore {
             let meta = if ft.is_dir() { fs::metadata(&path).ok() } else { entry.metadata().ok() };
             let (modified_ms, len, dir_stamp_ns) = meta.as_ref()
                 .map_or((0, 0, 0), |m| (metadata_modified_ms(m), m.len(), metadata_modified_ns(m)));
-            let cloud = if ft.is_file() { self.probe_cloud_path(&path) } else { CloudState::Local };
+            let cloud = if ft.is_file() { self.probe_cloud_path(&path, meta.as_ref()) } else { CloudState::Local };
             out.push(StoreEntry {
                 name: name.to_owned(), is_dir: ft.is_dir(), modified_ms, len, cloud,
                 local_path: ft.is_file().then_some(path), dir_stamp_ns,
@@ -392,7 +392,7 @@ impl GalleryStore for FsStore {
     }
 
     fn probe_cloud<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str) -> GalleryFuture<'a, CloudState> {
-        ready(self.resolve_path(folder, rel_path).map_or(CloudState::Local, |p| self.probe_cloud_path(&p)))
+        ready(self.resolve_path(folder, rel_path).map_or(CloudState::Local, |p| self.probe_cloud_path(&p, None)))
     }
 
     fn observe_file<'a>(&'a self, folder: &'a FolderId, rel_path: &'a str, expected: Option<&'a DestinationFingerprint>) -> GalleryFuture<'a, FileObservation> {

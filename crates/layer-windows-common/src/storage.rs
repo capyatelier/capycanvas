@@ -190,21 +190,31 @@ pub fn extended_path(path: &Path) -> PathBuf {
 }
 
 #[cfg(target_os = "windows")]
-pub fn probe_cloud_state(path: &Path) -> CloudState {
-    use windows::Win32::Storage::FileSystem::{GetFileAttributesW, INVALID_FILE_ATTRIBUTES};
+pub fn probe_cloud_state(path: &Path, listed: Option<&std::fs::Metadata>) -> CloudState {
+    use std::os::windows::fs::MetadataExt;
+    use windows::Win32::Storage::FileSystem::{
+        FIND_FIRST_EX_FLAGS, FindClose, FindExInfoBasic, FindExSearchNameMatch, FindFirstFileExW, WIN32_FIND_DATAW,
+    };
     use windows::core::HSTRING;
-    let extended = extended_path(path);
-    let wide = HSTRING::from(extended.as_path());
-    let attrs = unsafe { GetFileAttributesW(&wide) };
-    if attrs == INVALID_FILE_ATTRIBUTES {
-        CloudState::Local
-    } else {
-        cloud_state_from_win32_attrs(attrs)
+    if let Some(listed) = listed {
+        return cloud_state_from_win32_attrs(listed.file_attributes());
+    }
+    let wide = HSTRING::from(extended_path(path).as_path());
+    let mut found = WIN32_FIND_DATAW::default();
+    let search = unsafe {
+        FindFirstFileExW(&wide, FindExInfoBasic, (&raw mut found).cast(), FindExSearchNameMatch, None, FIND_FIRST_EX_FLAGS(0))
+    };
+    match search {
+        Ok(handle) => {
+            let _ = unsafe { FindClose(handle) };
+            cloud_state_from_win32_attrs(found.dwFileAttributes)
+        }
+        Err(_) => CloudState::Local,
     }
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn probe_cloud_state(_path: &Path) -> CloudState {
+pub fn probe_cloud_state(_path: &Path, _listed: Option<&std::fs::Metadata>) -> CloudState {
     CloudState::Local
 }
 

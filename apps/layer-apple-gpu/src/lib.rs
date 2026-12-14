@@ -34,7 +34,7 @@ mod host {
         })).as_ref().map_err(Clone::clone)
     }
 
-    fn apple_cloud_state(path: &Path) -> CloudState {
+    fn apple_cloud_state(path: &Path, _listed: Option<&std::fs::Metadata>) -> CloudState {
         match ctk_apple::probe_cloud_status(path) {
             AppleCloudStatus::Local => CloudState::Local,
             AppleCloudStatus::Evicted => CloudState::Evicted,

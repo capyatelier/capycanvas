@@ -163,17 +163,24 @@ impl ThumbnailCache {
         self.with_index(|index| index.entries.get(&key).map(|entry| entry.meta))
     }
 
+    pub fn meta_latest(&self, id: &GalleryRef) -> Option<ThumbMeta> {
+        let key = self.latest_key(id)?;
+        self.with_index(|index| index.entries.get(&key).map(|entry| entry.meta))
+    }
+
     pub fn get_exact(&self, id: &GalleryRef, modified_ms: u64, bytes: u64) -> Option<CachedThumbnail> {
         let key = EntryKey::new(id, modified_ms, bytes);
         self.with_index(|index| index.entries.contains_key(&key)).then(|| self.read(key))?
     }
 
     pub fn get_any(&self, id: &GalleryRef) -> Option<CachedThumbnail> {
-        let id = entry_cache_hash(id);
-        let key = self.with_index(|index| {
-            index.entries.range(EntryKey::versions(id)).max_by_key(|(_, entry)| entry.used).map(|(key, _)| *key)
-        })?;
-        self.read(key)
+        self.read(self.latest_key(id)?)
+    }
+
+    fn latest_key(&self, id: &GalleryRef) -> Option<EntryKey> {
+        self.with_index(|index| {
+            index.entries.range(EntryKey::versions(entry_cache_hash(id))).max_by_key(|(_, entry)| entry.used).map(|(key, _)| *key)
+        })
     }
 
     fn read(&self, key: EntryKey) -> Option<CachedThumbnail> {
@@ -219,6 +226,19 @@ impl ThumbnailCache {
         });
         self.remove_files(removed);
         Ok(())
+    }
+
+    pub fn carry(&self, from: &GalleryRef, to: &GalleryRef, keep_source: bool) {
+        let carried = self.latest_key(from).and_then(|key| Some((key, self.read(key)?)));
+        if !keep_source {
+            self.invalidate(from);
+        }
+        match carried {
+            Some((key, cached)) => {
+                let _ = self.put(to, key.modified_ms, key.bytes, cached.meta, cached.image.as_ref());
+            }
+            None => self.invalidate(to),
+        }
     }
 
     pub fn invalidate(&self, id: &GalleryRef) {

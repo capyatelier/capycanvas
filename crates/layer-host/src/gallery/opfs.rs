@@ -1065,9 +1065,8 @@ mod tests {
             .iter()
             .find(|e| e.drawing.id == saved.id)
             .expect("published OPFS drawing listed");
-        assert_eq!(published.drawing.canvas_size, Some([320, 240]));
-        assert!(published.drawing.has_import_report);
-        assert!(published.drawing.has_import_notes);
+        let (meta, _) = pollster::block_on(backend.read_thumbnail(&saved.id, published.drawing.modified_ms, published.drawing.bytes)).unwrap().unwrap();
+        assert_eq!((meta.canvas_size, meta.has_import_report, meta.has_import_notes), (Some([320, 240]), true, true));
 
         let mut cancelled_staged = StagedGalleryFile::from_bytes(FolderId::primary(), None, payload);
         let err = pollster::block_on(backend.publish_staged_file(

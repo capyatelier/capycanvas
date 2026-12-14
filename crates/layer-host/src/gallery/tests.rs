@@ -67,6 +67,7 @@ struct MemoryStore {
     data: Mutex<BTreeMap<FolderId, MemFolderData>>,
     cloud_probe: Option<MemCloudProbe>,
     before_commit: Mutex<Option<BeforeCommitHook>>,
+    reads: AtomicUsize,
 }
 
 impl MemoryStore {
@@ -83,7 +84,7 @@ impl MemoryStore {
             });
             data.insert(FolderId::fallback(), MemFolderData::default());
         }
-        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None) }
+        Self { folders, case_insensitive, data: Mutex::new(data), cloud_probe: None, before_commit: Mutex::new(None), reads: AtomicUsize::new(0) }
     }
 
     fn with_cloud_probe(mut self, probe: MemCloudProbe) -> Self { self.cloud_probe = Some(probe); self }
@@ -142,6 +143,7 @@ impl GalleryStore for MemoryStore {
     }
 
     fn open_read<'a>(&'a self, folder: &'a FolderId, rel: &'a str) -> GalleryFuture<'a, Result<StoreRead, GalleryBackendError>> {
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let guard = self.data.lock().unwrap();
         let Some(fd) = guard.get(folder) else { return ready(Err(GalleryBackendError::Unreachable("missing".into()))) };
         if self.find_dir(fd, rel).is_some() { return ready(Err(GalleryBackendError::Io("Is a directory".into()))); }
@@ -273,7 +275,8 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
     let ocean_b = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Ocean/Harbour Dawn.capy").unwrap() };
     assert_eq!(block(b.unstack(std::slice::from_ref(&ocean_a))).unwrap()[0].1.entry.0, "Harbour.capy");
     let listed = block(b.list(2_000)).unwrap();
-    assert_eq!(listed.entries.iter().find(|e| e.drawing.name == "Harbour").unwrap().drawing.canvas_size, Some([1200, 800]));
+    let harbour = &listed.entries.iter().find(|e| e.drawing.name == "Harbour").unwrap().drawing;
+    assert_eq!(block(b.read_thumbnail(&harbour.id, harbour.modified_ms, harbour.bytes)).unwrap().unwrap().0.canvas_size, Some([1200, 800]));
 
     let trashed = block(b.move_to_trash(std::slice::from_ref(&ocean_b), 5_000)).unwrap();
     assert!(b.store().has_dir(&FolderId::primary(), "Ocean"));
@@ -290,7 +293,7 @@ fn policy_crud_stacks_trash_restore_and_move_to_primary() {
     let after = block(b.list(8_000)).unwrap();
     assert!(!after.entries.iter().any(|e| e.drawing.on_this_device));
     let me = after.entries.iter().find(|e| e.drawing.id == moved[0].1).unwrap();
-    let thumb = block(b.read_thumbnail(&moved[0].1, me.drawing.modified_ms, me.drawing.bytes)).unwrap().unwrap();
+    let thumb = block(b.read_thumbnail(&moved[0].1, me.drawing.modified_ms, me.drawing.bytes)).unwrap().unwrap().1.unwrap();
     assert_eq!((thumb.width, thumb.height, &thumb.rgba[..4]), (4, 4, &[10, 60, 110, 128][..]));
 }
 
@@ -447,7 +450,8 @@ fn policy_never_opens_evicted_cloud_files_and_serves_cached_thumbnail() {
     })));
     let id = block(b.create_unique_entry(&FolderId::primary(), None, "CloudArt")).unwrap();
     write_pkg(&b, &id, None, "Desktop", sample_package_bytes([1024, 768], [250, 100, 50, 255])).unwrap();
-    assert_eq!(block(b.list(100)).unwrap().entries[0].drawing.canvas_size, Some([1024, 768]));
+    let first = block(b.list(100)).unwrap().entries.remove(0).drawing;
+    assert_eq!(block(b.read_thumbnail(&id, first.modified_ms, first.bytes)).unwrap().unwrap().0.canvas_size, Some([1024, 768]));
 
     b.store().put_file(&FolderId::primary(), &id.entry.0, b"evicted-stub".to_vec(), 500);
     evicted.store(true, Ordering::Release);
@@ -775,6 +779,22 @@ fn a_thumbnail_read_often_survives_a_burst_of_new_thumbnails() {
 }
 
 #[test]
+fn moving_a_thumbnail_in_a_full_cache_keeps_every_other_entry() {
+    let dir = temp_dir("thumb-carry-full");
+    let image = small_thumb();
+    let photo = |n: usize| cache_ref(&format!("Photo {n}.jpg"));
+    ThumbnailCache::new(dir.clone()).put(&photo(0), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    let entry = cached_thumb_files(&dir)[0].1;
+    let cache = ThumbnailCache::with_limit(dir.clone(), entry * 2);
+    cache.put(&photo(1), 1, 100, SMALL_THUMB_META, Some(&image)).unwrap();
+    cache.carry(&photo(0), &photo(2), false);
+    let reopened = ThumbnailCache::with_limit(dir.clone(), entry * 2);
+    let kept: Vec<usize> = (0..3).filter(|&n| reopened.get_exact(&photo(n), 1, 100).is_some()).collect();
+    assert_eq!((kept, cached_thumb_files(&dir).len()), (vec![1, 2], 2));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn the_thumbnail_cache_is_capped_by_bytes_not_by_entry_count() {
     let dir = temp_dir("thumb-bytes");
     let image = small_thumb();
@@ -974,6 +994,67 @@ fn make_backend(primary: &Path, fallback: Option<&Path>, cache: &Path) -> Native
 }
 
 #[test]
+fn listing_opens_no_drawing_and_its_thumbnail_read_supplies_the_canvas_size() {
+    let b = FolderGallery::with_memory_cache(MemoryStore::new(false, false));
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "Harbour")).unwrap();
+    write_pkg(&b, &id, None, "Desktop", sample_package_bytes([64, 48], [10, 60, 110, 255])).unwrap();
+    let reads = || b.store().reads.load(Ordering::Relaxed);
+    let before = reads();
+    let listed = block(b.list(1_000)).unwrap().entries.remove(0).drawing;
+    assert_eq!((reads(), listed.canvas_size), (before, None));
+
+    let (meta, picture) = block(b.read_thumbnail(&id, listed.modified_ms, listed.bytes)).unwrap().unwrap();
+    assert_eq!((reads(), meta.canvas_size, picture.map(|p| [p.width, p.height])), (before + 1, Some([64, 48]), Some([4, 4])));
+    assert_eq!(block(b.list(2_000)).unwrap().entries[0].drawing.canvas_size, Some([64, 48]));
+    assert_eq!(reads(), before + 1);
+}
+
+#[test]
+fn moved_and_duplicated_drawings_keep_their_cached_picture_and_size() {
+    let dir = temp_dir("carried-thumbnails");
+    let evicted = Arc::new(AtomicBool::new(false));
+    let flag = evicted.clone();
+    let b = make_backend(&dir.join("primary"), None, &dir.join("cache")).with_cloud_probe(Arc::new(move |_, _| {
+        if flag.load(Ordering::Acquire) { CloudState::Evicted } else { CloudState::Local }
+    }));
+    let id = block(b.create_unique_entry(&FolderId::primary(), None, "Harbour")).unwrap();
+    write_pkg(&b, &id, None, "Desktop", sample_package_bytes([64, 48], [10, 60, 110, 255])).unwrap();
+    let listed = block(b.list(1_000)).unwrap().entries.remove(0).drawing;
+    assert!(block(b.read_thumbnail(&id, listed.modified_ms, listed.bytes)).unwrap().unwrap().1.is_some());
+    evicted.store(true, Ordering::Release);
+    let cached = |id: &GalleryRef| block(b.read_thumbnail(id, 0, 0)).unwrap().map(|(meta, picture)| (meta.canvas_size, picture.map(|p| [p.width, p.height])));
+    let carried = Some((Some([64, 48]), Some([4, 4])));
+
+    let renamed = block(b.rename_drawing(&id, "Dawn")).unwrap();
+    let stacked = block(b.move_to_stack(std::slice::from_ref(&renamed), "Sea")).unwrap().remove(0).1;
+    let trashed = block(b.move_to_trash(std::slice::from_ref(&stacked), 5_000)).unwrap().remove(0).1;
+    assert_eq!((cached(&id), cached(&renamed), cached(&stacked), cached(&trashed)), (None, None, None, carried));
+    let restored = block(b.restore_from_trash(std::slice::from_ref(&trashed))).unwrap().remove(0).1;
+    let copy = block(b.duplicate_drawing(&restored, &FolderId::primary())).unwrap();
+    assert_eq!((cached(&trashed), cached(&restored), cached(&copy)), (None, carried, carried));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_published_import_keeps_its_picture_once_its_folder_stops_reading() {
+    let dir = temp_dir("staged-import-thumbnail");
+    let evicted = Arc::new(AtomicBool::new(false));
+    let flag = evicted.clone();
+    let b = make_backend(&dir.join("primary"), None, &dir.join("cache")).with_cloud_probe(Arc::new(move |_, _| {
+        if flag.load(Ordering::Acquire) { CloudState::Evicted } else { CloudState::Local }
+    }));
+    let (mut staged, mut file) = StagedGalleryFile::create_in_dir(FolderId::primary(), None, &dir.join("staging")).unwrap();
+    file.write_all(&sample_package_bytes([64, 48], [10, 60, 110, 255])).unwrap();
+    staged.sync(&file).unwrap();
+    let fingerprint = FingerprintWriter::new(std::io::sink()).finish();
+    let saved = block(b.publish_staged_file(&mut staged, "Harbour", fingerprint, &mut || Ok(()))).unwrap();
+    evicted.store(true, Ordering::Release);
+    let (meta, picture) = block(b.read_thumbnail(&saved.id, saved.modified_ms, saved.bytes)).unwrap().unwrap();
+    assert_eq!((meta.canvas_size, picture.map(|p| [p.width, p.height])), (Some([64, 48]), Some([4, 4])));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn native_backend_caches_import_flags_without_preview_across_cloud_eviction() {
     use layer_core::authored::{
         ImportDocumentExtras, ImportNoteRecord, ImportReportItem, ImportReportKind,
@@ -985,7 +1066,7 @@ fn native_backend_caches_import_flags_without_preview_across_cloud_eviction() {
     let cache = dir.join("cache");
     let evicted = Arc::new(AtomicBool::new(false));
     let evicted_flag = evicted.clone();
-    let backend = make_backend(&primary, None, &cache).with_cloud_probe(Arc::new(move |_| {
+    let backend = make_backend(&primary, None, &cache).with_cloud_probe(Arc::new(move |_, _| {
         if evicted_flag.load(Ordering::Acquire) {
             CloudState::Evicted
         } else {
@@ -1047,9 +1128,9 @@ fn native_backend_caches_import_flags_without_preview_across_cloud_eviction() {
 
     let first_list = block(backend.list(100)).unwrap();
     assert_eq!(first_list.entries.len(), 1);
-    assert_eq!(first_list.entries[0].drawing.canvas_size, Some([640, 480]));
-    assert!(first_list.entries[0].drawing.has_import_report);
-    assert!(first_list.entries[0].drawing.has_import_notes);
+    assert_eq!(first_list.entries[0].drawing.canvas_size, None);
+    let (meta, picture) = block(backend.read_thumbnail(&id, saved.modified_ms, saved.bytes)).unwrap().unwrap();
+    assert_eq!((meta.canvas_size, meta.has_import_report, meta.has_import_notes, picture), (Some([640, 480]), true, true, None));
 
     fs::write(saved.local_path.as_ref().unwrap(), b"evicted-placeholder").unwrap();
     evicted.store(true, Ordering::Release);
@@ -1059,7 +1140,9 @@ fn native_backend_caches_import_flags_without_preview_across_cloud_eviction() {
     assert_eq!(second_list.entries[0].drawing.canvas_size, Some([640, 480]));
     assert!(second_list.entries[0].drawing.has_import_report);
     assert!(second_list.entries[0].drawing.has_import_notes);
-    assert!(block(backend.read_thumbnail(&id, saved.modified_ms, saved.bytes)).unwrap().is_none());
+    let placeholder = &second_list.entries[0].drawing;
+    let (meta, picture) = block(backend.read_thumbnail(&id, placeholder.modified_ms, placeholder.bytes)).unwrap().unwrap();
+    assert_eq!((meta.canvas_size, picture), (Some([640, 480]), None));
 
     let _ = fs::remove_dir_all(&dir);
 }
@@ -1379,7 +1462,7 @@ fn the_memory_thumbnail_cache_limits_payload_bytes_without_hiding_files() {
     for index in 0..20 {
         let id = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId(format!("{index}.png")) };
         backend.store().put_file(&id.folder, &id.entry.0, vec![1], 100);
-        backend.put_image_thumbnail(&id, 100, 1, [512, 512], thumbnail.clone());
+        backend.put_thumbnail(&id, 100, 1, ThumbMeta { canvas_size: Some([512, 512]), ..ThumbMeta::default() }, Some(thumbnail.clone()));
     }
     let files = block(backend.list(100)).unwrap().importables;
     assert_eq!(files.len(), 20);
@@ -1406,7 +1489,7 @@ fn image_thumbnails_decode_once_into_the_thumbnail_cache_and_corrupt_images_have
     assert!(source(&broken).decode(crate::photo_reader::local_preview).is_none());
     assert_eq!(listed(&block(backend.list(2_000)).unwrap(), "Sky.png").preview_size, None);
 
-    backend.put_image_thumbnail(&sky.id, sky.modified_ms, sky.bytes, preview.size(), ThumbImage::compact(&preview));
+    backend.put_thumbnail(&sky.id, sky.modified_ms, sky.bytes, ThumbMeta { canvas_size: Some(preview.size()), ..ThumbMeta::default() }, Some(ThumbImage::compact(&preview)));
     assert_eq!(listed(&block(backend.list(3_000)).unwrap(), "Sky.png").preview_size, Some([512, 256]));
     let ImageThumbSource::Cached(cached) = source(&sky) else { panic!("the decoded thumbnail is served from the cache") };
     assert_eq!([cached.width, cached.height], [512, 256]);

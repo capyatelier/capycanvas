@@ -11,11 +11,11 @@ use ctk_runtime::state::{CompMsg, Delivery, TextureKey, TexturePoolSpec, UiMsg};
 use layer_core::PortableId;
 #[cfg(not(target_arch = "wasm32"))]
 use layer_core::package::ImmutableBacking;
-use layer_core::package::codec::{CapturedPreview, PreparedPackage};
+use layer_core::package::codec::{CapturedPreview, PreparedPackage, PreviewStatus};
 use layer_core::package::preview::Preview;
 use layer_host::gallery::{
     GalleryBackend, GalleryBackendError, GalleryDecodedThumb, GalleryListing, GallerySaveResult,
-    ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, ThumbImage, premultiply_rgba,
+    ImageThumbSource, OpenedGalleryFile, PackageWriter, StagedGalleryFile, ThumbImage, ThumbMeta, cloud_state_allows_read, premultiply_rgba,
 };
 use layer_render_wgpu::snapshot::SnapshotGpu;
 use layer_ui::gallery::{
@@ -149,6 +149,7 @@ pub(crate) enum GalleryDone {
         thumb: GalleryThumb,
         bound: u32,
         source: ImageThumbSource,
+        meta: Option<ThumbMeta>,
     },
     ThumbnailDecoded {
         thumb: GalleryThumb,
@@ -355,16 +356,22 @@ fn opened_gallery_handle(file: OpenedGalleryFile) -> Option<FileHandle> {
     })
 }
 
+fn packaged_preview(prepared: &PreparedPackage, image: Option<ThumbImage>) -> Option<ThumbImage> {
+    image.filter(|_| prepared.preview_status == PreviewStatus::Included)
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 async fn gallery_package_writer(
     capture: &layer_core::ArtworkCapture,
     preview: Option<CapturedPreview>,
     cancelled: AtomicBool,
-) -> Result<PackageWriter, String> {
+) -> Result<(PackageWriter, Option<ThumbImage>), String> {
+    let image = preview.as_ref().map(|preview| ThumbImage::png(preview.preview.encoded().clone()));
     let prepared = PreparedPackage::prepare(capture, preview, &cancelled)?;
-    Ok(Box::new(move |mut writer| {
+    let image = packaged_preview(&prepared, image);
+    Ok((Box::new(move |mut writer| {
         prepared.write(&mut writer, &cancelled)
-    }))
+    }), image))
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -372,13 +379,15 @@ async fn gallery_package_writer(
     capture: &layer_core::ArtworkCapture,
     preview: Option<CapturedPreview>,
     cancelled: AtomicBool,
-) -> Result<PackageWriter, String> {
+) -> Result<(PackageWriter, Option<ThumbImage>), String> {
+    let image = preview.as_ref().map(|preview| ThumbImage::png(preview.preview.encoded().clone()));
     let prepared = PreparedPackage::prepare_async(capture, preview, &cancelled).await?;
+    let image = packaged_preview(&prepared, image);
     let mut bytes = Vec::new();
     prepared.write_async(&mut bytes, &cancelled).await?;
-    Ok(Box::new(move |writer| {
+    Ok((Box::new(move |writer| {
         std::io::Write::write_all(writer, &bytes).map_err(|error| error.to_string())
-    }))
+    }), image))
 }
 
 pub struct GalleryReply(pub(crate) GalleryDone);
@@ -2567,8 +2576,8 @@ impl OwnerRuntime {
                 let preview_thumb = preview
                     .as_ref()
                     .map(|preview| decoded_thumb_from_preview(&preview.preview));
-                let write = match gallery_package_writer(&capture, preview, cancelled).await {
-                    Ok(write) => write,
+                let (write, packaged) = match gallery_package_writer(&capture, preview, cancelled).await {
+                    Ok(prepared) => prepared,
                     Err(error) => {
                         return (
                             token,
@@ -2592,6 +2601,10 @@ impl OwnerRuntime {
                 let result = backend
                     .write_package(&target, expected_fp.as_ref(), &device_name, write)
                     .await;
+                if let Ok(saved) = &result {
+                    let meta = ThumbMeta { canvas_size: Some(canvas_size), has_import_report, has_import_notes };
+                    backend.put_thumbnail(&saved.id, saved.modified_ms, saved.bytes, meta, packaged);
+                }
                 (token, result, preview_thumb)
             },
             move |outcome| {
@@ -2808,22 +2821,26 @@ impl OwnerRuntime {
                 || false,
                 move || async move {
                     let GalleryThumb { id, modified_ms, bytes } = file;
-                    let source = if layer_ui::gallery::listed_import_kind(id.entry.file_name()).is_some() {
-                        backend.read_image_source(&id, modified_ms, bytes).await.ok()?
-                    } else {
-                        ImageThumbSource::Cached(backend.read_thumbnail(&id, modified_ms, bytes).await.ok()??)
-                    };
-                    match source {
-                        ImageThumbSource::Cached(decoded) => fit_thumb(decoded, bound).map(ImageThumbSource::Cached),
-                        other => Some(other),
+                    if layer_ui::gallery::listed_import_kind(id.entry.file_name()).is_some() {
+                        let source = backend.read_image_source(&id, modified_ms, bytes).await.ok()?;
+                        return match source {
+                            ImageThumbSource::Cached(decoded) => Some((ImageThumbSource::Cached(fit_thumb(decoded, bound)?), None)),
+                            other => Some((other, None)),
+                        };
                     }
+                    let (meta, decoded) = backend.read_thumbnail(&id, modified_ms, bytes).await.ok()??;
+                    let source = match decoded {
+                        Some(decoded) => ImageThumbSource::Cached(fit_thumb(decoded, bound)?),
+                        None => ImageThumbSource::Unavailable,
+                    };
+                    Some((source, Some(meta)))
                 },
                 move |outcome| {
-                    let source = match outcome {
-                        Outcome::Done(Some(source)) => source,
-                        _ => ImageThumbSource::Unavailable,
+                    let (source, meta) = match outcome {
+                        Outcome::Done(Some(read)) => read,
+                        _ => (ImageThumbSource::Unavailable, None),
                     };
-                    owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImageSourceRead { thumb, bound, source })));
+                    owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::ImageSourceRead { thumb, bound, source, meta })));
                 },
             );
         }
@@ -2871,6 +2888,19 @@ impl OwnerRuntime {
         self.finish_gallery_thumb(thumb, bound, None);
     }
 
+    fn note_gallery_drawing_meta(&mut self, thumb: &GalleryThumb, meta: ThumbMeta) {
+        let Some(drawing) = self.gallery.state.drawings.iter_mut()
+            .find(|d| d.id == thumb.id && d.modified_ms == thumb.modified_ms && d.bytes == thumb.bytes)
+        else {
+            return;
+        };
+        let read = (meta.canvas_size, meta.has_import_report, meta.has_import_notes);
+        if (drawing.canvas_size, drawing.has_import_report, drawing.has_import_notes) != read {
+            (drawing.canvas_size, drawing.has_import_report, drawing.has_import_notes) = read;
+            self.batch_regions |= layer_ui::regions::HOST | layer_ui::regions::DOCUMENT;
+        }
+    }
+
     fn wants_thumb(&self, thumb: &GalleryThumb, bound: u32) -> bool {
         let (key, stamp) = thumb_key(thumb);
         self.gallery.wanted_thumbs.get(&key) == Some(&stamp) && bound == thumb_bound(self.gallery.wanted_thumbs.len())
@@ -2885,7 +2915,8 @@ impl OwnerRuntime {
                 let size = [pixels.width, pixels.height];
                 if let (Some(image), Some(lane), Some(backend)) = (cache, &self.gallery.lane, &self.gallery.backend) {
                     let (backend, reference) = (backend.clone(), id.clone());
-                    lane.run(move || backend.put_image_thumbnail(&reference, modified_ms, bytes, size, image));
+                    let meta = ThumbMeta { canvas_size: Some(size), ..ThumbMeta::default() };
+                    lane.run(move || backend.put_thumbnail(&reference, modified_ms, bytes, meta, Some(image)));
                 }
                 if let Some(file) = self.gallery.state.importables.iter_mut().find(|f| f.id == id && f.modified_ms == modified_ms && f.bytes == bytes) {
                     file.preview_size = Some(size);
@@ -2896,7 +2927,7 @@ impl OwnerRuntime {
                 let card = stack_parent(&id.entry.0) != state.shown_stack() && state.route != GalleryRoute::Trash;
                 state.unavailable_thumbs.insert(id, (modified_ms, bytes));
                 if card {
-                    self.publish_gallery_snapshot();
+                    self.batch_regions |= layer_ui::regions::HOST | layer_ui::regions::DOCUMENT;
                 }
             }
         }
@@ -4174,11 +4205,36 @@ impl OwnerRuntime {
                 self.gallery.last_dir_stamp = listing.dir_stamp;
                 self.gallery.state.folders = listing.folders;
                 self.gallery.state.subdirectories = listing.subfolders;
+                let previous = std::mem::take(&mut self.gallery.state.drawings);
+                let known: HashMap<_, _> = previous.iter().map(|drawing| (&drawing.id, drawing)).collect();
+                let mut downloaded = Vec::new();
                 self.gallery.state.drawings = listing
                     .entries
                     .into_iter()
-                    .map(|entry| entry.drawing)
+                    .map(|entry| {
+                        let mut drawing = entry.drawing;
+                        let Some(seen) = known.get(&drawing.id).filter(|seen| (seen.modified_ms, seen.bytes) == (drawing.modified_ms, drawing.bytes)) else {
+                            return drawing;
+                        };
+                        if !cloud_state_allows_read(seen.cloud) && cloud_state_allows_read(drawing.cloud) {
+                            downloaded.push(GalleryThumb { id: drawing.id.clone(), modified_ms: drawing.modified_ms, bytes: drawing.bytes });
+                        } else if drawing.canvas_size.is_none() {
+                            drawing.canvas_size = seen.canvas_size;
+                            drawing.has_import_report = seen.has_import_report;
+                            drawing.has_import_notes = seen.has_import_notes;
+                        }
+                        drawing
+                    })
                     .collect();
+                for thumb in downloaded {
+                    let (key, stamp) = thumb_key(&thumb);
+                    if let Some(texture) = self.gallery.uploaded_thumbs.remove(&key) {
+                        let _ = self.comp_tx.send(CompMsg::ReleaseTexture { texture_id: texture.texture_id });
+                    }
+                    if self.gallery.wanted_thumbs.get(&key) == Some(&stamp) {
+                        self.gallery.pending_thumbs.push_back(thumb);
+                    }
+                }
                 self.gallery.state.importables = listing.importables;
                 for (id, (modified_ms, bytes)) in std::mem::take(&mut self.gallery.state.unavailable_thumbs) {
                     let thumb = GalleryThumb { id, modified_ms, bytes };
@@ -4245,11 +4301,16 @@ impl OwnerRuntime {
                     self.gallery.refresh_list();
                 }
             }
-            GalleryDone::ImageSourceRead { thumb, bound, source } => match source {
-                ImageThumbSource::Encoded(_) if self.wants_thumb(&thumb, bound) => self.decode_image_thumbnail(thumb, bound, source),
-                ImageThumbSource::Cached(pixels) => self.finish_gallery_thumb(thumb, bound, Some(LoadedThumb { pixels, cache: None })),
-                _ => self.finish_gallery_thumb(thumb, bound, None),
-            },
+            GalleryDone::ImageSourceRead { thumb, bound, source, meta } => {
+                if let Some(meta) = meta {
+                    self.note_gallery_drawing_meta(&thumb, meta);
+                }
+                match source {
+                    ImageThumbSource::Encoded(_) if self.wants_thumb(&thumb, bound) => self.decode_image_thumbnail(thumb, bound, source),
+                    ImageThumbSource::Cached(pixels) => self.finish_gallery_thumb(thumb, bound, Some(LoadedThumb { pixels, cache: None })),
+                    _ => self.finish_gallery_thumb(thumb, bound, None),
+                }
+            }
             GalleryDone::ThumbnailDecoded { thumb, bound, result } => self.finish_gallery_thumb(thumb, bound, result),
             GalleryDone::Saved {
                 write_id,
@@ -8831,7 +8892,7 @@ mod tests {
             id: &'a GalleryRef,
             modified_ms: u64,
             bytes: u64,
-        ) -> layer_host::gallery::GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> {
+        ) -> layer_host::gallery::GalleryFuture<'a, layer_host::gallery::ThumbnailRead> {
             self.thumbnail_reads.fetch_add(1, Ordering::Relaxed);
             self.inner.read_thumbnail(id, modified_ms, bytes)
         }
@@ -8841,8 +8902,8 @@ mod tests {
             self.inner.read_image_source(id, modified_ms, bytes)
         }
 
-        fn put_image_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, size: [u32; 2], image: ThumbImage) {
-            self.inner.put_image_thumbnail(id, modified_ms, bytes, size, image)
+        fn put_thumbnail(&self, id: &GalleryRef, modified_ms: u64, bytes: u64, meta: ThumbMeta, image: Option<ThumbImage>) {
+            self.inner.put_thumbnail(id, modified_ms, bytes, meta, image)
         }
 
         fn open_path(&self, id: &GalleryRef) -> Option<PathBuf> {
@@ -10881,6 +10942,86 @@ mod tests {
     }
 
     #[test]
+    fn a_save_caches_the_preview_it_writes_and_never_a_stale_one() {
+        let document = layer_core::Document::new(
+            PortableId::random(),
+            64,
+            48,
+            layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
+        );
+        let capture = layer_core::Editor::new(document).capture(1, Default::default()).unwrap();
+        let context = capture.artwork.outputs.get(capture.artwork.default_output).unwrap().context.clone();
+        let preview = Preview::from_rgba([4, 3], [30, 90, 150, 255].repeat(12).into()).unwrap();
+        let captured = |checkpoint| CapturedPreview { checkpoint, context: context.clone(), preview: preview.clone() };
+        let packaged = |preview| pollster::block_on(gallery_package_writer(&capture, preview, AtomicBool::new(false))).unwrap().1;
+        assert_eq!(packaged(Some(captured(capture.checkpoint))), Some(ThumbImage::png(preview.encoded().clone())));
+        let mut stale = capture.checkpoint;
+        stale.artwork_generation += 1;
+        assert_eq!(packaged(Some(captured(stale))), None);
+        assert_eq!(packaged(None), None);
+    }
+
+    #[test]
+    fn a_drawing_that_finishes_downloading_rereads_the_picture_and_size_an_older_version_lent_it() {
+        let (dir, roots) = temp_roots("downloaded-reread");
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let path = primary.join("Harbour.capy");
+        write_capy(&path, [64, 48], true);
+        let evicted = Arc::new(AtomicBool::new(false));
+        let flag = evicted.clone();
+        let backend = Arc::try_unwrap(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true)).ok().unwrap()
+            .with_cloud_probe(Arc::new(move |_, _| if flag.load(Ordering::Acquire) { CloudState::Evicted } else { CloudState::Local }));
+        let mut owner = OwnerFixture::with_gallery([1280, 800], roots.clone(), Arc::new(backend));
+        assert!(settle_until(&mut owner, |owner| matches!(owner.runtime().gallery.launch, Launch::Decided)));
+        let harbour = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Harbour.capy").unwrap() };
+        let listed = |owner: &OwnerFixture| owner.runtime().gallery.state.drawings.iter().find(|d| d.id == harbour).cloned();
+        let shown_size = |owner: &mut OwnerFixture, request: bool| {
+            owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+            owner.turn();
+            assert!(settle_until(owner, |owner| !owner.runtime().gallery.listing_in_flight && listed(owner).is_some()));
+            let drawing = listed(owner).unwrap();
+            if request {
+                owner.send(OwnerMsg::RequestGalleryThumbs(Arc::new([GalleryThumb { id: drawing.id, modified_ms: drawing.modified_ms, bytes: drawing.bytes }])));
+                owner.turn();
+            }
+            assert!(settle_until(owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
+            listed(owner).map(|drawing| (drawing.cloud, drawing.canvas_size))
+        };
+        assert_eq!(shown_size(&mut owner, true), Some((CloudState::Local, Some([64, 48]))));
+
+        write_capy(&path, [32, 16], true);
+        std::fs::File::options().write(true).open(&path).unwrap()
+            .set_modified(std::time::SystemTime::now() + Duration::from_secs(5)).unwrap();
+        evicted.store(true, Ordering::Release);
+        assert_eq!(shown_size(&mut owner, true), Some((CloudState::Evicted, Some([64, 48]))));
+        evicted.store(false, Ordering::Release);
+        assert_eq!(shown_size(&mut owner, false), Some((CloudState::Local, Some([32, 16]))));
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_saved_drawing_lists_its_size_after_a_restart_without_being_read() {
+        let (dir, roots) = temp_roots("saved-size-restart");
+        let _ = layer_core::temp_files::set_directory(roots.temp.clone());
+        let primary = dir.join("documents");
+        std::fs::create_dir_all(&primary).unwrap();
+        let backend = || make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true);
+        let mut owner = OwnerFixture::with_gallery([1200, 800], roots.clone(), backend());
+        assert!(settle_until(&mut owner, |owner| {
+            matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
+        }));
+        let saved = create_saved_drawing(&mut owner, "Beta");
+        let size = owner.runtime().gallery.state.drawings.iter().find(|d| d.id == saved).and_then(|d| d.canvas_size);
+        drop(owner);
+        assert!(size.is_some());
+        let relisted = pollster::block_on(backend().list(0)).unwrap();
+        assert_eq!(relisted.entries.iter().find(|e| e.drawing.id == saved).and_then(|e| e.drawing.canvas_size), size);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_drawing_without_a_preview_is_read_once_until_it_changes() {
         let (dir, roots) = temp_roots("no-preview-thumbnail");
         let primary = dir.join("documents");
@@ -10893,6 +11034,7 @@ mod tests {
         let plain = GalleryRef { folder: FolderId::primary(), entry: GalleryEntryId::new("Plain.capy").unwrap() };
         assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.drawings.iter().any(|drawing| drawing.id == plain)));
         let drawing = owner.runtime().gallery.state.drawings.iter().find(|drawing| drawing.id == plain).unwrap().clone();
+        assert_eq!(drawing.canvas_size, None);
         let reads = || backend.thumbnail_reads.load(Ordering::Relaxed);
         let before = reads();
         for _ in 0..30 {
@@ -10901,6 +11043,11 @@ mod tests {
             assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_thumbs.is_empty()));
         }
         assert_eq!(reads() - before, 1);
+        let shown_size = owner.runtime().snapshot.gallery.items.iter().find_map(|item| match item {
+            GalleryItem::Drawing(shown) if shown.id == plain => Some(shown.canvas_size),
+            _ => None,
+        });
+        assert_eq!(shown_size, Some(Some([64, 64])));
         assert!(!owner.runtime().gallery.uploaded_thumbs.contains_key(&layer_ui_app::gallery_thumb_key(&plain)));
         owner.send(OwnerMsg::RequestGalleryThumbs(Arc::new([GalleryThumb { id: plain.clone(), modified_ms: drawing.modified_ms + 1, bytes: drawing.bytes }])));
         owner.turn();
@@ -11312,6 +11459,13 @@ mod tests {
         }), "clicking a picture imports it and opens the new drawing");
         assert_eq!(capy_files_in(&primary), vec![primary.join("Sky.capy")]);
         assert_eq!(std::fs::read(primary.join("Sky.png")).unwrap(), source_bytes);
+        let size = |owner: &OwnerFixture| owner.runtime().gallery.state.drawings.iter().find(|d| d.id == sky).and_then(|d| d.canvas_size);
+        let imported = size(&owner);
+        assert!(imported.is_some());
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenScreen });
+        owner.turn();
+        assert!(settle_until(&mut owner, |owner| !owner.runtime().gallery.listing_in_flight));
+        assert_eq!(size(&owner), imported, "a new listing keeps the size the gallery already knows");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -13276,7 +13430,7 @@ mod tests {
         fn list(&self, _: u64) -> layer_host::gallery::GalleryFuture<'_, Result<GalleryListing, GalleryBackendError>> { Box::pin(std::future::ready(Ok(GalleryListing::default()))) }
         fn directory_stamp(&self) -> layer_host::gallery::GalleryFuture<'_, u64> { Box::pin(std::future::ready(0)) }
         fn read_summary<'a>(&'a self, _: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<layer_core::package::codec::PackageSummary, GalleryBackendError>> { Box::pin(std::future::ready(Err(GalleryBackendError::NotFound("unused".into())))) }
-        fn read_thumbnail<'a>(&'a self, _: &'a GalleryRef, _: u64, _: u64) -> layer_host::gallery::GalleryFuture<'a, Result<Option<GalleryDecodedThumb>, GalleryBackendError>> { Box::pin(std::future::ready(Ok(None))) }
+        fn read_thumbnail<'a>(&'a self, _: &'a GalleryRef, _: u64, _: u64) -> layer_host::gallery::GalleryFuture<'a, layer_host::gallery::ThumbnailRead> { Box::pin(std::future::ready(Ok(None))) }
         fn open_path(&self, _: &GalleryRef) -> Option<PathBuf> { None }
         fn open_file<'a>(&'a self, id: &'a GalleryRef) -> layer_host::gallery::GalleryFuture<'a, Result<OpenedGalleryFile, GalleryBackendError>> {
             let opened = self.published_bytes(&id.entry.0).map(|bytes| OpenedGalleryFile {
@@ -14416,15 +14570,24 @@ mod tests {
     }
 
     fn write_blank_capy(path: &std::path::Path) {
+        write_capy(path, [64, 64], false);
+    }
+
+    fn write_capy(path: &std::path::Path, [width, height]: [u32; 2], with_preview: bool) {
         let document = layer_core::Document::new(
             PortableId::random(),
-            64,
-            64,
+            width,
+            height,
             layer_core::DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
         );
         let capture = layer_core::Editor::new(document).capture(1, Default::default()).unwrap();
         let cancelled = AtomicBool::new(false);
-        let prepared = PreparedPackage::prepare(&capture, None, &cancelled).unwrap();
+        let preview = with_preview.then(|| CapturedPreview {
+            checkpoint: capture.checkpoint,
+            context: capture.artwork.outputs.get(capture.artwork.default_output).unwrap().context.clone(),
+            preview: Preview::from_rgba([4, 3], [30, 90, 150, 255].repeat(12).into()).unwrap(),
+        });
+        let prepared = PreparedPackage::prepare(&capture, preview, &cancelled).unwrap();
         let mut bytes = Vec::new();
         prepared.write(&mut bytes, &cancelled).unwrap();
         std::fs::write(path, bytes).unwrap();
