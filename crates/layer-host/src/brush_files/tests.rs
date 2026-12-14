@@ -589,6 +589,13 @@ fn clip_studio_oversized_layer_dimensions_fall_back_to_preview() {
 }
 
 #[test]
+fn clip_studio_zero_width_layer_fallback_keeps_texture_scale() {
+    let layer = clip_layer_with_extent(0, 16);
+    let read = read_sut(&sut_with_material(&layer, true), "zero-width.sut", None, &mut BrushJobBudget::for_process(), &AtomicBool::new(false)).unwrap();
+    assert!((read.manifest.brushes[0].settings["grain_scale"] - 0.5).abs() < 1e-6);
+}
+
+#[test]
 fn clip_studio_brushes_keep_correction_and_both_ends_off_when_they_turn_them_off() {
     let (off, on, missing) = (|| SqlValue::Int(0), || SqlValue::Int(1), || SqlValue::Null);
     let rising = || SqlValue::Blob(make_effector(0x10, [0, 0, 0, 0], &[(0.0, 0.0), (1.0, 1.0)]));

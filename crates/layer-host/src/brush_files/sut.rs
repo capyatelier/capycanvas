@@ -349,7 +349,7 @@ fn c2f_database(layer: &[u8]) -> Option<Vec<u8>> {
 }
 
 fn offscreen<'a>(row: &'a [Value], cancelled: &AtomicBool) -> Option<(OffscreenAttr, Vec<Option<&'a [u8]>>)> {
-    let attr = row.iter().filter_map(Value::as_blob).find_map(parse_offscreen_attribute)?;
+    let attr = row.iter().filter_map(Value::as_blob).find_map(parse_offscreen_attribute).filter(|a| a.width > 0 && a.height > 0)?;
     let blocks = row.iter().filter_map(Value::as_blob)
         .find_map(|blob| parse_exta_blocks(blob, cancelled).ok().flatten().filter(|blocks| !blocks.is_empty()))?;
     Some((attr, blocks))
