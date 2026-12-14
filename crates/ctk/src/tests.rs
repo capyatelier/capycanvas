@@ -631,7 +631,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         hits: &mut hits,
         still_backdrops: &mut still_backdrops,
     };
-    let offsets = subtree.splice_into([100.0, 50.0], false, &mut target, |_| Owner::PanelB);
+    let offsets = subtree.splice_into([100.0, 50.0], false, true, &mut target, |_| Owner::PanelB);
     assert!(!offsets.clip.is_zero());
     assert!(!offsets.scroll.is_zero());
 
@@ -854,7 +854,7 @@ struct ToyCtx<'a> {
     button_radius: u64,
     slider_radius: u64,
     button_offset: [f32; 2],
-    slider_visible: bool,
+    slider: crate::Presence,
     root_a11y: accesskit::NodeId,
     label: &'a str,
     routed_events: usize,
@@ -897,10 +897,10 @@ impl crate::Component for ToyComponent {
         }
     }
 
-    fn visible(&self, ctx: &ToyCtx<'_>) -> bool {
+    fn presence(&self, ctx: &ToyCtx<'_>) -> crate::Presence {
         match self {
-            Self::Button(_) => true,
-            Self::Slider(_) => ctx.slider_visible,
+            Self::Button(_) => crate::Presence::Live,
+            Self::Slider(_) => ctx.slider,
         }
     }
 
@@ -1084,7 +1084,7 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
         button_radius: 1,
         slider_radius: 1,
         button_offset: [0.0, 0.0],
-        slider_visible: true,
+        slider: crate::Presence::Live,
         root_a11y: root_id,
         label: "Apply",
         routed_events: 0,
@@ -1229,7 +1229,24 @@ fn keyed_components_host_caches_routes_hits_and_assembles_a11y() {
     let nodes1: std::collections::HashMap<_, _> = tree1.nodes.into_iter().collect();
     assert_eq!(nodes1[&root_id].children(), &[slider_node, btn_node]);
 
-    ctx.slider_visible = false;
+    let slider_at = [40.0, 70.0];
+    host.route_hover(Some((ToyKey::Slider, ToyTarget::SliderHit)));
+    ctx.slider = crate::Presence::Inert;
+    let (_, list_inert, hits_inert) = splice_toy_scene(&mut host, &ctx);
+    assert_eq!(list_inert.commands.len(), 2, "an inert component still paints");
+    assert!(hits_inert.hit_test_owned(slider_at).is_none(), "but publishes no input from the subtree it built while live");
+    assert!(host.hovered().is_none(), "and drops the hover it had before building");
+    let a11y = |host: &crate::Components<ToyComponent>, ctx: &ToyCtx<'_>| host.build_accessibility(ctx, crate::TreeBuilder::new(root_id, btn_node), accesskit::Node::new(accesskit::Role::Window))
+        .nodes.into_iter().any(|(id, _)| id == slider_node);
+    assert!(!a11y(&host, &ctx), "nor offers itself to assistive technology");
+    assert_eq!(builds(&host), (1, 2), "the same build serves both");
+    ctx.slider = crate::Presence::Live;
+    let (_, _, hits_live) = splice_toy_scene(&mut host, &ctx);
+    assert_eq!(hits_live.hit_test_owned(slider_at).map(|(_, owner, ..)| owner), Some(ToyKey::Slider));
+    assert!(a11y(&host, &ctx));
+    assert_eq!(builds(&host), (1, 2));
+
+    ctx.slider = crate::Presence::Hidden;
     let (_, list_hidden, _) = splice_toy_scene(&mut host, &ctx);
     assert_eq!(list_hidden.commands.len(), 1);
     assert_eq!(builds(&host), (1, 2));
@@ -1589,7 +1606,7 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
         type Msg = ();
 
         fn key(&self) -> u32 { 1 }
-        fn visible(&self, ctx: &DeclCtx) -> bool { ctx.visible }
+        fn presence(&self, ctx: &DeclCtx) -> crate::Presence { if ctx.visible { crate::Presence::Live } else { crate::Presence::Hidden } }
         fn translation(&self, ctx: &DeclCtx) -> [f32; 2] { ctx.translation }
 
 
@@ -1752,7 +1769,7 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         button_radius: 1,
         slider_radius: 1,
         button_offset: [0.0, 0.0],
-        slider_visible: true,
+        slider: crate::Presence::Live,
         root_a11y: NodeId(1),
         label: "Apply",
         routed_events: 0,
@@ -2538,7 +2555,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         |_| ToyCtx {
             button_radius: 1,
             slider_radius: 1,
-            slider_visible: false,
+            slider: crate::Presence::Hidden,
             label: "Go",
             button_offset: [0.0; 2],
             root_a11y: accesskit::NodeId(1),
@@ -2551,7 +2568,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         &mut comps, &hits, &mut shell, &[],
         PointerEvent::mouse(crate::MouseButton::Primary, PointerPhase::Down, [20.0, 20.0], [400.0, 300.0], 20),
         |_, _, _, _, _| false,
-        |_, _| ToyCtx { button_radius: 1, slider_radius: 1, slider_visible: false, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 },
+        |_, _| ToyCtx { button_radius: 1, slider_radius: 1, slider: crate::Presence::Hidden, label: "Go", button_offset: [0.0; 2], root_a11y: accesskit::NodeId(1), routed_events: 0 },
     );
     assert_eq!(down.intents_vec(), vec![ToyMsg::Pressed(7)]);
     assert!(shell.popups.tooltip().is_none());
@@ -4282,7 +4299,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
 
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
     let subtree = builder.finish_owned(1, 0u8);
-    subtree.splice_into([0.0, 0.0], false, &mut assembly.splice_target(), |_| 0u8);
+    subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 0u8);
     let (scene, hits, _) = assembly.finalize([200.0, 200.0], 0.0, 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
 
     let sq_quad = scene.display_list.commands.iter().find_map(|c| match *c {
@@ -4308,7 +4325,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
         .bind(&mut mctx, 0u8, mounted_rect, Rect::new(0.0, 0.0, 200.0, 200.0))
         .expect("mounted shaped button");
     let mut masm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
-    mb.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, &mut masm.splice_target(), |_| 0u8);
+    mb.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, true, &mut masm.splice_target(), |_| 0u8);
     let (_, mhits, _) = masm.finalize([200.0, 200.0], 0.0, 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
     assert_eq!(mhits.hit_test([mounted_rect.x + 27.0, mounted_rect.y + 27.0]).map(|(_, t, _)| *t), Some(local_hit));
     assert_eq!(mhits.hit_test([mounted_rect.max_x() - 1.0, mounted_rect.y + 1.0]), None);

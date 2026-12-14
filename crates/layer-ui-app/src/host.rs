@@ -391,19 +391,17 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
     pub(crate) system_status: &'a SystemStatus, pub(crate) now_ns: u64,
     pub(crate) window_control_order: ctk::WindowControlOrder,
-    pub(crate) gallery_visible: bool,
-    pub(crate) gallery_interactive: bool,
+    pub(crate) gallery: ctk::Presence,
     pub(crate) gallery_effect: EffectId,
     pub(crate) gallery_sidebar_progress: f32,
     pub(crate) gallery_chrome_progress: f32,
     pub(crate) gallery_sidebar_width: f32,
-    pub(crate) canvas_chrome_visible: bool,
+    pub(crate) canvas_chrome: ctk::Presence,
     pub(crate) canvas_chrome_effect: EffectId,
     pub(crate) canvas_chrome_moving: bool,
     pub(crate) document_stand_in_texture: Option<u64>,
-    pub(crate) transition_backdrop_visible: bool,
+    pub(crate) transition_backdrop: ctk::Presence,
     pub(crate) transition_backdrop_fill: bool,
-    pub(crate) transition_backdrop_interactive: bool,
     pub(crate) gallery_hidden_hero_index: Option<usize>,
     pub(crate) hero_frame: Option<(Rect, f32)>,
     pub(crate) hero_progress: f32,
@@ -693,6 +691,8 @@ impl WorkspaceHost {
     }
     #[cfg(test)]
     pub(crate) fn active_tooltip_popup(&self) -> Option<&AppPopupModel> { self.state.popups.tooltip() }
+    #[cfg(test)]
+    pub(crate) fn hovered_owner(&self) -> Option<ComponentKey> { self.components.hovered().map(|(owner, _)| *owner) }
     #[cfg(test)]
     pub(crate) fn workspace(&self) -> &crate::workspace::WorkspaceController { &self.state.workspace }
     pub fn popup_surface(&self, slot: ctk::PopupSlot, dark: Option<bool>, scale: f32) -> Option<ctk::PopupSurfaceSpec> {
@@ -2135,7 +2135,12 @@ impl WorkspaceHost {
 
     fn build_frame(&mut self, vp: [f32; 2], sc: f32, theme: CapyTheme, now_ns: u64, inventory: Option<&mut WorkspaceInventory>) -> BuiltScene {
         if self.inputs.presented_seq() == 0 { self.sync_popup_viewport(vp); }
+        let hovered = self.components.hovered().is_some();
         let mut built = scene::build_scene_inner(&mut self.state, &mut self.components, &mut self.damage, vp, sc, theme, now_ns, inventory, self.repaint_panel.take());
+        if hovered && self.components.hovered().is_none() && let Some(presented) = self.presented_layout() {
+            let (pos, source, modifiers) = self.state.shell.retained_hover().map_or((None, None, KeyModifiers::default()), |(pos, source, modifiers)| (Some(pos), source, modifiers));
+            let _ = self.derive_hover(&presented, pos, source, modifiers, now_ns);
+        }
         self.sync_canvas_cursor();
         self.capture_layout_semantics();
         built.chrome = self.changed_session_facts();

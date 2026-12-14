@@ -242,29 +242,29 @@ impl Component for CapyComponent {
         }
     }
     fn can_reuse(&self) -> bool { !matches!(self, Self::Header(header) if header.has_tab_drag()) }
-    fn visible(&self, ctx: &CapyCtx<'_>) -> bool {
-        let chrome = ctx.frame().canvas_chrome_visible;
+    fn presence(&self, ctx: &CapyCtx<'_>) -> ctk::Presence {
+        let chrome = |shown: bool| if shown { ctx.frame().canvas_chrome } else { ctk::Presence::Hidden };
+        let live = |shown: bool| if shown { ctk::Presence::Live } else { ctk::Presence::Hidden };
         match self {
-            Self::TransitionBackdrop => crate::gallery::backdrop_visible(ctx),
-            Self::Header(_) => chrome && !crate::phone::visible(ctx),
-            Self::Phone(_) => chrome && crate::phone::visible(ctx),
-            Self::PhoneMenu(_) => chrome && crate::phone::menu_visible(ctx),
-            Self::Bridges => chrome && workspace::bridges_visible(ctx),
-            Self::CollapsedColumn(id, _) => chrome && workspace::collapsed_column_visible(*id, ctx),
-            Self::Group(..) => chrome,
-            Self::Workspace => chrome && workspace::workspace_visible(ctx),
-            Self::DropHint => chrome && workspace::drop_hint_visible(ctx),
-            Self::Drawer(..) => chrome,
-            Self::Bubble(b) => chrome && bubbles::bubble_visible(b.id, ctx),
-            Self::Canvas => chrome && canvas_overlay_visible(ctx),
-            Self::BrushSettings => chrome && crate::brush_settings::visible(ctx),
-            Self::Calibration => chrome && crate::calibration::visible(ctx),
-            Self::Popups => popups_overlay_visible(ctx),
-            Self::Panel(_, _) => false,
-            Self::Gallery(_) => crate::gallery::visible(ctx),
-            Self::TransitionHero => crate::gallery::hero_visible(ctx),
-            Self::Launch => crate::launch::launch_cover_visible(ctx),
-            Self::WindowOutline => ctx.frame().chrome.outline,
+            Self::TransitionBackdrop => ctx.frame().transition_backdrop,
+            Self::Header(_) => chrome(!crate::phone::visible(ctx)),
+            Self::Phone(_) => chrome(crate::phone::visible(ctx)),
+            Self::PhoneMenu(_) => chrome(crate::phone::menu_visible(ctx)),
+            Self::Bridges => chrome(workspace::bridges_visible(ctx)),
+            Self::CollapsedColumn(id, _) => chrome(workspace::collapsed_column_visible(*id, ctx)),
+            Self::Group(..) | Self::Drawer(..) => chrome(true),
+            Self::Workspace => chrome(workspace::workspace_visible(ctx)),
+            Self::DropHint => chrome(workspace::drop_hint_visible(ctx)),
+            Self::Bubble(b) => chrome(bubbles::bubble_visible(b.id, ctx)),
+            Self::Canvas => chrome(canvas_overlay_visible(ctx)),
+            Self::BrushSettings => chrome(crate::brush_settings::visible(ctx)),
+            Self::Calibration => chrome(crate::calibration::visible(ctx)),
+            Self::Popups => live(popups_overlay_visible(ctx)),
+            Self::Panel(_, _) => ctk::Presence::Hidden,
+            Self::Gallery(_) => ctx.frame().gallery,
+            Self::TransitionHero => live(crate::gallery::hero_visible(ctx)),
+            Self::Launch => live(crate::launch::launch_cover_visible(ctx)),
+            Self::WindowOutline => live(ctx.frame().chrome.outline),
         }
     }
     fn translation(&self, ctx: &CapyCtx<'_>) -> [f32; 2] {
@@ -320,7 +320,7 @@ impl Component for CapyComponent {
         true
     }
     fn accessibility(&self, ctx: &CapyCtx<'_>, tree: &mut TreeBuilder<ComponentKey>) {
-        if matches!(self, Self::Canvas) { a11y::canvas::emit(ctx, tree); }
+        if matches!(self, Self::Canvas) && ctx.state().screen_switch.target() == ctk::ScreenTarget::Primary { a11y::canvas::emit(ctx, tree); }
     }
 
     fn handle(
@@ -784,11 +784,13 @@ pub(crate) fn build_scene_inner(
         motion_settled = true;
     }
     let captured_owner = components.pointer_owner();
-    let gallery_visible = switch_sample.show_secondary || captured_owner == Some(ComponentKey::Gallery);
-    let gallery_interactive = (!switch_sample.active && switch_sample.target == ctk::ScreenTarget::Secondary)
-        || captured_owner == Some(ComponentKey::Gallery);
-    let canvas_chrome_visible = switch_sample.show_primary
-        || matches!(
+    let painted_while_captured = |captured: bool, presence| match presence {
+        ctk::Presence::Hidden if captured => ctk::Presence::Inert,
+        presence => presence,
+    };
+    let gallery = painted_while_captured(captured_owner == Some(ComponentKey::Gallery), switch_sample.presence(ctk::ScreenTarget::Secondary));
+    let canvas_chrome = painted_while_captured(
+        matches!(
             captured_owner,
             Some(
                 ComponentKey::Header
@@ -798,12 +800,20 @@ pub(crate) fn build_scene_inner(
                     | ComponentKey::Drawer(..)
                     | ComponentKey::Panel(..)
             )
-        );
+        ),
+        switch_sample.presence(ctk::ScreenTarget::Primary),
+    );
     let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
-    let transition_backdrop_interactive = switch_sample.active
+    let transition_backdrop = if switch_sample.active
         && (switch_sample.target == ctk::ScreenTarget::Secondary || state.gallery_open.is_some())
-        && captured_owner != Some(ComponentKey::Gallery);
-    let transition_backdrop_visible = transition_backdrop_fill || transition_backdrop_interactive;
+        && captured_owner != Some(ComponentKey::Gallery)
+    {
+        ctk::Presence::Live
+    } else if transition_backdrop_fill {
+        ctk::Presence::Inert
+    } else {
+        ctk::Presence::Hidden
+    };
     let gallery_effect = assembly.effects.push(Some(EffectId::ROOT), switch_sample.secondary_opacity);
     let canvas_chrome_effect = if switch_sample.primary_chrome_opacity < 1.0 {
         assembly.effects.push(Some(EffectId::ROOT), switch_sample.primary_chrome_opacity)
@@ -869,7 +879,7 @@ pub(crate) fn build_scene_inner(
     let observed = (gallery_phone, gallery_sidebar_open);
     if state.gallery_sidebar_open != Some(observed) {
         let slide = Transition::new(AnimProp::Translation, CAPY_METRICS.motion.ease_out, CAPY_METRICS.motion.slide_sheet);
-        if gallery_visible && state.gallery_sidebar_open.is_some_and(|(phone, _)| phone == gallery_phone) {
+        if gallery != ctk::Presence::Hidden && state.gallery_sidebar_open.is_some_and(|(phone, _)| phone == gallery_phone) {
             state.gallery_sidebar_tween.set_target((), sidebar_target, 1.0 - sidebar_target, slide, now_ns, reduced);
         } else {
             state.gallery_sidebar_tween.clear();
@@ -984,9 +994,9 @@ pub(crate) fn build_scene_inner(
         header_geometry: header_geom.as_deref(), theme, chrome,
         zen_effect, zen_hidden, zen_fading, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
-        gallery_visible, gallery_interactive, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome_visible, canvas_chrome_effect,
+        gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.active, document_stand_in_texture,
-        transition_backdrop_visible, transition_backdrop_fill, transition_backdrop_interactive,
+        transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
@@ -1083,7 +1093,7 @@ pub(crate) fn build_scene_inner(
             switch_sample.hero_opacity.to_bits(),
             switch_sample.hide_live_canvas,
             transition_backdrop_fill,
-            transition_backdrop_interactive,
+            transition_backdrop,
             gallery_hidden_hero_index,
             hero_frame.map(|(r, rad)| (r.to_array().map(f32::to_bits), rad.to_bits())),
             (

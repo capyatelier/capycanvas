@@ -38,7 +38,7 @@ pub use anim::{AnimProp, Curve, SPRING_EPSILON, SpringParams, Transition};
 pub use settle::{DragGlide, DragSettle, EdgeBackStep, EdgeBackTrack, GlideSpec, ReleaseHandoff, SettleSpec, SnapPoints, SwipeSpec, SwipeStep, SwipeTrack};
 pub use drag::{DirectDrag, DirectGlides, DirectStep, DirectSwipe, PullDragStep};
 pub use component::{
-    BuildInputs, Component, ComponentInput, Components, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
+    BuildInputs, Component, ComponentInput, Components, Presence, ClaimProgress, ContactGesture, DirectionalClaim, GestureOffers, ScrollController, ScrollView, SCROLL_GESTURE_GAP_NS, SliderController, wheel_delta,
     SliderGroup, SliderHit, controls_revision,
 };
 pub use coords::{

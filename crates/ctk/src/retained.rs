@@ -280,6 +280,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
 pub(crate) struct SubtreeCache<K, T, O> {
     pub(crate) key: Option<K>,
     pub(crate) last_visible: bool,
+    pub(crate) live: bool,
     pub(crate) last_translation: [f32; 2],
     pub(crate) rest_translation: [f32; 2],
     pub(crate) subtree: RetainedSubtree<T, O>,
@@ -288,7 +289,7 @@ pub(crate) struct SubtreeCache<K, T, O> {
 impl<K, T, O> Default for SubtreeCache<K, T, O> {
     fn default() -> Self {
         Self {
-            key: None, last_visible: false, last_translation: [0.0, 0.0], rest_translation: [0.0, 0.0],
+            key: None, last_visible: false, live: false, last_translation: [0.0, 0.0], rest_translation: [0.0, 0.0],
             subtree: RetainedSubtree::default(),
         }
     }
@@ -656,7 +657,7 @@ impl<T, O> RetainedSubtree<T, O> {
     }
 
     pub(crate) fn splice_into(
-        &self, live_translation: [f32; 2], moving: bool, target: &mut SubtreeSpliceTarget<'_, T, O>,
+        &self, live_translation: [f32; 2], moving: bool, takes_input: bool, target: &mut SubtreeSpliceTarget<'_, T, O>,
         fallback_owner: impl FnMut(&T) -> O,
     ) -> SpliceOffsets
     where
@@ -676,11 +677,11 @@ impl<T, O> RetainedSubtree<T, O> {
         let mut start = PaintPosition::default();
         let mut fallback_owner = fallback_owner;
         for range in &self.overlays {
-            self.splice_paint(start..range.start, offsets, live_translation, target, &mut fallback_owner);
+            self.splice_paint(start..range.start, offsets, live_translation, takes_input, target, &mut fallback_owner);
             start = range.end;
         }
         let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
-        self.splice_paint(start..end, offsets, live_translation, target, &mut fallback_owner);
+        self.splice_paint(start..end, offsets, live_translation, takes_input, target, &mut fallback_owner);
         for bd in &self.still_backdrops {
             target.still_backdrops.push(StillBackdropRect {
                 rect: bd.rect.translate(live_translation[0], live_translation[1]),
@@ -690,18 +691,18 @@ impl<T, O> RetainedSubtree<T, O> {
         offsets
     }
 
-    pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2],
+    pub(crate) fn splice_overlays(&self, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
         target: &mut SubtreeSpliceTarget<'_, T, O>, mut fallback_owner: impl FnMut(&T) -> O,
         surface_ranges: &mut Vec<(u64, std::ops::Range<usize>)>,
     ) where T: Clone, O: Clone {
         for range in &self.overlays {
             let start = target.list.commands.len();
-            self.splice_paint(range.start..range.end, offsets, translation, target, &mut fallback_owner);
+            self.splice_paint(range.start..range.end, offsets, translation, takes_input, target, &mut fallback_owner);
             if let Some(generation) = range.generation { surface_ranges.push((generation, start..target.list.commands.len())); }
         }
     }
 
-    fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2],
+    fn splice_paint(&self, items: std::ops::Range<PaintPosition>, offsets: SpliceOffsets, translation: [f32; 2], takes_input: bool,
         target: &mut SubtreeSpliceTarget<'_, T, O>, fallback_owner: impl FnMut(&T) -> O,
     ) where T: Clone, O: Clone {
         let (first, base) = (items.start.commands, target.list.commands.len());
@@ -717,6 +718,7 @@ impl<T, O> RetainedSubtree<T, O> {
                 clip: layer.clip.map(|id| offsets.clip.rebase(id)), effect: offsets.effect.rebase(layer.effect), ..*layer
             });
         }
+        if !takes_input { return; }
         let hits = items.start.hits..items.end.hits;
         let run = target.hits.len();
         let parent_index = |parent| {

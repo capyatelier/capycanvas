@@ -107,6 +107,13 @@ struct CacheInputs<C: Component> {
     font_epoch: u64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Presence {
+    Hidden,
+    Inert,
+    Live,
+}
+
 pub trait Component: Sized {
     type Key: Eq + Hash + Clone;
     type BuildCtx<'a>;
@@ -130,7 +137,7 @@ pub trait Component: Sized {
     fn takes_wheel(_ctx: &Self::EventCtx<'_>, _target: &Self::Target) -> bool { false }
     fn scroll_view<'a, 'b>(&'a mut self, _ctx: &'a mut Self::EventCtx<'b>, _target: &Self::Target) -> Option<&'a mut ScrollView> { None }
     fn can_reuse(&self) -> bool { true }
-    fn visible(&self, _ctx: &Self::BuildCtx<'_>) -> bool { true }
+    fn presence(&self, _ctx: &Self::BuildCtx<'_>) -> Presence { Presence::Live }
     fn translation(&self, _ctx: &Self::BuildCtx<'_>) -> [f32; 2] { [0.0, 0.0] }
     fn build(&mut self, ctx: &mut BuildInputs<'_, '_, Self>, out: &mut PaintCtx<'_, Self::Target, Self::Key>);
     #[cfg(debug_assertions)]
@@ -331,6 +338,7 @@ pub struct Components<C: Component> {
     transient: Option<ctk_scene::NonmodalTransient>,
     popup_triggers: Vec<(C::Key, crate::PopupTrigger)>,
     pen_surfaces: Vec<Rect>,
+    input_mounts: Vec<MountId>,
     index: HashMap<C::Key, usize>,
     caches: HashMap<C::Key, ComponentCache<C>>,
     mounts: MountRegistry<C::Key>,
@@ -361,7 +369,7 @@ impl<C: Component> Default for Components<C> {
 impl<C: Component> Components<C> {
     pub fn new() -> Self {
         Self {
-            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
+            entries: Vec::new(), surface_ranges: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), input_mounts: Vec::new(), index: HashMap::new(), caches: HashMap::new(),
             mounts: MountRegistry::new(), focus: FocusManager::new(),
             focus_owners: HashMap::new(), fallback_focus: None, mounted_focus: None, pruned_focus_owner: None,
             dispatcher: InputDispatcher::new(), gesture_policy: contact_gestures::Policy::logical(1.), gestures: [None, None, None], captions: [None, None, None], arbiter: ContactArbiter::default(), deadlines: Vec::new(), held_pointer: None, precise_scroll: None, interaction: InteractionState::default(),
@@ -439,7 +447,9 @@ impl<C: Component> Components<C> {
     }
 
     pub fn mounts(&self) -> &MountRegistry<C::Key> { &self.mounts }
-    pub fn target_is_live(&self, target: &C::Target) -> bool { C::target_mount(target).is_none_or(|mount| self.mounts.is_live(mount)) }
+    pub fn target_is_live(&self, target: &C::Target) -> bool {
+        C::target_mount(target).is_none_or(|mount| self.mounts.is_live(mount) && self.input_mounts.contains(&mount))
+    }
     pub fn mount_id(&self, key: &C::Key) -> Option<MountId> { self.mounts.get(key) }
     pub fn focus(&self) -> &FocusManager { &self.focus }
     pub fn focus_mut(&mut self) -> &mut FocusManager { &mut self.focus }
@@ -888,6 +898,11 @@ impl<C: Component> Components<C> {
         let prev_focused = self.focus.focused();
         let prev_event = prev_focused.and_then(|id| self.event_owner_of(id));
         let prev_render = prev_focused.and_then(|id| self.render_owner_of(id));
+        let presences: Vec<Presence> = self.entries.iter().map(|component| component.presence(ctx)).collect();
+        let revoked = self.interaction.hovered.as_ref().is_some_and(|(_, hovered)| self.entries.iter().zip(&presences)
+            .any(|(component, presence)| *presence != Presence::Live && self.caches.get(&component.key())
+                .is_some_and(|cache| cache.last_visible && cache.live && cache.subtree.hits.iter().any(|hit| &hit.target == hovered))));
+        if revoked { self.interaction.clear_hovered(); }
         self.transitions.borrow_mut().step(now_ns, |owner| self.interaction.bump(owner));
         self.transitions.borrow_mut().retiring = self.retired.iter().filter_map(|retired| Some((crate::tree::hash_key((&retired.owner, retired.key)), retired.frame(now_ns)?))).collect();
         for cache in self.caches.values_mut() { cache.last_visible = false; }
@@ -910,9 +925,9 @@ impl<C: Component> Components<C> {
         self.pen_surfaces.clear();
         let mut overlays = Vec::new();
         let mut modal = None;
-        for component in &mut self.entries {
+        for (component, presence) in self.entries.iter_mut().zip(presences) {
             let animate = !self.transitions.borrow().reduced_motion();
-            if !component.visible(ctx) {
+            if presence == Presence::Hidden {
                 if let Some(cache) = self.caches.get_mut(&component.key()).filter(|cache| !cache.subtree.surfaces.is_empty()) {
                     if animate { cache.subtree.retire_surfaces(&component.key(), &[], now_ns, &mut self.retired); }
                     cache.subtree.surfaces.clear();
@@ -929,6 +944,7 @@ impl<C: Component> Components<C> {
             let interaction_changed = cache.key.as_ref().is_some_and(|input| input.interaction.iter()
                 .any(|(owner, revision)| interaction.owner_rev(owner) != *revision));
             cache.last_visible = true;
+            cache.live = presence == Presence::Live;
             cache.last_translation = translation;
             let missing_a11y = declares_a11y && !cache.subtree.declares_a11y();
             let can_reuse = component.can_reuse();
@@ -970,22 +986,30 @@ impl<C: Component> Components<C> {
                     }
                 }
             }
-            let subtree = &cache.subtree;
-            modal = subtree.modal().or(modal);
-            subtree.emit_focus_entries_with(|entry, hit_owner| {
-                focus.register(entry);
-                let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
-                focus_owners.insert(entry.node, (key.clone(), event_owner));
-            });
-            let offsets = subtree.splice_into(translation, dragged, target, |_| key.clone());
-            if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
-            self.popup_triggers.extend(subtree.popup_triggers.iter().map(|t| (key.clone(), t.translated(translation))));
-            self.pen_surfaces.extend(subtree.pen_surfaces.iter().map(|rect| rect.translate(translation[0], translation[1])));
-            if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets)); }
+            let (subtree, live) = (&cache.subtree, cache.live);
+            if live {
+                modal = subtree.modal().or(modal);
+                subtree.emit_focus_entries_with(|entry, hit_owner| {
+                    focus.register(entry);
+                    let event_owner = hit_owner.cloned().unwrap_or_else(|| key.clone());
+                    focus_owners.insert(entry.node, (key.clone(), event_owner));
+                });
+                if let Some(receipt) = subtree.transient { self.transient = Some(receipt.translated(translation[0], translation[1])); }
+                self.popup_triggers.extend(subtree.popup_triggers.iter().map(|t| (key.clone(), t.translated(translation))));
+                self.pen_surfaces.extend(subtree.pen_surfaces.iter().map(|rect| rect.translate(translation[0], translation[1])));
+            }
+            let offsets = subtree.splice_into(translation, dragged, live, target, |_| key.clone());
+            if !subtree.overlays.is_empty() { overlays.push((key, translation, offsets, live)); }
             on_spliced(&*component, subtree, translation);
         }
-        for (key, translation, offsets) in overlays {
-            self.caches[&key].subtree.splice_overlays(offsets, translation, target, |_| key.clone(), &mut self.surface_ranges);
+        for (key, translation, offsets, live) in overlays {
+            self.caches[&key].subtree.splice_overlays(offsets, translation, live, target, |_| key.clone(), &mut self.surface_ranges);
+        }
+        self.input_mounts.clear();
+        for (_, hit) in target.hits.iter() {
+            if let Some(mount) = C::target_mount(hit) && self.input_mounts.last() != Some(&mount) && !self.input_mounts.contains(&mount) {
+                self.input_mounts.push(mount);
+            }
         }
         self.transitions.borrow_mut().retain_painted(|owner| self.caches.get(owner).is_some_and(|cache| cache.last_visible));
         self.retired.retain(|retired| match retired.frame(now_ns) {
@@ -1068,13 +1092,11 @@ impl<C: Component> Components<C> {
             let key = component.key();
             let cached = self.caches.get(&key);
             tree.emit_keyed(key, |builder| {
-                if let Some(cache) = cached
-                    && cache.last_visible
-                    && cache.subtree.has_declared_a11y()
-                {
+                let inert = cached.is_some_and(|cache| cache.last_visible && !cache.live);
+                if let Some(cache) = cached.filter(|cache| !inert && cache.last_visible && cache.subtree.has_declared_a11y()) {
                     cache.subtree.emit_declared_a11y(cache.last_translation, builder, &mut scroll_bounds);
                 }
-                component.accessibility(ctx, builder);
+                if !inert { component.accessibility(ctx, builder); }
                 builder.flush_deferred();
             });
         }
@@ -1394,7 +1416,7 @@ impl<C: Component> Components<C> {
         &mut self, ctx: &mut C::EventCtx<'p>, req: &ActionRequest, layout: &SemanticLayout<C::Key>,
     ) -> Option<Update<C::Msg>> {
         let (owner, mount) = layout.owner_mount(req.target_node)?;
-        if self.mounts.get(&owner) != Some(mount) { return None; }
+        if self.mounts.get(&owner) != Some(mount) || !self.a11y_owners.borrow().emits(&owner) { return None; }
         self.route_accessibility_action_owned(ctx, req, Some(owner), false)
     }
 
@@ -1433,7 +1455,9 @@ impl<C: Component> Components<C> {
             let &idx = self.index.get(&key)?;
             self.entries[idx].accessibility_action(ctx, req)
         } else if allow_fallback {
-            self.entries.iter_mut().find_map(|c| c.accessibility_action(ctx, req))
+            let caches = &self.caches;
+            self.entries.iter_mut().filter(|c| caches.get(&c.key()).is_none_or(|cache| !cache.last_visible || cache.live))
+                .find_map(|c| c.accessibility_action(ctx, req))
         } else { None };
         if let Some(mut r) = resp {
             r.resolve_initial_focus(self.focus.primary_input());

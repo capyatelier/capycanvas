@@ -296,23 +296,13 @@ pub(crate) fn holds_for_context(gallery: Option<&GalleryView>, part: GalleryPart
     )
 }
 
-pub(crate) fn visible(ctx: &CapyCtx<'_>) -> bool {
-    ctx.frame().gallery_visible
-}
-
-pub(crate) fn backdrop_visible(ctx: &CapyCtx<'_>) -> bool {
-    ctx.frame().transition_backdrop_visible
-}
-
 pub(crate) fn build_transition_backdrop(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let ctx = inputs.current_frame();
     let f = ctx.frame();
     if f.transition_backdrop_fill {
         layer_ui_kit::components::gallery::paint_transition_backdrop(out, &f.theme, f.viewport);
     }
-    if f.transition_backdrop_interactive
-        && let Some(mount) = out.mount_id(&ComponentKey::TransitionBackdrop)
-    {
+    if let Some(mount) = out.mount_id(&ComponentKey::TransitionBackdrop) {
         out.hit_unconditional(Rect::from_size(f.viewport), LocalHit::probe(mount, 0));
     }
 }
@@ -759,9 +749,7 @@ impl GalleryScreenComponent {
         };
 
         let (parts, mounted) = out.with_effect(f.gallery_effect, |out| {
-            out.with_interactive(f.gallery_interactive, |out| {
-                mount_gallery_screen(out, ComponentKey::Gallery, mount, &f.theme, &content)
-            })
+            mount_gallery_screen(out, ComponentKey::Gallery, mount, &f.theme, &content)
         });
 
         self.item_rects = mounted.item_rects.clone();
@@ -2185,6 +2173,193 @@ mod tests {
         assert!((end_aspect - (800.0 / 1200.0)).abs() < 0.02, "end rect aspect {end_aspect}");
         assert!(end_rect.height < viewport[1] * 0.95, "end rect uses fitted 0.9 margin, not full viewport");
         assert!(hold.hide_live_canvas);
+    }
+
+    #[test]
+    fn a_screen_being_left_takes_no_pointer_and_shows_no_tooltip_until_it_comes_back() {
+        use crate::hit::ComponentKey as K;
+        layer_ui_kit::CapyTheme::install_ui_font();
+        let viewport = [1440.0_f32, 720.0_f32];
+        let mut session = test_session_with_preset(Platform::Gtk, [1440, 720], WorkspacePreset::Painter);
+        let closed = (*apply_host_measurements(&mut session, viewport, 1.0, 1)).clone();
+        let color = session.state().workspace.layout.header.entries()
+            .find(|e| matches!(e.item, layer_ui::HeaderItem::Tool { control: layer_ui::ToolbarControl::Color })).expect("Sketch shows Color in its title bar").id;
+        session.dispatch(UiAction::ActivateHeaderItem { id: color }).unwrap();
+        let quiet = (*apply_host_measurements(&mut session, viewport, 1.0, 2)).clone();
+        let mut noticed = quiet.clone();
+        Arc::make_mut(&mut noticed.host).notice = Some(layer_ui::Notice { id: 17, name: "Notice".into(), text: "Notice text".into(), actions: Vec::new() });
+        let drawing = GalleryView {
+            screen: ScreenMode::Canvas,
+            route: GalleryRoute::Root,
+            items: vec![sample_drawing("Alpha", true, false)],
+            active_drawing: Some(sample_ref("Alpha")),
+            active_canvas_size: Some([1920, 1080]),
+            can_return_to_canvas: true,
+            ..GalleryView::default()
+        };
+        let gallery = GalleryView { screen: ScreenMode::Gallery, ..drawing.clone() };
+        let chrome = |key: &K| !matches!(key, K::Gallery | K::TransitionBackdrop | K::TransitionHero | K::Popups | K::Launch | K::WindowOutline);
+        let on_gallery = |key: &K| matches!(key, K::Gallery);
+        let mouse = ctk::PointerSource::Mouse { button: ctk::MouseButton::Primary };
+        let hover = |host: &mut WorkspaceHost, at: [f32; 2], now: u64| { host.presented_hover(Some((at, mouse, Default::default())), now); };
+        let presented_owners = |host: &WorkspaceHost| host.presented_layout().expect("a presented frame").hits.iter_owned().map(|(rect, owner, _)| (*rect, *owner)).collect::<Vec<_>>();
+        let present = |host: &mut WorkspaceHost, seq: &mut u64, at: [f32; 2], now: u64| {
+            let _ = host.build_scene(viewport, 1.0, Some(true), now);
+            *seq += 1;
+            host.record_submitted_scene(*seq);
+            host.ack_scene_presented(*seq);
+            hover(host, at, now);
+            host.tick_timers(now);
+        };
+        let click = |host: &mut WorkspaceHost, target_node, now| {
+            let out = host.apply_accessibility_action(accesskit::ActionRequest {
+                action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node, data: None,
+            }, now);
+            out.consumed || out.ops.iter().any(|op| matches!(op, AppOutputOp::Action(_)))
+        };
+        let settled = |base: &UiSnapshot, view: &GalleryView| {
+            let mut host = WorkspaceHost::with_platform(Platform::Gtk);
+            host.set_accessibility_active(true);
+            host.update_snapshot(gallery_snapshot(base, view.clone()), 0);
+            let mut seq = 0;
+            present(&mut host, &mut seq, [-1., -1.], 1_000_000_000);
+            if view.screen == ScreenMode::Canvas { host.note_canvas_ready(1_000_000_000); }
+            present(&mut host, &mut seq, [-1., -1.], 1_100_000_000);
+            let unhovered = host.cursor_decision();
+            (host, seq, unhovered)
+        };
+        let hoverable = |base: &UiSnapshot, view: &GalleryView, leaving: &dyn Fn(&K) -> bool| {
+            let (mut host, mut seq, _) = settled(base, view);
+            let owners = presented_owners(&host);
+            assert!(owners.iter().any(|(_, key)| leaving(key)), "{:?} takes input when settled", view.screen);
+            let mut found: Vec<([f32; 2], K, bool)> = Vec::new();
+            for (n, (rect, key)) in owners.into_iter().filter(|(_, key)| leaving(key)).enumerate() {
+                let at = [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5];
+                let now = 2_000_000_000 + n as u64 * 2_000_000_000;
+                present(&mut host, &mut seq, [-1., -1.], now);
+                present(&mut host, &mut seq, at, now + 1_000_000);
+                present(&mut host, &mut seq, at, now + 2_000_000 + ctk::TOOLTIP_DELAY_NS);
+                let tip = host.active_tooltip_popup().is_some();
+                if host.hovered_owner().as_ref() == Some(&key) && !found.iter().any(|(_, k, had)| k == &key && (*had || !tip)) {
+                    found.retain(|(_, k, _)| k != &key);
+                    found.push((at, key, tip));
+                }
+            }
+            found
+        };
+        let gallery_button = {
+            let (host, ..) = settled(&quiet, &drawing);
+            let rect = host.target_rect(crate::TargetQuery::HeaderTool(layer_ui::ToolbarControl::Command { command: layer_ui::CommandId::Gallery })).expect("Painter shows Gallery in its title bar");
+            [rect.x + rect.width * 0.5, rect.y + rect.height * 0.5]
+        };
+        for base in [&quiet, &noticed] {
+            let noted = base.host.notice.is_some();
+            let mut drawing_targets = hoverable(base, &drawing, &chrome);
+            let tipped = |key: fn(&K) -> bool| drawing_targets.iter().any(|(_, k, tip)| *tip && key(k));
+            assert!(tipped(|k| matches!(k, K::Panel(crate::hit::PanelSlot::Drawer(_), _))) && tipped(|k| matches!(k, K::Header)),
+                "the open drawer and the title bar show tooltips: {drawing_targets:?}");
+            if !noted {
+                let (mut host, mut seq, _) = settled(base, &drawing);
+                present(&mut host, &mut seq, gallery_button, 2_000_000_000);
+                let key = host.hovered_owner().expect("the Gallery button takes the pointer");
+                drawing_targets.insert(0, (gallery_button, key, true));
+            }
+            let gallery_targets = hoverable(base, &gallery, &on_gallery);
+            assert!(!gallery_targets.is_empty(), "the gallery takes the pointer");
+            let clickable = |view: &GalleryView| {
+                let (mut host, ..) = settled(base, view);
+                let nodes: Vec<_> = host.build_accessibility_tree().nodes.into_iter().filter(|(_, node)| node.supports_action(accesskit::Action::Click)).map(|(id, _)| id).collect();
+                assert!(nodes.iter().any(|node| click(&mut host, *node, 1_200_000_000)), "{:?} acts on accessibility clicks", view.screen);
+                nodes
+            };
+            let (drawing_clicks, gallery_clicks) = (clickable(&drawing), clickable(&gallery));
+            for ((from, to, leaving), (targets, clicks)) in [((&drawing, &gallery, &chrome as &dyn Fn(&K) -> bool), (&drawing_targets, &drawing_clicks)), ((&gallery, &drawing, &on_gallery), (&gallery_targets, &gallery_clicks))] {
+                for (n, (at, key, tip)) in targets.iter().enumerate() {
+                    let press = !noted && n == 0 && from.screen == ScreenMode::Canvas;
+                    let (mut host, mut seq, unhovered) = settled(base, from);
+                    present(&mut host, &mut seq, *at, 1_200_000_000);
+                    present(&mut host, &mut seq, *at, 1_300_000_000 + ctk::TOOLTIP_DELAY_NS);
+                    assert_eq!((host.hovered_owner().as_ref(), host.active_tooltip_popup().is_some()), (Some(key), *tip), "{key:?} before the switch");
+                    let mut now = 2_000_000_000;
+                    if press {
+                        let press = |host: &mut WorkspaceHost, phase, now| host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(ctk::MouseButton::Primary, phase, *at, viewport, now), seq, None);
+                        let _ = press(&mut host, ctk::PointerPhase::Down, now);
+                        let up = press(&mut host, ctk::PointerPhase::Up, now + 40_000_000);
+                        assert!(up.ops.iter().any(|op| matches!(op, AppOutputOp::Action(SessionCommand::Ui(UiAction::ActivateHeaderItem { .. })))),
+                            "the Gallery button asks for the gallery: {:?}", up.ops);
+                        now += 80_000_000;
+                        present(&mut host, &mut seq, *at, now);
+                        assert!(host.active_tooltip_popup().is_none(), "the press closed the tooltip and hovering again arms it");
+                        now += ctk::TOOLTIP_DELAY_NS - 1_000_000;
+                    }
+                    host.update_snapshot(gallery_snapshot(base, to.clone()), now);
+                    if to.screen == ScreenMode::Canvas { host.note_canvas_ready(now); }
+                    now += 2_000_000;
+                    let check = |host: &WorkspaceHost, when: &str| {
+                        assert!(host.active_tooltip_popup().is_none(), "{when}: no tooltip from the leaving screen");
+                        assert!(host.hovered_owner().is_none_or(|owner| !leaving(&owner)), "{when}: nothing on the leaving screen is hovered");
+                        let tree = host.build_accessibility_tree();
+                        assert!(tree.nodes.iter().any(|(id, _)| *id == tree.focus), "{when}: accessibility focus {:?} is in the tree", tree.focus);
+                        let leaving_drawing = from.screen == ScreenMode::Canvas && host.screen_switch().is_animating() && when.ends_with("presented");
+                        assert!(!leaving_drawing || !tree.nodes.iter().any(|(id, _)| *id == crate::a11y::DRAWING_CANVAS_NODE_ID), "{when}: the leaving drawing is not offered to assistive technology");
+                    };
+                    for (step, gap) in [16u64, 16, 16, 600].into_iter().cycle().take(16).enumerate() {
+                        let frame = format!("{key:?} {:?}->{:?} notice {noted} frame {step}", from.screen, to.screen);
+                        host.tick_timers(now);
+                        hover(&mut host, *at, now);
+                        let _ = host.build_scene(viewport, 1.0, Some(true), now);
+                        check(&host, &format!("{frame}, built"));
+                        if step == 0 {
+                            assert_eq!(host.cursor_decision(), unhovered, "{frame}: the leaving control's cursor goes with it");
+                            let acted: Vec<_> = clicks.iter().filter(|node| click(&mut host, **node, now)).collect();
+                            assert!(acted.is_empty(), "{frame}: accessibility clicks on the leaving screen do nothing: {acted:?}");
+                            let focused = host.focused_a11y_node();
+                            for node in clicks.iter().copied().chain([crate::a11y::DRAWING_CANVAS_NODE_ID].into_iter().filter(|_| from.screen == ScreenMode::Canvas)) {
+                                let _ = host.apply_accessibility_action(accesskit::ActionRequest { action: accesskit::Action::Focus, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None }, now);
+                                assert_eq!(host.focused_a11y_node(), focused, "{frame}: focus can't move onto the leaving screen's {node:?}");
+                            }
+                        }
+                        seq += 1;
+                        host.record_submitted_scene(seq);
+                        for stall in [gap / 2, gap - 1] {
+                            let later = now + stall * 1_000_000;
+                            hover(&mut host, [at[0] + 1.0, at[1]], later);
+                            host.tick_timers(later);
+                            check(&host, &format!("{frame}, {stall} ms into a late presentation"));
+                        }
+                        now += gap * 1_000_000;
+                        host.ack_scene_presented(seq);
+                        hover(&mut host, *at, now);
+                        if host.screen_switch().is_animating() {
+                            let owners = presented_owners(&host);
+                            assert!(!owners.iter().any(|(_, owner)| leaving(owner)), "{frame}: the leaving screen publishes no input: {owners:?}");
+                        }
+                        check(&host, &format!("{frame}, presented"));
+                    }
+                    assert!(!host.screen_switch().is_animating(), "{key:?}: the switch lands");
+                    host.update_snapshot(gallery_snapshot(base, from.clone()), now);
+                    if from.screen == ScreenMode::Canvas { host.note_canvas_ready(now); }
+                    for _ in 0..4 {
+                        now += 400_000_000;
+                        present(&mut host, &mut seq, *at, now);
+                    }
+                    assert_eq!(host.hovered_owner().as_ref(), Some(key), "{key:?}: back on its screen, it takes the pointer again");
+                    assert_eq!(host.active_tooltip_popup().is_some(), *tip, "{key:?}: and shows its tooltip again");
+                }
+            }
+            if !noted {
+                let (at, key, _) = drawing_targets.iter().find(|(_, key, tip)| *tip && matches!(key, K::Panel(crate::hit::PanelSlot::Drawer(_), _))).expect("a drawer control with a tooltip");
+                let (mut host, mut seq, unhovered) = settled(base, &drawing);
+                host.set_reduced_motion(true);
+                present(&mut host, &mut seq, *at, 1_200_000_000);
+                present(&mut host, &mut seq, *at, 1_300_000_000 + ctk::TOOLTIP_DELAY_NS);
+                assert_eq!((host.hovered_owner().as_ref(), host.active_tooltip_popup().is_some()), (Some(key), true), "{key:?} before the switch");
+                host.update_snapshot(gallery_snapshot(&closed, gallery.clone()), 2_000_000_000);
+                let _ = host.build_scene(viewport, 1.0, Some(true), 2_000_000_000);
+                assert!(host.active_tooltip_popup().is_none() && host.hovered_owner().is_none_or(|owner| !chrome(&owner)) && host.cursor_decision() == unhovered,
+                    "{key:?}: switching without motion while its drawer closes leaves no tooltip, hover or cursor behind");
+            }
+        }
     }
 
     #[test]

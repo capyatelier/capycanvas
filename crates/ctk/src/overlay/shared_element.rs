@@ -41,6 +41,18 @@ pub struct ScrubSample {
 }
 
 impl ScreenSwitchSample {
+    pub fn presence(&self, screen: ScreenTarget) -> crate::Presence {
+        let shown = match screen {
+            ScreenTarget::Primary => self.show_primary,
+            ScreenTarget::Secondary => self.show_secondary,
+        };
+        match (shown, self.target == screen) {
+            (false, _) => crate::Presence::Hidden,
+            (true, false) => crate::Presence::Inert,
+            (true, true) => crate::Presence::Live,
+        }
+    }
+
     pub const fn settled(target: ScreenTarget) -> Self {
         match target {
             ScreenTarget::Primary => Self {
@@ -736,6 +748,47 @@ fn scaled_rect(rect: Rect, scale: f32) -> Rect {
 mod tests {
     use super::*;
     use crate::style::MotionTokens;
+
+    #[test]
+    fn the_screen_being_left_stops_taking_input_as_the_switch_starts() {
+        use crate::Presence::{Hidden, Inert, Live};
+        use ScreenTarget::{Primary, Secondary};
+        let motion = MotionTokens::DEFAULT.shared_element();
+        let canvas = Rect::new(0.0, 0.0, 1000.0, 800.0);
+        let tile = Some(Rect::new(40.0, 40.0, 200.0, 160.0));
+        let presence = |switch: &ScreenSwitch, now_ns| {
+            let sample = switch.sample(now_ns, motion);
+            [sample.presence(Primary), sample.presence(Secondary)]
+        };
+        assert_eq!(presence(&ScreenSwitch::new(Primary), 0), [Live, Hidden]);
+        assert_eq!(presence(&ScreenSwitch::new(Secondary), 0), [Hidden, Live]);
+        for (start, open) in [(Primary, false), (Secondary, true)] {
+            let mut switch = ScreenSwitch::new(start);
+            let t0 = 1_000_000_000;
+            if open {
+                switch.begin_open(7, tile, canvas, false, t0, motion);
+                switch.note_primary_ready(t0);
+            } else {
+                switch.begin_close(7, canvas, tile, false, t0, motion);
+            }
+            let end = if open { Primary } else { Secondary };
+            let mut settled = None;
+            for ms in (0..2_000).step_by(8) {
+                let now = t0 + ms * 1_000_000;
+                let sample = switch.advance(now, motion);
+                assert_ne!(sample.presence(start), Live, "{start:?} at {ms} ms: the screen being left takes no input: {sample:?}");
+                assert_ne!(sample.presence(end), Inert, "{start:?} at {ms} ms: the screen it goes to takes input wherever it shows");
+                if ms == 0 {
+                    assert_eq!(sample.presence(start), Inert, "{start:?}: it still paints as it starts to leave");
+                }
+                if !sample.active {
+                    settled.get_or_insert(ms);
+                    assert_eq!([sample.presence(start), sample.presence(end)], [Hidden, Live], "{start:?} at {ms} ms");
+                }
+            }
+            assert!(settled.is_some(), "{start:?}: the switch settles");
+        }
+    }
 
     fn frame(sw: &mut ScreenSwitch, now_ns: u64, motion: SharedElementMotion) -> ScreenSwitchSample {
         let sample = sw.advance(now_ns, motion);

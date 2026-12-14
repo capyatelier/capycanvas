@@ -43,7 +43,10 @@ application on one shell each.
   with it. A second finger cancels the press and makes the contacts a chord
   when it lands within the multi-tap window, or later when both fingers share
   a target that offers a pinch. What such a control does on press must be
-  undone by Cancel; commits belong to the release.
+  undone by Cancel; commits belong to the release. A component that is shown
+  but must not take input, such as the screen a switch is leaving, returns
+  `Presence::Inert`: ctk paints its cached build and publishes no hits, focus,
+  hover, tooltip or accessibility nodes for it.
 - **Windows, surfaces, native input, clipboard, drag and drop, pickers,
   accessibility transport:** the shell.
 

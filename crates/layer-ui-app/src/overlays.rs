@@ -159,7 +159,7 @@ pub(crate) fn canvas_part_intent(state: &HostState, hits: &crate::hit::SceneHits
 pub(crate) fn popups_overlay_visible(ctx: &CapyCtx<'_>) -> bool {
     ctx.state().workspace_close_recovery_open || ctx.state().session_recovery.is_some() || ctx.frame().snapshot.is_some_and(|s| {
         s.command_search.is_some() || pending_close_confirm(&s.host.requests).is_some() || modal_open(s)
-            || (!ctx.frame().canvas_chrome_visible && s.host.notice.is_some())
+            || (ctx.frame().canvas_chrome == ctk::Presence::Hidden && s.host.notice.is_some())
     })
 }
 
@@ -181,7 +181,7 @@ pub(crate) fn build_popups_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let session_recovery = inputs.read(|ctx| ctx.state().session_recovery.clone());
     let alert = inputs.read(|ctx| presentation(ctx.frame().snapshot, ctx.frame().resolved, ctx.frame().viewport, DialogRole::Alert));
     let scrollbars = inputs.read(|ctx| ctx.frame().scrollbars.clone());
-    let screen_notice = inputs.read_ref(|ctx| (!ctx.frame().canvas_chrome_visible).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
+    let screen_notice = inputs.read_ref(|ctx| (ctx.frame().canvas_chrome == ctk::Presence::Hidden).then(|| ctx.frame().snapshot?.host.notice.as_ref()).flatten());
     let notice_placement = inputs.read(|ctx| {
         let f = ctx.frame();
         let safe = f.chrome.insets.safe_area;

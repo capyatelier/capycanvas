@@ -587,7 +587,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         let before = components.interaction_snapshot();
         let menu_open = self.popups.top_menu().is_some();
         let pt = effective_pos.filter(|_| !has_active_drag && self.capture_cursor.is_none());
-        let next = pt.and_then(|p| hits.hit_and_cursor(p, scrolls, source));
+        let next = pt.and_then(|p| hits.hit_and_cursor(p, scrolls, source)).filter(|(hit, _, _)| components.target_is_live(&hit.target));
         if !menu_open {
             match self.capture_cursor {
                 Some(CaptureCursor::UnderPointer(owner)) if source.is_none_or(|s| owner.matches_continuation(s)) =>

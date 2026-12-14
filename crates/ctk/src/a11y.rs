@@ -37,6 +37,10 @@ impl<K: Clone> NodeOwners<K> {
     pub(crate) fn owner_of(&self, node: NodeId) -> Option<K> {
         self.owners.get(&node).cloned()
     }
+
+    pub(crate) fn emits(&self, owner: &K) -> bool where K: PartialEq {
+        self.owners.values().any(|emitter| emitter == owner)
+    }
 }
 
 #[derive(Debug)]
@@ -192,8 +196,8 @@ impl<K: Clone> TreeBuilder<K> {
         let focus = self
             .priority_focus
             .map(|(_, id)| id)
-            .or_else(|| self.requested_focus.filter(|id| self.index.contains_key(id)))
-            .unwrap_or(self.fallback_focus);
+            .or_else(|| [self.requested_focus, Some(self.fallback_focus)].into_iter().flatten().find(|id| self.index.contains_key(id)))
+            .unwrap_or(self.root_id);
         debug_assert_eq!(unreachable_nodes(&self.nodes, self.root_id), [], "accessibility nodes unreachable from the root");
         let mut tree = TreeInfo::new(self.root_id);
         tree.toolkit_name = self.toolkit_name;
