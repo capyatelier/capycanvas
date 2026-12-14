@@ -1251,7 +1251,12 @@ fn build_layer_record(
         let decode = |mipmap_id, admission: &mut ClipAdmission| resolve_and_decode_bitmap(meta, index, source, mipmap_id, false, layer.shows_black_only, layer_color(layer), version, max_dim, admission, cancelled);
         let mut lookup = decode(layer.render_mipmap, admission)?;
         let mut placement = None;
-        if matches!(lookup, BitmapLookup::Uncached | BitmapLookup::Damaged) && let Some(original) = stored_original(layer, meta, index) {
+        let unrendered = match &lookup {
+            BitmapLookup::Decoded(bmp) => bmp.width == 0 || bmp.height == 0,
+            BitmapLookup::Uncached | BitmapLookup::Damaged => true,
+            BitmapLookup::Absent | BitmapLookup::Unreadable => false,
+        };
+        if unrendered && let Some(original) = stored_original(layer, meta, index) {
             lookup = match original {
                 StoredOriginal::InPlace => decode(layer.timeline_mipmap, admission)?,
                 StoredOriginal::Placed(placed) => {

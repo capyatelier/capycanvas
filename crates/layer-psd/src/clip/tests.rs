@@ -2093,6 +2093,71 @@ fn resizable_originals_are_placed_with_their_saved_offset_scale_and_repeat() {
 }
 
 #[test]
+fn a_render_with_only_empty_tiles_draws_the_painted_original() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.add_raster(30, 64, 64, &[None], false, false);
+    b.add_raster(31, 64, 64, &[Some(compress_rgba_tile([200, 40, 60, 255]))], false, false);
+    b.add_raster(32, 32, 32, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut floor = TestLayer::base(2, "Floor");
+    floor.render_mipmap = 30;
+    floor.timeline_mipmap = 31;
+    floor.next = 3;
+    let mut figure = TestLayer::base(3, "Figure");
+    figure.render_mipmap = 30;
+    figure.resizable_mipmap = 32;
+    figure.resizable_info = Some(resizable_image_info((32, 32), 1.0, 0.0, (8.0, 4.0), false));
+    figure.next = 4;
+    let mut rug = TestLayer::base(4, "Rug");
+    rug.render_mipmap = 30;
+    rug.resizable_mipmap = 32;
+    rug.resizable_info = Some(resizable_image_info((32, 32), 1.0, 180.0, (0.0, 0.0), false));
+    b.layers = vec![root, floor, figure, rug];
+
+    let outcome = import_psd_bytes(&b.build(), "empty_render.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let layer = |name: &str| doc.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+    let (color, clear) = ([10, 20, 30, 255], [0, 0, 0, 0]);
+    assert_eq!(sample_paint_rgba(doc, layer("Floor"), 10, 10), [200, 40, 60, 255]);
+    assert_eq!([(7, 4), (8, 4), (39, 35), (40, 36)].map(|(x, y)| sample_paint_rgba(doc, layer("Figure"), x, y)), [clear, color, color, clear]);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
+    assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Rug"))]);
+}
+
+#[test]
+fn a_layer_with_an_empty_render_and_no_painted_original_stays_empty_and_unlisted() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.add_raster(30, 64, 64, &[None], false, false);
+    b.add_raster(31, 64, 64, &[None], false, false);
+    b.add_raster(32, 32, 32, &[None], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut blank = TestLayer::base(2, "Blank");
+    blank.render_mipmap = 30;
+    blank.timeline_mipmap = 31;
+    blank.next = 3;
+    let mut blank_placed = TestLayer::base(3, "Blank Placed");
+    blank_placed.render_mipmap = 30;
+    blank_placed.resizable_mipmap = 32;
+    blank_placed.resizable_info = Some(resizable_image_info((32, 32), 1.0, 0.0, (8.0, 4.0), false));
+    blank_placed.next = 4;
+    let mut bare = TestLayer::base(4, "Bare");
+    bare.render_mipmap = 30;
+    b.layers = vec![root, blank, blank_placed, bare];
+
+    let outcome = import_psd_bytes(&b.build(), "empty_layers.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let layer = |name: &str| doc.artwork.occurrences.iter().find_map(|(_, _, o)| (o.name.as_ref() == name).then_some(o)).unwrap();
+    assert_eq!(["Blank", "Blank Placed", "Bare"].map(|name| sample_paint_rgba(doc, layer(name), 10, 10)), [[0, 0, 0, 0]; 3]);
+    assert!(outcome.report.items.is_empty());
+}
+
+#[test]
 fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 72.0);
