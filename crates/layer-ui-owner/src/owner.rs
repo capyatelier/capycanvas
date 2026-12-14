@@ -4413,7 +4413,8 @@ impl OwnerLoopState {
         let parked = self.rt.waiting_for_worker || clock.awaiting_update();
         let expiry = parked.then(|| clock.presentations_expire_at()).flatten();
         let ui = self.ui_deadline_ns.filter(|&deadline_ns| deadline_ns > now_ns || !parked && !matches!(self.pace, Pace::Active(_)));
-        self.pace.timer(clock, parked).into_iter().chain(ui).chain(expiry).min()
+        let motion_end = self.rt.last_camera_moving.then(|| self.rt.navigation_input_ns.saturating_add(2 * self.period_ns()));
+        self.pace.timer(clock, parked).into_iter().chain(ui).chain(expiry).chain(motion_end).min()
     }
 
     fn arm_after_frame(&mut self, rendered: Rendered) {
@@ -4882,12 +4883,8 @@ fn owner_frame_demand(
     has_fresh_input: bool,
     base: Demand,
 ) -> Demand {
-    if navigating {
-        if has_fresh_input {
-            Demand::Work
-        } else {
-            Demand::Animate
-        }
+    if navigating && has_fresh_input {
+        Demand::Work
     } else if base == Demand::Work && !has_fresh_input {
         Demand::Animate
     } else {
@@ -4902,6 +4899,12 @@ struct PaceContext {
     navigating: bool,
     stroke_pacing: bool,
     fresh_input: bool,
+}
+
+impl PaceContext {
+    fn view_only(&self) -> bool {
+        self.navigating && !self.stroke_pacing && !self.fresh_input
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4950,6 +4953,7 @@ struct Plan {
     period_ns: u64,
     lead: Option<Lead>,
     onset: Option<Onset>,
+    view: bool,
 }
 
 impl Plan {
@@ -5000,6 +5004,10 @@ impl Pace {
             }
             return None;
         }
+        let resumed = matches!(*self, Pace::Gap(plan) if plan.view && ctx.view_only() && (plan.start()..plan.start() + ctx.period_ns).contains(&now));
+        if resumed && let Pace::Gap(plan) = *self {
+            *self = Pace::Active(plan);
+        }
         if parked {
             return None;
         }
@@ -5027,7 +5035,7 @@ impl Pace {
             Pace::Active(plan) if now < plan.start() => on_arrival.then_some(None),
             Pace::Active(plan) => {
                 let late = (now - plan.start()) / ctx.period_ns * ctx.period_ns;
-                Some(plan.lead.map(|lead| Scheduled { start_ns: plan.start() + late, lead, refresh_ns: plan.refresh_ns + late }))
+                Some(plan.lead.map(|lead| Scheduled { start_ns: if resumed { now } else { plan.start() + late }, lead, refresh_ns: plan.refresh_ns + late }))
             }
         }
     }
@@ -5056,6 +5064,7 @@ impl Pace {
             period_ns: ctx.period_ns,
             lead,
             onset,
+            view: ctx.view_only(),
         };
         *self = if gap { Pace::Gap(plan) } else { Pace::Active(plan) };
         false
@@ -7224,13 +7233,14 @@ mod tests {
     }
 
     fn plan(clock: &FrameClock, start_ns: u64, lead: Option<Lead>) -> Plan {
-        Plan { refresh_ns: start_ns + lead.map_or(0, |lead| lead.ns), epoch: clock.grid_epoch(), period_ns: clock.period(), lead, onset: None }
+        Plan { refresh_ns: start_ns + lead.map_or(0, |lead| lead.ns), epoch: clock.grid_epoch(), period_ns: clock.period(), lead, onset: None, view: false }
     }
 
     #[test]
     fn immediate_presentation_renders_work_and_fresh_input_at_once_and_paces_idle_animation() {
         assert_eq!(owner_frame_demand(true, true, Demand::Wait), Demand::Work);
-        assert_eq!(owner_frame_demand(true, false, Demand::Wait), Demand::Animate);
+        assert_eq!(owner_frame_demand(true, false, Demand::Wait), Demand::Wait);
+        assert_eq!(owner_frame_demand(true, false, Demand::Work), Demand::Animate);
         assert_eq!(owner_frame_demand(false, false, Demand::Work), Demand::Animate);
         assert_eq!(owner_frame_demand(false, true, Demand::Work), Demand::Work);
 
@@ -7363,6 +7373,45 @@ mod tests {
             assert!(renders[1..].iter().all(|render| (render + lead) % period == phase % period), "{touch_offset}: renders off the frame target phase");
             assert!(renders[1..].windows(2).all(|pair| pair[1] - pair[0] == period), "{touch_offset}: one render per refresh");
         }
+    }
+
+    #[test]
+    fn a_navigation_move_just_after_a_frame_start_still_makes_that_refresh() {
+        let (period, phase) = (8_333_333, 10_000_000_000);
+        let clock = FrameClock::default();
+        clock.observe(phase, period);
+        let ctx = |now_ns| PaceContext { now_ns, period_ns: period, navigating: true, stroke_pacing: false, fresh_input: false };
+        let (moved, quiet) = (owner_frame_demand(true, true, Demand::Wait), owner_frame_demand(true, false, Demand::Wait));
+        let refresh = |pace: &Pace| match pace {
+            Pace::Gap(plan) | Pace::Active(plan) => plan.refresh_ns,
+            Pace::Idle => panic!("no plan"),
+        };
+        let mut pace = Pace::Idle;
+        let first = phase + period / 3;
+        let frame = rendered(&clock, first, pace.admit(&clock, moved, ctx(first), false, false).unwrap(), false);
+        pace.settle(&clock, quiet, ctx(first + 1_000_000), frame);
+        let (start, aimed) = (next(&pace), refresh(&pace));
+        assert_eq!(pace.admit(&clock, quiet, ctx(start), false, false), None, "a refresh without a move spends no frame");
+
+        let late = start + 700_000;
+        let scheduled = pace.admit(&clock, moved, ctx(late), false, false).expect("a move just after the start renders at once");
+        let frame = rendered(&clock, late, scheduled, false);
+        assert_eq!((frame.start_ns, frame.aim.target_ns), (late, aimed), "the late move keeps its refresh and its own start");
+        pace.settle(&clock, quiet, ctx(late + 1_000_000), frame);
+        assert_eq!(refresh(&pace), aimed + period);
+
+        let early = start + period - 800_000;
+        assert_eq!(pace.admit(&clock, moved, ctx(early), false, false), None, "a move before the start waits for it");
+        let scheduled = pace.admit(&clock, moved, ctx(start + period), false, false).expect("the start renders the waiting move");
+        let frame = rendered(&clock, start + period, scheduled, false);
+        assert_eq!(frame.aim.target_ns, aimed + period);
+        pace.settle(&clock, quiet, ctx(start + period + 1_000_000), frame);
+
+        let mut ink = pace;
+        let stroke = PaceContext { stroke_pacing: true, ..ctx(start + period * 2 + 700_000) };
+        assert_eq!(ink.admit(&clock, moved, stroke, false, false), Some(None), "ink after the start begins its own run");
+        let stale = start + period * 3;
+        assert_eq!(pace.admit(&clock, moved, ctx(stale), false, false), Some(None), "a move a whole refresh late begins a new run");
     }
 
     #[test]
