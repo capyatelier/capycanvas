@@ -1846,6 +1846,42 @@ fn a_mask_that_cant_be_read_keeps_the_layer_or_folder_paint_and_its_clipped_laye
 }
 
 #[test]
+fn a_mask_that_cant_be_read_gives_back_the_memory_its_rows_held() {
+    let cancel = AtomicBool::new(false);
+    let clip = |ramp: bool| {
+        let mut b = ClipBuilder::new(512, 512, 72.0);
+        let solid = Some(compress_rgba_tile([10, 20, 30, 255]));
+        b.add_raster(12, 512, 512, &[solid.clone(), solid.clone(), solid.clone(), solid], false, false);
+        let rows: Vec<u8> = (0..256 * 256).map(|i| if ramp { (i % 256) as u8 } else { 255 }).collect();
+        b.add_raster(14, 256, 512, &[Some(zip_compress(&rows)), Some(zip_compress(&[255]))], true, false);
+        let mut root = TestLayer::base(1, "Root");
+        root.folder = 1;
+        root.first_child = 2;
+        let mut base = TestLayer::base(2, "Base");
+        base.render_mipmap = 12;
+        base.mask_mipmap = 14;
+        base.next = 3;
+        let mut top = TestLayer::base(3, "Top");
+        top.render_mipmap = 12;
+        b.layers = vec![root, base, top];
+        b.build()
+    };
+    let opens = |clip: &Vec<u8>, budget: u64| {
+        let mut limits = PsdImportLimits::default();
+        limits.project.raster_bytes = budget;
+        let index = scan_source(clip, limits.max_file_bytes, &cancel).unwrap();
+        build_psd_from_clip(clip, &index, &limits, &cancel).is_ok()
+    };
+    let (flat, ramp) = (clip(false), clip(true));
+    let (mut refused, mut enough) = (0u64, 64 << 20);
+    while refused + 1 < enough {
+        let budget = (refused + enough) / 2;
+        if opens(&flat, budget) { enough = budget } else { refused = budget }
+    }
+    assert!(opens(&ramp, enough), "a {enough}-byte budget opens the flat mask but not the ramp");
+}
+
+#[test]
 fn folders_nested_past_the_depth_limit_keep_their_deepest_layer() {
     let cancel = AtomicBool::new(false);
     let limits = PsdImportLimits { max_nesting_depth: 16, ..PsdImportLimits::default() };

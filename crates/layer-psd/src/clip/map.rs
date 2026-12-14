@@ -825,8 +825,12 @@ fn resolve_and_decode_bitmap(
     admission.check_working(len)?;
     let raw = read_source_bounded(source, offset, len, admission.remaining(), cancelled)?;
     let Some(blocks) = parse_exta_blocks(&raw, cancelled)? else { return Ok(BitmapLookup::Damaged) };
+    let retained = admission.retained;
     match decode_clip_bitmap(&attr, &blocks, raw.len() as u64, packing, layer_color, version, max_dim, admission, cancelled) {
-        Err(PsdImportError::Parse(PsdError::Decompress(_) | PsdError::Invalid(_))) if is_mask => Ok(BitmapLookup::Damaged),
+        Err(PsdImportError::Parse(PsdError::Decompress(_) | PsdError::Invalid(_))) if is_mask => {
+            admission.retained = retained;
+            Ok(BitmapLookup::Damaged)
+        }
         decoded => decoded.map(BitmapLookup::Decoded),
     }
 }
