@@ -4,7 +4,7 @@ use crate::{
     vector::{parse_vector_mask, vector_mask_pixel_bounds},
 };
 use layer_core::{MemoryBudget, ProjectLimits, authored::GraphLimits, raster::TILE_SIZE};
-use psd_format::{Header, PsdFile, Rect};
+use psd_format::{Header, PsdFile, Rect, SectionType};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub const DEFAULT_MAX_FILE_BYTES: u64 = 4 * 1024 * 1024 * 1024;
@@ -431,7 +431,7 @@ pub fn preflight_file(
 ) -> Result<(), PsdImportError> {
     check_cancelled(cancelled)?;
     preflight_header(&file.header, limits)?;
-    let layer_count = file.layers().len();
+    let layer_count = file.layers().iter().filter(|layer| layer.section_type() != SectionType::BoundingDivider).count();
     if layer_count > limits.project.layers {
         return Err(PsdImportError::UnsupportedLayerCount {
             count: layer_count,

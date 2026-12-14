@@ -460,3 +460,39 @@ fn a_skipped_layer_keeps_its_clipped_layers_off_the_layer_below() {
         ], "{place}");
     }
 }
+
+#[test]
+fn the_layer_limit_counts_each_layer_and_folder_once() {
+    let ink = TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [200, 30, 30, 255])]));
+    let folder = TestItem::Group { name: "Folder".into(), fields: Vec::new(), children: vec![ink] };
+    let bytes = procreate_file(&doc((16, 16), TestCodec::Lz4, vec![folder]));
+    let (mut limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
+    limits.project.layers = 3;
+    let outcome = import_psd_bytes(&bytes, "Folder.procreate", &limits, &cancel).unwrap();
+    assert!(occurrence(&outcome, "Ink").visible);
+    limits.project.layers = 2;
+    assert!(matches!(import_psd_bytes(&bytes, "Folder.procreate", &limits, &cancel), Err(PsdImportError::UnsupportedLayerCount { max: 2, .. })));
+}
+
+#[test]
+fn an_unusable_tile_size_is_damage_while_a_missing_one_means_256() {
+    let ink = || vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (16, 16), [200, 30, 30, 255])]))];
+    let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
+    let mut zero = doc((16, 16), TestCodec::Lz4, ink());
+    zero.fields = vec![("tileSize", Value::Int(0))];
+    assert!(matches!(import_psd_bytes(&procreate_file(&zero), "Zero.procreate", &limits, &cancel), Err(PsdImportError::Parse(_))));
+    let mut missing = doc((16, 16), TestCodec::Lz4, ink());
+    missing.tile = 256;
+    missing.fields = vec![("tileSize", Value::Uid(0))];
+    let outcome = import(&procreate_file(&missing));
+    assert!(outcome.report.items.is_empty(), "{:?}", outcome.report.items);
+    assert!(occurrence(&outcome, "Ink").visible);
+}
+
+#[test]
+fn an_archive_past_the_reader_limits_is_too_large_rather_than_damaged() {
+    let mut crowded = doc((16, 16), TestCodec::Lz4, Vec::new());
+    crowded.fields = vec![("notes", Value::Array(vec![Value::Int(0); 70_000]))];
+    let (limits, cancel) = (PsdImportLimits::default(), AtomicBool::new(false));
+    assert!(matches!(import_psd_bytes(&procreate_file(&crowded), "Crowded.procreate", &limits, &cancel), Err(PsdImportError::StructureLimitExceeded)));
+}

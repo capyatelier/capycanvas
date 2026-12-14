@@ -5,7 +5,7 @@ use crate::{
     import::SkippedResourceExtras,
     limits::{PsdImportLimits, check_cancelled, effective_memory_budget, preflight_header},
     pixels::decode_saved_composite,
-    plist::{KeyedArchive, KeyedObject},
+    plist::{ArchiveError, KeyedArchive, KeyedObject},
     procreate::{
         ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES, Package, THUMBNAIL_MEMBER, damaged,
         tiles::{Canvas, DecodedLayer, Orientation, Plane, TileEntry, decode_composite, decode_layer, decode_tile, empty_channels},
@@ -41,12 +41,18 @@ fn parse_size(text: &str) -> Option<(u32, u32)> {
 
 fn read_archive(package: &Package, input: &mut (impl Read + Seek)) -> Result<KeyedArchive, PsdImportError> {
     let bytes = package.read_named(input, ARCHIVE_MEMBER, MAX_ARCHIVE_BYTES)?.ok_or(PsdImportError::NotPsd)?;
-    KeyedArchive::read(&bytes, MAX_ARCHIVE_BYTES).map_err(|_| damaged("document"))
+    KeyedArchive::read(&bytes, MAX_ARCHIVE_BYTES).map_err(|error| match error {
+        ArchiveError::LimitExceeded => PsdImportError::StructureLimitExceeded,
+        ArchiveError::Malformed | ArchiveError::UnsupportedVersion => damaged("document"),
+    })
 }
 
 fn canvas_of(root: &KeyedObject<'_>) -> Result<Canvas, PsdImportError> {
     let (width, height) = root.string("size").as_deref().and_then(parse_size).ok_or_else(|| damaged("canvas size"))?;
-    let tile = root.int("tileSize").and_then(|t| u32::try_from(t).ok()).filter(|t| (16..=4096).contains(t)).unwrap_or(DEFAULT_TILE);
+    let tile = match root.raw("tileSize") {
+        None => DEFAULT_TILE,
+        Some(size) => size.as_int().and_then(|t| u32::try_from(t).ok()).filter(|t| (16..=4096).contains(t)).ok_or_else(|| damaged("tile size"))?,
+    };
     let orientation = Orientation::from_archive(
         root.int("orientation").unwrap_or(1),
         root.bool("flippedHorizontally").unwrap_or(false),
@@ -143,23 +149,36 @@ struct Builder<'a, R> {
     package: &'a Package,
     input: &'a mut R,
     canvas: &'a Canvas,
-    limits: &'a PsdImportLimits,
     admission: ClipAdmission,
     records: Vec<LayerRecord>,
     layer_extras: Vec<Vec<ClipLayerExtra>>,
-    layers: usize,
     cancelled: &'a AtomicBool,
 }
 
-impl<R: Read + Seek> Builder<'_, R> {
-    fn push(&mut self, rec: LayerRecord, extras: Vec<ClipLayerExtra>) -> Result<(), PsdImportError> {
-        self.layers += 1;
-        if self.layers > self.limits.project.layers {
-            return Err(PsdImportError::UnsupportedLayerCount { count: self.layers, max: self.limits.project.layers });
+fn is_group(item: &KeyedObject<'_>) -> bool {
+    matches!(item.class_name(), Some("SilicaGroup" | "ValkyrieGroup"))
+}
+
+fn count_nodes(items: &[Option<KeyedObject<'_>>], depth: usize, limits: &PsdImportLimits, mut counted: usize) -> Result<usize, PsdImportError> {
+    if depth > limits.max_nesting_depth {
+        return Err(PsdImportError::Parse(psd_format::PsdError::LimitExceeded("Procreate groups nest too deeply")));
+    }
+    for item in items {
+        counted += 1;
+        if counted > limits.project.layers {
+            return Err(PsdImportError::UnsupportedLayerCount { count: counted, max: limits.project.layers });
         }
+        if let Some(Ok(children)) = item.as_ref().filter(|item| is_group(item)).and_then(|item| item.list("children")) {
+            counted = count_nodes(&children, depth + 1, limits, counted)?;
+        }
+    }
+    Ok(counted)
+}
+
+impl<R: Read + Seek> Builder<'_, R> {
+    fn push(&mut self, rec: LayerRecord, extras: Vec<ClipLayerExtra>) {
         self.records.push(rec);
         self.layer_extras.push(extras);
-        Ok(())
     }
 
     fn decode(&mut self, uuid: &str, plane: Plane) -> Result<DecodedLayer, PsdImportError> {
@@ -172,37 +191,37 @@ impl<R: Read + Seek> Builder<'_, R> {
         decode_layer(canvas, tiles, plane, &mut read, &mut self.admission, self.cancelled)
     }
 
-    fn add_items(&mut self, items: &[Option<KeyedObject<'_>>], depth: usize) -> Result<(), PsdImportError> {
-        if depth > self.limits.max_nesting_depth {
-            return Err(PsdImportError::Parse(psd_format::PsdError::LimitExceeded("Procreate groups nest too deeply")));
-        }
+    fn add_items(&mut self, items: &[Option<KeyedObject<'_>>]) -> Result<(), PsdImportError> {
         for item in items.iter().rev() {
             check_cancelled(self.cancelled)?;
             match item {
-                None => self.add_unreadable("", false)?,
-                Some(item) if matches!(item.class_name(), Some("SilicaGroup" | "ValkyrieGroup")) => self.add_group(item, depth)?,
+                None => self.add_unreadable("", false),
+                Some(item) if is_group(item) => self.add_group(item)?,
                 Some(item) => self.add_layer(item)?,
             }
         }
         Ok(())
     }
 
-    fn add_unreadable(&mut self, name: &str, hidden: bool) -> Result<(), PsdImportError> {
+    fn add_unreadable(&mut self, name: &str, hidden: bool) {
         let mut flags = LayerFlags(0);
         flags.set_hidden(hidden);
-        self.push(record(name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, Vec::new()), vec![ClipLayerExtra::DamagedLayer])
+        self.push(record(name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 255, flags, Vec::new()), vec![ClipLayerExtra::DamagedLayer]);
     }
 
-    fn add_group(&mut self, item: &KeyedObject<'_>, depth: usize) -> Result<(), PsdImportError> {
+    fn add_group(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
         let name = item.string("name").unwrap_or_default();
         let hidden = item.bool("isHidden").unwrap_or(false);
         let children = match item.list("children") {
-            Some(Err(_)) => return self.add_unreadable(&name, hidden),
+            Some(Err(_)) => {
+                self.add_unreadable(&name, hidden);
+                return Ok(());
+            }
             listed => listed.and_then(Result::ok).unwrap_or_default(),
         };
         let divider = record("</Layer set>", Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, 0, LayerFlags(LayerFlags::HIDDEN), vec![section_block(SectionType::BoundingDivider, BlendMode::Normal)]);
-        self.push(divider, Vec::new())?;
-        self.add_items(&children, depth + 1)?;
+        self.push(divider, Vec::new());
+        self.add_items(&children)?;
         let mut flags = LayerFlags(0);
         flags.set_hidden(hidden);
         let kind = if item.bool("isCollapsed").unwrap_or(false) { SectionType::ClosedFolder } else { SectionType::OpenFolder };
@@ -210,7 +229,8 @@ impl<R: Read + Seek> Builder<'_, R> {
         let mut rec = record(&name, Rect::default(), empty_channels(Plane::Color), BlendMode::Normal, opacity_byte(item.real("opacity")), flags,
             vec![section_block(kind, BlendMode::Normal), TaggedBlock::new(*b"lspf", lspf.to_be_bytes().to_vec())]);
         rec.clipping = u8::from(item.bool("isClipped").unwrap_or(false));
-        self.push(rec, Vec::new())
+        self.push(rec, Vec::new());
+        Ok(())
     }
 
     fn add_layer(&mut self, item: &KeyedObject<'_>) -> Result<(), PsdImportError> {
@@ -219,7 +239,10 @@ impl<R: Read + Seek> Builder<'_, R> {
             .or_else(|| text.as_ref().and_then(|t| t.object("attributedString")).and_then(|s| s.string("NSString")))
             .unwrap_or_default();
         let hidden = item.bool("hidden").unwrap_or(false);
-        let Some(uuid) = item.string("UUID") else { return self.add_unreadable(&name, hidden) };
+        let Some(uuid) = item.string("UUID") else {
+            self.add_unreadable(&name, hidden);
+            return Ok(());
+        };
         let mut extras = Vec::new();
         let decoded = self.decode(&uuid, Plane::Color)?;
         match (decoded.damaged_tiles, decoded.intact_tiles) {
@@ -250,7 +273,8 @@ impl<R: Read + Seek> Builder<'_, R> {
         let mut rec = record(&name, decoded.rect, channels, map_blend(item), opacity_byte(item.real("opacity")), flags, blocks);
         rec.clipping = u8::from(item.bool("clipped").unwrap_or(false));
         rec.mask = mask;
-        self.push(rec, extras)
+        self.push(rec, extras);
+        Ok(())
     }
 }
 
@@ -301,15 +325,15 @@ pub fn build_psd_from_procreate(package: &Package, input: &mut (impl Read + Seek
     preflight_header(&rgb_header(width, height, 4), limits)?;
     let paint = paint_profile(&root)?;
     let tree = layer_tree(&root);
-    let listed = tree.as_ref().map_or(0, Vec::len);
+    let nodes = tree.as_deref().map_or(Ok(0), |items| count_nodes(items, 0, limits, 1))?;
 
     let mut builder = Builder {
-        package, input, canvas: &canvas, limits, admission: ClipAdmission::new(budget),
-        records: Vec::with_capacity(listed + 1), layer_extras: Vec::with_capacity(listed + 1), layers: 0, cancelled,
+        package, input, canvas: &canvas, admission: ClipAdmission::new(budget),
+        records: Vec::with_capacity(nodes), layer_extras: Vec::with_capacity(nodes), cancelled,
     };
     if let Some(items) = &tree {
-        builder.push(background_record(&root), Vec::new())?;
-        builder.add_items(items, 0)?;
+        builder.push(background_record(&root), Vec::new());
+        builder.add_items(items)?;
     }
 
     let extras = SkippedResourceExtras {

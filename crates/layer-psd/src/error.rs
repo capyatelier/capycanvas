@@ -12,6 +12,8 @@ pub enum PsdImportError {
     UnsupportedDimension { width: u32, height: u32, max: u32 },
     #[error("Document has {count} layers, exceeding the {max} layer limit")]
     UnsupportedLayerCount { count: usize, max: usize },
+    #[error("Document structure exceeds the import limits")]
+    StructureLimitExceeded,
     #[error("Unsupported bit depth: {0}-bit")]
     UnsupportedDepth(u16),
     #[error("Unsupported color mode: {0}")]

@@ -28,7 +28,8 @@ pub fn encode_psd_import_error(err: &layer_psd::PsdImportError, place: bool) -> 
         layer_psd::PsdImportError::NoMergedImage if place => PSD_ERROR_PLACE_NO_IMAGE.into(),
         layer_psd::PsdImportError::MemoryLimitExceeded { .. }
         | layer_psd::PsdImportError::UnsupportedDimension { .. }
-        | layer_psd::PsdImportError::UnsupportedLayerCount { .. } => PSD_ERROR_TOO_LARGE.into(),
+        | layer_psd::PsdImportError::UnsupportedLayerCount { .. }
+        | layer_psd::PsdImportError::StructureLimitExceeded => PSD_ERROR_TOO_LARGE.into(),
         layer_psd::PsdImportError::StorageUnavailable => {
             layer_core::package::storage_budget::STORAGE_UNAVAILABLE.into()
         }
