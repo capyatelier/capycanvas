@@ -770,11 +770,14 @@ impl HostRequests {
             (Some(Parked::Package { view, original, batch, job, .. }), D::Package(action @ (P::CopyOriginal | P::ExportPreview))) => {
                 let summary = view.summary(session.localization());
                 let (title, name, extension) = if action == P::ExportPreview { (summary.export_preview, "Preview.png", "png") } else { (summary.copy_original, "Copy.capy", "capy") };
+                let stem = Some(layer_ui::gallery::capy_file_stem(original.name())).filter(|stem| !stem.is_empty());
+                let download = self.platform.download_target(&stem.map_or_else(|| name.to_owned(), |stem| format!("{stem}.{extension}")));
+                self.parked.insert(id, Parked::Package { view, original, batch, job, saving: Some(action) });
+                if let Some(download) = download { return Ok(self.save_package(id, session, Ok(FileChoice::Selected(vec![download])))?.regions); }
                 let request = FileChooserRequest { mode: FileChooserMode::Save { name: name.into() }, title: title.clone(),
                     accept_label: session.localization().text(layer_ui::MessageId::COMMON_SAVE), filters: vec![FileFilter { name: title, extensions: vec![extension] }],
                     folder: document_folder(session) };
                 let chooser = Chooser { request, folder: Some(if action == P::ExportPreview { ChooserFolder::Export } else { ChooserFolder::Save }) };
-                self.parked.insert(id, Parked::Package { view, original, batch, job, saving: Some(action) });
                 self.running.insert(id, CaptureControl::default());
                 self.choose(id, chooser);
                 Ok(0)

@@ -422,8 +422,12 @@ async fn pick(request: FileChooserRequest) -> Result<FileChoice, ServiceError> {
                 Err(error) => refusal(error),
             }
         }
-        FileChooserMode::Save { name } => Ok(FileChoice::Selected(vec![WebFile::handle(name, Some(0), Some(Arc::from([])), None, None)])),
+        FileChooserMode::Save { name } => Ok(FileChoice::Selected(vec![download_target(name)])),
     }
+}
+
+pub(crate) fn download_target(name: String) -> FileHandle {
+    WebFile::handle(name, Some(0), Some(Arc::from([])), None, None)
 }
 
 async fn input_files(accept: &str, multiple: bool) -> Result<FileChoice, ServiceError> {

@@ -6870,6 +6870,80 @@ mod tests {
     }
 
     #[test]
+    fn view_only_copies_download_without_a_picker_where_the_platform_downloads() {
+        use ctk_runtime::services::*;
+        use layer_ui::{ImportPromptAction, ImportPromptView, PackageAction};
+        type Downloads = Arc<Mutex<Vec<(String, Vec<u8>)>>>;
+        struct Download { name: String, downloads: Downloads }
+        impl PlatformFile for Download {
+            fn name(&self) -> &str { &self.name }
+            fn uri(&self) -> &str { &self.name }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> { Err(std::io::ErrorKind::Unsupported.into()) }
+            fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> { Err(std::io::ErrorKind::Unsupported.into()) }
+            fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+                self.downloads.lock().unwrap().push((self.name.clone(), bytes));
+                done(Ok(()));
+            }
+        }
+        struct Browser { chooser: ctk_headless::HeadlessServices, downloads: Downloads }
+        impl PlatformServices for Browser {
+            fn choose_files(&self, request: FileChooserRequest, done: Completion<FileChoice>) -> Pending { self.chooser.choose_files(request, done) }
+            fn download_target(&self, name: &str) -> Option<FileHandle> { Some(FileHandle::new(Download { name: name.into(), downloads: Arc::clone(&self.downloads) })) }
+            fn clipboard_kinds(&self, _: ClipboardSource) -> DataKinds { unreachable!() }
+            fn read_clipboard(&self, _: ClipboardSource, _: DataKinds, _: Completion<Option<DataPayload>>) -> Pending { unreachable!() }
+            fn write_clipboard(&self, _: ClipboardSource, _: DataPayload, _: Completion<()>) { unreachable!() }
+            fn system_settings(&self) -> &SystemSettingsSource { self.chooser.system_settings() }
+        }
+        let dir = std::env::temp_dir().join(format!("capy-view-only-download-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+        let (localization, cancelled) = (Localizer::shared(UiLanguage::English), AtomicBool::new(false));
+        let capture = layer_core::Editor::new(layer_ui::new_drawing(8, 8, &localization).unwrap()).capture(1, Default::default()).unwrap();
+        let context = capture.artwork.outputs.get(capture.artwork.default_output).unwrap().context.clone();
+        let captured = layer_core::package::codec::CapturedPreview { checkpoint: capture.checkpoint, context,
+            preview: layer_core::package::preview::Preview::from_rgba([1, 1], Arc::from([16, 32, 48, 255])).unwrap() };
+        let mut drawing = Vec::new();
+        layer_core::package::codec::PreparedPackage::prepare(&capture, Some(captured), &cancelled).unwrap().write(&mut drawing, &cancelled).unwrap();
+        use layer_core::package::archive::{Directory, InputMember, crc32, write_archive};
+        let directory = Directory::read(&mut std::io::Cursor::new(&drawing), 64, 1 << 20).unwrap();
+        let mut members: Vec<_> = directory.members.iter().map(|member| (member.name.clone(),
+            directory.read_member(&mut std::io::Cursor::new(&drawing), member, 1 << 26).unwrap())).collect();
+        let manifest = &mut members.iter_mut().find(|(name, _)| name == "manifest.json").unwrap().1;
+        let mut json: serde_json::Value = serde_json::from_slice(manifest).unwrap();
+        json["objects"].as_array_mut().unwrap().iter_mut().find(|record| record["type"] == "capy.occurrence/3").unwrap()["data"]["example_future"] = true.into();
+        *manifest = serde_json::to_vec(&json).unwrap();
+        let mut inputs: Vec<_> = members.iter().map(|(name, data)| (name.as_str(), std::io::Cursor::new(data.as_slice()))).collect();
+        let mut inputs: Vec<_> = inputs.iter_mut().map(|(name, input)| InputMember { name, length: input.get_ref().len() as u64, crc32: crc32(input.get_ref()), input }).collect();
+        let mut original = Vec::new();
+        write_archive(&mut original, &mut inputs, 1 << 26).unwrap();
+        let path = dir.join("Harbour.capy");
+        std::fs::write(&path, &original).unwrap();
+        let Ok(Opened::Package(view, _)) = read_open(FileHandle::local(path.clone()), layer_host::photo_reader::local, Default::default(),
+            &localization, &cancelled, true) else { panic!("a view-only package") };
+        let mut preview = Vec::new();
+        view.export_preview(&mut preview, &cancelled).unwrap();
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(path)]));
+        let downloads = Downloads::default();
+        let platform = Browser { chooser: chooser.clone(), downloads: Arc::clone(&downloads) };
+        let mut owner = super::fixture::OwnerFixture::with_platform([1200, 800], None, Arc::new(platform));
+        owner.turn();
+        owner.dispatch(UiAction::Invoke { command: layer_ui::CommandId::OpenDocument });
+        let prompt = |owner: &super::fixture::OwnerFixture| owner.session().import_prompt().filter(|prompt| matches!(prompt, ImportPromptView::Package { .. })).map(|prompt| prompt.id());
+        assert!(settle_until(&mut owner, |owner| prompt(owner).is_some()), "the view-only package opens");
+        for (count, action) in [(1, PackageAction::CopyOriginal), (2, PackageAction::ExportPreview)] {
+            owner.dispatch(UiAction::ImportPrompt { id: prompt(&owner).unwrap(), action: ImportPromptAction::Package { action } });
+            assert!(settle_until(&mut owner, |owner| prompt(owner).is_some() && (downloads.lock().unwrap().len() == count || chooser.chooser_requests().len() > 1)), "{action:?} settles");
+        }
+        assert_eq!(chooser.chooser_requests().len(), 1, "only Open shows a picker");
+        assert_eq!(*downloads.lock().unwrap(), [("Harbour.capy".to_owned(), original), ("Harbour.png".to_owned(), preview)]);
+        assert_eq!(owner.host_error(), None);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn pen_pointer_input_routes_navigation_and_region_tools() {
         let localization = Localizer::shared(UiLanguage::English);
         let mut session = UiSession::blank_localized(

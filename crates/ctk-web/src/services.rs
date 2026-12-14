@@ -162,6 +162,8 @@ impl PlatformServices for WebServices {
         ctk_runtime::services::ServiceCapabilities { share_files, folder_picker, ..Default::default() }
     }
 
+    fn download_target(&self, name: &str) -> Option<ctk_runtime::services::FileHandle> { Some(crate::files::download_target(name.to_owned())) }
+
     fn share_files(&self, files: Vec<ctk_runtime::services::FileHandle>, done: Completion<()>) {
         crate::files::share(files, done);
     }
