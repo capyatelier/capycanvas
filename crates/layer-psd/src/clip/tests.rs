@@ -14,7 +14,7 @@ use crate::{
 };
 use layer_core::{
     EffectValue, LayerBlend,
-    authored::{OccurrenceContent, vector::{Cap, snap}},
+    authored::{Attachment, OccurrenceContent, vector::{Cap, snap}},
     package::storage_budget::{RESERVE_HEADROOM, StorageBudget, StorageFacts},
     raster::{RasterPlane, TILE_SIZE, TileKey},
 };
@@ -1711,6 +1711,38 @@ fn a_comic_frame_folder_keeps_its_frame_line_above_its_masked_panel() {
     assert_eq!(sample_mask_u8(doc, panel, 7, 0), 0);
     let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref())).collect();
     assert_eq!(items, [(ReportKind::FrameAsPixels, Some("Panel")), (ReportKind::FrameWithoutPixels, Some("Broken Panel"))]);
+}
+
+#[test]
+fn a_lost_frame_line_keeps_its_panel_as_the_base_of_clipped_layers_above() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(256, 256, 72.0);
+    b.add_raster(12, 256, 256, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    b.add_raster(13, 256, 256, &[Some(compress_rgba_tile([200, 100, 50, 255]))], false, false);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut panel = TestLayer::base(2, "Panel");
+    panel.folder = 1;
+    panel.first_child = 3;
+    panel.frame_mipmap = 999;
+    panel.next = 4;
+    let mut art = TestLayer::base(3, "Art");
+    art.render_mipmap = 12;
+    let mut shade = TestLayer::base(4, "Shade");
+    shade.render_mipmap = 13;
+    shade.clip = 1;
+    b.layers = vec![root, panel, art, shade];
+
+    let outcome = import_psd_bytes(&b.build(), "page.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let root = doc.artwork.stacks.get(doc.composition().result).unwrap();
+    let entries: Vec<_> = root.entries.iter().map(|&h| doc.artwork.occurrences.get(h).unwrap()).collect();
+    assert_eq!(entries.iter().map(|occ| occ.name.to_string()).collect::<Vec<_>>(), ["Shade", "Panel"]);
+    assert_eq!((entries[0].attachment, entries[0].visible), (Attachment::Clip, true));
+    let panel_id = doc.artwork.occurrences.iter().find_map(|(h, id, _)| (h == root.entries[1]).then_some(id)).unwrap();
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref(), i.occurrence_id)).collect();
+    assert_eq!(items, [(ReportKind::FrameWithoutPixels, Some("Panel"), Some(panel_id))]);
 }
 
 #[test]

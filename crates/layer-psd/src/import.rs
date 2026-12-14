@@ -1915,7 +1915,6 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::DamagedLayer => Some(ReportKind::DamagedLayerSkipped),
                     ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                     ClipLayerExtra::VectorWithoutPixels => Some(ReportKind::VectorWithoutPixels),
-                    ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
                     ClipLayerExtra::ThreeDWithoutPixels => Some(ReportKind::ThreeDWithoutPixels),
                     ClipLayerExtra::TransformedWithoutPixels => Some(ReportKind::TransformedWithoutPixels),
                     ClipLayerExtra::UnsupportedAdjustment(label) => {
@@ -1927,6 +1926,7 @@ impl TreeBuildContext<'_> {
                     | ClipLayerExtra::Border { .. }
                     | ClipLayerExtra::DamagedMask
                     | ClipLayerExtra::DamagedAreas
+                    | ClipLayerExtra::FrameWithoutPixels
                     | ClipLayerExtra::Draft
                     | ClipLayerExtra::Strokes(_) => None,
                 };
@@ -2680,6 +2680,7 @@ impl TreeBuildContext<'_> {
                 ClipLayerExtra::DamagedAreas => Some(ReportKind::DamagedLayerAreasCleared),
                 ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 ClipLayerExtra::Draft => Some(ReportKind::DraftLayerShown),
+                ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
                 _ => None,
             };
             if let Some(kind) = kind {

@@ -1024,12 +1024,13 @@ pub fn build_psd_from_clip(source: &dyn ReadAt, index: &ClipIndex, limits: &PsdI
             OrderedEntry::FolderEnd(id) | OrderedEntry::Leaf(id) => {
                 let is_folder = matches!(entry, OrderedEntry::FolderEnd(_));
                 if let Some(layer) = meta.layers.get(&id) {
-                    let (rec, extras) = build_layer_record(layer, is_folder, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)?;
+                    let (rec, mut extras) = build_layer_record(layer, is_folder, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)?;
+                    let frame_line = build_frame_line_record(layer, &mut extras, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)?;
                     records.push(rec);
                     layer_extras.push(extras);
-                    if let Some((rec, extras)) = build_frame_line_record(layer, &meta, index, source, Version::Psb, max_dim, &mut admission, cancelled)? {
+                    if let Some(rec) = frame_line {
                         records.push(rec);
-                        layer_extras.push(extras);
+                        layer_extras.push(Vec::new());
                     }
                 }
             }
@@ -1222,25 +1223,25 @@ fn clip_opacity(layer: &ClipLayer) -> u8 {
 
 #[allow(clippy::too_many_arguments)]
 fn build_frame_line_record(
-    layer: &ClipLayer, meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt,
+    layer: &ClipLayer, panel_extras: &mut Vec<ClipLayerExtra>, meta: &ClipMetadata, index: &ClipIndex, source: &dyn ReadAt,
     version: Version, max_dim: u32, admission: &mut ClipAdmission, cancelled: &AtomicBool,
-) -> Result<Option<(LayerRecord, Vec<ClipLayerExtra>)>, PsdImportError> {
-    let (rect, channels, extras) = match resolve_and_decode_bitmap(meta, index, source, layer.frame_mipmap, false, false, None, version, max_dim, admission, cancelled)? {
-        BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => (placed_rect(&bmp, layer.offset_x, layer.offset_y), bmp.channels, Vec::new()),
+) -> Result<Option<LayerRecord>, PsdImportError> {
+    let (rect, channels) = match resolve_and_decode_bitmap(meta, index, source, layer.frame_mipmap, false, false, None, version, max_dim, admission, cancelled)? {
+        BitmapLookup::Decoded(bmp) if bmp.width > 0 && bmp.height > 0 => (placed_rect(&bmp, layer.offset_x, layer.offset_y), bmp.channels),
         BitmapLookup::Absent | BitmapLookup::Decoded(_) => return Ok(None),
-        BitmapLookup::Uncached | BitmapLookup::Damaged | BitmapLookup::Unreadable => (Rect::default(), blank_channels(), vec![ClipLayerExtra::FrameWithoutPixels]),
+        BitmapLookup::Uncached | BitmapLookup::Damaged | BitmapLookup::Unreadable => {
+            panel_extras.push(ClipLayerExtra::FrameWithoutPixels);
+            return Ok(None);
+        }
     };
     let mut flags = LayerFlags(0);
     flags.set_hidden(!is_visible(layer));
-    Ok(Some((
-        LayerRecord {
-            rect, channels, blend_mode: BlendMode::Normal, opacity: clip_opacity(layer), clipping: 0, flags, filler: 0, mask: MaskData::None,
-            blending_ranges: BlendingRanges::full(4), name: psd_format::resources::encode_legacy_name(&layer.name),
-            blocks: vec![TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)), TaggedBlock::new(*b"frgb", Vec::new())],
-            extra_trailing: Vec::new(),
-        },
-        extras,
-    )))
+    Ok(Some(LayerRecord {
+        rect, channels, blend_mode: BlendMode::Normal, opacity: clip_opacity(layer), clipping: 0, flags, filler: 0, mask: MaskData::None,
+        blending_ranges: BlendingRanges::full(4), name: psd_format::resources::encode_legacy_name(&layer.name),
+        blocks: vec![TaggedBlock::new(*b"luni", utf16be_prefixed(&layer.name)), TaggedBlock::new(*b"frgb", Vec::new())],
+        extra_trailing: Vec::new(),
+    }))
 }
 
 #[allow(clippy::too_many_arguments)]
