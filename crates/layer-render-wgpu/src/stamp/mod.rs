@@ -773,8 +773,8 @@ fn expand_wet_dabs(style: &DabStyle, slice: &[Dab], last_dab: &mut Option<Dab>) 
     out
 }
 
-pub(crate) fn wet_variant(is_f32: bool, two_color: bool) -> usize {
-    usize::from(is_f32) + 2 * usize::from(two_color)
+pub(crate) fn wet_variant(is_f32: bool, style: &DabStyle) -> usize {
+    usize::from(is_f32) + 2 * usize::from(wet_second(style).is_some()) + 4 * usize::from(style.wet_mix.mix_space == layer_core::ColorMixSpace::Paint)
 }
 
 pub(crate) fn wet_second(style: &DabStyle) -> Option<(&layer_core::BrushSecondTip, [f32; 4])> {
@@ -1122,7 +1122,7 @@ pub(crate) struct StampPacketRequirements {
     pub promote: bool,
     pub promote_reduced: bool,
     pub copy_slots: bool,
-    pub wet: [bool; 4],
+    pub wet: [bool; 8],
     pub wet_blur: bool,
 }
 
@@ -1770,7 +1770,7 @@ impl StampEngine {
             }
         };
         let mark_wet_mode = |reqs: &mut StampPacketRequirements, mode: StorageMode, style: &DabStyle| {
-            reqs.wet[wet_variant(mode == StorageMode::ColorF32, wet_second(style).is_some())] = true;
+            reqs.wet[wet_variant(mode == StorageMode::ColorF32, style)] = true;
             reqs.wet_blur |= style.wet_mix.blur > 0.0;
             reqs.copy_slots = true;
         };
@@ -4337,7 +4337,7 @@ impl WgpuRasterizer {
         binned: &BinnedBatch,
         deposit_dabs: &WetDepositDabs,
     ) {
-        let wet_idx = wet_variant(is_f32, second.is_some());
+        let wet_idx = wet_variant(is_f32, style);
         let (second_view, second_lod) = second.map_or((tip_view, 0.0), |(view, lod)| (view, *lod));
         let deposit_dabs = &WetDepositDabs { second_lod: [second_lod, 0.0, 0.0, 0.0], ..*deposit_dabs };
         let blur = style.wet_mix.blur.clamp(0.0, 1.0);
@@ -4395,8 +4395,8 @@ impl WgpuRasterizer {
         run1(encoder, "stamp wet pickup", &self.pipelines.stamp.wet_pickup[wet_idx], 1);
         if blur > 0.0 {
             let k = pickup_dabs.len() as u32;
-            run1(encoder, "stamp wet blur h", &self.pipelines.stamp.wet_blur_h, k);
-            run1(encoder, "stamp wet blur v", &self.pipelines.stamp.wet_blur_v, k);
+            run1(encoder, "stamp wet blur h", &self.pipelines.stamp.wet_blur_h[wet_idx >> 2], k);
+            run1(encoder, "stamp wet blur v", &self.pipelines.stamp.wet_blur_v[wet_idx >> 2], k);
         }
         let mut accum_flags = 0u32;
         if binned.has_grain { accum_flags |= FLAG_HAS_GRAIN; }
@@ -5367,7 +5367,7 @@ impl WgpuRasterizer {
         let ready = self
             .pipelines
             .stamp
-            .wet_pipelines(false, needs_blur, wet_second(&request.style).is_some())
+            .wet_pipelines(wet_variant(false, &request.style), needs_blur)
             .cloned()
             .collect::<Vec<_>>()
             .into_iter()

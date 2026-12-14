@@ -304,7 +304,7 @@ impl Needs {
                     crate::stamp::pool::StorageMode::ColorHdr16
                 };
                 self.compute.extend(r.pipelines.stamp.mode_pipelines(mode, include_half, false).cloned());
-                self.compute.extend(r.pipelines.stamp.wet_pipelines(wet_f32, style.wet_mix.blur > 0.0, crate::stamp::wet_second(style).is_some()).cloned());
+                self.compute.extend(r.pipelines.stamp.wet_pipelines(crate::stamp::wet_variant(wet_f32, style), style.wet_mix.blur > 0.0).cloned());
                 self.compute.push(r.pipelines.stamp.copy_slots.clone());
                 return;
             }

@@ -724,8 +724,13 @@ pipeline is specialized for it:
 - **Linear light** mixes linear document RGB.
 - **Classic** mixes values encoded with the document's own transfer curve
   (`sdr_encode` and `sdr_decode` in `sdr_color.wgsl`), as Clip Studio Paint does.
-- **Paint** mixes 8-band reflectance spectra upsampled from linear sRGB via
-  two-constant Kubelka-Munk (`paint_mix.wgsl`, `layer_core::color::paint_mix`).
+- **Paint** mixes 8-band reflectance spectra with single-constant
+  Kubelka-Munk, weighting each color by its luminance and the square of its
+  share, and carries what the spectra can't reflect alongside so either end and
+  extended RGB come back exactly (`paint_mix.wgsl`, `layer_core::color::paint_mix`).
+  The bands are averages of the Spectral.js base spectra;
+  `tools/color/paint_mix_bands.py` regenerates them. Paint blenders, averaged
+  pickup and wet-stamp top-ups average in the same spectra.
 
 A mix at either endpoint returns that operand exactly in every space.
 

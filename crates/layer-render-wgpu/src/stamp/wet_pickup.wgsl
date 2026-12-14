@@ -158,15 +158,30 @@ fn blur_axis(id: vec3<u32>, horiz: bool) -> Blurred {
     let src_slot = select(id.z + 4u, id.z, horiz);
     var sum = vec4<f32>(0.0);
     var wsum = 0.0;
+    var lo = vec4<f32>(0.0);
+    var hi = vec4<f32>(0.0);
+    var residual = vec4<f32>(0.0);
     for (var j = -rad; j <= rad; j += 1) {
         let sx = select(id.x, u32(clamp(i32(id.x) + j, 0, 63)), horiz);
         let sy = select(u32(clamp(i32(id.y) + j, 0, 63)), id.y, horiz);
         let raw = load_raw(src_slot, sx, sy);
         let w = select(0.0, exp(-f32(j * j) * inv2s2), res_held(raw));
-        sum += unpack_res(raw) * w;
+        let paint = unpack_res(raw);
+        sum += paint * w;
         wsum += w;
+        if PIGMENT && w > 0.0 && working_has_color(paint.a) {
+            let sp = paint_working_to_ks(paint.rgb / paint.a);
+            let share = w * paint.a;
+            let k = share * share * sp.strength;
+            lo += sp.lo * k;
+            hi += sp.hi * k;
+            residual += vec4<f32>(sp.residual * k, k);
+        }
     }
-    return Blurred(select(vec4<f32>(0.0), sum / wsum, wsum > 0.0), wsum > 0.0);
+    if wsum <= 0.0 { return Blurred(vec4<f32>(0.0), false); }
+    let average = sum / wsum;
+    if !PIGMENT || residual.w <= 0.0 { return Blurred(average, true); }
+    return Blurred(vec4<f32>(paint_ks_to_working(lo / residual.w, hi / residual.w, residual.xyz / residual.w) * average.a, average.a), true);
 }
 
 @compute @workgroup_size(8, 8)

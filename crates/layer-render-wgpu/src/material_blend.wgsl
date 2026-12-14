@@ -182,47 +182,58 @@ fn blend_sample(point: vec2<f32>) -> vec4<f32> {
     return mix_space_tap(canvas_sample(point)) * brush_selection_at(point);
 }
 
+struct PaintAverage {
+    lo: vec4<f32>,
+    hi: vec4<f32>,
+    residual: vec3<f32>,
+    weight: f32,
+    premultiplied: vec4<f32>,
+    factors: f32,
+    first: vec3<f32>,
+    colors: u32,
+}
+
+fn paint_average_add(average: ptr<function, PaintAverage>, tap: vec4<f32>, factor: f32) {
+    (*average).premultiplied += tap * factor;
+    (*average).factors += factor;
+    if factor <= 0.0 || !working_has_color(tap.a) { return; }
+    let c = working_unassociate(tap);
+    if (*average).colors == 0u {
+        (*average).first = c;
+        (*average).colors = 1u;
+    } else if any(abs(c - (*average).first) > vec3<f32>(1e-4)) {
+        (*average).colors = 2u;
+    }
+    let sp = paint_working_to_ks(c);
+    let f = factor * tap.a;
+    let w = f * f * sp.strength;
+    (*average).lo += sp.lo * w;
+    (*average).hi += sp.hi * w;
+    (*average).residual += sp.residual * w;
+    (*average).weight += w;
+}
+
+fn paint_average_field(average: PaintAverage) -> vec4<f32> {
+    let field = average.premultiplied / max(average.factors, 1e-6);
+    if average.colors != 2u || !working_has_color(average.weight) || !working_has_color(field.a) { return field; }
+    let inv = 1.0 / average.weight;
+    return vec4<f32>(paint_ks_to_working(average.lo * inv, average.hi * inv, average.residual * inv) * field.a, field.a);
+}
+
+fn paint_average() -> PaintAverage {
+    return PaintAverage(vec4<f32>(0.0), vec4<f32>(0.0), vec3<f32>(0.0), 0.0, vec4<f32>(0.0), 0.0, vec3<f32>(0.0), 0u);
+}
+
 fn disc_paint(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
-    var ks0 = vec4<f32>(0.0);
-    var ks1 = vec4<f32>(0.0);
-    var sw = 0.0;
-    var alpha = 0.0;
-    var linear_rgb = vec3<f32>(0.0);
-    var first = vec3<f32>(0.0);
-    var has_first = false;
-    var uniform_rgb = true;
+    var average = paint_average();
     for (var index = 0u; index < count; index += 1u) {
-        let p = center + vogel(index, count, rotation) * radius;
-        let sel = brush_selection_at(p);
-        let tap = canvas_load(p);
-        let a = tap.a * sel;
-        alpha += a;
-        if working_has_color(a) {
-            let c = working_unassociate(tap);
-            linear_rgb += c * a;
-            if !has_first {
-                first = c;
-                has_first = true;
-            } else if any(abs(c - first) > vec3<f32>(1e-4)) {
-                uniform_rgb = false;
-            }
-            let sp = paint_working_to_ks(c);
-            let w = a * sp.scatter;
-            ks0 += sp.lo * w;
-            ks1 += sp.hi * w;
-            sw += w;
-        }
+        paint_average_add(&average, blend_tap(center + vogel(index, count, rotation) * radius), 1.0);
     }
-    let avg_a = alpha / f32(count);
-    if !working_has_color(sw) || !working_has_color(avg_a) {
-        return vec4<f32>(0.0);
-    }
-    let rgb = select(paint_ks_to_working(ks0 / sw, ks1 / sw), linear_rgb / alpha, uniform_rgb);
-    return vec4<f32>(rgb * avg_a, avg_a);
+    return paint_average_field(average);
 }
 
 fn disc(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
-    if u32(style.render_mode.z) == MIX_PAINT {
+    if PIGMENT {
         return disc_paint(center, radius, count, rotation);
     }
     var sum = vec4<f32>(0.0);
@@ -356,6 +367,7 @@ fn painterly_field(contact: BlendContact, world: vec2<f32>) -> vec4<f32> {
     let v = vec2<f32>(-contact.direction.y, contact.direction.x) * radius / sqrt(stretch);
     let rotation = (gradient_noise(world) - 0.5) * 0.4;
     var best = vec4<f32>(0.0);
+    var best_heading = rotation;
     var lowest = 0.0;
     for (var sector = 0u; sector < 8u; sector += 1u) {
         let heading = f32(sector) * 0.7853982 + rotation;
@@ -372,9 +384,16 @@ fn painterly_field(contact: BlendContact, world: vec2<f32>) -> vec4<f32> {
         if sector == 0u || variance < lowest {
             lowest = variance;
             best = sum;
+            best_heading = heading;
         }
     }
-    return best / 3.0;
+    if !PIGMENT { return best / 3.0; }
+    var average = paint_average();
+    for (var side = -1.0; side < 1.5; side += 1.0) {
+        let angle = best_heading + side * 0.3;
+        paint_average_add(&average, blend_tap(contact.trace + (u * cos(angle) + v * sin(angle)) * (0.9 - 0.45 * abs(side))), 1.0);
+    }
+    return paint_average_field(average);
 }
 
 fn crystal_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
@@ -444,6 +463,9 @@ fn comb_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
     let stop = mix(0.45, 0.15, min(blender_character(), 1.0));
     var sum = origin;
     var weights = 1.0;
+    let pigment = PIGMENT;
+    var average = paint_average();
+    if pigment { paint_average_add(&average, origin, 1.0); }
     for (var side = 0u; side < 2u; side += 1u) {
         var heading = select(-start.tangent, start.tangent, side == 0u);
         var position = world + heading * stride * jitter;
@@ -459,9 +481,23 @@ fn comb_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
             let weight = 1.0 - f32(index) / 7.0;
             sum += sample * weight;
             weights += weight;
+            if pigment { paint_average_add(&average, sample, weight); }
         }
     }
-    return mix(origin, sum / weights, fade);
+    if !pigment { return mix(origin, sum / weights, fade); }
+    var combed = paint_average();
+    paint_average_add(&combed, origin, 1.0 - fade);
+    paint_average_add(&combed, paint_average_field(average), fade);
+    return paint_average_field(combed);
+}
+
+fn bristle_blend(near: vec4<f32>, far: vec4<f32>, trace: vec4<f32>) -> vec4<f32> {
+    if !PIGMENT { return (near + far + trace) / 3.0; }
+    var average = paint_average();
+    paint_average_add(&average, near, 1.0);
+    paint_average_add(&average, far, 1.0);
+    paint_average_add(&average, trace, 1.0);
+    return paint_average_field(average);
 }
 
 fn bristle_lane(world: vec2<f32>, contact: BlendContact) -> f32 {
@@ -482,8 +518,8 @@ fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> B
         }
         case BLEND_BRISTLE: {
             let width = vec2<f32>(-contact.direction.y, contact.direction.x) * radius;
-            let field = (blend_tap(contact.trace - width * random) + blend_tap(contact.trace + width * (1.0 - random))
-                + blend_sample(contact.trace)) / 3.0;
+            let field = bristle_blend(blend_tap(contact.trace - width * random), blend_tap(contact.trace + width * (1.0 - random)),
+                blend_sample(contact.trace));
             return Blended(field, amount * (1.0 - 0.6 * bristle_lane(world, contact)));
         }
         case BLEND_GRAINY: {
@@ -522,7 +558,7 @@ fn blended_paint(original: vec4<f32>, paint: vec4<f32>, influence: f32) -> vec4<
     let dragged = paint.rgb / paint.a;
     let alpha = clamp(original.a + max(paint.a - original.a, 0.0) * influence, 0.0, 1.0);
     let share = working_ratio(influence * min(paint.a, 1.0), alpha);
-    if u32(style.render_mode.z) == MIX_PAINT {
+    if PIGMENT {
         let color = select(dragged, mix_color(working_unassociate(original), dragged, share), working_has_color(original.a));
         return vec4<f32>(color * alpha, alpha);
     }

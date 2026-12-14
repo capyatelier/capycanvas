@@ -71,7 +71,7 @@ fn destination(start: Start) -> Cow<'static, str> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Entries {
     Kernel(Start, bool),
-    Transport(bool, crate::destination_material::Taps),
+    Transport(bool, crate::destination_material::Taps, bool),
     Blend(crate::destination_material::Blender),
 }
 
@@ -131,7 +131,8 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
             let dither=matches!(entries,Entries::Blend(blender) if blender.kind==layer_core::BlenderKind::Dither);
             let cells=matches!(entries,Entries::Blend(blender) if blender.cells);
             let scatter=matches!(entries,Entries::Blend(blender) if blender.kind==layer_core::BlenderKind::Scatter);
-            let mut source=format!("const DITHER_BLENDER: bool = {dither};\nconst DITHER_CELLS: bool = {cells};\n{}\n{}\n\
+            let pigment=match entries {Entries::Transport(_,_,pigment)=>pigment,Entries::Blend(blender)=>blender.pigment,Entries::Kernel(..)=>false};
+            let mut source=format!("const DITHER_BLENDER: bool = {dither};\nconst DITHER_CELLS: bool = {cells};\nconst PIGMENT: bool = {pigment};\n{}\n{}\n\
                 const TRANSPORT_WORKGROUP_X: u32 = {width}u;\nconst TRANSPORT_WORKGROUP_Y: u32 = {height}u;\n\
                 fn operation_fragment(p:vec2<f32>,w:vec2<f32>,f:u32,c:u32)->MaterialOutput {{return {name}_fragment(p,w,f,c);}}\n\
                 fn operation_color(w:vec2<f32>,r:MaterialOutput)->vec4<f32> {{return {color};}}\n",
@@ -147,7 +148,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
                     blender.kind as u8, blender.paper, blender.lift, if blender.paper {11} else {12}, include_str!("material_blend.wgsl"));
                 }
             }
-            let far=matches!(entries,Entries::Transport(_,crate::destination_material::Taps::Far));
+            let far=matches!(entries,Entries::Transport(_,crate::destination_material::Taps::Far,_));
             source+=if far {include_str!("material_gather.wgsl")} else {include_str!("material_neighborhood.wgsl")};
             if operation==M::Wet {source+=&format!("const RESERVOIR_TEXELS: u32 = {RESERVOIR_SIZE}u;\nconst PICKUP_TAPS: u32 = {}u;\nconst AVERAGE_TAPS: u32 = {}u;\n{}{}",
                 crate::destination_material::PICKUP_TAPS,crate::destination_material::AVERAGE_TAPS,include_str!("material_reservoir.wgsl"),
@@ -161,7 +162,7 @@ pub(super) fn material_source(space:layer_core::color::RgbSpace,float_sampling:&
         Entries::Blend(blender) if blender.cells => include_str!("material_dither_cells.wgsl"),
         Entries::Transport(..) | Entries::Blend(..) => include_str!("material_destination.wgsl"),
     };
-    let blended = match entries { Entries::Kernel(_, blended) | Entries::Transport(blended, _) => blended, Entries::Blend(..) => false };
+    let blended = match entries { Entries::Kernel(_, blended) | Entries::Transport(blended, _, _) => blended, Entries::Blend(..) => false };
     let blend = blend_source(blended);
     let source=compose_wgsl(&[&working_color::source(space),include_str!("blend_codes.wgsl"),blend,float_sampling,
         &destination(start),include_str!("brush_types.wgsl"),include_str!("brush_textures.wgsl"),&clone,

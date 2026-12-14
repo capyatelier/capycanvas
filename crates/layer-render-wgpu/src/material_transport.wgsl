@@ -1,6 +1,5 @@
 const MIX_OKLAB:u32=1u;
 const MIX_CLASSIC:u32=2u;
-const MIX_PAINT:u32=3u;
 
 fn load_neighborhood(index: i32, coordinate: vec2<i32>) -> vec4<f32> {
     switch index {
@@ -76,15 +75,13 @@ fn contact_segment_progress(dab: Dab, world: vec2<f32>) -> f32 {
 fn mix_color(a: vec3<f32>, b: vec3<f32>, amount: f32) -> vec3<f32> {
     if amount==0. || all(a==b) {return a;}
     if amount==1. {return b;}
+    if PIGMENT {return paint_mix_working(a, b, amount);}
     let space = u32(style.render_mode.z);
     if space == MIX_OKLAB {
         return working_from_oklab(mix(working_to_oklab(a), working_to_oklab(b), amount));
     }
     if space == MIX_CLASSIC {
         return sdr_decode(mix(sdr_encode(a, WORKING_SPACE), sdr_encode(b, WORKING_SPACE), amount), WORKING_SPACE);
-    }
-    if space == MIX_PAINT {
-        return paint_mix_working(a, b, amount);
     }
     return working_mix(a, b, amount);
 }

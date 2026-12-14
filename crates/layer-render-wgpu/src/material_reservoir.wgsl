@@ -31,6 +31,10 @@ fn average_position(dab: Dab, tap: u32) -> vec2<f32> {
 
 var<workgroup> average_taps: array<vec4<f32>, AVERAGE_TAPS>;
 var<workgroup> average_weights: array<f32, AVERAGE_TAPS>;
+const PIGMENT_TAPS: u32 = select(1u, AVERAGE_TAPS, PIGMENT);
+var<workgroup> average_hi: array<vec4<f32>, PIGMENT_TAPS>;
+var<workgroup> average_rest: array<vec4<f32>, PIGMENT_TAPS>;
+var<workgroup> average_alpha: array<f32, PIGMENT_TAPS>;
 var<workgroup> footprint_mean: vec4<f32>;
 
 fn footprint_average(dab: Dab, offset: u32, lane: u32) -> vec4<f32> {
@@ -38,18 +42,49 @@ fn footprint_average(dab: Dab, offset: u32, lane: u32) -> vec4<f32> {
         let world = average_position(dab, lane);
         let inside = all(world >= vec2<f32>(0.0)) && all(world < render_target.document_extent.xy);
         let weight = select(0.0, contact_coverage(dab, world), inside);
-        average_taps[lane] = mix_space_tap(footprint_tap(dab, offset, lane, world)) * weight;
+        let tap = footprint_tap(dab, offset, lane, world);
         average_weights[lane] = weight;
+        if PIGMENT {
+            let colored = working_has_color(tap.a);
+            let sp = paint_working_to_ks(select(vec3<f32>(0.0), working_unassociate(tap), colored));
+            let factor = weight * tap.a;
+            let w = select(0.0, factor * factor * sp.strength, colored);
+            average_taps[lane] = sp.lo * w;
+            average_hi[lane] = sp.hi * w;
+            average_rest[lane] = vec4<f32>(sp.residual * w, w);
+            average_alpha[lane] = tap.a * weight;
+        } else {
+            average_taps[lane] = mix_space_tap(tap) * weight;
+        }
     }
     workgroupBarrier();
     if lane == 0u {
-        var sum = vec4<f32>(0.0);
         var weights = 0.0;
         for (var index = 0u; index < AVERAGE_TAPS; index += 1u) {
-            sum += average_taps[index];
             weights += average_weights[index];
         }
-        footprint_mean = resolve_mix_space(sum / max(weights, 0.000001));
+        if PIGMENT {
+            var lo = vec4<f32>(0.0);
+            var hi = vec4<f32>(0.0);
+            var rest = vec4<f32>(0.0);
+            var alpha = 0.0;
+            for (var index = 0u; index < AVERAGE_TAPS; index += 1u) {
+                lo += average_taps[index];
+                hi += average_hi[index];
+                rest += average_rest[index];
+                alpha += average_alpha[index];
+            }
+            let coverage = min(alpha / max(weights, 0.000001), 1.0);
+            let colored = working_has_color(rest.w) && working_has_color(coverage);
+            let color = paint_ks_to_working(lo / rest.w, hi / rest.w, rest.xyz / rest.w);
+            footprint_mean = select(vec4<f32>(0.0), vec4<f32>(color * coverage, coverage), colored);
+        } else {
+            var sum = vec4<f32>(0.0);
+            for (var index = 0u; index < AVERAGE_TAPS; index += 1u) {
+                sum += average_taps[index];
+            }
+            footprint_mean = resolve_mix_space(sum / max(weights, 0.000001));
+        }
     }
     workgroupBarrier();
     return footprint_mean;

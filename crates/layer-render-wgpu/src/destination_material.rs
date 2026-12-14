@@ -233,24 +233,30 @@ pub(super) struct Blender {
     pub paper: bool,
     pub lift: bool,
     pub cells: bool,
+    pub pigment: bool,
 }
 
 /// The blender of operations that do not blend.
-pub(super) const PLAIN: Blender = Blender { kind: layer_core::BlenderKind::Soft, paper: false, lift: false, cells: false };
+pub(super) const PLAIN: Blender = Blender { kind: layer_core::BlenderKind::Soft, paper: false, lift: false, cells: false, pigment: false };
 
 /// The blenders an operation compiles a module for: for Smudge, every kind,
 /// with and without the paper for kinds that touch it and with and without
 /// lifting for kinds that lift.
 pub(super) fn blenders(operation: MaterialOperation) -> Vec<Blender> {
     use layer_core::BlenderKind;
-    if operation != MaterialOperation::Smudge { return vec![PLAIN]; }
+    if operation != MaterialOperation::Smudge { return vec![PLAIN, Blender { pigment: true, ..PLAIN }]; }
     BlenderKind::ALL.into_iter().flat_map(|kind| {
         let papers = if kind.touches_paper() { &[false, true][..] } else { &[false][..] };
         let lifts = if kind.lifts() { &[false, true][..] } else { &[false][..] };
         let cells = match kind { BlenderKind::Dither => &[false, true][..], BlenderKind::Scatter => &[true][..], _ => &[false][..] };
+        let pigments = if mixes_pigment(kind) { &[false, true][..] } else { &[false][..] };
         papers.iter().flat_map(move |&paper| lifts.iter().flat_map(move |&lift|
-            cells.iter().map(move |&cells| Blender { kind, paper, lift, cells })))
+            cells.iter().flat_map(move |&cells| pigments.iter().map(move |&pigment| Blender { kind, paper, lift, cells, pigment }))))
     }).collect()
+}
+
+fn mixes_pigment(kind: layer_core::BlenderKind) -> bool {
+    !matches!(kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter)
 }
 
 /// The blender kernel a style needs: it reads the paper when the kind
@@ -263,7 +269,13 @@ pub(super) fn blender(style: &layer_render::DabStyle) -> Blender {
         paper: kind.touches_paper() && style.grain.as_ref().is_some_and(|grain| grain.depth > 0.0),
         lift: kind.lifts() && style.blender.lift > 0.0,
         cells: kind == layer_core::BlenderKind::Scatter || (ordered_dither(style) && style.blender.cell_size > 1.),
+        pigment: mixes_pigment(kind) && style.wet_mix.mix_space == layer_core::ColorMixSpace::Paint,
     }
+}
+
+fn kernel_blender(operation: MaterialOperation, style: &layer_render::DabStyle) -> Blender {
+    if operation == MaterialOperation::Smudge { return blender(style); }
+    Blender { pigment: style.wet_mix.mix_space == layer_core::ColorMixSpace::Paint, ..PLAIN }
 }
 
 pub(super) fn rewritten(style: &layer_render::DabStyle, coordinate: [u32; 2], local: PixelRect, extent: [u32; 2]) -> Option<PixelRect> {
@@ -283,7 +295,7 @@ pub(super) fn rewritten(style: &layer_render::DabStyle, coordinate: [u32; 2], lo
 pub(super) fn module(operation: MaterialOperation, blended: bool, blender: Blender, taps: Taps) -> Entries {
     match operation {
         MaterialOperation::Smudge => Entries::Blend(blender),
-        _ => Entries::Transport(blended, taps),
+        _ => Entries::Transport(blended, taps, blender.pigment),
     }
 }
 
@@ -330,7 +342,7 @@ fn contact_flags(style: &layer_render::DabStyle) -> u32 {
     }
 }
 
-type KernelKey = (u32, bool, u32, Taps, Entry, u8, bool, bool, bool);
+type KernelKey = (u32, bool, u32, Taps, Entry, u8, bool, bool, bool, bool);
 
 #[derive(Clone)]
 pub(super) struct Pipelines {
@@ -359,7 +371,7 @@ impl Pipelines {
                         let transport = dry_material::material_shader(device, module(operation, is_blended, blender, taps), contact, operation);
                         for &entry in entries(operation, taps) {
                             let outputs = if matches!(blender.kind, layer_core::BlenderKind::Dither | layer_core::BlenderKind::Scatter) && entry == Entry::Coverage { 2 } else { entry.outputs() };
-                            kernels.insert((operation as u32, is_blended, contact, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells), Deferred::compute(device,
+                            kernels.insert((operation as u32, is_blended, contact, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment), Deferred::compute(device,
                                 format!("destination material {} operation={} blended={is_blended} contact={contact:#x} {blender:?} {taps:?}", entry.name(), operation as u32),
                                 &pipeline_layouts[outputs], &transport, entry.name()));
                         }
@@ -375,8 +387,8 @@ impl Pipelines {
         let is_blended = blended(operation)
             && !matches!(style.rendering.blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind);
         let contact = contact_flags(style);
-        let blender = if operation == MaterialOperation::Smudge { blender(style) } else { PLAIN };
-        &self.kernels[&(operation as u32, is_blended, contact, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells)]
+        let blender = kernel_blender(operation, style);
+        &self.kernels[&(operation as u32, is_blended, contact, taps, entry, blender.kind as u8, blender.paper, blender.lift, blender.cells, blender.pigment)]
     }
 
     /// The far kernels a brush selection anticipates.
@@ -709,6 +721,32 @@ mod tests {
         assert_close(broad_exchange(&style, 0., [173.4, 273.6], [32, 32]), bound, "the same far tap is averaged wherever the page grid falls");
     }
 
+    #[test]
+    fn a_paint_mixing_wet_contact_averages_blue_and_yellow_under_it_to_green() {
+        let extent = [256, 128];
+        let [blue, yellow] = [[0x00, 0x21, 0x85], [0xfc, 0xd2, 0x00]].map(|code: [u8; 3]| {
+            let [r, g, b] = code.map(|c| layer_core::color::RgbSpace::Srgb.decode(f64::from(c) / 255.) as f32);
+            [r, g, b, 1.]
+        });
+        for mix in [layer_core::ColorMixSpace::Paint, layer_core::ColorMixSpace::LinearRgb] {
+            let document = paint_document(extent, "averaged pigment");
+            let target = target(&document);
+            let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+            submit_ready(&mut r, FramePacket { reset_layers: true, ..packet(document.scene(), extent) }).unwrap();
+            paint_dry(&mut r, &document, [40., 64.], 40., blue);
+            paint_dry(&mut r, &document, [120., 64.], 40., yellow);
+            let mut style = exchanging_wet();
+            style.wet_mix.average = 1.;
+            style.wet_mix.mix_space = mix;
+            let contact = wet_contact(80., 64., 24., [0.; 2]);
+            submit_ready(&mut r, FramePacket { dabs: &[contact], dab_batches: &[DabBatch { style, ..wet_batch(target, &contact, 0, true) }],
+                ..packet(document.scene(), extent) }).unwrap();
+            let [red, green, blue, _] = carried(&r, [32, 32]);
+            let greenest = green > red * 1.5 && green > blue * 1.5;
+            assert_eq!(greenest, mix == layer_core::ColorMixSpace::Paint, "{mix:?} averages blue and yellow to {:?}", [red, green, blue]);
+        }
+    }
+
     fn exchanged(extent: [u32; 2], donor: ([f32; 2], f32), dabs: &[Dab], texel: [usize; 2]) -> ([f32; 4], u64) {
         let document = paint_document(extent, "reached wet exchange");
         let target = target(&document);
@@ -1003,8 +1041,8 @@ mod tests {
             let operation = BrushPassPlan::for_style(style).material;
             let is_blended = blended(operation)
                 && !matches!(style.rendering.blend_mode, BrushBlendMode::Normal | BrushBlendMode::Behind);
-            let b = if operation == MaterialOperation::Smudge { blender(style) } else { PLAIN };
-            let expected_key = (operation as u32, is_blended, expected_flags, Taps::Near, entry, b.kind as u8, b.paper, b.lift, b.cells);
+            let b = kernel_blender(operation, style);
+            let expected_key = (operation as u32, is_blended, expected_flags, Taps::Near, entry, b.kind as u8, b.paper, b.lift, b.cells, b.pigment);
             assert!(std::ptr::eq(
                 transport.kernel(style, Taps::Near, entry),
                 &transport.kernels[&expected_key],

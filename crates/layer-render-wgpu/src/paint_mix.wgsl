@@ -1,41 +1,31 @@
-const PAINT_KM_LO: f32 = 0.035;
-const PAINT_KM_SPAN: f32 = 0.95;
+const PAINT_FLOOR: f32 = 0.0001;
 
-const PAINT_R0: vec4<f32> = vec4<f32>(0.0220, 0.0220, 0.0010, 0.0010);
-const PAINT_R1: vec4<f32> = vec4<f32>(0.0010, 0.6000, 0.9962, 0.9925);
-const PAINT_G0: vec4<f32> = vec4<f32>(0.0010, 0.0010, 0.8760, 0.9056);
-const PAINT_G1: vec4<f32> = vec4<f32>(0.9668, 0.4322, 0.0010, 0.0010);
-const PAINT_B0: vec4<f32> = vec4<f32>(0.9867, 0.9552, 0.2294, 0.0827);
-const PAINT_B1: vec4<f32> = vec4<f32>(0.0010, 0.0010, 0.0010, 0.0010);
-const PAINT_C0: vec4<f32> = vec4<f32>(0.9847, 0.9762, 0.9969, 0.9986);
-const PAINT_C1: vec4<f32> = vec4<f32>(0.9982, 0.4027, 0.0010, 0.0010);
-const PAINT_M0: vec4<f32> = vec4<f32>(0.9866, 0.9475, 0.4282, 0.0010);
-const PAINT_M1: vec4<f32> = vec4<f32>(0.0010, 0.6294, 0.9891, 0.9898);
-const PAINT_Y0: vec4<f32> = vec4<f32>(0.0010, 0.0010, 0.9632, 0.8288);
-const PAINT_Y1: vec4<f32> = vec4<f32>(0.9991, 0.9996, 0.9993, 0.9972);
-
-const PAINT_WR0: vec4<f32> = vec4<f32>(0.033725, 0.035384, -0.193103, -0.292761);
-const PAINT_WR1: vec4<f32> = vec4<f32>(0.132629, 0.706605, 0.487352, 0.090170);
-const PAINT_WG0: vec4<f32> = vec4<f32>(-0.027641, -0.053180, 0.163742, 0.484350);
-const PAINT_WG1: vec4<f32> = vec4<f32>(0.397987, 0.077001, -0.033558, -0.008700);
-const PAINT_WB0: vec4<f32> = vec4<f32>(0.230890, 0.782268, 0.126087, -0.047127);
-const PAINT_WB1: vec4<f32> = vec4<f32>(-0.059451, -0.026280, -0.005696, -0.000691);
-
-const PAINT_MISS_RGB: mat3x3<f32> = mat3x3<f32>(
-    vec3<f32>(-0.0001240, -0.0034034, -0.0001808),
-    vec3<f32>(0.0000156, 0.0000041, 0.0000547),
-    vec3<f32>(0.0000172, 0.0000200, 0.0000236),
-);
-const PAINT_MISS_CMY: mat3x3<f32> = mat3x3<f32>(
-    vec3<f32>(-0.0004130, 0.0039894, 0.0002908),
-    vec3<f32>(0.0000201, 0.0000010, -0.0000204),
-    vec3<f32>(0.0128076, 0.0085464, 0.0086468),
-);
+const PAINT_W0: vec4<f32> = vec4<f32>(1.001161, 1.001045, 1.000407, 1.000036);
+const PAINT_W1: vec4<f32> = vec4<f32>(0.999784, 1.000083, 1.000405, 1.000541);
+const PAINT_C0: vec4<f32> = vec4<f32>(0.970585, 0.976788, 0.993319, 0.995470);
+const PAINT_C1: vec4<f32> = vec4<f32>(0.988752, 0.713744, 0.056713, 0.014815);
+const PAINT_M0: vec4<f32> = vec4<f32>(0.990674, 0.982289, 0.624932, 0.096094);
+const PAINT_M1: vec4<f32> = vec4<f32>(0.034679, 0.373322, 0.920238, 0.971767);
+const PAINT_Y0: vec4<f32> = vec4<f32>(0.021052, 0.035493, 0.386967, 0.854629);
+const PAINT_Y1: vec4<f32> = vec4<f32>(0.976603, 0.986678, 0.985552, 0.984729);
+const PAINT_R0: vec4<f32> = vec4<f32>(0.031561, 0.024685, 0.006759, 0.004527);
+const PAINT_R1: vec4<f32> = vec4<f32>(0.011124, 0.285837, 0.943835, 0.985389);
+const PAINT_G0: vec4<f32> = vec4<f32>(0.009556, 0.018140, 0.378310, 0.903673);
+const PAINT_G1: vec4<f32> = vec4<f32>(0.964902, 0.626352, 0.080593, 0.028647);
+const PAINT_B0: vec4<f32> = vec4<f32>(0.979405, 0.965190, 0.614536, 0.144508);
+const PAINT_B1: vec4<f32> = vec4<f32>(0.023227, 0.013455, 0.014795, 0.015736);
+const PAINT_WR0: vec4<f32> = vec4<f32>(0.000055, 0.055317, -0.080073, -0.147701);
+const PAINT_WR1: vec4<f32> = vec4<f32>(-0.110956, 0.329446, 0.827689, 0.126223);
+const PAINT_WG0: vec4<f32> = vec4<f32>(-0.000047, -0.077595, 0.061106, 0.159347);
+const PAINT_WG1: vec4<f32> = vec4<f32>(0.783848, 0.103115, -0.016931, -0.012843);
+const PAINT_WB0: vec4<f32> = vec4<f32>(0.000326, 0.946530, 0.138305, 0.029633);
+const PAINT_WB1: vec4<f32> = vec4<f32>(-0.079852, -0.019395, -0.014591, -0.000956);
 
 struct PaintSpectrum {
     lo: vec4<f32>,
     hi: vec4<f32>,
-    scatter: f32,
+    residual: vec3<f32>,
+    strength: f32,
 }
 
 struct PaintBasis {
@@ -45,15 +35,21 @@ struct PaintBasis {
 }
 
 fn paint_ks_of(refl: vec4<f32>) -> vec4<f32> {
-    let rk = vec4<f32>(PAINT_KM_LO) + vec4<f32>(PAINT_KM_SPAN) * clamp(refl, vec4<f32>(0.0), vec4<f32>(1.0));
-    let inv = vec4<f32>(1.0) - rk;
-    return (inv * inv) / (2.0 * rk);
+    let inv = vec4<f32>(1.0) - refl;
+    return (inv * inv) / (2.0 * refl);
 }
 
 fn paint_refl_of(ks: vec4<f32>) -> vec4<f32> {
     let k = max(ks, vec4<f32>(0.0));
-    let rk = vec4<f32>(1.0) + k - sqrt(k * k + 2.0 * k);
-    return clamp((rk - vec4<f32>(PAINT_KM_LO)) / vec4<f32>(PAINT_KM_SPAN), vec4<f32>(0.0), vec4<f32>(1.0));
+    return vec4<f32>(1.0) / (vec4<f32>(1.0) + k + sqrt(k * k + 2.0 * k));
+}
+
+fn paint_project(r0: vec4<f32>, r1: vec4<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        dot(PAINT_WR0, r0) + dot(PAINT_WR1, r1),
+        dot(PAINT_WG0, r0) + dot(PAINT_WG1, r1),
+        dot(PAINT_WB0, r0) + dot(PAINT_WB1, r1),
+    );
 }
 
 fn paint_basis(c: vec3<f32>) -> PaintBasis {
@@ -70,27 +66,14 @@ fn paint_basis(c: vec3<f32>) -> PaintBasis {
 fn paint_srgb_to_ks(c_in: vec3<f32>) -> PaintSpectrum {
     let c = clamp(c_in, vec3<f32>(0.0), vec3<f32>(1.0));
     let b = paint_basis(c);
-    let lo = vec4<f32>(b.white) + b.cmy.x * PAINT_C0 + b.cmy.y * PAINT_M0 + b.cmy.z * PAINT_Y0 + b.rgb.x * PAINT_R0 + b.rgb.y * PAINT_G0 + b.rgb.z * PAINT_B0;
-    let hi = vec4<f32>(b.white) + b.cmy.x * PAINT_C1 + b.cmy.y * PAINT_M1 + b.cmy.z * PAINT_Y1 + b.rgb.x * PAINT_R1 + b.rgb.y * PAINT_G1 + b.rgb.z * PAINT_B1;
-    let y = clamp(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), 0.0, 1.0);
-    return PaintSpectrum(paint_ks_of(lo), paint_ks_of(hi), 0.22 + 0.78 * sqrt(y));
+    let lo = clamp(b.white * PAINT_W0 + b.cmy.x * PAINT_C0 + b.cmy.y * PAINT_M0 + b.cmy.z * PAINT_Y0 + b.rgb.x * PAINT_R0 + b.rgb.y * PAINT_G0 + b.rgb.z * PAINT_B0, vec4<f32>(PAINT_FLOOR), vec4<f32>(1.0));
+    let hi = clamp(b.white * PAINT_W1 + b.cmy.x * PAINT_C1 + b.cmy.y * PAINT_M1 + b.cmy.z * PAINT_Y1 + b.rgb.x * PAINT_R1 + b.rgb.y * PAINT_G1 + b.rgb.z * PAINT_B1, vec4<f32>(PAINT_FLOOR), vec4<f32>(1.0));
+    let strength = max(dot(c, vec3<f32>(0.2126, 0.7152, 0.0722)), PAINT_FLOOR);
+    return PaintSpectrum(paint_ks_of(lo), paint_ks_of(hi), c_in - paint_project(lo, hi), strength);
 }
 
-fn paint_miss(c: vec3<f32>) -> vec3<f32> {
-    let b = paint_basis(clamp(c, vec3<f32>(0.0), vec3<f32>(1.0)));
-    return PAINT_MISS_RGB * b.rgb + PAINT_MISS_CMY * b.cmy;
-}
-
-fn paint_ks_to_srgb(lo: vec4<f32>, hi: vec4<f32>) -> vec3<f32> {
-    let r0 = paint_refl_of(lo);
-    let r1 = paint_refl_of(hi);
-    let projected = vec3<f32>(
-        dot(PAINT_WR0, r0) + dot(PAINT_WR1, r1),
-        dot(PAINT_WG0, r0) + dot(PAINT_WG1, r1),
-        dot(PAINT_WB0, r0) + dot(PAINT_WB1, r1),
-    );
-    let estimate = projected + paint_miss(projected);
-    return clamp(projected + paint_miss(estimate), vec3<f32>(0.0), vec3<f32>(1.0));
+fn paint_ks_to_srgb(lo: vec4<f32>, hi: vec4<f32>, residual: vec3<f32>) -> vec3<f32> {
+    return paint_project(paint_refl_of(lo), paint_refl_of(hi)) + residual;
 }
 
 fn paint_mix_working(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
@@ -103,22 +86,19 @@ fn paint_mix_working(a: vec3<f32>, b: vec3<f32>, t: f32) -> vec3<f32> {
     if all(abs(a - b) < vec3<f32>(1e-4)) {
         return mix(a, b, t);
     }
-    let sa_in = select(working_to_srgb(a), a, WORKING_SPACE == 0u);
-    let sb_in = select(working_to_srgb(b), b, WORKING_SPACE == 0u);
-    let pa = paint_srgb_to_ks(sa_in);
-    let pb = paint_srgb_to_ks(sb_in);
-    let wa = pa.scatter * (1.0 - t);
-    let wb = pb.scatter * t;
-    let inv = 1.0 / max(wa + wb, 1e-12);
-    let mixed = paint_ks_to_srgb((pa.lo * wa + pb.lo * wb) * inv, (pa.hi * wa + pb.hi * wb) * inv);
-    return select(working_from_srgb(mixed), mixed, WORKING_SPACE == 0u);
+    let pa = paint_working_to_ks(a);
+    let pb = paint_working_to_ks(b);
+    let wa = pa.strength * (1.0 - t) * (1.0 - t);
+    let wb = pb.strength * t * t;
+    let inv = 1.0 / (wa + wb);
+    return paint_ks_to_working((pa.lo * wa + pb.lo * wb) * inv, (pa.hi * wa + pb.hi * wb) * inv, (pa.residual * wa + pb.residual * wb) * inv);
 }
 
 fn paint_working_to_ks(c: vec3<f32>) -> PaintSpectrum {
     return paint_srgb_to_ks(select(working_to_srgb(c), c, WORKING_SPACE == 0u));
 }
 
-fn paint_ks_to_working(lo: vec4<f32>, hi: vec4<f32>) -> vec3<f32> {
-    let s = paint_ks_to_srgb(lo, hi);
+fn paint_ks_to_working(lo: vec4<f32>, hi: vec4<f32>, residual: vec3<f32>) -> vec3<f32> {
+    let s = paint_ks_to_srgb(lo, hi, residual);
     return select(working_from_srgb(s), s, WORKING_SPACE == 0u);
 }

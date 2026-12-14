@@ -663,6 +663,32 @@ fn paint_mixing_blenders_scrubbed_across_an_edge_keep_its_colors_hues() {
 }
 
 #[test]
+fn paint_mixing_blenders_scrubbed_across_blue_and_yellow_make_green() {
+    let [blue, yellow] = [[0x00, 0x21, 0x85], [0xfc, 0xd2, 0x00]].map(|code: [u8; 3]| {
+        let [r, g, b] = code.map(|c| layer_core::color::RgbSpace::Srgb.decode(f64::from(c) / 255.) as f32);
+        [r, g, b, 1.]
+    });
+    let mut failures = Vec::new();
+    for preset in blenders() {
+        let kind = layer_core::default_brush(preset).blender.kind;
+        if !matches!(kind, layer_core::BlenderKind::Soft | layer_core::BlenderKind::Blur | layer_core::BlenderKind::Bristle | layer_core::BlenderKind::Painterly) { continue; }
+        for mixing in [layer_core::ColorMixSpace::Paint, layer_core::ColorMixSpace::LinearRgb] {
+            let mut canvas = canvas();
+            halves(&mut canvas, blue, yellow);
+            let mut brush = brush(preset, 40.);
+            brush.wet_mix.mix_space = mixing;
+            brush.color_rgba_linear = blue;
+            let dabs = contacts(&brush, &line([34., 64.], [98., 64.]));
+            for pass in 0..12 { canvas.stroke(pass + 1, &brush, &dabs, 6, false); }
+            let greens = canvas.composite().iter().filter(|p| p[3] > 0.5 && p[1] > 1.5 * p[0] && p[1] > 1.5 * p[2] && p[1] > 0.08 * p[3]).count();
+            let expected = if mixing == layer_core::ColorMixSpace::Paint { greens >= 50 } else { greens == 0 };
+            if !expected { failures.push(format!("{preset:?}/{kind:?}/{mixing:?}: {greens} green pixels")); }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+#[test]
 fn paint_mixing_blenders_scrubbed_across_near_copies_of_a_color_stay_between_them() {
     let mut failures = Vec::new();
     for [left, right] in [[[0.05, 0.95, 0.05, 1.], [0.06, 0.92, 0.05, 1.]], [[0.95, 0.9, 0., 1.], [1., 0.85, 0.02, 1.]], [[0.58, 0.045, 0.032, 1.], [0.6, 0.05, 0.03, 1.]]] {

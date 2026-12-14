@@ -696,19 +696,16 @@ fn wet_seed_wgsl(is_f32: bool) -> String {
 const WET_COMMON_WGSL: &str = r#"
 const STAMP_MIX_OKLAB: u32 = 1u;
 const STAMP_MIX_CLASSIC: u32 = 2u;
-const STAMP_MIX_PAINT: u32 = 3u;
 
 fn stamp_mix_color(a: vec3<f32>, b: vec3<f32>, amount: f32, space: u32) -> vec3<f32> {
     if amount <= 0.0 || all(a == b) { return a; }
     if amount >= 1.0 { return b; }
+    if PIGMENT { return paint_mix_working(a, b, amount); }
     if space == STAMP_MIX_OKLAB {
         return working_from_oklab(mix(working_to_oklab(a), working_to_oklab(b), amount));
     }
     if space == STAMP_MIX_CLASSIC {
         return sdr_decode(mix(sdr_encode(a, WORKING_SPACE), sdr_encode(b, WORKING_SPACE), amount), WORKING_SPACE);
-    }
-    if space == STAMP_MIX_PAINT {
-        return paint_mix_working(a, b, amount);
     }
     return mix(a, b, amount);
 }
@@ -734,13 +731,18 @@ fn two_color_wgsl(two_color: bool) -> &'static str {
     if two_color { "const TWO_COLOR: bool = true;\n" } else { "const TWO_COLOR: bool = false;\n" }
 }
 
-fn wet_pickup_wgsl(space: layer_core::color::RgbSpace, is_f32: bool, two_color: bool) -> String {
+fn pigment_wgsl(pigment: bool) -> &'static str {
+    if pigment { "const PIGMENT: bool = true;\n" } else { "const PIGMENT: bool = false;\n" }
+}
+
+fn wet_pickup_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> String {
     compose_wgsl(&[
-        two_color_wgsl(two_color),
+        two_color_wgsl(variant & 2 != 0),
+        pigment_wgsl(variant >= 4),
         &working_color::source(space),
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
-        if is_f32 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO },
+        if variant & 1 == 1 { WET_WORK_F32_READ_IO } else { WET_WORK_HDR16_READ_IO },
         include_str!("../selection_clip.wgsl"),
         include_str!("tip.wgsl"),
         include_str!("wet_pickup.wgsl"),
@@ -748,15 +750,16 @@ fn wet_pickup_wgsl(space: layer_core::color::RgbSpace, is_f32: bool, two_color: 
     .into_owned()
 }
 
-fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, is_f32: bool, two_color: bool) -> String {
+fn wet_deposit_wgsl(space: layer_core::color::RgbSpace, variant: usize) -> String {
     compose_wgsl(&[
-        two_color_wgsl(two_color),
+        two_color_wgsl(variant & 2 != 0),
+        pigment_wgsl(variant >= 4),
         &working_color::source(space),
         include_str!("../paint_mix.wgsl"),
         WET_COMMON_WGSL,
         include_str!("../blend_codes.wgsl"),
         include_str!("../blend_modes.wgsl"),
-        if is_f32 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
+        if variant & 1 == 1 { ACCUM_COLOR_F32_IO } else { ACCUM_COLOR_HDR16_IO },
         include_str!("tip.wgsl"),
         include_str!("grain.wgsl"),
         include_str!("wet_deposit.wgsl"),
@@ -802,10 +805,10 @@ pub(crate) struct StampPipelines {
     pub promote_reduced: Deferred<wgpu::ComputePipeline>,
     pub copy_slots: Deferred<wgpu::ComputePipeline>,
     pub wet_seed: [Deferred<wgpu::ComputePipeline>; 2],
-    pub wet_pickup: [Deferred<wgpu::ComputePipeline>; 4],
-    pub wet_blur_h: Deferred<wgpu::ComputePipeline>,
-    pub wet_blur_v: Deferred<wgpu::ComputePipeline>,
-    pub wet_deposit: [Deferred<wgpu::ComputePipeline>; 4],
+    pub wet_pickup: [Deferred<wgpu::ComputePipeline>; 8],
+    pub wet_blur_h: [Deferred<wgpu::ComputePipeline>; 2],
+    pub wet_blur_v: [Deferred<wgpu::ComputePipeline>; 2],
+    pub wet_deposit: [Deferred<wgpu::ComputePipeline>; 8],
 }
 
 impl StampPipelines {
@@ -1152,16 +1155,14 @@ impl StampPipelines {
             let shader = Deferred::wgsl(device, "stamp wet seed", wet_seed_wgsl(is_f32));
             Deferred::compute(device, "stamp wet seed", &wet_seed_pl_layout, &shader, "main")
         });
-        let wet_pickup_shaders = [0, 1, 2, 3].map(|i| {
-            Deferred::wgsl(device, "stamp wet pickup", wet_pickup_wgsl(space, i & 1 == 1, i >= 2))
-        });
-        let wet_pickup = [0, 1, 2, 3].map(|i| {
+        let wet_pickup_shaders = std::array::from_fn::<_, 8, _>(|i| Deferred::wgsl(device, "stamp wet pickup", wet_pickup_wgsl(space, i)));
+        let wet_pickup = std::array::from_fn(|i| {
             Deferred::compute(device, "stamp wet pickup", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "pickup_main")
         });
-        let wet_blur_h = Deferred::compute(device, "stamp wet blur h", &wet_pickup_pl_layout, &wet_pickup_shaders[0], "blur_h");
-        let wet_blur_v = Deferred::compute(device, "stamp wet blur v", &wet_pickup_pl_layout, &wet_pickup_shaders[0], "blur_v");
-        let wet_deposit = [0, 1, 2, 3].map(|i| {
-            let shader = Deferred::wgsl(device, "stamp wet deposit", wet_deposit_wgsl(space, i & 1 == 1, i >= 2));
+        let wet_blur_h = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur h", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_h"));
+        let wet_blur_v = [0, 4].map(|i| Deferred::compute(device, "stamp wet blur v", &wet_pickup_pl_layout, &wet_pickup_shaders[i], "blur_v"));
+        let wet_deposit = std::array::from_fn(|i| {
+            let shader = Deferred::wgsl(device, "stamp wet deposit", wet_deposit_wgsl(space, i));
             Deferred::compute(device, "stamp wet deposit", &wet_deposit_pl_layout, &shader, "main")
         });
 
@@ -1286,20 +1287,13 @@ impl StampPipelines {
         .flatten()
     }
 
-    pub fn wet_pipelines(
-        &self,
-        is_float: bool,
-        include_blur: bool,
-        two_color: bool,
-    ) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
-        let idx = usize::from(is_float);
-        let variant = super::wet_variant(is_float, two_color);
+    pub fn wet_pipelines(&self, variant: usize, include_blur: bool) -> impl Iterator<Item = &Deferred<wgpu::ComputePipeline>> {
         [
-            Some(&self.wet_seed[idx]),
+            Some(&self.wet_seed[variant & 1]),
             Some(&self.wet_pickup[variant]),
             Some(&self.wet_deposit[variant]),
-            include_blur.then_some(&self.wet_blur_h),
-            include_blur.then_some(&self.wet_blur_v),
+            include_blur.then_some(&self.wet_blur_h[variant >> 2]),
+            include_blur.then_some(&self.wet_blur_v[variant >> 2]),
         ]
         .into_iter()
         .flatten()
@@ -1364,10 +1358,10 @@ mod tests {
                 include_str!("copy_slots.wgsl").to_owned(),
                 wet_seed_wgsl(false),
                 wet_seed_wgsl(true),
-                wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, false, false),
-                wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, true, true),
-                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, false, false),
-                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, true, true),
+                wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 0),
+                wet_pickup_wgsl(layer_core::color::RgbSpace::Srgb, 7),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 0),
+                wet_deposit_wgsl(layer_core::color::RgbSpace::Srgb, 7),
             ] {
                 let module = naga::front::wgsl::parse_str(&src).unwrap();
                 naga::valid::Validator::new(

@@ -2429,7 +2429,7 @@ impl WgpuRasterizer {
         }
         for (variant, _) in stamp_reqs.wet.iter().enumerate().filter(|(_, used)| **used) {
             self.require_brush(
-                self.pipelines.stamp.wet_pipelines(variant & 1 == 1, stamp_reqs.wet_blur, variant >= 2),
+                self.pipelines.stamp.wet_pipelines(variant, stamp_reqs.wet_blur),
                 &mut compiling.compute,
             );
         }

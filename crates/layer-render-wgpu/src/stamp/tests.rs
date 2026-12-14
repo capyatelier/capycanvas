@@ -9544,6 +9544,43 @@ fn a_paint_blender_drags_red_into_blue_without_inventing_orange() {
 }
 
 #[test]
+fn a_paint_mixing_reservoir_blur_turns_a_blue_and_yellow_edge_green() {
+    use layer_core::authored::PaintBase;
+    use layer_core::color::source::rgba8_source;
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    let extent = [160u32, 64u32];
+    let mut doc = paint_document(extent, "paint-blur-edge");
+    let halves = rgba8_source(extent, |_, y| if y < 32 { [0x00, 0x21, 0x85, 255] } else { [0xfc, 0xd2, 0x00, 255] });
+    paint_mut(&mut doc).base = Some(PaintBase::new(halves.into()));
+    let tid = target(&doc);
+    let greens = |mix_space: ColorMixSpace| {
+        let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+        let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
+        brush.diameter = 32.0;
+        brush.opacity = 1.0;
+        brush.hardness = 1.0;
+        brush.spacing = 0.03;
+        brush.grain = None;
+        brush.mappings = Arc::from([]);
+        brush.rendering.accumulation = BrushAccumulation::Flow;
+        brush.wet_mix = BrushWetMix { dilution: 1.0, charge: 0.0, attack: 0.0, pull: 0.9, blur: 1.0, mix_space, ..Default::default() };
+        let dabs = wet_stroke_dabs(&brush, tid, 24.0, 140.0, 32.0);
+        submit_settled(
+            &mut r,
+            FramePacket {
+                reset_layers: true,
+                dabs: &dabs,
+                dab_batches: &[make_batch(tid, 1, DabBatchKind::Persistent, true, true, 0, dabs.len() as u32, DabStyle::for_brush(&brush, StrokeTool::Brush), extent)],
+                ..packet(doc.scene(), extent)
+            },
+        );
+        canonical_pixels(&mut r).iter().filter(|p| p[3] > 0.5 && p[1] > 1.5 * p[0] && p[1] > 1.5 * p[2]).count()
+    };
+    let (paint, linear) = (greens(ColorMixSpace::Paint), greens(ColorMixSpace::LinearRgb));
+    assert!(paint >= 50 && linear == 0, "blurring blue into yellow makes green only in Paint: Paint {paint}, Linear light {linear}");
+}
+
+#[test]
 fn full_attack_lays_full_paint_at_light_pressure() {
     use layer_core::BrushWetMix;
     let mut brush = default_brush(DefaultBrushPreset::Paintbrush);
@@ -10290,6 +10327,25 @@ fn a_tiny_image_wet_tip_picks_up_from_the_footprint_it_paints() {
 }
 
 #[test]
+fn a_paint_mixing_wet_load_of_blue_topped_up_with_yellow_turns_green() {
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    let [blue, yellow] = [[0x00, 0x21, 0x85], [0xfc, 0xd2, 0x00]].map(|code: [u8; 3]| {
+        let [r, g, b] = code.map(|c| RgbSpace::Srgb.decode(f64::from(c) / 255.) as f32);
+        [r, g, b, 1.0]
+    });
+    for mix_space in [ColorMixSpace::Paint, ColorMixSpace::LinearRgb] {
+        let wet_mix = BrushWetMix { dilution: 0.0, pull: 1.0, attack: 1.0, charge: 1.0, mix_space, ..Default::default() };
+        let mut brush = wet_test_brush(wet_mix, BrushAccumulation::Flow);
+        brush.color_rgba_linear = yellow;
+        let base = make_dab([64.0, 32.0], 64.0, blue, 0.5, 1.0);
+        let dab = Dab { color_rgba_linear: yellow, ..wet_test_dab(64.0, 0.0, 1.0, 1.0) };
+        let p = wet_stamp_over_base(base, DabStyle::for_brush(&brush, StrokeTool::Brush), &[dab])[32 * 128 + 64];
+        let green = p[1] > 1.5 * p[0] && p[1] > 1.5 * p[2];
+        assert_eq!(green, mix_space == ColorMixSpace::Paint, "{mix_space:?}: blue held paint topped up with yellow gives {p:?}");
+    }
+}
+
+#[test]
 fn a_wet_load_thinner_than_its_least_opacity_is_topped_up_with_brush_colour() {
     use layer_core::{BrushWetMix, ColorMixSpace};
     for (mix_space, expected) in [(ColorMixSpace::LinearRgb, 0.6), (ColorMixSpace::Classic, 0.455)] {
@@ -10395,7 +10451,24 @@ fn a_packet_ending_one_wet_stroke_and_starting_a_two_colour_one_needs_both_wet_p
         make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, two, extent),
     ];
     let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8);
-    assert_eq!(reqs.wet, [true, false, true, false], "both the one-colour and the two-colour wet pipelines are required");
+    assert_eq!(reqs.wet, [true, false, true, false, false, false, false, false], "both the one-colour and the two-colour wet pipelines are required");
+}
+
+#[test]
+fn a_pigment_wet_stroke_needs_its_own_wet_pipelines() {
+    use layer_core::{BrushWetMix, ColorMixSpace};
+    let extent = [128u32, 64u32];
+    let doc = paint_document(extent, "pigment-wet-strokes");
+    let tid = target(&doc);
+    let r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    let style = |mix_space| DabStyle::for_brush(&wet_test_brush(BrushWetMix { pull: 1.0, mix_space, ..Default::default() }, BrushAccumulation::Flow), StrokeTool::Brush);
+    let dabs = [wet_test_dab(40.0, 0.0, 1.0, 1.0), wet_test_dab(80.0, 0.0, 1.0, 1.0)];
+    let batches = [
+        make_batch(tid, 1, DabBatchKind::Persistent, false, true, 0, 1, style(ColorMixSpace::Oklab), extent),
+        make_batch(tid, 2, DabBatchKind::Persistent, true, false, 1, 1, style(ColorMixSpace::Paint), extent),
+    ];
+    let reqs = r.stamp.packet_requirements(&FramePacket { dabs: &dabs, dab_batches: &batches, ..packet(doc.scene(), extent) }, RgbSpace::Srgb, SampleDepth::U8);
+    assert_eq!(reqs.wet, [true, false, false, false, true, false, false, false], "Oklab and pigment wet strokes use separate wet pipelines");
 }
 
 #[test]

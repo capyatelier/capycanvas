@@ -116,6 +116,9 @@ const WET_SMEAR: u32 = 2u;
 
 fn wet_source(held: vec4<f32>, fresh: vec4<f32>) -> vec4<f32> {
     let a = max(held.a, fresh.a);
+    if PIGMENT && held.a >= WET_EMPTY_ALPHA {
+        return vec4<f32>(paint_mix_working(held.rgb / held.a, fresh.rgb, (a - held.a) / a), a);
+    }
     return vec4<f32>((held.rgb + fresh.rgb * (a - held.a)) / max(a, WET_EMPTY_ALPHA), a);
 }
 
