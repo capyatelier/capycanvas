@@ -642,7 +642,7 @@ impl layer_canvas_host::composed::ComposedOverlay for UiOverlay {
 
 pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegion> {
     let scale = backdrops.scale.max(0.5);
-    backdrops
+    let rects = backdrops
         .rects
         .iter()
         .map(|entry| {
@@ -654,9 +654,8 @@ pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegi
             };
             let region = BackdropRegion::rounded([px.x, px.y, px.width, px.height], r, shape);
             entry.contrast.map_or(region, |contrast| region.with_contrast(contrast.rule(), contrast.options()))
-        })
-        .chain(backdrops.triangles.iter().copied())
-        .collect()
+        });
+    backdrops.triangles.iter().copied().chain(rects).collect()
 }
 
 pub struct CapyGpuFactory(pub layer_canvas_host::platform::CanvasPlatform);
@@ -1773,6 +1772,29 @@ mod tests {
         let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle, None), backdrop(ShapeKind::Squircle, Some(contrast))], triangles: vec![] };
         let regions: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| (region.shape, region.contrast, region.contrast_options)).collect();
         assert_eq!(regions, [(BackdropRegion::CIRCULAR, [0.; 4], [0.; 4]), (BackdropRegion::SQUIRCLE, [0.3, 0.32, 0.32, -0.06], [0.6, 1., 0., 0.])]);
+    }
+
+    #[test]
+    fn panel_bridges_lie_under_the_docked_glass_they_join() {
+        ctk::with_shared_measurer(|m| m.fonts().wait_until_ready());
+        let (mut session, snap) = make_test_session_and_snap();
+        let (owner, _rx) = crate::owner::owner_channel(Arc::new(TestNoopWaker));
+        let chrome = Arc::new(CapyChrome::default());
+        let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, chrome.clone());
+        let vp = [1600., 1000.];
+        let change = session.set_viewport(vp, [1600, 1000]).unwrap();
+        app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.publish_session(&mut session, change, 0)), now_ns: 1 });
+        app.build_scene(vp, 1., 1);
+        let regions = to_backdrop_regions(&chrome.latest().pixels.as_ref().unwrap().backdrops);
+        let overlap = |a: &BackdropRegion, b: &BackdropRegion| (0..2).all(|i|
+            a.bounds[i] < b.bounds[i] + b.bounds[i + 2] && b.bounds[i] < a.bounds[i] + a.bounds[i + 2]);
+        let bridges: Vec<_> = regions.iter().enumerate().filter(|(_, r)| r.shape[0] <= -2.).collect();
+        let joined: Vec<_> = regions.iter().enumerate()
+            .filter(|(_, body)| body.shape[0] > 0. && body.contrast_options[1] > 0.)
+            .flat_map(|(j, body)| bridges.iter().filter(move |(_, bridge)| overlap(bridge, body)).map(move |(i, _)| (*i, j)))
+            .collect();
+        assert!(!joined.is_empty(), "the open column's bridge reaches into contrast glass");
+        assert!(joined.iter().all(|(bridge, body)| bridge < body), "a bridge is drawn over the glass it joins: {joined:?}");
     }
 
     #[test]
