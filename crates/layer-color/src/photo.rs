@@ -324,10 +324,20 @@ fn read_photo_layers_impl(
     budget: Option<&layer_core::MemoryBudget>,
 ) -> Result<DecodedLayeredPhoto, String> {
     check_cancel(cancelled)?;
-    let mut prefix = [0u8; 6];
+    let mut prefix = [0u8; 12];
     let (_, len) = read_prefix(&mut input, &mut prefix, cancelled)?;
-    if len == 6 && matches!(&prefix, b"GIF87a" | b"GIF89a") {
+    if len >= 6 && matches!(&prefix[..6], b"GIF87a" | b"GIF89a") {
         let photo = gif_io::read_layers(input, limits, cancelled, budget)?;
+        check_cancel(cancelled)?;
+        return Ok(photo);
+    }
+    if len == 12 && &prefix[..4] == b"RIFF" && &prefix[8..12] == b"WEBP" {
+        let photo = webp_io::read_layers(input, limits, cancelled, budget)?;
+        check_cancel(cancelled)?;
+        return Ok(photo);
+    }
+    if len >= 8 && prefix[..8] == PNG_SIGNATURE {
+        let photo = png_io::read_layers(input, limits, cancelled, budget)?;
         check_cancel(cancelled)?;
         return Ok(photo);
     }
@@ -353,7 +363,7 @@ pub fn read_photo_preview(
     input.seek(std::io::SeekFrom::Start(origin)).map_err(err)?;
     let preview = sink::BoundedPreview { bound, cancelled };
     if signature == PNG_SIGNATURE {
-        png_io::read(input, limits.per_buffer(), &preview, cancelled).map(|(preview, _)| preview)
+        png_io::read(input, limits.per_buffer(), &preview, cancelled).map(|(preview, _, _)| preview)
     } else if signature[..2] == JPEG_SIGNATURE {
         jpeg_io::read(input, limits, &preview, cancelled).map(|(preview, _)| preview)
     } else {
@@ -381,7 +391,8 @@ fn read_photo_impl(
     }
     let shared = limits.per_buffer();
     let (source, metadata) = if signature == PNG_SIGNATURE {
-        png_io::read(input, shared, &sink::FullSource, cancelled)
+        let (source, metadata, first_frame) = png_io::read(input, shared, &sink::FullSource, cancelled)?;
+        return Ok(DecodedPhoto { reservation: None, source, metadata, first_frame, primary_image: false });
     } else if signature[..4] == [0x76, 0x2f, 0x31, 0x01] {
         exr_io::read_exr(input, shared, cancelled).map(|source| (source, Default::default()))
     } else if signature[..2] == JPEG_SIGNATURE {
@@ -397,7 +408,7 @@ fn read_photo_impl(
             raw::TiffScan::Inconclusive => Err(raw::TIFF_STRUCTURE_UNVERIFIED.into()),
         }
     } else if &signature[..4] == b"RIFF" {
-        return webp_io::read(input, shared);
+        return webp_io::read(input, shared, cancelled);
     } else if matches!(&signature[..6], b"GIF87a" | b"GIF89a") {
         return gif_io::read(input, shared, cancelled);
     } else if &signature[..2] == b"BM" || bmp_io::dib_signature(&signature) {

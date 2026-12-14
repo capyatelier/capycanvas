@@ -11068,6 +11068,144 @@ mod tests {
     }
 
     #[test]
+    fn animated_webp_and_apng_open_as_layers_and_place_frame_one() {
+        use ctk_runtime::services::FileChoice;
+        use layer_ui::{CommandId, GalleryAction, GalleryImportGroupKind, UiAction};
+        let mut webp_frames = Vec::new();
+        for rgba in [[255u8, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255]] {
+            let mut s = Vec::new();
+            let src = layer_core::color::source::rgba8_source([1, 1], |_, _| rgba);
+            layer_color::photo::write_webp_rows(&mut s, [1, 1], &src.interpretation, &Default::default(), 1 << 20, |_, r| { r.copy_from_slice(&rgba); Ok(()) }).unwrap();
+            webp_frames.push(s[12..].to_vec());
+        }
+        let mut anim_webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        let push_riff = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(tag);
+            out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+            out.extend_from_slice(body);
+            if body.len() & 1 != 0 { out.push(0); }
+        };
+        push_riff(&mut anim_webp, b"VP8X", &[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+        push_riff(&mut anim_webp, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+        for payload in &webp_frames {
+            let mut anmf = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 2];
+            anmf.extend_from_slice(payload);
+            push_riff(&mut anim_webp, b"ANMF", &anmf);
+        }
+        let webp_len = (anim_webp.len() as u32 - 8).to_le_bytes();
+        anim_webp[4..8].copy_from_slice(&webp_len);
+
+        let png_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            let mut crc = 0xffff_ffffu32;
+            for &b in tag.iter().chain(body) {
+                crc ^= u32::from(b);
+                for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 }; }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
+        let extract = |rgba: [u8; 4]| -> (Vec<u8>, Vec<u8>) {
+            let src = layer_core::color::source::rgba8_source([1, 1], |_, _| rgba);
+            let mut buf = Vec::new();
+            layer_color::photo::write_png(&mut buf, &src).unwrap();
+            let (mut ihdr, mut idat, mut at) = (Vec::new(), Vec::new(), 8);
+            while at + 12 <= buf.len() {
+                let len = u32::from_be_bytes(buf[at..at + 4].try_into().unwrap()) as usize;
+                let tag = &buf[at + 4..at + 8];
+                if tag == b"IHDR" { ihdr = buf[at + 8..at + 8 + len].to_vec(); }
+                if tag == b"IDAT" { idat.extend_from_slice(&buf[at + 8..at + 8 + len]); }
+                at += 12 + len;
+            }
+            (ihdr, idat)
+        };
+        let (ihdr, idat0) = extract([255, 0, 0, 255]);
+        let (_, idat1) = extract([0, 255, 0, 255]);
+        let (_, idat2) = extract([0, 0, 255, 255]);
+        let mut apng = b"\x89PNG\r\n\x1a\n".to_vec();
+        png_chunk(&mut apng, b"IHDR", &ihdr);
+        png_chunk(&mut apng, b"acTL", &[0, 0, 0, 3, 0, 0, 0, 0]);
+        let fctl = |seq: u32| -> [u8; 26] {
+            let mut b = [0u8; 26];
+            b[0..4].copy_from_slice(&seq.to_be_bytes());
+            b[7] = 1; b[11] = 1; b[21] = 1; b[23] = 10;
+            b
+        };
+        png_chunk(&mut apng, b"fcTL", &fctl(0));
+        png_chunk(&mut apng, b"IDAT", &idat0);
+        png_chunk(&mut apng, b"fcTL", &fctl(1));
+        png_chunk(&mut apng, b"fdAT", &[&2u32.to_be_bytes()[..], &idat1].concat());
+        png_chunk(&mut apng, b"fcTL", &fctl(3));
+        png_chunk(&mut apng, b"fdAT", &[&4u32.to_be_bytes()[..], &idat2].concat());
+        png_chunk(&mut apng, b"IEND", &[]);
+
+        let dir = std::env::temp_dir().join(format!("capy-owner-f1-{}", layer_core::PortableId::random()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = layer_core::temp_files::set_directory(dir.clone());
+        let webp_path = dir.join("clip.webp");
+        let apng_path = dir.join("anim.png");
+        std::fs::write(&webp_path, &anim_webp).unwrap();
+        std::fs::write(&apng_path, &apng).unwrap();
+
+        let platform = Arc::new(HeldChooser::default());
+        let mut owner = super::fixture::OwnerFixture::with_photo_decoder(
+            Some(layer_host::StorageRoots::within(&dir)),
+            platform.clone(),
+            layer_host::photo_reader::local,
+        );
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.listed), "gallery listed");
+        let take_chooser = |owner: &mut super::fixture::OwnerFixture| {
+            assert!(settle_until(owner, |_| !platform.held.lock().unwrap().is_empty()), "chooser");
+            platform.held.lock().unwrap().remove(0)
+        };
+
+        for (file_name, path) in [("clip.webp", &webp_path), ("anim.png", &apng_path)] {
+            let before_id = owner.session().engine().document().artwork.id;
+            owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+            take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(path.clone())])));
+            assert!(
+                settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().engine().document().artwork.id != before_id),
+                "{file_name} opens: {:?}", owner.host_error()
+            );
+            let doc = owner.session().engine().document();
+            let order = doc.scene().order().to_vec();
+            let names: Vec<&str> = order.iter().map(|h| doc.scene().occurrence(*h).unwrap().name.as_ref()).collect();
+            let vis: Vec<bool> = order.iter().map(|h| doc.scene().occurrence(*h).unwrap().visible).collect();
+            assert_eq!(names, vec!["Frame 3", "Frame 2", "Frame 1"], "{file_name}");
+            assert_eq!(vis, vec![false, false, true], "{file_name}");
+            assert_eq!(doc.working.occurrence, Some(order[2]), "{file_name}");
+            let report = owner.session().import_report_view().expect("import report");
+            assert_eq!(report.subtitle, file_name);
+            assert_eq!(report.sections[0].rows[0].title, "Animation timing");
+            owner.dispatch(UiAction::ImportReport { action: layer_ui::ImportReportAction::Close });
+
+            let layers_before = owner.session().state().layers.len();
+            owner.dispatch(UiAction::Invoke { command: CommandId::ImportImage });
+            take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(path.clone())])));
+            assert!(
+                settle_until(&mut owner, |o| o.pending_requests() == 0 && o.session().state().layers.len() == layers_before + 1),
+                "{file_name} places 1 layer"
+            );
+            let placed_h = owner.session().engine().document().working.occurrence.unwrap();
+            let placed_img = &owner.session().engine().document().scene().object_layer(placed_h).unwrap().image;
+            let mut row = vec![0u8; 4];
+            placed_img.rows().read(0, &mut row).unwrap();
+            assert_eq!(row, [255, 0, 0, 255], "{file_name} placed frame 1 is red");
+        }
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Import });
+        take_chooser(&mut owner)(Ok(FileChoice::Selected(vec![FileHandle::local(webp_path), FileHandle::local(apng_path)])));
+        assert!(settle_until(&mut owner, |o| o.runtime().gallery.state.import_summary.is_some()), "gallery import settles");
+        let summary = owner.runtime().gallery.state.import_summary.as_ref().unwrap().view(owner.session().localization());
+        let with_changes = summary.groups.iter().find(|g| g.kind == GalleryImportGroupKind::WithChanges).unwrap();
+        assert_eq!(with_changes.count, 2);
+
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn mixed_input_ordering_splits_at_pen_and_mouse_down_and_post_render_stops() {
         let mut owner = super::fixture::OwnerFixture::new([1200, 800]);
         owner.turn();

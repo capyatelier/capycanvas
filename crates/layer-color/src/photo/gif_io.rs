@@ -1,63 +1,18 @@
-use super::raster_io::Input;
+use super::raster_io::{
+    CancelReader, INIT_CHUNK, Input, admit_total, pack_frame, tile_scratch_bytes,
+};
+pub(super) use super::raster_io::{allocate_cancellable, check_save_slots};
 use super::*;
 use std::io::SeekFrom;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 
-const CANCEL_CHUNK: usize = 4096;
-const INIT_CHUNK: usize = 256 * 1024;
-const LZ4_TABLE_BYTES: usize = 16 * 1024;
 const INTERLACE: [(usize, usize); 4] = [(0, 8), (4, 8), (2, 4), (1, 2)];
-
-struct CancelReader<'a, R> {
-    inner: R,
-    cancelled: &'a AtomicBool,
-}
-impl<R: Read> Read for CancelReader<'_, R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("Image operation cancelled"));
-        }
-        let cap = buf.len().min(CANCEL_CHUNK);
-        self.inner.read(&mut buf[..cap])
-    }
-}
-impl<R: BufRead> BufRead for CancelReader<'_, R> {
-    fn fill_buf(&mut self) -> std::io::Result<&[u8]> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("Image operation cancelled"));
-        }
-        let buf = self.inner.fill_buf()?;
-        Ok(&buf[..buf.len().min(CANCEL_CHUNK)])
-    }
-    fn consume(&mut self, amt: usize) {
-        self.inner.consume(amt);
-    }
-}
-impl<R: Seek> Seek for CancelReader<'_, R> {
-    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
-        if self.cancelled.load(Ordering::Acquire) {
-            return Err(std::io::Error::other("Image operation cancelled"));
-        }
-        self.inner.seek(pos)
-    }
-}
 
 struct GifSummary {
     extent: [u32; 2],
     frames: usize,
     max_frame_area: usize,
     max_prev_area: usize,
-}
-
-pub(super) fn check_save_slots(extent: [u32; 2], frames: usize) -> Result<(usize, usize), String> {
-    let tiles_per_frame = (extent[0].div_ceil(layer_core::raster::TILE_SIZE) as usize)
-        .checked_mul(extent[1].div_ceil(layer_core::raster::TILE_SIZE) as usize)
-        .ok_or("Image dimensions overflow")?;
-    let max_save_tiles = layer_core::ProjectLimits::default().tile_capacity();
-    if frames.checked_mul(tiles_per_frame).is_none_or(|n| n > max_save_tiles) {
-        return Err(layer_core::SAVE_CAPACITY_EXCEEDED.into());
-    }
-    Ok((tiles_per_frame, max_save_tiles))
 }
 
 pub(super) fn read(
@@ -80,30 +35,13 @@ pub(super) fn read_layers(
     read_gif(input, limits, limits.per_buffer().codec_bytes, Some(limits.codec_bytes), PhotoReadMode::Layered, cancelled, budget)
 }
 
-pub(super) fn allocate_cancellable(size: usize, cancelled: &AtomicBool) -> Result<Vec<u8>, String> {
-    check_cancel(cancelled)?;
-    let mut bytes = Vec::new();
-    bytes.try_reserve_exact(size).map_err(|_| "Image allocation failed")?;
-    while bytes.len() < size {
-        check_cancel(cancelled)?;
-        let next = (bytes.len() + INIT_CHUNK).min(size);
-        bytes.resize(next, 0);
-    }
-    Ok(bytes)
-}
-
-fn tile_scratch_bytes() -> Result<usize, String> {
-    let tile_raw = (layer_core::raster::TILE_SIZE as usize) * (layer_core::raster::TILE_SIZE as usize) * 4;
-    let max_tile = layer_core::raster::TileBlob::max_compressed_len(SourceInterpretation {
+fn rgba8_tile_scratch() -> Result<usize, String> {
+    tile_scratch_bytes(&SourceInterpretation {
         channels: SourceChannels::Rgba,
         depth: SampleDepth::U8,
         profile: ColorProfile::default(),
         profile_assumed: true,
-    }.descriptor()).ok_or("Image size overflow")?;
-    tile_raw
-        .checked_add(max_tile)
-        .and_then(|n| n.checked_add(LZ4_TABLE_BYTES))
-        .ok_or_else(|| "Image size overflow".into())
+    })
 }
 
 pub(super) fn layered_working_bytes(
@@ -117,28 +55,10 @@ pub(super) fn layered_working_bytes(
     let prev_buf_bytes = max_prev_area.checked_mul(4).ok_or("Image size overflow")?;
     let band_bytes = extent_w.checked_mul(4).and_then(|n| n.checked_mul(layer_core::raster::TILE_SIZE as usize)).ok_or("Image size overflow")?;
     let encoded_work = usize::try_from(encoded.saturating_mul(2)).map_err(|_| "The decoded image exceeds the codec budget")?;
-    [canvas_bytes, max_frame_area, prev_buf_bytes, band_bytes, tile_scratch_bytes()?, encoded_work, 65536]
+    [canvas_bytes, max_frame_area, prev_buf_bytes, band_bytes, rgba8_tile_scratch()?, encoded_work, 65536]
         .into_iter()
         .try_fold(0usize, usize::checked_add)
         .ok_or_else(|| "The decoded image exceeds the codec budget".into())
-}
-
-fn admit_total(
-    reservation: Option<&layer_core::MemoryReservation>,
-    job_limit: Option<usize>,
-    working: usize,
-    retained: usize,
-) -> Result<(), String> {
-    let total = working.checked_add(retained).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
-    if job_limit.is_some_and(|limit| total > limit) {
-        return Err(layer_core::MEMORY_BUDGET_EXCEEDED.into());
-    }
-    if let Some(reservation) = reservation
-        && !reservation.resize(total as u64)
-    {
-        return Err(layer_core::MEMORY_BUDGET_EXCEEDED.into());
-    }
-    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -227,7 +147,7 @@ fn read_gif(
         0
     };
     let band_bytes = extent_w.checked_mul(4).and_then(|n| n.checked_mul(layer_core::raster::TILE_SIZE as usize)).ok_or("Image size overflow")?;
-    let tile_scratch = tile_scratch_bytes()?;
+    let tile_scratch = rgba8_tile_scratch()?;
     let encoded_work = usize::try_from(encoded.saturating_mul(2)).map_err(|_| "The decoded image exceeds the codec budget")?;
     let source_overhead = layer_core::color::source::source_index_bytes(tiles_per_frame);
     let combined_limit = working_limit.saturating_add(limits.source_bytes);
@@ -372,20 +292,19 @@ fn read_gif(
         composite_indexed(&mut canvas, extent_w, [left, top, width, height], interlaced, transparent, index == 0, palette, &index_buf[..pixels], cancelled)?;
 
         used_save_tiles = used_save_tiles.checked_add(tiles_per_frame).filter(|n| *n <= max_save_tiles).ok_or(layer_core::SAVE_CAPACITY_EXCEEDED)?;
-        let min_next = retained_bytes.checked_add(source_overhead).filter(|n| *n <= limits.source_bytes).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
-        admit_total(reservation.as_ref(), job_limit, working_bytes, min_next)?;
-        let mut builder = SourceBuilder::new(extent, interpretation.clone(), limits.source_bytes.saturating_sub(min_next))?;
-        for (y, row) in canvas.chunks_exact(extent_w * 4).enumerate() {
-            if y & 15 == 0 { check_cancel(cancelled)?; }
-            builder.push_row_with(row, |tile_bytes| {
-                check_cancel(cancelled)?;
-                let next_retained = min_next.checked_add(tile_bytes).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
-                admit_total(reservation.as_ref(), job_limit, working_bytes, next_retained)
-            })?;
-        }
-        let source = builder.finish()?;
-        retained_bytes = min_next.checked_add(source.resident_bytes()).filter(|n| *n <= limits.source_bytes).ok_or(layer_core::MEMORY_BUDGET_EXCEEDED)?;
-        admit_total(reservation.as_ref(), job_limit, working_bytes, retained_bytes)?;
+        let source = pack_frame(
+            &canvas,
+            extent,
+            &interpretation,
+            super::metadata::Exif { orientation: 1, resolution: None },
+            limits,
+            working_bytes,
+            job_limit,
+            source_overhead,
+            &mut retained_bytes,
+            reservation.as_ref(),
+            cancelled,
+        )?;
         frames.push(DecodedFrame { source, offset: [0, 0] });
 
         if has_next {

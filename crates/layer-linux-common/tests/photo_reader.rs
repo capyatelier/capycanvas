@@ -115,6 +115,85 @@ fn formats() {
     }
     assert!(photo_reader::decode_layers(Cursor::new(test_gif(513)), limits(), &cancel, Path::new(HELPER), TIMEOUT).is_err());
     println!("PASS confined layered GIF decode (3 frames in order, 513 refused)");
+
+    let mut webp_f = [Vec::new(), Vec::new()];
+    for (dst, rgba) in webp_f.iter_mut().zip([[255, 0, 0, 255], [0, 255, 0, 255]]) {
+        let mut s = Vec::new();
+        let src = layer_core::color::source::rgba8_source([1, 1], |_, _| rgba);
+        layer_color::photo::write_webp_rows(&mut s, [1, 1], &src.interpretation, &Default::default(), 1 << 20, |_, r| { r.copy_from_slice(&rgba); Ok(()) }).unwrap();
+        *dst = s[12..].to_vec();
+    }
+    let mut anim_webp = b"RIFF\0\0\0\0WEBP".to_vec();
+    let push_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(tag);
+        out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+        out.extend_from_slice(body);
+        if body.len() & 1 != 0 { out.push(0); }
+    };
+    push_chunk(&mut anim_webp, b"VP8X", &[0x12, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    push_chunk(&mut anim_webp, b"ANIM", &[0, 0, 0, 0, 0, 0]);
+    for payload in &webp_f {
+        let mut anmf = vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 50, 0, 0, 2];
+        anmf.extend_from_slice(payload);
+        push_chunk(&mut anim_webp, b"ANMF", &anmf);
+    }
+    let webp_len = (anim_webp.len() as u32 - 8).to_le_bytes();
+    anim_webp[4..8].copy_from_slice(&webp_len);
+
+    let mut apng = Vec::new();
+    {
+        let single_red = layer_core::color::source::rgba8_source([1, 1], |_, _| [255, 0, 0, 255]);
+        let single_blue = layer_core::color::source::rgba8_source([1, 1], |_, _| [0, 0, 255, 255]);
+        let (mut p1, mut p2) = (Vec::new(), Vec::new());
+        layer_color::photo::write_png(&mut p1, &single_red).unwrap();
+        layer_color::photo::write_png(&mut p2, &single_blue).unwrap();
+        let find_chunk = |bytes: &[u8], want: &[u8; 4]| -> Vec<u8> {
+            let mut at = 8;
+            while at + 12 <= bytes.len() {
+                let len = u32::from_be_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+                if &bytes[at + 4..at + 8] == want { return bytes[at + 8..at + 8 + len].to_vec(); }
+                at += 12 + len;
+            }
+            panic!("missing chunk");
+        };
+        let push_png_chunk = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+            out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+            out.extend_from_slice(tag);
+            out.extend_from_slice(body);
+            let mut crc = 0xffff_ffffu32;
+            for &b in tag.iter().chain(body) {
+                crc ^= u32::from(b);
+                for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 }; }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+        };
+        apng.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        push_png_chunk(&mut apng, b"IHDR", &find_chunk(&p1, b"IHDR"));
+        push_png_chunk(&mut apng, b"acTL", &[0, 0, 0, 2, 0, 0, 0, 0]);
+        push_png_chunk(&mut apng, b"fcTL", &[0, 0, 0, 0, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0]);
+        push_png_chunk(&mut apng, b"IDAT", &find_chunk(&p1, b"IDAT"));
+        push_png_chunk(&mut apng, b"fcTL", &[0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 10, 0, 0]);
+        let mut fdat = vec![0, 0, 0, 2];
+        fdat.extend_from_slice(&find_chunk(&p2, b"IDAT"));
+        push_png_chunk(&mut apng, b"fdAT", &fdat);
+        push_png_chunk(&mut apng, b"IEND", &[]);
+    }
+    for (name, bytes) in [("animated WebP", &anim_webp), ("APNG", &apng)] {
+        let exp = layer_host::photo_reader::local_layers(&mut Cursor::new(bytes), limits(), &cancel).unwrap();
+        let act = photo_reader::decode_layers(Cursor::new(bytes), limits(), &cancel, Path::new(HELPER), TIMEOUT).unwrap();
+        assert_eq!((act.extent, &act.omissions, act.frames.len()), (exp.extent, &exp.omissions, 2), "{name}");
+        for (i, (e, a)) in exp.frames.iter().zip(&act.frames).enumerate() {
+            let (mut ea, mut aa) = (vec![0; e.source.row_bytes()], vec![0; a.source.row_bytes()]);
+            e.source.rows().read(0, &mut ea).unwrap();
+            a.source.rows().read(0, &mut aa).unwrap();
+            assert_eq!(aa, ea, "{name} frame {i}");
+        }
+        let single = photo_reader::decode(Cursor::new(bytes), limits(), &cancel, Path::new(HELPER), TIMEOUT).unwrap();
+        assert!(single.first_frame, "{name} single sets first_frame");
+        let prev = photo_reader::decode_preview(Cursor::new(bytes), limits(), &cancel, Path::new(HELPER), TIMEOUT).unwrap();
+        assert_eq!(prev.extent, [1, 1], "{name} preview");
+        println!("PASS confined layered/single/preview {name}");
+    }
     let preview = photo_reader::decode_preview(Cursor::new(&jpeg), limits(), &AtomicBool::new(false), Path::new(HELPER), TIMEOUT).unwrap();
     assert_eq!(preview, layer_color::photo::read_photo_preview(Cursor::new(&jpeg), limits(), 512, &AtomicBool::new(false)).unwrap());
     assert_eq!(preview.extent, [17, 9]);

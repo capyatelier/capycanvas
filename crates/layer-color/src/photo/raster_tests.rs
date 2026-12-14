@@ -649,8 +649,8 @@ fn gif_multiframe_compositing_disposal_local_palettes_offsets_and_single_frame_r
     assert_eq!(pixels(&still.frames[0].source), pixels(&read_photo_detailed(Cursor::new(&still_bytes), limits()).unwrap().source));
 
     let webp = read_photo_layers(Cursor::new(animated_webp()), limits(), &cancel).unwrap();
-    assert_eq!(webp.frames.len(), 1);
-    assert_eq!(webp.omissions, vec![PhotoOmission::FirstFrameOnly]);
+    assert_eq!(webp.frames.len(), 2);
+    assert_eq!(webp.omissions, vec![PhotoOmission::AnimationTimingLost]);
 }
 
 #[test]
@@ -914,4 +914,329 @@ fn gif_out_of_range_palette_index_acts_like_transparent() {
     assert_eq!(pixels(&single_opaque.source), [red, clear].concat());
     let layered_opaque = read_photo_layers(Cursor::new(&opaque_bg), limits(), &cancel).unwrap();
     assert_eq!(pixels(&layered_opaque.frames[0].source), pixels(&single_opaque.source));
+}
+
+fn encode_webp_frame_payload(w: u32, h: u32, rgba: &[u8], color: image_webp::ColorType) -> Vec<u8> {
+    let mut still = Vec::new();
+    image_webp::WebPEncoder::new(&mut still).encode(rgba, w, h, color).unwrap();
+    still[12..].to_vec()
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_animated_webp(
+    extent: [u32; 2],
+    bg_rgba: [u8; 4],
+    has_alpha: bool,
+    icc: Option<&[u8]>,
+    exif: Option<&[u8]>,
+    frames: &[([u32; 4], bool, bool, Vec<u8>)],
+) -> Vec<u8> {
+    let mut file = b"RIFF\0\0\0\0WEBP".to_vec();
+    let mut vp8x = [0u8; 10];
+    vp8x[0] = 0x02 | if has_alpha { 0x10 } else { 0 } | if icc.is_some() { 0x20 } else { 0 } | if exif.is_some() { 0x08 } else { 0 };
+    vp8x[4..7].copy_from_slice(&(extent[0] - 1).to_le_bytes()[..3]);
+    vp8x[7..10].copy_from_slice(&(extent[1] - 1).to_le_bytes()[..3]);
+    chunk(&mut file, b"VP8X", &vp8x);
+    if let Some(icc) = icc {
+        chunk(&mut file, b"ICCP", icc);
+    }
+    chunk(&mut file, b"ANIM", &[bg_rgba[2], bg_rgba[1], bg_rgba[0], bg_rgba[3], 0, 0]);
+    for ([x, y, w, h], blend, dispose, payload) in frames {
+        let mut anmf = Vec::with_capacity(16 + payload.len());
+        anmf.extend_from_slice(&(x / 2).to_le_bytes()[..3]);
+        anmf.extend_from_slice(&(y / 2).to_le_bytes()[..3]);
+        anmf.extend_from_slice(&(w - 1).to_le_bytes()[..3]);
+        anmf.extend_from_slice(&(h - 1).to_le_bytes()[..3]);
+        anmf.extend_from_slice(&[50, 0, 0, if *blend { 0 } else { 2 } | u8::from(*dispose)]);
+        anmf.extend_from_slice(payload);
+        chunk(&mut file, b"ANMF", &anmf);
+    }
+    if let Some(exif) = exif {
+        chunk(&mut file, b"EXIF", exif);
+    }
+    let length = file.len() as u32 - 8;
+    put32(&mut file, 4, length);
+    file
+}
+
+#[test]
+fn webp_multiframe_compositing_disposal_alpha_limits_and_single_parity() {
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let roomy = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        total_bytes: Some(256 << 20), available_bytes: Some(128 << 20), ..Default::default()
+    });
+    let bg = [10, 20, 30, 128];
+    let red = [255, 0, 0, 255];
+    let green_half = [0, 255, 0, 128];
+    let blue = [0, 0, 255, 255];
+
+    let f0 = encode_webp_frame_payload(2, 1, &[red, red].concat(), image_webp::ColorType::Rgba8);
+    let f1 = encode_webp_frame_payload(2, 1, &[green_half, blue].concat(), image_webp::ColorType::Rgba8);
+    let f2 = encode_webp_frame_payload(2, 1, &[blue, blue].concat(), image_webp::ColorType::Rgba8);
+    let anim = encode_animated_webp(
+        [4, 2],
+        bg,
+        true,
+        None,
+        None,
+        &[
+            ([0, 0, 2, 1], false, false, f0.clone()),
+            ([0, 0, 2, 1], true, true, f1),
+            ([2, 0, 2, 1], false, false, f2),
+        ],
+    );
+    let single = read_photo_detailed(Cursor::new(&anim), limits()).unwrap();
+    assert!(single.first_frame);
+    let layered = read_photo_layers_reserved(Cursor::new(&anim), limits(), &cancel, &roomy).unwrap();
+    assert_eq!(layered.frames.len(), 3);
+    assert_eq!(layered.omissions, vec![PhotoOmission::AnimationTimingLost]);
+    assert_eq!(pixels(&layered.frames[0].source), pixels(&single.source));
+    let p0 = pixels(&layered.frames[0].source);
+    assert_eq!(&p0[..8], &[red, red].concat()[..]);
+    assert_eq!(&p0[8..12], &bg);
+    let p1 = pixels(&layered.frames[1].source);
+    assert_eq!(&p1[..4], &[127, 128, 0, 255]);
+    assert_eq!(&p1[4..8], &blue);
+    let p2 = pixels(&layered.frames[2].source);
+    assert_eq!(&p2[..8], &[bg, bg].concat()[..]);
+    assert_eq!(&p2[8..16], &[blue, blue].concat()[..]);
+    drop(layered);
+    assert_eq!(roomy.snapshot().reserved_bytes, 0);
+
+    let opaque_f0 = encode_webp_frame_payload(2, 1, &[255, 0, 0, 0, 255, 0], image_webp::ColorType::Rgb8);
+    let opaque_f1 = encode_webp_frame_payload(2, 1, &[0, 0, 255, 255, 255, 0], image_webp::ColorType::Rgb8);
+    let mut odd_f0 = opaque_f0.clone();
+    let sub_len = u32::from_le_bytes(odd_f0[4..8].try_into().unwrap()) as usize;
+    odd_f0.truncate(8 + sub_len);
+    let odd_anim = encode_animated_webp(
+        [4, 1],
+        bg,
+        false,
+        None,
+        None,
+        &[([0, 0, 2, 1], false, true, odd_f0), ([2, 0, 2, 1], false, false, opaque_f1.clone())],
+    );
+    assert_eq!(read_photo_layers(Cursor::new(&odd_anim), limits(), &cancel).unwrap().frames.len(), 2);
+
+    let opaque_anim = encode_animated_webp(
+        [4, 1],
+        bg,
+        false,
+        None,
+        None,
+        &[([0, 0, 2, 1], false, true, opaque_f0), ([2, 0, 2, 1], false, false, opaque_f1)],
+    );
+    let opaque_single = read_photo_detailed(Cursor::new(&opaque_anim), limits()).unwrap();
+    let opaque_layered = read_photo_layers(Cursor::new(&opaque_anim), limits(), &cancel).unwrap();
+    assert_eq!(pixels(&opaque_layered.frames[0].source), pixels(&opaque_single.source));
+    assert_eq!(&pixels(&opaque_layered.frames[0].source)[..16], &[255, 0, 0, 255, 0, 255, 0, 255, 10, 20, 30, 128, 10, 20, 30, 128]);
+    assert_eq!(&pixels(&opaque_layered.frames[1].source)[..16], &[10, 20, 30, 128, 10, 20, 30, 128, 0, 0, 255, 255, 255, 255, 0, 255]);
+
+    let icc = profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
+    let resolution = layer_core::ImageResolution { unit: layer_core::ResolutionUnit::Inch, density: [[72, 1], [144, 1]] };
+    let mut exif = super::test_support::exif_output(resolution).unwrap();
+    exif[24..26].copy_from_slice(&6u16.to_le_bytes());
+    let oriented = encode_animated_webp([2, 1], bg, true, Some(&icc), Some(&exif), &[([0, 0, 2, 1], false, false, f0.clone()), ([0, 0, 2, 1], false, false, f0.clone())]);
+    let oriented_single = read_photo_detailed(Cursor::new(&oriented), limits()).unwrap();
+    let oriented_layered = read_photo_layers(Cursor::new(&oriented), limits(), &cancel).unwrap();
+    assert_eq!(oriented_layered.extent, [1, 2]);
+    assert_eq!(pixels(&oriented_layered.frames[0].source), pixels(&oriented_single.source));
+    assert_eq!(oriented_layered.frames[0].source.resolution.unwrap().density, [[144, 1], [72, 1]]);
+    assert_eq!(oriented_layered.frames[0].source.interpretation.profile, ColorProfile::Icc(icc.into()));
+
+    let single_anim = encode_animated_webp([2, 1], bg, true, None, None, &[([0, 0, 2, 1], false, false, f0.clone())]);
+    let sa_single = read_photo_detailed(Cursor::new(&single_anim), limits()).unwrap();
+    let sa_layered = read_photo_layers(Cursor::new(&single_anim), limits(), &cancel).unwrap();
+    assert!(!sa_single.first_frame);
+    assert_eq!(sa_layered.frames.len(), 1);
+    assert!(sa_layered.omissions.is_empty());
+    assert_eq!(pixels(&sa_layered.frames[0].source), pixels(&sa_single.source));
+
+    let tiny = encode_webp_frame_payload(1, 1, &[255, 0, 0, 255], image_webp::ColorType::Rgba8);
+    let at_cap = encode_animated_webp([2, 2], [0, 0, 0, 0], true, None, None, &vec![([0, 0, 1, 1], false, false, tiny.clone()); MAX_ANIMATION_FRAMES]);
+    assert_eq!(read_photo_layers(Cursor::new(&at_cap), limits(), &cancel).unwrap().frames.len(), MAX_ANIMATION_FRAMES);
+    let over_cap = encode_animated_webp([2, 2], [0, 0, 0, 0], true, None, None, &vec![([0, 0, 1, 1], false, false, tiny.clone()); MAX_ANIMATION_FRAMES + 1]);
+    assert!(read_photo_layers(Cursor::new(&over_cap), limits(), &cancel).err().unwrap().contains("512"));
+    assert!(read_photo_detailed(Cursor::new(&over_cap), limits()).unwrap().first_frame);
+    assert_eq!(read_photo_preview(Cursor::new(&over_cap), limits(), 512, &cancel).unwrap().extent, [2, 2]);
+
+    let slot_overflow = encode_animated_webp([16384, 16384], [0, 0, 0, 0], true, None, None, &vec![([0, 0, 1, 1], false, false, tiny); 64]);
+    assert_eq!(read_photo_layers(Cursor::new(&slot_overflow), limits(), &cancel).err().unwrap(), layer_core::SAVE_CAPACITY_EXCEEDED);
+    assert!(read_photo_layers(Cursor::new(&anim), limits(), &std::sync::atomic::AtomicBool::new(true)).err().unwrap().contains("cancelled"));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_apng(
+    extent: [u32; 2],
+    color: png::ColorType,
+    depth: png::BitDepth,
+    icc: Option<&[u8]>,
+    default_idat: Option<&[u8]>,
+    frames: &[([u32; 4], png::DisposeOp, png::BlendOp, Vec<u8>)],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut info = png::Info::with_size(extent[0], extent[1]);
+    info.color_type = color;
+    info.bit_depth = depth;
+    info.pixel_dims = Some(png::PixelDimensions { xppu: 2835, yppu: 2835, unit: png::Unit::Meter });
+    if let Some(icc) = icc {
+        info.icc_profile = Some(icc.to_vec().into());
+    }
+    let mut encoder = png::Encoder::with_info(&mut out, info).unwrap();
+    encoder.set_animated(frames.len() as u32, 0).unwrap();
+    if default_idat.is_some() {
+        encoder.set_sep_def_img(true).unwrap();
+    }
+    let mut writer = encoder.write_header().unwrap();
+    if let Some(def) = default_idat {
+        writer.write_image_data(def).unwrap();
+    }
+    for ([x, y, w, h], dispose, blend, data) in frames {
+        writer.set_frame_position(0, 0).unwrap();
+        writer.set_frame_dimension(*w, *h).unwrap();
+        writer.set_frame_position(*x, *y).unwrap();
+        writer.set_dispose_op(*dispose).unwrap();
+        writer.set_blend_op(*blend).unwrap();
+        writer.write_image_data(data).unwrap();
+    }
+    writer.finish().unwrap();
+    out
+}
+
+#[test]
+fn apng_multiframe_compositing_disposal_depths_default_idat_limits_and_single_parity() {
+    use png::{BlendOp as B, ColorType as C, DisposeOp as D};
+    let cancel = std::sync::atomic::AtomicBool::new(false);
+    let roomy = layer_core::MemoryBudget::with_facts(layer_core::MemoryFacts {
+        total_bytes: Some(256 << 20), available_bytes: Some(128 << 20), ..Default::default()
+    });
+    let (red, green, blue, clear) = ([255, 0, 0, 255], [0, 255, 0, 255], [0, 0, 255, 255], [0, 0, 0, 0]);
+
+    for (dispose, expected_f2) in [(D::Background, clear), (D::Previous, blue), (D::None, red)] {
+        let apng = encode_apng(
+            [2, 1],
+            C::Rgba,
+            png::BitDepth::Eight,
+            None,
+            None,
+            &[
+                ([0, 0, 2, 1], D::None, B::Source, [blue, blue].concat()),
+                ([0, 0, 1, 1], dispose, B::Source, red.to_vec()),
+                ([1, 0, 1, 1], D::None, B::Over, [0, 255, 0, 128].to_vec()),
+            ],
+        );
+        let single = read_photo_detailed(Cursor::new(&apng), limits()).unwrap();
+        assert!(single.first_frame);
+        let layered = read_photo_layers_reserved(Cursor::new(&apng), limits(), &cancel, &roomy).unwrap();
+        assert_eq!(layered.frames.len(), 3);
+        assert_eq!(layered.omissions, vec![PhotoOmission::AnimationTimingLost]);
+        assert_eq!(pixels(&layered.frames[0].source), pixels(&single.source));
+        assert_eq!(pixels(&layered.frames[0].source), [blue, blue].concat());
+        assert_eq!(pixels(&layered.frames[1].source), [red, blue].concat());
+        assert_eq!(pixels(&layered.frames[2].source), [expected_f2, [0, 128, 127, 255]].concat());
+        assert_eq!(layered.frames[0].source.resolution.unwrap().density, [[2835, 1], [2835, 1]]);
+        drop(layered);
+        assert_eq!(roomy.snapshot().reserved_bytes, 0);
+    }
+
+    let u16_px = |r: u16, g: u16, b: u16, a: u16| -> Vec<u8> {
+        [r, g, b, a].into_iter().flat_map(u16::to_be_bytes).collect()
+    };
+    let apng16 = encode_apng(
+        [2, 1],
+        C::Rgba,
+        png::BitDepth::Sixteen,
+        None,
+        None,
+        &[
+            ([0, 0, 2, 1], D::None, B::Source, [u16_px(65535, 0, 0, 65535), u16_px(0, 0, 0, 0)].concat()),
+            ([0, 0, 2, 1], D::None, B::Over, [u16_px(0, 65535, 0, 32768), u16_px(0, 0, 65535, 65535)].concat()),
+        ],
+    );
+    let single16 = read_photo_detailed(Cursor::new(&apng16), limits()).unwrap();
+    let layered16 = read_photo_layers(Cursor::new(&apng16), limits(), &cancel).unwrap();
+    assert_eq!(layered16.frames[0].source.interpretation.depth, SampleDepth::U16);
+    assert_eq!(pixels(&layered16.frames[0].source), pixels(&single16.source));
+    let f1_16 = pixels(&layered16.frames[1].source);
+    let r = u16::from_le_bytes([f1_16[0], f1_16[1]]);
+    let g = u16::from_le_bytes([f1_16[2], f1_16[3]]);
+    let b2 = u16::from_le_bytes([f1_16[12], f1_16[13]]);
+    assert!((32766..=32769).contains(&r) && (32767..=32769).contains(&g) && b2 == 65535);
+
+    let gray_icc = profile_bytes(&crate::gray_profile(RgbSpace::DisplayP3).unwrap()).unwrap();
+    let gray_apng = encode_apng(
+        [2, 1],
+        C::Grayscale,
+        png::BitDepth::Eight,
+        Some(&gray_icc),
+        Some(&[0, 0]),
+        &[([0, 0, 1, 1], D::Background, B::Source, vec![200]), ([1, 0, 1, 1], D::None, B::Source, vec![100])],
+    );
+    let gray_single = read_photo_detailed(Cursor::new(&gray_apng), limits()).unwrap();
+    let gray_layered = read_photo_layers(Cursor::new(&gray_apng), limits(), &cancel).unwrap();
+    assert_eq!(gray_layered.frames[0].source.interpretation.channels, SourceChannels::GrayAlpha);
+    assert_eq!(pixels(&gray_layered.frames[0].source), pixels(&gray_single.source));
+    assert_eq!(pixels(&gray_layered.frames[0].source), [200, 255, 0, 0]);
+    assert_eq!(pixels(&gray_layered.frames[1].source), [0, 0, 100, 255]);
+
+    let sep_apng = encode_apng(
+        [1, 1],
+        C::Rgba,
+        png::BitDepth::Eight,
+        None,
+        Some(&red),
+        &[([0, 0, 1, 1], D::None, B::Source, green.to_vec()), ([0, 0, 1, 1], D::None, B::Source, blue.to_vec())],
+    );
+    let sep_single = read_photo_detailed(Cursor::new(&sep_apng), limits()).unwrap();
+    let sep_layered = read_photo_layers(Cursor::new(&sep_apng), limits(), &cancel).unwrap();
+    let sep_preview = read_photo_preview(Cursor::new(&sep_apng), limits(), 512, &cancel).unwrap();
+    assert_eq!(pixels(&sep_single.source), green);
+    assert_eq!(pixels(&sep_layered.frames[0].source), green);
+    assert_eq!(pixels(&sep_layered.frames[1].source), blue);
+    assert_eq!(sep_preview.rgba, green);
+
+    let mut hdr_apng = Vec::new();
+    let mut info = png::Info::with_size(1, 1);
+    info.color_type = C::Rgba;
+    info.bit_depth = png::BitDepth::Eight;
+    let mut enc = png::Encoder::with_info(&mut hdr_apng, info).unwrap();
+    enc.set_animated(2, 0).unwrap();
+    let mut w = enc.write_header().unwrap();
+    w.write_chunk(png::chunk::cICP, &[9, 16, 0, 1]).unwrap();
+    w.write_image_data(&red).unwrap();
+    w.write_image_data(&green).unwrap();
+    w.finish().unwrap();
+    assert!(read_photo_detailed(Cursor::new(&hdr_apng), limits()).err().unwrap().contains("HDR"));
+    assert!(read_photo_layers(Cursor::new(&hdr_apng), limits(), &cancel).err().unwrap().contains("HDR"));
+
+    let at_cap = encode_apng([2, 2], C::Rgba, png::BitDepth::Eight, None, Some(&[0; 16]), &vec![([0, 0, 1, 1], D::None, B::Source, red.to_vec()); MAX_ANIMATION_FRAMES]);
+    assert_eq!(read_photo_layers(Cursor::new(&at_cap), limits(), &cancel).unwrap().frames.len(), MAX_ANIMATION_FRAMES);
+    let over_cap = encode_apng([2, 2], C::Rgba, png::BitDepth::Eight, None, Some(&[0; 16]), &vec![([0, 0, 1, 1], D::None, B::Source, red.to_vec()); MAX_ANIMATION_FRAMES + 1]);
+    assert!(read_photo_layers(Cursor::new(&over_cap), limits(), &cancel).err().unwrap().contains("512"));
+    assert!(read_photo_detailed(Cursor::new(&over_cap), limits()).unwrap().first_frame);
+    assert_eq!(read_photo_preview(Cursor::new(&over_cap), limits(), 512, &cancel).unwrap().extent, [2, 2]);
+    let mut s_raw = b"\x89PNG\r\n\x1a\n".to_vec();
+    let push_png = |out: &mut Vec<u8>, tag: &[u8; 4], body: &[u8]| {
+        out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+        out.extend_from_slice(tag);
+        out.extend_from_slice(body);
+        let mut crc = 0xffff_ffffu32;
+        for &b in tag.iter().chain(body) {
+            crc ^= u32::from(b);
+            for _ in 0..8 { crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 }; }
+        }
+        out.extend_from_slice(&(!crc).to_be_bytes());
+    };
+    push_png(&mut s_raw, b"IHDR", &[0, 0, 64, 0, 0, 0, 64, 0, 8, 6, 0, 0, 0]);
+    push_png(&mut s_raw, b"acTL", &[0, 0, 0, 64, 0, 0, 0, 0]);
+    push_png(&mut s_raw, b"IDAT", &[0]);
+    for seq in 0..64u32 {
+        let mut fc = [0u8; 26];
+        fc[0..4].copy_from_slice(&seq.to_be_bytes());
+        fc[7] = 1; fc[11] = 1; fc[21] = 1; fc[23] = 10;
+        push_png(&mut s_raw, b"fcTL", &fc);
+    }
+    push_png(&mut s_raw, b"IEND", &[]);
+    assert_eq!(read_photo_layers(Cursor::new(&s_raw), limits(), &cancel).err().unwrap(), layer_core::SAVE_CAPACITY_EXCEEDED);
+    assert!(read_photo_layers(Cursor::new(&sep_apng), limits(), &std::sync::atomic::AtomicBool::new(true)).err().unwrap().contains("cancelled"));
 }
