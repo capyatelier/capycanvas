@@ -720,13 +720,7 @@ impl BackdropBlur {
         let mut data = vec![0u8; PASS_STRIDE as usize * (2 * levels as usize - 3)];
         let quarter = self.level_size(2);
         let reprojection = self.reprojection.0;
-        let bodies = (0..BODY_LAYERS).flat_map(|slot| match self.body_rules[slot] {
-            Some([rule, mut options]) => {
-                options[1] = 3. + slot as f32;
-                [rule, options]
-            }
-            None => [[0.; 4]; 2],
-        }).flatten();
+        let bodies = self.body_rules.iter().flat_map(|rule| rule.unwrap_or([[0.; 4]; 2])).flatten();
         let mut write = |index: u32, target: [u32; 2], source: [u32; 2]| {
             let values = [
                 1. / target[0] as f32,

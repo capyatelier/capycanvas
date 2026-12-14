@@ -327,7 +327,7 @@ struct BlurAndBodies {
 fn contrast_body_of(blurred: vec4<f32>, slot: u32) -> vec4<f32> {
     let rule = pass_data.bodies[2u * slot];
     let options = pass_data.bodies[2u * slot + 1u];
-    if options.y < 2.5 {
+    if options.y < 0.5 {
         return vec4<f32>(0.);
     }
     let direction = glass_contrast_fixed_direction(rule, options.y);

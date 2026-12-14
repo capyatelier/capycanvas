@@ -432,6 +432,8 @@ fn a_chroma_cut_greys_glass_alike_whether_precomputed_or_per_pixel() {
     let [precomputed, per_pixel] = [0, BODY_LAYERS].map(|larger| centre(page([230, 180, 60], LIGHT, [0.6, 1., 0.65, 0.], larger)));
     assert!(spread(&precomputed) < 0.5 * spread(&full), "a cut keeps under half the colour: {precomputed:?} from {full:?}");
     assert!(precomputed.iter().zip(&per_pixel).all(|(a, b)| a.abs_diff(*b) <= 2), "precomputed {precomputed:?}, per pixel {per_pixel:?}");
+    let [cached_pill, pill] = [0, BODY_LAYERS].map(|larger| centre(page([0, 0, 0], [0.302748, 0.21, 0.32, 0.], [0.6, 1., 0., 0.], larger)));
+    assert!(cached_pill.iter().zip(&pill).all(|(a, b)| a.abs_diff(*b) <= 2), "an unstepped pill keeps its gap over black when precomputed: {cached_pill:?}, per pixel {pill:?}");
     for larger in [0, BODY_LAYERS] {
         let cream = page([240, 190, 90], [0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04], larger);
         let interior = (16..48).flat_map(|y| (32..96).map(move |x| ((y * size[0] + x) * 4) as usize));
