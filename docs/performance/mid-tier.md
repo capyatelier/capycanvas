@@ -2487,6 +2487,15 @@ gesture.
 Pan and pinch miss 90 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/r2/sol-final/part-c/`.
 
+## Glass dither without powers
+
+Measured 2026-12-13 on XP-Pen MNP1095 (MovinkPad 11's Mali-G57; MovinkPad 11
+was in use): control `a02dbac217` → candidate: this change on `a02dbac217`,
+dev-perf APKs, ABBA with six gestures per build, thermal status 0, Medium
+transparency, light theme, tier photo at Fit, Navigator closed. Rapid pinch
+(`GateInput pinch`, about two cycles a second): 88.19 → 87.59 presents/s.
+Raw runs: `/mnt/localssd/titlebar-glass/r2/sol-dither/revised/stock/`.
+
 ## Canvas frame pacing
 
 Measured 2026-12-13: `32693ab3d5` → `56c3f8b4ed` (one frame plan per refresh,

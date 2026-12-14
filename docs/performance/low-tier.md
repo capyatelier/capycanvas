@@ -3489,6 +3489,23 @@ gesture.
 Pan and pinch miss 60 fps on both builds. Raw runs:
 `/mnt/localssd/titlebar-glass/r2/sol-final/part-c/`.
 
+## Glass dither without powers
+
+Measured 2026-12-13 on TCL TAB 11 Gen 2: control `a02dbac217` → candidate: this
+change on `a02dbac217`, dev-perf APKs, ABBA, thermal status 0, Medium
+transparency, light theme. The rapid pinch is `GateInput pinch`, about two
+cycles a second. GPU times come from the viewport probe at mask 0, with the
+Navigator and Diagnostics open.
+
+| Row | Control → candidate |
+| --- | ---: |
+| Rapid pinch at Fit, Navigator and Diagnostics closed, presents/s | 58.38 → 58.68 |
+| Rapid pinch with Navigator and Diagnostics open, presents/s | 51.28 → 55.39 |
+| GPU ms per frame reusing the blur, median | 12.76 → 10.59 |
+| GPU ms per frame recomputing the blur, median | 16.25 → 14.01 |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/sol-dither/revised/`.
+
 ## Color Balance as per-channel Levels
 
 Measured 2026-12-13 on TCL TAB 11 Gen 2 with the brush benchmark from

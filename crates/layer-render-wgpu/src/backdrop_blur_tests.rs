@@ -1144,3 +1144,61 @@ fn fused_chrome_glass_interiors_dither_shallow_gradients_on_eight_bit_targets() 
     }
 }
 
+#[test]
+fn fused_glass_keeps_flat_backdrops_within_one_code_and_black_and_white_exact() {
+    let codes = [0u8, 1, 3, 12, 64, 128, 200, 250, 254, 255];
+    let stripe = 160u32;
+    let extent = [stripe * codes.len() as u32, 96];
+    let mut artwork = Artwork::new(extent).unwrap();
+    let (layer, _) = crate::test_support::add_paint(&mut artwork, "Stripes", extent);
+    let stripes = layer_core::color::source::rgba8_source(extent, |x, _| {
+        let v = codes[(x / stripe) as usize];
+        [v, v, v, 255]
+    });
+    let OccurrenceContent::Paint(paint) = artwork.occurrences.get(layer).unwrap().content else { unreachable!() };
+    artwork.paint.get_mut(paint).unwrap().base = Some(PaintBase::new(stripes.into()));
+    let index = Arc::new(SceneIndex::build(&artwork).unwrap());
+    let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
+    crate::test_support::submit_settled(&mut r, FramePacket {
+        view: view(extent, 0.),
+        reset_layers: true,
+        ..packet(SceneView::new(&artwork, &index), extent)
+    });
+    let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
+    let encode = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
+    let tint = [8u8, 64, 128, 160];
+    let alpha = tint[3] as f32 / 255.;
+
+    for format in [wgpu::TextureFormat::Rgba8Unorm, wgpu::TextureFormat::Rgba8UnormSrgb] {
+        let glass = |chrome: [u8; 4]| {
+            let (target, target_view) = crate::create_target(r.device(), extent, format, "flat glass test");
+            let mut presenter = ViewportPresenter::for_surface(&r, format, crate::SdrSurfaceColor::Srgb).unwrap();
+            presenter.set_backdrop(&r, &[region([0., 0., extent[0] as f32, extent[1] as f32], [12.; 4])], Default::default(), false);
+            flat_chrome(&r, &mut presenter, extent, format, chrome);
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &target_view, view(extent, 0.), [0., 0., 0., 1.]).unwrap();
+            crate::layer_tests::page_bytes(&r, &target)
+        };
+        let block = |i: usize| {
+            let left = i as u32 * stripe + 60;
+            (left..left + 40).flat_map(|x| (24..72).map(move |y| (x, y))).map(move |(x, y)| ((y * extent[0] + x) * 4) as usize)
+        };
+        let bytes = glass([0, 0, 0, 0]);
+        for (i, code) in codes.iter().enumerate() {
+            for value in block(i).flat_map(|at| &bytes[at..at + 3]) {
+                let allowed = if matches!(code, 0 | 255) { 0 } else { 1 };
+                assert!(value.abs_diff(*code) <= allowed, "{format:?}: code {code} shows {value}");
+            }
+        }
+        let bytes = glass(tint);
+        for channel in 0..3 {
+            let straight = tint[channel] as f32 / tint[3] as f32;
+            let expected = 255. * if format.is_srgb() { encode(decode(straight) * alpha) } else { straight * alpha };
+            let values: Vec<f32> = block(0).map(|at| bytes[at + channel] as f32).collect();
+            let mean = values.iter().sum::<f32>() / values.len() as f32;
+            assert!((mean - expected).abs() < 0.5, "{format:?}: translucent chrome channel {channel} averages {mean}, expected {expected}");
+            assert!(values.iter().all(|v| (v - expected).abs() < 2.), "{format:?}: translucent chrome channel {channel} strays from {expected}");
+        }
+    }
+}
+

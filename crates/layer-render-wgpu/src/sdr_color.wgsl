@@ -36,3 +36,7 @@ fn sdr_decode(value: vec3<f32>, space: u32) -> vec3<f32> {
 fn sdr_encode(value: vec3<f32>, space: u32) -> vec3<f32> {
     return vec3<f32>(sdr_encode_component(value.r, space), sdr_encode_component(value.g, space), sdr_encode_component(value.b, space));
 }
+fn srgb_code_decode(x:vec3<f32>)->vec3<f32> {
+    let curve=(((-0.109082609*x+0.514303133)*x+0.566202747)*x+0.0274925613)*x+0.00108416697;
+    return select(curve,x/12.92,x<=vec3(0.04045));
+}

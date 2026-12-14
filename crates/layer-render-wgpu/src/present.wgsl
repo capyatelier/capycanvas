@@ -359,10 +359,6 @@ fn dithered(encoded:vec3<f32>,stored:vec3<f32>,surface:vec2<f32>)->vec3<f32> {
     if VIEW_SRGB_ATTACHMENT {return select(stored,srgb_code_decode(code),interior);}
     return select(stored,code,interior);
 }
-fn srgb_code_decode(x:vec3<f32>)->vec3<f32> {
-    let curve=(((-0.109082609*x+0.514303133)*x+0.566202747)*x+0.0274925613)*x+0.00108416697;
-    return select(curve,x/12.92,x<=vec3(0.04045));
-}
 fn unmarked(shielded:bool)->bool {
     return camera.composite.z==0. && camera.composite.w==0. && camera.selection.z<.5 && camera.rotation.z<.5 && !shielded;
 }

@@ -57,17 +57,15 @@ fn up(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 fn dither_backdrop(rgb: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
     if !OUTPUT_8BIT { return rgb; }
     let noise = ign_dither(position) / 255.;
-    var encoded = rgb;
-    if OUTPUT_SRGB { encoded = sdr_encode(max(rgb, vec3<f32>(0.)), 0u); }
-    let interior = vec3<bool>((encoded.r > 0. && encoded.r < 1.), (encoded.g > 0. && encoded.g < 1.), (encoded.b > 0. && encoded.b < 1.));
-    let dithered = clamp(encoded + noise, vec3<f32>(0.), vec3<f32>(1.));
-    if OUTPUT_SRGB { return select(rgb, sdr_decode(dithered, 0u), interior); }
-    return select(rgb, dithered, interior);
+    let interior = vec3<bool>((rgb.r > 0. && rgb.r < 1.), (rgb.g > 0. && rgb.g < 1.), (rgb.b > 0. && rgb.b < 1.));
+    var step = vec3<f32>(1.);
+    if OUTPUT_SRGB { step = max(vec3<f32>(1. / 12.92), 1.8 * sqrt(rgb) + .5 * rgb - .025); }
+    return select(rgb, clamp(rgb + noise * step, vec3<f32>(0.), vec3<f32>(1.)), interior);
 }
 
 fn chrome_rgb(srgb: vec3<f32>) -> vec3<f32> {
     if !OUTPUT_SRGB && !OUTPUT_P3 { return srgb; }
-    let linear_rgb = view_ui_rgb(sdr_decode(srgb, 0u));
+    let linear_rgb = view_ui_rgb(srgb_code_decode(srgb));
     if OUTPUT_SRGB { return linear_rgb; }
     return sdr_encode(clamp(linear_rgb, vec3<f32>(0.), vec3<f32>(1.)), 0u);
 }
