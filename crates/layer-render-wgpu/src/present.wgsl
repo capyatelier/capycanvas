@@ -360,8 +360,7 @@ fn view_quantize(original:vec4<f32>,surface:vec2<f32>,enabled:bool)->vec4<f32> {
     if VIEW_SRGB_ATTACHMENT {encoded=select(stored.rgb,sdr_decode(clamp(encoded,vec3(0.),vec3(1.)),0u),interior);}
     return vec4(encoded,stored.a);
 }
-@fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex,false);}
-@fragment fn fs_stand_in(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex,true);}
+@fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex);}
 @fragment fn fs_surround(vertex: Vertex) -> @location(0) vec4<f32> {
     let surface = logical_surface(vertex.position.xy * camera.rotation.w);
     return surround_color(vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy);
@@ -374,7 +373,8 @@ fn surround_color(p: vec2<f32>) -> vec4<f32> {
     if camera.viewport.z > .5 { rgb = display_color(rgb); }
     return view_store(vec4<f32>(rgb, 1.));
 }
-fn surface_color(vertex:Vertex,stand_in:bool)->vec4<f32> {
+fn surface_color(vertex:Vertex)->vec4<f32> {
+    let stand_in = camera.levels.y != 0.;
     let footprint = camera.rotation.w;
     let surface = logical_surface(vertex.position.xy * footprint);
     if !PLAIN && camera.fill_reveal.w!=0. && distance(surface,camera.fill_reveal.xy)>=camera.fill_reveal.z {
@@ -385,7 +385,7 @@ fn surface_color(vertex:Vertex,stand_in:bool)->vec4<f32> {
     let cropping = !PLAIN && camera.crop_offset.w > .5;
     if any(p < vec2<f32>(0.)) || any(p >= extent) { return surround_color(p); }
     let written = grid_written(p);
-    if !written && (!stand_in || camera.levels.y == 0.) {return surround_color(p);}
+    if !written && !stand_in {return surround_color(p);}
     // Explicit LOD keeps sampling valid across the finite-canvas boundary.
     let dx = camera.inverse.xy * footprint;
     let dy = camera.inverse.zw * footprint;

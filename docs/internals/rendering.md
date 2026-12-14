@@ -235,13 +235,12 @@ old image, or shows the panel when no compatible image exists. Both parts share
 one transient charge and release independently when their fades finish.
 
 The presenter's bound paper-lighting variant and its slope programs run at
-Required before a lit canvas can present. The other two lit variants run at
-Validation after the first lit frame. Unlit canvases and standalone Navigators
-do not require lit viewport pipelines. Paper bake steps resume when the compiler
-wakes the host.
+Required before a lit canvas can present. Unlit canvases and standalone
+Navigators do not require lit viewport pipelines. Paper bake steps resume when
+the compiler wakes the host.
 
 A canvas frame without a selection, saved selection overlay, crop shield, proof,
-screen marks, clipping stripes, fill reveal, moving split or stand-in source draws
+screen marks, clipping stripes, fill reveal or moving split draws
 with a plain viewport variant whose shader leaves that code out. `plain_frame`
 decides this from the frame's uniforms. Such frames request the plain variant at
 Anticipated priority and draw with the full one until it is ready; any other frame

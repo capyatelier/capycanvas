@@ -309,7 +309,7 @@ pub fn copy_presented_paper(
 }
 
 pub(super) struct Recipes {
-    pipeline: [crate::Deferred<wgpu::RenderPipeline>; 2],
+    pipeline: crate::Deferred<wgpu::RenderPipeline>,
     surround: crate::Deferred<wgpu::RenderPipeline>,
     transition: crate::present_transition::TransitionRecipes,
     cursor: crate::Deferred<wgpu::RenderPipeline>,
@@ -321,7 +321,7 @@ pub(super) struct Recipes {
     screen: std::sync::OnceLock<crate::present_screen::Recipes>,
     backdrop: std::sync::OnceLock<crate::backdrop_blur::Recipes>,
     panels: std::sync::OnceLock<crate::panel_surface::Recipes>,
-    paper: std::sync::OnceLock<[crate::Deferred<wgpu::RenderPipeline>; 2]>,
+    paper: std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>,
     plain: [std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>; 2],
     overviews: [std::sync::OnceLock<crate::Deferred<wgpu::RenderPipeline>>; 2],
 }
@@ -331,8 +331,8 @@ pub struct ViewportPresenter {
     surface_memory: Option<(layer_core::MemoryOwner, u64)>,
     recipes: std::sync::Arc<Recipes>,
     timing: Option<crate::frame_timing::GpuFrameTimer>,
-    pipeline: [crate::Deferred<wgpu::RenderPipeline>; 2],
-    presented_variant: Option<(usize, bool)>,
+    pipeline: crate::Deferred<wgpu::RenderPipeline>,
+    presented_variant: Option<(bool, bool)>,
     fill_reveal: Option<layer_render::FillReveal>,
     fill_before: Option<(u64,wgpu::TextureView)>,
     surround_pipeline: crate::Deferred<wgpu::RenderPipeline>,
@@ -601,8 +601,7 @@ impl Recipes {
             immediate_size: 0,
         });
         let shader = viewport_shader(device, format, color, false, false);
-        let pipeline = ["fs_main", "fs_stand_in"].map(|entry|
-            surface_pipeline(device, "viewport presentation", &pipeline_layout, &shader, ["vs_main", entry], None, format, None));
+        let pipeline = surface_pipeline(device, "viewport presentation", &pipeline_layout, &shader, ["vs_main", "fs_main"], None, format, None);
         let surround_pipeline = surface_pipeline(device, "viewport surround", &pipeline_layout, &shader, ["vs_main", "fs_surround"], None, format, None);
         let cursor_icon_layout = crate::bindings::layout(device, "tool cursor icons", &[
             crate::bindings::texture_of(0, wgpu::ShaderStages::FRAGMENT,
@@ -897,7 +896,7 @@ impl ViewportPresenter {
 
     pub async fn prepare(&mut self, renderer: &WgpuRasterizer) -> Result<(), GpuRasterError> {
         self.prepare_paper_lighting(renderer);
-        renderer.compilation.prepare_all(self.pipeline.iter().chain(self.recipes.paper.get().into_iter().flatten()).chain([&self.surround_pipeline, &self.cursor_pipeline, &self.recipes.transition.pipeline]).chain(self.overview_pipeline.iter()).chain(self.recipes.overviews[1].get()).chain([&self.picker.pipeline]).chain(self.backdrop.iter().flat_map(|b|b.pipelines())))
+        renderer.compilation.prepare_all([&self.pipeline].into_iter().chain(self.recipes.paper.get()).chain([&self.surround_pipeline, &self.cursor_pipeline, &self.recipes.transition.pipeline]).chain(self.overview_pipeline.iter()).chain(self.recipes.overviews[1].get()).chain([&self.picker.pipeline]).chain(self.backdrop.iter().flat_map(|b|b.pipelines())))
             .await.map_err(GpuRasterError::Effect)?;
         if let Some(panels) = &self.panels {
             renderer.compilation.prepare_all([&panels.pipeline,&panels.mask_pipeline]).await.map_err(GpuRasterError::Effect)?;
@@ -954,16 +953,16 @@ impl ViewportPresenter {
     }
 
     pub fn prepare_paper_lighting(&mut self, renderer: &WgpuRasterizer) -> bool {
-        let (lit, pipelines) = self.viewport_pipelines(renderer);
-        lit && pipelines.is_some_and(|pipelines| renderer.compilation.require(&pipelines[..drawn_entries(renderer)], crate::startup::DOCUMENT)) && renderer.paper_shade().is_some()
+        let (lit, pipeline) = self.viewport_pipeline(renderer);
+        lit && pipeline.is_some_and(|pipeline| renderer.compilation.require([pipeline], crate::startup::DOCUMENT)) && renderer.paper_shade().is_some()
     }
 
-    fn paper_pipelines(&self, renderer: &WgpuRasterizer) -> &[crate::Deferred<wgpu::RenderPipeline>; 2] {
+    fn paper_pipeline(&self, renderer: &WgpuRasterizer) -> &crate::Deferred<wgpu::RenderPipeline> {
         let (device, format, color) = (&renderer.device, self.format, self.color);
         let layout = &self.pipeline_layout;
         self.recipes.paper.get_or_init(|| {
             let shader = viewport_shader(device, format, color, true, false);
-            ["fs_main", "fs_stand_in"].map(|entry| surface_pipeline(device, "viewport presentation with paper lighting", layout, &shader, ["vs_main", entry], None, format, None))
+            surface_pipeline(device, "viewport presentation with paper lighting", layout, &shader, ["vs_main", "fs_main"], None, format, None)
         })
     }
 
@@ -977,35 +976,35 @@ impl ViewportPresenter {
         })
     }
 
-    fn frame_pipeline(&self, renderer: &WgpuRasterizer, (source, lit): (usize, bool), camera: &[f32; 164]) -> Option<crate::Deferred<wgpu::RenderPipeline>> {
+    fn frame_pipeline(&self, renderer: &WgpuRasterizer, lit: bool, camera: &[f32; 164]) -> Option<crate::Deferred<wgpu::RenderPipeline>> {
         let showing = renderer.presentation.showing && !self.standalone_overview;
-        if !showing || source != 0 || !plain_frame(camera, self.proof_options, &self.screen_options) { return None; }
+        if !showing || !plain_frame(camera, self.proof_options, &self.screen_options) { return None; }
         let plain = self.plain_pipeline(renderer, lit);
         if plain.ready() { return Some(plain.clone()); }
         renderer.compilation.warm(plain, crate::startup::ANTICIPATED, renderer.compilation.generation());
         None
     }
 
-    fn viewport_pipelines(&self, renderer: &WgpuRasterizer) -> (bool, Option<&[crate::Deferred<wgpu::RenderPipeline>; 2]>) {
+    fn viewport_pipeline(&self, renderer: &WgpuRasterizer) -> (bool, Option<&crate::Deferred<wgpu::RenderPipeline>>) {
         let showing = renderer.presentation.showing && !self.standalone_overview;
         let lit = showing && lit_paper(renderer);
-        (lit, showing.then(|| self.shown_pipelines(renderer, lit)))
+        (lit, showing.then(|| self.shown_pipeline(renderer, lit)))
     }
 
-    fn shown_pipelines(&self, renderer: &WgpuRasterizer, lit: bool) -> &[crate::Deferred<wgpu::RenderPipeline>; 2] {
-        if lit { self.paper_pipelines(renderer) } else { &self.pipeline }
+    fn shown_pipeline(&self, renderer: &WgpuRasterizer, lit: bool) -> &crate::Deferred<wgpu::RenderPipeline> {
+        if lit { self.paper_pipeline(renderer) } else { &self.pipeline }
     }
 
-    pub(crate) fn bound_viewport(&self, renderer: &WgpuRasterizer, view: ViewState) -> (usize, bool, &crate::Deferred<wgpu::RenderPipeline>) {
+    #[cfg(test)]
+    pub(crate) fn bound_viewport(&self, renderer: &WgpuRasterizer, view: ViewState) -> (bool, bool, &crate::Deferred<wgpu::RenderPipeline>) {
         let page = renderer.presentation_page(Some(view));
         self.bound_viewport_for_page(renderer, page.as_ref())
     }
 
-    fn bound_viewport_for_page(&self, renderer: &WgpuRasterizer, page: Option<&crate::scene::scale::PresentedPage<'_>>) -> (usize, bool, &crate::Deferred<wgpu::RenderPipeline>) {
-        let (lit, pipelines) = self.viewport_pipelines(renderer);
-        let Some(pipelines) = pipelines else { return (0, lit, &self.surround_pipeline) };
-        let source = usize::from(pipelines[1].ready() && page.is_some_and(|page| page.stand_in_scale() != 0.));
-        (source, lit, &pipelines[source])
+    fn bound_viewport_for_page(&self, renderer: &WgpuRasterizer, page: Option<&crate::scene::scale::PresentedPage<'_>>) -> (bool, bool, &crate::Deferred<wgpu::RenderPipeline>) {
+        let (lit, pipeline) = self.viewport_pipeline(renderer);
+        let stand_in = page.is_some_and(|page| page.stand_in_scale() != 0.);
+        (stand_in, lit, pipeline.unwrap_or(&self.surround_pipeline))
     }
 
     pub fn prepare_color_picker(&self, renderer: &WgpuRasterizer) -> bool {
@@ -1013,22 +1012,15 @@ impl ViewportPresenter {
     }
 
     pub fn pipelines_ready(&self, renderer: &WgpuRasterizer) -> bool {
-        let (lit, pipelines) = self.viewport_pipelines(renderer);
-        let drawn = drawn_entries(renderer);
-        if pipelines.is_none()
+        let (lit, pipeline) = self.viewport_pipeline(renderer);
+        if pipeline.is_none()
             && !self.standalone_overview
             && renderer.presentation.document.is_some()
         {
-            let shown = self.shown_pipelines(renderer, lit_paper(renderer));
-            renderer.compilation.require(&shown[..drawn], crate::startup::DOCUMENT);
+            renderer.compilation.require([self.shown_pipeline(renderer, lit_paper(renderer))], crate::startup::DOCUMENT);
         }
         if !self.standalone_overview && renderer.presentation.document.is_some() && lit_paper(renderer) {
-            for pipeline in &self.pipeline {
-                renderer.compilation.warm(pipeline, crate::startup::ANTICIPATED, renderer.compilation.generation());
-            }
-        }
-        for stand_in in pipelines.iter().flat_map(|pair| &pair[drawn..]) {
-            renderer.compilation.warm(stand_in, crate::startup::OTHER, renderer.compilation.generation());
+            renderer.compilation.warm(&self.pipeline, crate::startup::ANTICIPATED, renderer.compilation.generation());
         }
         let overview = self.standalone_overview || !self.overviews.is_empty();
         if !self.standalone_overview && !self.overviews.is_empty() {
@@ -1036,7 +1028,7 @@ impl ViewportPresenter {
                 .compilation
                 .require(self.overview_pipeline.iter(), crate::startup::OTHER);
         }
-        let ready = renderer.compilation.require(pipelines.into_iter().flat_map(|pair| &pair[..drawn]).chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
+        let ready = renderer.compilation.require(pipeline.into_iter().chain([&self.surround_pipeline,&self.cursor_pipeline,&self.recipes.transition.pipeline])
             .chain(self.overview_pipeline.iter().filter(|_| self.standalone_overview))
             .chain(self.backdrop.iter().flat_map(|backdrop|backdrop.pipelines()))
             .chain(self.panels.iter().flat_map(|panels|[&panels.pipeline,&panels.mask_pipeline])),crate::startup::DOCUMENT);
@@ -1378,7 +1370,7 @@ impl ViewportPresenter {
     pub fn paper_lighting_drawn(&self) -> bool { self.presented_variant.is_some_and(|(_, lit)| lit) }
     #[cfg(test)]
     pub(crate) fn stand_in_drawn(&self) -> bool {
-        self.presented_drawing.is_some_and(|drawing| drawing.showing) && self.presented_variant.is_some_and(|(source, _)| source == 1)
+        self.presented_drawing.is_some_and(|drawing| drawing.showing) && self.presented_variant.is_some_and(|(stand_in, _)| stand_in)
     }
     /// Pixels of the last presentation that ran the artwork shader.
     pub fn shaded_area_pixels(&self) -> u64 { self.shaded_area }
@@ -1468,7 +1460,7 @@ impl ViewportPresenter {
             || self.presented_view != Some((view, surround_linear, self.quarter_turns, self.corner_radius))
             || self.presented_selection_overlay != renderer.selection_overlay
             || self.presented_motion != renderer.display_motion().map(|(_, values, moved, revision)| (values, moved, revision))
-            || (renderer.presentation.showing && { let (source, lit, _) = self.bound_viewport(renderer, view); self.presented_variant != Some((source, lit)) })
+            || (renderer.presentation.showing && { let (stand_in, lit, _) = self.bound_viewport_for_page(renderer, page.as_ref()); self.presented_variant != Some((stand_in, lit)) })
             || previous.revision != renderer.composite_revision && previous.revision != renderer.presentable_revision
             || previous.selection_revision != renderer.selection_paint_revision
             || previous.outline_revision != renderer.display_selection_revision
@@ -1630,10 +1622,9 @@ impl ViewportPresenter {
     pub fn warm_document_capture(&mut self, renderer: &WgpuRasterizer) {
         self.prepare_paper_lighting(renderer);
         self.prepare_overviews(renderer);
-        let shown = self.shown_pipelines(renderer, lit_paper(renderer));
-        let drawn = drawn_entries(renderer);
+        let shown = self.shown_pipeline(renderer, lit_paper(renderer));
         let generation = renderer.compilation.generation();
-        for pipeline in shown[..drawn].iter().chain([
+        for pipeline in [shown].into_iter().chain([
             &self.surround_pipeline,
             &self.cursor_pipeline,
             &self.recipes.transition.pipeline,
@@ -1796,13 +1787,12 @@ impl ViewportPresenter {
             return Ok(None);
         };
         self.prepare_paper_lighting(renderer);
-        let (_, pipelines) = self.viewport_pipelines(renderer);
+        let (_, pipeline) = self.viewport_pipeline(renderer);
         renderer
             .compilation
             .prepare_all(
-                pipelines
+                pipeline
                     .into_iter()
-                    .flat_map(|pair| pair.iter())
                     .chain([
                         &self.surround_pipeline,
                         &self.cursor_pipeline,
@@ -2054,7 +2044,7 @@ impl ViewportPresenter {
     ) -> Result<(), GpuRasterError> {
         if !self.pipelines_ready(renderer) { return Ok(()); }
         let page = override_page.or_else(|| renderer.presentation_page(Some(view)));
-        let (source, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
+        let (stand_in, lit, pipeline) = self.bound_viewport_for_page(renderer, page.as_ref());
         let pipeline = pipeline.clone();
         if self.presented_drawing.is_some_and(|old|old.showing && old.document!=renderer.presentation.document) {
             let held=self.capture_into(encoder);
@@ -2218,7 +2208,7 @@ impl ViewportPresenter {
         }
         let stand_in_origin = page.as_ref().map_or([0.; 2], |page| page.stand_in_origin());
         data[160..162].copy_from_slice(&stand_in_origin);
-        let pipeline = self.frame_pipeline(renderer, (source, lit), &data).unwrap_or(pipeline);
+        let pipeline = self.frame_pipeline(renderer, lit, &data).unwrap_or(pipeline);
         // A fixed f32 array has no padding or uninitialized bytes.
         let bytes = unsafe {
             std::slice::from_raw_parts(data.as_ptr().cast::<u8>(), std::mem::size_of_val(&data))
@@ -2304,7 +2294,7 @@ impl ViewportPresenter {
                 || previous.screen != self.screen_options
                 || (previous.selection_revision != renderer.selection_paint_revision
                     && previous.selection_revision.wrapping_add(1) != renderer.selection_paint_revision);
-            let full = content || (self.fill_reveal!=renderer.fill_reveal && reveal_damage.is_none()) || bindings_changed || camera_changed || self.panel_surfaces_changed || self.panels.as_ref().is_some_and(|p|p.needs_refresh()) || (selection_changed && outline.is_none()) || self.presented_variant != Some((source, lit));
+            let full = content || (self.fill_reveal!=renderer.fill_reveal && reveal_damage.is_none()) || bindings_changed || camera_changed || self.panel_surfaces_changed || self.panels.as_ref().is_some_and(|p|p.needs_refresh()) || (selection_changed && outline.is_none()) || self.presented_variant != Some((stand_in, lit));
             let cursor =
                 crate::present_damage::cursor_bounds(&self.cursor_vertices, view, self.quarter_turns);
             let repaint = if full {
@@ -2645,7 +2635,7 @@ impl ViewportPresenter {
         self.presented_overview_buffer=self.overview_buffer.clone();
         self.presented_drawing = Some(if overview_only { renderer.presentation } else { self.presentation_for_main(renderer) });
         self.presented_selection_overlay = renderer.selection_overlay;
-        self.presented_variant = Some((source, lit));
+        self.presented_variant = Some((stand_in, lit));
         if !overview_only {self.fill_reveal=renderer.fill_reveal;}
         if capture_before.is_some() {self.bind_group=None;}
         self.overlays_changed = false;
@@ -2660,10 +2650,6 @@ impl ViewportPresenter {
         if !overview_only { self.panel_surfaces_changed = false; }
         Ok(())
     }
-}
-
-fn drawn_entries(renderer: &WgpuRasterizer) -> usize {
-    1 + usize::from(renderer.presentation_page(None).is_some_and(|page| page.stand_in_scale() != 0.))
 }
 
 fn lit_paper(renderer: &WgpuRasterizer) -> bool {
@@ -2833,7 +2819,7 @@ mod tests {
         let mut capture=ViewportPresenter::for_surface(&renderer,wgpu::TextureFormat::Rgba8UnormSrgb,SdrSurfaceColor::Srgb).unwrap();
         capture.inherit_proof(&renderer,&live);
         capture.set_overviews(&renderer,std::slice::from_ref(&overview));
-        assert!(capture.pipeline.iter().any(|pipeline|!pipeline.ready()));
+        assert!(!capture.pipeline.ready());
         assert!(!capture.overview_pipeline.as_ref().unwrap().ready());
         let image=pollster::block_on(capture.readback_rgba8(&renderer,crate::test_support::view(extent),[0.;4])).unwrap();
         let paper=image.bytes.as_chunks::<4>().0.iter().filter(|pixel|pixel.iter().all(|channel|*channel>240)).count();
@@ -3009,7 +2995,7 @@ mod tests {
         let mut encoder=renderer.device.create_command_encoder(&Default::default());
         presenter.encode(&renderer,&mut encoder,&target,crate::test_support::view([8;2]),[1.;4]).unwrap();
         assert!(!presenter.history.valid());
-        assert!(presenter.pipeline.iter().all(|pipeline|!pipeline.ready()));
+        assert!(!presenter.pipeline.ready());
         assert!(renderer.compilation.pending()>0);
         pollster::block_on(presenter.prepare(&renderer)).unwrap();
         presenter.encode(&renderer,&mut encoder,&target,crate::test_support::view([8;2]),[1.;4]).unwrap();

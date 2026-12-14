@@ -1185,7 +1185,7 @@ fn assert_crossing_shows_no_surround_until_it_completes(kind: Crossed) {
             let shown = surround_inside_document(&r, &mut presenter, crossing_view(to), extent);
             assert_eq!(shown, 0, "{kind:?} {space:?} {from}->{to} frame {step} shows the surround at {shown} document pixels");
             assert_eq!(cache.previous.is_some(), !cache.complete, "{kind:?} {space:?} {from}->{to} frame {step} keeps the previous level exactly until the window completes");
-            if cache.complete { assert_eq!(presenter.bound_viewport(&r, crossing_view(to)).0, 0, "{kind:?} {space:?} {from}->{to} frame {step} presents a complete window through fs_main"); }
+            if cache.complete { assert!(!presenter.bound_viewport(&r, crossing_view(to)).0, "{kind:?} {space:?} {from}->{to} frame {step} presents a complete window without a stand-in"); }
             if cache.complete && r.next_frame() == layer_render::FrameDemand::Wait { break; }
             assert!(std::time::Instant::now() < deadline, "{kind:?} {space:?} {from}->{to} settles");
             if r.next_frame() != layer_render::FrameDemand::Work { std::thread::sleep(std::time::Duration::from_millis(1)); }
@@ -1216,7 +1216,7 @@ pub(crate) fn crossing_with_stand_in() -> (WgpuRasterizer, ViewState) {
 }
 
 #[test]
-fn a_cold_presenter_is_ready_only_with_its_stand_in_entry_and_then_fills_every_hole_of_a_crossing() {
+fn a_cold_presenter_is_ready_with_its_one_viewport_entry_and_then_fills_every_hole_of_a_crossing() {
     let (r, view) = crossing_with_stand_in();
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba32Float, crate::SdrSurfaceColor::ExtendedLinearSrgb).unwrap();
     let deadline = std::time::Instant::now() + READBACK_TIMEOUT;
@@ -1224,11 +1224,21 @@ fn a_cold_presenter_is_ready_only_with_its_stand_in_entry_and_then_fills_every_h
         assert!(std::time::Instant::now() < deadline, "the presenter's required entries compile");
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
-    assert_eq!(presenter.bound_viewport(&r, view).0, 1, "a ready presenter has its stand-in entry, so a crossing with holes presents through it");
+    assert!(presenter.bound_viewport(&r, view).0, "a crossing with holes presents its stand-in");
     let surround = surround_inside_document(&r, &mut presenter, view, CROSSING_EXTENT);
     let coverage = crate::test_support::storm_coverage(&r, &presenter, view, CROSSING_EXTENT);
     assert!(coverage.known && coverage.root > 0. && coverage.root < coverage.total, "the crossing's window shows written cells and holes: {coverage:?}");
     assert!(surround == 0 && coverage.presented == coverage.total, "the stand-in fills every hole, leaving {surround} surround pixels: {coverage:?}");
+}
+
+#[test]
+fn a_crossing_with_a_stand_in_presents_through_the_plain_viewport_bit_for_bit() {
+    let (r, view) = crossing_with_stand_in();
+    let mut presenter = crate::present::plain_tests::plain_ready(&r, wgpu::TextureFormat::Rgba8UnormSrgb);
+    let drawn = crate::present::plain_tests::present(&mut presenter, &r, view);
+    assert!(presenter.bound_viewport(&r, view).0, "the crossing presents its stand-in");
+    assert!(drawn.used_plain, "a stand-in frame without overlays or previews presents through the plain viewport");
+    assert!(drawn.shown == drawn.full && drawn.plain == drawn.full, "the plain viewport draws the full viewport's pixels over the stand-in");
 }
 
 #[test]
@@ -1245,7 +1255,7 @@ fn a_wider_camera_presented_before_the_renderer_replans_shows_the_floor_beyond_a
     let wider = crossing_view(0.4);
     assert_eq!(surround_inside_document(&r, &mut presenter, wider, extent), 0, "a camera the window does not cover shows the floor, not the surround");
     assert_eq!(presenter.presented_camera(), Some(wider), "the wider camera was drawn");
-    assert_eq!(presenter.bound_viewport(&r, wider).0, 1, "the uncovered camera presents through the stand-in entry");
+    assert!(presenter.bound_viewport(&r, wider).0, "the uncovered camera presents its stand-in");
 }
 
 #[test]
@@ -1259,7 +1269,7 @@ fn a_complete_window_presents_through_fs_main_beside_a_complete_overview() {
     let mut presenter = crate::test_support::float_presenter(&r);
     assert_eq!(surround_inside_document(&r, &mut presenter, crossing_view(2.), extent), 0);
     assert_eq!(r.presentation_page(Some(crossing_view(2.))).unwrap().stand_in_scale(), 0.);
-    assert_eq!(presenter.bound_viewport(&r, crossing_view(2.)).0, 0, "a complete window presents through fs_main");
+    assert!(!presenter.bound_viewport(&r, crossing_view(2.)).0, "a complete window presents without a stand-in");
 }
 
 #[test]

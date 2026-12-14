@@ -29,7 +29,7 @@ impl VariantFixture {
 
     fn presenter(&self) -> ViewportPresenter {
         let presenter = ViewportPresenter::for_surface(&self.renderer, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
-        assert!(presenter.pipeline.iter().all(|pipeline| !pipeline.ready()), "a fresh renderer must leave every viewport recipe cold");
+        assert!(!presenter.pipeline.ready(), "a fresh renderer must leave the viewport recipe cold");
         presenter
     }
 
@@ -77,7 +77,7 @@ impl VariantFixture {
     fn assert_binding(&self, presenter: &ViewportPresenter) {
         self.assert_projection();
         assert_eq!(presenter.camera_data.unwrap()[53], 0.);
-        assert_eq!(presenter.last_artwork_pipeline.as_ref(), Some(presenter.pipeline[0].compile()));
+        assert_eq!(presenter.last_artwork_pipeline.as_ref(), Some(presenter.pipeline.compile()));
     }
 
     fn pixels(&self) -> Vec<u8> { crate::layer_tests::page_bytes(&self.renderer, &self.texture) }
@@ -91,7 +91,7 @@ impl VariantFixture {
 
 fn prepare_projection(renderer: &WgpuRasterizer, presenter: &ViewportPresenter) {
     pollster::block_on(renderer.compilation.prepare_all([
-        &presenter.pipeline[0], &presenter.pipeline[1], &presenter.surround_pipeline,
+        &presenter.pipeline, &presenter.surround_pipeline,
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline,
     ])).unwrap();
 }
@@ -113,7 +113,7 @@ fn actual_viewport_sources_match_the_predicted_and_bound_variant() {
         assert!(!presenter.pipelines_ready(&fixture.renderer));
         prepare_projection(&fixture.renderer, &presenter);
         assert!(presenter.pipelines_ready(&fixture.renderer));
-        assert!(presenter.recipes.paper.get().is_none_or(|paper| !paper.iter().any(crate::Deferred::ready)), "unused lit variants must not hold this frame");
+        assert!(presenter.recipes.paper.get().is_none_or(|paper| !paper.ready()), "an unused lit variant must not hold this frame");
         let submission = fixture.encode(&mut presenter);
         fixture.assert_binding(&presenter);
         fixture.complete(submission);
@@ -140,7 +140,7 @@ fn cold_keyed_projection_preserves_pixels_and_history_until_ready() {
         assert_eq!(presenter.camera_data, camera);
         assert_eq!(presenter.last_artwork_pipeline, bound);
         assert!(!presenter.history.valid());
-        assert!(!presenter.pipeline[0].ready(), "encoding cannot compile the cold viewport inline");
+        assert!(!presenter.pipeline.ready(), "encoding cannot compile the cold viewport inline");
         fixture.complete(submission);
         assert_eq!(fixture.pixels(), previous);
         prepare_projection(&fixture.renderer, &presenter);
@@ -169,8 +169,6 @@ fn immediate_viewport_source_switch_uses_the_ready_keyed_projection() {
         fixture.complete(submission);
         fixture.assert_binding(&presenter);
         fixture.assert_pixels();
-        assert!(presenter.pipeline[1..].iter().all(|pipeline|
-            !crate::compile::tests::requested(&fixture.renderer.compilation, pipeline, crate::startup::DOCUMENT)));
     }
     crate::finish_shader_compiler_shutdown();
 }

@@ -6,7 +6,7 @@ fn picker() -> layer_render::ColorPickerOverlay {
 }
 
 #[test]
-fn first_ready_frame_without_a_stand_in_requires_only_its_main_viewport_entry() {
+fn first_ready_frame_requires_only_its_viewport_entry() {
     let extent = [64; 2];
     let document = crate::scene::scale::tests::document_at(extent);
     let mut r = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
@@ -17,12 +17,9 @@ fn first_ready_frame_without_a_stand_in_requires_only_its_main_viewport_entry() 
     let batch = r.compilation.batch();
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     assert!(presenter.recipes.paper.get().is_none(), "an unlit canvas needs no lit viewport recipes");
-    pollster::block_on(r.compilation.prepare_all([&presenter.pipeline[0], &presenter.surround_pipeline,
+    pollster::block_on(r.compilation.prepare_all([&presenter.pipeline, &presenter.surround_pipeline,
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline])).unwrap();
-    let stand_in = r.presentation_page(None).is_some_and(|page| page.stand_in_scale() != 0.);
     let ready = presenter.pipelines_ready(&r);
-    let stand_in_after = crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::OTHER)
-        && !crate::compile::tests::requested(&r.compilation, &presenter.pipeline[1], crate::startup::VALIDATION);
     let (_, target) = crate::create_target(r.device(), extent, wgpu::TextureFormat::Rgba8Unorm, "first viewport variant");
     let mut encoder = r.device().create_command_encoder(&Default::default());
     presenter.encode(&r, &mut encoder, &target, crate::test_support::view(extent), [0.; 4]).unwrap();
@@ -33,9 +30,7 @@ fn first_ready_frame_without_a_stand_in_requires_only_its_main_viewport_entry() 
     drop(batch);
     drop(r);
     crate::finish_shader_compiler_shutdown();
-    assert!(!stand_in, "the first ready frame presents a page without a stand-in");
-    assert!(stand_in_after, "the stand-in entry compiles once input pauses, and the frame does not wait for it");
-    assert!(ready && encoded, "the frame draws once its main entry compiles, while the lit variants stay cold");
+    assert!(ready && encoded, "the frame draws once its viewport entry compiles, while the lit variant stays cold");
 }
 
 #[test]
@@ -64,7 +59,7 @@ fn a_shown_navigator_never_holds_canvas_frames_and_appears_once_its_pipeline_com
         }],
     );
     pollster::block_on(r.compilation.prepare_all([
-        &presenter.pipeline[0],
+        &presenter.pipeline,
         &presenter.surround_pipeline,
         &presenter.cursor_pipeline,
         &presenter.recipes.transition.pipeline,
@@ -161,13 +156,9 @@ fn a_lit_canvas_requests_its_viewport_entry_with_startup_before_any_frame_shows(
         .get()
         .expect("startup knows the canvas is lit before its first frame");
     let requested =
-        crate::compile::tests::requested(&renderer.compilation, &paper[0], crate::startup::DOCUMENT);
-    let unlit = presenter.pipeline.iter().any(|pipeline| {
-        crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)
-    });
-    let unlit_warm = presenter.pipeline.iter().all(|pipeline| {
-        crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::ANTICIPATED)
-    });
+        crate::compile::tests::requested(&renderer.compilation, paper, crate::startup::DOCUMENT);
+    let unlit = crate::compile::tests::requested(&renderer.compilation, &presenter.pipeline, crate::startup::DOCUMENT);
+    let unlit_warm = crate::compile::tests::requested(&renderer.compilation, &presenter.pipeline, crate::startup::ANTICIPATED);
     drop(batch);
     drop(presenter);
     drop(renderer);
@@ -176,8 +167,8 @@ fn a_lit_canvas_requests_its_viewport_entry_with_startup_before_any_frame_shows(
         requested,
         "the lit main entry compiles with the startup set, not after the first frame discovers it"
     );
-    assert!(!unlit, "the unlit pair is not requested for a lit canvas");
-    assert!(unlit_warm, "a hidden lit canvas warms the unlit pair, so opening an unlit drawing from the gallery finds it compiled");
+    assert!(!unlit, "the unlit entry is not requested for a lit canvas");
+    assert!(unlit_warm, "a hidden lit canvas warms the unlit entry, so opening an unlit drawing from the gallery finds it compiled");
 }
 
 #[test]
@@ -207,15 +198,13 @@ fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
     let mut presenter = ViewportPresenter::for_surface(&renderer, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
     presenter.prepare_paper_lighting(&renderer);
     let paper = presenter.recipes.paper.get().unwrap().clone();
-    assert!(presenter.viewport_pipelines(&renderer).0, "configured lighting selects the lit recipe before it is ready");
+    assert!(presenter.viewport_pipeline(&renderer).0, "configured lighting selects the lit recipe before it is ready");
     assert!(!presenter.pipelines_ready(&renderer));
-    assert!(crate::compile::tests::requested(&renderer.compilation, &paper[0], crate::startup::DOCUMENT), "the lit main entry is required before the lit canvas presents");
-    assert!(!crate::compile::tests::requested(&renderer.compilation, &paper[1], crate::startup::DOCUMENT), "a canvas without a stand-in page does not wait for the stand-in entry");
-    assert!(presenter.pipeline.iter().all(|pipeline| !crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::DOCUMENT)));
-    pollster::block_on(renderer.compilation.prepare_all([&paper[0], &presenter.surround_pipeline,
+    assert!(crate::compile::tests::requested(&renderer.compilation, &paper, crate::startup::DOCUMENT), "the lit entry is required before the lit canvas presents");
+    assert!(!crate::compile::tests::requested(&renderer.compilation, &presenter.pipeline, crate::startup::DOCUMENT));
+    pollster::block_on(renderer.compilation.prepare_all([&paper, &presenter.surround_pipeline,
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline])).unwrap();
-    assert!(presenter.pipelines_ready(&renderer), "the lit canvas presents without its stand-in entry");
-    pollster::block_on(renderer.compilation.prepare_all([&paper[1]])).unwrap();
+    assert!(presenter.pipelines_ready(&renderer), "the lit canvas presents once its entry compiles");
     drop(batch);
     crate::test_support::wait_startup(&mut renderer,deadline,|progress|progress.complete,format_args!("required viewport requests retire"));
     let batch=renderer.compilation.batch();
@@ -229,9 +218,9 @@ fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
     let mut encoder = renderer.device.create_command_encoder(&Default::default());
     presenter.encode(&renderer, &mut encoder, &target, crate::test_support::view([128; 2]), [0.; 4]).unwrap();
     assert!(presenter.paper_lighting_drawn());
-    assert_eq!(presenter.last_artwork_pipeline.as_ref(), Some(paper[0].compile()));
-    assert!(presenter.pipeline.iter().all(|pipeline| crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::ANTICIPATED)
-        && !crate::compile::tests::requested(&renderer.compilation, pipeline, crate::startup::OTHER)), "the unlit pair warms as anticipated work behind a lit canvas");
+    assert_eq!(presenter.last_artwork_pipeline.as_ref(), Some(paper.compile()));
+    assert!(crate::compile::tests::requested(&renderer.compilation, &presenter.pipeline, crate::startup::ANTICIPATED)
+        && !crate::compile::tests::requested(&renderer.compilation, &presenter.pipeline, crate::startup::OTHER), "the unlit entry warms as anticipated work behind a lit canvas");
     assert!(renderer.poll_startup().unwrap().complete, "unused warming must not reopen startup readiness");
     assert!(!crate::compile::tests::ordered_demands(&renderer.compilation, crate::startup::OTHER).is_empty());
     renderer.queue.submit([encoder.finish()]);
@@ -249,8 +238,7 @@ fn first_lit_frame_gates_its_variant_without_idle_frames_from_any_warm_class() {
         assert!(renderer.frame_demand()!=layer_render::FrameDemand::Work,"unused warming must not demand an idle frame");
         Err(queued)
     });
-    assert!(paper.iter().all(crate::Deferred::ready));
-    assert!(presenter.pipeline[1..].iter().all(crate::Deferred::ready));
+    assert!(paper.ready() && presenter.pipeline.ready());
     assert!(renderer.poll_startup().unwrap().complete);
     assert!(renderer.frame_demand() != layer_render::FrameDemand::Work);
     assert!(!presenter.needs_present(&renderer, crate::test_support::view([128; 2]), [0.; 4]));
@@ -272,7 +260,7 @@ fn standalone_overview_of_lit_paper_requires_no_lit_viewport_variant() {
     let _batch = renderer.compilation.batch();
     let presenter = ViewportPresenter::for_overview_surface(&renderer, wgpu::TextureFormat::Rgba8UnormSrgb, SdrSurfaceColor::Srgb).unwrap();
     assert!(presenter.recipes.paper.get().is_none());
-    assert!(!presenter.viewport_pipelines(&renderer).0);
+    assert!(!presenter.viewport_pipeline(&renderer).0);
     pollster::block_on(renderer.compilation.prepare_all([&presenter.surround_pipeline,
         &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline].into_iter().chain(presenter.overview_pipeline.iter()))).unwrap();
     assert!(presenter.pipelines_ready(&renderer));
@@ -287,7 +275,7 @@ fn presenter_creation_declares_each_output_before_first_presentation() {
         let before = r.compilation.pending();
         let presenter = ViewportPresenter::for_surface(&r, format, SdrSurfaceColor::Srgb).unwrap();
         assert!(r.compilation.pending() > before, "{format:?}: creation must declare its recipes");
-        assert!(presenter.pipeline.iter().all(|pipeline| !pipeline.ready()));
+        assert!(!presenter.pipeline.ready());
         let queued = r.compilation.pending();
         for _ in 0..20 { assert!(!presenter.pipelines_ready(&r)); }
         assert_eq!(r.compilation.pending(), queued, "repeated declarations share one queue entry per recipe");
@@ -319,7 +307,7 @@ fn hidden_overview_and_picker_stay_optional() {
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     presenter.prepare_overviews(&r);
     presenter.set_color_picker(Some(picker()));
-    pollster::block_on(r.compilation.prepare_all(presenter.pipeline.iter()
+    pollster::block_on(r.compilation.prepare_all([&presenter.pipeline].into_iter()
         .chain([&presenter.surround_pipeline, &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline]))).unwrap();
     assert!(!presenter.overview_pipeline.as_ref().unwrap().ready());
     assert!(!presenter.picker.pipeline.ready());
@@ -337,7 +325,7 @@ fn standalone_navigator_declares_its_output_recipe_at_creation() {
     let presenter = ViewportPresenter::for_overview_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     assert_eq!(presenter.overview_pipeline.as_ref().unwrap().identity(), presenter.recipes.overviews[1].get().unwrap().identity());
     assert!(!presenter.pipelines_ready(&r));
-    pollster::block_on(r.compilation.prepare_all(presenter.pipeline.iter()
+    pollster::block_on(r.compilation.prepare_all([&presenter.pipeline].into_iter()
         .chain([&presenter.surround_pipeline, &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline])
         .chain(presenter.overview_pipeline.iter()))).unwrap();
     assert!(presenter.pipelines_ready(&r));
@@ -366,7 +354,7 @@ fn optional_picker_completion_repaints_without_parking_the_canvas() {
     let mut presenter = ViewportPresenter::for_surface(&r, wgpu::TextureFormat::Rgba8Unorm, SdrSurfaceColor::Srgb).unwrap();
     presenter.set_target_retention(crate::TargetRetention::Kept);
     presenter.set_color_picker(Some(picker()));
-    pollster::block_on(r.compilation.prepare_all(presenter.pipeline.iter()
+    pollster::block_on(r.compilation.prepare_all([&presenter.pipeline].into_iter()
         .chain([&presenter.surround_pipeline, &presenter.cursor_pipeline, &presenter.recipes.transition.pipeline]))).unwrap();
     drop(batch);
     let compiler=r.compilation.clone();
