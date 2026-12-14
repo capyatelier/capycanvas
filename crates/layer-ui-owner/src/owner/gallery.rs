@@ -174,12 +174,13 @@ pub(crate) enum GalleryDone {
     Saved {
         write_id: u64,
         tab_id: u64,
-        token: GallerySaveToken,
+        identity: DocumentIdentity,
+        checkpoint: u64,
         canvas_size: [u32; 2],
         has_import_report: bool,
         has_import_notes: bool,
         mark_seen_doc: Option<PortableId>,
-        result: Result<GallerySaveResult, GalleryBackendError>,
+        result: Result<(GallerySaveResult, GallerySaveToken), GalleryBackendError>,
         preview_thumb: Option<GalleryDecodedThumb>,
     },
     Opened {
@@ -412,7 +413,7 @@ async fn gallery_package_writer(
 pub struct GalleryReply(pub(crate) GalleryDone);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct DocumentIdentity {
+pub(crate) struct DocumentIdentity {
     document_id: PortableId,
     owner: u64,
 }
@@ -422,13 +423,6 @@ impl DocumentIdentity {
         Self {
             document_id: session.engine().document().scene().artwork().id,
             owner: session.engine().document().owner,
-        }
-    }
-
-    fn of_token(token: &GallerySaveToken) -> Self {
-        Self {
-            document_id: token.document_id(),
-            owner: token.document_owner(),
         }
     }
 }
@@ -2658,19 +2652,23 @@ impl OwnerRuntime {
                 (token, result, preview_thumb)
             },
             move |outcome| {
-                if let Outcome::Done((token, result, preview_thumb)) = outcome {
-                    owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Saved {
-                        write_id,
-                        tab_id,
-                        token,
-                        canvas_size,
-                        has_import_report,
-                        has_import_notes,
-                        mark_seen_doc,
-                        result,
-                        preview_thumb,
-                    })));
-                }
+                let (result, preview_thumb) = match outcome {
+                    Outcome::Done((token, result, preview_thumb)) => (result.map(|saved| (saved, token)), preview_thumb),
+                    Outcome::Cancelled => (Err(GalleryBackendError::Io("The drawing was not saved".into())), None),
+                    Outcome::Failed(error) => (Err(GalleryBackendError::Io(error)), None),
+                };
+                owner.send(OwnerMsg::Gallery(GalleryReply(GalleryDone::Saved {
+                    write_id,
+                    tab_id,
+                    identity,
+                    checkpoint: cp,
+                    canvas_size,
+                    has_import_report,
+                    has_import_notes,
+                    mark_seen_doc,
+                    result,
+                    preview_thumb,
+                })));
             },
         );
         true
@@ -4388,7 +4386,8 @@ impl OwnerRuntime {
             GalleryDone::Saved {
                 write_id,
                 tab_id,
-                token,
+                identity,
+                checkpoint: saved_cp,
                 canvas_size,
                 has_import_report,
                 has_import_notes,
@@ -4401,20 +4400,19 @@ impl OwnerRuntime {
                     Some(w) => (Some(w.original_name), w.leaving_tile, w.held_recovery, w.pending_closing),
                     None => (None, None, None, None),
                 };
-                let saved_cp = token.edit_checkpoint();
                 let succeeded = result.is_ok();
                 let matches_live_tab = self.drawing_tabs.order().contains(&tab_id)
                     && self
                         .drawing_tabs
                         .session_for(&self.session, tab_id)
-                        .is_some_and(|session| session.matches_gallery_save_token(&token));
+                        .is_some_and(|session| DocumentIdentity::of_session(session) == identity);
                 let mut follow_up_target: Option<(
                     GalleryRef,
                     DestinationFingerprint,
                     Option<DocumentLocation>,
                 )> = None;
                 match result {
-                    Ok(mut saved) => {
+                    Ok((mut saved, token)) => {
                         if let Some(lt) = leaving_tile {
                             saved.modified_ms = saved.modified_ms.max(lt.modified_ms);
                             if let Some((orig_id, orig_ms)) = lt.original_saved
@@ -4500,7 +4498,6 @@ impl OwnerRuntime {
                                 .state
                                 .pending_drawings
                                 .retain(|d| d.open_tab != Some(tab_id));
-                            let token_identity = DocumentIdentity::of_token(&token);
                             let session_rev = self
                                 .drawing_tabs
                                 .session_for(&self.session, tab_id)
@@ -4509,13 +4506,13 @@ impl OwnerRuntime {
                                 .gallery
                                 .tabs
                                 .get_mut(&tab_id)
-                                .filter(|tab| tab.identity == token_identity)
+                                .filter(|tab| tab.identity == identity)
                                 .and_then(GalleryTab::take_live_key);
                             let first_save_source = if let Some(tab) = self
                                 .gallery
                                 .tabs
                                 .get_mut(&tab_id)
-                                .filter(|tab| tab.identity == token_identity)
+                                .filter(|tab| tab.identity == identity)
                             {
                                 tab.target = GalleryTabTarget::Saved {
                                     id: saved.id.clone(),
@@ -4532,7 +4529,7 @@ impl OwnerRuntime {
                                 self.set_gallery_tab(
                                     tab_id,
                                     GalleryTab::saved(
-                                        token_identity,
+                                        identity,
                                         session_rev,
                                         saved.id.clone(),
                                         Some((saved.modified_ms, saved.bytes)),
@@ -4615,7 +4612,7 @@ impl OwnerRuntime {
                                 .gallery
                                 .tabs
                                 .get_mut(&tab_id)
-                                .filter(|tab| tab.identity == DocumentIdentity::of_token(&token))
+                                .filter(|tab| tab.identity == identity)
                         {
                             tab.pending_psd_first_save_notice = false;
                         }
@@ -9065,6 +9062,7 @@ mod tests {
         writes_started: usize,
         writes_finished: usize,
         fail_on_write: Option<(usize, String)>,
+        panic_on_write: Option<usize>,
         before_staged_rename: Option<Box<dyn FnMut() + Send>>,
         storage_facts_override: Option<(String, Option<u64>)>,
         storage_facts_by_dir: std::collections::BTreeMap<PathBuf, (String, Option<u64>)>,
@@ -9088,6 +9086,7 @@ mod tests {
                     writes_started: 0,
                     writes_finished: 0,
                     fail_on_write: None,
+                    panic_on_write: None,
                     before_staged_rename: None,
                     storage_facts_override: None,
                     storage_facts_by_dir: std::collections::BTreeMap::new(),
@@ -9130,6 +9129,10 @@ mod tests {
 
         fn fail_write_number(&self, write_number: usize, message: impl Into<String>) {
             self.state.lock().unwrap().fail_on_write = Some((write_number, message.into()));
+        }
+
+        fn panic_write_number(&self, write_number: usize) {
+            self.state.lock().unwrap().panic_on_write = Some(write_number);
         }
 
         fn writes_started(&self) -> usize {
@@ -9225,6 +9228,8 @@ mod tests {
                     state.writes_started
                 };
                 self.released().await;
+                let panics = self.state.lock().unwrap().panic_on_write == Some(write_number);
+                assert!(!panics, "simulated save panic");
                 let injected_error = {
                     let state = self.state.lock().unwrap();
                     state
@@ -9476,18 +9481,59 @@ mod tests {
         open_beside_running_save("browser-open-beside-save", OwnerFixture::with_gallery_on_browser_lanes);
     }
 
-    fn browser_gallery_owner(name: &str) -> (PathBuf, Arc<ControlledGalleryBackend>, OwnerFixture) {
+    type OwnerStart = fn([u32; 2], layer_host::StorageRoots, Arc<dyn GalleryBackend>) -> OwnerFixture;
+
+    fn controlled_gallery_owner(name: &str, start: OwnerStart) -> (PathBuf, Arc<ControlledGalleryBackend>, OwnerFixture) {
         let (dir, roots) = temp_roots(name);
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");
         std::fs::create_dir_all(&primary).unwrap();
         std::fs::create_dir_all(roots.fallback_gallery()).unwrap();
         let backend = ControlledGalleryBackend::new(make_recovery_backend(&primary, &roots.fallback_gallery(), &roots.thumbnails(), true));
-        let mut owner = OwnerFixture::with_gallery_on_browser_lanes([1200, 800], roots, backend.clone());
+        let mut owner = start([1200, 800], roots, backend.clone());
         assert!(settle_until(&mut owner, |owner| {
             matches!(owner.runtime().gallery.launch, Launch::Decided) && owner.runtime().recovery.as_ref().is_some_and(|r| r.is_ready())
         }));
         (dir, backend, owner)
+    }
+
+    #[test]
+    fn a_save_that_panics_reports_the_failure_and_lets_the_drawing_and_drawings_save_again() {
+        let (dir, backend, mut owner) = controlled_gallery_owner("panicking-save", OwnerFixture::with_gallery);
+        let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
+        let beta = create_saved_drawing(&mut owner, "Beta");
+        owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.tab_for_ref(&beta).is_none()));
+        let alpha = create_saved_drawing(&mut owner, "Alpha");
+        owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
+        assert!(settle_until(&mut owner, |owner| layers(owner) == 3));
+        owner.report_launch_presented();
+        owner.settle(64);
+        backend.set_hold_writes(true);
+        let started = backend.writes_started();
+        backend.panic_write_number(started + 1);
+        owner.dispatch(UiAction::Invoke { command: CommandId::Gallery });
+        assert!(settle_until(&mut owner, |_| backend.writes_started() == started + 1));
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::Delete { targets: vec![beta] } });
+        backend.set_hold_writes(false);
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.in_flight_writes.is_empty()));
+        assert!(owner.notice().is_some_and(|text| text.contains("simulated save panic")), "{:?}", owner.notice());
+        assert!(settle_until(&mut owner, |owner| {
+            let gallery = &owner.runtime().gallery;
+            gallery.mutations_in_flight == 0 && !gallery.listing_in_flight && !gallery.listing_queued
+        }));
+        assert_eq!(capy_files_named(&dir, "Beta"), [dir.join("documents/.recently-deleted/Beta.capy")]);
+        assert_eq!(capy_layer_count(&dir.join("documents/Alpha.capy")), 2);
+
+        owner.dispatch(UiAction::Gallery { action: GalleryAction::OpenDrawing { target: alpha } });
+        assert!(settle_until(&mut owner, |owner| owner.runtime().gallery.state.screen != ScreenMode::Gallery && layers(owner) == 3));
+        owner.dispatch(UiAction::Invoke { command: CommandId::SaveDocument });
+        assert!(settle_until(&mut owner, |owner| {
+            owner.runtime().gallery.in_flight_writes.is_empty() && !owner.session().state().document_file.modified
+        }));
+        assert_eq!(capy_layer_count(&dir.join("documents/Alpha.capy")), 3);
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn capy_files_named(root: &std::path::Path, stem: &str) -> Vec<PathBuf> {
@@ -9509,7 +9555,7 @@ mod tests {
 
     #[test]
     fn a_browser_move_to_another_location_during_a_save_moves_the_saved_drawing() {
-        let (dir, backend, mut owner) = browser_gallery_owner("browser-move-during-save");
+        let (dir, backend, mut owner) = controlled_gallery_owner("browser-move-during-save", OwnerFixture::with_gallery_on_browser_lanes);
         let layers = |owner: &OwnerFixture| owner.session().engine().document().artwork.paint.iter().count();
         let alpha = create_saved_drawing(&mut owner, "Alpha");
         owner.dispatch(UiAction::Invoke { command: CommandId::AddLayer });
@@ -9536,7 +9582,7 @@ mod tests {
 
     #[test]
     fn a_browser_empty_trash_keeps_a_drawing_deleted_after_it() {
-        let (dir, backend, mut owner) = browser_gallery_owner("browser-empty-trash-then-delete");
+        let (dir, backend, mut owner) = controlled_gallery_owner("browser-empty-trash-then-delete", OwnerFixture::with_gallery_on_browser_lanes);
         for (name, earlier) in [("Old", true), ("Fresh", false)] {
             let target = create_saved_drawing(&mut owner, name);
             owner.dispatch(UiAction::Invoke { command: CommandId::CloseDocument });
@@ -9564,7 +9610,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn open_beside_running_save(name: &str, start: fn([u32; 2], layer_host::StorageRoots, Arc<dyn GalleryBackend>) -> OwnerFixture) {
+    fn open_beside_running_save(name: &str, start: OwnerStart) {
         let (dir, roots) = temp_roots(name);
         let _ = layer_core::temp_files::set_directory(roots.temp.clone());
         let primary = dir.join("documents");

@@ -451,14 +451,6 @@ impl GallerySaveToken {
     pub fn edit_checkpoint(&self) -> u64 {
         self.checkpoint.edit_checkpoint
     }
-
-    pub fn document_id(&self) -> PortableId {
-        self.checkpoint.document
-    }
-
-    pub fn document_owner(&self) -> u64 {
-        self.checkpoint.owner
-    }
 }
 
 struct FileBoundary {
