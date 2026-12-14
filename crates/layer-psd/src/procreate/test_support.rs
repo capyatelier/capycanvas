@@ -26,6 +26,7 @@ pub enum TestItem {
     Group { name: String, fields: Vec<(&'static str, Value)>, children: Vec<TestItem> },
     Unresolved,
     Foreign(Vec<TestItem>),
+    MaskOf(usize),
 }
 
 pub struct TestDocument {
@@ -173,6 +174,7 @@ fn archive_item(b: &mut ArchiveBuilder, item: &TestItem, codec: TestCodec, membe
             return b.object(&["SilicaGroup", "NSObject"], present(all));
         }
         TestItem::Unresolved => Value::Uid(u64::from(u32::MAX)),
+        TestItem::MaskOf(at) => return b.field(&leaves[*at], "mask").expect("the layer has a mask"),
         TestItem::Foreign(children) => {
             let kids: Vec<Value> = children.iter().map(|c| archive_item(b, c, codec, members, leaves)).collect();
             return b.array(kids);

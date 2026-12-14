@@ -392,15 +392,17 @@ fn record_uuid(item: &KeyedObject<'_>) -> Option<String> {
     item.string("UUID").filter(|uuid| !uuid.trim().is_empty())
 }
 
-fn is_record(item: &KeyedObject<'_>) -> bool {
-    is_group(item) || record_uuid(item).is_some()
-}
-
 fn layer_tree<'a>(root: &KeyedObject<'a>) -> Option<(Vec<Option<KeyedObject<'a>>>, bool)> {
-    let listed = |key| {
-        root.has(key).then(|| root.list(key).and_then(Result::ok).filter(|items: &Vec<_>| items.is_empty() || items.iter().flatten().any(is_record)))
+    let lists = ["unwrappedLayers", "layers"].map(|key| root.has(key).then(|| root.list(key).and_then(Result::ok)));
+    let planes: Vec<KeyedObject<'a>> = ["mask", "composite"].into_iter().filter_map(|key| root.object(key))
+        .chain(lists.iter().flatten().flatten().flatten().flatten().filter_map(|item| item.object("mask")))
+        .collect();
+    let is_record = |item: &KeyedObject<'_>| match is_group(item) {
+        true => matches!(item.list("children"), Some(Ok(_))),
+        false => record_uuid(item).is_some() && !planes.iter().any(|plane| plane.is(item)),
     };
-    match (listed("unwrappedLayers"), listed("layers")) {
+    let [tree, flat] = lists.map(|list| list.map(|items| items.filter(|items| items.is_empty() || items.iter().flatten().any(is_record))));
+    match (tree, flat) {
         (Some(Some(tree)), _) if !tree.is_empty() => Some((tree, false)),
         (tree, Some(Some(flat))) if !flat.is_empty() => Some((flat, tree.is_some())),
         (Some(Some(empty)), Some(Some(_)) | None) | (None, Some(Some(empty))) => Some((empty, false)),

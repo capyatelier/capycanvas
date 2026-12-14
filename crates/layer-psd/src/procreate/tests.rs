@@ -531,13 +531,21 @@ fn a_broken_layer_tree_opens_the_flat_layer_list_and_reports_the_lost_groups() {
         children: vec![TestItem::Layer(layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]))],
     };
     let paper = || TestItem::Layer(layer(PAPER, "Paper", vec![solid_tile(0, 0, (8, 8), [255, 255, 255, 255])]));
-    for tree in ["not a list", "unresolved", "null", "not layers"] {
+    let masked = || {
+        let mut ink = layer(INK, "Ink", vec![solid_tile(0, 0, (8, 8), [0, 0, 0, 255])]);
+        ink.mask = Some((MASK.into(), Vec::new(), false));
+        TestItem::Layer(ink)
+    };
+    let childless = |child: TestItem| TestItem::Group { name: "Lost".into(), fields: vec![("children", Value::Uid(0))], children: vec![child] };
+    for tree in ["not a list", "unresolved", "null", "not layers", "only a mask", "groups without children"] {
         for composite in [false, true] {
             let mut document = doc((8, 8), TestCodec::Lzo, vec![hidden(), paper()]);
             match tree {
                 "not a list" => document.fields = vec![("unwrappedLayers", Value::Int(1))],
                 "unresolved" => document.objects = vec![("unwrappedLayers", unresolved_list())],
                 "null" => document.fields = vec![("unwrappedLayers", Value::Uid(0))],
+                "only a mask" => document.items = vec![TestItem::Foreign(vec![masked(), paper()]), TestItem::MaskOf(0)],
+                "groups without children" => document.items = vec![childless(hidden()), childless(paper())],
                 _ => document.items = vec![TestItem::Foreign(vec![hidden(), paper()])],
             }
             document.composite = composite.then(|| vec![solid_tile(0, 0, (8, 8), [10, 200, 60, 255])]);
