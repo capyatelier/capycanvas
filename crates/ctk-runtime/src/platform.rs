@@ -10,7 +10,7 @@ pub use ctk_loop::{
     AsyncJob, ExitNotice, Handled, Job, JobLane, JobRunner, LocalFuture, LoopBody, LoopHost, LoopSlot, LoopStage, LoopStart, LoopWaker,
     MaybeSend, MaybeSync, Outcome, RuntimeClock, ShellJoin, StartGate, StdMonotonicClock, Teardown, ThreadLoopHost, TurnYielder, WakerFactory,
     WorkerBlob, WorkerBuffer, WorkerByteSource, WorkerFileCall, WorkerFileDone, WorkerFileJob, WorkerFileOpener, WorkerFileOutput,
-    WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt, WorkerRunner, notify_when_drained, report_error, serial_lane, stopped_lane,
+    WorkerInputFile, WorkerJob, WorkerLane, WorkerReadAt, WorkerRunner, notify_when_drained, report_error, run_detached, serial_lane, stopped_lane,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use ctk_loop::{CondvarWaker, SteppedLoopHost};

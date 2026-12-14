@@ -1041,9 +1041,22 @@ impl HostRequests {
     }
 
     fn choose_into(&self, id: RequestId, chooser: Chooser, picked: impl FnOnce(Result<FileChoice, ServiceError>) -> ResultKind + Send + 'static) {
-        let (owner, services, platform, stopped) = (self.owner.clone(), self.services.clone(), self.platform.clone(), self.owner.clone());
+        let stopped = self.owner.clone();
+        self.worker.request(|| false, self.chooser_launch(id, chooser, picked), move |outcome| {
+            if let Outcome::Failed(error) = outcome {
+                stopped.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Failed(error) }));
+            }
+        });
+    }
+
+    fn choose_now(&self, id: RequestId, chooser: Chooser) {
+        ctk_runtime::platform::run_detached("capy-file-chooser", self.chooser_launch(id, chooser, ResultKind::Picked));
+    }
+
+    fn chooser_launch(&self, id: RequestId, chooser: Chooser, picked: impl FnOnce(Result<FileChoice, ServiceError>) -> ResultKind + Send + 'static) -> impl FnOnce() + MaybeSend + 'static {
+        let (owner, services, platform) = (self.owner.clone(), self.services.clone(), self.platform.clone());
         let Chooser { mut request, folder } = chooser;
-        self.worker.request(|| false, move || {
+        move || {
             let remembered = folder.and_then(|folder| Some((services.storage_roots().ok()??, folder)));
             let start = remembered.as_ref().and_then(|(roots, folder)| roots.remembered_folder(*folder))
                 .or_else(|| folder.filter(|folder| folder.starts_in_downloads()).and_then(|_| services.downloads_dir()).filter(|path| path.is_dir()));
@@ -1057,11 +1070,7 @@ impl HostRequests {
                 }
                 owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: picked(result) }));
             }));
-        }, move |outcome| {
-            if let Outcome::Failed(error) = outcome {
-                stopped.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Failed(error) }));
-            }
-        });
+        }
     }
 
     fn export_step(&mut self, id: RequestId, repeat: Option<ExportRepeat>, session: &mut Session) -> Result<u32, String> {
@@ -1450,7 +1459,7 @@ impl HostRequests {
                 }
                 HostRequestKind::Document { request: request @ (DocumentRequest::Open | DocumentRequest::Place) } => match self.drops.remove(&id) {
                     Some((files, center, destination)) => self.owner.send(OwnerMsg::HostCompleted(HostCompletion { id, result: ResultKind::Dropped(files, center, destination) })),
-                    None => self.choose(id, document_chooser(request, session)),
+                    None => self.choose_now(id, document_chooser(request, session)),
                 },
                 HostRequestKind::Document { request: request @ DocumentRequest::ImportLookup { .. } } => self.choose(id, document_chooser(request, session)),
                 HostRequestKind::Document { request: DocumentRequest::New } => {
@@ -3175,6 +3184,87 @@ mod tests {
     }
 
     const FILE_REQUESTS: &str = "capy-file-requests";
+
+    #[test]
+    fn file_open_shows_the_picker_while_queued_file_work_holds_the_lane_and_opens_the_file_after_it() {
+        use_temporary_storage();
+        let file = PickedFile::new("web-file:1/Orca.capy", ORCA);
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.answer(FileChoice::Selected(vec![FileHandle::new(file.clone())]));
+        let mut owner = Fixture::with_photo_decoder(None, Arc::new(chooser.clone()), layer_host::photo_reader::local);
+        owner.hold_lane(FILE_REQUESTS, true);
+        owner.dispatch(UiAction::Invoke { command: CommandId::OpenDocument });
+        turn_until(&mut owner, "the picker shows while queued file work holds the lane", |_| chooser.chooser_requests().len() == 1);
+        let uri = file.uri.clone();
+        let opened = move |owner: &Fixture| owner.state().document_file.location.as_ref().is_some_and(|location| location.uri == uri);
+        for _ in 0..20 {
+            owner.turn();
+        }
+        assert!(!opened(&owner), "the picked file is read after the queued file work");
+        owner.hold_lane(FILE_REQUESTS, false);
+        settle(&mut owner, "the picked drawing opens", opened);
+    }
+
+    #[test]
+    fn a_brush_import_queued_behind_the_startup_brush_cleanup_keeps_its_tip() {
+        use layer_core::tip_masks::{encode_tip_png, tip_asset_id, tip_identity};
+        use layer_ui::brush_pack::{BrushArchiveManifest, PackBrush, PortableBrushRef};
+        let dir = std::env::temp_dir().join(format!("capy-sweep-import-{}", layer_core::PortableId::random()));
+        let roots = layer_host::StorageRoots::within(&dir);
+        let tip = |fill: u8| {
+            let pixels = vec![fill; 64 * 64];
+            (tip_identity(64, 64, &pixels), encode_tip_png(64, 64, &pixels).unwrap())
+        };
+        let (orphan, orphan_png) = tip(17);
+        layer_host::papers::admit_brush_assets(&roots.papers(), &[layer_host::papers::AdmittedBrushAsset { kind: BrushAssetKind::Tip, id: orphan.clone(), png: orphan_png }]).unwrap();
+        let (imported, imported_png) = tip(201);
+        let mut manifest = BrushArchiveManifest::empty(BrushArchiveKind::Pack);
+        manifest.brushes.push(PackBrush {
+            uid: layer_core::PortableId::random(),
+            base: PortableBrushRef::Builtin(layer_core::DefaultBrushPreset::Paintbrush),
+            name: "Imported tip".into(),
+            set: None,
+            settings: Default::default(),
+            colors: Default::default(),
+            curves: Default::default(),
+            tip: Some(layer_ui::SavedBrushTip::Image { asset: tip_asset_id(&imported) }),
+            second_tip: None,
+            texture: None,
+            brush_type: None,
+            meta: None,
+        });
+        let mut archive = Vec::new();
+        write_capybrushes(&mut archive, &manifest, |_, _| Ok(imported_png.clone())).unwrap();
+
+        let mut owner = Fixture::released(Platform::Android, roots.clone());
+        owner.hold_lane(FILE_REQUESTS, true);
+        owner.turn();
+        owner.worker.report_startup(layer_render_wgpu::StartupProgress::COMPLETE);
+        owner.worker.show_drawing();
+        turn_until(&mut owner, "the startup cleanup is queued", |owner| owner.runtime().brush_assets_swept);
+        owner.send(OwnerMsg::FileDrop {
+            files: vec![FileHandle::new(MemoryFile { uri: "memory:imported.capybrushes".into(), name: "imported.capybrushes".into(), bytes: Arc::from(archive) })],
+            target: layer_ui::FileDropTarget::Canvas,
+            position_logical: [200.0, 200.0],
+        });
+        for _ in 0..20 {
+            owner.turn();
+        }
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan).is_ok(), "the cleanup waits in line with file work");
+        owner.hold_lane(FILE_REQUESTS, false);
+        turn_until(&mut owner, "the import sheet shows", |owner| {
+            matches!(owner.state().brush_settings.as_ref().and_then(|view| view.library.as_ref()?.sheet.as_ref()), Some(layer_ui::BrushLibrarySheetView::Import { .. }))
+        });
+        owner.dispatch(UiAction::BrushLibrary { action: layer_ui::BrushLibraryAction::ConfirmImportSheet });
+        settle(&mut owner, "the import is admitted", |_| layer_host::papers::read_tip_png(&roots.papers(), &imported).is_ok());
+        for _ in 0..20 {
+            owner.turn();
+        }
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &orphan).is_err(), "the cleanup ran");
+        assert!(layer_host::papers::read_tip_png(&roots.papers(), &imported).is_ok(), "the imported tip survives the cleanup queued before it");
+        drop(owner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn picker_empties_file(chooser: &ctk_headless::HeadlessServices, empties: bool) {
         chooser.set_capabilities(ctk_runtime::services::ServiceCapabilities { save_picker_empties_file: empties, ..Default::default() });
