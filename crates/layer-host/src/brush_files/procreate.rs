@@ -1,6 +1,6 @@
 use super::plist::{ArchiveError, KeyedArchive, KeyedObject, Value, read_plist};
 use super::{
-    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, fade_out_curve, finalize_pack, input_curves, manifest_refusal,
+    BrushJobBudget, LINEAR_CURVE, ReadBrushArchive, check_cancelled, finalize_pack, input_curves, manifest_refusal,
     normalize_angle_radians, normalize_capy_curve, push_note, stamp_brush_base,
     paper_extent, store_texture_asset, store_tip_asset, texture_scale_factor,
 };
@@ -22,7 +22,7 @@ use layer_ui::brush_pack::{
     PackSet, PortableBrushRef, PortableSetRef,
 };
 use layer_ui::paper_library::BrushAssetKind;
-use layer_ui::{PenInput, SavedBrushTexture, SavedBrushTip, Tool};
+use layer_ui::{BrushCurveKey, CurveChoice, PenInput, SavedBrushTexture, SavedBrushTip, Tool};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f32::consts::{FRAC_PI_2, PI};
 use std::io::{Cursor, Read, Seek, SeekFrom};
@@ -301,6 +301,19 @@ fn procreate_blend_mode(n: i64) -> Option<BrushBlendMode> {
         26 => BrushBlendMode::Divide,
         _ => return None,
     })
+}
+
+const PROCREATE_FALL_OFF_LENGTH: f64 = 33.0;
+
+fn procreate_fall_off(falloff: f64, gap: f64) -> (f32, Vec<[f32; 2]>) {
+    let faded_length = PROCREATE_FALL_OFF_LENGTH / falloff.powi(3);
+    let steps = (faded_length / gap).ceil().clamp(1.0, 100_000.0);
+    let reach = (falloff * (steps * gap / PROCREATE_FALL_OFF_LENGTH).cbrt()).min(1.0);
+    let points = (0..32).map(|i| {
+        let along = f64::from(i) / 31.0;
+        [along.powi(3) as f32, (1.0 - reach * along) as f32]
+    });
+    (steps as f32, points.collect())
 }
 
 fn procreate_grain_mode(n: i64) -> GrainBlendMode {
@@ -711,10 +724,11 @@ fn import_brush_in<R: Read + Seek>(
         settings.insert("smoothing_strength".into(), smooth.clamp(0.0, 1.0) as f32);
     }
     if let Some(falloff) = f.num("dynamicsFalloff").filter(|&v| v > 0.0) {
-        let steps = (1.0 / falloff.clamp(0.001, 1.0) * 10.0).round().clamp(1.0, 10_000.0) as f32;
+        let gap = (f64::from(size) * f64::from(settings.get("spacing").copied().unwrap_or(1.0)).max(0.005)).max(0.25);
+        let (steps, points) = procreate_fall_off(falloff.min(1.0), gap);
         settings.insert("fade_steps".into(), steps);
         settings.insert("opacity@fade".into(), 1.0);
-        curves.extend(fade_out_curve());
+        curves.insert(BrushCurveKey::Input(PenInput::Fade), CurveChoice::Points(points));
     }
 
     let roundness = f.num("shapeRoundness").unwrap_or(1.0).clamp(0.02, 1.0) as f32;

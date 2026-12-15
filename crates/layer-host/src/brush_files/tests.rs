@@ -1059,7 +1059,7 @@ fn procreate_fast_strokes_get_thinner_and_fainter() {
     let both = || vec![("dynamicsSpeedSize", 0.6), ("dynamicsSpeedOpacity", 0.3), ("dynamicsFalloff", 0.5), ("dynamicsPressureSize", 1.0)];
     assert_eq!(factors(both(), diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.827]));
     assert_eq!(factors(both(), opacity, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.913]));
-    assert_eq!(factors(both(), opacity, fade, [0.0, 0.5, 1.0]), Some([1.0, 0.5, 0.0]));
+    assert_eq!(factors(both(), opacity, fade, [0.0, 0.5, 1.0]), Some([1.0, 0.207, 0.0]));
     assert_eq!(factors(both(), diameter, pressure, [0.0, 0.5, 1.0]), Some([0.0, 0.5, 1.0]));
     assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], diameter, speed, [0.0, 0.5, 1.0]), Some([1.0, 1.0, 0.827]));
     assert_eq!(factors(vec![("dynamicsSpeedSize", 0.6)], opacity, speed, [0.0, 0.5, 1.0]), None);
@@ -2572,11 +2572,16 @@ fn imported_fades_end_strokes_while_explicit_smoothing_and_grain_values_stay_as_
         ("textureBrightness", PVal::Real(0.0)),
         ("textureContrast", PVal::Real(0.0)),
     ]);
-    assert_eq!(fading.settings.get("fade_steps"), Some(&100.0));
-    let opacity = |progress| fade_multiplier(&fading, layer_core::BrushTarget::Opacity, progress);
-    assert!((opacity(0.0) - 1.0).abs() < 1e-4);
-    assert!((opacity(0.5) - 0.5).abs() < 0.05);
-    assert!(opacity(1.0).abs() < 1e-4);
+    let gap = (fading.settings["size"] * fading.settings.get("spacing").copied().unwrap_or(1.0).max(0.005)).max(0.25);
+    let opacity_after = |length: f32| {
+        let progress = length / gap / fading.settings["fade_steps"];
+        assert!(progress <= 1.0, "{length} px lies past the fade");
+        fade_multiplier(&fading, layer_core::BrushTarget::Opacity, progress)
+    };
+    assert!((opacity_after(0.0) - 1.0).abs() < 1e-4);
+    for (length, procreate) in [(2_200.0, 0.594), (17_600.0, 0.189), (33_000.0, 0.0)] {
+        assert!((opacity_after(length) - procreate).abs() < 0.02, "{length} px: {} against {procreate}", opacity_after(length));
+    }
     assert_eq!(fading.settings.get("smoothing_strength"), Some(&0.0));
     assert_eq!(fading.settings.get("grain_brightness"), Some(&0.0));
     assert_eq!(fading.settings.get("grain_contrast"), Some(&0.0));
