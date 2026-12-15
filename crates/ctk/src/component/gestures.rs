@@ -235,19 +235,19 @@ impl<C: Component> Components<C> {
         let mut out = (Update::ignored(), CaptureTransition::Unchanged);
         for lane in ContactLane::PRIORITY {
             let Some(mut g) = self.gestures[lane.index()].take() else { continue };
-            if g.deadline().is_some() && let Some(intent) = g.recognizer.advance(now_ns) {
-                let first = g.winner.is_none();
-                if first { g.select(intent); }
+            if g.deadline().is_some_and(|due| now_ns >= due) {
+                let undecided = (g.hold_drag, g.suppressed);
+                g.select(Intent::Hold);
+                let mut declined = false;
                 if (!g.hold_drag || g.holds()) && let Some(((hit, rect), _)) = &g.winner && self.target_is_live(&hit.target) {
-                    let ev = g.event(intent, PointerPhase::Move, first, now_ns, now_ns);
+                    let ev = g.event(Intent::Hold, PointerPhase::Move, true, now_ns, now_ns);
                     let input = if g.paths.len() == 1 && let Some(down) = &g.down {
                         let pos = g.recognizer.contact_position(contact_id(g.source)).unwrap_or(down.pos);
                         ComponentInput::LongPress(LongPressEvent { source: g.source, pos, modifiers: down.modifiers, now_ns })
                     } else { ComponentInput::ContactGesture(&ev) };
                     let update = self.route_input(&hit.owner, ctx, Some(hit), *rect, input);
-                    let handled = update.consumed || !update.ops.is_empty();
-                    if g.direct {
-                        if !handled { continue; }
+                    declined = !update.consumed && update.ops.is_empty();
+                    if g.direct && !declined {
                         let (cancel, transition) = self.cancel_lane_now(lane, ctx, now_ns);
                         out.0.merge(cancel);
                         if out.1 == CaptureTransition::Unchanged && transition != CaptureTransition::Unchanged {
@@ -255,10 +255,17 @@ impl<C: Component> Components<C> {
                         }
                         g.direct = !g.hold_drag;
                     }
-                    g.held = g.hold_drag && handled;
-                    out.0.merge(update);
+                    g.held = g.hold_drag && !declined;
+                    if !declined { out.0.merge(update); }
                 }
-                self.settle_press(lane, &mut g);
+                if declined {
+                    g.winner = None;
+                    (g.hold_drag, g.suppressed) = undecided;
+                    g.recognizer.decline_hold();
+                } else {
+                    g.recognizer.advance(now_ns);
+                    self.settle_press(lane, &mut g);
+                }
             }
             self.gestures[lane.index()] = Some(g);
         }

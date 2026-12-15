@@ -125,8 +125,9 @@ impl Contacts {
         if chord.joins_in_time(time_ns, policy) { Joinable::AnyChord } else { Joinable::Transform }
     }
     pub fn decline_single_hold(&mut self, id: u64) {
-        if self.only(id) { self.chord.hold_ns = None; }
+        if self.only(id) { self.decline_hold(); }
     }
+    pub fn decline_hold(&mut self) { self.chord.hold_ns = None; }
     pub fn repeat_deadline(&self) -> Option<u64> { self.chord.hold_ns }
     pub fn advance(&mut self, now_ns: u64) -> Option<Intent> {
         if now_ns < self.chord.hold_ns? { return None; }

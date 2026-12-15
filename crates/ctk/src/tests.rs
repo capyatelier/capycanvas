@@ -3700,6 +3700,60 @@ fn held_reorder_drag_lifts_after_the_hold_drops_once_and_cancels_without_droppin
 }
 
 #[test]
+fn a_long_press_no_handler_takes_leaves_the_tap_to_activate_on_release() {
+    use crate::{Component, ComponentInput, Components, GestureOffers};
+    use PointerPhase::{Down, Up};
+
+    const BUTTON: u8 = 1;
+    const TILE: u8 = 2;
+    #[derive(Default)]
+    struct Bar { seen: Vec<String> }
+    impl Component for Bar {
+        type Key = u8;
+        type Target = u8;
+        type Msg = ();
+        type BuildCtx<'a> = ();
+        type EventCtx<'a> = ();
+
+        fn key(&self) -> u8 { 1 }
+        fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, out: &mut crate::PaintCtx<'_, u8, u8>) {
+            out.hit_raw(Rect::new(0., 0., 100., 100.), None, BUTTON);
+            out.hit_raw(Rect::new(100., 0., 100., 100.), None, TILE);
+        }
+        fn gesture_offers(_: &(), target: &u8, _: &PointerEvent, _: Rect) -> Option<GestureOffers> {
+            Some(if *target == BUTTON { GestureOffers::TAP_YIELDING_DRAGS } else { GestureOffers::TAP | GestureOffers::HOLD })
+        }
+        fn holds_for_context(_: &(), target: &u8) -> bool { *target == BUTTON }
+        fn handle(&mut self, _: &mut (), _: Option<&RoutedHit<u8, u8>>, _: Rect, input: ComponentInput<'_, u8, u8>) -> Update<()> {
+            let ComponentInput::Pointer(event, _) = input else { return Update::ignored() };
+            self.seen.push(format!("{:?}{}", event.phase, if event.activation().is_some() { " activates" } else { "" }));
+            match event.phase {
+                Down => Update::consumed().with_capture(),
+                _ => Update::consumed().with_release(),
+            }
+        }
+    }
+
+    for (target, at) in [("button", [50., 50.]), ("tile", [150., 50.])] {
+        let mut components = Components::new();
+        components.push(Bar::default());
+        let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [400., 400.], 1., 0.);
+        components.build_scene(&(), [400., 400.], 1., &mut assembly.splice_target());
+        let route = |components: &mut Components<Bar>, phase, ms: u64| {
+            let event = PointerEvent::touch(1, phase, at, [400., 400.], 1_000_000_000 + ms * 1_000_000);
+            let hit = assembly.hits.routed_hit_scrolled(event.pos, &[]);
+            components.route_mounted_pointer(&mut (), &assembly.hits, &[], event, hit).1
+        };
+        route(&mut components, Down, 0);
+        let (held, _) = components.tick_gesture(&mut (), 1_000_000_000 + 2 * crate::LONG_PRESS_NS);
+        assert!(held.ops.is_empty() && !held.consumed, "{target}: nothing takes the long press");
+        route(&mut components, Up, 57);
+        assert_eq!(components.iter().next().unwrap().seen.last().map(String::as_str), Some("Up activates"), "{target}: the release still taps");
+        assert!(!components.has_capture() && components.pressed().is_none(), "{target}: nothing stays captured or pressed");
+    }
+}
+
+#[test]
 fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_chord() {
     use crate::{CaptureTransition, ClaimProgress, Component, ComponentInput, Components, DirectionalClaim, GestureOffers};
     use PointerPhase::{Down, Move, Up};
