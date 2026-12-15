@@ -142,31 +142,12 @@ impl PsdColorPlan {
                 "RGB document embeds a non-RGB ICC profile".into(),
             ));
         }
-        let suggested =
-            suggested_working_space(&profile).map_err(PsdImportError::UnsupportedColorProfile)?;
+        let suggested = |options| suggested_working_space(&profile, options).map_err(PsdImportError::UnsupportedColorProfile);
         let description =
             profile_description(&profile).map_err(PsdImportError::UnsupportedColorProfile)?;
 
         if sample_depth.is_float() {
-            if let Some(space) = suggested {
-                return Ok(Self {
-                    document_color: DocumentColor {
-                        space,
-                        depth: sample_depth,
-                    },
-                    blend_space,
-                    layer_color_mode: LayerColorMode::FullColor,
-                    source_mode: ColorMode::Rgb,
-                    source_depth: depth,
-                    conversion_report: None,
-                    hdr_lut_profile_approximated: None,
-                    flattened_mode_label: None,
-                    converter: PixelConverter::DirectRgb,
-                    cmyk_swatch_decoder: None,
-                    gray_swatch_decoder: None,
-                });
-            }
-            let target = RgbSpace::ProPhoto;
+            let target = suggested(ConversionOptions::default())?.unwrap_or(RgbSpace::ProPhoto);
             let probe_interp = SourceInterpretation {
                 channels: SourceChannels::Rgb,
                 depth: SampleDepth::U16,
@@ -177,6 +158,10 @@ impl PsdColorPlan {
                 WorkingDecoder::new(&probe_interp, target, ConversionOptions::default())
                     .map_err(PsdImportError::UnsupportedColorProfile)?;
             let matrix = probe_validated_linear_matrix(&probe_decoder)?;
+            let converted = has_lut
+                || matrix.iter().enumerate().any(|(row, values)| {
+                    values.iter().enumerate().any(|(col, v)| (v - f64::from(u8::from(row == col))).abs() > BUILTIN_MATCH_TOLERANCE)
+                });
             return Ok(Self {
                 document_color: DocumentColor {
                     space: target,
@@ -186,15 +171,16 @@ impl PsdColorPlan {
                 layer_color_mode: LayerColorMode::FullColor,
                 source_mode: ColorMode::Rgb,
                 source_depth: depth,
-                conversion_report: Some((description.clone(), target.name().into())),
+                conversion_report: converted.then(|| (description.clone(), target.name().into())),
                 hdr_lut_profile_approximated: has_lut.then_some(description),
                 flattened_mode_label: None,
-                converter: PixelConverter::FloatMatrix { matrix },
+                converter: if converted { PixelConverter::FloatMatrix { matrix } } else { PixelConverter::DirectRgb },
                 cmyk_swatch_decoder: None,
                 gray_swatch_decoder: None,
             });
         }
 
+        let suggested = suggested(IMPORT_CONVERSION)?;
         let target = suggested.unwrap_or(RgbSpace::ProPhoto);
         let probe_interp = SourceInterpretation {
             channels: SourceChannels::Rgb,
@@ -206,6 +192,7 @@ impl PsdColorPlan {
             WorkingDecoder::new(&probe_interp, target, IMPORT_CONVERSION)
                 .map_err(PsdImportError::UnsupportedColorProfile)?;
         if let Some(space) = suggested
+            && !has_lut
             && icc_matches_builtin_rgb(&probe_decoder, space)?
         {
             return Ok(Self {
@@ -382,7 +369,9 @@ impl PsdColorPlan {
                 "CMYK document embeds a non-CMYK ICC profile".into(),
             ));
         }
-        let target = RgbSpace::ProPhoto;
+        let target = suggested_working_space(&profile, IMPORT_CONVERSION)
+            .map_err(PsdImportError::UnsupportedColorProfile)?
+            .unwrap_or(RgbSpace::ProPhoto);
         let description =
             profile_description(&profile).map_err(PsdImportError::UnsupportedColorProfile)?;
         let pixel_interp = SourceInterpretation {

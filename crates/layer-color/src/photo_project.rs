@@ -26,8 +26,13 @@ pub fn assume_source_profile(
 
 fn common_working_space<'a>(profiles: impl IntoIterator<Item = &'a ColorProfile>) -> Result<RgbSpace, String> {
     let mut agreed: Option<Option<RgbSpace>> = None;
+    let mut measured = Vec::new();
     for profile in profiles {
-        let suggested = crate::suggested_working_space(profile)?;
+        if measured.contains(&profile) {
+            continue;
+        }
+        measured.push(profile);
+        let suggested = crate::suggested_working_space(profile, Default::default())?;
         agreed = Some(match agreed {
             None => suggested,
             Some(prev) if prev == suggested => prev,
@@ -57,7 +62,7 @@ pub fn photo_project(source: SourceImage, metadata: PhotoMetadata, paint: Arc<st
     if source.interpretation.depth.is_float() && !depth.is_float() {
         return Err("HDR placement requires an HDR document; export an SDR rendition for SDR placement".into());
     }
-    let space = crate::suggested_working_space(&source.interpretation.profile)?.unwrap_or(RgbSpace::ProPhoto);
+    let space = crate::suggested_working_space(&source.interpretation.profile, Default::default())?.unwrap_or(RgbSpace::ProPhoto);
     let mut document = Document::new(PortableId::random(), source.extent[0], source.extent[1], DocumentNames { paint, paper: "".into() });
     let composition = document.artwork.compositions.get_mut(document.artwork.root).unwrap();
     composition.resolution = source.resolution;

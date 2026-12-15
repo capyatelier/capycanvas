@@ -1,4 +1,10 @@
 use super::*;
+use layer_core::color::{
+    SampleDepth,
+    lab::{delta_e_2000, xyz_to_lab},
+    rgb::apply,
+    source::SourceInterpretation,
+};
 
 /// A display label only. Never use it as a profile identity or to skip a CMM
 /// conversion. Embedded bytes remain authoritative even for familiar names.
@@ -13,75 +19,49 @@ pub fn profile_description_optional(profile: &ColorProfile) -> Result<Option<Str
     Ok((!label.is_empty()).then_some(label))
 }
 
-/// Choose a supported editing gamut from matrix-profile colorants in the D50
-/// PCS. This is a working-space suggestion, NOT equivalence: tone curves, LUTs,
-/// source samples and the entire original ICC still pass through the source CMM.
-/// In particular a linear P3 source may suggest encoded P3 for new paint without
-/// being relabelled as encoded P3. Unknown/LUT gamuts use the documented fallback.
-pub fn suggested_working_space(profile: &ColorProfile) -> Result<Option<RgbSpace>, String> {
+const GAMUT_TOLERANCE: f64 = 2.;
+
+/// The first space in `RgbSpace::ALL` that holds the profile's gamut: every
+/// colour sampled on the surface of its device cube, converted with the
+/// `options` the caller decodes with, moves at most ΔE2000 2 when clipped into
+/// the space. Matrix and table profiles are measured alike. This chooses a
+/// working gamut, NOT an equivalence: source samples still pass through the
+/// whole profile.
+pub fn suggested_working_space(profile: &ColorProfile, options: ConversionOptions) -> Result<Option<RgbSpace>, String> {
     if let ColorProfile::Builtin(space) = profile {
         return Ok(Some(*space));
     }
-    let opened = open(profile)?;
-    if channels(&opened)? != ProfileChannels::Rgb
-        || opened.red_trc.is_none()
-        || opened.green_trc.is_none()
-        || opened.blue_trc.is_none()
-        || lut_tags(&opened, false).iter().any(|t| t.is_some())
-    {
-        return Ok(None);
-    }
-    let colorants = |p: &Profile| -> [[f64; 3]; 3] {
-        [p.red_colorant, p.green_colorant, p.blue_colorant].map(|v| [v.x, v.y, v.z])
+    let device = match channels(&open(profile)?)? {
+        ProfileChannels::Rgb => SourceChannels::Rgb,
+        ProfileChannels::Cmyk => SourceChannels::Cmyk,
+        ProfileChannels::Gray => return Ok(None),
     };
-    let source = colorants(&opened);
-    let adaptation = opened.chromatic_adaptation.map(|m| m.v);
-    let native = adaptation
-        .map(layer_core::color::rgb::inverse)
-        .filter(|m| m.iter().flatten().all(|v| v.is_finite()))
-        .map(|m| source.map(|c| layer_core::color::rgb::apply(m, c)));
-    let xy = |v: [f64; 3]| {
-        let sum: f64 = v.iter().sum();
-        [v[0] / sum, v[1] / sum]
-    };
-    for space in RgbSpace::ALL {
-        if let Some(native) = native {
-            let white = std::array::from_fn(|r| native.iter().map(|c| c[r]).sum());
-            // Standard ICC producers use slightly different rounded reference
-            // whites (e.g. colord's 6500K). Compare chromaticities rather than
-            // scaled columns; the source's full transform remains authoritative.
-            if native
-                .map(xy)
-                .into_iter()
-                .chain([xy(white)])
-                .flatten()
-                .zip(
-                    space
-                        .primaries()
-                        .into_iter()
-                        .chain([space.white()])
-                        .flatten(),
-                )
-                .all(|(a, b)| a.is_finite() && (a - b).abs() <= 0.0002)
-            {
-                return Ok(Some(space));
-            }
-            continue;
-        }
-        let reference = builtin(space)?;
-        let target = colorants(&reference);
-        // Accommodate ICC fixed-point serialization and standard rounded
-        // colorant variants. This threshold never controls pixel conversion.
-        if source
-            .into_iter()
-            .flatten()
-            .zip(target.into_iter().flatten())
-            .all(|(a, b)| a.is_finite() && (a - b).abs() <= 0.0002)
-        {
-            return Ok(Some(space));
-        }
-    }
-    Ok(None)
+    let source = SourceInterpretation { channels: device, depth: SampleDepth::U16, profile: profile.clone(), profile_assumed: false };
+    let decoder = WorkingDecoder::new(&source, RgbSpace::ProPhoto, options)?;
+    let count = device.count() as u32;
+    let steps: u32 = if count == 3 { 17 } else { 9 };
+    let codes: Vec<u8> = (0..steps.pow(count))
+        .map(|index| (0..count).map(|c| index / steps.pow(c) % steps).collect::<Vec<_>>())
+        .filter(|sample| sample.iter().any(|&v| v == 0 || v == steps - 1))
+        .flat_map(|sample| sample.into_iter().flat_map(|v| ((v * 65535 / (steps - 1)) as u16).to_le_bytes()))
+        .collect();
+    let mut linear = vec![[0f32; 4]; codes.len() / (2 * count as usize)];
+    decoder.decode_pixels(&codes, &mut linear)?;
+    let to_xyz = RgbSpace::ProPhoto.to_xyz();
+    let colors: Vec<_> = linear
+        .iter()
+        .map(|p| {
+            let rgb = [p[0], p[1], p[2]].map(f64::from);
+            (rgb, xyz_to_lab(apply(to_xyz, rgb)))
+        })
+        .collect();
+    Ok(RgbSpace::ALL.into_iter().find(|space| {
+        let (into, back) = (RgbSpace::ProPhoto.linear_transform(*space), space.linear_transform(RgbSpace::ProPhoto));
+        colors.iter().all(|&(rgb, lab)| {
+            let clipped = apply(back, apply(into, rgb).map(|v| v.clamp(0., 1.)));
+            delta_e_2000(lab, xyz_to_lab(apply(to_xyz, clipped))) <= GAMUT_TOLERANCE
+        })
+    }))
 }
 
 fn label(profile: &Profile) -> Option<&str> {
@@ -120,7 +100,7 @@ mod tests {
                     .unwrap()
                     .into(),
             );
-            let suggested = suggested_working_space(&profile).unwrap();
+            let suggested = suggested_working_space(&profile, ConversionOptions::default()).unwrap();
             eprintln!(
                 "{name}: {} -> {suggested:?}",
                 profile_description(&profile).unwrap()
@@ -150,16 +130,32 @@ mod tests {
             describe(&mut profile, "Pretend sRGB");
             let definition = ColorProfile::Icc(profile.encode().unwrap().into());
             let before = definition.clone();
-            assert_eq!(suggested_working_space(&definition).unwrap(), Some(space));
+            assert_eq!(suggested_working_space(&definition, ConversionOptions::default()).unwrap(), Some(space));
             assert_eq!(profile_description(&definition).unwrap(), "Pretend sRGB");
             assert_eq!(definition, before);
         }
         let profile = linear_profile(RgbSpace::DisplayP3).unwrap();
         assert_eq!(
-            suggested_working_space(&ColorProfile::Icc(profile.encode().unwrap().into())).unwrap(),
+            suggested_working_space(&ColorProfile::Icc(profile.encode().unwrap().into()), ConversionOptions::default()).unwrap(),
             Some(RgbSpace::DisplayP3)
         );
         let gray = gray_profile(RgbSpace::AdobeRgb).unwrap();
-        assert_eq!(suggested_working_space(&gray).unwrap(), None);
+        assert_eq!(suggested_working_space(&gray, ConversionOptions::default()).unwrap(), None);
+    }
+    #[test]
+    fn working_suggestion_is_the_first_space_holding_the_gamut_within_two_delta_e() {
+        let [red, green, _] = RgbSpace::DisplayP3.primaries();
+        for (blue, expected) in [
+            ([0.15, 0.06], RgbSpace::DisplayP3),
+            ([0.15, 0.057], RgbSpace::DisplayP3),
+            ([0.1484, 0.0469], RgbSpace::ProPhoto),
+        ] {
+            for gamma in [None, Some(1. / 1.8)] {
+                let profile = matrix_profile(RgbSpace::DisplayP3.white(), [red, green, blue], gamma, false).unwrap();
+                assert_eq!(suggested_working_space(&profile, ConversionOptions::default()).unwrap(), Some(expected), "{blue:?} {gamma:?}");
+            }
+        }
+        let srgb_primaries_gamma_22 = matrix_profile(RgbSpace::AdobeRgb.white(), RgbSpace::Srgb.primaries(), Some(1. / 2.2), false).unwrap();
+        assert_eq!(suggested_working_space(&srgb_primaries_gamma_22, ConversionOptions::default()).unwrap(), Some(RgbSpace::Srgb));
     }
 }

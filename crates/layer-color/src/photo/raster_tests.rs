@@ -159,7 +159,7 @@ fn bmp_calibration_becomes_a_profile_and_bad_declarations_do_not_become_srgb() {
         ProfileChannels::Rgb
     );
     assert_eq!(
-        crate::suggested_working_space(&source.interpretation.profile).unwrap(),
+        crate::suggested_working_space(&source.interpretation.profile, Default::default()).unwrap(),
         Some(RgbSpace::AdobeRgb)
     );
     assert_eq!(pixels(&source), [10, 20, 30, 128, 70, 80, 90, 0]);

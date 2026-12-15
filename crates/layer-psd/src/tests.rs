@@ -2974,6 +2974,100 @@ fn a_v4_lookup_profiles_raised_black_imports_as_black_only_when_its_colorimetric
     }
 }
 
+fn primaries_xyz(primaries: [[f64; 2]; 3], white: [f64; 2], rgb: [f64; 3]) -> [f64; 3] {
+    let to_prophoto = layer_core::color::rgb::linear_rgb_transform(primaries, white, RgbSpace::ProPhoto);
+    prophoto_xyz(layer_core::color::rgb::apply(to_prophoto, rgb))
+}
+
+#[test]
+fn the_import_working_space_holds_the_profile_after_black_point_compensation() {
+    let (primaries, white) = (RgbSpace::Srgb.primaries(), RgbSpace::Srgb.white());
+    let paper = primaries_xyz(primaries, white, [1.0; 3]);
+    let icc = synthetic_rgb_lut_icc("Raised black, deep shadows", 0x0440_0000, &[*b"A2B0", *b"A2B1"], 17, |rgb| {
+        let (max, mean) = (rgb[0].max(rgb[1]).max(rgb[2]), (rgb[0] + rgb[1] + rgb[2]) / 3.0);
+        let shadows = primaries_xyz(primaries, white, rgb.map(|v| v + 0.1 * (v - mean) * (1.0 - max)));
+        std::array::from_fn(|i| 0.05 * paper[i] + 0.95 * shadows[i])
+    });
+    let profile = ColorProfile::Icc(icc.clone().into());
+    assert_eq!(layer_color::suggested_working_space(&profile, Default::default()).unwrap(), Some(RgbSpace::Srgb));
+    let header = Header { version: Version::Psd, reserved: [0; 6], channels: 3, height: 1, width: 1, depth: 8, color_mode: ColorMode::Rgb };
+    let plan = crate::color::PsdColorPlan::from_header_and_icc(&header, Some(&icc)).unwrap();
+    assert_eq!(plan.document_color.space, RgbSpace::ProPhoto);
+}
+
+#[test]
+fn a_lookup_profile_whose_ramps_match_srgb_still_converts_through_its_table() {
+    let (primaries, white) = (RgbSpace::Srgb.primaries(), RgbSpace::Srgb.white());
+    let icc = synthetic_rgb_lut_icc("sRGB with a magenta bump", 0x0440_0000, &[*b"A2B0", *b"A2B1"], 33, |rgb| {
+        let [r, g, b] = rgb.map(|v| RgbSpace::Srgb.decode(v));
+        primaries_xyz(primaries, white, [r, g + 0.125 * (r - g).max(0.0) * (b - g).max(0.0), b])
+    });
+    let mut builder = PsdBuilder::new(1, 1).icc_profile(icc);
+    builder.push_layer(LayerSpec::new("Paint", 0, 0, 1, 1, PixelData::Rgba8(vec![255, 0, 255, 255])));
+    builder.composite(PixelData::Rgba8(vec![255, 0, 255, 255]));
+    let out = default_import(&builder.to_bytes().unwrap());
+    assert_eq!(out.document.composition().color.space, RgbSpace::Srgb);
+    let magenta = sample_paint_rgba(&out.document, root_occurrences(&out.document)[0], 0, 0);
+    assert!(magenta[0] == 255 && magenta[1].abs_diff(99) <= 2 && magenta[2] == 255, "{magenta:?}");
+}
+
+#[test]
+fn a_v4_lookup_profile_holding_srgb_imports_into_srgb() {
+    let srgb = (RgbSpace::Srgb.primaries(), RgbSpace::Srgb.white());
+    let icc = synthetic_rgb_lut_icc("sRGB v4 lookup", 0x0440_0000, &[*b"A2B0", *b"A2B1"], 2, |rgb| {
+        primaries_xyz(srgb.0, srgb.1, rgb)
+    });
+    let pixels = vec![64, 128, 192, 255, 255, 0, 0, 255];
+    let mut builder = PsdBuilder::new(2, 1).icc_profile(icc);
+    builder.push_layer(LayerSpec::new("Paint", 0, 0, 2, 1, PixelData::Rgba8(pixels.clone())));
+    builder.composite(PixelData::Rgba8(pixels));
+    let out = default_import(&builder.to_bytes().unwrap());
+    let color = out.document.composition().color;
+    assert_eq!((color.space, color.depth), (RgbSpace::Srgb, SampleDepth::U8));
+    let root = out.document.artwork.stacks.get(out.document.composition().result).unwrap();
+    let paint = out.document.artwork.occurrences.get(root.entries[0]).unwrap();
+    let encoded = [64., 128., 192.].map(|v: f64| (RgbSpace::Srgb.encode(v / 255.) * 255.).round());
+    for (actual, expected) in sample_paint_rgba(&out.document, paint, 0, 0).into_iter().zip(encoded) {
+        assert!((f64::from(actual) - expected).abs() <= 1., "{actual} {expected}");
+    }
+    assert_eq!(sample_paint_rgba(&out.document, paint, 1, 0), [255, 0, 0, 255]);
+}
+
+#[test]
+fn float_documents_keep_samples_only_for_matrix_profiles_with_built_in_primaries() {
+    let header = Header { version: Version::Psd, reserved: [0; 6], channels: 3, height: 1, width: 1, depth: 32, color_mode: ColorMode::Rgb };
+    let p3 = RgbSpace::DisplayP3.primaries();
+    let converted = |icc: &[u8], primaries: [[f64; 2]; 3], space: RgbSpace| {
+        let plan = crate::color::PsdColorPlan::from_header_and_icc(&header, Some(icc)).unwrap();
+        assert_eq!(plan.document_color.space, space, "{primaries:?}");
+        let crate::color::PixelConverter::FloatMatrix { matrix } = plan.converter else { panic!("{primaries:?}") };
+        let expected = layer_core::color::rgb::linear_rgb_transform(primaries, RgbSpace::DisplayP3.white(), space);
+        assert!(matrix.iter().flatten().zip(expected.iter().flatten()).all(|(a, b)| (a - b).abs() < 2e-3), "{matrix:?} {expected:?}");
+    };
+    for (blue, space) in [([0.15, 0.06], RgbSpace::DisplayP3), ([0.15, 0.057], RgbSpace::DisplayP3), ([0.1484, 0.0469], RgbSpace::ProPhoto)] {
+        let primaries = [p3[0], p3[1], blue];
+        let icc = synthetic_rgb_lut_icc("Linear RGB", 0x0440_0000, &[*b"A2B0", *b"A2B1"], 2, |rgb| {
+            primaries_xyz(primaries, RgbSpace::DisplayP3.white(), rgb)
+        });
+        converted(&icc, primaries, space);
+    }
+    let mut icc = layer_color::profile_bytes(&ColorProfile::Builtin(RgbSpace::DisplayP3)).unwrap();
+    let exact = crate::color::PsdColorPlan::from_header_and_icc(&header, Some(&icc)).unwrap();
+    assert!(matches!(exact.converter, crate::color::PixelConverter::DirectRgb));
+    assert_eq!(exact.document_color.space, RgbSpace::DisplayP3);
+    let primaries = [p3[0], p3[1], [0.15, 0.057]];
+    let tags = u32::from_be_bytes(icc[128..132].try_into().unwrap()) as usize;
+    for (channel, tag) in [b"rXYZ", b"gXYZ", b"bXYZ"].into_iter().enumerate() {
+        let entry = (0..tags).map(|i| 132 + i * 12).find(|&at| &icc[at..at + 4] == tag).unwrap();
+        let at = u32::from_be_bytes(icc[entry + 4..entry + 8].try_into().unwrap()) as usize + 8;
+        let colorant = primaries_xyz(primaries, RgbSpace::DisplayP3.white(), std::array::from_fn(|c| f64::from(u8::from(c == channel))));
+        for (i, v) in colorant.into_iter().enumerate() {
+            icc[at + i * 4..at + i * 4 + 4].copy_from_slice(&((v * 65536.).round() as i32).to_be_bytes());
+        }
+    }
+    converted(&icc, primaries, RgbSpace::DisplayP3);
+}
+
 fn synthetic_linear_gray_icc() -> Vec<u8> {
     let mut ktrc = Vec::new();
     ktrc.extend_from_slice(b"curv");
