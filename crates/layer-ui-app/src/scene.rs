@@ -797,13 +797,12 @@ pub(crate) fn build_scene_inner(
         switch_sample.presence(ctk::ScreenTarget::Primary),
     );
     let transition_backdrop_fill = switch_sample.hide_live_canvas && switch_sample.secondary_opacity < 1.0;
-    let transition_backdrop_picture_opacity = switch_sample.backdrop_picture_opacity;
     let transition_backdrop = if switch_sample.active
         && (switch_sample.target == ctk::ScreenTarget::Secondary || state.gallery_open.is_some())
         && captured_owner != Some(ComponentKey::Gallery)
     {
         ctk::Presence::Live
-    } else if transition_backdrop_fill || transition_backdrop_picture_opacity > 0.0 {
+    } else if transition_backdrop_fill {
         ctk::Presence::Inert
     } else {
         ctk::Presence::Hidden
@@ -997,7 +996,7 @@ pub(crate) fn build_scene_inner(
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.has_layout_motion(), document_stand_in_texture,
-        transition_backdrop, transition_backdrop_fill, transition_backdrop_picture_opacity,
+        transition_backdrop, transition_backdrop_fill,
         gallery_hidden_hero_index, hero_frame, hero_progress, hero_doc_aspect, hero_effect, hero_backing,
     };
     let mut tabs = workspace::previous_tabs(state).cloned().unwrap_or_default();
@@ -1097,7 +1096,7 @@ pub(crate) fn build_scene_inner(
             gallery_sidebar_width.to_bits(),
             switch_sample.hero_opacity.to_bits(),
             (switch_sample.hide_live_canvas, glass_fallback_weight.to_bits()),
-            (transition_backdrop_fill, transition_backdrop_picture_opacity.to_bits()),
+            transition_backdrop_fill,
             transition_backdrop,
             gallery_hidden_hero_index,
             hero_frame.map(|(r, rad)| (r.to_array().map(f32::to_bits), rad.to_bits())),
@@ -1108,10 +1107,7 @@ pub(crate) fn build_scene_inner(
                 state.transition_hero_whole,
                 state.transition_hero_canvas_bounds.map(|b| (
                     b.clip_rect.to_array().map(f32::to_bits),
-                    b.opening.to_array().map(f32::to_bits),
                     b.paper_rect.map(|r| r.to_array().map(f32::to_bits)),
-                    b.viewport_rect.map(|r| r.to_array().map(f32::to_bits)),
-                    b.presented_uv.map(f32::to_bits),
                 )),
             ),
         ),
@@ -1224,22 +1220,9 @@ pub(crate) fn gallery_canvas_bounds(
         .map(|r| layer_ui_kit::bounds_to_rect(r.work_area))
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| Rect::from_size(viewport));
-    let visible_area = resolved
-        .map(|r| {
-            let work = layer_ui_kit::bounds_to_rect(r.work_area);
-            let status = layer_ui_kit::bounds_to_rect(r.status);
-            if !work.is_empty() && !status.is_empty() {
-                work.union(status)
-            } else {
-                work
-            }
-        })
-        .filter(|r| !r.is_empty())
-        .unwrap_or(area);
     let live_camera = use_live_camera.then(|| snap.map(|s| s.camera.as_ref())).flatten();
     layer_ui_kit::components::gallery::canvas_hero_bounds(
         area,
-        visible_area,
         viewport,
         scale,
         active_document_size(state, snap),
@@ -1332,11 +1315,11 @@ pub(crate) fn gallery_tile_paper_rect(
 }
 
 pub(crate) fn static_component_keys() -> Vec<ComponentKey> {
-    vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
+    vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Workspace, ComponentKey::Canvas, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups, ComponentKey::Launch, ComponentKey::WindowOutline]
 }
 
 fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayout) -> Vec<ComponentKey> {
-    let mut keys = vec![ComponentKey::TransitionBackdrop, ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
+    let mut keys = vec![ComponentKey::TransitionBackdrop, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Header, ComponentKey::Phone, ComponentKey::Bridges];
     keys.extend(res.collapsed.iter().map(|c| ComponentKey::CollapsedColumn(c.id)));
     let raised = state.expansion.panel().and_then(|panel| snap.layout.workspace.layout.panel_group(panel)).filter(|id| res.groups.iter().any(|g| g.id == *id));
     let dragged = state.workspace.dragged_group_id(res, snap).filter(|id| Some(*id) != raised);
@@ -1353,7 +1336,7 @@ fn scene_component_keys(state: &HostState, snap: &UiSnapshot, res: &ResolvedLayo
     let drawers = all_drawers(snap).chain(retiring);
     keys.extend(drawers.clone().map(|d| ComponentKey::Drawer(DrawerId::from_anchor(d.anchor))));
     keys.extend(dragged.map(ComponentKey::Group));
-    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Gallery, ComponentKey::TransitionHero, ComponentKey::Popups]);
+    keys.extend([ComponentKey::DropHint, ComponentKey::BrushSettings, ComponentKey::Calibration, ComponentKey::Popups]);
     keys.extend(res.groups.iter().map(|g| ComponentKey::Panel(PanelSlot::Group(g.id), g.active)));
     for drawer in drawers {
         let did = DrawerId::from_anchor(drawer.anchor);

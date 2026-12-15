@@ -7475,35 +7475,39 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
         }
         assert!(grow_frames.len() >= 25, "{theme:?}: too few grow frames: {}", grow_frames.len());
 
-        let mut max_hdr_step = 0.0f32;
-        let mut max_above_step = 0.0f32;
-        let mut max_below_step = 0.0f32;
-        let mut max_side_step = 0.0f32;
+        let mut max_late_hdr_step = 0.0f32;
+        let mut max_late_above_step = 0.0f32;
+        let mut max_late_below_step = 0.0f32;
+        let mut max_late_side_step = 0.0f32;
         let mut max_sw_reveal_step = 0.0f32;
         let mut late_hdr_err = 0.0f32;
         let mut late_above_err = 0.0f32;
         let mut late_below_err = 0.0f32;
+        let mut late_side_err = 0.0f32;
         for w in grow_frames.windows(2) {
             let (ms1, h1, a1, b1, s1, sw1) = w[1];
-            let (_, h0, a0, b0, s0, sw0) = w[0];
-            max_hdr_step = max_hdr_step.max(max_delta(h1, h0));
-            max_above_step = max_above_step.max(max_delta(a1, a0));
-            max_below_step = max_below_step.max(max_delta(b1, b0));
-            max_side_step = max_side_step.max(max_delta(s1, s0));
+            let (ms0, h0, a0, b0, s0, sw0) = w[0];
+            if ms0 >= 300 {
+                max_late_hdr_step = max_late_hdr_step.max(max_delta(h1, h0));
+                max_late_above_step = max_late_above_step.max(max_delta(a1, a0));
+                max_late_below_step = max_late_below_step.max(max_delta(b1, b0));
+                max_late_side_step = max_late_side_step.max(max_delta(s1, s0));
+            }
             if ms1 >= 420 {
                 max_sw_reveal_step = max_sw_reveal_step.max(max_delta(sw1, sw0));
             }
-            if (380..=520).contains(&ms1) {
+            if ms1 >= 300 {
                 late_hdr_err = late_hdr_err.max(max_delta(h1, settled_art));
                 late_above_err = late_above_err.max(max_delta(a1, settled_art));
                 late_below_err = late_below_err.max(max_delta(b1, settled_art));
+                late_side_err = late_side_err.max(max_delta(s1, settled_art));
             }
         }
-        if late_hdr_err > 12.0 || late_above_err > 12.0 || late_below_err > 12.0 {
-            failures.push(format!("{theme:?}: exterior picture missing in late travel (380..520ms): hdr_err={late_hdr_err:.1} above_err={late_above_err:.1} below_err={late_below_err:.1}"));
+        if late_hdr_err > 12.0 || late_above_err > 12.0 || late_below_err > 12.0 || late_side_err > 20.0 {
+            failures.push(format!("{theme:?}: exterior picture missing from 300ms through handoff: hdr_err={late_hdr_err:.1} above_err={late_above_err:.1} below_err={late_below_err:.1} side_err={late_side_err:.1}"));
         }
-        if max_hdr_step > 45.0 || max_above_step > 45.0 || max_below_step > 45.0 || max_side_step > 45.0 {
-            failures.push(format!("{theme:?}: exterior gap popped during grow: hdr={max_hdr_step:.1} above={max_above_step:.1} below={max_below_step:.1} side={max_side_step:.1}"));
+        if max_late_hdr_step > 12.0 || max_late_above_step > 12.0 || max_late_below_step > 12.0 || max_late_side_step > 12.0 {
+            failures.push(format!("{theme:?}: exterior gap popped after card arrival: hdr={max_late_hdr_step:.1} above={max_late_above_step:.1} below={max_late_below_step:.1} side={max_late_side_step:.1}"));
         }
         if max_sw_reveal_step > 14.0 || !max_sw_reveal_step.is_finite() {
             failures.push(format!("{theme:?}: workspace switcher jumped during reveal: max_sw_reveal_step={max_sw_reveal_step:.1}"));
@@ -7513,9 +7517,11 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
             failures.push(format!("{theme:?}: workspace switcher did not settle to live glass: err={end_sw_err:.1}"));
         }
 
+        let close_start_ns = headless.controller().clock().now_ns();
         let mut close_frames = Vec::new();
         if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
             close_frames.push((
+                0u64,
                 sample_rect(&bgra, ext, header_gap),
                 sample_rect(&bgra, ext, slider_above),
                 sample_rect(&bgra, ext, slider_below),
@@ -7529,9 +7535,11 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
         for _ in 0..45 {
             step_vblank();
             let seq = headless.canvas().presents();
+            let ms = (headless.controller().clock().now_ns() - close_start_ns) / 1_000_000;
             if seq != last_close_seq && let Some((ext, bgra)) = headless.readback_composed_bgra8() {
                 last_close_seq = seq;
                 close_frames.push((
+                    ms,
                     sample_rect(&bgra, ext, header_gap),
                     sample_rect(&bgra, ext, slider_above),
                     sample_rect(&bgra, ext, slider_below),
@@ -7539,18 +7547,29 @@ fn sketch_grow_and_close_preserve_picture_outside_work_area_and_ease_glass_in_li
                 ));
             }
         }
-        let mut max_close_hdr = 0.0f32;
-        let mut max_close_above = 0.0f32;
-        let mut max_close_below = 0.0f32;
+        let mut close_handoff_err = 0.0f32;
+        let mut max_close_tail_hdr = 0.0f32;
+        let mut max_close_tail_above = 0.0f32;
+        let mut max_close_tail_below = 0.0f32;
         let mut max_close_sw = 0.0f32;
-        for w in close_frames.windows(2) {
-            max_close_hdr = max_close_hdr.max(max_delta(w[1].0, w[0].0));
-            max_close_above = max_close_above.max(max_delta(w[1].1, w[0].1));
-            max_close_below = max_close_below.max(max_delta(w[1].2, w[0].2));
-            max_close_sw = max_close_sw.max(max_delta(w[1].3, w[0].3));
+        if let Some(&(_, h1, a1, b1, _)) = close_frames.get(1) {
+            close_handoff_err = max_delta(h1, settled_art)
+                .max(max_delta(a1, settled_art))
+                .max(max_delta(b1, settled_art));
         }
-        if max_close_hdr > 65.0 || max_close_above > 65.0 || max_close_below > 65.0 {
-            failures.push(format!("{theme:?}: exterior gap popped on close: hdr={max_close_hdr:.1} above={max_close_above:.1} below={max_close_below:.1}"));
+        for w in close_frames.windows(2) {
+            if w[0].0 >= 120 {
+                max_close_tail_hdr = max_close_tail_hdr.max(max_delta(w[1].1, w[0].1));
+                max_close_tail_above = max_close_tail_above.max(max_delta(w[1].2, w[0].2));
+                max_close_tail_below = max_close_tail_below.max(max_delta(w[1].3, w[0].3));
+            }
+            max_close_sw = max_close_sw.max(max_delta(w[1].4, w[0].4));
+        }
+        if close_handoff_err > 12.0 {
+            failures.push(format!("{theme:?}: exterior picture dropped at close handoff: err={close_handoff_err:.1}"));
+        }
+        if max_close_tail_hdr > 25.0 || max_close_tail_above > 25.0 || max_close_tail_below > 25.0 {
+            failures.push(format!("{theme:?}: exterior gap flickered after card retreat on close: hdr={max_close_tail_hdr:.1} above={max_close_tail_above:.1} below={max_close_tail_below:.1}"));
         }
         if max_close_sw > 28.0 || !max_close_sw.is_finite() {
             failures.push(format!("{theme:?}: workspace switcher jumped on close: max_close_sw={max_close_sw:.1}"));
@@ -8217,3 +8236,221 @@ fn paintbrush_ctrl_z_at_pen_lift_undoes_stroke() {
     assert_eq!(redo_enabled, Some(true));
 }
 
+#[test]
+fn zoomed_paint_open_has_no_surround_grey_seam_at_panel_borders() {
+    use layer_ui::gallery::ScreenMode;
+
+    let mut seam_frames = Vec::new();
+    for theme in [Theme::Light, Theme::Dark] {
+        let directory = unique_workspaces_dir(&format!("paint-zoom-seam-{theme:?}"));
+        let roots = layer_ui_owner::StorageRoots::within(&directory.join("storage"));
+        let headless = HeadlessApp::launch(
+            HeadlessAppConfig::default()
+                .with_initial_size([1400, 900])
+                .with_refresh_hz(60.)
+                .with_workspaces_dir(roots.workspaces())
+                .with_settings_path(roots.settings())
+                .with_storage_roots(roots.clone()),
+        )
+        .unwrap();
+        let timeout = Duration::from_secs(30);
+        headless.wait_gallery_ready(timeout).unwrap();
+        let app = headless.app();
+        let new_btn = app.target_rect(TargetQuery::GalleryNew).expect("+ New button");
+        headless.pointer_click(rect_center(new_btn));
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_frame();
+            snapshot(&headless).document.new_drawing.is_some()
+        }));
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::PaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing {
+            action: layer_ui::NewDrawingAction::PaperColorValue {
+                color: layer_core::color::RgbColor::new(
+                    layer_core::color::RgbSpace::Srgb,
+                    [35.0 / 255.0, 95.0 / 255.0, 195.0 / 255.0, 1.0],
+                )
+                .unwrap(),
+            },
+        })
+        .unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::UsePaperColor }).unwrap();
+        app.dispatch(UiAction::NewDrawing { action: layer_ui::NewDrawingAction::Create }).unwrap();
+        headless.wait_ready(timeout).unwrap();
+        app.dispatch(UiAction::SetTheme { theme: Some(theme) }).unwrap();
+        let layout = layer_ui::WorkspacePreset::Illustrator.layout(snapshot(&headless).settings.platform);
+        app.dispatch(UiAction::RestoreWorkspace {
+            workspace: Box::new(layer_ui::WorkspaceState { layout, ..Default::default() }),
+        })
+        .unwrap();
+        for _ in 0..7 {
+            app.dispatch(UiAction::Invoke { command: CommandId::ZoomIn }).unwrap();
+        }
+        headless.wait_idle(timeout).unwrap();
+        app.dispatch(UiAction::Invoke { command: CommandId::SaveDocument }).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+            let s = snapshot(&headless);
+            !s.document.document_file.busy && s.document.document_file.location.is_some()
+        }));
+        headless.wait_settled(timeout).unwrap();
+        for _ in 0..10 {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+        }
+        headless.wait_idle(timeout).unwrap();
+
+        let resolved = snapshot(&headless).layout_input.resolve([1400., 900.]);
+        let work = resolved.work_area;
+        let status = resolved.status;
+        let opening_x0 = work.x.round() as u32;
+        let opening_y0 = work.y.round() as u32;
+        let opening_x1 = (work.x + work.width).round() as u32;
+        let opening_y1 = (work.y + work.height).max(status.y + status.height).round() as u32;
+        let surround_code: u8 = match theme {
+            Theme::Light => 184,
+            Theme::Dark => 43,
+        };
+
+        app.dispatch(UiAction::Invoke { command: CommandId::Gallery }).unwrap();
+        headless.wait_gallery_ready(timeout).unwrap();
+        assert!(headless.wait_until(timeout, || {
+            headless.advance_ms(17);
+            headless.sync_shell();
+            app.sync_ui();
+            snapshot(&headless).gallery.screen == ScreenMode::Gallery
+                && app.target_rect(TargetQuery::GalleryItem(0)).is_some()
+        }));
+
+        headless.presentation().set_mode(PresentationMode::Manual);
+        headless.sync_shell();
+        app.sync_ui();
+        let step_vblank = || {
+            let _ = layer_ui_driver::wait::wait_until(
+                Duration::from_secs(2),
+                &|| { headless.sync_shell(); app.sync_ui(); },
+                || headless.presentation().main_frame_callback_pending() || app.ui_settled(),
+            );
+            let prev_canvas = headless.canvas().presents();
+            let prev_ui = app.ui_presents();
+            let ui_wanted = headless.presentation().main_frame_callback_pending();
+            headless.advance_ms(17);
+            headless.tick_vblank_at(headless.controller().clock().now_ns());
+            headless.sync_shell();
+            app.sync_ui();
+            if ui_wanted {
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_secs(2),
+                    &|| { headless.sync_shell(); app.sync_ui(); },
+                    || app.ui_presents() != prev_ui,
+                );
+                let target_ui = app.ui_presents();
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_secs(2),
+                    &|| { headless.sync_shell(); app.sync_ui(); },
+                    || {
+                        app.shared.composed_chrome.latest().is_some_and(|frame| {
+                            frame.revision >= target_ui
+                                && frame.feedback != 0
+                                && headless.presentation().committed_main_feedback() >= frame.feedback
+                        })
+                    },
+                );
+            } else {
+                let _ = layer_ui_driver::wait::wait_until(
+                    Duration::from_millis(40),
+                    &|| {},
+                    || headless.canvas().presents() != prev_canvas,
+                );
+            }
+            app.sync_ui();
+        };
+
+        let tile = rect_center(app.target_rect(TargetQuery::GalleryItem(0)).unwrap());
+        let t_start = headless.controller().clock().now_ns();
+        headless.pointer_click(tile);
+        headless.sync_shell();
+        app.sync_ui();
+
+        let is_surround = |r: u8, g: u8, b: u8| {
+            r.abs_diff(surround_code) <= 6
+                && g.abs_diff(surround_code) <= 6
+                && b.abs_diff(surround_code) <= 6
+        };
+        let is_blue_paper = |r: u8, g: u8, b: u8| {
+            r.abs_diff(35) <= 25 && g.abs_diff(95) <= 25 && b.abs_diff(195) <= 25
+        };
+        let mut last_seq = headless.canvas().presents();
+        let mid_y = (work.y + work.height * 0.5).round() as u32;
+        let mid_x = (work.x + work.width * 0.5).round() as u32;
+        for _ in 0..50 {
+            step_vblank();
+            let seq = headless.canvas().presents();
+            let ms = (headless.controller().clock().now_ns() - t_start) / 1_000_000;
+            if seq != last_seq && let Some((ext, bgra)) = headless.readback_composed_bgra8() {
+                last_seq = seq;
+                if !(300..=700).contains(&ms) {
+                    continue;
+                }
+                let px = |x: u32, y: u32| -> (u8, u8, u8) {
+                    let i = ((y * ext[0] + x) * 4) as usize;
+                    (bgra[i + 2], bgra[i + 1], bgra[i])
+                };
+                let right_grey: Vec<u32> = ((opening_x1.saturating_sub(32))..(opening_x1 + 4).min(ext[0]))
+                    .filter(|&x| {
+                        let (r, g, b) = px(x, mid_y);
+                        is_surround(r, g, b)
+                    })
+                    .collect();
+                let left_grey: Vec<u32> = (opening_x0..(opening_x0 + 32).min(ext[0]))
+                    .filter(|&x| {
+                        let (r, g, b) = px(x, mid_y);
+                        is_surround(r, g, b)
+                    })
+                    .collect();
+                let top_grey: Vec<u32> = (opening_y0..(opening_y0 + 32).min(ext[1]))
+                    .filter(|&y| {
+                        let (r, g, b) = px(mid_x, y);
+                        is_surround(r, g, b)
+                    })
+                    .collect();
+                let mut seen_blue_then_grey = false;
+                let mut split_picture_bottom = false;
+                for y in opening_y0..(ext[1] - 2) {
+                    let (r, g, b) = px(mid_x, y);
+                    if is_surround(r, g, b) {
+                        seen_blue_then_grey = true;
+                    } else if seen_blue_then_grey && is_blue_paper(r, g, b) {
+                        split_picture_bottom = true;
+                        break;
+                    }
+                }
+                let late_bottom_grey: Vec<u32> = if ms >= 460 {
+                    ((opening_y1.saturating_sub(32))..(opening_y1 + 4).min(ext[1] - 2))
+                        .filter(|&y| {
+                            let (r, g, b) = px(mid_x, y);
+                            is_surround(r, g, b)
+                        })
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if !right_grey.is_empty()
+                    || !left_grey.is_empty()
+                    || !top_grey.is_empty()
+                    || split_picture_bottom
+                    || !late_bottom_grey.is_empty()
+                {
+                    seam_frames.push(format!(
+                        "{theme:?} {ms}ms: right_grey={right_grey:?} left_grey={left_grey:?} top_grey={top_grey:?} split_bottom={split_picture_bottom} late_bottom_grey={late_bottom_grey:?}"
+                    ));
+                }
+            }
+        }
+        headless.close();
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+    assert!(seam_frames.is_empty(), "Surround grey seams along panel borders during zoomed Paint open:\n{}", seam_frames.join("\n"));
+}

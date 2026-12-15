@@ -10484,10 +10484,8 @@ mod tests {
             host.set_transition_hero_presented(None);
             host.set_transition_hero_whole(None);
 
-            let resolved = host.resolved_layout().expect("resolved canvas layout");
-            let work = layer_ui_kit::bounds_to_rect(resolved.work_area);
-            let status = layer_ui_kit::bounds_to_rect(resolved.status);
-            let expected_opening = if !status.is_empty() { work.union(status) } else { work };
+            let paper = gallery_snap.gallery.active_paper_color.expect("active drawing paper colour");
+            let expected_extent = ctk_scene::Rect::from_size([1280.0, 800.0]);
 
             let close_start = 2_000_000_000u64;
             host.update_snapshot(Arc::new(gallery_snap), close_start);
@@ -10497,18 +10495,18 @@ mod tests {
                 .display_list
                 .commands
                 .iter()
-                .rev()
-                .find_map(|cmd| match cmd {
-                    ctk_scene::DrawCmd::QuadSdf { rect, .. } => Some(*rect),
+                .filter_map(|cmd| match cmd {
+                    ctk_scene::DrawCmd::QuadSdf { rect, fill, .. } if *fill == paper => Some(*rect),
                     _ => None,
                 })
+                .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
                 .expect("frame 0 hero card rect");
             assert!(
-                (hero_bg.x - expected_opening.x).abs() < 1.0
-                    && (hero_bg.y - expected_opening.y).abs() < 1.0
-                    && (hero_bg.width - expected_opening.width).abs() < 1.0
-                    && (hero_bg.height - expected_opening.height).abs() < 1.0,
-                "frame 0 hero at 400% zoom must match visible canvas opening {expected_opening:?}, got {hero_bg:?}"
+                (hero_bg.x - expected_extent.x).abs() < 1.0
+                    && (hero_bg.y - expected_extent.y).abs() < 1.0
+                    && (hero_bg.width - expected_extent.width).abs() < 1.0
+                    && (hero_bg.height - expected_extent.height).abs() < 1.0,
+                "frame 0 hero at 400% zoom must cover the picture's visible window extent {expected_extent:?}, got {hero_bg:?}"
             );
         }
         assert_frame_zero_bounds(canvas_snap, gallery_snap);

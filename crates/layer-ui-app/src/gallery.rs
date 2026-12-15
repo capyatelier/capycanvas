@@ -299,29 +299,8 @@ pub(crate) fn holds_for_context(gallery: Option<&GalleryView>, part: GalleryPart
 pub(crate) fn build_transition_backdrop(inputs: &mut BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let ctx = inputs.current_frame();
     let f = ctx.frame();
-    let picture = f
-        .hero_frame
-        .filter(|_| f.transition_backdrop_picture_opacity > 0.0)
-        .map(|(hero_rect, _)| layer_ui_kit::components::gallery::TransitionBackdropPicture {
-            hero_rect,
-            images: TransitionHeroImages {
-                presented: ctx.state().transition_hero_presented,
-                whole: ctx.state().transition_hero_whole,
-                canvas_bounds: ctx.state().transition_hero_canvas_bounds,
-                progress: f.hero_progress,
-                doc_aspect: f.hero_doc_aspect,
-            },
-            backing: f.hero_backing,
-            opacity: f.transition_backdrop_picture_opacity,
-        });
-    if f.transition_backdrop_fill || picture.is_some() {
-        layer_ui_kit::components::gallery::paint_transition_backdrop(
-            out,
-            &f.theme,
-            f.viewport,
-            f.transition_backdrop_fill,
-            picture,
-        );
+    if f.transition_backdrop_fill {
+        layer_ui_kit::components::gallery::paint_transition_backdrop(out, &f.theme, f.viewport);
     }
     if let Some(mount) = out.mount_id(&ComponentKey::TransitionBackdrop) {
         out.hit_unconditional(Rect::from_size(f.viewport), LocalHit::probe(mount, 0));
@@ -1989,7 +1968,11 @@ mod tests {
         let _ = host.build_scene(viewport, 1.0, Some(true), 1_000_000_000);
         let hero_images = |built: &crate::BuiltScene, hero: ctk_scene::Rect| built.scene.display_list.commands.iter()
             .filter_map(|cmd| match cmd {
-                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if !rect.intersect(hero).is_empty() => Some(*texture_id),
+                ctk_scene::DrawCmd::Image { texture_id, clip: Some(clip), .. }
+                    if built.scene.clips.get(*clip).is_some_and(|c| c.rect == hero) =>
+                {
+                    Some(*texture_id)
+                }
                 _ => None,
             })
             .collect::<Vec<_>>();
@@ -3031,31 +3014,40 @@ mod tests {
         view.screen = ScreenMode::Gallery;
         host.update_snapshot(gallery_snapshot(&base, view), close_start);
 
-        let resolved = host.resolved_layout().expect("resolved canvas layout");
-        let work = layer_ui_kit::bounds_to_rect(resolved.work_area);
-        let status = layer_ui_kit::bounds_to_rect(resolved.status);
-        let expected_opening = if !status.is_empty() { work.union(status) } else { work };
+        let expected_extent = ctk_scene::Rect::from_size(viewport);
 
         let frame0 = host.build_scene(viewport, 1.0, Some(true), close_start);
         let sample0 = switch_sample(&host, close_start);
         let rect0 = sample0.hero_rect.expect("frame 0 hero rect");
         assert!(
-            (rect0.x - expected_opening.x).abs() < 0.5
-                && (rect0.y - expected_opening.y).abs() < 0.5
-                && (rect0.width - expected_opening.width).abs() < 0.5
-                && (rect0.height - expected_opening.height).abs() < 0.5,
-            "frame 0 hero clip must match the visible canvas opening {expected_opening:?} without covering docks, got {rect0:?}"
+            (rect0.x - expected_extent.x).abs() < 0.5
+                && (rect0.y - expected_extent.y).abs() < 0.5
+                && (rect0.width - expected_extent.width).abs() < 0.5
+                && (rect0.height - expected_extent.height).abs() < 0.5,
+            "frame 0 hero clip must match the visible window extent {expected_extent:?}, got {rect0:?}"
         );
-        let frame0_img = frame0
+        let (hero_cmd_index, frame0_img) = frame0
             .scene
             .display_list
             .commands
             .iter()
-            .find_map(|cmd| match cmd {
-                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == presented_slot => Some(*rect),
+            .enumerate()
+            .find_map(|(i, cmd)| match cmd {
+                ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == presented_slot => Some((i, *rect)),
                 _ => None,
             })
             .expect("frame 0 must draw presented viewport frame");
+        let first_glass_index = frame0
+            .scene
+            .display_list
+            .commands
+            .iter()
+            .position(|cmd| matches!(cmd, ctk_scene::DrawCmd::GlassPanel { .. }))
+            .expect("frame 0 draws workspace glass chrome");
+        assert!(
+            hero_cmd_index < first_glass_index,
+            "transition hero ({hero_cmd_index}) must paint underneath workspace panels ({first_glass_index})"
+        );
         assert!(
             (frame0_img.x - 0.0).abs() < 1.0
                 && (frame0_img.y - 0.0).abs() < 1.0

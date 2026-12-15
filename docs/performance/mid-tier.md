@@ -2589,6 +2589,28 @@ Timing is level.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/contrast/tcl_9491g/`.
 
+Growing the opening picture beneath the panels to its full visible window
+extent and weighting the workspace switcher's step by the surround,
+measured 2026-12-15 on TCL 9491G: control `970c380cb8` → candidate: these
+two changes, dev-perf APKs, blocks A B B A, light theme, Medium
+transparency, eight gallery opens and closes into Sketch at Fit and eight
+with the drawing zoomed in three steps per block, eight Layers column opens
+and closes in Paint, three rapid pinches in Paint. Opening a drawing
+presents more frames and settles sooner; the other rows are level. One
+candidate column open had a 51.03 ms gap; its pooled p99 is level.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open, Fit | 35.34 → 42.86 | 43 → 50 | 116.66 → 116.67 | 116.68 → 116.72 | 1309 → 1264 |
+| Gallery close, Fit | 46.97 → 47.27 | 27.5 → 27 | 33.41 → 33.39 | 50.00 → 33.60 | 635 → 620 |
+| Gallery open, zoomed | 34.05 → 42.25 | 41 → 49 | 116.67 → 116.67 | 116.67 → 116.77 | 1309 → 1259 |
+| Gallery close, zoomed | 45.45 → 47.65 | 26.5 → 28 | 33.38 → 33.41 | 50.00 → 35.41 | 624 → 635 |
+| Layers column open | 52.50 → 51.71 | 15 → 14.5 | 33.35 → 33.40 | 33.40 → 51.03 | |
+| Layers column close | 55.72 → 55.72 | 19.5 → 19 | 33.36 → 33.38 | 33.48 → 33.40 | |
+| Rapid pinch | 48.79 → 48.79 | | 100.03 → 100.01 | 133.36 → 133.34 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/seam-switcher/tcl_9491g/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

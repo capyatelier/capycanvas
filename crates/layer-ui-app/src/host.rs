@@ -405,7 +405,6 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) document_stand_in_texture: Option<u64>,
     pub(crate) transition_backdrop: ctk::Presence,
     pub(crate) transition_backdrop_fill: bool,
-    pub(crate) transition_backdrop_picture_opacity: f32,
     pub(crate) gallery_hidden_hero_index: Option<usize>,
     pub(crate) hero_frame: Option<(Rect, f32)>,
     pub(crate) hero_progress: f32,

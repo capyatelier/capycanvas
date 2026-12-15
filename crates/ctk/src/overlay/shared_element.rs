@@ -6,8 +6,6 @@ use crate::style::SharedElementMotion;
 const MAX_SCRUB_VELOCITY: f32 = 20.0;
 const MAX_FRAME_STEP_NS: u64 = 33_333_333;
 const OPEN_FIRST_FRAME_MOTION_NS: u64 = 16_666_667;
-const EXTERIOR_REVEAL_START: f32 = 0.45;
-const EXTERIOR_REVEAL_END: f32 = 0.98;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ScreenTarget {
@@ -25,7 +23,6 @@ pub struct ScreenSwitchSample {
     pub hero_radius: f32,
     pub hero_opacity: f32,
     pub hero_progress: f32,
-    pub backdrop_picture_opacity: f32,
     pub glass_fallback_weight: f32,
     pub hides_tile: bool,
     pub secondary_opacity: f32,
@@ -79,7 +76,6 @@ impl ScreenSwitchSample {
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 0.0,
-                backdrop_picture_opacity: 0.0,
                 glass_fallback_weight: 0.0,
                 hides_tile: false,
                 secondary_opacity: 0.0,
@@ -98,7 +94,6 @@ impl ScreenSwitchSample {
                 hero_radius: 0.0,
                 hero_opacity: 0.0,
                 hero_progress: 1.0,
-                backdrop_picture_opacity: 0.0,
                 glass_fallback_weight: 0.0,
                 hides_tile: false,
                 secondary_opacity: 1.0,
@@ -142,7 +137,6 @@ impl RevealState {
                 hero_key: (!hero_faded).then_some(self.key),
                 hero_rect: Some(self.canvas),
                 hero_opacity,
-                backdrop_picture_opacity: if glass_done { 0.0 } else { hero_opacity },
                 glass_fallback_weight: glass_weight,
                 hides_tile: !self.reduced_motion,
                 ..ScreenSwitchSample::settled(ScreenTarget::Primary)
@@ -749,7 +743,6 @@ impl ScreenSwitch {
         };
 
         let show_primary = primary_chrome_opacity > 0.0;
-        let backdrop_picture_opacity = (exterior_reveal(p, reduced_motion) * hero_opacity).clamp(0.0, 1.0);
 
         ScreenSwitchSample {
             active: true,
@@ -759,7 +752,6 @@ impl ScreenSwitch {
             hero_radius,
             hero_opacity,
             hero_progress: hero_progress.clamp(0.0, 1.0),
-            backdrop_picture_opacity,
             glass_fallback_weight: if show_primary { 1.0 } else { 0.0 },
             hides_tile: !reduced_motion,
             secondary_opacity,
@@ -830,14 +822,6 @@ fn fade_weights(p: f32, reduced_motion: bool, motion: SharedElementMotion) -> (f
 fn smoothstep_01(u: f32) -> f32 {
     let u = u.clamp(0.0, 1.0);
     u * u * (3.0 - 2.0 * u)
-}
-
-fn exterior_reveal(p: f32, reduced_motion: bool) -> f32 {
-    if reduced_motion {
-        1.0
-    } else {
-        smoothstep_01((p - EXTERIOR_REVEAL_START) / (EXTERIOR_REVEAL_END - EXTERIOR_REVEAL_START))
-    }
 }
 
 fn glass_fade_down(start: f32, elapsed_ns: u64, motion: SharedElementMotion) -> (f32, bool) {
@@ -1516,7 +1500,6 @@ mod tests {
             let hold = sw.advance(1_000_000_000, motion);
             assert!(hold.hide_live_canvas && hold.show_primary);
             assert_eq!(hold.glass_fallback_weight(), 1.0);
-            assert_eq!(hold.backdrop_picture_opacity, 1.0);
             sw.note_primary_ready(1_000_000_000);
             let mut prev_w = 1.0f32;
             let mut saw_dissolve = false;
@@ -1607,39 +1590,6 @@ mod tests {
             }
         }
         assert!(saw_scrub_dissolve && scrub_settled);
-    }
-
-    #[test]
-    fn backdrop_picture_opacity_eases_in_late_travel_dissolves_and_reverses_on_close() {
-        let motion = MotionTokens::DEFAULT.shared_element();
-        let tile = Rect::new(40.0, 80.0, 200.0, 150.0);
-        let canvas = Rect::new(0.0, 0.0, 1200.0, 900.0);
-        let mut open = ScreenSwitch::new(ScreenTarget::Secondary);
-        open.begin_open(4, Some(tile), canvas, false, 0, motion);
-        assert_eq!(open.sample(30_000_000, motion).backdrop_picture_opacity, 0.0, "early travel keeps exterior hidden");
-        let mut prev = 0.0f32;
-        for step in 1..35u64 {
-            let s = open.sample(step * 16_000_000, motion);
-            assert!(s.backdrop_picture_opacity >= prev - 1e-6);
-            prev = s.backdrop_picture_opacity;
-        }
-        assert_eq!(open.sample(450_000_000, motion).backdrop_picture_opacity, 1.0, "late travel reaches full exterior coverage before landing");
-        open.note_primary_ready(600_000_000);
-        let mid_reveal = open.sample(600_000_000 + 80_000_000, motion);
-        assert!(!mid_reveal.hide_live_canvas && mid_reveal.backdrop_picture_opacity > 0.0 && mid_reveal.backdrop_picture_opacity < 1.0);
-        let after_glass = open.sample(600_000_000 + dur_ns(motion.glass_fade) + 10_000_000, motion);
-        assert_eq!(after_glass.backdrop_picture_opacity, 0.0, "exterior picture clears once glass is live");
-
-        let mut close = ScreenSwitch::new(ScreenTarget::Primary);
-        close.begin_close(4, canvas, Some(tile), false, 0, motion);
-        assert_eq!(close.sample(0, motion).backdrop_picture_opacity, 1.0, "close starts with full exterior coverage");
-        let mut prev_close = 1.0f32;
-        for step in 1..20u64 {
-            let s = close.sample(step * 16_000_000, motion);
-            assert!(s.backdrop_picture_opacity <= prev_close + 1e-6);
-            prev_close = s.backdrop_picture_opacity;
-        }
-        assert_eq!(close.sample(200_000_000, motion).backdrop_picture_opacity, 0.0);
     }
 
     #[test]

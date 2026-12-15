@@ -4474,10 +4474,15 @@ mod tests {
             let _ = app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap), now_ns: t0 });
             let mut pending = std::collections::VecDeque::new();
             let hero_rect = |scene: &ctk_scene::SceneTransaction| {
-                scene.display_list.commands.iter().rev().find_map(|cmd| match cmd {
-                    ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == thumb_tex => Some(*rect),
-                    _ => None,
-                })
+                scene
+                    .display_list
+                    .commands
+                    .iter()
+                    .filter_map(|cmd| match cmd {
+                        ctk_scene::DrawCmd::Image { texture_id, rect, .. } if *texture_id == thumb_tex => Some(*rect),
+                        _ => None,
+                    })
+                    .max_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
             };
 
             let first = app.build_scene(viewport, 1.0, t0);

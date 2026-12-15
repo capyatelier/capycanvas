@@ -1822,26 +1822,19 @@ fn gallery_and_paint_view_put_the_capy_and_window_controls_at_the_same_rects_wit
 }
 
 #[test]
-fn transition_backdrop_and_hero_share_paper_transform_and_clip_strictly_outside_opening() {
+fn transition_hero_targets_full_visible_window_extent_without_exterior_strips() {
     let theme = CapyTheme::light_default();
     let viewport = [1400.0, 900.0];
-    let opening = Rect::new(64.0, 48.0, 1336.0, 852.0);
-    let paper = Rect::new(-120.0, -80.0, 1680.0, 1120.0);
-    let bounds = CanvasHeroBounds {
-        clip_rect: paper.intersect(opening),
-        opening,
-        paper_rect: Some(paper),
-        viewport_rect: Some(paper.intersect(Rect::from_size(viewport))),
-        presented_uv: [0.0, 0.0, 1.0, 1.0],
-    };
-    let hero_rect = Rect::new(90.0, 70.0, 1280.0, 810.0);
-    let images = TransitionHeroImages {
-        presented: None,
-        whole: Some(77),
-        canvas_bounds: Some(bounds),
-        progress: 0.15,
-        doc_aspect: Some(1.5),
-    };
+    let vp_rect = Rect::from_size(viewport);
+    let work = Rect::new(334.0, 90.0, 770.0, 804.0);
+    let mut cam = layer_ui::Camera::new([2000, 1500], [1400, 900]);
+    cam.zoom *= 3.0;
+    cam.center_on([1000.0, 750.0]);
+    let bounds = canvas_hero_bounds(work, viewport, 1.0, Some([2000, 1500]), Some(&cam));
+    let paper = bounds.paper_rect.expect("upright camera yields paper rect");
+    assert_eq!(bounds.clip_rect, paper.intersect(vp_rect), "hero targets full visible window extent, not work-area opening");
+    assert!(bounds.clip_rect.max_x() > work.max_x() && bounds.clip_rect.x < work.x);
+
     fn run_paint(
         viewport: [f32; 2],
         f: impl FnMut(&mut PaintCtx<'_, LocalHit, u8>),
@@ -1855,138 +1848,47 @@ fn transition_backdrop_and_hero_share_paper_transform_and_clip_strictly_outside_
         assembly
     }
 
-    let backdrop_only = run_paint(viewport, |ctx| {
-        paint_transition_backdrop(
-            ctx,
-            &theme,
-            viewport,
-            true,
-            Some(TransitionBackdropPicture {
-                hero_rect,
-                images,
-                backing: Some(ctk_scene::Color::WHITE),
-                opacity: 0.6,
-            }),
-        );
-    });
-    let hero_only = run_paint(viewport, |ctx| {
-        paint_transition_hero(ctx, &theme, hero_rect, 4.0, images, Some(ctk_scene::Color::WHITE));
-    });
-    let backdrop_imgs: Vec<_> = backdrop_only
-        .list
-        .commands
-        .iter()
-        .filter_map(|cmd| match *cmd {
-            DrawCmd::Image { rect, uv, clip, texture_id, .. } => Some((texture_id, rect, uv, clip)),
-            _ => None,
-        })
-        .collect();
-    let hero_imgs: Vec<_> = hero_only
-        .list
-        .commands
-        .iter()
-        .filter_map(|cmd| match *cmd {
-            DrawCmd::Image { rect, uv, clip, texture_id, .. } => Some((texture_id, rect, uv, clip)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(hero_imgs.len(), 1);
-    assert_eq!(backdrop_imgs.len(), 2, "top header strip and left dock strip intersect paper");
-    for (tex, rect, uv, clip) in &backdrop_imgs {
-        assert_eq!(*tex, 77);
-        assert_eq!(*rect, hero_imgs[0].1, "backdrop and hero share the exact animated paper rect");
-        assert_eq!(*uv, hero_imgs[0].2, "backdrop and hero share the exact UV mapping");
-        let clip_rect = backdrop_only.clips.get(clip.expect("exterior strip clip")).unwrap().rect;
-        assert!(clip_rect.intersect(opening).is_empty(), "exterior clip {clip_rect:?} must stay outside {opening:?}");
-    }
-    let backdrop_quads = backdrop_only
-        .list
-        .commands
-        .iter()
-        .filter(|cmd| matches!(cmd, DrawCmd::QuadSdf { .. }))
-        .count();
-    assert_eq!(backdrop_quads, 1, "mid-fade backdrop draws surround only and skips redundant paper backing behind opaque texture");
+    let backdrop = run_paint(viewport, |ctx| paint_transition_backdrop(ctx, &theme, viewport));
+    assert!(backdrop.list.commands.iter().all(|cmd| !matches!(cmd, DrawCmd::Image { .. })), "backdrop draws surround only");
 
-    let rotated_vp = Rect::new(0.0, 0.0, 1400.0, 900.0);
-    let rotated_bounds = CanvasHeroBounds {
-        clip_rect: opening,
-        opening,
-        paper_rect: None,
-        viewport_rect: Some(rotated_vp),
-        presented_uv: [64.0 / 1400.0, 48.0 / 900.0, 1.0, 1.0],
+    let images = TransitionHeroImages {
+        presented: None,
+        whole: Some(77),
+        canvas_bounds: Some(bounds),
+        progress: 0.0,
+        doc_aspect: Some(2000.0 / 1500.0),
     };
-    let rotated_images = TransitionHeroImages {
+    let landed_hero = run_paint(viewport, |ctx| {
+        paint_transition_hero(ctx, &theme, bounds.clip_rect, 0.0, images, Some(ctk_scene::Color::WHITE));
+    });
+    let (tex, hero_rect, uv) = landed_hero.list.commands.iter().find_map(|cmd| match *cmd {
+        DrawCmd::Image { rect, uv, texture_id, .. } => Some((texture_id, rect, uv)),
+        _ => None,
+    }).expect("hero image draw");
+    assert_eq!(tex, 77);
+    assert_eq!(uv, [0.0, 0.0, 1.0, 1.0]);
+    assert!((hero_rect.x - paper.x).abs() < 1.0e-2 && (hero_rect.y - paper.y).abs() < 1.0e-2);
+    assert!((hero_rect.width - paper.width).abs() < 1.0e-2 && (hero_rect.height - paper.height).abs() < 1.0e-2);
+
+    let mut rot_cam = cam;
+    rot_cam.rotation = 0.4;
+    rot_cam.center_on([1000.0, 750.0]);
+    let rot_bounds = canvas_hero_bounds(work, viewport, 1.0, Some([2000, 1500]), Some(&rot_cam));
+    assert_eq!(rot_bounds.paper_rect, None);
+    assert_eq!(rot_bounds.clip_rect, vp_rect);
+    let rot_images = TransitionHeroImages {
         presented: Some((88, [0.0, 0.0, 1.0, 1.0])),
         whole: None,
-        canvas_bounds: Some(rotated_bounds),
+        canvas_bounds: Some(rot_bounds),
         progress: 0.0,
         doc_aspect: None,
     };
-    let rotated_bg = run_paint(viewport, |ctx| {
-        paint_transition_backdrop(
-            ctx,
-            &theme,
-            viewport,
-            true,
-            Some(TransitionBackdropPicture {
-                hero_rect: opening,
-                images: rotated_images,
-                backing: None,
-                opacity: 1.0,
-            }),
-        );
-    });
     let rotated_hero = run_paint(viewport, |ctx| {
-        paint_transition_hero(ctx, &theme, opening, 0.0, rotated_images, None);
+        paint_transition_hero(ctx, &theme, rot_bounds.clip_rect, 0.0, rot_images, None);
     });
-    let rot_hero_img = rotated_hero
-        .list
-        .commands
-        .iter()
-        .find_map(|cmd| match *cmd {
-            DrawCmd::Image { rect, uv, texture_id, .. } => Some((texture_id, rect, uv)),
-            _ => None,
-        })
-        .expect("rotated hero image");
-    assert_eq!(rot_hero_img, (88, rotated_vp, [0.0, 0.0, 1.0, 1.0]));
-    let rot_bg_imgs: Vec<_> = rotated_bg
-        .list
-        .commands
-        .iter()
-        .filter_map(|cmd| match *cmd {
-            DrawCmd::Image { rect, uv, texture_id, .. } => Some((texture_id, rect, uv)),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(rot_bg_imgs.len(), 2);
-    for img in rot_bg_imgs {
-        assert_eq!(img, rot_hero_img, "rotated backdrop and hero share the exact rect and UV");
-    }
-
-    let fitted = Rect::new(200.0, 120.0, 800.0, 600.0);
-    let fitted_bounds = CanvasHeroBounds {
-        clip_rect: fitted,
-        opening,
-        paper_rect: Some(fitted),
-        viewport_rect: Some(fitted),
-        presented_uv: [0.0, 0.0, 1.0, 1.0],
-    };
-    let fitted_bg = run_paint(viewport, |ctx| {
-        paint_transition_backdrop(
-            ctx,
-            &theme,
-            viewport,
-            true,
-            Some(TransitionBackdropPicture {
-                hero_rect: Rect::new(40.0, 60.0, 400.0, 300.0),
-                images: TransitionHeroImages { canvas_bounds: Some(fitted_bounds), ..images },
-                backing: Some(ctk_scene::Color::WHITE),
-                opacity: 0.8,
-            }),
-        );
+    let rot_img = rotated_hero.list.commands.iter().find_map(|cmd| match *cmd {
+        DrawCmd::Image { rect, uv, texture_id, .. } => Some((texture_id, rect, uv)),
+        _ => None,
     });
-    assert!(
-        fitted_bg.list.commands.iter().all(|cmd| !matches!(cmd, DrawCmd::Image { .. })),
-        "fitted paper inside opening emits no exterior backdrop picture"
-    );
+    assert_eq!(rot_img, Some((88, vp_rect, [0.0, 0.0, 1.0, 1.0])));
 }
