@@ -148,9 +148,12 @@ layer change and a lazy open.
 | Web | `navigator.deviceMemory` (coarse, at most 8 GiB); none for the GPU | GPU `out-of-memory` error scopes; device lost | wasm32's 4 GiB; the tab |
 
 The queries are sampled about once a second off the frame path
-(`crates/layer-render-wgpu/src/memory_sample.rs`). Android reads
-`ActivityManager.MemoryInfo` there and forwards its `lowMemory` and the
-`onTrimMemory` levels as pressure (`crates/layer-core/src/memory_budget/system.rs`).
+(`crates/layer-render-wgpu/src/memory_sample.rs`). Android reads `/proc/meminfo`
+and its cgroup there. `read_android_memory_with`
+(`crates/layer-core/src/memory_budget/system.rs`) accepts
+`ActivityManager.MemoryInfo` readings, but the ctk shell registers no reader, so
+`availMem`, `threshold` and `lowMemory` go unused. `onTrimMemory` and
+`onLowMemory` arrive as pressure through `crates/ctk-android/src/lifecycle.rs`.
 Linux reads cgroup `memory.high` as pressure and the web halves its budget after
 a GPU out-of-memory error; the other signals above are not subscribed yet.
 
@@ -748,6 +751,49 @@ yielding to presentation, and at most one extra frame of delay when input
 resumes ([performance targets](../PERFORMANCE_TARGETS.md)). Priority order:
 Pinned, Edit-ready, Visible, Ahead, then idle work.
 
+**Finer detail while zooming.** A pinch that crosses into a finer display level
+builds that level during the gesture, so detail sharpens while the painter zooms.
+Holding the build until the fingers stop is not acceptable. On a freshly opened
+photo that build keeps pinch below the tier rate. On 2026-12-14, debug APKs
+with build trace instants ran 5 s rapid `GateInput pinch` contacts. Fresh
+drawings reached these moving frames/s:
+
+| Device | Building finer levels | Finer levels held while the camera moves |
+| --- | --- | --- |
+| Wacom MovinkPad Pro 14 | 106.11 | 118.25 |
+| Wacom MovinkPad 11 | 81.31 | 89.69 |
+| Huion Kamvas Pad 12 | 76.08 | 86.75 |
+| Samsung Galaxy Tab S7 | 107.33 | 118.26 |
+
+Where the frames go:
+
+| Device | Cause |
+| --- | --- |
+| Wacom MovinkPad Pro 14, 61 MP | Each crossing into level 1 allocates a new full-bounds window of about 120 MB on the render thread, stalling it 21–53 ms. A reversal retires the partly built level, so the next crossing allocates again |
+| Samsung Galaxy Tab S7, 24 MP | Retention prices two pages for every visible cell of the pyramid below the new level, 96 MiB more at level 1. The coarse level is released and recomposed on the way back |
+| Wacom MovinkPad 11 and Huion Kamvas Pad 12, 24 MP | A frame that composes one 256² cell takes a median 14.2 and 15.1 ms of service against an 11.1 ms interval |
+| 12.9-inch second-generation iPad Pro, 60 MP | Every entry into the cropped level 0 coincides with gaps of 25 ms or more |
+
+The arbiter therefore:
+
+- **Admits by time.** Optional display work (cell composition, source uploads
+  and their drains, copies, write-back and window allocation) is admitted by the
+  time left before the frame's deadline on the CPU and the GPU. It never runs by
+  a fixed count. Unit costs come from delayed timestamp queries and presentation
+  feedback, without waiting.
+- **Keeps detail moving.** Detail keeps advancing during motion. Where one cell
+  does not fit in a moving frame's spare time, as on the mid tier, the work is
+  split smaller or a bounded share of frames goes to detail.
+- **Allocates off the frame path.** Windows are allocated off the frame path,
+  and the current cover stays until the new window is ready. Today a failed
+  window acquisition drops the previous level.
+- **Keeps partial levels.** A partly built full-bounds level stays beside the
+  complete one across a zoom reversal while memory allows. A return resumes it
+  with its written cells, judging coverage from the committed cells.
+- **Prices the next step.** Retention is priced by the cost of keeping valid
+  cover and making the next visible step, counting resident storage once. It is
+  no longer priced by the whole pyramid below the new level.
+
 | Motion | Per frame | Fallback when work isn't ready |
 | --- | --- | --- |
 | Pan | Copy window overlap; compose new pages from resident tiles within budget; schedule reads for the ring ahead | Overview or adjacent level, resampled |
@@ -1012,6 +1058,19 @@ painting; and a document twice the RAM budget, spilled. Each row must hold the
 tier rate on frames where something moves, with the same refinement completion
 limits as today.
 
+Pinch rows run on a freshly opened drawing as well as a warm one. With the same
+work, moving optional work into spare time makes detail arrive later. Detail is
+therefore gated on three things:
+
+- the same gesture does no more detail work than before;
+- finer detail advances within a bounded number of moving frames while the view
+  stays at a level;
+- detail throughput once motion stops is no lower than before.
+
+Each row reports the time to the first finer detail, and from lift to full
+detail, beside the rate. Both come from the displayed coverage at the view's
+level.
+
 Latency rows sit beside them: first dab after a layer change, a tool change, a
 Navigator jump and a lazy open, cold and warm; and pan → stroke and pinch →
 stroke, where resumed input may wait at most one extra frame.
@@ -1054,3 +1113,10 @@ contract; the memory rows decide whether it is worth it, after milestone 3.
 - How much of the decoded-tile cache survives once level-0 tiles live on the GPU
   at document depth.
 - Whether the composite page cache should spill to disk, or RAM is enough.
+- Whether every host exposes GPU timestamp queries for unit costs. Android,
+  Apple, Wayland, Windows and the web give frame deadlines, but none reports the
+  GPU time left.
+- Whether creating a window texture on another thread stalls submission. wgpu
+  registers a new texture under the tracker lock that queue submission also takes.
+- Whether a mid-tier moving frame has spare time for any useful unit of detail,
+  or detail there must cost frames.

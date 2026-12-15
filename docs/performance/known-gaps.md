@@ -223,8 +223,21 @@
 - **Photo zoom and several reference-tier navigation rows still miss.** The
   presentation-admission and renderer-cache fix restores top-tier default-paper
   rotate and pinch to about 119 presented frames/s. On the 61 MP photo, pan and
-  rotate also reach about 119/s; pinch remains 105–106/s with Navigator closed
-  and about 112/s open, below the 114/s floor.
+  rotate also reach about 119/s. Closed-Navigator pinch on a warm drawing
+  reaches 118.35 moving frames/s, above the 95 % line; open, it misses
+  ([top tier](top-tier.md)). On a freshly opened photo, pinch builds the finer
+  display level during the gesture and misses on every tier. The MovinkPad Pro
+  14 reaches 106/s. The 12.9-inch second-generation iPad Pro reaches 96–110/s
+  on its 60 MP photo, with gaps of 25 ms or more as each pinch enters level 0.
+  The [memory architecture plan](../development/memory-architecture.md#frame-paths)
+  gives each device's cause and the work arbiter that would remove it.
+
+- **A Pencil stroke can wait half a second for its first ink on the 12.9-inch
+  second-generation iPad Pro.** On the 60 MP photo at Fit, two of three 14 px
+  Pencil contacts took 538 and 553 ms to their first completion and averaged
+  112/s, while the third started in 7 ms at 119.9/s. G-Pen 75 px contacts started
+  in about 7 ms at 119.4–119.6/s. Most of the missed slots before the first
+  completion were GPU work or queue timing; the cause is unestablished.
 
   Factory-density/font measurements on 2026-10-25 give middle-tier default
   rotate 86.08/s and pinch 77.76/s; rotation clears the 85.5/s rate floor but
