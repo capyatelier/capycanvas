@@ -133,6 +133,14 @@ impl BackdropBlurStyle {
         let up = (self.offset + 1.) * ((levels + 1.).exp2() - 8.);
         (12. + down + up).ceil() as u32
     }
+
+    pub(crate) fn margin(self) -> u32 {
+        let levels = self.levels as f32;
+        let down = (0.5 * self.offset + 0.5) * (levels.exp2() - 4.);
+        let up = (self.offset + 0.5) * ((levels + 1.).exp2() - 8.);
+        let align = 1u32 << self.levels;
+        ((down + up).ceil().max(0.) as u32).next_multiple_of(align)
+    }
 }
 
 const BODY_LAYERS: usize = 3;
@@ -529,6 +537,10 @@ impl BackdropBlur {
         self.style
     }
 
+    pub(crate) fn margin(&self) -> u32 {
+        self.style.margin()
+    }
+
     pub fn regions(&self) -> &[BackdropRegion] {
         &self.regions
     }
@@ -668,18 +680,23 @@ impl BackdropBlur {
         self.extent.map(|v| v.div_ceil(1 << shift).max(1))
     }
 
+    fn padded_level_size(&self, shift: u32) -> [u32; 2] {
+        let pad = 2 * self.style.margin();
+        self.extent.map(|v| (v + pad).div_ceil(1 << shift).max(1))
+    }
+
     fn prepare(&mut self, device: &wgpu::Device, uploads: &mut crate::Uploads, encoder: &mut wgpu::CommandEncoder, extent: [u32; 2]) -> Result<(), crate::GpuRasterError> {
         let levels = self.style.levels;
         if self.extent != extent || self.levels.len() + 1 != levels as usize {
             self.extent = extent;
             self.changed = vec![PixelRect::full(extent)];
             let format = self.format;
-            let texture = |shift: u32| {
+            let texture = |size: [u32; 2]| {
                 device.create_texture(&wgpu::TextureDescriptor {
                     label: Some("backdrop blur level"),
                     size: wgpu::Extent3d {
-                        width: extent[0].div_ceil(1 << shift).max(1),
-                        height: extent[1].div_ceil(1 << shift).max(1),
+                        width: size[0],
+                        height: size[1],
                         depth_or_array_layers: 1,
                     },
                     mip_level_count: 1,
@@ -690,10 +707,10 @@ impl BackdropBlur {
                     view_formats: &[],
                 })
             };
-            let cache = texture(2);
+            let quarter = self.level_size(2);
+            let cache = texture(quarter);
             let group = self.bind(device, &cache.create_view(&Default::default()));
             self.cache = Some((cache, group));
-            let quarter = self.level_size(2);
             let body = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("backdrop contrast bodies"),
                 size: wgpu::Extent3d { width: quarter[0], height: quarter[1], depth_or_array_layers: BODY_LAYERS as u32 },
@@ -720,7 +737,7 @@ impl BackdropBlur {
             self.body = Some((layers, group));
             self.levels = (2..=levels)
                 .map(|shift| {
-                    let texture = texture(shift);
+                    let texture = texture(self.padded_level_size(shift));
                     let group = self.bind(device, &texture.create_view(&Default::default()));
                     (texture, group)
                 })
@@ -735,7 +752,7 @@ impl BackdropBlur {
         let quarter = self.level_size(2);
         let reprojection = self.reprojection.0;
         let bodies = self.body_rules.iter().flat_map(|rule| rule.unwrap_or([[0.; 4]; 2])).flatten();
-        let mut write = |index: u32, target: [u32; 2], source: [u32; 2]| {
+        let mut write = |index: u32, target: [u32; 2], source: [u32; 2], uv_origin: [f32; 2]| {
             let values = [
                 1. / target[0] as f32,
                 1. / target[1] as f32,
@@ -748,17 +765,19 @@ impl BackdropBlur {
             ]
             .into_iter()
             .chain(reprojection)
-            .chain([0.; 2])
+            .chain(uv_origin)
             .chain(bodies.clone());
             let bytes: Vec<u8> = values.flat_map(f32::to_ne_bytes).collect();
             data[index as usize * PASS_STRIDE as usize..][..bytes.len()].copy_from_slice(&bytes);
         };
-        write(0, extent, quarter);
+        write(0, extent, quarter, [0.; 2]);
         for shift in 3..=levels {
-            write(shift - 2, self.level_size(shift), self.level_size(shift - 1));
+            write(shift - 2, self.padded_level_size(shift), self.padded_level_size(shift - 1), [0.; 2]);
         }
+        let margin_q = (self.style.margin() >> 2) as f32;
         for shift in 2..levels {
-            write(levels + shift - 3, self.level_size(shift), self.level_size(shift + 1));
+            let uv_origin = if shift == 2 { [margin_q; 2] } else { [0.; 2] };
+            write(levels + shift - 3, self.padded_level_size(shift), self.padded_level_size(shift + 1), uv_origin);
         }
         let write = crate::submission::CacheWrite::shared(self.uploaded.clone());
         uploads.write(encoder, &self.uniforms, &data)?;
@@ -1081,13 +1100,22 @@ impl BackdropBlur {
             pass.draw(0..3, 0..1);
         };
         let level = |shift: u32| &self.levels[shift as usize - 2];
+        let margin = self.style.margin();
+        let padded_work: Vec<PixelRect> = work.iter().map(|rect| {
+            PixelRect::new(
+                if rect.min_x() == 0 { 0 } else { rect.min_x() + margin },
+                if rect.min_y() == 0 { 0 } else { rect.min_y() + margin },
+                if rect.max_x() == self.extent[0] { self.extent[0] + 2 * margin } else { rect.max_x() + margin },
+                if rect.max_y() == self.extent[1] { self.extent[1] + 2 * margin } else { rect.max_y() + margin },
+            )
+        }).collect();
         let clear = wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT);
-        pass(encoder, &level(2).0, &[], work, 2, clear, timestamps, &viewport);
+        pass(encoder, &level(2).0, &[], &padded_work, 2, clear, timestamps, &viewport);
         for shift in 3..=levels {
-            pass(encoder, &level(shift).0, &[], work, shift, clear, None, &|p| filter(&self.down, &level(shift - 1).1, shift - 2, p));
+            pass(encoder, &level(shift).0, &[], &padded_work, shift, clear, None, &|p| filter(&self.down, &level(shift - 1).1, shift - 2, p));
         }
         for shift in (3..levels).rev() {
-            pass(encoder, &level(shift).0, &[], work, shift, clear, None, &|p| filter(&self.up, &level(shift + 1).1, levels + shift - 3, p));
+            pass(encoder, &level(shift).0, &[], &padded_work, shift, clear, None, &|p| filter(&self.up, &level(shift + 1).1, levels + shift - 3, p));
         }
         let finished: Vec<PixelRect> = work
             .iter()

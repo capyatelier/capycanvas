@@ -1183,9 +1183,11 @@ fn fused_glass_keeps_flat_backdrops_within_one_code_and_black_and_white_exact() 
     let codes = [0u8, 1, 3, 12, 64, 128, 200, 250, 254, 255];
     let stripe = 160u32;
     let extent = [stripe * codes.len() as u32, 96];
-    let mut artwork = Artwork::new(extent).unwrap();
-    let (layer, _) = crate::test_support::add_paint(&mut artwork, "Stripes", extent);
-    let stripes = layer_core::color::source::rgba8_source(extent, |x, _| {
+    let doc_extent = [extent[0], extent[1] + 128];
+    let flat_view = ViewState { width_px: extent[0], height_px: extent[1], document_to_surface: [1., 0., 0., 1., 0., -64.] };
+    let mut artwork = Artwork::new(doc_extent).unwrap();
+    let (layer, _) = crate::test_support::add_paint(&mut artwork, "Stripes", doc_extent);
+    let stripes = layer_core::color::source::rgba8_source(doc_extent, |x, _| {
         let v = codes[(x / stripe) as usize];
         [v, v, v, 255]
     });
@@ -1194,9 +1196,9 @@ fn fused_glass_keeps_flat_backdrops_within_one_code_and_black_and_white_exact() 
     let index = Arc::new(SceneIndex::build(&artwork).unwrap());
     let mut r = WgpuRasterizer::new_native_headless(Default::default()).unwrap();
     crate::test_support::submit_settled(&mut r, FramePacket {
-        view: view(extent, 0.),
+        view: flat_view,
         reset_layers: true,
-        ..packet(SceneView::new(&artwork, &index), extent)
+        ..packet(SceneView::new(&artwork, &index), doc_extent)
     });
     let decode = |v: f32| if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) };
     let encode = |v: f32| if v <= 0.0031308 { v * 12.92 } else { 1.055 * v.powf(1. / 2.4) - 0.055 };
@@ -1210,7 +1212,7 @@ fn fused_glass_keeps_flat_backdrops_within_one_code_and_black_and_white_exact() 
             presenter.set_backdrop(&r, &[region([0., 0., extent[0] as f32, extent[1] as f32], [12.; 4])], Default::default(), false);
             flat_chrome(&r, &mut presenter, extent, format, chrome);
             pollster::block_on(presenter.prepare(&r)).unwrap();
-            presenter.present(&r, &target_view, view(extent, 0.), [0., 0., 0., 1.]).unwrap();
+            presenter.present(&r, &target_view, flat_view, [0., 0., 0., 1.]).unwrap();
             crate::layer_tests::page_bytes(&r, &target)
         };
         let block = |i: usize| {
@@ -1307,5 +1309,137 @@ fn contrast_triangle_region_matches_contrast_rounded_region() {
         assert_eq!(at(&held_bytes, [108., 20.]), vec![204, 102, 51], "turn={turns}: held fallback triangle interior must be tinted");
         assert_eq!(at(&held_bytes, [80., 44.]), vec![0, 0, 0], "turn={turns}: held fallback triangle must clip outside hypotenuse");
     }
+}
+
+#[test]
+fn glass_stays_continuous_when_paper_edge_crosses_window_edges_in_1px_steps() {
+    let size = [256, 256];
+    let make_doc = |paper: [f32; 4]| {
+        let mut r = document([512, 256]);
+        let mut dab = crate::layer_tests::dab(paper);
+        dab.center = layer_core::Point { x: 128., y: 128. };
+        dab.radii = [512.; 2];
+        let scene = r.artwork_frame.as_ref().unwrap().scene.clone();
+        let target = scene.view().targets().find(|t| matches!(t, SourceTarget::Paint(_))).unwrap();
+        let mut batch = crate::layer_tests::batch(target);
+        batch.damage = layer_core::Rect { min: layer_core::Point { x: 0., y: 0. }, max: layer_core::Point { x: 256., y: 256. } };
+        crate::test_support::submit_ready(&mut r, FramePacket {
+            view: view(size, 0.),
+            dabs: &[dab],
+            dab_batches: &[batch],
+            composite_all: true,
+            ..packet(scene.view(), [256, 256])
+        }).unwrap();
+        r
+    };
+    let r_blue = make_doc([35. / 255., 95. / 255., 195. / 255., 1.]);
+    let r_white = make_doc([1., 1., 1., 1.]);
+    let light_switcher = ([0.302748, 0.32, 0.32, -0.0812], [0.6, 1., 0., 0.]);
+    let dark_switcher = ([0.985383, -0.32, 0.32, 0.0199], [0.6, 1., 0., 0.]);
+    let light_surround = [184u8, 184, 184].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let dark_surround = [51u8, 51, 51].map(|c| layer_core::color::srgb_decode(c as f32 / 255.));
+    let sample_box = |bytes: &[u8], [x0, y0, w, h]: [u32; 4]| -> [f32; 3] {
+        let mut sum = [0.0f32; 3];
+        let n = (w * h) as f32;
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                let i = ((y * size[0] + x) * 4) as usize;
+                sum[0] += bytes[i] as f32;
+                sum[1] += bytes[i + 1] as f32;
+                sum[2] += bytes[i + 2] as f32;
+            }
+        }
+        [sum[0] / n, sum[1] / n, sum[2] / n]
+    };
+    let max_delta = |a: [f32; 3], b: [f32; 3]| {
+        (a[0] - b[0]).abs().max((a[1] - b[1]).abs()).max((a[2] - b[2]).abs())
+    };
+    let rotate_box = |[x0, y0, w, h]: [u32; 4], turns: u32| -> [u32; 4] {
+        match turns % 4 {
+            1 => [size[1] - y0 - h, x0, h, w],
+            2 => [size[0] - x0 - w, size[1] - y0 - h, w, h],
+            3 => [y0, size[0] - x0 - w, h, w],
+            _ => [x0, y0, w, h],
+        }
+    };
+
+    let mut failures = Vec::new();
+    type EdgeCase = (&'static str, [f32; 4], [u32; 4], fn(i32) -> [f32; 2]);
+    let edges: &[EdgeCase] = &[
+        ("top", [48., 8., 160., 32.], [64, 10, 128, 4], |s| [0., s as f32]),
+        ("left", [8., 48., 32., 160.], [10, 64, 4, 128], |s| [s as f32, 0.]),
+        ("right", [216., 48., 32., 160.], [242, 64, 4, 128], |s| [-(s as f32), 0.]),
+        ("bottom", [48., 216., 160., 32.], [64, 242, 128, 4], |s| [0., -(s as f32)]),
+    ];
+    for &(edge_name, glass_rect, probe_box, offset_for) in edges {
+        let surface = texture(&r_blue, size);
+        for (label, contrast, surround) in [
+            ("plain-dark", None, [dark_surround[0], dark_surround[1], dark_surround[2], 1.]),
+            ("light-sw", Some(light_switcher), [light_surround[0], light_surround[1], light_surround[2], 1.]),
+            ("dark-sw", Some(dark_switcher), [dark_surround[0], dark_surround[1], dark_surround[2], 1.]),
+        ] {
+            let base = region(glass_rect, [12.; 4]);
+            let glass = [match contrast {
+                Some((rule, opts)) => base.with_contrast(rule, opts),
+                None => base,
+            }];
+            for continuous in [false, true] {
+                if edge_name != "top" && !continuous {
+                    continue;
+                }
+                let mut presenter = ViewportPresenter::for_renderer(&r_blue, FORMAT);
+                presenter.set_backdrop(&r_blue, &glass, Default::default(), false);
+                let mut samples = Vec::new();
+                for step in -8i32..=44 {
+                    let [tx, ty] = offset_for(step);
+                    let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., tx, ty] };
+                    if !continuous {
+                        presenter = ViewportPresenter::for_renderer(&r_blue, FORMAT);
+                        presenter.set_backdrop(&r_blue, &glass, Default::default(), false);
+                    }
+                    pollster::block_on(presenter.prepare(&r_blue)).unwrap();
+                    presenter.present(&r_blue, &surface.create_view(&Default::default()), v, surround).unwrap();
+                    let bytes = crate::layer_tests::page_bytes(&r_blue, &surface);
+                    samples.push((step, sample_box(&bytes, probe_box)));
+                }
+                let span = max_delta(samples.first().unwrap().1, samples.last().unwrap().1);
+                let mut worst = (0.0f32, 0i32, 0i32);
+                let mut worst_edge = (0.0f32, 0i32, 0i32);
+                for w in samples.windows(2) {
+                    let d = max_delta(w[1].1, w[0].1);
+                    if d > worst.0 { worst = (d, w[0].0, w[1].0); }
+                    if w[0].0 <= 8 && d > worst_edge.0 { worst_edge = (d, w[0].0, w[1].0); }
+                }
+                if span < 40.0 || worst.0 > 13.0 || worst_edge.0 > 6.0 {
+                    failures.push(format!("{edge_name} {label} cont={continuous}: span={span:.1} worst={:.1}({}->{}) edge={:.1}({}->{})",
+                        worst.0, worst.1, worst.2, worst_edge.0, worst_edge.1, worst_edge.2));
+                }
+            }
+        }
+    }
+    let white_surface = texture(&r_white, size);
+    let top_glass = [region([48., 8., 160., 32.], [12.; 4])];
+    let dark = [dark_surround[0], dark_surround[1], dark_surround[2], 1.];
+    for turns in 0..4u32 {
+        let mut presenter = ViewportPresenter::for_renderer(&r_white, FORMAT);
+        presenter.set_surface_rotation(turns);
+        presenter.set_backdrop(&r_white, &top_glass, Default::default(), false);
+        let probe = rotate_box([64, 10, 128, 4], turns);
+        let mut samples = Vec::new();
+        for step in -8i32..=24 {
+            let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., step as f32] };
+            pollster::block_on(presenter.prepare(&r_white)).unwrap();
+            presenter.present(&r_white, &white_surface.create_view(&Default::default()), v, dark).unwrap();
+            let bytes = crate::layer_tests::page_bytes(&r_white, &white_surface);
+            samples.push((step, sample_box(&bytes, probe)));
+        }
+        let span = max_delta(samples.first().unwrap().1, samples.last().unwrap().1);
+        let worst = samples.windows(2).map(|w| (max_delta(w[1].1, w[0].1), w[0].0, w[1].0))
+            .max_by(|a, b| a.0.total_cmp(&b.0)).unwrap();
+        if span < 80.0 || worst.0 > 7.0 {
+            failures.push(format!("white turns={turns}: span={span:.1} worst={:.1}({}->{})", worst.0, worst.1, worst.2));
+        }
+    }
+    assert!(failures.is_empty(), "Window-edge glass discontinuities:\n{}", failures.join("\n"));
 }
 

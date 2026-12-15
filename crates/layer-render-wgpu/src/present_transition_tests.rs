@@ -39,7 +39,7 @@ fn held_capture_blends_and_releases_its_device_charge_after_completion() {
     for (alpha,expected) in [(1.,[255,0,0,255]),(0.125,[32,0,223,255]),(0.,[0,0,255,255])] {
         let (texture,target)=crate::create_target(device,[8,8],format,"fade test");
         let mut encoder=device.create_command_encoder(&Default::default());
-        draw.update(&mut uploads,&mut encoder,layer_render::CanvasFade {drawing:Some(alpha),navigator:None}).unwrap();
+        draw.update(&mut uploads,&mut encoder,layer_render::CanvasFade {drawing:Some(alpha),navigator:None},0.).unwrap();
         {
             let mut pass=encoder.begin_render_pass(&wgpu::RenderPassDescriptor {label:None,
                 color_attachments:&[Some(wgpu::RenderPassColorAttachment {view:&target,depth_slice:None,resolve_target:None,

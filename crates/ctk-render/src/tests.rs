@@ -5073,3 +5073,117 @@ fn delegated_glass_replace_preserves_backdrop_when_fading_opacity_below_one() {
         "fading replace must keep (1-opacity)*bg + opacity*w*tint with alpha=1-opacity*(1-w): got={px:?} expected={expected:?}"
     );
 }
+
+#[test]
+fn ui_backdrop_blur_stays_continuous_when_content_crosses_window_edges() {
+    let (device, queue) = headless_device();
+    let extent = [256u32, 256];
+    let (tex, view) = create_target(&device, extent);
+    let renderer = UiRenderer::new(
+        &device,
+        &queue,
+        wgpu::TextureFormat::Rgba8Unorm,
+        SurfaceColorSpace::Srgb,
+        None,
+    );
+    let mut driver = CompositorDriver::new(&device, &queue, renderer);
+
+    let render_at = |driver: &mut CompositorDriver, panel: Rect, card: Rect| -> Vec<u8> {
+        let mut list = DisplayList::new(Size::new(extent[0] as f32, extent[1] as f32), 1.0);
+        list.push(DrawCmd::QuadSdf {
+            rect: Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32),
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill: [0.15, 0.15, 0.15, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::QuadSdf {
+            rect: card,
+            radii: Radii::ZERO,
+            shape: ShapeKind::Squircle,
+            fill: [1.0, 1.0, 1.0, 1.0],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: panel,
+            radii: Radii::uniform(10.0),
+            shape: ShapeKind::Squircle,
+            tint: [0.15, 0.15, 0.15, 0.15],
+            border_color: [0.0; 4],
+            border_width: 0.0,
+            mode: GlassMode::ElevatedBlur,
+            transform: TransformId::ROOT,
+            clip: None,
+            effect: EffectId::ROOT,
+            contrast: None,
+        });
+        let tx = empty_tx(list, ClipTree::new());
+        let _ = driver.render(&device, &queue, &view, extent, 0, None, Some(&tx));
+        readback_rgba8(&device, &queue, &tex, extent)
+    };
+    let sample_box = |bytes: &[u8], [x0, y0, w, h]: [u32; 4]| -> f32 {
+        let mut sum = 0.0f32;
+        for y in y0..y0 + h {
+            for x in x0..x0 + w {
+                sum += px_at(bytes, extent[0], x, y)[0] as f32;
+            }
+        }
+        sum / (w * h) as f32
+    };
+
+    for (axis, panel, sample_rect) in [
+        ("top", Rect::new(48.0, 4.0, 160.0, 32.0), [64, 6, 128, 4]),
+        ("left", Rect::new(4.0, 48.0, 32.0, 160.0), [6, 64, 4, 128]),
+    ] {
+        let mut prev: Option<(i32, f32)> = None;
+        let mut worst_edge = (0.0f32, 0i32, 0i32);
+        let mut worst_in = (0.0f32, 0i32, 0i32);
+        let mut first_val = 0.0f32;
+        let mut last_val = 0.0f32;
+        for step in -4i32..=36 {
+            let card = if axis == "top" {
+                Rect::new(0.0, step as f32, extent[0] as f32, extent[1] as f32)
+            } else {
+                Rect::new(step as f32, 0.0, extent[0] as f32, extent[1] as f32)
+            };
+            let px = render_at(&mut driver, panel, card);
+            let val = sample_box(&px, sample_rect);
+            if step == -4 {
+                first_val = val;
+            }
+            last_val = val;
+            if let Some((ps, pv)) = prev {
+                let d = (val - pv).abs();
+                if ps <= 2 && d > worst_edge.0 {
+                    worst_edge = (d, ps, step);
+                }
+                if ps >= 4 && d > worst_in.0 {
+                    worst_in = (d, ps, step);
+                }
+            }
+            prev = Some((step, val));
+        }
+        assert!(
+            (first_val - last_val).abs() > 80.0,
+            "{axis}: test card must traverse glass: first={first_val:.1} last={last_val:.1}"
+        );
+        assert!(
+            worst_edge.0 <= worst_in.0 * 1.25 && worst_edge.0 <= 20.0,
+            "{axis}: UI backdrop blur spiked at window edge: edge={:.1}({}->{}) vs in-window={:.1}({}->{})",
+            worst_edge.0,
+            worst_edge.1,
+            worst_edge.2,
+            worst_in.0,
+            worst_in.1,
+            worst_in.2,
+        );
+    }
+}

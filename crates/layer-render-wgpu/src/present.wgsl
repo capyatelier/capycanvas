@@ -368,7 +368,7 @@ fn encoded_view(shielded:bool)->bool {
 }
 @fragment fn fs_main(vertex: Vertex) -> @location(0) vec4<f32> {return surface_color(vertex);}
 @fragment fn fs_surround(vertex: Vertex) -> @location(0) vec4<f32> {
-    let surface = logical_surface(vertex.position.xy * camera.rotation.w);
+    let surface = logical_surface(vertex.position.xy * camera.rotation.w - vec2<f32>(camera.viewport.w));
     return surround_color(vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy);
 }
 fn surround_color(p: vec2<f32>) -> vec4<f32> {
@@ -382,31 +382,46 @@ fn surround_color(p: vec2<f32>) -> vec4<f32> {
 fn surface_color(vertex:Vertex)->vec4<f32> {
     let stand_in = camera.levels.y != 0.;
     let footprint = camera.rotation.w;
-    let surface = logical_surface(vertex.position.xy * footprint);
+    let phys = vertex.position.xy * footprint - vec2<f32>(camera.viewport.w);
+    let surface = logical_surface(phys);
     if !PLAIN && camera.fill_reveal.w!=0. && distance(surface,camera.fill_reveal.xy)>=camera.fill_reveal.z {
-        return textureLoad(fill_before,clamp(vec2<i32>(vertex.position.xy*footprint),vec2<i32>(0),vec2<i32>(textureDimensions(fill_before))-vec2<i32>(1)),0);
+        return textureLoad(fill_before,clamp(vec2<i32>(phys),vec2<i32>(0),vec2<i32>(textureDimensions(fill_before))-vec2<i32>(1)),0);
     }
     let p = vec2<f32>(dot(camera.inverse.xz, surface), dot(camera.inverse.yw, surface)) + camera.offset_document.xy;
     let extent = camera.offset_document.zw;
     let cropping = !PLAIN && camera.crop_offset.w > .5;
     let shielded = cropping && !inside_crop(p);
-    if any(p < vec2<f32>(0.)) || any(p >= extent) { return surround_color(p); }
-    let written = grid_written(p);
-    if !written && !stand_in {return surround_color(p);}
-    // Explicit LOD keeps sampling valid across the finite-canvas boundary.
     let dx = camera.inverse.xy * footprint;
     let dy = camera.inverse.zw * footprint;
-    let blended = source_at(stand_in, written, p, dx, dy);
-    if blended.a == 1. && encoded_view(shielded) { return vec4(dithered(blended.rgb, blended.rgb, surface), 1.); }
+    var sample_p = p;
+    var paper_cov = 1.;
+    if footprint > 1. {
+        let span = abs(dx) + abs(dy);
+        let low = max(p - span * .5, vec2<f32>(0.));
+        let high = min(p + span * .5, extent);
+        let frac = clamp((high - low) / max(span, vec2<f32>(1e-20)), vec2<f32>(0.), vec2<f32>(1.));
+        paper_cov = frac.x * frac.y;
+        if paper_cov <= 0. { return surround_color(p); }
+        sample_p = clamp((low + high) * .5, vec2<f32>(0.), max(extent - vec2<f32>(1e-3), vec2<f32>(0.)));
+    } else if any(p < vec2<f32>(0.)) || any(p >= extent) {
+        return surround_color(p);
+    }
+    let written = grid_written(sample_p);
+    if !written && !stand_in {return surround_color(p);}
+    // Explicit LOD keeps sampling valid across the finite-canvas boundary.
+    let blended = source_at(stand_in, written, sample_p, dx, dy);
+    if paper_cov == 1. && blended.a == 1. && encoded_view(shielded) {
+        return vec4(dithered(blended.rgb, blended.rgb, surface), 1.);
+    }
     var sampled = blended;
     if !PAPER || paper_shade.state.y == 0. { sampled = canvas_linear(blended); }
     var artwork = sampled;
-    if PAPER && paper_shade.state.y != 0. { artwork = paper_composite(sampled, p, dx, dy); }
-    else if PAPER { artwork = paper_relief(sampled, 1., p, dx, dy); }
-    let paint = proof_artwork(artwork,p);
-    let checker = transparency_checker(p, 16.);
+    if PAPER && paper_shade.state.y != 0. { artwork = paper_composite(sampled, sample_p, dx, dy); }
+    else if PAPER { artwork = paper_relief(sampled, 1., sample_p, dx, dy); }
+    let paint = proof_artwork(artwork, sample_p);
+    let checker = transparency_checker(sample_p, 16.);
     var rgb = screen_marked(paint, view_working_rgb(paint.rgb) + vec3<f32>(checker) * (1.0 - paint.a), checker);
-    if PAPER && paper_shade.state.z != 0. { rgb = paper_lit(vec4<f32>(rgb, 1.), paper_slope_shade(p, dx, dy), 1.).rgb; }
+    if PAPER && paper_shade.state.z != 0. { rgb = paper_lit(vec4<f32>(rgb, 1.), paper_slope_shade(sample_p, dx, dy), 1.).rgb; }
     if !PLAIN && (!stand_in || written) && (bitcast<u32>(artwork.a)&0x7fffffffu)!=0u {
         let bits=bitcast<vec3<u32>>(artwork.rgb);
         let shadows=camera.composite.z!=0. && (any((bits&vec3(0x7fffffffu))==vec3(0u)) || any((bits>>vec3(31u))!=vec3(0u)));
@@ -421,25 +436,28 @@ fn surface_color(vertex:Vertex)->vec4<f32> {
     // traced/tessellated on the CPU or baked into the document composition.
     var tint = 0.;
     if !PLAIN && camera.rotation.z > .5 {
-        let q=vec2<u32>(p);
+        let q=vec2<u32>(sample_p);
         let saved=unpack4x8unorm(textureLoad(saved_selection,vec2<i32>(q),0).r);
         if saved.a > 0. { rgb=mix(rgb,view_ui_rgb(saved.rgb/saved.a),saved.a); }
     }
     if !PLAIN && camera.selection.z > .5 && camera.rotation.y > .5 {
-        let coverage = selection_coverage(p);
+        let coverage = selection_coverage(sample_p);
         tint = max(tint,select(coverage,1.-coverage,camera.rotation.y > 1.5));
     }
     if !PLAIN { rgb = mix(rgb,view_ui_rgb(camera.overlay.rgb),clamp(tint*camera.overlay.a,0.,1.)); }
     if !PLAIN && camera.selection.z > .5 && camera.rotation.y < .5 {
         let dx = camera.inverse.xy * .6;
         let dy = camera.inverse.zw * .6;
-        if outlined(p, dx, dy) {
+        if outlined(sample_p, dx, dy) {
             rgb = vec3<f32>(select(0., 1., (surface.x+surface.y) % 6. < 3.));
         }
     }
     if shielded {
         let keep = 1. - camera.crop_offset.z;
         rgb = select(rgb * keep, sdr_encode(sdr_decode(rgb, 0u) * keep, 0u), camera.viewport.z > .5);
+    }
+    if paper_cov < 1. {
+        return vec4(mix(surround_color(p).rgb, view_store(vec4<f32>(rgb, 1.)).rgb, paper_cov), 1.);
     }
     let quantize=paint.a>0. && unmarked(shielded);
     return view_quantize(vec4<f32>(rgb, 1.),surface,quantize);

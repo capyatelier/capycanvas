@@ -5,6 +5,7 @@ struct Pass {
     turns: f32,
     surface_uv: vec2<f32>,
     reprojection: mat3x2<f32>,
+    uv_origin: vec2<f32>,
     bodies: array<vec4<f32>, 6>,
 };
 
@@ -51,7 +52,7 @@ fn down(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
 
 @fragment
 fn up(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
-    return upsample(position.xy * pass_data.inverse_target);
+    return upsample((position.xy + pass_data.uv_origin) * pass_data.inverse_target);
 }
 
 fn dither_backdrop(rgb: vec3<f32>, position: vec2<f32>) -> vec3<f32> {
@@ -337,7 +338,7 @@ fn contrast_body_of(blurred: vec4<f32>, slot: u32) -> vec4<f32> {
 
 @fragment
 fn up_bodies(@builtin(position) position: vec4<f32>) -> BlurAndBodies {
-    let blurred = upsample(position.xy * pass_data.inverse_target);
+    let blurred = upsample((position.xy + pass_data.uv_origin) * pass_data.inverse_target);
     return BlurAndBodies(blurred, contrast_body_of(blurred, 0u), contrast_body_of(blurred, 1u), contrast_body_of(blurred, 2u));
 }
 

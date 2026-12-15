@@ -1932,7 +1932,8 @@ impl ViewportPresenter {
         self.release_stale_held(renderer,view,presented);
         let Some(held)=self.held.as_ref().filter(|held|held.canvas.is_some() && self.recipes.transition.pipeline.ready()) else {return Ok(None);};
         let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
-        let uploaded=draw.update(&mut self.uploads,encoder,layer_render::CanvasFade {drawing:Some(1.),navigator:held.navigator.as_ref().map(|_|1.)});
+        let margin = self.backdrop.as_ref().map_or(0., |b| b.margin() as f32);
+        let uploaded=draw.update(&mut self.uploads,encoder,layer_render::CanvasFade {drawing:Some(1.),navigator:held.navigator.as_ref().map(|_|1.)},margin);
         self.uploads.finish_raw(encoder);
         uploaded?;
         held.retain_until_complete(&renderer.device,encoder);
@@ -2080,8 +2081,9 @@ impl ViewportPresenter {
         }
         let fade=self.transition_alpha(renderer);
         if let Some(held)=&self.held {
+            let margin = self.backdrop.as_ref().map_or(0., |b| b.margin() as f32);
             let draw=self.held_draw.get_or_insert_with(||crate::present_transition::TransitionDraw::new(&renderer.device,&self.recipes.transition,held));
-            draw.update(&mut self.uploads,encoder,fade)?;
+            draw.update(&mut self.uploads,encoder,fade,margin)?;
             held.retain_until_complete(&renderer.device,encoder);
         }
         if self.fill_before.as_ref().is_some_and(|(id,image)|renderer.fill_reveal.is_none_or(|reveal|reveal.transaction!=*id)
@@ -2248,8 +2250,9 @@ impl ViewportPresenter {
                 .write(encoder, &self.uniform, bytes)?;
             self.camera_data = Some(data);
         }
-        let source_camera = (self.backdrop.is_some() && !overview_only).then(|| {
+        let source_camera = self.backdrop.as_ref().filter(|_| !overview_only).map(|backdrop| {
             let mut source = data;
+            source[11] = backdrop.margin() as f32;
             source[27] = 4.;
             source
         });

@@ -1759,8 +1759,13 @@ fn vs_fullscreen(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f
     return vec4<f32>(uv * vec2<f32>(2.0, -2.0) + vec2<f32>(-1.0, 1.0), 0.0, 1.0);
 }
 
+fn mirror_uv(uv: vec2<f32>, max_uv: vec2<f32>) -> vec2<f32> {
+    let below = abs(uv);
+    return clamp(max_uv - abs(max_uv - below), vec2<f32>(0.0), max_uv);
+}
+
 fn tap(uv: vec2<f32>) -> vec4<f32> {
-    return textureSampleLevel(src_tex, linear_sampler, clamp(uv, vec2<f32>(0.0), pass_data.max_uv), 0.0);
+    return textureSampleLevel(src_tex, linear_sampler, mirror_uv(uv, pass_data.max_uv), 0.0);
 }
 
 @fragment

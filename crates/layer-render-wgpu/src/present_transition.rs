@@ -98,7 +98,7 @@ pub(crate) struct TransitionDraw {
     navigator: Option<wgpu::BindGroup>,
     origin: [f32; 2],
     uniform: wgpu::Buffer,
-    fade: Option<layer_render::CanvasFade>,
+    fade: Option<(layer_render::CanvasFade, f32)>,
 }
 impl TransitionDraw {
     pub fn new(device:&PipelineDevice,recipes:&TransitionRecipes,held:&HeldCanvas)->Self {
@@ -110,14 +110,14 @@ impl TransitionDraw {
         Self {canvas:held.canvas.as_ref().map(group),navigator:held.navigator.as_ref().map(|(view,_)|group(view)),
             origin:held.navigator.as_ref().map_or([0.;2],|(_,rect)|[rect.min_x() as f32,rect.min_y() as f32]),uniform,fade:None}
     }
-    pub fn update(&mut self,uploads:&mut Uploads,encoder:&mut wgpu::CommandEncoder,fade:layer_render::CanvasFade)->Result<(),GpuRasterError> {
-        if self.fade==Some(fade) {return Ok(());}
-        for (offset,alpha,footprint,origin) in [(0,fade.drawing,1.,[0.;2]),(256,fade.drawing,4.,[0.;2]),(512,fade.navigator,1.,self.origin)] {
+    pub fn update(&mut self,uploads:&mut Uploads,encoder:&mut wgpu::CommandEncoder,fade:layer_render::CanvasFade,backdrop_margin:f32)->Result<(),GpuRasterError> {
+        if self.fade==Some((fade, backdrop_margin)) {return Ok(());}
+        for (offset,alpha,footprint,origin) in [(0,fade.drawing,1.,[0.;2]),(256,fade.drawing,4.,[backdrop_margin;2]),(512,fade.navigator,1.,self.origin)] {
             let values=[alpha.unwrap_or(0.).clamp(0.,1.),footprint,origin[0],origin[1]];
             let bytes: [u8;16] = std::array::from_fn(|i| values[i/4].to_ne_bytes()[i%4]);
             uploads.write_at(encoder,&self.uniform,offset,&bytes)?;
         }
-        self.fade=Some(fade);Ok(())
+        self.fade=Some((fade, backdrop_margin));Ok(())
     }
     pub fn draw(&self,recipes:&TransitionRecipes,pass:&mut wgpu::RenderPass<'_>,slot:u32) {
         let Some(group)=(if slot==2 {&self.navigator}else{&self.canvas}) else {return;};
