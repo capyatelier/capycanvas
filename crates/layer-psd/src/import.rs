@@ -1959,11 +1959,14 @@ impl TreeBuildContext<'_> {
                     ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                     ClipLayerExtra::VectorWithoutPixels => Some(ReportKind::VectorWithoutPixels),
                     ClipLayerExtra::ThreeDWithoutPixels => Some(ReportKind::ThreeDWithoutPixels),
-                    ClipLayerExtra::TransformedWithoutPixels => Some(ReportKind::TransformedWithoutPixels),
+                    ClipLayerExtra::TransformedWithoutPixels if rec.layer_mask().is_none() => {
+                        Some(ReportKind::TransformedWithoutPixels)
+                    }
                     ClipLayerExtra::UnsupportedAdjustment(label) => {
                         Some(ReportKind::UnsupportedAdjustment { key: (*label).into() })
                     }
-                    ClipLayerExtra::ToneEffect
+                    ClipLayerExtra::TransformedWithoutPixels
+                    | ClipLayerExtra::ToneEffect
                     | ClipLayerExtra::ToneAsPixels
                     | ClipLayerExtra::BorderEffect
                     | ClipLayerExtra::Border { .. }
@@ -2725,6 +2728,7 @@ impl TreeBuildContext<'_> {
                 ClipLayerExtra::UnreadableLayer => Some(ReportKind::UnsupportedLayerPixels),
                 ClipLayerExtra::Draft => Some(ReportKind::DraftLayerShown),
                 ClipLayerExtra::FrameWithoutPixels => Some(ReportKind::FrameWithoutPixels),
+                ClipLayerExtra::TransformedWithoutPixels => Some(ReportKind::TransformedWithoutPixels),
                 ClipLayerExtra::CloseMatchBlend(blend) => Some(ReportKind::CloseMatchBlend {
                     blend: blend_display_name(*blend).to_string(),
                 }),

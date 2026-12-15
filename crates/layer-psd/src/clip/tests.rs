@@ -2328,6 +2328,42 @@ fn a_layer_with_an_empty_render_and_no_painted_original_stays_empty_and_unlisted
 }
 
 #[test]
+fn a_transformed_layer_without_pixels_keeps_its_mask_and_is_listed_and_one_without_a_mask_is_left_out() {
+    let cancel = AtomicBool::new(false);
+    let mut b = ClipBuilder::new(64, 64, 72.0);
+    b.add_raster(30, 64, 64, &[None], false, false);
+    b.add_raster(32, 32, 32, &[Some(compress_rgba_tile([10, 20, 30, 255]))], false, false);
+    b.add_raster(33, 64, 64, &[Some(compress_mask_tile(128))], true, true);
+    let mut root = TestLayer::base(1, "Root");
+    root.folder = 1;
+    root.first_child = 2;
+    let mut rug = TestLayer::base(2, "Rug");
+    rug.render_mipmap = 30;
+    rug.resizable_mipmap = 32;
+    rug.resizable_info = Some(resizable_image_info((32, 32), 1.0, 180.0, (0.0, 0.0), false));
+    rug.next = 3;
+    let mut swirl = TestLayer::base(3, "Swirl");
+    swirl.render_mipmap = 30;
+    swirl.resizable_mipmap = 32;
+    swirl.resizable_info = rug.resizable_info.clone();
+    swirl.mask_mipmap = 33;
+    swirl.opacity = 128;
+    swirl.visibility = 0;
+    b.layers = vec![root, rug, swirl];
+
+    let outcome = import_psd_bytes(&b.build(), "transformed.clip", &PsdImportLimits::default(), &cancel).unwrap();
+    let doc = &outcome.document;
+    let layer = |name: &str| doc.artwork.occurrences.iter().find_map(|(_, id, o)| (o.name.as_ref() == name).then_some((id, o)));
+    assert!(layer("Rug").is_none());
+    let (swirl_id, swirl) = layer("Swirl").expect("the masked layer is kept");
+    assert_eq!(sample_paint_rgba(doc, swirl, 10, 10), [0, 0, 0, 0]);
+    assert_eq!(sample_mask_u8(doc, swirl, 10, 10), 128);
+    assert!((swirl.opacity - 0.5).abs() < 0.01 && !swirl.visible);
+    let items: Vec<_> = outcome.report.items.iter().map(|i| (i.kind.clone(), i.layer_name.as_deref(), i.occurrence_id)).collect();
+    assert_eq!(items, [(ReportKind::TransformedWithoutPixels, Some("Rug"), None), (ReportKind::TransformedWithoutPixels, Some("Swirl"), Some(swirl_id))]);
+}
+
+#[test]
 fn a_layer_with_unreadable_pixels_is_listed_and_the_rest_of_the_file_opens() {
     let cancel = AtomicBool::new(false);
     let mut b = ClipBuilder::new(256, 256, 72.0);
