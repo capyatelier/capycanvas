@@ -3133,6 +3133,9 @@ fn fills_in_a_linear_srgb_float_document_keep_their_linear_colors_through_export
             let expected = encoded(expected);
             assert!(rendered.rgba[..3].iter().zip(expected).all(|(a, b)| (a - b).abs() < 1e-3), "{:?} vs {expected:?}", rendered.rgba);
         }
+        let middle = ramp.sample(0.5, RgbSpace::Srgb).unwrap().linear_in(RgbSpace::Srgb).unwrap();
+        let average: [f32; 3] = std::array::from_fn(|c| (linear[0][c] + linear[1][c]) / 2.0);
+        assert!(middle[..3].iter().zip(average).all(|(a, b)| (a - b).abs() < 2e-3), "{middle:?} vs {average:?}");
     }
 }
 

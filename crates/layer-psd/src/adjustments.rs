@@ -2,7 +2,7 @@ use crate::{color::PsdColorPlan, report::ReportKind};
 use layer_core::{
     ColorMixSpace, EffectApplication, EffectInstance, EffectKind, EffectValue, EffectView,
     GradientDefinition, GradientStop, Lut3d, bundled_effect_catalog,
-    color::{RgbColor, RgbSpace, SampleDepth, lab, rgb},
+    color::{DocumentColor, RgbColor, RgbSpace, SampleDepth, lab, rgb},
 };
 use psd_format::{
     ColorMode, Descriptor, LayerRecord, VersionedDescriptor,
@@ -1723,12 +1723,13 @@ fn bake_gradient_stops(
     reverse: bool,
     (mix_space, method_known): (ColorMixSpace, bool),
     smoothness: Option<f64>,
-    space: RgbSpace,
+    document: DocumentColor,
     precision: StopPrecision,
 ) -> Option<(GradientDefinition, bool)> {
     if color_stops.is_empty() {
         return None;
     }
+    let space = document.space;
     let midpoints = color_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01)
         || alpha_stops.iter().any(|s| (s.mid - 0.5).abs() > 0.01);
     let known = method_known && !midpoints && smoothness.is_some_and(|s| (s - 4096.0).abs() <= 1.0);
@@ -1739,10 +1740,13 @@ fn bake_gradient_stops(
         return Some((written, true));
     }
     let smooth = known && mix_space == ColorMixSpace::Classic;
+    let linear_light =
+        document.depth.is_float() && matches!(mix_space, ColorMixSpace::Classic | ColorMixSpace::LinearRgb);
+    let channel = |s: &RawColorStop, c: usize| (s.pos, s.mid, if linear_light { space.decode(s.rgb[c]) } else { s.rgb[c] });
     let channels: [Vec<(f64, f64, f64)>; 4] = [
-        color_stops.iter().map(|s| (s.pos, s.mid, s.rgb[0])).collect(),
-        color_stops.iter().map(|s| (s.pos, s.mid, s.rgb[1])).collect(),
-        color_stops.iter().map(|s| (s.pos, s.mid, s.rgb[2])).collect(),
+        color_stops.iter().map(|s| channel(s, 0)).collect(),
+        color_stops.iter().map(|s| channel(s, 1)).collect(),
+        color_stops.iter().map(|s| channel(s, 2)).collect(),
         alpha_stops.iter().map(|s| (s.pos, s.mid, s.alpha)).collect(),
     ];
     let sample = |location: usize, shape: RampShape| -> [f64; 4] {
@@ -1812,12 +1816,13 @@ fn bake_gradient_stops(
     let stops = knots
         .iter()
         .map(|&k| {
-            let color = RgbColor::new(space, target[k].map(|v| v as f32)).ok()?;
+            let rgba = std::array::from_fn(|c| if linear_light && c < 3 { space.encode(target[k][c]) } else { target[k][c] } as f32);
+            let color = RgbColor::new(space, rgba).ok()?;
             Some(GradientStop { position: k as f32 / GRADIENT_LOCATIONS as f32, color })
         })
         .collect::<Option<Vec<_>>>()?;
     let mut def = GradientDefinition::new(stops);
-    def.interpolation = mix_space;
+    def.interpolation = if linear_light { ColorMixSpace::LinearRgb } else { mix_space };
     def.validate().ok()?;
     let exact = known && error <= GRADIENT_RAMP_TOLERANCE && ambiguity <= GRADIENT_RAMP_TOLERANCE;
     Some((def, exact))
@@ -1889,7 +1894,7 @@ fn parse_gradient_descriptor(
         reverse,
         gradient_method(method.as_deref()),
         Some(smoothness),
-        color_plan.document_color.space,
+        color_plan.document_color,
         StopPrecision::Descriptor,
     )
 }
@@ -2024,7 +2029,7 @@ fn parse_binary_grdm(
         reverse,
         method,
         smoothness,
-        color_plan.document_color.space,
+        color_plan.document_color,
         StopPrecision::Binary,
     )
 }
