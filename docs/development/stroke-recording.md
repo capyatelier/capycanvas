@@ -123,6 +123,47 @@ It writes per-query CSV to stdout and summary diagnostics to stderr;
 actual-sample replacements. Policies record only the runtime controls; the fixed
 Smooth Motion tuning is not stored.
 
+## Replaying a recording as video
+
+`gpu-bench --replay` paints a version 5 recording through the engine, starting
+from its picture. Give the scene file a `recording` path, relative to the scene
+file, instead of `canvas` and `strokes`:
+
+```json
+{"recording": "blend.capystrokes", "lead_s": 1.0, "capture_fps": 30, "until_s": 12}
+```
+
+```sh
+cargo run --locked --release -p layer-bench -- --replay scene.json out
+```
+
+`lead_s` is how long the picture shows before the first contact. The other
+fields keep their meaning: `frames_per_second`, `capture_fps` for the frames
+written to `out/frames/`, `until_s` and `snapshots_s`. Input plays in delivery
+order at its recorded times after the lead, with timestamps moved onto the
+replay clock, and each contact first gets its recorded settings, layer and view.
+Hover and input that never became an engine contact are skipped. Contacts on a
+layer the picture doesn't have are skipped, and contacts painted inside a
+selection replay unclipped; both are reported on stderr.
+
+The replay also writes `out/recording.json`:
+
+```json
+{
+  "canvas": {"width_px": 2048, "height_px": 1536},
+  "contacts": [
+    {"start_s": 1.0, "end_s": 1.42, "tool": "Brush", "brush": "Soft Blender",
+     "bounds_px": [312.5, 220.0, 980.0, 610.5]}
+  ]
+}
+```
+
+Times are in video seconds, the clock of `lead_s` and the frames. `tool` is
+`Brush` or `Eraser`. `brush` is the built-in brush's English name, or `null` for
+the artist's own brushes. `bounds_px` is `[left, top, right, bottom]` in canvas
+pixels: the contact's input points widened by half the brush diameter and
+clipped to the canvas.
+
 ## Evaluating visible stability and tracking
 
 ```sh

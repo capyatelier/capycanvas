@@ -1859,11 +1859,15 @@ dependencies = [
 name = "layer-bench"
 version = "1.2.0"
 dependencies = [
+ "ctk-headless",
+ "ctk-runtime",
  "layer-core",
  "layer-engine",
  "layer-render",
  "layer-render-wgpu",
  "layer-ui",
+ "layer-ui-driver",
+ "layer-ui-owner",
  "png 0.17.16",
  "pollster",
  "serde",

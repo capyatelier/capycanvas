@@ -326,16 +326,20 @@ impl Canvas {
         document.artwork.effects.get_mut(effect_handle).unwrap().values[color_index] =
             layer_core::EffectValue::Color(layer_core::color::RgbColor::from_linear(color.space, backdrop).unwrap());
         prepare(&mut document);
-        let primary = document.working.occurrence.unwrap();
-        let (producer, consumer) = input_queue(16_384);
         let view = ViewState {
             width_px: extent[0],
             height_px: extent[1],
             document_to_surface: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
-            };
-        let backend = WgpuRasterizer::new_native_headless(color).map_err(|e| e.to_string())?;
+        };
+        Self::opened(document, view, ViewTransform::IDENTITY)
+    }
+
+    fn opened(document: Document, view: ViewState, transform: ViewTransform) -> Result<Self, String> {
+        let primary = document.working.occurrence.ok_or("the drawing has no working layer")?;
+        let (producer, consumer) = input_queue(16_384);
+        let backend = WgpuRasterizer::new_native_headless(document.composition().color).map_err(|e| e.to_string())?;
         let mut engine =
-            CanvasEngine::new(backend, document, consumer, view, ViewTransform::IDENTITY)
+            CanvasEngine::new(backend, document, consumer, view, transform)
                 .map_err(|e| e.to_string())?;
         engine
             .set_instant_feedback(InstantFeedbackConfig {
