@@ -1,7 +1,7 @@
 use layer_core::authored::vector::{Cap, FillRule, Join, PaintEntry, PathGeometry, PathItem, Stroke, VectorObject};
 use layer_core::authored::{OccurrenceContent, OccurrenceHandle, SceneIndex, SceneScope, SceneSnapshot, SceneView};
 use layer_core::color::{RgbColor, RgbSpace};
-use layer_core::{EffectKind, ImageResolution, LayerBlend, ResolutionUnit};
+use layer_core::{BlendSpace, EffectKind, ImageResolution, LayerBlend, ResolutionUnit};
 use layer_render_wgpu::snapshot::SnapshotRenderer;
 use layer_ui::{ExportBackground, ExportRecipe};
 use std::fmt::Write as _;
@@ -46,17 +46,17 @@ fn srgb_hex_alpha(color: RgbColor) -> Option<(String, f64)> {
     Some((format!("#{:02x}{:02x}{:02x}", byte(r), byte(g), byte(b)), f64::from(a.clamp(0., 1.))))
 }
 
-fn css_blend_mode(blend: LayerBlend) -> Option<&'static str> {
+fn css_blend_mode(blend: LayerBlend, space: BlendSpace) -> Option<&'static str> {
     match blend {
+        LayerBlend::Darken => Some("darken"),
+        LayerBlend::Lighten => Some("lighten"),
+        _ if space == BlendSpace::Linear => None,
         LayerBlend::Multiply => Some("multiply"),
         LayerBlend::Screen => Some("screen"),
         LayerBlend::Overlay => Some("overlay"),
-        LayerBlend::Darken => Some("darken"),
-        LayerBlend::Lighten => Some("lighten"),
         LayerBlend::ColorDodge => Some("color-dodge"),
         LayerBlend::ColorBurn => Some("color-burn"),
         LayerBlend::HardLight => Some("hard-light"),
-        LayerBlend::SoftLight => Some("soft-light"),
         LayerBlend::Difference => Some("difference"),
         LayerBlend::Exclusion => Some("exclusion"),
         LayerBlend::Hue => Some("hue"),
@@ -249,7 +249,7 @@ fn emit_path_item(out: &mut String, item: &PathItem) {
     }
 }
 
-fn emit_vector_layer(out: &mut String, vector: &VectorObject, offset: [f64; 2], opacity: f32, blend: LayerBlend) {
+fn emit_vector_layer(out: &mut String, vector: &VectorObject, offset: [f64; 2], opacity: f32, blend: Option<&str>) {
     out.push_str("<g");
     if offset[0].abs() > 1e-4 || offset[1].abs() > 1e-4 {
         let _ = write!(out, " transform=\"translate({},{})\"", fmt_num(offset[0]), fmt_num(offset[1]));
@@ -257,7 +257,7 @@ fn emit_vector_layer(out: &mut String, vector: &VectorObject, offset: [f64; 2], 
     if opacity < 0.9999 {
         let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
     }
-    if let Some(mode) = css_blend_mode(blend) {
+    if let Some(mode) = blend {
         let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
     }
     out.push_str(">\n");
@@ -295,7 +295,7 @@ fn emit_raster_image(
     neutralize: Option<OccurrenceHandle>,
     extents: [[u32; 2]; 2],
     opacity: f32,
-    blend: LayerBlend,
+    blend: Option<&str>,
 ) -> Result<(), String> {
     let [doc_extent, out_extent] = extents;
     let base = renderer.scene();
@@ -320,7 +320,7 @@ fn emit_raster_image(
     if opacity < 0.9999 {
         let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(opacity)));
     }
-    if let Some(mode) = css_blend_mode(blend) {
+    if let Some(mode) = blend {
         let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
     }
     let _ = writeln!(out, " href=\"data:image/png;base64,{encoded}\"/>");
@@ -337,7 +337,10 @@ fn needs_backdrop(scene: SceneView<'_>, h: OccurrenceHandle) -> bool {
     let standalone_adjustment = scene.attachment_target(h).is_none()
         && scene.effect(h).is_some_and(|e| e.program.kind == EffectKind::Adjustment);
     standalone_adjustment
-        || scene.occurrence(h).is_some_and(|o| matches!(o.blend, LayerBlend::DarkerColor | LayerBlend::LighterColor))
+        || scene.occurrence(h).is_some_and(|o| {
+            !matches!(o.blend, LayerBlend::Normal | LayerBlend::PassThrough)
+                && css_blend_mode(o.blend, scene.composition().blend).is_none()
+        })
 }
 
 fn emit_stack(
@@ -364,7 +367,7 @@ fn emit_stack(
         for &h in &entries[..=last] {
             collect_subtree_members(scene, h, &mut members);
         }
-        emit_raster_image(out, renderer, members, None, [doc_extent, out_extent], 1.0, LayerBlend::Normal)?;
+        emit_raster_image(out, renderer, members, None, [doc_extent, out_extent], 1.0, None)?;
         last + 1
     } else {
         0
@@ -373,13 +376,14 @@ fn emit_stack(
     for &h in &entries[start..] {
         let Some(occ) = scene.occurrence(h) else { continue };
         let modifiers = has_visible_modifiers(scene, h);
+        let css_blend = css_blend_mode(occ.blend, scene.composition().blend);
         match occ.content {
             OccurrenceContent::Paint(ph)
                 if !modifiers
                     && scene.artwork().paint.get(ph).is_some_and(|p| p.base.is_none() && p.operations.is_empty() && p.raster.is_empty()) => {}
             OccurrenceContent::Vector(vh) if !modifiers => {
                 if let Some(vector) = scene.artwork().vectors.get(vh) {
-                    emit_vector_layer(out, vector, scene.occurrence_offset64(h), occ.opacity, occ.blend);
+                    emit_vector_layer(out, vector, scene.occurrence_offset64(h), occ.opacity, css_blend);
                 }
             }
             OccurrenceContent::Stack(_) if !modifiers && !(occ.blend == LayerBlend::PassThrough && occ.opacity < 0.9999) => {
@@ -387,7 +391,7 @@ fn emit_stack(
                 emit_stack(&mut inner, renderer, scene, Some(h), doc_extent, out_extent)?;
                 if !inner.is_empty() {
                     let mut styles = Vec::new();
-                    if let Some(mode) = css_blend_mode(occ.blend) {
+                    if let Some(mode) = css_blend {
                         styles.push(format!("mix-blend-mode:{mode}"));
                     }
                     if occ.blend != LayerBlend::PassThrough {
@@ -415,7 +419,7 @@ fn emit_stack(
                     if occ.opacity < 0.9999 {
                         let _ = write!(out, " opacity=\"{}\"", fmt_opacity(f64::from(occ.opacity)));
                     }
-                    if let Some(mode) = css_blend_mode(occ.blend) {
+                    if let Some(mode) = css_blend {
                         let _ = write!(out, " style=\"mix-blend-mode:{mode}\"");
                     }
                     out.push_str("/>\n");
@@ -426,11 +430,7 @@ fn emit_stack(
                 let mut members = Vec::new();
                 collect_subtree_members(scene, h, &mut members);
                 let bake_opacity = matches!(occ.content, OccurrenceContent::Stack(_)) && occ.blend == LayerBlend::PassThrough;
-                let (neutralize, opacity, blend) = if bake_opacity {
-                    (None, 1.0, LayerBlend::Normal)
-                } else {
-                    (Some(h), occ.opacity, occ.blend)
-                };
+                let (neutralize, opacity, blend) = if bake_opacity { (None, 1.0, None) } else { (Some(h), occ.opacity, css_blend) };
                 emit_raster_image(out, renderer, members, neutralize, [doc_extent, out_extent], opacity, blend)?;
             }
         }
@@ -546,9 +546,23 @@ mod tests {
                             let paint = PixmapPaint {
                                 opacity: sub.opacity().get(),
                                 blend_mode: match sub.blend_mode() {
+                                    usvg::BlendMode::Normal => BlendMode::SourceOver,
                                     usvg::BlendMode::Multiply => BlendMode::Multiply,
                                     usvg::BlendMode::Screen => BlendMode::Screen,
-                                    _ => BlendMode::SourceOver,
+                                    usvg::BlendMode::Overlay => BlendMode::Overlay,
+                                    usvg::BlendMode::Darken => BlendMode::Darken,
+                                    usvg::BlendMode::Lighten => BlendMode::Lighten,
+                                    usvg::BlendMode::ColorDodge => BlendMode::ColorDodge,
+                                    usvg::BlendMode::ColorBurn => BlendMode::ColorBurn,
+                                    usvg::BlendMode::HardLight => BlendMode::HardLight,
+                                    usvg::BlendMode::SoftLight => BlendMode::SoftLight,
+                                    usvg::BlendMode::Difference => BlendMode::Difference,
+                                    usvg::BlendMode::Exclusion => BlendMode::Exclusion,
+                                    usvg::BlendMode::Hue => BlendMode::Hue,
+                                    usvg::BlendMode::Saturation => BlendMode::Saturation,
+                                    usvg::BlendMode::Color => BlendMode::Color,
+                                    usvg::BlendMode::Luminosity => BlendMode::Luminosity,
+                                    usvg::BlendMode::PlusLighter => BlendMode::Plus,
                                 },
                                 quality: resvg::tiny_skia::FilterQuality::Nearest,
                             };
@@ -579,7 +593,7 @@ mod tests {
         pixmap
     }
 
-    fn solid_source(extent: [u32; 2], rgba: [u8; 4]) -> layer_core::color::source::SourceImage {
+    fn banded_source(extent: [u32; 2], bands: &[[u8; 4]]) -> layer_core::color::source::SourceImage {
         let interpretation = layer_core::color::source::SourceInterpretation {
             channels: layer_core::color::source::SourceChannels::Rgba,
             depth: layer_core::color::SampleDepth::U8,
@@ -587,43 +601,65 @@ mod tests {
             profile_assumed: false,
         };
         let mut builder = layer_core::color::source::SourceBuilder::new(extent, interpretation, 1 << 20).unwrap();
-        let row: Vec<u8> = rgba.repeat(extent[0] as usize);
+        let row: Vec<u8> = (0..extent[0] as usize).flat_map(|x| bands[x * bands.len() / extent[0] as usize]).collect();
         for _ in 0..extent[1] {
             builder.push_row(&row).unwrap();
         }
         builder.finish().unwrap()
     }
 
-    fn export_svg(host: &mut NativeHost) -> String {
+    fn export<const N: usize>(host: &mut NativeHost, recipes: [ExportRecipe; N]) -> [Vec<u8>; N] {
         host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
         let request = host.session.state().requests.last().unwrap().id;
         let mut task = ExportTask::capture(&host.session, request, "Art.capy", RgbSpace::Srgb).unwrap();
-        task.configure(ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe).unwrap();
-        let mut svg_bytes = Cursor::new(Vec::new());
-        task.write(&mut svg_bytes, Default::default()).unwrap();
-        String::from_utf8(svg_bytes.into_inner()).unwrap()
+        let written = recipes.map(|recipe| {
+            task.configure(recipe).unwrap();
+            let mut bytes = Cursor::new(Vec::new());
+            task.write(&mut bytes, Default::default()).unwrap();
+            bytes.into_inner()
+        });
+        host.session.complete_document_request(request, Ok(false)).unwrap();
+        written
+    }
+
+    fn svg_recipe() -> ExportRecipe {
+        ExportRecipe::web_share().draft_canonical(ExportDraftAction::Format(ExportFormat::Svg)).recipe
+    }
+
+    fn export_svg(host: &mut NativeHost) -> String {
+        let [svg] = export(host, [svg_recipe()]);
+        String::from_utf8(svg).unwrap()
     }
 
     #[test]
-    fn svg_export_composites_darker_and_lighter_color_layers_with_their_backdrop() {
-        for (below, above, blend) in [(0, 255, LayerBlend::DarkerColor), (255, 0, LayerBlend::LighterColor)] {
-            let document = Document::new(
+    fn svg_export_matches_the_render_for_every_blend_mode_in_both_blend_spaces() {
+        let mut failures = Vec::new();
+        for space in BlendSpace::ALL {
+            let mut document = Document::new(
                 layer_core::authored::PortableId::random(),
                 32,
                 32,
                 DocumentNames { paint: "Layer 1".into(), paper: "Paper".into() },
             );
+            crate::test_support::composition_mut(&mut document).blend = space;
             let gpu = WgpuRasterizer::new_native_headless(document.composition().color).unwrap();
             let mut host = NativeHost::new(layer_ui::Platform::Mac).unwrap();
             *host.session = UiSession::new(Renderer(Some(gpu.into())), document, [32, 32], layer_ui::Platform::Mac).unwrap();
-            host.session.import_layer_source("Below", solid_source([32, 32], [below, below, below, 255])).unwrap();
-            host.session.import_layer_source("Above", solid_source([32, 32], [above, above, above, 255])).unwrap();
-            let above_id = host.session.state().layers.iter().find(|l| l.label == "Above").unwrap().id;
-            host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: above_id, value: blend as u32 } }).unwrap();
-            let svg = export_svg(&mut host);
-            let pixel = render_svg(&svg, 32, 32).pixel(16, 16).unwrap();
-            assert_eq!([pixel.red(), pixel.green(), pixel.blue()], [below; 3], "{blend:?}:\n{svg}");
+            host.session.import_layer_source("Below", banded_source([32, 32], &[[8, 140, 200, 255], [120, 140, 200, 255]])).unwrap();
+            host.session.import_layer_source("Above", banded_source([32, 32], &[[255, 90, 60, 255], [20, 60, 30, 255]])).unwrap();
+            let above = host.session.state().layers.iter().find(|l| l.label == "Above").unwrap().id;
+            for blend in LayerBlend::ALL.into_iter().filter(|&b| b != LayerBlend::PassThrough) {
+                host.session.dispatch(UiAction::Layer { action: LayerAction::Blend { id: above, value: blend as u32 } }).unwrap();
+                let [svg, png] = export(&mut host, [svg_recipe(), ExportRecipe::web_share()]);
+                let svg = render_svg(&String::from_utf8(svg).unwrap(), 32, 32);
+                let render = resvg::tiny_skia::Pixmap::decode_png(&png).unwrap();
+                let [svg, render] = [&svg, &render].map(|p| [8, 24].map(|x| p.pixel(x, 16).map(|c| [c.red(), c.green(), c.blue()]).unwrap()));
+                if svg.as_flattened().iter().zip(render.as_flattened()).any(|(a, b)| a.abs_diff(*b) > 3) {
+                    failures.push(format!("{space:?} {blend:?}: SVG {svg:?}, render {render:?}"));
+                }
+            }
         }
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
     }
 
     #[test]
@@ -731,7 +767,7 @@ mod tests {
         let masked_token = layer_id(&host, "Masked");
         host.session.dispatch(UiAction::Layer { action: LayerAction::AddMask { id: masked_token, replace: false } }).unwrap();
 
-        host.session.import_layer_source("Painted", solid_source([32, 24], [40, 120, 220, 255])).unwrap();
+        host.session.import_layer_source("Painted", banded_source([32, 24], &[[40, 120, 220, 255]])).unwrap();
 
         host.session.dispatch(UiAction::Invoke { command: CommandId::ExportDocument }).unwrap();
         let request = host.session.state().requests.last().unwrap().id;
