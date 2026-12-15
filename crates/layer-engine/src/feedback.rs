@@ -32,7 +32,7 @@ const MINIMUM_PREDICTION_SPEED: f32 = 12.0;
 
 /// Runtime-tunable instant-feedback policy. This is interaction state, not part
 /// of a brush preset or persisted stroke.
-#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InstantFeedbackConfig {
     pub enabled: bool,
     pub use_platform_prediction: bool,

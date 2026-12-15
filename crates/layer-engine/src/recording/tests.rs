@@ -97,6 +97,7 @@ fn idle_timeout_and_size_limit_finish_valid_interrupted_contacts() {
                 config: Default::default(),
                 transform: [1., 0., 0., 1., 0., 0.],
             },
+            String::new,
         );
         recorder.event(Event::Sample(Sample(0, 1., 2., 0.7, 0., 0., 0.)));
         if reason == StopReason::Duration {
@@ -169,6 +170,7 @@ fn empty_and_queryless_recordings_replay_without_nan() {
                     config: Default::default(),
                     transform: [1., 0., 0., 1., 0., 0.],
                 },
+                String::new,
             );
             r.event(Event::Sample(Sample(0, 0., 0., 0.5, 0., 0., 0.)));
         }
@@ -212,4 +214,34 @@ fn fixed_tablet_recordings_preserve_linear_calibration_and_raw_input_counts() {
         }
         assert_eq!(raw,count);
     }
+}
+
+#[test]
+fn version_five_keeps_the_starting_picture_ahead_of_contacts_and_their_settings() {
+    let mut recorder = Recorder::default();
+    recorder.picture(vec![1; 3]);
+    recorder.start("test").unwrap();
+    let package: Vec<u8> = (0..PICTURE_CHUNK_BYTES * 2 + 5).map(|i| (i % 253) as u8).collect();
+    let budget = recorder.status().bytes;
+    recorder.picture(package.clone());
+    assert_eq!(recorder.status().bytes, budget, "the picture is outside the pen input budget");
+    let policy = Policy { config: Default::default(), transform: [1., 0., 0., 1., 0., 0.] };
+    recorder.begin(100, policy, || r#"{"stroke":7}"#.into());
+    recorder.event(Event::Sample(Sample(0, 1., 2., 0.7, 0., 0., 0.)));
+    recorder.end(false);
+    recorder.stop(StopReason::Manual);
+    let bytes = recorder.bytes().unwrap();
+    assert_eq!(&bytes[..8], b"CAPYPEN5");
+    let records = read(bytes.as_slice()).unwrap();
+    let Record::Metadata(metadata) = &records[0] else { panic!("metadata comes first") };
+    assert_eq!(serde_json::from_str::<serde_json::Value>(metadata).unwrap()["version"], 5);
+    let chunks: Vec<_> = records[1..4].iter().map(|record| match record { Record::Picture(chunk) => chunk.as_slice(), other => panic!("{other:?}") }).collect();
+    assert_eq!(chunks.concat(), package);
+    assert!(matches!(records[4], Record::Begin { id: 1, timestamp_ns: 100, .. }));
+    assert!(matches!(&records[5], Record::Contact(contact) if contact == r#"{"stroke":7}"#));
+    assert!(matches!(records.last(), Some(Record::Footer { records: count, .. }) if *count == records.len() as u64 - 1));
+    recorder.saved();
+    recorder.start("test").unwrap();
+    recorder.stop(StopReason::Manual);
+    assert!(!read(recorder.bytes().unwrap().as_slice()).unwrap().iter().any(|record| matches!(record, Record::Picture(_))));
 }

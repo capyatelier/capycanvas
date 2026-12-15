@@ -10,11 +10,15 @@ use std::sync::{
 use web_time::Instant;
 
 mod schema;
-pub use schema::{Event, Policy, Sample};
+pub use schema::{Contact, ContactTarget, Event, Policy, Sample};
 
 pub const MAX_DURATION_SECS: u64 = 600;
 pub const MAX_BYTES: usize = 32 * 1024 * 1024;
-pub const MAGIC: &[u8; 8] = b"CAPYPEN4";
+pub const MAX_PICTURE_BYTES: usize = 1 << 30;
+pub const PICTURE_CHUNK_BYTES: usize = 60 * 1024;
+const MAX_RECORD_BYTES: usize = 64 * 1024;
+pub const MAGIC: &[u8; 8] = b"CAPYPEN5";
+const PEN_ONLY_MAGIC: &[u8; 8] = b"CAPYPEN4";
 
 /// Parked drawings share their window's recorder. Disabled capture needs only
 /// an atomic load, with no locking, allocation, clock reads or serialization.
@@ -47,8 +51,8 @@ impl Recording {
     pub fn raw(&self, event: PenEvent, transform: ViewTransform, pressure: PressureCurve) {
         self.record(|r| r.raw(event, transform, pressure));
     }
-    pub fn begin(&self, timestamp_ns: u64, policy: Policy) {
-        self.record(|r| r.begin(timestamp_ns, policy));
+    pub fn begin(&self, timestamp_ns: u64, policy: Policy, contact: impl FnOnce() -> String) {
+        self.record(|r| r.begin(timestamp_ns, policy, contact));
     }
     pub fn event(&self, event: Event) {
         self.record(|r| r.event(event));
@@ -64,7 +68,7 @@ impl Recording {
     }
 }
 
-/// Append-only schema. Variant order and field order are part of version 4.
+/// Append-only schema. Variant order and field order are part of versions 4 and 5.
 /// All clocks are monotonic, never wall time. Raw timestamps retain host units
 /// converted to ns; delivery_ns is relative to the start of the recording.
 #[derive(Debug, Serialize, Deserialize)]
@@ -91,6 +95,8 @@ pub enum Record {
         duration_ns: u64,
         reason: StopReason,
     },
+    Contact(String),
+    Picture(Vec<u8>),
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq)]
@@ -140,6 +146,7 @@ pub struct Recorder {
     duration_ns: u64,
     records: u64,
     raw_events: u64,
+    picture: Option<Vec<u8>>,
     estimated_pressure: std::collections::BTreeMap<(u64,u64),PressureCurve>,
     contacts: u64,
     contact_start: Option<u64>,
@@ -164,14 +171,16 @@ pub fn write_record(out: &mut Vec<u8>, record: &Record) {
 pub fn read(mut input: impl Read) -> io::Result<Vec<Record>> {
     let mut magic = [0; 8];
     input.read_exact(&mut magic)?;
-    if &magic != MAGIC {
-        return Err(invalid("unsupported stroke recording version"));
-    }
+    let limit = match &magic {
+        PEN_ONLY_MAGIC => MAX_BYTES + 4096,
+        MAGIC => MAX_BYTES + 4096 + MAX_PICTURE_BYTES + MAX_PICTURE_BYTES.div_ceil(PICTURE_CHUNK_BYTES) * 16,
+        _ => return Err(invalid("unsupported stroke recording version")),
+    };
     let mut decoded = Vec::new();
     flate2::read::GzDecoder::new(input)
-        .take((MAX_BYTES + 4097) as u64)
+        .take(limit as u64 + 1)
         .read_to_end(&mut decoded)?;
-    if decoded.len() > MAX_BYTES + 4096 {
+    if decoded.len() > limit {
         return Err(invalid("stroke recording exceeds size limit"));
     }
     let mut remaining = decoded.as_slice();
@@ -182,7 +191,7 @@ pub fn read(mut input: impl Read) -> io::Result<Vec<Record>> {
         }
         let len = u32::from_le_bytes(remaining[..4].try_into().unwrap()) as usize;
         remaining = &remaining[4..];
-        if len > remaining.len() || len > 64 * 1024 {
+        if len > remaining.len() || len > MAX_RECORD_BYTES {
             return Err(invalid("invalid record length"));
         }
         let (record, used): (Record, usize) = bincode::serde::decode_from_slice(
@@ -230,7 +239,7 @@ impl Recorder {
         self.data = Vec::with_capacity(MAX_BYTES);
         self.started = Some(Instant::now());
         self.active.store(true, Ordering::Relaxed);
-        self.append(Record::Metadata(serde_json::json!({"format":"capy-pen-recording", "version":4, "platform":platform, "raw_input":true, "max_duration_seconds":MAX_DURATION_SECS}).to_string()));
+        self.append(Record::Metadata(serde_json::json!({"format":"capy-pen-recording", "version":5, "platform":platform, "raw_input":true, "max_duration_seconds":MAX_DURATION_SECS}).to_string()));
         Ok(())
     }
     fn append(&mut self, record: Record) {
@@ -271,7 +280,7 @@ impl Recorder {
         });
         self.raw_events += 1;
     }
-    pub fn begin(&mut self, timestamp_ns: u64, policy: Policy) {
+    pub fn begin(&mut self, timestamp_ns: u64, policy: Policy, contact: impl FnOnce() -> String) {
         if !self.live() {
             return;
         }
@@ -284,6 +293,12 @@ impl Recorder {
             timestamp_ns,
             policy,
         });
+        self.append(Record::Contact(contact()));
+    }
+    pub fn picture(&mut self, package: Vec<u8>) {
+        if package.len() <= MAX_PICTURE_BYTES && (self.started.is_some() || self.reason.is_some()) {
+            self.picture = Some(package);
+        }
     }
     pub fn event(&mut self, event: Event) {
         if self.live() && self.contact_start.is_some() {
@@ -331,14 +346,6 @@ impl Recorder {
                 interrupted: true,
             });
         }
-        write_record(
-            &mut self.data,
-            &Record::Footer {
-                records: self.records,
-                duration_ns: self.duration_ns,
-                reason,
-            },
-        );
         self.reason = Some(reason);
     }
     pub fn time_remaining(&mut self) -> Option<std::time::Duration> {
@@ -369,16 +376,24 @@ impl Recorder {
     }
     /// Retained until successful delivery; cancelling a chooser never loses data.
     pub fn snapshot(&self) -> io::Result<Vec<u8>> {
-        if self.reason.is_none() {
+        let Some(reason) = self.reason else {
             return Err(invalid("stop recording before export"));
+        };
+        let metadata = 4 + u32::from_le_bytes(self.data[..4].try_into().unwrap()) as usize;
+        let picture = self.picture.as_deref().unwrap_or_default();
+        let mut stream = Vec::with_capacity(self.data.len() + picture.len() + picture.len().div_ceil(PICTURE_CHUNK_BYTES) * 16 + 64);
+        stream.extend_from_slice(&self.data[..metadata]);
+        let mut records = self.records;
+        for chunk in picture.chunks(PICTURE_CHUNK_BYTES) {
+            write_record(&mut stream, &Record::Picture(chunk.to_vec()));
+            records += 1;
         }
-        Ok(self.data.clone())
+        stream.extend_from_slice(&self.data[metadata..]);
+        write_record(&mut stream, &Record::Footer { records, duration_ns: self.duration_ns, reason });
+        Ok(stream)
     }
     pub fn bytes(&self) -> io::Result<Vec<u8>> {
-        if self.reason.is_none() {
-            return Err(invalid("stop recording before export"));
-        }
-        compress(&self.data)
+        compress(&self.snapshot()?)
     }
     pub fn saved(&mut self) {
         if self.reason.is_some() {

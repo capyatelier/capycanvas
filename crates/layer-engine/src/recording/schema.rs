@@ -1,6 +1,66 @@
-use crate::{InstantFeedbackConfig, SampleFlags, ToolKind};
-use layer_core::{Point, StrokePoint};
+use crate::{InstantFeedbackConfig, PressureCurve, SampleFlags, TiltCurve, ToolKind};
+use layer_core::{Artwork, BrushSnapshot, CloneSource, Point, PortableId, RetouchSource, SourceTarget, StrokePoint, StrokeTool, WorkingState, color::RgbColor};
 use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Contact {
+    pub stroke: u64,
+    pub tool: StrokeTool,
+    pub brush: BrushSnapshot,
+    pub preset: Option<u32>,
+    pub pressure: PressureCurve,
+    pub tilt: TiltCurve,
+    pub feedback: InstantFeedbackConfig,
+    pub ruler_snapping: Option<f32>,
+    pub retouch: Option<RetouchSource>,
+    pub clone_source: CloneSource,
+    pub paint_color: Option<RgbColor>,
+    pub layer: Option<PortableId>,
+    pub target: Option<ContactTarget>,
+    pub selected_layers: Vec<PortableId>,
+    pub selection: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContactTarget {
+    Paint(PortableId),
+    Coverage(PortableId),
+    Selection(PortableId),
+}
+
+impl ContactTarget {
+    pub fn of(artwork: &Artwork, target: SourceTarget) -> Option<Self> {
+        match target {
+            SourceTarget::Paint(handle) => artwork.paint.id(handle).map(Self::Paint),
+            SourceTarget::Coverage(handle) => artwork.coverage.id(handle).map(Self::Coverage),
+            SourceTarget::Selection(handle) => artwork.selections.id(handle).map(Self::Selection),
+        }
+    }
+
+    pub fn id(self) -> PortableId {
+        match self { Self::Paint(id) | Self::Coverage(id) | Self::Selection(id) => id }
+    }
+
+    pub fn resolve(self, artwork: &Artwork) -> Option<SourceTarget> {
+        match self {
+            Self::Paint(id) => artwork.paint.resolve(id).map(SourceTarget::Paint),
+            Self::Coverage(id) => artwork.coverage.resolve(id).map(SourceTarget::Coverage),
+            Self::Selection(id) => artwork.selections.resolve(id).map(SourceTarget::Selection),
+        }
+    }
+}
+
+impl Contact {
+    pub fn working(&self, artwork: &Artwork, mut working: WorkingState) -> Result<WorkingState, PortableId> {
+        let layer = |id: PortableId| artwork.occurrences.resolve(id).ok_or(id);
+        working.occurrence = self.layer.map(layer).transpose()?;
+        working.target = self.target.map(|target| target.resolve(artwork).ok_or(target.id())).transpose()?;
+        working.layer_selection = self.selected_layers.iter().copied().map(layer).collect::<Result<_, _>>()?;
+        Ok(working)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Policy {

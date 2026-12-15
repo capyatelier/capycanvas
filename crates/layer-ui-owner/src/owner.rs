@@ -4335,7 +4335,12 @@ impl OwnerLoopState {
             }
             OwnerMsg::StrokeRecording => {
                 let now = self.rt.now_ns();
-                let result = self.rt.recording.click(self.rt.session.engine().recording.clone(), now, &self.rt.localization);
+                let session = &self.rt.session;
+                let picture = || {
+                    let package = requests::PackageCapture::new(session, session.capture_artwork()?)?;
+                    Ok(move || async move { package.encode(&AtomicBool::new(false)).await.map(|(bytes, _)| bytes) })
+                };
+                let result = self.rt.recording.click(session.engine().recording.clone(), picture, now, &self.rt.localization);
                 self.rt.publish_recording(result);
             }
             OwnerMsg::StrokeRecordingStaged(staged) => {
@@ -7823,6 +7828,27 @@ mod tests {
         assert!(!owner.runtime().waiting_for_worker, "the release that frees a slot resumes the owner");
     }
 
+    type Packaged = std::future::Ready<Result<Vec<u8>, String>>;
+
+    fn blank_picture() -> Result<fn() -> Packaged, String> { Ok(|| std::future::ready(Ok(Vec::new()))) }
+
+    #[test]
+    fn a_stroke_recording_starts_only_with_its_starting_picture() {
+        use crate::stroke_recording::RecordingWork;
+        use layer_engine::recording::{Recording, RecordingPhase};
+        struct Waker;
+        impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let loc = Localizer::shared(UiLanguage::English);
+        let (owner, _messages) = owner_channel(Arc::new(Waker));
+        let mut button = RecordingWork::new(owner, Arc::new(ctk_headless::HeadlessServices::default()), crate::test_job_lane());
+        let recording = Recording::default();
+        let refused = button.click(recording.clone(), || Err::<fn() -> Packaged, _>("Finish the canvas operation first".to_string()), 0, &loc);
+        assert_eq!(refused, Err("Finish the canvas operation first".to_string()));
+        assert_eq!(recording.lock().unwrap().phase(), RecordingPhase::Idle, "nothing records without the picture it starts from");
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+        assert_eq!(recording.lock().unwrap().phase(), RecordingPhase::Recording);
+    }
+
     #[test]
     fn stroke_recording_save_is_single_flight_keeps_its_origin_and_retries_after_cancel_and_write_failure() {
         use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
@@ -7853,7 +7879,7 @@ mod tests {
         session.frame(0, 0).unwrap();
         let origin = session.engine().recording.clone();
         let other = Recording::default();
-        let trigger = |button: &mut RecordingWork, current: &Recording| button.click(current.clone(), 0, &loc).unwrap();
+        let trigger = |button: &mut RecordingWork, current: &Recording| button.click(current.clone(), blank_picture, 0, &loc).unwrap();
         trigger(&mut button, &origin);
         assert_eq!(button.view().phase, RecordingPhase::Recording);
         assert!(button.deadline().is_some());
@@ -7939,8 +7965,8 @@ mod tests {
             chooser.answer(FileChoice::Selected(vec![FileHandle::new(Shared(written.clone()))]));
             let mut button = RecordingWork::new(owner, Arc::new(chooser.clone()), crate::test_job_lane());
             let recording = Recording::default();
-            button.click(recording.clone(), 0, &loc).unwrap();
-            button.click(recording.clone(), 0, &loc).unwrap();
+            button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+            button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
             if empties {
                 let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
                 assert!(chooser.chooser_requests().is_empty(), "the recording is ready before the picker empties the file");
@@ -7957,6 +7983,40 @@ mod tests {
     }
 
     #[test]
+    fn a_stroke_recording_saves_after_the_picture_it_started_with() {
+        use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
+        use ctk_runtime::services::*;
+        use layer_engine::recording::{Record, Recording, PICTURE_CHUNK_BYTES};
+        struct Waker;
+        impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let loc = Localizer::shared(UiLanguage::English);
+        let (owner, messages) = owner_channel(Arc::new(Waker));
+        let chooser = ctk_headless::HeadlessServices::default();
+        let dir = std::env::temp_dir().join(format!("capy-recording-{}", layer_core::PortableId::random()));
+        std::fs::create_dir(&dir).unwrap();
+        let file = dir.join("picture.capystrokes");
+        chooser.answer(FileChoice::Selected(vec![FileHandle::local(&file)]));
+        let mut button = RecordingWork::new(owner, Arc::new(chooser), crate::test_job_lane());
+        let recording = Recording::default();
+        let package: Vec<u8> = (0..PICTURE_CHUNK_BYTES * 2 + 7).map(|i| (i % 251) as u8).collect();
+        let (release, gate) = mpsc::channel::<()>();
+        let painted = package.clone();
+        button.click(recording.clone(), || Ok(move || async move { gate.recv().unwrap(); Ok(painted) }), 0, &loc).unwrap();
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+        assert!(messages.recv_timeout(Duration::from_millis(200)).is_err(), "the save waits for the picture");
+        release.send(()).unwrap();
+        let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
+        assert_eq!(result, Ok(RecordingDelivery::Saved));
+        let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
+        let chunks: Vec<_> = records.iter().filter_map(|record| match record { Record::Picture(chunk) => Some(chunk.len()), _ => None }).collect();
+        assert_eq!(chunks, [PICTURE_CHUNK_BYTES, PICTURE_CHUNK_BYTES, 7]);
+        assert!(matches!(records[1], Record::Picture(_)), "the picture follows the metadata");
+        let saved: Vec<u8> = records.iter().filter_map(|record| match record { Record::Picture(chunk) => Some(chunk.as_slice()), _ => None }).flatten().copied().collect();
+        assert_eq!(saved, package);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn stroke_recordings_wait_for_a_click_when_the_saved_bytes_outlast_the_gesture() {
         use crate::stroke_recording::RecordingWork;
         use ctk_runtime::services::*;
@@ -7969,15 +8029,15 @@ mod tests {
         chooser.set_capabilities(ServiceCapabilities { save_picker_empties_file: true, ..Default::default() });
         let mut button = RecordingWork::new(owner, Arc::new(chooser.clone()), crate::test_job_lane());
         let recording = Recording::default();
-        button.click(recording.clone(), 0, &loc).unwrap();
-        button.click(recording.clone(), 0, &loc).unwrap();
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
         let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
         chooser.set_user_activation(false);
         button.staged(staged, &loc).unwrap();
         assert!(chooser.chooser_requests().is_empty());
         assert_eq!(button.view(), layer_ui::snapshot::RecordingButton { phase: RecordingPhase::Ready, saving: false });
         chooser.set_user_activation(true);
-        button.click(recording.clone(), 0, &loc).unwrap();
+        button.click(recording.clone(), blank_picture, 0, &loc).unwrap();
         let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
         button.staged(staged, &loc).unwrap();
         assert_eq!(chooser.chooser_requests().len(), 1, "the Save button opens the picker with the gesture it brings");

@@ -2344,6 +2344,30 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
         })
     }
 
+    fn recorded_contact(&self, stroke: StrokeId) -> String {
+        let settings = &self.settings;
+        let document = self.document();
+        let working = &document.working;
+        let artwork = &document.artwork;
+        serde_json::to_string(&crate::recording::Contact {
+            stroke: stroke.0,
+            tool: settings.tool,
+            brush: settings.brush.clone(),
+            preset: settings.live_contact.map(|contact| contact.preset_id),
+            pressure: settings.pressure.clone(),
+            tilt: settings.tilt.clone(),
+            feedback: settings.instant_feedback,
+            ruler_snapping: settings.ruler_snapping,
+            retouch: settings.retouch,
+            clone_source: settings.clone_source,
+            paint_color: settings.paint_color,
+            layer: working.occurrence.and_then(|layer| artwork.occurrences.id(layer)),
+            target: working.target.and_then(|target| crate::recording::ContactTarget::of(artwork, target)),
+            selected_layers: working.layer_selection.iter().filter_map(|&layer| artwork.occurrences.id(layer)).collect(),
+            selection: working.selection.is_some(),
+        }).expect("contact settings serialize")
+    }
+
     pub fn record_raw_input(&mut self, event: PenEvent, transform: ViewTransform) {
         let transform = self
             .transforms
@@ -4520,6 +4544,7 @@ impl<B: CanvasRenderer> CanvasEngine<B> {
                         config: feedback,
                         transform: self.view.document_to_surface,
                     },
+                    || self.recorded_contact(id),
                 );
                 if feedback.enabled {
                     self.recording.observe(event);

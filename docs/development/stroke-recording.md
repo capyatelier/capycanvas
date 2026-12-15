@@ -1,16 +1,26 @@
 # Stroke recording and prediction datasets
 
 Open **Diagnostics → Start stroke recording**, draw normally, then choose
-**Stop stroke recording**. Linux, Android, Windows, macOS and iPadOS open the system save
-dialog. Web uses
-the system file picker when available, with a system share sheet or download UI
-as the fallback. Cancelling or failing a save retains the recording;
-the button becomes **Save stroke recording**. Recording stops automatically at
-ten minutes or the 32 MiB capture budget, including when Diagnostics is hidden.
-An automatic web stop offers a Save button because browser file pickers require
-a user gesture. Recordings remain in memory until saved or the window is closed.
-The recording button uses the standard flat 26-unit panel control style in docks,
-floating panels and drawers on every platform, including its Stop and Save states.
+**Stop stroke recording** and pick where to save the `.capystrokes` file.
+Recording also stops by itself at ten minutes or the 32 MiB pen input budget,
+including when Diagnostics is hidden, and the save dialog opens. Every host
+saves through the shared owner: it opens the platform's save dialog or picker,
+writes local paths atomically and hands the bytes to files without one, such as
+Android documents and browser file handles. Browsers without a save picker
+download the file. Where the save picker empties the file it opens (the web's
+`showSaveFilePicker`), the recording is compressed before the picker opens, and
+if the browser no longer counts the click as a user gesture by then, the button
+becomes **Save stroke recording** instead. Cancelling or failing a save also
+keeps the recording behind that button. Recordings remain in memory until saved
+or the window is closed. The recording button uses the standard flat 26-unit
+panel control style in docks, floating panels and drawers on every platform,
+including its Stop and Save states.
+
+Starting a recording also captures the drawing as it is at the click, as a
+`.capy` package made by the same capture and packaging that saving uses. The
+packaging runs on the file lane, and saving the recording waits for it. While
+the drawing can't be captured, for example during a canvas operation, Start
+reports why and nothing records.
 
 Capture follows the window across document switches. It records canvas input
 delivered by the platform adapter, including coalesced/history samples, hover,
@@ -26,10 +36,10 @@ samples, corrections, pressure observations, resets, policy and physical-surface
 transform at each query, and actual frame/requested timestamps. It makes replay
 independent of brush settings, input batching and display cadence on the replay
 machine. Raw records retain the input view transform and authored pressure controls.
-Version 4 does not serialize user tilt calibration. Raw tilt remains the native
-projected angles; processed predictor samples include the applied tilt calibration.
-Use the processed stream for predictor replay. Reconstructing processed tilt from
-raw samples alone requires the calibration settings used during capture.
+Raw tilt remains the native projected angles; processed predictor samples and
+each contact's settings record carry the applied tilt calibration. Use the
+processed stream for predictor replay. Version 4 recordings have no settings
+records, so their raw tilt cannot be calibrated again.
 Estimated corrections retain their original observation's pressure response,
 including corrections delivered before the engine processes that observation.
 Contact end markers distinguish cancellation from a recording interrupted mid-stroke.
@@ -37,12 +47,13 @@ If capture starts during an existing contact, raw input is retained immediately;
 predictor replay begins with the next full contact. Empty recordings and contacts
 without prediction queries are valid.
 
-No screenshot or rendered prediction is stored. Positions and pen input can
-still reveal what was drawn. There is no upload or automatic on-disk retention.
+The recording holds the drawing as it was at Start, and its pen input reveals
+what was drawn after. No rendered prediction is stored. There is no upload or
+automatic on-disk retention.
 
-## Binary format v4
+## Binary format v5
 
-`.capystrokes` starts with the eight ASCII bytes `CAPYPEN4`, followed by one gzip
+`.capystrokes` starts with the eight ASCII bytes `CAPYPEN5`, followed by one gzip
 member. The decompressed stream contains repeated `[u32 little-endian length,
 payload]` frames. Payloads use the pinned bincode 2.0.1 serde codec with its
 standard configuration: little endian, variable-length integers, exact IEEE
@@ -51,22 +62,41 @@ floating-point values. Enum and field ordering in
 wire contract. Changing that order or schema requires a new format version.
 
 Records are metadata, raw input, contact begin, predictor event, contact end,
-and footer. Metadata is a JSON string. The footer contains the preceding record
-count, elapsed duration in nanoseconds and stop reason. Gzip's CRC, framing,
-counts and bounded decoding reject damaged/truncated recordings. The 32 MiB
-limit applies before compression. All clocks are monotonic, never wall time.
+footer, contact settings and picture chunk. The stream starts with the metadata
+JSON string, then the starting picture's `.capy` bytes in order, in chunks of at
+most 60 KiB, then the pen records in delivery order, and ends with the footer:
+the preceding record count, elapsed duration in nanoseconds and stop reason.
+Gzip's CRC, framing, counts and bounded decoding reject damaged/truncated
+recordings. The 32 MiB limit applies to pen records before compression; the
+picture is outside it, up to 1 GiB. `CAPYPEN4` files, which have no picture or
+settings records, still read. All clocks are monotonic, never wall time.
 Raw sample timestamps retain the host's nanosecond clock; arrival timestamps
 are relative to recording start. Predictor times are contact-relative. Preserve
 delivery order, repeated timestamps, backward timestamps and prediction flags.
 Never sort inputs before replay or use native predictions as ground truth.
 
+Each contact begin is followed by a JSON settings record for the contact the
+engine started. Together with the picture and the raw input, it is what replay
+needs to paint the same strokes:
+
+| Field | Meaning |
+| --- | --- |
+| `stroke` | The engine's stroke ID, which seeds the brush's randomness |
+| `tool`, `brush`, `preset` | Stroke tool, configured brush before pen input resolves it, and built-in preset ID or `null` |
+| `pressure`, `tilt` | The contact's pressure curve and tilt calibration |
+| `feedback`, `ruler_snapping`, `retouch`, `clone_source`, `paint_color` | The remaining per-contact engine settings |
+| `layer`, `target`, `selected_layers` | Working layer, painted source and layer selection, as portable IDs that survive save and reopen |
+| `selection` | Whether a working selection limited the paint; the selection is not in the picture, so replay paints that contact unclipped |
+
+Raw records hold every input the window delivered. Replay feeds only the input
+of contacts that have a begin record; hover and input that other tools consumed
+never reached the engine. Imported brush tip and grain images are not recorded.
+
 Capture allocates its bounded byte buffer when started, appends binary records
-and performs no compression in input callbacks. Estimated-pressure metadata
-is bounded to 8,192 pending tokens. Clients that compress outside Rust receive
-the format header in the shared recording status.
-Linux, Android and Windows compress on a worker when saving. Web uses asynchronous browser
-gzip compression.
-Once a successful save is acknowledged, the buffer is released.
+and performs no compression in input callbacks. Contact settings are serialized
+only while recording. Estimated-pressure metadata is bounded to 8,192 pending
+tokens. Saving compresses on the file lane. Once a successful save is
+acknowledged, the buffer and picture are released.
 
 ## Replay and training export
 
@@ -80,9 +110,10 @@ cargo run -p layer-engine --release --features prediction-bench \
 cargo test -p layer-engine --features prediction-bench --lib
 ```
 
-`dump` emits every record as JSON Lines, including raw input, for Python or
-other training pipelines. Split training and evaluation by recording, not by
-neighboring samples from the same stroke. Keep hover, predicted input and
+`dump` emits every record except the picture and contact settings as JSON
+Lines, including raw input, for Python or other training pipelines. Split
+training and evaluation by recording, not by neighboring samples from the same
+stroke. Keep hover, predicted input and
 interrupted contacts distinguishable when preparing labels.
 
 Replay runs the current Smooth Motion predictor, including its corrections and

@@ -2900,6 +2900,15 @@ fn recorded_strokes(tag: &str, draw: impl FnOnce(&HeadlessApp, &dyn Fn(f64, f64)
     let records = layer_engine::recording::read(std::fs::File::open(&file).unwrap()).unwrap();
     headless.close();
     let _ = std::fs::remove_dir_all(file.parent().unwrap());
+    assert!(matches!(records[1], layer_engine::recording::Record::Picture(_)), "the starting picture follows the metadata");
+    let picture: Vec<u8> = records.iter().filter_map(|record| match record {
+        layer_engine::recording::Record::Picture(chunk) => Some(chunk.as_slice()),
+        _ => None,
+    }).flatten().copied().collect();
+    let backing = layer_core::package::ImmutableBacking::new(std::sync::Arc::new(std::sync::Arc::from(picture))).unwrap();
+    let opened = layer_core::package::codec::open(backing, Default::default(), &std::sync::atomic::AtomicBool::new(false)).unwrap();
+    let layer_core::package::codec::OpenOutcome::Candidate { artwork, .. } = opened else { panic!("the starting picture opens as a drawing") };
+    assert!(artwork.paint.iter().all(|(_, _, paint)| paint.raster.is_empty()), "the picture is the drawing at the click, before its strokes");
     records
 }
 

@@ -149,12 +149,21 @@ impl From<PressureCurve> for layer_core::PressureResponse {
     fn from(curve: PressureCurve) -> Self { curve.0.source.clone() }
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(from = "TiltWire", into = "TiltWire")]
 pub struct TiltCurve {
     response: PressureCurve,
     extent: [f32; 2],
     axes: layer_core::TiltAxes,
     identity: bool,
+}
+#[derive(serde::Serialize, serde::Deserialize)]
+struct TiltWire { response: PressureCurve, extent: [f32; 2], axes: layer_core::TiltAxes }
+impl From<TiltWire> for TiltCurve {
+    fn from(TiltWire { response, extent, axes }: TiltWire) -> Self { Self::settled(response, extent, axes) }
+}
+impl From<TiltCurve> for TiltWire {
+    fn from(TiltCurve { response, extent, axes, .. }: TiltCurve) -> Self { Self { response, extent, axes } }
 }
 impl Default for TiltCurve {
     fn default() -> Self { Self::new(&layer_core::TiltCalibration::default(), layer_core::TiltAxes::default()) }
@@ -168,9 +177,11 @@ impl TiltCurve {
         self.extent==response.extent() && &self.response.0.source==response.normalized()
     }
     pub fn with_axes(&self,axes:layer_core::TiltAxes,frame:layer_core::TiltAxes)->Self {
-        let axes=axes.in_frame(frame);
-        let identity=axes==layer_core::TiltAxes::default() && self.extent==[1.,1.] && self.response.0.source.points()==[[0.,0.],[1.,1.]];
-        Self {response:self.response.clone(),extent:self.extent,axes,identity}
+        Self::settled(self.response.clone(),self.extent,axes.in_frame(frame))
+    }
+    fn settled(response:PressureCurve,extent:[f32;2],axes:layer_core::TiltAxes)->Self {
+        let identity=axes==layer_core::TiltAxes::default() && extent==[1.,1.] && response.0.source.points()==[[0.,0.],[1.,1.]];
+        Self {response,extent,axes,identity}
     }
     pub fn map(&self, radial: [f32; 2]) -> [f32; 2] {
         if self.identity { return radial; }

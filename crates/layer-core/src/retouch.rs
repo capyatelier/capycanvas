@@ -4,7 +4,7 @@ use crate::{Document, OccurrenceHandle, SourceTarget, Point};
 use std::{collections::BTreeSet, sync::Arc};
 
 /// The pixels a retouching tool copies from.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RetouchSource {
     /// The reference layers below the editing layer, with the editing layer
     /// over them, as the stroke found them.
@@ -52,7 +52,7 @@ impl Retouch {
 /// starts copying at `point`. An aligned source keeps the offset its first
 /// stroke found, and follows each stroke, until the source is set again or
 /// its offset is reset; otherwise every stroke starts again at `point`.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CloneSource {
     pub point: Option<Point>,
     /// Aligned strokes copy document point `p` from `scale · p + offset`.

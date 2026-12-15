@@ -1,5 +1,5 @@
 use crate::{OwnerMsg, OwnerSender, owner_state::RecordingDelivery};
-use ctk_runtime::platform::{JobLane, Outcome};
+use ctk_runtime::platform::{JobLane, MaybeSend, Outcome};
 use ctk_runtime::services::{FileChoice, FileChooserMode, FileChooserRequest, FileFilter, FileHandle, PlatformServices};
 use layer_engine::recording::{MAX_DURATION_SECS, Recording, RecordingPhase, StopReason, compress};
 use layer_ui::{Localizer, MessageId, snapshot::RecordingButton};
@@ -31,14 +31,22 @@ impl RecordingWork {
         self.origin.as_ref().is_some_and(|recording| !recording.is_active())
     }
 
-    pub fn click(&mut self, current: Recording, now: u64, loc: &Localizer) -> Result<(), String> {
+    pub fn click<F: Future<Output = Result<Vec<u8>, String>> + 'static, P: FnOnce() -> F + MaybeSend + 'static>(
+        &mut self, current: Recording, picture: impl FnOnce() -> Result<P, String>, now: u64, loc: &Localizer,
+    ) -> Result<(), String> {
         if self.saving { return Ok(()); }
         let origin = self.origin.get_or_insert(current);
         let mut recorder = origin.lock().unwrap();
         match recorder.phase() {
             RecordingPhase::Idle => {
+                let package = picture()?;
                 recorder.start(std::env::consts::OS)?;
+                drop(recorder);
                 self.deadline = Some(now.saturating_add(MAX_DURATION_SECS * 1_000_000_000));
+                let origin = origin.clone();
+                self.files.request_async(|| false, package, move |outcome| {
+                    if let Outcome::Done(Ok(package)) = outcome { origin.lock().unwrap().picture(package); }
+                });
                 return Ok(());
             }
             RecordingPhase::Recording => recorder.stop(StopReason::Manual),

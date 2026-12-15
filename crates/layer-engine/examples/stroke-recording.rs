@@ -8,7 +8,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ["dump", path] => {
             let records = recording::read(std::fs::File::open(path)?)?;
             let mut out = io::BufWriter::new(io::stdout().lock());
-            for record in records { serde_json::to_writer(&mut out, &record)?; writeln!(out)?; }
+            for record in records.iter().filter(|record| !matches!(record, recording::Record::Contact(_) | recording::Record::Picture(_))) {
+                serde_json::to_writer(&mut out, record)?;
+                writeln!(out)?;
+            }
         }
         _ => return Err("usage: stroke-recording dump FILE.capystrokes".into()),
     }

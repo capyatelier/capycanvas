@@ -1221,14 +1221,10 @@ impl HostRequests {
 
     fn stage_save(&mut self, id: RequestId, session: &mut Session, chooser: Chooser) -> Result<(), String> {
         let FileChooserMode::Save { name } = &chooser.request.mode else { return Err("Not a save".into()) };
-        let mut project = session.capture_project_save(id.request, DocumentLocation { uri: format!("pending:{name}"), name: name.clone() })?;
-        let renderer = session.engine().backend();
-        let (context, gpu) = (renderer.capture_context()?, renderer.snapshot_gpu().ok());
+        let project = session.capture_project_save(id.request, DocumentLocation { uri: format!("pending:{name}"), name: name.clone() })?;
+        let package = PackageCapture::new(session, project)?;
         self.stage(id, session, chooser, move |job| async move {
-            let cancelled = job.cancellation_flag();
-            let preview = package_preview(context, gpu, &mut project, cancelled).await?;
-            let package = layer_core::package::codec::PreparedPackage::prepare_async(&project, preview, cancelled).await?;
-            let (bytes, fingerprint) = encode_package(package, cancelled).await?;
+            let (bytes, fingerprint) = package.encode(job.cancellation_flag()).await?;
             Ok((bytes, StagedOutput::Save(fingerprint)))
         });
         Ok(())
@@ -2176,6 +2172,25 @@ impl CapturedSave {
                 Ok((self.location, fingerprint))
             }
         }
+    }
+}
+
+pub(super) struct PackageCapture {
+    project: layer_core::ArtworkCapture,
+    context: ContextCapture,
+    gpu: Option<SnapshotGpu>,
+}
+
+impl PackageCapture {
+    pub(super) fn new(session: &Session, project: layer_core::ArtworkCapture) -> Result<Self, String> {
+        let renderer = session.engine().backend();
+        Ok(Self { project, context: renderer.capture_context()?, gpu: renderer.snapshot_gpu().ok() })
+    }
+
+    pub(super) async fn encode(mut self, cancelled: &AtomicBool) -> Result<(Vec<u8>, DestinationFingerprint), String> {
+        let preview = package_preview(self.context, self.gpu, &mut self.project, cancelled).await?;
+        let package = layer_core::package::codec::PreparedPackage::prepare_async(&self.project, preview, cancelled).await?;
+        encode_package(package, cancelled).await
     }
 }
 

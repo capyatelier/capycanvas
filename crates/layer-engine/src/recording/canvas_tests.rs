@@ -100,3 +100,44 @@ fn recorded_production_queries_replay_exactly() {
         assert_eq!(columns[8].parse::<f32>().unwrap(), point.y);
     }
 }
+
+#[test]
+fn each_recorded_contact_keeps_the_settings_and_layer_it_was_queued_with() {
+    let (mut input, mut engine) = engine("contact", 256, 256);
+    let layer = engine.document().working.occurrence.unwrap();
+    let mut brush = engine.configured_brush().clone();
+    brush.diameter = 17.;
+    engine.set_brush(brush.clone()).unwrap();
+    engine.set_ruler_snapping(Some(12.));
+    let tilt = crate::TiltCurve::new(&layer_core::TiltCalibration::default(), layer_core::TiltAxes::default());
+    engine.recording.lock().unwrap().start("engine-test").unwrap();
+    for stroke in 0..2u64 {
+        let down = event(stroke * 10 + 1, PenPhase::Down, 40.);
+        input.push(down).unwrap();
+        engine.capture_queued_contact(down);
+        engine.set_brush(BrushSnapshot { diameter: 40., ..brush.clone() }).unwrap();
+        engine.set_ruler_snapping(None);
+        input.push(event(stroke * 10 + 5, PenPhase::Up, 80.)).unwrap();
+        engine.render_frame_at((stroke * 10 + 6) * 1_000_000).unwrap();
+        engine.set_brush(brush.clone()).unwrap();
+        engine.set_ruler_snapping(Some(12.));
+    }
+    engine.recording.lock().unwrap().stop(crate::recording::StopReason::Manual);
+    let records = crate::recording::read(engine.recording.lock().unwrap().bytes().unwrap().as_slice()).unwrap();
+    let contacts: Vec<crate::recording::Contact> = records.windows(2).filter_map(|pair| match pair {
+        [crate::recording::Record::Begin { .. }, crate::recording::Record::Contact(json)] => Some(serde_json::from_str(json).unwrap()),
+        _ => None,
+    }).collect();
+    let artwork = &engine.document().artwork;
+    assert_eq!(contacts.len(), 2);
+    assert_eq!(contacts[1].stroke, contacts[0].stroke + 1);
+    for contact in &contacts {
+        assert_eq!(contact.brush, brush);
+        assert_eq!(contact.ruler_snapping, Some(12.));
+        assert_eq!(contact.tilt, tilt);
+        assert_eq!(contact.layer, artwork.occurrences.id(layer));
+        assert!(!contact.selection);
+        let working = contact.working(artwork, layer_core::WorkingState::default()).unwrap();
+        assert_eq!((working.occurrence, working.target), (Some(layer), engine.document().working.target));
+    }
+}
