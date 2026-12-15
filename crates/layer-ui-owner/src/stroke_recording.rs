@@ -45,7 +45,8 @@ impl RecordingWork {
             RecordingPhase::Ready => {}
         }
         drop(recorder);
-        self.save(loc)
+        self.save(loc);
+        Ok(())
     }
 
     pub fn check_limit(&mut self, now: u64, loc: &Localizer) -> Result<(), String> {
@@ -53,11 +54,39 @@ impl RecordingWork {
             self.deadline = Some(now.saturating_add(remaining.as_nanos() as u64));
             return Ok(());
         }
-        self.save(loc)
+        self.save(loc);
+        Ok(())
     }
 
-    fn save(&mut self, loc: &Localizer) -> Result<(), String> {
+    fn save(&mut self, loc: &Localizer) {
         self.deadline = None;
+        self.saving = true;
+        if !self.platform.capabilities().save_picker_empties_file {
+            return self.choose(loc, None);
+        }
+        let origin = self.origin.as_ref().unwrap().clone();
+        let owner = self.owner.clone();
+        self.files.request(|| false, move || encode(&origin), move |outcome| {
+            owner.send(OwnerMsg::StrokeRecordingStaged(match outcome {
+                Outcome::Done(staged) => staged.map(Some),
+                Outcome::Cancelled => Ok(None),
+                Outcome::Failed(error) => Err(error),
+            }));
+        });
+    }
+
+    pub fn staged(&mut self, staged: Result<Option<Vec<u8>>, String>, loc: &Localizer) -> Result<(), String> {
+        match staged {
+            Ok(Some(bytes)) if self.platform.has_user_activation() => self.choose(loc, Some(bytes)),
+            staged => {
+                self.saving = false;
+                staged?;
+            }
+        }
+        Ok(())
+    }
+
+    fn choose(&self, loc: &Localizer, staged: Option<Vec<u8>>) {
         let origin = self.origin.as_ref().unwrap().clone();
         let owner = self.owner.clone();
         let chooser = FileChooserRequest {
@@ -70,7 +99,7 @@ impl RecordingWork {
         let files = self.files.clone();
         let _ = self.platform.choose_files(chooser, Box::new(move |result| {
             let destination = result.map(FileChoice::first).map_err(String::from);
-            files.request(|| false, move || deliver(&origin, destination), move |outcome| {
+            files.request_async(|| false, move || deliver(origin, destination, staged), move |outcome| {
                 owner.send(OwnerMsg::StrokeRecordingDelivered(match outcome {
                     Outcome::Done(delivered) => delivered,
                     Outcome::Cancelled => Ok(RecordingDelivery::Cancelled),
@@ -78,8 +107,6 @@ impl RecordingWork {
                 }));
             });
         }));
-        self.saving = true;
-        Ok(())
     }
 
     pub fn delivered(&mut self, result: Result<RecordingDelivery, String>) -> Result<(), String> {
@@ -91,12 +118,18 @@ impl RecordingWork {
     }
 }
 
-fn deliver(origin: &Recording, destination: Result<Option<FileHandle>, String>) -> Result<RecordingDelivery, String> {
-    let Some(file) = destination? else { return Ok(RecordingDelivery::Cancelled); };
-    let path = file.local_path().ok_or("Choose a file on this device")?;
+fn encode(origin: &Recording) -> Result<Vec<u8>, String> {
     let data = origin.lock().unwrap().snapshot().map_err(|error| error.to_string())?;
-    let bytes = compress(&data).map_err(|error| error.to_string())?;
-    layer_core::package::session_store::atomic_publish(path,
-        |file| file.write_all(&bytes).map_err(|error| error.to_string()), || Ok(()))?;
+    compress(&data).map_err(|error| error.to_string())
+}
+
+async fn deliver(origin: Recording, destination: Result<Option<FileHandle>, String>, staged: Option<Vec<u8>>) -> Result<RecordingDelivery, String> {
+    let Some(file) = destination? else { return Ok(RecordingDelivery::Cancelled); };
+    let bytes = match staged { Some(bytes) => bytes, None => encode(&origin)? };
+    match file.local_path() {
+        Some(path) => layer_core::package::session_store::atomic_publish(path,
+            |file| file.write_all(&bytes).map_err(|error| error.to_string()), || Ok(()))?,
+        None => file.commit_bytes(bytes).await.map_err(String::from)?,
+    }
     Ok(RecordingDelivery::Saved)
 }

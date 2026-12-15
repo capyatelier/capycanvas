@@ -191,6 +191,7 @@ pub enum OwnerMsg {
     ReorderDrawingTab { id: String, before_id: Option<String> },
     DrawingTabOrderHistory { redo: bool },
     StrokeRecording,
+    StrokeRecordingStaged(Result<Option<Vec<u8>>, String>),
     StrokeRecordingDelivered(Result<RecordingDelivery, String>),
     RestartCanvas,
     Platform(ctk_runtime::lifecycle::PlatformEvent),

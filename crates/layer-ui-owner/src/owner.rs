@@ -4338,6 +4338,10 @@ impl OwnerLoopState {
                 let result = self.rt.recording.click(self.rt.session.engine().recording.clone(), now, &self.rt.localization);
                 self.rt.publish_recording(result);
             }
+            OwnerMsg::StrokeRecordingStaged(staged) => {
+                let result = self.rt.recording.staged(staged, &self.rt.localization);
+                self.rt.publish_recording(result);
+            }
             OwnerMsg::StrokeRecordingDelivered(result) => {
                 let result = self.rt.recording.delivered(result);
                 self.rt.publish_recording(result);
@@ -7904,6 +7908,79 @@ mod tests {
         assert!(records.iter().any(|r| matches!(r, Record::Predictor(_))));
         assert_eq!(button.view().phase, RecordingPhase::Idle);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn stroke_recordings_save_to_chosen_files_without_a_device_path() {
+        use crate::{owner_state::RecordingDelivery, stroke_recording::RecordingWork};
+        use ctk_runtime::services::*;
+        use layer_engine::recording::{Record, Recording, RecordingPhase};
+        struct Shared(Arc<Mutex<Vec<u8>>>);
+        impl PlatformFile for Shared {
+            fn name(&self) -> &str { "stroke-recording.capystrokes" }
+            fn uri(&self) -> &str { "content://documents/stroke-recording.capystrokes" }
+            fn local_path(&self) -> Option<&std::path::Path> { None }
+            fn read(&self) -> std::io::Result<Box<dyn ReadSeek>> { Err(std::io::ErrorKind::Unsupported.into()) }
+            fn write(&self) -> std::io::Result<Box<dyn std::io::Write + Send>> { Err(std::io::ErrorKind::Unsupported.into()) }
+            fn commit_bytes(&self, bytes: Vec<u8>, done: Completion<()>) {
+                *self.0.lock().unwrap() = bytes;
+                done(Ok(()));
+            }
+        }
+        struct Waker;
+        impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let loc = Localizer::shared(UiLanguage::English);
+        let wait = Duration::from_secs(5);
+        for empties in [false, true] {
+            let (owner, messages) = owner_channel(Arc::new(Waker));
+            let chooser = ctk_headless::HeadlessServices::default();
+            chooser.set_capabilities(ServiceCapabilities { save_picker_empties_file: empties, ..Default::default() });
+            let written = Arc::new(Mutex::new(Vec::new()));
+            chooser.answer(FileChoice::Selected(vec![FileHandle::new(Shared(written.clone()))]));
+            let mut button = RecordingWork::new(owner, Arc::new(chooser.clone()), crate::test_job_lane());
+            let recording = Recording::default();
+            button.click(recording.clone(), 0, &loc).unwrap();
+            button.click(recording.clone(), 0, &loc).unwrap();
+            if empties {
+                let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+                assert!(chooser.chooser_requests().is_empty(), "the recording is ready before the picker empties the file");
+                button.staged(staged, &loc).unwrap();
+            }
+            let OwnerMsg::StrokeRecordingDelivered(result) = messages.recv_timeout(wait).unwrap() else { panic!("unexpected owner event") };
+            assert_eq!(result, Ok(RecordingDelivery::Saved), "save picker empties the file: {empties}");
+            button.delivered(result).unwrap();
+            assert_eq!(chooser.chooser_requests().len(), 1);
+            assert_eq!(button.view().phase, RecordingPhase::Idle);
+            let records = layer_engine::recording::read(written.lock().unwrap().as_slice()).unwrap();
+            assert!(matches!(records.as_slice(), [Record::Metadata(_), Record::Footer { .. }]));
+        }
+    }
+
+    #[test]
+    fn stroke_recordings_wait_for_a_click_when_the_saved_bytes_outlast_the_gesture() {
+        use crate::stroke_recording::RecordingWork;
+        use ctk_runtime::services::*;
+        use layer_engine::recording::{Recording, RecordingPhase};
+        struct Waker;
+        impl LoopWaker for Waker { fn wake(&self) {} fn wait_until(&self, _: Option<u64>) {} }
+        let loc = Localizer::shared(UiLanguage::English);
+        let (owner, messages) = owner_channel(Arc::new(Waker));
+        let chooser = ctk_headless::HeadlessServices::default();
+        chooser.set_capabilities(ServiceCapabilities { save_picker_empties_file: true, ..Default::default() });
+        let mut button = RecordingWork::new(owner, Arc::new(chooser.clone()), crate::test_job_lane());
+        let recording = Recording::default();
+        button.click(recording.clone(), 0, &loc).unwrap();
+        button.click(recording.clone(), 0, &loc).unwrap();
+        let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
+        chooser.set_user_activation(false);
+        button.staged(staged, &loc).unwrap();
+        assert!(chooser.chooser_requests().is_empty());
+        assert_eq!(button.view(), layer_ui::snapshot::RecordingButton { phase: RecordingPhase::Ready, saving: false });
+        chooser.set_user_activation(true);
+        button.click(recording.clone(), 0, &loc).unwrap();
+        let OwnerMsg::StrokeRecordingStaged(staged) = messages.recv_timeout(Duration::from_secs(5)).unwrap() else { panic!("unexpected owner event") };
+        button.staged(staged, &loc).unwrap();
+        assert_eq!(chooser.chooser_requests().len(), 1, "the Save button opens the picker with the gesture it brings");
     }
 
     #[test]
