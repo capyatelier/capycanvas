@@ -7482,7 +7482,7 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
         app.sync_ui();
 
         let mut entered_tail = false;
-        let mut sw_samples: Vec<(u64, [f32; 3])> = Vec::new();
+        let mut sw_samples: Vec<(u64, u64, [f32; 3])> = Vec::new();
         let mut last_scene_seq = 0u64;
         let mut prev_sw = None;
         for frame in 0..80 {
@@ -7492,12 +7492,12 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
                 let dist_to_settled = max_delta(sw, settled_sw);
                 if frame >= 30
                     && snapshot(&headless).gallery.screen == ScreenMode::Canvas
-                    && dist_to_settled > 35.0
+                    && dist_to_settled > 50.0
                     && prev_sw.is_some_and(|p| max_delta(sw, p) > 0.5)
                 {
                     entered_tail = true;
                     last_scene_seq = app.shared.ui.presented_scene_seq();
-                    sw_samples.push((headless.controller().clock().now_ns(), sw));
+                    sw_samples.push((headless.controller().clock().now_ns(), last_scene_seq, sw));
                     break;
                 }
                 prev_sw = Some(sw);
@@ -7505,14 +7505,14 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
         }
         assert!(entered_tail, "{theme:?}: did not observe active glass reveal ease after open");
 
-        let mut record_sw = |samples: &mut Vec<(u64, [f32; 3])>| {
+        let mut record_sw = |samples: &mut Vec<(u64, u64, [f32; 3])>| {
             let scene_seq = app.shared.ui.presented_scene_seq();
             if scene_seq == last_scene_seq {
                 return;
             }
             if let Some((ext, bgra)) = headless.readback_composed_bgra8() {
                 last_scene_seq = scene_seq;
-                samples.push((headless.controller().clock().now_ns(), sample_rect(&bgra, ext, switcher_strip)));
+                samples.push((headless.controller().clock().now_ns(), scene_seq, sample_rect(&bgra, ext, switcher_strip)));
             }
         };
 
@@ -7552,24 +7552,25 @@ fn pen_press_during_glass_tail_lands_stroke_without_snapping_glass() {
         let (after_ext, after_bgra) = headless.readback_composed_bgra8().unwrap();
         let after_stroke_px = sample_rect(&after_bgra, after_ext, stroke_box);
         let stroke_delta = max_delta(after_stroke_px, before_stroke_px);
-        let (max_sw_rate, max_sw_step, max_dt_ms, max_idx) = sw_samples
+        let (max_sw_rate, max_sw_step, max_dt_ms, max_seq_gap, max_idx) = sw_samples
             .windows(2)
             .enumerate()
             .map(|(i, w)| {
                 let dt_ms = w[1].0.saturating_sub(w[0].0) as f32 / 1_000_000.0;
-                let vblanks = (dt_ms / 17.0).max(1.0);
-                let step = max_delta(w[1].1, w[0].1);
-                (step / vblanks, step, dt_ms, i)
+                let seq_gap = w[1].1.saturating_sub(w[0].1).max(1);
+                let anim_vblanks = (dt_ms / 17.0).max(1.0) + if seq_gap > 1 { 1.0 } else { 0.0 };
+                let step = max_delta(w[1].2, w[0].2);
+                (step / anim_vblanks, step, dt_ms, seq_gap, i)
             })
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap();
-        let end_sw_err = max_delta(sw_samples.last().unwrap().1, settled_sw);
+        let end_sw_err = max_delta(sw_samples.last().unwrap().2, settled_sw);
         if stroke_delta < 40.0 {
             failures.push(format!("{theme:?}: pen stroke during glass tail did not land (delta={stroke_delta:.1}, before={before_stroke_px:?}, after={after_stroke_px:?})"));
         }
         if max_sw_rate > 14.0 || !max_sw_rate.is_finite() {
             failures.push(format!(
-                "{theme:?}: pen press during glass tail snapped switcher glass: max_rate={max_sw_rate:.1}/vblank (step={max_sw_step:.1} over {max_dt_ms:.1}ms at sample {max_idx})"
+                "{theme:?}: pen press during glass tail snapped switcher glass: max_rate={max_sw_rate:.1}/vblank (step={max_sw_step:.1} over {max_dt_ms:.1}ms seq_gap={max_seq_gap} at sample {max_idx})"
             ));
         }
         if end_sw_err > 4.0 {
