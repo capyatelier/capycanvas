@@ -39,6 +39,23 @@ const tap = async (x, y) => {
   await sleep(80);
   await mouse({type: 'mouseReleased', x, y, button: 'left', clickCount: 1});
 };
+const until = async (expression, step, timeout = 90000) => {
+  for (let waited = 0; waited < timeout; waited += 100) {
+    const value = await cdp.evaluate(expression);
+    if (value) return value;
+    await sleep(100);
+  }
+  assert.fail(`${step}: ${expression} never held`);
+};
+const control = (pattern, barOnly = true) => `(() => {
+  const found = [...document.querySelectorAll('.ctk-a11y [aria-label]')].find(element => {
+    const box = element.getBoundingClientRect();
+    return ${pattern}.test(element.getAttribute('aria-label')) && element.getAttribute('role') === 'button' && box.width > 0 && (${!barOnly} || box.y < 65);
+  });
+  if (!found) return null;
+  const box = found.getBoundingClientRect();
+  return [box.x + box.width / 2, box.y + box.height / 2];
+})()`;
 const escape = async () => {
   for (const type of ['keyDown', 'keyUp']) await cdp.call('Input.dispatchKeyEvent', {type, key: 'Escape', code: 'Escape', windowsVirtualKeyCode: 27});
 };
@@ -70,6 +87,12 @@ try {
     else if (performance.now() - start > 90000) reject(Error('the UI never presented')); else setTimeout(poll, 50); })(); })`);
   await sleep(3000);
   assert.equal(await cdp.evaluate("document.getElementById('launch')"), null, 'the splash is gone once the app has started');
+  await until(`!!document.querySelector('.ctk-a11y [role=button]')`, 'the UI publishes its controls');
+  await cdp.evaluate(`document.querySelector('.ctk-a11y [role=button]').focus(); document.activeElement.blur()`);
+  await tap(...await until(control(/^New(?: drawing)?$/), 'the gallery offers New'));
+  await tap(...await until(control(/^Create$/, false), 'New opens the New drawing dialog'));
+  await until(`[...document.querySelectorAll('.ctk-a11y [aria-label]')].some(element => element.getAttribute('aria-label') === 'Drawing canvas')`, 'New opens a canvas');
+  await sleep(1000);
   const file = () => tap(73, 23);
   await step(file, true, 'press on File');
   await step(escape, false, 'Escape');
