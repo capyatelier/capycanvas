@@ -3,56 +3,42 @@ use crate::color::{RgbSpace, rgb};
 const REFLECTANCE_FLOOR: f64 = 1e-4;
 const LUMA: [f64; 3] = [0.2126, 0.7152, 0.0722];
 
-pub const CURVE_W: [f64; 8] = [1.001161, 1.001045, 1.000407, 1.000036, 0.999784, 1.000083, 1.000405, 1.000541];
-pub const CURVE_C: [f64; 8] = [0.970585, 0.976788, 0.993319, 0.995470, 0.988752, 0.713744, 0.056713, 0.014815];
-pub const CURVE_M: [f64; 8] = [0.990674, 0.982289, 0.624932, 0.096094, 0.034679, 0.373322, 0.920238, 0.971767];
-pub const CURVE_Y: [f64; 8] = [0.021052, 0.035493, 0.386967, 0.854629, 0.976603, 0.986678, 0.985552, 0.984729];
-pub const CURVE_R: [f64; 8] = [0.031561, 0.024685, 0.006759, 0.004527, 0.011124, 0.285837, 0.943835, 0.985389];
-pub const CURVE_G: [f64; 8] = [0.009556, 0.018140, 0.378310, 0.903673, 0.964902, 0.626352, 0.080593, 0.028647];
-pub const CURVE_B: [f64; 8] = [0.979405, 0.965190, 0.614536, 0.144508, 0.023227, 0.013455, 0.014795, 0.015736];
-pub const WEIGHT_R: [f64; 8] = [0.000055, 0.055317, -0.080073, -0.147701, -0.110956, 0.329446, 0.827689, 0.126223];
-pub const WEIGHT_G: [f64; 8] = [-0.000047, -0.077595, 0.061106, 0.159347, 0.783848, 0.103115, -0.016931, -0.012843];
-pub const WEIGHT_B: [f64; 8] = [0.000326, 0.946530, 0.138305, 0.029633, -0.079852, -0.019395, -0.014591, -0.000956];
+pub const BASIS_R: [f64; 5] = [0.0242014, 0.0058148, 0.0105688, 0.3059982, 0.9260437];
+pub const BASIS_G: [f64; 5] = [0.0220395, 0.6094957, 0.9608113, 0.6835389, 0.0594970];
+pub const BASIS_B: [f64; 5] = [0.9537591, 0.3846895, 0.0286199, 0.0104629, 0.0144593];
+pub const WEIGHT_R: [f64; 5] = [0.0382149, -0.1241112, -0.2177113, 0.3307818, 0.9728257];
+pub const WEIGHT_G: [f64; 5] = [-0.0754528, 0.1190480, 0.8992253, 0.0988971, -0.0417175];
+pub const WEIGHT_B: [f64; 5] = [1.0052110, 0.1139055, -0.0685363, -0.0364070, -0.0141732];
 
 struct Pigment {
-    ks: [f64; 8],
+    ks: [f64; 5],
     residual: [f64; 3],
     strength: f64,
 }
 
-fn reflectance(srgb_linear: [f64; 3]) -> [f64; 8] {
-    let [r, g, b] = srgb_linear.map(|c| c.clamp(0.0, 1.0));
-    let w = r.min(g).min(b);
-    let (r0, g0, b0) = (r - w, g - w, b - w);
-    let (cy, mg, yl) = (g0.min(b0), r0.min(b0), r0.min(g0));
-    let (r1, g1, b1) = (r0 - mg - yl, g0 - cy - yl, b0 - cy - mg);
-    std::array::from_fn(|i| {
-        (w * CURVE_W[i] + cy * CURVE_C[i] + mg * CURVE_M[i] + yl * CURVE_Y[i] + r1 * CURVE_R[i] + g1 * CURVE_G[i] + b1 * CURVE_B[i])
-            .clamp(REFLECTANCE_FLOOR, 1.0)
-    })
-}
-
-fn project(refl: [f64; 8]) -> [f64; 3] {
-    let dot = |w: [f64; 8]| (0..8).fold(0.0, |acc, i| acc + w[i] * refl[i]);
+fn project(refl: [f64; 5]) -> [f64; 3] {
+    let dot = |w: [f64; 5]| (0..5).fold(0.0, |acc, i| acc + w[i] * refl[i]);
     [dot(WEIGHT_R), dot(WEIGHT_G), dot(WEIGHT_B)]
 }
 
 fn absorption(refl: f64) -> f64 {
-    (1.0 - refl) * (1.0 - refl) / (2.0 * refl)
+    0.5 * (1.0 / refl + refl) - 1.0
 }
 
 fn reflectance_of(ks: f64) -> f64 {
     let k = ks.max(0.0);
-    1.0 / (1.0 + k + (k * k + 2.0 * k).sqrt())
+    1.0 / (1.0 + k + (k * (k + 2.0)).sqrt())
 }
 
 fn pigment(srgb_linear: [f64; 3]) -> Pigment {
-    let refl = reflectance(srgb_linear);
-    let projected = project(refl);
-    let luma = (0..3).fold(0.0, |acc, i| acc + LUMA[i] * srgb_linear[i].clamp(0.0, 1.0));
+    let clamped = srgb_linear.map(|c| c.clamp(0.0, 1.0));
+    let raw = std::array::from_fn(|i| clamped[0] * BASIS_R[i] + clamped[1] * BASIS_G[i] + clamped[2] * BASIS_B[i]);
+    let refl = raw.map(|v| v.max(REFLECTANCE_FLOOR));
+    let floor_shift = project(std::array::from_fn(|i| refl[i] - raw[i]));
+    let luma = (0..3).fold(0.0, |acc, i| acc + LUMA[i] * clamped[i]);
     Pigment {
         ks: refl.map(absorption),
-        residual: std::array::from_fn(|i| srgb_linear[i] - projected[i]),
+        residual: std::array::from_fn(|i| (srgb_linear[i] - clamped[i]) - floor_shift[i]),
         strength: luma.max(REFLECTANCE_FLOOR),
     }
 }
@@ -107,6 +93,16 @@ mod tests {
         })
     }
 
+    fn linear_to_lab(rgb: [f64; 3]) -> [f64; 3] {
+        let [x, y, z] = rgb::apply(RgbSpace::Srgb.to_xyz(), rgb);
+        let f = |t: f64| {
+            let t = t.max(0.0);
+            if t > 216.0 / 24389.0 { t.cbrt() } else { (24389.0 / 27.0 * t + 16.0) / 116.0 }
+        };
+        let (fx, fy, fz) = (f(x / 0.95047), f(y), f(z / 1.08883));
+        [116.0 * fy - 16.0, 500.0 * (fx - fy), 200.0 * (fy - fz)]
+    }
+
     #[test]
     fn paint_mixes_like_the_spectral_pigment_model() {
         for (a, b, t, expected) in [
@@ -121,6 +117,27 @@ mod tests {
         }
         let brown = mix_srgb([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], 0.5);
         assert!(brown[0] > brown[1] && brown[1] > brown[2], "expected warm brown, got {brown:?}");
+    }
+
+    #[test]
+    fn five_band_stays_within_delta_e_two_of_eight_band_reference() {
+        for (a, b, reference) in [
+            ([0.0, 0.015209, 0.234551], [0.973445, 0.64448, 0.0], [0.050976, 0.293464, 0.047726]),
+            ([0.0, 0.0, 0.0], [1.0, 1.0, 1.0], [0.381993, 0.382187, 0.382]),
+            ([0.637597, 0.006995, 0.01033], [1.0, 1.0, 1.0], [0.950625, 0.108302, 0.131543]),
+            ([1.0, 0.215861, 0.0], [0.0, 0.116971, 1.0], [0.067179, 0.196224, 0.036223]),
+            ([0.806952, 0.48515, 0.274677], [0.102242, 0.027321, 0.01033], [0.475118, 0.211216, 0.099873]),
+            ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.229977, 0.095147, 0.00307]),
+            ([0.0, 0.0, 1.0], [1.0, 1.0, 0.0], [0.058071, 0.2866, 0.084945]),
+            ([0.58, 0.045, 0.032], [0.021, 0.1, 0.4], [0.088527, 0.066345, 0.066909]),
+            ([0.0, 0.351533, 0.745404], [0.745404, 0.0, 0.144128], [0.106192, 0.0426, 0.299414]),
+            ([0.637597, 0.006995, 0.01033], [0.01033, 0.049707, 0.637597], [0.07583, 0.019255, 0.035387]),
+            ([0.01033, 0.049707, 0.637597], [1.0, 1.0, 1.0], [0.149981, 0.379035, 0.910835]),
+            ([0.144128, 0.01096, 0.323143], [1.0, 0.83077, 0.043735], [0.55113, 0.238928, 0.10002]),
+        ] {
+            let de = crate::color::lab::delta_e_2000(linear_to_lab(reference), linear_to_lab(mix_srgb(a, b, 0.5)));
+            assert!(de <= 2.0, "{a:?} + {b:?}: dE00 = {de:.3} > 2.0");
+        }
     }
 
     #[test]

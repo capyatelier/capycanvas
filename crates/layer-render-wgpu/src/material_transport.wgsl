@@ -89,6 +89,7 @@ fn mix_color(a: vec3<f32>, b: vec3<f32>, amount: f32) -> vec3<f32> {
 const GOLDEN_ANGLE: f32 = 2.39996323;
 
 fn to_mix_space(color: vec3<f32>) -> vec3<f32> {
+    if PIGMENT { return color; }
     let space = u32(style.render_mode.z);
     if space == MIX_OKLAB { return working_to_oklab(color); }
     if space == MIX_CLASSIC { return sdr_encode(color, WORKING_SPACE); }
@@ -96,6 +97,7 @@ fn to_mix_space(color: vec3<f32>) -> vec3<f32> {
 }
 
 fn from_mix_space(value: vec3<f32>) -> vec3<f32> {
+    if PIGMENT { return value; }
     let space = u32(style.render_mode.z);
     if space == MIX_OKLAB { return working_from_oklab(value); }
     if space == MIX_CLASSIC { return sdr_decode(value, WORKING_SPACE); }
@@ -104,6 +106,7 @@ fn from_mix_space(value: vec3<f32>) -> vec3<f32> {
 
 fn mix_space_tap(paint: vec4<f32>) -> vec4<f32> {
     if !working_has_color(paint.a) { return vec4<f32>(0.0); }
+    if PIGMENT { return paint; }
     return vec4<f32>(to_mix_space(working_unassociate(paint)) * paint.a, paint.a);
 }
 

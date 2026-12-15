@@ -16,14 +16,21 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
             "Choose a brush that mixes paint first"
         );
     }
-    s.select_brush(DefaultBrushPreset::WetRound as u32).unwrap();
-    assert_eq!(shown(&s), mixing);
-    assert!(s.command(CommandId::ColorMixPaint).selected, "WetRound mixes in Paint by default");
-    for preset in [DefaultBrushPreset::Smudge, DefaultBrushPreset::NaturalBlender, DefaultBrushPreset::SoftBlender] {
+    for preset in [
+        DefaultBrushPreset::WetRound,
+        DefaultBrushPreset::Smudge,
+        DefaultBrushPreset::NaturalBlender,
+        DefaultBrushPreset::BristleBlender,
+        DefaultBrushPreset::PainterlyBlender,
+        DefaultBrushPreset::CombBlender,
+    ] {
         s.select_brush(preset as u32).unwrap();
         assert_eq!(shown(&s), mixing, "{preset:?}");
-        assert!(s.command(CommandId::ColorMixOklab).selected, "{preset:?} mixes in Oklab by default");
+        assert!(s.command(CommandId::ColorMixPaint).selected, "{preset:?} mixes in Paint by default");
     }
+    s.select_brush(DefaultBrushPreset::SoftBlender as u32).unwrap();
+    assert_eq!(shown(&s), mixing);
+    assert!(s.command(CommandId::ColorMixOklab).selected, "SoftBlender mixes in Oklab by default");
     s.select_brush(DefaultBrushPreset::WatercolorWash as u32).unwrap();
     assert!(shown(&s).is_empty(), "Watercolor has no Color mixing");
     let blender = DefaultBrushPreset::NaturalBlender as u32;
@@ -49,7 +56,7 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
     assert_eq!(mixing_space(&reopened), ColorMixSpace::Classic);
     reopened.dispatch(UiAction::Invoke { command: CommandId::ColorMixLinear }).unwrap();
     assert_eq!(mixing_space(&reopened), ColorMixSpace::LinearRgb);
-    reopened.dispatch(UiAction::Invoke { command: CommandId::ColorMixOklab }).unwrap();
+    reopened.dispatch(UiAction::Invoke { command: CommandId::ColorMixPaint }).unwrap();
     assert!(reopened.tools.overrides.get(&blender).is_none_or(|o| !o.contains_key("color_mixing")));
 
     let mut older: serde_json::Value = serde_json::from_str(&saved).unwrap();
@@ -58,7 +65,7 @@ fn color_mixing_is_a_tool_option_of_mixing_brushes_kept_per_brush() {
     let mut reopened = session(Platform::Gtk);
     reopened.restore_editing(serde_json::from_value(older).unwrap()).unwrap();
     reopened.select_brush(blender).unwrap();
-    assert_eq!(mixing_space(&reopened), ColorMixSpace::Oklab);
+    assert_eq!(mixing_space(&reopened), ColorMixSpace::Paint);
 }
 
 #[test]

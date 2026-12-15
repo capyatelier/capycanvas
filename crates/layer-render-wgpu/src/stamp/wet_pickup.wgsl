@@ -159,7 +159,7 @@ fn blur_axis(id: vec3<u32>, horiz: bool) -> Blurred {
     var sum = vec4<f32>(0.0);
     var wsum = 0.0;
     var lo = vec4<f32>(0.0);
-    var hi = vec4<f32>(0.0);
+    var hi = 0.0;
     var residual = vec4<f32>(0.0);
     for (var j = -rad; j <= rad; j += 1) {
         let sx = select(id.x, u32(clamp(i32(id.x) + j, 0, 63)), horiz);

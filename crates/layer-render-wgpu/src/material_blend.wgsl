@@ -184,17 +184,17 @@ fn blend_sample(point: vec2<f32>) -> vec4<f32> {
 
 struct PaintAverage {
     lo: vec4<f32>,
-    hi: vec4<f32>,
+    hi: f32,
     residual: vec3<f32>,
     weight: f32,
-    premultiplied: vec4<f32>,
+    alpha: f32,
     factors: f32,
     first: vec3<f32>,
     colors: u32,
 }
 
 fn paint_average_add(average: ptr<function, PaintAverage>, tap: vec4<f32>, factor: f32) {
-    (*average).premultiplied += tap * factor;
+    (*average).alpha += tap.a * factor;
     (*average).factors += factor;
     if factor <= 0.0 || !working_has_color(tap.a) { return; }
     let c = working_unassociate(tap);
@@ -214,14 +214,15 @@ fn paint_average_add(average: ptr<function, PaintAverage>, tap: vec4<f32>, facto
 }
 
 fn paint_average_field(average: PaintAverage) -> vec4<f32> {
-    let field = average.premultiplied / max(average.factors, 1e-6);
-    if average.colors != 2u || !working_has_color(average.weight) || !working_has_color(field.a) { return field; }
+    let alpha = average.alpha / max(average.factors, 1e-6);
+    if !working_has_color(alpha) { return vec4<f32>(0.0); }
+    if average.colors != 2u || !working_has_color(average.weight) { return vec4<f32>(average.first * alpha, alpha); }
     let inv = 1.0 / average.weight;
-    return vec4<f32>(paint_ks_to_working(average.lo * inv, average.hi * inv, average.residual * inv) * field.a, field.a);
+    return vec4<f32>(paint_ks_to_working(average.lo * inv, average.hi * inv, average.residual * inv) * alpha, alpha);
 }
 
 fn paint_average() -> PaintAverage {
-    return PaintAverage(vec4<f32>(0.0), vec4<f32>(0.0), vec3<f32>(0.0), 0.0, vec4<f32>(0.0), 0.0, vec3<f32>(0.0), 0u);
+    return PaintAverage(vec4<f32>(0.0), 0.0, vec3<f32>(0.0), 0.0, 0.0, 0.0, vec3<f32>(0.0), 0u);
 }
 
 fn disc_paint(center: vec2<f32>, radius: f32, count: u32, rotation: f32) -> vec4<f32> {
@@ -452,20 +453,39 @@ fn strand(world: vec2<f32>, step: f32) -> Strand {
     return Strand(normalize(tangent), clamp(root / (tensor.x + tensor.y + 0.000001), 0.0, 1.0) * strength);
 }
 
-fn comb_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
+fn comb_field(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> vec4<f32> {
     let step = clamp(blender_reach() * contact.diameter * 0.08, 1.0, 3.0);
     let start = strand(world, step);
     let fade = smoothstep(0.15, 0.6, start.coherence);
-    let origin = blend_tap(world);
+    let origin = mix_space_tap(original) * brush_selection_at(world);
     if fade <= 0.0 { return origin; }
     let stride = clamp(blender_reach() * contact.diameter, 3.0, 32.0) * 0.5 * (1.0 + start.coherence) / 6.0;
     let jitter = gradient_noise(world) - 0.5;
     let stop = mix(0.45, 0.15, min(blender_character(), 1.0));
-    var sum = origin;
-    var weights = 1.0;
-    let pigment = PIGMENT;
+    if !PIGMENT {
+        var sum = origin;
+        var weights = 1.0;
+        for (var side = 0u; side < 2u; side += 1u) {
+            var heading = select(-start.tangent, start.tangent, side == 0u);
+            var position = world + heading * stride * jitter;
+            for (var index = 1u; index <= 6u; index += 1u) {
+                if index == 4u {
+                    let bend = strand(position + heading * stride * 0.5, step);
+                    if bend.coherence < 0.1 { break; }
+                    heading = select(-bend.tangent, bend.tangent, dot(bend.tangent, heading) >= 0.0);
+                }
+                position += heading * stride;
+                let sample = blend_sample(position);
+                if length(sample - origin) > stop { break; }
+                let weight = 1.0 - f32(index) / 7.0;
+                sum += sample * weight;
+                weights += weight;
+            }
+        }
+        return mix(origin, sum / weights, fade);
+    }
     var average = paint_average();
-    if pigment { paint_average_add(&average, origin, 1.0); }
+    paint_average_add(&average, origin, 1.0);
     for (var side = 0u; side < 2u; side += 1u) {
         var heading = select(-start.tangent, start.tangent, side == 0u);
         var position = world + heading * stride * jitter;
@@ -478,17 +498,16 @@ fn comb_field(world: vec2<f32>, contact: BlendContact) -> vec4<f32> {
             position += heading * stride;
             let sample = blend_sample(position);
             if length(sample - origin) > stop { break; }
-            let weight = 1.0 - f32(index) / 7.0;
-            sum += sample * weight;
-            weights += weight;
-            if pigment { paint_average_add(&average, sample, weight); }
+            paint_average_add(&average, sample, 1.0 - f32(index) / 7.0);
         }
     }
-    if !pigment { return mix(origin, sum / weights, fade); }
-    var combed = paint_average();
-    paint_average_add(&combed, origin, 1.0 - fade);
-    paint_average_add(&combed, paint_average_field(average), fade);
-    return paint_average_field(combed);
+    let avg = paint_average_field(average);
+    let out_alpha = mix(origin.a, avg.a, fade);
+    if !working_has_color(out_alpha) { return vec4<f32>(0.0); }
+    if !working_has_color(origin.a) { return vec4<f32>(working_unassociate(avg) * out_alpha, out_alpha); }
+    if !working_has_color(avg.a) { return vec4<f32>(working_unassociate(origin) * out_alpha, out_alpha); }
+    let share = working_ratio(fade * avg.a, out_alpha);
+    return vec4<f32>(paint_mix_working(working_unassociate(origin), working_unassociate(avg), share) * out_alpha, out_alpha);
 }
 
 fn bristle_blend(near: vec4<f32>, far: vec4<f32>, trace: vec4<f32>) -> vec4<f32> {
@@ -544,7 +563,7 @@ fn blended_by(world: vec2<f32>, original: vec4<f32>, contact: BlendContact) -> B
             return Blended(blend_sample(contact.trace), amount);
         }
         case BLEND_COMB: {
-            return Blended(comb_field(world, contact), amount);
+            return Blended(comb_field(world, original, contact), amount);
         }
         default: {
             return Blended(disc(contact.trace, radius, BLEND_TAPS, chunk_rotation(contact)), amount * (1.0 - bristle_lane(world, contact)));

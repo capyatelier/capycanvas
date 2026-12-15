@@ -119,7 +119,8 @@ discrete edits through `SetToolSetting` and `ResetToolSetting`.
   panel (`ToolPanelRow::Segmented`) for wet brushes, Smudge brushes other than
   Dither, and stamps with wet mixing active; Brush Settings also keeps it on
   painting stamps. Watercolor uses its own wash mixing and hides this control.
-  Wet paint presets default to Pigment; blenders default to Oklab.
+  Wet paint presets and Smudge, Natural, Bristle, Painterly and Comb Blender
+  default to Pigment; the other blenders default to Oklab.
 - **Changes.** A setting that differs from the brush's default has a dot after
   its label; its tooltip gives the default and clicking it, or double-clicking
   the label, resets the setting. Sections with changes carry the dot in the

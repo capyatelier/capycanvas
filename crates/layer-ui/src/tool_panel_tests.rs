@@ -117,7 +117,7 @@ fn tool_panel_dots_settings_changed_from_the_brush_default_except_working_settin
     let changed = number(&s, setting.id).flatten().expect("a changed setting shows a dot");
     assert!(changed.tooltip.starts_with("Default: "), "{}", changed.tooltip);
     let mix = mixing(&s).flatten().expect("changed Color mixing shows a dot");
-    assert_eq!(mix.tooltip.as_ref(), "Default: Oklab. Click to reset.");
+    assert_eq!(mix.tooltip.as_ref(), "Default: Pigment (Kubelka–Munk). Click to reset.");
     s.dispatch(changed.action).unwrap();
     s.dispatch(mixing(&s).flatten().unwrap().action).unwrap();
     assert_eq!(number(&s, setting.id), Some(None), "the dot resets the setting");

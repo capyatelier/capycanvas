@@ -32,7 +32,7 @@ fn average_position(dab: Dab, tap: u32) -> vec2<f32> {
 var<workgroup> average_taps: array<vec4<f32>, AVERAGE_TAPS>;
 var<workgroup> average_weights: array<f32, AVERAGE_TAPS>;
 const PIGMENT_TAPS: u32 = select(1u, AVERAGE_TAPS, PIGMENT);
-var<workgroup> average_hi: array<vec4<f32>, PIGMENT_TAPS>;
+var<workgroup> average_hi: array<f32, PIGMENT_TAPS>;
 var<workgroup> average_rest: array<vec4<f32>, PIGMENT_TAPS>;
 var<workgroup> average_alpha: array<f32, PIGMENT_TAPS>;
 var<workgroup> footprint_mean: vec4<f32>;
@@ -65,7 +65,7 @@ fn footprint_average(dab: Dab, offset: u32, lane: u32) -> vec4<f32> {
         }
         if PIGMENT {
             var lo = vec4<f32>(0.0);
-            var hi = vec4<f32>(0.0);
+            var hi = 0.0;
             var rest = vec4<f32>(0.0);
             var alpha = 0.0;
             for (var index = 0u; index < AVERAGE_TAPS; index += 1u) {

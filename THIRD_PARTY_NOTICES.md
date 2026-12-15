@@ -318,13 +318,14 @@ SOFTWARE.
 
 ## Pigment mixing spectra — MIT
 
-The reflectance curves and spectral-to-RGB weights in
-`crates/layer-core/src/color/paint_mix.rs` and
-`crates/layer-render-wgpu/src/paint_mix.wgsl` are band averages of the base
-spectra and CIE weights in [Spectral.js](https://github.com/rvanwijnen/spectral.js)
-3.0.0 by Ronald van Wijnen. `tools/color/paint_mix_bands.py` reduces the 38
-published samples to eight bands; the mixing code is our own. We preserve the
-original notice below.
+The five-band linear reflectance basis and exact colorimetric projection
+weights in `crates/layer-core/src/color/paint_mix.rs` and
+`crates/layer-render-wgpu/src/paint_mix.wgsl` are fitted to band averages of
+the base spectra and CIE weights in
+[Spectral.js](https://github.com/rvanwijnen/spectral.js) 3.0.0 by Ronald van
+Wijnen. `tools/color/paint_mix_bands.py` regenerates the basis and weights from
+the 38 published samples; the mixing code is our own. We preserve the original
+notice below.
 
 ```text
 MIT License

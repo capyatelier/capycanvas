@@ -263,7 +263,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
             hardness: 0.42,
             flow: 0.72,
             mappings: Arc::from([BrushMapping::pressure_size()]),
-            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.05, rate: 40.0, pull: 0.95, paper: Some(1.0), tip: Tip::FINGER, ..BlenderSpec::BASE })
+            ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.05, rate: 40.0, pull: 0.95, paper: Some(1.0), tip: Tip::FINGER, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE })
         },
         DefaultBrushPreset::WetRound => BrushSnapshot {
             color_rgba_linear: [0.015, 0.18, 0.52, 1.0],
@@ -310,7 +310,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::Blur => blender(BlenderKind::Blur, BlenderSpec { reach: 0.2, rate: 6.0, ..BlenderSpec::BASE }),
         DefaultBrushPreset::Sharpen => blender(BlenderKind::Sharpen, BlenderSpec { reach: 0.06, rate: 3.0, character: 0.8, ..BlenderSpec::BASE }),
         DefaultBrushPreset::BristleBlender => blender(BlenderKind::Bristle,
-            BlenderSpec { reach: 0.03, rate: 30.0, pull: 0.85, character: 1.0, scale: 0.5, paper: Some(1.0), tip: Tip::BRUSH, ..BlenderSpec::BASE }),
+            BlenderSpec { reach: 0.03, rate: 30.0, pull: 0.85, character: 1.0, scale: 0.5, paper: Some(1.0), tip: Tip::BRUSH, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
         DefaultBrushPreset::GrainyBlender => blender(BlenderKind::Grainy, BlenderSpec { reach: 0.2, rate: 4.0, pull: 0.3, paper: Some(1.0), ..BlenderSpec::BASE }),
         DefaultBrushPreset::TextureBlender => blender(BlenderKind::TextureKeeping,
             BlenderSpec { reach: 0.18, rate: 4.0, pull: 0.4, character: 0.9, scale: 0.05, ..BlenderSpec::BASE }),
@@ -324,10 +324,10 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
         DefaultBrushPreset::Tissue => BrushSnapshot { diameter: 120.0,
             ..blender(BlenderKind::Soft, BlenderSpec { reach: 0.3, rate: 3.0, pull: 0.5, hardness: 0.2, paper: Some(1.0), tip: Tip::TISSUE, lift: 0.15, ..BlenderSpec::BASE }) },
         DefaultBrushPreset::ScatterBlender => blender(BlenderKind::Scatter, BlenderSpec { reach: 0.2, rate: 3.0, pull: 0.2, character: 1.0, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::PainterlyBlender => blender(BlenderKind::Painterly, BlenderSpec { reach: 0.25, rate: 8.0, pull: 0.6, character: 2.0, ..BlenderSpec::BASE }),
+        DefaultBrushPreset::PainterlyBlender => blender(BlenderKind::Painterly, BlenderSpec { reach: 0.25, rate: 8.0, pull: 0.6, character: 2.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
         DefaultBrushPreset::CrystalBlender => blender(BlenderKind::Crystal, BlenderSpec { reach: 0.06, rate: 4.0, scale: 0.18, ..BlenderSpec::BASE }),
         DefaultBrushPreset::Marbling => blender(BlenderKind::Marbling, BlenderSpec { rate: 30.0, pull: 0.4, character: 1.0, scale: 0.45, ..BlenderSpec::BASE }),
-        DefaultBrushPreset::CombBlender => blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, ..BlenderSpec::BASE }),
+        DefaultBrushPreset::CombBlender => blender(BlenderKind::Comb, BlenderSpec { reach: 0.35, rate: 14.0, mix_space: ColorMixSpace::Paint, ..BlenderSpec::BASE }),
         DefaultBrushPreset::DitherBlender => blender(BlenderKind::Dither, BlenderSpec { reach: 0.08, rate: 6.0, hardness: 0.9, ..BlenderSpec::BASE }),
         DefaultBrushPreset::WetBlender => wet_blender(0.55, 0.0, 0.3),
         DefaultBrushPreset::ColorMixer => {
@@ -661,7 +661,7 @@ pub fn default_brush(preset: DefaultBrushPreset) -> BrushSnapshot {
                 execution: BrushExecution::Smudge,
                 grain: Some(paper_grain(1.0)),
                 rendering: BrushRendering::default(),
-                wet_mix: BrushWetMix { pull: 0.5, mix_space: ColorMixSpace::Oklab, ..BrushWetMix::default() },
+                wet_mix: BrushWetMix { pull: 0.5, mix_space: ColorMixSpace::Paint, ..BrushWetMix::default() },
             })
         },
     }
@@ -678,10 +678,11 @@ struct BlenderSpec {
     paper: Option<f32>,
     tip: Tip,
     lift: f32,
+    mix_space: ColorMixSpace,
 }
 
 impl BlenderSpec {
-    const BASE: Self = Self { reach: 0.0, rate: 0.0, pull: 0.0, character: 0.0, scale: 0.0, hardness: 0.5, paper: None, tip: Tip::ROUND, lift: 0.0 };
+    const BASE: Self = Self { reach: 0.0, rate: 0.0, pull: 0.0, character: 0.0, scale: 0.0, hardness: 0.5, paper: None, tip: Tip::ROUND, lift: 0.0, mix_space: ColorMixSpace::Oklab };
 }
 
 /// How a blender's tip meets the paper, in the dry-media contact terms.
@@ -714,7 +715,7 @@ fn blender(kind: BlenderKind, spec: BlenderSpec) -> BrushSnapshot {
             density: 0.92,
             attack: 0.82,
             pull: spec.pull,
-            mix_space: ColorMixSpace::Oklab,
+            mix_space: spec.mix_space,
             ..BrushWetMix::default()
         },
         grain: spec.paper.map(paper_grain),
@@ -1146,13 +1147,13 @@ mod tests {
             P::WetBlender,
             P::ColorMixer,
             P::MixingBrush,
-        ];
-        let oklab = [
             P::Smudge,
             P::NaturalBlender,
             P::BristleBlender,
             P::PainterlyBlender,
             P::CombBlender,
+        ];
+        let oklab = [
             P::SoftBlender,
             P::Blur,
             P::BlendingStump,
