@@ -1429,42 +1429,38 @@ mod tests {
     }
 
     struct FallbackGate {
-        entered: Mutex<bool>,
-        released: Mutex<bool>,
+        state: Mutex<GateState>,
         cv: Condvar,
+    }
+
+    struct GateState {
+        entered: bool,
+        released: bool,
     }
 
     impl FallbackGate {
         fn new(released: bool) -> Arc<Self> {
-            Arc::new(Self {
-                entered: Mutex::new(false),
-                released: Mutex::new(released),
-                cv: Condvar::new(),
-            })
+            Arc::new(Self { state: Mutex::new(GateState { entered: false, released }), cv: Condvar::new() })
         }
 
         fn arrive_and_wait(&self) {
-            {
-                let mut e = self.entered.lock().unwrap();
-                *e = true;
-                self.cv.notify_all();
-            }
-            let mut r = self.released.lock().unwrap();
-            while !*r {
-                r = self.cv.wait(r).unwrap();
+            let mut state = self.state.lock().unwrap();
+            state.entered = true;
+            self.cv.notify_all();
+            while !state.released {
+                state = self.cv.wait(state).unwrap();
             }
         }
 
         fn wait_until_entered(&self) {
-            let mut e = self.entered.lock().unwrap();
-            while !*e {
-                e = self.cv.wait(e).unwrap();
+            let mut state = self.state.lock().unwrap();
+            while !state.entered {
+                state = self.cv.wait(state).unwrap();
             }
         }
 
         fn release(&self) {
-            let mut r = self.released.lock().unwrap();
-            *r = true;
+            self.state.lock().unwrap().released = true;
             self.cv.notify_all();
         }
     }
