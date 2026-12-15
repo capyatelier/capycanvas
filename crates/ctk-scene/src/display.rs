@@ -55,19 +55,13 @@ pub enum ShapeKind {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 pub enum GlassMode {
     #[default]
-    StillContentBlur,
+    CanvasBlur,
     ElevatedBlur,
-    ElevatedMovingBlur,
-    MovingOwnsBlur,
 }
 
 impl GlassMode {
     pub fn elevated(self) -> Self {
-        match self {
-            Self::StillContentBlur => Self::ElevatedBlur,
-            Self::MovingOwnsBlur => Self::ElevatedMovingBlur,
-            mode => mode,
-        }
+        Self::ElevatedBlur
     }
 }
 

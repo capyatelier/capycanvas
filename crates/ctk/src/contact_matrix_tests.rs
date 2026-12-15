@@ -250,7 +250,7 @@ impl Component for MatrixComponent {
 
 struct MatrixRig {
     components: Components<MatrixComponent>,
-    shell: WindowShell<u8, u8, u8, MatrixTarget, MatrixOwner>,
+    shell: WindowShell<u8, u8, MatrixTarget, MatrixOwner>,
     hits: OwnedHits<MatrixTarget, MatrixOwner>,
     viewport: [f32; 2],
     theme: DefaultTheme,

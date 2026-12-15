@@ -26,7 +26,7 @@ pub use capy_app::{
     CapyAction, CapyActionSink, CapyContentSink, CapyCtkApp, CapyGpuFactory, CapySharedState,
     CapyUiEvent, CapyUiMsg, FrameClockAdapter, GalleryFileHandle, GalleryWatchGuard, GalleryWatchWake, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, headless_pen_device_info, screen_info,
-    to_backdrop_regions, wayland_pen_device_info, win32_pen_device_info,
+    wayland_pen_device_info, win32_pen_device_info,
 };
 pub use owner::{OwnerInit, OwnerSender, owner_channel, start_owner_loop};
 pub use owner_state::{

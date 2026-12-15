@@ -465,7 +465,7 @@ pub struct ContrastFill { pub rule: ctk_scene::GlassContrast, pub fallback: Colo
 
 impl ContrastFill {
     pub fn over_canvas(contrast: Option<Self>, mode: ctk_scene::GlassMode) -> Option<Self> {
-        contrast.filter(|_| matches!(mode, ctk_scene::GlassMode::StillContentBlur | ctk_scene::GlassMode::MovingOwnsBlur))
+        contrast.filter(|_| mode == ctk_scene::GlassMode::CanvasBlur)
     }
 }
 

@@ -681,7 +681,7 @@ fn hit_regions_respect_circle_and_squircle_shapes_and_signed_radii() {
         round_caps: true,
         align: crate::StrokeAlign::Outside,
         tint: [1.0; 4],
-        mode: GlassMode::MovingOwnsBlur,
+        mode: GlassMode::CanvasBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,

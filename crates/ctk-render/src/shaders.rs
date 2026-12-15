@@ -44,6 +44,7 @@ pub(crate) enum PipelineKind {
     GlassArc,
     Fill,
     Stroke,
+    StrokeReplace,
     Concave,
     ConcaveReplace,
     Polyline,
@@ -60,8 +61,6 @@ pub(crate) struct GlobalsUniform {
     pub(crate) reproj_linear: [f32; 4],
     pub(crate) reproj_offset: [f32; 4],
     pub(crate) window_clip: [f32; 4],
-    pub(crate) paper_x: [f32; 4],
-    pub(crate) paper_y: [f32; 4],
 }
 
 #[repr(C)]
@@ -173,9 +172,6 @@ pub(crate) struct GlassInstance {
     pub(crate) clip_rect: [f32; 4],
     pub(crate) clip_radii: [f32; 4],
     pub(crate) params: [f32; 4],
-    pub(crate) contrast: [f32; 4],
-    pub(crate) contrast_options: [f32; 4],
-    pub(crate) probe: [f32; 4],
 }
 
 #[repr(C)]
@@ -390,10 +386,8 @@ const DISPLAY_P3_TO_SRGB: [[f64; 3]; 3] = [
     [-0.0196375546, -0.0786360456, 1.0982736001],
 ];
 
-const GLASS_CONTRAST_WGSL: &str = include_str!("../../../assets/shaders/glass-contrast.wgsl");
-
 fn backdrop_color_prelude(format: wgpu::TextureFormat, color_space: SurfaceColorSpace) -> String {
-    format!("{}\n{}\n{}\n{PQ_DECODE_WGSL}\n{GLASS_CONTRAST_WGSL}\n{BACKDROP_COLOR_WGSL}",
+    format!("{}\n{}\n{}\n{PQ_DECODE_WGSL}\n{BACKDROP_COLOR_WGSL}",
         encode_prelude(format, color_space),
         format_matrix("p3_to_srgb", DISPLAY_P3_TO_SRGB),
         format_matrix("bt2020_to_srgb", BT2020_TO_SRGB))
@@ -423,23 +417,14 @@ fn backdrop_to_output(sample: vec4<f32>, flags: u32) -> vec3<f32> {
     return linear_srgb_to_output(backdrop_to_linear_srgb(sample, flags), 1.0).rgb;
 }
 
-fn contrast_glass_output(sample: vec4<f32>, flags: u32, rule: vec4<f32>, options: vec4<f32>, step_weight: f32, p: vec2<f32>) -> vec4<f32> {
-    let body = glass_contrast_body(backdrop_to_linear_srgb(sample, flags), rule, options.x, options.w, options.y, step_weight, glass_contrast_limit(rule, options.z));
-    return vec4<f32>(dither_8bit_rgb(linear_srgb_to_output(body, 1.0).rgb, p), 1.0);
-}
-
-fn composite_glass_backdrop(tint_out: vec4<f32>, blurred: vec4<f32>, flags: u32, p: vec2<f32>) -> vec4<f32> {
-    let source = flags >> 28u;
-    if source == 7u {
-        let inv_a = 1.0 - tint_out.a;
-        let out_a = clamp(tint_out.a + blurred.a * inv_a, 0.0, 1.0);
-        var out_rgb = tint_out.rgb + blurred.rgb * inv_a;
-        if out_a >= 0.999 {
-            out_rgb = dither_8bit_rgb(out_rgb, p);
-        }
-        return vec4<f32>(out_rgb, out_a);
+fn composite_glass_backdrop(tint_out: vec4<f32>, blurred: vec4<f32>, p: vec2<f32>) -> vec4<f32> {
+    let inv_a = 1.0 - tint_out.a;
+    let out_a = clamp(tint_out.a + blurred.a * inv_a, 0.0, 1.0);
+    var out_rgb = tint_out.rgb + blurred.rgb * inv_a;
+    if out_a >= 0.999 {
+        out_rgb = dither_8bit_rgb(out_rgb, p);
     }
-    return vec4<f32>(dither_8bit_rgb(tint_out.rgb + backdrop_to_output(blurred, flags) * (1.0 - tint_out.a), p), 1.0);
+    return vec4<f32>(out_rgb, out_a);
 }
 "#;
 
@@ -475,8 +460,6 @@ struct Globals {
     reproj_linear: vec4<f32>,
     reproj_offset: vec4<f32>,
     window_clip: vec4<f32>,
-    paper_x: vec4<f32>,
-    paper_y: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -739,9 +722,6 @@ struct GlassInstance {
     clip_rect: vec4<f32>,
     clip_radii: vec4<f32>,
     params: vec4<f32>,
-    contrast: vec4<f32>,
-    contrast_options: vec4<f32>,
-    probe: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<GlassInstance>;
@@ -781,7 +761,7 @@ fn fs_interior(in: GlassInteriorOut) -> @location(0) vec4<f32> {
     var body = tint_out;
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        body = composite_glass_backdrop(tint_out, blurred, flags, in.position.xy);
+        body = composite_glass_backdrop(tint_out, blurred, in.position.xy);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
     return body * opacity;
@@ -1060,7 +1040,6 @@ const GLASS_WGSL: &str = r#"
 struct GlassInstance {
     bounds: vec4<f32>, radii: vec4<f32>, tint: vec4<f32>, border_color: vec4<f32>,
     clip_rect: vec4<f32>, clip_radii: vec4<f32>, params: vec4<f32>,
-    contrast: vec4<f32>, contrast_options: vec4<f32>, probe: vec4<f32>,
 };
 
 @group(1) @binding(0) var<storage, read> instances: array<GlassInstance>;
@@ -1075,52 +1054,12 @@ struct VertexOut {
     @location(3) backdrop_uv: vec2<f32>,
     @location(4) clip_p: vec2<f32>,
     @location(5) @interpolate(flat) clip_packed: vec3<u32>,
-    @location(6) @interpolate(flat) contrast: vec4<f32>,
-    @location(7) @interpolate(flat) contrast_options: vec4<f32>,
-    @location(8) paper: vec4<f32>,
 };
 
-const CONTRAST_TAP_STRIDE: f32 = 8.0;
-
-fn backdrop_pixel(pixel: vec2<f32>) -> vec2<f32> {
-    let tf = globals.reproj_linear;
-    return vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y) + globals.reproj_offset.xy;
-}
-
 fn backdrop_uv(pixel: vec2<f32>) -> vec2<f32> {
-    return backdrop_pixel(pixel) * globals.viewport_and_blur.zw;
-}
-
-fn contrast_direction(inst: GlassInstance, flags: u32) -> f32 {
-    let fixed = glass_contrast_fixed_direction(inst.contrast, inst.contrast_options.y);
-    if fixed != 0.0 || inst.contrast.w == 0.0 {
-        return fixed;
-    }
-    let size = max(inst.probe.zw, vec2<f32>(1.0));
-    let half = size * 0.5;
-    let counts = clamp(ceil(size / CONTRAST_TAP_STRIDE), vec2<f32>(1.0), vec2<f32>(16.0, 8.0));
-    let limit = glass_contrast_limit(inst.contrast, inst.contrast_options.w);
-    let radii = pnl_radii(inst.probe, inst.radii);
-    let is_circle = inst.params.w > 0.5;
-    var spread = glass_contrast_spread();
-    for (var row = 0.0; row < counts.y; row += 1.0) {
-        for (var column = 0.0; column < counts.x; column += 1.0) {
-            let q = (vec2<f32>(column, row) + 0.5) / counts * size - half;
-            if local_shape_sdf(q, half, radii, is_circle) > -0.5 {
-                continue;
-            }
-            let uv = clamp(backdrop_uv(inst.probe.xy + half + q), vec2<f32>(0.0), vec2<f32>(1.0));
-            let sample = textureSampleLevel(backdrop_tex, backdrop_sampler, uv, 0.0);
-            let lightness = dot(glass_contrast_roots(backdrop_to_linear_srgb(sample, flags)), GLASS_CONTRAST_L);
-            let resting = glass_contrast_resting(lightness, inst.contrast);
-            let settled = glass_contrast_settled(resting, inst.contrast, limit);
-            if settled != 0.0 {
-                return settled;
-            }
-            spread = glass_contrast_include(spread, resting);
-        }
-    }
-    return glass_contrast_direction(spread, inst.contrast, limit);
+    let tf = globals.reproj_linear;
+    let mapped = vec2<f32>(tf.x * pixel.x + tf.z * pixel.y, tf.y * pixel.x + tf.w * pixel.y) + globals.reproj_offset.xy;
+    return mapped * globals.viewport_and_blur.zw;
 }
 
 @vertex
@@ -1132,44 +1071,19 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
         rect = hollow_rect(vertex / 6u, floor(rect.xy), ceil(rect.zw), inst.clip_radii.xy, inst.clip_radii.zw);
     }
     let pixel = mix(rect.xy, rect.zw, c);
-    let uv = backdrop_uv(pixel);
     let tint_out = ui_to_output(inst.tint);
     let border_out = ui_to_output(inst.border_color);
     let r_signed = pnl_radii_signed(inst.bounds, inst.radii);
     let has_concave = min(min(r_signed.x, r_signed.y), min(r_signed.z, r_signed.w)) < 0.0;
     let opacity_q = u32(round(clamp(inst.params.z, 0.0, 1.0) * 255.0)) & 0xffu;
     let border_q = u32(round(clamp(inst.params.x, 0.0, 255.0) * 16.0)) & 0xfffu;
-    let source = u32(globals.reproj_offset.w);
     let sampled = inst.params.y > 0.5 && globals.reproj_offset.z > 0.5;
-    let contrast = sampled && inst.contrast_options.y > 0.5 && source != 7u;
-    var surround_edge = false;
-    var paper = vec4<f32>(0.0);
-    var direction = 0.0;
-    let base_flags = select(0u, 1u, sampled)
+    let flags = select(0u, 1u, sampled)
         | select(0u, 2u, inst.clip_rect.z >= 0.0)
         | select(0u, 4u, inst.params.x > 0.0 && border_out.a > 0.0)
         | select(0u, 8u, inst.params.w > 0.5)
         | select(0u, 16u, has_concave)
-        | select(0u, 32u, contrast)
-        | (opacity_q << 8u) | (border_q << 16u) | (source << 28u);
-    if contrast {
-        direction = contrast_direction(inst, base_flags);
-        if inst.contrast_options.y > 2.5 {
-            let half = vec2<f32>(globals.paper_x.w, globals.paper_y.w);
-            let t00 = glass_contrast_paper_t(backdrop_pixel(rect.xy), globals.paper_x, globals.paper_y);
-            let t10 = glass_contrast_paper_t(backdrop_pixel(vec2<f32>(rect.z, rect.y)), globals.paper_x, globals.paper_y);
-            let t01 = glass_contrast_paper_t(backdrop_pixel(vec2<f32>(rect.x, rect.w)), globals.paper_x, globals.paper_y);
-            let t11 = glass_contrast_paper_t(backdrop_pixel(rect.zw), globals.paper_x, globals.paper_y);
-            let state = glass_contrast_paper_quad_state(t00, t10, t01, t11, half);
-            if state == 2 {
-                direction = 0.0;
-            } else if state == 1 {
-                surround_edge = true;
-                paper = vec4<f32>(glass_contrast_paper_t(backdrop_pixel(pixel), globals.paper_x, globals.paper_y), half);
-            }
-        }
-    }
-    let flags = base_flags | select(0u, 64u, surround_edge);
+        | (opacity_q << 8u) | (border_q << 16u);
     let shape_p = vec3<u32>(
         pack_half_u16(max(inst.bounds.zw, vec2<f32>(0.0)) * 0.5),
         pack2x16float(r_signed.xy),
@@ -1185,12 +1099,9 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
             pack2x16float(border_out.rg),
             pack2x16float(border_out.ba),
         ),
-        uv,
+        backdrop_uv(pixel),
         shape_local(pixel, inst.clip_rect),
         pack_shape(inst.clip_rect, inst.clip_radii),
-        inst.contrast,
-        vec4<f32>(inst.contrast_options.x, direction, inst.contrast_options.w, inst.contrast_options.z),
-        paper,
     );
 }
 
@@ -1198,26 +1109,17 @@ fn vs_main(@builtin(vertex_index) vertex: u32, @builtin(instance_index) instance
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let flags = in.shape_packed.w;
     let is_circle = (flags & 8u) != 0u;
-    var d = 0.0;
-    if (flags & 16u) != 0u {
-        d = packed_signed_shape_sdf(in.local_p, in.shape_packed.xyz, is_circle);
-    } else {
-        d = packed_shape_sdf(in.local_p, in.shape_packed.xyz, is_circle);
-    }
+    let d = select(
+        packed_shape_sdf(in.local_p, in.shape_packed.xyz, is_circle),
+        packed_signed_shape_sdf(in.local_p, in.shape_packed.xyz, is_circle),
+        (flags & 16u) != 0u,
+    );
     let outer = clamp(0.5 - d, 0.0, 1.0) * clip_cov(in.clip_p, in.clip_packed, (flags & 2u) != 0u);
     let tint_out = unpack_vec4_f16(in.colors_packed.xy);
     var body = tint_out;
     if (flags & 1u) != 0u {
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0)), 0.0);
-        if (flags & 32u) != 0u {
-            var step_weight = 1.0;
-            if (flags & 64u) != 0u {
-                step_weight = glass_contrast_surround_weight_t(in.paper.xy, in.paper.zw);
-            }
-            body = contrast_glass_output(blurred, flags, in.contrast, in.contrast_options, step_weight, in.position.xy) * tint_out.a;
-        } else {
-            body = composite_glass_backdrop(tint_out, blurred, flags, in.position.xy);
-        }
+        body = composite_glass_backdrop(tint_out, blurred, in.position.xy);
     }
     if (flags & 4u) != 0u {
         let border_w = f32((flags >> 16u) & 0xfffu) * 0.0625;
@@ -1337,7 +1239,6 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 const WINDOW_CORNER_MASK_WGSL: &str = r#"
 struct Globals {
     viewport_and_blur: vec4<f32>, reproj_linear: vec4<f32>, reproj_offset: vec4<f32>, window_clip: vec4<f32>,
-    paper_x: vec4<f32>, paper_y: vec4<f32>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -1669,7 +1570,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (flags & 1u) != 0u {
         let uv = clamp(in.backdrop_uv, vec2<f32>(0.0), vec2<f32>(1.0));
         let blurred = textureSampleLevel(backdrop_tex, backdrop_sampler, uv, 0.0);
-        body = composite_glass_backdrop(in.tint_out, blurred, flags, in.position.xy);
+        body = composite_glass_backdrop(in.tint_out, blurred, in.position.xy);
     }
     let opacity = f32((flags >> 8u) & 0xffu) * (1.0 / 255.0);
     return body * (cov * opacity);
@@ -1884,10 +1785,11 @@ pub(crate) enum LazyKind {
     GlassArc = 5,
     ConcaveReplace = 6,
     QuadSdfReplace = 7,
+    StrokeReplace = 8,
 }
 
 impl LazyKind {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::ShadowSdf,
         Self::Fill,
         Self::Stroke,
@@ -1896,6 +1798,7 @@ impl LazyKind {
         Self::GlassArc,
         Self::ConcaveReplace,
         Self::QuadSdfReplace,
+        Self::StrokeReplace,
     ];
 
     fn meta(self) -> (&'static str, &'static str, wgpu::BlendState) {
@@ -1909,6 +1812,7 @@ impl LazyKind {
             Self::GlassArc => ("ui glass_arc", GLASS_ARC_WGSL, premul),
             Self::ConcaveReplace => ("ui concave_replace", CONCAVE_WGSL, REPLACE_WEIGHTED_BLEND),
             Self::QuadSdfReplace => ("ui quad_sdf_replace", QUAD_SDF_WGSL, REPLACE_WEIGHTED_BLEND),
+            Self::StrokeReplace => ("ui stroke_replace", STROKE_WGSL, REPLACE_WEIGHTED_BLEND),
         }
     }
 }
@@ -1970,7 +1874,7 @@ pub(crate) struct UiPipelines {
     pub(crate) ui_blur_uniform_layout: wgpu::BindGroupLayout,
     pub(crate) ui_combine_uniform_layout: wgpu::BindGroupLayout,
     eager: Arc<OnceLock<EagerPipelines>>,
-    lazy: [LazyPipeline; 8],
+    lazy: [LazyPipeline; LazyKind::ALL.len()],
 }
 
 pub(crate) struct EagerPipelines {
@@ -2096,10 +2000,7 @@ impl UiPipelines {
         let frag_storage_layout = storage_bgl(device, "ui fragment storage layout", wgpu::ShaderStages::FRAGMENT);
         let tex_sampler_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ui texture sampler layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..tex_entry(0) },
-                wgpu::BindGroupLayoutEntry { visibility: wgpu::ShaderStages::VERTEX_FRAGMENT, ..sampler_entry(1) },
-            ],
+            entries: &[tex_entry(0), sampler_entry(1)],
         });
         let glyph_atlas_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("ui glyph atlas layout"),
@@ -2349,6 +2250,6 @@ mod tests {
         let (vert, frag) = WINDOW_CORNER_MASK_WGSL.split_once("@fragment").unwrap();
         assert!(vert.contains("globals.window_clip"));
         assert!(!frag.contains("globals."));
-        assert_eq!(std::mem::size_of::<GlobalsUniform>(), 96);
+        assert_eq!(std::mem::size_of::<GlobalsUniform>(), 64);
     }
 }

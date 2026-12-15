@@ -9,7 +9,6 @@ mod calibration;
 mod dialogs;
 mod drawers;
 mod gallery;
-mod glass;
 mod header;
 mod hit;
 mod host;

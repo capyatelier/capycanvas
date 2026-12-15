@@ -4,15 +4,11 @@ use ctk::{LocalHit, PointerEvent, PointerPhase, Update};
 use layer_ui::{
     BubbleAction, BubbleAdjustment, BubbleCard, BubbleGrab, BubbleHit, BubblePresentation, ContactPhase, Panel, UiAction, UiSnapshot,
 };
-use layer_ui_kit::{
-    components::bubble::{
-        BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, paint_bubble,
-    },
-    components::surface::GlassState,
+use layer_ui_kit::components::bubble::{
+    BubbleA11y, BubbleBinding, BubbleDown, BubbleFeedback, BubbleInteraction, BubbleTextures, paint_bubble,
 };
 use crate::{
     a11y,
-    glass::GlassSurfaceId,
     hit::{ComponentKey, PanelSlot},
     host::{CapyCtx, HostState},
     panels::AppIntent,
@@ -79,8 +75,6 @@ impl BubblesController {
         let update = state.bubbles.interaction.handle_pointer(event, down, live, placements, || state.shell.next_action_seq(), &mut effect);
         match effect {
             BubbleFeedback::None => {}
-            BubbleFeedback::BeginFace(id) => { state.glass.mark_moving(GlassSurfaceId::Bubble(id)); }
-            BubbleFeedback::Remove(id) => { state.glass.remove(GlassSurfaceId::Bubble(id)); }
             BubbleFeedback::Grabbing => { state.shell.set_capture_cursor(Some(ctk_scene::CursorIcon::Grabbing)); }
             BubbleFeedback::Palettes(id) => if let Some(menu) = palettes_menu(layout, id) { return update.with_intent(menu); },
         }
@@ -197,12 +191,12 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
     let visual = interaction.visual_state(id, &snap.bubble_placements, ids, |part, node| {
         out.interaction_for_owned(&owner, &LocalHit::probe(mount, part.part_key()), Some(node))
     });
-    let (mode, include) = f.glass.surface(GlassSurfaceId::Bubble(id));
     let mut parts = crate::targets::MountedParts::take_bubble(&s.parts_builder, mount);
     out.set_root_transform(tx);
     let textures = BubbleTextures { stamp: s.bubbles.stamp_textures.get(&id).copied(), layer: layer_thumbnail(snap, bubble, ctx, output.as_deref_mut()) };
     let swatch = |p| s.panels.shared.brush_swatch(p);
     let wheel_display = (layer_ui_kit::components::charts::hdr_headroom(bubble.color.is_some(), snap.preview_sdr, snap.display_headroom), snap.sdr_rendition);
+    let card_moving = interaction.card_content_moving(id, &snap.bubble_placements, f.splice_moved.contains(&owner));
     let res = out.with_transform(tx, |out| {
         let painted = paint_bubble(
             out,
@@ -213,13 +207,12 @@ fn build_bubble(snap: &UiSnapshot, bubble: &BubblePresentation, ctx: &CapyCtx<'_
             wheel_display,
             visual,
             &interaction.motion_frame(bubble),
-            GlassState::new(mode, include),
             Some(ids),
             |part| parts.register_hit(mount, part.part_key(), part),
         );
         if let (Some(card), Some(output)) = (&bubble.view.card, output) {
             out.stamp_owner(owner);
-            out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(f.glass.is_moving(GlassSurfaceId::Bubble(id)), |out| {
+            out.with_clip(painted.clip.0, painted.clip.1, |out| out.with_surface_motion(card_moving, |out| {
                 paint_mounted_panel(s, f, &f.theme, out, PanelSlot::Bubble(id), card_panel(card), painted.face_rect, ids.card, snap, None, None, output);
             }));
         }
@@ -771,10 +764,10 @@ mod tests {
         host.pointer_hover(Some(bc), 500_000);
         assert_eq!(host.desired_cursor(), ctk_scene::CursorIcon::Default);
         assert!(host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, vp, 600_000).consumed);
-        assert!(host.build_scene(vp, 1.0, Some(true), 700_000).need_full_cache);
+        let _ = host.build_scene(vp, 1.0, Some(true), 700_000);
         let cancel = host.pointer_event(ContactPhase::Cancel, PointerButton::Primary, bc, vp, 800_000);
         assert!(cancel.consumed && cancel.ui_actions().next().is_none());
-        assert!(!host.build_scene(vp, 1.0, Some(true), 900_000).need_full_cache);
+        let _ = host.build_scene(vp, 1.0, Some(true), 900_000);
         let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, bc, vp, 1_000_000);
         assert!(down.consumed && down.ui_actions().next().is_none());
         assert_eq!(host.desired_cursor(), ctk_scene::CursorIcon::Default);
@@ -1969,7 +1962,18 @@ mod tests {
         let rest = host.build_scene(vp, 1., Some(true), t);
         let b0 = center_of(&host, id_b);
         let b_rect = |center: [f32; 2]| ctk_scene::Rect::new(center[0] - 20., center[1] - 20., 40., 40.);
-        assert!(rest.still_backdrops.iter().any(|bd| !bd.rect.intersect(b_rect(b0)).is_empty()), "resting neighbor bubble starts in still_backdrops");
+        let bubble_glass_modes = |built: &crate::BuiltScene, center: [f32; 2]| {
+            built.scene.display_list.commands.iter().filter_map(|cmd| {
+                let mode = match cmd {
+                    DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassArc { mode, .. } => *mode,
+                    _ => return None,
+                };
+                (!cmd.world_bounds(&built.scene.transforms).intersect(b_rect(center)).is_empty()).then_some(mode)
+            }).collect::<Vec<_>>()
+        };
+        let rest_modes = bubble_glass_modes(&rest, b0);
+        assert!(!rest_modes.is_empty() && rest_modes.iter().all(|&m| m == ctk_scene::GlassMode::CanvasBlur),
+            "resting neighbor bubble uses CanvasBlur: {rest_modes:?}");
 
         let a0 = center_of(&host, id_a);
         t += FRAME;
@@ -1987,15 +1991,9 @@ mod tests {
         let colliding = host.build_scene(vp, 1., Some(true), t);
         let b1 = center_of(&host, id_b);
         assert!((b1[0] - b0[0]).hypot(b1[1] - b0[1]) > 4.0, "dragging bubble A into B must displace B: b0={b0:?} b1={b1:?}");
-        assert!(
-            !colliding.still_backdrops.iter().any(|bd| !bd.rect.intersect(b_rect(b1)).is_empty()),
-            "displaced neighbor bubble B must not keep a still backdrop while moving: b1={b1:?}"
-        );
-        let b_still_cmds = colliding.scene.display_list.commands.iter().filter(|cmd| {
-            matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::StillContentBlur, .. } | DrawCmd::GlassArc { mode: ctk_scene::GlassMode::StillContentBlur, .. })
-                && !cmd.world_bounds(&colliding.scene.transforms).intersect(b_rect(b1)).is_empty()
-        }).count();
-        assert_eq!(b_still_cmds, 0, "displaced neighbor bubble B must resolve to MovingOwnsBlur before paint");
+        let move_modes = bubble_glass_modes(&colliding, b1);
+        assert!(!move_modes.is_empty() && move_modes.iter().all(|&m| m == ctk_scene::GlassMode::CanvasBlur),
+            "displaced neighbor bubble B stays CanvasBlur (presenter-owned): {move_modes:?}");
 
         t += FRAME;
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, into_b, vp, t);
@@ -2009,9 +2007,8 @@ mod tests {
         }
         let settled = host.build_scene(vp, 1., Some(true), t + FRAME);
         let b_final = center_of(&host, id_b);
-        assert!(
-            settled.still_backdrops.iter().any(|bd| !bd.rect.intersect(b_rect(b_final)).is_empty()),
-            "settled neighbor bubble B must return to still_backdrops"
-        );
+        let settled_modes = bubble_glass_modes(&settled, b_final);
+        assert!(!settled_modes.is_empty() && settled_modes.iter().all(|&m| m == ctk_scene::GlassMode::CanvasBlur),
+            "settled neighbor bubble B stays CanvasBlur: {settled_modes:?}");
     }
 }

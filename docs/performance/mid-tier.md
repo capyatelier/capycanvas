@@ -2611,6 +2611,26 @@ candidate column open had a 51.03 ms gap; its pooled p99 is level.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/seam-switcher/tcl_9491g/`.
 
+Drawing ordinary glass bodies in the canvas presenter, measured 2026-12-15 on
+TCL 9491G: control: the opening-picture and switcher changes on `970c380cb8` →
+candidate: this change on top, dev-perf APKs, blocks A B B A, light theme,
+Medium transparency, eight gallery opens and closes into Sketch at Fit and
+eight with the drawing zoomed in three steps per block, eight Layers column
+opens and closes in Paint, three rapid pinches in Paint.
+All rows are level. One candidate gallery close had a 66.67 ms gap.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open, Fit | 42.50 → 42.60 | 50 → 49.5 | 114.79 → 115.49 | 116.72 → 116.67 | 1267 → 1263 |
+| Gallery close, Fit | 47.27 → 46.28 | 28 → 27 | 33.39 → 50.00 | 50.00 → 66.67 | 630 → 646 |
+| Gallery open, zoomed | 42.25 → 42.36 | 49 → 49 | 100.00 → 116.17 | 116.67 → 116.73 | 1257 → 1261 |
+| Gallery close, zoomed | 47.65 → 47.65 | 28 → 28 | 33.40 → 33.39 | 34.76 → 33.47 | 632 → 633 |
+| Layers column open | 50.38 → 52.49 | 14 → 14 | 33.39 → 33.39 | 33.63 → 33.42 | |
+| Layers column close | 55.72 → 55.72 | 19 → 19 | 33.35 → 33.37 | 33.37 → 33.41 | |
+| Rapid pinch | 48.69 → 48.89 | | 100.07 → 100.02 | 150.00 → 133.33 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-a/tcl_9491g/`.
+
 ## Drawer open and close
 
 The MovinkPad 11 was unavailable, so this ran on TCL 9491G, which has the same

@@ -13,7 +13,6 @@ use ctk_scene::{
 use crate::a11y::FocusPriority;
 use crate::anim::Transition;
 use crate::focus::FocusEntry;
-use crate::glass::StillBackdropRect;
 use crate::hit::in_scroll_hit_range;
 use crate::interaction::Interaction;
 use crate::layout::ScrollExtent;
@@ -441,9 +440,6 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
         self.out.elevated = elevated;
     }
     pub fn record_damage(&mut self, rect: Rect) { self.out.content_damage_base.push(rect); }
-    pub fn push_still_backdrop(&mut self, rect: Rect, radii: Radii, shape: ShapeKind, contrast: Option<GlassContrast>) {
-        self.out.still_backdrops.push(StillBackdropRect { rect, radii, shape, contrast });
-    }
     pub fn stamp_owner(&mut self, owner: O) where O: Clone { self.out.stamp_owner(owner); }
     pub fn stamp_hit_owners(&mut self, owner: impl Fn(&T) -> O) {
         self.out.stamp_hit_owners(owner);
@@ -534,9 +530,6 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
             let mut cmd = cmd.clone();
             let (t, c, e) = cmd.properties_mut();
             (*t, *c, *e) = (transform(*t), c.and_then(|id| clips.get(id.index()).copied()).or(self.clip), effect(*e));
-            if let DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } = &mut cmd {
-                *mode = GlassMode::MovingOwnsBlur;
-            }
             self.out.list.push(cmd);
         }
     }
@@ -966,9 +959,8 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn glass_surface(
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
-        style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
+        style: GlassSurfaceStyle, mode: GlassMode,
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, crate::style::ContrastFill::over_canvas(style.contrast, mode).map(|fill| fill.rule)); }
         self.declare(rect)
             .shape(shape).radii(radii).shadow(style.shadow)
             .glass_or_contrast(style.tint, style.contrast, mode).border(style.border)
@@ -978,10 +970,9 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
     #[allow(clippy::too_many_arguments)]
     pub fn glass_surface_with_cutout(
         &mut self, rect: Rect, radii: Radii, shape: ShapeKind,
-        style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
+        style: GlassSurfaceStyle, mode: GlassMode,
         cutouts: &[ShadowCutout],
     ) {
-        if include_in_backdrops { self.push_still_backdrop(rect, radii, shape, crate::style::ContrastFill::over_canvas(style.contrast, mode).map(|fill| fill.rule)); }
         cutouts.iter().fold(self.declare(rect).shape(shape).radii(radii).shadow(style.shadow), |d, c| d.shadow_cutout(*c))
             .glass_or_contrast(style.tint, style.contrast, mode).border(style.border)
             .finish();
@@ -989,19 +980,18 @@ impl<'a, T, O> PaintCtx<'a, T, O> {
 
     pub fn sheet_surface(
         &mut self, rect: Rect, conn_rect: Option<Rect>, radii: Radii,
-        style: GlassSurfaceStyle, mode: GlassMode, include_in_backdrops: bool,
+        style: GlassSurfaceStyle, mode: GlassMode,
     ) -> ClipId {
         let mut outer = rect;
         if let Some(cr) = conn_rect {
             outer = outer.union(cr);
             self.declare(cr).glass(style.tint, mode).finish();
-            if include_in_backdrops { self.push_still_backdrop(cr, Radii::ZERO, ShapeKind::Squircle, None); }
             let cutout = ShadowCutout { rect: cr, radii: Radii::ZERO, shape: ShapeKind::Squircle };
             self.glass_surface_with_cutout(
-                rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops, &[cutout],
+                rect, radii, ShapeKind::Squircle, style, mode, &[cutout],
             );
         } else {
-            self.glass_surface(rect, radii, ShapeKind::Squircle, style, mode, include_in_backdrops);
+            self.glass_surface(rect, radii, ShapeKind::Squircle, style, mode);
         }
         self.set_base_rect(outer, true);
         self.push_clip(self.clip, rect, radii, self.transform)

@@ -91,7 +91,7 @@ pub fn g0_benchmark_scene(
         tint: chip_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::StillContentBlur,
+        mode: GlassMode::CanvasBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -222,7 +222,7 @@ pub fn g0_benchmark_scene(
         tint: panel_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::StillContentBlur,
+        mode: GlassMode::CanvasBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -290,7 +290,7 @@ pub fn g0_benchmark_scene(
         tint: panel_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::MovingOwnsBlur,
+        mode: GlassMode::CanvasBlur,
         transform: moving_tx,
         clip: None,
         effect: EffectId::ROOT,
@@ -437,7 +437,7 @@ pub fn g0_benchmark_scene(
         tint: panel_glass,
         border_color,
         border_width: 1.0,
-        mode: GlassMode::StillContentBlur,
+        mode: GlassMode::CanvasBlur,
         transform: TransformId::ROOT,
         clip: None,
         effect: EffectId::ROOT,
@@ -594,11 +594,7 @@ pub fn l1_benchmark_scene(
             tint: color_from_glass(palette.glass.panel).to_array(),
             border_color: if idx == 0 { accent_color } else { border_color },
             border_width: 1.5,
-            mode: if idx == 0 {
-                GlassMode::MovingOwnsBlur
-            } else {
-                GlassMode::StillContentBlur
-            },
+            mode: GlassMode::CanvasBlur,
             transform: TransformId::ROOT,
             clip: None,
             effect: EffectId::ROOT,

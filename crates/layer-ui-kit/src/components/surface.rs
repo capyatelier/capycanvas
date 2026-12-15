@@ -1,6 +1,6 @@
 use accesskit::{NodeId, Role};
 use ctk::a11y::{ak_rect, container_node, focusable_node, labeled_tab, labeled_button, labeled_node};
-use ctk::glass::{SignedGlass, backdrop_radii};
+use ctk::glass::SignedGlass;
 use ctk::widget::tab_bar::{DockGripIcon, DockTabAllocation, GLASS_SEAM_OVERLAP, TAB_FOOT_RADIUS, TabSlideTracker};
 use ctk::paint::MountedFocus;
 use ctk::{ContrastFill, DockTabBar, DockTabItem, IconButton, Interaction, LocalHit, PaintCtx, SurfaceCatalog, TabBarCatalog, SurfaceTone};
@@ -85,7 +85,7 @@ fn dock_tab_bar<'a, S, I>(
         class: CapyTabBar::Dock,
         rect: dock_tab_strip_rect(frame.rect, m), radii: frame.radii, top_radius: m.radius.surface, foot_radius: TAB_FOOT_RADIUS,
         grip_size: [m.tab_grip_width, layer_ui::PANEL_CONTROL_METRICS.tab_grip_height], grip_icon: TAB_GRIP_ICON,
-        grip_color: Some(tab_grip_color(theme)), glass_mode: Some(frame.glass.mode), include_in_backdrops: frame.glass.include_in_backdrops,
+        grip_color: Some(tab_grip_color(theme)), glass_mode: Some(frame.glass),
         dragging: frame.dragging, scroll_offset, items, focus_nodes,
     }
 }
@@ -94,7 +94,7 @@ fn dock_tab_bar<'a, S, I>(
 pub struct DockTabFrame<'a> {
     pub rect: Rect,
     pub radii: Radii,
-    pub glass: GlassState,
+    pub glass: GlassMode,
     pub colors: ColorPair,
     pub layout: &'a DockLayout,
     pub localizer: &'a Localizer,
@@ -197,19 +197,6 @@ pub fn canvas_view_info_rect<T, O>(ctx: &PaintCtx<'_, T, O>, theme: &CapyTheme, 
 const STATUS_PILL_PAD_X: f32 = 10.0;
 const STATUS_PILL_PAD_Y: f32 = 3.0;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct GlassState {
-    pub mode: GlassMode,
-    pub include_in_backdrops: bool,
-}
-
-impl GlassState {
-    pub const STILL: Self = Self::new(GlassMode::StillContentBlur, true);
-    pub const fn new(mode: GlassMode, include_in_backdrops: bool) -> Self {
-        Self { mode, include_in_backdrops }
-    }
-}
-
 pub fn glass_surface<T, O>(
     ctx: &mut PaintCtx<'_, T, O>,
     theme: &CapyTheme,
@@ -217,23 +204,23 @@ pub fn glass_surface<T, O>(
     rect: Rect,
     radii: Radii,
     shape: ShapeKind,
-    glass: GlassState,
+    mode: GlassMode,
 ) {
     let style = theme.surface_style(class, ctx.tone);
-    ctx.glass_surface(rect, radii, shape, style, glass.mode, glass.include_in_backdrops);
+    ctx.glass_surface(rect, radii, shape, style, mode);
 }
 
 pub fn dock_panel_shell<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, class: CapySurface,
-    geometry: (Rect, Radii), glass: GlassState, tabs_visible: bool, cutouts: &[ShadowCutout],
+    geometry: (Rect, Radii), mode: GlassMode, tabs_visible: bool, cutouts: &[ShadowCutout],
 ) -> Rect {
     let (rect, radii) = geometry;
     let style = theme.surface_style(class, ctx.tone);
     if !tabs_visible {
         if cutouts.is_empty() {
-            ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, glass.mode, glass.include_in_backdrops);
+            ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, mode);
         } else {
-            ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, glass.mode, glass.include_in_backdrops, cutouts);
+            ctx.glass_surface_with_cutout(rect, radii, ShapeKind::Squircle, style, mode, cutouts);
         }
         return rect;
     }
@@ -241,17 +228,11 @@ pub fn dock_panel_shell<T, O>(
     let body_rect = Rect::new(rect.x, rect.y + tab_bar_height, rect.width, (rect.height - tab_bar_height).max(0.));
     ctx.record_damage(rect);
     let body_radii = Radii::new(0.0, 0.0, radii.0[2], radii.0[3]);
-    let contrast = ContrastFill::over_canvas(style.contrast, glass.mode);
+    let contrast = ContrastFill::over_canvas(style.contrast, mode);
     let glass_rect = match contrast {
         Some(_) if !body_rect.is_empty() => Rect::new(body_rect.x, body_rect.y - GLASS_SEAM_OVERLAP, body_rect.width, body_rect.height + GLASS_SEAM_OVERLAP),
         _ => body_rect,
     };
-    if glass.include_in_backdrops {
-        match contrast {
-            Some(fill) => ctx.push_still_backdrop(glass_rect, body_radii, ShapeKind::Squircle, Some(fill.rule)),
-            None => ctx.push_still_backdrop(rect, backdrop_radii(radii), ShapeKind::Squircle, None),
-        }
-    }
     if style.shadow.blur_radius > 0.0 && style.shadow.color.0[3] > 0.0 {
         let shadow = ctx.declare(rect).radii(radii).shape(ShapeKind::Squircle).shadow(style.shadow);
         cutouts.iter().fold(shadow, |d, c| d.shadow_cutout(*c)).finish();
@@ -260,7 +241,7 @@ pub fn dock_panel_shell<T, O>(
         ctx.declare(glass_rect)
             .radii(body_radii)
             .shape(ShapeKind::Squircle)
-            .glass_or_contrast(style.tint, style.contrast, glass.mode)
+            .glass_or_contrast(style.tint, style.contrast, mode)
             .finish();
     }
     if style.border.width > 0.0 && style.border.color.0[3] > 0.0 {
@@ -292,20 +273,12 @@ pub fn header_pill<T, O>(
     class: CapySurface,
     rect: Rect,
     radii: Radii,
-    glass: GlassState,
 ) -> Option<Rect> {
     let style = theme.surface_style(class, ctx.tone);
     if style.tint.0[3] <= 0.0 && style.border.width <= 0.0 && style.shadow.blur_radius <= 0.0 {
         return None;
     }
-    ctx.glass_surface(
-        rect,
-        radii,
-        ShapeKind::Squircle,
-        style,
-        glass.mode,
-        glass.include_in_backdrops,
-    );
+    ctx.glass_surface(rect, radii, ShapeKind::Squircle, style, GlassMode::CanvasBlur);
     Some(rect)
 }
 
@@ -326,7 +299,7 @@ pub fn header_hover_glass<T, O>(
     ctx.declare(rect)
         .shape(shape)
         .radii(radii)
-        .glass(glass.hover_fallback.with_alpha(progress), GlassMode::MovingOwnsBlur)
+        .glass(glass.hover_fallback.with_alpha(progress), GlassMode::CanvasBlur)
         .contrast(Some(glass.hover))
         .finish();
 }
@@ -339,10 +312,9 @@ pub fn header_fallback_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyT
     let radii = Radii::uniform(style.radius);
     ctx.declare(rect)
         .radii(radii)
-        .glass_or_contrast(style.tint, style.contrast, GlassMode::StillContentBlur)
+        .glass_or_contrast(style.tint, style.contrast, GlassMode::CanvasBlur)
         .border(style.border)
         .finish();
-    ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle, style.contrast.map(|fill| fill.rule));
     ctx.record_damage(rect);
 }
 
@@ -420,16 +392,25 @@ impl PanelBridgeLayout {
     }
 }
 
-pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, shape: &PanelBridgeGeometry, glass: GlassState) {
+pub fn panel_bridge_surface<T, O>(ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, shape: &PanelBridgeGeometry) {
     ctx.record_damage(shape.bounds);
     let style = theme.surface_style(CapySurface::Panel, ctx.tone);
-    let (tint, contrast) = match ContrastFill::over_canvas(style.contrast, glass.mode) {
+    let (tint, contrast) = match ContrastFill::over_canvas(style.contrast, GlassMode::CanvasBlur) {
         Some(fill) => (fill.fallback.0, Some(fill.rule)),
         None => (style.tint.0, None),
     };
-    let backdrop = glass.include_in_backdrops.then(|| shape.mesh.clone());
-    ctx.push_cmd(ctk_scene::DrawCmd::GlassPath { rect: shape.bounds, origin: shape.origin, path: shape.path.clone(), backdrop,
-        tint, contrast, mode: glass.mode, clip: ctx.clip, effect: ctx.effect, transform: ctx.transform });
+    ctx.push_cmd(ctk_scene::DrawCmd::GlassPath {
+        rect: shape.bounds,
+        origin: shape.origin,
+        path: shape.path.clone(),
+        backdrop: Some(shape.mesh.clone()),
+        tint,
+        contrast,
+        mode: GlassMode::CanvasBlur,
+        clip: ctx.clip,
+        effect: ctx.effect,
+        transform: ctx.transform,
+    });
 }
 
 pub fn drawer_slide_progress(elapsed_ns: u64, reduced_motion: bool) -> f32 {
@@ -455,7 +436,7 @@ impl DrawerSurfaceGeometry {
 
 pub fn drawer_surface_clipped<T, O>(
     ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme,
-    geometry: &DrawerSurfaceGeometry, glass: GlassState,
+    geometry: &DrawerSurfaceGeometry, mode: GlassMode,
     animating: bool, tabs_visible: bool, transform: TransformId,
 ) -> ClipId {
     let DrawerSurfaceGeometry { rect, connection, radii, .. } = *geometry;
@@ -476,13 +457,12 @@ pub fn drawer_surface_clipped<T, O>(
                     rect: piece,
                     radii: Radii(sr),
                     tint: style.tint,
-                    mode: glass.mode,
-                    include_in_backdrops: glass.include_in_backdrops,
+                    mode,
                 }
                 .draw(ctx);
             }
         }
-        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, radii), glass, tabs_visible, cutout.as_slice());
+        dock_panel_shell(ctx, theme, CapySurface::Sheet, (rect, radii), mode, tabs_visible, cutout.as_slice());
         ctx.set_base_rect(outer, false);
         ctx.push_clip(reveal_clip, rect, radii, transform)
     })
@@ -831,7 +811,6 @@ pub struct CollapsedRailFrame<'a> {
     pub groups: &'a [CollapsedGroup],
     pub open: bool,
     pub open_drawer: Option<(u32, Panel, layer_ui::DrawerSource)>,
-    pub glass: GlassState,
     pub cutouts: &'a [ShadowCutout],
     pub interactive: bool,
 }
@@ -845,7 +824,7 @@ pub fn paint_collapsed_rail<T: PartialEq + std::hash::Hash, O: Clone + Eq + std:
     mut record_divider: impl FnMut(Rect),
 ) {
     let (body_hit, grip_hit) = hits;
-    dock_panel_shell(ctx, theme, CapySurface::CollapsedColumn, (frame.rect, frame.radii), frame.glass, false, frame.cutouts);
+    dock_panel_shell(ctx, theme, CapySurface::CollapsedColumn, (frame.rect, frame.radii), GlassMode::CanvasBlur, false, frame.cutouts);
     bind_panel_shell(ctx, frame.rect, frame.radii, body_hit, owner.clone(), None);
     ctx.with_clip(frame.content, frame.radii, |ctx| {
         for group in frame.groups {
@@ -923,7 +902,6 @@ pub fn status_bubble_pill<T, O>(
     rect: Rect,
     text: &str,
     state: Interaction,
-    glass: GlassState,
 ) {
     if rect.is_empty() {
         return;
@@ -932,13 +910,10 @@ pub fn status_bubble_pill<T, O>(
     let radii = Radii::uniform(m.status_radius);
     let fill = theme.state_tint(c.surface_subtle, state, 0.10, 0.16);
     ctx.record_damage(rect);
-    if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, radii, ShapeKind::Squircle, None);
-    }
     ctx.declare(rect)
         .radii(radii)
         .shape(ShapeKind::Squircle)
-        .glass(fill, glass.mode)
+        .glass(fill, GlassMode::CanvasBlur)
         .border(theme.high_contrast_border())
         .finish();
     let font = m.typography.header;
@@ -988,7 +963,6 @@ mod tests {
     #[test]
     fn drawer_surface_uses_normal_shadow_cutout_and_concave_connector() {
         let theme = CapyTheme::dark_default();
-        let glass = GlassState::new(GlassMode::StillContentBlur, true);
         let placement = DrawerPlacement {
             bounds: Bounds { x: 50.0, y: 60.0, width: 260.0, height: 320.0 },
             anchor: Bounds { x: 8.0, y: 100.0, width: 36.0, height: 36.0 },
@@ -1004,7 +978,7 @@ mod tests {
                 ctx,
                 &theme,
                 &geometry,
-                glass,
+                GlassMode::ElevatedBlur,
                 false,
                 true,
                 TransformId::ROOT,
@@ -1073,7 +1047,6 @@ mod tests {
     #[test]
     fn collapsed_column_open_tile_divider_grip_drop_hint_and_status_pill_match_spec() {
         let theme = CapyTheme::dark_default();
-        let glass = GlassState::new(GlassMode::StillContentBlur, true);
         let idle = Interaction::default();
         let (_, tile_cmds) = capture([100.0, 100.0], |ctx| {
             collapsed_column_icon(
@@ -1129,7 +1102,7 @@ mod tests {
         ));
 
         let (_, pill_cmds) = capture([200.0, 60.0], |ctx| {
-            status_bubble_pill(ctx, &theme, Rect::new(10.0, 10.0, 110.0, 26.0), "100% · 0°", Interaction::HOVER, glass);
+            status_bubble_pill(ctx, &theme, Rect::new(10.0, 10.0, 110.0, 26.0), "100% · 0°", Interaction::HOVER);
         });
         assert!(pill_cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { radii, shape: ShapeKind::Squircle, .. }
             if radii == Radii::uniform(12.0))));

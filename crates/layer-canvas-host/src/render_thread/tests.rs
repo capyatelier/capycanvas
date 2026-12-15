@@ -3846,6 +3846,115 @@ fn composed_chrome_frame_never_uses_another_revisions_still_backdrops() {
 }
 
 #[test]
+fn startup_chrome_grants_visibility_and_moving_masks_do_not_wake_owner() {
+    use crate::composed::ComposedChromeState;
+    struct MovingMaskLayer {
+        frame: std::sync::Mutex<Option<ComposedFrame>>,
+        present: std::sync::Mutex<Option<Arc<dyn PresentLayer>>>,
+    }
+    impl MovingMaskLayer {
+        fn new() -> Self {
+            Self { frame: std::sync::Mutex::new(None), present: std::sync::Mutex::new(None) }
+        }
+        fn publish_masks(&self, texture: &wgpu::Texture, chrome: Arc<ComposedChromeState>) {
+            {
+                let mut slot = self.frame.lock().unwrap();
+                let revision = slot.as_ref().map_or(1, |f| f.revision + 1);
+                *slot = Some(ComposedFrame {
+                    texture: texture.clone(),
+                    geometry: 0,
+                    physical: [texture.width(), texture.height()],
+                    scale: 1.0,
+                    corner_radius: 0.0,
+                    revision,
+                    coverage: Vec::new(),
+                    glass_fallbacks: Vec::new(),
+                    chrome: Some(chrome),
+                    sampled_document: [0; 16],
+                    feedback: 0,
+                    lease: None,
+                });
+            }
+            if let Some(present) = self.present.lock().unwrap().clone() { present(); }
+        }
+    }
+    impl ComposedLayer for MovingMaskLayer {
+        fn composes(&self) -> bool { true }
+        fn owns_chrome(&self) -> bool { true }
+        fn wake_ui(&self) {}
+        fn latest(&self) -> Option<ComposedFrame> { self.frame.lock().unwrap().clone() }
+        fn damage_since(&self, _: u64, _: &ComposedFrame) -> Vec<[u32; 4]> { Vec::new() }
+        fn present_with(&self, present: Arc<dyn PresentLayer>) { *self.present.lock().unwrap() = Some(present); }
+        fn overlay(&self, _: &wgpu::Device, _: wgpu::TextureFormat, _: layer_render_wgpu::SdrSurfaceColor, _: u32) -> Box<dyn ComposedOverlay> {
+            Box::new(UncoveredOverlay)
+        }
+        fn canvas_gpu_opened(&self, _: &wgpu::Adapter, _: &wgpu::Device, _: &wgpu::Queue) {}
+        fn canvas_gpu_failed(&self, _: &str) {}
+    }
+
+    let localization = layer_ui::Localizer::shared(layer_ui::UiLanguage::English);
+    let gpu = pollster::block_on(layer_host::gpu::process_gpu_headless(
+        &CanvasPlatform::test().create_instance(),
+        &localization,
+        layer_host::gpu::AdapterChoice::Request(wgpu::PowerPreference::HighPerformance),
+    )).unwrap();
+    let texture = gpu.factory.device().create_texture(&wgpu::TextureDescriptor {
+        label: Some("moving mask chrome"),
+        size: wgpu::Extent3d { width: 128, height: 128, depth_or_array_layers: 1 },
+        mip_level_count: 1, sample_count: 1, dimension: wgpu::TextureDimension::D2,
+        format: COMPOSED_FORMAT, usage: COMPOSED_USAGE | wgpu::TextureUsages::COPY_DST, view_formats: &[],
+    });
+    gpu.factory.queue().write_texture(
+        texture.as_image_copy(), &vec![0u8; 128 * 128 * 4],
+        wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(128 * 4), rows_per_image: None }, texture.size(),
+    );
+
+    let make_state = |revision: u64, x: f32, surround: [f32; 4]| {
+        let r = layer_render_wgpu::BackdropRegion::rounded([x, 16., 48., 96.], [8.; 4], layer_render_wgpu::BackdropRegion::SQUIRCLE)
+            .with_contrast([0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
+        Arc::new(ComposedChromeState { revision, surround, backdrops: vec![r], style: Default::default(), full_cache: false })
+    };
+
+    let layer = Arc::new(MovingMaskLayer::new());
+    layer.publish_masks(&texture, make_state(1, 0., [0.1, 0.1, 0.1, 1.]));
+    let harness = QuietWorker::start_with_first_present(
+        [128, 128], [128, 128], false, CanvasPlatform::test(), 0, Some(layer.clone()), |_| {},
+    );
+    assert_eq!(
+        harness.worker.chrome_status().state(),
+        crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 1),
+        "startup chrome must reach FirstChrome::Visible without ScaledStillBackdrops"
+    );
+    while harness.presented_rx.try_recv().is_ok() {}
+    while harness.woke_rx.try_recv().is_ok() {}
+
+    for step in 1..=6u32 {
+        layer.publish_masks(&texture, make_state(1, step as f32 * 8., [0.1, 0.1, 0.1, 1.]));
+        assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "step {step} must present moving mask");
+        assert_eq!(
+            harness.worker.chrome_status().state(),
+            crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 1),
+            "step {step} must keep style revision 1"
+        );
+    }
+    assert!(
+        harness.woke_rx.try_recv().is_err(),
+        "moving masks with stable style revision must trigger zero notify_chrome_ready owner wakes"
+    );
+
+    layer.publish_masks(&texture, make_state(2, 48., [0.8, 0.8, 0.8, 1.]));
+    assert!(harness.presented_rx.recv_timeout(Duration::from_secs(5)).is_ok());
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let want_rev2 = crate::glass::ChromeState::Visible(harness.worker.chrome_status().owner, 2);
+    while harness.worker.chrome_status().state() != want_rev2 {
+        assert!(std::time::Instant::now() < deadline, "style revision 2 did not reach owner: {:?}", harness.worker.chrome_status().state());
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    assert!(harness.woke_rx.recv_timeout(Duration::from_secs(5)).is_ok(), "style revision bump wakes owner");
+    harness.stop();
+}
+
+#[test]
 fn composed_chrome_pairing_handles_both_orders_resize_and_split_epoch() {
     use crate::composed::ComposedChromeState;
     struct OrderLayer {

@@ -12,7 +12,7 @@ use ctk_scene::{
 use layer_ui::{Bead, BubbleHit, BubbleKind, BubblePresentation, ChooserKind, RING_TRACK, bubble_shadow};
 use layer_core::color::hdr::SdrRendition;
 use super::charts::{ColorWheelHold, paint_color_wheel, paint_color_marker, paint_hdr_arc_cmd, paint_hdr_zero_tick_segment};
-use super::surface::{GlassState, dock_panel_shell};
+use super::surface::dock_panel_shell;
 
 use crate::theme::{CapySurface, CapyTheme};
 
@@ -167,13 +167,11 @@ pub fn paint_bubble<T: PartialEq + Clone, O>(
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
     motion: &BubbleMotionFrame<'_>,
-    glass: GlassState,
     a11y: Option<BubbleA11y>,
     hit: impl FnMut(BubblePart) -> T,
 ) -> BubblePaintResult {
-    let glass = GlassState { include_in_backdrops: glass.include_in_backdrops && state.targetable, ..glass };
     ctx.with_interactive(ctx.interactive && state.targetable, |ctx|
-        paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, wheel_display, state, motion, glass, a11y, hit))
+        paint_bubble_parts(ctx, theme, bubble, textures, brush_swatch, wheel_display, state, motion, a11y, hit))
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -193,11 +191,10 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
     wheel_display: (f32, SdrRendition),
     state: BubbleVisualState,
     motion: &BubbleMotionFrame<'_>,
-    glass: GlassState,
     a11y: Option<BubbleA11y>,
     mut hit: impl FnMut(BubblePart) -> T,
 ) -> BubblePaintResult {
-    let mode = glass.mode;
+    let mode = GlassMode::CanvasBlur;
     let id = bubble.view.id;
     let face = BubblePart::Face { id };
     let idle_cursor = ctk::HoverCursors {
@@ -212,7 +209,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let unfold = 0.6 + 0.4 * motion.card;
         let (shell, shell_radii) = (rect.scale(unfold), radii.scale(unfold));
         dock_panel_shell(ctx, theme, if state.lifted { CapySurface::PanelElevated } else { CapySurface::Overlay }, (shell, shell_radii),
-            glass, false, &[ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }]);
+            mode, false, &[ShadowCutout { rect: shell, radii: shell_radii, shape: ShapeKind::Squircle }]);
         ctx.shaped_hit(rect, ShapeKind::Squircle, radii, face_cursor, hit(face));
         if let Some(a11y) = a11y {
             ctx.a11y(Some(a11y.parent), a11y.root, || labeled_node(Role::Group, format!("bubble-{id}"), &bubble.view.label, Some(rect)));
@@ -257,7 +254,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             sweep_angle: band_sweep_deg.to_radians(),
             thickness: band_scaled,
             tint: mul_alpha(halo_style.tint, ring_alpha),
-            mode: GlassMode::MovingOwnsBlur,
+            mode,
             round_caps: true,
             align: StrokeAlign::Center,
         });
@@ -323,7 +320,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         ctx.glass_arc(GlassArcSpec {
             center: [0.; 2], radius: arc.radius * scale, start_angle: angle,
             sweep_angle: std::f32::consts::PI - angle * 2., thickness: (arc.width + layout.margin() * 2.) * scale,
-            tint: face_tint, mode: GlassMode::MovingOwnsBlur, round_caps: true, align: StrokeAlign::Center,
+            tint: face_tint, mode, round_caps: true, align: StrokeAlign::Center,
         });
     }
     let [spread, drop_y, shadow_alpha] = bubble_shadow(state.lifted);
@@ -517,7 +514,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         let radii = Radii::uniform(h * 0.5);
         let style = theme.surface_style(if item.selected { CapySurface::BubbleFaceSelected } else { CapySurface::BubbleFace }, ctx.tone);
         let item_alpha = alpha * shown * if item.enabled { 1. } else { BUBBLE_DISABLED_ALPHA };
-        ctx.declare(r).shape(ShapeKind::Circle).radii(radii).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur).border(style.border).finish();
+        ctx.declare(r).shape(ShapeKind::Circle).radii(radii).glass(mul_alpha(style.tint, item_alpha), mode).border(style.border).finish();
         if item.kind == ChooserKind::Brush {
             if let Some(swatch) = item.preview.and_then(&brush_swatch) {
                 let preview = super::controls::fit_swatch_rect(Rect::new(x - w * 0.38, r.y + 3. * scale, w * 0.76, 22. * scale));
@@ -533,7 +530,7 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
             if item.shown && shown >= 1. {
                 let tag = item.tag;
                 let tag = Rect::new(tag.x, tag.y, tag.width, tag.height).scale(scale);
-                ctx.declare(tag).shape(ShapeKind::Circle).radii(Radii::uniform(m.bubble_tag_radius * scale)).glass(mul_alpha(style.tint, item_alpha), GlassMode::MovingOwnsBlur)
+                ctx.declare(tag).shape(ShapeKind::Circle).radii(Radii::uniform(m.bubble_tag_radius * scale)).glass(mul_alpha(style.tint, item_alpha), mode)
                     .text(item.label.as_str(), m.typography.body, c.text.with_alpha(item_alpha), TextAlign::Center).max_lines(Some(1)).finish();
                 bounds = bounds.union(tag);
             }
@@ -600,7 +597,6 @@ fn paint_bubble_parts<T: PartialEq + Clone, O>(
         ctx.declare(stamp_rect).image(texture_id, [0.0, 0.0, 1.0, 1.0], tint).finish();
         bounds = bounds.union(stamp_rect);
     }
-    if glass.include_in_backdrops { ctx.push_still_backdrop(face_rect, radii, shape, None); }
     ctx.end_hit_container(bubble_parts);
     BubblePaintResult { bounds, face_rect, clip: (face_rect, radii) }
 }
@@ -754,7 +750,6 @@ mod tests {
                 (0., SdrRendition::default()),
                 state,
                 &BubbleMotionFrame::still(&bubble),
-                GlassState::new(GlassMode::StillContentBlur, true),
                 None,
                 test_hit,
             )
@@ -806,7 +801,7 @@ mod tests {
         let state = BubbleVisualState { face: Interaction::default(), history_halves: [Interaction::default(); 2], lifted: false,
             homing: false, lift_scale: 1.0, opacity: 1.0, targetable: true };
         let (_, cmds) = capture([240.0, 240.0], |ctx| paint_bubble(ctx, &theme, &bubble, BubbleTextures::default(), |_| None, (0., SdrRendition::default()),
-            state, &BubbleMotionFrame::still(&bubble), GlassState::new(GlassMode::StillContentBlur, true), None, test_hit));
+            state, &BubbleMotionFrame::still(&bubble), None, test_hit));
         let tag = Rect::new(-30., -100., 60., 26.);
         assert!(cmds.iter().any(|c| matches!(*c, DrawCmd::GlassPanel { rect, radii, shape: ShapeKind::Circle, .. }
             if rect == tag && radii == Radii::uniform(9.))));
@@ -839,7 +834,6 @@ mod tests {
                 (0., SdrRendition::default()),
                 homing_state,
                 &BubbleMotionFrame::still(&bubble),
-                GlassState::new(GlassMode::MovingOwnsBlur, false),
                 None,
                 test_hit,
             )
@@ -869,7 +863,6 @@ mod tests {
                 (0., SdrRendition::default()),
                 lifted_state,
                 &BubbleMotionFrame::still(&bubble),
-                GlassState::new(GlassMode::MovingOwnsBlur, false),
                 None,
                 test_hit,
             )

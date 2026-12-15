@@ -834,6 +834,8 @@ struct CompositorLoop<App: CtkApp> {
     frame_scene: Option<SceneTransaction>,
     presented_working_scene: bool,
     outgoing_scene: Option<SceneTransaction>,
+    outgoing_masks: Vec<ctk_render::BackdropMask>,
+    glass_classification: ctk_render::GlassClassification,
     latest_frame: Option<Arc<crate::state::Frame>>,
     backdrop_source: Option<Arc<dyn BackdropSource>>,
     backdrop_source_gen: u64,
@@ -841,7 +843,8 @@ struct CompositorLoop<App: CtkApp> {
     seen_backdrop: (u64, u64),
     last_backdrop_doc: [u8; 16],
     last_backdrop_compatible: bool,
-    last_presented_chrome_backdrop: Option<u64>,
+    last_published_backdrop: Option<Arc<ctk_render::ChromeBackdrop>>,
+    last_presented_glass_weight: u32,
     uncovered_glass: Vec<ctk_scene::Rect>,
     last_backdrop_texture: Option<wgpu::Texture>,
     host_texture_revisions: HashMap<u64, (u64, wgpu::Texture)>,
@@ -1031,6 +1034,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             frame_scene: None,
             presented_working_scene: false,
             outgoing_scene: None,
+            outgoing_masks: Vec::new(),
+            glass_classification: ctk_render::GlassClassification::default(),
             latest_frame: None,
             backdrop_source: None,
             backdrop_source_gen: 0,
@@ -1038,7 +1043,8 @@ impl<App: CtkApp> CompositorLoop<App> {
             seen_backdrop: (0, 0),
             last_backdrop_doc: [0; 16],
             last_backdrop_compatible: false,
-            last_presented_chrome_backdrop: None,
+            last_published_backdrop: None,
+            last_presented_glass_weight: 0,
             uncovered_glass: Vec::new(),
             last_backdrop_texture: None,
             host_texture_revisions: HashMap::new(),
@@ -1379,7 +1385,8 @@ impl<App: CtkApp> CompositorLoop<App> {
                 let inv = 1.0 / scale;
                 let vp = frame.scene.display_list.viewport;
                 let extent = [(vp.width * scale).round().max(1.0) as u32, (vp.height * scale).round().max(1.0) as u32];
-                glass.extend(ctk_render::glass_sample_rects(&frame.scene, extent).into_iter().map(|px| {
+                ctk_render::classify_glass_into(&frame.scene, extent, &mut self.glass_classification);
+                glass.extend(self.glass_classification.sample_rects.iter().map(|px| {
                     ctk_scene::Rect::new(px.x as f32 * inv, px.y as f32 * inv, px.width as f32 * inv, px.height as f32 * inv).expand(1.0)
                 }));
             } else if backdrop_rev_changed && let Some(backdrop) = backdrop_opt.as_ref() {
@@ -1543,9 +1550,15 @@ impl<App: CtkApp> CompositorLoop<App> {
             base_scene
         };
 
-        let chrome_backdrop_rev = render_frame.and_then(|f| f.chrome_backdrop.as_ref()).map(|c| c.revision);
-        let chrome_backdrop_changed = chrome_backdrop_rev != self.last_presented_chrome_backdrop;
-        if !chrome_backdrop_changed && !scene_needs_present(
+        ctk_render::classify_glass_into(active_scene, extent.physical, &mut self.glass_classification);
+        let chrome_backdrop_style = render_frame.and_then(|f| f.chrome_backdrop.as_ref());
+        let backdrop_changed = match (chrome_backdrop_style, self.last_published_backdrop.as_deref()) {
+            (None, None) => false,
+            (Some(s), Some(p)) => p.revision != s.revision || p.regions != self.glass_classification.masks || !self.outgoing_masks.is_empty(),
+            _ => true,
+        };
+        let glass_weight_key = ctk_scene::f32_key(active_scene.display_list.glass_fallback_weight);
+        if !backdrop_changed && glass_weight_key == self.last_presented_glass_weight && self.outgoing_scene.is_none() && !scene_needs_present(
             self.has_presented_once,
             needs_reconfig,
             force_full,
@@ -1589,9 +1602,9 @@ impl<App: CtkApp> CompositorLoop<App> {
         let backdrop_view = compatible_backdrop.map(|b| b.texture.create_view(&wgpu::TextureViewDescriptor::default()));
         let backdrop_binding = compatible_backdrop.zip(backdrop_view.as_ref()).map(|(b, v)| {
             BackdropBinding::new(v, b.extent, b.reprojection, ctk_render::BackdropSampleSpace::for_view(b.color_space, b.texture.format()))
-                .with_revision(self.backdrop_revision).with_valid(&b.valid, b.cache_extent).with_paper_axes(b.paper_axes)
+                .with_revision(self.backdrop_revision).with_valid(&b.valid, b.cache_extent)
         });
-        let sample_rects = ctk_render::glass_sample_rects(active_scene, extent.physical);
+        let sample_rects = self.glass_classification.sample_rects.clone();
         let inv_scale = 1.0 / active_scene.display_list.scale.max(f32::EPSILON);
         self.uncovered_glass = sample_rects.iter().filter(|&&px| backdrop_binding.is_none_or(|b| !b.covers(px)))
             .map(|px| ctk_scene::Rect::new(px.x as f32 * inv_scale, px.y as f32 * inv_scale, px.width as f32 * inv_scale, px.height as f32 * inv_scale)).collect();
@@ -1600,10 +1613,17 @@ impl<App: CtkApp> CompositorLoop<App> {
             && outgoing.display_list.viewport == base_scene.display_list.viewport
             && outgoing.display_list.scale == base_scene.display_list.scale
         {
+            self.outgoing_masks = ctk_render::classify_glass(&outgoing, extent.physical).masks.into_iter()
+                .map(|m| ctk_render::BackdropMask { mesh_id: if m.mesh_id != 0 { m.mesh_id | (1 << 63) } else { 0 }, ..m })
+                .collect();
             self.driver.capture_outgoing(&self.device, &self.queue, &outgoing, extent.swapchain, backdrop_binding);
             self.motion.begin_cross_fade(frame_start_ns);
         }
-        self.driver.composition.fade_outgoing(self.motion.cross_fade_opacity(frame_start_ns));
+        let cross_fade = self.motion.cross_fade_opacity(frame_start_ns);
+        if cross_fade.is_none() {
+            self.outgoing_masks.clear();
+        }
+        self.driver.composition.fade_outgoing(cross_fade);
         let profile = self.driver.render(
             &self.device,
             &self.queue,
@@ -1614,12 +1634,33 @@ impl<App: CtkApp> CompositorLoop<App> {
             Some(active_scene),
         );
 
-        let coverage = if self.motion.cross_fade_opacity(frame_start_ns).is_some() {
+        let coverage = if cross_fade.is_some() {
             vec![PixelRect::full(extent.swapchain)]
         } else {
             ctk_render::chrome_coverage(active_scene, extent.swapchain)
         };
-        let fallbacks = ctk_render::glass_fallbacks(active_scene);
+        let fallbacks = self.glass_classification.fallbacks.clone();
+        let published_backdrop = chrome_backdrop_style.map(|style| {
+            let regions: Vec<_> = match cross_fade {
+                Some(a) if !self.outgoing_masks.is_empty() => self.outgoing_masks.iter()
+                    .map(|m| ctk_render::BackdropMask { strength: m.strength * a, ..*m })
+                    .chain(self.glass_classification.masks.iter().copied()).collect(),
+                _ => self.glass_classification.masks.clone(),
+            };
+            let next = ctk_render::ChromeBackdrop {
+                revision: style.revision, document: style.document, surround: style.surround,
+                blur_levels: style.blur_levels, blur_offset: style.blur_offset, regions,
+            };
+            match self.last_published_backdrop.as_ref() {
+                Some(prev) if **prev == next => Arc::clone(prev),
+                _ => {
+                    let next = Arc::new(next);
+                    self.last_published_backdrop = Some(Arc::clone(&next));
+                    next
+                }
+            }
+        });
+        if published_backdrop.is_none() { self.last_published_backdrop = None; }
         let ui_damage = if profile.full_redraw { vec![PixelRect::full(extent.swapchain)] } else { profile.present_damage.clone() };
         let composed_configure = configure_serial.map(|serial| ctk_render::ChromeConfigure {
             generation: cfg.generation,
@@ -1672,7 +1713,7 @@ impl<App: CtkApp> CompositorLoop<App> {
             &ui_damage,
             coverage,
             fallbacks,
-            render_frame.and_then(|f| f.chrome_backdrop.clone()),
+            published_backdrop,
             sample_rects,
             sampled_document,
         );
@@ -1683,7 +1724,7 @@ impl<App: CtkApp> CompositorLoop<App> {
         }
         self.current_extent = Some(extent);
         self.has_presented_once = true;
-        self.last_presented_chrome_backdrop = chrome_backdrop_rev;
+        self.last_presented_glass_weight = glass_weight_key;
         self.configure.presented(cfg);
         if let Some(frame) = render_frame
             && (frame.scene_seq != self.last_presented_scene_seq || scroll_motion_before)

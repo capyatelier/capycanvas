@@ -15,7 +15,6 @@ use layer_ui::RestoreChoice;
 use ctk_scene::{Radii, Rect, TransformId};
 use layer_ui::{ALERT_RESPONSE_GAP, AlertMetrics, Bounds, COMMAND_SEARCH_STYLE, CanvasBarContext, CanvasBarMenuId, CanvasBarView,
     CloseDecision, CommandSearchView, DialogEscape, DialogPresentation, Localizer, MessageId, NoticeActionId, NoticePlacement};
-use crate::components::surface::GlassState;
 use crate::{CapyButton, CapyClass, CapyDialog, CapyMenuButton, CapyTextInput, CapyTheme, bounds_to_rect, rect_to_bounds};
 use crate::metrics::brush_settings_header as bsh;
 
@@ -128,7 +127,6 @@ impl<A, I: Hash> ChromeControl for OverlayPart<A, I> {
 pub struct CanvasOverlayView<'a> {
     pub theme: &'a CapyTheme,
     pub loc: &'a Localizer,
-    pub glass: GlassState,
     pub notice: Option<&'a layer_ui::Notice>,
     pub error: Option<&'a str>,
     pub error_copied: bool,
@@ -210,7 +208,6 @@ fn paint_notice_toast<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>,
     controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     theme: &CapyTheme,
-    glass: GlassState,
     toast: NoticeToast<'_>,
     parent: NodeId,
 ) -> Rect {
@@ -221,8 +218,7 @@ fn paint_notice_toast<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     let specs: Vec<_> = notice.actions.iter().map(|action| NoticeActionSpec { label: &action.label, accent: action.accent, enabled: action.enabled }).collect();
     let motion = theme.metrics.motion.toast([0.0, 1.0]);
     let nr = out.surface(("notice", notice.id), motion, toast.transform, [0.0, 0.0], |out| {
-        let glass = if out.in_motion() { GlassState::new(ctk_scene::GlassMode::MovingOwnsBlur, false) } else { glass };
-        paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, toast.placement, glass, |out, idx, btn_rect| {
+        paint_status_banner(out, theme, StatusBanner { message: &notice.text, actions: &specs, error: false }, toast.placement, |out, idx, btn_rect| {
             let act = &notice.actions[idx];
             let part = OverlayPart::NoticeAction { notice_id: notice.id, action_id: act.id, enabled: act.enabled };
             controls.button(part, act.enabled)
@@ -247,7 +243,7 @@ fn paint_notice_toast<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, view: CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
 ) -> (ctk::PartTable<OverlayPart<A, I>>, Option<layer_ui::ColorStripCorner>) {
-    let (loc, theme, glass) = (view.loc, view.theme, view.glass);
+    let (loc, theme) = (view.loc, view.theme);
     let mut controls = ChromeMount::new(owner, mount);
     let mut bounds = Rect::ZERO;
     let bar_rect = view.bar.and_then(|bar| paint_canvas_bar(out, &mut controls, bar, &view, bind));
@@ -262,7 +258,6 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             out,
             &mut controls,
             theme,
-            glass,
             NoticeToast { notice, placement: base_notice, transform: view.notice_transform },
             a11y::WORKSPACE_CONTAINER_NODE_ID,
         );
@@ -276,7 +271,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
         let restart_label = layer_ui::bootstrap_view(loc).restart_canvas;
         let copy_label = loc.text(if view.error_copied { MessageId::NATIVE_COLOR_COPIED } else { MessageId::COMMAND_COPY });
         let actions = [NoticeActionSpec { label: copy_label.as_ref(), accent: false, enabled: true }, NoticeActionSpec { label: restart_label.as_ref(), accent: true, enabled: true }];
-        let err_rect = paint_status_banner(out, theme, StatusBanner { message: err, actions: &actions, error: true }, err_placement, glass, |out, idx, rect| {
+        let err_rect = paint_status_banner(out, theme, StatusBanner { message: err, actions: &actions, error: true }, err_placement, |out, idx, rect| {
             let (part, node, label) = if idx == 0 { (OverlayPart::CopyError, "copy-error", copy_label.as_ref()) } else { (OverlayPart::RestartCanvas, "restart-canvas", restart_label.as_ref()) };
             controls.button(part, true)
                 .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
@@ -298,7 +293,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             .chain(status.action.as_ref().map(|action| (false, action.label.as_str()))).collect();
         let specs: Vec<_> = parts.iter().map(|(retry, label)| NoticeActionSpec { label, accent: !retry, enabled: true }).collect();
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
-        let rect = paint_status_banner(out, theme, StatusBanner { message: &status.text, actions: &specs, error: status.error }, placement, glass, |out, idx, rect| {
+        let rect = paint_status_banner(out, theme, StatusBanner { message: &status.text, actions: &specs, error: status.error }, placement, |out, idx, rect| {
             let (retry, label) = parts[idx];
             controls.button(OverlayPart::WorkspaceStatusAction { retry }, true)
                 .bind(out, owner, rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), || labeled_button("workspace-status-action", label, rect))
@@ -319,7 +314,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     if let Some(compare) = view.import_compare {
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
         let actions = [NoticeActionSpec { label: &compare.back_label, accent: true, enabled: true }];
-        let rect = paint_status_banner(out, theme, StatusBanner { message: &compare.label, actions: &actions, error: false }, placement, glass, |out, _, btn_rect| {
+        let rect = paint_status_banner(out, theme, StatusBanner { message: &compare.label, actions: &actions, error: false }, placement, |out, _, btn_rect| {
             controls.button(OverlayPart::ImportCompareBack, true)
                 .bind(out, owner, btn_rect, ButtonParent::Node(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID),
                     || labeled_button("import-compare-back", compare.back_label.as_ref(), btn_rect))
@@ -344,7 +339,6 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
             theme,
             StatusBanner { message: &progress.label, actions: &actions, error: false },
             placement,
-            glass,
             |out, _, btn_rect| {
                 controls
                     .button(OverlayPart::GalleryImportCancel, true)
@@ -376,7 +370,7 @@ pub fn mount_canvas_overlay<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
 
     if let Some(hint) = view.file_drop {
         let placement = base_notice.above_notice(stacked.map(rect_to_bounds));
-        let rect = paint_status_banner(out, theme, StatusBanner { message: hint, actions: &[], error: false }, placement, glass, |_, _, _| Interaction::default());
+        let rect = paint_status_banner(out, theme, StatusBanner { message: hint, actions: &[], error: false }, placement, |_, _, _| Interaction::default());
         out.a11y_owned(Some(a11y::DRAWING_WORKSPACE_ROOT_NODE_ID), NodeId(ctk::hash_key("file-drop-hint")), owner,
             || ctk::a11y::label_node("file-drop-hint", hint, rect));
         bounds = bounds.union(rect);
@@ -750,7 +744,7 @@ pub fn mount_dialogs<O: Copy + Eq + std::hash::Hash, A, I: Copy + Eq + Hash, K: 
     let mut controls = ChromeMount::new(owner, mount);
     let mut view = view;
     let notice_rect = view.notice.take().map(|toast| {
-        paint_notice_toast(out, &mut controls, theme, GlassState::STILL, toast, a11y::DRAWING_WORKSPACE_ROOT_NODE_ID)
+        paint_notice_toast(out, &mut controls, theme, toast, a11y::DRAWING_WORKSPACE_ROOT_NODE_ID)
     });
     let bodies: Vec<_> = view.pages.iter_mut().map(|page| if alert_frame(page).is_some() { page.form.lead_note() } else { "" }).collect();
     for (layer, (page, body)) in view.pages.iter().zip(bodies).enumerate() { paint_page(out, &mut controls, page, body, a11y::page_dialog_node(layer), &view, loc, theme, missing_images); }
@@ -1970,7 +1964,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, controls: &mut ChromeMount<O, OverlayPart<A, I>>,
     bar: &CanvasBarView, view: &CanvasOverlayView<'_>, bind: impl Fn(CanvasBarContext, CanvasBarTarget<'_>, bool) -> OverlayPart<A, I>,
 ) -> Option<Rect> {
-    let (owner, loc, theme, glass) = (controls.owner, view.loc, view.theme, view.glass);
+    let (owner, loc, theme) = (controls.owner, view.loc, view.theme);
     let layout = view.presentation.filter(|p| p.context == bar.context)?.layout?;
     let bar_rect = bounds_to_rect(layout.bounds);
     if bar_rect.is_empty() { return None; }
@@ -1982,7 +1976,7 @@ fn paint_canvas_bar<O: Copy + Eq + std::hash::Hash, A, I: Hash>(
     let declare = out.declares_a11y();
     let mut bar_children = if declare { Vec::with_capacity(specs.len()) } else { Vec::new() };
     let mut bar_a11y_bounds = Rect::ZERO;
-    paint_canvas_action_bar(out, theme, bar_rect, bar.label.as_deref(), &specs, glass, |out, idx, r| {
+    paint_canvas_action_bar(out, theme, bar_rect, bar.label.as_deref(), &specs, |out, idx, r| {
         let entry = &specs[idx];
         let expanded = match entry.target { CanvasBarTarget::Menu(id) => Some(view.open_menu == Some(id)), _ => None };
         let part = bind(bar.context, entry.target, entry.enabled);

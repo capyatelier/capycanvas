@@ -10,7 +10,7 @@ use ctk::{
     ImeCursorState, ImeEvent, TextField, KeyModifiers, KeyPress,
     LocalHit, MountId, PodDamageTracker, PointerEvent, PointerPhase,
     PointerSource, RoutedHit, ScrollAreaKey, ScrollHitOffset, ScrollInput, ScrollView, SearchDialogState,
-    SecondaryClickEvent, StableTransformPool, StillBackdropRect, SurfaceTone,
+    SecondaryClickEvent, StableTransformPool, SurfaceTone,
     TooltipCatalog, UpdateOp, WindowChromeState, WindowOutcome,
     WindowShell, dispatch_accessibility_action, dispatch_component_input,
     dispatch_leave, dispatch_pointer_event, dispatch_secondary_click, dispatch_timers,
@@ -30,7 +30,6 @@ use layer_ui_kit::components::header::ids::FloatingPanelId;
 use crate::SliderId;
 use crate::a11y;
 use crate::bubbles::BubblesController;
-use crate::glass::GlassSurfaceId;
 use crate::header::{HeaderPart, window_control_probes};
 use crate::hit::{ComponentKey, DrawerId, SceneHits, TargetQuery};
 use crate::inventory::WorkspaceInventory;
@@ -45,7 +44,7 @@ use crate::targets::{
 };
 use crate::workspace::WorkspaceController;
 
-type CapyShell = WindowShell<AppPopupKey, UiAction, GlassSurfaceId, LocalHit, ComponentKey>;
+type CapyShell = WindowShell<AppPopupKey, UiAction, LocalHit, ComponentKey>;
 
 pub(crate) const ZEN_FADE_DURATION_NS: u64 = 180_000_000;
 
@@ -70,8 +69,7 @@ pub type PresentedScene<'a> = (u64, Option<&'a [(ScrollAreaKey, f32)]>);
 
 #[derive(Clone, Debug)]
 pub struct BuiltScene {
-    pub scene: SceneTransaction, pub still_backdrops: Vec<StillBackdropRect>,
-    pub need_full_cache: bool,
+    pub scene: SceneTransaction,
     pub motion: CompositorMotionState, pub zen_effect: EffectId,
     pub panels: crate::panel_ctx::PanelRenderOutput,
     pub a11y_changed: bool,
@@ -159,7 +157,6 @@ pub(crate) struct HostState {
     pub(crate) bubbles: BubblesController, pub(crate) panel_vectors: PanelVectorCache,
     pub(crate) allocator: StableTransformPool<PropertyTarget>,
     pub(crate) last_zen_mode: bool, pub(crate) zen_opacity: f32, pub(crate) zen_fade: ctk::StyleTweens<(), f32>,
-    pub(crate) last_canvas_view_info_rect: Option<Rect>,
     pub(crate) launch: layer_ui_kit::components::launch::LaunchTimeline,
     pub(crate) workspace_close_recovery_open: bool,
     pub(crate) copied: Option<crate::panels::CopyTarget>,
@@ -241,7 +238,6 @@ impl HostState {
             bubbles: BubblesController::new(), panel_vectors: PanelVectorCache::default(),
             allocator: StableTransformPool::new(),
             last_zen_mode: false, zen_opacity: 1.0, zen_fade: ctk::StyleTweens::new(),
-            last_canvas_view_info_rect: None,
             launch: Default::default(),
             workspace_close_recovery_open: false, copied: None, session_recovery: None,
             command_search: SearchDialogState::default(),
@@ -384,11 +380,11 @@ pub(crate) struct BuildFrameCtx<'a> {
     pub(crate) drawers: &'a [crate::drawers::PresentedDrawer],
     pub(crate) expansion: Option<&'a layer_ui_kit::components::panel_configuration::PresentedExpansion>,
     pub(crate) bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
-    pub(crate) glass: &'a ctk::GlassFrame<GlassSurfaceId>,
+    pub(crate) splice_moved: &'a [ComponentKey],
     pub(crate) header_geometry: Option<&'a HeaderGeometry>,
     pub(crate) theme: CapyTheme,
     pub(crate) chrome: WindowChromeState,
-    pub(crate) zen_effect: EffectId, pub(crate) zen_hidden: bool,
+    pub(crate) zen_effect: EffectId, pub(crate) zen_fading: bool, pub(crate) zen_hidden: bool,
     pub(crate) launch: Option<(EffectId, layer_ui_kit::components::launch::LaunchFrame)>, pub(crate) optimistic_sdr: Option<layer_core::color::hdr::SdrRendition>,
     pub(crate) viewport: [f32; 2],
     pub(crate) want_inventory: bool, pub(crate) scrollbars: &'a ctk::ScrollbarReveal,
@@ -1199,8 +1195,7 @@ impl WorkspaceHost {
         let motion = self.state.motion.clear_active();
         let drawers = crate::drawers::settle_drawer_transitions(&mut self.state, now_ns);
         let expansion = self.state.expansion.settle(now_ns);
-        let glass = !self.has_active_drag() && self.state.glass.mark_all_moving_settled();
-        glass || motion || drawers || expansion
+        motion || drawers || expansion
     }
     pub fn set_session_recovery(&mut self, prompt: Option<std::sync::Arc<layer_ui_kit::components::header::overlays::RecoveryPrompt>>) -> bool {
         let changed = self.state.session_recovery != prompt;

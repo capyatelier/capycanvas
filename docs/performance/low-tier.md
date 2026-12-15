@@ -3616,6 +3616,28 @@ Candidate figures are the mean of its two block medians. Timing is level.
 
 Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/contrast/tcl/`.
 
+Drawing ordinary glass bodies in the canvas presenter, measured 2026-12-15 on
+TCL TAB 11 Gen 2: control: the opening-picture and switcher changes on `970c380cb8` →
+candidate: this change on top, dev-perf APKs, blocks A B B A, light theme,
+Medium transparency, eight gallery opens and closes into Sketch at Fit and
+eight with the drawing zoomed in three steps per block, eight Layers column
+opens and closes in Paint, three rapid pinches in Paint.
+All rows are level. The Layers column open means are 50.56 and 49.18
+presents/s over 16 trials each, with a spread of about 3 between trials
+(permutation p 0.25); one candidate trial had a 66.63 ms gap.
+
+| Motion | Presents/s, median | New interface frames | Pooled p99 gap, ms | Worst gap, ms | Tap to settled, ms |
+| --- | --- | --- | --- | --- | --- |
+| Gallery open, Fit | 41.42 → 42.39 | 48 → 49 | 116.62 → 116.62 | 116.74 → 116.78 | 1285 → 1279 |
+| Gallery close, Fit | 44.12 → 44.59 | 26.5 → 27 | 33.51 → 33.51 | 49.98 → 50.04 | 675 → 666 |
+| Gallery open, zoomed | 38.89 → 39.73 | 45 → 46 | 116.62 → 116.62 | 116.69 → 116.75 | 1292 → 1281 |
+| Gallery close, zoomed | 42.87 → 44.59 | 26 → 27 | 33.48 → 33.49 | 33.51 → 33.51 | 672 → 663 |
+| Layers column open | 52.52 → 48.77 | 15 → 14 | 33.34 → 33.40 | 33.55 → 66.63 | |
+| Layers column close | 56.00 → 60.01 | 18 → 20 | 33.36 → 33.32 | 33.40 → 33.33 | |
+| Rapid pinch | 49.59 → 48.48 | | 99.96 → 99.96 | 133.57 → 116.67 | |
+
+Raw runs: `/mnt/localssd/titlebar-glass/r2/flight-glass/landing-a/tcl/`.
+
 ## Drawer open and close
 
 Measured 2026-12-14 on TCL TAB 11 Gen 2: control `8229066e29` → candidate:

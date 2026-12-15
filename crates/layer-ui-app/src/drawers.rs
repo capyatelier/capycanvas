@@ -1,19 +1,18 @@
 use std::sync::Arc;
 use accesskit::NodeId;
-use ctk_scene::CursorIcon;
+use ctk_scene::{CursorIcon, GlassMode};
 use layer_ui::{
     Bounds, ColumnDrawerMeasurement, ContentDrawer, DrawerAnchor,
     DrawerPlacement, Panel, UiAction, UiSnapshot,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_content_scale, drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip,
+    DockTabFrame, DrawerContentMeasure, DrawerSurfaceGeometry, PanelShellNode, dock_tab_strip_rect, drawer_content_scale, drawer_panel_bodies, drawer_surface_clipped, paint_drawer_columns, panel_grip,
 };
 use layer_ui_kit::{
     CAPY_METRICS,
 };
 use crate::{
     a11y::{COLUMN_DRAWER_BASE, TOOL_DRAWER_NODE_ID, WORKSPACE_CONTAINER_NODE_ID},
-    glass::GlassSurfaceId,
     hit::{ComponentKey, DrawerId, PanelSlot},
     host::{CapyCtx, HostState},
     panel_ctx::paint_mounted_panel,
@@ -244,8 +243,7 @@ impl MountedDockSurface {
         let theme = &drawer_theme;
         let (rect, content, radii) = (geometry.rect, geometry.content, geometry.radii);
         let animating = transition.is_some();
-        let (mode, bd) = f.glass.surface(GlassSurfaceId::Drawer(id));
-        let glass = GlassState::new(mode.elevated(), bd);
+        let glass = GlassMode::ElevatedBlur;
         let column_group = match drawer.anchor {
             DrawerAnchor::Column { group, .. } => Some(group),
             _ => None,
@@ -505,7 +503,7 @@ mod tests {
         session.dispatch(super::measure_column_drawers_action(&opened, vp)).unwrap();
         host.update_snapshot(snap(&mut session, Some(&opened), 3), 10_000_000);
         present(&mut host, 10_000_000);
-        assert!(present(&mut host, 55_000_000).contains(&GlassMode::ElevatedMovingBlur), "an opening drawer blurs the panels beneath it");
+        assert!(present(&mut host, 55_000_000).contains(&GlassMode::ElevatedBlur), "an opening drawer blurs the panels beneath it");
         present(&mut host, 400_000_000);
         let resting = present(&mut host, 420_000_000);
         assert!(resting.contains(&GlassMode::ElevatedBlur), "an open drawer blurs the panels beneath it: {resting:?}");

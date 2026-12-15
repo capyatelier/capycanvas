@@ -51,7 +51,6 @@ pub struct PublishedBackdrop {
     pub texture: wgpu::Texture,
     pub color_space: layer_render_wgpu::SdrSurfaceColor,
     pub reprojection: layer_core::Affine,
-    pub paper_axes: [[f32; 4]; 2],
     pub extent: [u32; 2], pub logical_extent: [u32; 2], pub cache_extent: [u32; 2],
     pub document: [u8; 16], pub geometry_epoch: u64,
     pub style: layer_render_wgpu::BackdropBlurStyle, pub valid: Vec<[u32; 4]>,
@@ -4252,7 +4251,6 @@ impl Worker {
                 texture: texture.clone(),
                 color_space,
                 reprojection,
-                paper_axes: self.presenter.backdrop_paper_axes(),
                 extent: [size.width, size.height],
                 logical_extent: [camera.width_px, camera.height_px],
                 cache_extent,
@@ -4270,7 +4268,6 @@ impl Worker {
                 (Some(p), Some(n)) => p.texture != n.texture
                     || p.color_space != n.color_space
                     || p.reprojection != n.reprojection
-                    || p.paper_axes != n.paper_axes
                     || p.extent != n.extent
                     || p.logical_extent != n.logical_extent
                     || p.cache_extent != n.cache_extent
@@ -4312,7 +4309,7 @@ impl Worker {
         let feedback = FrameFeedback { presentation: self.clock.presenting((self.platform.monotonic_ns)(), ink), ..FrameFeedback::new(aim) };
         let readiness = (aim.period_ns != 0).then(|| feedback.clone());
         #[cfg(any(test, feature = "test-support"))]
-        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), chrome_state.as_ref().map_or(self.chrome.requested, |s| s.revision), queued_frames_at_chrome_admission);
+        self.child.feedback_camera(timing.as_ref().map_or(0, |t| t.id()), feedback, camera.document_to_surface, self.renderer.canvas_preview_revision(), composed.as_ref().map_or(self.chrome.requested, |(_, f)| f.revision), queued_frames_at_chrome_admission);
         #[cfg(not(any(test, feature = "test-support")))]
         self.child.feedback(0, feedback);
         #[cfg(any(test, feature = "test-support"))]

@@ -3162,7 +3162,7 @@ fn pinch_at_240_hz_with_a_changing_view_readout_draws_one_paired_canvas_frame_pe
         .shared
         .composed_chrome
         .latest()
-        .and_then(|frame| frame.backdrop.as_ref().map(|backdrop| backdrop.revision));
+        .map(|frame| frame.revision);
     headless.close();
     assert!(rendered[2..].iter().all(|&frames| frames == 1), "owner frames per refresh: {rendered:?}");
     assert!(chromes.windows(2).all(|pair| pair[0] <= pair[1]), "canvas chrome went back: {chromes:?}");
@@ -3286,9 +3286,14 @@ fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
     let x = icon[0] + icon[2] * 0.5;
     let toward = ((area[0] + area[2] * 0.5) as f32 - x).signum();
     let from = [x, icon[1] + 300.0];
-    let glass_alpha = || {
-        let (extent, bgra) = headless.readback_main_bgra8().unwrap();
-        (4..18).map(|k| bgra[((from[1] as usize) * extent[0] as usize + (from[0] + toward * 12.0 * k as f32) as usize) * 4 + 3]).min().unwrap()
+    let (base_ext, base_bgra) = headless.readback_composed_bgra8().unwrap();
+    let min_glass_diff = || {
+        let (extent, bgra) = headless.readback_composed_bgra8().unwrap();
+        if extent != base_ext { return 0; }
+        (4..18).map(|k| {
+            let i = ((from[1] as usize) * extent[0] as usize + (from[0] + toward * 12.0 * k as f32) as usize) * 4;
+            (0..3).map(|c| bgra[i + c].abs_diff(base_bgra[i + c])).max().unwrap()
+        }).min().unwrap()
     };
     touch(&headless, 0, ctk_headless::InputPhase::Down, from);
     for step in 1..=12 {
@@ -3296,8 +3301,8 @@ fn a_column_dragged_open_blurs_the_canvas_beneath_its_glass_while_held() {
         touch(&headless, 0, ctk_headless::InputPhase::Move, [from[0] + toward * 12.0 * step as f32, from[1]]);
         app.sync_ui();
     }
-    assert!(headless.wait_until(Duration::from_secs(5), || { headless.sync_shell(); app.sync_ui(); glass_alpha() == 255 }),
-        "the opening column's glass must cover the canvas with its blurred backdrop while the contact is held: alpha {}", glass_alpha());
+    assert!(headless.wait_until(Duration::from_secs(5), || { headless.sync_shell(); app.sync_ui(); min_glass_diff() >= 10 }),
+        "the opening column's glass must cover the canvas with its blurred backdrop while the contact is held: min_diff {}", min_glass_diff());
     touch(&headless, 0, ctk_headless::InputPhase::Up, [from[0] + toward * 144.0, from[1]]);
     headless.close();
 }

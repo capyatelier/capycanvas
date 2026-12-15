@@ -13,7 +13,13 @@ pub struct BackdropRegion {
     pub shape: [f32; 4],
     pub contrast: [f32; 4],
     pub contrast_options: [f32; 4],
+    pub probe: [f32; 4],
+    pub clip_rect: [f32; 4],
+    pub clip_radii: [f32; 4],
+    pub mesh_id: u64,
 }
+
+const _: () = assert!(std::mem::offset_of!(BackdropRegion, mesh_id) == 128);
 
 impl BackdropRegion {
     pub fn triangle(points: [f32;6], exterior: u32) -> Self {
@@ -41,30 +47,31 @@ impl BackdropRegion {
         Self { bounds: [x0, y0, x1 - x0, y1 - y0], radii: [center[0], center[1], radius, half], shape: [0., 1., start, sweep], ..Default::default() }
     }
 
+    pub fn with_round_caps(self, round_caps: bool) -> Self {
+        if !self.is_arc() { return self; }
+        let [_, strength, start, sweep] = self.shape;
+        Self { shape: [if round_caps { 0. } else { -0.5 }, strength, start, sweep], ..self }
+    }
+
     pub fn with_strength(self, strength: f32) -> Self {
         let [kind, _, a, b] = self.shape;
         Self { shape: [kind, strength.clamp(0., 1.), a, b], ..self }
     }
 
-    pub fn with_contrast(self, rule: [f32; 4], options: [f32; 4]) -> Self {
-        Self { contrast: rule, contrast_options: options, ..self }
+    pub fn with_contrast(self, contrast: [f32; 4], contrast_options: [f32; 4]) -> Self {
+        Self { contrast, contrast_options, ..self }
     }
 
-    fn has_contrast(&self) -> bool {
-        (self.shape[0] > 0. || self.shape[0] <= -2.) && self.contrast_options[1] > 0.
-    }
+    pub fn with_probe(self, probe: [f32; 4]) -> Self { Self { probe, ..self } }
+    pub fn with_clip(self, clip_rect: [f32; 4], clip_radii: [f32; 4]) -> Self { Self { clip_rect, clip_radii, ..self } }
+    pub fn with_mesh_id(self, mesh_id: u64) -> Self { Self { mesh_id, ..self } }
 
-    fn probes(&self) -> bool {
-        self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5
-    }
-
-    fn surround_step(&self) -> bool {
-        self.has_contrast() && self.contrast_options[1] > 2.5 && self.contrast_options[1] < 3.5
-    }
-
-    fn is_arc(&self) -> bool {
-        self.shape[0] == 0.
-    }
+    fn has_contrast(&self) -> bool { (self.shape[0] > 0. || self.shape[0] <= -2.) && self.contrast_options[1] > 0. }
+    fn probes(&self) -> bool { self.has_contrast() && self.contrast[3] != 0. && self.contrast_options[1] < 1.5 }
+    fn surround_step(&self) -> bool { self.has_contrast() && self.contrast_options[1] > 2.5 && self.contrast_options[1] < 3.5 }
+    fn is_arc(&self) -> bool { self.shape[0] > -0.75 && self.shape[0] < 0.5 }
+    fn has_clip(&self) -> bool { self.clip_rect[2] > 0. && self.clip_rect[3] > 0. }
+    fn probe_rect(&self) -> [f32; 4] { if self.probe[2] > 0. && self.probe[3] > 0. { self.probe } else { self.bounds } }
 
     pub fn rounded(bounds: [f32; 4], radii: [f32; 4], shape: [f32; 4]) -> Self {
         let [_, _, w, h] = bounds;
@@ -77,37 +84,32 @@ impl BackdropRegion {
     }
 
     fn rotated(self, turns: u32, [width, height]: [f32; 2]) -> Self {
-        if self.shape[0]<= -2. {
-            let rotate=|x,y|match turns {1=>[height-y,x],2=>[width-x,height-y],3=>[y,width-x],_=>[x,y]};
-            let a=rotate(self.radii[0],self.radii[1]);let b=rotate(self.radii[2],self.radii[3]);let c=rotate(self.shape[2],self.shape[3]);
-            return Self::triangle([a[0],a[1],b[0],b[1],c[0],c[1]],((-self.shape[0]-2.)*8.).round() as u32)
-                .with_strength(self.shape[1]).with_contrast(self.contrast,self.contrast_options);
-        }
-        let [x, y, w, h] = self.bounds;
-        let bounds = match turns {
-            1 => [height - y - h, x, h, w],
-            2 => [width - x - w, height - y - h, w, h],
-            3 => [y, width - x - w, h, w],
-            _ => self.bounds,
+        let rot_pt = |x, y| match turns { 1 => [height - y, x], 2 => [width - x, height - y], 3 => [y, width - x], _ => [x, y] };
+        let rot_rect = |[x, y, w, h]: [f32; 4]| match turns {
+            1 => [height - y - h, x, h, w], 2 => [width - x - w, height - y - h, w, h], 3 => [y, width - x - w, h, w], _ => [x, y, w, h],
         };
+        let rot_radii = |r: [f32; 4]| std::array::from_fn(|i| r[(i + 4 - turns as usize) % 4]);
+        let probe = if self.probe[2] > 0. && self.probe[3] > 0. { rot_rect(self.probe) } else { self.probe };
+        let (clip_rect, clip_radii) = if self.has_clip() { (rot_rect(self.clip_rect), rot_radii(self.clip_radii)) } else { (self.clip_rect, self.clip_radii) };
+        if self.shape[0] <= -2. {
+            let (a, b, c) = (rot_pt(self.radii[0], self.radii[1]), rot_pt(self.radii[2], self.radii[3]), rot_pt(self.shape[2], self.shape[3]));
+            let base = Self::triangle([a[0], a[1], b[0], b[1], c[0], c[1]], ((-self.shape[0] - 2.) * 8.).round() as u32);
+            return Self { shape: [base.shape[0], self.shape[1], base.shape[2], base.shape[3]], probe, clip_rect, clip_radii, ..base }
+                .with_contrast(self.contrast, self.contrast_options).with_mesh_id(self.mesh_id);
+        }
+        let bounds = rot_rect(self.bounds);
         if self.shape[0] == -1. {
             let [x, y] = [self.shape[2], self.shape[3]];
             let axis = match turns { 1 => [-y, x], 2 => [-x, -y], 3 => [y, -x], _ => [x, y] };
-            return Self { bounds, shape: [-1., self.shape[1], axis[0], axis[1]], ..self };
+            return Self { bounds, shape: [-1., self.shape[1], axis[0], axis[1]], probe, clip_rect, clip_radii, ..self };
         }
         if self.is_arc() {
             let [cx, cy, radius, half] = self.radii;
-            let [x, y] = match turns {
-                1 => [height - cy, cx],
-                2 => [width - cx, height - cy],
-                3 => [cy, width - cx],
-                _ => [cx, cy],
-            };
+            let [x, y] = rot_pt(cx, cy);
             let [kind, strength, start, sweep] = self.shape;
-            return Self { bounds, radii: [x, y, radius, half], shape: [kind, strength, start + turns as f32 * std::f32::consts::FRAC_PI_2, sweep], ..self };
+            return Self { bounds, radii: [x, y, radius, half], shape: [kind, strength, start + turns as f32 * std::f32::consts::FRAC_PI_2, sweep], probe, clip_rect, clip_radii, ..self };
         }
-        let radii = std::array::from_fn(|i| self.radii[(i + 4 - turns as usize) % 4]);
-        Self { bounds, radii, ..self }
+        Self { bounds, radii: rot_radii(self.radii), probe, clip_rect, clip_radii, ..self }
     }
 }
 
@@ -117,6 +119,20 @@ struct Edge {
     region: BackdropRegion,
     area: [f32; 4],
 }
+
+const fn vattr(shader_location: u32, offset: usize) -> wgpu::VertexAttribute {
+    wgpu::VertexAttribute { format: wgpu::VertexFormat::Float32x4, offset: offset as u64, shader_location }
+}
+
+const EDGE_ATTRS: [wgpu::VertexAttribute; 9] = [
+    vattr(0, 0), vattr(1, 16), vattr(2, 32), vattr(3, 48), vattr(4, 64), vattr(5, 80), vattr(6, 96), vattr(7, 112),
+    vattr(8, std::mem::offset_of!(Edge, area)),
+];
+
+const FALLBACK_ATTRS: [wgpu::VertexAttribute; 10] = [
+    vattr(0, 0), vattr(1, 16), vattr(2, 32), vattr(3, 48), vattr(4, 64), vattr(5, 80), vattr(6, 96), vattr(7, 112),
+    vattr(8, std::mem::offset_of!(Fallback, color)), vattr(9, std::mem::offset_of!(Fallback, target)),
+];
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropBlurStyle {
@@ -205,15 +221,17 @@ fn still_rules_by_area(regions: &[BackdropRegion]) -> Vec<ContrastRule> {
 }
 
 fn assign_body_slots(slots: &mut [Option<ContrastRule>; BODY_LAYERS], regions: &mut [BackdropRegion], admit: bool) -> [bool; BODY_LAYERS] {
-    let admitted = still_rules_by_area(regions);
-    for slot in slots.iter_mut().filter(|slot| slot.is_some_and(|rule| !admitted.contains(&rule))) {
-        *slot = None;
-    }
     let mut entered = [false; BODY_LAYERS];
-    for rule in admitted.into_iter().filter(|_| admit) {
-        if !slots.contains(&Some(rule)) && let Some(free) = slots.iter().position(Option::is_none) {
-            slots[free] = Some(rule);
-            entered[free] = true;
+    if admit {
+        let admitted = still_rules_by_area(regions);
+        for slot in slots.iter_mut().filter(|slot| slot.is_some_and(|rule| !admitted.contains(&rule))) {
+            *slot = None;
+        }
+        for rule in admitted {
+            if !slots.contains(&Some(rule)) && let Some(free) = slots.iter().position(Option::is_none) {
+                slots[free] = Some(rule);
+                entered[free] = true;
+            }
         }
     }
     for region in regions.iter_mut() {
@@ -243,27 +261,50 @@ const SLACK: u32 = 96;
 const MOTION_SLACK: u32 = 48;
 const REFRESH_FRAMES: u32 = 4;
 
-fn repaint_changed_glass(drawn: &[(BackdropRegion, PixelRect)], cached: &[PixelRect], changed: &[PixelRect], repaint: &mut Vec<PixelRect>) {
+fn rect_to_pixels([x, y, w, h]: [f32; 4], extent: [u32; 2], pad: f32) -> PixelRect {
+    let clamp = |v: f32, max: u32| v.clamp(0., max as f32) as u32;
+    PixelRect::new(clamp(x.floor() - pad, extent[0]), clamp(y.floor() - pad, extent[1]),
+        clamp((x + w).ceil() + pad, extent[0]), clamp((y + h).ceil() + pad, extent[1]))
+}
+
+fn repaint_changed_glass(drawn: &[(BackdropRegion, PixelRect)], extent: [u32; 2], cached: &[PixelRect], changed: &[PixelRect], repaint: &mut Vec<PixelRect>) {
     for bounds in cached {
         repaint.extend(changed.iter().map(|c| c.intersect(*bounds)).filter(|r| !r.is_empty()));
     }
-    for (_, bounds) in drawn.iter().filter(|(region, b)| region.probes() && cached.iter().any(|c| contains(*c, *b))) {
-        if changed.iter().any(|c| !c.intersect(*bounds).is_empty()) && !repaint.contains(bounds) {
+    for (region, bounds) in drawn.iter().filter(|(region, b)| region.probes() && cached.iter().any(|c| contains(*c, *b))) {
+        let probe = rect_to_pixels(region.probe_rect(), extent, 0.);
+        if changed.iter().any(|c| !c.intersect(*bounds).is_empty() || !c.intersect(probe).is_empty()) && !repaint.contains(bounds) {
             repaint.push(*bounds);
         }
     }
 }
 
+fn region_groups(items: &[(BackdropRegion, PixelRect)]) -> Vec<(usize, usize, PixelRect)> {
+    let (mut groups, mut i) = (Vec::new(), 0);
+    while i < items.len() {
+        let (mesh, start, mut union) = (items[i].0.mesh_id, i, items[i].1);
+        i += 1;
+        while mesh != 0 && i < items.len() && items[i].0.mesh_id == mesh {
+            union = union.union(items[i].1);
+            i += 1;
+        }
+        groups.push((start, i, union));
+    }
+    groups
+}
+
 fn repaint_changed_regions(old: &[(BackdropRegion, PixelRect)], new: &[(BackdropRegion, PixelRect)], repaint: &mut Vec<PixelRect>) {
-    let mut taken = vec![false; old.len()];
-    let matched: Vec<_> = new.iter().map(|d| {
-        let found = (0..old.len()).find(|&index| !taken[index] && old[index] == *d);
+    let old_groups = region_groups(old);
+    let new_groups = region_groups(new);
+    let mut taken = vec![false; old_groups.len()];
+    let matched: Vec<_> = new_groups.iter().map(|&(ns, ne, _)| {
+        let found = old_groups.iter().enumerate().find(|&(index, &(os, oe, _))| !taken[index] && old[os..oe] == new[ns..ne]).map(|(index, _)| index);
         if let Some(index) = found { taken[index] = true; }
         found
     }).collect();
-    let removed = old.iter().zip(&taken).filter(|(_, taken)| !**taken).map(|(d, _)| d.1);
-    let added = new.iter().zip(&matched).filter(|(_, was)| was.is_none()).map(|(d, _)| d.1);
-    let kept: Vec<_> = new.iter().zip(&matched).filter_map(|(d, was)| was.map(|was| (was, d.1))).collect();
+    let removed = old_groups.iter().zip(&taken).filter(|(_, taken)| !**taken).map(|((_, _, b), _)| *b);
+    let added = new_groups.iter().zip(&matched).filter(|(_, was)| was.is_none()).map(|((_, _, b), _)| *b);
+    let kept: Vec<_> = new_groups.iter().zip(&matched).filter_map(|((_, _, b), was)| was.map(|was| (was, *b))).collect();
     let swapped = kept.iter().enumerate().flat_map(|(index, (was, below))| kept[index + 1..].iter()
         .filter(move |(other, _)| other < was).map(move |(_, above)| below.intersect(*above)));
     for bounds in removed.chain(added).chain(swapped.filter(|r| !r.is_empty())) {
@@ -451,7 +492,7 @@ impl Recipes {
         let edges = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<Edge>() as u64,
             step_mode: wgpu::VertexStepMode::Instance,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4],
+            attributes: &EDGE_ATTRS,
         })];
         let region = pipeline("backdrop blur regions", "region_vertex", "region_fragment", &edges, Some(wgpu::BlendState::PREMULTIPLIED_ALPHA_BLENDING));
         let region_contrast = pipeline_in(&contrast_pipeline_layout, "backdrop contrast regions", "region_contrast_vertex", "region_contrast_fragment",
@@ -491,7 +532,7 @@ impl Recipes {
             Some(wgpu::VertexBufferLayout {
                 array_stride: std::mem::size_of::<Fallback>() as u64,
                 step_mode: wgpu::VertexStepMode::Instance,
-                attributes: &wgpu::vertex_attr_array![0 => Float32x4, 1 => Float32x4, 2 => Float32x4, 3 => Float32x4, 4 => Float32x4, 5 => Float32x4, 6 => Float32x4],
+                attributes: &FALLBACK_ATTRS,
             }),
             format, Some(keep_alpha));
         Self { layout, chrome_layout, body_layout, down, up, fill, fill_chrome, region, region_contrast, up_bodies, fallback, sampler: device.create_sampler(&wgpu::SamplerDescriptor {
@@ -671,10 +712,6 @@ impl BackdropBlur {
         self.cached().map(|(texture, reprojection)| (texture, surface_rotation(self.turns, logical).then(reprojection)))
     }
 
-    pub fn paper_axes(&self) -> [[f32; 4]; 2] {
-        self.paper_axes
-    }
-
     fn bind(&self, device: &wgpu::Device, view: &wgpu::TextureView) -> wgpu::BindGroup {
         crate::bindings::group(device, "backdrop blur", &self.layout, [
             wgpu::BindingResource::TextureView(view),
@@ -687,14 +724,10 @@ impl BackdropBlur {
         self.placed
             .iter()
             .map(|r| {
-                let [x, y, w, h] = r.bounds;
-                let clamp = |v: f32, max: u32| v.clamp(0., max as f32) as u32;
-                let bounds = PixelRect::new(
-                    clamp(x.floor(), self.extent[0]),
-                    clamp(y.floor(), self.extent[1]),
-                    clamp((x + w).ceil(), self.extent[0]),
-                    clamp((y + h).ceil(), self.extent[1]),
-                );
+                let mut bounds = rect_to_pixels(r.bounds, self.extent, 0.);
+                if r.has_clip() {
+                    bounds = bounds.intersect(rect_to_pixels(r.clip_rect, self.extent, 0.));
+                }
                 (*r, bounds)
             })
             .filter(|(_, b)| !b.is_empty())
@@ -836,12 +869,14 @@ impl BackdropBlur {
         self.solid.clear();
         let mut edges = Vec::with_capacity(8 * self.placed.len());
         let outline = |region: &BackdropRegion| {
-            let [x, y, w, h] = region.bounds;
-            let clamp = |v: f32, max: u32| v.clamp(0., max as f32) as u32;
-            PixelRect::new(clamp(x.floor() - 1., extent[0]), clamp(y.floor() - 1., extent[1]), clamp((x + w).ceil() + 1., extent[0]), clamp((y + h).ceil() + 1., extent[1]))
+            let mut r = rect_to_pixels(region.bounds, extent, 1.);
+            if region.has_clip() {
+                r = r.intersect(rect_to_pixels(region.clip_rect, extent, 1.));
+            }
+            r
         };
         for (index, region) in self.placed.iter().enumerate() {
-            if region.shape[1]==0. {continue;}
+            if region.shape[1] == 0. { continue; }
             let [x, y, w, h] = region.bounds;
             let round = region.radii.iter().fold(0f32, |a, b| a.max(*b)).ceil() + 1.;
             let lines = |start: f32, size: f32, max: u32| {
@@ -851,11 +886,24 @@ impl BackdropBlur {
             };
             let [xs, ys] = [lines(x, w, extent[0]), lines(y, h, extent[1])];
             let edge = |area: PixelRect| Edge { region: *region, area: [area.min_x(), area.min_y(), area.width(), area.height()].map(|v| v as f32) };
-            let whole = PixelRect::new(xs[0], ys[0], xs[5], ys[5]);
+            let mut whole = PixelRect::new(xs[0], ys[0], xs[5], ys[5]);
+            let clip_safe = region.has_clip().then(|| {
+                whole = whole.intersect(rect_to_pixels(region.clip_rect, extent, 1.));
+                if region.clip_radii.iter().any(|r| *r < 0.) {
+                    return PixelRect::EMPTY;
+                }
+                let [cx, cy, cw, ch] = region.clip_rect;
+                let inset = region.clip_radii.iter().fold(0f32, |a, b| a.max(*b)).ceil() + 2.;
+                let clamp = |v: f32, max: u32| v.clamp(0., max as f32) as u32;
+                PixelRect::new(clamp((cx + inset).ceil(), extent[0]), clamp((cy + inset).ceil(), extent[1]),
+                    clamp((cx + cw - inset).floor(), extent[0]), clamp((cy + ch - inset).floor(), extent[1]))
+            });
+            if whole.is_empty() { continue; }
             let body = (region.contrast_options[1] >= 4.).then(|| (region.contrast_options[1] - 4.) as usize);
             let rounded = region.shape[0] > 0. && region.shape[1] >= 1. && region.radii.iter().all(|r| *r >= 0.);
             let column = PixelRect::new(xs[2], ys[1], xs[3], ys[4]);
             let cross: Vec<PixelRect> = std::iter::once(column).chain(PixelRect::new(xs[1], ys[2], xs[4], ys[3]).subtract(column))
+                .map(|piece| clip_safe.map_or(piece, |safe| piece.intersect(safe)))
                 .filter(|piece| rounded && !piece.is_empty()).collect();
             self.solid.extend(&cross);
             if region.has_contrast() && body.is_none() {
@@ -952,7 +1000,8 @@ impl BackdropBlur {
         let extent = if turns.is_multiple_of(2) { logical } else { [logical[1], logical[0]] };
         let size = logical.map(|v| v as f32);
         let mut placed: Vec<BackdropRegion> = self.regions.iter().map(|r| r.rotated(turns, size)).collect();
-        let admitted = assign_body_slots(&mut self.body_rules, &mut placed, self.up_bodies.is_some() && !self.hold).contains(&true);
+        let allow_admit = self.up_bodies.is_some() && !self.hold && !moved;
+        let admitted = assign_body_slots(&mut self.body_rules, &mut placed, allow_admit).contains(&true);
         if admitted {
             self.valid.clear();
         }
@@ -984,7 +1033,10 @@ impl BackdropBlur {
         let bounds: Vec<PixelRect> = if self.full_cache {
             vec![PixelRect::new(0, 0, extent[0], extent[1])]
         } else {
-            self.drawn.iter().map(|(_, b)| *b).collect()
+            self.drawn
+                .iter()
+                .map(|(r, b)| if r.probes() { b.union(rect_to_pixels(r.probe_rect(), extent, 1.)) } else { *b })
+                .collect()
         };
         let reach = self.style.reach();
         let document = camera.then(surface_rotation(turns, size));
@@ -1072,7 +1124,7 @@ impl BackdropBlur {
                 repaint.push(b);
             }
         }
-        repaint_changed_glass(&self.drawn, &cached, &changed, repaint);
+        repaint_changed_glass(&self.drawn, extent, &cached, &changed, repaint);
         Ok(timestamps.is_some())
     }
 

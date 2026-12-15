@@ -12,7 +12,7 @@ pub type ComponentUpdate<C> = Box<dyn FnMut(&mut Components<C>, <C as Component>
 
 pub struct ComponentApp<C: Component> {
     components: Components<C>,
-    shell: WindowShell<(), (), u8, C::Target, C::Key>,
+    shell: WindowShell<(), (), C::Target, C::Key>,
     hits: OwnedHits<C::Target, C::Key>,
     damage: PodDamageTracker,
     update: ComponentUpdate<C>,
@@ -107,7 +107,7 @@ where
         let mut assembly = SceneAssembly::new(TransformTree::new(), vp, scale, 0.0);
         self.components.build_scene(&(), vp, scale, &mut assembly.splice_target());
         let motion = CompositorMotionState::new();
-        let (scene, hits, _) = assembly.finalize(vp, 0.0, 0, false, now_ns, &mut self.damage, &motion);
+        let (scene, hits) = assembly.finalize(vp, 0, false, now_ns, &mut self.damage, &motion);
         self.hits = hits;
         BuiltAppScene {
             content_gesture: None,

@@ -1,8 +1,11 @@
-use crate::compositor::{blur_owners, owns_blur_without_plane};
+use crate::compositor::{
+    CachedClip, avg_world_scale, blur_owners, collect_elevated_ui_beneath, device_offset,
+    device_rect, resolve_cached_clip, resolve_scene_clips, scaled_thickness, surface_pixels,
+};
 use crate::pipeline_host::{CompiledPipeline, PipelineCompiler, PipelineHost};
 use crate::presentation::TexelPipeline;
 use crate::SurfaceColorSpace;
-use ctk_scene::{DrawCmd, PixelRect, Rect, SceneTransaction, ShapeKind};
+use ctk_scene::{DrawCmd, PixelRect, Rect, SceneTransaction, ShapeKind, StrokeAlign};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -24,12 +27,36 @@ pub struct ChromeConfigure {
 pub enum BackdropMaskShape {
     Rounded { bounds: [f32; 4], radii: [f32; 4], circle: bool },
     Triangle { points: [f32; 6], exterior: u32 },
+    Arc { center: [f32; 2], radius: f32, band: f32, start: f32, sweep: f32, round_caps: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BackdropMask {
     pub shape: BackdropMaskShape,
+    pub strength: f32,
     pub contrast: Option<ctk_scene::GlassContrast>,
+    pub probe: [f32; 4],
+    pub clip_rect: [f32; 4],
+    pub clip_radii: [f32; 4],
+    pub mesh_id: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassPunch {
+    pub cmd_idx: usize,
+    pub overlap: Rect,
+    pub strength: f32,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct GlassClassification {
+    pub masks: Vec<BackdropMask>,
+    pub punches: Vec<GlassPunch>,
+    pub sample_rects: Vec<PixelRect>,
+    pub fallbacks: Vec<GlassFallback>,
+    pub elevated_cmds: Vec<usize>,
+    clips: Vec<Option<CachedClip>>,
+    ink: Vec<Rect>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -441,51 +468,189 @@ pub fn glass_damage(scene: &SceneTransaction, backdrop_damage: &[PixelRect]) -> 
         .collect()
 }
 
-pub fn glass_sample_rects(scene: &SceneTransaction, extent: [u32; 2]) -> Vec<PixelRect> {
-    let scale = scene.display_list.scale;
-    blur_owners(scene).filter(|cmd| scene.effects.effective_opacity(cmd.effect()) > 0.0)
-        .map(|cmd| cmd.world_bounds(&scene.transforms).to_pixel_rect(scale, extent)).filter(|r| !r.is_empty()).collect()
-}
-
 pub fn glass_path_triangles<'a>(scene: &'a SceneTransaction, scale: f32, origin: [f32; 2], transform: ctk_scene::TransformId, mesh: &'a [ctk_scene::display::MaskTriangle]) -> impl Iterator<Item = BackdropMaskShape> + 'a {
-    let origin = scene.transforms.transform_rect(transform, Rect::new(origin[0], origin[1], 0., 0.));
-    let factors = scene.transforms.world_scale(transform);
+    let origin = device_rect(&scene.transforms, transform, Rect::new(origin[0], origin[1], 0., 0.), scale).scale(scale);
+    let factors = scene.transforms.world_scale(transform).map(|v| v * scale);
     mesh.iter().map(move |t| BackdropMaskShape::Triangle {
-        points: std::array::from_fn(|i| ([origin.x, origin.y][i % 2] + t.points[i] * factors[i % 2]) * scale),
+        points: std::array::from_fn(|i| [origin.x, origin.y][i % 2] + t.points[i] * factors[i % 2]),
         exterior: t.exterior,
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct GlassFallback { pub shape: BackdropMaskShape, pub color: [f32; 4] }
+fn resolve_clipped_px(clips: &[Option<CachedClip>], clip: Option<ctk_scene::ClipId>, item_px: Rect, viewport: Rect) -> Option<([f32; 4], [f32; 4], Rect)> {
+    let mut vis = item_px.intersect(viewport);
+    if vis.is_empty() { return None; }
+    let (cr, cr_r) = resolve_cached_clip(clips, clip, item_px).to_shader_clip()?;
+    if cr[2] >= 0.0 { vis = vis.intersect(Rect::from_array(cr)); }
+    (!vis.is_empty()).then_some((cr, cr_r, vis))
+}
 
-pub fn glass_fallbacks(scene: &SceneTransaction) -> Vec<GlassFallback> {
-    if scene.display_list.glass_fallback_weight >= 1.0 { return Vec::new(); }
-    let scale = scene.display_list.scale;
-    let mut out = Vec::new();
-    for cmd in &scene.display_list.commands {
-        if owns_blur_without_plane(scene, cmd) { continue; }
-        match cmd {
-            DrawCmd::GlassPanel { radii, shape, tint, contrast: Some(_), transform, effect, .. } => {
-                let opacity = scene.effects.effective_opacity(*effect);
-                if opacity <= 0.0 || tint[3] <= 0.0 { continue; }
-                let [sx, sy] = scene.transforms.world_scale(*transform);
-                out.push(GlassFallback {
-                    shape: BackdropMaskShape::Rounded {
-                        bounds: cmd.world_bounds(&scene.transforms).scale(scale).to_array(),
-                        radii: radii.scale(scale * (sx + sy) * 0.5).0, circle: *shape == ShapeKind::Circle,
-                    },
-                    color: [tint[0], tint[1], tint[2], tint[3] * opacity],
-                });
-            }
-            DrawCmd::GlassPath { origin, backdrop: Some(mesh), tint, contrast: Some(_), transform, effect, .. } => {
-                let opacity = scene.effects.effective_opacity(*effect);
-                if opacity <= 0.0 || tint[3] <= 0.0 { continue; }
-                let color = [tint[0], tint[1], tint[2], tint[3] * opacity];
-                out.extend(glass_path_triangles(scene, scale, *origin, *transform, mesh).map(|shape| GlassFallback { shape, color }));
-            }
-            _ => {}
-        }
+fn push_border_strips(ink: &mut Vec<Rect>, rect: Rect, bw: f32, clip_vis: Rect) {
+    let t = (bw + 1.0).max(1.0);
+    for strip in [
+        Rect::new(rect.x, rect.y, rect.width, t.min(rect.height)),
+        Rect::new(rect.x, (rect.max_y() - t).max(rect.y), rect.width, t.min(rect.height)),
+        Rect::new(rect.x, rect.y, t.min(rect.width), rect.height),
+        Rect::new((rect.max_x() - t).max(rect.x), rect.y, t.min(rect.width), rect.height),
+    ] {
+        let vis = strip.intersect(clip_vis);
+        if !vis.is_empty() { ink.push(vis); }
     }
+}
+
+fn push_fill_or_border(ink: &mut Vec<Rect>, px: Rect, vis: Rect, fill_a: f32, border_a: f32, bw_px: f32) {
+    if fill_a > 0.0 {
+        ink.push(vis);
+    } else if bw_px > 0.0 && border_a > 0.0 {
+        push_border_strips(ink, px, bw_px, vis);
+    }
+}
+
+fn record_punch(ink: &[Rect], punches: &mut Vec<GlassPunch>, cmd_idx: usize, strength: f32, body_px: Rect) {
+    let overlap = ink.iter().fold(Rect::ZERO, |acc, &b| {
+        let hit = body_px.intersect(b);
+        if hit.is_empty() { acc } else if acc.is_empty() { hit } else { acc.union(hit) }
+    });
+    if !overlap.is_empty() {
+        punches.push(GlassPunch { cmd_idx, overlap, strength });
+    }
+}
+
+fn record_elevated(out: &mut GlassClassification, cmd: &DrawCmd, scene: &SceneTransaction, scale: f32, extent: [u32; 2], vis: Rect) {
+    let sr = cmd.world_bounds(&scene.transforms).to_pixel_rect(scale, extent);
+    if !sr.is_empty() { out.sample_rects.push(sr); }
+    out.ink.push(vis);
+}
+
+pub fn classify_glass(scene: &SceneTransaction, extent: [u32; 2]) -> GlassClassification {
+    let mut out = GlassClassification::default();
+    classify_glass_into(scene, extent, &mut out);
     out
 }
+
+pub fn classify_glass_into(scene: &SceneTransaction, extent: [u32; 2], out: &mut GlassClassification) {
+    out.masks.clear();
+    out.punches.clear();
+    out.sample_rects.clear();
+    out.fallbacks.clear();
+    out.elevated_cmds.clear();
+    out.ink.clear();
+    if extent[0] == 0 || extent[1] == 0 { return; }
+    collect_elevated_ui_beneath(scene, &mut out.elevated_cmds);
+    let scale = scene.display_list.scale.max(0.1);
+    let viewport = Rect::new(0.0, 0.0, extent[0] as f32, extent[1] as f32);
+    resolve_scene_clips(scene, scale, &mut out.clips);
+    let weight = scene.display_list.glass_fallback_weight;
+
+    for (cmd_idx, cmd) in scene.display_list.commands.iter().enumerate() {
+        let opacity = scene.effects.effective_opacity(cmd.effect());
+        if opacity <= 0.0 { continue; }
+        match cmd {
+            DrawCmd::QuadSdf { rect, fill, border_color, border_width, transform, clip, .. }
+            | DrawCmd::ConcaveFillet { rect, fill, border_color, border_width, transform, clip, .. } => {
+                let px = surface_pixels(&scene.transforms, *transform, *rect, scale);
+                if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) {
+                    let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
+                    push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
+                }
+            }
+            DrawCmd::Popover { outline, fill, border_color, border_width, transform, clip, .. } => {
+                let px = device_rect(&scene.transforms, *transform, outline.bounds(), scale).scale(scale);
+                if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) {
+                    let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
+                    push_fill_or_border(&mut out.ink, px, vis, fill[3] * opacity, border_color[3] * opacity, bw);
+                }
+            }
+            DrawCmd::StrokeQuad { rect, color, width, offset, align, transform, clip, .. } if color[3] * opacity > 0.0 && *width > 0.0 => {
+                let expand = match align { StrokeAlign::Inside => *offset, StrokeAlign::Center => *offset + *width * 0.5, StrokeAlign::Outside => *offset + *width };
+                let px = surface_pixels(&scene.transforms, *transform, rect.expand(expand.max(0.0)), scale);
+                if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) {
+                    push_border_strips(&mut out.ink, px, scaled_thickness(&scene.transforms, *transform, *width, scale), vis);
+                }
+            }
+            DrawCmd::ShadowSdf { .. } | DrawCmd::StrokeQuad { .. } => {}
+            DrawCmd::Image { tint, .. } | DrawCmd::Icon { tint, .. } if tint[3] * opacity <= 0.0 => {}
+            DrawCmd::RingArc { color, thickness, sweep_angle, .. } if color[3] * opacity <= 0.0 || *thickness <= 0.0 || sweep_angle.abs() <= 1e-6 => {}
+            DrawCmd::FillQuad(_) | DrawCmd::StepArea { .. } | DrawCmd::Polyline { .. } | DrawCmd::GlyphRun { .. }
+            | DrawCmd::TextRun(_) | DrawCmd::Custom(_) | DrawCmd::Image { .. } | DrawCmd::Icon { .. } | DrawCmd::RingArc { .. } => {
+                let px = cmd.world_bounds(&scene.transforms).scale(scale);
+                if let Some((_, _, vis)) = resolve_clipped_px(&out.clips, cmd.clip(), px, viewport) {
+                    out.ink.push(vis);
+                }
+            }
+            DrawCmd::GlassPanel { rect, radii, shape, tint, border_color, border_width, contrast, transform, clip, .. } => {
+                let px = surface_pixels(&scene.transforms, *transform, *rect, scale);
+                let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
+                if out.elevated_cmds.binary_search(&cmd_idx).is_ok() {
+                    record_elevated(out, cmd, scene, scale, extent, vis);
+                    continue;
+                }
+                let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
+                if strength > 0.0 {
+                    let r_px = radii.scale(avg_world_scale(&scene.transforms, *transform, scale)).0;
+                    let mask_shape = BackdropMaskShape::Rounded { bounds: px.to_array(), radii: r_px, circle: *shape == ShapeKind::Circle };
+                    let probe = scene.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
+                    out.masks.push(BackdropMask { shape: mask_shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: 0 });
+                    if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
+                        out.fallbacks.push(GlassFallback { shape: mask_shape, color: [tint[0], tint[1], tint[2], strength] });
+                    }
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
+                }
+                let bw = scaled_thickness(&scene.transforms, *transform, *border_width, scale);
+                push_fill_or_border(&mut out.ink, px, vis, if contrast.is_none() { tint[3] * opacity } else { 0.0 }, border_color[3] * opacity, bw);
+            }
+            DrawCmd::GlassPath { rect, origin, backdrop, tint, contrast, transform, clip, .. } => {
+                let px = device_rect(&scene.transforms, *transform, *rect, scale).scale(scale);
+                let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, px, viewport) else { continue };
+                if out.elevated_cmds.binary_search(&cmd_idx).is_ok() {
+                    record_elevated(out, cmd, scene, scale, extent, vis);
+                    continue;
+                }
+                let strength = if contrast.is_some() { opacity * tint[3] } else { opacity };
+                if strength > 0.0 {
+                    let probe = scene.transforms.transform_rect(*transform, *rect).scale(scale).to_array();
+                    if let Some(mesh) = backdrop {
+                        for shape in glass_path_triangles(scene, scale, *origin, *transform, mesh) {
+                            out.masks.push(BackdropMask { shape, strength, contrast: *contrast, probe, clip_rect, clip_radii, mesh_id: (cmd_idx as u64) + 1 });
+                            if contrast.is_some() && weight < 1.0 && tint[3] > 0.0 {
+                                out.fallbacks.push(GlassFallback { shape, color: [tint[0], tint[1], tint[2], strength] });
+                            }
+                        }
+                    }
+                    record_punch(&out.ink, &mut out.punches, cmd_idx, strength, vis);
+                }
+                if contrast.is_none() && tint[3] * opacity > 0.0 { out.ink.push(vis); }
+            }
+            DrawCmd::GlassArc { center, radius, thickness, start_angle, sweep_angle, round_caps, align, tint, transform, clip, .. } => {
+                if *thickness <= 0.0 || sweep_angle.abs() <= 1e-6 { continue; }
+                let (off, wscale) = (device_offset(&scene.transforms, *transform, scale), scene.transforms.world_scale(*transform));
+                let (cx, cy) = ((center[0] * wscale[0] + off[0]) * scale, (center[1] * wscale[1] + off[1]) * scale);
+                let r_scale = scale * (wscale[0] + wscale[1]) * 0.5;
+                let (r_px, t_px) = (radius.max(0.0) * r_scale, thickness.max(0.0) * r_scale);
+                let (r_inner, r_outer) = match align {
+                    StrokeAlign::Inside => ((r_px - t_px).max(0.0), r_px),
+                    StrokeAlign::Center => ((r_px - t_px * 0.5).max(0.0), r_px + t_px * 0.5),
+                    StrokeAlign::Outside => (r_px, r_px + t_px),
+                };
+                if r_outer <= r_inner { continue; }
+                let span = r_outer + 1.5;
+                let outer = Rect::new(cx - span, cy - span, span * 2.0, span * 2.0);
+                let Some((clip_rect, clip_radii, vis)) = resolve_clipped_px(&out.clips, *clip, outer, viewport) else { continue };
+                if out.elevated_cmds.binary_search(&cmd_idx).is_ok() {
+                    record_elevated(out, cmd, scene, scale, extent, vis);
+                    continue;
+                }
+                let shape = BackdropMaskShape::Arc {
+                    center: [cx, cy], radius: (r_inner + r_outer) * 0.5, band: r_outer - r_inner,
+                    start: *start_angle, sweep: *sweep_angle, round_caps: *round_caps,
+                };
+                out.masks.push(BackdropMask { shape, strength: opacity, contrast: None, probe: outer.to_array(), clip_rect, clip_radii, mesh_id: 0 });
+                record_punch(&out.ink, &mut out.punches, cmd_idx, opacity, vis);
+                if tint[3] * opacity > 0.0 { out.ink.push(vis); }
+            }
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GlassFallback { pub shape: BackdropMaskShape, pub color: [f32; 4] }

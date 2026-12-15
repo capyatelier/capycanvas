@@ -1585,7 +1585,7 @@ fn paint_view_header(theme: &CapyTheme, chrome: WindowChromeState, viewport: [f3
             let mount = ctx.mount_id(&0).expect("probe mount");
             mounted_at = Some(mount);
             if let Some(content) = content.take() {
-                mounted::mount_header(ctx, 0u8, mount, &frame, Some(content), crate::components::surface::GlassState::STILL);
+                mounted::mount_header(ctx, 0u8, mount, &frame, Some(content));
             }
         })));
         let mut assembly = SceneAssembly::new(TransformTree::new(), viewport, 1.0, 0.0);

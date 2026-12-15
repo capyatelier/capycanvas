@@ -128,11 +128,11 @@ impl SurfaceComposition {
     }
 
     pub fn encode(&mut self, renderer: &UiRenderer, device: &wgpu::Device, encoder: &mut wgpu::CommandEncoder,
-        target: PassTarget<'_>, backdrop: Option<BackdropBinding<'_>>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
+        target: PassTarget<'_>, _backdrop: Option<BackdropBinding<'_>>, timestamps: Option<wgpu::RenderPassTimestampWrites<'_>>,
     ) -> u32 {
         self.changed = false;
         if !self.resolves() {
-            let draws = renderer.encode_pass(device, encoder, target, backdrop, timestamps);
+            let draws = renderer.encode_pass(encoder, target, timestamps);
             return draws + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, target.view));
         }
         let (working_format, quarter_turns) = (self.working_format(), self.quarter_turns);
@@ -146,7 +146,7 @@ impl SurfaceComposition {
         resolve.ensure_buffer(device, extent, working_format);
         let logical = [extent.width, extent.height];
         let (Some((view, group)), Some(pipeline)) = (resolve.working.as_ref(), resolve.pipeline.get()) else { return 0 };
-        let draws = renderer.encode_pass(device, encoder, PassTarget { view, ..target }, backdrop, timestamps)
+        let draws = renderer.encode_pass(encoder, PassTarget { view, ..target }, timestamps)
             + self.cross_fade.as_ref().map_or(0, |fade| fade.blend(encoder, view));
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("UI color resolve"),

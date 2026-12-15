@@ -7,7 +7,6 @@ use crate::component::{Component, ComponentHit, ComponentInput, Components, Poin
 use crate::dispatch::{CaptureCursorPolicy, CaptureTransition, ContactLane, Effect, PointerEvent, PointerPhase, PointerSource};
 use crate::epoch::ShellEpochs;
 use crate::focus::FocusScopeKind;
-use crate::glass::GlassOwnership;
 use crate::hit::{OwnedHits, ScrollHitOffset};
 use crate::interaction::InteractionSnapshot;
 use crate::motion::CompositorMotionState;
@@ -27,7 +26,6 @@ use crate::window_chrome::{
 pub struct EventOutcome<Op> {
     pub ops: Vec<Op>,
     pub needs_rebuild: bool,
-    pub glass_changed: bool,
     pub popup_changed: bool,
     pub ime_changed: bool,
     pub a11y_changed: bool,
@@ -63,7 +61,6 @@ impl<Op> Default for EventOutcome<Op> {
         Self {
             ops: Vec::new(),
             needs_rebuild: false,
-            glass_changed: false,
             popup_changed: false,
             ime_changed: false,
             a11y_changed: false,
@@ -77,7 +74,6 @@ impl<Op> Default for EventOutcome<Op> {
 impl<Op> EventOutcome<Op> {
     pub fn merge_changes<Other>(&mut self, other: &EventOutcome<Other>) {
         self.needs_rebuild |= other.needs_rebuild;
-        self.glass_changed |= other.glass_changed;
         self.popup_changed |= other.popup_changed;
         self.ime_changed |= other.ime_changed;
         self.a11y_changed |= other.a11y_changed;
@@ -156,8 +152,7 @@ impl HoverSample {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CaptureCursor { Fixed(Option<PointerSource>, CursorIcon), UnderPointer(PointerSource) }
 
-pub struct WindowShell<PK, PM, G, T, O> {
-    pub glass: GlassOwnership<G>,
+pub struct WindowShell<PK, PM, T, O> {
     pub motion: CompositorMotionState,
     pub popups: PopupStack<PK, PM>,
     pub window_chrome: WindowChromeInteraction,
@@ -190,18 +185,14 @@ fn control_index(button: WindowControlButton) -> usize {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PrimaryInput { Mouse, Touch }
 
-impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
+impl<PK, PM, T, O> WindowShell<PK, PM, T, O> {
     pub fn with_primary_input(mut self, input: PrimaryInput) -> Self {
         self.scrollbars.mouse = Some(input == PrimaryInput::Mouse);
         self
     }
 
-    pub fn new(header_key: O, popup_key: O, window_controls: [T; 3]) -> Self
-    where
-        G: Copy + Eq + Hash,
-    {
+    pub fn new(header_key: O, popup_key: O, window_controls: [T; 3]) -> Self {
         Self {
-            glass: GlassOwnership::new(),
             motion: CompositorMotionState::new(),
             popups: PopupStack::new(),
             window_chrome: WindowChromeInteraction::new(),
@@ -364,9 +355,7 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
         transition: CaptureTransition,
         down_cursor: Option<CursorIcon>,
         out: &mut WindowOutcome<Msg>,
-    ) where
-        G: Copy + Eq + Hash,
-    {
+    ) {
         match transition {
             CaptureTransition::Started(source, policy) => {
                 if !allows_hover(source) && self.capture_cursor.is_some() {
@@ -393,9 +382,6 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
                 };
                 if owns_cursor {
                     out.cursor_changed |= self.set_capture_cursor_mode(None);
-                }
-                if self.glass.mark_all_moving_settled() {
-                    out.glass_changed = true;
                 }
             }
             CaptureTransition::Unchanged => {}
@@ -631,13 +617,13 @@ impl<PK, PM, G, T, O> WindowShell<PK, PM, G, T, O> {
 
 }
 
-impl<PK, PM, G, T, O> AsMut<Self> for WindowShell<PK, PM, G, T, O> {
+impl<PK, PM, T, O> AsMut<Self> for WindowShell<PK, PM, T, O> {
     fn as_mut(&mut self) -> &mut Self {
         self
     }
 }
 
-pub fn cancel_active_capture<C, S, PK, PM, G>(
+pub fn cancel_active_capture<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     now_ns: u64,
@@ -646,8 +632,7 @@ pub fn cancel_active_capture<C, S, PK, PM, G>(
 ) where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let before = components.interaction_snapshot();
     let (upd, transition) = {
@@ -661,7 +646,7 @@ pub fn cancel_active_capture<C, S, PK, PM, G>(
 }
 
 #[allow(clippy::too_many_arguments)]
-pub fn open_menu_popup<C, S, PK, PM, G>(
+pub fn open_menu_popup<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     key: PK,
@@ -677,8 +662,7 @@ pub fn open_menu_popup<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     if !components.holds_for_drag() { cancel_active_capture(components, state, input_ns, out, make_ctx); }
     let shell = state.as_mut();
@@ -699,10 +683,10 @@ where
     true
 }
 
-pub fn reconcile_closed_menu<C, S, PK, PM, G>(
+pub fn reconcile_closed_menu<C, S, PK, PM>(
     components: &mut Components<C>, state: &mut S, out: &mut WindowOutcome<C::Msg>,
     make_ctx: impl FnOnce(&mut S) -> C::EventCtx<'_>,
-) where C: Component, S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>> {
+) where C: Component, S: AsMut<WindowShell<PK, PM, C::Target, C::Key>> {
     let shell = state.as_mut();
     if shell.popups.top_menu().is_some() || components.focus().active_scope_kind() != FocusScopeKind::MenuCascade { return; }
     components.clear_hover_for(&shell.popup_key);
@@ -712,7 +696,7 @@ pub fn reconcile_closed_menu<C, S, PK, PM, G>(
     state.as_mut().apply_update(components, lost, out);
 }
 
-pub fn close_menu_popup<C, S, PK, PM, G>(
+pub fn close_menu_popup<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     now_ns: u64,
@@ -722,8 +706,7 @@ pub fn close_menu_popup<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     cancel_active_capture(components, state, now_ns, out, &mut make_ctx);
     let closed = {
@@ -740,7 +723,7 @@ where
     closed
 }
 
-fn press_beside_open_menu<C, S, PK, PM, G>(
+fn press_beside_open_menu<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     pos: [f32; 2],
@@ -751,8 +734,7 @@ fn press_beside_open_menu<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let popups = &state.as_mut().popups;
     if popups.top_menu().is_none() { return false; }
@@ -764,7 +746,7 @@ where
     true
 }
 
-fn switch_popup_trigger<C, S, PK, PM, G>(
+fn switch_popup_trigger<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     (owner, node): (C::Key, NodeId),
@@ -773,7 +755,7 @@ fn switch_popup_trigger<C, S, PK, PM, G>(
 ) -> bool
 where
     C: Component,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     components.clear_hover_for(&owner);
     let click = ActionRequest { action: accesskit::Action::Click, target_tree: accesskit::TreeId::ROOT, target_node: node, data: None };
@@ -782,7 +764,7 @@ where
     true
 }
 
-pub fn hover_popup_group<C, S, PK, PM, G>(
+pub fn hover_popup_group<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     pos: [f32; 2],
@@ -791,7 +773,7 @@ pub fn hover_popup_group<C, S, PK, PM, G>(
 ) -> bool
 where
     C: Component,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let Some(open) = state.as_mut().popups.opener_node().and_then(|node| components.popup_trigger(node)).map(|(_, t)| *t) else { return false };
     let Some((owner, hovered)) = components.popup_trigger_at(pos).cloned() else { return false };
@@ -799,7 +781,7 @@ where
     switch_popup_trigger(components, state, (owner, hovered.node), out, make_ctx)
 }
 
-pub fn step_popup_group<C, S, PK, PM, G>(
+pub fn step_popup_group<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     key: &crate::KeyPress,
@@ -808,7 +790,7 @@ pub fn step_popup_group<C, S, PK, PM, G>(
 ) -> bool
 where
     C: Component,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let popups = &state.as_mut().popups;
     let (Some(node), Some(forward)) = (popups.opener_node(), popups.sibling_step(key.keysym)) else { return false };
@@ -816,7 +798,7 @@ where
     switch_popup_trigger(components, state, (owner, next.node), out, make_ctx)
 }
 
-pub fn popup_pointer_click<C, S, PK, PM, G>(
+pub fn popup_pointer_click<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     pos: [f32; 2],
@@ -827,9 +809,8 @@ pub fn popup_pointer_click<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
     PK: Clone, PM: Clone,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     if state.as_mut().popups.top_menu().is_some() { state.as_mut().hover_sample = None; }
     if let Some((level, hit)) = state.as_mut().popups.hit_pane(pos) {
@@ -858,7 +839,7 @@ where
     out
 }
 
-pub fn dispatch_timers<C, S, PK, PM, G>(
+pub fn dispatch_timers<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     now_ns: u64,
@@ -868,8 +849,7 @@ pub fn dispatch_timers<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
     let prev_cursor = {
@@ -899,7 +879,7 @@ where
     out
 }
 
-pub fn dispatch_secondary_click<C, S, PK, PM, G>(
+pub fn dispatch_secondary_click<C, S, PK, PM>(
     components: &mut Components<C>,
     hits: &OwnedHits<C::Target, C::Key>,
     state: &mut S,
@@ -911,8 +891,7 @@ pub fn dispatch_secondary_click<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
     let hit = hits.routed_hit_scrolled(event.pos, scrolls);
@@ -951,7 +930,7 @@ where
     out
 }
 
-pub fn dispatch_pointer_event<C, S, PK, PM, G>(
+pub fn dispatch_pointer_event<C, S, PK, PM>(
     components: &mut Components<C>,
     hits: &OwnedHits<C::Target, C::Key>,
     state: &mut S,
@@ -969,8 +948,7 @@ pub fn dispatch_pointer_event<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
     match components.admit_pointer(&event) {
@@ -1006,7 +984,6 @@ where
     if !preserve_pointer_chrome {
         shell.focus_cursor_device(Some(event.source));
     }
-    let before_glass = shell.glass.revision();
     let cancelled_hover = if preserve_pointer_chrome { false } else { shell.remember_pointer_position(&event) };
     if down && !preserve_pointer_chrome {
         if !hits.caption_at(event.pos, scrolls, Some(event.source)) {
@@ -1019,7 +996,6 @@ where
         if press_beside_open_menu(components, state, event.pos, event.now_ns, &mut out, |s| make_ctx(s, &[]))
             || on_down(components, state, &event, &hit, &mut out)
         {
-            out.glass_changed |= state.as_mut().glass.revision() != before_glass;
             out.cursor_changed |= state.as_mut().cursor_decision() != prev_cursor;
             return out;
         }
@@ -1052,11 +1028,10 @@ where
         out.cursor_changed = true;
     }
     shell.apply_update(components, upd, &mut out);
-    out.glass_changed |= shell.glass.revision() != before_glass;
     out
 }
 
-pub fn dispatch_leave<C, S, PK, PM, G>(
+pub fn dispatch_leave<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     _viewport: [f32; 2],
@@ -1066,8 +1041,7 @@ pub fn dispatch_leave<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
     let prev_cursor = {
@@ -1091,7 +1065,7 @@ where
     out
 }
 
-pub fn dispatch_wheel<C, S, PK, PM, G>(
+pub fn dispatch_wheel<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     hits: &OwnedHits<C::Target, C::Key>,
@@ -1102,8 +1076,7 @@ pub fn dispatch_wheel<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let mut out = WindowOutcome::default();
     let routed = components.route_wheel(&mut make_ctx(state, scrolls), hits, scrolls, input);
@@ -1111,7 +1084,7 @@ where
     out
 }
 
-pub fn dispatch_component_input<C, S, PK, PM, G>(
+pub fn dispatch_component_input<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     target_key: &C::Key,
@@ -1123,8 +1096,7 @@ pub fn dispatch_component_input<C, S, PK, PM, G>(
 where
     C: Component,
     C::Target: Clone + PartialEq + Hash,
-    G: Copy + Eq + Hash,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let before = state.as_mut().popups.content_rev();
     let mut out = WindowOutcome::default();
@@ -1144,7 +1116,7 @@ where
     out
 }
 
-pub fn dispatch_accessibility_action<C, S, PK, PM, G>(
+pub fn dispatch_accessibility_action<C, S, PK, PM>(
     components: &mut Components<C>,
     state: &mut S,
     req: &ActionRequest,
@@ -1155,7 +1127,7 @@ pub fn dispatch_accessibility_action<C, S, PK, PM, G>(
 ) -> WindowOutcome<C::Msg>
 where
     C: Component,
-    S: AsMut<WindowShell<PK, PM, G, C::Target, C::Key>>,
+    S: AsMut<WindowShell<PK, PM, C::Target, C::Key>>,
 {
     let before = state.as_mut().popups.content_rev();
     let upd = {

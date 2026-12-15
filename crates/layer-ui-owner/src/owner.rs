@@ -16,7 +16,7 @@ use requests::HostRequests;
 use crate::capy_app::{
     CapyChrome, CapySharedState as SharedState, ComposedUi, CapyUiEvent, CapyUiMsg as UiMsg, CapyUiSender, HostServices,
     LaunchProbeInfo, PublishedBackdropSource, SharedHostTextures, command_modifiers, key_press_to_ui_input, layer_thumb_key,
-    layer_thumb_pool, to_backdrop_regions, undo_redo_shortcut,
+    layer_thumb_pool, undo_redo_shortcut,
 };
 #[cfg(test)]
 use crate::capy_app::{brush_stamp_pool, brush_swatch_key};
@@ -2655,20 +2655,15 @@ impl OwnerRuntime {
 
     fn apply_canvas_chrome(&mut self) {
         let request = self.chrome.latest();
-        let pixels = request.pixels.as_ref();
-        let surround = pixels.map_or(self.session.state().palette.surround_linear, |pixels| pixels.surround);
-        let backdrop_full_cache = pixels.is_some_and(|pixels| pixels.full_cache);
+        let style = request.style;
+        let surround = style.map_or(self.session.state().palette.surround_linear, |s| s.surround);
         let backdrop_hold = self.session.hold_canvas_backdrop();
-        let blur = pixels.map_or(self.session.state().palette.glass.blur, |pixels| pixels.blur);
+        let blur = style.map_or(self.session.state().palette.glass.blur, |s| s.blur);
         let backdrop_style = layer_render_wgpu::BackdropBlurStyle { levels: blur.levels, offset: blur.offset };
         let renderer = self.session.renderer_mut();
         renderer.surround = surround;
         renderer.backdrop_hold = backdrop_hold;
         renderer.backdrop_style = backdrop_style;
-        if renderer.chrome != request.revision {
-            renderer.backdrops = pixels.map_or_else(Vec::new, |pixels| to_backdrop_regions(&pixels.backdrops));
-        }
-        renderer.backdrop_full_cache = backdrop_full_cache;
         renderer.chrome = request.revision;
     }
 

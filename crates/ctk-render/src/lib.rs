@@ -11,9 +11,9 @@ pub mod text;
 
 pub use composed::{
     BackdropMask, BackdropMaskShape, CHROME_FORMAT, CHROME_USAGE, CanvasGpu, ChromeBackdrop,
-    ChromeConfigure, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome, GlassFallback,
-    PresentChrome, RequestFeedback, chrome_coverage, glass_damage, glass_fallbacks,
-    glass_path_triangles, glass_sample_rects,
+    ChromeConfigure, ChromeFrame, ChromeOverlay, CommitConfigure, ComposedChrome, GlassClassification,
+    GlassFallback, GlassPunch, PresentChrome, RequestFeedback, chrome_coverage, classify_glass,
+    classify_glass_into, glass_damage, glass_path_triangles,
 };
 pub use compositor::{BackdropBinding, BackdropSampleSpace, CompositorDriver, PassTarget, UiRenderer, backdrop_covers};
 pub use icons::IconSet;

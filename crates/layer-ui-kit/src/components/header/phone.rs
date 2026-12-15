@@ -82,7 +82,7 @@ pub fn phone_native_controls(layout: &PhoneLayout, order: WindowControlOrder, ch
 }
 
 pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneBarContent<'_>, glass: GlassState,
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneBarContent<'_>,
 ) -> PartTable<PhonePart> {
     let layout = content.layout;
     let mut controls = ChromeMount::new(owner, mount);
@@ -106,7 +106,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
         let joined = content.drawer.map(|(_, source)| source).into_iter().chain(content.capy_source)
             .fold([false; 4], |joined, source| std::array::from_fn(|corner| joined[corner] || source.corners(chip)[corner]));
         let radii = ctk::connected_radii(rect.width.min(rect.height) * 0.5, joined);
-        header_pill(out, theme, CapySurface::HeaderBar, rect, radii, glass);
+        header_pill(out, theme, CapySurface::HeaderBar, rect, radii);
         out.record_damage(rect);
         painted = painted.union(rect);
     }
@@ -157,7 +157,7 @@ pub fn mount_phone_bar<O: Copy + Eq + std::hash::Hash>(
                 rect: capy, glyph: ControlGlyph::Symbol(content.capy_icon), icon_size: layout.capy_icon, state,
                 drawer_source: Some(source), group_marker_content: None, on_title_bar: true,
             }),
-            None => paint_zen_button(out, theme, capy, content.capy_icon, layout.capy_icon, state, GlassState::STILL, 1.0),
+            None => paint_zen_button(out, theme, capy, content.capy_icon, layout.capy_icon, state, 1.0),
         }
     }
     let window_controls = WindowControls {

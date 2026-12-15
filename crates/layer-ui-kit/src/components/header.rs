@@ -18,7 +18,7 @@ use ctk_scene::{
 };
 use layer_ui::{ApplicationMenu, HeaderGeometry, HeaderItem, HeaderMetric, HeaderSize, Localizer, MessageId, CanvasBarItem, CanvasBarMenuId, CanvasBarView, CommandId, ToolOption, Battery, DocumentTabDrag, DocumentTabHit, NoticePlacement};
 
-use crate::components::surface::{GlassState, header_hover_glass, header_hover_tint};
+use crate::components::surface::{header_hover_glass, header_hover_tint};
 use crate::metrics::header::WORKSPACE_ITEM_MAX_WIDTH;
 use super::controls::{ColorPair, ControlGlyph, paint_tool_group_marker};
 #[cfg(test)]
@@ -205,19 +205,15 @@ pub fn paint_zen_button<T, O>(
     icon: &'static str,
     preferred_icon_size: f32,
     state: Interaction,
-    glass: GlassState,
     content_opacity: f32,
 ) {
     let btn_style = theme.button_style(CapyButton::Header, ctx.tone, state);
     let radii = Radii::uniform(rect.width.min(rect.height) * 0.5);
     let surface = theme.surface_style(CapySurface::ZenButton, ctx.tone);
-    if glass.include_in_backdrops {
-        ctx.push_still_backdrop(rect, radii, btn_style.shape, ctk::ContrastFill::over_canvas(surface.contrast, glass.mode).map(|fill| fill.rule));
-    }
     ctx.declare(rect)
         .shape(btn_style.shape)
         .radii(radii)
-        .glass_or_contrast(surface.tint, surface.contrast, glass.mode)
+        .glass_or_contrast(surface.tint, surface.contrast, GlassMode::CanvasBlur)
         .border(surface.border)
         .finish();
     let overlay_target = theme.state_tint(Color::TRANSPARENT, state, header_hover_tint(theme), 0.16);
@@ -518,7 +514,6 @@ pub struct DocumentTabsSpec<'a> {
     pub compact: bool,
     pub fallback_title: &'a str,
     pub drag: Option<DocumentTabDragVisual<'a>>,
-    pub glass: GlassState,
     pub dim: f32,
 }
 
@@ -633,13 +628,11 @@ pub fn paint_document_tabs<T, O>(
         let (_, state, close_state) = resolved[idx];
         let tab_style = theme.tab_bar_style(CapyTabBar::Document, ctx.tone, state);
         if tab_style.selected_contrast.is_some() {
-            let dragged = drag_src == Some(idx);
-            let mode = if dragged { GlassMode::MovingOwnsBlur } else { spec.glass.mode };
             let radii = Radii::uniform(pill_r);
-            if spec.glass.include_in_backdrops && !dragged && let Some(fill) = ctk::ContrastFill::over_canvas(tab_style.selected_contrast, mode) {
-                ctx.push_still_backdrop(draw_rect, radii, ShapeKind::Squircle, Some(fill.rule));
-            }
-            ctx.declare(draw_rect).radii(radii).glass_or_contrast(c.document_tab_glass, tab_style.selected_contrast, mode).finish();
+            ctx.declare(draw_rect)
+                .radii(radii)
+                .glass_or_contrast(c.document_tab_glass, tab_style.selected_contrast, GlassMode::CanvasBlur)
+                .finish();
         }
         ctx.with_opacity(spec.dim, |ctx| {
             ctx.declare(draw_rect).radius(pill_r).fill(tab_style.tab_fill).focus_ring(tab_style.focus_ring).finish();
@@ -990,7 +983,6 @@ pub fn paint_canvas_action_bar<T, O>(
     bar_rect: Rect,
     caption: Option<&str>,
     items: &[CanvasBarControlSpec<'_>],
-    glass: GlassState,
     mut on_item: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> (Interaction, u64),
 ) {
     if items.is_empty() || bar_rect.is_empty() {
@@ -1003,8 +995,7 @@ pub fn paint_canvas_action_bar<T, O>(
         Radii::uniform(m.radius.surface),
         ShapeKind::Squircle,
         panel_style,
-        glass.mode,
-        glass.include_in_backdrops,
+        GlassMode::CanvasBlur,
     );
     ctx.record_damage(bar_rect);
 
@@ -1114,11 +1105,11 @@ pub struct NoticeLayout {
 }
 
 impl NoticeLayout {
-    fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, glass: GlassState, message: &str, error: bool) {
+    fn paint<T, O>(&self, ctx: &mut PaintCtx<'_, T, O>, theme: &CapyTheme, message: &str, error: bool) {
         let (m, c) = (&theme.metrics, &theme.palette);
         let mut surface = theme.surface_style(CapySurface::Overlay, ctx.tone);
         if error { surface.border = Border::new(c.error.with_alpha(0.45), m.border.standard); }
-        ctx.glass_surface(self.rect, Radii::uniform(m.radius.surface), ShapeKind::Squircle, surface, glass.mode, glass.include_in_backdrops);
+        ctx.glass_surface(self.rect, Radii::uniform(m.radius.surface), ShapeKind::Squircle, surface, GlassMode::CanvasBlur);
         if error { ctx.declare(self.rect).radius(m.radius.surface).fill(c.destructive_fill).finish(); }
         ctx.record_damage(self.rect);
         ctx.declare(self.text_rect).text(message, m.typography.body, c.text, TextAlign::Start)
@@ -1230,11 +1221,10 @@ pub fn paint_status_banner<T, O>(
     theme: &CapyTheme,
     banner: StatusBanner<'_>,
     placement: NoticePlacement,
-    glass: GlassState,
     mut on_action: impl FnMut(&mut PaintCtx<'_, T, O>, usize, Rect) -> Interaction,
 ) -> Rect {
     let layout = layout_canvas_notice(theme, banner.message, banner.actions.iter().map(|action| action.label), placement);
-    layout.paint(ctx, theme, glass, banner.message, banner.error);
+    layout.paint(ctx, theme, banner.message, banner.error);
     for (idx, (action, &rect)) in banner.actions.iter().zip(&layout.action_rects).enumerate() {
         let state = on_action(ctx, idx, rect);
         paint_notice_action_button(ctx, theme, rect, action, state);
@@ -1247,10 +1237,6 @@ mod tests {
     use super::*;
     use ctk::{Component, Components, SceneAssembly};
     use ctk_scene::{DrawCmd, GlassMode, TransformTree};
-
-    fn glass() -> GlassState {
-        GlassState::new(GlassMode::StillContentBlur, false)
-    }
 
     struct PaintHarness<F>(Option<F>);
 
@@ -1286,15 +1272,15 @@ mod tests {
             let rules = theme.palette.header_glass.unwrap();
             let rect = Rect::new(6.0, 6.0, 36.0, 36.0);
             let hovered = capture_cmds([800.0, 600.0], |ctx| {
-                paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::HOVER, glass(), 1.0);
+                paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::HOVER, 1.0);
             });
             let bodies: Vec<_> = hovered.iter().filter_map(|cmd| match cmd {
                 DrawCmd::GlassPanel { mode, contrast, tint, .. } => Some((*mode, *contrast, tint[3])), _ => None }).collect();
-            assert_eq!(bodies, [(GlassMode::StillContentBlur, Some(rules.pill), 1.0), (GlassMode::MovingOwnsBlur, Some(rules.hover), 1.0)]);
+            assert_eq!(bodies, [(GlassMode::CanvasBlur, Some(rules.pill), 1.0), (GlassMode::CanvasBlur, Some(rules.hover), 1.0)]);
             assert!(!hovered.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { fill, .. } if fill[3] > 0.0)), "no text tint over the glass");
             for state in [Interaction::HOVER | Interaction::PRESSED, Interaction::HOVER | Interaction::SELECTED] {
                 let held = capture_cmds([800.0, 600.0], |ctx| {
-                    paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, state, glass(), 1.0);
+                    paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, state, 1.0);
                 });
                 assert!(!held.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { contrast: Some(c), .. } if c.step.is_some())),
                     "{state:?}: pressed and open chips show the pressed tint over the resting pill, not hover glass");
@@ -1322,7 +1308,7 @@ mod tests {
     fn an_inactive_window_dims_the_capy_icon_but_keeps_its_glass_like_the_other_pills() {
         let theme = CapyTheme::light_default();
         let cmds = capture_cmds([800.0, 600.0], |ctx| {
-            paint_zen_button(ctx, &theme, Rect::new(6.0, 6.0, 36.0, 36.0), "capy-looking-up", 31.0, Interaction::default(), glass(), 0.5);
+            paint_zen_button(ctx, &theme, Rect::new(6.0, 6.0, 36.0, 36.0), "capy-looking-up", 31.0, Interaction::default(), 0.5);
         });
         let effect = |want: fn(&DrawCmd) -> bool| cmds.iter().find(|cmd| want(cmd)).map(DrawCmd::effect).unwrap();
         assert_eq!(effect(|cmd| matches!(cmd, DrawCmd::GlassPanel { .. })), ctk_scene::EffectId::ROOT, "the pill keeps full strength");
@@ -1334,10 +1320,10 @@ mod tests {
         let theme = CapyTheme::dark_default();
         let rect = Rect::new(6.0, 6.0, 36.0, 36.0);
         let rest = capture_cmds([800.0, 600.0], |ctx| {
-            paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::default(), glass(), 1.0);
+            paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::default(), 1.0);
         });
         let zen_selected = capture_cmds([800.0, 600.0], |ctx| {
-            paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::SELECTED, glass(), 1.0);
+            paint_zen_button(ctx, &theme, rect, "capy-looking-up", 31.0, Interaction::SELECTED, 1.0);
         });
         assert_eq!(rest.len(), 2);
         assert_eq!(zen_selected.len(), 2);
@@ -1375,7 +1361,7 @@ mod tests {
             assert!(width > 280.0, "the shared header allocator, not an intrinsic width clamp, handles long titles");
             let rect = Rect::new(100.0, 6.0, width, HeaderSize::Small.tile());
             let cmds = capture_cmds([1200.0, 600.0], |ctx| {
-                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, gap: HeaderSize::Small.gap(), tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
+                paint_document_tabs(ctx, &theme, &DocumentTabsSpec { rect, gap: HeaderSize::Small.gap(), tabs: &tabs, compact: false, fallback_title: "Untitled", drag: None, dim: 1.0 },
                     |_, _, _, _| (Interaction::default(), Interaction::default()));
             });
             let run = cmds.iter().find_map(|command| match command {
@@ -1396,7 +1382,7 @@ mod tests {
             let content = mounted::HeaderContent { geometry, model, drag: None, edit_drag: None, canvas_info: true, tools: &[], color_pair: None, active_workspace,
                 workspace_fallback: MessageId::WORKSPACE_WORKSPACES, workspace_ready: true, settings_open: false,
                 zen_mode: false, zen_icon: "capy-looking-up", drawer: None, zen_hidden: false, open_menu: None };
-            receipt = mounted::mount_header(out, 1, mount, frame, Some(content), glass()).1.workspace_switcher;
+            receipt = mounted::mount_header(out, 1, mount, frame, Some(content)).1.workspace_switcher;
         });
         (cmds, receipt)
     }
@@ -1488,7 +1474,7 @@ mod tests {
                 }
                 let size = measure_canvas_action_bar(&theme, None, &items);
                 let bar = Rect::new(578., 818., size[0], size[1]);
-                paint_canvas_action_bar(ctx, &theme, bar, None, &items, glass(),
+                paint_canvas_action_bar(ctx, &theme, bar, None, &items,
                     |_, index, _| (Interaction::NONE, index as u64));
             });
             let tiles = [Rect::new(26., 68., 16., 16.), Rect::new(26., 110., 16., 16.)];
@@ -1570,7 +1556,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, gap: 0.0, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
+                &DocumentTabsSpec { rect, gap: 0.0, tabs: &single_tab, compact: false, fallback_title: "Untitled", drag: None, dim: 1.0 },
                 |_, _, _, _| (Interaction::default(), Interaction::default()),
             );
         });
@@ -1591,7 +1577,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
+                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None, dim: 1.0 },
                 |_, _, tab_r, close_r| {
                     tab_rects.push(tab_r);
                     if close_r.is_some() {
@@ -1620,7 +1606,7 @@ mod tests {
             paint_document_tabs(
                 ctx,
                 &theme,
-                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None, glass: GlassState::STILL, dim: 1.0 },
+                &DocumentTabsSpec { rect, gap, tabs: &multi, compact: false, fallback_title: "Untitled", drag: None, dim: 1.0 },
                 |_, idx, _, _| {
                     let st = if idx == 1 { Interaction::HOVER } else { Interaction::default() };
                     (st, Interaction::default())
@@ -1703,7 +1689,6 @@ mod tests {
                 bar_rect,
                 Some("Transform"),
                 &items,
-                glass(),
                 |_, index, _| (Interaction::default(), index as u64),
             );
             let base_p = NoticePlacement::resolve(
@@ -1715,11 +1700,11 @@ mod tests {
             .above(Some(layer_ui::Bounds { x: bar_rect.x, y: bar_rect.y, width: bar_rect.width, height: bar_rect.height }));
             let actions = [NoticeActionSpec { label: "New Paint Layer", accent: true, enabled: true }];
             notice_r = paint_status_banner(ctx, &theme, StatusBanner { message: "Layer is locked", actions: &actions, error: false },
-                base_p, glass(), |_, _, _| Interaction::HOVER);
+                base_p, |_, _, _| Interaction::HOVER);
             let err_p = base_p.above_notice(Some(crate::rect_to_bounds(notice_r)));
             let restart = [NoticeActionSpec { label: "Restart Canvas", accent: true, enabled: true }];
             err_r = paint_status_banner(ctx, &theme, StatusBanner { message: "GPU device lost", actions: &restart, error: true },
-                err_p, glass(), |_, _, rect| { restart_r = rect; Interaction::default() });
+                err_p, |_, _, rect| { restart_r = rect; Interaction::default() });
         });
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::GlassPanel { .. })));
         assert!(cmds.iter().any(|c| matches!(c, DrawCmd::ShadowSdf { .. })));

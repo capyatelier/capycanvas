@@ -563,8 +563,7 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
                     radius: 8.0,
                     contrast: None,
                 },
-                GlassMode::StillContentBlur,
-                true,
+                GlassMode::CanvasBlur,
             );
             let clip0 = ctx.push_clip(None, base_rect, Radii::ZERO, root_tx);
             let clip1 = ctx.push_clip(Some(clip0), Rect::new(14.0, 24.0, 100.0, 60.0), Radii::ZERO, child_tx);
@@ -619,7 +618,6 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     });
     let mut list = DisplayList::new(Size::new(800.0, 600.0), 1.0);
     let mut hits: OwnedHits<ToyHit, Owner> = OwnedHits::new();
-    let mut still_backdrops = Vec::new();
 
     let mut target = SubtreeSpliceTarget {
         transforms: &mut transforms,
@@ -629,7 +627,6 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
-        still_backdrops: &mut still_backdrops,
     };
     let offsets = subtree.splice_into([100.0, 50.0], false, true, &mut target, |_| Owner::PanelB);
     assert!(!offsets.clip.is_zero());
@@ -641,8 +638,6 @@ fn retained_subtree_cache_stamps_owners_and_splices_with_rebased_clips_scrolls_a
     assert_eq!(clip_ids.len(), 3);
     assert_eq!(clips.get(clip_ids[2]).unwrap().parent, Some(clip_ids[1]));
     assert_eq!(scrolls.len(), 2);
-    assert_eq!(still_backdrops.len(), 1);
-    assert_eq!(still_backdrops[0].rect, base_rect.translate(100.0, 50.0));
 
     let rebased_clips: Vec<Option<ClipId>> = list
         .commands
@@ -1039,7 +1034,6 @@ fn splice_toy_scene(
     let mut scrolls = ScrollTree::new();
     let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
     let mut hits = crate::OwnedHits::new();
-    let mut backdrops = Vec::new();
     let mut target = crate::SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
@@ -1048,7 +1042,6 @@ fn splice_toy_scene(
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
-        still_backdrops: &mut backdrops,
     };
     host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     (transforms, list, hits)
@@ -1630,7 +1623,6 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
         let mut scrolls = ScrollTree::new();
         let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
         let mut hits = crate::OwnedHits::new();
-        let mut backdrops = Vec::new();
         let mut target = crate::SubtreeSpliceTarget {
             transforms: &mut transforms,
             clips: &mut clips,
@@ -1639,7 +1631,6 @@ fn retained_declared_a11y_translates_without_rebuild_and_clears_when_hidden() {
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
-            still_backdrops: &mut backdrops,
         };
         host.build_scene(ctx, [400.0, 300.0], 1.0, &mut target);
     };
@@ -1702,7 +1693,6 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
         let mut scrolls = ScrollTree::new();
         let mut list = DisplayList::new(Size::new(400.0, 300.0), 1.0);
         let mut hits = crate::OwnedHits::new();
-        let mut backdrops = Vec::new();
         let mut target = crate::SubtreeSpliceTarget {
             transforms: &mut transforms,
             clips: &mut clips,
@@ -1711,7 +1701,6 @@ fn accessibility_nodes_are_built_only_while_accessibility_is_active() {
             scrolls: &mut scrolls,
             list: &mut list,
             hits: &mut hits,
-            still_backdrops: &mut backdrops,
         };
         host.build_scene(&ctx, [400.0, 300.0], 1.0, &mut target);
     };
@@ -1779,7 +1768,6 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
     let mut scrolls = ScrollTree::new();
     let mut list = DisplayList::new(Size::new(300.0, 100.0), 1.0);
     let mut hits = crate::OwnedHits::new();
-    let mut backdrops = Vec::new();
     let mut target = crate::SubtreeSpliceTarget {
         transforms: &mut transforms,
         clips: &mut clips,
@@ -1788,7 +1776,6 @@ fn components_dispatch_tracks_hover_pressed_and_focused_interaction() {
         scrolls: &mut scrolls,
         list: &mut list,
         hits: &mut hits,
-        still_backdrops: &mut backdrops,
     };
     host.build_scene(&ctx, [300.0, 100.0], 1.0, &mut target);
     let _ = host.build_accessibility(
@@ -2298,31 +2285,16 @@ fn a11y_slider_helpers_populate_bounds_and_actions() {
 }
 
 #[test]
-fn scene_assembly_finalizes_backdrops_damage_and_effects() {
+fn scene_assembly_finalizes_damage_and_effects() {
     let mut assembly = crate::SceneAssembly::<u32, u8>::new(TransformTree::new(), [400.0, 300.0], 1.0, 15.0);
-    assembly.still_backdrops.push(crate::StillBackdropRect {
-        rect: Rect::new(-10.0, 0.0, 110.0, 100.0),
-        radii: Radii::uniform(12.0),
-        shape: ShapeKind::Squircle,
-        contrast: None,
-    });
-    assembly.still_backdrops.push(crate::StillBackdropRect {
-        rect: Rect::new(500.0, 0.0, 50.0, 50.0),
-        radii: Radii::uniform(12.0),
-        shape: ShapeKind::Squircle,
-        contrast: None,
-    });
     assembly.hits.push(Rect::new(10.0, 10.0, 80.0, 40.0), true, None, 1u8, 42u32);
 
     let motion = CompositorMotionState::new();
     let mut damage = crate::PodDamageTracker::new();
     damage.begin_frame();
-    let (scene, hits, backdrops) = assembly.finalize([400.0, 300.0], 15.0, 7, false, 0, &mut damage, &motion);
+    let (scene, hits) = assembly.finalize([400.0, 300.0], 7, false, 0, &mut damage, &motion);
     assert!(scene.full_redraw);
     assert_eq!(hits.iter().count(), 1);
-    assert_eq!(backdrops.len(), 1);
-    assert_eq!(backdrops[0].rect, Rect::new(0.0, 0.0, 100.0, 100.0));
-    assert_eq!(backdrops[0].radii.0[0], 15.0);
 }
 
 #[test]
@@ -2460,8 +2432,7 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
             Some(Rect::new(0.0, 40.0, 20.0, 40.0)),
             sr,
             surf,
-            ctk_scene::GlassMode::StillContentBlur,
-            true,
+            ctk_scene::GlassMode::CanvasBlur,
         );
         ctx.with_clip_id(Some(clip), |ctx| {
             SheetColumn {
@@ -2476,10 +2447,10 @@ fn strip_layout_bars_and_click_button_emit_expected_geometry_and_hits() {
         });
     }
     assert_eq!(sheet.base_rect, Rect::new(0.0, 40.0, 220.0, 160.0));
-    assert_eq!(sheet.still_backdrops.len(), 2);
+    assert_eq!(sheet.list.commands.iter().filter(|c| matches!(c, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::CanvasBlur, .. })).count(), 2);
     assert_eq!(bodies, 2);
 
-    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
         ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
     );
     let mut comps = crate::Components::<ToyComponent>::new();
@@ -2710,7 +2681,7 @@ fn a_captured_pointer_resting_where_its_owner_asks_for_a_tick_is_redelivered_unt
     }
     let mut comps = crate::Components::new();
     comps.push(Edge { moves: Vec::new() });
-    let mut shell: crate::WindowShell<u8, u8, u8, u8, Key> = crate::WindowShell::new(Key::Header, Key::Popups, [0, 0, 0]);
+    let mut shell: crate::WindowShell<u8, u8, u8, Key> = crate::WindowShell::new(Key::Header, Key::Popups, [0, 0, 0]);
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
     comps.build_scene(&(), [200.0, 100.0], 1.0, &mut assembly.splice_target());
     let hits = assembly.hits;
@@ -2780,7 +2751,7 @@ fn pointer_press_rebuilds_only_interactive_component() {
     let mut comps = crate::Components::new();
     comps.push(PressComp { key: PressKey::Interactive, rect: Rect::new(0.0, 0.0, 50.0, 50.0), reads: true });
     comps.push(PressComp { key: PressKey::Static, rect: Rect::new(60.0, 0.0, 50.0, 50.0), reads: false });
-    let mut shell: crate::WindowShell<u8, u8, u8, u8, PressKey> =
+    let mut shell: crate::WindowShell<u8, u8, u8, PressKey> =
         crate::WindowShell::new(PressKey::Header, PressKey::Popups, [0, 0, 0]);
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 100.0], 1.0, 0.0);
     let mut splice = assembly.splice_target();
@@ -2949,7 +2920,7 @@ fn accessibility_focus_rebuilds_only_when_interactive_owner_changes() {
 #[test]
 fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_test() {
     use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
-    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
         ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
     );
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
@@ -2969,7 +2940,7 @@ fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_t
     shell.set_canvas_cursor_hint(CursorIcon::Hidden);
     let still = [20.0, 20.0];
     let mut now = 10;
-    let mut frame = |shell: &mut crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey>, comps: &mut crate::Components<ToyComponent>, hits: &crate::OwnedHits<ToyTarget, ToyKey>, mutation: &str| {
+    let mut frame = |shell: &mut crate::WindowShell<&str, u32, ToyTarget, ToyKey>, comps: &mut crate::Components<ToyComponent>, hits: &crate::OwnedHits<ToyTarget, ToyKey>, mutation: &str| {
         now += 10;
         let sample = shell.retained_hover().map(|(pos, _, _)| pos);
         shell.dispatch_hover::<ToyComponent, ToyMsg>(comps, hits, false, sample, Some(mouse), crate::KeyModifiers::default(), &[], 1, now, &tips, |_| None);
@@ -2998,7 +2969,7 @@ fn every_change_under_a_still_pointer_resolves_hover_and_cursor_to_a_fresh_hit_t
 #[test]
 fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
     use crate::{DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
-    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
         ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
     );
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
@@ -3060,7 +3031,7 @@ fn presented_hover_routes_cursor_and_tooltip_from_the_same_hit_tree() {
 #[test]
 fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() {
     use crate::{DefaultClass, DefaultTheme, SurfaceTone, TooltipCatalog};
-    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
         ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
     );
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
@@ -3073,7 +3044,7 @@ fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() 
     let mut hits = crate::OwnedHits::new();
     hits.push_shaped_cursor(rect, ShapeKind::Squircle, Radii::ZERO, CursorIcon::Pointer, true, None, ToyKey::Button, ToyTarget::ButtonHit(7));
     shell.set_canvas_cursor_hint(CursorIcon::Hidden);
-    let mut hover = |shell: &mut crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey>, held: bool, pos: [f32; 2], now: u64| {
+    let mut hover = |shell: &mut crate::WindowShell<&str, u32, ToyTarget, ToyKey>, held: bool, pos: [f32; 2], now: u64| {
         shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &hits, held, Some(pos), Some(mouse),
             crate::KeyModifiers::default(), &[], 1, now, &style, |_| None);
         shell.desired_cursor()
@@ -3087,7 +3058,7 @@ fn a_held_press_keeps_its_parts_cursor_when_a_presented_frame_rederives_hover() 
 #[test]
 fn each_pointer_device_keeps_its_own_cursor_decision() {
     use crate::{CursorDevice, DefaultClass, DefaultTheme, Interaction, MenuCatalog, SurfaceTone, TooltipCatalog};
-    let mut shell: crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey> = crate::WindowShell::new(
+    let mut shell: crate::WindowShell<&str, u32, ToyTarget, ToyKey> = crate::WindowShell::new(
         ToyKey::Button, ToyKey::Slider, [ToyTarget::ButtonHit(1), ToyTarget::ButtonHit(2), ToyTarget::ButtonHit(3)],
     );
     let rect = Rect::new(10.0, 10.0, 80.0, 24.0);
@@ -3101,7 +3072,7 @@ fn each_pointer_device_keeps_its_own_cursor_decision() {
     let (mouse, pen) = (PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 3 });
     let (on_chrome, on_canvas) = ([20.0, 20.0], [300.0, 300.0]);
     shell.set_canvas_cursor_hint(CursorIcon::Hidden);
-    let mut hover = |shell: &mut crate::WindowShell<&str, u32, u8, ToyTarget, ToyKey>, pos: Option<[f32; 2]>, source| {
+    let mut hover = |shell: &mut crate::WindowShell<&str, u32, ToyTarget, ToyKey>, pos: Option<[f32; 2]>, source| {
         let _ = shell.dispatch_hover::<ToyComponent, ToyMsg>(&mut comps, &hits, false, pos, Some(source),
             crate::KeyModifiers::default(), &[], 1, 10, &style, |_| None);
         let decision = shell.cursor_decision();
@@ -3209,7 +3180,7 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     let theme = DefaultTheme::dark();
     let tip_style = theme.tooltip_style(DefaultClass, SurfaceTone::Opaque);
     let menu_style = theme.menu_style(DefaultClass, SurfaceTone::Opaque, crate::Interaction::NONE);
-    let mut shell: WindowShell<u8, (), u8, Part, Key> =
+    let mut shell: WindowShell<u8, (), Part, Key> =
         WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
     let rect_a = Rect::new(10.0, 10.0, 80.0, 40.0);
     let mut hits = crate::OwnedHits::new();
@@ -3241,9 +3212,6 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     assert_eq!(shell.next_timer_ns(&comps), Some(100 + LONG_PRESS_NS));
 
-    assert!(shell.glass.mark_moving(1));
-    let moving = shell.glass.revision().raw();
-    assert!(!shell.glass.mark_moving(1));
     let second_finger_up = crate::dispatch_pointer_event(
         &mut comps,
         &hits, &mut shell,
@@ -3252,15 +3220,11 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _, _, _, _| false,
         |_, _| (),
     );
-    assert!(!second_finger_up.glass_changed);
-    assert_eq!(shell.glass.revision().raw(), moving);
     assert!(!second_finger_up.consumed);
     assert_eq!(shell.desired_cursor(), CursorIcon::Grab);
     assert!(comps.has_capture());
 
     let lp_out = crate::dispatch_timers(&mut comps, &mut shell, 100 + LONG_PRESS_NS, &tip_style, |_| ());
-    assert!(lp_out.glass_changed);
-    assert_eq!(shell.glass.revision().raw(), moving + 1);
     assert_eq!(lp_out.intents_vec(), vec![Msg::Cancelled(pen), Msg::LongPressed(pen, 1)]);
     assert_eq!(lp_out.effects_vec(), vec![Effect::CancelFling(area_a)]);
     assert!(!comps.has_capture());
@@ -3274,8 +3238,6 @@ fn dispatcher_long_press_unmount_cancel_and_modal_takeover_drain_effects() {
         |_, _, _, _, _| false,
         |_, _| (),
     );
-    assert!(!trailing_up.glass_changed);
-    assert_eq!(shell.glass.revision().raw(), moving + 1);
     assert!(trailing_up.consumed);
     assert!(trailing_up.intents_vec().is_empty());
 
@@ -3459,7 +3421,7 @@ fn ignored_long_press_preserves_original_capture_through_physical_up() {
     let vp = [400.0, 300.0];
 
     for enroll in [false, true] {
-        let mut shell: WindowShell<u8, (), u8, Part, Key> =
+        let mut shell: WindowShell<u8, (), Part, Key> =
             WindowShell::new(Key::Header, Key::Popups, [Part(90), Part(91), Part(92)]);
         let mut hits = crate::OwnedHits::new();
         hits.push_shaped_cursor(
@@ -3611,7 +3573,7 @@ fn a_claimed_capture_shows_the_claimed_targets_cursor_for_mouse_and_pen() {
     hits.push_shaped_cursor(Rect::new(0., 0., 196., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, 1);
     hits.push_shaped_cursor(Rect::new(196., 0., 8., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::ColResize, true, None, 1, 2);
     for source in [PointerSource::Mouse { button: MouseButton::Primary }, PointerSource::Pen { tool_id: 3 }] {
-        let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
         let mut components = Components::new();
         components.push(Panel);
         for (phase, x, ns) in [(PointerPhase::Down, 20., 1_000_000), (PointerPhase::Move, 60., 20_000_000)] {
@@ -3880,7 +3842,7 @@ fn a_direct_control_owns_every_single_contact_until_a_second_finger_makes_it_a_c
     }
 
     let (mut components, assembly) = mount();
-    let mut shell: crate::WindowShell<u8, (), u8, u8, u8> = crate::WindowShell::new(0, 0, [90, 91, 92]);
+    let mut shell: crate::WindowShell<u8, (), u8, u8> = crate::WindowShell::new(0, 0, [90, 91, 92]);
     for (source, phase, pos, ms) in [(PointerSource::Touch { id: 1 }, Down, margin, 0), (PointerSource::Pen { tool_id: 0 }, Down, dial, 20),
         (PointerSource::Pen { tool_id: 0 }, Up, dial, 40), (PointerSource::Touch { id: 1 }, Up, margin, 60),
         (PointerSource::Touch { id: 2 }, Down, dial, 900), (PointerSource::Touch { id: 2 }, Up, dial, 920)] {
@@ -3996,7 +3958,7 @@ fn mp6_a_mouse_reveals_the_hovered_scrollbar_until_two_seconds_after_its_last_mo
     hits.push_scroll_viewport(Rect::new(0., 0., 100., 100.), scroll, 1, key);
     let areas = hits.scroll_bindings(&scrolls, |key| Some(*key));
     let components = crate::Components::<ToyComponent>::new();
-    let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Mouse);
+    let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Mouse);
     let mouse = Some(PointerSource::Mouse { button: MouseButton::Primary });
     assert_eq!(shell.scrollbars().presentation(key, false), Some(P::Overlay), "a resting window shows no indicator");
     shell.remember_hover(Some([20., 20.]), mouse, Default::default());
@@ -4018,14 +3980,14 @@ fn mp6_a_mouse_reveals_the_hovered_scrollbar_until_two_seconds_after_its_last_mo
 #[test]
 fn l15_a_touch_primary_shell_hides_scrollbars_until_a_mouse_is_seen() {
     use crate::{MouseButton, PointerSource, PrimaryInput, WindowShell};
-    let touch: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Touch);
+    let touch: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]).with_primary_input(PrimaryInput::Touch);
     let key = crate::ScrollAreaKey(1);
     assert_eq!((touch.mouse_input(), touch.scrollbars().presentation(key, false)), (Some(false), None), "a touch-first window starts without scrollbars");
     assert!(touch.scrollbars().presentation(key, true).is_some(), "a touch scroll reveals its scroller");
     let mut touch = touch;
     touch.observe_input_device(PointerSource::Mouse { button: MouseButton::Primary });
     assert!(touch.scrollbars().presentation(key, false).is_some(), "a mouse brings scrollbars back");
-    let unknown: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+    let unknown: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
     assert_eq!(unknown.mouse_input(), None, "a window without a declared primary input has observed none");
 }
 
@@ -4058,7 +4020,7 @@ fn a_part_activates_on_release_unless_it_declares_press_and_only_declared_handle
         hits.push_shaped_cursor(Rect::new(x, 0., 100., 100.), ShapeKind::Squircle, Radii::ZERO, CursorIcon::Default, true, None, 1, target);
     }
     let press = |path: &[(PointerPhase, f32)]| {
-        let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
         let mut components = Components::new();
         let seen = Seen::default();
         components.push(Probe(seen.clone()));
@@ -4106,7 +4068,7 @@ fn a_mouse_press_holds_only_on_parts_that_declare_a_mouse_hold() {
     }
     for (x, expected) in [(50., vec![]), (150., vec![2u8])] {
         let held = Held::default();
-        let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+        let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
         let mut components = Components::new();
         components.push(Rows(held.clone()));
         let _ = crate::dispatch_pointer_event(&mut components, &hits, &mut shell, &[],
@@ -4218,7 +4180,7 @@ fn a_scheduled_deadline_wakes_the_window_once_fires_its_update_and_a_key_holds_o
         fn key(&self) -> u8 { 1 }
         fn build(&mut self, _: &mut crate::BuildInputs<'_, '_, Self>, _: &mut crate::PaintCtx<'_, u8, u8>) {}
     }
-    let mut shell: WindowShell<u8, (), u8, u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
+    let mut shell: WindowShell<u8, (), u8, u8> = WindowShell::new(0, 0, [90, 91, 92]);
     let mut components = Components::new();
     components.push(Quiet);
     let style = crate::TooltipCatalog::tooltip_style(&crate::DefaultTheme::dark(), crate::DefaultClass, crate::SurfaceTone::Opaque);
@@ -4354,7 +4316,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
     let mut assembly = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
     let subtree = builder.finish_owned(1, 0u8);
     subtree.splice_into([0.0, 0.0], false, true, &mut assembly.splice_target(), |_| 0u8);
-    let (scene, hits, _) = assembly.finalize([200.0, 200.0], 0.0, 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
+    let (scene, hits) = assembly.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
 
     let sq_quad = scene.display_list.commands.iter().find_map(|c| match *c {
         DrawCmd::QuadSdf { rect, shape, radii, fill, .. } if rect == sq && fill[3] > 0.0 => Some((shape, radii)),
@@ -4380,7 +4342,7 @@ fn button_paint_interactive_and_mounted_control_share_shaped_hit_geometry() {
         .expect("mounted shaped button");
     let mut masm = crate::SceneAssembly::new(TransformTree::new(), [200.0, 200.0], 1.0, 0.0);
     mb.finish_owned(1, 0u8).splice_into([0.0, 0.0], false, true, &mut masm.splice_target(), |_| 0u8);
-    let (_, mhits, _) = masm.finalize([200.0, 200.0], 0.0, 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
+    let (_, mhits) = masm.finalize([200.0, 200.0], 1, true, 0, &mut crate::PodDamageTracker::new(), &CompositorMotionState::new());
     assert_eq!(mhits.hit_test([mounted_rect.x + 27.0, mounted_rect.y + 27.0]).map(|(_, t, _)| *t), Some(local_hit));
     assert_eq!(mhits.hit_test([mounted_rect.max_x() - 1.0, mounted_rect.y + 1.0]), None);
 }
@@ -4444,9 +4406,9 @@ fn surface_motion_scope_nests_stickily_and_substitutes_motion_stand_in() {
 }
 
 #[test]
-fn capture_displaced_subtree_suppresses_stale_still_backdrops_when_root_moves() {
+fn capture_displaced_subtree_flags_root_transform_moving() {
     use crate::{PaintCtx, StableTransformPool, SubtreeBuilder, SubtreeSpliceTarget};
-    use ctk_scene::{ClipTree, DisplayList, EffectTree, Radii, Rect, ScrollTree, ShapeKind, Size, TransformTree};
+    use ctk_scene::{ClipTree, DisplayList, EffectTree, ScrollTree, Size, TransformTree};
 
     let mut out: SubtreeBuilder<(), ()> = SubtreeBuilder::new([200.0, 200.0], 1.0, false, crate::InteractionSnapshot::empty());
     let pool = StableTransformPool::new();
@@ -4455,9 +4417,6 @@ fn capture_displaced_subtree_suppresses_stale_still_backdrops_when_root_moves() 
     {
         let mut ctx = PaintCtx::from_builder(&mut out);
         ctx.set_root_transform(root);
-        ctx.with_transform(root, |ctx| {
-            ctx.push_still_backdrop(Rect::new(10.0, 10.0, 40.0, 40.0), Radii::uniform(8.0), ShapeKind::Squircle, None);
-        });
     }
     let subtree = out.finish_owned(1, ());
     let splice = |moving: bool| {
@@ -4467,18 +4426,14 @@ fn capture_displaced_subtree_suppresses_stale_still_backdrops_when_root_moves() 
         let mut scrolls = ScrollTree::new();
         let mut list = DisplayList::new(Size::new(200.0, 200.0), 1.0);
         let mut hits = crate::OwnedHits::new();
-        let mut still_backdrops = Vec::new();
         let mut target = SubtreeSpliceTarget {
             transforms: &mut transforms, clips: &mut clips, effects: &mut effects, damage: &mut Vec::new(),
-            scrolls: &mut scrolls, list: &mut list, hits: &mut hits, still_backdrops: &mut still_backdrops,
+            scrolls: &mut scrolls, list: &mut list, hits: &mut hits,
         };
         subtree.splice_into([20.0, 10.0], moving, true, &mut target, |_| ());
         transforms.resolve();
-        (transforms.is_moving(root), still_backdrops)
+        transforms.is_moving(root)
     };
-    let (rest_moving, rest_backdrops) = splice(false);
-    assert!(!rest_moving && rest_backdrops.len() == 1);
-    let (drag_moving, drag_backdrops) = splice(true);
-    assert!(drag_moving, "displaced root transform must be flagged moving during capture");
-    assert!(drag_backdrops.is_empty(), "moving splice root must not also emit still_backdrops: {drag_backdrops:?}");
+    assert!(!splice(false));
+    assert!(splice(true), "displaced root transform must be flagged moving during capture");
 }

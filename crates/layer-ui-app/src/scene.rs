@@ -546,7 +546,6 @@ pub(crate) fn update_snapshot(
         state.motion.request_cross_fade(CAPY_METRICS.motion.cross_fade(), now_ns);
     }
     if workspace_changed {
-        state.shell.glass.mark_all_moving_settled();
         state.workspace = WorkspaceController::new();
         state.drawer_transitions.clear();
     }
@@ -559,7 +558,6 @@ pub(crate) fn update_snapshot(
     let panels_rec = state.panels.reconcile_all(&next, state.snapshot.as_deref(), state.last_scale, preferred_rename_mount);
     reconcile_rename_focus(components, prev_rename, state.panels.inline_rename_focus_node());
     let reconciled = ws_rec || bubble_reconciled;
-    if reconciled { state.glass.mark_all_moving_settled(); }
 
     let zen_now = next.layout.workspace.zen_mode;
     let target = if zen_now { 0.0 } else { 1.0 };
@@ -972,27 +970,34 @@ pub(crate) fn build_scene_inner(
         .filter(|&k| k != 0)
         .and_then(|k| state.gallery_live_textures.get(&k).copied().or_else(|| state.gallery_thumbs.get(&k).map(|(_, tex, _)| *tex)))
         .or(state.transition_hero_whole);
-    let glass_resolved = resolved_owned.clone().or_else(|| state.layout.resolved.clone());
-    let glass = workspace::resolve_glass_frame(
-        state,
-        components,
-        workspace::GlassFrameInput {
-            snapshot: snapshot.as_deref(),
-            effective_layout,
-            resolved: glass_resolved.as_deref(),
-            bridges: &bridges,
-            drawers: &drawers,
-            expansion_group: expansion.as_ref().map(|(e, _)| e.group),
-            theme: &theme,
-            zen_fading,
-            zen_hidden,
-        },
-    );
+    let mut splice_moved = Vec::new();
+    if components.has_capture() {
+        if let Some(resolved) = resolved_owned.as_deref().or(state.layout.resolved.as_deref())
+            && let Some(snap) = snapshot.as_deref()
+        {
+            for g in &resolved.groups {
+                let tr = workspace::group_translation_for(g, &state.workspace, snap);
+                let key = ComponentKey::Group(g.id);
+                if tr != components.rest_translation(&key).unwrap_or([0.0, 0.0]) {
+                    splice_moved.push(key);
+                }
+            }
+        }
+        if let Some(snap) = snapshot.as_deref() {
+            for b in snap.bubbles.iter() {
+                let key = ComponentKey::Bubble(b.view.id);
+                let center = state.bubbles.interaction.placement_for(b.view.id, &snap.bubble_placements).center;
+                if center != components.rest_translation(&key).unwrap_or([0.0, 0.0]) {
+                    splice_moved.push(key);
+                }
+            }
+        }
+    }
     let mut splice = assembly.splice_target();
     let frame = BuildFrameCtx {
-        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges, glass: &glass,
+        snapshot: snapshot.as_deref(), effective_layout, resolved: resolved_owned.as_deref(), drawers: &drawers, expansion: expansion.as_ref(), bridges: &bridges, splice_moved: &splice_moved,
         header_geometry: header_geom.as_deref(), theme, chrome,
-        zen_effect, zen_hidden, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
+        zen_effect, zen_fading, zen_hidden, launch, optimistic_sdr, viewport, want_inventory: inventory.is_some(),
         scrollbars: state.shell.scrollbars(), system_status: &state.system_status, now_ns, window_control_order: state.window_control_order,
         gallery, gallery_effect, gallery_sidebar_progress, gallery_chrome_progress, gallery_sidebar_width, canvas_chrome, canvas_chrome_effect,
         canvas_chrome_moving: switch_sample.has_layout_motion(), document_stand_in_texture,
@@ -1112,8 +1117,8 @@ pub(crate) fn build_scene_inner(
             ),
         ),
     ));
-    let (mut scene, hits, still_backdrops) = assembly.finalize(
-        viewport, chrome.outer_corner_radius, surface_hash, force_full, now_ns, damage, &state.motion,
+    let (mut scene, hits) = assembly.finalize(
+        viewport, surface_hash, force_full, now_ns, damage, &state.motion,
     );
     {
         let list = Arc::make_mut(&mut scene.display_list);
@@ -1183,8 +1188,7 @@ pub(crate) fn build_scene_inner(
         }
     }
     BuiltScene {
-        scene, still_backdrops,
-        need_full_cache: glass.need_full_cache() || state.motion.is_active() || state.has_layout_motion(),
+        scene,
         motion: state.motion.clone(), zen_effect, panels: output,
         a11y_changed: motion_settled || unmount_out.a11y_changed,
         animating: state.is_animating(components), hides_live_canvas: switch_sample.hide_live_canvas, actions, effects, chrome: None,

@@ -727,7 +727,7 @@ fn a_change_under_stepped_glass_repaints_the_whole_glass() {
         (vec![rect(0, 0, 200, 200)], vec![rect(80, 0, 40, 140), rect(0, 50, 100, 40)]),
     ] {
         let mut repaint = Vec::new();
-        repaint_changed_glass(&drawn, &cached, &[rect(80, 0, 40, 140)], &mut repaint);
+        repaint_changed_glass(&drawn, [200, 200], &cached, &[rect(80, 0, 40, 140)], &mut repaint);
         assert_eq!(repaint, want, "a step chosen over the whole glass changes everywhere when any of its backdrop changes");
     }
 }
@@ -1553,4 +1553,205 @@ fn contrast_switcher_stays_continuous_when_white_paper_pans_under_it_in_1px_step
         }
     }
     assert!(failures.is_empty(), "White-paper switcher contrast discontinuities:\n{}", failures.join("\n"));
+}
+
+#[test]
+fn panel_glass_colour_is_stronger_on_light_glass_and_never_flattens_or_jumps() {
+    let size = [64, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let saturation = |rgb: [u8; 4]| {
+        let linear = rgb.map(|v| {
+            let v = f32::from(v) / 255.;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        });
+        let lms = [[0.4122215, 0.5363325, 0.051446], [0.2119035, 0.6806995, 0.107397], [0.0883025, 0.2817188, 0.6299787]]
+            .map(|row| (row[0] * linear[0] + row[1] * linear[1] + row[2] * linear[2]).cbrt());
+        let lab = [[0.2104543, 0.7936178, -0.004072], [1.9779985, -2.4285922, 0.4505937], [0.025904, 0.7827718, -0.8086758]]
+            .map(|row| row[0] * lms[0] + row[1] * lms[1] + row[2] * lms[2]);
+        (lab[0], lab[1].hypot(lab[2]) / lab[0])
+    };
+    let glass = |artwork: [u8; 4], rule: [f32; 4], options: [f32; 4]| -> Vec<u8> {
+        let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+        presenter.set_backdrop(&r, &[region([0., 0., 64., 64.], [12.; 4]).with_contrast(rule, options)], Default::default(), false);
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        let s = [decode(artwork[0]), decode(artwork[1]), decode(artwork[2]), 1.];
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), s).unwrap();
+        crate::layer_tests::page_bytes(&r, &surface)
+    };
+    let px = |bytes: &[u8]| -> [u8; 4] { bytes[((32 * size[0] + 32) * 4) as usize..][..4].try_into().unwrap() };
+    let sand = [230, 200, 110, 255];
+    let [(light_l, light), (dark_l, dark)] = [
+        ([0.302748, 0.32, 0.32, -0.1], [0.6, 2., 0.475, 0.]),
+        ([0.985383, -0.32, 0.32, -0.1], [0.6, 2., 0.65, 0.]),
+    ].map(|(rule, opts)| saturation(px(&glass(sand, rule, opts))));
+    assert!(light_l > 0.9 && dark_l < 0.6, "rules land far apart: {light_l} and {dark_l}");
+    assert!((1.5..2.2).contains(&(light / dark)), "light glass {light} vs dark glass {dark}");
+    let cream = glass([240, 190, 90, 255], [0.302748, 0.32, 0.583357, -0.163502], [0.6, 2., 0.475, 0.04]);
+    assert!(cream.chunks(4).any(|p| p[0] < 255) && saturation(px(&cream)).1 > 0.03, "cream flattened: {:?}", px(&cream));
+    let [black, blue] = [[0, 0, 0, 255], [0, 0, 1, 255]]
+        .map(|a| px(&glass(a, [0.985383, -0.32, 0.550084, 0.054207], [0.6, 2., 0.65, 0.315299])));
+    assert!(black.iter().zip(blue).all(|(a, b)| a.abs_diff(b) <= 8), "black={black:?} blue={blue:?}");
+}
+
+#[test]
+fn contrast_glass_changes_smoothly_across_a_saturated_ramp() {
+    let size = [64, 64];
+    let r = document(size);
+    let surface = texture(&r, size);
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+    presenter.set_backdrop(&r, &[region([0., 0., 64., 64.], [12.; 4]).with_contrast(LIGHT, PROBED)], Default::default(), false);
+    let mut previous: Option<(u8, [u8; 4])> = None;
+    for blue in 200..=255u8 {
+        pollster::block_on(presenter.prepare(&r)).unwrap();
+        presenter.present(&r, &surface.create_view(&Default::default()), view(size, -4096.), [decode(195), 0., decode(blue), 1.]).unwrap();
+        let bytes = crate::layer_tests::page_bytes(&r, &surface);
+        let got: [u8; 4] = bytes[((32 * size[0] + 32) * 4) as usize..][..4].try_into().unwrap();
+        if let Some((before, last)) = previous {
+            let jump = got.iter().zip(last).map(|(g, l)| g.abs_diff(l)).max().unwrap();
+            assert!(jump <= 4, "blue {before} -> {blue}: {last:?} -> {got:?}");
+        }
+        previous = Some((blue, got));
+    }
+}
+
+#[test]
+fn contrast_glass_blends_step_direction_continuously_across_the_clipping_band() {
+    let size = [64, 128];
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    for (name, rule, base, ramp, expect_start, expect_end) in [
+        ("light-sw", [0.302748, 0.32, 0.32, -0.0812], 184u8, (184u8..=255).step_by(2).collect::<Vec<_>>(), 210u8, 159u8),
+        ("dark-hv", [0.985383, -0.32, 0.32, 0.0566], 51u8, (128u8..=200).step_by(2).collect::<Vec<_>>(), 66u8, 36u8),
+    ] {
+        let mut samples = Vec::new();
+        let bg = decode(base);
+        for edge in ramp {
+            let e = decode(edge);
+            let r = solid_paper_doc([e, e, e, 1.]);
+            let surface = texture(&r, size);
+            let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+            presenter.set_backdrop(&r, &[region([0., 0., 64., 128.], [12.; 4]).with_contrast(rule, PROBED)], Default::default(), false);
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            let v = ViewState { width_px: size[0], height_px: size[1], document_to_surface: [1., 0., 0., 1., 0., -200.] };
+            presenter.present(&r, &surface.create_view(&Default::default()), v, [bg, bg, bg, 1.]).unwrap();
+            let bytes = crate::layer_tests::page_bytes(&r, &surface);
+            let got = bytes[((112 * size[0] + 32) * 4) as usize];
+            samples.push((edge, got));
+        }
+        assert!(samples.first().unwrap().1.abs_diff(expect_start) <= 4, "{name}: start {:?}, want {expect_start}", samples.first());
+        assert!(samples.last().unwrap().1.abs_diff(expect_end) <= 4, "{name}: end {:?}, want {expect_end}", samples.last());
+        let worst = samples.windows(2).map(|w| (w[1].1.abs_diff(w[0].1), w[0].0, w[1].0, w[0].1, w[1].1))
+            .max_by_key(|t| t.0).unwrap();
+        assert!(worst.0 <= 12, "{name}: discontinuous contrast blend across edge {} -> {}: {} -> {} (jump {})",
+            worst.1, worst.2, worst.3, worst.4, worst.0);
+    }
+}
+
+#[test]
+fn moving_bridge_mesh_damage_scoped_body_slots_pinned_and_rotated() {
+    let rect = |x, y, w, h| PixelRect::new(x, y, x + w, y + h);
+    let bridge_a = [
+        (BackdropRegion::triangle([10., 10., 30., 10., 10., 20.], 7).with_mesh_id(77), rect(10, 10, 20, 10)),
+        (BackdropRegion::triangle([10., 20., 30., 10., 30., 20.], 7).with_mesh_id(77), rect(10, 10, 20, 10)),
+    ];
+    let bridge_b = [
+        (BackdropRegion::triangle([18., 10., 38., 10., 18., 20.], 7).with_mesh_id(77), rect(18, 10, 20, 10)),
+        (BackdropRegion::triangle([18., 20., 38., 10., 38., 20.], 7).with_mesh_id(77), rect(18, 10, 20, 10)),
+    ];
+    let bystander = (region([200., 10., 40., 40.], [8.; 4]), rect(200, 10, 40, 40));
+    let mut repaint = Vec::new();
+    repaint_changed_regions(&[bridge_a[0], bridge_a[1], bystander], &[bridge_b[0], bridge_b[1], bystander], &mut repaint);
+    assert_eq!(repaint, vec![rect(10, 10, 20, 10), rect(18, 10, 20, 10)], "moving bridge mesh repaints only old and new union bounds");
+
+    let probed_clipped = (
+        region([10., 10., 80., 30.], [6.; 4])
+            .with_contrast([0.302748, 0.32, 0.32, -0.0812], PROBED)
+            .with_probe([10., 10., 80., 30.])
+            .with_clip([10., 10., 30., 30.], [0.; 4]),
+        rect(10, 10, 30, 30),
+    );
+    let mut probe_repaint = Vec::new();
+    repaint_changed_glass(&[probed_clipped], [200, 200], &[rect(10, 10, 80, 30)], &[rect(60, 12, 12, 12)], &mut probe_repaint);
+    assert!(probe_repaint.contains(&rect(10, 10, 30, 30)), "change inside unclipped probe repaints clipped body: {probe_repaint:?}");
+
+    let rule_for = |i: u32| ([0.302748, 0.32, 0.32 + 0.02 * i as f32, 0.], [0.6, 2., 0., 0.]);
+    let mut slots = [None; BODY_LAYERS];
+    let mut settled: Vec<_> = (0..3).map(|i| {
+        let (r, o) = rule_for(i);
+        region([10. + i as f32 * 50., 10., 40., 40.], [6.; 4]).with_contrast(r, o)
+    }).collect();
+    let entered = assign_body_slots(&mut slots, &mut settled, true);
+    assert_eq!(entered, [true, true, true]);
+    let pinned_slots = slots;
+    let (new_r, new_o) = rule_for(9);
+    let mut moving = settled.clone();
+    moving.push(region([0., 0., 300., 300.], [6.; 4]).with_contrast(new_r, new_o));
+    let entered_while_moving = assign_body_slots(&mut slots, &mut moving, false);
+    assert_eq!(entered_while_moving, [false; BODY_LAYERS], "moving frames must not admit new body slots");
+    assert_eq!(slots, pinned_slots, "existing body slots stay pinned while moving");
+    assert_eq!(moving.last().unwrap().contrast_options[1], 2., "unslotted moving contrast region evaluates directly");
+
+    let decode = |c: u8| layer_core::color::srgb_decode(c as f32 / 255.);
+    let surround = [decode(184), decode(184), decode(184), 1.];
+    let r = solid_paper_doc([1., 1., 1., 1.]);
+    let light_rule = [0.302748, 0.32, 0.32, -0.0812];
+    let regions = vec![
+        region([6., 6., 44., 26.], [8.; 4])
+            .with_contrast(light_rule, PROBED)
+            .with_probe([6., 6., 44., 26.])
+            .with_clip([10., 8., 32., 20.], [4., 6., 2., 8.]),
+        region([6., 42., 40., 36.], [-8., 8., 8., -8.])
+            .with_contrast(light_rule, [0.6, 2., 0., 0.]),
+        BackdropRegion::arc([72., 66.], 14., 8., 0.2, 2.1).with_round_caps(true),
+        BackdropRegion::arc([106., 66.], 14., 8., 0.5, 1.9).with_round_caps(false),
+        BackdropRegion::triangle([58., 8., 88., 8., 58., 30.], 7)
+            .with_contrast(light_rule, PROBED)
+            .with_probe([58., 8., 30., 22.])
+            .with_clip([60., 10., 24., 18.], [2.; 4])
+            .with_mesh_id(5),
+        region([92., 8., 32., 24.], [6.; 4]).with_contrast(light_rule, SURROUND_ONLY),
+    ];
+    for (logical, max_diff) in [([128u32, 96u32], 2u8), ([129u32, 97u32], 6u8)] {
+        let v = ViewState { width_px: logical[0], height_px: logical[1], document_to_surface: [1., 0., 0., 1., 108., 0.] };
+        let render_turn = |turns: u32| -> Vec<u8> {
+            let buf = if turns % 2 == 1 { [logical[1], logical[0]] } else { logical };
+            let surf = texture(&r, buf);
+            let mut presenter = ViewportPresenter::for_renderer(&r, FORMAT);
+            presenter.set_surface_rotation(turns);
+            presenter.set_backdrop(&r, &regions, Default::default(), false);
+            pollster::block_on(presenter.prepare(&r)).unwrap();
+            presenter.present(&r, &surf.create_view(&Default::default()), v, surround).unwrap();
+            let raw = crate::layer_tests::page_bytes(&r, &surf);
+            let mut unrotated = vec![0u8; (logical[0] * logical[1] * 4) as usize];
+            for y in 0..logical[1] {
+                for x in 0..logical[0] {
+                    let (bx, by) = match turns {
+                        1 => (logical[1] - 1 - y, x),
+                        2 => (logical[0] - 1 - x, logical[1] - 1 - y),
+                        3 => (y, logical[0] - 1 - x),
+                        _ => (x, y),
+                    };
+                    let src = ((by * buf[0] + bx) * 4) as usize;
+                    let dst = ((y * logical[0] + x) * 4) as usize;
+                    unrotated[dst..dst + 4].copy_from_slice(&raw[src..src + 4]);
+                }
+            }
+            unrotated
+        };
+        let ref0 = render_turn(0);
+        for turns in 1..4 {
+            let got = render_turn(turns);
+            let mut worst = (0u8, 0u32, 0u32);
+            for y in 0..logical[1] {
+                for x in 0..logical[0] {
+                    let i = ((y * logical[0] + x) * 4) as usize;
+                    let d = (0..3).map(|c| ref0[i + c].abs_diff(got[i + c])).max().unwrap();
+                    if d > worst.0 { worst = (d, x, y); }
+                }
+            }
+            assert!(worst.0 <= max_diff, "turn {turns} diverged from turn 0 on extent {logical:?}: worst={} at ({},{})", worst.0, worst.1, worst.2);
+        }
+    }
 }

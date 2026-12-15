@@ -189,7 +189,7 @@ impl UiBackdropCache {
     }
 }
 
-fn surface_root_transform(transforms: &TransformTree, mut id: TransformId) -> TransformId {
+pub(crate) fn surface_root_transform(transforms: &TransformTree, mut id: TransformId) -> TransformId {
     if id == TransformId::ROOT {
         return TransformId::ROOT;
     }
@@ -206,7 +206,7 @@ pub(super) fn plane_id_in(cmd_planes: &[(usize, u64)], cmd_idx: usize) -> u64 {
     cmd_planes.binary_search_by_key(&cmd_idx, |&(idx, _)| idx).map_or(0, |pos| cmd_planes[pos].1)
 }
 
-pub(super) fn own_shadow(prev: &DrawCmd, cmd: &DrawCmd) -> bool {
+fn own_shadow(prev: &DrawCmd, cmd: &DrawCmd) -> bool {
     matches!(
         (prev, cmd),
         (
@@ -264,18 +264,6 @@ fn glass_mode(cmd: &DrawCmd) -> Option<GlassMode> {
     }
 }
 
-pub(crate) fn contrast_glass(cmd: &DrawCmd) -> bool {
-    matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. } | DrawCmd::GlassPath { contrast: Some(_), .. })
-}
-
-pub(crate) fn owns_blur_without_plane(tx: &SceneTransaction, cmd: &DrawCmd) -> bool {
-    match glass_mode(cmd) {
-        Some(GlassMode::MovingOwnsBlur | GlassMode::ElevatedMovingBlur) => true,
-        Some(GlassMode::StillContentBlur | GlassMode::ElevatedBlur) => tx.transforms.is_moving(cmd.transform()),
-        None => false,
-    }
-}
-
 struct ElevatedGroup {
     split_idx: usize,
     bounds: Rect,
@@ -288,11 +276,10 @@ fn collect_elevated(tx: &SceneTransaction, groups: &mut Vec<ElevatedGroup>, memb
     groups.clear();
     members.clear();
     for (cmd_idx, cmd) in tx.display_list.commands.iter().enumerate() {
-        let moving = match glass_mode(cmd) {
-            Some(GlassMode::ElevatedBlur) => tx.transforms.is_moving(cmd.transform()),
-            Some(GlassMode::ElevatedMovingBlur) => true,
-            _ => continue,
-        };
+        if glass_mode(cmd) != Some(GlassMode::ElevatedBlur) {
+            continue;
+        }
+        let moving = tx.transforms.is_moving(cmd.transform());
         let bounds = visible_cmd_bounds(tx, cmd);
         if bounds.is_empty() {
             continue;
@@ -321,12 +308,19 @@ fn collect_elevated(tx: &SceneTransaction, groups: &mut Vec<ElevatedGroup>, memb
     }
 }
 
+pub(crate) fn collect_elevated_ui_beneath(tx: &SceneTransaction, out: &mut Vec<usize>) {
+    out.clear();
+    let (mut groups, mut members) = (Vec::new(), Vec::new());
+    collect_elevated(tx, &mut groups, &mut members);
+    out.extend(members.into_iter().filter(|&(_, group)| groups[group as usize].ui_beneath).map(|(idx, _)| idx));
+}
+
 pub(crate) fn blur_owners(tx: &SceneTransaction) -> impl Iterator<Item = &DrawCmd> {
     let (mut groups, mut members) = (Vec::new(), Vec::new());
     collect_elevated(tx, &mut groups, &mut members);
     members.retain(|&(_, group)| groups[group as usize].ui_beneath);
     tx.display_list.commands.iter().enumerate()
-        .filter(move |&(idx, cmd)| owns_blur_without_plane(tx, cmd) || members.binary_search_by_key(&idx, |&(i, _)| i).is_ok())
+        .filter(move |&(idx, _)| members.binary_search_by_key(&idx, |&(i, _)| i).is_ok())
         .map(|(_, cmd)| cmd)
 }
 
@@ -461,8 +455,6 @@ impl UiRenderer {
                         reproj_linear: [1.0, 0.0, 0.0, 1.0],
                         reproj_offset: [0.0, 0.0, 1.0, UI_BACKDROP_SAMPLE_SOURCE],
                         window_clip: [0.0; 4],
-                        paper_x: [0.0; 4],
-                        paper_y: [0.0; 4],
                     };
                     queue.write_buffer(&plane.globals_buf, 0, slice_as_bytes(&[globals]));
                     plane.globals_extent = target_extent;
@@ -849,14 +841,12 @@ impl UiRenderer {
 
         let half_redraw = [PixelRect::full(half_size)];
         self.encode_pass(
-            device,
             &mut encoder,
             PassTarget {
                 view: &scratch.half.view,
                 redraw_rects: &half_redraw,
                 is_full: true,
             },
-            None,
             None,
         );
 

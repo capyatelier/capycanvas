@@ -8,9 +8,8 @@ use layer_ui_kit::components::header::{HeaderModel, DocumentTabDragState, Docume
 use layer_ui_kit::components::header::editor::{HeaderEditDrag, HeaderEditStart};
 use layer_ui_kit::components::header::mounted::{self, HeaderContent, HeaderPaintBounds, HeaderPaintFrame, part_node};
 pub use layer_ui_kit::components::header::mounted::{HeaderPart, window_control_probes};
-use layer_ui_kit::components::surface::GlassState;
 use crate::{
-    glass::GlassSurfaceId, hit::ComponentKey,
+    hit::ComponentKey,
     host::{CapyEventCtx, HostState},
     panels::{AppIntent, SessionCommand}, popup::{AppPopupKey, MenuSource},
     retained::CapyPaintCtx,
@@ -189,8 +188,7 @@ impl HeaderComponent {
             drawer: inputs.read(|ctx| ctx.frame().drawers.iter().find_map(|d| match d.anchor { DrawerAnchor::Header { id } => Some((id, d.source()?)), _ => None })),
             open_menu: inputs.read(|ctx| match ctx.state().popups.open_menu_key() { Some(AppPopupKey::Application(menu)) => Some(*menu), _ => None }),
         });
-        let (mode, backdrop) = inputs.read(|ctx| ctx.frame().glass.surface(GlassSurfaceId::Header));
-        let (parts, painted) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content, GlassState::new(mode, backdrop));
+        let (parts, painted) = mounted::mount_header(out, ComponentKey::Header, mount, &f, content);
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Header(parts)));
         (painted, drag.is_some_and(|d| d.slide_active_at(now_ns)))
     }
@@ -1044,18 +1042,17 @@ mod tests {
         let vp = [1400.0, 800.0];
         let glass = layer_ui_kit::CapyTheme::dark_default().palette.header_glass.unwrap();
         let selected = |built: &crate::BuiltScene| built.scene.display_list.commands.iter().filter_map(|cmd| match cmd {
-            DrawCmd::GlassPanel { rect, tint, mode, contrast: Some(rule), effect, .. } if rect.width > 40.0 && rect.max_y() < 46.0 && *rule == glass.panel =>
-                Some((*rect, *tint, *mode, built.scene.effects.effective_opacity(*effect))),
+            DrawCmd::GlassPanel { rect, tint, mode, contrast: Some(rule), transform, effect, .. }
+                if rect.width > 40.0 && rect.max_y() < 46.0 && *rule == glass.panel =>
+                Some((crate::tests::world_rect_of_cmd(&built.scene, *rect, *transform), *tint, *mode, built.scene.effects.effective_opacity(*effect))),
             _ => None,
         }).collect::<Vec<_>>();
-        let still = |built: &crate::BuiltScene| built.still_backdrops.iter().filter(|b| b.contrast == Some(glass.panel) && b.rect.max_y() < 46.0)
-            .map(|b| b.rect).collect::<Vec<_>>();
         let scene = host.build_scene(vp, 1.0, Some(true), 1_000);
         let tabs = selected(&scene);
         assert_eq!(tabs.len(), 1, "one selected drawing tab of panel glass: {tabs:?}");
-        let (tab, tint, ..) = tabs[0];
+        let (tab, tint, mode, _) = tabs[0];
         assert_eq!(tint, glass.panel_fallback.0);
-        assert_eq!(still(&scene), [tab], "the presenter draws the selected tab over its pill");
+        assert_eq!(mode, ctk_scene::GlassMode::CanvasBlur, "the presenter owns the selected tab over its pill");
         assert!(!scene.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. }
             if *rect == tab && fill[3] > 0.0)), "no tint is laid over the selected tab at rest");
 
@@ -1072,9 +1069,10 @@ mod tests {
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Down, start, vp, 6_000_000_000));
         let _ = host.dispatch_pointer(PointerEvent::mouse(MouseButton::Primary, PointerPhase::Move, [start[0] + 40.0, start[1]], vp, 6_010_000_000));
         let dragging = host.build_scene(vp, 1.0, Some(true), 6_010_000_000);
-        assert_eq!(selected(&dragging).iter().map(|g| g.2).collect::<Vec<_>>(), [ctk_scene::GlassMode::MovingOwnsBlur],
-            "the dragged tab draws its own glass once");
-        assert_eq!(still(&dragging), [], "the presenter does not also draw the dragged tab");
+        let dragged = selected(&dragging);
+        assert_eq!(dragged.iter().map(|g| g.2).collect::<Vec<_>>(), [ctk_scene::GlassMode::CanvasBlur],
+            "the dragged tab stays presenter-owned without changing glass mode");
+        assert!(dragged[0].0.x > tab.x + 20.0, "the dragged tab moves across its strip");
     }
 
     #[test]
@@ -1102,17 +1100,17 @@ mod tests {
         let tinted = |scene: &crate::BuiltScene| scene.scene.display_list.commands.iter()
             .any(|cmd| matches!(cmd, DrawCmd::QuadSdf { rect, fill, .. } if on_disc(rect) && fill[3] > 0.0));
         let rest = frame(&mut host, 2_000);
-        assert_eq!(glass(&rest), [(ctk_scene::GlassMode::StillContentBlur, false, 1.0)], "the resting disc is pill glass");
+        assert_eq!(glass(&rest), [(ctk_scene::GlassMode::CanvasBlur, false, 1.0)], "the resting disc is pill glass");
         assert!(!tinted(&rest), "no grey disc under the glass");
         let _ = host.pointer_hover(Some(center), 3_000);
         let hovered = frame(&mut host, 3_000_000);
-        assert_eq!(glass(&hovered), [(ctk_scene::GlassMode::StillContentBlur, false, 1.0), (ctk_scene::GlassMode::MovingOwnsBlur, true, 1.0)],
+        assert_eq!(glass(&hovered), [(ctk_scene::GlassMode::CanvasBlur, false, 1.0), (ctk_scene::GlassMode::CanvasBlur, true, 1.0)],
             "hover steps the disc with hover glass");
         assert!(!tinted(&hovered), "hover shows glass, not a text tint");
         let _ = host.pointer_hover(None, 4_000);
         assert!(host.set_window_active(false));
         let inactive = frame(&mut host, 5_000_000_000);
-        assert_eq!(glass(&inactive), [(ctk_scene::GlassMode::StillContentBlur, false, 1.0)], "an inactive window keeps the disc glass at full strength");
+        assert_eq!(glass(&inactive), [(ctk_scene::GlassMode::CanvasBlur, false, 1.0)], "an inactive window keeps the disc glass at full strength");
         let icon = inactive.scene.display_list.commands.iter().find_map(|cmd| match cmd {
             DrawCmd::Icon { rect, effect, .. } if on_disc(rect) => Some(inactive.scene.effects.effective_opacity(*effect)), _ => None }).unwrap();
         assert!(icon < 1.0, "the glyph dims in an inactive window: {icon}");

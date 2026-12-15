@@ -8,14 +8,14 @@ use ctk::{
     LocalHit, MountId, PartTable, PointerEvent, PointerPhase,
     Update, hash_key,
 };
-use ctk_scene::{CursorIcon, EffectId, Radii, Rect, TransformId};
+use ctk_scene::{CursorIcon, EffectId, GlassMode, Radii, Rect, TransformId};
 use layer_ui::{
     Axis, Bounds, BubbleGrab, CollapsedColumnPlacement, ContactPhase, CustomizationAction, DockItem,
     DividerDrag, DockLayout, LayoutResolveInput, EdgeContact, EdgeGrabProgress, EdgeMotion, EdgeTarget, GroupPlacement, MessageId, Panel,
     ResizeEdge, ResolvedLayout, TabHit, ToolbarControl, UiAction, UiSnapshot, WorkspaceDragPresentation,
 };
 use layer_ui_kit::components::surface::{
-    GlassState, DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
+    DockTabFrame, DockTabNodes, CollapsedRailFrame, RailIconBinding, paint_collapsed_rail,
     bind_panel_shell, declare_group_grip, dock_panel_shell, group_grip_rects, PanelShellNode, panel_bridge_surface, panel_grip, status_bubble_pill,
 };
 use layer_ui_kit::components::controls::ToolbarButton;
@@ -26,7 +26,6 @@ use layer_ui_kit::{
 };
 use crate::{
     a11y,
-    glass::GlassSurfaceId,
     hit::{ComponentKey, PanelSlot},
     host::{CapyCtx, HostState},
     panel_ctx::{PanelRenderOutput, paint_mounted_panel},
@@ -257,6 +256,36 @@ impl WorkspaceController {
             None => Some((panel, origin_bounds.x + drag.delta()[0], origin_bounds.width)),
         }
     }
+    pub(crate) fn group_content_moving(
+        &self,
+        group: &GroupPlacement,
+        snapshot: &UiSnapshot,
+        translation: [f32; 2],
+        elevated: bool,
+        external_motion: bool,
+    ) -> bool {
+        let resize_released = self.drag.as_ref().is_some_and(|d| {
+            matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
+                && d.is_released()
+        });
+        if resize_released {
+            return false;
+        }
+        let resize_held = self.drag.as_ref().is_some_and(|d| match d.payload.contact {
+            WorkspaceDragKind::Divider { .. } => d.is_held(),
+            WorkspaceDragKind::FloatingResize { group: gid, .. } => gid == group.id && d.is_held(),
+            _ => false,
+        });
+        let dragged = self.active_drag_group(snapshot) == Some(group.id)
+            || self.drag.as_ref().is_some_and(|d| d.is_held() && is_optimistic_group_drag(d, group.id))
+            || (elevated
+                && (translation[0].abs() > POLICY_MOVE_SETTLE_EPSILON
+                    || translation[1].abs() > POLICY_MOVE_SETTLE_EPSILON));
+        resize_held
+            || dragged
+            || external_motion
+            || self.size_transitions.contains(DockMotionId::Group(group.id))
+    }
     pub(crate) fn active_drag_group(&self, snap: &UiSnapshot) -> Option<u32> {
         if self.drag.as_ref().is_some_and(DirectDrag::is_released) {
             return None;
@@ -384,9 +413,6 @@ impl WorkspaceController {
             let pending_tab = if matches!(item, DockItem::Panel { .. }) {
                 strip.map(|strip| (tabs.hits(), rect_to_bounds(strip.clip)))
             } else { None };
-            if move_group {
-                st.glass.mark_moving(GlassSurfaceId::Group(group));
-            }
             let original = presented_resolver()?;
             let origin_bounds = tab_index.filter(|_| !move_group)
                 .and_then(|idx| strip?.visible_tab(idx).map(rect_to_bounds))
@@ -416,9 +442,6 @@ impl WorkspaceController {
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let original = Arc::new(original.for_divider_drag(vp));
                     let Ok(drag) = original.begin_divider_drag(id, pos, vp) else { return Update::consumed() };
-                    if let Some(res) = layout.resolved.as_ref() {
-                        for g in &res.groups { state.shell.glass.mark_moving(GlassSurfaceId::Group(g.id)); }
-                    }
                     let kind = D::Divider { id, drag };
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
                 }
@@ -441,7 +464,6 @@ impl WorkspaceController {
                 Some(P::FloatingResize { group, edge }) => {
                     let start_bounds = layout.resolved.as_ref()
                         .and_then(|r| r.groups.iter().find(|g| g.id == group)).map_or_default(|g| g.bounds);
-                    state.glass.mark_moving(GlassSurfaceId::Group(group));
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let kind = D::FloatingResize { group, edge, start_bounds };
                     Update::intent(start_drag(state, kind, original, pos)).with_capture()
@@ -455,7 +477,6 @@ impl WorkspaceController {
                         return ui(col.expand_action());
                     }
                     let Some(container) = ev.container_drag() else { return Update::consumed() };
-                    state.glass.mark_moving(GlassSurfaceId::CollapsedColumn(column));
                     let Some(original) = presented_resolver() else { return Update::consumed() };
                     let Some(origin_bounds) = column_placement().map(|c| c.bounds) else { return Update::consumed() };
                     let kind = D::WorkspaceItem {
@@ -471,7 +492,6 @@ impl WorkspaceController {
                     { return Update::consumed(); }
                     if ev.gesture == Some(ctk::GestureIntent::Hold) {
                         let (Some(original), Some(container)) = (presented_resolver(), ev.container_drag()) else { return Update::consumed() };
-                        state.shell.glass.mark_moving(GlassSurfaceId::Group(group));
                         let kind = D::WorkspaceItem { item: DockItem::Panel { panel }, group_id: Some(group), move_group: container.handle() != ctk::ContainerHandle::Tab,
                             pending_tab: None, origin_bounds: Bounds::default() };
                         return Update::intent(start_drag(state, kind, original, pos)).with_capture();
@@ -512,10 +532,7 @@ impl WorkspaceController {
                     && let D::WorkspaceItem { pending_tab, .. } = &mut drag.payload.contact
                 {
                     if let Some((tabs, clip)) = pending_tab.take() {
-                        if let D::WorkspaceItem { item, group_id, .. } = drag.payload.contact {
-                            if let Some(group) = group_id {
-                                state.shell.glass.mark_moving(GlassSurfaceId::Group(group));
-                            }
+                        if let D::WorkspaceItem { item, .. } = drag.payload.contact {
                             update.push_intent(AppIntent::from(UiAction::DragWorkspace { item, phase: C::Down, position: origin, viewport: vp, tabs: tabs.clone() }));
                         }
                         update.push_intent(AppIntent::from(UiAction::BeginTabDrag { tabs, clip }));
@@ -651,154 +668,19 @@ fn is_group_dragged(
     active_drag.is_some_and(|d| is_optimistic_group_drag(d, group_id))
 }
 
-pub(crate) struct GlassFrameInput<'a> {
-    pub snapshot: Option<&'a UiSnapshot>,
-    pub effective_layout: Option<&'a DockLayout>,
-    pub resolved: Option<&'a ResolvedLayout>,
-    pub bridges: &'a layer_ui_kit::components::surface::PanelBridgeLayout,
-    pub drawers: &'a [crate::drawers::PresentedDrawer],
-    pub expansion_group: Option<u32>,
-    pub theme: &'a CapyTheme,
-    pub zen_fading: bool,
-    pub zen_hidden: bool,
-}
-
-pub(crate) fn resolve_glass_frame(
-    state: &mut crate::host::HostState,
-    components: &ctk::Components<crate::scene::CapyComponent>,
-    input: GlassFrameInput<'_>,
-) -> ctk::GlassFrame<GlassSurfaceId> {
-    let mut moving: Vec<GlassSurfaceId> = state.drawer_transitions.keys().copied().map(GlassSurfaceId::Drawer).collect();
-    let mut hidden = Vec::new();
-    let splice_moved = |key: ComponentKey, tr: [f32; 2]| {
-        components.has_capture() && tr != components.rest_translation(&key).unwrap_or([0.0, 0.0])
-    };
-    let resize_drag = state.workspace.drag.as_ref().is_some_and(|d| {
-        matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. })
-    });
-    let readout_rect = input.effective_layout
-        .filter(|l| l.canvas_info.visible)
-        .zip(input.resolved.filter(|r| r.phone.is_none()))
-        .map(|(_, r)| bounds_to_rect(r.work_area).union(bounds_to_rect(r.status)))
-        .filter(|r| !r.is_empty())
-        .map(|area| {
-            let (z, d) = a11y::canvas::camera_readout_key(input.snapshot);
-            layer_ui_kit::components::surface::canvas_view_info_rect_for(
-                input.theme,
-                area,
-                &a11y::canvas::format_camera_readout(z, d),
-                |req| ctk::with_shared_measurer(|m| m.measure(req)),
-            )
-        });
-    let motion_held = components.has_capture() || state.workspace.has_active_interaction() || state.has_layout_motion();
-    let readout_resized = match readout_rect {
-        Some(rect) => state.last_canvas_view_info_rect.replace(rect).is_some_and(|prev| {
-            motion_held && (prev.width, prev.height) != (rect.width, rect.height)
-        }),
-        None => {
-            state.last_canvas_view_info_rect = None;
-            false
-        }
-    };
-    if input.zen_fading {
-        moving.extend([GlassSurfaceId::Header, GlassSurfaceId::CanvasViewInfo]);
-    } else if input.zen_hidden {
-        hidden.extend([GlassSurfaceId::Header, GlassSurfaceId::CanvasViewInfo]);
-    }
-    if resize_drag
-        || readout_resized
-        || state.workspace.size_transitions.contains(DockMotionId::WorkArea)
-        || state.workspace.size_transitions.contains(DockMotionId::Status)
-    {
-        moving.push(GlassSurfaceId::CanvasViewInfo);
-    }
-    moving.extend(state.bubbles.interaction.motion_ids().map(GlassSurfaceId::Bubble));
-    if let Some(snap) = input.snapshot {
-        if let Some(group) = state.workspace.active_drag_group(snap) {
-            moving.push(GlassSurfaceId::Group(group));
-        }
-        moving.extend(
-            snap.bubbles
-                .iter()
-                .map(|b| b.view.id)
-                .filter(|&id| {
-                    let p = state.bubbles.interaction.placement_for(id, &snap.bubble_placements);
-                    p.lifted || p.homing || p.displaced || splice_moved(ComponentKey::Bubble(id), p.center)
-                })
-                .map(GlassSurfaceId::Bubble),
-        );
-    }
-    if let Some(resolved) = input.resolved {
-        for g in &resolved.groups {
-            let proj = input.snapshot.and_then(|s| project_group(g, &state.workspace, s));
-            let tr = proj.as_ref().map_or([0.0, 0.0], |p| p.translation);
-            let moved = proj.is_some_and(|p| {
-                p.elevated && (tr[0].abs() > POLICY_MOVE_SETTLE_EPSILON || tr[1].abs() > POLICY_MOVE_SETTLE_EPSILON)
-            });
-            if resize_drag
-                || moved
-                || splice_moved(ComponentKey::Group(g.id), tr)
-                || state.workspace.size_transitions.contains(DockMotionId::Group(g.id))
-                || (state.expansion.moving() && input.expansion_group == Some(g.id))
-                || (input.zen_fading && !g.zen_kept)
-            {
-                moving.push(GlassSurfaceId::Group(g.id));
-            } else if input.zen_hidden && !g.zen_kept {
-                hidden.push(GlassSurfaceId::Group(g.id));
-            }
-        }
-        for c in &resolved.collapsed {
-            let tr = collapsed_translation(&state.workspace, c);
-            if input.zen_fading
-                || state.workspace.size_transitions.contains(DockMotionId::CollapsedColumn(c.id))
-                || tr != [0.0, 0.0]
-                || splice_moved(ComponentKey::CollapsedColumn(c.id), tr)
-            {
-                moving.push(GlassSurfaceId::CollapsedColumn(c.id));
-            } else if input.zen_hidden {
-                hidden.push(GlassSurfaceId::CollapsedColumn(c.id));
-            }
-        }
-    }
-    if input.zen_hidden {
-        hidden.extend(input.bridges.iter().map(|b| GlassSurfaceId::Bridge(b.column)));
-    }
-    let links = input.bridges
-        .iter()
-        .flat_map(|b| [
-            (GlassSurfaceId::CollapsedColumn(b.column), GlassSurfaceId::Bridge(b.column)),
-            (GlassSurfaceId::Bridge(b.column), GlassSurfaceId::Group(b.group)),
-        ])
-        .chain(
-            input.drawers
-                .iter()
-                .filter_map(|d| match d.anchor {
-                    layer_ui::DrawerAnchor::Column { column, group, .. } => {
-                        let drawer = GlassSurfaceId::Drawer(crate::hit::DrawerId::from_anchor(d.anchor));
-                        Some([(GlassSurfaceId::CollapsedColumn(column), drawer), (drawer, GlassSurfaceId::Group(group))])
-                    }
-                    _ => None,
-                })
-                .flatten(),
-        );
-    state.shell.glass.frame(moving, hidden, links)
+pub(crate) fn group_translation_for(group: &GroupPlacement, workspace: &WorkspaceController, snapshot: &UiSnapshot) -> [f32; 2] {
+    project_group(group, workspace, snapshot).map_or([0.0, 0.0], |p| p.translation)
 }
 
 pub(crate) fn bridges_visible(ctx: &CapyCtx<'_>) -> bool { !ctx.frame().bridges.is_empty() }
 pub(crate) fn build_bridges(inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>) {
     let theme = inputs.read(|ctx| ctx.frame().theme);
     let effect = inputs.read(|ctx| ctx.frame().zen_effect);
-    let bridges = inputs.read(|ctx| {
-        let f = ctx.frame();
-        f.bridges.iter().map(|bridge| {
-            let (mode, backdrop) = f.glass.surface(GlassSurfaceId::Bridge(bridge.column));
-            (bridge.clone(), GlassState::new(mode, backdrop))
-        }).collect::<Vec<_>>()
-    });
+    let bridges = inputs.read(|ctx| ctx.frame().bridges.iter().cloned().collect::<Vec<_>>());
     let mut bounds = Rect::ZERO;
-    out.with_effect(effect, |out| for (bridge, glass) in bridges {
+    out.with_effect(effect, |out| for bridge in bridges {
         bounds = bounds.union(bridge.bounds);
-        panel_bridge_surface(out, &theme, &bridge, glass);
+        panel_bridge_surface(out, &theme, &bridge);
     });
     out.set_base_rect(bounds, false);
 }
@@ -823,12 +705,10 @@ pub(crate) fn collapsed_column_visible(id: u32, ctx: &CapyCtx<'_>) -> bool {
 pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildInputs<'_, '_>, out: &mut CapyPaintCtx<'_>, dividers: &mut Vec<Rect>) {
     dividers.clear();
     use WorkspacePart as P;
-    let Some((rect, radii, zen_mode, glass, open_drawer, cutouts, content, grip, groups, open)) = inputs.read(move |ctx| {
+    let Some((rect, radii, zen_mode, open_drawer, cutouts, content, grip, groups, open)) = inputs.read(move |ctx| {
         let f = ctx.frame();
         let column = collapsed_column(ctx, id)?;
         let rect = bounds_to_rect(column.bounds);
-        let sid = GlassSurfaceId::CollapsedColumn(id);
-        let (mode, bd) = f.glass.surface(sid);
         let mut radii = concentric_window_radii(rect, Radii(column.corner_radii), f.viewport, f.chrome.outer_corner_radius);
         let open_drawer = f.drawers.iter().find_map(|d| match d.anchor {
             layer_ui::DrawerAnchor::Column { column: c, group, origin } if c == id => Some((group, origin, d.source()?)),
@@ -837,7 +717,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
         if let Some((_, _, source)) = open_drawer {
             radii = radii.squared(source.corners(column.bounds));
         }
-        Some((rect, radii, f.zen_hidden, GlassState::new(mode, bd), open_drawer, f.bridges.column_cutouts(id),
+        Some((rect, radii, f.zen_hidden, open_drawer, f.bridges.column_cutouts(id),
             column.content, column.grip, column.groups.clone(), column.open.is_some()))
     }) else { return };
     let cid = id;
@@ -854,7 +734,7 @@ pub(crate) fn build_collapsed_column(id: u32, inputs: &mut crate::scene::BuildIn
     out.set_root_transform(tx);
     out.with_transform(tx, |out| out.with_effect(effect, |out| paint_collapsed_rail(out, theme,
         CollapsedRailFrame { rect, radii, content: bounds_to_rect(content), grip: bounds_to_rect(grip),
-            groups: &groups, open, open_drawer, glass, cutouts: &cutouts, interactive: !zen_mode },
+            groups: &groups, open, open_drawer, cutouts: &cutouts, interactive: !zen_mode },
         (ComponentKey::Workspace, a11y::WORKSPACE_CONTAINER_NODE_ID), (body_hit, grip_hit),
         |group, panel| {
             let (label, icon) = inputs.read(move |ctx| {
@@ -1007,12 +887,11 @@ impl MountedDockSurface {
         let (Some(snapshot), Some(layout)) = (f.snapshot, f.effective_layout) else { return };
         let interactive = !f.zen_hidden || g.zen_kept;
         let effect = if g.zen_kept { EffectId::ROOT } else { f.zen_effect };
-        let resize_released = s.workspace.drag.as_ref().is_some_and(|d| {
-            matches!(d.payload.contact, WorkspaceDragKind::Divider { .. } | WorkspaceDragKind::FloatingResize { .. }) && d.is_released()
-        });
-        let content_moving = (f.glass.is_moving(GlassSurfaceId::Group(g.id)) && !resize_released) || (f.zen_hidden && !g.zen_kept);
-        let (mode, bd) = f.glass.surface(GlassSurfaceId::Group(g.id));
-        let glass = GlassState::new(if elevated { mode.elevated() } else { mode }, bd);
+        let expansion_moving = s.expansion.moving() && f.expansion.is_some_and(|(e, _)| e.group == g.id);
+        let external_motion = expansion_moving || (f.zen_fading && !g.zen_kept) || f.splice_moved.contains(&ComponentKey::Group(g.id));
+        let content_moving = (f.zen_hidden && !g.zen_kept)
+            || s.workspace.group_content_moving(g, snapshot, translation, elevated, external_motion);
+        let glass = if elevated { GlassMode::ElevatedBlur } else { GlassMode::CanvasBlur };
         let configuration = f.expansion.filter(|(e, view)| e.group == g.id && view.id == g.active);
         let (rect, outer) = configuration.map_or((rect, rect), |(e, _)| (bounds_to_rect(e.preview).translate(e.bounds.x, e.bounds.y), bounds_to_rect(e.bounds)));
         let presented = rect.translate(translation[0], translation[1]);
@@ -1135,10 +1014,8 @@ pub(crate) fn build_workspace(inputs: &mut crate::scene::BuildInputs<'_, '_>, ou
             &ComponentKey::Workspace, &hit, Some(a11y::CANVAS_VIEW_INFO_NODE_ID),
         );
         let effect = inputs.read(|ctx| ctx.frame().zen_effect);
-        let (mode, backdrop) = inputs.read(|ctx| ctx.frame().glass.surface(GlassSurfaceId::CanvasViewInfo));
-        let pill_glass = GlassState::new(mode, backdrop);
         out.with_effect(effect, |out| {
-            status_bubble_pill(out, &theme, pill_rect, &readout, st, pill_glass);
+            status_bubble_pill(out, &theme, pill_rect, &readout, st);
             if !zen_mode {
                 out.hit_unconditional(pill_rect, hit);
                 let owner = ComponentKey::Canvas;
@@ -1297,13 +1174,20 @@ mod tests {
             let actual = host.resolved_layout().unwrap();
             let geometry = |r: &ResolvedLayout| r.groups.iter().map(|g| (g.id, g.bounds)).collect::<Vec<_>>();
             assert_eq!(geometry(actual), geometry(expected), "unrelated workspace groups must first paint at new bounds");
+            let group_glass = |built: &crate::BuiltScene, rect: ctk_scene::Rect| {
+                built.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+                    DrawCmd::GlassPanel { mode, .. } => {
+                        let b = cmd.world_bounds(&built.scene.transforms);
+                        (b.x == rect.x && b.width == rect.width && b.max_y() == rect.max_y()).then_some((b, *mode))
+                    }
+                    _ => None,
+                })
+            };
             for g in expected.groups.iter().filter(|g| photo_layout.collapsed.iter()
                 .flat_map(|c| &c.groups).any(|c| c.group == g.id)) {
                 let rect = super::bounds_to_rect(g.bounds);
-                let backdrop = final_frame.still_backdrops.iter()
-                    .find(|b| b.rect.x == rect.x && b.rect.width == rect.width && b.rect.max_y() == rect.max_y())
-                    .expect("fresh dock group has its still backdrop");
-                assert!(switched.still_backdrops.contains(backdrop), "group {} inherited moving glass identity", g.id);
+                let expected_glass = group_glass(&final_frame, rect).expect("fresh dock group has its glass panel");
+                assert_eq!(group_glass(&switched, rect), Some(expected_glass), "group {} inherited stale workspace glass state", g.id);
             }
             assert!(!host.has_pointer_capture());
             let up = host.dispatch_pointer_for_scene(ctk::PointerEvent::mouse(
@@ -2535,8 +2419,8 @@ mod tests {
         let mut seq = 1u64;
         let mut cur_snap = snap(&mut session, None, seq);
         host.update_snapshot(cur_snap.clone(), 0);
-        let rest = host.build_scene(vp, 1.0, Some(true), 0);
-        assert!(!rest.need_full_cache);
+        let _ = host.build_scene(vp, 1.0, Some(true), 0);
+        assert!(!host.has_active_drag());
 
         let mut dispatch = |actions: Vec<UiAction>, t: u64, host: &mut WorkspaceHost| {
             for action in actions {
@@ -2556,16 +2440,20 @@ mod tests {
         let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, mid, vp, 20_000_000);
         dispatch(mv.into_ui_actions().collect(), 20_000_000, &mut host);
         let dragging = host.build_scene(vp, 1.0, Some(true), 20_000_000);
-        assert!(dragging.need_full_cache, "tearing off a tab must request full backdrop blur cache");
+        assert!(host.has_active_drag(), "tearing off a tab must keep workspace drag active");
         assert!(dragging.scene.display_list.commands.iter().any(|cmd| matches!(
             cmd,
-            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::MovingOwnsBlur, .. }
+            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. }
         )));
 
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, mid, vp, 30_000_000);
         dispatch(up.into_ui_actions().collect(), 30_000_000, &mut host);
         let settled = host.build_scene(vp, 1.0, Some(true), 40_000_000);
-        assert!(!settled.need_full_cache, "released torn tab must settle back to still backdrops");
+        assert!(!host.has_active_drag(), "released torn tab must clear workspace drag");
+        assert!(settled.scene.display_list.commands.iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. }
+        )));
 
         let floating_tab = host.target_rect(TargetQuery::Tab(Panel::Palettes)).expect("floating Palettes tab");
         let start2 = [floating_tab.x + floating_tab.width * 0.5, floating_tab.y + floating_tab.height * 0.5];
@@ -2574,7 +2462,11 @@ mod tests {
         let mv2 = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [880.0, 420.0], vp, 60_000_000);
         dispatch(mv2.into_ui_actions().collect(), 60_000_000, &mut host);
         let redrag = host.build_scene(vp, 1.0, Some(true), 60_000_000);
-        assert!(redrag.need_full_cache, "re-dragging a floating panel by its tab must request full backdrop blur cache");
+        assert!(host.has_active_drag(), "re-dragging a floating panel by its tab must keep workspace drag active");
+        assert!(redrag.scene.display_list.commands.iter().any(|cmd| matches!(
+            cmd,
+            DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. }
+        )));
     }
 
     #[test]
@@ -2824,9 +2716,9 @@ mod tests {
                 let x = start[0] + step as f32 * 0.37;
                 let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [x, start[1]], vp, t);
                 for action in mv.into_ui_actions() { session.dispatch(action).unwrap(); }
-                let built = host.build_scene(vp, 1., Some(false), t + 1);
+                let _ = host.build_scene(vp, 1., Some(false), t + 1);
                 assert!(!host.workspace().has_size_transition(), "{active_tab:?} step {step}: widening must never trigger GiveMotion or COLUMN_SPRING");
-                assert!(built.need_full_cache, "{active_tab:?} step {step}: widening must keep moving glass active throughout drag");
+                assert!(host.has_active_drag(), "{active_tab:?} step {step}: widening must keep drag active throughout drag");
                 let shown = host.resolved_layout().unwrap().groups.iter().find(|g| g.id == group.id).unwrap().bounds;
                 let owner = session.layout(vp).groups.iter().find(|g| g.id == group.id).unwrap().bounds;
                 assert_eq!(shown, owner, "{active_tab:?} step {step}: host and owner bounds must match");
@@ -2920,17 +2812,17 @@ mod tests {
             let commands = &scene.display_list.commands;
             let first = commands
                 .iter()
-                .position(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedMovingBlur, .. }))
-                .expect("dragged floating panel must emit ElevatedMovingBlur");
+                .position(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. }))
+                .expect("dragged floating panel must emit ElevatedBlur");
             let root = surface_root(&scene.transforms, commands[first].transform());
             let split = commands[..first].iter().rposition(|cmd| surface_root(&scene.transforms, cmd.transform()) != root).map_or(0, |i| i + 1);
             let last_still = commands
                 .iter()
-                .rposition(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::StillContentBlur, .. }))
-                .expect("workspace must have still glass beneath dragged panel");
+                .rposition(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::CanvasBlur, .. }))
+                .expect("workspace must have canvas glass beneath dragged panel");
             assert!(first > last_still, "dragged panel ({first}) must sit in front of base UI ({last_still})");
             assert!(
-                !commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedMovingBlur, .. }) && surface_root(&scene.transforms, cmd.transform()) != root),
+                !commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. }) && surface_root(&scene.transforms, cmd.transform()) != root),
                 "only the dragged floating panel is elevated while it moves",
             );
             let placed: Vec<_> = commands[..split].iter().map(|cmd| (cmd.clone(), scene.transforms.world_offset(cmd.transform()))).collect();
@@ -2957,14 +2849,11 @@ mod tests {
                 _ => None,
             })
             .expect("resting floating panel must emit ElevatedBlur");
-        assert!(
-            settled.still_backdrops.iter().any(|b| !b.rect.intersect(elevated_bounds).is_empty()),
-            "resting floating panel must remain registered in still_backdrops"
-        );
+        assert!(elevated_bounds.width > 0.0 && elevated_bounds.height > 0.0);
     }
 
     #[test]
-    fn column_drawer_tab_drag_marks_drawer_moving_and_readout_resize_uses_measured_bounds() {
+    fn column_drawer_tab_drag_keeps_drawer_elevated_and_readout_resize_uses_measured_bounds() {
         let mut session = make_session();
         let vp = [1400., 900.];
         session.set_viewport(vp, [1400, 900]).unwrap();
@@ -2999,7 +2888,7 @@ mod tests {
             DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. } => Some(cmd.world_bounds(&settled.scene.transforms)),
             _ => None,
         }).expect("settled column drawer must paint ElevatedBlur");
-        assert!(settled.still_backdrops.iter().any(|b| !b.rect.intersect(drawer_rect).is_empty()), "settled column drawer registers still backdrop");
+        assert!(drawer_rect.width > 0.0 && drawer_rect.height > 0.0);
 
         let tab = host.target_rect(TargetQuery::Tab(Panel::Layers)).expect("drawer Layers tab");
         let start = [tab.x + tab.width * 0.5, tab.y + tab.height * 0.5];
@@ -3011,14 +2900,10 @@ mod tests {
         cur_snap = snap(&mut session, Some(&cur_snap), seq);
         host.update_snapshot(cur_snap.clone(), 2_020_000_000);
         let dragging = host.build_scene(vp, 1.0, Some(true), 2_020_000_000);
-        assert!(dragging.need_full_cache, "dragging a tab in a settled column drawer must request moving glass");
+        assert!(host.has_active_drag(), "dragging a tab in a settled column drawer must keep drag active");
         assert!(
-            dragging.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedMovingBlur, .. })),
-            "dragging a tab in a settled column drawer must switch drawer glass to ElevatedMovingBlur"
-        );
-        assert!(
-            !dragging.still_backdrops.iter().any(|b| !b.rect.intersect(drawer_rect).is_empty()),
-            "dragging a tab in a settled column drawer must remove the drawer from still_backdrops"
+            dragging.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::ElevatedBlur, .. })),
+            "dragging a tab in a settled column drawer keeps drawer glass ElevatedBlur"
         );
         let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0] - 28.0, start[1]], vp, 2_030_000_000);
         for a in up.into_ui_actions() { session.dispatch(a).unwrap(); }
@@ -3032,7 +2917,11 @@ mod tests {
         host.update_snapshot(Arc::new(base_snap.clone()), 3_010_000_000);
         let pill_before = host.build_scene(vp, 1.0, Some(true), 3_010_000_000);
         let pill_rect = host.target_rect(TargetQuery::CanvasViewInfo).expect("camera view info pill");
-        assert!(pill_before.still_backdrops.iter().any(|b| !b.rect.intersect(pill_rect).is_empty()), "steady 99% readout stays in still_backdrops");
+        let has_pill_glass = |built: &crate::BuiltScene, rect: ctk_scene::Rect| {
+            built.scene.display_list.commands.iter().any(|cmd| matches!(cmd, DrawCmd::GlassPanel { mode: ctk_scene::GlassMode::CanvasBlur, .. })
+                && !cmd.world_bounds(&built.scene.transforms).intersect(rect).is_empty())
+        };
+        assert!(has_pill_glass(&pill_before, pill_rect), "steady 99% readout emits CanvasBlur glass");
 
         let mut next_snap = base_snap;
         Arc::make_mut(&mut next_snap.camera).zoom = 1.0;
@@ -3040,7 +2929,7 @@ mod tests {
         let discrete = host.build_scene(vp, 1.0, Some(true), 3_020_000_000);
         let pill_after = host.target_rect(TargetQuery::CanvasViewInfo).expect("camera view info pill at 100%");
         assert_ne!(pill_rect.width, pill_after.width, "99% -> 100% must change measured readout width");
-        assert!(!discrete.need_full_cache, "discrete readout width change without UI motion must not stick in MovingOwnsBlur");
+        assert!(has_pill_glass(&discrete, pill_after), "discrete readout width change updates CanvasBlur bounds");
 
         let mut hold_snap = next_snap;
         Arc::make_mut(&mut hold_snap.camera).zoom = 0.99;
@@ -3048,15 +2937,136 @@ mod tests {
         host.update_snapshot(Arc::new(hold_snap), 3_030_000_000);
         let held_resized = host.build_scene(vp, 1.0, Some(true), 3_030_000_000);
         let pill_held = host.target_rect(TargetQuery::CanvasViewInfo).expect("held 99% pill");
-        assert!(
-            !held_resized.still_backdrops.iter().any(|b| !b.rect.intersect(pill_held).is_empty()),
-            "measured readout width change during UI capture must move CanvasViewInfo out of still_backdrops"
-        );
+        assert_eq!(pill_held.width, pill_rect.width, "held 99% pill returns to measured 99% width");
+        assert!(has_pill_glass(&held_resized, pill_held), "held readout keeps CanvasBlur glass");
         let _ = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [pill_after.x + 4.0, pill_after.y + 4.0], vp, 3_035_000_000);
         let steady_after = host.build_scene(vp, 1.0, Some(true), 3_040_000_000);
-        assert!(
-            steady_after.still_backdrops.iter().any(|b| !b.rect.intersect(pill_held).is_empty()),
-            "readout must return to still_backdrops on release"
-        );
+        assert!(has_pill_glass(&steady_after, pill_held), "readout keeps CanvasBlur glass on release");
+    }
+
+    #[test]
+    fn navigator_and_histogram_keep_motion_standins_through_drag_resize_release_and_settle() {
+        use layer_ui::WorkspacePreset;
+        use layer_ui_kit::components::charts::{NAVIGATOR_STAND_IN_TEXTURE_ID, NAVIGATOR_TEXTURE_ID};
+
+        let vp = [1600.0, 1000.0];
+        let has_tex = |built: &crate::BuiltScene, id: u64| {
+            built.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::Image { texture_id, .. } if *texture_id == id))
+        };
+
+        let mut session = make_session();
+        adopt_preset(&mut session, WorkspacePreset::Illustrator, "builtin:workspace:illustrator");
+        let mut host = WorkspaceHost::new();
+        let mut seq = 1u64;
+        let mut cur = snap(&mut session, None, seq);
+        host.update_snapshot(cur.clone(), 0);
+        let rest_nav = host.build_scene(vp, 1.0, Some(true), 0);
+        let nav_group = cur.layout.workspace.layout.panel_group(Panel::Navigator).expect("Navigator group in Illustrator");
+        assert!(has_tex(&rest_nav, NAVIGATOR_TEXTURE_ID), "resting Navigator paints live overview");
+        assert!(rest_nav.panels.navigator_overviews.iter().all(|o| !o.is_stand_in()), "resting Navigator overview is live");
+
+        let edge = host.target_rect(TargetQuery::RightColumnEdge).expect("right column edge");
+        let start = [edge.x + edge.width * 0.5, edge.y + edge.height * 0.5];
+        let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, start, vp, 10_000_000);
+        for a in down.into_ui_actions() { let _ = session.dispatch(a); }
+        let mv = host.pointer_event(ContactPhase::Move, PointerButton::Primary, [start[0] - 48.0, start[1]], vp, 26_000_000);
+        for a in mv.into_ui_actions() { let _ = session.dispatch(a); }
+        let dragging_nav = host.build_scene(vp, 1.0, Some(true), 26_000_000);
+        assert!(has_tex(&dragging_nav, NAVIGATOR_STAND_IN_TEXTURE_ID) && !has_tex(&dragging_nav, NAVIGATOR_TEXTURE_ID), "divider drag keeps Navigator stand-in active");
+        assert!(dragging_nav.panels.navigator_overviews.iter().all(|o| o.is_stand_in()), "divider drag marks Navigator overview as stand-in");
+
+        let up = host.pointer_event(ContactPhase::Up, PointerButton::Primary, [start[0] - 48.0, start[1]], vp, 42_000_000);
+        let released_nav = host.build_scene(vp, 1.0, Some(true), 42_000_000);
+        assert!(has_tex(&released_nav, NAVIGATOR_TEXTURE_ID), "releasing divider restores live Navigator before owner ack");
+        assert!(released_nav.panels.navigator_overviews.iter().all(|o| !o.is_stand_in()));
+        for a in up.into_ui_actions() { let _ = session.dispatch(a); }
+        seq += 1;
+        cur = snap(&mut session, Some(&cur), seq);
+        host.update_snapshot(cur.clone(), 58_000_000);
+        let settled_nav = host.build_scene(vp, 1.0, Some(true), 58_000_000);
+        assert!(has_tex(&settled_nav, NAVIGATOR_TEXTURE_ID), "settled Navigator paints live overview");
+        assert!(settled_nav.panels.navigator_overviews.iter().all(|o| !o.is_stand_in()));
+
+        let nav_placement = host.resolved_layout().unwrap().groups.iter().find(|g| g.id == nav_group).unwrap().clone();
+        assert!(!host.workspace().group_content_moving(&nav_placement, &cur, [0., 0.], false, false));
+        assert!(host.workspace().group_content_moving(&nav_placement, &cur, [0., 0.], false, true));
+        assert!(host.workspace().group_content_moving(&nav_placement, &cur, [8., 0.], true, false));
+
+        let mut photo = make_session();
+        adopt_preset(&mut photo, WorkspacePreset::Photographer, "builtin:workspace:photographer");
+        let wf_group = photo.state().workspace.layout.panel_group(Panel::Waveform).expect("Waveform group in Photographer");
+        photo.dispatch(UiAction::SelectPanelTab { group: wf_group, panel: Panel::Waveform }).unwrap();
+        let make_wf_data = |pixels: u64| {
+            let mut h = layer_core::color::histogram::Histogram::new(layer_core::color::DocumentColor::default());
+            h.pixels = pixels;
+            h.waveform = Some(layer_core::color::histogram::Waveform {
+                counts: vec![1; layer_core::color::histogram::Waveform::WORDS],
+            });
+            Arc::new(h)
+        };
+        let mut photo_host = WorkspaceHost::new();
+        let mut pseq = 1u64;
+        let mut psnap = snap(&mut photo, None, pseq);
+        let mut s1 = (*psnap).clone();
+        Arc::make_mut(&mut s1.histograms).waveform.data = Some(make_wf_data(10));
+        photo_host.update_snapshot(Arc::new(s1), 0);
+        let prime_wf = photo_host.build_scene(vp, 1.0, Some(true), 0);
+        let rev1 = prime_wf.panels.waveform_request.as_ref().and_then(|r| r.live()).expect("prime waveform request").revision;
+        let stale_wf_tex = 0x5746_0001u64;
+        assert!(photo_host.set_waveform_texture(rev1, stale_wf_tex, 256, 128), "registering active waveform texture succeeds");
+
+        pseq += 1;
+        psnap = snap(&mut photo, Some(&psnap), pseq);
+        let mut s2 = (*psnap).clone();
+        Arc::make_mut(&mut s2.histograms).waveform.data = Some(make_wf_data(20));
+        let psnap2 = Arc::new(s2);
+        photo_host.update_snapshot(psnap2.clone(), 5_000_000);
+        let rest_wf = photo_host.build_scene(vp, 1.0, Some(true), 5_000_000);
+        assert!(!has_tex(&rest_wf, stale_wf_tex), "resting Waveform ignores stale stand-in texture");
+        assert!(rest_wf.panels.waveform_request.as_ref().is_some_and(|r| !r.is_stand_in()));
+
+        let p_edge = photo_host.target_rect(TargetQuery::RightColumnEdge).expect("Photographer right column edge");
+        let p_start = [p_edge.x + p_edge.width * 0.5, p_edge.y + p_edge.height * 0.5];
+        let p_down = photo_host.pointer_event(ContactPhase::Down, PointerButton::Primary, p_start, vp, 10_000_000);
+        for a in p_down.into_ui_actions() { let _ = photo.dispatch(a); }
+        let p_mv = photo_host.pointer_event(ContactPhase::Move, PointerButton::Primary, [p_start[0] - 40.0, p_start[1]], vp, 26_000_000);
+        for a in p_mv.into_ui_actions() { let _ = photo.dispatch(a); }
+        let drag_wf = photo_host.build_scene(vp, 1.0, Some(true), 26_000_000);
+        assert!(has_tex(&drag_wf, stale_wf_tex), "divider drag shows cached Waveform stand-in texture");
+        assert!(drag_wf.panels.waveform_request.as_ref().is_some_and(|r| r.is_stand_in()));
+
+        let p_up = photo_host.pointer_event(ContactPhase::Up, PointerButton::Primary, [p_start[0] - 40.0, p_start[1]], vp, 42_000_000);
+        let rel_wf = photo_host.build_scene(vp, 1.0, Some(true), 42_000_000);
+        assert!(!has_tex(&rel_wf, stale_wf_tex), "divider release drops Waveform stand-in before owner ack");
+        assert!(rel_wf.panels.waveform_request.as_ref().is_some_and(|r| !r.is_stand_in()));
+        for a in p_up.into_ui_actions() { let _ = photo.dispatch(a); }
+        pseq += 1;
+        psnap = snap(&mut photo, Some(&psnap), pseq);
+        let mut s3 = (*psnap).clone();
+        Arc::make_mut(&mut s3.histograms).waveform.data = Some(make_wf_data(20));
+        photo_host.update_snapshot(Arc::new(s3), 58_000_000);
+        let settling_wf = photo_host.build_scene(vp, 1.0, Some(true), 58_000_000);
+        if photo_host.workspace().has_size_transition() {
+            assert!(has_tex(&settling_wf, stale_wf_tex), "active size transition keeps Waveform stand-in");
+            assert!(settling_wf.panels.waveform_request.as_ref().is_some_and(|r| r.is_stand_in()));
+        }
+        let settled_wf = photo_host.build_scene(vp, 1.0, Some(true), 600_000_000);
+        assert!(!photo_host.workspace().has_size_transition(), "Waveform size transition settled");
+        assert!(!has_tex(&settled_wf, stale_wf_tex), "settled Waveform stays on live texture");
+        assert!(settled_wf.panels.waveform_request.as_ref().is_some_and(|r| !r.is_stand_in()));
+
+        let b_interaction = layer_ui_kit::components::bubble::BubbleInteraction::default();
+        let make_placement = |id, lifted, homing, displaced| layer_ui::BubblePlacement {
+            id,
+            center: [400.0, 400.0],
+            lifted,
+            homing,
+            displaced,
+        };
+        assert!(!b_interaction.card_content_moving(7, &[make_placement(7, false, false, false)], false));
+        assert!(b_interaction.card_content_moving(7, &[make_placement(7, true, false, false)], false));
+        assert!(b_interaction.card_content_moving(7, &[make_placement(7, false, true, false)], false));
+        assert!(b_interaction.card_content_moving(7, &[make_placement(7, false, false, true)], false));
+        assert!(b_interaction.card_content_moving(7, &[make_placement(7, false, false, false)], true));
     }
 }

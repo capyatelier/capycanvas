@@ -215,8 +215,7 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
     assert!(host.update_snapshot(snap0.clone(), 0));
 
     let built0 = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 0);
-    assert!(!built0.still_backdrops.is_empty());
-    assert!(!built0.need_full_cache);
+    assert!(built0.scene.display_list.commands.iter().any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::CanvasBlur, .. })));
 
     let grip = host.target_arr(TargetQuery::Grip(Panel::Layers)).expect("grip:layers target");
     assert!(grip[2] >= 20.0 && grip[3] >= 20.0);
@@ -250,8 +249,8 @@ fn workspace_host_resolves_illustrator_targets_and_optimistic_divider_drag_recon
         9_000_000,
     );
     assert!(moved.needs_rebuild);
-    let built_moving = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 9_000_000);
-    assert!(built_moving.need_full_cache);
+    let _ = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 9_000_000);
+    assert!(host.has_active_drag());
     let edge_moved = host.target_arr(TargetQuery::RightColumnEdge).unwrap();
     assert!(
         edge_moved[0] < edge[0] - 40.0,
@@ -333,13 +332,13 @@ fn panel_drag_publishes_mounted_transform_and_drop_hint() {
     assert!(snap1.workspace_update.drag.is_some());
     host.update_snapshot(snap1, 10_000_000);
     let built = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 10_000_000);
-    assert!(built.need_full_cache);
+    assert!(host.has_active_drag());
     assert!(built
         .scene
         .display_list
         .commands
         .iter()
-        .any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::MovingOwnsBlur, .. })));
+        .any(|c| matches!(c, DrawCmd::GlassPanel { mode: GlassMode::ElevatedBlur, .. })));
 }
 
 #[test]
@@ -472,7 +471,6 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
     assert_eq!(end.scene.effects.effective_opacity(end.zen_effect), 0.0);
     assert!(host.target_rect(TargetQuery::MainMenu).is_none());
     assert!(!end.motion.is_active());
-    assert!(!end.need_full_cache);
 
     let start = 10_000_000 + ZEN_FADE_DURATION_NS + 10_000_000;
     let zen = host.target_rect(TargetQuery::Zen).unwrap();
@@ -496,19 +494,17 @@ fn zen_toggle_samples_opacity_and_hit_visibility_on_each_app_frame() {
             && !geometry.bars.iter().any(|bar| bar.items.contains(&item.id))
     }).expect("a real configured standalone pill outside the indexed bars");
     let pill = layer_ui_kit::bounds_to_rect(item.bounds);
-    let mode = |frame: &crate::BuiltScene, rect| frame.scene.display_list.commands.iter().find_map(|cmd| match cmd {
-        DrawCmd::GlassPanel { rect: local, transform, mode, .. } if world_rect_of_cmd(&frame.scene, *local, *transform) == rect => Some(*mode),
+    let glass = |frame: &crate::BuiltScene, rect| frame.scene.display_list.commands.iter().find_map(|cmd| match cmd {
+        DrawCmd::GlassPanel { rect: local, transform, mode, effect, .. } if world_rect_of_cmd(&frame.scene, *local, *transform) == rect =>
+            Some((*mode, frame.scene.effects.effective_opacity(*effect))),
         _ => None,
     });
-    let embedded = |frame: &crate::BuiltScene, rect| frame.still_backdrops.iter().any(|backdrop| backdrop.rect == rect);
-    assert_eq!(mode(&midpoint, pill), Some(GlassMode::MovingOwnsBlur));
-    assert!(!embedded(&midpoint, pill));
-    assert_eq!(mode(&midpoint, zen), Some(GlassMode::StillContentBlur));
-    assert!(embedded(&midpoint, zen));
-    assert_eq!(mode(&done, pill), Some(GlassMode::StillContentBlur));
-    assert!(embedded(&done, pill));
-    assert_eq!(mode(&done, zen), Some(GlassMode::StillContentBlur));
-    assert!(!done.need_full_cache);
+    let (mid_mode, mid_op) = glass(&midpoint, pill).expect("pill glass at zen midpoint");
+    assert_eq!(mid_mode, GlassMode::CanvasBlur);
+    assert!(mid_op > 0.01 && mid_op < 0.99, "mid_op={mid_op}");
+    assert_eq!(glass(&midpoint, zen), Some((GlassMode::CanvasBlur, 1.0)));
+    assert_eq!(glass(&done, pill), Some((GlassMode::CanvasBlur, 1.0)));
+    assert_eq!(glass(&done, zen), Some((GlassMode::CanvasBlur, 1.0)));
 }
 
 #[test]
@@ -1164,7 +1160,6 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     host.update_snapshot(snap1.clone(), 10_000_000);
     let mid = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 110_000_000);
     assert!(host.has_animating_drawers() && mid.animating);
-    assert!(mid.need_full_cache);
     let partial = host.target_rect(TargetQuery::Drawer).expect("revealed drawer");
 
     let done = host.build_scene([1600.0, 1000.0], 1.0, Some(true), 400_000_000);
@@ -1172,7 +1167,7 @@ fn collapsed_column_drawer_opens_with_animation_and_settles() {
     assert!(partial.width > 0.0 && partial.width < opened.width);
     assert!(!host.has_active_transitions());
     assert!(!host.has_animating_drawers());
-    assert!(!done.need_full_cache);
+    assert!(!done.animating);
 
     let close_pos = [icon_rect[0] + icon_rect[2] * 0.5, icon_rect[1] + icon_rect[3] * 0.5];
     let down = host.pointer_event(ContactPhase::Down, PointerButton::Primary, close_pos, [1600.0, 1000.0], 420_000_000);
@@ -7239,15 +7234,15 @@ fn drawer_early_close_clears_moving_glass_full_cache() {
     h.click_sync(col_icon_id);
     h.time_ns += 40_000_000;
     let opened = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
-    assert!(opened.need_full_cache);
+    assert!(opened.animating && h.host.has_animating_drawers());
 
     h.click_sync(col_icon_id);
     h.time_ns += 40_000_000;
     let closing = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
-    assert!(closing.need_full_cache && closing.animating);
+    assert!(closing.animating && h.host.has_animating_drawers());
     h.time_ns += 210_000_000;
     let closed = h.host.build_scene(h.viewport, 1.0, Some(true), h.time_ns);
-    assert!(!closed.need_full_cache && !closed.animating);
+    assert!(!closed.animating && !h.host.has_animating_drawers());
     assert!(!h.host.on_compositor_settled(h.time_ns));
 }
 

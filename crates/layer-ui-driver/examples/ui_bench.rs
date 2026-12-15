@@ -104,15 +104,20 @@ impl L1eBenchState {
         let vp_area = (logical_vp[0] * logical_vp[1]).max(1.0);
         let target_area = vp_area * 0.25;
         let active_panel_rect = initial
-            .still_backdrops
+            .scene
+            .display_list
+            .commands
             .iter()
-            .filter(|b| b.rect.y > 50.0 && b.rect.width > 120.0 && b.rect.height > 120.0)
+            .filter_map(|cmd| match cmd {
+                ctk_scene::DrawCmd::GlassPanel { .. } => Some(cmd.world_bounds(&initial.scene.transforms)),
+                _ => None,
+            })
+            .filter(|r| r.y > 50.0 && r.width > 120.0 && r.height > 120.0)
             .min_by(|a, b| {
-                let da = (a.rect.width * a.rect.height - target_area).abs();
-                let db = (b.rect.width * b.rect.height - target_area).abs();
+                let da = (a.width * a.height - target_area).abs();
+                let db = (b.width * b.height - target_area).abs();
                 da.total_cmp(&db)
             })
-            .map(|b| b.rect)
             .unwrap_or_else(|| {
                 Rect::new(
                     logical_vp[0] * 0.62,

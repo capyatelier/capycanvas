@@ -47,7 +47,7 @@ pub fn bubble_glide_spec(presented: Option<&BubblePresentation>, area: Option<Bo
 fn local(position: [f32; 2], center: [f32; 2], scale: f32) -> [f32; 2] { std::array::from_fn(|i| (position[i] - center[i]) / scale) }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum BubbleFeedback { #[default] None, BeginFace(u32), Remove(u32), Grabbing, Palettes(u32) }
+pub enum BubbleFeedback { #[default] None, Grabbing, Palettes(u32) }
 
 pub struct BubbleDown<'a> { pub part: BubblePart, pub face: Rect, pub presented: &'a BubblePresentation }
 
@@ -189,6 +189,10 @@ impl BubbleInteraction {
         self.lift.active().chain(self.fade.active()).copied().chain(self.motion.active())
             .chain(self.glides.settling_keys(self.now_ns).filter_map(|id| *id))
     }
+    pub fn card_content_moving(&self, id: u32, placements: &[BubblePlacement], splice_moved: bool) -> bool {
+        let p = self.placement_for(id, placements);
+        p.lifted || p.homing || p.displaced || splice_moved || self.motion_ids().any(|m| m == id)
+    }
     pub fn motion_frame<'a>(&'a self, bubble: &'a BubblePresentation) -> BubbleMotionFrame<'a> { self.motion.frame(bubble) }
 
     pub fn visual_state(&self, id: u32, placements: &[BubblePlacement], ids: BubbleA11y,
@@ -268,7 +272,7 @@ impl BubbleInteraction {
             self.glides.retain(|key| *key != Some(id));
             let (center, scale) = super::bubble_pose(face, presented);
             let local = local(pos, center, scale);
-            let (contact, update) = if hit.face_contact() { *feedback = BubbleFeedback::BeginFace(id); (Contact::Face(hit), Update::consumed()) }
+            let (contact, update) = if hit.face_contact() { (Contact::Face(hit), Update::consumed()) }
                 else if hit == BubbleHit::Pill { (Contact::Button(part), Update::consumed()) }
                 else if I::reset(id, hit, local).is_some() && self.last_adjust_click.record(part, pos, event.now_ns) { (Contact::Reset(hit, local), Update::consumed()) } else {
                 let wheel = if hit == BubbleHit::Wheel {
@@ -300,7 +304,6 @@ impl BubbleInteraction {
                         return Update::intent(I::drag(grab, C::Down, origin, event.viewport, None)).with_intent(I::drag(grab, C::Move, pos, event.viewport, None)).with_rebuild();
                     }
                     _ => {
-                        *feedback = BubbleFeedback::Remove(id);
                         let position = local(pos, press.center, press.scale);
                         if phase == C::Up && within_slop && presented.is_some_and(|b| b.view.accepts_face_tap(hit, position)) { Update::intent(I::tap(id, position)) } else { Update::consumed() }
                     }

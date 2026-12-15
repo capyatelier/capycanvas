@@ -11,7 +11,6 @@ use layer_ui_kit::components::form::{FormEvent, FormPart, FormPress, FormTarget}
 use crate::dialogs::{Activation, DialogItem, OpenDialog};
 use layer_ui_kit::components::header::{CanvasBarTarget, overlays::{AlertPrompt, CanvasOverlayView, ColorStrip, DialogView, NoticeToast, PageDialog, ProgressDialog, mount_canvas_overlay, mount_dialogs}};
 use layer_ui_kit::{bounds_to_rect, components::form::FormSwatch};
-use layer_ui_kit::components::surface::GlassState;
 use crate::{
     a11y, hit::ComponentKey,
     host::{CapyCtx, CapyEventCtx, HostState, empty_event_ctx},
@@ -89,7 +88,6 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
     let loc = loc.as_ref();
     let theme = &inputs.read(|ctx| ctx.frame().theme);
     let Some(mount) = out.mount_id(&ComponentKey::Canvas) else { return };
-    let glass = GlassState::STILL;
 
     let published = inputs.read(|ctx| ctx.frame().snapshot.map(|s| s.canvas_bar.clone()));
     let bar = published.as_deref().and_then(Option::as_ref);
@@ -122,7 +120,7 @@ pub(crate) fn build_canvas_overlay(inputs: &mut crate::scene::BuildInputs<'_, '_
             .map(|p| p.map(|v| v / scale)).chain(state.retained_hover().map(|(pointer, ..)| pointer)).collect();
         (area, avoid, state.strip_corner.get())
     }));
-    let view = CanvasOverlayView { theme, loc, glass, notice: notice.as_ref(), error: error.as_deref(), error_copied, workspace: workspace.as_ref(),
+    let view = CanvasOverlayView { theme, loc, notice: notice.as_ref(), error: error.as_deref(), error_copied, workspace: workspace.as_ref(),
         file_drop: file_drop.as_deref(), placement: base_notice,
         bar, presentation, has_more, open_menu, notice_transform,
         strip: strip.zip(placement.as_ref()).map(|((strip, tip), (area, avoid, corner))| ColorStrip {

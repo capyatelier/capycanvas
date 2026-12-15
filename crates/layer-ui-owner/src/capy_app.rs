@@ -1,7 +1,7 @@
 use crate::owner::OwnerSender;
 use crate::owner_state::{FilterPreviewDemand, OwnerMsg, dark_theme_override_from_env};
 use arc_swap::ArcSwap;
-use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase, StillBackdropRect};
+use ctk::{ImeCursorState, KeyPress, MouseButton, PointerEvent, PointerPhase};
 use ctk_render::UiRenderer;
 use ctk_runtime::compositor::upload_rgba_texture;
 use ctk_runtime::pacing::PresentationClock;
@@ -16,7 +16,7 @@ use ctk_runtime::ui::{
     AppDirty, AppEvent, AppInput, BuiltAppScene, CtkApp,
     InputOutcome, NotifyOutcome, OutcomeOp,
 };
-use ctk_scene::{CursorIcon, Rect, SceneTransaction, ShapeKind};
+use ctk_scene::{CursorIcon, Rect, SceneTransaction};
 use layer_canvas_host::frame_clock::FrameClock;
 use layer_canvas_host::render_thread::PublishedBackdrop;
 use layer_core::{Point, TiltAxes};
@@ -166,51 +166,17 @@ pub enum CapyUiEvent {
 
 pub type CapySharedState = SharedState<UiSnapshot>;
 
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct ScaledStillBackdrops {
-    pub scale: f32,
-    pub rects: Vec<StillBackdropRect>,
-    triangles: Vec<ctk_render::BackdropMask>,
-}
-
-impl ScaledStillBackdrops {
-    fn from_scene(scale: f32, rects: Vec<StillBackdropRect>, scene: &SceneTransaction) -> Self {
-        let triangles = scene.display_list.commands.iter().flat_map(|command| match command {
-            ctk_scene::DrawCmd::GlassPath { origin, backdrop: Some(mesh), contrast, transform, effect, .. }
-                if scene.effects.effective_opacity(*effect) > 0. =>
-                    ctk_render::glass_path_triangles(scene, scale, *origin, *transform, mesh)
-                        .map(|shape| ctk_render::BackdropMask { shape, contrast: *contrast }).collect::<Vec<_>>(),
-            _ => Vec::new(),
-        }).collect();
-        Self { scale, rects, triangles }
-    }
-
-    fn to_masks(&self) -> Vec<ctk_render::BackdropMask> {
-        let scale = self.scale.max(0.5);
-        self.triangles.iter().copied().chain(self.rects.iter().map(|entry| {
-            let px = entry.rect.scale(scale);
-            ctk_render::BackdropMask {
-                shape: ctk_render::BackdropMaskShape::Rounded {
-                    bounds: [px.x, px.y, px.width, px.height], radii: entry.radii.scale(scale).0, circle: entry.shape == ShapeKind::Circle,
-                },
-                contrast: entry.contrast,
-            }
-        })).collect()
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ChromePixels {
-    pub backdrops: ScaledStillBackdrops,
-    pub full_cache: bool,
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ChromeStyle {
     pub surround: [f32; 4],
     pub blur: layer_ui::BlurStyle,
+    pub document: [u8; 16],
 }
 
 #[derive(Default)]
 pub(crate) struct ChromeRequest {
     pub revision: u64,
-    pub pixels: Option<ChromePixels>,
+    pub style: Option<ChromeStyle>,
     pub composed: Option<Arc<ctk_render::ChromeBackdrop>>,
 }
 
@@ -222,23 +188,23 @@ pub struct CapyChrome {
 impl CapyChrome {
     pub(crate) fn latest(&self) -> Arc<ChromeRequest> { self.latest.load_full() }
 
-    fn publish(&self, pixels: ChromePixels, document: [u8; 16]) -> Option<Arc<ctk_render::ChromeBackdrop>> {
+    fn publish(&self, style: ChromeStyle) -> Option<Arc<ctk_render::ChromeBackdrop>> {
         let latest = self.latest.load();
-        if latest.pixels.as_ref() == Some(&pixels) && latest.composed.as_ref().is_some_and(|c| c.document == document) {
+        if latest.style == Some(style) {
             return latest.composed.clone();
         }
         let revision = latest.revision.wrapping_add(1).max(1);
         let composed = Arc::new(ctk_render::ChromeBackdrop {
             revision,
-            document,
-            surround: pixels.surround,
-            blur_levels: pixels.blur.levels,
-            blur_offset: pixels.blur.offset,
-            regions: pixels.backdrops.to_masks(),
+            document: style.document,
+            surround: style.surround,
+            blur_levels: style.blur.levels,
+            blur_offset: style.blur.offset,
+            regions: Vec::new(),
         });
         self.latest.store(Arc::new(ChromeRequest {
             revision,
-            pixels: Some(pixels),
+            style: Some(style),
             composed: Some(Arc::clone(&composed)),
         }));
         Some(composed)
@@ -514,7 +480,7 @@ impl BackdropSource for PublishedBackdropSource {
             texture: b.texture.clone(), color_space: chrome_space(b.color_space), extent: b.extent,
             logical_extent: b.logical_extent, cache_extent: b.cache_extent, document: b.document,
             geometry_epoch: b.geometry_epoch, blur_levels: b.style.levels, blur_offset: b.style.offset,
-            valid: b.valid.iter().map(px).collect(), reprojection: b.reprojection.0, paper_axes: b.paper_axes, revision: b.revision,
+            valid: b.valid.iter().map(px).collect(), reprojection: b.reprojection.0, revision: b.revision,
             damage: b.damage.drain(..).map(|r| px(&r)).collect(),
         })
     }
@@ -656,15 +622,20 @@ fn mask_shape_to_region(shape: ctk_render::BackdropMaskShape) -> BackdropRegion 
     match shape {
         ctk_render::BackdropMaskShape::Rounded { bounds, radii, circle } => BackdropRegion::rounded(bounds, radii, if circle { BackdropRegion::CIRCULAR } else { BackdropRegion::SQUIRCLE }),
         ctk_render::BackdropMaskShape::Triangle { points, exterior } => BackdropRegion::triangle(points, exterior),
+        ctk_render::BackdropMaskShape::Arc { center, radius, band, start, sweep, round_caps } => BackdropRegion::arc(center, radius, band, start, sweep).with_round_caps(round_caps),
     }
 }
 
-fn mask_to_region(mask: &ctk_render::BackdropMask) -> BackdropRegion {
-    let r = mask_shape_to_region(mask.shape);
+pub(crate) fn mask_to_region(mask: &ctk_render::BackdropMask) -> BackdropRegion {
+    let mut r = mask_shape_to_region(mask.shape)
+        .with_strength(mask.strength)
+        .with_probe(mask.probe)
+        .with_mesh_id(mask.mesh_id);
+    if mask.clip_rect[2] > 0.0 && mask.clip_rect[3] > 0.0 {
+        r = r.with_clip(mask.clip_rect, mask.clip_radii);
+    }
     mask.contrast.map_or(r, |c| r.with_contrast(c.rule(), c.options()))
 }
-
-pub fn to_backdrop_regions(backdrops: &ScaledStillBackdrops) -> Vec<BackdropRegion> { backdrops.to_masks().iter().map(mask_to_region).collect() }
 
 pub struct CapyGpuFactory(pub layer_canvas_host::platform::CanvasPlatform);
 
@@ -1026,7 +997,7 @@ impl CapyCtkApp {
         accepted_ns: u64,
     ) -> InputOutcome<CapyAction> {
         use layer_ui_app::SessionCommand;
-        let dirty = AppDirty { rebuild: out.needs_rebuild || out.glass_changed, a11y: out.a11y_changed };
+        let dirty = AppDirty { rebuild: out.needs_rebuild, a11y: out.a11y_changed };
         let consumed = out.consumed;
         let ops = out.ops.into_iter().map(|op| op.map_action(|command| CapyAction(match command {
             SessionCommand::Ui(action) => OwnerMsg::DispatchAsync { action, seq: self.host.next_action_seq(), accepted_ns },
@@ -1623,12 +1594,11 @@ impl CtkApp for CapyCtkApp {
         let chrome_backdrop = self.host.snapshot().and_then(|snap| {
             let dark = self.env_dark_override.unwrap_or(snap.settings.theme == layer_ui::Theme::Dark);
             let palette = snap.settings.palette_for(if dark { layer_ui::Theme::Dark } else { layer_ui::Theme::Light });
-            self.chrome.publish(ChromePixels {
-                backdrops: ScaledStillBackdrops::from_scene(scale, built.still_backdrops, &built.scene),
-                full_cache: built.need_full_cache,
+            self.chrome.publish(ChromeStyle {
                 surround: palette.surround_linear,
                 blur: palette.glass.blur,
-            }, snap.document_id)
+                document: snap.document_id,
+            })
         });
         BuiltAppScene {
             content_gesture: self.host.content_gesture_region(),
@@ -1703,15 +1673,16 @@ mod tests {
                 MaskTriangle { points: [0., 0., 8., 0., 0., 2.], exterior: 5 },
                 MaskTriangle { points: [0., 8., 8., 10., 0., 10.], exterior: 3 },
             ])),
-            tint: [1.; 4], contrast: None, mode: GlassMode::StillContentBlur, transform, clip: None, effect: EffectId::ROOT,
+            tint: [1.; 4], contrast: None, mode: GlassMode::CanvasBlur, transform, clip: None, effect: EffectId::ROOT,
         });
         let frame = SceneTransaction { display_list: Arc::new(list), transforms, clips: Default::default(),
             effects: Default::default(), scrolls: Default::default(), hit_regions: Default::default(),
             dirty_rects: vec![], full_redraw: true };
-        let regions = to_backdrop_regions(&ScaledStillBackdrops::from_scene(1.25, vec![], &frame));
+        let regions: Vec<_> = ctk_render::classify_glass(&frame, [50, 50]).masks.iter().map(mask_to_region).collect();
+        let probe = [12.8125, 9.375, 15., 15.625];
         assert_eq!(regions, [
-            BackdropRegion::triangle([12.8125, 9.375, 27.8125, 9.375, 12.8125, 12.5], 5),
-            BackdropRegion::triangle([12.8125, 21.875, 27.8125, 25., 12.8125, 25.], 3),
+            BackdropRegion::triangle([12.8125, 9.375, 27.8125, 9.375, 12.8125, 12.5], 5).with_probe(probe).with_mesh_id(1),
+            BackdropRegion::triangle([12.8125, 21.875, 27.8125, 25., 12.8125, 25.], 3).with_probe(probe).with_mesh_id(1),
         ]);
     }
 
@@ -1729,11 +1700,25 @@ mod tests {
 
     #[test]
     fn still_backdrop_regions_keep_the_glass_corner_shape_and_contrast() {
+        use ctk_scene::{DisplayList, DrawCmd, EffectId, GlassMode, Radii, Rect, SceneTransaction, ShapeKind, Size, TransformId, TransformTree};
         let contrast = ctk_scene::GlassContrast { ink: 0.3, side: ctk_scene::ContrastSide::Lighter, gap: 0.32, floor: 0.32, headroom: 0.0, chroma_falloff: 0.6, chroma_cut: 0.0,
             step: Some(ctk_scene::ContrastStep { magnitude: 0.06, prefer: ctk_scene::StepDirection::AwayFromInk, mode: ctk_scene::StepMode::Probed }) };
-        let backdrop = |shape, contrast| StillBackdropRect { rect: Rect::new(2., 4., 20., 20.), radii: ctk_scene::Radii::uniform(10.), shape, contrast };
-        let backdrops = ScaledStillBackdrops { scale: 2., rects: vec![backdrop(ShapeKind::Circle, None), backdrop(ShapeKind::Squircle, Some(contrast))], triangles: vec![] };
-        let regions: Vec<_> = to_backdrop_regions(&backdrops).iter().map(|region| (region.shape, region.contrast, region.contrast_options)).collect();
+        let mut list = DisplayList::new(Size::new(60., 60.), 2.);
+        for (shape, contrast) in [(ShapeKind::Circle, None), (ShapeKind::Squircle, Some(contrast))] {
+            list.push(DrawCmd::GlassPanel {
+                rect: Rect::new(2., 4., 20., 20.), radii: Radii::uniform(10.), shape, tint: [1.; 4],
+                border_color: [0.; 4], border_width: 0., mode: GlassMode::CanvasBlur, contrast,
+                transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+            });
+        }
+        let mut transforms = TransformTree::new();
+        transforms.resolve();
+        let frame = SceneTransaction { display_list: Arc::new(list), transforms, clips: Default::default(),
+            effects: Default::default(), scrolls: Default::default(), hit_regions: Default::default(),
+            dirty_rects: vec![], full_redraw: true };
+        let regions: Vec<_> = ctk_render::classify_glass(&frame, [120, 120]).masks.iter()
+            .map(mask_to_region)
+            .map(|region| (region.shape, region.contrast, region.contrast_options)).collect();
         assert_eq!(regions, [(BackdropRegion::CIRCULAR, [0.; 4], [0.; 4]), (BackdropRegion::SQUIRCLE, [0.3, 0.32, 0.32, -0.06], [0.6, 1., 0., 0.])]);
     }
 
@@ -1747,8 +1732,8 @@ mod tests {
         let vp = [1600., 1000.];
         let change = session.set_viewport(vp, [1600, 1000]).unwrap();
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.publish_session(&mut session, change, 0)), now_ns: 1 });
-        app.build_scene(vp, 1., 1);
-        let regions = to_backdrop_regions(&chrome.latest().pixels.as_ref().unwrap().backdrops);
+        let built = app.build_scene(vp, 1., 1);
+        let regions: Vec<_> = ctk_render::classify_glass(&built.scene, [1600, 1000]).masks.iter().map(mask_to_region).collect();
         let overlap = |a: &BackdropRegion, b: &BackdropRegion| (0..2).all(|i|
             a.bounds[i] < b.bounds[i] + b.bounds[i + 2] && b.bounds[i] < a.bounds[i] + a.bounds[i + 2]);
         let bridges: Vec<_> = regions.iter().enumerate().filter(|(_, r)| r.shape[0] <= -2.).collect();
@@ -2594,7 +2579,7 @@ mod tests {
         let mut app = CapyCtkApp::new(Arc::new(AtomicBool::new(false)), owner, Arc::new(CapyChrome::default()));
         let input = UiEventOutcome {
             consumed: true,
-            glass_changed: true,
+            needs_rebuild: true,
             a11y_changed: true,
             ops: vec![
                 OutcomeOp::Action(SessionCommand::Ui(UiAction::Invoke { command: CommandId::Undo })),
@@ -3847,9 +3832,10 @@ mod tests {
         let change = session.set_viewport(vp, [1920, 1200]).unwrap();
         let mut snap = Arc::new(snap.publish_session(&mut session, change, 0));
         app.notify(AppEvent::Snapshot { snapshot: snap.clone(), now_ns: 1 });
-        app.build_scene(vp, scale, 1);
-        let bridged = |chrome: &CapyChrome| !chrome.latest().pixels.as_ref().unwrap().backdrops.triangles.is_empty();
-        assert!(bridged(&chrome), "the open right column joins its rail with still glass");
+        let initial = app.build_scene(vp, scale, 1);
+        let bridged = |scene: &ctk_scene::SceneTransaction| ctk_render::classify_glass(scene, [1920, 1200]).masks.iter()
+            .any(|m| matches!(m.shape, ctk_render::BackdropMaskShape::Triangle { .. }));
+        assert!(bridged(&initial.scene), "the open right column joins its rail with presenter glass");
         let layout = app.host.resolved_layout().unwrap();
         let edge = layout.work_area.x + layout.work_area.width;
         let divider = layout.dividers.iter().filter(|d| d.band)
@@ -3867,21 +3853,23 @@ mod tests {
                 app.notify(AppEvent::Snapshot { snapshot: snap.clone(), now_ns: t });
             }
             app.build_scene(vp, scale, t);
-            app.build_scene(vp, scale, t + 4_000_000);
-            app.host.resolved_layout().unwrap().work_area.width
+            let built = app.build_scene(vp, scale, t + 4_000_000);
+            (app.host.resolved_layout().unwrap().work_area.width, built.scene)
         };
-        let mut width = drag(PointerPhase::Down, 0);
-        for step in 1..3 { width = drag(PointerPhase::Move, step); }
+        let (mut width, _) = drag(PointerPhase::Down, 0);
+        for step in 1..3 { width = drag(PointerPhase::Move, step).0; }
         let revision = chrome.latest().revision;
         for step in 3..12 {
-            let resized = drag(PointerPhase::Move, step);
+            let (resized, moving_scene) = drag(PointerPhase::Move, step);
             assert!(resized < width, "the column follows the contact (step {step})");
+            assert!(bridged(&moving_scene), "the resizing column keeps presenter bridge masks (step {step})");
             width = resized;
-            assert!(chrome.latest().revision == revision,
-                "resizing the column must not change still chrome before settle (step {step})");
+            assert_eq!(chrome.latest().revision, revision,
+                "resizing the column must not bump style chrome revision (step {step})");
         }
-        drag(PointerPhase::Up, 12);
-        assert!(chrome.latest().revision > revision && bridged(&chrome), "the settled column hands its still glass back to the canvas");
+        let (_, settled_scene) = drag(PointerPhase::Up, 12);
+        assert_eq!(chrome.latest().revision, revision, "settling without style change keeps style revision stable");
+        assert!(bridged(&settled_scene), "the settled column keeps its presenter bridge glass");
     }
 
     #[test]
@@ -3899,20 +3887,26 @@ mod tests {
         let first = app.build_scene(viewport, 1.0, 1).chrome_backdrop.unwrap().revision;
         assert_ne!(first, 0);
         assert_eq!(chrome.latest().revision, first);
-        assert_eq!(chrome.latest().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
+        assert_eq!(chrome.latest().style.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
         assert_eq!(app.build_scene(viewport, 1.0, 1).chrome_backdrop.unwrap().revision, first);
         let settings = Arc::make_mut(&mut snap.settings);
         settings.palette = settings.palette_for(layer_ui::Theme::Dark);
         settings.theme = layer_ui::Theme::Dark;
         app.notify(AppEvent::Snapshot { snapshot: Arc::new(snap.clone()), now_ns: 2 });
-        let dark = app.build_scene(viewport, 1.0, 2).chrome_backdrop.unwrap().revision;
+        let dark_built = app.build_scene(viewport, 1.0, 2);
+        let dark = dark_built.chrome_backdrop.unwrap().revision;
         assert!(dark > first);
-        assert_eq!(chrome.latest().pixels.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
-        let scaled = app.build_scene(viewport, 2.0, 3).chrome_backdrop.unwrap().revision;
-        assert!(scaled > dark);
-        let published = chrome.latest();
-        assert_eq!(published.revision, scaled);
-        assert_eq!(published.pixels.as_ref().unwrap().backdrops.scale, 2.0);
+        assert_eq!(chrome.latest().style.as_ref().unwrap().surround, snap.settings.palette.surround_linear);
+        let scaled_built = app.build_scene(viewport, 2.0, 3);
+        assert_eq!(scaled_built.chrome_backdrop.unwrap().revision, dark);
+        let masks_1x = ctk_render::classify_glass(&dark_built.scene, [1400, 900]).masks;
+        let masks_2x = ctk_render::classify_glass(&scaled_built.scene, [2800, 1800]).masks;
+        assert!(!masks_1x.is_empty() && masks_1x.len() == masks_2x.len());
+        let max_w = |masks: &[ctk_render::BackdropMask]| masks.iter().filter_map(|m| match m.shape {
+            ctk_render::BackdropMaskShape::Rounded { bounds, .. } => Some(bounds[2]),
+            _ => None,
+        }).fold(0f32, f32::max);
+        assert!((max_w(&masks_2x) - max_w(&masks_1x) * 2.0).abs() <= 2.0);
     }
 
     #[test]
@@ -4887,7 +4881,13 @@ mod tests {
             rect: Rect::new(40., 8., 16., 16.), origin: [40., 8.],
             path: Arc::new(PathMask { fill: Vec::new(), subtract: Vec::new() }),
             backdrop: Some(Arc::from([MaskTriangle { points: [0., 0., 16., 0., 16., 16.], exterior: 7 }])),
-            tint: [0.9, 0.9, 0.9, 1.0], contrast: None, mode: GlassMode::StillContentBlur,
+            tint: [0.9, 0.9, 0.9, 1.0], contrast: None, mode: GlassMode::CanvasBlur,
+            transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
+        });
+        list.push(DrawCmd::GlassPanel {
+            rect: Rect::new(4., 4., 32., 48.), radii: Radii::uniform(8.), shape: ctk_scene::ShapeKind::Squircle,
+            tint: [0.9, 0.9, 0.9, 1.0], border_color: [0.; 4], border_width: 0.,
+            mode: GlassMode::CanvasBlur, contrast: None,
             transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT,
         });
         let mut transforms = TransformTree::new();
@@ -4900,11 +4900,10 @@ mod tests {
         let doc_a = [0xAA; 16];
         let doc_b = [0xBB; 16];
         let blur = layer_ui::BlurStyle { levels: 3, offset: 2.9 };
-        let rect_a = StillBackdropRect { rect: Rect::new(4., 4., 32., 48.), radii: Radii::uniform(8.), shape: ShapeKind::Squircle, contrast: None };
-        let backdrop1 = chrome.publish(ChromePixels {
-            backdrops: ScaledStillBackdrops::from_scene(1., vec![rect_a], &scene),
-            full_cache: false, surround: [0.1, 0.2, 0.3, 1.0], blur,
-        }, doc_a);
+        let style1 = chrome.publish(ChromeStyle { surround: [0.1, 0.2, 0.3, 1.0], blur, document: doc_a });
+        let backdrop1 = style1.map(|s| Arc::new(ctk_render::ChromeBackdrop {
+            regions: ctk_render::classify_glass(&scene, [128, 64]).masks, ..(*s).clone()
+        }));
         assert_eq!(backdrop1.as_ref().unwrap().revision, 1);
 
         let composed = Arc::new(ctk_render::ComposedChrome::default());
@@ -4928,11 +4927,9 @@ mod tests {
 
         let mut last_backdrop = None;
         for i in 0..36u32 {
-            let next_rect = StillBackdropRect { rect: Rect::new(i as f32, 0., 20., 20.), radii: Radii::uniform(4.), shape: ShapeKind::Squircle, contrast: None };
-            let next_bd = chrome.publish(ChromePixels {
-                backdrops: ScaledStillBackdrops { scale: 1., rects: vec![next_rect], triangles: Vec::new() },
-                full_cache: false, surround: [0.9, 0.9, 0.9, 1.0], blur,
-            }, doc_b);
+            let next_bd = chrome.publish(ChromeStyle {
+                surround: [0.5 + i as f32 * 0.01, 0.9, 0.9, 1.0], blur, document: doc_b,
+            });
             last_backdrop = next_bd;
         }
 
@@ -4966,7 +4963,6 @@ mod tests {
             texture: make_tex(32, 16),
             color_space: layer_render_wgpu::SdrSurfaceColor::Srgb,
             reprojection: layer_core::Affine::IDENTITY,
-            paper_axes: [[0.0; 4]; 2],
             extent: [32, 16], logical_extent: [128, 64], cache_extent: [128, 64],
             document: doc_a, geometry_epoch: 4,
             style: layer_render_wgpu::BackdropBlurStyle { levels: 3, offset: 2.9 },
@@ -4992,7 +4988,7 @@ mod tests {
         use ctk_runtime::platform::{BackdropSource, ShellLaunchConfig};
         use ctk_runtime::state::{ActionSink, CompMsg};
         use ctk_runtime::ui::{AppEvent, AppInput, BuiltAppScene, CtkApp, InputOutcome, NotifyOutcome};
-        use ctk_scene::{ClipTree, ContrastSide, DisplayList, DrawCmd, EffectId, EffectTree, GlassContrast, GlassMode, Radii, Rect, SceneTransaction, ShapeKind, Size, TransformId, TransformTree};
+        use ctk_scene::{ClipTree, DisplayList, DrawCmd, EffectId, EffectTree, GlassMode, Radii, Rect, SceneTransaction, ShapeKind, Size, TransformId, TransformTree};
         use std::time::Duration;
 
         struct OneMovingGlassApp {
@@ -5019,18 +5015,26 @@ mod tests {
                 let mut list = DisplayList::new(Size::new(viewport[0], viewport[1]), scale);
                 list.blur_levels = 3;
                 list.blur_offset = 2.9;
+                list.push(DrawCmd::QuadSdf {
+                    rect: Rect::new(16., 16., 8., 8.),
+                    radii: Radii::ZERO,
+                    shape: ShapeKind::Squircle,
+                    fill: [0.5, 0.5, 0.5, 1.0],
+                    border_color: [0.; 4],
+                    border_width: 0.,
+                    transform: TransformId::ROOT,
+                    clip: None,
+                    effect: EffectId::ROOT,
+                });
                 list.push(DrawCmd::GlassPanel {
                     rect: Rect::new(16., 16., 96., 96.),
                     radii: Radii::uniform(8.),
                     shape: ShapeKind::Squircle,
-                    tint: [0.9, 0.9, 0.9, 1.0],
+                    tint: [0.5, 0.5, 0.5, 0.3],
                     border_color: [0.; 4],
                     border_width: 0.,
-                    mode: GlassMode::MovingOwnsBlur,
-                    contrast: Some(GlassContrast {
-                        ink: 0.302748, side: ContrastSide::Lighter, gap: 0.475, floor: 0.04,
-                        headroom: 0.6, chroma_falloff: 2.0, chroma_cut: 0.0, step: None,
-                    }),
+                    mode: GlassMode::ElevatedBlur,
+                    contrast: None,
                     transform: TransformId::ROOT,
                     clip: None,
                     effect: EffectId::ROOT,
@@ -5146,7 +5150,6 @@ mod tests {
                 texture: tex,
                 color_space: layer_render_wgpu::SdrSurfaceColor::Srgb,
                 reprojection: layer_core::Affine::IDENTITY,
-                paper_axes: [[0.0; 4]; 2],
                 extent: [32, 32], logical_extent: [280, 280], cache_extent: [280, 280],
                 document: doc_a, geometry_epoch: host.layout().geometry_epoch,
                 style: layer_render_wgpu::BackdropBlurStyle { levels: 3, offset: 2.9 },

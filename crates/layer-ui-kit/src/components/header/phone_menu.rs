@@ -40,7 +40,7 @@ impl PhoneMenuPart {
 #[allow(clippy::too_many_arguments)]
 fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
     out: &mut PaintCtx<'_, LocalHit, O>, theme: &CapyTheme, controls: &mut ChromeMount<O, PhoneMenuPart>, owner: O, children: &mut Vec<NodeId>,
-    switcher: &layer_ui::PhoneMenuSwitcher, row: Rect, glass: GlassState, live: bool,
+    switcher: &layer_ui::PhoneMenuSwitcher, row: Rect, live: bool,
 ) {
     let m = &theme.metrics;
     let state = if live {
@@ -58,7 +58,7 @@ fn paint_menu_switcher<O: Copy + Eq + std::hash::Hash>(
     let width = header_workspace_switcher_width(choices.iter().map(|choice| header_workspace_item_width(&choice.name, m)), true, m).min(row.width - 2.0 * m.form.phone_switcher_pad);
     let height = (m.control_height + 2. * m.spacing.pad_compact).min(row.height);
     let well = Rect::new(row.x + (row.width - width) * 0.5, row.y + (row.height - height) * 0.5, width, height);
-    header_pill(out, theme, CapySurface::MenuWorkspaces, well, Radii::uniform(height * 0.5), glass);
+    header_pill(out, theme, CapySurface::MenuWorkspaces, well, Radii::uniform(height * 0.5));
     let active_idx = switcher.choices.iter().position(|choice| choice.selected == Some(true));
     let spec = WorkspaceSwitcherSpec { rect: well, compact: false, choices: &choices, active_idx, ready: true, fallback_title: &switcher.label, has_options: true, inherited_ink: Some(style.text_color) };
     paint_workspace_switcher(out, theme, &spec, |out, target, rect| {
@@ -160,7 +160,7 @@ pub struct PhoneMenuContent<'a, K> {
 }
 
 pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::hash::Hash>(
-    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneMenuContent<'_, K>, glass: GlassState, label: &str,
+    out: &mut PaintCtx<'_, LocalHit, O>, owner: O, mount: MountId, theme: &CapyTheme, content: &PhoneMenuContent<'_, K>, label: &str,
 ) -> PartTable<PhoneMenuPart> {
     let mut controls = ChromeMount::new(owner, mount);
     let mut children = Vec::new();
@@ -174,7 +174,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
         if rect.width > 0. && rect.height > 0. { out.hit_unconditional(rect, outside); }
     }
     let Some(surface) = DrawerSurfaceGeometry::resolve(placement, placement.bounds, &theme.metrics) else { return controls.parts };
-    let clip = drawer_surface_clipped(out, theme, &surface, glass, false, false, out.transform);
+    let clip = drawer_surface_clipped(out, theme, &surface, GlassMode::CanvasBlur, false, false, out.transform);
     let initial = page(content.view, content.route).and_then(|current| {
         let (sections, parts) = page_rows(content.view, current);
         sections.into_iter().flatten().zip(parts).find(|(spec, part)| !spec.heading && spec.enabled && *part != PhoneMenuPart::Back).map(|(_, part)| part)
@@ -245,7 +245,7 @@ pub fn mount_phone_menu<O: Copy + Eq + std::hash::Hash, K: Clone + Eq + std::has
                 }
                 menu.paint(out, theme, CapyMenu::Phone, &style, offset, |index| states[index]);
                 if let (Some(switcher), Some(row)) = (&content.view.switcher, &switcher_row) {
-                    paint_menu_switcher(out, theme, &mut controls, owner, &mut children, switcher, row.rect.translate(offset[0], offset[1]), glass, !swiping);
+                    paint_menu_switcher(out, theme, &mut controls, owner, &mut children, switcher, row.rect.translate(offset[0], offset[1]), !swiping);
                 }
             })));
     });

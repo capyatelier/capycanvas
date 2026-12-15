@@ -14,9 +14,7 @@ use layer_ui_kit::components::header::phone::{
     PhoneBarContent, PhonePart, PhoneSlider, mount_phone_bar, phone_slider_geometry,
 };
 use layer_ui_kit::components::header::phone_menu::{PHONE_MENU_NODE_ID, PhoneMenuContent, PhoneMenuFrame, PhoneMenuPart, mount_phone_menu, phone_menu_parts, place_phone_menu};
-use layer_ui_kit::components::surface::GlassState;
 
-use crate::glass::GlassSurfaceId;
 use crate::hit::ComponentKey;
 use crate::host::{CapyCtx, CapyEventCtx, HostState};
 use crate::panel_ctx::{resolve_slider_fill_and_text, scroll_keys::OverlayScroll};
@@ -135,8 +133,7 @@ impl PhoneComponent {
             layout, view, tools: &tools, lifted: held.and_then(PhoneBarContact::lifted), sliders, capy_icon: snap.settings.settings.zen_icon.icon(), drawer, capy_source, color_pair,
             chrome: f.chrome, window_control_order: f.window_control_order, loc,
         };
-        let (mode, backdrop) = f.glass.surface(GlassSurfaceId::Header);
-        let parts = mount_phone_bar(out, ComponentKey::Phone, mount, &f.theme, &content, GlassState::new(mode, backdrop));
+        let parts = mount_phone_bar(out, ComponentKey::Phone, mount, &f.theme, &content);
         self.output.requested_toolbar_stamp = self.paint_preview(out, snap, layout, f, &state.panels.shared);
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::Phone(parts)));
     }
@@ -430,10 +427,9 @@ impl PhoneMenuComponent {
             page_swipe: if self.carried { ctk::PageSwipe::Carried } else { ctk::PageSwipe::Rest }, page_key: PropertyTarget::PageLayer,
             viewport: f.viewport, capy_hit: bounds_to_rect(layout.capy_target), scroll: self.nav.scroll(), scrollbars: f.scrollbars, pool: &ctx.state().allocator, scroll_key: PropertyTarget::Scroll(OverlayScroll::PhoneMenu.key()),
         };
-        let (mode, backdrop) = ctx.frame().glass.surface(GlassSurfaceId::Header);
         let label = snap.settings.localization.text(MessageId::MENU_MAIN_MENU);
         let parts = out.surface(PHONE_MENU_NODE_ID, f.theme.metrics.motion.menu(), surface, [anchor.x + anchor.width * 0.5, anchor.y + anchor.height * 0.5],
-            |out| mount_phone_menu(out, ComponentKey::PhoneMenu, mount, &f.theme, &content, GlassState::new(mode, backdrop), &label));
+            |out| mount_phone_menu(out, ComponentKey::PhoneMenu, mount, &f.theme, &content, &label));
         inputs.publish((mount, parts), |ctx, (mount, parts)| ctx.state().parts_builder.publish(mount, crate::targets::MountedParts::PhoneMenu(parts)));
     }
 

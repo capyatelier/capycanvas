@@ -30,20 +30,16 @@ the calibrated palette. Instead, clients draw translucent fills and publish each
 fill's bounds and corner radii. The shared `ViewportPresenter` blurs its own
 artwork beneath them:
 
-- ctk: a surface drawn with `glass` pushes its bounds and radii as a still
-  backdrop rectangle (`PaintCtx::push_still_backdrop`), and `to_backdrop_regions`
-  in `layer-ui-owner` turns the rectangles into `BackdropRegion`s with
-  squircle or circular shapes. A glass stroke drawn with `glass_arc`, such as a
-  tool bubble's slider band, becomes an arc region with round caps
-  (`BackdropRegion::arc`). A region drawn under opacity blurs only as strongly
-  as it is drawn (`BackdropRegion::with_strength`), so fading glass fades its
-  blur too. A surface that is moving or settling draws its own blur in the ctk
-  compositor (`GlassMode::MovingOwnsBlur`) until it is still again. A floating
-  or dragged panel and a drawer also blur the panels beneath them: the ctk
-  compositor draws the interface below the surface at half resolution, blurs it
-  to quarter resolution and lays it over the blurred canvas
-  (`GlassMode::ElevatedBlur`, and `GlassMode::ElevatedMovingBlur` while the
-  surface moves).
+- ctk: a surface drawn with `glass` records its body in the scene.
+  `classify_glass_into` in `ctk-render` turns each body into a mask for the
+  presenter, with squircle, circular, path or arc shapes, whether the surface
+  is still or moving. A body drawn under opacity blurs only as strongly as it
+  is drawn, so fading glass fades its blur too. Where a body covers interface
+  drawn before it, the ctk compositor erases that interface beneath the body.
+  A floating or dragged panel and a drawer (`GlassMode::ElevatedBlur`) also
+  blur the panels beneath them: while there is interface below the surface, the
+  ctk compositor draws it at half resolution, blurs it to quarter resolution
+  and lays it over the blurred canvas.
 - Drawer and column connectors add their rectangle and concave feet from the
   shared `DrawerConnection::glass` geometry.
 
@@ -130,8 +126,8 @@ looks unchanged over an empty canvas, and only artwork behind it shows through.
     corner shows the strip there.
   - Without a canvas behind them they show the base color, the switcher and
     tab strips show the tab bar color, and panel bodies the panel color. While
-    a drawing opens or closes, still contrast glass draws that resting color
-    and cross-fades to the canvas glass as the transition dissolves.
+    a drawing opens or closes, contrast glass draws that resting color and
+    cross-fades to the canvas glass as the transition dissolves.
 - The zoom readout and window control discs off the title-bar glass are filled
   with the base color, so they stay invisible over the canvas surround in
   every level. Their per-level alpha is tuned separately from the panels':

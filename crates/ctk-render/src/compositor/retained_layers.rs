@@ -42,11 +42,17 @@ pub(super) fn blit_covers(blits: &[LayerBlit], cmd_idx: usize) -> bool {
     blits.iter().any(|blit| (blit.start..blit.end).contains(&cmd_idx))
 }
 
-fn samples_backdrop(cmd: &DrawCmd) -> bool {
-    matches!(cmd, DrawCmd::GlassPanel { .. } | DrawCmd::GlassPath { .. } | DrawCmd::GlassArc { .. })
+fn is_contrast_glass(cmd: &DrawCmd) -> bool {
+    matches!(cmd, DrawCmd::GlassPanel { contrast: Some(_), .. } | DrawCmd::GlassPath { contrast: Some(_), .. })
 }
 
-fn layer_signature(tx: &SceneTransaction, layer: &RetainedLayer, textures: u64) -> Option<u64> {
+fn samples_backdrop(tx: &SceneTransaction, cmd_idx: usize, cmd: &DrawCmd, cmd_planes: &[(usize, u64)], punches: &[crate::GlassPunch]) -> bool {
+    super::plane_id_in(cmd_planes, cmd_idx) != 0
+        || punches.binary_search_by_key(&cmd_idx, |p| p.cmd_idx).is_ok()
+        || (tx.display_list.glass_fallback_weight > 0.0 && tx.display_list.glass_fallback_weight < 1.0 && is_contrast_glass(cmd))
+}
+
+fn layer_signature(tx: &SceneTransaction, layer: &RetainedLayer, textures: u64, cmd_planes: &[(usize, u64)], punches: &[crate::GlassPunch]) -> Option<u64> {
     let base = tx.effects.effective_opacity(layer.effect);
     if base <= 0.0 {
         return None;
@@ -55,9 +61,12 @@ fn layer_signature(tx: &SceneTransaction, layer: &RetainedLayer, textures: u64) 
     let mut hasher = DefaultHasher::new();
     textures.hash(&mut hasher);
     let mut previous = None;
-    for cmd in tx.display_list.commands.get(layer.commands())? {
-        if samples_backdrop(cmd) {
+    for (offset, cmd) in tx.display_list.commands.get(layer.commands())?.iter().enumerate() {
+        if samples_backdrop(tx, layer.start + offset, cmd, cmd_planes, punches) {
             return None;
+        }
+        if is_contrast_glass(cmd) {
+            f32_key(tx.display_list.glass_fallback_weight).hash(&mut hasher);
         }
         let properties = (cmd.transform(), cmd.clip(), cmd.effect());
         if previous.replace(properties) == Some(properties) {
@@ -103,7 +112,8 @@ impl UiRenderer {
             let state = self.retained_layers.entry(layer.id).or_default();
             let moved = state.origin.is_some_and(|previous| previous != origin);
             let signature = (moved || state.raster.is_some())
-                .then(|| layer_signature(tx, layer, self.texture_generation)).flatten();
+                .then(|| layer_signature(tx, layer, self.texture_generation, &self.ui_backdrops.cmd_planes, &self.glass_classification.punches))
+                .flatten();
             let stable = state.revision == layer.revision && signature.is_some() && state.signature == signature;
             (state.origin, state.revision, state.signature, state.frame) = (Some(origin), layer.revision, signature, frame);
             let current = state.raster.as_ref().is_some_and(|raster| {
@@ -179,7 +189,7 @@ impl UiRenderer {
         let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("ui retained layer bake") });
         let view = self.layer_cache.view(handle.id)?;
         let redraw = [PixelRect::full(extent)];
-        self.encode_pass(device, &mut encoder, PassTarget { view, redraw_rects: &redraw, is_full: true }, None, None);
+        self.encode_pass(&mut encoder, PassTarget { view, redraw_rects: &redraw, is_full: true }, None);
         queue.submit(Some(encoder.finish()));
         self.ensure_layer_bind_group(device, handle.id);
         Some(LayerRaster {

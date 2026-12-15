@@ -1277,7 +1277,7 @@ mod tests {
             let mut assembly = SceneAssembly::<u8, u8>::new(ctk_scene::TransformTree::new(), [400.0, 600.0], 1.0, 0.0);
             let mut target = assembly.splice_target();
             comps.build_selected(&SheetCtx { open, pull }, ([400.0, 600.0], 1.0), now_ns, &mut target, |_| true, |_, _, _| {});
-            assembly.finalize([400.0, 600.0], 0.0, 1, true, now_ns, &mut damage, &comp_motion).0
+            assembly.finalize([400.0, 600.0], 1, true, now_ns, &mut damage, &comp_motion).0
         };
         let sheet_y = |scene: &ctk_scene::SceneTransaction| -> Option<f32> {
             scene.display_list.commands.iter().filter_map(|cmd| match cmd {

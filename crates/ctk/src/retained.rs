@@ -2,14 +2,13 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 
 use ctk_scene::{
-    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, GlassMode, Rect, RetainedLayer,
+    ClipNode, ClipOffset, ClipTree, DisplayList, DrawCmd, EffectId, EffectOffset, EffectTree, Rect, RetainedLayer,
     SceneExtract, SceneTransaction, ScrollNode, ScrollOffset, ScrollTree, Size, TransformId, TransformTree,
 };
 
 use crate::a11y::{FocusPriority, TreeBuilder};
 use crate::dispatch::ContactLane;
 use crate::focus::{FocusEntry, FocusManager, ModalFocus};
-use crate::glass::{StillBackdropRect, clip_concentric_backdrops};
 use crate::hit::{HitEntry, HitRegistry, OwnedHits};
 use crate::interaction::InteractionSnapshot;
 use crate::anim::Transition;
@@ -189,9 +188,6 @@ impl<K> RetiredSurface<K> {
             let mut cmd = cmd.clone();
             let id = cmd.properties_mut().2;
             *id = effect(*id);
-            if let DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. } = &mut cmd {
-                *mode = GlassMode::MovingOwnsBlur;
-            }
             cmd
         }).collect();
         let reach = surface.exit.reach();
@@ -248,7 +244,6 @@ pub struct RetainedSubtree<T, O> {
     pub(crate) popup_triggers: Vec<crate::PopupTrigger>,
     pub(crate) pen_surfaces: Vec<Rect>,
     distinct_hit_owners: Vec<O>,
-    still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
@@ -267,7 +262,7 @@ impl<T, O> Default for RetainedSubtree<T, O> {
             revision: 0, root_transform: None,
             commands: Vec::new(), layers: Vec::new(), clips: Vec::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: Vec::new(), transforms: Vec::new(),
             hits: Vec::new(), hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), distinct_hit_owners: Vec::new(),
-            still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
+            a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
             declares_a11y: false, used_interaction: false,
@@ -309,7 +304,6 @@ pub struct SubtreeBuilder<T, O> {
     pub(crate) pen_surfaces: Vec<Rect>,
     pub interaction: InteractionSnapshot<O, T>,
     pub transforms: Vec<SubtreeTransform>,
-    pub still_backdrops: Vec<StillBackdropRect>,
     a11y_nodes: Vec<DeclaredA11yNode<O>>,
     a11y_focus: Option<(FocusPriority, accesskit::NodeId)>,
     focus_entries: Vec<(FocusEntry, Option<O>)>,
@@ -332,7 +326,7 @@ impl<T, O> SubtreeBuilder<T, O> {
             list: DisplayList::new(Size::new(viewport[0], viewport[1]), scale),
             clips: ClipTree::new(), effects: Vec::new(), surfaces: Vec::new(), scrolls: ScrollTree::new(), hits: HitRegistry::new(),
             hit_owners: Vec::new(), overlays: Vec::new(), transient: None, popup_triggers: Vec::new(), pen_surfaces: Vec::new(), interaction, transforms: Vec::new(),
-            still_backdrops: Vec::new(), a11y_nodes: Vec::new(), a11y_focus: None,
+            a11y_nodes: Vec::new(), a11y_focus: None,
             focus_entries: Vec::new(), modal: None,
             interactive_targets: Vec::new(),
             declares_a11y, used_interaction: false, content_damage_base: Vec::new(),
@@ -502,7 +496,6 @@ impl<T, O> SubtreeBuilder<T, O> {
             clips: self.clips.nodes().to_vec(), effects: self.effects, surfaces: self.surfaces, scrolls: self.scrolls.nodes().to_vec(),
             transforms: self.transforms, hits: self.hits.drain_entries(),
             hit_owners: self.hit_owners, overlays: self.overlays, transient: self.transient, popup_triggers: self.popup_triggers, pen_surfaces: self.pen_surfaces, distinct_hit_owners,
-            still_backdrops: self.still_backdrops,
             a11y_nodes: self.a11y_nodes, a11y_focus: self.a11y_focus,
             focus_entries: self.focus_entries, modal: self.modal,
             interactive_targets: self.interactive_targets,
@@ -519,7 +512,6 @@ pub struct SubtreeSpliceTarget<'a, T, O> {
     pub scrolls: &'a mut ScrollTree,
     pub list: &'a mut DisplayList,
     pub hits: &'a mut OwnedHits<T, O>,
-    pub still_backdrops: &'a mut Vec<StillBackdropRect>,
     pub damage: &'a mut Vec<Rect>,
 }
 
@@ -530,7 +522,6 @@ pub struct SceneAssembly<T, O> {
     pub scrolls: ScrollTree,
     pub list: DisplayList,
     pub hits: OwnedHits<T, O>,
-    pub still_backdrops: Vec<StillBackdropRect>,
     pub damage: Vec<Rect>,
 }
 
@@ -542,24 +533,23 @@ impl<T, O> SceneAssembly<T, O> {
             .with_corner_radius(outer_corner_radius);
         Self {
             transforms, clips: ClipTree::new(), effects: EffectTree::new(),
-            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), still_backdrops: Vec::new(), damage: Vec::new(),
+            scrolls: ScrollTree::new(), list, hits: OwnedHits::new(), damage: Vec::new(),
         }
     }
 
     pub fn splice_target(&mut self) -> SubtreeSpliceTarget<'_, T, O> {
         SubtreeSpliceTarget {
             transforms: &mut self.transforms, clips: &mut self.clips, effects: &mut self.effects, scrolls: &mut self.scrolls,
-            list: &mut self.list, hits: &mut self.hits, still_backdrops: &mut self.still_backdrops, damage: &mut self.damage,
+            list: &mut self.list, hits: &mut self.hits, damage: &mut self.damage,
         }
     }
 
     #[allow(clippy::too_many_arguments)]
     pub fn finalize(
-        mut self, viewport: [f32; 2], outer_corner_radius: f32, surface_hash: u64,
+        mut self, viewport: [f32; 2], surface_hash: u64,
         force_full: bool, now_ns: u64, damage: &mut PodDamageTracker,
         motion: &CompositorMotionState,
-    ) -> (SceneTransaction, OwnedHits<T, O>, Vec<StillBackdropRect>) {
-        clip_concentric_backdrops(&mut self.still_backdrops, viewport, outer_corner_radius);
+    ) -> (SceneTransaction, OwnedHits<T, O>) {
         self.transforms.resolve();
         self.effects.resolve();
         let hit_regions = self.hits.to_hit_test_regions();
@@ -575,7 +565,7 @@ impl<T, O> SceneAssembly<T, O> {
                 scene.dirty_rects.extend(step.dirty_rects);
             }
         }
-        (scene, self.hits, self.still_backdrops)
+        (scene, self.hits)
     }
 }
 
@@ -682,12 +672,6 @@ impl<T, O> RetainedSubtree<T, O> {
         }
         let end = PaintPosition { commands: self.commands.len(), hits: self.hits.len() };
         self.splice_paint(start..end, offsets, live_translation, takes_input, target, &mut fallback_owner);
-        for bd in self.still_backdrops.iter().filter(|_| !(moving && self.root_transform.is_some())) {
-            target.still_backdrops.push(StillBackdropRect {
-                rect: bd.rect.translate(live_translation[0], live_translation[1]),
-                ..*bd
-            });
-        }
         offsets
     }
 
@@ -750,7 +734,15 @@ pub(crate) fn take_surface_commands(scene: &mut SceneTransaction, range: std::op
     let paint = list.commands.get(range.clone())?.iter().try_fold(Rect::ZERO, |bounds, cmd| {
         match cmd {
             DrawCmd::GlassPanel { mode, .. } | DrawCmd::GlassPath { mode, .. } | DrawCmd::GlassArc { mode, .. }
-                if *mode != ctk_scene::GlassMode::StillContentBlur => None,
+                if *mode == ctk_scene::GlassMode::ElevatedBlur => None,
+            DrawCmd::GlassPanel { .. } | DrawCmd::GlassPath { .. } | DrawCmd::GlassArc { .. }
+                if {
+                    let b = visible(cmd);
+                    !b.is_empty()
+                        && list.commands[..range.start]
+                            .iter()
+                            .any(|prev| !matches!(prev, DrawCmd::ShadowSdf { .. }) && !visible(prev).intersect(b).is_empty())
+                } => None,
             _ => Some(bounds.union(visible(cmd))),
         }
     })?;
@@ -805,7 +797,7 @@ mod overlay_surface_tests {
     fn assemble(components: &mut Components<Panel>, size: [f32; 2]) -> SceneTransaction {
         let mut assembly = SceneAssembly::new(TransformTree::new(), size, 1.25, 0.);
         components.build_scene(&(), size, 1.25, &mut assembly.splice_target());
-        let (scene, hits, _) = assembly.finalize(size, 0., 1, true, 0, &mut PodDamageTracker::new(), &CompositorMotionState::new());
+        let (scene, hits) = assembly.finalize(size, 1, true, 0, &mut PodDamageTracker::new(), &CompositorMotionState::new());
         assert_eq!(hits.hit_test_owned([75., 9.]).map(|(_, owner, target, _)| (owner, *target)), Some((1, 7)));
         scene
     }
@@ -879,7 +871,7 @@ mod overlay_surface_tests {
         let mut parent = assemble(&mut components, [80., 40.]);
         let cmd = &mut Arc::make_mut(&mut parent.display_list).commands[1];
         *cmd = DrawCmd::GlassPanel { rect: Rect::new(73., 7., 6., 12.), radii: Radii::ZERO, shape: ctk_scene::ShapeKind::Squircle,
-            tint: [0.; 4], border_color: [0.; 4], border_width: 0., mode: ctk_scene::GlassMode::MovingOwnsBlur,
+            tint: [0.; 4], border_color: [0.; 4], border_width: 0., mode: ctk_scene::GlassMode::ElevatedBlur,
             transform: TransformId::ROOT, clip: None, effect: EffectId::ROOT, contrast: None };
         let before = parent.clone();
         assert!(components.take_overlay_surface(10, &mut parent).is_none());
