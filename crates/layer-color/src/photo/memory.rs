@@ -61,7 +61,7 @@ mod tests {
         let budget = layer_core::MemoryBudget::with_facts(android_facts(
             layer_core::MemoryFacts { total_bytes: Some(total), available_bytes: Some(1_187_912 * 1024), tablet: true, ..Default::default() },
             Some(AndroidMemory { total_bytes: total, available_bytes: (142_964 + 1_166_128) * 1024, threshold_bytes: 216 << 20,
-                low_memory: false, trim_levels: Vec::new() })));
+                low_memory: false })));
         let session = budget.register_owner(layer_core::MemoryOwnerKind::Authored, layer_core::MemoryClass::Pinned, None);
         session.report(layer_core::MemoryReport { ram_bytes: 308 << 20, pinned_ram_bytes: 308 << 20, ..Default::default() });
         let limits = crate::photo::DecodeLimits::from_memory_budget(PhotoMemoryBudget::from_limit(budget.import_headroom_bytes()));

@@ -1192,30 +1192,26 @@ mod tests {
     const MOVINK_TOTAL: u64 = 8_070_660 * 1024;
     const MOVINK_THRESHOLD: u64 = 216 * MIB;
     const MOVINK_CACHED_CHROME: u64 = (165_236 + 1_145_252) * 1024;
-    fn movink(available: u64, low_memory: bool, trim_levels: &[i32]) -> MemoryFacts {
+    fn movink(available: u64, low_memory: bool) -> MemoryFacts {
         android_facts(MemoryFacts { total_bytes: Some(MOVINK_TOTAL), available_bytes: Some(1_224_712 * 1024), tablet: true, ..Default::default() },
-            Some(AndroidMemory { total_bytes: MOVINK_TOTAL, available_bytes: available, threshold_bytes: MOVINK_THRESHOLD, low_memory, trim_levels: trim_levels.to_vec() }))
+            Some(AndroidMemory { total_bytes: MOVINK_TOTAL, available_bytes: available, threshold_bytes: MOVINK_THRESHOLD, low_memory }))
     }
     #[test]
-    fn android_low_memory_and_critical_trims_still_cut_the_budget() {
-        for (low_memory, trim_levels) in [(true, &[][..]), (false, &[15][..]), (false, &[20, 80][..])] {
-            let budget = MemoryBudget::with_facts(movink(MOVINK_CACHED_CHROME, false, &[]));
-            let steady = budget.ram_limit_bytes();
-            budget.update_ram(movink(MOVINK_CACHED_CHROME, false, &[5, 10, 20, 40, 60]), 1000);
-            assert_eq!(budget.ram_limit_bytes(), steady, "running, hidden and background trims are not pressure");
-            budget.update_ram(movink(MOVINK_CACHED_CHROME, low_memory, trim_levels), 2000);
-            assert_eq!(budget.ram_limit_bytes(), steady * 3 / 4, "low memory {low_memory}, trims {trim_levels:?}");
-            for second in 3..30 {
-                budget.update_ram(movink(MOVINK_CACHED_CHROME, true, &[]), second * 1000);
-                assert_eq!(budget.ram_limit_bytes(), steady * 3 / 4, "held pressure does not regrow at {second} s");
-            }
+    fn android_low_memory_cuts_the_budget_until_a_calm_sample() {
+        let budget = MemoryBudget::with_facts(movink(MOVINK_CACHED_CHROME, false));
+        let steady = budget.ram_limit_bytes();
+        budget.update_ram(movink(MOVINK_CACHED_CHROME, true), 1000);
+        assert_eq!(budget.ram_limit_bytes(), steady * 3 / 4);
+        for second in 2..30 {
+            budget.update_ram(movink(MOVINK_CACHED_CHROME, true), second * 1000);
+            assert_eq!(budget.ram_limit_bytes(), steady * 3 / 4, "held pressure does not regrow at {second} s");
         }
     }
     #[test]
     fn android_kills_of_cached_apps_let_a_first_picture_and_the_share_in() {
         let lmkd_floor = MOVINK_THRESHOLD + 128 * MIB;
         let mut cached_apps = 3_321_165_824u64;
-        let budget = MemoryBudget::with_facts(movink(MOVINK_CACHED_CHROME, false, &[]));
+        let budget = MemoryBudget::with_facts(movink(MOVINK_CACHED_CHROME, false));
         let gpu = budget.register_device(DeviceMemoryFacts { heap_bytes: Some(MOVINK_TOTAL), unified: true, ..Default::default() });
         let display = owner(&budget, MemoryClass::Visible, Some(gpu), 0, 0);
         let samples = owner(&budget, MemoryClass::Warm, None, 8 * GIB, 0);
@@ -1235,7 +1231,7 @@ mod tests {
             cached_apps -= killed;
             available += killed;
             assert!(available >= MOVINK_THRESHOLD, "the budget pushed Android below its low-memory line at {second} s");
-            budget.update_ram(movink(available, false, &[]), second * 1000);
+            budget.update_ram(movink(available, false), second * 1000);
         }
         assert!(ready.is_some_and(|second| second < 10), "the first picture was admitted at {ready:?} s under a {} MiB limit", budget.ram_limit_bytes() / MIB);
         assert_eq!(budget.ram_limit_bytes(), fraction(MOVINK_TOTAL, 45, 100), "memory Android freed from cached apps reaches the tablet share");

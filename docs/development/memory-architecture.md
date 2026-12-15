@@ -148,12 +148,11 @@ layer change and a lazy open.
 | Web | `navigator.deviceMemory` (coarse, at most 8 GiB); none for the GPU | GPU `out-of-memory` error scopes; device lost | wasm32's 4 GiB; the tab |
 
 The queries are sampled about once a second off the frame path
-(`crates/layer-render-wgpu/src/memory_sample.rs`). Android reads `/proc/meminfo`
-and its cgroup there. `read_android_memory_with`
-(`crates/layer-core/src/memory_budget/system.rs`) accepts
-`ActivityManager.MemoryInfo` readings, but the ctk shell registers no reader, so
-`availMem`, `threshold` and `lowMemory` go unused. `onTrimMemory` and
-`onLowMemory` arrive as pressure through `crates/ctk-android/src/lifecycle.rs`.
+(`crates/layer-render-wgpu/src/memory_sample.rs`). Android reads
+`ActivityManager.MemoryInfo` there through `apps/layer-android-gpu/src/system_memory.rs`
+and treats its `lowMemory` as pressure (`crates/layer-core/src/memory_budget/system.rs`);
+`onTrimMemory` and `onLowMemory` arrive as pressure through
+`crates/ctk-android/src/lifecycle.rs`.
 Linux reads cgroup `memory.high` as pressure and the web halves its budget after
 a GPU out-of-memory error; the other signals above are not subscribed yet.
 

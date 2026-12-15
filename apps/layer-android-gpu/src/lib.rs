@@ -4,3 +4,5 @@ mod canvas;
 mod host;
 #[cfg(target_os = "android")]
 mod logcat;
+#[cfg(target_os = "android")]
+mod system_memory;

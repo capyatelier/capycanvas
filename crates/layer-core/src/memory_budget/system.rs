@@ -19,15 +19,11 @@ pub struct AndroidMemory {
     pub available_bytes: u64,
     pub threshold_bytes: u64,
     pub low_memory: bool,
-    pub trim_levels: Vec<i32>,
 }
-
-const TRIM_MEMORY_RUNNING_CRITICAL: i32 = 15;
-const TRIM_MEMORY_COMPLETE: i32 = 80;
 
 pub fn android_facts(mut facts: super::MemoryFacts, memory: Option<AndroidMemory>) -> super::MemoryFacts {
     let Some(memory) = memory else { return facts; };
-    facts.pressure |= memory.low_memory || memory.trim_levels.iter().any(|&level| level == TRIM_MEMORY_RUNNING_CRITICAL || level >= TRIM_MEMORY_COMPLETE);
+    facts.pressure |= memory.low_memory;
     if memory.threshold_bytes > 0 && memory.threshold_bytes < memory.total_bytes {
         facts.total_bytes = Some(memory.total_bytes);
         facts.available_bytes = Some(memory.available_bytes);
@@ -216,16 +212,12 @@ mod tests {
     fn android_readings_replace_kernel_figures_only_with_a_usable_low_memory_line() {
         let kernel = super::super::MemoryFacts { total_bytes: Some(8000), available_bytes: Some(900), process_limit_bytes: Some(5000),
             process_used_bytes: Some(100), tablet: true, ..Default::default() };
-        let reading = |threshold_bytes, low_memory, trim_levels: &[i32]| Some(AndroidMemory { total_bytes: 8192, available_bytes: 1300,
-            threshold_bytes, low_memory, trim_levels: trim_levels.to_vec() });
+        let reading = |threshold_bytes, low_memory| Some(AndroidMemory { total_bytes: 8192, available_bytes: 1300, threshold_bytes, low_memory });
         assert_eq!(android_facts(kernel, None), kernel);
-        assert_eq!(android_facts(kernel, reading(200, false, &[])),
+        assert_eq!(android_facts(kernel, reading(200, false)),
             super::super::MemoryFacts { total_bytes: Some(8192), available_bytes: Some(1300), low_memory_bytes: Some(200), ..kernel });
-        for threshold in [0, 8192, 9000] { assert_eq!(android_facts(kernel, reading(threshold, false, &[])), kernel); }
-        assert_eq!(android_facts(kernel, reading(0, true, &[])), super::super::MemoryFacts { pressure: true, ..kernel });
-        for (levels, pressure) in [(&[5, 10, 20, 40, 60][..], false), (&[15], true), (&[20, 15], true), (&[80], true)] {
-            assert_eq!(android_facts(kernel, reading(200, false, levels)).pressure, pressure, "trim levels {levels:?}");
-        }
+        for threshold in [0, 8192, 9000] { assert_eq!(android_facts(kernel, reading(threshold, false)), kernel); }
+        assert_eq!(android_facts(kernel, reading(0, true)), super::super::MemoryFacts { pressure: true, ..kernel });
     }
 
     #[test]
