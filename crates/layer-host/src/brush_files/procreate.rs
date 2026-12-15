@@ -45,6 +45,14 @@ const FASTEST_SPAN: f32 = 6000.0;
 const RESPONSE_STEPS: usize = 6;
 const SMALL_PREVIEW_UNITS: f32 = 4.0;
 const DILUTION_POWER: f32 = 2.4;
+const FLOW_POWER: f32 = 2.5;
+const PROCREATE_SPACING_FLOOR: f64 = 0.0083;
+const PROCREATE_SPACING_OFFSET_PX: f32 = 0.5;
+const PROCREATE_MOST_SIZE: f32 = 16.0;
+const PROCREATE_ROOMY_SPACING: f32 = 0.02;
+const PROCREATE_JITTER_SCALE: f32 = 0.5;
+const PROCREATE_JITTER_BIAS: f32 = 0.5;
+const COMPOSED_CURVE_STEPS: usize = 15;
 const BEHIND_NUMBER: i64 = 18;
 const OLD_DARKEN: i64 = 19;
 const DARKEN: i64 = 34;
@@ -77,6 +85,31 @@ fn procreate_tilt_curve(angle: f32, shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]>
 fn procreate_speed_curve(shape: impl Fn(f32) -> f32) -> Vec<[f32; 2]> {
     let fastest = layer_core::BrushSensor::Speed.natural_range().1;
     response_from(FAST_SPEED / fastest, |x| shape(((x * fastest - FAST_SPEED) / FASTEST_SPAN).clamp(0.0, 1.0).sqrt()))
+}
+
+fn most_size_for_spacing(plot_spacing: f32) -> f32 {
+    let spacing = plot_spacing.max(0.0);
+    if spacing <= 0.0 {
+        1.0
+    } else {
+        1.0 + (PROCREATE_MOST_SIZE - 1.0) * (spacing / PROCREATE_ROOMY_SPACING).min(1.0)
+    }
+}
+
+fn compose_curves(outer: Option<&[[f32; 2]]>, inner: Option<&[[f32; 2]]>) -> Option<Vec<[f32; 2]>> {
+    match (outer, inner) {
+        (None, None) => None,
+        (Some(o), None) => Some(o.to_vec()),
+        (None, Some(i)) => Some(i.to_vec()),
+        (Some(o), Some(i)) => Some(
+            (0..=COMPOSED_CURVE_STEPS)
+                .map(|k| {
+                    let x = k as f32 / COMPOSED_CURVE_STEPS as f32;
+                    [x, layer_core::curve_value(o, layer_core::curve_value(i, x)).clamp(0.0, 1.0)]
+                })
+                .collect(),
+        ),
+    }
 }
 
 fn is_folder_brush_archive(name: &str) -> bool {
@@ -681,12 +714,20 @@ fn import_brush_in<R: Read + Seek>(
     .clamp(1.0, 2000.0);
     settings.insert("size".into(), size);
 
+    let raw_spacing = f.num("plotSpacing").map_or(0.1_f32, |v| v as f32);
+    let most_units = max_size.min(most_size_for_spacing(raw_spacing));
+
+    let spacing_offset_px = (PROCREATE_SPACING_OFFSET_PX
+        + (raw_spacing.max(0.005) - PROCREATE_SPACING_FLOOR as f32).max(0.0) / std::f32::consts::SQRT_2)
+        .clamp(0.0, 16.0);
+    settings.insert("spacing_offset_px".into(), spacing_offset_px);
     let widens = |v: f64| v > 0.0 && v <= 10.0;
     let spread = (f.num("plotSpacingVersion") == Some(1.0) && f.curve("dynamicsPressurePlotSpacingJitter").is_none())
         .then(|| Some((f.num("plotSpacing")?, f.num("plotSpacingJitter")?, f.num("plotSpacingSpeed")?)))
         .flatten()
-        .filter(|&(s, j, k)| s >= 0.005 && (widens(j) && k == 0.0 || j == 0.0 && widens(k)) && s * (1.0 + j + k) <= 10.0);
+        .filter(|&(s, j, k)| (widens(j) && k == 0.0 || j == 0.0 && widens(k)) && s.max(PROCREATE_SPACING_FLOOR) * (1.0 + j + k) <= 10.0);
     if let Some((s, j, k)) = spread {
+        let s = s.max(PROCREATE_SPACING_FLOOR);
         if j > 0.0 {
             settings.insert("spacing".into(), (s * (1.0 + j / 2.0)) as f32);
             settings.insert("spacing_jitter".into(), (j / (2.0 + j)) as f32);
@@ -696,7 +737,7 @@ fn import_brush_in<R: Read + Seek>(
         }
     } else {
         if let Some(sp) = f.num("plotSpacing") {
-            settings.insert("spacing".into(), (sp as f32).clamp(0.005, 10.0));
+            settings.insert("spacing".into(), (sp as f32).clamp(PROCREATE_SPACING_FLOOR as f32, 10.0));
         }
         if let Some(sj) = f.num("plotSpacingJitter") {
             let v = (sj as f32 / 10.0).clamp(0.0, 1.0);
@@ -705,16 +746,20 @@ fn import_brush_in<R: Read + Seek>(
             }
         }
     }
-    let lateral = f.num("plotJitter").map(|v| (v as f32).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
+    let lateral = f.num("plotJitter").map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS));
     if let Some(j) = lateral && j > 0.0 {
         settings.insert("scatter_across".into(), j);
     }
     let along = f
         .num("plotJitterLongitudinal")
-        .map(|v| (v as f32).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS))
+        .map(|v| (v as f32 * PROCREATE_JITTER_SCALE).clamp(0.0, MAX_BRUSH_SCATTER_DIAMETERS))
         .or(lateral);
     if let Some(j) = along && j > 0.0 {
         settings.insert("scatter_along".into(), j);
+    }
+    if lateral.is_some_and(|j| j > 0.0) || along.is_some_and(|j| j > 0.0) {
+        settings.insert("scatter_radial".into(), 1.0);
+        settings.insert("scatter_bias".into(), PROCREATE_JITTER_BIAS);
     }
     let smoothing = ["plotSmoothing", "plotMovingAverageStabilization", "plotFFTSmoothingAmount"]
         .into_iter()
@@ -722,6 +767,9 @@ fn import_brush_in<R: Read + Seek>(
         .reduce(f64::max);
     if let Some(smooth) = smoothing {
         settings.insert("smoothing_strength".into(), smooth.clamp(0.0, 1.0) as f32);
+    }
+    if let Some(ps) = f.num("dynamicsPressureSmoothing").filter(|&v| v > 0.0) {
+        settings.insert("pressure_smoothing".into(), ps.clamp(0.0, 1.0) as f32);
     }
     if let Some(falloff) = f.num("dynamicsFalloff").filter(|&v| v > 0.0) {
         let gap = (f64::from(size) * f64::from(settings.get("spacing").copied().unwrap_or(1.0)).max(0.005)).max(0.25);
@@ -762,14 +810,14 @@ fn import_brush_in<R: Read + Seek>(
     if f.flag("shapeFlipYJitter") {
         settings.insert("flip_y".into(), 0.5);
     }
-    let follow = if f.flag("shapeRoll") {
-        3.0
-    } else if f.flag("shapeAzimuth") {
+    let follow = if f.flag("shapeAzimuth") {
         2.0
     } else if f.num("shapeRotation").is_some_and(|v| v.abs() >= 0.5)
         || f.num("shapeRollMode").is_some_and(|v| v.round() as i64 == 1)
     {
         1.0
+    } else if f.flag("shapeRoll") {
+        3.0
     } else {
         0.0
     };
@@ -778,16 +826,16 @@ fn import_brush_in<R: Read + Seek>(
         settings.insert("angle@stroke_random".into(), 1.0);
     }
 
-    let ceiling = f.num("maxOpacity").filter(|&max| (0.01..=1.0).contains(&max) && (0.0..=max).contains(&f.num("minOpacity").unwrap_or(0.0)));
-    let within_range = ceiling.zip(f.num("minOpacity")).zip(f.num("paintOpacity"))
-        .filter(|&(_, t)| (0.0..1.0).contains(&t))
-        .map(|((most, least), t)| least + (most - least) * t);
-    let opacity = within_range
-        .unwrap_or_else(|| f.num("paintOpacity").or_else(|| f.num("maxOpacity")).unwrap_or(1.0).min(ceiling.unwrap_or(1.0)))
-        .clamp(0.01, 1.0) as f32;
+    let min_op = f.num("minOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+    let max_op = (f.num("maxOpacity").unwrap_or(1.0) as f32).clamp(min_op.max(0.01), 1.0);
+    let glazed_flow = f.num("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;
+    let flow_at_full = (min_op + (max_op - min_op) * glazed_flow).clamp(0.01, 1.0).powf(FLOW_POWER);
+    let opacity = f
+        .num("paintOpacity")
+        .filter(|&t| (0.0..1.0).contains(&t))
+        .map_or(1.0, |t| ((min_op + (max_op - min_op) * t as f32) / max_op).clamp(0.01, 1.0));
     settings.insert("opacity".into(), opacity);
-    let flow = f.num("dynamicsGlazedFlow").unwrap_or(1.0).clamp(0.01, 1.0) as f32;
-    settings.insert("flow".into(), flow);
+    settings.insert("flow".into(), flow_at_full);
 
     let mut switches = (
         f.flag("renderingRecursiveMixing"),
@@ -822,7 +870,7 @@ fn import_brush_in<R: Read + Seek>(
     }
     let overlap = match switches {
         (false, true, _) => BrushAccumulation::Max,
-        (false, false, _) => BrushAccumulation::Uniform,
+        (false, false, _) => BrushAccumulation::Flow,
         (true, _, true) => BrushAccumulation::Gradual,
         (true, _, false) => BrushAccumulation::Flow,
     };
@@ -841,7 +889,12 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert("alpha_threshold".into(), amt);
         }
     }
-    if ["wetEdgesAmount", "burntEdgesAmount"].into_iter().any(|k| f.num(k).is_some_and(|v| v > 0.0)) {
+    if let Some(wet) = f.num("wetEdgesAmount").filter(|&v| v > 0.0) {
+        settings.insert("wet_edge".into(), wet.clamp(0.0, 1.0) as f32);
+        flags.edges_approx = true;
+    }
+    if let Some(burnt) = f.num("burntEdgesAmount").filter(|&v| v > 0.0) {
+        settings.insert("burnt_edge".into(), burnt.clamp(0.0, 1.0) as f32);
         flags.edges_approx = true;
     }
 
@@ -855,7 +908,7 @@ fn import_brush_in<R: Read + Seek>(
         let attack = f.num("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
         let laid = (charge + (1.0 - dilution).powf(DILUTION_POWER)).min(1.0).max(attack);
         let stamps_per_step = layer_render_wgpu::WET_STEP_DIAMETERS / settings.get("spacing").copied().unwrap_or(1.0).max(0.005);
-        settings.insert("dilution".into(), (1.0 - laid).powf(stamps_per_step));
+        settings.insert("dilution".into(), (1.0 - laid).powf(1.0 / stamps_per_step.max(1.0)));
         if laid <= 0.0 {
             settings.insert("charge".into(), 0.0);
             settings.insert("attack".into(), 0.0);
@@ -936,7 +989,7 @@ fn import_brush_in<R: Read + Seek>(
             settings.insert("grain_scale".into(), (scale.unwrap_or(1.0) * reduced).clamp(0.05, 16.0));
         }
         let placement = match f.num("textureApplication").map(|v| v.round() as i64) {
-            Some(1) => GrainPlacement::CanvasFixed,
+            Some(1) => GrainPlacement::PerStroke,
             _ => GrainPlacement::Moving,
         };
         settings.insert("grain_placement".into(), placement as u8 as f32);
@@ -1072,27 +1125,79 @@ fn import_brush_in<R: Read + Seek>(
 
     let shaped = |curve: &str| f.curve(curve).and_then(|p| normalize_capy_curve(&p)).filter(|points| !layer_ui::same_curve_points(points, &LINEAR_CURVE));
     let overall = shaped("dynamicsPressureOverall");
-    let straight_overall = f.curve("dynamicsPressureOverall").and_then(|p| normalize_capy_curve(&p)).is_some_and(|points| layer_ui::same_curve_points(&points, &LINEAR_CURVE));
-    let flow_graph = (straight_overall && settings.get("flow@pressure").is_some_and(|amount| *amount > 0.0))
+    let flow_graph = settings
+        .get("flow@pressure")
+        .is_some_and(|amount| *amount > 0.0)
         .then_some(("flow@pressure", "dynamicsPressureTransferModulationCurve"));
     let own_curves: Vec<_> = [("size@pressure", "dynamicsPressureSizeCurve"), ("opacity@pressure", "dynamicsPressureOpacityCurve")].into_iter().chain(flow_graph).collect();
-    let responses: Vec<(&'static str, Vec<[f32; 2]>)> = settings.iter()
+    let mut responses: Vec<(&'static str, Vec<[f32; 2]>)> = settings.iter()
         .filter(|&(key, &amount)| amount > 0.0 && key.ends_with("@pressure"))
         .filter_map(|(key, _)| match layer_ui::BrushCurveKey::parse(key)? { layer_ui::BrushCurveKey::Setting(key) => Some(key), _ => None })
         .map(|key| {
             let own = own_curves.iter().find(|(own, _)| *own == key).and_then(|(_, curve)| shaped(curve));
-            (key, own.or_else(|| overall.clone()).unwrap_or_else(|| LINEAR_CURVE.to_vec()))
+            let combined = compose_curves(own.as_deref(), overall.as_deref());
+            (key, combined.unwrap_or_else(|| LINEAR_CURVE.to_vec()))
         })
         .collect();
+    let p_op = f.num("dynamicsPressureOpacity").unwrap_or(0.0) as f32;
+    if (max_op - min_op).abs() < 1e-4 {
+        settings.remove("opacity@pressure");
+        responses.retain(|(k, _)| *k != "opacity@pressure");
+    } else if p_op.abs() > 1e-4 {
+        let own_op = shaped("dynamicsPressureOpacityCurve");
+        let op_base = compose_curves(own_op.as_deref(), overall.as_deref());
+        let pts: Vec<[f32; 2]> = (0..=COMPOSED_CURVE_STEPS)
+            .map(|k| {
+                let p = k as f32 / COMPOSED_CURVE_STEPS as f32;
+                let c = op_base.as_deref().map_or(p, |pts| layer_core::curve_value(pts, p));
+                let p_alpha = if p_op >= 0.0 {
+                    (1.0 - p_op * (1.0 - c)).clamp(0.0, 1.0)
+                } else {
+                    (1.0 + p_op * c).clamp(0.0, 1.0)
+                };
+                let ranged = (min_op + (max_op - min_op) * glazed_flow * p_alpha).clamp(0.01, 1.0);
+                let ratio = (ranged.powf(FLOW_POWER) / flow_at_full.max(1e-5)).clamp(0.0, 1.0);
+                [p, ratio]
+            })
+            .collect();
+        settings.insert("opacity@pressure".into(), 1.0);
+        responses.retain(|(k, _)| *k != "opacity@pressure");
+        responses.push(("opacity@pressure", pts));
+    }
     let shared = overall.or_else(|| responses.iter().find(|(key, _)| *key == "size@pressure").map(|(_, size)| size.clone())
         .filter(|size| responses.iter().all(|(_, points)| layer_ui::same_curve_points(points, size))));
     curves.extend(input_curves(PenInput::Pressure, Some(shared.as_deref().unwrap_or(&LINEAR_CURVE)), responses.iter().map(|(key, points)| (*key, points.as_slice()))));
     let speed_keys: Vec<&'static str> = ["size@speed", "opacity@speed", "spacing@speed"].into_iter().filter(|key| settings.contains_key(*key)).collect();
     if !speed_keys.is_empty() {
         let (slower, wider) = (procreate_speed_curve(|fast| 1.0 - fast), procreate_speed_curve(|fast| fast));
-        let shared = if speed_keys.iter().all(|key| *key == "spacing@speed") { &wider } else { &slower };
-        curves.extend(input_curves(PenInput::Speed, Some(shared.as_slice()),
-            speed_keys.iter().map(|&key| (key, if key == "spacing@speed" { wider.as_slice() } else { slower.as_slice() }))));
+        let speed_op = f.num("dynamicsSpeedOpacity").unwrap_or(0.0).clamp(0.0, 1.0) as f32;
+        let eased_op = (speed_op > 0.0).then(|| {
+            settings.insert("opacity@speed".into(), 1.0);
+            procreate_speed_curve(|fast| {
+                let ranged = (min_op + (max_op - min_op) * glazed_flow * (1.0 - speed_op * fast).clamp(0.0, 1.0)).clamp(0.01, 1.0);
+                (ranged.powf(FLOW_POWER) / flow_at_full.max(1e-5)).clamp(0.0, 1.0)
+            })
+        });
+        let shared = if speed_keys.iter().all(|key| *key == "spacing@speed") {
+            wider.as_slice()
+        } else if speed_keys.iter().all(|key| *key == "opacity@speed")
+            && let Some(eased) = eased_op.as_deref()
+        {
+            eased
+        } else {
+            slower.as_slice()
+        };
+        curves.extend(input_curves(PenInput::Speed, Some(shared),
+            speed_keys.iter().map(|&key| {
+                let pts = if key == "spacing@speed" {
+                    wider.as_slice()
+                } else if key == "opacity@speed" && let Some(eased) = eased_op.as_deref() {
+                    eased
+                } else {
+                    slower.as_slice()
+                };
+                (key, pts)
+            })));
     }
     let tilt_angle = |key: &str| f.num(key).or_else(|| f.num("dynamicsTiltAngle")).unwrap_or(0.0) as f32;
     if let Some(growth) = settings.get("size@tilt").copied() {
@@ -1118,16 +1223,18 @@ fn import_brush_in<R: Read + Seek>(
             own.iter().filter(|(key, _)| settings.contains_key(*key)).map(|(key, points)| (*key, points.as_slice()))));
     }
 
-    let least = f.num("minSize").map_or(0.0, |v| v as f32).clamp(0.0, max_size) * unit;
-    let small = if max_size < SMALL_PREVIEW_UNITS { (0.1 - max_size.min(0.08)) * 9.5 } else { 0.0 };
-    let share = (f.num("previewSize").unwrap_or(0.3) as f32 / (max_size / 2.0).max(1.0) + small).clamp(0.0, 1.0);
+    let least = f.num("minSize").map_or(0.0, |v| v as f32).clamp(0.0, most_units) * unit;
+    let small = if most_units < SMALL_PREVIEW_UNITS { (0.1 - most_units.min(0.08)) * 9.5 } else { 0.0 };
+    let speed_size = 0.3 * f.num("dynamicsSpeedSize").unwrap_or(0.0).abs() as f32;
+    let share = (speed_size + small + f.num("previewSize").unwrap_or(0.3) as f32 / (most_units / 2.0).max(1.0)).clamp(0.0, 1.0);
     let upright = 1.0 - settings.get("size@tilt").copied().unwrap_or(0.0);
     let canvas_scale = layer_ui::PREVIEW_CANVAS[1] as f32 / layer_ui::PROCREATE_PREVIEW_CANVAS[1];
     let preview = layer_ui::BrushPreview {
-        size: (least + (max_size * unit - least) * share) * canvas_scale / upright.max(0.01),
+        size: (least + (most_units * unit - least) * share) * canvas_scale / upright.max(0.01),
         pressure_min: f.num("previewPressureMinimum").unwrap_or(0.0) as f32,
         pressure_scale: f.num("previewPressureScale").unwrap_or(1.0) as f32,
         tilt_angle: f.flag("previewTiltEnabled").then(|| f.num("previewTiltAngleOffset").unwrap_or(0.0) as f32),
+        wet_mix: f.num("previewWetMixEnabled").is_none_or(|v| v >= 0.5),
     };
     settings.extend(preview.clamped().settings().map(|(key, value)| (key.to_owned(), value)));
 
