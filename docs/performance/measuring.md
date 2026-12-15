@@ -45,8 +45,13 @@ frames:
 
 **Only motion counts.** A frame where nothing moves may take longer. This includes
 the frame after a drag is released and a frame waiting on a click. The exception
-is a still frame that delays the start of the next motion. Start and release
-latencies have their own limits under [Responsiveness](responsiveness.md).
+is a still frame that delays the start of the next motion. A gesture's rate runs
+from its first moving frame, the first frame produced after the gesture is
+recognized (for example, two fingers passing touch slop), to the end of the
+contact. Count each refresh in that span whose input changed since the previous
+refresh; a refresh whose only input repeats the previous position has nothing new
+to show. The wait before the first moving frame is a start latency. Start and
+release latencies have their own limits under [Responsiveness](responsiveness.md).
 
 **Navigation regression gate.** Submission and presentation changes must preserve
 overlapping viewport frames; do not wait for each viewport's GPU completion

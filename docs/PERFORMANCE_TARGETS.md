@@ -23,7 +23,9 @@ tables and hardware specifications.
   pan, zoom and rotate, transform and placement drags, selections, slider
   scrubs, panel drags and animations.
 - **Only moving frames count.** A still frame, such as the one after a drag is
-  released, may be slow unless it delays the next motion.
+  released, may be slow unless it delays the next motion. Motion starts at the
+  first frame after a gesture is recognized, such as two fingers passing touch
+  slop; the wait before it is a start latency.
 - **Brushes are guaranteed by class.**
   - Simple: dry deposit from one tip, such as the G-Pen, pencils, Airbrush and Eraser.
   - Complex: textured or bristle work, such as the Paintbrush, Marker and Spray.
