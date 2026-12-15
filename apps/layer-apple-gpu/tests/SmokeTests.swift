@@ -103,11 +103,30 @@ private struct Frame {
         return (left,right)
     }
 
-    var rendered: Bool {
+    func rendered(phone: Bool) -> Bool {
         abs(nativeSize.width / nativeSize.height - CGFloat(width)/CGFloat(height)) < 0.01
-            && headerInk() != nil && spread(CGRect(x:0.08,y:0.10,width:0.84,height:0.84)) > 15
+            && (phone || headerInk() != nil) && spread(CGRect(x:0.08,y:0.10,width:0.84,height:0.84)) > 15
             && luminance(width/2,height/2) > 160
     }
+}
+
+@MainActor private func openDrawing(_ app: XCUIApplication) {
+    let elements = app.descendants(matching:.any)
+    let canvas = elements.matching(NSPredicate(format:"label == %@", "Drawing canvas")).firstMatch
+    if canvas.waitForExistence(timeout:5) { return }
+    let new = elements.matching(NSPredicate(format:"label == %@ OR label == %@ OR label == %@", "New drawing", "New", "New…")).firstMatch
+    XCTAssertTrue(new.waitForExistence(timeout:60), app.debugDescription)
+    new.tap()
+    let create = elements.matching(NSPredicate(format:"label == %@", "Create")).firstMatch
+    XCTAssertTrue(create.waitForExistence(timeout:10), app.debugDescription)
+    create.tap()
+    XCTAssertTrue(canvas.waitForExistence(timeout:30), app.debugDescription)
+}
+
+@MainActor private func brushColor(_ app: XCUIApplication) -> XCUIElement {
+    app.descendants(matching:.any).matching(NSPredicate(
+        format:"(identifier BEGINSWITH %@ OR identifier BEGINSWITH %@) AND label == %@",
+        "header-item-", "phone-tool-", "Brush color")).firstMatch
 }
 
 final class SmokeTests: XCTestCase {
@@ -116,8 +135,10 @@ final class SmokeTests: XCTestCase {
         let app = XCUIApplication(bundleIdentifier:"art.capycanvas.ctkbringup")
         XCUIDevice.shared.orientation = .landscapeLeft
         if app.state != .runningForeground { app.activate() }
+        openDrawing(app)
         let elements = app.descendants(matching:.any)
-        let color = elements.matching(NSPredicate(format:"identifier BEGINSWITH %@ AND label == %@", "header-item-", "Brush color")).firstMatch
+        let color = brushColor(app)
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
         let chooser = elements.matching(identifier:"palette-chooser").firstMatch
         let paletteTab = elements.matching(identifier:"panel-tab-palettes").firstMatch
         let search = elements.matching(NSPredicate(format:"label == %@", "Find a palette")).firstMatch
@@ -149,14 +170,22 @@ final class SmokeTests: XCTestCase {
             tap(search)
             XCTAssertTrue(keyboard.waitForExistence(timeout:10), "explicit field contact must show the keyboard")
             capture("palette-\(cycle)-keyboard")
-            app.coordinate(withNormalizedOffset:CGVector(dx:0.25,dy:0.32)).tap()
+            let appFrame = app.frame
+            var dismissX: CGFloat = 0.25
+            if phone {
+                let drawer = elements.matching(identifier:"tool-drawer").firstMatch
+                let slider = elements.matching(identifier:"phone-slider-0").firstMatch
+                XCTAssertTrue(drawer.exists && slider.exists)
+                XCTAssertGreaterThan(drawer.frame.minX,slider.frame.maxX)
+                dismissX = ((drawer.frame.minX + slider.frame.maxX) / 2 - appFrame.minX) / appFrame.width
+            }
+            app.coordinate(withNormalizedOffset:CGVector(dx:dismissX,dy:0.32)).tap()
             XCTAssertTrue(keyboard.waitForNonExistence(timeout:10), "canvas contact must dismiss the keyboard")
             XCTAssertTrue(chooser.waitForNonExistence(timeout:10), "canvas contact must dismiss the drawer")
             XCTAssertEqual(app.state,.runningForeground)
             let frame = try Frame(XCUIScreen.main.screenshot(),size:app.frame.size,orientation:XCUIDevice.shared.orientation)
             XCTAssertTrue(color.exists, "the editor chrome must remain available")
-            XCTAssertGreaterThan(frame.luminance(frame.width/2,frame.height/2),160, "canvas must remain rendered after the responder transition")
-            XCTAssertGreaterThan(frame.spread(CGRect(x:0.08,y:0.10,width:0.84,height:0.84)),15)
+            XCTAssertTrue(frame.rendered(phone:phone), "canvas must remain rendered after the responder transition")
             capture("palette-\(cycle)-canvas")
         }
     }
@@ -170,6 +199,8 @@ final class SmokeTests: XCTestCase {
         XCTAssertNotEqual(app.state,.notRunning)
         XCUIDevice.shared.orientation = .portrait
         if app.state != .runningForeground { app.activate() }
+        openDrawing(app)
+        let phone = UIDevice.current.userInterfaceIdiom == .phone
 
         func attach(_ image: UIImage, _ name: String) {
             let a = XCTAttachment(image:image)
@@ -229,6 +260,23 @@ final class SmokeTests: XCTestCase {
                 height:Int(CGFloat(image.height)*56/CGFloat(f.height)))))
             attach(UIImage(cgImage:crop),name+"-header")
         }
+        func phoneControls() -> (menu: CGRect, color: CGRect) {
+            let menu = app.descendants(matching:.any).matching(identifier:"phone-capy").firstMatch
+            let color = brushColor(app)
+            XCTAssertTrue(menu.exists)
+            XCTAssertTrue(color.exists)
+            return (menu.frame, color.frame)
+        }
+        func phoneHeader(_ f: Frame, controls: (menu: CGRect, color: CGRect)) {
+            let bounds = CGRect(x:0,y:0,width:f.width,height:f.height)
+            XCTAssertTrue(bounds.contains(controls.menu), "phone menu outside viewport")
+            XCTAssertTrue(bounds.contains(controls.color), "phone color outside viewport")
+            if f.width < f.height {
+                XCTAssertLessThan(controls.color.midY,controls.menu.midY)
+            } else {
+                XCTAssertGreaterThan(controls.color.midX,controls.menu.midX)
+            }
+        }
         func safeArea(_ orientation: UIDeviceOrientation, matching frame: Frame) throws -> [CGFloat] {
             XCUIDevice.shared.orientation = orientation
             let predicate = NSPredicate { _,_ in
@@ -242,7 +290,8 @@ final class SmokeTests: XCTestCase {
             return values
         }
 
-        let start = try awaitFrame("portrait-first") { $0.height > $0.width && $0.rendered }
+        let start = try awaitFrame("portrait-first") { $0.height > $0.width && $0.rendered(phone:phone) }
+        let portraitControls = phone ? phoneControls() : nil
         let band = CGRect(x:0.30,y:0.44,width:0.40,height:0.08)
         try touches("drag")
         let ink = try awaitFrame("ink") { $0.darkened(from:start,in:band)>50 }
@@ -251,25 +300,31 @@ final class SmokeTests: XCTestCase {
         let view = CGRect(x:0.17,y:0.20,width:0.66,height:0.60)
         let inkWidth = ink.inkWidth(in:view)
         XCTAssertGreaterThan(inkWidth,50)
-        let zoom = try awaitFrame("pinch") { $0.rendered && $0.inkWidth(in:view) > inkWidth*6/5 }
+        let zoom = try awaitFrame("pinch") { $0.rendered(phone:phone) && $0.inkWidth(in:view) > inkWidth*6/5 }
         print("SMOKE_PINCH ink width \(inkWidth) -> \(zoom.inkWidth(in:view)) pt")
 
         XCUIDevice.shared.press(.home)
         XCTAssertTrue(app.wait(for:.runningBackground,timeout:10) || app.state == .runningBackgroundSuspended)
         app.activate()
-        let resumed = try awaitFrame("foreground") { $0.rendered && $0.width == start.width }
+        let resumed = try awaitFrame("foreground") { $0.rendered(phone:phone) && $0.width == start.width }
         try touches("drag",offsetY:0.15)
         let secondBand = band.offsetBy(dx:0,dy:0.15)
         let second = try awaitFrame("foreground-ink") { $0.darkened(from:resumed,in:secondBand)>50 }
         print("SMOKE_RESUMED darkened=\(second.darkened(from:resumed,in:secondBand))")
 
         XCUIDevice.shared.orientation = .landscapeLeft
-        let landscape = try awaitFrame("landscape") { $0.width == start.height && $0.height == start.width && $0.nativeSize.width == start.nativeSize.height && $0.nativeSize.height == start.nativeSize.width && $0.rendered }
-        fixture.launch()
-        let portraitSafe = try safeArea(.portrait,matching:start)
-        let landscapeSafe = try safeArea(.landscapeLeft,matching:landscape)
-        try header(start,"portrait",safe:portraitSafe)
-        try header(landscape,"landscape",safe:landscapeSafe)
+        let landscape = try awaitFrame("landscape") { $0.width == start.height && $0.height == start.width && $0.nativeSize.width == start.nativeSize.height && $0.nativeSize.height == start.nativeSize.width && $0.rendered(phone:phone) }
+        let landscapeControls = phone ? phoneControls() : nil
+        if let portraitControls, let landscapeControls {
+            phoneHeader(start,controls:portraitControls)
+            phoneHeader(landscape,controls:landscapeControls)
+        } else {
+            fixture.launch()
+            let portraitSafe = try safeArea(.portrait,matching:start)
+            let landscapeSafe = try safeArea(.landscapeLeft,matching:landscape)
+            try header(start,"portrait",safe:portraitSafe)
+            try header(landscape,"landscape",safe:landscapeSafe)
+        }
         print("SMOKE PASS")
     }
 }

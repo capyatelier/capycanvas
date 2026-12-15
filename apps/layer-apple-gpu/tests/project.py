@@ -32,7 +32,7 @@ def plist(value):
 
 base = {
     "SDKROOT": "iphonesimulator", "SUPPORTED_PLATFORMS": "iphonesimulator",
-    "IPHONEOS_DEPLOYMENT_TARGET": "17.5", "TARGETED_DEVICE_FAMILY": "2",
+    "IPHONEOS_DEPLOYMENT_TARGET": "17.5", "TARGETED_DEVICE_FAMILY": "1,2",
     "SWIFT_VERSION": "5.0", "GENERATE_INFOPLIST_FILE": "YES",
     "ALWAYS_SEARCH_USER_PATHS": "NO", "CLANG_ENABLE_OBJC_ARC": "YES", "MARKETING_VERSION": "1.0", "CURRENT_PROJECT_VERSION": "1",
 }
@@ -71,6 +71,8 @@ def target(name, kind, files, settings, dependencies, resources=()):
 fixture = target("SmokeFixture", "application", [("Fixture.swift", "sourcecode.swift")],
                  {"PRODUCT_BUNDLE_IDENTIFIER": fixture_id, "INFOPLIST_KEY_UIStatusBarHidden": "YES",
                   "INFOPLIST_KEY_UILaunchScreen_Generation": "YES",
+                  "INFOPLIST_KEY_UISupportedInterfaceOrientations":
+                  "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight",
                   "INFOPLIST_KEY_UISupportedInterfaceOrientations_iPad":
                   "UIInterfaceOrientationPortrait UIInterfaceOrientationPortraitUpsideDown UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"}, [])
 proxy = object_("proxy", "PBXContainerItemProxy", containerPortal=key("project"), proxyType=1,

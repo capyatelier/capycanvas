@@ -92,7 +92,15 @@ mod journey {
 
     fn steps(app: &GpuApp, out: &Path) -> Result<(), String> {
         app.wait_configured(Duration::from_secs(30))?;
-        wait_for("paint ready", Duration::from_secs(60), || app.query_owner().is_ok_and(|q| q.paint_ready && q.workspace_ready))?;
+        wait_for("launch gallery", Duration::from_secs(60), || app.target_rect(layer_ui_app::TargetQuery::GalleryNew).is_some()
+            && app.query_owner().is_ok_and(|q| q.startup_complete && q.workspace_ready && !q.workspace_busy))?;
+        app.dispatch(layer_ui::UiAction::Gallery { action: layer_ui::gallery::GalleryAction::CreateQuick { preset: None } })?;
+        wait_for("new drawing", Duration::from_secs(60), || app.target_rect(layer_ui_app::TargetQuery::GalleryNew).is_none()
+            && app.query_owner().is_ok_and(|q| q.paint_ready && q.workspace_ready))?;
+        let paint = "builtin:workspace:illustrator";
+        app.dispatch(layer_ui::UiAction::WorkspaceManager { command: layer_ui::WorkspaceCommand::Switch { id: paint.into() } })?;
+        wait_for("Paint workspace", Duration::from_secs(30), || app.query_owner()
+            .is_ok_and(|q| q.workspace_id.as_deref() == Some(paint) && q.paint_ready && q.workspace_ready && !q.workspace_busy))?;
         std::thread::sleep(Duration::from_millis(500));
         let owner = app.query_owner()?;
         println!("layout {:?}", app.layout());
