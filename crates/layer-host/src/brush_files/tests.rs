@@ -1132,6 +1132,22 @@ fn procreate_tilt_leaves_an_upright_pen_alone_and_acts_only_past_procreates_lean
 }
 
 #[test]
+fn procreate_wet_mix_lays_paint_unless_the_brush_is_only_water() {
+    let wet = |fields: Vec<(&'static str, f64)>| {
+        let brush = procreate_brush(fields);
+        ["dilution", "charge", "attack", "charge_depletion"].map(|key| brush.settings.get(key).map(|v| (v * 1000.0).round() / 1000.0))
+    };
+    let loaded = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.59), ("dynamicsPressureMix", 0.51), ("dynamicsWetAccumulation", 1.0), ("dynamicsMixSoftening", 0.77), ("plotSpacing", 0.0112)];
+    assert_eq!(wet(loaded), [Some(0.0), None, None, None]);
+    let watery = vec![("dynamicsMix", 0.95), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
+    assert_eq!(wet(watery), [Some(0.997), None, None, None]);
+    let charged = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.9), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
+    assert_eq!(wet(charged), [Some(0.0), None, None, None]);
+    let water = vec![("dynamicsMix", 1.0), ("dynamicsLoad", 0.0), ("dynamicsPressureMix", 0.0), ("plotSpacing", 0.1)];
+    assert_eq!(wet(water), [Some(1.0), Some(0.0), Some(0.0), None]);
+}
+
+#[test]
 fn procreate_size_sits_within_its_saved_range() {
     let shape = layer_core::tip_masks::encode_tip_png(16, 16, &[200; 256]).unwrap();
     let size = |fields: Vec<(&'static str, f64)>, image: bool| {
@@ -2218,11 +2234,9 @@ fn procreate_brush_and_brushset_map_wet_mix_curves_taper_stock_and_embedded_tips
 
     let wb = &res.manifest.brushes[1];
     assert!((wb.settings["size"] - 64.0).abs() < 1e-4);
-    assert_eq!(wb.settings.get("dilution"), Some(&0.55));
-    assert_eq!(wb.settings.get("charge"), Some(&0.8));
-    assert_eq!(wb.settings.get("attack"), Some(&0.6));
+    assert_eq!(wb.settings.get("dilution").map(|v| (v * 1000.0).round() / 1000.0), Some(0.001));
+    assert_eq!(["charge", "attack", "charge_depletion"].map(|key| wb.settings.get(key)), [None; 3]);
     assert_eq!(wb.settings.get("pull"), Some(&0.7));
-    assert_eq!(wb.settings.get("charge_depletion"), Some(&0.25));
     assert_eq!(wb.settings.get("blur"), Some(&0.3));
     assert_eq!(wb.settings.get("wetness_jitter"), Some(&0.15));
     assert_eq!(wb.settings.get("color_mixing"), Some(&(layer_core::ColorMixSpace::Classic as u8 as f32)));

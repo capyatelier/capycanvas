@@ -43,6 +43,7 @@ const TILT_SPAN: [f32; 2] = [0.19099, 0.80901];
 const FAST_SPEED: f32 = 1500.0;
 const FASTEST_SPAN: f32 = 6000.0;
 const RESPONSE_STEPS: usize = 6;
+const DILUTION_POWER: f32 = 2.4;
 const BEHIND_NUMBER: i64 = 18;
 const OLD_DARKEN: i64 = 19;
 const DARKEN: i64 = 34;
@@ -835,19 +836,22 @@ fn import_brush_in<R: Read + Seek>(
         f.num("dynamicsMix").unwrap_or(0.0).clamp(0.0, 1.0) as f32
     };
     if dilution > 0.0 {
-        settings.insert("dilution".into(), dilution);
         let charge = f.num("dynamicsLoad").unwrap_or(0.5).clamp(0.0, 1.0) as f32;
-        settings.insert("charge".into(), charge);
         let attack = f.num("dynamicsPressureMix").unwrap_or(1.0).clamp(0.0, 1.0) as f32;
-        settings.insert("attack".into(), attack);
+        let laid = (charge + (1.0 - dilution).powf(DILUTION_POWER)).min(1.0).max(attack);
+        let stamps_per_step = layer_render_wgpu::WET_STEP_DIAMETERS / settings.get("spacing").copied().unwrap_or(1.0).max(0.005);
+        settings.insert("dilution".into(), (1.0 - laid).powf(stamps_per_step));
+        if laid <= 0.0 {
+            settings.insert("charge".into(), 0.0);
+            settings.insert("attack".into(), 0.0);
+        }
         let pull = f
             .num("dynamicsWetAccumulation")
             .or_else(|| f.num("dynamicsSmudgeAccumulation"))
             .unwrap_or(0.5)
             .clamp(0.0, 1.0) as f32;
         settings.insert("pull".into(), pull);
-        if let Some(grade) = f.num("dynamicsMixSoftening").filter(|&v| v > 0.0) {
-            settings.insert("charge_depletion".into(), (grade as f32).clamp(0.0, 1.0));
+        if f.num("dynamicsMixSoftening").is_some_and(|v| v > 0.0) {
             flags.wet_approx = true;
         }
         if let Some(blur) = f.num("dynamicsBlur").filter(|&v| v > 0.0) {
